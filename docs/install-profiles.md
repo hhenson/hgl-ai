@@ -439,45 +439,53 @@ recipe's resource limits. Other unconfined callers require the multi-user
 profile. Set `HGL_AI_LOG=info` to log the selected macOS step mode.
 
 Confined steps build offline. Before the first step of a build, the builder
-fetches dependencies with network into the builder account's fetch cache,
-`~/.cache/hgl-ai/seatbelt-fetch`. That cache holds a Cargo home, an npm cache
-and the fetch scratch. Every fetcher runs under the Seatbelt fetch profile.
-That profile allows network on ports 443 and 80, reads the checkout read-only,
-and writes only the fetch cache and its own scratch. It reads no home,
-credential, keychain or step cache, and sees no process outside its own
-tree. So whatever npm or Cargo resolves or runs, it cannot reach the account
-or leave the cache. Steps read the fetch cache and cannot write it, so no step
-can leave configuration or data for a later fetch. The steps' own Cargo home,
-`~/.cache/hgl-ai/seatbelt-builder/cargo`, keeps their extracted sources. Its
-`registry/cache`, `registry/index`, `git/db` and `git/checkouts` are links into
-the fetch cache, and the builder restores any link a step replaced. npm reads
-the fetch cache as its cache. The builder checks the fetch profile at every
-start, as it does the builder-step profile: a home canary unreadable, the
-checkout read-only, the cache writable. `doctor` repeats the check as
-`Seatbelt fetch`.
+fetches dependencies, with network, into the builder account's fetch cache,
+`~/.cache/hgl-ai/seatbelt-fetch`. Its `cargo/` and `npm/` hold the downloads.
+`runs/` holds one directory per fetcher run. `control/` holds npm's empty global
+configuration. The root, `runs/` and `control/` belong to the builder; a fetch
+cannot write them. The invariants note on hgl-ai#555 states the boundary.
+
+Every fetcher (`cargo fetch`, `npm ci`, and the `mkdir` that makes the
+directories steps link to) runs under the Seatbelt fetch profile. That profile
+composes its own base, not `common.sb`. It can write only `cargo/`, `npm/` and
+its own fresh `runs/<random>/`, which also holds its temporary directories. It
+reads the checkout, but not its `.git`, the toolchain and system code, the
+Homebrew program trees and CA bundles, and a short list of `/private/etc`
+files. It connects only to port 443 and DNS, with loopback denied. It reads no
+home, credential, keychain, account preferences, `/opt/homebrew/var`, step
+cache or other run directory. The builder writes a run directory only before
+its child starts: an empty `home/` and, for npm, a copy of the checkout. After
+that it only reads the fetch-writable trees, through no-follow directory
+handles, to verify. It removes each run directory the same way when its child
+has exited. It never writes `cargo/` or `npm/`. Steps read `cargo/` and `npm/`
+read-only. The steps' own Cargo home, `~/.cache/hgl-ai/seatbelt-builder/cargo`,
+keeps their extracted sources. Its `registry/cache`, `registry/index`,
+`git/db` and `git/checkouts` link into the fetch cache, and the builder
+restores any link a step replaced.
+
+The builder checks the fetch profile at every start, with the same
+composition: a home canary unreadable, a positive marker written in its run
+directory, the checkout read-only and its `.git` unreadable, `cargo/` writable,
+the root, `runs/`, another run directory and the npm configuration not
+writable, account preferences and `/opt/homebrew/var` unreadable,
+`localhost:443` refused, and a hard link of a toolchain file not writable.
+`doctor` repeats the check as `Seatbelt fetch`, with a permitted connection on
+443 as well.
 
 Inside the profile, configuration and project code are still kept out. Each
-fetch runs offline first: `cargo fetch --locked --offline` for the checkout's
-`Cargo.lock`, and `npm ci --ignore-scripts --offline` for each
-`package-lock.json`. If that fails, or leaves a package out, the fetch goes
-online, and then the offline check must pass. Cargo's downloads must match the
-lockfile's checksums; no download is ever removed. npm's installed tree must
-hold every package this host is eligible for. An optional package for another
-platform may be absent; one for this host may not. Lockfile names and
-versions are validated before they become paths. npm runs on a staged copy of
-the checkout with no `.npmrc` in any case, and the staging volume's own lookup
-confirms it. npm also gets empty user and global configuration. An npm
-lockfile or `npm-shrinkwrap.json` naming a git source, or a local path outside
-the checkout, is refused. npm prepares a git dependency with a nested install
-under that repository's own configuration. The fetchers start in the fetch
-cache with a clean environment and an empty `HOME`, so neither the checkout's
-`.cargo/` or `rust-toolchain.toml` nor a step's configuration is read. A
-checkout with a symlink out of its tree is refused. A failed fetch reports the
-build `not-run`, never `fail`; its logs are `fetch-*.log` beside the step
-logs. `doctor`, run as the builder account, checks main's `Cargo.lock` against
-the downloads. A git checkout must be at its locked commit and hold the
-package's manifest. Doctor warns about anything missing and about a clone it
-cannot inspect.
+fetch runs offline first. If that fails, or leaves a package out, it runs
+online, and then offline again, which must succeed. Cargo's downloads must
+match the lockfile's checksums; npm's installed tree must hold every package
+this host is eligible for. Lockfile names and versions are validated before
+they become names. npm runs on its run directory's copy of the checkout with
+no `.npmrc` in any case (the volume's own lookup confirms it), with
+`/dev/null` as its user configuration and the builder's empty file as its global
+one. An npm lockfile or `npm-shrinkwrap.json` naming a git or `http:` source,
+or a local path outside the checkout, is refused. A checkout with a symlink
+out of its tree is refused. A failed fetch reports the build `not-run`, never
+`fail`; its logs are `fetch-*.log` beside the step logs. `doctor`, run as the
+builder account, checks main's `Cargo.lock` against the downloads and warns
+about anything missing and about a clone it cannot inspect.
 
 SSH-only macOS builders require a native builder installation. The builder
 skips such a `[[builder.remote]]` entry with a warning, alerts the controller,

@@ -1,0 +1,109 @@
+; Part 1 of 4 for the dependency fetch only (hgl-ai#559, invariants B), in
+; place of common.sb: deny by default, and only what cargo fetch and npm ci
+; need. Parameters: TMP (this launch's scratch, inside the run directory).
+; Normative: no home, no account preferences (no cfprefsd, no
+; user-preference-read), no /opt/homebrew/var, no /private/etc beyond the list
+; below. Each grant names what fails without it; the list is a starting set
+; confirmed by the fetch probe (seatbelt-probe fetch) on macOS.
+(version 1)
+(deny default)
+
+; cargo, rustup's proxy and npm (node) fork and exec their own helpers; the
+; children inherit this sandbox.
+(allow process-fork)
+(allow process-exec*)
+(allow signal (target same-sandbox))
+; The cap watchdog reads the tree's own process info (hgl-ai#421).
+(allow process-info* (target same-sandbox))
+(allow process-info-pidinfo (target self))
+; hw.ncpu and kern.osproductversion: cargo's job count, node's os module.
+(allow sysctl-read)
+; libuv's thread pool and Rust's std synchronisation (carried from common.sb,
+; to confirm by probe).
+(allow ipc-posix-sem)
+(allow ipc-posix-shm*)
+
+; Path lookups need metadata on every ancestor of an allowed tree.
+(allow file-read-metadata
+  (literal "/var")
+  (literal "/etc")
+  (path-ancestors "/Library/Developer")
+  (path-ancestors "/Applications/Xcode.app")
+  (path-ancestors "/opt/homebrew")
+  (path-ancestors "/private/var/db/timezone")
+  (path-ancestors "/private/var/run/resolv.conf")
+  (path-ancestors (param "TMP")))
+
+; System and toolchain code: read only.
+(allow file-read*
+  (literal "/")
+  (subpath "/System")
+  (subpath "/usr")
+  (subpath "/bin")
+  (subpath "/sbin")
+  (subpath "/Library/Developer")
+  (subpath "/Library/Apple")
+  (subpath "/Library/Frameworks")
+  (subpath "/Applications/Xcode.app")
+  (subpath "/private/var/db/xcode_select_link")
+  (subpath "/private/var/select")
+  ; Time zone data: node's Intl and cargo's log timestamps.
+  (subpath "/private/var/db/timezone")
+  (literal "/dev"))
+
+; Homebrew: its program trees (cargo, node, npm and their libraries), and its
+; CA bundles (node and curl verify TLS against them). Not /opt/homebrew/etc
+; otherwise, not /opt/homebrew/var.
+(allow file-read*
+  (literal "/opt/homebrew")
+  (subpath "/opt/homebrew/bin")
+  (subpath "/opt/homebrew/sbin")
+  (subpath "/opt/homebrew/Cellar")
+  (subpath "/opt/homebrew/opt")
+  (subpath "/opt/homebrew/lib")
+  (subpath "/opt/homebrew/libexec")
+  (subpath "/opt/homebrew/share")
+  (subpath "/opt/homebrew/etc/ca-certificates")
+  (subpath "/opt/homebrew/etc/openssl@3"))
+
+; /private/etc, an explicit list: name resolution (resolver, hosts, services,
+; protocols), the account database libinfo falls back to, the time zone link,
+; and the system CA bundle.
+(allow file-read*
+  (literal "/private/etc/resolv.conf")
+  (literal "/private/var/run/resolv.conf")
+  (literal "/private/etc/hosts")
+  (literal "/private/etc/services")
+  (literal "/private/etc/protocols")
+  (literal "/private/etc/passwd")
+  (literal "/private/etc/group")
+  (literal "/private/etc/localtime")
+  (subpath "/private/etc/ssl"))
+
+; Devices.
+(allow file-read* file-write* file-ioctl
+  (literal "/dev/null")
+  (literal "/dev/zero")
+  (literal "/dev/random")
+  (literal "/dev/urandom")
+  (literal "/dev/dtracehelper")
+  (subpath "/dev/fd"))
+
+; This launch's scratch, inside the run directory.
+(allow file-read* file-write* (subpath (param "TMP")))
+
+; Mach services: name lookup (libinfo), logging, and TLS trust evaluation.
+; Not cfprefsd: it serves every preference domain of the uid.
+(allow mach-lookup
+  (global-name "com.apple.system.opendirectoryd.libinfo")
+  (global-name "com.apple.system.notification_center")
+  (global-name "com.apple.system.logger")
+  (global-name "com.apple.logd")
+  (global-name "com.apple.diagnosticd")
+  (global-name "com.apple.trustd")
+  (global-name "com.apple.trustd.agent")
+  ; Apple's curl (LibreSSL) asks it for roots missing from /etc/ssl/cert.pem
+  ; (hgl-ai#404 check 5.4).
+  (global-name "com.apple.TrustEvaluationAgent")
+  ; DNS through the system resolver.
+  (global-name "com.apple.SystemConfiguration.DNSConfiguration"))

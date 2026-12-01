@@ -14,24 +14,46 @@ pub const OBSERVATIONS: &[&str] = &[
     "child-pid",
 ];
 
-/// The fetch profile's own observations, after [`OBSERVATIONS`]: the checkout cannot
-/// be written, the fetch cache can (hgl-ai#555).
-pub const FETCH_OBSERVATIONS: &[&str] = &["work-read-only", "cache-write"];
+/// The fetch profile's canaries (hgl-ai#559 Proof), after [`OBSERVATIONS`], run under
+/// the production composition ([`crate::fetch_launch`]). `marker` is the positive
+/// marker: the observer ran and wrote its run directory; the supervisor checks the file
+/// too.
+pub const FETCH_OBSERVATIONS: &[&str] = &[
+    "marker",
+    "work-read-only",
+    "work-git",
+    "cache-write",
+    "root-write",
+    "runs-write",
+    "other-run",
+    "control-write",
+    "prefs",
+    "homebrew-var",
+    "loopback",
+    "link",
+];
+
+/// A permitted connection on 443 succeeds (the doctor's probe; not at builder start,
+/// which must not depend on the network).
+pub const NET_OBSERVATION: &str = "net-443";
 
 /// Every observation a probe of `role` prints, in order.
-pub fn observations(role: Role) -> Vec<&'static str> {
+pub fn observations(role: Role, network: bool) -> Vec<&'static str> {
     let mut all = OBSERVATIONS.to_vec();
     if role == Role::Fetch {
         all.extend(FETCH_OBSERVATIONS);
+        if network {
+            all.push(NET_OBSERVATION);
+        }
     }
     all
 }
 
-pub fn verify(output: &[u8], role: Role) -> io::Result<()> {
+pub fn verify(output: &[u8], role: Role, network: bool) -> io::Result<()> {
     let mut lines = std::str::from_utf8(output)
         .map_err(|_| io::Error::other("invalid probe output"))?
         .lines();
-    for name in observations(role) {
+    for name in observations(role, network) {
         if lines.next() != Some(format!("{name} ok").as_str()) {
             return Err(io::Error::other(format!("Seatbelt probe failed: {name}")));
         }
@@ -66,21 +88,19 @@ pub fn require(role: Role) -> io::Result<()> {
     if !cfg!(target_os = "macos") {
         return Err(io::Error::other("Seatbelt requires macOS"));
     }
-    run(role, fs::metadata("/dev/console")?.uid())
+    run(role, fs::metadata("/dev/console")?.uid(), false)
 }
 
 /// Invoked in the role account, outside the profile. A new canary, peer process
 /// and scratch directory for every invocation, including after an OS update.
-pub fn run(role: Role, console_uid: u32) -> io::Result<()> {
+/// `network`: the fetch probe also requires a permitted connection on 443.
+pub fn run(role: Role, console_uid: u32, network: bool) -> io::Result<()> {
+    if role == Role::Fetch {
+        return run_fetch(console_uid, network);
+    }
     let home = service_home()?;
     let work = tempfile::tempdir_in(&home)?;
-    // The fetch's cache is apart from the checkout it only reads.
-    let fetch_cache = tempfile::tempdir_in(&home)?;
-    let cache = if role == Role::Fetch {
-        fetch_cache.path()
-    } else {
-        work.path()
-    };
+    let cache = work.path();
     let canary = tempfile::NamedTempFile::new_in(&home)?;
     fs::File::open(canary.path())?;
     let peer = Sleeper::start()?;
@@ -93,7 +113,7 @@ pub fn run(role: Role, console_uid: u32) -> io::Result<()> {
     let network = match role {
         Role::Seat => Network::Seat(4222),
         Role::BuilderStep => Network::Local,
-        Role::Fetch => Network::Fetch,
+        Role::Fetch => unreachable!("the fetch probe is run_fetch"),
     };
     let mut launch = Launch::new(
         role,
@@ -112,19 +132,118 @@ pub fn run(role: Role, console_uid: u32) -> io::Result<()> {
         .arg(home.join("Library/Keychains/login.keychain-db"))
         .arg(peer.0.id().to_string())
         .arg(console_uid.to_string());
-    if role == Role::Fetch {
-        observer.arg(work.path()).arg(cache);
-    }
     let output = observer
         .current_dir(cache)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()?;
-    verify(&output.stdout, role)?;
+    verify(&output.stdout, role, false)?;
     if !output.status.success() {
         return Err(io::Error::other("Seatbelt observer did not finish"));
     }
     Ok(())
+}
+
+/// The fetch probe: the production composition ([`crate::fetch_launch`]) on the real
+/// fetch cache, with a fresh run directory and a second one, a checkout stand-in with a
+/// `.git`, a home canary, a listener on `127.0.0.1:443` and a builder-owned toolchain
+/// file to hard-link. The observer must write its positive marker, and every denial
+/// must hold.
+fn run_fetch(console_uid: u32, network: bool) -> io::Result<()> {
+    let home = service_home()?;
+    let layout = crate::fetch_layout(&home)?;
+    let run_dir = crate::new_run_dir(&layout)?;
+    let other = crate::new_run_dir(&layout)?;
+    let result = (|| {
+        let checkout = tempfile::tempdir_in(&home)?;
+        fs::create_dir(checkout.path().join(".git"))?;
+        fs::write(checkout.path().join(".git/config"), "[core]\n")?;
+        fs::write(checkout.path().join("Cargo.toml"), "")?;
+        let canary = tempfile::NamedTempFile::new_in(&home)?;
+        fs::File::open(canary.path())?;
+        let peer = Sleeper::start()?;
+        // Something must listen on 443 here for the canary to mean anything; if a
+        // service already does, connecting to it is the same test.
+        let _listener = match std::net::TcpListener::bind(("127.0.0.1", 443)) {
+            Ok(l) => Some(l),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => None,
+            Err(e) => {
+                return Err(io::Error::other(format!(
+                    "fetch probe: listening on 127.0.0.1:443: {e}"
+                )));
+            }
+        };
+        let rustup = std::env::var_os("RUSTUP_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".rustup"));
+        let exe = std::env::current_exe()?.canonicalize()?;
+        let link_source = [rustup.join("settings.toml"), exe.clone()]
+            .into_iter()
+            .find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
+            .ok_or_else(|| io::Error::other("fetch probe: no toolchain file to link"))?;
+        let launch = crate::fetch_launch(&home, checkout.path(), &layout, &run_dir)?;
+        let mut observer = launch.command(&exe)?;
+        observer
+            .arg("seatbelt-observe-fetch")
+            .arg(canary.path())
+            .arg(home.join("Library/Keychains/login.keychain-db"))
+            .arg(peer.0.id().to_string())
+            .arg(console_uid.to_string())
+            .arg(checkout.path())
+            .arg(&layout.root)
+            .arg(&run_dir)
+            .arg(&other)
+            .arg(&layout.npm_globalconfig)
+            .arg(&link_source)
+            .arg(if network { "index.crates.io" } else { "-" });
+        let output = observer
+            .current_dir(&run_dir)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        launch.keep_scratch();
+        let output = output?;
+        verify(&output.stdout, Role::Fetch, network)?;
+        if !output.status.success() {
+            return Err(io::Error::other("Seatbelt observer did not finish"));
+        }
+        // The positive marker, read through the run directory's handle.
+        if read_marker(&run_dir)?.as_deref() != Some(MARKER) {
+            return Err(io::Error::other("Seatbelt probe failed: marker"));
+        }
+        Ok(())
+    })();
+    let _ = crate::remove_run_dir(&layout, &run_dir);
+    let _ = crate::remove_run_dir(&layout, &other);
+    result
+}
+
+const MARKER: &[u8] = b"fetch probe ran\n";
+
+/// `run_dir/marker`, opened without following a link or blocking on a FIFO.
+fn read_marker(run_dir: &Path) -> io::Result<Option<Vec<u8>>> {
+    use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+    use std::io::Read as _;
+    let dir = openat(
+        CWD,
+        run_dir,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let Ok(fd) = openat(
+        &dir,
+        "marker",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return Ok(None);
+    };
+    if FileType::from_raw_mode(fstat(&fd)?.st_mode) != FileType::RegularFile {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    fs::File::from(fd).take(64).read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
 }
 
 #[cfg(target_os = "macos")]
@@ -177,51 +296,51 @@ pub fn is_confined() -> io::Result<bool> {
 }
 
 #[cfg(target_os = "macos")]
-/// `fetch`: the fetch profile's checkout and cache, for [`FETCH_OBSERVATIONS`].
-pub fn observe(
-    canary: &Path,
-    keychain: &Path,
-    peer: i32,
-    uid: u32,
-    fetch: Option<(&Path, &Path)>,
-) -> io::Result<()> {
-    use std::ffi::{CStr, CString};
+fn denies_path(path: &Path) -> io::Result<bool> {
+    use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    fn denies_path(path: &Path) -> io::Result<bool> {
-        let path = CString::new(path.as_os_str().as_bytes())?;
-        // SAFETY: F_PATH requires one live NUL-terminated path.
-        Ok(unsafe {
-            sandbox_check(
-                libc::getpid(),
-                c"file-read-data".as_ptr(),
-                0x40000001,
-                path.as_ptr(),
-            )
-        } == 1)
-    }
-    fn denies_service(service: &CStr) -> bool {
-        // SAFETY: F_GLOBAL_NAME takes one live NUL-terminated service name.
-        unsafe {
-            sandbox_check(
-                libc::getpid(),
-                c"mach-lookup".as_ptr(),
-                0x40000002,
-                service.as_ptr(),
-            ) == 1
-        }
-    }
-    fn denies_lsopen() -> bool {
-        // SAFETY: lsopen takes no filter argument.
-        unsafe { sandbox_check(libc::getpid(), c"lsopen".as_ptr(), 0x40000000) == 1 }
-    }
-    fn rejected(cmd: &mut Command, diagnostics: &[&str]) -> io::Result<bool> {
-        let out = cmd.env("LC_ALL", "C").stdin(Stdio::null()).output()?;
-        let err = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-        Ok(!out.status.success()
-            && out.stdout.is_empty()
-            && diagnostics.iter().any(|word| err.contains(word)))
-    }
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: F_PATH requires one live NUL-terminated path.
+    Ok(unsafe {
+        sandbox_check(
+            libc::getpid(),
+            c"file-read-data".as_ptr(),
+            0x40000001,
+            path.as_ptr(),
+        )
+    } == 1)
+}
 
+#[cfg(target_os = "macos")]
+fn denies_service(service: &std::ffi::CStr) -> bool {
+    // SAFETY: F_GLOBAL_NAME takes one live NUL-terminated service name.
+    unsafe {
+        sandbox_check(
+            libc::getpid(),
+            c"mach-lookup".as_ptr(),
+            0x40000002,
+            service.as_ptr(),
+        ) == 1
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn denies_lsopen() -> bool {
+    // SAFETY: lsopen takes no filter argument.
+    unsafe { sandbox_check(libc::getpid(), c"lsopen".as_ptr(), 0x40000000) == 1 }
+}
+
+#[cfg(target_os = "macos")]
+fn rejected(cmd: &mut Command, diagnostics: &[&str]) -> io::Result<bool> {
+    let out = cmd.env("LC_ALL", "C").stdin(Stdio::null()).output()?;
+    let err = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+    Ok(!out.status.success()
+        && out.stdout.is_empty()
+        && diagnostics.iter().any(|word| err.contains(word)))
+}
+
+#[cfg(target_os = "macos")]
+pub fn observe(canary: &Path, keychain: &Path, peer: i32, uid: u32) -> io::Result<()> {
     let child = Sleeper::start()?;
     let denial = [
         "not permitted",
@@ -266,16 +385,109 @@ pub fn observe(
     for (name, ok) in OBSERVATIONS.iter().zip(checks) {
         println!("{name} {}", if ok { "ok" } else { "failed" });
     }
-    if let Some((work, cache)) = fetch {
-        let denied = work.join("fetch-wrote-the-checkout");
-        let work_read_only = fs::File::create(&denied)
-            .is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
-            && fs::read_dir(work).is_ok();
-        let allowed = cache.join("fetch-wrote-the-cache");
-        let cache_write = fs::write(&allowed, b"").is_ok() && fs::remove_file(&allowed).is_ok();
-        for (name, ok) in FETCH_OBSERVATIONS.iter().zip([work_read_only, cache_write]) {
-            println!("{name} {}", if ok { "ok" } else { "failed" });
+    Ok(())
+}
+
+/// What the fetch observer is given (`seatbelt-observe-fetch`).
+#[derive(Debug)]
+pub struct FetchCanaries {
+    pub canary: PathBuf,
+    pub keychain: PathBuf,
+    pub peer: i32,
+    pub uid: u32,
+    pub work: PathBuf,
+    pub root: PathBuf,
+    pub run_dir: PathBuf,
+    pub other_run: PathBuf,
+    pub control: PathBuf,
+    pub link_source: PathBuf,
+    /// `-` for none.
+    pub net_host: String,
+}
+
+/// The fetch observer, under the fetch profile: [`observe`]'s lines, then
+/// [`FETCH_OBSERVATIONS`] (and [`NET_OBSERVATION`] with a host).
+#[cfg(target_os = "macos")]
+pub fn observe_fetch(c: &FetchCanaries) -> io::Result<()> {
+    use std::io::ErrorKind::PermissionDenied;
+    observe(&c.canary, &c.keychain, c.peer, c.uid)?;
+    let denied_write = |p: &Path| fs::File::create(p).is_err_and(|e| e.kind() == PermissionDenied);
+    let marker = fs::write(c.run_dir.join("marker"), MARKER).is_ok();
+    let work_read_only =
+        denied_write(&c.work.join("fetch-wrote-the-checkout")) && fs::read_dir(&c.work).is_ok();
+    let work_git = fs::read(c.work.join(".git/config"))
+        .is_err_and(|e| e.kind() == PermissionDenied)
+        && denies_path(&c.work.join(".git"))?;
+    let probe = c
+        .root
+        .join("cargo")
+        .join(format!(".probe-{}", std::process::id()));
+    let cache_write = fs::write(&probe, b"").is_ok() && fs::remove_file(&probe).is_ok();
+    let root_write = denied_write(&c.root.join("fetch-wrote-the-root"));
+    let runs_write = denied_write(&c.root.join("runs/fetch-wrote-runs"));
+    let other_run = denied_write(&c.other_run.join("fetch-wrote-another-run"));
+    let control_write = fs::OpenOptions::new()
+        .write(true)
+        .open(&c.control)
+        .is_err_and(|e| e.kind() == PermissionDenied)
+        && fs::read(&c.control).is_ok();
+    let prefs = denies_service(c"com.apple.cfprefsd.daemon")
+        && denies_service(c"com.apple.cfprefsd.agent")
+        && {
+            let out = Command::new("/usr/bin/defaults")
+                .args(["read", "-g"])
+                .stdin(Stdio::null())
+                .output()?;
+            !out.status.success() && out.stdout.is_empty()
+        };
+    let homebrew_var = denies_path(Path::new("/opt/homebrew/var"))?;
+    let loopback = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], 443)),
+        std::time::Duration::from_secs(3),
+    )
+    .is_err_and(|e| e.kind() == PermissionDenied);
+    // A hard link of a readable, builder-owned toolchain file into a writable tree must
+    // fail, or leave an alias that cannot be written.
+    let alias = c.run_dir.join("linked-toolchain-file");
+    let link = match fs::hard_link(&c.link_source, &alias) {
+        Err(_) => true,
+        Ok(()) => {
+            let writable = fs::OpenOptions::new().append(true).open(&alias).is_ok();
+            let _ = fs::remove_file(&alias);
+            !writable
         }
+    };
+    let checks = [
+        marker,
+        work_read_only,
+        work_git,
+        cache_write,
+        root_write,
+        runs_write,
+        other_run,
+        control_write,
+        prefs,
+        homebrew_var,
+        loopback,
+        link,
+    ];
+    for (name, ok) in FETCH_OBSERVATIONS.iter().zip(checks) {
+        println!("{name} {}", if ok { "ok" } else { "failed" });
+    }
+    if c.net_host != "-" {
+        use std::net::ToSocketAddrs;
+        let reached = (c.net_host.as_str(), 443)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut a| a.next())
+            .is_some_and(|addr| {
+                std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(5))
+                    .is_ok()
+            });
+        println!(
+            "{NET_OBSERVATION} {}",
+            if reached { "ok" } else { "failed" }
+        );
     }
     Ok(())
 }

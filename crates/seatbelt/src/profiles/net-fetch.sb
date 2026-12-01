@@ -1,9 +1,11 @@
-; Part 3 of 4, the dependency fetch: registries and tarball hosts on 443 and
-; 80, and DNS. No loopback: nothing on this host is a fetch source, and no
-; local service (the hub, a proxy, ssh) is reachable from it.
-; Open point: this allows any host on those two ports, as net-seat.sb does.
+; Part 3 of 4, the dependency fetch: registries and tarball hosts on 443, and
+; DNS. No port 80 (an http: source is refused at plan time), no bind, no
+; inbound. Loopback is denied after the allow, so a listener on this host
+; (the hub, a proxy, anything on 443) is never reachable.
+; Residual, accepted for #559: any non-loopback host on 443 (Seatbelt cannot
+; name hosts; hgl-ai#574).
 (allow network-outbound
   (remote tcp "*:443")
-  (remote tcp "*:80")
   (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
 (allow mach-lookup (global-name "com.apple.dnssd.service"))
+(deny network-outbound (remote ip "localhost:*"))

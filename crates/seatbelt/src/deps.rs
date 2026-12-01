@@ -1,14 +1,25 @@
 //! What a `Cargo.lock` needs that a Cargo home does not hold, from the home's contents
-//! (hgl-ai#555): the builder's fetch phase repairs and fetches by it, and `doctor`
-//! reports it for main's lockfile. Nothing here trusts a record of an earlier fetch.
+//! (hgl-ai#555): the builder's fetch phase verifies by it, and `doctor` reports it for
+//! main's lockfile. Nothing here trusts a record of an earlier fetch.
 //!
-//! Confinement: a lockfile is untrusted text. Its names, versions and revisions are
-//! validated before any becomes part of a path, and every file read or offered for
-//! removal is a regular file reached through real directories of the Cargo home, never
-//! a link (see [`is_archive`]). Nothing here or in its callers removes a download: a
-//! copy that does not match is simply not counted.
+//! The Cargo home is a tree the fetch writes (hgl-ai#559 invariants A4): it is read only
+//! through [`crate::at`], handle by handle from the pinned home, never following a link,
+//! with every byte count, listing and depth bounded. A lockfile is untrusted text: its
+//! names, versions and revisions are validated before any becomes a name to open.
+//! Nothing here removes or writes anything.
 
-use std::path::{Path, PathBuf};
+use std::ffi::CString;
+use std::os::fd::OwnedFd;
+use std::path::Path;
+
+use rustix::fs::FileType;
+
+use crate::at;
+
+/// The largest archive hashed.
+const ARCHIVE_BYTES: u64 = 512 << 20;
+/// The largest HEAD, ref file, `packed-refs` or manifest read.
+const SMALL_BYTES: u64 = 1 << 20;
 
 /// The gaps of one lockfile in one Cargo home.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -22,35 +33,6 @@ impl CargoGaps {
     pub fn is_empty(&self) -> bool {
         self.missing.is_empty()
     }
-}
-
-/// The real (not linked) subdirectories of `dir`.
-fn subdirs(dir: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                .map(|e| e.path())
-                .collect()
-        })
-        .unwrap_or_default();
-    out.sort();
-    out
-}
-
-fn is_real_dir(p: &Path) -> bool {
-    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
-}
-
-fn is_real_file(p: &Path) -> bool {
-    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
-}
-
-fn sha256(path: &Path) -> std::io::Result<String> {
-    use sha2::Digest as _;
-    let mut hasher = sha2::Sha256::new();
-    std::io::copy(&mut std::fs::File::open(path)?, &mut hasher)?;
-    Ok(hex::encode(hasher.finalize()))
 }
 
 /// A package name as a registry can publish one.
@@ -70,64 +52,34 @@ fn valid_version(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
 }
 
-/// Whether `path` is one downloaded archive of `cargo_home`, safe to read:
-/// `<cargo_home>/registry/cache/<registry>/<name>-<version>.crate`, its every directory
-/// a real one (no link anywhere below `cargo_home`), the file itself regular.
-fn is_archive(cargo_home: &Path, path: &Path) -> bool {
-    let Ok(rel) = path.strip_prefix(cargo_home.join("registry/cache")) else {
-        return false;
+/// The real subdirectories of `rel` below `home` (none if it is not one).
+fn subdirs(home: &OwnedFd, rel: &Path) -> Vec<OwnedFd> {
+    let Ok(dir) = at::open_dir(home, rel) else {
+        return Vec::new();
     };
-    let parts: Vec<_> = rel.components().collect();
-    let [
-        std::path::Component::Normal(registry),
-        std::path::Component::Normal(file),
-    ] = parts.as_slice()
-    else {
-        return false;
-    };
-    let (Some(registry), Some(file)) = (registry.to_str(), file.to_str()) else {
-        return false;
-    };
-    let Some(stem) = file.strip_suffix(".crate") else {
-        return false;
-    };
-    // `<name>-<version>`: some split must give a valid name and version.
-    let named = stem
-        .match_indices('-')
-        .any(|(i, _)| valid_name(&stem[..i]) && valid_version(&stem[i + 1..]));
-    named
-        && valid_name(registry.replace('.', "-").as_str())
-        && [
-            cargo_home.join("registry"),
-            cargo_home.join("registry/cache"),
-            cargo_home.join("registry/cache").join(registry),
-        ]
-        .iter()
-        .all(|d| is_real_dir(d))
-        && is_real_file(path)
+    at::list(&dir)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, t)| *t == FileType::Directory)
+        .filter_map(|(n, _)| {
+            at::open_dir(&dir, Path::new(std::ffi::OsStr::from_bytes(n.as_bytes()))).ok()
+        })
+        .collect()
 }
 
-/// The commit a Cargo git checkout is at, from `.git/HEAD` (a commit, or a branch ref
-/// in `refs/heads/` or `packed-refs`), read without following a link.
-fn checkout_head(dir: &Path) -> Option<String> {
-    use std::io::Read as _;
-    let read = |p: &Path| -> Option<String> {
-        if !is_real_file(p) {
-            return None;
-        }
-        let mut s = String::new();
-        std::fs::File::open(p)
-            .ok()?
-            .take(1 << 20)
-            .read_to_string(&mut s)
-            .ok()?;
-        Some(s)
-    };
-    let git = dir.join(".git");
-    if !is_real_dir(&git) {
-        return None;
-    }
-    let head = read(&git.join("HEAD"))?;
+use std::os::unix::ffi::OsStrExt as _;
+
+fn small(dir: &OwnedFd, rel: &str) -> Option<String> {
+    let path = Path::new(rel);
+    let parent = at::open_dir(dir, path.parent()?).ok()?;
+    let n = CString::new(path.file_name()?.as_bytes()).ok()?;
+    String::from_utf8(at::read(&parent, &n, SMALL_BYTES)?).ok()
+}
+
+/// The commit a Cargo git checkout is at, from `.git/HEAD` (a commit, or a branch ref in
+/// `refs/heads/` or `packed-refs`).
+fn checkout_head(dir: &OwnedFd) -> Option<String> {
+    let head = small(dir, ".git/HEAD")?;
     let head = head.trim();
     let Some(r) = head.strip_prefix("ref: ") else {
         return Some(head.to_string());
@@ -143,44 +95,38 @@ fn checkout_head(dir: &Path) -> Option<String> {
     {
         return None;
     }
-    if let Some(s) = read(&git.join("refs/heads").join(branch)) {
+    if let Some(s) = small(dir, &format!(".git/refs/heads/{branch}")) {
         return Some(s.trim().to_string());
     }
-    read(&git.join("packed-refs"))?.lines().find_map(|l| {
+    small(dir, ".git/packed-refs")?.lines().find_map(|l| {
         let (sha, name) = l.split_once(' ')?;
         (name == r).then(|| sha.to_string())
     })
 }
 
-/// Whether a checkout holds the manifest of package `name`: a regular `Cargo.toml`
-/// whose `[package] name` is it, at most six directories down, links not followed.
-fn has_package(dir: &Path, name: &str) -> bool {
-    use std::io::Read as _;
-    let mut todo = vec![(dir.to_path_buf(), 0usize)];
+/// Whether a checkout holds the manifest of package `name`: a regular `Cargo.toml` whose
+/// `[package] name` is it, at most six directories down.
+fn has_package(dir: &OwnedFd, name: &str) -> bool {
+    let mut todo = vec![(rustix::io::dup(dir).map_err(std::io::Error::from), 0usize)];
     let mut seen = 0usize;
     while let Some((d, depth)) = todo.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for e in rd.flatten() {
+        let Ok(d) = d else { continue };
+        let Ok(entries) = at::list(&d) else { continue };
+        for (n, kind) in entries {
             seen += 1;
-            if seen > 20_000 {
+            if seen > at::ENTRIES {
                 return false;
             }
-            let Ok(kind) = e.file_type() else { continue };
-            let file = e.file_name();
-            if kind.is_dir() && depth < 6 && file != ".git" && file != "target" {
-                todo.push((e.path(), depth + 1));
-            } else if kind.is_file() && file == "Cargo.toml" {
-                let mut text = String::new();
-                let read = std::fs::File::open(e.path())
-                    .and_then(|f| f.take(1 << 20).read_to_string(&mut text));
-                let declared = read.is_ok()
-                    && text
-                        .parse::<toml::Table>()
-                        .ok()
-                        .and_then(|t| t.get("package")?.get("name")?.as_str().map(str::to_owned))
-                        .is_some_and(|n| n == name);
+            let file = n.as_bytes();
+            if kind == FileType::Directory && depth < 6 && file != b".git" && file != b"target" {
+                let sub = at::open_dir(&d, Path::new(std::ffi::OsStr::from_bytes(file)));
+                todo.push((sub, depth + 1));
+            } else if kind == FileType::RegularFile && file == b"Cargo.toml" {
+                let declared = at::read(&d, &n, SMALL_BYTES)
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .and_then(|t| t.parse::<toml::Table>().ok())
+                    .and_then(|t| t.get("package")?.get("name")?.as_str().map(str::to_owned))
+                    .is_some_and(|n| n == name);
                 if declared {
                     return true;
                 }
@@ -192,8 +138,10 @@ fn has_package(dir: &Path, name: &str) -> bool {
 
 /// Check every registry and git package of `lock` (a `Cargo.lock`'s text) against
 /// `cargo_home`: a registry package needs its `.crate` with the locked checksum; a git
-/// package a finished checkout (`.cargo-ok`) at its locked commit. Path packages need
-/// nothing. A name, version or revision that could not be a registry's is an error.
+/// package a finished checkout (`.cargo-ok`) at its locked commit holding its manifest.
+/// Path packages need nothing. A name, version or revision that could not be a
+/// registry's is an error. `cargo_home`'s parent must be the supervisor's (the fetch
+/// cache's root): the home itself is opened without following a link.
 pub fn cargo_gaps(cargo_home: &Path, lock: &str) -> Result<CargoGaps, String> {
     let doc: toml::Table = lock
         .parse()
@@ -203,12 +151,8 @@ pub fn cargo_gaps(cargo_home: &Path, lock: &str) -> Result<CargoGaps, String> {
         Some(toml::Value::Array(a)) => a,
         Some(_) => return Err("Cargo.lock: `package` is not an array".into()),
     };
-    let registries = subdirs(&cargo_home.join("registry/cache"));
-    let checkouts: Vec<PathBuf> = subdirs(&cargo_home.join("git/checkouts"))
-        .iter()
-        .flat_map(|d| subdirs(d))
-        .collect();
-    let mut gaps = CargoGaps::default();
+    // Validate every package before anything is opened.
+    let mut wanted = Vec::new();
     for p in packages {
         let field = |k: &str| p.get(k).and_then(toml::Value::as_str);
         let (Some(name), Some(version)) = (field("name"), field("version")) else {
@@ -220,36 +164,72 @@ pub fn cargo_gaps(cargo_home: &Path, lock: &str) -> Result<CargoGaps, String> {
         if !valid_name(name) || !valid_version(version) {
             return Err("Cargo.lock: a package name or version no registry allows".into());
         }
+        if let Some((_, rev)) = source.strip_prefix("git+").and_then(|s| s.rsplit_once('#'))
+            && (rev.len() != 40 || !rev.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err("Cargo.lock: a git revision that is not a commit id".into());
+        }
+        wanted.push((name, version, source, field("checksum")));
+    }
+    let home = at::open_pinned(cargo_home).ok();
+    let registries: Vec<OwnedFd> = home
+        .as_ref()
+        .map(|h| subdirs(h, Path::new("registry/cache")))
+        .unwrap_or_default();
+    let checkouts: Vec<(String, OwnedFd)> = home
+        .as_ref()
+        .map(|h| {
+            let Ok(top) = at::open_dir(h, Path::new("git/checkouts")) else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            for (n, t) in at::list(&top).unwrap_or_default() {
+                if t != FileType::Directory {
+                    continue;
+                }
+                let Ok(repo) =
+                    at::open_dir(&top, Path::new(std::ffi::OsStr::from_bytes(n.as_bytes())))
+                else {
+                    continue;
+                };
+                for (short, t) in at::list(&repo).unwrap_or_default() {
+                    if t != FileType::Directory {
+                        continue;
+                    }
+                    let short_s = String::from_utf8_lossy(short.as_bytes()).into_owned();
+                    if let Ok(d) = at::open_dir(
+                        &repo,
+                        Path::new(std::ffi::OsStr::from_bytes(short.as_bytes())),
+                    ) {
+                        out.push((short_s, d));
+                    }
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
+    let mut gaps = CargoGaps::default();
+    for (name, version, source, checksum) in wanted {
         let label = format!("{name} {version}");
         if source.starts_with("registry+") || source.starts_with("sparse+") {
-            let file = format!("{name}-{version}.crate");
-            let found: Vec<PathBuf> = registries
-                .iter()
-                .map(|r| r.join(&file))
-                .filter(|f| is_archive(cargo_home, f))
-                .collect();
+            let file = CString::new(format!("{name}-{version}.crate")).expect("validated");
             // Another registry may publish other bytes under the same name and version:
-            // a copy counts only with the locked checksum, and none is ever removed.
-            let good = match field("checksum") {
+            // a copy counts only with the locked checksum.
+            let good = registries.iter().any(|r| match checksum {
                 // An old lockfile without checksums: presence is all there is to check.
-                None => !found.is_empty(),
-                Some(want) => found
-                    .iter()
-                    .any(|f| sha256(f).is_ok_and(|h| h.eq_ignore_ascii_case(want))),
-            };
+                None => at::open_file(r, &file).is_some(),
+                Some(want) => at::sha256(r, &file, ARCHIVE_BYTES)
+                    .is_some_and(|h| h.eq_ignore_ascii_case(want)),
+            });
             if !good {
                 gaps.missing.push(label);
             }
         } else if let Some((_, rev)) = source.strip_prefix("git+").and_then(|s| s.rsplit_once('#'))
         {
-            if rev.len() != 40 || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err("Cargo.lock: a git revision that is not a commit id".into());
-            }
-            let checked_out = checkouts.iter().any(|d| {
-                d.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.len() >= 7 && rev.starts_with(n))
-                    && is_real_file(&d.join(".cargo-ok"))
+            let checked_out = checkouts.iter().any(|(short, d)| {
+                short.len() >= 7
+                    && rev.starts_with(short.as_str())
+                    && at::open_file(d, c".cargo-ok").is_some()
                     && checkout_head(d).is_some_and(|h| h.eq_ignore_ascii_case(rev))
                     && has_package(d, name)
             });
@@ -260,11 +240,11 @@ pub fn cargo_gaps(cargo_home: &Path, lock: &str) -> Result<CargoGaps, String> {
     }
     Ok(gaps)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::PathBuf;
 
     const ITOA: &[u8] = b"pretend crate bytes";
     const REV: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -465,21 +445,18 @@ mod tests {
         assert_eq!(fs::read(&outside).unwrap(), b"keep");
     }
 
-    /// Only a regular archive reached through the home's real directories is read: a
-    /// linked registry directory or archive is not.
+    /// hgl-ai#559 A4: a linked registry directory or archive is not read, and a FIFO
+    /// in the home does not hang the check.
     #[test]
-    fn links_in_the_registry_are_not_read() {
+    fn links_and_fifos_in_the_registry_are_not_read() {
         let home = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
-        fs::write(elsewhere.path().join("itoa-1.0.19.crate"), b"victim").unwrap();
+        fs::write(elsewhere.path().join("itoa-1.0.19.crate"), ITOA).unwrap();
         fs::create_dir_all(home.path().join("registry/cache")).unwrap();
+        checkout(home.path(), REV);
         std::os::unix::fs::symlink(elsewhere.path(), home.path().join(REG)).unwrap();
         let gaps = cargo_gaps(home.path(), &lock(&checksum())).unwrap();
-        assert_eq!(gaps.missing[0], "itoa 1.0.19", "{gaps:?}");
-        assert!(!is_archive(
-            home.path(),
-            &home.path().join(REG).join("itoa-1.0.19.crate")
-        ));
+        assert_eq!(gaps.missing, ["itoa 1.0.19"]);
         fs::remove_file(home.path().join(REG)).unwrap();
         fs::create_dir_all(home.path().join(REG)).unwrap();
         std::os::unix::fs::symlink(
@@ -487,26 +464,40 @@ mod tests {
             home.path().join(REG).join("itoa-1.0.19.crate"),
         )
         .unwrap();
-        let gaps = cargo_gaps(home.path(), &lock(&checksum())).unwrap();
-        assert_eq!(gaps.missing[0], "itoa 1.0.19", "{gaps:?}");
-        let file = home.path().join(REG).join("itoa-1.0.19.crate");
-        assert!(!is_archive(home.path(), &file));
-        fs::remove_file(&file).unwrap();
-        fs::write(&file, b"x").unwrap();
-        assert!(is_archive(home.path(), &file));
-        for bad in [
-            home.path().join(REG).join("../itoa-1.0.19.crate"),
-            home.path().join("registry/cache/itoa-1.0.19.crate"),
-            home.path().join(REG).join("x/itoa-1.0.19.crate"),
-            home.path().join(REG).join("notes.txt"),
-            elsewhere.path().join("itoa-1.0.19.crate"),
-        ] {
-            assert!(!is_archive(home.path(), &bad), "{}", bad.display());
-        }
         assert_eq!(
-            fs::read(elsewhere.path().join("itoa-1.0.19.crate")).unwrap(),
-            b"victim"
+            cargo_gaps(home.path(), &lock(&checksum())).unwrap().missing,
+            ["itoa 1.0.19"]
         );
+        fs::remove_file(home.path().join(REG).join("itoa-1.0.19.crate")).unwrap();
+        let fifo = std::ffi::CString::new(
+            home.path()
+                .join(REG)
+                .join("itoa-1.0.19.crate")
+                .as_os_str()
+                .as_encoded_bytes(),
+        )
+        .unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            cargo_gaps(home.path(), &lock(&checksum())).unwrap().missing,
+            ["itoa 1.0.19"]
+        );
+        // A Cargo home that is itself a link is not read at all.
+        let linked = home
+            .path()
+            .parent()
+            .unwrap()
+            .join(format!("linked-home-{}", std::process::id()));
+        std::os::unix::fs::symlink(home.path(), &linked).unwrap();
+        assert_eq!(
+            cargo_gaps(&linked, &lock(&checksum()))
+                .unwrap()
+                .missing
+                .len(),
+            2
+        );
+        fs::remove_file(&linked).unwrap();
     }
 
     #[test]

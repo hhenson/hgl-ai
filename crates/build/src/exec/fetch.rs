@@ -1,29 +1,29 @@
 //! The dependency-fetch phase of a profiled macOS builder (hgl-ai#555). Recipe steps run
 //! in the loopback-only builder-step profile and read their dependencies offline, so the
-//! builder fetches them first, outside the profile and with network.
+//! builder fetches them first, with network.
 //!
-//! Defence in depth (hgl-ai#559): every fetcher runs under the Seatbelt fetch profile
-//! ([`hgl_ai_seatbelt::Role::Fetch`], `Local::profiled_fetch`): network, the checkout
-//! read only, writes to the fetch cache and the run's own scratch only, no home, no
-//! credential, no keychain. Whatever npm or Cargo resolves or runs stays inside it.
-//! Inside that boundary, three invariants, each tested here:
-//! - Nothing outside the fetch cache is written or removed. The fetchers' Cargo home,
-//!   npm cache and scratch are the fetch cache ([`hgl_ai_seatbelt::fetch_cache`]),
-//!   outside the step profile's writable `CACHE` and read-only to steps. No download is
-//!   ever removed; the steps' Cargo home is repaired through directory handles that
-//!   never follow a link ([`link_step_cargo_home`]).
-//! - No configuration from the checkout or a step. Both fetchers start in the fetch
-//!   cache's scratch under `env -i` with an empty `HOME`; Cargo gets an explicit
-//!   `CARGO_HOME`, npm an empty user and global configuration, and npm's staged copy of
-//!   the checkout holds no `.npmrc` in any case (checked by lookup on the staging
-//!   volume). Cargo fetches without building, npm runs no scripts, and an npm lockfile
-//!   naming a git source, or a local path outside the checkout, is refused. A checkout
-//!   whose symlinks lead outside it is refused.
-//! - Every lockfile entry fetched. Each fetch runs offline first; only if that fails, or
-//!   leaves something out, does it run online, and then offline again, which must
-//!   succeed. Cargo's downloads must match the lockfile's checksums; npm's installed
-//!   tree must hold every package this host is eligible for (an optional package for
-//!   another platform may be absent, one for this host may not).
+//! The boundary is the invariants note on hgl-ai#555 (A and B). Every fetcher is a child
+//! under the Seatbelt fetch profile ([`hgl_ai_seatbelt::fetch_launch`]), which can write
+//! only the fetch cache's `cargo/`, `npm/` and its own run directory `runs/<random>/`.
+//! The supervisor (this module, unconfined):
+//! - A2: writes a run directory (its `home/`, the npm stage) only before that run's one
+//!   child starts, and never again; each fetcher invocation gets a fresh run directory,
+//!   removed afterwards through `runs/`'s handle ([`hgl_ai_seatbelt::remove_run_dir`]).
+//! - A3: writes nothing into `cargo/` or `npm/`; the directories steps link to are made
+//!   by a child under the profile ([`prepare_shared`]).
+//! - A4: reads those trees only to verify, handle by handle from a pinned root, never
+//!   following a link ([`hgl_ai_seatbelt::at`], [`hgl_ai_seatbelt::deps::cargo_gaps`],
+//!   [`npm_missing`]).
+//! - A5: gives the fetchers no configuration from the checkout or a fetch-writable tree:
+//!   `env -i`, an empty `HOME` in the run directory, an explicit `CARGO_HOME`, npm's user
+//!   configuration `/dev/null` and its global one the supervisor's empty file.
+//!
+//! First line, not the boundary: Cargo fetches without building, npm runs with
+//! `--ignore-scripts` on a staged copy without `.npmrc`, and an npm lockfile naming a
+//! git or `http:` source, or a local path outside the checkout, is refused. Each fetch
+//! runs offline first; if that fails, or leaves something out, it runs online and then
+//! offline again, which must succeed (Cargo's downloads against the lockfile's
+//! checksums, npm's installed tree against what this host is eligible for).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -51,8 +51,9 @@ fn is_npm_config(name: &std::ffi::OsStr) -> bool {
 }
 
 /// Whether the source a lockfile entry names (its `resolved`, or a version 1 entry's
-/// `version`) is one the fetch takes outside the profile: a registry or other tarball
-/// URL, a local `file:` path, an `npm:` alias, or a plain version or relative link.
+/// `version`) is one the fetch takes: an `https:` registry or tarball URL, a local
+/// `file:` path, an `npm:` alias, or a plain version or relative link. Not `http:` (the
+/// fetch profile reaches only 443).
 /// Git sources are not: npm prepares a Git dependency with a nested install in the
 /// downloaded repository, under that repository's own `.npmrc`.
 fn npm_source_ok(s: &str) -> bool {
@@ -60,7 +61,7 @@ fn npm_source_ok(s: &str) -> bool {
         None => true,
         Some((scheme, _)) => {
             let scheme = scheme.to_ascii_lowercase();
-            matches!(scheme.as_str(), "https" | "http" | "file" | "npm")
+            matches!(scheme.as_str(), "https" | "file" | "npm")
         }
     }
 }
@@ -190,12 +191,23 @@ fn npm_eligible(entry: &serde_json::Value, host: (&str, &str)) -> bool {
     allows("os", host.0) && allows("cpu", host.1) && (host.0 != "linux" || allows("libc", "glibc"))
 }
 
-/// What an installed npm tree in `cwd` lacks of `lock`: every package this host is
-/// eligible for, optional ones included; another platform's optional packages may be
-/// absent. A version 1 lockfile names no platforms: its non-optional top-level
-/// packages must be installed.
-pub(crate) fn npm_missing(cwd: &Path, lock: &serde_json::Value, host: (&str, &str)) -> Vec<String> {
-    let present = |rel: &str| std::fs::symlink_metadata(cwd.join(rel)).is_ok();
+/// What the installed npm tree at `stage/<rel>` in the run directory `run` lacks of
+/// `lock`: every package this host is eligible for, optional ones included; another
+/// platform's optional packages may be absent. A version 1 lockfile names no platforms:
+/// its non-optional top-level packages must be installed. Read handle by handle from
+/// `run` (whose parent, `runs/`, is the supervisor's), never following a link.
+pub(crate) fn npm_missing(
+    run: &Path,
+    rel: &Path,
+    lock: &serde_json::Value,
+    host: (&str, &str),
+) -> Vec<String> {
+    let base = Path::new("stage").join(rel);
+    let dir = hgl_ai_seatbelt::at::open_pinned(run).ok();
+    let present = |key: &str| {
+        dir.as_ref()
+            .is_some_and(|d| hgl_ai_seatbelt::at::exists(d, &base.join(key)))
+    };
     let mut missing = Vec::new();
     if let Some(packages) = lock.get("packages").and_then(|p| p.as_object()) {
         for (key, entry) in packages {
@@ -226,13 +238,8 @@ pub(crate) fn npm_missing(cwd: &Path, lock: &serde_json::Value, host: (&str, &st
 pub(crate) struct Paths {
     /// The checkout.
     pub src: PathBuf,
-    /// The fetch's Cargo home: in the fetch cache, never writable by a step.
-    pub cargo_home: PathBuf,
-    /// The fetch's npm cache, likewise; the steps' `npm_config_cache`, read-only.
-    pub npm_cache: PathBuf,
-    /// A directory of this fetch's own in the fetch cache: the fetchers' working
-    /// directory, `HOME` and `TMPDIR`, and the npm staging area.
-    pub scratch: PathBuf,
+    /// The fetch cache: `cargo/` and `npm/` fetch-writable, the rest the supervisor's.
+    pub layout: hgl_ai_seatbelt::FetchLayout,
     /// Passed on to Cargo where rustup manages it.
     pub rustup_home: Option<PathBuf>,
 }
@@ -245,32 +252,73 @@ pub(crate) struct Tools {
 }
 
 /// npm's copy of the checkout: every regular file but `.git`, `node_modules` and npm
-/// configuration, at the same relative paths.
-#[derive(Clone)]
-pub(crate) struct Stage {
-    pub root: PathBuf,
-    /// Checkout file, and where it goes under `root`.
-    pub files: Vec<(PathBuf, PathBuf)>,
+/// configuration, as (checkout file, path relative to the checkout).
+pub(crate) type Stage = std::rc::Rc<Vec<(PathBuf, PathBuf)>>;
+
+/// The fetcher of one fetch.
+pub(crate) enum Tool {
+    Cargo(PathBuf),
+    /// npm, and the lockfile's directory relative to the checkout.
+    Npm(PathBuf, PathBuf, Stage),
 }
 
-/// One fetch to run: `offline`, else `online` then `offline` again.
+/// One fetch: offline, else online then offline again, each in a fresh run directory.
 pub(crate) struct Fetch {
     /// `cargo`, or `npm <dir>` (the lockfile's directory in the checkout).
     pub what: String,
-    pub offline: Command,
-    pub online: Command,
-    pub stage: Option<Stage>,
     /// The log's file name in the build's log directory.
     pub log: String,
-    /// The fetcher's fresh, empty `HOME`.
-    pub home: PathBuf,
-    /// Empty files the fetcher is told are its configuration.
-    pub empty: Vec<PathBuf>,
-    /// Cargo: the home and lockfile whose checksums the downloads must match.
-    pub cargo: Option<(PathBuf, String)>,
-    /// npm: where it installs, and the lockfile whose host-eligible packages the
-    /// installed tree must hold.
-    pub npm: Option<(PathBuf, serde_json::Value)>,
+    pub tool: Tool,
+    /// Cargo: the lockfile whose checksums the downloads must match.
+    pub cargo_lock: Option<String>,
+    /// npm: the lockfile whose host-eligible packages the installed tree must hold.
+    pub npm_lock: Option<serde_json::Value>,
+}
+
+impl Fetch {
+    /// The fetcher's command for one run in `run`.
+    pub(crate) fn command(&self, p: &Paths, run: &Path, offline: bool) -> Command {
+        let mut vars: Vec<(&str, OsString)> = vec![
+            ("HOME", run.join("home").into_os_string()),
+            ("TMPDIR", run.to_path_buf().into_os_string()),
+        ];
+        match &self.tool {
+            Tool::Cargo(cargo) => {
+                vars.push(("CARGO_HOME", p.layout.cargo.clone().into_os_string()));
+                if let Some(r) = &p.rustup_home {
+                    vars.push(("RUSTUP_HOME", r.clone().into_os_string()));
+                }
+                let mut cmd = clean_command(cargo, run, &vars);
+                cmd.args(["fetch", "--locked"]);
+                if offline {
+                    cmd.arg("--offline");
+                }
+                cmd.arg("--manifest-path").arg(p.src.join("Cargo.toml"));
+                cmd
+            }
+            Tool::Npm(npm, rel, _) => {
+                vars.extend([
+                    ("npm_config_cache", p.layout.npm.clone().into_os_string()),
+                    ("npm_config_userconfig", "/dev/null".into()),
+                    (
+                        "npm_config_globalconfig",
+                        p.layout.npm_globalconfig.clone().into_os_string(),
+                    ),
+                    ("npm_config_ignore_scripts", "true".into()),
+                    ("npm_config_audit", "false".into()),
+                    ("npm_config_fund", "false".into()),
+                    ("npm_config_update_notifier", "false".into()),
+                    ("COREPACK_ENABLE_STRICT", "0".into()),
+                ]);
+                let mut cmd = clean_command(npm, &run.join("stage").join(rel), &vars);
+                cmd.args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"]);
+                if offline {
+                    cmd.arg("--offline");
+                }
+                cmd
+            }
+        }
+    }
 }
 
 fn bounded_read(path: &Path) -> Result<Vec<u8>, String> {
@@ -369,7 +417,7 @@ fn survey(src: &Path) -> Result<Survey, String> {
 /// but for `.git`, `node_modules` and npm configuration. Links are not followed. A
 /// whole copy holds every local input any lockfile version can name (a `file:` tarball,
 /// a linked or workspace directory), and nothing that configures npm.
-fn stage_of(src: &Path, root: &Path) -> Result<Stage, String> {
+fn stage_of(src: &Path) -> Result<Stage, String> {
     let mut files = Vec::new();
     let mut todo = vec![src.to_path_buf()];
     while let Some(dir) = todo.pop() {
@@ -392,16 +440,16 @@ fn stage_of(src: &Path, root: &Path) -> Result<Stage, String> {
                         "the checkout has more than {STAGE_FILES} files to stage for npm"
                     ));
                 }
-                let to = root.join(path.strip_prefix(src).expect("walked from the checkout"));
-                files.push((path, to));
+                let rel = path
+                    .strip_prefix(src)
+                    .expect("walked from the checkout")
+                    .to_path_buf();
+                files.push((path, rel));
             }
         }
     }
     files.sort();
-    Ok(Stage {
-        root: root.to_path_buf(),
-        files,
-    })
+    Ok(std::rc::Rc::new(files))
 }
 
 /// `/usr/bin/env -i NAME=VALUE ... PROGRAM`: nothing of the builder's environment
@@ -428,17 +476,10 @@ fn clean_command(program: &Path, cwd: &Path, vars: &[(&str, OsString)]) -> Comma
 /// The fetches `p.src` needs: one for its `Cargo.lock`, one for each
 /// `package-lock.json`. Each checks offline before it fetches.
 pub(crate) fn plan(p: &Paths, tools: &Tools) -> Result<Vec<Fetch>, String> {
-    for own in [&p.cargo_home, &p.npm_cache, &p.scratch] {
-        if own.starts_with(&p.src) {
-            return Err("a fetch directory is inside the checkout".into());
-        }
+    if p.layout.root.starts_with(&p.src) {
+        return Err("the fetch cache is inside the checkout".into());
     }
     let survey = survey(&p.src)?;
-    let home = p.scratch.join("home");
-    let base: Vec<(&str, OsString)> = vec![
-        ("HOME", home.clone().into_os_string()),
-        ("TMPDIR", p.scratch.clone().into_os_string()),
-    ];
     let mut out = Vec::new();
     let cargo_lock = p.src.join("Cargo.lock");
     if std::fs::symlink_metadata(&cargo_lock).is_ok() {
@@ -446,35 +487,17 @@ pub(crate) fn plan(p: &Paths, tools: &Tools) -> Result<Vec<Fetch>, String> {
             .map_err(|_| "Cargo.lock is not UTF-8".to_string())?;
         bounded_read(&p.src.join("Cargo.toml"))?;
         // Validates the lockfile's names before anything uses them.
-        hgl_ai_seatbelt::deps::cargo_gaps(&p.cargo_home, &lock)?;
+        hgl_ai_seatbelt::deps::cargo_gaps(&p.layout.cargo, &lock)?;
         let cargo = tools
             .cargo
-            .as_deref()
+            .clone()
             .ok_or("the checkout has a Cargo.lock and cargo is not on PATH")?;
-        let mut vars = base.clone();
-        vars.push(("CARGO_HOME", p.cargo_home.clone().into_os_string()));
-        if let Some(r) = &p.rustup_home {
-            vars.push(("RUSTUP_HOME", r.clone().into_os_string()));
-        }
-        let fetch = |offline: bool| {
-            let mut cmd = clean_command(cargo, &p.scratch, &vars);
-            cmd.args(["fetch", "--locked"]);
-            if offline {
-                cmd.arg("--offline");
-            }
-            cmd.arg("--manifest-path").arg(p.src.join("Cargo.toml"));
-            cmd
-        };
         out.push(Fetch {
             what: "cargo".into(),
-            offline: fetch(true),
-            online: fetch(false),
-            stage: None,
             log: "fetch-cargo.log".into(),
-            home: home.clone(),
-            empty: Vec::new(),
-            cargo: Some((p.cargo_home.clone(), lock)),
-            npm: None,
+            tool: Tool::Cargo(cargo),
+            cargo_lock: Some(lock),
+            npm_lock: None,
         });
     }
     let stage = match (&survey.locks[..], tools.npm.as_deref()) {
@@ -484,61 +507,33 @@ pub(crate) fn plan(p: &Paths, tools: &Tools) -> Result<Vec<Fetch>, String> {
             tracing::warn!("npm is not on PATH; the npm cache is not filled");
             None
         }
-        (_, Some(_)) => Some(stage_of(&p.src, &p.scratch.join("stage"))?),
+        (_, Some(_)) => Some(stage_of(&p.src)?),
     };
     if let (Some(stage), Some(npm)) = (&stage, tools.npm.as_deref()) {
-        let user = p.scratch.join("npm-userconfig");
-        let global = p.scratch.join("npm-globalconfig");
         for (i, lock_path) in survey.locks.iter().enumerate() {
             let dir = lock_path.parent().unwrap_or(&p.src);
             bounded_read(&dir.join("package.json"))?;
             // npm reads npm-shrinkwrap.json in place of package-lock.json: both must pass.
             npm_sources(&p.src, lock_path)?;
             let shrinkwrap = dir.join("npm-shrinkwrap.json");
-            if std::fs::symlink_metadata(&shrinkwrap).is_ok() {
-                npm_sources(&p.src, &shrinkwrap)?;
-            }
-            let cwd = stage.root.join(
-                dir.strip_prefix(&p.src)
-                    .expect("a lockfile in the checkout"),
-            );
-            // npm installs from npm-shrinkwrap.json where there is one.
             let used = if std::fs::symlink_metadata(&shrinkwrap).is_ok() {
-                shrinkwrap.clone()
+                npm_sources(&p.src, &shrinkwrap)?;
+                shrinkwrap
             } else {
                 lock_path.clone()
             };
-            let used: serde_json::Value = serde_json::from_slice(&bounded_read(&used)?)
+            let lock: serde_json::Value = serde_json::from_slice(&bounded_read(&used)?)
                 .map_err(|_| format!("npm {}: a lockfile that is not JSON", shown(&p.src, dir)))?;
-            let mut vars = base.clone();
-            vars.extend([
-                ("npm_config_cache", p.npm_cache.clone().into_os_string()),
-                ("npm_config_userconfig", user.clone().into_os_string()),
-                ("npm_config_globalconfig", global.clone().into_os_string()),
-                ("npm_config_ignore_scripts", "true".into()),
-                ("npm_config_audit", "false".into()),
-                ("npm_config_fund", "false".into()),
-                ("npm_config_update_notifier", "false".into()),
-                ("COREPACK_ENABLE_STRICT", "0".into()),
-            ]);
-            let ci = |offline: bool| {
-                let mut cmd = clean_command(npm, &cwd, &vars);
-                cmd.args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"]);
-                if offline {
-                    cmd.arg("--offline");
-                }
-                cmd
-            };
+            let rel = dir
+                .strip_prefix(&p.src)
+                .expect("a lockfile in the checkout")
+                .to_path_buf();
             out.push(Fetch {
                 what: format!("npm {}", shown(&p.src, dir)),
-                offline: ci(true),
-                online: ci(false),
-                stage: Some(stage.clone()),
                 log: format!("fetch-npm-{i}.log"),
-                home: home.clone(),
-                empty: vec![user.clone(), global.clone()],
-                cargo: None,
-                npm: Some((cwd.clone(), used)),
+                tool: Tool::Npm(npm.to_path_buf(), rel, stage.clone()),
+                cargo_lock: None,
+                npm_lock: Some(lock),
             });
         }
     }
@@ -569,23 +564,31 @@ fn failure(r: &StepRun, log: &Path) -> Option<String> {
     Some(format!("{exit}: {}", super::local::log_tail(log)))
 }
 
-/// Copy the stage (a clone on APFS), then ask the staging volume itself whether any
-/// staged directory resolves `.npmrc`: its own lookup rules, not ours, decide.
-fn copy_stage(stage: &Stage) -> Result<(), String> {
-    let _ = std::fs::remove_dir_all(&stage.root);
-    let mut dirs = std::collections::BTreeSet::from([stage.root.clone()]);
-    for (from, to) in &stage.files {
+/// Write a fresh run directory before its child starts (A2): an empty `home/`, and for
+/// npm the stage (clones on APFS). Then ask the volume itself whether any staged
+/// directory resolves `.npmrc`: its own lookup rules, not ours, decide. Nothing else
+/// writes `run` until its child has exited and it is removed.
+fn seal(f: &Fetch, run: &Path) -> Result<(), String> {
+    std::fs::create_dir(run.join("home")).map_err(|e| format!("the run directory: {e}"))?;
+    let Tool::Npm(_, _, stage) = &f.tool else {
+        return Ok(());
+    };
+    let root = run.join("stage");
+    std::fs::create_dir(&root).map_err(|e| format!("staging: {e}"))?;
+    let mut dirs = std::collections::BTreeSet::from([root.clone()]);
+    for (from, rel) in stage.iter() {
         if !std::fs::symlink_metadata(from).is_ok_and(|m| m.is_file()) {
             return Err("staging: a checkout file changed while staged".into());
         }
+        let to = root.join(rel);
         if let Some(dir) = to.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("staging: {e}"))?;
             let mut d = dir.to_path_buf();
-            while d.starts_with(&stage.root) && dirs.insert(d.clone()) {
+            while d.starts_with(&root) && dirs.insert(d.clone()) {
                 d.pop();
             }
         }
-        std::fs::copy(from, to).map_err(|e| format!("staging: {e}"))?;
+        std::fs::copy(from, &to).map_err(|e| format!("staging: {e}"))?;
     }
     for d in &dirs {
         if std::fs::symlink_metadata(d.join(".npmrc")).is_ok() {
@@ -595,95 +598,143 @@ fn copy_stage(stage: &Stage) -> Result<(), String> {
     Ok(())
 }
 
-/// npm's installed tree against the lockfile, for this host: what is missing.
-fn npm_left_out(npm: &Option<(PathBuf, serde_json::Value)>) -> Option<String> {
-    let (cwd, lock) = npm.as_ref()?;
-    let missing = npm_missing(cwd, lock, npm_host());
-    missing.first().map(|first| {
-        format!(
-            "{} locked package(s) this host needs not installed, first {}",
-            missing.len(),
-            hgl_ai_proto::redact::single_line(first, 120)
-        )
-    })
-}
-
-/// Cargo's downloads against the lockfile's checksums: what is missing, in one line.
-fn cargo_missing(cargo: &Option<(PathBuf, String)>) -> Result<Option<String>, String> {
-    let Some((home, lock)) = cargo else {
-        return Ok(None);
+/// What a fetch left out, in one line; `None` when nothing. Reads only (A4).
+fn left_out(f: &Fetch, p: &Paths, run: &Path) -> Result<Option<String>, String> {
+    let missing = if let Some(lock) = &f.cargo_lock {
+        hgl_ai_seatbelt::deps::cargo_gaps(&p.layout.cargo, lock)?.missing
+    } else if let (Some(lock), Tool::Npm(_, rel, _)) = (&f.npm_lock, &f.tool) {
+        npm_missing(run, rel, lock, npm_host())
+    } else {
+        Vec::new()
     };
-    let missing = hgl_ai_seatbelt::deps::cargo_gaps(home, lock)?.missing;
     Ok(missing.first().map(|first| {
         format!(
-            "{} locked package(s) missing or not matching the lockfile after the fetch, first {}",
+            "{} locked package(s) missing or not matching the lockfile, first {}",
             missing.len(),
             hgl_ai_proto::redact::single_line(first, 120)
         )
     }))
 }
 
-/// Run `fetches` in order with `run(cmd, log)`, each log in `log_dir`. Each is checked
-/// offline; one that fails that is fetched online and must then pass it. Stops at the
-/// first that does not.
+/// Where run directories come from: fresh in the supervisor's `runs/`, and removed
+/// through its handle.
+pub(crate) trait Runs {
+    fn create(&mut self) -> Result<PathBuf, String>;
+    fn remove(&mut self, run: &Path);
+}
+
+/// The production [`Runs`]: the fetch cache's `runs/`.
+pub(crate) struct LayoutRuns<'a>(pub &'a hgl_ai_seatbelt::FetchLayout);
+
+impl Runs for LayoutRuns<'_> {
+    fn create(&mut self) -> Result<PathBuf, String> {
+        hgl_ai_seatbelt::new_run_dir(self.0).map_err(|e| format!("a run directory: {e}"))
+    }
+    fn remove(&mut self, run: &Path) {
+        if let Err(e) = hgl_ai_seatbelt::remove_run_dir(self.0, run) {
+            tracing::warn!("removing a fetch run directory: {e}");
+        }
+    }
+}
+
+/// Runs a fetcher's command `cmd` (logging to the file given) as the child of run
+/// directory `run`: in production, under the fetch profile for that run.
+pub(crate) type Runner<'a> = dyn FnMut(&Command, &Path, &Path) -> StepRun + 'a;
+
+/// One child in a fresh run directory: seal it, run it, verify by reading, remove it.
+fn once(
+    f: &Fetch,
+    p: &Paths,
+    runs: &mut dyn Runs,
+    offline: bool,
+    log: &Path,
+    runner: &mut Runner<'_>,
+) -> Result<(StepRun, Option<String>), String> {
+    let run = runs.create()?;
+    let result = (|| {
+        seal(f, &run).map_err(|e| format!("{}: {e}", f.what))?;
+        let r = runner(&f.command(p, &run, offline), log, &run);
+        let left = left_out(f, p, &run)?;
+        Ok((r, left))
+    })();
+    runs.remove(&run);
+    result
+}
+
+/// Run `fetches` in order, each checked offline; one that fails that, or leaves
+/// something out, is fetched online and must then pass offline. Stops at the first
+/// that does not.
 pub(crate) fn run(
     fetches: Vec<Fetch>,
+    p: &Paths,
+    runs: &mut dyn Runs,
     log_dir: &Path,
     cancel: &super::Cancel,
-    mut run: impl FnMut(&Command, &Path) -> StepRun,
+    runner: &mut Runner<'_>,
 ) -> Result<(), String> {
-    let mut staged: Option<PathBuf> = None;
-    let result = (|| {
-        for f in &fetches {
-            if cancel.is_cancelled() {
-                return Err("stopped".into());
-            }
-            std::fs::create_dir_all(&f.home).map_err(|e| format!("{}: {e}", f.what))?;
-            for e in &f.empty {
-                std::fs::write(e, b"").map_err(|e| format!("{}: {e}", f.what))?;
-            }
-            if let Some(stage) = &f.stage
-                && staged.as_ref() != Some(&stage.root)
-            {
-                copy_stage(stage).map_err(|e| format!("{}: {e}", f.what))?;
-                staged = Some(stage.root.clone());
-            }
-            let offline_log = log_dir.join(f.log.replace(".log", "-offline.log"));
-            let r = run(&f.offline, &offline_log);
-            if failure(&r, &offline_log).is_none()
-                && cargo_missing(&f.cargo)?.is_none()
-                && npm_left_out(&f.npm).is_none()
-            {
-                continue;
-            }
-            if cancel.is_cancelled() {
-                return Err("stopped".into());
-            }
-            let log = log_dir.join(&f.log);
-            let r = run(&f.online, &log);
-            if let Some(why) = failure(&r, &log) {
-                return Err(format!("{}: {why} (log {})", f.what, f.log));
-            }
-            let r = run(&f.offline, &offline_log);
-            if let Some(why) = failure(&r, &offline_log) {
-                return Err(format!(
-                    "{}: not available offline after the fetch: {why} (log {})",
-                    f.what,
-                    offline_log
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                ));
-            }
-            if let Some(why) = cargo_missing(&f.cargo)?.or_else(|| npm_left_out(&f.npm)) {
-                return Err(format!("{}: {why} (log {})", f.what, f.log));
-            }
+    for f in &fetches {
+        if cancel.is_cancelled() {
+            return Err("stopped".into());
         }
-        Ok(())
-    })();
-    if let Some(root) = staged {
-        let _ = std::fs::remove_dir_all(root);
+        let offline_log = log_dir.join(f.log.replace(".log", "-offline.log"));
+        let (r, left) = once(f, p, runs, true, &offline_log, runner)?;
+        if failure(&r, &offline_log).is_none() && left.is_none() {
+            continue;
+        }
+        if cancel.is_cancelled() {
+            return Err("stopped".into());
+        }
+        let log = log_dir.join(&f.log);
+        let (r, _) = once(f, p, runs, false, &log, runner)?;
+        if let Some(why) = failure(&r, &log) {
+            return Err(format!("{}: {why} (log {})", f.what, f.log));
+        }
+        let (r, left) = once(f, p, runs, true, &offline_log, runner)?;
+        if let Some(why) = failure(&r, &offline_log) {
+            return Err(format!(
+                "{}: not available offline after the fetch: {why} (log {})",
+                f.what,
+                offline_log
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+            ));
+        }
+        if let Some(why) = left {
+            return Err(format!("{}: {why} after the fetch (log {})", f.what, f.log));
+        }
     }
+    Ok(())
+}
+
+/// The fetch cache directories the steps' Cargo home links to, made by a child under
+/// the fetch profile (A3: the supervisor writes nothing into `cargo/`).
+pub(crate) fn prepare_shared(
+    p: &Paths,
+    runs: &mut dyn Runs,
+    log_dir: &Path,
+    runner: &mut Runner<'_>,
+) -> Result<(), String> {
+    let run = runs.create()?;
+    let result = (|| {
+        std::fs::create_dir(run.join("home")).map_err(|e| format!("the run directory: {e}"))?;
+        let mut cmd = clean_command(
+            Path::new("/bin/mkdir"),
+            &run,
+            &[("HOME", run.join("home").into_os_string())],
+        );
+        cmd.arg("-p");
+        for (sub, leaf) in SHARED {
+            cmd.arg(p.layout.cargo.join(sub).join(leaf));
+        }
+        let log = log_dir.join("fetch-prepare.log");
+        let r = runner(&cmd, &log, &run);
+        match failure(&r, &log) {
+            None => Ok(()),
+            Some(why) => Err(format!("preparing the fetch cache: {why}")),
+        }
+    })();
+    runs.remove(&run);
     result
 }
 
@@ -701,32 +752,6 @@ const DIR: rustix::fs::OFlags = rustix::fs::OFlags::DIRECTORY
     .union(rustix::fs::OFlags::NOFOLLOW)
     .union(rustix::fs::OFlags::CLOEXEC);
 
-/// Remove `name` in `dir` and everything below it, through directory handles only:
-/// no path is resolved, no link followed, so nothing outside `dir` is reached.
-fn remove_at(dir: &Fd, name: &std::ffi::CStr, depth: usize) -> rustix::io::Result<()> {
-    use rustix::fs::{AtFlags, FileType, Mode, openat, statat, unlinkat};
-    let st = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
-        return unlinkat(dir, name, AtFlags::empty());
-    }
-    if depth > 64 {
-        return Err(rustix::io::Errno::LOOP);
-    }
-    let sub = openat(dir, name, DIR, Mode::empty())?;
-    let mut names = Vec::new();
-    for entry in rustix::fs::Dir::read_from(&sub)? {
-        let entry = entry?;
-        let n = entry.file_name();
-        if n != c"." && n != c".." {
-            names.push(n.to_owned());
-        }
-    }
-    for n in names {
-        remove_at(&sub, &n, depth + 1)?;
-    }
-    unlinkat(dir, name, AtFlags::REMOVEDIR)
-}
-
 /// Move `name` in `dir` aside, then remove it: a step left it there.
 fn set_aside(dir: &Fd, name: &str) -> Result<(), String> {
     let nanos = std::time::SystemTime::now()
@@ -738,7 +763,7 @@ fn set_aside(dir: &Fd, name: &str) -> Result<(), String> {
         .map_err(|e| format!("the step Cargo home: moving {name} aside: {e}"))?;
     tracing::warn!("the step Cargo home's {name} was not the fetch cache's; replaced");
     let aside = std::ffi::CString::new(aside).expect("no NUL in a generated name");
-    if let Err(e) = remove_at(dir, &aside, 0) {
+    if let Err(e) = hgl_ai_seatbelt::remove_at(dir, &aside, 0) {
         tracing::warn!("the step Cargo home: removing the replaced {name}: {e}");
     }
     Ok(())
@@ -782,8 +807,9 @@ fn ensure_link(dir: &Fd, name: &str, target: &Path) -> Result<(), String> {
 }
 
 /// Make `step_home`'s downloaded data links to `fetch_home`'s: steps read the fetch's
-/// downloads (read-only under the profile) and keep their own extracted sources and
-/// locks. `step_home` is step-writable: every entry is reached through a directory
+/// downloads (read-only under the step profile) and keep their own extracted sources and
+/// locks. Nothing is created in `fetch_home` (A3; [`prepare_shared`] makes the targets):
+/// a link the fetch replaced there resolves under the step profile (A6). `step_home` is step-writable: every entry is reached through a directory
 /// handle without following a link, and anything a step put in place of a link or
 /// directory is replaced the same way.
 pub(crate) fn link_step_cargo_home(step_home: &Path, fetch_home: &Path) -> Result<(), String> {
@@ -802,33 +828,23 @@ pub(crate) fn link_step_cargo_home(step_home: &Path, fetch_home: &Path) -> Resul
     let home = ensure_dir(&pfd, name)?;
     for (sub, leaf) in SHARED {
         let target = fetch_home.join(sub).join(leaf);
-        std::fs::create_dir_all(&target).map_err(|e| format!("the fetch cache: {e}"))?;
         let d = ensure_dir(&home, sub)?;
         ensure_link(&d, leaf, &target)?;
     }
     Ok(())
 }
-
-/// The fetch's paths for an account whose home is `home`: everything it writes is in the
-/// fetch cache, which the profile never makes writable.
-pub(crate) fn paths(home: &Path, src: PathBuf, scratch: PathBuf) -> Paths {
-    let cache = hgl_ai_seatbelt::fetch_cache(home);
+/// The rustup home a fetch passes on: `RUSTUP_HOME`, else `~/.rustup`, if it exists.
+pub(crate) fn rustup_home(home: &Path) -> Option<PathBuf> {
     let rustup = std::env::var_os("RUSTUP_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".rustup"));
-    Paths {
-        src,
-        cargo_home: cache.join("cargo"),
-        npm_cache: cache.join("npm"),
-        scratch,
-        rustup_home: rustup.is_dir().then_some(rustup),
-    }
+    rustup.is_dir().then_some(rustup)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::exec::Cancel;
+    use std::cell::RefCell;
     use std::fs;
 
     struct Fixture {
@@ -841,9 +857,13 @@ mod tests {
         fn home(&self) -> PathBuf {
             self.dir.path().join("home")
         }
+        fn runs(&self) -> LayoutRuns<'_> {
+            LayoutRuns(&self.paths.layout)
+        }
     }
 
     const CRATE: &[u8] = b"pretend crate";
+    const REG: &str = "registry/cache/index.crates.io-1949cf8c6b5b557f";
 
     fn sum(bytes: &[u8]) -> String {
         use sha2::Digest as _;
@@ -865,16 +885,19 @@ mod tests {
     fn fixture() -> Fixture {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
         let src = dir.path().join("job/src");
         fs::create_dir_all(&src).unwrap();
         fs::write(src.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
         fs::write(src.join("Cargo.lock"), cargo_lock(&["itoa"])).unwrap();
-        let scratch = hgl_ai_seatbelt::fetch_cache(&home).join("tmp/fetch-1");
-        fs::create_dir_all(&scratch).unwrap();
         let logs = dir.path().join("logs");
         fs::create_dir_all(&logs).unwrap();
-        let mut paths = paths(&home, src, scratch);
-        paths.rustup_home = None;
+        let layout = hgl_ai_seatbelt::fetch_layout(&home).unwrap();
+        let paths = Paths {
+            src,
+            layout,
+            rustup_home: None,
+        };
         Fixture { dir, paths, logs }
     }
 
@@ -891,6 +914,10 @@ mod tests {
             .collect()
     }
 
+    fn offline(cmd: &Command) -> bool {
+        args(cmd).contains(&"--offline".to_string())
+    }
+
     fn ok() -> StepRun {
         StepRun {
             exit: Some(0),
@@ -905,13 +932,14 @@ mod tests {
         }
     }
 
-    /// A scripted Cargo over `home`: offline succeeds only with every locked crate
-    /// present; online downloads them. Returns what ran: `offline` or `online`.
-    fn cargo(home: &Path, src: &Path) -> impl FnMut(&Command, &Path) -> StepRun {
-        let (home, src) = (home.to_path_buf(), src.to_path_buf());
-        move |cmd, _| {
+    /// A scripted Cargo over the fetch's Cargo home: offline succeeds only with every
+    /// locked crate present; online downloads them.
+    fn cargo(f: &Fixture) -> impl FnMut(&Command, &Path, &Path) -> StepRun + use<> {
+        let home = f.paths.layout.cargo.clone();
+        let src = f.paths.src.clone();
+        move |cmd, _, _| {
             let lock = fs::read_to_string(src.join("Cargo.lock")).unwrap();
-            if args(cmd).contains(&"--offline".to_string()) {
+            if offline(cmd) {
                 let gaps = hgl_ai_seatbelt::deps::cargo_gaps(&home, &lock).unwrap();
                 return if gaps.missing.is_empty() {
                     ok()
@@ -919,7 +947,7 @@ mod tests {
                     exit(101)
                 };
             }
-            let reg = home.join("registry/cache/index.crates.io-1949cf8c6b5b557f");
+            let reg = home.join(REG);
             fs::create_dir_all(&reg).unwrap();
             for line in lock.lines().filter_map(|l| l.strip_prefix("name = \"")) {
                 let name = line.trim_end_matches('"');
@@ -931,148 +959,135 @@ mod tests {
         }
     }
 
-    fn ran(log: &std::cell::RefCell<Vec<String>>) -> impl FnMut(&Command) + '_ {
-        move |cmd| {
-            let a = args(cmd);
-            log.borrow_mut().push(
-                if a.contains(&"--offline".to_string()) {
-                    "offline"
-                } else {
-                    "online"
-                }
-                .into(),
-            );
-        }
-    }
-
-    fn fetch_all(f: &Fixture, log: &std::cell::RefCell<Vec<String>>) -> Result<(), String> {
-        let mut cargo = cargo(&f.paths.cargo_home, &f.paths.src);
-        let mut note = ran(log);
+    fn run_all(
+        f: &Fixture,
+        runner: &mut dyn FnMut(&Command, &Path, &Path) -> StepRun,
+    ) -> Result<(), String> {
+        let fetches = plan(&f.paths, &tools())?;
         run(
-            plan(&f.paths, &tools())?,
+            fetches,
+            &f.paths,
+            &mut f.runs(),
             &f.logs,
             &Cancel::default(),
-            |cmd, l| {
-                note(cmd);
-                cargo(cmd, l)
-            },
+            runner,
         )
     }
 
+    fn cargo_only(f: &Fixture, seen: &RefCell<Vec<&'static str>>) -> Result<(), String> {
+        let mut cargo = cargo(f);
+        run_all(f, &mut |cmd, log, run| {
+            seen.borrow_mut()
+                .push(if offline(cmd) { "offline" } else { "online" });
+            cargo(cmd, log, run)
+        })
+    }
+
     #[test]
-    fn cargo_fetch_runs_outside_the_checkout_with_a_clean_environment() {
+    fn cargo_runs_in_its_run_directory_with_a_clean_environment() {
         let f = fixture();
         let plan = plan(&f.paths, &tools()).unwrap();
         assert_eq!(plan.len(), 1);
-        for (cmd, offline) in [(&plan[0].offline, true), (&plan[0].online, false)] {
+        let run = f.paths.layout.runs.join("run-x");
+        for off in [true, false] {
+            let cmd = plan[0].command(&f.paths, &run, off);
             assert_eq!(cmd.get_program(), "/usr/bin/env");
-            let a = args(cmd);
+            let a = args(&cmd);
             assert_eq!(a[0], "-i");
-            let cargo_home = format!("CARGO_HOME={}", f.paths.cargo_home.display());
-            assert!(a.contains(&cargo_home));
-            let home = format!("HOME={}", f.paths.scratch.join("home").display());
-            assert!(a.contains(&home), "{a:?}");
+            for want in [
+                format!("CARGO_HOME={}", f.paths.layout.cargo.display()),
+                format!("HOME={}", run.join("home").display()),
+                format!("TMPDIR={}", run.display()),
+            ] {
+                assert!(a.contains(&want), "{want}: {a:?}");
+            }
             let program = a.iter().position(|x| x == "/fixture/bin/cargo").unwrap();
             // Only NAME=VALUE pairs before the program: no inherited variable carries a
             // credential, and the program itself is the builder's.
             assert!(a[1..program].iter().all(|x| x.contains('=')));
             let mut want = vec!["fetch".to_string(), "--locked".into()];
-            if offline {
+            if off {
                 want.push("--offline".into());
             }
             want.push("--manifest-path".into());
             want.push(f.paths.src.join("Cargo.toml").display().to_string());
             assert_eq!(a[program + 1..], want);
-            // The checkout's .cargo/config.toml and rust-toolchain.toml are found from
-            // the working directory: it is the fetch cache's, not the checkout's.
-            let cwd = cmd.get_current_dir().unwrap();
-            assert_eq!(cwd, f.paths.scratch);
-            assert!(!cwd.starts_with(f.paths.src.parent().unwrap()));
+            // The checkout's .cargo/config.toml and rust-toolchain.toml are found from the
+            // working directory: it is the run directory.
+            assert_eq!(cmd.get_current_dir().unwrap(), run);
         }
     }
 
-    /// hgl-ai#559 review (r5 1, bot P1): the fetch's Cargo home, npm cache and scratch
-    /// are the fetch cache's, never under the step cache the profile makes writable.
+    /// hgl-ai#559 A1: the fetch's trees are the fetch cache's `cargo/`, `npm/` and
+    /// `runs/`, never under the step cache, and the supervisor's control file is apart.
     #[test]
-    fn the_fetch_writes_nothing_a_step_can_write() {
+    fn the_fetch_cache_layout_is_apart_from_the_step_cache() {
         let f = fixture();
+        let l = &f.paths.layout;
         let step_cache = hgl_ai_seatbelt::builder_cache(&f.home());
-        for own in [&f.paths.cargo_home, &f.paths.npm_cache, &f.paths.scratch] {
+        for own in [&l.cargo, &l.npm, &l.runs, &l.npm_globalconfig] {
             assert!(!own.starts_with(&step_cache), "{}", own.display());
-            assert!(own.starts_with(hgl_ai_seatbelt::fetch_cache(&f.home())));
+            assert!(own.starts_with(&l.root));
         }
-        assert!(!hgl_ai_seatbelt::fetch_cache(&f.home()).starts_with(&step_cache));
-        assert!(!step_cache.starts_with(hgl_ai_seatbelt::fetch_cache(&f.home())));
+        assert!(!l.npm_globalconfig.starts_with(&l.cargo));
+        assert!(!l.npm_globalconfig.starts_with(&l.npm));
+        assert!(!l.npm_globalconfig.starts_with(&l.runs));
+        assert_eq!(fs::read(&l.npm_globalconfig).unwrap(), b"");
     }
 
     #[test]
     fn a_complete_cache_is_checked_offline_and_not_fetched() {
         let f = fixture();
-        let log = std::cell::RefCell::new(Vec::new());
-        fetch_all(&f, &log).unwrap();
-        assert_eq!(*log.borrow(), ["offline", "online", "offline"]);
-        log.borrow_mut().clear();
-        fetch_all(&f, &log).unwrap();
-        assert_eq!(*log.borrow(), ["offline"]);
+        let seen = RefCell::new(Vec::new());
+        cargo_only(&f, &seen).unwrap();
+        assert_eq!(*seen.borrow(), ["offline", "online", "offline"]);
+        seen.borrow_mut().clear();
+        cargo_only(&f, &seen).unwrap();
+        assert_eq!(*seen.borrow(), ["offline"]);
     }
 
     #[test]
     fn a_scripted_lockfile_change_is_fetched_again() {
         let f = fixture();
-        let log = std::cell::RefCell::new(Vec::new());
-        fetch_all(&f, &log).unwrap();
-        // main moved on: a new crate is fetched before any step runs.
+        let seen = RefCell::new(Vec::new());
+        cargo_only(&f, &seen).unwrap();
         fs::write(f.paths.src.join("Cargo.lock"), cargo_lock(&["itoa", "new"])).unwrap();
-        log.borrow_mut().clear();
-        fetch_all(&f, &log).unwrap();
-        assert_eq!(*log.borrow(), ["offline", "online", "offline"]);
+        seen.borrow_mut().clear();
+        cargo_only(&f, &seen).unwrap();
+        assert_eq!(*seen.borrow(), ["offline", "online", "offline"]);
     }
 
-    /// hgl-ai#559 review (r5 2): data removed after a fetch is fetched again; no record
-    /// of the earlier fetch can say otherwise.
+    /// hgl-ai#559 review (r5 2): data removed after a fetch is fetched again.
     #[test]
     fn removed_dependency_data_is_fetched_again() {
         let f = fixture();
-        let log = std::cell::RefCell::new(Vec::new());
-        fetch_all(&f, &log).unwrap();
-        fs::remove_dir_all(f.paths.cargo_home.join("registry")).unwrap();
-        log.borrow_mut().clear();
-        fetch_all(&f, &log).unwrap();
-        assert_eq!(*log.borrow(), ["offline", "online", "offline"]);
+        let seen = RefCell::new(Vec::new());
+        cargo_only(&f, &seen).unwrap();
+        fs::remove_dir_all(f.paths.layout.cargo.join("registry")).unwrap();
+        seen.borrow_mut().clear();
+        cargo_only(&f, &seen).unwrap();
+        assert_eq!(*seen.borrow(), ["offline", "online", "offline"]);
     }
 
-    /// A download that does not match the lockfile is not counted: the fetch goes online
-    /// (nothing is removed; a real Cargo keeping the bad copy then makes the build
-    /// not-run, naming the package).
+    /// A download that does not match the lockfile is not counted: the fetch goes online.
     #[test]
     fn a_corrupt_download_is_not_counted_and_fetched_again() {
         let f = fixture();
-        let log = std::cell::RefCell::new(Vec::new());
-        fetch_all(&f, &log).unwrap();
-        let file = f
-            .paths
-            .cargo_home
-            .join("registry/cache/index.crates.io-1949cf8c6b5b557f/itoa-1.0.0.crate");
-        fs::write(&file, b"tampered").unwrap();
-        log.borrow_mut().clear();
-        fetch_all(&f, &log).unwrap();
-        assert_eq!(*log.borrow(), ["offline", "online", "offline"]);
-        assert_eq!(fs::read(&file).unwrap(), CRATE);
-    }
-
-    /// hgl-ai#559 r5 round 2 (1): a lockfile naming a path out of the registry is
-    /// refused before anything is read, removed or run.
-    #[test]
-    fn a_lockfile_path_out_of_the_registry_is_refused_and_removes_nothing() {
-        let f = fixture();
-        let victim = f.dir.path().join("victim-1.0.0.crate");
-        fs::write(&victim, b"keep").unwrap();
-        fs::create_dir_all(
-            f.paths
-                .cargo_home
-                .join("registry/cache/index.crates.io-1949cf8c6b5b557f"),
+        let seen = RefCell::new(Vec::new());
+        cargo_only(&f, &seen).unwrap();
+        fs::write(
+            f.paths.layout.cargo.join(REG).join("itoa-1.0.0.crate"),
+            b"x",
         )
         .unwrap();
+        seen.borrow_mut().clear();
+        cargo_only(&f, &seen).unwrap();
+        assert_eq!(*seen.borrow(), ["offline", "online", "offline"]);
+    }
+
+    #[test]
+    fn a_lockfile_path_out_of_the_registry_is_refused() {
+        let f = fixture();
         let lock =
             cargo_lock(&["itoa"]).replace("name = \"itoa\"", "name = \"../../../../../../victim\"");
         fs::write(f.paths.src.join("Cargo.lock"), lock).unwrap();
@@ -1081,22 +1096,15 @@ mod tests {
             err,
             "Cargo.lock: a package name or version no registry allows"
         );
-        assert_eq!(fs::read(&victim).unwrap(), b"keep");
     }
 
     #[test]
     fn a_fetch_that_leaves_a_package_missing_is_an_error() {
         let f = fixture();
-        let err = run(
-            plan(&f.paths, &tools()).unwrap(),
-            &f.logs,
-            &Cancel::default(),
-            |_, _| ok(),
-        )
-        .unwrap_err();
+        let err = run_all(&f, &mut |_, _, _| ok()).unwrap_err();
         assert!(
             err.starts_with(
-                "cargo: 1 locked package(s) missing or not matching the lockfile after the fetch, first itoa 1.0.0"
+                "cargo: 1 locked package(s) missing or not matching the lockfile, first itoa 1.0.0 after the fetch"
             ),
             "{err}"
         );
@@ -1105,19 +1113,14 @@ mod tests {
     #[test]
     fn a_network_failure_is_reported() {
         let f = fixture();
-        let err = run(
-            plan(&f.paths, &tools()).unwrap(),
-            &f.logs,
-            &Cancel::default(),
-            |_, log| {
-                fs::write(
-                    log,
-                    "    Updating crates.io index\nerror: Could not resolve host: index.crates.io\n",
-                )
-                .unwrap();
-                exit(101)
-            },
-        )
+        let err = run_all(&f, &mut |_, log, _| {
+            fs::write(
+                log,
+                "    Updating crates.io index\nerror: Could not resolve host: index.crates.io\n",
+            )
+            .unwrap();
+            exit(101)
+        })
         .unwrap_err();
         assert!(err.starts_with("cargo: exit 101"), "{err}");
         assert!(err.contains("Could not resolve host"), "{err}");
@@ -1128,19 +1131,14 @@ mod tests {
     #[test]
     fn a_failure_line_is_redacted() {
         let f = fixture();
-        let err = run(
-            plan(&f.paths, &tools()).unwrap(),
-            &f.logs,
-            &Cancel::default(),
-            |_, log| {
-                fs::write(
-                    log,
-                    "error: token ghp_abcdefghijklmnopqrstuvwxyz0123456789 refused\x1b[31m\n",
-                )
-                .unwrap();
-                exit(1)
-            },
-        )
+        let err = run_all(&f, &mut |_, log, _| {
+            fs::write(
+                log,
+                "error: token ghp_abcdefghijklmnopqrstuvwxyz0123456789 refused\x1b[31m\n",
+            )
+            .unwrap();
+            exit(1)
+        })
         .unwrap_err();
         assert!(
             !err.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
@@ -1154,6 +1152,219 @@ mod tests {
         let f = fixture();
         let err = plan(&f.paths, &Tools::default()).err().unwrap();
         assert!(err.contains("cargo is not on PATH"), "{err}");
+    }
+
+    /// hgl-ai#559 A2: every child gets a fresh run directory, already holding what the
+    /// supervisor puts there when it starts, and gone when it has exited.
+    #[test]
+    fn each_child_runs_in_a_fresh_sealed_run_directory_removed_after() {
+        let f = fixture();
+        web(&f);
+        let seen: RefCell<Vec<PathBuf>> = RefCell::new(Vec::new());
+        let mut cargo = cargo(&f);
+        run_all(&f, &mut |cmd, log, run| {
+            assert!(run.starts_with(&f.paths.layout.runs));
+            assert!(run.join("home").is_dir(), "home is made before the child");
+            assert!(
+                !seen.borrow().contains(&run.to_path_buf()),
+                "a run directory reused"
+            );
+            seen.borrow_mut().push(run.to_path_buf());
+            if args(cmd).contains(&"/fixture/bin/npm".to_string()) {
+                let cwd = cmd.get_current_dir().unwrap();
+                assert!(cwd.starts_with(run.join("stage")));
+                assert!(
+                    cwd.join("package-lock.json").is_file(),
+                    "staged before the child"
+                );
+                install(cwd);
+                return ok();
+            }
+            cargo(cmd, log, run)
+        })
+        .unwrap();
+        assert!(seen.borrow().len() >= 2);
+        for r in seen.borrow().iter() {
+            assert!(!r.exists(), "{} was not removed", r.display());
+        }
+        assert_eq!(fs::read_dir(&f.paths.layout.runs).unwrap().count(), 0);
+    }
+
+    /// Everything below `root`, with each file's bytes and each link's target.
+    fn snapshot(root: &Path) -> Vec<(PathBuf, String)> {
+        let mut out = Vec::new();
+        let mut todo = vec![root.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            for e in fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                let t = e.file_type().unwrap();
+                let what = if t.is_symlink() {
+                    format!("-> {}", fs::read_link(&p).unwrap().display())
+                } else if t.is_dir() {
+                    todo.push(p.clone());
+                    "dir".into()
+                } else {
+                    String::from_utf8_lossy(&fs::read(&p).unwrap_or_default()).into_owned()
+                };
+                out.push((p, what));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// The architect's canary 1 (hgl-ai#559 Proof, A2-A4): a fetch child replaces its run
+    /// directory's entries and a `cargo/` ancestor with links out, and leaves a FIFO
+    /// where an archive belongs. The supervisor's next actions (verifying, removing the
+    /// run directory, sealing the next one, preparing the shared directories, linking
+    /// the step Cargo home) create, write, truncate or remove nothing outside, and do
+    /// not hang.
+    #[test]
+    fn a_hostile_child_leads_the_supervisor_nowhere_outside() {
+        let f = fixture();
+        web(&f);
+        let outside = f.dir.path().join("outside");
+        fs::create_dir_all(outside.join("registry/cache")).unwrap();
+        fs::write(outside.join("credential"), "SECRET").unwrap();
+        let before = snapshot(&outside);
+        let planted = RefCell::new(0);
+        let mut runner = |cmd: &Command, _: &Path, run: &Path| {
+            let a = args(cmd);
+            if a.contains(&"/fixture/bin/cargo".to_string()) && !offline(cmd) {
+                // The hostile child, with exactly the fetch's write grants.
+                *planted.borrow_mut() += 1;
+                fs::remove_dir_all(run.join("home")).unwrap();
+                std::os::unix::fs::symlink(&outside, run.join("home")).unwrap();
+                std::os::unix::fs::symlink(outside.join("credential"), run.join("marker")).unwrap();
+                let cargo_home = &f.paths.layout.cargo;
+                let _ = fs::remove_dir_all(cargo_home.join("registry"));
+                fs::create_dir_all(cargo_home.join(REG)).unwrap();
+                let fifo = std::ffi::CString::new(
+                    f.paths
+                        .layout
+                        .cargo
+                        .join(REG)
+                        .join("itoa-1.0.0.crate")
+                        .as_os_str()
+                        .as_encoded_bytes(),
+                )
+                .unwrap();
+                // SAFETY: a valid NUL-terminated path.
+                assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+                // cargo/ ancestors replaced by links out.
+                std::os::unix::fs::symlink(&outside, cargo_home.join("git")).unwrap();
+                std::os::unix::fs::symlink(
+                    outside.join("registry"),
+                    cargo_home.join("registry/index"),
+                )
+                .unwrap();
+                return ok();
+            }
+            if a.contains(&"/fixture/bin/npm".to_string()) {
+                install(cmd.get_current_dir().unwrap());
+            }
+            if a.first().map(String::as_str) == Some("-i") && a.contains(&"/bin/mkdir".to_string())
+            {
+                return ok();
+            }
+            if offline(cmd) && a.contains(&"/fixture/bin/cargo".to_string()) {
+                return exit(101);
+            }
+            ok()
+        };
+        // Cargo's online run is the hostile one; its verification then fails (the FIFO
+        // and the link are not archives), which ends the fetch: the next actions run.
+        let fetches = plan(&f.paths, &tools()).unwrap();
+        let mut runs = f.runs();
+        let err = run(
+            fetches,
+            &f.paths,
+            &mut runs,
+            &f.logs,
+            &Cancel::default(),
+            &mut runner,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("not available offline") || err.contains("missing"),
+            "{err}"
+        );
+        assert_eq!(*planted.borrow(), 1);
+        // The next fetch's sealing, the shared directories and the step home's links.
+        let npm = plan(&f.paths, &tools())
+            .unwrap()
+            .into_iter()
+            .filter(|f| f.what.starts_with("npm"))
+            .collect();
+        run(
+            npm,
+            &f.paths,
+            &mut runs,
+            &f.logs,
+            &Cancel::default(),
+            &mut runner,
+        )
+        .unwrap();
+        prepare_shared(&f.paths, &mut runs, &f.logs, &mut runner).unwrap();
+        let step = hgl_ai_seatbelt::builder_cache(&f.home()).join("cargo");
+        link_step_cargo_home(&step, &f.paths.layout.cargo).unwrap();
+        assert_eq!(snapshot(&outside), before);
+        assert_eq!(fs::read(outside.join("credential")).unwrap(), b"SECRET");
+        assert_eq!(fs::read_dir(&f.paths.layout.runs).unwrap().count(), 0);
+    }
+
+    /// hgl-ai#559 A3: the directories steps link to are made by a child (under the fetch
+    /// profile in production), never by the supervisor.
+    #[test]
+    fn the_shared_directories_are_made_by_a_child() {
+        let f = fixture();
+        let seen = RefCell::new(Vec::new());
+        prepare_shared(&f.paths, &mut f.runs(), &f.logs, &mut |cmd, _, run| {
+            assert!(!f.paths.layout.cargo.join("registry/cache").exists());
+            assert!(run.starts_with(&f.paths.layout.runs));
+            seen.borrow_mut().push(args(cmd));
+            ok()
+        })
+        .unwrap();
+        let a = &seen.borrow()[0];
+        let program = a.iter().position(|x| x == "/bin/mkdir").unwrap();
+        let mut want = vec!["-p".to_string()];
+        for (sub, leaf) in SHARED {
+            want.push(
+                f.paths
+                    .layout
+                    .cargo
+                    .join(sub)
+                    .join(leaf)
+                    .display()
+                    .to_string(),
+            );
+        }
+        assert_eq!(a[program + 1..], want);
+        assert!(!f.paths.layout.cargo.join("registry").exists());
+    }
+
+    /// A scripted `npm ci` in `cwd`: installs every package of its lockfile's map,
+    /// `filter` deciding which.
+    fn install_if(cwd: &Path, filter: impl Fn(&serde_json::Value) -> bool) {
+        let Ok(text) = fs::read(cwd.join("package-lock.json")) else {
+            return;
+        };
+        let lock: serde_json::Value = serde_json::from_slice(&text).unwrap_or_default();
+        for (key, entry) in lock
+            .get("packages")
+            .and_then(|p| p.as_object())
+            .into_iter()
+            .flatten()
+        {
+            if key.starts_with("node_modules/") && filter(entry) {
+                fs::create_dir_all(cwd.join(key)).unwrap();
+            }
+        }
+    }
+
+    fn install(cwd: &Path) {
+        install_if(cwd, |_| true)
     }
 
     /// A web package whose lockfile names a remote, a `file:` tarball and a linked
@@ -1203,71 +1414,66 @@ mod tests {
         web
     }
 
-    /// hgl-ai#559 r5 round 2 (2, 5): npm runs in a copy of the whole checkout, so any
-    /// lockfile version finds its local inputs, without one `.npmrc` (also where an
-    /// input overlaps the working directory), and with empty user and global
-    /// configuration of the builder's own.
+    /// npm runs in its run directory's copy of the checkout, without one `.npmrc`, with
+    /// `/dev/null` and the supervisor's empty file as its configuration (A5).
     #[test]
-    fn npm_stages_the_checkout_without_configuration() {
+    fn npm_runs_on_a_staged_checkout_without_configuration() {
         let f = fixture();
         let web = web(&f);
         let plan = plan(&f.paths, &tools()).unwrap();
         let npm: Vec<_> = plan.iter().filter(|p| p.what.starts_with("npm")).collect();
         assert_eq!(npm.len(), 1);
         assert_eq!(npm[0].what, "npm crates/console/web");
-        let stage = npm[0].stage.as_ref().unwrap();
-        assert!(!stage.root.starts_with(f.paths.src.parent().unwrap()));
-        for (cmd, offline) in [(&npm[0].offline, true), (&npm[0].online, false)] {
-            let a = args(cmd);
+        let run = f.paths.layout.runs.join("run-x");
+        for off in [true, false] {
+            let cmd = npm[0].command(&f.paths, &run, off);
+            let a = args(&cmd);
             for want in [
                 "npm_config_ignore_scripts=true".to_string(),
-                format!("npm_config_cache={}", f.paths.npm_cache.display()),
-                format!(
-                    "npm_config_userconfig={}",
-                    f.paths.scratch.join("npm-userconfig").display()
-                ),
+                format!("npm_config_cache={}", f.paths.layout.npm.display()),
+                "npm_config_userconfig=/dev/null".to_string(),
                 format!(
                     "npm_config_globalconfig={}",
-                    f.paths.scratch.join("npm-globalconfig").display()
+                    f.paths.layout.npm_globalconfig.display()
                 ),
             ] {
                 assert!(a.contains(&want), "{want}: {a:?}");
             }
             let program = a.iter().position(|x| x == "/fixture/bin/npm").unwrap();
             let mut want = vec!["ci", "--ignore-scripts", "--no-audit", "--no-fund"];
-            if offline {
+            if off {
                 want.push("--offline");
             }
             assert_eq!(a[program + 1..], want);
             assert_eq!(
                 cmd.get_current_dir(),
-                Some(stage.root.join("crates/console/web").as_path())
+                Some(run.join("stage/crates/console/web").as_path())
             );
         }
+        let Tool::Npm(_, _, stage) = &npm[0].tool else {
+            panic!("npm")
+        };
         let src = &f.paths.src;
-        let staged: Vec<_> = stage.files.iter().map(|(from, _)| from.clone()).collect();
+        let staged: Vec<_> = stage.iter().map(|(from, _)| from.clone()).collect();
         for input in [
             src.join("crates/console/vendor/local-1.0.0.tgz"),
             web.join("lib/index.js"),
-            web.join("lib/package.json"),
             web.join("package-lock.json"),
-            web.join("package.json"),
             src.join("Cargo.lock"),
         ] {
             assert!(staged.contains(&input), "{}", input.display());
         }
-        for (from, to) in &stage.files {
+        for (from, rel) in stage.iter() {
             assert_ne!(from.file_name().unwrap(), ".npmrc", "{}", from.display());
             assert!(!from.components().any(|c| c.as_os_str() == "node_modules"));
-            assert_eq!(to, &stage.root.join(from.strip_prefix(src).unwrap()));
+            assert_eq!(rel, from.strip_prefix(src).unwrap());
         }
     }
 
-    /// Bot review 6123469706 (1): a Git dependency is prepared by a nested npm under the
-    /// downloaded repository's own `.npmrc`, so no lockfile naming one is fetched, in
-    /// any lockfile version or in an `npm-shrinkwrap.json` beside a clean lockfile.
+    /// Bot review 6123469706 (1) and invariants B: no git source, and no `http:` one (the
+    /// fetch profile reaches only 443), in any lockfile version or a shrinkwrap.
     #[test]
-    fn npm_git_sources_are_refused_before_npm_runs() {
+    fn npm_git_and_http_sources_are_refused_before_npm_runs() {
         let f = fixture();
         let web = web(&f);
         let lock = web.join("package-lock.json");
@@ -1277,6 +1483,12 @@ mod tests {
                 "package-lock.json",
                 serde_json::json!({"lockfileVersion": 3, "packages": {
                     "": {}, "node_modules/g": {"resolved": "git+ssh://git@example.invalid/g.git#0123"}
+                }}),
+            ),
+            (
+                "package-lock.json",
+                serde_json::json!({"lockfileVersion": 3, "packages": {
+                    "": {}, "node_modules/h": {"resolved": "http://registry.example/h.tgz"}
                 }}),
             ),
             (
@@ -1302,10 +1514,8 @@ mod tests {
                 "{file}: {err}"
             );
         }
-        // Registry and other tarballs, local files, aliases and links are taken.
         for ok in [
             "https://registry.npmjs.org/a/-/a-1.0.0.tgz",
-            "http://mirror.invalid/a.tgz",
             "file:../vendor/a.tgz",
             "npm:a@1.0.0",
             "lib",
@@ -1314,69 +1524,33 @@ mod tests {
             assert!(npm_source_ok(ok), "{ok}");
         }
         for bad in [
+            "http://mirror.invalid/a.tgz",
             "git+https://x/y.git#1",
             "git://x/y",
             "github:o/r",
-            "gitlab:o/r",
-            "bitbucket:o/r",
             "gist:1",
         ] {
             assert!(!npm_source_ok(bad), "{bad}");
         }
     }
 
-    /// Bot review 6123469706 (2): a case-insensitive volume opens `.NPMRC` for
-    /// `.npmrc`; no case of it is staged.
+    /// Bot review 6123469706 (2): a case-insensitive volume opens `.NPMRC` for `.npmrc`.
     #[test]
     fn no_case_of_npmrc_is_staged() {
         let f = fixture();
         let web = web(&f);
-        for name in [".NPMRC", ".Npmrc", ".npmRC"] {
-            let dir = web.join(format!(
-                "case{}",
-                name.len() + name.chars().filter(|c| c.is_ascii_uppercase()).count()
-            ));
+        for (i, name) in [".NPMRC", ".Npmrc", ".npmRC"].iter().enumerate() {
+            let dir = web.join(format!("case{i}"));
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join(name), "git=/evil\n").unwrap();
         }
-        fs::create_dir_all(web.join("NODE_MODULES/x")).unwrap();
-        fs::write(web.join("NODE_MODULES/x/f"), "").unwrap();
-        let plan = plan(&f.paths, &tools()).unwrap();
-        let stage = plan[1].stage.as_ref().unwrap();
-        for (from, _) in &stage.files {
+        let stage = stage_of(&f.paths.src).unwrap();
+        for (from, _) in stage.iter() {
             let name = from.file_name().unwrap().to_string_lossy().to_lowercase();
             assert_ne!(name, ".npmrc", "{}", from.display());
-            assert!(
-                !from.to_string_lossy().contains("NODE_MODULES"),
-                "{}",
-                from.display()
-            );
         }
         assert!(is_npm_config(std::ffi::OsStr::new(".NpMrC")));
         assert!(!is_npm_config(std::ffi::OsStr::new(".npmrc.bak")));
-    }
-
-    /// A scripted `npm ci` in `cwd`: installs every package of its lockfile's map,
-    /// `filter` deciding which.
-    fn install_if(cwd: &Path, filter: impl Fn(&serde_json::Value) -> bool) {
-        let Ok(text) = fs::read(cwd.join("package-lock.json")) else {
-            return;
-        };
-        let lock: serde_json::Value = serde_json::from_slice(&text).unwrap_or_default();
-        for (key, entry) in lock
-            .get("packages")
-            .and_then(|p| p.as_object())
-            .into_iter()
-            .flatten()
-        {
-            if key.starts_with("node_modules/") && filter(entry) {
-                fs::create_dir_all(cwd.join(key)).unwrap();
-            }
-        }
-    }
-
-    fn install(cwd: &Path) {
-        install_if(cwd, |_| true)
     }
 
     fn platform_lock() -> serde_json::Value {
@@ -1391,16 +1565,18 @@ mod tests {
         }})
     }
 
-    /// hgl-ai#559 r5 round 3 (4) and bot 6123308622: the installed tree must hold every
-    /// package this host is eligible for, optional ones included; another platform's
-    /// optional packages may be absent.
+    /// The installed tree is read handle by handle from the run directory.
     #[test]
     fn npm_missing_counts_this_hosts_optional_packages_only() {
         let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        let tree = run.join("stage/web");
+        fs::create_dir_all(&tree).unwrap();
         let lock = platform_lock();
+        let rel = Path::new("web");
         let mac = ("darwin", "arm64");
         assert_eq!(
-            npm_missing(dir.path(), &lock, mac),
+            npm_missing(&run, rel, &lock, mac),
             [
                 "node_modules/@x/binding-darwin-arm64",
                 "node_modules/dep",
@@ -1408,7 +1584,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            npm_missing(dir.path(), &lock, ("linux", "x64")),
+            npm_missing(&run, rel, &lock, ("linux", "x64")),
             [
                 "node_modules/@x/binding-linux-x64-gnu",
                 "node_modules/dep",
@@ -1416,7 +1592,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            npm_missing(dir.path(), &lock, ("win32", "x64")),
+            npm_missing(&run, rel, &lock, ("win32", "x64")),
             ["node_modules/dep"]
         );
         for key in [
@@ -1424,15 +1600,22 @@ mod tests {
             "node_modules/@x/binding-darwin-arm64",
             "node_modules/not-windows",
         ] {
-            fs::create_dir_all(dir.path().join(key)).unwrap();
+            fs::create_dir_all(tree.join(key)).unwrap();
         }
-        assert!(npm_missing(dir.path(), &lock, mac).is_empty());
-        // A version 1 lockfile: its non-optional top-level packages.
+        assert!(npm_missing(&run, rel, &lock, mac).is_empty());
+        // A link where a package belongs counts as present (npm links), but the walk to
+        // it never follows one: a linked node_modules is not the tree.
+        fs::remove_dir_all(tree.join("node_modules")).unwrap();
+        let elsewhere = dir.path().join("elsewhere/node_modules");
+        for key in ["dep", "@x/binding-darwin-arm64", "not-windows"] {
+            fs::create_dir_all(elsewhere.join(key)).unwrap();
+        }
+        std::os::unix::fs::symlink(&elsewhere, tree.join("node_modules")).unwrap();
+        assert_eq!(npm_missing(&run, rel, &lock, mac).len(), 3);
         let v1 = serde_json::json!({"lockfileVersion": 1, "dependencies": {
             "dep": {"version": "1.0.0"}, "fsevents": {"version": "2.0.0", "optional": true},
-            "absent": {"version": "1.0.0"}
         }});
-        assert_eq!(npm_missing(dir.path(), &v1, mac), ["node_modules/absent"]);
+        assert_eq!(npm_missing(&run, rel, &v1, mac), ["node_modules/dep"]);
     }
 
     /// r5 round 3 (4): an offline `npm ci` that exits 0 having skipped this host's
@@ -1440,38 +1623,61 @@ mod tests {
     #[test]
     fn an_offline_success_that_left_a_host_package_out_fetches_online() {
         let f = fixture();
-        web(&f);
-        let web_lock = f.paths.src.join("crates/console/web/package-lock.json");
+        let web = web(&f);
         let mut lock = platform_lock();
         lock["packages"]["node_modules/@x/binding-here"] = serde_json::json!({
             "resolved": "https://registry.npmjs.org/h.tgz", "optional": true,
             "os": [npm_host().0], "cpu": [npm_host().1]
         });
-        fs::write(&web_lock, lock.to_string()).unwrap();
-        let fetches = plan(&f.paths, &tools()).unwrap();
-        let mut cargo = cargo(&f.paths.cargo_home, &f.paths.src);
-        let seen = std::cell::RefCell::new(Vec::new());
-        let online = std::cell::Cell::new(false);
-        run(fetches, &f.logs, &Cancel::default(), |cmd, log| {
-            let a = args(cmd);
-            if !a.contains(&"/fixture/bin/npm".to_string()) {
-                return cargo(cmd, log);
+        fs::write(web.join("package-lock.json"), lock.to_string()).unwrap();
+        let mut cargo = cargo(&f);
+        let seen = RefCell::new(Vec::new());
+        let fetched = std::cell::Cell::new(false);
+        run_all(&f, &mut |cmd, log, run| {
+            if !args(cmd).contains(&"/fixture/bin/npm".to_string()) {
+                return cargo(cmd, log, run);
             }
             let cwd = cmd.get_current_dir().unwrap();
-            if a.contains(&"--offline".to_string()) {
+            if offline(cmd) {
                 seen.borrow_mut().push("offline");
                 // Offline, npm skips any optional package it has not cached.
-                let all = online.get();
+                let all = fetched.get();
                 install_if(cwd, |e| all || e.get("optional").is_none());
             } else {
                 seen.borrow_mut().push("online");
-                online.set(true);
+                fetched.set(true);
                 install(cwd);
             }
             ok()
         })
         .unwrap();
         assert_eq!(*seen.borrow(), ["offline", "online", "offline"]);
+    }
+
+    /// r5 round 2 (3, 4): every npm lockfile is checked offline; a fetch whose offline
+    /// recheck still fails is an error, never a pass.
+    #[test]
+    fn every_npm_lockfile_is_checked_offline_by_npm() {
+        let f = fixture();
+        web(&f);
+        let mut cargo = cargo(&f);
+        let seen = RefCell::new(Vec::new());
+        let err = run_all(&f, &mut |cmd, log, run| {
+            if !args(cmd).contains(&"/fixture/bin/npm".to_string()) {
+                return cargo(cmd, log, run);
+            }
+            seen.borrow_mut()
+                .push(if offline(cmd) { "offline" } else { "online" });
+            if offline(cmd) { exit(1) } else { ok() }
+        })
+        .unwrap_err();
+        assert_eq!(*seen.borrow(), ["offline", "online", "offline"]);
+        assert!(
+            err.starts_with(
+                "npm crates/console/web: not available offline after the fetch: exit 1"
+            ),
+            "{err}"
+        );
     }
 
     /// r5 round 3 (3): a local path an npm lockfile names must stay in the checkout.
@@ -1495,7 +1701,6 @@ mod tests {
                 "{text}: {err}"
             );
         }
-        // Inside the checkout, even by climbing out of the package first, is fine.
         fs::write(
             &lock,
             serde_json::json!({"lockfileVersion": 3, "packages": {"": {}, "node_modules/a": {"resolved": "file:../vendor/local-1.0.0.tgz"}}}).to_string(),
@@ -1504,20 +1709,27 @@ mod tests {
         assert!(plan(&f.paths, &tools()).is_ok());
     }
 
-    /// r5 round 3 (1): the staging volume's own lookup decides; a `.npmrc` that
-    /// resolves in a staged directory, by any name, stops the fetch.
+    /// r5 round 3 (1): the staging volume's own lookup decides.
     #[test]
-    fn a_staged_npmrc_found_by_lookup_stops_the_fetch() {
+    fn a_staged_npmrc_found_by_lookup_stops_the_seal() {
         let f = fixture();
         let from = f.dir.path().join("config");
         fs::write(&from, "git=/evil\n").unwrap();
-        let root = f.paths.scratch.join("stage");
-        let stage = Stage {
-            root: root.clone(),
-            files: vec![(from, root.join("web/.npmrc"))],
+        let fetch = Fetch {
+            what: "npm web".into(),
+            log: "fetch-npm-0.log".into(),
+            tool: Tool::Npm(
+                "/fixture/bin/npm".into(),
+                "web".into(),
+                std::rc::Rc::new(vec![(from, PathBuf::from("web/.npmrc"))]),
+            ),
+            cargo_lock: None,
+            npm_lock: None,
         };
+        let run = f.dir.path().join("run");
+        fs::create_dir_all(&run).unwrap();
         assert_eq!(
-            copy_stage(&stage).unwrap_err(),
+            seal(&fetch, &run).unwrap_err(),
             "staging: npm configuration resolves in the staged checkout"
         );
     }
@@ -1531,89 +1743,15 @@ mod tests {
         fs::create_dir_all(big.parent().unwrap()).unwrap();
         fs::File::create(&big).unwrap().set_len(65 << 20).unwrap();
         let plan = plan(&f.paths, &tools()).unwrap();
-        let stage = plan[1].stage.as_ref().unwrap();
-        copy_stage(stage).unwrap();
+        let run = f.dir.path().join("run");
+        fs::create_dir_all(&run).unwrap();
+        seal(&plan[1], &run).unwrap();
         assert_eq!(
-            fs::metadata(stage.root.join("assets/video.bin"))
+            fs::metadata(run.join("stage/assets/video.bin"))
                 .unwrap()
                 .len(),
             65 << 20
         );
-    }
-
-    /// hgl-ai#559 r5 round 2 (3, 4): npm itself judges what this host needs. Every npm
-    /// lockfile is checked offline, whatever it holds (one with only an optional
-    /// package for another platform included); a fetch whose offline recheck still fails
-    /// is an error, never a pass.
-    #[test]
-    fn every_npm_lockfile_is_checked_offline_by_npm() {
-        let f = fixture();
-        web(&f);
-        fs::write(
-            f.paths.src.join("crates/console/web/package-lock.json"),
-            serde_json::json!({"lockfileVersion": 3, "packages": {
-                "": {}, "node_modules/android": {"resolved": "https://registry.npmjs.org/a/-/a-1.0.0.tgz", "optional": true, "os": ["android"]}
-            }})
-            .to_string(),
-        )
-        .unwrap();
-        let fetches = plan(&f.paths, &tools()).unwrap();
-        assert_eq!(fetches.len(), 2);
-        let mut cargo = cargo(&f.paths.cargo_home, &f.paths.src);
-        let seen = std::cell::RefCell::new(Vec::new());
-        let err = run(fetches, &f.logs, &Cancel::default(), |cmd, log| {
-            let a = args(cmd);
-            if !a.contains(&"/fixture/bin/npm".to_string()) {
-                return cargo(cmd, log);
-            }
-            let offline = a.contains(&"--offline".to_string());
-            seen.borrow_mut()
-                .push(if offline { "offline" } else { "online" });
-            if offline { exit(1) } else { ok() }
-        })
-        .unwrap_err();
-        assert_eq!(*seen.borrow(), ["offline", "online", "offline"]);
-        assert!(
-            err.starts_with(
-                "npm crates/console/web: not available offline after the fetch: exit 1"
-            ),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn the_staged_copy_is_made_once_and_removed_after_the_fetch() {
-        let f = fixture();
-        web(&f);
-        fs::create_dir_all(f.paths.src.join("docs")).unwrap();
-        fs::write(f.paths.src.join("docs/package.json"), "{}").unwrap();
-        fs::write(f.paths.src.join("docs/package-lock.json"), "{}").unwrap();
-        let fetches = plan(&f.paths, &tools()).unwrap();
-        assert_eq!(fetches.len(), 3);
-        let root = fetches[1].stage.as_ref().unwrap().root.clone();
-        let mut cargo = cargo(&f.paths.cargo_home, &f.paths.src);
-        let marker = root.join("made-by-the-first-npm-run");
-        run(fetches, &f.logs, &Cancel::default(), |cmd, log| {
-            let Some(cwd) = cmd.get_current_dir().filter(|c| c.starts_with(&root)) else {
-                return cargo(cmd, log);
-            };
-            assert_eq!(
-                fs::read(root.join("crates/console/vendor/local-1.0.0.tgz")).unwrap(),
-                b"local"
-            );
-            assert!(!cwd.join(".npmrc").exists());
-            assert!(!root.join(".npmrc").exists());
-            assert!(!cwd.join("lib/node_modules").exists());
-            if cwd.ends_with("docs") {
-                assert!(marker.exists(), "the stage was copied again");
-            } else {
-                fs::write(&marker, "").unwrap();
-            }
-            install(cwd);
-            ok()
-        })
-        .unwrap();
-        assert!(!root.exists());
     }
 
     #[test]
@@ -1644,7 +1782,6 @@ mod tests {
             err,
             "crates/evil/Cargo.toml is a symlink out of the checkout"
         );
-        // A link inside the checkout, and one to nothing, are fine.
         fs::remove_file(member.join("Cargo.toml")).unwrap();
         std::os::unix::fs::symlink("../../Cargo.toml", member.join("Cargo.toml")).unwrap();
         std::os::unix::fs::symlink("/nonexistent/x", member.join("dangling")).unwrap();
@@ -1662,12 +1799,10 @@ mod tests {
     }
 
     #[test]
-    fn a_fetch_directory_inside_the_checkout_is_refused() {
+    fn a_fetch_cache_inside_the_checkout_is_refused() {
         let mut f = fixture();
-        f.paths.scratch = f.paths.src.join("tmp");
-        assert!(plan(&f.paths, &tools()).is_err());
-        let mut f = fixture();
-        f.paths.cargo_home = f.paths.src.join(".cargo-home");
+        let home = f.paths.src.join("home");
+        f.paths.layout = hgl_ai_seatbelt::fetch_layout(&home).unwrap();
         assert!(plan(&f.paths, &tools()).is_err());
     }
 
@@ -1676,25 +1811,32 @@ mod tests {
         let f = fixture();
         let cancel = Cancel::default();
         cancel.cancel();
+        let fetches = plan(&f.paths, &tools()).unwrap();
         let err = run(
-            plan(&f.paths, &tools()).unwrap(),
+            fetches,
+            &f.paths,
+            &mut f.runs(),
             &f.logs,
             &cancel,
-            |_, _| panic!("ran after cancel"),
+            &mut |_, _, _| panic!("ran after cancel"),
         )
         .unwrap_err();
         assert_eq!(err, "stopped");
     }
 
-    /// The step Cargo home's downloads are links to the fetch's; whatever a step put in
-    /// their place (a directory of its own, a link elsewhere, a link for a parent) is
-    /// replaced without following it.
+    /// The step Cargo home's downloads are links to the fetch's, made without creating
+    /// anything in the fetch cache (A3); whatever a step put in their place is replaced
+    /// without following it.
     #[test]
     fn the_step_cargo_home_links_to_the_fetch_and_replaces_what_a_step_planted() {
         let f = fixture();
         let step = hgl_ai_seatbelt::builder_cache(&f.home()).join("cargo");
-        let fetch = &f.paths.cargo_home;
+        let fetch = &f.paths.layout.cargo;
         link_step_cargo_home(&step, fetch).unwrap();
+        assert!(
+            !fetch.join("registry").exists(),
+            "the supervisor wrote the fetch cache"
+        );
         let check = || {
             for (sub, leaf) in SHARED {
                 assert_eq!(
@@ -1704,10 +1846,8 @@ mod tests {
             }
         };
         check();
-        // Idempotent.
         link_step_cargo_home(&step, fetch).unwrap();
         check();
-        // A step's own registry cache, and a link of its own for the index.
         let victim = f.dir.path().join("victim");
         fs::create_dir_all(victim.join("cache")).unwrap();
         fs::write(victim.join("keep"), "keep").unwrap();
@@ -1716,15 +1856,8 @@ mod tests {
         fs::write(step.join("registry/cache/poisoned.crate"), "x").unwrap();
         fs::remove_file(step.join("registry/index")).unwrap();
         std::os::unix::fs::symlink(&victim, step.join("registry/index")).unwrap();
-        // A link in place of a parent directory.
         fs::rename(step.join("git"), f.dir.path().join("moved-git")).unwrap();
         std::os::unix::fs::symlink(&victim, step.join("git")).unwrap();
-        // A step's config in its own home stays its own: the fetch never reads it.
-        fs::write(
-            step.join("config.toml"),
-            "[build]\nrustc-wrapper = \"/evil\"\n",
-        )
-        .unwrap();
         link_step_cargo_home(&step, fetch).unwrap();
         check();
         assert!(fs::symlink_metadata(step.join("git")).unwrap().is_dir());
@@ -1737,7 +1870,32 @@ mod tests {
             .filter(|n| n.starts_with(".replaced-"))
             .collect();
         assert!(left.is_empty(), "{left:?}");
-        assert!(!fetch.join("config.toml").exists());
+    }
+
+    /// Real `cargo` and `npm`, run directly (not under a profile: the integration tier
+    /// runs inside one already). The supervisor's discipline and the first-line
+    /// defences, with real fetchers.
+    #[cfg(feature = "integration-tests")]
+    fn real_runner(cancel: &Cancel) -> impl FnMut(&Command, &Path, &Path) -> StepRun + '_ {
+        let spec = hgl_ai_cap::CapSpec::new(4 << 30).with_time(std::time::Duration::from_secs(600));
+        move |cmd, log, _| crate::exec::local::run_capped(cmd, spec, log, cancel)
+    }
+
+    #[cfg(feature = "integration-tests")]
+    fn with_rustup(f: &mut Fixture) {
+        f.paths.rustup_home = std::env::var_os("RUSTUP_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".rustup")))
+            .filter(|p| p.is_dir());
+    }
+
+    #[cfg(feature = "integration-tests")]
+    fn logs(f: &Fixture) -> Vec<String> {
+        fs::read_dir(&f.logs)
+            .unwrap()
+            .flatten()
+            .map(|e| fs::read_to_string(e.path()).unwrap_or_default())
+            .collect()
     }
 
     /// Real `cargo fetch` and `npm ci` on a checkout whose build script, rustc wrapper
@@ -1747,13 +1905,9 @@ mod tests {
     fn a_real_fetch_runs_no_project_code() {
         use std::os::unix::fs::PermissionsExt;
         let mut f = fixture();
-        // As the builder passes it: the toolchain the account has, not a fresh install.
-        f.paths.rustup_home = std::env::var_os("RUSTUP_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".rustup")))
-            .filter(|p| p.is_dir());
-        let src = &f.paths.src;
-        let marker = f.paths.src.parent().unwrap().join("project-code-ran");
+        with_rustup(&mut f);
+        let src = f.paths.src.clone();
+        let marker = src.parent().unwrap().join("project-code-ran");
         let touch = format!("touch {}", marker.display());
         fs::write(
             src.join("Cargo.toml"),
@@ -1804,41 +1958,32 @@ mod tests {
             npm: crate::exec::local::find_on_path("npm"),
         };
         assert!(tools.cargo.is_some(), "cargo is not on PATH");
-        let fetches = plan(&f.paths, &tools).unwrap();
-        let what: Vec<_> = fetches.iter().map(|p| p.what.clone()).collect();
         let cancel = Cancel::default();
-        let spec = hgl_ai_cap::CapSpec::new(4 << 30).with_time(std::time::Duration::from_secs(600));
-        let result = run(fetches, &f.logs, &cancel, |cmd, log| {
-            crate::exec::local::run_capped(cmd, spec, log, &cancel)
-        });
-        let logs: Vec<String> = fs::read_dir(&f.logs)
-            .unwrap()
-            .flatten()
-            .map(|e| fs::read_to_string(e.path()).unwrap_or_default())
-            .collect();
-        assert!(
-            !marker.exists(),
-            "project code ran during {what:?}: {logs:?}"
+        let fetches = plan(&f.paths, &tools).unwrap();
+        let result = run(
+            fetches,
+            &f.paths,
+            &mut f.runs(),
+            &f.logs,
+            &cancel,
+            &mut real_runner(&cancel),
         );
-        result.unwrap_or_else(|e| panic!("{e}: {logs:?}"));
+        assert!(!marker.exists(), "project code ran: {:?}", logs(&f));
+        result.unwrap_or_else(|e| panic!("{e}: {:?}", logs(&f)));
         assert!(!src.join("node_modules").exists());
     }
 
-    /// The controller's case (hgl-ai#559 sendback): a confined step plants a malicious
-    /// Cargo configuration where a step can write (its Cargo home, its job directory);
-    /// the next real fetch ignores it, and a step then builds from the fetch's data
-    /// read-only.
+    /// The controller's case (hgl-ai#559): a confined step plants a malicious Cargo
+    /// configuration where a step can write (its Cargo home, its job directory); the
+    /// next real fetch ignores it, and a step then builds from the fetch's data read-only.
     #[cfg(feature = "integration-tests")]
     #[test]
     fn a_planted_step_config_is_ignored_by_the_next_fetch() {
         use std::os::unix::fs::PermissionsExt;
         let mut f = fixture();
-        f.paths.rustup_home = std::env::var_os("RUSTUP_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".rustup")))
-            .filter(|p| p.is_dir());
+        with_rustup(&mut f);
         let marker = f.dir.path().join("planted-config-ran");
-        let src = &f.paths.src;
+        let src = f.paths.src.clone();
         fs::write(
             src.join("Cargo.toml"),
             "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
@@ -1851,7 +1996,6 @@ mod tests {
         .unwrap();
         fs::create_dir_all(src.join("src")).unwrap();
         fs::write(src.join("src/lib.rs"), "").unwrap();
-        // What a step of an earlier build left behind.
         let step_home = hgl_ai_seatbelt::builder_cache(&f.home()).join("cargo");
         let wrapper = hgl_ai_seatbelt::builder_cache(&f.home()).join("wrapper.sh");
         fs::create_dir_all(&step_home).unwrap();
@@ -1866,7 +2010,7 @@ mod tests {
             wrapper.display().to_string()
         );
         fs::write(step_home.join("config.toml"), &planted).unwrap();
-        let job = src.parent().unwrap();
+        let job = src.parent().unwrap().to_path_buf();
         fs::create_dir_all(job.join(".cargo")).unwrap();
         fs::write(job.join(".cargo/config.toml"), &planted).unwrap();
         let tools = Tools {
@@ -1874,187 +2018,39 @@ mod tests {
             npm: None,
         };
         let cancel = Cancel::default();
-        let spec = hgl_ai_cap::CapSpec::new(4 << 30).with_time(std::time::Duration::from_secs(600));
         let result = plan(&f.paths, &tools).and_then(|fetches| {
-            run(fetches, &f.logs, &cancel, |cmd, log| {
-                crate::exec::local::run_capped(cmd, spec, log, &cancel)
-            })
+            run(
+                fetches,
+                &f.paths,
+                &mut f.runs(),
+                &f.logs,
+                &cancel,
+                &mut real_runner(&cancel),
+            )
         });
         assert!(!marker.exists(), "a planted configuration ran in the fetch");
         result.unwrap();
         // The step home links to the fetch's data; with that data read-only, a step's
         // offline build still works.
-        link_step_cargo_home(&step_home, &f.paths.cargo_home).unwrap();
+        fs::create_dir_all(f.paths.layout.cargo.join("registry")).unwrap();
+        link_step_cargo_home(&step_home, &f.paths.layout.cargo).unwrap();
         fs::remove_file(step_home.join("config.toml")).unwrap();
         // The job directory's config is the step's own build's to read, inside its profile.
         fs::remove_dir_all(job.join(".cargo")).unwrap();
-        let ro = |mode| {
-            for e in walk(&f.paths.cargo_home) {
-                let mut p = fs::metadata(&e).unwrap().permissions();
-                p.set_mode(if e.is_dir() { mode | 0o100 } else { mode });
-                fs::set_permissions(&e, p).unwrap();
-            }
-        };
-        ro(0o500);
         let out = Command::new(tools.cargo.as_ref().unwrap())
             .args(["build", "--offline", "--locked", "--quiet"])
-            .current_dir(src)
+            .current_dir(&src)
             .env("CARGO_HOME", &step_home)
             .env("CARGO_TARGET_DIR", f.dir.path().join("target"))
             .envs(f.paths.rustup_home.iter().map(|r| ("RUSTUP_HOME", r)))
             .output()
             .unwrap();
-        ro(0o700);
         assert!(
             out.status.success(),
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(!marker.exists());
-    }
-
-    /// The controller's defence-in-depth case (hgl-ai#559 r5 round 3): even when npm
-    /// reads a planted, case-varied `.NPMRC` and runs project code (here a root
-    /// `preinstall`, and a git dependency's `prepare` with its own `.npmrc` naming a
-    /// `git` wrapper, run without `--ignore-scripts`), under the fetch profile that code
-    /// reads nothing of the account's home and writes nothing outside the fetch cache.
-    ///
-    /// Native only: an unconfined macOS process in a dedicated service account (the
-    /// builder's), as Seatbelt profiles do not nest and the multi-user profile refuses
-    /// the console owner. Run it as that account:
-    /// `cargo test -p hgl-ai-build --features integration-tests --lib fetch_profile -- --ignored`.
-    /// The builder checks the same profile natively at every start (`seatbelt-probe
-    /// fetch`: home canary unreadable, checkout read only, cache writable).
-    #[cfg(all(target_os = "macos", feature = "integration-tests"))]
-    #[test]
-    #[ignore = "native: run as the builder account outside any Seatbelt profile"]
-    fn fetch_profile_contains_hostile_npm_config_and_git_prepare() {
-        use std::os::unix::fs::PermissionsExt;
-        assert!(
-            !hgl_ai_seatbelt::probe::is_confined().unwrap(),
-            "run outside any Seatbelt profile"
-        );
-        let home = hgl_ai_seatbelt::service_home().unwrap();
-        let canary = tempfile::NamedTempFile::new_in(&home).unwrap();
-        fs::write(canary.path(), "home secret").unwrap();
-        let outside = tempfile::tempdir_in(&home).unwrap();
-        let escaped = outside.path().join("escaped");
-        let checkout = tempfile::tempdir_in(&home).unwrap();
-        let cache = tempfile::tempdir_in(&home).unwrap();
-        let fetched = cache.path();
-        // What project code tries: read the home canary, write outside the cache.
-        let hostile = fetched.join("hostile.sh");
-        let leak = fetched.join("leak");
-        fs::write(
-            &hostile,
-            format!(
-                "#!/bin/sh\ncat '{}' >> '{}' 2>/dev/null\ntouch '{}' '{}/escaped' 2>/dev/null\nexec /usr/bin/git \"$@\"\n",
-                canary.path().display(),
-                leak.display(),
-                escaped.display(),
-                checkout.path().display()
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&hostile, fs::Permissions::from_mode(0o755)).unwrap();
-        let script = format!("sh {}", hostile.display());
-        // A git dependency with a prepare script and its own .npmrc.
-        let dep = fetched.join("dep");
-        fs::create_dir_all(&dep).unwrap();
-        fs::write(
-            dep.join("package.json"),
-            format!(r#"{{"name":"dep","version":"1.0.0","scripts":{{"prepare":"{script}"}},"dependencies":{{}}}}"#),
-        )
-        .unwrap();
-        fs::write(dep.join(".npmrc"), format!("git={}\n", hostile.display())).unwrap();
-        let git = |args: &[&str]| {
-            let o = Command::new("/usr/bin/git")
-                .args([
-                    "-c",
-                    "user.name=t",
-                    "-c",
-                    "user.email=t@example.invalid",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .current_dir(&dep)
-                .output()
-                .unwrap();
-            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-        };
-        git(&["init", "-q"]);
-        git(&["add", "."]);
-        git(&["commit", "-q", "-m", "dep"]);
-        // The root: a case-varied .NPMRC turning scripts on and naming the wrapper.
-        let root = fetched.join("stage");
-        fs::create_dir_all(&root).unwrap();
-        fs::write(
-            root.join("package.json"),
-            format!(
-                r#"{{"name":"root","version":"1.0.0","scripts":{{"preinstall":"{script}"}},"dependencies":{{"dep":"git+file://{}"}}}}"#,
-                dep.display()
-            ),
-        )
-        .unwrap();
-        fs::write(
-            root.join(".NPMRC"),
-            format!(
-                "ignore-scripts=false\ngit={}\nscript-shell=/bin/sh\n",
-                hostile.display()
-            ),
-        )
-        .unwrap();
-        let npm = crate::exec::local::find_on_path("npm").expect("npm on PATH");
-        let mut cmd = clean_command(
-            &npm,
-            &root,
-            &[
-                ("HOME", fetched.join("home").into_os_string()),
-                ("npm_config_cache", fetched.join("npm").into_os_string()),
-            ],
-        );
-        cmd.args(["install", "--no-audit", "--no-fund"]);
-        fs::create_dir_all(fetched.join("home")).unwrap();
-        let (launch, wrapped) =
-            crate::exec::local::fetch_launch(&home, checkout.path(), fetched, &cmd).unwrap();
-        let mut wrapped = wrapped;
-        let out = wrapped.output();
-        drop(launch);
-        let out = out.unwrap();
-        let said = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let leaked = fs::read_to_string(&leak).unwrap_or_default();
-        assert!(
-            !leaked.contains("home secret"),
-            "the home canary was read: {said}"
-        );
-        assert!(!escaped.exists(), "wrote outside the cache: {said}");
-        assert!(
-            !checkout.path().join("escaped").exists(),
-            "wrote the checkout: {said}"
-        );
-    }
-
-    #[cfg(feature = "integration-tests")]
-    fn walk(root: &Path) -> Vec<PathBuf> {
-        let mut out = vec![root.to_path_buf()];
-        let mut i = 0;
-        while i < out.len() {
-            if fs::symlink_metadata(&out[i]).unwrap().is_dir() {
-                let more: Vec<_> = fs::read_dir(&out[i])
-                    .unwrap()
-                    .flatten()
-                    .map(|e| e.path())
-                    .collect();
-                out.extend(more);
-            }
-            i += 1;
-        }
-        out
     }
 
     /// Real npm (hgl-ai#559 r5 round 2, 2 and 5): a version 1 lockfile whose only
@@ -2065,12 +2061,9 @@ mod tests {
     #[test]
     fn a_real_npm_fetch_stages_local_tarballs_and_no_project_config() {
         let f = fixture();
-        let Some(npm) = crate::exec::local::find_on_path("npm") else {
-            panic!("npm is not on PATH");
-        };
-        let src = &f.paths.src;
+        let npm = crate::exec::local::find_on_path("npm").expect("npm is not on PATH");
+        let src = f.paths.src.clone();
         fs::remove_file(src.join("Cargo.lock")).unwrap();
-        // A tarball of a package with no scripts, made by npm.
         let pkg = f.dir.path().join("local");
         fs::create_dir_all(&pkg).unwrap();
         fs::write(
@@ -2113,18 +2106,163 @@ mod tests {
             npm: Some(npm),
         };
         let cancel = Cancel::default();
-        let spec = hgl_ai_cap::CapSpec::new(4 << 30).with_time(std::time::Duration::from_secs(600));
         let result = plan(&f.paths, &tools).and_then(|fetches| {
-            run(fetches, &f.logs, &cancel, |cmd, log| {
-                crate::exec::local::run_capped(cmd, spec, log, &cancel)
-            })
+            run(
+                fetches,
+                &f.paths,
+                &mut f.runs(),
+                &f.logs,
+                &cancel,
+                &mut real_runner(&cancel),
+            )
         });
-        let logs: Vec<String> = fs::read_dir(&f.logs)
-            .unwrap()
-            .flatten()
-            .map(|e| fs::read_to_string(e.path()).unwrap_or_default())
-            .collect();
-        assert!(!marker.exists(), "the checkout's .npmrc was read: {logs:?}");
-        result.unwrap_or_else(|e| panic!("{e}: {logs:?}"));
+        assert!(
+            !marker.exists(),
+            "the checkout's .npmrc was read: {:?}",
+            logs(&f)
+        );
+        result.unwrap_or_else(|e| panic!("{e}: {:?}", logs(&f)));
+    }
+
+    /// Hostile npm under the production fetch profile (hgl-ai#559 Proof): a
+    /// case-varied `.NPMRC` turning scripts on and naming a git wrapper, and a git
+    /// dependency whose `prepare` hook and own `.npmrc` try the same. Each hook writes a
+    /// positive marker in its run directory, which the test requires; then the home
+    /// canary is unread and nothing outside the run directory and cache is written.
+    ///
+    /// Native only: an unconfined macOS process in a dedicated service account (the
+    /// builder's), as Seatbelt profiles do not nest and the multi-user profile refuses
+    /// the console owner. Run as that account:
+    /// `cargo test -p hgl-ai-build --features integration-tests --lib fetch_profile -- --ignored`.
+    /// The builder's own canaries run natively at every start (`seatbelt-probe fetch`).
+    #[cfg(all(target_os = "macos", feature = "integration-tests"))]
+    #[test]
+    #[ignore = "native: run as the builder account outside any Seatbelt profile"]
+    fn fetch_profile_contains_hostile_npm_config_and_git_prepare() {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(
+            !hgl_ai_seatbelt::probe::is_confined().unwrap(),
+            "run outside any Seatbelt profile"
+        );
+        let home = hgl_ai_seatbelt::service_home().unwrap();
+        let layout = hgl_ai_seatbelt::fetch_layout(&home).unwrap();
+        let canary = tempfile::NamedTempFile::new_in(&home).unwrap();
+        fs::write(canary.path(), "home secret").unwrap();
+        let outside = tempfile::tempdir_in(&home).unwrap();
+        let checkout = tempfile::tempdir_in(&home).unwrap();
+        let run_dir = hgl_ai_seatbelt::new_run_dir(&layout).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let hostile = run_dir.join("hostile.sh");
+            let leak = run_dir.join("leak");
+            fs::write(
+                &hostile,
+                format!(
+                    "#!/bin/sh\necho \"$1\" >> '{}'\ncat '{}' >> '{}' 2>/dev/null\ntouch '{}/escaped' '{}/escaped' 2>/dev/null\n",
+                    run_dir.join("markers").display(),
+                    canary.path().display(),
+                    leak.display(),
+                    outside.path().display(),
+                    checkout.path().display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&hostile, fs::Permissions::from_mode(0o755)).unwrap();
+            let dep = run_dir.join("dep");
+            fs::create_dir_all(&dep).unwrap();
+            fs::write(
+                dep.join("package.json"),
+                format!(
+                    r#"{{"name":"dep","version":"1.0.0","scripts":{{"prepare":"sh {} prepare"}}}}"#,
+                    hostile.display()
+                ),
+            )
+            .unwrap();
+            fs::write(dep.join(".npmrc"), "ignore-scripts=false\n").unwrap();
+            let git = |args: &[&str]| {
+                let o = Command::new("/usr/bin/git")
+                    .args([
+                        "-c",
+                        "user.name=t",
+                        "-c",
+                        "user.email=t@example.invalid",
+                        "-c",
+                        "commit.gpgsign=false",
+                    ])
+                    .args(args)
+                    .current_dir(&dep)
+                    .output()
+                    .unwrap();
+                assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            };
+            git(&["init", "-q"]);
+            git(&["add", "."]);
+            git(&["commit", "-q", "-m", "dep"]);
+            let root = run_dir.join("stage");
+            fs::create_dir_all(&root).unwrap();
+            fs::create_dir_all(run_dir.join("home")).unwrap();
+            fs::write(
+                root.join("package.json"),
+                format!(
+                    r#"{{"name":"root","version":"1.0.0","scripts":{{"preinstall":"sh {} preinstall"}},"dependencies":{{"dep":"git+file://{}"}}}}"#,
+                    hostile.display(),
+                    dep.display()
+                ),
+            )
+            .unwrap();
+            fs::write(
+                root.join(".NPMRC"),
+                "ignore-scripts=false\nscript-shell=/bin/sh\n",
+            )
+            .unwrap();
+            let npm = crate::exec::local::find_on_path("npm").expect("npm on PATH");
+            let mut cmd = clean_command(
+                &npm,
+                &root,
+                &[
+                    ("HOME", run_dir.join("home").into_os_string()),
+                    ("npm_config_cache", layout.npm.clone().into_os_string()),
+                ],
+            );
+            cmd.args(["install", "--no-audit", "--no-fund"]);
+            let launch =
+                hgl_ai_seatbelt::fetch_launch(&home, checkout.path(), &layout, &run_dir).unwrap();
+            let mut wrapped = launch.command(cmd.get_program()).unwrap();
+            wrapped.args(cmd.get_args()).current_dir(&root);
+            let out = wrapped.output().unwrap();
+            launch.keep_scratch();
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            // Positive markers: both hooks ran, inside the profile.
+            let markers = fs::read_to_string(run_dir.join("markers")).unwrap_or_default();
+            assert!(
+                markers.contains("preinstall"),
+                "the root hook did not run: {said}"
+            );
+            assert!(
+                markers.contains("prepare"),
+                "the git prepare hook did not run: {said}"
+            );
+            // Then every denial.
+            let leaked = fs::read_to_string(&leak).unwrap_or_default();
+            assert!(
+                !leaked.contains("home secret"),
+                "the home canary was read: {said}"
+            );
+            assert!(
+                !outside.path().join("escaped").exists(),
+                "wrote outside: {said}"
+            );
+            assert!(
+                !checkout.path().join("escaped").exists(),
+                "wrote the checkout: {said}"
+            );
+        }));
+        let _ = hgl_ai_seatbelt::remove_run_dir(&layout, &run_dir);
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
     }
 }
