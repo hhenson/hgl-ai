@@ -294,7 +294,9 @@ async fn run<G: Gh>(
                         .as_u64()
                         .filter(|n| *n > 0)
                         .ok_or_else(|| invalid("invalid existing bump PR"))?;
-                    if p["state"] == "closed" && p["merged"] == false {
+                    // GitHub lists merged_at on summaries. Only an explicit null
+                    // confirms that a closed PR can be discarded before replanning.
+                    if p["state"] == "closed" && p.get("merged_at") == Some(&Value::Null) {
                         true
                     } else {
                         let record = saved.as_mut().unwrap();

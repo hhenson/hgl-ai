@@ -72,7 +72,7 @@ fn blob(s: &str) -> Value {
 fn digest(s: &str) -> String {
     hex::encode(Sha256::digest(s))
 }
-fn pull(tap: bool, r: &Remote) -> Value {
+fn pull_summary(tap: bool, r: &Remote) -> Value {
     let (full, branch, head, merged, number) = if tap {
         (
             "hhenson/packages",
@@ -84,8 +84,8 @@ fn pull(tap: bool, r: &Remote) -> Value {
     } else {
         ("hhenson/tool", branch(), HEAD, r.merges != 0, 7)
     };
-    json!({"number":number,"user":{"login":if tap {Some("hhenson")} else {r.author}},"state":if merged || (!tap && r.orphan_closed){"closed"}else{"open"},"merged":merged,"merge_commit_sha":if merged{Some(MERGE)}else{None},
-        "draft":false,"mergeable":true,"mergeable_state":"clean","changed_files":1,"labels":if r.labels>0 {vec![json!({"name":"tier-1"})]}else{vec![]},
+    json!({"number":number,"user":{"login":if tap {Some("hhenson")} else {r.author}},"state":if merged || (!tap && r.orphan_closed){"closed"}else{"open"},"merged_at":merged.then_some("2026-11-30T12:00:00Z"),"merge_commit_sha":if merged{Some(MERGE)}else{None},
+        "draft":false,"labels":if r.labels>0 {vec![json!({"name":"tier-1"})]}else{vec![]},
         "head":{"ref":branch,"sha":head,"repo":{"full_name":full}},"base":{"ref":"main","sha":BASE,"repo":{"full_name":full}}})
 }
 fn lost() -> Error {
@@ -243,12 +243,19 @@ impl Gh for Github {
                 }
                 x if x.starts_with("pulls?") => {
                     if tap || r.prs > 0 {
-                        json!([pull(tap, &r)])
+                        json!([pull_summary(tap, &r)])
                     } else {
                         json!([])
                     }
                 }
-                "pulls/7" | "pulls/8" => pull(tap, &r),
+                "pulls/7" | "pulls/8" => {
+                    let mut pr = pull_summary(tap, &r);
+                    pr["merged"] = json!(!pr["merged_at"].is_null());
+                    pr["mergeable"] = json!(true);
+                    pr["mergeable_state"] = json!("clean");
+                    pr["changed_files"] = json!(1);
+                    pr
+                }
                 x if x.starts_with("issues/7/comments?") => {
                     if r.requests > 0 {
                         json!([{"body":crate::bot_request::body(HEAD),"user":{"login":"hhenson"},"created_at":"2026-11-30T12:00:00Z"}])
@@ -349,6 +356,9 @@ async fn recover() {
     }
     // A lost PR-create reply left no PR number in the journal. A closed orphan
     // on an obsolete base proceeds straight to preflight on the new base.
+    let orphan = b.build_get("bump.tool").await.unwrap().unwrap();
+    let checkpoint: Value = serde_json::from_slice(&orphan.value).unwrap();
+    assert_eq!(checkpoint["pr"], Value::Null);
     {
         let mut r = gh.0.lock().unwrap();
         r.main_moved = true;
@@ -368,6 +378,11 @@ async fn recover() {
         error.to_string().contains("open release-blocker"),
         "{error}"
     );
+    assert_eq!(
+        b.build_get("bump.tool").await.unwrap().unwrap().revision,
+        orphan.revision
+    );
+    assert_eq!(gh.0.lock().unwrap().pushes, 0);
     gh.0.lock().unwrap().orphan_closed = false;
     // A different main before the gate must stop with both writes still singular.
     gh.0.lock().unwrap().main_moved = true;
@@ -445,6 +460,12 @@ async fn recover() {
             .to_string()
             .contains("lost landing")
     );
+    // The owner may also have landed the orphan while the PR-create caller
+    // was offline. Resume that merge from the same pre-acknowledgement journal.
+    let latest = b.build_get("bump.tool").await.unwrap().unwrap();
+    b.build_update("bump.tool", &orphan.value, latest.revision)
+        .await
+        .unwrap();
     let never_land = async |_: u64, _: &str| -> Result<bool> { panic!("repeated landing") };
     for (msg, failed, bad_formula) in [
         ("tag push failed", false, false),
