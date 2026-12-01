@@ -430,10 +430,19 @@ async fn reorder_waiting(
     }
     let mut start = 0;
     for (i, car) in train.cars.iter().enumerate().rev() {
+        // Keep the tree/verdict lookup off the train worker's 2 MiB stack.
         if car.asked.is_some()
             || train.pending.as_ref().is_some_and(|p| p.pr == car.pr)
             || crate::intent::record_exists(bus, repo, car.pr).await?
-            || has_build_at_position(gh, settings, bus, repo, &train.cars, i).await?
+            || Box::pin(has_build_at_position(
+                gh,
+                settings,
+                bus,
+                repo,
+                &train.cars,
+                i,
+            ))
+            .await?
         {
             start = i + 1;
             break;
