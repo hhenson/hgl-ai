@@ -84,7 +84,9 @@ The server user's step of `server install`:
 `server uninstall` removes them, keeping the server user's home and JetStream store
 unless `--purge`, which also removes the user. On macOS `stop` unloads each daemon
 (`launchctl bootout`); `status` then reports it `installed, not loaded`, and `start`
-loads it (`bootstrap`) before `kickstart`.
+loads it (`bootstrap`) before `kickstart`. `uninstall` boots out only loaded
+daemons and removes every installed plist; if a daemon stays loaded, it reports it,
+purges nothing, and can be run again.
 
 For the coordinator token and its permissions, see the [credential table](install.md#credentials).
 

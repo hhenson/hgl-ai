@@ -224,6 +224,10 @@ pub trait System {
     /// Whether the hub at `url` accepts the NKey `seed` within a few seconds: the reload
     /// probe of `server user add`, whose key only the newly written `nats.conf` holds.
     fn hub_serves(&self, url: &str, seed: &str) -> bool;
+    /// Wait between two looks at the host.
+    fn sleep(&self, d: Duration) {
+        std::thread::sleep(d);
+    }
 
     /// Write atomically with `mode`, creating parent directories.
     fn write(&self, p: &Path, data: &[u8], mode: u32) -> io::Result<()>;
@@ -874,8 +878,10 @@ pub(crate) mod fake {
         pub ports_open: std::cell::Cell<bool>,
         /// The answer to every confirmation.
         pub confirms: std::cell::Cell<bool>,
+        /// How often [`System::sleep`] was asked for; nothing waits.
+        pub slept: std::cell::Cell<u32>,
         /// Paths outside the fake's root that exist (installed system units).
-        pub present: RefCell<std::collections::BTreeSet<PathBuf>>,
+        pub present: std::rc::Rc<RefCell<std::collections::BTreeSet<PathBuf>>>,
         /// Paths outside the fake's root this process may read.
         pub readable: RefCell<std::collections::BTreeSet<PathBuf>>,
         /// The answers to `read_secret`, in order; none left is no terminal.
@@ -904,7 +910,8 @@ pub(crate) mod fake {
                 respond: RefCell::new(Box::new(|_| Output::success(""))),
                 ports_open: std::cell::Cell::new(true),
                 confirms: std::cell::Cell::new(true),
-                present: RefCell::new(std::collections::BTreeSet::new()),
+                slept: Default::default(),
+                present: Default::default(),
                 readable: RefCell::new(std::collections::BTreeSet::new()),
                 secrets: RefCell::new(std::collections::VecDeque::new()),
                 procs: RefCell::new(BTreeMap::new()),
@@ -1018,6 +1025,9 @@ pub(crate) mod fake {
                 .borrow_mut()
                 .push((false, Cmd::new("probe").arg(url)));
             self.serves.get()
+        }
+        fn sleep(&self, _d: Duration) {
+            self.slept.set(self.slept.get() + 1);
         }
         fn write(&self, p: &Path, data: &[u8], mode: u32) -> io::Result<()> {
             self.guard(p);
