@@ -388,7 +388,7 @@ pub struct Github {
         skip_serializing_if = "github::is_hold_below"
     )]
     pub hold_below: u64,
-    /// Additional specification repositories handled by the controller.
+    /// Specification repositories whose review notes are handled by the controller.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spec_repos: Vec<String>,
     /// Reviewer seats by repository. An absent or manual pool leaves routing to the controller.

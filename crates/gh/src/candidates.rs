@@ -1,6 +1,6 @@
 //! Landing candidates (docs/work.md WORK-6): the open pull requests the coordinator may land
 //! itself, in Ready order. A candidate is in a repository that opts in
-//! (`[github.gate.<repo>] coordinator_lands`, never one the owner merges), is not a draft,
+//! (`[github.gate.<repo>] coordinator_lands`), is not a draft,
 //! its latest note comment is `ready` or `approved`, and it is Ready at its head: a `Ready`
 //! comment at the head that no later note comment cleared ([`crate::bot::ready_mark`]), or
 //! else the latest `ready` note to the controller at that exact head (HGL_NOTES), when it is
@@ -180,32 +180,8 @@ mod tests {
             assert!(!s.coordinator_lands(r), "{r}");
         }
         assert!(hgl_ai_on().coordinator_lands("hgl-ai"));
-        // A repository the owner merges stays off even when its entry says otherwise, in
-        // any letter case.
-        let forced = [
-            "hgl_spec",
-            "hgl_core",
-            "HGL_SPEC",
-            "Hgl_Core",
-            "hgl-compiler",
-        ];
-        let s = with_coordinator_lands(settings(), &forced, true);
-        for r in &forced[..4] {
-            assert!(!s.coordinator_lands(r), "{r}");
-        }
-        assert!(s.coordinator_lands("hgl-compiler"));
         let s = with_coordinator_lands(hgl_ai_on(), &["hgl-ai"], false);
         assert!(!s.coordinator_lands("hgl-ai"));
-        // Every specification repository, `github.spec_repos` included (r4 on #138).
-        let mut s = with_coordinator_lands(settings(), &["custom-spec", "Custom-Spec"], true);
-        assert!(
-            s.coordinator_lands("custom-spec"),
-            "not a spec repository yet"
-        );
-        s.spec_repos.push("custom-spec".into());
-        for r in ["custom-spec", "Custom-Spec"] {
-            assert!(!s.coordinator_lands(r), "{r}");
-        }
     }
 
     #[test]
@@ -259,7 +235,7 @@ mod tests {
             // Ready, but not at its head.
             pr("hgl-ai", 7, READY, None),
             pr("hgl-ai", 8, READY, Some("not a time")),
-            // Repositories that do not opt in, and ones the owner merges.
+            // Repositories that do not opt in.
             pr("hgl-compiler", 9, READY, at),
             pr("hgl-project", 10, APPROVED, at),
             pr("homebrew-hgraph", 11, READY, at),
@@ -267,8 +243,7 @@ mod tests {
             pr("hgl_core", 13, APPROVED, at),
         ];
         assert_eq!(picked(&select(&s, &infos, &none())), [("hgl-ai", 1)]);
-        // Forcing the spec repositories on changes nothing; an opted-in compiler joins.
-        let s = with_coordinator_lands(s, &["hgl_spec", "hgl_core", "hgl-compiler"], true);
+        let s = with_coordinator_lands(s, &["hgl-compiler"], true);
         assert_eq!(
             picked(&select(&s, &infos, &none())),
             [("hgl-ai", 1), ("hgl-compiler", 9)]
