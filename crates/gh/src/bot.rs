@@ -421,23 +421,6 @@ pub fn ready_mark_across(comments: &[Comment], head: &str, gap: Option<&str>) ->
     mark
 }
 
-/// Every Ready body at `head`, in creation order, including ones a later Ready superseded.
-pub fn ready_bodies_at<'a>(comments: &'a [Comment], head: &str) -> Vec<&'a str> {
-    let mut ready: Vec<(&str, &str)> = comments
-        .iter()
-        .filter_map(|c| {
-            let first = c.body.lines().next()?.trim();
-            let declared = declared_head(first)?;
-            (note_line(first) == Some(NoteState::Ready)
-                && declared.len() >= READY_HEAD_MIN
-                && names_head(declared, head))
-            .then_some((c.created_at.as_str(), c.body.as_str()))
-        })
-        .collect();
-    ready.sort_by(|a, b| a.0.cmp(b.0));
-    ready.into_iter().map(|(_, body)| body).collect()
-}
-
 static SIGNED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\[[a-z0-9_.-]+\]\s*\((?:worker\s+([0-9]+)|([a-z0-9][a-z0-9_-]{0,31}))\)")
         .unwrap()

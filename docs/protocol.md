@@ -119,7 +119,7 @@ in numeric order.
   - At shutdown or a lost lease, held and running notes are naked (handed back).
 - **PROTO-9 — Idempotent sends.** Notes normally carry a `Nats-Msg-Id` of
   `<sender>-<created_at>-<sha256(envelope)[0:12]>` over recipient, kind, repo,
-  issue, head, base and body (and `by`, `class`, `branch` and non-normal
+  issue, head, base and body (and `by`, `class`, `branch`, `ready_authors` and non-normal
   `priority` when set),
   so a retried send is
   dropped and no other note is. Coordinator PR alerts use the comparison
@@ -163,7 +163,7 @@ in numeric order.
 | Kind | From → to | Meaning |
 | --- | --- | --- |
 | `assign` | controller or triage → seat | Take this issue. Carries `repo`, `issue`, optional `base` and `class` (`simple`, `standard` or `complex`; PROTO-21). The bridge creates the worktree first (§5). |
-| `ready` | implementor → controller or coordinator | Pull request at `head` passes the author's checks. |
+| `ready` | implementor → controller or coordinator | Pull request at `head` passes the author's checks. From an implementor tree, `ready_authors` stamps the tree's task and `task.json` families read at send time. |
 | `blocked` | any → controller | Cannot proceed; states the question or dependency. |
 | `question` / `answer` | any ↔ any | Clarification; no GitHub comment unless it settles something. |
 | `review` | controller or coordinator → reviewer | Review `repo#issue` at `head`. The bridge creates a review worktree. |
@@ -445,7 +445,8 @@ standing Ready while it is retained.
 | Key | Writer | Content |
 | --- | --- | --- |
 | `main` | controller | `updated <UTC>`, then `<repo> main <sha>` lines and the wrapper's pins. Rewritten after each merge. |
-| `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). Each family in a PR's Ready history at that head has `# author REPO NUMBER SEAT RUNTIME FAMILY MODEL`, with the latest identity for the family; `# task REPO NUMBER ISSUE` records the registered task at Ready. The coordinator retains both across comment windows. The gate adds every recorded family to those of the recorded task's trees, retaining them if the tree moves to another PR. At most every 5 min; stale after 15 min. |
+| `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). At most every 5 min; stale after 15 min. |
+| `authors.<repo>.<pr>` | coordinator under its routing lock | Append-only per-PR authorship: sorted `task ISSUE` and `family FAMILY` lines (optionally first-writer seat and model after the family). CAS union only; no head, narrowing, replacement or deletion. |
 | `coord.routing` | coordinator service | Note cursor, pending review route and controller digest. The coordinator saves progress under `lock.coord.routing`. |
 | `landed.log` | controller | `<UTC> <repo> #<pr> <merge sha>` per merge, followed by a tab and the review record JSON. Readers also accept older four-field rows. |
 | `hold` | coordinator, controller | Present while the GitHub API allowance is spent; value is the reset time. Defer every call that can wait. |
@@ -463,6 +464,12 @@ standing Ready while it is retained.
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and GitHub read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |
 | `verdict.<repo>.<pr>.<name>.<pair>` (also in `HGL_VERDICTS` during migration) | builder service (`builder` hub user only) | `<head> <main> pass\|fail\|not-run\|running <build id> <builder> r<recipe rev> [until=<UTC>\|tree=<40 hex>] [reason]`: a gate build of `head` merged onto the `main` commit, on the platform `name` names, under recipe revision `rev`; `<pair>` is 24 hex digits of SHA-256 over `<head> <main> r<rev>` (docs/build.md BUILD-15). `pass` and `fail` are final in their key; `until` bounds `running`. On `pass` and `fail`, optional `tree` identifies the prepared checkout’s root tree. The gate reads only the key of the pull request's head, the current `main` and the current recipe. Purged by a builder once GitHub reports the pull request merged or closed; swept 15 days after the hub wrote it. |
+
+The coordinator records a stamped Ready before advancing its routing cursor. Each open-PR
+round also unions trees named by ledger tasks, the tree currently on the PR branch, and every
+trusted Ready comment in either comment window. The gate reads ledger families plus live
+implementor trees of ledger tasks, `closes`, and the current PR branch. Malformed ledgers
+block; neither merge nor close deletes them.
 
 Builders write verdicts to both buckets until cutover. Gate readers prefer a final `HGL_VERDICTS` verdict, then a final legacy verdict; otherwise they use the newest matching non-final copy by the hub's write time. Only builder users may write either copy.
 

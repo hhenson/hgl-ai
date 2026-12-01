@@ -1,0 +1,273 @@
+use super::*;
+use crate::table::PrInfo;
+use hgl_ai_proto::{Family, ReadyAuthors, TaskKey};
+
+fn comment(id: u64, body: &str) -> serde_json::Value {
+    serde_json::json!({
+        "databaseId": id,
+        "author": {"login": "octo"},
+        "body": body,
+        "createdAt": format!("2026-01-05T09:{id:02}:00Z"),
+        "updatedAt": format!("2026-01-05T09:{id:02}:00Z"),
+    })
+}
+
+fn info(number: u64, head: &str, branch: &str, comments: &[serde_json::Value]) -> PrInfo {
+    let s = settings();
+    let pr = serde_json::json!({
+        "number": number,
+        "headRefOid": head,
+        "headRefName": branch,
+        "baseRefName": "main",
+        "isDraft": false,
+        "labels": {"nodes": [], "pageInfo": {"hasNextPage": false}},
+        "reviewThreads": {"nodes": []},
+        "early": {"totalCount": comments.len(), "nodes": comments},
+        "late": {"nodes": comments},
+        "reviews": {"nodes": []},
+        "commits": {"nodes": []},
+    });
+    let batch = serde_json::json!({"data": {
+        "rateLimit": {"cost": 1, "remaining": 1000, "resetAt": "2100-01-01T00:00:00Z"},
+        "r0": {"pullRequests": {"nodes": [pr]}},
+    }});
+    crate::table::parse_batch(
+        &batch,
+        &["alpha".into()],
+        &s.review_bot,
+        &s.note_authors,
+        &s.owner,
+        "20260105T120000Z",
+    )
+    .unwrap()
+    .0
+    .remove(0)
+}
+
+fn stamped_ready(head: &str) -> Note {
+    let mut note = Note::new(
+        Seat::new("w1").unwrap(),
+        Seat::new("coord").unwrap(),
+        Kind::Ready,
+        "[codex] Ready",
+    );
+    note.repo = Some("alpha".into());
+    note.issue = 7;
+    note.head = Some(head.into());
+    note.ready_authors = Some(ReadyAuthors {
+        task: TaskKey {
+            repo: "alpha".into(),
+            issue: 980,
+        },
+        families: vec![Family::Gpt],
+    });
+    note
+}
+
+async fn gate(b: &Bus) -> crate::gate::Outcome {
+    let s = settings();
+    let gh = entry_reads_gh(1, |g| g);
+    let pr = crate::gate::fetch_pr(&gh, &s, "alpha", 7).await.unwrap();
+    crate::gate::evaluate(
+        &gh,
+        &s,
+        Some(b),
+        "alpha",
+        7,
+        HEAD,
+        pr,
+        &Default::default(),
+        false,
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+fn assert_claude_blocked(outcome: &crate::gate::Outcome) {
+    assert_eq!(
+        outcome.kind(),
+        crate::gate::Kind::Blocked,
+        "{}",
+        outcome.line
+    );
+    assert!(
+        outcome.line.contains("another family must review"),
+        "{}",
+        outcome.line
+    );
+}
+
+#[tokio::test]
+async fn coordinator_preserves_authorship_through_moves_removal_and_new_heads() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    authored_and_reviewed(&b).await;
+    let mut tree = b.trees().await.unwrap().pop().unwrap();
+    tree.families = vec![Family::Gpt, Family::Claude];
+    b.tree_put(&tree).await.unwrap();
+    let gpt = "[codex] Ready: alpha#7 at 1f461fa7\nAuthor w1, family gpt, model gpt-6.2-astra.";
+    let original = info(7, HEAD, "codex/980-format-patterns", &[comment(1, gpt)]);
+    crate::routing::round(&FakeGh::default(), &settings(), &b, &[original.clone()])
+        .await
+        .unwrap();
+    let key = crate::authors::key("alpha", 7);
+    let first = b.state_get(&key).await.unwrap().unwrap();
+    assert_eq!(first.value, "family claude\nfamily gpt\ntask 980\n");
+
+    b.send(&stamped_ready(HEAD)).await.unwrap();
+    tree.branch = Some("codex/980-sibling".into());
+    b.tree_put(&tree).await.unwrap();
+    let sibling = info(8, &"8".repeat(40), "codex/980-sibling", &[]);
+    crate::routing::round(
+        &FakeGh::default(),
+        &settings(),
+        &b,
+        &[original.clone(), sibling],
+    )
+    .await
+    .unwrap();
+    assert_claude_blocked(&gate(&b).await);
+    assert_eq!(
+        b.state_get(&crate::authors::key("alpha", 8))
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        first.value
+    );
+
+    b.tree_del(&tree.key()).await.unwrap();
+    assert_claude_blocked(&gate(&b).await);
+    let moved = b.state_get(&key).await.unwrap().unwrap();
+    assert_eq!(moved.value, first.value);
+
+    let new_head = "3".repeat(40);
+    let new_info = info(7, &new_head, "codex/980-format-patterns", &[]);
+    b.send(&stamped_ready(&new_head)).await.unwrap();
+    crate::routing::round(&FakeGh::default(), &settings(), &b, &[new_info])
+        .await
+        .unwrap();
+    let after = b.state_get(&key).await.unwrap().unwrap();
+    assert_eq!((after.value, after.revision), (first.value, first.revision));
+}
+
+#[tokio::test]
+async fn record_retries_racing_writers_and_never_rewrites_an_unchanged_ledger() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let (one, two) = tokio::join!(
+        crate::authors::record(&b, "alpha", 7, [980], [Family::Gpt]),
+        crate::authors::record(&b, "alpha", 7, [981], [Family::Claude]),
+    );
+    one.unwrap();
+    two.unwrap();
+    let key = crate::authors::key("alpha", 7);
+    let before = b.state_get(&key).await.unwrap().unwrap();
+    assert_eq!(
+        before.value,
+        "family claude\nfamily gpt\ntask 980\ntask 981\n"
+    );
+    crate::authors::record(&b, "alpha", 7, [980, 981], [Family::Gpt, Family::Claude])
+        .await
+        .unwrap();
+    let after = b.state_get(&key).await.unwrap().unwrap();
+    assert_eq!(after.revision, before.revision);
+}
+
+#[tokio::test]
+async fn restart_after_record_replays_ready_without_growing_the_ledger() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    authored_and_reviewed(&b).await;
+    let mut tree = b.trees().await.unwrap().pop().unwrap();
+    tree.families = vec![Family::Gpt, Family::Claude];
+    b.tree_put(&tree).await.unwrap();
+    let original = info(7, HEAD, "codex/980-format-patterns", &[]);
+    b.send(&stamped_ready(HEAD)).await.unwrap();
+    b.state_put("test.fault.ready-authors", "stop")
+        .await
+        .unwrap();
+    assert!(
+        crate::routing::round(&FakeGh::default(), &settings(), &b, &[original.clone()])
+            .await
+            .is_err()
+    );
+    let key = crate::authors::key("alpha", 7);
+    let before = b.state_get(&key).await.unwrap().unwrap();
+    b.state_del("test.fault.ready-authors").await.unwrap();
+
+    let restarted = bus(&h).await;
+    crate::routing::round(&FakeGh::default(), &settings(), &restarted, &[original])
+        .await
+        .unwrap();
+    let after = restarted.state_get(&key).await.unwrap().unwrap();
+    assert_eq!(
+        (after.value, after.revision),
+        (before.value, before.revision)
+    );
+}
+
+#[tokio::test]
+async fn malformed_ledgers_block_reads_and_writes() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let key = crate::authors::key("alpha", 7);
+    b.state_put(&key, "not a ledger\n").await.unwrap();
+    assert!(crate::authors::read(&b, "alpha", 7).await.is_err());
+    assert!(
+        crate::authors::record(&b, "alpha", 7, [980], [Family::Gpt])
+            .await
+            .is_err()
+    );
+    assert!(
+        crate::authors::authors(&b, "alpha", 7, "branch", None)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        b.state_get(&key).await.unwrap().unwrap().value,
+        "not a ledger\n"
+    );
+}
+
+#[tokio::test]
+async fn ready_566_comment_alone_records_family_and_lets_the_gate_judge() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let body = fixture("ready-566.txt");
+    let original = info(7, HEAD, "unregistered", &[comment(1, &body)]);
+    crate::routing::round(&FakeGh::default(), &settings(), &b, &[original])
+        .await
+        .unwrap();
+    assert_eq!(
+        b.state_get(&crate::authors::key("alpha", 7))
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        "family claude\n"
+    );
+
+    let s = settings();
+    let mut receipt = crate::state::parse_receipt(&fixture("receipt.json")).unwrap();
+    receipt.family = Family::Gemini;
+    let mut note = Note::new(
+        receipt.reviewer.clone(),
+        s.controller.clone(),
+        Kind::Receipt,
+        serde_json::to_string(&receipt).unwrap(),
+    );
+    note.repo = Some("alpha".into());
+    note.issue = 7;
+    note.head = Some(HEAD.into());
+    b.send(&note).await.unwrap();
+    let outcome = gate(&b).await;
+    assert_eq!(
+        outcome.kind(),
+        crate::gate::Kind::WouldMerge,
+        "{}",
+        outcome.line
+    );
+}

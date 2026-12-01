@@ -126,12 +126,7 @@ async fn publish(
         None => (Vec::new(), 0),
     };
     let queue = alerts::stage(b, s, pending, &table::alerts(&prev, infos), revision).await?;
-    let mut current = t.clone();
-    current.carry_ready_history(&prev);
-    if infos.iter().any(|info| info.ready_at.is_some()) {
-        current.record_ready_tasks(infos, &b.trees().await?);
-    }
-    let mut rendered = current.render();
+    let mut rendered = t.render();
     for repo in s.repos.iter().filter(|repo| s.train_allowed(repo)) {
         let order = match crate::train::preferred_order(b, repo).await {
             Ok(order) => order,
@@ -414,13 +409,6 @@ where
             tokio::time::sleep(until.min(o.interval).max(Duration::from_secs(30))).await;
             continue;
         }
-        let drained = if let Some(b) = bus
-            && s.review_pools.is_empty()
-        {
-            routing::round_with(gh, s, b, &[], judgement).await
-        } else {
-            Ok(())
-        };
         let read = async {
             let batch = read_batch(gh, s).await?;
             let (infos, rate, missing) = parse_batch(s, &batch)?;
@@ -524,7 +512,6 @@ where
                     }
                 }
                 if let Some(b) = bus
-                    && !s.review_pools.is_empty()
                     && !hold
                         .as_deref()
                         .is_some_and(|h| table::hold_active(h, Utc::now()))
@@ -561,12 +548,6 @@ where
             Err(e @ Error::Auth(_)) => return Err(e),
             Err(e) if o.once => return Err(e),
             Err(e) => tracing::warn!("round failed: {e}"),
-        }
-        if let Err(e) = drained {
-            if o.once {
-                return Err(e);
-            }
-            tracing::warn!("draining review notes: {e}");
         }
         if backlog::due(last_backlog, Instant::now(), BACKLOG_EVERY) {
             if let Some(h) = hold

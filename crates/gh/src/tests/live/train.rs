@@ -4520,6 +4520,7 @@ async fn author_merge_keeps_position_only_after_new_ready() {
         branch: "car".into(),
         base: "main".into(),
         note: Some(NoteState::Ready),
+        ready_families: Vec::new(),
         ready_at: None,
         ready_cleared: None,
         url: String::new(),

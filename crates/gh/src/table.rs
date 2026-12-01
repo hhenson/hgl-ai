@@ -6,30 +6,24 @@
 //! # cost <n> remaining <n> resetAt <ISO>
 //! REPO<TAB>NUMBER<TAB>HEAD<TAB>draft|open<TAB>BOT<TAB>UNRESOLVED<TAB>CHECKS<TAB>UPDATED
 //! # pr<TAB>REPO<TAB>NUMBER<TAB>PASSED<TAB>TOTAL
-//! # author<TAB>REPO<TAB>NUMBER<TAB>SEAT<TAB>RUNTIME<TAB>FAMILY<TAB>MODEL
-//! # task<TAB>REPO<TAB>NUMBER<TAB>ISSUE
 //! ```
 //!
 //! UPDATED is the UTC time of the reading, in the compact form of a note's `created_at`.
 //! The `# pr` line after a row gives its checks passed and in all, for the console's page;
 //! a row without a rollup has none. A reader of the rows alone skips it, and a reader of it
-//! skips fields after TOTAL. Each `# author` line records one family from the PR's Ready
-//! history at that head, with the latest identity for the family. `# task` records the
-//! registered task at Ready. The coordinator carries both across comment windows; the gate
-//! unions the families with those of the recorded task's trees.
+//! skips fields after TOTAL.
 //! Also here: `hold` from the GraphQL allowance, and the alerts a round raises.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
-use hgl_ai_proto::{Family, Runtime, Seat, TreeRecord};
+use hgl_ai_proto::{Family, Runtime, Seat};
 use regex::Regex;
 use serde_json::Value;
 
 use crate::bot::{
-    BotState, BotView, Comment, NoteState, Review, by_note_authors, note_state, ready_bodies_at,
-    ready_mark_across,
+    BotState, BotView, Comment, NoteState, Review, by_note_authors, note_state, ready_mark_across,
 };
 use crate::{Error, Result, short};
 
@@ -91,30 +85,11 @@ pub struct Row {
 pub struct PrDetail {
     /// Check runs and status contexts passed (success, neutral, skipped) and in all.
     pub counts: Option<(u64, u64)>,
-    /// Every family stated by a Ready at this head, with the latest identity for each.
-    pub authors: Vec<PrAuthor>,
-    /// The registered task at Ready, retained if its tree later moves to another PR.
-    pub task: Option<u64>,
 }
 
-impl PrDetail {
-    fn record_author(&mut self, author: PrAuthor) {
-        if let Some(previous) = self
-            .authors
-            .iter_mut()
-            .find(|previous| previous.family == author.family)
-        {
-            *previous = author;
-        } else {
-            self.authors.push(author);
-        }
-        self.authors.sort_by_key(|author| author.family);
-    }
-}
-
-/// The latest author identity a pull request records for one Ready family.
+/// The author identity a Ready note states for one pull request.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PrAuthor {
+pub(crate) struct PrAuthor {
     pub seat: Seat,
     pub runtime: Runtime,
     pub family: Family,
@@ -173,21 +148,6 @@ impl PrAuthor {
             model,
         })
     }
-
-    fn parse(fields: &[&str]) -> Option<Self> {
-        let [seat, runtime, family, model] = fields else {
-            return None;
-        };
-        let seat = Seat::new(*seat).ok()?;
-        let runtime = runtime.parse().ok()?;
-        let family = family.parse().ok()?;
-        valid_model(model).then_some(Self {
-            seat,
-            runtime,
-            family,
-            model: (*model).to_string(),
-        })
-    }
 }
 
 /// GraphQL's own `rateLimit` (the REST figure for GraphQL is not reliable).
@@ -234,61 +194,8 @@ impl Table {
             if let Some((p, n)) = r.detail.counts {
                 s.push_str(&format!("# pr\t{}\t{}\t{p}\t{n}\n", r.repo, r.number));
             }
-            for a in &r.detail.authors {
-                s.push_str(&format!(
-                    "# author\t{}\t{}\t{}\t{}\t{}\t{}\n",
-                    r.repo, r.number, a.seat, a.runtime, a.family, a.model
-                ));
-            }
-            if let Some(task) = r.detail.task {
-                s.push_str(&format!("# task\t{}\t{}\t{task}\n", r.repo, r.number));
-            }
         }
         s
-    }
-
-    /// Record the registered task for each standing Ready at the snapshot head.
-    pub(crate) fn record_ready_tasks(&mut self, infos: &[PrInfo], trees: &[TreeRecord]) {
-        for info in infos {
-            if info.ready_at.is_none() {
-                continue;
-            }
-            let Some(task) = crate::state::registered_pr_task(
-                trees,
-                &info.row.repo,
-                &info.branch,
-                info.row.number,
-            ) else {
-                continue;
-            };
-            if let Some(row) = self.rows.iter_mut().find(|row| {
-                row.repo == info.row.repo
-                    && row.number == info.row.number
-                    && row.head == info.row.head
-            }) {
-                row.detail.task = Some(task);
-            }
-        }
-    }
-
-    /// Keep prior Ready history when the current comment windows omit it. A new head starts
-    /// a new history; newly read records replace only their own family or task identity.
-    pub(crate) fn carry_ready_history(&mut self, previous: &[Row]) {
-        for row in &mut self.rows {
-            let Some(before) = previous.iter().find(|before| {
-                before.repo == row.repo
-                    && before.number == row.number
-                    && before.head.eq_ignore_ascii_case(&row.head)
-            }) else {
-                continue;
-            };
-            let current = std::mem::take(&mut row.detail.authors);
-            row.detail.authors.clone_from(&before.detail.authors);
-            row.detail.task = row.detail.task.or(before.detail.task);
-            for author in current {
-                row.detail.record_author(author);
-            }
-        }
     }
 
     /// Parse a table written earlier; lines that do not parse are skipped.
@@ -303,30 +210,7 @@ impl Table {
                     });
                 continue;
             }
-            if let Some(rest) = line.strip_prefix("# task\t") {
-                if let [repo, num, task, ..] = rest.split('\t').collect::<Vec<_>>()[..]
-                    && let Ok(task) = task.parse()
-                    && let Some(r) = t
-                        .rows
-                        .iter_mut()
-                        .rev()
-                        .find(|r| r.repo == repo && num.parse() == Ok(r.number))
-                {
-                    r.detail.task = Some(task);
-                }
-            } else if let Some(rest) = line.strip_prefix("# author\t") {
-                let fields = rest.split('\t').collect::<Vec<_>>();
-                if fields.len() == 6
-                    && let Some(author) = PrAuthor::parse(&fields[2..])
-                    && let Some(r) = t
-                        .rows
-                        .iter_mut()
-                        .rev()
-                        .find(|r| r.repo == fields[0] && fields[1].parse() == Ok(r.number))
-                {
-                    r.detail.record_author(author);
-                }
-            } else if let Some(rest) = line.strip_prefix("# pr\t") {
+            if let Some(rest) = line.strip_prefix("# pr\t") {
                 if let [repo, num, p, n, ..] = rest.split('\t').collect::<Vec<_>>()[..]
                     && let (Ok(p), Ok(n)) = (p.trim().parse(), n.trim().parse())
                     && let Some(r) = t
@@ -390,6 +274,8 @@ pub struct PrInfo {
     pub branch: String,
     pub base: String,
     pub note: Option<NoteState>,
+    /// Families from every trusted Ready in either comment window, at any head.
+    pub ready_families: Vec<Family>,
     /// `created_at` of the `Ready` comment at this head that still stands
     /// ([`crate::bot::ready_mark`]): its place in Ready order (WORK-6).
     pub ready_at: Option<String>,
@@ -581,16 +467,19 @@ fn pr_info(
         .filter(|c| c.get("oid").and_then(Value::as_str) == Some(head.as_str()))
         .and_then(|c| c.get("statusCheckRollup"));
     let state = rollup.and_then(|r| r.get("state")).and_then(Value::as_str);
-    let mut detail = PrDetail {
-        counts: rollup.and_then(check_counts),
-        authors: Vec::new(),
-        task: None,
-    };
-    for body in ready_bodies_at(&notes, &head) {
-        if let Some(author) = PrAuthor::from_ready(body) {
-            detail.record_author(author);
-        }
-    }
+    let mut ready_families: Vec<Family> = comments
+        .iter()
+        .filter(|comment| crate::bot::is_note_author(&comment.author, note_authors))
+        .filter_map(|comment| {
+            let first = comment.body.lines().next()?.trim();
+            let (state, head) = crate::bot::note_header(first)?;
+            (state == NoteState::Ready && head.is_some())
+                .then(|| PrAuthor::from_ready(&comment.body))?
+                .map(|author| author.family)
+        })
+        .collect();
+    ready_families.sort();
+    ready_families.dedup();
     Some(PrInfo {
         risk_high: p
             .pointer("/labels/pageInfo/hasNextPage")
@@ -618,7 +507,9 @@ fn pr_info(
             checks: Checks::from_rollup(state),
             updated: read.to_string(),
             head: head.clone(),
-            detail,
+            detail: PrDetail {
+                counts: rollup.and_then(check_counts),
+            },
         },
         branch: p
             .get("headRefName")
@@ -631,6 +522,7 @@ fn pr_info(
             .unwrap_or_default()
             .into(),
         note: note_state(&notes),
+        ready_families,
         ready_at: mark.at,
         ready_cleared: mark.cleared,
         url: p
@@ -1067,86 +959,22 @@ mod tests {
     }
 
     #[test]
-    fn ready_history_records_every_family() {
-        let ready = "[kimi] Ready: alpha#11 at 11111111\nAuthor w14, family kimi, model kimi-code/k3.1-pro.\nunit tests passed";
-        let info = alpha11_with(&[("octo", ready, "2026-01-05T10:00:00Z")]);
-        let author = PrAuthor {
-            seat: Seat::new("w14").unwrap(),
-            runtime: Runtime::Kimi,
-            family: Family::Kimi,
-            model: "kimi-code/k3.1-pro".into(),
-        };
-        assert_eq!(info.row.detail.authors, std::slice::from_ref(&author));
-        let table = Table {
-            rows: vec![info.row],
-            ..Table::default()
-        };
-        assert_eq!(Table::parse(&table.render()), table);
+    fn ready_families_use_both_comment_windows_at_any_head() {
+        let ready = "[kimi] Ready: alpha#11 at 11111111\nAuthor w14, family kimi, model kimi-code/k3.1-pro.";
+        assert_eq!(
+            alpha11_with(&[("octo", ready, "2026-01-05T10:00:00Z")]).ready_families,
+            [Family::Kimi]
+        );
 
-        let approved = alpha11_with(&[
-            ("octo", ready, "2026-01-05T10:00:00Z"),
-            ("octo", "[claude] Approved.", "2026-01-05T11:00:00Z"),
-        ]);
-        assert_eq!(approved.row.detail.authors, std::slice::from_ref(&author));
-        let sent_back = alpha11_with(&[
-            ("octo", ready, "2026-01-05T10:00:00Z"),
-            ("octo", "[claude] Sent back: fix it", "2026-01-05T11:00:00Z"),
-        ]);
-        assert_eq!(sent_back.row.detail.authors, [author]);
-
+        let claude =
+            "[claude] Ready: alpha#11 at 22222222\nModel: claude family, claude-opus-5-5 (w10).";
         let gpt =
-            "[codex] Ready: alpha#11 at 11111111\nAuthor w4, family gpt, model gpt-6.1-terra.";
-        let claude = "[claude] Ready: alpha#11 at 11111111\nAuthor w10, family claude, model claude-opus-5-5.";
-        let latest_gpt =
-            "[codex] Ready: alpha#11 at 11111111\nAuthor w5, family gpt, model gpt-6.2-astra.";
-        let history = alpha11_with(&[
-            ("octo", gpt, "2026-01-05T11:00:00Z"),
-            ("octo", claude, "2026-01-05T12:00:00Z"),
-            ("octo", latest_gpt, "2026-01-05T13:00:00Z"),
-        ]);
-        assert_eq!(history.row.detail.authors.len(), 2);
-        assert_eq!(history.row.detail.authors[0].family, Family::Claude);
-        assert_eq!(history.row.detail.authors[1].seat.as_str(), "w5");
-        assert_eq!(history.row.detail.authors[1].model, "gpt-6.2-astra");
-        let mut table = Table {
-            rows: vec![history.row.clone()],
-            ..Table::default()
-        };
-        let tree = TreeRecord {
-            host: "h".into(),
-            seat: Seat::new("w4").unwrap(),
-            task: hgl_ai_proto::TaskKey {
-                repo: "alpha".into(),
-                issue: 980,
-            },
-            review: false,
-            path: "p".into(),
-            branch: Some(history.branch.clone()),
-            created_at: "x".into(),
-            size_bytes: 0,
-            families: vec![Family::Gpt, Family::Claude],
-            class: None,
-            class_seq: None,
-            seq: None,
-            handoff_seq: None,
-        };
-        table.record_ready_tasks(std::slice::from_ref(&history), &[tree]);
-        assert_eq!(table.rows[0].detail.task, Some(980));
-        assert_eq!(Table::parse(&table.render()), table);
-
-        let mut current = Table {
-            rows: vec![alpha11_with(&[("octo", latest_gpt, "2026-01-05T13:00:00Z")]).row],
-            ..Table::default()
-        };
-        current.carry_ready_history(&table.rows);
-        assert_eq!(current.rows[0].detail.authors, history.row.detail.authors);
-        assert_eq!(current.rows[0].detail.task, Some(980));
-        current.rows[0].head = "3".repeat(40);
-        current.rows[0].detail.authors.clear();
-        current.rows[0].detail.task = None;
-        current.carry_ready_history(&table.rows);
-        assert!(current.rows[0].detail.authors.is_empty());
-        assert_eq!(current.rows[0].detail.task, None);
+            "[codex] Ready: alpha#11 at 11111111\nAuthor w4, family gpt, model gpt-6.2-astra.";
+        let info = alpha11_shaped(Some(99), &[("octo", gpt, "2026-01-05T13:00:00Z")], |pr| {
+            pr["early"]["nodes"][0]["body"] = claude.into()
+        });
+        assert_eq!(info.ready_families, [Family::Claude, Family::Gpt]);
+        assert_eq!(info.ready_at.as_deref(), Some("2026-01-05T13:00:00Z"));
     }
 
     #[test]

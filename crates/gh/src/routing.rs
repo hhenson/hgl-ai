@@ -1151,7 +1151,13 @@ pub(crate) async fn round_with<G: Gh>(
         Err(Error::Locked(_)) => return Ok(()),
         Err(e) => return Err(e),
     };
-    let result = run(gh, settings, bus, infos, &lease, judgement).await;
+    let result = async {
+        lease.confirm("recording PR authorship").await?;
+        let trees = bus.trees().await?;
+        crate::authors::record_round(bus, infos, &trees).await?;
+        run(gh, settings, bus, infos, &lease, judgement).await
+    }
+    .await;
     let result = if result.as_ref().is_err_and(stop_round) {
         result
     } else {
@@ -1284,6 +1290,12 @@ async fn run<G: Gh>(
         Some(Facts::load(bus, settings, infos).await?)
     };
     for item in notes {
+        lease.confirm("recording Ready authorship").await?;
+        crate::authors::record_ready(bus, infos, &item.note).await?;
+        #[cfg(test)]
+        if bus.state_get("test.fault.ready-authors").await?.is_some() {
+            return Err(invalid("stopped after recording Ready authorship"));
+        }
         let action = if !item.note.sender.is_reserved()
             && let Err(error) = state::check_receipt_format(&settings.owner, &item.note)
         {
