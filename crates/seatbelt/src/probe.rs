@@ -99,7 +99,42 @@ pub fn run(role: Role, console_uid: u32) -> io::Result<()> {
     if !output.status.success() {
         return Err(io::Error::other("Seatbelt observer did not finish"));
     }
+    if role == Role::BuilderStep {
+        node_canary(&mut launch, &home, work.path())?;
+    }
     Ok(())
+}
+
+/// A builder step's stdout and stderr are a log file outside its grants. Run
+/// `node --version` the same way when node is on PATH: node aborts at startup
+/// when the profile hides that file's metadata (hgl-ai#583).
+fn node_canary(launch: &mut Launch, home: &Path, work: &Path) -> io::Result<()> {
+    let node = match launch.grant_program(Path::new("node")) {
+        Ok(node) => node,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let log = tempfile::NamedTempFile::new_in(home)?;
+    launch.stdio_file(log.path())?;
+    let status = launch
+        .command(node)?
+        .arg("--version")
+        .current_dir(work)
+        .stdin(Stdio::null())
+        .stdout(log.reopen()?)
+        .stderr(log.reopen()?)
+        .status()?;
+    let mut head = [0u8; 2];
+    let read = io::Read::read(&mut log.reopen()?, &mut head)?;
+    canary_verdict(status.success(), &head[..read])
+}
+
+pub(crate) fn canary_verdict(success: bool, head: &[u8]) -> io::Result<()> {
+    if success && head.first() == Some(&b'v') {
+        Ok(())
+    } else {
+        Err(io::Error::other("Seatbelt probe failed: node"))
+    }
 }
 
 #[cfg(target_os = "macos")]

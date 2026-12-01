@@ -454,6 +454,28 @@ impl Launch {
         Ok(path)
     }
 
+    /// A file the supervisor opened as the child's stdout or stderr. node fstat()s
+    /// fds 0-2 at startup and aborts when that fails with EPERM (hgl-ai#583). Grant
+    /// its metadata only: the child writes through the inherited descriptor and
+    /// cannot open the file. The file need not exist yet.
+    pub fn stdio_file(&mut self, path: &Path) -> io::Result<()> {
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("stdio file has no name"))?;
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .canonicalize()?;
+        let key = format!("STDIO{}", self.params.len());
+        self.params
+            .push((key.clone(), dir.join(name).into_os_string()));
+        self.profile.push_str(&format!(
+            "(allow file-read-metadata (literal (param \"{key}\")))\n"
+        ));
+        Ok(())
+    }
+
     /// Read-only installed tools; do not grant the account's Cargo home (tokens).
     pub fn toolchain(&mut self, home: &Path) -> io::Result<()> {
         self.grant(&std::env::current_exe()?, false)?;
@@ -620,6 +642,41 @@ mod tests {
         );
         run.final_rules.clear();
         assert!(run.with_launcher(&canary, OsStr::new("cli")).is_err());
+    }
+
+    #[test]
+    fn builder_step_log_outside_the_grants_exposes_only_its_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let alias = tmp.path().join("logs alias");
+        fs::create_dir(tmp.path().join("logs")).unwrap();
+        symlink(tmp.path().join("logs"), &alias).unwrap();
+        fs::create_dir(tmp.path().join("work")).unwrap();
+        let run = &mut fixture(&tmp.path().join("work"), Role::BuilderStep, Mode::MultiUser);
+        run.stdio_file(&alias.join("web.log")).unwrap();
+        let real = tmp.path().canonicalize().unwrap().join("logs/web.log");
+        let (key, _) = run
+            .params
+            .iter()
+            .find(|(k, v)| k.starts_with("STDIO") && *v == real.as_os_str())
+            .expect("the log's real path is a parameter");
+        let key = key.as_str();
+        let rules: Vec<_> = run.profile.lines().filter(|l| l.contains(key)).collect();
+        assert_eq!(
+            rules,
+            [format!(
+                "(allow file-read-metadata (literal (param \"{key}\")))"
+            )]
+        );
+        assert!(run.stdio_file(Path::new("/")).is_err());
+        assert!(run.stdio_file(&tmp.path().join("absent/web.log")).is_err());
+    }
+
+    #[test]
+    fn node_canary_needs_a_clean_exit_and_a_version() {
+        assert!(probe::canary_verdict(true, b"v2").is_ok());
+        assert!(probe::canary_verdict(false, b"v2").is_err());
+        assert!(probe::canary_verdict(true, b"").is_err());
+        assert!(probe::canary_verdict(true, b"\n-").is_err());
     }
 
     #[test]

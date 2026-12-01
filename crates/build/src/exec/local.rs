@@ -77,6 +77,8 @@ impl Local {
             run.grant(path, write).map(drop)
         })?;
         run.toolchain(&home)?;
+        // run_capped gives the step this log as stdout and stderr.
+        run.stdio_file(log)?;
         run.set_env("CARGO_HOME", cache.join("cargo"));
         run.set_env("npm_config_cache", cache.join("npm"));
         // Recipe variables reach only env inside the sandbox, never the launcher
