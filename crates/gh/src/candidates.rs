@@ -148,6 +148,7 @@ mod tests {
             branch: format!("codex/q{number}-x"),
             base: "main".into(),
             note,
+            ready_families: Vec::new(),
             ready_at: ready_at.map(String::from),
             ready_cleared: None,
             carried_ready_at: None,

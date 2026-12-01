@@ -4,8 +4,8 @@
 use std::sync::LazyLock;
 
 use hgl_ai_proto::{
-    BatchReviewReceipt, Family, HostRecord, Kind, Note, ReviewReceipt, Role, Seat, TreeRecord,
-    check_head,
+    BatchReviewReceipt, Family, HostRecord, Kind, Note, ReceiptKind, ReviewReceipt, Role, Seat,
+    TreeRecord, Verdict, check_head,
 };
 use regex::Regex;
 
@@ -192,6 +192,26 @@ pub fn author_families(trees: &[TreeRecord], repo: &str, issue: u64) -> Vec<Fami
     out
 }
 
+/// Match a signer's author tree by registered task, PR, or head branch.
+pub(crate) fn is_tree_author(
+    trees: &[TreeRecord],
+    seat: &Seat,
+    repo: &str,
+    pr: u64,
+    branch: &str,
+    task: Option<u64>,
+) -> bool {
+    let task = task.or_else(|| registered_pr_task(trees, repo, branch, pr));
+    trees.iter().any(|tree| {
+        !tree.review
+            && &tree.seat == seat
+            && tree.task.repo == repo
+            && (tree.task.issue == pr
+                || Some(tree.task.issue) == task
+                || tree.branch.as_deref() == Some(branch))
+    })
+}
+
 /// The review receipt (PROTO-19) a `receipt` note's body carries: the body as JSON, or the
 /// JSON object inside it (a fenced block, a line of text around it). `None` for a body that
 /// holds none (a desk receipt, PROTO-18).
@@ -274,7 +294,7 @@ pub fn routed_batch_receipt(owner: &str, note: &Note, draft_pr: u64) -> Option<B
 
 /// A review receipt whose payload agrees with the routed note's envelope.
 pub fn routed_receipt(owner: &str, note: &Note) -> Option<ReviewReceipt> {
-    bound_receipt(owner, note, false)
+    bound_receipt(owner, note, false).filter(|r| r.kind == ReceiptKind::Review)
 }
 
 pub(crate) fn bound_receipt(
@@ -289,6 +309,11 @@ pub(crate) fn bound_receipt(
     receipt.repo = receipt_repo(owner, &receipt.repo).ok()?.to_owned();
     // Direct controller receipts may leave the PR and repo in their body.
     (receipt.reviewer == note.sender
+        && (receipt.kind == ReceiptKind::Review
+            || (!receipt.reviewer.is_reserved()
+                && note.repo.is_some()
+                && note.issue == receipt.pr
+                && receipt.verdict == Verdict::Clean))
         && note.repo.as_deref().map_or(task_optional, |repo| {
             receipt_repo(owner, repo).is_ok_and(|r| r == receipt.repo)
         })
@@ -297,6 +322,10 @@ pub(crate) fn bound_receipt(
         && Some(receipt.head.as_str()) == note.head.as_deref()
         && check_head(&receipt.head).is_ok()
         && check_head(&receipt.main).is_ok()
+        && receipt
+            .review_base
+            .as_deref()
+            .is_none_or(|base| check_head(base).is_ok())
         && !receipt.model.trim().is_empty())
     .then_some(receipt)
 }
@@ -309,18 +338,32 @@ pub(crate) fn reviewer_family_matches(
     reviewer_identity_matches(hosts, &receipt.reviewer, receipt.family)
 }
 
+/// Sign-off requires an advertised architect seat with a matching family.
+pub(crate) fn architect_family_matches(hosts: &[HostRecord], receipt: &ReviewReceipt) -> bool {
+    seat_identity_matches(hosts, &receipt.reviewer, receipt.family, Role::Architect) == Some(true)
+}
+
 pub(crate) fn reviewer_identity_matches(
     hosts: &[HostRecord],
     reviewer: &Seat,
     family: Family,
 ) -> Option<bool> {
+    seat_identity_matches(hosts, reviewer, family, Role::Reviewer)
+}
+
+fn seat_identity_matches(
+    hosts: &[HostRecord],
+    seat: &Seat,
+    family: Family,
+    role: Role,
+) -> Option<bool> {
     let mut records = hosts
         .iter()
         .flat_map(|host| &host.seats)
-        .filter(|seat| &seat.seat == reviewer)
+        .filter(|record| &record.seat == seat)
         .peekable();
     records.peek()?;
-    Some(records.all(|seat| seat.role == Role::Reviewer && seat.family == family))
+    Some(records.all(|record| record.role == role && record.family == family))
 }
 
 /// Body of a `landed` note (PROTO-11).

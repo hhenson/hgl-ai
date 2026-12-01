@@ -13,13 +13,25 @@ impl fmt::Display for TaskKey {
     }
 }
 
+/// Authorship stamped into an implementor's Ready from its `task.json` at send time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadyAuthors {
+    pub task: TaskKey,
+    pub families: Vec<Family>,
+}
+
 /// Review receipt (PROTO-19), carried as JSON in a `receipt` note's body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewReceipt {
+    #[serde(default, skip_serializing_if = "ReceiptKind::is_review")]
+    pub kind: ReceiptKind,
     pub repo: String,
     pub pr: u64,
     pub head: String,
     pub main: String,
+    /// Exact predecessor commit omitted by a stack delta review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_base: Option<String>,
     pub reviewer: Seat,
     #[serde(deserialize_with = "receipt_family")]
     pub family: Family,
@@ -32,6 +44,20 @@ pub struct ReviewReceipt {
     pub findings: Vec<ReceiptFinding>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub disputes: std::collections::BTreeMap<String, DisputeOutcome>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReceiptKind {
+    #[default]
+    Review,
+    Signoff,
+}
+
+impl ReceiptKind {
+    fn is_review(&self) -> bool {
+        *self == Self::Review
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +119,8 @@ pub mod desk_exit {
 /// One seat as a host advertises it (§9).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeatRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     pub seat: Seat,
     pub role: Role,
     pub runtime: Runtime,

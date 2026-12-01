@@ -87,6 +87,8 @@ pub struct UsageBucket {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageRecord {
     pub runtime: Runtime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     /// [`account_fingerprint`] of the runtime's account id.
     pub account: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,6 +143,8 @@ impl UsageRecord {
 #[serde(tag = "kind", rename = "quota_refusal")]
 pub struct QuotaRefusal {
     pub runtime: Runtime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     pub account: String,
     pub host: String,
     pub seat: Seat,
@@ -156,6 +160,32 @@ impl QuotaRefusal {
 
     pub fn validate(&self) -> Result<(), ProtoError> {
         check_account(&self.account)?;
+        crate::check_stamp(&self.at)
+    }
+}
+
+/// Token usage reported by one provider-backed turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename = "provider_turn")]
+pub struct ProviderTurnUsage {
+    pub runtime: Runtime,
+    pub account: String,
+    pub host: String,
+    pub seat: Seat,
+    pub provider: String,
+    pub family: Family,
+    pub model: String,
+    pub at: String,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+impl ProviderTurnUsage {
+    pub fn subject(&self) -> String {
+        usage_subject(self.runtime, &self.account)
+    }
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        check_account(&self.account)?;
+        self.provider.parse::<Family>()?;
         crate::check_stamp(&self.at)
     }
 }
@@ -205,6 +235,7 @@ mod tests {
     #[test]
     fn record_round_trip() {
         let r = UsageRecord {
+            profile: None,
             runtime: Runtime::Agy,
             account: account_fingerprint("x"),
             label: None,

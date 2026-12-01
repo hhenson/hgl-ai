@@ -649,7 +649,7 @@ mod tests {
             ReadyMark {
                 declared: Some(H1.to_owned()),
                 at: at(&t(3)),
-                cleared: at(&t(2))
+                cleared: at(&t(2)),
             }
         );
         assert_eq!(mark(&all[..3]).at, at(&t(3)));
@@ -670,7 +670,7 @@ mod tests {
                 ReadyMark {
                     declared: None,
                     at: None,
-                    cleared: at(&t(5))
+                    cleared: at(&t(5)),
                 },
                 "{clear}"
             );

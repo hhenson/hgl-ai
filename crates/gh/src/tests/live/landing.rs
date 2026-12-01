@@ -411,6 +411,12 @@ pub(super) async fn clean_gate_receipt(
     main: &str,
 ) {
     register_pr_author(bus, repo).await;
+    crate::authors::record(bus, repo, 980, [980], [hgl_ai_proto::Family::Gpt])
+        .await
+        .unwrap();
+    crate::authors::record(bus, repo, 7, [980], [hgl_ai_proto::Family::Gpt])
+        .await
+        .unwrap();
     let mut receipt = crate::state::parse_receipt(&fixture("receipt.json")).unwrap();
     receipt.repo = repo.into();
     receipt.head = head.into();
@@ -458,6 +464,10 @@ async fn both_landing_commands_merge_tier_one_with_a_receipt_and_no_bot() {
         .unwrap();
         let gh = FakeGh::default()
             .approved_landing(&s.full(repo), HEAD, main, &pr)
+            .on(
+                &format!("git/commits/{TEST_MERGE}"),
+                &serde_json::json!({"parents":[{"sha":main},{"sha":HEAD}]}).to_string(),
+            )
             .on("pulls/7/merge-async", MERGED_ASYNC)
             .on("pulls/7/files", &fixture("pr-files.json"))
             .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
@@ -590,7 +600,7 @@ async fn delegated_bump_landing_requires_the_recorded_exact_head() {
         }
         let stopped = land::land(&gh, &s, &b, repo, 7, HEAD, &opts).await.unwrap();
         assert_eq!(stopped.outcome.kind(), crate::gate::Kind::Blocked);
-        assert!(stopped.outcome.line.contains("no author family known"));
+        assert!(stopped.outcome.line.contains(crate::authors::TASK_UNKNOWN));
         assert_eq!(posts(&gh, "pulls/7/merge-async"), 0);
     }
 
@@ -1165,6 +1175,12 @@ async fn split_pr_gate_and_landing_use_the_registered_task() {
             author.handoff_seq = Some(100);
             b.tree_put(&author).await.unwrap();
         }
+        crate::authors::record(&b, "alpha", task, [task], [Family::Gpt])
+            .await
+            .unwrap();
+        crate::authors::record(&b, "alpha", pr, [task], [Family::Gpt])
+            .await
+            .unwrap();
 
         let mut s = settings();
         s.repos = vec!["alpha".into()];
@@ -1185,6 +1201,7 @@ async fn split_pr_gate_and_landing_use_the_registered_task() {
         };
         let mut receipt: ReviewReceipt = serde_json::from_str(&fixture("receipt.json")).unwrap();
         receipt.pr = pr;
+        receipt.family = Family::Gemini;
         let mut note = Note::new(
             receipt.reviewer.clone(),
             s.controller.clone(),
@@ -1648,7 +1665,7 @@ async fn a_landing_whose_comment_failed_is_partial_and_finished_by_its_retry() {
             .iter()
             .rfind(|call| call.contains("POST") && call.contains("issues/7/comments"))
             .unwrap()
-            .contains("Closes #980.")
+            .contains("Heads are in state/main.")
     );
     assert_eq!(landed_notes(&b).await.len(), 3, "no note sent again");
     assert!(
@@ -1669,6 +1686,12 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
     let b = bus(&h).await;
     let repo = "hgl-ai";
     register_pr_author(&b, repo).await;
+    crate::authors::record(&b, repo, 980, [980], [Family::Gpt])
+        .await
+        .unwrap();
+    crate::authors::record(&b, repo, 7, [980], [Family::Gpt])
+        .await
+        .unwrap();
 
     let source = tempfile::tempdir().unwrap();
     let path = source.path();
@@ -1781,6 +1804,12 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         let hub = hub().unwrap();
         let bus = bus(&hub).await;
         register_pr_author(&bus, repo).await;
+        crate::authors::record(&bus, repo, 980, [980], [Family::Gpt])
+            .await
+            .unwrap();
+        crate::authors::record(&bus, repo, 7, [980], [Family::Gpt])
+            .await
+            .unwrap();
         let mut carried = receipt.clone();
         carried.repo = repo.into();
         carried.head.clone_from(&reviewed);
@@ -3893,6 +3922,10 @@ async fn delegated_landing_finishes_its_own_branch_update() {
         let tree = git(path, &["rev-parse", &format!("{candidate}^{{tree}}")]);
         let gh = FakeGh::default()
             .on("git/ref/heads/main", &serde_json::json!({"object":{"sha":main}}).to_string())
+            .on(
+                &format!("git/commits/{TEST_MERGE}"),
+                &serde_json::json!({"parents":[{"sha":main},{"sha":candidate}]}).to_string(),
+            )
             .on("git/commits/", &serde_json::json!({"sha":candidate, "tree":{"sha":tree}, "parents":[{"sha":head},{"sha":main}]}).to_string())
             .on("pulls/7/files", &fixture("pr-files.json"))
             .on("v3.diff", &fixture("pr.diff"))

@@ -99,7 +99,8 @@ The first body line names runtime and action: `[codex] Ready: hgl-compiler#980 a
   to them.
 - `ready`, `review`, `receipt`, `sendback`, `approved` carry the exact
   40-character head (`git rev-parse HEAD`). A new commit voids every verdict.
-- `ready` notes and receipts name your model family and model.
+- `ready` notes carry the pull request number with `--issue`; receipts name the PR too.
+  `ready` notes and receipts name your model family and model.
 - Build and test with `hgl-ai build run` (each step is capped; exit 0 pass, 1 fail, 3 not
   run). Read its summary, not the log; open the log by byte range only when the summary
   is not enough. Run local builds in the foreground, never background them in the shell;
@@ -189,6 +190,9 @@ commit. Set the verdict to `clean` or `findings`.
 {"repo":"hgl-ai","pr":365,"head":"1f461fa77bba922fe81383df4c475feb58b7c233","main":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","reviewer":"r9","family":"claude","model":"claude-opus-4-8","verdict":"clean","evidence":"Scripted tests passed","limitations":"Linux only"}
 ```
 
+For a stack delta review, include `review_base` with the exact predecessor commit
+you diffed against. Keep that base on a re-review that still omits the same history.
+The receipt counts once that commit is on main.
 Use the actual PR, commits, seat, model and validation scope for your review.
 Use optional `findings: [{"rule":"PC-n"}]` for findings an existing pre-check
 rule should have caught, and `disputes: {"PC-n":"upheld|false-positive"}` for

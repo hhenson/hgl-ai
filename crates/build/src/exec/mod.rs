@@ -136,25 +136,8 @@ pub struct StepSpec {
 /// Writable Cargo paths come from the task or the builder's cache lease.
 #[derive(Debug, Clone)]
 pub enum CargoPaths {
-    Task { home: PathBuf, build: PathBuf },
+    Task { home: PathBuf },
     BuilderLease(PathBuf),
-}
-
-impl CargoPaths {
-    pub(crate) fn environment(&self) -> Vec<(String, String)> {
-        match self {
-            Self::Task { home, build } => vec![
-                ("CARGO_HOME".into(), home.display().to_string()),
-                (
-                    "CARGO_BUILD_BUILD_DIR".into(),
-                    build.join("intermediates").display().to_string(),
-                ),
-            ],
-            Self::BuilderLease(slot) => {
-                vec![("CARGO_BUILD_BUILD_DIR".into(), slot.display().to_string())]
-            }
-        }
-    }
 }
 
 /// How a step ended.

@@ -240,6 +240,7 @@ async fn within(secs: u64, what: &str, mut f: impl AsyncFnMut() -> bool) {
 
 fn usage(host: &str, observed_at: &str) -> hgl_ai_proto::UsageRecord {
     hgl_ai_proto::UsageRecord {
+        profile: None,
         runtime: Runtime::Claude,
         account: hgl_ai_proto::account_fingerprint("org/someone@example.com"),
         label: None,

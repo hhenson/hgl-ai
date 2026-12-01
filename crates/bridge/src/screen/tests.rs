@@ -20,6 +20,7 @@ fn note(kind: Kind, body: &str) -> Note {
 
 fn binding(runtime: Runtime, model: &str) -> Binding {
     Binding {
+        profile: None,
         runtime,
         family: None,
         tier: None,
@@ -781,6 +782,7 @@ fn overlapping_bridge_snapshots_do_not_make_the_same_sender_ambiguous() {
         host: "example-host".into(),
         bridge: None,
         seats: vec![hgl_ai_proto::SeatRecord {
+            profile: None,
             seat: sender.clone(),
             role: Role::Implementor,
             family: hgl_ai_proto::Family::Gpt,

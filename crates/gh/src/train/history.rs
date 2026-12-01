@@ -13,7 +13,11 @@ pub enum Prediction {
     Conflict(Vec<String>),
 }
 
-async fn fetch_commits(url: &str, shas: &[&str], token: Option<&str>) -> Result<tempfile::TempDir> {
+pub(crate) async fn fetch_commits(
+    url: &str,
+    shas: &[&str],
+    token: Option<&str>,
+) -> Result<tempfile::TempDir> {
     for sha in shas {
         hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     }

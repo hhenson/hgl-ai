@@ -275,6 +275,7 @@ mod tests {
             power: Default::default(),
             host: "build-1".into(),
             seats: vec![SeatRecord {
+                profile: None,
                 seat: Seat::new("w3").unwrap(),
                 role: Role::Implementor,
                 runtime: Runtime::Codex,
