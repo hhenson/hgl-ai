@@ -468,7 +468,7 @@ standing Ready while it is retained.
 | --- | --- | --- |
 | `main` | controller | `updated <UTC>`, then `<repo> main <sha>` lines and the wrapper's pins. Rewritten after each merge. |
 | `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). With a train, then `# pipeline <UTC>` and `# car <JSON>` lines (below). At most every 5 min; stale after 15 min. |
-| `authors.<repo>.<pr>` | coordinator under its routing lock | Append-only per-PR authorship: sorted `task ISSUE` and `family FAMILY` lines (optionally first-writer seat and model after the family). CAS union only; no head, narrowing, replacement or deletion. |
+| `authors.<repo>.<number>` | coordinator under its routing lock | Append-only authorship for a pull request or issue number: sorted `task ISSUE` and `family FAMILY` lines (optionally first-writer seat and model after the family). CAS union only; no head, narrowing, replacement or deletion. |
 | `coord.gate.<repo>` | acting train passes | JSON array, at most 64: the gate's last result per pull request (head, base, word, retry, approved, building, one-line reason and line, redacted and bounded). Written under the landing lock; the `# car` lines are made from it. |
 | `coord.routing` | coordinator service | Note cursor, pending review route and controller digest. The coordinator saves progress under `lock.coord.routing`. |
 | `landed.log` | controller | `<UTC> <repo> #<pr> <merge sha>` per merge, followed by a tab and the review record JSON. Readers also accept older four-field rows. |
@@ -488,11 +488,13 @@ standing Ready while it is retained.
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |
 | `verdict.<repo>.<pr>.<name>.<pair>` (also in `HGL_VERDICTS` during migration) | builder service (`builder` hub user only) | `<head> <main> pass\|fail\|not-run\|running <build id> <builder> r<recipe rev>[@<delivery>] [until=<UTC>\|tree=<40 hex>] [reason]`: a gate build of `head` merged onto the `main` commit, on the platform `name` names, under recipe revision `rev`; `<pair>` is 24 hex digits of SHA-256 over `<head> <main> r<rev>` (docs/build.md BUILD-15). `pass` and `fail` are final in their key; `until` bounds `running`. On `pass` and `fail`, optional `tree` identifies the prepared checkout’s root tree. The gate reads only the key of the pull request's head, the current `main` and the current recipe. Purged by a builder once GitHub reports the pull request merged or closed; swept 15 days after the hub wrote it. |
 
-The coordinator records a stamped Ready before advancing its routing cursor. Each open-PR
-round also unions trees named by ledger tasks, the tree currently on the PR branch, and every
-trusted Ready comment in either comment window. The gate reads ledger families plus live
-implementor trees of ledger tasks, `closes`, and the current PR branch. Malformed ledgers
-block; neither merge nor close deletes them.
+The coordinator records every stamped Ready directly into its addressed number and stamped
+task ledger before routing filters or cursor advancement, without a head or PR lookup. Each
+round fills every live tree's task ledger, binds PRs only from PR-addressed stamps or trees
+on their branches, and adds trusted Ready-comment families without binding tasks. The gate
+requires the PR ledger's own task line, then reads PR and task ledger families plus live
+implementor trees of those tasks, `closes`, and the current PR branch. A missing task line,
+empty author set or malformed ledger blocks; neither merge nor close deletes ledgers.
 
 Builders write verdicts to both buckets until cutover. Gate readers prefer a final `HGL_VERDICTS` verdict, then a final legacy verdict; otherwise they use the newest matching non-final copy by the hub's write time. Only builder users may write either copy.
 

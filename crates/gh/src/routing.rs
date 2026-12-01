@@ -1158,7 +1158,7 @@ pub(crate) async fn round_with<G: Gh>(
         lease.confirm("recording PR authorship").await?;
         let trees = bus.trees().await?;
         crate::authors::record_round(bus, infos, &trees).await?;
-        record_controller_readys(bus, settings, infos).await?;
+        record_controller_readys(bus, settings).await?;
         run(gh, settings, bus, infos, &lease, judgement).await
     }
     .await;
@@ -1174,21 +1174,15 @@ pub(crate) async fn round_with<G: Gh>(
     result
 }
 
-async fn record_controller_readys(bus: &Bus, settings: &Settings, infos: &[PrInfo]) -> Result<()> {
+async fn record_controller_readys(bus: &Bus, settings: &Settings) -> Result<()> {
     let mut from = 1;
     loop {
         let (notes, last) = bus
             .read_page(std::slice::from_ref(&settings.controller), from, 256)
             .await?;
         for item in notes {
-            if item.note.kind == Kind::Ready
-                && item
-                    .note
-                    .repo
-                    .as_deref()
-                    .is_some_and(|repo| !automatic(settings, repo))
-            {
-                let _ = crate::authors::record_ready(bus, infos, &item.note).await?;
+            if item.note.kind == Kind::Ready {
+                crate::authors::record_ready(bus, &item.note).await?;
             }
         }
         match last {
@@ -1319,12 +1313,7 @@ async fn run<G: Gh>(
     };
     for item in notes {
         lease.confirm("recording Ready authorship").await?;
-        let ready = crate::authors::record_ready(bus, infos, &item.note).await?;
-        if ready == crate::authors::ReadyRecord::Unmatched {
-            return Err(invalid(
-                "stamped Ready is not bound to a pull request in this snapshot; retrying",
-            ));
-        }
+        crate::authors::record_ready(bus, &item.note).await?;
         #[cfg(test)]
         if bus.state_get("test.fault.ready-authors").await?.is_some() {
             return Err(invalid("stopped after recording Ready authorship"));

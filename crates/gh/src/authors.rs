@@ -116,96 +116,67 @@ pub(crate) async fn record(
     )))
 }
 
-/// Record every fact visible for each open pull request in one coordinator round.
+/// Record every live tree in its task ledger, then each open pull request's direct facts.
 pub(crate) async fn record_round(bus: &Bus, infos: &[PrInfo], trees: &[TreeRecord]) -> Result<()> {
+    for tree in trees.iter().filter(|tree| !tree.review) {
+        record(
+            bus,
+            &tree.task.repo,
+            tree.task.issue,
+            [tree.task.issue],
+            tree.families.iter().copied(),
+        )
+        .await?;
+    }
     for info in infos {
         let repo = info.row.repo.as_str();
         let pr = info.row.number;
-        let ledger = read(bus, repo, pr).await?;
-        let mut tasks = ledger.tasks;
-        let mut families = ledger.families;
-        families.extend(info.ready_families.iter().copied());
-        tasks.extend(
-            trees
-                .iter()
-                .filter(|tree| {
-                    !tree.review
-                        && tree.task.repo == repo
-                        && tree.branch.as_deref() == Some(info.branch.as_str())
-                })
-                .map(|tree| tree.task.issue),
-        );
-        families.extend(
-            trees
-                .iter()
-                .filter(|tree| {
-                    !tree.review && tree.task.repo == repo && tasks.contains(&tree.task.issue)
-                })
-                .flat_map(|tree| tree.families.iter().copied()),
-        );
+        let mut tasks = BTreeSet::new();
+        let mut families = info.ready_families.iter().copied().collect::<BTreeSet<_>>();
+        for tree in trees.iter().filter(|tree| {
+            !tree.review
+                && tree.task.repo == repo
+                && (tree.task.issue == pr || tree.branch.as_deref() == Some(info.branch.as_str()))
+        }) {
+            tasks.insert(tree.task.issue);
+            families.extend(tree.families.iter().copied());
+        }
         record(bus, repo, pr, tasks, families).await?;
     }
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReadyRecord {
-    Unstamped,
-    Recorded,
-    Unmatched,
-    Ambiguous,
-}
-
-/// Record a stamped Ready before routing advances its source cursor.
-pub(crate) async fn record_ready(bus: &Bus, infos: &[PrInfo], note: &Note) -> Result<ReadyRecord> {
+/// Record a stamp where it says, with no pull request or head lookup.
+pub(crate) async fn record_ready(bus: &Bus, note: &Note) -> Result<()> {
     let Some(stamp) = &note.ready_authors else {
-        return Ok(ReadyRecord::Unstamped);
+        return Ok(());
     };
-    let (Some(repo), Some(head)) = (note.repo.as_deref(), note.head.as_deref()) else {
-        return Ok(ReadyRecord::Unmatched);
+    let Some(repo) = note.repo.as_deref() else {
+        return Ok(());
     };
-    let trees = bus.trees().await?;
-    let at_head = infos
-        .iter()
-        .filter(|info| info.row.repo == repo && info.row.head == head)
-        .collect::<Vec<_>>();
-    let by_pr = at_head
-        .iter()
-        .copied()
-        .filter(|info| info.row.number == note.issue)
-        .collect::<Vec<_>>();
-    let by_task = at_head
-        .iter()
-        .copied()
-        .filter(|info| {
-            info.row.number == stamp.task.issue
-                || trees.iter().any(|tree| {
-                    !tree.review
-                        && tree.task == stamp.task
-                        && tree.branch.as_deref() == Some(info.branch.as_str())
-                })
-        })
-        .collect::<Vec<_>>();
-    let matches = if by_pr.is_empty() { by_task } else { by_pr };
-    let [info] = matches.as_slice() else {
-        return Ok(if matches.is_empty() {
-            ReadyRecord::Unmatched
-        } else {
-            ReadyRecord::Ambiguous
-        });
-    };
+    record(
+        bus,
+        repo,
+        note.issue,
+        [stamp.task.issue],
+        stamp.families.iter().copied(),
+    )
+    .await?;
     let mut families = stamp.families.iter().copied().collect::<BTreeSet<_>>();
     families.extend(
-        trees
+        bus.trees()
+            .await?
             .iter()
             .filter(|tree| !tree.review && tree.task == stamp.task)
             .flat_map(|tree| tree.families.iter().copied()),
     );
-    record(bus, repo, info.row.number, [stamp.task.issue], families).await?;
-    Ok(ReadyRecord::Recorded)
+    record(bus, repo, stamp.task.issue, [stamp.task.issue], families).await
 }
 
-/// The gate's read-only author set: durable ledger facts plus every live tree they name.
+pub(crate) const TASK_UNKNOWN: &str =
+    "ROLE-11: task unknown; send a Ready addressed to the pull request number from the task's tree";
+
+/// The gate's read-only author set: a bound PR ledger plus task ledgers and live trees.
 pub(crate) async fn authors(
     bus: &Bus,
     repo: &str,
@@ -214,6 +185,9 @@ pub(crate) async fn authors(
     closes: Option<u64>,
 ) -> Result<Vec<Family>> {
     let ledger = read(bus, repo, pr).await?;
+    if ledger.tasks.is_empty() {
+        return Err(invalid(TASK_UNKNOWN));
+    }
     let trees = bus.trees().await?;
     let mut tasks = ledger.tasks;
     tasks.extend(closes);
@@ -226,6 +200,9 @@ pub(crate) async fn authors(
             .map(|tree| tree.task.issue),
     );
     let mut families = ledger.families;
+    for task in &tasks {
+        families.extend(read(bus, repo, *task).await?.families);
+    }
     families.extend(
         trees
             .iter()

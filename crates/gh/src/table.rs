@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
-use hgl_ai_proto::{Family, Runtime, Seat};
+use hgl_ai_proto::Family;
 use regex::Regex;
 use serde_json::Value;
 
@@ -87,76 +87,16 @@ pub struct PrDetail {
     pub counts: Option<(u64, u64)>,
 }
 
-/// The author identity a Ready note states for one pull request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PrAuthor {
-    pub seat: Seat,
-    pub runtime: Runtime,
-    pub family: Family,
-    pub model: String,
-}
+static READY_FAMILY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bfamily\s+([a-z][a-z0-9-]{0,22})").unwrap());
+static READY_MODEL_FAMILY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bmodel:\s*([a-z][a-z0-9-]{0,22})\s+family\b").unwrap());
 
-static READY_RUNTIME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^\[([a-z0-9_.-]+)\]").unwrap());
-static READY_AUTHOR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bauthor\s+([a-z0-9][a-z0-9_-]{0,31})\s*[;,]\s*family\s+([a-z][a-z0-9-]{0,22})\s*[;,]\s*model\s+([a-z0-9](?:[a-z0-9_.:/-]{0,126}[a-z0-9])?)").unwrap()
-});
-static READY_MODEL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bmodel:\s*([a-z][a-z0-9-]{0,22})\s+family\s*,\s*([a-z0-9](?:[a-z0-9_.:/-]{0,126}[a-z0-9])?)\s*\(([a-z0-9][a-z0-9_-]{0,31})\)").unwrap()
-});
-static READY_SEAT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bseat\s+([a-z0-9][a-z0-9_-]{0,31})\s*[;,]\s*family\s+([a-z][a-z0-9-]{0,22})\s*[;,]\s*model\s+([a-z0-9](?:[a-z0-9_.:/-]{0,126}[a-z0-9])?)").unwrap()
-});
-
-fn valid_model(model: &str) -> bool {
-    model.len() <= 128
-        && model
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && model
-            .as_bytes()
-            .last()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && model
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'/' | b'-'))
-}
-
-impl PrAuthor {
-    fn from_ready(body: &str) -> Option<Self> {
-        let runtime = READY_RUNTIME.captures(body)?.get(1)?.as_str();
-        let (seat, family, model) = if let Some(fields) = READY_AUTHOR.captures(body) {
-            (
-                fields.get(1)?.as_str(),
-                fields.get(2)?.as_str(),
-                fields.get(3)?.as_str(),
-            )
-        } else if let Some(fields) = READY_MODEL.captures(body) {
-            (
-                fields.get(3)?.as_str(),
-                fields.get(1)?.as_str(),
-                fields.get(2)?.as_str(),
-            )
-        } else {
-            let fields = READY_SEAT.captures(body)?;
-            (
-                fields.get(1)?.as_str(),
-                fields.get(2)?.as_str(),
-                fields.get(3)?.as_str(),
-            )
-        };
-        let seat = Seat::new(seat.to_ascii_lowercase()).ok()?;
-        let runtime = runtime.to_ascii_lowercase().parse().ok()?;
-        let family = family.to_ascii_lowercase().parse().ok()?;
-        let model = model.to_string();
-        valid_model(&model).then_some(Self {
-            seat,
-            runtime,
-            family,
-            model,
-        })
-    }
+fn ready_family(body: &str) -> Option<Family> {
+    let fields = READY_FAMILY
+        .captures(body)
+        .or_else(|| READY_MODEL_FAMILY.captures(body))?;
+    fields[1].to_ascii_lowercase().parse().ok()
 }
 
 /// GraphQL's own `rateLimit` (the REST figure for GraphQL is not reliable).
@@ -482,9 +422,7 @@ fn pr_info(
         .filter_map(|comment| {
             let first = comment.body.lines().next()?.trim();
             let (state, head) = crate::bot::note_header(first)?;
-            (state == NoteState::Ready && head.is_some())
-                .then(|| PrAuthor::from_ready(&comment.body))?
-                .map(|author| author.family)
+            (state == NoteState::Ready && head.is_some()).then(|| ready_family(&comment.body))?
         })
         .collect();
     ready_families.sort();
@@ -987,36 +925,37 @@ mod tests {
     }
 
     #[test]
-    fn ready_566_model_wording_records_its_author() {
-        let author = PrAuthor::from_ready(&crate::testutil::fixture("ready-566.txt")).unwrap();
+    fn ready_566_model_wording_records_its_family() {
         assert_eq!(
-            author,
-            PrAuthor {
-                seat: Seat::new("w10").unwrap(),
-                runtime: Runtime::Claude,
-                family: Family::Claude,
-                model: "claude-opus-5-5".into(),
-            }
+            ready_family(&crate::testutil::fixture("ready-566.txt")),
+            Some(Family::Claude)
         );
     }
 
     #[test]
-    fn ready_609_semicolon_wording_records_its_author() {
-        let author = PrAuthor::from_ready(&crate::testutil::fixture("ready-609.txt")).unwrap();
+    fn ready_609_semicolon_wording_records_its_family() {
         assert_eq!(
-            author,
-            PrAuthor {
-                seat: Seat::new("w12").unwrap(),
-                runtime: Runtime::Kimi,
-                family: Family::Kimi,
-                model: "kimi-code/k3.1-pro".into(),
-            }
+            ready_family(&crate::testutil::fixture("ready-609.txt")),
+            Some(Family::Kimi)
         );
-        let hyphenated = PrAuthor::from_ready(
+        let hyphenated = ready_family(
             "[codex] Ready: alpha#7 at 11111111\nAuthor w1, family custom-family, model test.",
         )
         .unwrap();
-        assert_eq!(hyphenated.family.as_str(), "custom-family");
+        assert_eq!(hyphenated.as_str(), "custom-family");
+    }
+
+    #[test]
+    fn ready_629_and_630_declare_families_without_seats() {
+        for (fixture, family) in [
+            ("ready-629.txt", Family::Kimi),
+            ("ready-630.txt", Family::Gpt),
+        ] {
+            let body = crate::testutil::fixture(fixture);
+            assert_eq!(ready_family(&body), Some(family));
+            let info = alpha11_with(&[("octo", &body, "2026-01-05T10:00:00Z")]);
+            assert_eq!(info.ready_families, [family]);
+        }
     }
 
     #[test]

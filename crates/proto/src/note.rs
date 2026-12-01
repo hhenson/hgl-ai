@@ -158,6 +158,7 @@ impl Note {
         }
         if let Some(authors) = &self.ready_authors
             && (self.kind != Kind::Ready
+                || self.issue == 0
                 || authors.task.issue == 0
                 || self.repo.as_ref() != Some(&authors.task.repo))
         {

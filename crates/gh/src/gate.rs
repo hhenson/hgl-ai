@@ -6,11 +6,11 @@
 //! - it targets `main`, is open, is not a draft, and has no conflict or blocking review thread;
 //! - for hgl-ai, the tier label meets the minimum at the head being landed;
 //! - unless exempt, it has a clean review receipt (PROTO-19) from a model family none of the
-//!   task's authors used (ROLE-11), read from the hub. Author families come from the PR's
-//!   append-only ledger (`HGL_STATE/authors.<repo>.<pr>`) plus every live tree named by its
-//!   tasks or the PR's current branch. It can keep its parent's receipt if updating from main
-//!   only brings in unrelated paths. For hgl-ai, Git verifies receipt carry through merges
-//!   from main, including documentation-only conflict resolutions;
+//!   task's authors used (ROLE-11), read from the hub. The PR ledger must name its task;
+//!   families come from PR and task ledgers plus live trees of those tasks, `closes`, or the
+//!   PR's current branch. It can keep its parent's receipt if updating from main only brings
+//!   in unrelated paths. For hgl-ai, Git verifies receipt carry through merges from main,
+//!   including documentation-only conflict resolutions;
 //! - where the repository names local build verdicts, each passed for this head on this
 //!   `main`; then the branch is not brought up to date;
 //! - it is not behind `main`, or `main` moved only in files it does not touch and in none of
@@ -1399,7 +1399,11 @@ fn receipt_check<'a>(
         Ok(a) => a,
         Err(e) => {
             return Err((
-                format!("ROLE-11: the authors' families not read ({e})"),
+                if e == crate::authors::TASK_UNKNOWN {
+                    e.clone()
+                } else {
+                    format!("ROLE-11: the authors' families not read ({e})")
+                },
                 false,
             ));
         }
@@ -1836,7 +1840,14 @@ async fn fill<G: Gh>(
         Need::Authors => {
             f.authors = Some(match bus {
                 Some(b) => {
-                    Ok(crate::authors::authors(b, repo, f.pr.number, &f.pr.branch, closes).await?)
+                    match crate::authors::authors(b, repo, f.pr.number, &f.pr.branch, closes).await
+                    {
+                        Ok(authors) => Ok(authors),
+                        Err(Error::Invalid(error)) if error == crate::authors::TASK_UNKNOWN => {
+                            Err(error)
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 None => Err(NO_HUB.into()),
             });
