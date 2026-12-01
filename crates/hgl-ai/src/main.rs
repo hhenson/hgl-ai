@@ -38,7 +38,13 @@ enum Command {
     },
     #[cfg(target_os = "macos")]
     #[command(hide = true)]
-    SeatbeltProbe { role: String, console_uid: u32 },
+    SeatbeltProbe {
+        role: String,
+        console_uid: u32,
+        /// The PATH builder steps and the fetch get; doctor passes the loaded builder job's.
+        #[arg(long)]
+        step_path: Option<std::ffi::OsString>,
+    },
     #[cfg(target_os = "macos")]
     #[command(hide = true)]
     SeatbeltObserve {
@@ -170,7 +176,11 @@ fn dispatch(
         Command::Client(a) => Box::pin(cmd::client::run(ctx, a)),
         Command::Init => Box::pin(cmd::state::init(ctx)),
         #[cfg(target_os = "macos")]
-        Command::SeatbeltProbe { role, console_uid } => Box::pin(async move {
+        Command::SeatbeltProbe {
+            role,
+            console_uid,
+            step_path,
+        } => Box::pin(async move {
             use hgl_ai_seatbelt::Role;
             let role = match role.as_str() {
                 "seat" => Role::Seat,
@@ -179,8 +189,15 @@ fn dispatch(
                 _ => anyhow::bail!("unknown Seatbelt role"),
             };
             // The doctor's probe also requires a permitted connection (fetch only).
-            hgl_ai_seatbelt::probe::run(role, console_uid, true)?;
+            let probed =
+                hgl_ai_seatbelt::probe::run(role, console_uid, true, step_path.as_deref())?;
             println!("Seatbelt {} verified", role.name());
+            if let Some(node) = probed.node {
+                println!("{}", node.line());
+            }
+            for line in probed.skipped {
+                println!("{line}");
+            }
             Ok(0)
         }),
         #[cfg(target_os = "macos")]

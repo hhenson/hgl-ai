@@ -232,12 +232,11 @@ pub(crate) fn check_receipt_format(owner: &str, note: &Note) -> Result<()> {
     if let Some(repo) = body["repo"].as_str() {
         receipt_repo(owner, repo)?;
     }
-    if !body["family"].as_str().is_some_and(|f| {
-        Family::ALL
-            .iter()
-            .any(|known| f.eq_ignore_ascii_case(known.as_str()))
-    }) {
-        return Err(invalid("receipt family must be claude, gpt or gemini"));
+    if !body["family"]
+        .as_str()
+        .is_some_and(|f| f.to_ascii_lowercase().parse::<Family>().is_ok())
+    {
+        return Err(invalid("invalid receipt family"));
     }
     Ok(())
 }

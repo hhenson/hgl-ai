@@ -14,6 +14,7 @@ use hgl_ai_proto::Seat;
 
 use super::{Ctx, EXIT_OK, NotReady};
 
+mod bump;
 mod crossing;
 
 fn duration(s: &str) -> Result<Duration, String> {
@@ -104,13 +105,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ReleaseCmd,
     },
-    /// Preview a named release from the active hub configuration.
-    Bump {
-        #[arg(value_name = "REPO[:NAME]")]
-        release: String,
-        #[arg(long)]
-        dry_run: bool,
-    },
+    /// Plan a version bump using a repository's imported release.toml.
+    Bump(bump::Args),
     /// The Homebrew tap.
     Tap {
         #[command(subcommand)]
@@ -313,8 +309,7 @@ struct GateArgs {
     pr: u64,
     /// The full 40-character head the merge is for.
     head: String,
-    /// The bot reviewed HEAD with findings and every one is triaged (threads answered and resolved).
-    #[arg(long)]
+    #[arg(long, hide = true)]
     triaged: bool,
     /// The flagged added lines of HEAD were read and hold no real local path.
     #[arg(long)]
@@ -348,7 +343,6 @@ impl GateArgs {
             gate: Opts {
                 pinned_main: None,
                 train: false,
-                triaged: self.triaged,
                 hygiene_read: self.hygiene_read,
                 no_update: self.no_update,
                 closes: self.closes,
@@ -413,14 +407,8 @@ enum PinsCmd {
 
 #[derive(clap::Subcommand)]
 enum ReleaseCmd {
-    /// Validate and import release.toml to the hub.
-    Import {
-        #[arg(value_parser = crate::cmd::repo_arg)]
-        repo: String,
-        file: PathBuf,
-        #[arg(long)]
-        dry_run: bool,
-    },
+    /// Validate and import a checked-in release.toml to the hub as an admin.
+    Import(bump::ImportArgs),
     /// Hold the landing lock while every workflow run on SHA finishes; exit 0 when all are green.
     Watch {
         sha: String,
@@ -576,6 +564,15 @@ fn coordinator_train_repos(settings: &Settings) -> impl Iterator<Item = &str> {
         .filter(|repo| settings.train_allowed(repo) && settings.coordinator_lands(repo))
 }
 
+fn coordinator_train_settings(
+    cfg: &hgl_ai_config::Config,
+    s: &Settings,
+) -> anyhow::Result<Settings> {
+    let mut settings = s.clone();
+    settings.landing_host_id = Some(crossing::landing_host_id(cfg)?);
+    Ok(settings)
+}
+
 async fn coordinator_train_round(
     ctx: &Ctx,
     cfg: &hgl_ai_config::Config,
@@ -590,16 +587,13 @@ async fn coordinator_train_round(
             return;
         }
     };
-    let mut settings = s.clone();
-    if !cfg.github.landing_via_sudo {
-        match crossing::landing_host_id(cfg) {
-            Ok(id) => settings.landing_host_id = Some(id),
-            Err(_) => {
-                tracing::warn!("train landing identity unavailable");
-                return;
-            }
+    let settings = match coordinator_train_settings(cfg, s) {
+        Ok(settings) => settings,
+        Err(_) => {
+            tracing::warn!("train landing identity unavailable");
+            return;
         }
-    }
+    };
     for repo in coordinator_train_repos(&settings) {
         let url = cfg.github.clone_url_for(repo);
         match hgl_ai_gh::train::step_coordinator(gh, &settings, bus, repo, &url, Some(&builds))
@@ -657,6 +651,10 @@ pub fn run(
         cmd @ (Cmd::Land(_) | Cmd::MergeIfClean(_) | Cmd::ApproveAndMerge { .. }) => {
             Box::pin(run_landing(ctx, cmd))
         }
+        Cmd::Bump(args) => Box::pin(bump::run(ctx, args)),
+        Cmd::Release {
+            cmd: ReleaseCmd::Import(args),
+        } => Box::pin(bump::import(ctx, args)),
         _ => Box::pin(run_github(ctx, args)),
     }
 }
@@ -679,10 +677,14 @@ async fn run_coordinator(
         default_min: cfg.limits.min_free_gb,
         every: cfg.disk_alert_every(),
     };
+    let power = Settings::from_config(&cfg)?;
     if once {
         if let Err(e) = disk_watch::check(&bus, &sender, &disk_limits).await {
             tracing::warn!("disk watch: {e}");
         }
+        hgl_ai_gh::power::reconcile(&bus, &power, chrono::Utc::now().timestamp())
+            .await
+            .map_err(lift)?;
         let checked = inbox_watch::check(&bus, &controller, &sender, threshold).await;
         let args = Args {
             cmd: Box::new(Cmd::Coord { cmd: mode }),
@@ -705,8 +707,13 @@ async fn run_coordinator(
             tokio::time::sleep(retry).await;
         }
     };
+    let policy = cfg.node_policy();
+    let hub = policy
+        .main_node
+        .then_some((cfg.host.as_str(), policy.portable));
     tokio::select! {
         r = github => r,
+        () = hgl_ai_gh::power::run(&bus, &power, hub) => Ok(EXIT_OK),
         () = inbox_watch::run(&bus, &controller, &sender, threshold) => Ok(EXIT_OK),
         () = disk_watch::run(&bus, &sender, &disk_limits) => Ok(EXIT_OK),
     }
@@ -790,55 +797,6 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     }
     let cfg = ctx.load_config()?;
     let s = Settings::from_config(&cfg)?;
-    match args.cmd.as_ref() {
-        Cmd::Bump {
-            release: selection,
-            dry_run,
-        } => {
-            anyhow::ensure!(*dry_run, "use --dry-run to preview a release");
-            let (repo, name) = selection
-                .split_once(':')
-                .map_or((selection.as_str(), None), |(r, n)| (r, Some(n)));
-            let repo = s.repo_name(repo);
-            let bus = Bus::connect(&cfg).await?;
-            let plan = release::plan(&bus, &repo, name).await.map_err(lift)?;
-            if ctx.json {
-                println!("{plan}");
-            } else {
-                println!("{}", serde_json::to_string_pretty(&plan)?);
-            }
-            return Ok(EXIT_OK);
-        }
-        Cmd::Release {
-            cmd:
-                ReleaseCmd::Import {
-                    repo,
-                    file,
-                    dry_run,
-                },
-        } => {
-            let repo = s.repo_name(repo);
-            let text = super::note::read_bounded(
-                std::fs::File::open(file)?,
-                "release.toml",
-                hgl_ai_bus::MAX_VALUE_BYTES,
-            )?;
-            let bus = Bus::connect(&cfg).await?;
-            let revision = release::import_config(&bus, &repo, &text, *dry_run)
-                .await
-                .map_err(lift)?;
-            let key = release::config_key(&repo);
-            if ctx.json {
-                println!("{}", serde_json::json!({"key":key,"revision":revision}));
-            } else if let Some(revision) = revision {
-                println!("{key} revision {revision}");
-            } else {
-                println!("would import {key}");
-            }
-            return Ok(EXIT_OK);
-        }
-        _ => {}
-    }
     if let Cmd::ReleaseStaleLand { repo, dry_run } = args.cmd.as_ref() {
         return crossing::release_stale(ctx, &cfg, repo, *dry_run).await;
     }
@@ -888,6 +846,9 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         } => {
             if interval.is_zero() {
                 anyhow::bail!("interval must be positive");
+            }
+            if s.review_bot.is_empty() {
+                return Ok(EXIT_OK);
             }
             let bus = Bus::connect(&cfg).await?;
             loop {
@@ -942,6 +903,9 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 },
         } => {
             use hgl_ai_gh::bot_request::{self, Request};
+            if s.review_bot.is_empty() {
+                return Err(NotReady("review bot is disabled".into()).into());
+            }
             let outcome = if dry_run {
                 bot_request::verify_owner(&gh, &s)
                     .await
@@ -1116,9 +1080,7 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         )
                         .await
                     } else {
-                        if !cfg.github.landing_via_sudo {
-                            s.landing_host_id = Some(crossing::landing_host_id(&cfg)?);
-                        }
+                        s.landing_host_id = Some(crossing::landing_host_id(&cfg)?);
                         let builds = gate_builds(&cfg)?;
                         hgl_ai_gh::train::step(&gh, &s, &bus, &repo, &url, false, Some(&builds))
                             .await
@@ -1158,6 +1120,8 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         hgl_ai_gh::train::drop_car(&ReadOnly(gh), &s, &bus, &repo, pr, &url, true)
                             .await
                     } else {
+                        let mut s = s;
+                        s.landing_host_id = Some(crossing::landing_host_id(&cfg)?);
                         hgl_ai_gh::train::drop_car(&gh, &s, &bus, &repo, pr, &url, false).await
                     }
                     .map_err(train_error)?;
@@ -1231,6 +1195,12 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             println!("{}", r.line());
             Ok(EXIT_OK)
         }
+        Cmd::Bump(_)
+        | Cmd::Release {
+            cmd: ReleaseCmd::Import(_),
+        } => {
+            unreachable!("release planning command")
+        }
         Cmd::Release {
             cmd:
                 ReleaseCmd::Watch {
@@ -1265,10 +1235,6 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 Err(NotReady(release::verdict_line(false, &sha)).into())
             }
         }
-        Cmd::Bump { .. }
-        | Cmd::Release {
-            cmd: ReleaseCmd::Import { .. },
-        } => unreachable!("handled before GitHub setup"),
         Cmd::Tap {
             cmd:
                 TapCmd::Release {
@@ -1405,6 +1371,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn coordinator_train_holder_identifies_client_with_delegated_landing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = hgl_ai_config::Config::new("test");
+        cfg.paths.data_dir = dir.path().to_string_lossy().into_owned();
+        for delegated in [false, true] {
+            cfg.github.landing_via_sudo = delegated;
+            let settings = Settings::from_config(&cfg).unwrap();
+            let settings = coordinator_train_settings(&cfg, &settings).unwrap();
+            let id = crossing::landing_host_id(&cfg).unwrap();
+            assert_eq!(settings.landing_host_id.as_deref(), Some(id.as_str()));
+            assert!(hgl_ai_gh::lock::holder(&settings, "train").ends_with(&format!(") id {id}")));
+        }
+    }
+
+    #[test]
     fn coordinator_train_requires_both_repository_opt_ins() {
         let mut default_cfg = hgl_ai_config::Config::new("test");
         default_cfg.github.repos.push("hgl-ai".into());
@@ -1533,6 +1514,15 @@ mod tests {
                 }
             ));
         }
+        let parsed = Root::try_parse_from(["test", "train", "alpha", "--dry-run"]).unwrap();
+        assert!(matches!(
+            *parsed.args.cmd,
+            Cmd::Train {
+                dry_run: true,
+                cmd: None,
+                ..
+            }
+        ));
         assert!(Root::try_parse_from(["test", "train", "status", "alpha", "--dry-run"]).is_ok());
     }
 

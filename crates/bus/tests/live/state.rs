@@ -46,6 +46,8 @@ async fn hosts_and_trees_round_trip(layout: Layout) {
     let bus = hub.ready().await;
     assert!(bus.hosts().await.unwrap().is_empty());
     let host = HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "build-1".into(),
         seats: vec![SeatRecord {
             seat: seat("w3"),
@@ -65,6 +67,8 @@ async fn hosts_and_trees_round_trip(layout: Layout) {
         accounts_capable: true,
     };
     let other = HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "build-0".into(),
         seats: vec![],
         bridge: None,
@@ -295,6 +299,8 @@ async fn bridge_host_names_the_serving_host(layout: Layout) {
     let bus = hub.ready().await;
     assert_eq!(bus.bridge_host(&seat("w3")).await.unwrap(), None);
     let host = HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "build-1".into(),
         seats: vec![SeatRecord {
             seat: seat("w3"),
@@ -432,6 +438,8 @@ async fn coordination_reads_use_granted_subjects(layout: Layout) {
     let start = std::fs::read(&log).unwrap().len();
 
     let host = HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "host-a".into(),
         seats: vec![],
         memcap_gb: 32,

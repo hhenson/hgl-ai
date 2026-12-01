@@ -78,7 +78,7 @@ fn receipt_family<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Family, D::E
     family
         .to_ascii_lowercase()
         .parse()
-        .map_err(|_| serde::de::Error::custom("receipt family must be claude, gpt or gemini"))
+        .map_err(|_| serde::de::Error::custom("invalid receipt family"))
 }
 
 /// Desk exit codes (PROTO-18).
@@ -109,6 +109,9 @@ pub struct SeatRecord {
 /// A seat's running turn, as its host advertises it (§9).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeatTurn {
+    /// Last inbox sequence admitted to this turn. Sleep recovery leaves later work queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<u64>,
     /// The task whose tree it runs in; absent for the seat's inbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<TaskKey>,
@@ -129,6 +132,10 @@ pub struct BridgeInstance {
 /// `HGL_HOSTS/bridge.<host>.<id>` (§9), or `HGL_HOSTS/<host>` for older bridges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostRecord {
+    #[serde(flatten)]
+    pub policy: crate::NodePolicy,
+    #[serde(default, skip_serializing_if = "crate::Power::awake")]
+    pub power: crate::Power,
     pub host: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge: Option<BridgeInstance>,
@@ -149,6 +156,12 @@ pub struct HostRecord {
 }
 
 impl HostRecord {
+    /// A durable reservation can coexist briefly with a legacy advertisement.
+    pub fn sleeping_seat(hosts: &[Self], seat: &Seat) -> bool {
+        hosts
+            .iter()
+            .any(|h| !h.power.awake() && h.seats.iter().any(|s| &s.seat == seat))
+    }
     pub fn key(&self) -> String {
         self.bridge.as_ref().map_or_else(
             || self.host.clone(),

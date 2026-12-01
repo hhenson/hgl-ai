@@ -25,6 +25,8 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
     s.review_pools.insert("alpha".into(), pool.clone());
     s.review_pools.insert("hgl_core".into(), pool);
     let reviewers = HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "test".into(),
         seats: [(&r1, Family::Claude), (&r2, Family::Gemini)]
             .into_iter()
@@ -176,7 +178,12 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
         "alpha#7 at {new} → review by r1, retargeted from r1 at {}",
         &old[..8]
     )));
-    assert!(no_gh.calls().is_empty());
+    assert!(
+        no_gh
+            .calls()
+            .iter()
+            .all(|call| call.contains("reviewThreads"))
+    );
 
     // r1's receipt at the old head and a late ready there are dropped once GitHub
     // confirms the new head: only the digest reaches the controller, and no sendback.
@@ -250,6 +257,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
 
     // hgl_core (a pool, but never automatic) and beta (no pool): superseded notes go
     // to the controller without reading GitHub.
+    let calls = no_gh.calls().len();
     for repo in ["hgl_core", "beta"] {
         let mut late = Note {
             body: "Ready again".into(),
@@ -275,7 +283,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
     other.recipient = s.controller.clone();
     let notes = after(seq).await;
     assert_handoff(&notes, &other);
-    assert!(no_gh.calls().is_empty());
+    assert_eq!(no_gh.calls().len(), calls);
 
     // r6: #7 closed and a replacement opened on its branch, which the batch still lacks.
     // GitHub has #7 closed at its old head: the replacement's ready goes to the
@@ -521,5 +529,10 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
             &g[..8]
         )));
     }
-    assert!(no_gh.calls().is_empty());
+    assert!(
+        no_gh
+            .calls()
+            .iter()
+            .all(|call| call.contains("reviewThreads"))
+    );
 }

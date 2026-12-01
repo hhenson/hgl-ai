@@ -256,7 +256,7 @@ pub async fn release<G: Gh>(
     let sha = o.sha.clone().unwrap_or(head);
     hgl_ai_proto::check_head(&sha)?;
 
-    if !o.skip_review_wait {
+    if !s.review_bot.is_empty() && !o.skip_review_wait {
         let deadline = Instant::now() + o.review_wait;
         loop {
             let list = exec::get_list(
@@ -282,9 +282,14 @@ pub async fn release<G: Gh>(
     let asset = format!("{}-{version}.{}.bottle.tar.gz", t.formula, t.bottle_tag);
     if o.dry_run {
         return Ok(TapOutcome::Would(format!(
-            "would run {} on {source} for release {version} at tap commit {}, check {asset} against its stanza, put the stanza on {tap}#{number} and ask for a review",
+            "would run {} on {source} for release {version} at tap commit {}, check {asset} against its stanza and put the stanza on {tap}#{number}{}",
             t.bottle_workflow,
-            short(&sha)
+            short(&sha),
+            if s.review_bot.is_empty() {
+                ""
+            } else {
+                ", then ask for a bot review"
+            }
         )));
     }
 
@@ -460,13 +465,16 @@ pub async fn release<G: Gh>(
         ],
     )
     .await?;
-    let body = format!(
-        "[{}] The bottle workflow ran against this pull request's commit `{}`: it built the `{}` bottle and published it to the {version} release. The stanza it gave is now here. The published bottle's SHA-256 is `{got}`, the stanza's.\n\n{}",
+    let mut body = format!(
+        "[{}] The bottle workflow ran against this pull request's commit `{}`: it built the `{}` bottle and published it to the {version} release. The stanza it gave is now here. The published bottle's SHA-256 is `{got}`, the stanza's.",
         s.controller_runtime,
         short(&sha),
         t.bottle_tag,
-        bot::REQUEST
     );
+    if !s.review_bot.is_empty() {
+        body.push_str("\n\n");
+        body.push_str(bot::REQUEST);
+    }
     exec::write(
         gh,
         "POST",

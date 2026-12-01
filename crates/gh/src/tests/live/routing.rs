@@ -82,6 +82,8 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         },
     );
     let h = HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "test".into(),
         seats: [
             (&r1, Family::Claude),
@@ -186,18 +188,13 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         .unwrap();
         note(Kind::Receipt, &r2, &s.coord_seat, 7, head, &body)
     };
-    let no_gh = FakeGh::default();
-    let run_bot = |head: &str| {
-        FakeGh::default()
-            .on(
-                "api user",
-                &serde_json::json!({"login": s.owner}).to_string(),
-            )
-            .on("pulls/7/reviews", "[]")
-            .on("pulls/7", &fixture("pr-open.json").replace(HEAD, head))
-            .on("issues/7/comments?per_page", "[]")
-            .on("-X POST", r#"{"created_at":"2026-01-01T00:00:00Z"}"#)
-    };
+    let threads = serde_json::json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{
+        "isResolved":false,"comments":{"nodes":[{
+            "author":{"login":s.review_bot,"__typename":"Bot"},"originalCommit":{"oid":HEAD},
+            "url":"https://github.com/owner/alpha/pull/7#discussion_r738"
+        }]}
+    }]}}}}});
+    let no_gh = FakeGh::default().on("reviewThreads", &threads.to_string());
     b.send(&note(Kind::Review, &s.controller, &r1, 8, HEAD, "Queued"))
         .await
         .unwrap();
@@ -222,11 +219,16 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
     assert_eq!(notes[0].note.kind, Kind::Review);
     assert_eq!(notes[0].note.issue, 7);
     assert_eq!(notes[0].note.head.as_deref(), Some(HEAD));
+    assert!(notes[0].note.body.contains("#discussion_r738"));
     assert!(notes[1].note.body.contains("review by r2"));
-    assert!(no_gh.calls().is_empty());
+    assert!(
+        no_gh
+            .calls()
+            .iter()
+            .all(|call| call.contains("reviewThreads"))
+    );
 
-    // Repeat the Ready and restart routing from before its checkpoint. The owner
-    // worker sees just one request, even without a coordinator PR table.
+    // Replaying the Ready does not queue a review bot request.
     let mut duplicate = ready(&w1, HEAD);
     duplicate.body.push_str("Same head.\n");
     b.send(&duplicate).await.unwrap();
@@ -235,25 +237,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         .await
         .unwrap();
     assert!(b.state_get(state::KEY_PRS).await.unwrap().is_none());
-    let owner = run_bot(HEAD);
-    let requests = crate::bot_request::pass(&owner, &s, &b, false)
-        .await
-        .unwrap();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].2, HEAD);
-    assert!(
-        matches!(requests[0].3, Ok(crate::bot_request::Request::Posted)),
-        "{:?}",
-        requests[0].3
-    );
-    assert_eq!(
-        owner
-            .calls()
-            .iter()
-            .filter(|call| call.contains("-X POST"))
-            .count(),
-        1
-    );
+    assert!(b.state_keys("botreq.").await.unwrap().is_empty());
 
     // GitHub accepts the comment but loses its response, leaving a pending sendback.
     let sequence = b.send(&receipt(HEAD, Verdict::Findings)).await.unwrap().seq;
@@ -382,17 +366,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].note.recipient, r2);
     assert!(!notes[0].note.body.contains("Earlier reviewed head"));
-    let owner = run_bot(&head);
-    let requests = crate::bot_request::pass(&owner, &s, &b, false)
-        .await
-        .unwrap();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].2, head);
-    assert!(
-        matches!(requests[0].3, Ok(crate::bot_request::Request::Posted)),
-        "{:?}",
-        requests[0].3
-    );
+    assert!(b.state_keys("botreq.").await.unwrap().is_empty());
 
     let mut second = receipt(&head, Verdict::Findings);
     let sequence = b.send(&second).await.unwrap().seq;
@@ -473,8 +447,8 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
             "owner does not match",
         ),
         (
-            qualified.body.replace("Gemini", "secret-family"),
-            "family must be claude, gpt or gemini",
+            qualified.body.replace("Gemini", "secret_family"),
+            "invalid receipt family",
         ),
     ] {
         qualified.body = body;
@@ -559,6 +533,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
     b.state_put("coord.routing", &cursor.to_string())
         .await
         .unwrap();
+    let calls = no_gh.calls().len();
     crate::routing::round(&no_gh, &s, &b, &[]).await.unwrap();
     old.recipient = s.controller.clone();
     let notes = b
@@ -567,7 +542,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         .unwrap();
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].note, old);
-    assert!(no_gh.calls().is_empty());
+    assert_eq!(no_gh.calls().len(), calls);
 }
 
 #[tokio::test]
@@ -593,6 +568,8 @@ async fn routing_replans_unsent_reviews_on_recovery() {
         },
     );
     b.host_put(&HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "test".into(),
         seats: vec![SeatRecord {
             seat: reviewer.clone(),

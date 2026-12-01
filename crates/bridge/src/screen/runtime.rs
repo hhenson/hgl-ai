@@ -67,6 +67,7 @@ impl Screen<'_> {
                 model.runtime,
                 &self.bridge.opts.usage_sources.credentials.screen(),
                 &spec,
+                &proc::Masker::default(),
                 proc::AgentLaunch::Screen(sandbox.as_ref()),
                 limits,
                 stopped,
@@ -175,6 +176,7 @@ fn command(
     }
     args.extend(model_args(model).into_iter().map(OsString::from));
     CmdSpec {
+        isolated: false,
         program: PathBuf::from("env"),
         args,
         env: Vec::new(),

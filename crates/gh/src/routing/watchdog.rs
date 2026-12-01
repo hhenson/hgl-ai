@@ -73,7 +73,7 @@ pub(super) async fn alert(
     lease: &LandLock,
     now: DateTime<Utc>,
 ) -> Result<()> {
-    let age = READY_ALERT_AFTER.max(s.precheck_bot_wait);
+    let age = READY_ALERT_AFTER;
     let mut waiting = BTreeMap::<_, BTreeMap<_, Vec<_>>>::new();
     for w in infos.iter().filter_map(|pr| Waiting::new(pr, now, age, s)) {
         let row = &w.pr.row;
@@ -87,11 +87,6 @@ pub(super) async fn alert(
     if waiting.is_empty() {
         return Ok(());
     }
-    let parked = bus
-        .state_get(CHECKPOINT)
-        .await?
-        .and_then(|entry| serde_json::from_str::<Checkpoint>(&entry.value).ok())
-        .map_or_else(BTreeMap::new, |checkpoint| checkpoint.waiting);
     let trees = bus.trees().await?;
     for w in waiting
         .values_mut()
@@ -111,13 +106,7 @@ pub(super) async fn alert(
             if let (Some(repo), Some(head)) = (n.repo.as_deref(), n.head.as_deref())
                 && let Some(matches) = waiting.get_mut(repo).and_then(|prs| prs.get_mut(head))
             {
-                matches.retain(|w| {
-                    let awaiting_bot = n.kind == Kind::Ready
-                        && n.recipient == s.coord_seat
-                        && parked.get(&item.seq) == Some(&w.pr.row.number)
-                        && !checks::bot_expired(n, s.precheck_bot_wait, now);
-                    !awaiting_bot && !w.resolved_by(n, id.as_deref(), s)
-                });
+                matches.retain(|w| !w.resolved_by(n, id.as_deref(), s));
             }
         }
         if waiting

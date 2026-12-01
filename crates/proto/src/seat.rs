@@ -47,7 +47,13 @@ impl Seat {
     pub fn is_screen(&self) -> bool {
         self.0 == SCREEN
     }
-    /// `all`, `owner`, `console` or `screen`: an address or sender reserved by the protocol.
+    pub fn precheck() -> Self {
+        Seat(PRECHECK.to_string())
+    }
+    pub fn is_precheck(&self) -> bool {
+        self.0 == PRECHECK
+    }
+    /// An address or sender reserved by the protocol.
     pub fn is_reserved(&self) -> bool {
         RESERVED_SEATS.contains(&self.0.as_str())
     }

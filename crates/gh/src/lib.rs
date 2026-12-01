@@ -27,6 +27,7 @@ pub mod bot;
 pub mod bot_request;
 pub mod builds;
 pub mod buildwatch;
+pub mod bump;
 pub mod candidates;
 pub mod coord;
 pub mod disk_watch;
@@ -40,6 +41,8 @@ pub mod landing;
 pub mod lock;
 pub mod merge;
 pub mod pins;
+mod pipeline;
+pub mod power;
 pub mod precheck;
 pub use intent::progress;
 pub mod release;
@@ -184,7 +187,6 @@ pub struct Settings {
     pub(crate) screen_intake: bool,
     pub coord_seat: Seat,
     pub coord_interval: Duration,
-    pub precheck_bot_wait: Duration,
     pub hold_below: u64,
     /// `github.queue_priority`: repositories first in the backlog's queue.
     pub queue_priority: Vec<String>,
@@ -282,7 +284,6 @@ impl Settings {
             controller,
             screen_intake: g.screen_intake.is_some(),
             coord_seat,
-            precheck_bot_wait: dur("precheck.bot_wait", &cfg.precheck.bot_wait)?,
             coord_interval: dur("github.coord_interval", &g.coord_interval)?,
             hold_below: g.hold_below,
             queue_priority: g.queue_priority.clone(),

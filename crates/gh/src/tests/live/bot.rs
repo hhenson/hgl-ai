@@ -346,3 +346,50 @@ async fn bot_two_concurrent_requests_contend_on_one_lease() {
         1
     );
 }
+
+#[tokio::test]
+async fn disabled_bot_ignores_queued_intents_and_never_requests() {
+    use crate::bot_request::{self, Request};
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    bot_request::enqueue(&b, &s, "alpha", 7, HEAD)
+        .await
+        .unwrap();
+    let pending = b.state_keys("botreq.").await.unwrap();
+    assert_eq!(pending.len(), 1);
+
+    s.review_bot.clear();
+    let gh = FakeGh::default();
+    let now = hgl_ai_proto::utc_now_stamp();
+    b.state_put(
+        state::KEY_PRS,
+        &format!("# read {now}\nalpha\t8\t{HEAD}\topen\tnone\t0\tpass\t{now}"),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        bot_request::check(&gh, &s, "alpha", 8, HEAD).await.unwrap(),
+        Request::Refused(why) if why == "review bot is disabled"
+    ));
+    assert!(matches!(
+        bot_request::request(&gh, &s, &b, "alpha", 8, HEAD).await.unwrap(),
+        Request::Refused(why) if why == "review bot is disabled"
+    ));
+    bot_request::enqueue(&b, &s, "alpha", 8, HEAD)
+        .await
+        .unwrap();
+    for dry_run in [false, true] {
+        assert!(
+            bot_request::pass(&gh, &s, &b, dry_run)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert!(gh.calls().is_empty());
+    assert_eq!(b.state_keys("botreq.").await.unwrap(), pending);
+    assert!(b.state_get("decisions.log").await.unwrap().is_none());
+}
