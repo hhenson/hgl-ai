@@ -282,7 +282,10 @@ async fn order_edits_move_waiting_cars_in_status_and_the_published_pipeline() {
         publish(&b, &s, &[], &batch(0)).await;
         let rows = cars(&table(&b).await);
         b.state_del("hold").await.unwrap();
-        let lines: Vec<_> = lines.iter().filter(|line| line.starts_with('#')).collect();
+        let lines: Vec<_> = lines
+            .into_iter()
+            .filter(|line| line.starts_with('#'))
+            .collect();
         assert_eq!(rows.len(), expected.len());
         assert_eq!(lines.len(), expected.len());
         let mut base = "main".to_string();
@@ -296,6 +299,7 @@ async fn order_edits_move_waiting_cars_in_status_and_the_published_pipeline() {
             );
             base.push_str(&format!(" + #{pr}"));
         }
+        lines
     };
     train::edit_order(
         &gh,
@@ -331,15 +335,30 @@ async fn order_edits_move_waiting_cars_in_status_and_the_published_pipeline() {
     )
     .await
     .unwrap();
-    check([614, 674, 645, 670]).await;
+    let lines = check([614, 674, 645, 670]).await;
+    let rows = cars(&table(&b).await);
+    assert_eq!(rows[1]["state"], "rebuilding");
+    for i in [2, 3] {
+        assert!(lines[i].contains("waiting for car ahead"));
+        assert_eq!(rows[i]["state"], "waiting for car ahead");
+        assert!(rows[i]["base"].is_null());
+    }
 
-    // A pending branch merge pins its ancestry after the front build completes.
-    b.verdict_put(
-        &key,
-        &format!("{pair} pass 20261201-081500-aaaaaa linux-1 r{rev}"),
-    )
-    .await
-    .unwrap();
+    // Pass, Fail and NotRun all belong to the existing stack until the gate acts.
+    for verdict in ["pass", "fail", "not-run"] {
+        b.verdict_put(
+            &key,
+            &format!("{pair} {verdict} 20261201-081500-aaaaaa linux-1 r{rev}"),
+        )
+        .await
+        .unwrap();
+        train::edit_order(&gh, &s, &b, "alpha", OrderEdit::Set(vec![674, 614]))
+            .await
+            .unwrap();
+        check([614, 674, 645, 670]).await;
+    }
+    b.verdict_del(&key).await.unwrap();
+    // A pending branch merge pins its ancestry independently of build verdicts.
     let mut pending = train::read(&b, "alpha").await.unwrap().train;
     pending.pending = Some(
         serde_json::from_value(json!({
@@ -370,6 +389,10 @@ async fn order_edits_move_waiting_cars_in_status_and_the_published_pipeline() {
         .await
         .unwrap();
     check([670, 614, 674, 645]).await;
+    train::edit_order(&gh, &s, &b, "alpha", OrderEdit::Remove(670))
+        .await
+        .unwrap();
+    check([614, 670, 674, 645]).await;
 }
 
 #[tokio::test]

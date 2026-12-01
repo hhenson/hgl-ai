@@ -348,9 +348,8 @@ pub enum OrderEdit {
     Remove(u64),
 }
 
-/// Ask the same read-only gate that recovers queued jobs, handoffs and running
-/// verdicts. A historical build of another head, proposed base or recipe is irrelevant.
-async fn building(
+/// Keep the car at the base where the gate is building it or can act on a result.
+async fn has_build_at_position(
     gh: &impl crate::exec::Gh,
     settings: &crate::Settings,
     bus: &Bus,
@@ -362,13 +361,17 @@ async fn building(
     if verdicts.is_empty() {
         return Ok(false);
     }
+    let held = hold_now(bus).await?.is_some();
+    let trees = (!held).then(|| {
+        crate::builds::LandingTrees::new(settings.clone_url_for(repo), gh.git_read_token())
+    });
     let main;
     let base = match index.checked_sub(1) {
         Some(prior) => &cars[prior].head,
         None => {
             // GitHub reads are deferred on hold. Preserve the front until its
             // current main can be checked; the waiting suffix can still move.
-            if hold_now(bus).await?.is_some() {
+            if held {
                 return Ok(true);
             }
             main = crate::gate::main_head(gh, settings, repo).await?;
@@ -380,7 +383,7 @@ async fn building(
         let state = crate::builds::verdict_state_with(
             Some(bus),
             crate::builds::Requests::Train(None),
-            None,
+            trees.as_ref(),
             repo,
             car.pr,
             &name,
@@ -388,15 +391,26 @@ async fn building(
             base,
         )
         .await?;
-        if matches!(state, crate::builds::VerdictState::Building(_)) {
+        if !matches!(state, crate::builds::VerdictState::Missing(_)) {
             return Ok(true);
+        }
+        // A hold prevents checking whether an earlier verdict covers this tree.
+        // Keep its stack until that Git read is possible.
+        if held {
+            let prefix = format!(
+                "{}{name}.",
+                hgl_ai_proto::build::verdict_prefix(repo, car.pr)
+            );
+            if !bus.verdict_keys(&prefix).await?.is_empty() {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
 }
 
-/// A running build or merge depends on every car ahead of it. Only the suffix
-/// after the last such car can change its proposed main.
+/// Build results and in-flight operations depend on every car ahead of them.
+/// Only the remaining suffix can change its proposed main.
 async fn reorder_waiting(
     gh: &impl crate::exec::Gh,
     settings: &crate::Settings,
@@ -419,7 +433,7 @@ async fn reorder_waiting(
         if car.asked.is_some()
             || train.pending.as_ref().is_some_and(|p| p.pr == car.pr)
             || crate::intent::record_exists(bus, repo, car.pr).await?
-            || building(gh, settings, bus, repo, &train.cars, i).await?
+            || has_build_at_position(gh, settings, bus, repo, &train.cars, i).await?
         {
             start = i + 1;
             break;
@@ -468,7 +482,6 @@ pub async fn edit_order(
             },
         };
         let mut snapshot = read(bus, repo).await?;
-        let reorder = !matches!(edit, OrderEdit::Remove(_));
         match edit {
             OrderEdit::Set(numbers) => order = numbers,
             OrderEdit::Remove(pr) => order.retain(|n| *n != pr),
@@ -499,8 +512,7 @@ pub async fn edit_order(
             .collect::<Vec<_>>()
             .join(" ");
         parse_order(&value)?;
-        let changed = reorder
-            && reorder_waiting(gh, settings, bus, repo, &mut snapshot.train, &order).await?;
+        let changed = reorder_waiting(gh, settings, bus, repo, &mut snapshot.train, &order).await?;
         lock.confirm("train order write").await?;
         // A nonempty whitespace value represents an empty order without deleting the key.
         bus.state_update(
@@ -4052,7 +4064,7 @@ async fn step_pass<G: crate::exec::Gh>(
         }
         let mut infos = open_prs(gh, settings, repo).await?;
         let order = prune_order(gh, settings, bus, repo, &lock).await?;
-        // Reconcile the durable preference after an interrupted edit or a build finishing.
+        // Reconcile the durable preference after an interrupted edit or a change to the train.
         if reorder_waiting(gh, settings, bus, repo, &mut snapshot.train, &order).await? {
             write(bus, repo, &lock, &mut snapshot).await?;
         }
@@ -4272,18 +4284,20 @@ pub async fn status<G: crate::exec::Gh>(
         builds: None,
     };
     let mut rides = String::from("main");
+    let mut ahead_rebuilding = false;
     for (index, car) in snapshot.train.cars.iter().enumerate() {
         let step = if car.rebuild {
             "rebuild required"
         } else if car.asked.is_some() {
             "waiting for author"
+        } else if ahead_rebuilding {
+            "waiting for car ahead"
         } else if let Some(prior) = index.checked_sub(1).map(|i| &snapshot.train.cars[i]) {
             if hold_now(bus).await?.is_some() {
                 "HOLD"
-            } else if prior.rebuild
-                || predecessor_head(&checked, settings, repo, prior)
-                    .await?
-                    .is_none()
+            } else if predecessor_head(&checked, settings, repo, prior)
+                .await?
+                .is_none()
             {
                 "waiting for car ahead"
             } else {
@@ -4310,6 +4324,7 @@ pub async fn status<G: crate::exec::Gh>(
             },
             pr_link(settings, repo, car.pr)?
         ));
+        ahead_rebuilding |= car.rebuild;
         rides.push_str(&format!(" + #{}", car.pr));
     }
     Ok(lines)

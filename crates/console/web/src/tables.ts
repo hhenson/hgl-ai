@@ -382,11 +382,15 @@ function jobRun(b: PipelineBuild, p: Scheduled, runs: Map<string, string>): Json
     run.head === p.head && run.base === p.base ? run : null;
 }
 
-function liveBuild(b: PipelineBuild, p: Scheduled, runs: Map<string, string>): PipelineBuild {
+function runStatus(run: Json, sleepingBuilders: Set<string>): string {
+  return ["running", "queued"].includes(run.status) && sleepingBuilders.has(run.host) ? "paused" : run.status;
+}
+
+function liveBuild(b: PipelineBuild, p: Scheduled, runs: Map<string, string>, sleepingBuilders: Set<string>): PipelineBuild {
   if (b.state !== "queued" && b.state !== "building") return b;
   const run = jobRun(b, p, runs);
-  if (!run) return b;
-  const state = ({ queued: "queued", running: "building", paused: "paused", pass: "pass", fail: "fail", "not-run": "not run", stopped: "not run" } as Record<string, string>)[run.status];
+  if (!run) return b.builder && sleepingBuilders.has(b.builder) ? { ...b, state: "paused" } : b;
+  const state = ({ queued: "queued", running: "building", paused: "paused", pass: "pass", fail: "fail", "not-run": "not run", stopped: "not run" } as Record<string, string>)[runStatus(run, sleepingBuilders)];
   return state ? { ...b, state } : b;
 }
 
@@ -637,7 +641,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   const pipeline = parsePipeline(state("prs")).rows;
   const typical = pipeline.some((p) => p.car && p.builds.length) ? typicalDurations(raw.HGL_BUILD) : new Map<string, number>();
   for (const p of pipeline) {
-    const builds = p.builds.map((b) => liveBuild(b, p, raw.HGL_BUILD));
+    const builds = p.builds.map((b) => liveBuild(b, p, raw.HGL_BUILD, sleepingBuilders));
     const shown = builds.map((b) => `${b.platform}: ${b.state}${b.builder && b.state !== "pass" ? ` on ${b.builder}` : ""}`);
     const train = trains.get(p.repo) ?? { ahead: [], remaining: 0 };
     const row = {
@@ -717,7 +721,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       head: (s.head ?? "").slice(0, 8),
       host: s.host,
       platform: s.platform,
-      status: ["running", "queued"].includes(s.status) && sleepingBuilders.has(s.host) ? "paused" : s.status,
+      status: runStatus(s, sleepingBuilders),
       started: opt(s.started_at),
       wall_s: Math.floor((s.wall_ms ?? 0) / 1000),
       errors: s.errors_total ?? 0,

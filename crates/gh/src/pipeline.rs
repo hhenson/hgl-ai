@@ -353,6 +353,7 @@ fn receipt_of(all: &[SeenReceipt], repo: &str, pr: u64, head: &str) -> Option<St
 /// What decides a pull request's state.
 struct Facts<'a> {
     car: Option<(usize, &'a Car)>,
+    ahead_rebuilding: bool,
     head: &'a str,
     /// The pending train operation on this pull request.
     pending: Option<Operation>,
@@ -449,6 +450,12 @@ fn judge(f: &Facts) -> (&'static str, Option<String>) {
         }
         if car.rebuild {
             return ("rebuilding", some("to be rebuilt on its new base"));
+        }
+        if f.ahead_rebuilding {
+            return (
+                "waiting for car ahead",
+                some("a predecessor needs rebuilding"),
+            );
         }
         if car.head != f.head {
             return ("entered", some("the head moved since the train read it"));
@@ -612,6 +619,7 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
         .chain(waiting.take(ENTRIES_KEEP).map(|pr| (pr, None)))
         .collect();
     let mut out = Vec::new();
+    let first_rebuild = train.cars.iter().position(|c| c.rebuild);
     for (position, (pr, index)) in listed.into_iter().enumerate() {
         let car = index.map(|i| (i, &train.cars[i]));
         let info = info(pr);
@@ -629,7 +637,9 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
             Some((i, _)) => train.cars.get(i - 1),
             None => train.cars.last(),
         };
+        let ahead_rebuilding = first_rebuild.is_some_and(|i| i < index.unwrap_or(train.cars.len()));
         let base = match ahead {
+            _ if ahead_rebuilding => None,
             Some(ahead) => Some(ahead.head.clone()).filter(|h| check_head(h).is_ok()),
             None => read.main.clone(),
         };
@@ -668,6 +678,7 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
         let receipt = receipt_of(&round.receipts, repo, pr, &head);
         let (state, why) = judge(&Facts {
             car,
+            ahead_rebuilding,
             head: &head,
             pending: train.pending.as_ref().filter(|p| p.pr == pr).map(|p| p.op),
             landing: crate::intent::record_exists(bus, repo, pr).await?,

@@ -59,16 +59,21 @@ describe("Store", () => {
     const built = () => s.rows("scheduled")[0].builds;
     s.put("HGL_BUILD", "run.last", JSON.stringify({ repo: "alpha", platform: "macos", status: "pass", wall_ms: 10 * 60000 }));
     s.put("HGL_BUILD", "run.other", JSON.stringify({ repo: "beta", platform: "macos", status: "pass", wall_ms: 60 * 60000 }));
-    s.put("HGL_BUILD", "run.b-2", JSON.stringify({ id: "b-2", repo: "alpha", base: "aaaa", platform: "macos", head: "1111", status: "running", started_at: "20261128T095800Z" }));
+    s.put("HGL_BUILD", "run.b-2", JSON.stringify({ id: "b-2", repo: "alpha", base: "aaaa", platform: "macos", host: "mac1", head: "1111", status: "running", started_at: "20261128T095800Z" }));
     s.flush();
     expect(built()).toBe("linux: pass; macos: building on mac1");
     expect(s.rows("scheduled")[0]).toMatchObject({ state: "building on macos", eta: "~8m" });
     expect(s.rows("scheduled")[1].eta).toBe("~8m");
+    s.put("HGL_STATE", "power", JSON.stringify([{ builder: { label: "mac1", power: { state: "asleep" } } }]));
+    s.flush();
+    expect(s.rows("scheduled")[0]).toMatchObject({ state: "build paused on macos", eta: "Unknown" });
+    expect(s.rows("runs").find((r) => r.run === "b-2")?.status).toBe("paused");
     for (const [status, step] of [["fail", "build failed on macos"], ["pass", "waiting for gate"]]) {
       s.put("HGL_BUILD", "run.b-2", JSON.stringify({ id: "b-2", repo: "alpha", base: "aaaa", platform: "macos", head: "1111", status }));
       s.flush();
       expect(s.rows("scheduled")[0].state).toBe(step);
     }
+    s.put("HGL_STATE", "power", null);
     s.put("HGL_BUILD", "run.b-2", JSON.stringify({ id: "b-2", repo: "alpha", base: "bbbb", platform: "macos", head: "1111", status: "fail" }));
     s.flush();
     expect(built()).toBe("linux: pass; macos: queued on mac1");

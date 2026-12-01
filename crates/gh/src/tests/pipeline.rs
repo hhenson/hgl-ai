@@ -33,6 +33,7 @@ fn seen(kind: Kind, line: &str, retry: bool, approved: bool) -> Seen {
 fn facts<'a>(car: Option<(usize, &'a Car)>, seen: Option<&'a Seen>) -> Facts<'a> {
     Facts {
         car,
+        ahead_rebuilding: false,
         head: HEAD,
         pending: None,
         landing: false,
