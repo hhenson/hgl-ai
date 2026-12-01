@@ -4,6 +4,7 @@ use hgl_ai_proto::build::VerdictValue;
 /// hgl-ai#6: the gate asks a builder for the local build verdict of the head merged onto
 /// the `main` it saw, and reads the key of exactly that pair; a `main` that has moved is
 /// another key, asked again; a build that fails or does not merge says so.
+#[cfg(feature = "integration-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gate_builds_write_verdicts_and_a_moved_main_is_built_again() {
     use crate::builds::VerdictState;
@@ -22,6 +23,7 @@ async fn gate_builds_write_verdicts_and_a_moved_main_is_built_again() {
     let verdict = VerdictValue::parse(v).unwrap();
     assert_eq!(verdict.builder.as_deref(), Some("lab1"));
     assert_eq!(verdict.recipe, Some(r.rev().await));
+    assert!(verdict.delivery.is_some());
     let tree = git(&r.seed, &["rev-parse", &format!("{head}^{{tree}}")]);
     assert_eq!(verdict.tree.as_ref(), Some(&tree));
     let k1 = r.key(&head, &m1).await;
@@ -227,6 +229,7 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
     };
     let platform = hgl_ai_proto::build::Platform::current().unwrap();
     let parked = hgl_ai_proto::build::BuilderRecord {
+        power: Default::default(),
         label: "parked".into(),
         inbox: hgl_ai_proto::build::builder_inbox("parked").unwrap(),
         platform,
@@ -244,7 +247,6 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
         updated_at: hgl_ai_proto::utc_now_stamp(),
     };
     r.b.builder_put(&parked).await.unwrap();
-    let key = r.key(&r.head, &r.m1).await;
     for (label, until, why) in [
         (
             "ghost",
@@ -257,17 +259,19 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
             "20261127-120000-eeeeee on parked ran past its bound",
         ),
     ] {
+        let main = if label == "ghost" { "a" } else { "b" }.repeat(40);
+        let key = r.key(&r.head, &main).await;
         r.b.state_put(
             &key,
             &format!(
                 "{} {} running 20261127-120000-eeeeee {label} r1 until={until}",
-                r.head, r.m1
+                r.head, main
             ),
         )
         .await
         .unwrap();
         let builds = controller_builds();
-        let VerdictState::Building(w) = r.state(Some(&builds), &r.head, &r.m1).await else {
+        let VerdictState::Building(w) = r.state(Some(&builds), &r.head, &main).await else {
             panic!("a lost build held the gate")
         };
         assert!(w.starts_with(why) && w.contains("; asked "), "{w}");
@@ -283,7 +287,7 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
         // waited for, never asked again.
         for _ in 0..4 {
             assert_eq!(
-                r.state(Some(&builds), &r.head, &r.m1).await,
+                r.state(Some(&builds), &r.head, &main).await,
                 VerdictState::Building(format!("asked {id} of parked"))
             );
         }
@@ -293,6 +297,7 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
             .unwrap();
         assert_eq!(queued.status, hgl_ai_proto::build::BuildStatus::Queued);
     }
+    let key = r.key(&r.head, &r.m1).await;
     // A live builder's bounded `running`: waited for, nothing asked.
     r.b.state_put(
         &key,
@@ -412,6 +417,10 @@ async fn verdict_uses_newer_matching_nonfinal_copy() {
     let Some(r) = GateRig::start(false).await else {
         return;
     };
+    let mut live = super::train::parked_builder(&r).await;
+    live.label = "lab1".into();
+    live.inbox = hgl_ai_proto::build::builder_inbox("lab1").unwrap();
+    r.b.builder_put(&live).await.unwrap();
     let key = r.key(&r.head, &r.m1).await;
     let running = |id: &str| {
         format!(
@@ -457,4 +466,137 @@ async fn verdict_uses_newer_matching_nonfinal_copy() {
         VerdictState::Missing(None)
     );
     r.stop().await;
+}
+
+/// Independent gate clients race on one parked builder, then observe scripted
+/// queue transitions without a worker, real-time waits or expired leases.
+#[tokio::test]
+async fn gate_queue_attaches_cancels_and_recovers_without_a_heartbeat() {
+    use crate::builds::{VerdictState, verdict_state};
+    use hgl_ai_build::store;
+    use hgl_ai_proto::build::BuildStatus;
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let mut builder = super::train::parked_builder(&r).await;
+    let other = bus(&r.h).await;
+    let request = async |client: &Bus, pr| {
+        verdict_state(
+            Some(client),
+            Some(&controller_builds()),
+            "demo",
+            pr,
+            r.name,
+            &r.head,
+            &r.m1,
+        )
+        .await
+        .unwrap()
+    };
+    let (first, duplicate) = tokio::join!(request(&r.b, 7), request(&other, 8));
+    assert_eq!(first, duplicate);
+    assert!(matches!(first, VerdictState::Building(_)));
+    let notes = || {
+        r.b.read_notes(std::slice::from_ref(&builder.inbox), 1, 10, Duration::ZERO)
+    };
+    assert_eq!(notes().await.unwrap().len(), 1);
+    let queued = store::runs(&r.b, None, false, 10).await.unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].recipe_rev, Some(r.rev().await));
+    let cancelled = store::cancel_queued(&other, &queued[0].id).await.unwrap();
+    assert_eq!(cancelled.reason.as_deref(), Some(store::CANCELLED));
+    assert_eq!(
+        store::cancel_queued(&other, &queued[0].id).await.unwrap(),
+        cancelled
+    );
+    let replacement = request(&other, 8).await;
+    assert_ne!(replacement, first);
+    assert_eq!(notes().await.unwrap().len(), 2);
+    let mut run = store::runs(&r.b, None, false, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.status == BuildStatus::Queued)
+        .unwrap();
+    run.status = BuildStatus::Running;
+    store::run_put(&r.b, &run).await.unwrap();
+    assert!(store::cancel_queued(&other, &run.id).await.is_err());
+    assert!(matches!(request(&other, 7).await, VerdictState::Building(s) if s.contains(&run.id)));
+    let mut spare = builder.clone();
+    spare.label = "spare".into();
+    spare.inbox = hgl_ai_proto::build::builder_inbox("spare").unwrap();
+    r.b.builder_put(&spare).await.unwrap();
+    builder.updated_at = "20000101T000000Z".into();
+    r.b.builder_put(&builder).await.unwrap();
+    assert!(
+        matches!(request(&other, 7).await, VerdictState::Building(s) if s.contains("is gone") && s.ends_with("of spare"))
+    );
+    assert_eq!(store::runs(&r.b, None, false, 10).await.unwrap().len(), 3);
+
+    // The spare's offline failure can be retried on the recovered first builder.
+    let mut latest = store::runs(&r.b, None, false, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.host == "spare")
+        .unwrap();
+    latest.status = BuildStatus::NotRun;
+    latest.reason = Some(store::CARGO_CACHE_MISS.into());
+    store::run_put(&r.b, &latest).await.unwrap();
+    assert!(matches!(request(&other, 7).await, VerdictState::Missing(_)));
+    builder.updated_at = hgl_ai_proto::utc_now_stamp();
+    r.b.builder_put(&builder).await.unwrap();
+    assert!(
+        matches!(request(&other, 7).await, VerdictState::Building(s) if s.ends_with("of parked"))
+    );
+}
+
+#[tokio::test]
+async fn a_preexisting_builder_delivery_can_supply_another_pr_on_the_same_pair() {
+    use hgl_ai_build::{request, store};
+    use hgl_ai_proto::build::{BUILD_VERSION, reply_seat};
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let b = super::train::parked_builder(&r).await;
+    let sender = Seat::new("controller").unwrap();
+    for (id, verdict) in [
+        ("20261127-150000-abcdef", None),
+        ("20261127-150000-fedcba", Some(r.name.to_owned())),
+    ] {
+        let job = BuildJob {
+            v: BUILD_VERSION,
+            id: id.into(),
+            repo: "demo".into(),
+            issue: 8,
+            head: r.head.clone(),
+            base: Some(r.m1.clone()),
+            verdict,
+            steps: None,
+            keep_going: false,
+            recipe_rev: None,
+            reply_to: reply_seat(id).unwrap(),
+            notify: None,
+            requester: "controller".into(),
+        };
+        let mut old = request::queued(&job, &b);
+        old.builder_job = false;
+        store::run_put(&r.b, &old).await.unwrap();
+        r.b.send(&request::note(sender.clone(), &b, &job).unwrap())
+            .await
+            .unwrap();
+    }
+    let builds = controller_builds();
+    assert_eq!(
+        r.state(Some(&builds), &r.head, &r.m1).await,
+        crate::builds::VerdictState::Building("asked 20261127-150000-fedcba of parked".into())
+    );
+    assert_eq!(store::runs(&r.b, None, false, 3).await.unwrap().len(), 2);
+    let key = hgl_ai_proto::build::verdict_key("demo", 8, r.name, &r.head, &r.m1, r.rev().await);
+    let pass = format!("{} {} pass", r.head, r.m1);
+    r.b.verdict_put(&key, &pass).await.unwrap();
+    assert_eq!(
+        r.state(None, &r.head, &r.m1).await,
+        crate::builds::VerdictState::Pass(pass)
+    );
 }

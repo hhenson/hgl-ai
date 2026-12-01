@@ -156,7 +156,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     must be running and retain the run.
   - `hgl-ai builder drain|retire|resume LABEL` sets `HGL_STATE/builder.<label>`;
     `mode = drain` drains every builder. A shutdown cancels running builds and returns
-    their jobs to the inbox.
+    their jobs to the inbox. On restart a builder marks its abandoned running jobs
+    `not-run` before accepting deliveries. `hgl-ai build cancel ID` cancels a queued
+    build atomically. A builder reports the cancellation when it receives that job.
   - Cargo 1.91+ reuses intermediates in `cargo-cache/<platform>/` under the executor's
     work directory. A cache slot belongs to one repository and one job at a time.
     It uses a stable checkout path under `jobs/`, with a fresh checkout and fresh final
@@ -194,8 +196,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `HGL_STATE` (`docs/protocol.md` §8): the key of exactly what it judges, the head, the `main` commit and the recipe revision.
     It writes `running` once checked out, bounded by `until` (its steps' time limits and
     15 minutes). Then it writes `pass`, `fail` (the failing step) or `not-run` (why), with
-    the build id, its label and `r<rev>`, before the final `run.<id>`. On `pass` and
-    `fail`, `tree=<40 hex>` follows the recipe revision when the builder recorded it. The gate and
+    the build id, its label and `r<rev>@<delivery>` before the final `run.<id>`.
+    The delivery is the build request’s JetStream sequence. After a handoff, the gate and
+    builder check it before accepting a verdict or skipping a build. On `pass` and `fail`, `tree=<40 hex>` follows the recipe and
+    delivery when the builder recorded the prepared checkout’s root tree. The gate and
     `build gate` prefer a final verdict in the new bucket, then a final legacy verdict.
     Otherwise they use the newest matching non-final copy by the hub's write time.
     Provision the new bucket and updated hub permissions before deploying these readers
@@ -206,23 +210,21 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     verdict the gate reads. Build ids order nothing; they only need to be unique.
   - A recipe update needs new verdicts: the gate reads the current revision's key, so a
     pass under an older recipe no longer counts.
-  - Once a command has asked for a build, it waits for that build while it may come
-    (queued with a builder that takes jobs, or running there). It ignores any older
-    `running` in the key, and asks again only when its build is lost: its builder gone
-    from `HGL_HOSTS` or retired, a queued job's builder not taking jobs, past `until`, or
-    an end without its verdict. A `running` it did not ask for is waited on unless it is
-    lost the same way. One command asks a pair at most 3 times, then reports it not run.
-  - The train uses proposed main as its build base. Under the landing lock it keeps the
-    latest request per PR and verdict on the hub, resumes dispatch with the same job ID,
-    and waits for queued jobs across invocations. The train checks for merge conflicts
-    before dispatching. A stored `not-run` blocks admission or removes the car unless
-    Git confirms a conflict, which follows the merge-only sendback. Later train passes
-    keep that result for the same head, proposed base and recipe revision.
+  - Gate clients share a dispatch intent in `HGL_STATE/gate.build.<digest>` for the
+    repository, head, main, current recipe revision and platform. Concurrent requests
+    attach to one build ID. Recovery resumes an interrupted dispatch with that ID.
+    Train requests use proposed main and check for conflicts under the landing lock.
+    Landing and train dry runs report the missing builds without taking that lock.
+  - The gate replaces abandoned builds, including a running job whose builder has
+    missed two minutes of heartbeats. A macOS builder using the builder-step profile
+    checks its Cargo cache offline before running a gate checkout with a root
+    `Cargo.lock`. A cache miss or a network-denied dependency fetch yields `not-run`.
+    The gate retries on another builder. A code failure remains final for its pair.
   - Verdict keys go on facts, never on a note's word (notes are not authenticated,
     hgl-ai#16). On a `landed` or `closed` note, a builder asks GitHub for the pull
     request's state. Once GitHub confirms a merge or closure, the builder purges the PR's
     verdicts and durable train requests. Its hourly sweep also finds PRs with only a
-    request slot, including candidates closed before admission. Only verdict keys expire
+    request slot, including candidates closed before admission. Verdict keys and shared dispatch intents expire
     after 15 days, measured from the hub's write time. While GitHub is on hold or
     unreachable, request slots stay queued for a later sweep.
   - `hgl-ai build gate REPO PR [--wait] [--timeout DUR]` does the same by hand. It prints

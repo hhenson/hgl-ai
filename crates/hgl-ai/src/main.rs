@@ -38,7 +38,13 @@ enum Command {
     },
     #[cfg(target_os = "macos")]
     #[command(hide = true)]
-    SeatbeltProbe { role: String, console_uid: u32 },
+    SeatbeltProbe {
+        role: String,
+        console_uid: u32,
+        /// The PATH builder steps and the fetch get; doctor passes the loaded builder job's.
+        #[arg(long)]
+        step_path: Option<std::ffi::OsString>,
+    },
     #[cfg(target_os = "macos")]
     #[command(hide = true)]
     SeatbeltObserve {
@@ -46,6 +52,24 @@ enum Command {
         keychain: std::path::PathBuf,
         peer: i32,
         console_uid: u32,
+        /// The builder-step probe's file in a fetch run directory (hgl-ai#559 A6).
+        staged: Option<std::path::PathBuf>,
+    },
+    /// The fetch profile's canaries (`seatbelt-probe fetch`, hgl-ai#559).
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    SeatbeltObserveFetch {
+        canary: std::path::PathBuf,
+        keychain: std::path::PathBuf,
+        peer: i32,
+        console_uid: u32,
+        work: std::path::PathBuf,
+        root: std::path::PathBuf,
+        run_dir: std::path::PathBuf,
+        other_run: std::path::PathBuf,
+        control: std::path::PathBuf,
+        link_source: std::path::PathBuf,
+        net_host: String,
     },
     /// Manage this host's seats.
     Seat(cmd::seat::Args),
@@ -152,15 +176,28 @@ fn dispatch(
         Command::Client(a) => Box::pin(cmd::client::run(ctx, a)),
         Command::Init => Box::pin(cmd::state::init(ctx)),
         #[cfg(target_os = "macos")]
-        Command::SeatbeltProbe { role, console_uid } => Box::pin(async move {
+        Command::SeatbeltProbe {
+            role,
+            console_uid,
+            step_path,
+        } => Box::pin(async move {
             use hgl_ai_seatbelt::Role;
             let role = match role.as_str() {
                 "seat" => Role::Seat,
                 "builder-step" => Role::BuilderStep,
+                "fetch" => Role::Fetch,
                 _ => anyhow::bail!("unknown Seatbelt role"),
             };
-            hgl_ai_seatbelt::probe::run(role, console_uid)?;
+            // The doctor's probe also requires a permitted connection (fetch only).
+            let probed =
+                hgl_ai_seatbelt::probe::run(role, console_uid, true, step_path.as_deref())?;
             println!("Seatbelt {} verified", role.name());
+            if let Some(node) = probed.node {
+                println!("{}", node.line());
+            }
+            for line in probed.skipped {
+                println!("{line}");
+            }
             Ok(0)
         }),
         #[cfg(target_os = "macos")]
@@ -169,8 +206,44 @@ fn dispatch(
             keychain,
             peer,
             console_uid,
+            staged,
         } => Box::pin(async move {
-            hgl_ai_seatbelt::probe::observe(&canary, &keychain, peer, console_uid)?;
+            hgl_ai_seatbelt::probe::observe(
+                &canary,
+                &keychain,
+                peer,
+                console_uid,
+                staged.as_deref(),
+            )?;
+            Ok(0)
+        }),
+        #[cfg(target_os = "macos")]
+        Command::SeatbeltObserveFetch {
+            canary,
+            keychain,
+            peer,
+            console_uid,
+            work,
+            root,
+            run_dir,
+            other_run,
+            control,
+            link_source,
+            net_host,
+        } => Box::pin(async move {
+            hgl_ai_seatbelt::probe::observe_fetch(&hgl_ai_seatbelt::probe::FetchCanaries {
+                canary,
+                keychain,
+                peer,
+                uid: console_uid,
+                work,
+                root,
+                run_dir,
+                other_run,
+                control,
+                link_source,
+                net_host,
+            })?;
             Ok(0)
         }),
         Command::Doctor { builder_runtime } => {

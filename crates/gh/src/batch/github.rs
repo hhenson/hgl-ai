@@ -1,7 +1,6 @@
 use hgl_ai_proto::{TreeRecord, check_branch, check_head};
 use serde_json::{Value, json};
 
-use crate::bot::{self, BotView, Comment, Review};
 use crate::exec::{self, Gh};
 use crate::{Result, gate, invalid, precheck, redacted_gh_error, state, tier};
 
@@ -196,13 +195,15 @@ impl<G: Gh> Service<'_, G> {
             )));
         }
         if clean {
-            let comments = self.list(&self.comments_path(pr.number)).await?;
-            let reviews = self
-                .list(&self.repo_path(&format!("pulls/{}/reviews?per_page=100", pr.number)))
-                .await?;
-            if !bot_clean(self.settings, &comments, &reviews, &pr.head) {
+            if gate::blocking_threads(self.gh, self.settings, self.repo, pr)
+                .await
+                .map_err(redacted_gh_error(
+                    "could not read batch member review threads",
+                ))?
+                != 0
+            {
                 return Err(invalid(format!(
-                    "#{} needs a clean bot review at its head",
+                    "#{} has unresolved review threads",
                     pr.number
                 )));
             }
@@ -437,25 +438,4 @@ impl<G: Gh> Service<'_, G> {
                 && implementor.is_some_and(|tree| tree.seat == note.recipient),
         )
     }
-}
-
-pub(super) fn bot_clean(
-    settings: &crate::Settings,
-    comments: &[Value],
-    reviews: &[Value],
-    head: &str,
-) -> bool {
-    let is_bot = |v: &&Value| v["user"]["type"].as_str() == Some("Bot");
-    let comments: Vec<_> = comments
-        .iter()
-        .filter(is_bot)
-        .map(Comment::from_rest)
-        .collect();
-    let reviews: Vec<_> = reviews
-        .iter()
-        .filter(is_bot)
-        .map(Review::from_rest)
-        .collect();
-    let view = BotView::of(&settings.review_bot, &comments, &reviews);
-    view.state_at(head) == bot::BotState::Clean
 }

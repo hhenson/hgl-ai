@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hgl_ai_bus::Bus;
+use hgl_ai_bus::power::{ActiveBuild, PowerEvent, Presence, ServiceRecord};
 use hgl_ai_proto::build::{
     BuildJob, BuildStatus, BuilderRecord, StepStatus, Summary, verdict_platform,
 };
@@ -90,6 +91,13 @@ pub struct Lane {
     cargo_cache: Option<Arc<Cache>>,
     /// This host's id (`<data_dir>/host-id`), in the lease's holder.
     pub host_id: String,
+    sleep_grace: Option<i64>,
+    main_node: Option<(String, bool)>,
+    power_claim: std::sync::OnceLock<hgl_ai_bus::power::Claim>,
+    power_id: String,
+    power_writer: tokio::sync::Mutex<()>,
+    power_awake: AtomicBool,
+    active_jobs: Mutex<Vec<ActiveBuild>>,
 }
 
 impl Lane {
@@ -118,7 +126,89 @@ impl Lane {
             live: Mutex::new(std::collections::BTreeSet::new()),
             cargo_cache: None,
             host_id: String::new(),
+            sleep_grace: None,
+            main_node: None,
+            power_claim: Default::default(),
+            power_id: hgl_ai_bridge::holder::random_id(),
+            power_writer: Default::default(),
+            power_awake: AtomicBool::new(true),
+            active_jobs: Default::default(),
         }
+    }
+
+    /// Publish this lane's captured work. Full wake confirms the exact builder acquisition.
+    pub async fn power_event(
+        &self,
+        bus: &Bus,
+        event: PowerEvent,
+    ) -> hgl_ai_bus::Result<hgl_ai_proto::Power> {
+        if let Some((host, portable)) = &self.main_node {
+            bus.main_event(
+                host,
+                *portable,
+                &self.power_id,
+                event,
+                chrono::Utc::now().timestamp(),
+            )
+            .await?;
+        }
+        let Some(grace_secs) = self.sleep_grace else {
+            return Ok(hgl_ai_proto::Power::Awake);
+        };
+        let _writer = self.power_writer.lock().await;
+        let claim = self
+            .power_claim
+            .get()
+            .ok_or_else(|| hgl_ai_bus::BusError::LeaseLost {
+                name: lease_key(&self.label),
+            })?;
+        let next = Presence {
+            member: ServiceRecord::Builder(self.record()),
+            claims: vec![claim.clone()],
+            grace_secs,
+            power: Default::default(),
+            released: false,
+            recovery: None,
+            jobs: self
+                .active_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        };
+        let result = bus.power_event(&self.power_id, next, event).await;
+        self.power_awake
+            .store(result.as_ref().is_ok_and(|p| p.awake()), Ordering::SeqCst);
+        result
+    }
+
+    async fn awake(&self, bus: &Bus) -> bool {
+        self.power_event(bus, PowerEvent::Heartbeat)
+            .await
+            .is_ok_and(|p| p.awake())
+    }
+
+    /// A build stopped at a step boundary waits there through a short sleep.
+    async fn await_wake(&self, bus: &Bus, cancel: &Cancel) -> bool {
+        if self.sleep_grace.is_none() {
+            return true;
+        }
+        while !cancel.is_cancelled() {
+            match self.power_event(bus, PowerEvent::Heartbeat).await {
+                Ok(p) if p.awake() => return true,
+                Err(hgl_ai_bus::BusError::LeaseLost { .. }) => break,
+                _ => tokio::time::sleep(Duration::from_millis(500)).await,
+            }
+        }
+        false
+    }
+
+    fn with_power(mut self, grace: Option<i64>, cfg: &hgl_ai_config::Config) -> Self {
+        self.sleep_grace = grace;
+        self.main_node = cfg
+            .node_policy()
+            .main_node
+            .then(|| (cfg.host.clone(), cfg.power.portable));
+        self
     }
 
     pub fn with_host_id(mut self, id: String) -> Lane {
@@ -155,6 +245,7 @@ impl Lane {
     pub fn record(&self) -> BuilderRecord {
         let probe = self.probe.lock().unwrap_or_else(|e| e.into_inner()).clone();
         BuilderRecord {
+            power: Default::default(),
             label: self.label.clone(),
             inbox: self.inbox.clone(),
             platform: self.exec.platform(),
@@ -315,6 +406,12 @@ async fn lane_loop(
     // Refreshed on its own cadence; stopping the lane when it is lost, or when no refresh
     // has been confirmed for half the bucket's `max_age` (a partition: it could expire and
     // another builder take the label while this one still builds).
+    if lane.sleep_grace.is_some() {
+        lane.power_claim
+            .set(lease.claim())
+            .map_err(|_| ServiceError::Other("builder incarnation already started".into()))?;
+        lane.power_event(&bus, PowerEvent::Heartbeat).await?;
+    }
     let max_age = bus
         .locks_max_age()
         .await
@@ -340,6 +437,7 @@ async fn lane_loop(
         })
     };
     let refresher = {
+        let (bus, lane) = (bus.clone(), lane.clone());
         let (lease, lost, stop_tx, mut stop, label) = (
             lease.clone(),
             lost.clone(),
@@ -356,7 +454,13 @@ async fn lane_loop(
                 }
                 let mut g = lease.lock().await;
                 let Some(l) = g.as_mut() else { break };
-                let why = match tokio::time::timeout(every, l.refresh()).await {
+                let confirm = async {
+                    if lane.power_event(&bus, PowerEvent::Heartbeat).await?.awake() {
+                        l.refresh().await?;
+                    }
+                    Ok(())
+                };
+                let why = match tokio::time::timeout(every, confirm).await {
                     Ok(Ok(())) => {
                         ok_at = std::time::Instant::now();
                         continue;
@@ -392,6 +496,7 @@ async fn lane_loop(
     };
     // Heartbeat: gate, probe, record.
     let hb = {
+        let lease = lease.clone();
         let (bus, lane, settings, mut stop, lost) = (
             bus.clone(),
             lane.clone(),
@@ -402,11 +507,20 @@ async fn lane_loop(
         tokio::spawn(async move {
             let mut beat = 0u32;
             let mut was_reachable = false;
+            let mut recovered = false;
             loop {
                 let gate = read_gate(&bus, &lane.label).await;
                 *lane.gate.lock().unwrap_or_else(|e| e.into_inner()) = gate;
                 let reachable = lane.reachable();
-                if reachable && !lane.cleaned.load(Ordering::SeqCst) {
+                if !recovered {
+                    match abandon_runs(&bus, &lane, &lease).await {
+                        Ok(()) => recovered = true,
+                        Err(e) => {
+                            tracing::warn!(builder = %lane.label, "recovering builder runs: {e}")
+                        }
+                    }
+                }
+                if recovered && reachable && !lane.cleaned.load(Ordering::SeqCst) {
                     // Leftovers of an earlier run of this builder, before any job is taken.
                     let l = lane.clone();
                     match blocking(move || -> Result<(), crate::exec::HostError> {
@@ -459,7 +573,11 @@ async fn lane_loop(
                     // The record is the new holder's now.
                     break;
                 }
-                let res = if gate == Gate::Retired && lane.busy() == 0 {
+                let res = if lane.sleep_grace.is_some() {
+                    lane.power_event(&bus, PowerEvent::Heartbeat)
+                        .await
+                        .map(drop)
+                } else if gate == Gate::Retired && lane.busy() == 0 {
                     bus.builder_del(&lane.label).await
                 } else {
                     bus.builder_put(&lane.record()).await
@@ -498,7 +616,9 @@ async fn lane_loop(
             }
         })
     });
-    let running: Arc<Mutex<Vec<Cancel>>> = Arc::new(Mutex::new(Vec::new()));
+    let running = Arc::new(Mutex::new(
+        std::collections::BTreeMap::<String, Cancel>::new(),
+    ));
     let mut jobs = tokio::task::JoinSet::new();
     let idle = Arc::new(Notify::new());
     while let Some(inbox) = inbox.as_mut() {
@@ -506,7 +626,8 @@ async fn lane_loop(
             break;
         }
         while jobs.try_join_next().is_some() {}
-        let open = lane.cleaned.load(Ordering::SeqCst)
+        let open = lane.power_awake.load(Ordering::SeqCst)
+            && lane.cleaned.load(Ordering::SeqCst)
             && lane.gate() == Gate::Active
             && lane.reachable()
             && lane.busy() < lane.slots;
@@ -560,12 +681,27 @@ async fn lane_loop(
                     continue;
                 }
             };
-            // Before anything touches a path or the hub with it.
-            let claimed = job
+            if job
                 .check(&d.note)
                 .and_then(|()| check_verdict(&lane, &job))
-                .and_then(|()| claim(&lane, &job));
-            let claim = match claimed {
+                .is_err()
+            {
+                tracing::warn!(builder = %lane.label, seq = d.seq, "invalid build job");
+                let _ = d.term().await;
+                continue;
+            }
+            let required_delivery = match crate::request::movement(&bus, &job.id).await {
+                Ok(Some(m)) if !m.owns_delivery(&job, &lane.label, d.seq) => {
+                    let _ = d.ack().await;
+                    continue;
+                }
+                Err(_) => {
+                    let _ = d.nak(Duration::from_secs(5)).await;
+                    continue;
+                }
+                Ok(m) => m.map(|_| d.seq),
+            };
+            let claim = match claim(&lane, &job, required_delivery) {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!(builder = %lane.label, seq = d.seq, from = %d.note.sender, "terminating a build job: {e}");
@@ -573,12 +709,43 @@ async fn lane_loop(
                     continue;
                 }
             };
-            lane.busy.fetch_add(1, Ordering::SeqCst);
             let cancel = Cancel::default();
-            running
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(cancel.clone());
+            let occupied = {
+                let mut jobs = running.lock().unwrap_or_else(|e| e.into_inner());
+                match jobs.entry(job.id.clone()) {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert(cancel.clone());
+                        false
+                    }
+                    std::collections::btree_map::Entry::Occupied(_) => true,
+                }
+            };
+            if occupied {
+                let _ = d.nak(Duration::from_secs(15)).await;
+                continue;
+            }
+            if lane.sleep_grace.is_some() {
+                lane.active_jobs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(ActiveBuild {
+                        seq: d.seq,
+                        job: job.clone(),
+                    });
+                if !lane.awake(&bus).await {
+                    lane.active_jobs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .retain(|j| j.seq != d.seq);
+                    running
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&job.id);
+                    let _ = d.nak(Duration::from_secs(5)).await;
+                    continue;
+                }
+            }
+            lane.busy.fetch_add(1, Ordering::SeqCst);
             let (bus, lane, settings, running, idle) = (
                 bus.clone(),
                 lane.clone(),
@@ -600,24 +767,26 @@ async fn lane_loop(
                 // A redelivered job that ended before (its receipt not yet published):
                 // publish that result, build nothing again.
                 let out = match claim {
-                    Claim::Saved(s) => Some(*s),
-                    Claim::Run => run_job(&bus, &lane, &settings, &job, &cancel).await,
+                    Claim::Saved(s) => JobOutcome::Publish(s),
+                    Claim::Run => run_job(&bus, &lane, &settings, &job, &cancel, d.seq).await,
                 };
                 // Acknowledged only once the result is published; until then the job
                 // stays ours (kept alive), and a crash redelivers it.
                 let published = match &out {
-                    Some(s) => {
+                    JobOutcome::Publish(s) => {
                         finish(
                             &bus,
                             &lane,
                             &job,
                             s,
                             &cancel,
+                            d.seq,
                             settings.verdict_write_denial.is_none(),
                         )
                         .await
                     }
-                    None => false,
+                    JobOutcome::Done => true,
+                    JobOutcome::Retry => false,
                 };
                 keep.abort();
                 // Bounded: a lane stopping for a partition must not wait on the hub.
@@ -631,14 +800,18 @@ async fn lane_loop(
                 running
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .retain(|c| !c.same(&cancel));
+                    .remove(&job.id);
+                lane.active_jobs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|j| j.seq != d.seq);
                 lane.busy.fetch_sub(1, Ordering::SeqCst);
                 idle.notify_one();
             });
         }
     }
     // Shutdown: stop running builds; they clean up and return their jobs.
-    for c in running.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for c in running.lock().unwrap_or_else(|e| e.into_inner()).values() {
         c.cancel();
     }
     while jobs.join_next().await.is_some() {}
@@ -659,7 +832,17 @@ async fn lane_loop(
     // holder's.
     let bounded = Duration::from_secs(10);
     if let Some(l) = lease.lock().await.take() {
-        match tokio::time::timeout(bounded, bus.builder_del(&lane.label)).await {
+        let retire = async {
+            if let Some((host, _)) = &lane.main_node {
+                bus.main_exit(host, &lane.power_id).await?;
+            }
+            if lane.sleep_grace.is_some() {
+                bus.power_exit(&lane.power_id).await
+            } else {
+                bus.builder_del(&lane.label).await
+            }
+        };
+        match tokio::time::timeout(bounded, retire).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 tracing::warn!(builder = %lane.label, "removing the builder record: {e}")
@@ -687,6 +870,66 @@ async fn lane_loop(
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+/// Before taking new jobs under the lane lease, distinguish its old jobs from
+/// foreground builds on the same host. Older summaries left a local request
+/// or a queued revision on the hub.
+async fn abandon_runs(
+    bus: &Bus,
+    lane: &Lane,
+    lease: &tokio::sync::Mutex<Option<hgl_ai_bus::Lease>>,
+) -> Result<(), store::StoreError> {
+    for key in bus.build_keys("run.").await? {
+        let id = &key["run.".len()..];
+        if hgl_ai_proto::build::check_build_id(id).is_err() {
+            continue;
+        }
+        let (s, revision) = match store::run_revision(bus, id).await {
+            Ok(Some(entry)) => entry,
+            Ok(None) | Err(store::StoreError::Other(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        if s.status != BuildStatus::Running || s.host != lane.label {
+            continue;
+        }
+        if let Some((_, delivery)) = store::saved_builder_generation(&lane.logs.join(id), id)
+            && crate::request::movement(bus, id)
+                .await?
+                .is_none_or(|m| delivery.is_some_and(|seq| m.owns_generation(&lane.label, seq)))
+        {
+            continue;
+        }
+        if !s.builder_job && !lane.logs.join(id).join(REQUEST_FILE).is_file() {
+            let history = bus.build_history(&key).await?;
+            if !history.iter().any(|entry| {
+                serde_json::from_slice::<Summary>(&entry.value).is_ok_and(|v| {
+                    v.id == id && v.host == lane.label && v.status == BuildStatus::Queued
+                })
+            }) {
+                continue;
+            }
+        }
+        // The scan may outlive a lease. Confirm ownership after reading the run,
+        // then use its revision so a successor's update always wins.
+        lease
+            .lock()
+            .await
+            .as_mut()
+            .ok_or_else(|| hgl_ai_bus::BusError::LeaseLost {
+                name: lease_key(&lane.label),
+            })?
+            .refresh()
+            .await?;
+        let mut s = driver::not_run(s, store::ABANDONED);
+        for step in &mut s.steps {
+            if step.status == StepStatus::Running {
+                step.status = StepStatus::Stopped;
+            }
+        }
+        store::run_update(bus, &s, revision).await?;
+    }
+    Ok(())
 }
 
 async fn read_gate(bus: &Bus, label: &str) -> Gate {
@@ -754,15 +997,23 @@ async fn wait_reachable(lane: &Lane, cancel: &Cancel) -> bool {
     }
 }
 
-/// Run one job; `None` when a shutdown stopped it (the job goes back to the inbox).
+enum JobOutcome {
+    Publish(Box<Summary>),
+    Done,
+    Retry,
+}
+
+/// Arbitrate with cancellations before doing any checkout or executing steps.
 async fn run_job(
     bus: &Arc<Bus>,
     lane: &Arc<Lane>,
     settings: &Settings,
     job: &BuildJob,
     cancel: &Cancel,
-) -> Option<Summary> {
+    seq: u64,
+) -> JobOutcome {
     let meta = Meta {
+        builder_job: true,
         id: job.id.clone(),
         repo: job.repo.clone(),
         head: Some(job.head.clone()),
@@ -774,9 +1025,86 @@ async fn run_job(
         requester: Some(job.requester.clone()),
         recipe_rev: None,
     };
+    if !lane.await_wake(bus, cancel).await {
+        return JobOutcome::Retry;
+    }
     let log_dir = lane.logs.join(&job.id);
     let mut s0 = driver::start(&meta, lane.exec.as_ref(), &log_dir, BuildStatus::Running);
-    let _ = store::run_put(bus, &s0).await;
+    // A queued cancellation and starting the job compete on one revision.
+    // A redelivered abandoned/cancelled job publishes its refusal without running steps.
+    let key = hgl_ai_proto::build::run_key(&job.id);
+    let Ok(revision) = bus.build_revision(&key).await else {
+        return JobOutcome::Retry;
+    };
+    match store::run_revision(bus, &job.id).await {
+        Ok(entry) => {
+            if let Some((previous, seen)) = &entry {
+                if *seen != revision {
+                    return JobOutcome::Retry;
+                }
+                if previous.repo != job.repo
+                    || previous.head.as_ref() != Some(&job.head)
+                    || previous.base != job.base
+                    || previous.host != lane.label
+                {
+                    tracing::warn!(
+                        "terminating build {}: existing run belongs to another request",
+                        job.id
+                    );
+                    return JobOutcome::Done;
+                }
+                if previous.status == BuildStatus::NotRun
+                    && let Some(reason @ (store::CANCELLED | store::ABANDONED)) =
+                        previous.reason.as_deref()
+                {
+                    // Construct the refusal from the validated job. Never publish a
+                    // verdict or receipt derived from an untrusted hub run summary.
+                    return JobOutcome::Publish(Box::new(driver::not_run(s0, reason)));
+                }
+                if job.verdict.is_some() {
+                    // Keep the queued recipe identity through checkout. Only the
+                    // active recipe read below can authorize a builder verdict.
+                    s0.recipe_rev = previous.recipe_rev;
+                }
+                if previous.status.is_final() {
+                    return JobOutcome::Done;
+                }
+            }
+            match crate::request::owns_delivery(bus, job, &lane.label, seq).await {
+                Ok(true) => {}
+                Ok(false) => return JobOutcome::Done,
+                Err(_) => return JobOutcome::Retry,
+            }
+            if let Err(e) = store::run_update_revision(bus, &s0, revision).await {
+                tracing::warn!("claiming build {}: {e}", job.id);
+                return JobOutcome::Retry;
+            }
+        }
+        Err(e) => {
+            tracing::warn!("reading build {}: {e}", job.id);
+            return JobOutcome::Retry;
+        }
+    }
+    match execute_job(bus, lane, settings, job, cancel, meta, s0, seq).await {
+        Some(summary) => JobOutcome::Publish(Box::new(summary)),
+        None => JobOutcome::Retry,
+    }
+}
+
+/// Execute a claimed job, returning it to the inbox on shutdown or loss of contact.
+#[allow(clippy::too_many_arguments)]
+async fn execute_job(
+    bus: &Arc<Bus>,
+    lane: &Arc<Lane>,
+    settings: &Settings,
+    job: &BuildJob,
+    cancel: &Cancel,
+    meta: Meta,
+    mut s0: Summary,
+    seq: u64,
+) -> Option<Summary> {
+    let log_dir = lane.logs.join(&job.id);
+    let expected_recipe = s0.recipe_rev.take();
     if job.verdict.is_some()
         && let Some(reason) = &settings.verdict_write_denial
     {
@@ -792,6 +1120,12 @@ async fn run_job(
         }
         Err(e) => return Some(driver::not_run(s0, format!("reading the recipe: {e}"))),
     };
+    if expected_recipe.is_some_and(|revision| revision != stored.revision) {
+        return Some(driver::not_run(
+            s0,
+            "active recipe changed while the build was queued",
+        ));
+    }
     s0.recipe_rev = Some(stored.revision);
     match store::verdict_exists(bus, job, stored.revision).await {
         Ok(true) => return Some(driver::not_run(s0, "gate verdict already recorded")),
@@ -880,11 +1214,14 @@ async fn run_job(
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Summary>();
         let fwd = {
-            let (bus, dir) = (bus.clone(), log_dir.clone());
+            let job = job.clone();
+            let (bus, dir, lane) = (bus.clone(), log_dir.clone(), lane.clone());
             tokio::spawn(async move {
                 while let Some(s) = rx.recv().await {
                     let _ = store::write_status(&dir, &s);
-                    if let Err(e) = store::run_put(&bus, &s).await {
+                    if lane.awake(&bus).await
+                        && let Err(e) = store::run_put_claimed(&bus, &s, &job, seq).await
+                    {
                         tracing::warn!("writing run {}: {e}", s.id);
                     }
                 }
@@ -895,7 +1232,7 @@ async fn run_job(
             base_sha: ws.base_sha.clone(),
             ..meta.clone()
         };
-        if job.verdict.is_some() {
+        if job.verdict.is_some() && lane.await_wake(bus, cancel).await {
             let mut s = s0.clone();
             s.base_sha = ws.base_sha.clone();
             // Bounded: every step's time limit and a margin. A builder not done by then
@@ -909,7 +1246,7 @@ async fn run_job(
             let until = hgl_ai_proto::utc_stamp(
                 chrono::Utc::now() + chrono::Duration::from_std(budget).unwrap_or_default(),
             );
-            match store::verdict_put(bus, job, &s, Some(until)).await {
+            match store::verdict_put_claimed(bus, job, &s, Some(until), seq).await {
                 Ok(true) => {}
                 Ok(false) => {
                     tracing::info!(builder = %lane.label, "{}: a later gate build holds the verdict", job.id)
@@ -942,8 +1279,16 @@ async fn run_job(
             meta.clone(),
             cancel.clone(),
         );
+        let check = lane
+            .sleep_grace
+            .map(|_| (tokio::runtime::Handle::current(), lane.clone(), bus.clone()));
         let driven = blocking(move || {
             driver::drive(ex.as_ref(), &w, &recipe, &m, &opts, &c, &mut |s| {
+                if let Some((rt, lane, bus)) = &check
+                    && !rt.block_on(lane.await_wake(bus, &c))
+                {
+                    c.cancel();
+                }
                 let _ = tx.send(s.clone());
             })
         })
@@ -1003,7 +1348,9 @@ async fn run_job(
             s.status = BuildStatus::Queued;
             s.ended_at = None;
             s.reason = Some("stopped by the builder's shutdown; the job is queued again".into());
-            let _ = store::run_put(bus, &s).await;
+            if lane.awake(bus).await {
+                let _ = store::run_put_claimed(bus, &s, job, seq).await;
+            }
             return None;
         }
         return Some(driven.summary);
@@ -1038,7 +1385,7 @@ enum Claim {
 /// a known id is this request again only if the request is the same (a redelivery or a
 /// retry), and is refused when it is another, so no result answers a request it was not
 /// built for.
-fn claim(lane: &Lane, job: &BuildJob) -> Result<Claim, String> {
+fn claim(lane: &Lane, job: &BuildJob, required_delivery: Option<u64>) -> Result<Claim, String> {
     let dir = lane.logs.join(&job.id);
     let req = dir.join(REQUEST_FILE);
     match std::fs::read(&req) {
@@ -1048,9 +1395,11 @@ fn claim(lane: &Lane, job: &BuildJob) -> Result<Claim, String> {
             if prev != *job {
                 return Err(format!("build id {} was used for another request", job.id));
             }
-            Ok(saved_result(lane, &job.id)
-                .map(|s| Claim::Saved(Box::new(s)))
-                .unwrap_or(Claim::Run))
+            Ok(
+                store::saved_builder_result(&dir, &job.id, required_delivery)
+                    .map(|s| Claim::Saved(Box::new(s)))
+                    .unwrap_or(Claim::Run),
+            )
         }
         Err(_) if dir.exists() => Err(format!(
             "build id {} has a log directory of another request",
@@ -1066,23 +1415,16 @@ fn claim(lane: &Lane, job: &BuildJob) -> Result<Claim, String> {
     }
 }
 
-/// Worth trying again: the hub did not answer, not a refusal or a malformed value.
+/// The hub may recover or the competing writer may finish before the next attempt.
 fn transient(e: &store::StoreError) -> bool {
     matches!(
         e,
         store::StoreError::Bus(
-            hgl_ai_bus::BusError::Unreachable { .. } | hgl_ai_bus::BusError::Nats(_)
+            hgl_ai_bus::BusError::Unreachable { .. }
+                | hgl_ai_bus::BusError::Nats(_)
+                | hgl_ai_bus::BusError::Conflict { .. }
         )
     )
-}
-
-/// The saved result of a job that ended on this lane before: `summary.json` in its log
-/// directory.
-fn saved_result(lane: &Lane, id: &str) -> Option<Summary> {
-    let b = std::fs::read(lane.logs.join(id).join(store::SUMMARY_FILE)).ok()?;
-    serde_json::from_slice::<Summary>(&b)
-        .ok()
-        .filter(|s| s.id == id && s.status.is_final())
 }
 
 /// Keep the summary (log directory first, then a gate build's verdict, then the hub) and
@@ -1094,13 +1436,20 @@ async fn finish(
     job: &BuildJob,
     s: &Summary,
     cancel: &Cancel,
+    seq: u64,
     verdicts: bool,
 ) -> bool {
     let dir = lane.logs.join(&job.id);
-    if let Err(e) = store::write_final(&dir, s) {
+    if let Err(e) = store::write_builder_final(&dir, s, seq) {
         tracing::warn!("writing {}: {e}", dir.display());
     }
-    let mut run_kept = false;
+    // The cancellation/recovery CAS already stored the full run. Preserve its steps
+    // and timestamps when acknowledging a subsequent delivery.
+    let mut run_kept = s.status == BuildStatus::NotRun
+        && matches!(
+            s.reason.as_deref(),
+            Some(store::CANCELLED | store::ABANDONED)
+        );
     // A hub user that may not write verdicts does not try (the run says why).
     let mut verdict_kept = job.verdict.is_none() || !verdicts;
     let mut to = vec![job.reply_to.clone()];
@@ -1109,8 +1458,11 @@ async fn finish(
     loop {
         // The verdict before the final run: a requester that sees the run ended finds its
         // verdict written (or refused).
+        if !lane.await_wake(bus, cancel).await {
+            return false;
+        }
         if !verdict_kept {
-            match store::verdict_put(bus, job, s, None).await {
+            match store::verdict_put_claimed(bus, job, s, None, seq).await {
                 Ok(true) => verdict_kept = true,
                 Ok(false) => {
                     tracing::info!("{}: a later gate build holds the verdict", s.id);
@@ -1126,31 +1478,49 @@ async fn finish(
             }
         }
         if !run_kept && verdict_kept {
-            match store::run_put(bus, s).await {
-                Ok(()) => run_kept = true,
+            match store::run_put_claimed(bus, s, job, seq).await {
+                Ok(true) => run_kept = true,
+                Ok(false) => return false,
                 Err(e) if transient(&e) => tracing::warn!("writing run {}: {e}; retrying", s.id),
                 // A refusal or a malformed value stays so: not retried.
                 Err(e) => {
-                    tracing::warn!("writing run {}: {e}; not retried", s.id);
-                    run_kept = true;
+                    tracing::warn!("writing run {}: {e}; leaving delivery unacknowledged", s.id);
+                    return false;
                 }
             }
         }
-        let mut left = Vec::new();
-        for seat in to {
-            match store::send_receipt(bus, &lane.inbox, &seat, s, job.issue).await {
-                Ok(()) => {}
-                Err(e) if transient(&e) => {
-                    tracing::warn!("sending the receipt of {} to {seat}: {e}; retrying", s.id);
-                    left.push(seat);
+        if run_kept && verdict_kept {
+            let mut left = Vec::new();
+            for seat in to {
+                if !crate::request::owns_delivery(bus, job, &lane.label, seq)
+                    .await
+                    .unwrap_or(false)
+                {
+                    return false;
                 }
-                Err(e) => tracing::warn!("the receipt of {} to {seat}: {e}; not retried", s.id),
+                match store::publish_receipt(
+                    bus,
+                    &lane.inbox,
+                    &seat,
+                    s,
+                    job.issue,
+                    Some(store::ReceiptGeneration::Delivery(seq)),
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(e) if transient(&e) => {
+                        tracing::warn!("sending the receipt of {} to {seat}: {e}; retrying", s.id);
+                        left.push(seat);
+                    }
+                    Err(e) => tracing::warn!("the receipt of {} to {seat}: {e}; not retried", s.id),
+                }
             }
-        }
-        to = left;
-        if run_kept && verdict_kept && to.is_empty() {
-            prune_logs(&lane.logs, LOGS_KEPT);
-            return true;
+            to = left;
+            if to.is_empty() {
+                prune_logs(&lane.logs, LOGS_KEPT);
+                return true;
+            }
         }
         let deadline = std::time::Instant::now() + pause;
         while std::time::Instant::now() < deadline {
@@ -1215,9 +1585,6 @@ pub fn configured_lanes<F>(
 where
     F: Fn(&str, &str, PathBuf, &Path, ssh::Dialect) -> std::io::Result<Arc<ssh::Conn>>,
 {
-    for remote in &cfg.builder.remote {
-        ssh::supported(remote.platform).map_err(|e| ServiceError::Other(e.to_string()))?;
-    }
     use hgl_ai_proto::build::builder_inbox;
     let err = |e: &dyn std::fmt::Display| ServiceError::Other(e.to_string());
     let work_root =
@@ -1227,6 +1594,12 @@ where
     let logs = root.join("logs");
     let cache_index = root.join("cargo-cache-index");
     let host_id = hgl_ai_bridge::holder::host_id(&data_dir);
+    let sleep_grace = cfg
+        .power
+        .can_sleep
+        .then(|| cfg.power.grace().map(|d| d.as_secs() as i64))
+        .transpose()
+        .map_err(|e| err(&e))?;
     let mut out = Vec::new();
     if cfg.builder.local {
         let exec: Arc<dyn Executor> = if let Some(digest) = &cfg.builder.image_digest {
@@ -1253,12 +1626,20 @@ where
                 cfg.builder.concurrency,
                 logs.join(&cfg.host),
             )
+            .with_power(sleep_grace, cfg)
             .with_host_id(host_id.clone())
             .with_cargo_cache(&cache_index, cfg.builder.cargo_cache_gib),
         ));
     }
+    let mut refused = false;
     for r in &cfg.builder.remote {
         let label = r.label(&cfg.host);
+        // Never connected nor advertised; the other lanes serve (hgl-ai#555).
+        if let Err(why) = ssh::supported(r.platform) {
+            tracing::warn!("builder {label}: skipped: {why}");
+            refused = true;
+            continue;
+        }
         let dialect = ssh::Dialect::parse(&r.shell)
             .ok_or_else(|| ServiceError::Other(format!("shell {:?}", r.shell)))?;
         let conn = connect(
@@ -1286,17 +1667,58 @@ where
                 logs.join(&label),
             )
             .remote(&cfg.host, conn, kick)
+            .with_power(sleep_grace, cfg)
             .with_host_id(host_id.clone())
             .with_cargo_cache(&cache_index, r.cargo_cache_gib),
         ));
     }
     if out.is_empty() {
-        return Err(ServiceError::Other(
+        return Err(ServiceError::Other(if !refused {
             "no builder configured: builder.local is false and there is no [[builder.remote]]"
-                .into(),
-        ));
+                .into()
+        } else {
+            "no builder configured: builder.local is false and every [[builder.remote]] is refused"
+                .into()
+        }));
     }
     Ok(out)
+}
+
+/// The `[[builder.remote]]` entries this builder cannot drive, by label, with why (an
+/// SSH-only macOS builder: its steps need a native builder's Seatbelt profile). The
+/// lanes skip them; `builder run` alerts the controller ([`refusal_note`]).
+pub fn refused_remotes(cfg: &hgl_ai_config::Config) -> Vec<(String, String)> {
+    cfg.builder
+        .remote
+        .iter()
+        .filter_map(|r| {
+            ssh::supported(r.platform)
+                .err()
+                .map(|e| (r.label(&cfg.host), e.to_string()))
+        })
+        .collect()
+}
+
+/// The alert for a refused builder entry, from this host's builder to `to`.
+pub fn refusal_note(
+    host: &str,
+    to: &hgl_ai_proto::Seat,
+    label: &str,
+    why: &str,
+) -> Result<hgl_ai_proto::Note, hgl_ai_proto::ProtoError> {
+    use hgl_ai_proto::redact::single_line;
+    let body = format!(
+        "[builder] Alert: builder entry {} refused and skipped: {}. The other builders of {} keep serving; remove the [[builder.remote]] entry or install a native builder there.",
+        single_line(label, 80),
+        single_line(why, 200),
+        single_line(host, 80),
+    );
+    Ok(hgl_ai_proto::Note::new(
+        hgl_ai_proto::build::builder_inbox(host)?,
+        to.clone(),
+        hgl_ai_proto::Kind::Note,
+        body,
+    ))
 }
 
 /// The ssh program: `HGL_AI_SSH`, else `ssh`.

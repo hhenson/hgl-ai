@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 
 use hgl_ai_proto::build::{BuilderRecord, Platform};
 
+#[cfg(feature = "integration-tests")]
+#[path = "build_cli/handoff.rs"]
+mod handoff;
+
 /// This host's platform: the one its builder advertises and builds.
 fn platform() -> &'static str {
     Platform::current()
@@ -544,6 +548,25 @@ fn builder_runs_a_remote_build_through_the_hub() {
         "{}",
         text(&o)
     );
+    assert!(!hub.run(&["build", "cancel", &id]).status.success());
+    // A queued hub job can be cancelled before any worker receives it.
+    let queued_id = "20261127-150000-aabbcc";
+    let mut queued = s.clone();
+    queued["id"] = queued_id.into();
+    queued["status"] = "queued".into();
+    runtime
+        .block_on(bus.build_put(
+            &hgl_ai_proto::build::run_key(queued_id),
+            &serde_json::to_vec(&queued).unwrap(),
+        ))
+        .unwrap();
+    for command in ["cancel", "status"] {
+        let output = hub.run(&["--json", "build", command, queued_id]);
+        assert!(output.status.success(), "{}", text(&output));
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["status"], "not-run");
+        assert_eq!(result["reason"], "cancelled while queued");
+    }
     let o = hub.run(&["build", "wait", &id, "--timeout", "10s"]);
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     // A note on the reply address that is not the builder's receipt (here one claiming a

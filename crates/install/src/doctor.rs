@@ -91,12 +91,14 @@ const PROBE: Duration = Duration::from_secs(20);
 
 mod codex;
 mod console;
+mod deps;
 mod host;
 mod macos;
 mod podman;
 pub use macos::record_bridge_sign_in;
 pub use podman::podman_checks;
 mod separation;
+mod single_user;
 
 pub use codex::*;
 use console::*;
@@ -108,6 +110,28 @@ use separation::*;
 pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     let env = sys.env();
     let mut out = Vec::new();
+    if env.os == crate::Os::MacOs && crate::client::single_user::present(sys) {
+        return match crate::client::single_user::installed_config(sys) {
+            Ok(c) => single_user::checks(sys, hub, &c).await,
+            Err(_) => vec![Check::fail(
+                "config",
+                "private stack configuration missing or invalid",
+                "complete the single-user client install",
+            )],
+        };
+    }
+    let config = crate::load_config(sys, env);
+    match &config {
+        Ok(Some(c)) if c.single_user.is_some() => return single_user::checks(sys, hub, c).await,
+        Err(_) if env.os == crate::Os::MacOs => {
+            return vec![Check::fail(
+                "config",
+                "invalid macOS configuration",
+                "check the configuration before probing CLI logins",
+            )];
+        }
+        _ => {}
+    }
     if env.os == crate::Os::Linux && sys.exists(&podman::podman_unit(sys)) {
         out.extend(podman_checks(sys));
     }
@@ -118,7 +142,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         .then(|| service::system_account(sys, Service::Bridge))
         .flatten()
         .map(|(user, _)| user);
-    let cfg = match crate::load_config(sys, env) {
+    let cfg = match config {
         Ok(Some(c)) => {
             out.push(Check::ok(
                 "config",
@@ -130,6 +154,13 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 ),
             ));
             out.push(Check::ok("owner timezone", c.owner.timezone.name()));
+            if c.node_policy().main_node && c.power.portable {
+                out.push(Check::warn(
+                    "main node power",
+                    c.node_policy().label(),
+                    "keep the main node awake",
+                ));
+            }
             if let Ok(text) = sys.read_to_string(&env.config_path) {
                 out.push(github_defaults_check(&text, &c));
             }
@@ -438,6 +469,22 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         }
         if reached {
             live_hosts = hub.hosts(&health_cfg).await;
+            if let Ok(hosts) = &live_hosts {
+                for host in hosts
+                    .iter()
+                    .filter(|h| h.policy.main_node && h.policy.can_sleep)
+                {
+                    out.push(Check::fail(
+                        "main node power",
+                        format!(
+                            "{}: {}",
+                            hgl_ai_proto::redact::single_line(&host.host, 32),
+                            host.policy.label()
+                        ),
+                        "disable power.can_sleep in this host's client configuration",
+                    ));
+                }
+            }
         }
         if hub_host {
             let rerender = "render nats.conf from the registry again (`hgl-ai server \
@@ -560,6 +607,51 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     });
     let no_client = server_side || client_user.is_some() || no_seats;
     let path = client_path(sys);
+    if let Some(cfg) = &cfg
+        && let Some(credential_file) = &cfg.precheck.credential_file
+    {
+        let name = "precheck credential";
+        let credential_path = env.expand(credential_file);
+        let valid = matches!(token::read_credential(sys, &credential_path),
+            Ok(Some(hgl_ai_bus::Credential::Nkey { role, .. })) if role.as_deref() == Some("precheck"))
+            && sys.mode(&credential_path).is_ok_and(token::mode_ok);
+        out.push(if valid {
+            Check::ok(name, "precheck-role NKey (mode 600)")
+        } else {
+            Check::fail(
+                name,
+                "missing or invalid precheck-role credential",
+                "install the service credential with mode 600 (docs/install-profiles.md)",
+            )
+        });
+        let saved = env.probe_credentials.saved_agent();
+        for runtime in cfg
+            .precheck
+            .models
+            .iter()
+            .filter_map(|name| {
+                cfg.precheck_binding(name)
+                    .ok()
+                    .map(|binding| binding.runtime)
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            let name = format!("precheck CLI {runtime}");
+            out.push(match sys.which_on(&path, runtime.as_str()) {
+                None => Check::fail(
+                    name,
+                    "not on PATH",
+                    format!("install {runtime} for the bridge user"),
+                ),
+                Some(_) if !saved.present(runtime) => Check::fail(
+                    name,
+                    "no saved login for the bridge user",
+                    sign_in_fix(runtime),
+                ),
+                Some(_) => Check::ok(name, "saved login present"),
+            });
+        }
+    }
     let mut signed_in_codex = None;
     for rt in Runtime::ALL
         .iter()
@@ -567,7 +659,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         .filter(|&rt| !no_client && seat_uses(cfg.as_ref(), rt))
     {
         let name = format!("cli {rt}");
-        let Some(bin) = sys.which_on(&path, rt.as_str()) else {
+        let Some(bin) = skill::runtime_bin(sys, Some(&path), rt) else {
             out.push(Check::fail(
                 name,
                 "not on PATH; a seat uses it",
@@ -966,6 +1058,11 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 format!("check ownership and `chmod 600 {credential}`"),
             ),
         });
+    }
+    if let Some(c) = cfg.as_ref()
+        && let Some(check) = deps::dependency_cache(sys, c)
+    {
+        out.push(check);
     }
     // `gh` with the token the coordinator uses (`[github] token_file`), when there is one.
     let token_file = cfg.as_ref().and_then(|c| c.github.token_file.clone());
@@ -1552,32 +1649,43 @@ mod tests {
         cfg.server = None;
         cfg.builder.credential = Some("~/builder.cred".into());
         crate::save_config(&f, &f.env, &cfg).unwrap();
-        let uid = std::fs::metadata(&f.env.home).unwrap().uid();
-        f.on(move |c| {
-            if c.program == "id" {
-                Output::success(format!("{uid}\n"))
-            } else {
-                Output::success("")
-            }
-        });
         let target = f.env.home.join("real.cred");
         let credential = f.env.home.join("builder.cred");
+        // Check the mode took: the macOS Seatbelt drops setuid and setgid without an error.
+        let chmod = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(std::fs::metadata(path).unwrap().mode() & 0o7777, mode);
+        };
         std::fs::write(&target, "token").unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
-        symlink(&target, &credential).unwrap();
-        let cs = run(&f, &FakeHub::up()).await;
-        assert!(
+        chmod(&target, 0o600);
+        let owner = std::fs::metadata(&target).unwrap().uid();
+        let user_is = |uid: u32| {
+            f.on(move |c| {
+                if c.program == "id" {
+                    Output::success(format!("{uid}\n"))
+                } else {
+                    Output::success("")
+                }
+            })
+        };
+        let level = async || {
+            let cs = run(&f, &FakeHub::up()).await;
             cs.iter()
-                .any(|c| c.name == "builder credential" && c.level == Level::Fail)
-        );
+                .find(|c| c.name == "builder credential")
+                .map(|c| c.level)
+        };
+        user_is(owner);
+        symlink(&target, &credential).unwrap();
+        assert_eq!(level().await, Some(Level::Fail), "symlink");
         std::fs::remove_file(&credential).unwrap();
         std::fs::rename(&target, &credential).unwrap();
-        std::fs::set_permissions(&credential, std::fs::Permissions::from_mode(0o4600)).unwrap();
-        let cs = run(&f, &FakeHub::up()).await;
-        assert!(
-            cs.iter()
-                .any(|c| c.name == "builder credential" && c.level == Level::Fail)
-        );
+        assert_eq!(level().await, Some(Level::Ok), "own regular 600 file");
+        user_is(owner + 1);
+        assert_eq!(level().await, Some(Level::Fail), "another user's file");
+        user_is(owner);
+        // A special bit that every builder keeps: doctor must compare all of 0o7777.
+        chmod(&credential, 0o1600);
+        assert_eq!(level().await, Some(Level::Fail), "sticky bit");
     }
 
     #[tokio::test]
@@ -2801,6 +2909,8 @@ mod tests {
 
     fn host(name: &str, accounts_capable: bool) -> hgl_ai_proto::HostRecord {
         hgl_ai_proto::HostRecord {
+            policy: Default::default(),
+            power: Default::default(),
             host: name.into(),
             seats: Vec::new(),
             memcap_gb: 0,
@@ -2836,6 +2946,7 @@ mod tests {
             model: String::new(),
             effort: None,
             turn: Some(hgl_ai_proto::SeatTurn {
+                through: None,
                 task: None,
                 review: false,
                 started_at: String::new(),

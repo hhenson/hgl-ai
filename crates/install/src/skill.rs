@@ -14,12 +14,16 @@ pub const SKILL: &str = include_str!("../../../skill/SKILL.md");
 
 /// The skill's directory for one CLI.
 pub fn skill_dir(env: &Env, rt: Runtime) -> PathBuf {
-    let base = match rt {
+    env.home.join(skill_base(rt)).join("hgl-ai")
+}
+
+pub(crate) fn skill_base(rt: Runtime) -> &'static str {
+    match rt {
         Runtime::Claude => ".claude/skills",
         Runtime::Codex => ".codex/skills",
         Runtime::Agy => ".gemini/config/skills",
-    };
-    env.home.join(base).join("hgl-ai")
+        Runtime::Kimi => ".kimi-code/skills",
+    }
 }
 
 pub fn skill_path(env: &Env, rt: Runtime) -> PathBuf {
@@ -64,8 +68,24 @@ pub fn remove(sys: &dyn System, rt: Runtime) -> Result<bool> {
 pub fn installed_clis(sys: &dyn System) -> Vec<(Runtime, PathBuf)> {
     Runtime::ALL
         .iter()
-        .filter_map(|&rt| sys.which(rt.as_str()).map(|p| (rt, p)))
+        .filter_map(|&rt| runtime_bin(sys, None, rt).map(|p| (rt, p)))
         .collect()
+}
+
+pub(crate) fn runtime_bin(sys: &dyn System, path: Option<&str>, rt: Runtime) -> Option<PathBuf> {
+    if rt == Runtime::Kimi {
+        let native = sys.env().home.join(hgl_ai_config::KIMI_BIN_DIR);
+        if let Some(bin) = native
+            .to_str()
+            .and_then(|dir| sys.which_on(dir, rt.as_str()))
+        {
+            return Some(bin);
+        }
+    }
+    match path {
+        Some(path) => sys.which_on(path, rt.as_str()),
+        None => sys.which(rt.as_str()),
+    }
 }
 
 #[cfg(test)]
@@ -97,6 +117,19 @@ mod tests {
             skill_path(&f.env, Runtime::Agy),
             h.join(".gemini/config/skills/hgl-ai/SKILL.md")
         );
+        assert_eq!(
+            skill_path(&f.env, Runtime::Kimi),
+            h.join(".kimi-code/skills/hgl-ai/SKILL.md")
+        );
+    }
+
+    #[test]
+    fn kimi_native_install_is_discovered_without_path() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::Linux);
+        let bin = f.env.home.join(".kimi-code/bin");
+        f.tool_at("kimi", &bin);
+        assert_eq!(installed_clis(&f), [(Runtime::Kimi, bin.join("kimi"))]);
     }
 
     #[test]

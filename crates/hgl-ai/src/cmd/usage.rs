@@ -14,10 +14,10 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Cmd {
-    /// Read this host's configured seat runtimes (slash commands only, no model turn) and publish one
+    /// Read this host's configured seat runtimes without a model turn and publish one
     /// record per login.
     Collect {
-        /// Only this runtime (repeatable): claude, codex or agy.
+        /// Only this runtime (repeatable): claude, codex, agy or kimi.
         #[arg(long = "runtime", value_name = "RUNTIME")]
         runtimes: Vec<Runtime>,
         /// Print the records as JSON instead of publishing them.
@@ -49,6 +49,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
 
 async fn collect(ctx: &Ctx, runtimes: &[Runtime], dry_run: bool) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
+    super::client::require_legacy_mode(&cfg)?;
     let selected: Vec<_> = Runtime::ALL
         .iter()
         .copied()

@@ -1,6 +1,6 @@
 [package]
 name = "hgl-ai-usage"
-description = "Subscription usage collector: claude, codex and agy limits per login (PROTO-23)"
+description = "Subscription usage collector per login (PROTO-23)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,10 +15,13 @@ hgl-ai-proto.workspace = true
 chrono.workspace = true
 jiff.workspace = true
 regex.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng = "0.10"
 tokio.workspace = true
+toml.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

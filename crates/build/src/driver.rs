@@ -25,6 +25,7 @@ pub const PARSE_LIMIT: u64 = 256 << 20;
 /// What the summary says about a run, besides its steps.
 #[derive(Debug, Clone, Default)]
 pub struct Meta {
+    pub builder_job: bool,
     pub id: String,
     pub repo: String,
     pub head: Option<String>,
@@ -56,6 +57,7 @@ pub struct Options {
 /// A summary with no steps yet.
 pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStatus) -> Summary {
     Summary {
+        builder_job: meta.builder_job,
         checkout_sha: None,
         tree: None,
         v: BUILD_VERSION,
@@ -204,7 +206,33 @@ pub fn drive(
     if let Some(cargo) = &opts.cargo {
         build_env.extend(cargo.environment());
     }
-    for (step, selection) in selection::plan(exec, ws, plan, &opts.trigger) {
+    let planned = selection::plan(exec, ws, plan, &opts.trigger);
+    // Dependencies before the first step, outside every step's profile (hgl-ai#555). A
+    // fetch that fails is the builder's, not the change's: the build is not run.
+    let runs_a_step = planned
+        .iter()
+        .any(|(_, sel)| *sel != Some(StepSelection::Unrelated));
+    if runs_a_step
+        && !cancel.is_cancelled()
+        && let Err(why) = exec.fetch_dependencies(ws, opts.cargo.as_ref(), log_dir, cancel)
+    {
+        return Driven {
+            summary: not_run(s, format!("dependency fetch: {why}")),
+            unreachable: false,
+        };
+    }
+    if runs_a_step
+        && !cancel.is_cancelled()
+        && meta.builder_job
+        && matches!(opts.trigger, Trigger::PullRequest { .. })
+        && let Some(why) = exec.gate_preflight(ws, &log_dir.join("cargo-preflight.log"), cancel)
+    {
+        return Driven {
+            summary: not_run(s, why),
+            unreachable: false,
+        };
+    }
+    for (step, selection) in planned {
         let mut st = StepSummary::new(&step.name, StepStatus::Running);
         if cancel.is_cancelled() {
             st.status = StepStatus::Stopped;
@@ -291,6 +319,12 @@ pub fn drive(
         s.steps.push(st.clone());
         progress(&s);
         s.steps.pop();
+        if cancel.is_cancelled() {
+            st.status = StepStatus::Stopped;
+            st.reason = Some("stopped before it started".into());
+            s.steps.push(st);
+            continue;
+        }
         let spec = StepSpec {
             cargo: opts.cargo.clone(),
             name: step.name.clone(),
@@ -323,6 +357,8 @@ pub fn drive(
         st.log_bytes = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
         st.status = if r.stopped {
             StepStatus::Stopped
+        } else if r.error.as_deref() == Some(crate::store::CARGO_CACHE_MISS) {
+            StepStatus::NotRun
         } else if r.error.is_none() && r.exit == Some(0) && r.limit.is_none() {
             StepStatus::Pass
         } else {

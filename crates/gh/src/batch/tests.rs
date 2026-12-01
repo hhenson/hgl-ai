@@ -196,7 +196,7 @@ impl Gh for Github<'_> {
                 json!({"login": if self.foreign_writer.load(Ordering::SeqCst) { SECRET } else { &self.settings.owner }})
             }
             (None, "graphql") => {
-                json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}})
+                json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]},"reviewThreads":{"nodes":[]}}}}})
             }
             (None, path) if path.starts_with("pulls?") => {
                 if fail(&mut writes, "branch-pushed") {
@@ -238,17 +238,11 @@ impl Gh for Github<'_> {
                     return error();
                 }
                 let pr: usize = path.split('/').nth(1).unwrap().parse().unwrap();
-                let mut comments = vec![json!({
-                    "user":{"login":format!("{}[bot]", self.settings.review_bot), "type":"Bot"},
-                    "body": clean_marker(&self.git.members[pr-1].head),
-                })];
-                comments.extend(
-                    writes
-                        .comments
-                        .iter()
-                        .filter(|c| c["pr"].as_u64() == Some(pr as u64))
-                        .cloned(),
-                );
+                let comments: Vec<_> = writes
+                    .comments
+                    .iter()
+                    .filter(|c| c["pr"].as_u64() == Some(pr as u64))
+                    .collect();
                 json!(comments)
             }
             (None, path) if path.starts_with("issues/") => {
@@ -296,12 +290,6 @@ impl Gh for Github<'_> {
     }
 }
 
-fn clean_marker(head: &str) -> String {
-    format!(
-        r#"codex-review-state:v1 {{"review":{{"commit_sha":"{head}","has_any_findings":false}}}}"#
-    )
-}
-
 async fn register(bus: &Bus, repo: &Repo) {
     let seat = Seat::new("w1").unwrap();
     for member in &repo.members {
@@ -327,6 +315,8 @@ async fn register(bus: &Bus, repo: &Repo) {
         .unwrap();
     }
     bus.host_put(&HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "test".into(),
         bridge: None,
         memcap_gb: 1,
@@ -379,21 +369,6 @@ fn receipt(s: &Settings, batch: &Batch, findings: &[u64]) -> Note {
     note.issue = DRAFT;
     note.head = Some(batch.tip.clone());
     note
-}
-
-#[test]
-fn batch_bot_verdict_requires_the_configured_bot() {
-    let s = crate::testutil::settings();
-    let head = "a".repeat(40);
-    let clean = clean_marker(&head);
-    for (login, kind, valid) in [
-        ("foreign".to_string(), "Bot", false),
-        (s.review_bot.clone(), "User", false),
-        (format!("{}[bot]", s.review_bot), "Bot", true),
-    ] {
-        let comment = json!({"user":{"login":login,"type":kind},"body":clean});
-        assert_eq!(github::bot_clean(&s, &[comment], &[], &head), valid);
-    }
 }
 
 #[tokio::test]

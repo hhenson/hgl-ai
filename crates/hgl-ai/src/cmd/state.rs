@@ -4,8 +4,9 @@ use anyhow::Context as _;
 use hgl_ai_bus::{Bus, BusError, MAX_VALUE_BYTES};
 use hgl_ai_proto::build::{KV_BUILD, KV_VERDICTS};
 use hgl_ai_proto::{
-    HostRecord, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_PRECHECK, KV_SCREEN,
-    KV_SLACK, KV_STATE, KV_THREADS, KV_TREES, KV_USAGE, STREAM_NOTES, STREAM_OWNER, STREAM_USAGE,
+    HostRecord, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_PRECHECK,
+    KV_PRECHECK_REQUESTS, KV_PRECHECK_RUNS, KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES,
+    KV_USAGE, STREAM_NOTES, STREAM_OWNER, STREAM_USAGE,
 };
 
 use super::note::read_bounded;
@@ -175,6 +176,8 @@ pub async fn init(ctx: &Ctx) -> anyhow::Result<i32> {
         KV_SLACK,
         KV_SCREEN,
         KV_PRECHECK,
+        KV_PRECHECK_REQUESTS,
+        KV_PRECHECK_RUNS,
         KV_USAGE,
         KV_BUILD,
         KV_VERDICTS,
@@ -236,8 +239,19 @@ fn host_line(h: &HostRecord) -> String {
             format!(" bridge {}", b.pid)
         }
     });
+    let power = h
+        .power
+        .paused()
+        .map(|p| format!(" {p}"))
+        .unwrap_or_default();
+    let policy = h.policy.label();
+    let policy = if policy.is_empty() {
+        String::new()
+    } else {
+        format!(" {policy}")
+    };
     format!(
-        "{}{bridge} at {} memcap {}G free {} GB: {seats}",
+        "{}{bridge}{policy}{power} at {} memcap {}G free {} GB: {seats}",
         h.host, h.updated_at, h.memcap_gb, h.work_root_free_gb
     )
 }
@@ -257,6 +271,8 @@ mod tests {
     #[test]
     fn host_lines() {
         let h = HostRecord {
+            policy: Default::default(),
+            power: Default::default(),
             host: "build-1".into(),
             seats: vec![SeatRecord {
                 seat: Seat::new("w3").unwrap(),
@@ -284,6 +300,7 @@ mod tests {
         assert!(host_line(&h).ends_with("gpt-6.1-sol effort high"));
         h.seats[0].effort = None;
         h.seats[0].turn = Some(hgl_ai_proto::SeatTurn {
+            through: None,
             task: Some(hgl_ai_proto::TaskKey {
                 repo: "alpha".into(),
                 issue: 7,

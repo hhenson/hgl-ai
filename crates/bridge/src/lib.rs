@@ -15,6 +15,7 @@ mod ended;
 mod failures;
 pub mod holder;
 pub mod lock;
+pub mod precheck;
 pub mod proc;
 pub mod prompt;
 mod screen;
@@ -153,11 +154,25 @@ impl Options {
             config_path: Config::default_path().ok(),
             bins: Runtime::ALL
                 .iter()
-                .map(|r| (*r, PathBuf::from(r.as_str())))
+                .map(|&r| (r, runtime_program(r)))
                 .collect(),
             cap_method: None,
         }
     }
+}
+
+fn runtime_program(runtime: Runtime) -> PathBuf {
+    if runtime == Runtime::Kimi
+        && let Ok(home) = hgl_ai_seatbelt::service_home()
+    {
+        let program = home
+            .join(hgl_ai_config::KIMI_BIN_DIR)
+            .join(runtime.as_str());
+        if proc::executable(&program) {
+            return program;
+        }
+    }
+    runtime.as_str().into()
 }
 
 /// Answers an issue's GitHub title, which names a new implementor branch (WORK §2 step 3);
@@ -217,6 +232,8 @@ pub struct Bridge<B: BusApi> {
     instance: String,
     /// Serialize heartbeat snapshots and writes, including before a seat release.
     heartbeat: tokio::sync::Mutex<()>,
+    power_lost: watch::Sender<bool>,
+    power_awake: watch::Sender<bool>,
     /// How the seat leases are kept, from the hub's `max_age` ([`LeaseTiming`]).
     lease_timing: Mutex<LeaseTiming>,
     /// A lock per tree key ([`Bridge::registry_lock`]), held by the report from its check
@@ -306,6 +323,7 @@ impl TurnMark {
     pub(crate) fn new(
         seat: &Arc<SeatRt>,
         target: &Target,
+        through: Option<u64>,
         beat: &Arc<tokio::sync::Notify>,
     ) -> TurnMark {
         let id = MARKS.fetch_add(1, Ordering::Relaxed);
@@ -314,6 +332,7 @@ impl TurnMark {
             Target::Tree { task, review } => (Some(task.clone()), *review),
         };
         let turn = SeatTurn {
+            through,
             task,
             review,
             started_at: hgl_ai_proto::utc_now_stamp(),
@@ -454,6 +473,8 @@ impl<B: BusApi> Bridge<B> {
             host_id,
             instance,
             heartbeat: tokio::sync::Mutex::default(),
+            power_lost: watch::channel(false).0,
+            power_awake: watch::channel(!cfg.power.can_sleep).0,
             lease_timing,
             cfg,
             bus,
@@ -500,7 +521,7 @@ impl<B: BusApi> Bridge<B> {
         mut control: watch::Receiver<RunState>,
     ) -> Result<()> {
         let seats = self.select(only)?;
-        if seats.is_empty() {
+        if seats.is_empty() && !self.cfg.node_policy().main_node {
             return Err(BridgeError::Invalid(
                 "no seats to serve; add one with `hgl-ai seat add`".into(),
             ));
@@ -532,10 +553,12 @@ impl<B: BusApi> Bridge<B> {
         let mut services = tokio::task::JoinSet::new();
         let (probes_stop, probes_stopped) = watch::channel(false);
         let mut probes_control = control.clone();
+        let mut probes_lost = self.power_lost.subscribe();
         services.spawn(async move {
-            let _ = probes_control
-                .wait_for(|state| *state != RunState::Serving)
-                .await;
+            tokio::select! {
+                _ = probes_control.wait_for(|state| *state != RunState::Serving) => {},
+                _ = probes_lost.wait_for(|v| *v) => {},
+            }
             probes_stop.send_replace(true);
         });
         let (usage, refusal_tasks) = self.start_usage(
@@ -565,7 +588,13 @@ impl<B: BusApi> Bridge<B> {
         }
         // An inbox failure can end a seat while the daemon is still serving.
         // Keep the host services alive until a shutdown or handover is requested.
-        let _ = control.wait_for(|state| *state != RunState::Serving).await;
+        if !*self.power_lost.borrow() {
+            let mut lost = self.power_lost.subscribe();
+            tokio::select! {
+                _ = lost.wait_for(|v| *v) => {},
+                _ = control.wait_for(|state| *state != RunState::Serving) => {},
+            }
+        }
         stop.send_replace(true);
         while let Some(r) = services.join_next().await {
             if let Err(e) = r {
@@ -573,14 +602,27 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         // Only remove this process's heartbeat. A successor may already serve every seat.
-        if let Err(e) = self
-            .bus
-            .host_del(&hgl_ai_proto::bridge_key(&self.cfg.host, &self.instance))
-            .await
+        if self.cfg.node_policy().main_node
+            && let Err(e) = self.bus.main_exit(&self.cfg.host, &self.instance).await
         {
+            tracing::warn!("retiring main node heartbeat: {e}");
+        }
+        let retired = if self.cfg.power.can_sleep {
+            self.bus.power_exit(self.power_id()).await
+        } else {
+            self.bus
+                .host_del(&hgl_ai_proto::bridge_key(&self.cfg.host, &self.instance))
+                .await
+        };
+        if let Err(e) = retired {
             tracing::warn!("removing the host record: {e}");
         }
         refusal_tasks.drain().await;
+        if *self.power_lost.borrow() {
+            return Err(BridgeError::Invalid(
+                "sleep grace or a reserved claim expired; restart required".into(),
+            ));
+        }
         tracing::info!("bridge stopped");
         Ok(())
     }
@@ -627,6 +669,11 @@ impl<B: BusApi> Bridge<B> {
                     }
                 }
             }
+            if *self.power_lost.borrow()
+                && let Err(e) = self.salvage_power(seat.name()).await
+            {
+                tracing::warn!(seat = %seat.name(), "sleep salvage: {e}");
+            }
             drop(held);
             if ended.timed_out {
                 let body = format!(
@@ -643,6 +690,9 @@ impl<B: BusApi> Bridge<B> {
                 {
                     tracing::warn!(seat = %seat.name(), "reporting the handover timeout did not complete");
                 }
+            }
+            if *self.power_lost.borrow() {
+                return;
             }
             let Some(stopped) = ended.lost else { return };
             let why = lock(&seat.lost_why).clone();
@@ -905,13 +955,20 @@ async fn fetch_inbox<I: InboxApi>(
     mut sync: mpsc::UnboundedReceiver<()>,
     mut stopped: watch::Receiver<bool>,
     mut inbox: I,
-    max: usize,
-    fetch_wait: Duration,
+    (max, fetch_wait): (usize, Duration),
+    mut awake: watch::Receiver<bool>,
 ) {
     let mut draining = false;
     loop {
         if *stopped.borrow() {
             return;
+        }
+        if !*awake.borrow() {
+            tokio::select! {
+                r = awake.wait_for(|v|*v) => if r.is_err() { return },
+                _ = down(&mut stopped) => return,
+            }
+            continue;
         }
         if sync.try_recv().is_ok() {
             draining = true;

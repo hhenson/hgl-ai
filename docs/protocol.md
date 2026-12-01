@@ -18,6 +18,28 @@ this repository.
   exception is a note from `owner`, which only the console can send (OWN-5); quote it
   by its handle and date (OWN-10).
 
+NKey clients attach an `Hgl-Note-Signature` header to notes. It contains the
+Unix signing time in seconds, a dot, and a hex Ed25519 signature. The signed
+bytes are `hgl-ai note v1`, NUL, the time (i64 big-endian), the byte length
+of `Nats-Msg-Id` (u64 big-endian), that ID, and the exact JSON payload.
+The signing time must be within half the stream deduplication window of the
+stored publish time. Restricted single-user intake verifies the signature
+against the key configured for the sender, checks the stored subject and
+matches any repository against the fleet list. Unsigned fleet notes require a
+publisher upgrade. The owner subject retains its console-only publish ACL.
+Restricted clients require the imported JetStream API on a role-account hub.
+
+For Ready and Receipt notes the original publisher also supplies its public
+NKey in `Hgl-Note-Signer`. Before forwarding, the coordinator reads the input
+stream sequence and verifies that key's signature over the stored note. It
+puts the verified key in `Hgl-Original-Key`, or `unverified` if the input
+has no valid signature. It signs the outgoing envelope using the same time,
+ID and payload encoding. The prefix consists of `hgl-ai routed note v1`,
+the original recipient seat, and the original key header, each followed by
+NUL. Restricted controllers require both the configured coordinator signature
+and the configured original sender key. A console tick uses the console key
+and the configured controller recipient. Screen notes use the screen key.
+
 ## 2. Access
 
 - **PROTO-4 — One command-line tool.** Every participant uses the `hgl-ai`
@@ -78,7 +100,7 @@ before hub users takes one shared token until it moves.
 | Trees | KV `HGL_TREES` | file storage, history 1 |
 | Pre-check | KV `HGL_PRECHECK` | file storage, history 5; `rules` and `counter.<id>` keys |
 | Screen | KV `HGL_SCREEN` | file storage, history 5, `rule.>` and `log.>` keys |
-| Locks | KV `HGL_LOCKS` | file storage, history 1, `max_age` 30 min |
+| Locks | KV `HGL_LOCKS` | file storage, history 1, `max_age` 5 min |
 | Ended | KV `HGL_ENDED` | file storage, history 1, `max_age` 15 d |
 | Usage | KV `HGL_USAGE`; stream `HGL_USAGE_LOG`, subjects `hgl.usage.>` | KV file storage, history 1; stream file storage, `max_age` 35 d, dedup window 24 h (§10) |
 | Builds | KV `HGL_BUILD` | file storage, history 64: `recipe.<repo>` (TOML), `run.<id>` (summary JSON; newest 1000 kept) |
@@ -196,6 +218,12 @@ the coordinator, `note send --to controller` routes `ready` and structured revie
 receipts through the coordinator. The coordinator validates against the current PR
 round and forwards exceptions with the original sender, kind and head. It sends the
 controller a digest of routine routes and clean landing candidates after each round.
+A Ready with `(merge only)` on its first line can return to the prior reviewer
+after a clean receipt and a matching Ready comment from a configured GitHub
+author. Its new head must have exactly two parents, the reviewed head first and
+current main or the train's requested predecessor second. The coordinator
+requests review of the merge and its resolution, including any open bot threads at
+that head.
 A forwarded Ready opens with the reason the controller must arrange review, the
 round number and prior reviewer when known. The original body follows, or its
 stream sequence if the body will not fit. The digest records the same handoff.
@@ -222,11 +250,10 @@ also gets Readys after two distinct heads received reviews and Readys for PRs la
 `risk-high`.
 
 For an automatic pool, a standing Ready from an allowed GitHub author is checked
-against retained review requests at the exact PR head. After 30 minutes (or the
-configured pre-check bot wait if longer), the coordinator alerts the controller
-when a Ready still stands without a review request. A parked Ready gets the full
-bot wait from the source note. An escalation leaves the watchdog active. The
-alert is sent once per standing Ready while it is retained.
+against retained review requests at the exact PR head. After 30 minutes the
+coordinator alerts the controller when a Ready still stands without a review
+request. An escalation leaves the watchdog active. The alert is sent once per
+standing Ready while it is retained.
 
 - **PROTO-20 — Owner and screen notes.** A note with sender `owner` travels on
   `hgl.notes.owner.<recipient>`, which only the console's hub user may publish. The
@@ -372,8 +399,8 @@ alert is sent once per standing Ready while it is retained.
 
 ## 6. Seats and failover
 
-- **PROTO-16 — Binding.** A seat binds a role to a runtime (`claude`, `codex`
-  or `agy`) and a model on one host, in that host's configuration. Its record
+- **PROTO-16 — Binding.** A seat binds a role to a runtime (`claude`, `codex`,
+  `agy` or `kimi`) and a model on one host, in that host's configuration. Its record
   in `HGL_HOSTS` advertises role, runtime, model family and memory budget.
 - **PROTO-21 — Task class.** An `assign` carries the task's class (docs/roles.md §3);
   only `assign` and `sendback` carry one. The class picks the seat, not the model: a seat
@@ -495,7 +522,8 @@ alert is sent once per standing Ready while it is retained.
 | Key | Writer | Content |
 | --- | --- | --- |
 | `main` | controller | `updated <UTC>`, then `<repo> main <sha>` lines and the wrapper's pins. Rewritten after each merge. |
-| `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). At most every 5 min; stale after 15 min. |
+| `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). With a train, then `# pipeline <UTC>` and `# car <JSON>` lines (below). At most every 5 min; stale after 15 min. |
+| `coord.gate.<repo>` | acting train passes | JSON array, at most 64: the gate's last result per pull request (head, base, word, retry, approved, building, one-line reason and line, redacted and bounded). Written under the landing lock; the `# car` lines are made from it. |
 | `coord.routing` | coordinator service | Note cursor, pending review route and controller digest. The coordinator saves progress under `lock.coord.routing`. |
 | `landed.log` | controller | `<UTC> <repo> #<pr> <merge sha>` per merge, followed by a tab and the review record JSON. Readers also accept older four-field rows. |
 | `hold` | coordinator, controller | Present while the GitHub API allowance is spent; value is the reset time. Defer every call that can wait. |
@@ -507,13 +535,34 @@ alert is sent once per standing Ready while it is retained.
 | `landing.<repo>.batch-<n>` | `gh batch` | Review batch main, tip, member heads and tasks, draft PR, drop history and pending operation. The largest allocated number is the repository's counter. The landing lock fences writes. |
 | `landing.<repo>.e` | the landing lock | The epoch: JSON `{"holder","at","generation","locks"}`, written when the lock is taken; its sequence is the holder's fence token. Never a record; scans skip it. |
 | `landing.<repo>.p` | the landing lock | The fence check's probe. Never written on a hub that fences. |
-| `botreq.<digest>` | coordinator, owner bot worker | An exact-head bot request queued by review routing. The owner worker uses the same intent for recovery, removes it after recording the request, and retries independently of the PR table. |
-| `train.build.<repo>.<pr>.<name>` | train under the landing lock, builder for cleanup | Latest gate build request for the verdict. Records the head, base, recipe, job ID and builder before publishing the job. A later train pass resumes dispatch or waits for the recorded job. The builder purges the slot once GitHub confirms the PR merged or closed, even before train admission. |
+| `botreq.<digest>` | owner bot worker | An explicit exact-head bot request intent. The owner worker uses it for recovery and removes it after recording the request. |
+| `gate.build.<digest>` | gate requester, builder for expiry | Shared dispatch intent for repo, head, main, active recipe revision and platform. Revision-checked creation selects the build ID and originating PR verdict key. A stable message ID makes dispatch recoverable. |
+| `train.build.<repo>.<pr>.<name>` | older train clients, builder for cleanup | Legacy request slot. Gate clients can resume a matching dispatch. |
 | `coord.alerts` | coordinator service | JSON array of pending alert notes and delivery metadata, saved before `prs` advances. Retries run during holds and GitHub read failures. The queue retains at most 100 entries within the state byte limit and reports oldest-entry drops. Five failed sends replace an alert with a dead-letter note for the controller. |
 | `coord.intake` | coordinator service | JSON scan time, recent opening event IDs, and any pending triage note. The cursor and pending note are written together before delivery. |
-| `verdict.<repo>.<pr>.<name>.<pair>` (also in `HGL_VERDICTS` during migration) | builder service (`builder` hub user only) | `<head> <main> pass\|fail\|not-run\|running <build id> <builder> r<recipe rev> [until=<UTC>\|tree=<40 hex>] [reason]`: a gate build of `head` merged onto the `main` commit, on the platform `name` names, under recipe revision `rev`; `<pair>` is 24 hex digits of SHA-256 over `<head> <main> r<rev>` (docs/build.md BUILD-15). `pass` and `fail` are final in their key; `until` bounds `running`. On `pass` and `fail`, optional `tree` identifies the prepared checkout’s root tree. The gate reads only the key of the pull request's head, the current `main` and the current recipe. Purged by a builder once GitHub reports the pull request merged or closed; swept 15 days after the hub wrote it. |
+| `verdict.<repo>.<pr>.<name>.<pair>` (also in `HGL_VERDICTS` during migration) | builder service (`builder` hub user only) | `<head> <main> pass\|fail\|not-run\|running <build id> <builder> r<recipe rev>[@<delivery>] [until=<UTC>\|tree=<40 hex>] [reason]`: a gate build of `head` merged onto the `main` commit, on the platform `name` names, under recipe revision `rev`; `<pair>` is 24 hex digits of SHA-256 over `<head> <main> r<rev>` (docs/build.md BUILD-15). `pass` and `fail` are final in their key; `until` bounds `running`. On `pass` and `fail`, optional `tree` identifies the prepared checkout’s root tree. The gate reads only the key of the pull request's head, the current `main` and the current recipe. Purged by a builder once GitHub reports the pull request merged or closed; swept 15 days after the hub wrote it. |
 
 Builders write verdicts to both buckets until cutover. Gate readers prefer a final `HGL_VERDICTS` verdict, then a final legacy verdict; otherwise they use the newest matching non-final copy by the hub's write time. Only builder users may write either copy.
+
+`# car <JSON>` is one pull request scheduled to land, for the console's page: per
+repository with a train, the cars in order, then the open pull requests of
+`train.order.<repo>` not entered. Fields: `repo`, `pr`, `position`, `car`,
+`head`, `base`, `tier`, `author`, `state`, `why`, `receipt`, `bot`, `builds`
+(`platform`, `state`, `builder`, `job`), `since` (this state at this head),
+`ready`, `gate`; absent ones are unknown. The coordinator writes the lines in
+the same write as the table, before the round's train pass, from that round's read
+and the hub state the previous pass left, with no further GitHub call. What a pass
+does shows from the next round. A gate result and a verdict count only at the
+current head and base, a receipt only at the current head. Lines that cannot be
+made stay as they were. A reader of the rows skips them.
+
+`# conflicts N checked M` records the Git merge-tree counts for the poll and
+appears in the routing digest. The train requests a merge only for its next
+conflicting car, against the proposed main from the cars already stacked.
+The request names the conflicting paths and commits. After 30 minutes at
+the same head and position, the coordinator alerts the controller once.
+Train poll routing events use trigger zero and an ID derived from the PR head
+and proposed main.
 
 `BOT` is `clean`, `findings`, `running`, `requested`, `none` or `limit`. `requested` means an owner-authored bot request marker for this head was seen; `none` is pending a request. The coordinator samples early and late comments, so the request command also checks all comments before posting. `CHECKS` is
 `pass`, `fail`, `pending` or `none`. A `#` line a reader does not know is skipped,
@@ -741,27 +790,83 @@ A builder writes `HGL_HOSTS/builder.<label>` with the same heartbeat and TTL
 `proxy` names the host that drives a remote over ssh; `state` is `active`, `draining` or
 `retired`.
 
+### Sleep and wake
+
+A host running the hub or a controller is a main node. Set `[power] main_node =
+true` in a separate client configuration on the hub machine and `portable =
+true` for laptop hardware. Main nodes reject `can_sleep = true`. Their screen
+and status entries identify the main node and warn about portable hardware.
+Their durable `mainnode.<host>` monitor reports an unexpected sleep or a
+heartbeat gap once per incident on the owner status feed, including a gap
+observed only when the machine returns. Explicit sleep is tracked per reporter
+until wake, exit or heartbeat expiry. Main nodes use ordinary leases.
+
+Set `[power] can_sleep = true` on a host to reserve its current seat and builder
+claims across sleep. `sleep_grace` is a duration and defaults to `45m`. Each
+bridge and each builder lane writes its own incarnation in file-backed
+`HGL_STATE/power.<id>`. The record includes the advertisement and the exact
+acquisitions it owns. A renewal records its preceding worklist so even a late
+write, timed by JetStream, leaves the original work available for recovery. The console reads the coordinator’s public `power`
+projection. Legacy advertisements with no power field read as `awake`.
+
+A sleep notification records `sleeping`. A heartbeat gap of two minutes on
+a capable service yields `presumed-asleep` from the last hub write. Both carry
+`since` and `grace_until` in Unix seconds. Assignment, review and build selection
+require an awake service. A queued note stays in its inbox. A paused build
+remains pending for `build wait`.
+
+The coordinator maintains reserved leases through grace. A full wake confirms
+the original lock bucket and acquisition tokens before clearing the mark.
+Heartbeats during an announced sleep preserve its deadline. The platform hook
+must quiesce child processes before reporting sleep and may resume them only
+after an awake confirmation. An expired wake stops the old runtime. A missed
+OS hook leaves scheduling of already-running processes on wake to the OS (#414).
+
+At expiry the coordinator freezes the worklist by revision, releases only matching
+acquisitions and notifies the controller for each displaced tree. The controller
+reassigns through the existing task path, which starts at the pushed branch.
+The seat’s end sequence fences the displaced turn’s admitted deliveries and
+leaves later inbox notes queued. The
+returning bridge salvages the displaced tree generation under its seat lock.
+Each interrupted build is reissued with its original id, head and base to another
+builder of its platform, or receives a final `not-run` summary. Durable build
+handoffs fence old deliveries. The coordinator changes the run revision and
+records its destination together before publishing the replacement request.
+The builder commits the final run before sending receipts to the requester and
+notification seat. A failed commit leaves the saved result available for retry.
+After handoff, waiters check the builder and the build-note sequence in the
+receipt’s JetStream message ID. Expiry without a replacement publishes a distinct
+terminal receipt for the retired sequence. Only empty polls count toward the
+missing-builder limit, and each handoff starts a fresh count. On a sleep-capable builder, status
+reads the hub’s committed summary while local logs remain available.
+A gate verdict carries the stream sequence of its build request. After handoff,
+the gate and builder accept a verdict only from the destination with a sequence
+above the last displaced delivery. An untagged verdict remains valid for a build
+that has never moved. Gate observers follow the same build id through each handoff. Clean shutdown
+clears the incarnation by revision.
+
 ## 10. Subscription usage
 
 The bridge requests background collection after a turn for its runtime, coalescing pending
 requests and waiting at least one minute after each collection. With no turn it collects
 again 15 minutes after the last run, only for primary and fallback runtimes of the seats it serves. Quota events are published independently and drained
 on shutdown. `hgl-ai usage collect` also runs it by hand. The collector reads each
-selected CLI of the host's agent user, by slash command or file, never a model prompt:
+selected runtime of the host's agent user without a model turn:
 
 | Runtime | Limits | Account id |
 | --- | --- | --- |
 | `claude` | `claude -p "/usage"`: `Current week\|session (<scope>): N% used · resets <time> (<zone>)` lines; the breakdown after them is ignored | `orgId/email` of `claude auth status` |
 | `codex` | the newest `rate_limits` (by event time) over the recently written `~/.codex/sessions/**/rollout-*.jsonl` whose `session_meta` is of the account; a rollout is read from its tail | `tokens.account_id` of `~/.codex/auth.json` |
 | `agy` | The response of `agy -p "/usage" --output-format json` contains `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset>`; a reset at the epoch is a window not started | the `applyAuthResult: email=` line of its newest log |
+| `kimi` | The Kimi Code `/usages` endpoint used by the CLI | The user ID from the Kimi Code `/me` endpoint |
 
 - **PROTO-23 — One record per login.** `HGL_USAGE/<runtime>.<account>`, where
   `<account>` is the first 12 hex digits of the SHA-256 of the account id. No id, email
-  or token is published; the account files are parsed into the id fields alone.
+  or token is published.
   A record: `runtime`, `account`, `label`, `host` (the reporter), `plan`,
   `observed_at` (when the numbers were true: the probe, or Codex's last turn),
   `collected_at`, `source_age_s`, `buckets` `[{scope, window, used_pct, resets_at}]`
-  (`scope` `all`, a model, `gemini`, `claude+gpt`; `window` `5h`, `week` or
+  (`scope` `all`, a model, `gemini`, `claude+gpt`, `code`; `window` `5h`, `week`, `month` or
   `<minutes>m`; remaining is 100 − used), `limit_reached`, and `unparsed`: source lines
   that did not parse, kept as they were (at most 20). A source that fails skips its
   runtime; one that does not parse keeps its lines; neither fails the collection.
@@ -815,6 +920,23 @@ It stores checked rule IDs, grounded findings, status and token counts when the 
 them. A timeout, failure, invalid response or stale snapshot carries no verdict.
 The hub lease serializes model requests for the same key. A create-only record
 lets a retry reuse completed runs, including failures.
+
+Named bindings use a mailbox on both NKey hub layouts. The coordinator creates
+and reads `HGL_PRECHECK_REQUESTS/precheck.request.<digest>.<binding>` and reads
+`HGL_PRECHECK_RUNS/precheck.reply.<digest>.<binding>`. The `precheck` role lists
+and reads requests and creates `precheck.claim.<digest>.<binding>` and replies
+in `HGL_PRECHECK_RUNS`. The hub rejects replacement writes. Other client roles have
+no mailbox subject grants. Use the role-account layout for JetStream reply
+isolation (hgl-ai#141). The bridge uses its ordinary host connection for the
+seat lease and usage accounting.
+
+A request carries the resolved binding and a redacted prompt (128 KiB maximum).
+It expires for execution 150 seconds after the broker receives it. The bridge
+claims the key before invoking the CLI, compares the requested binding with its
+configuration, and writes its bounded reply (64 KiB of text), status and token
+counts. A completed reply survives a restart. A worker interrupted before its
+reply is durable leaves a claim and the coordinator times out to no verdict.
+Request records expire after 30 minutes. Claims and replies remain durable.
 
 For an automatically routed Ready, the coordinator parks the source note
 sequence and PR number in `coord.routing`. Under the routing lease it checks

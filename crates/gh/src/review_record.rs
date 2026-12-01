@@ -229,7 +229,13 @@ pub(crate) async fn landed_line<G: Gh>(
     let reviews = format!("repos/{full}/pulls/{pr}/reviews?per_page=100");
     let (comments, reviews, (turns, receipts)) = tokio::try_join!(
         list(gh, &comments, "PR comments"),
-        list(gh, &reviews, "PR reviews"),
+        async {
+            if s.review_bot.is_empty() {
+                Ok(Vec::new())
+            } else {
+                list(gh, &reviews, "PR reviews").await
+            }
+        },
         review_notes(bus, s, repo, pr, merge.review_tier, at),
     )?;
     comment_metrics(s, &comments, &reviews, at, &mut record);

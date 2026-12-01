@@ -18,17 +18,33 @@ suite=$(sed -n 's/^Suites: *\([^ ]*\).*/\1/p' "$sources" | head -n 1)
 log="$dir/apt.log"
 pin_failure=no
 
-for source in snapshot azure archive ports; do
+# Stay in the mirror family the image's own URIs name. ports has no amd64, so
+# an archive image must never fall back to it.
+if grep -Eq '^URIs:.*ports\.ubuntu\.com/ubuntu-ports' "$sources"; then
+    order='snapshot ports'
+else
+    order='snapshot azure archive'
+fi
+
+for source in $order; do
+    # Only the snapshot keeps superseded pins and it can be slow, so it gets
+    # longer. The Acquire timeouts below still bound a stalled connection.
+    update_limit=45
+    install_limit=600
     case "$source" in
-        snapshot) uri="https://snapshot.ubuntu.com/ubuntu/$snapshot" ;;
+        snapshot)
+            uri="https://snapshot.ubuntu.com/ubuntu/$snapshot"
+            update_limit=180
+            install_limit=1800
+            ;;
         azure) uri='http://azure.archive.ubuntu.com/ubuntu' ;;
         archive) uri='http://archive.ubuntu.com/ubuntu' ;;
         ports) uri='http://ports.ubuntu.com/ubuntu-ports' ;;
     esac
     # Keep suites, components, architectures and Signed-By without modifying the image.
-    sed -e "s|https\?://archive.ubuntu.com/ubuntu|$uri|g" \
-        -e "s|https\?://security.ubuntu.com/ubuntu|$uri|g" \
-        -e "s|https\?://ports.ubuntu.com/ubuntu-ports|$uri|g" \
+    sed -E -e "s|https?://archive.ubuntu.com/ubuntu|$uri|g" \
+        -e "s|https?://security.ubuntu.com/ubuntu|$uri|g" \
+        -e "s|https?://ports.ubuntu.com/ubuntu-ports|$uri|g" \
         "$sources" > "$dir/current.sources"
     if grep -E '^URIs:' "$dir/current.sources" | grep -Eo 'https?://[^[:space:]]+' | grep -vF "$uri" >/dev/null; then
         echo 'Could not configure Ubuntu package sources.' >&2; exit 1
@@ -59,9 +75,9 @@ for source in snapshot azure archive ports; do
             -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o "$tls_option" "$@"
     }
     status=0
-    if apt_source 45 -o APT::Update::Error-Mode=any update >"$log" 2>&1; then
+    if apt_source "$update_limit" -o APT::Update::Error-Mode=any update >"$log" 2>&1; then
         cat "$log"
-        if DEBIAN_FRONTEND=noninteractive apt_source 600 install -y --no-install-recommends "$@" >"$log" 2>&1; then
+        if DEBIAN_FRONTEND=noninteractive apt_source "$install_limit" install -y --no-install-recommends "$@" >"$log" 2>&1; then
             cat "$log"
             exit 0
         else status=$?; fi

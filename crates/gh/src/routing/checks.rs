@@ -1,7 +1,6 @@
 //! Durable Ready screening. The routing lease covers the queue, each PR's two
 //! sendback slots, and delivery. A slot is reserved before posting its comment.
 use super::*;
-use crate::bot::{BotState, BotView, Review};
 use crate::gate;
 use crate::precheck::{self, Rules};
 use crate::review_record::precheck::{self as ledger, Observation};
@@ -31,9 +30,10 @@ pub struct JudgementEvaluation {
     /// Rules checked or excluded by the complete comparison for this Ready.
     pub checked_rules: BTreeSet<String>,
     pub findings: BTreeMap<String, String>,
+    pub missing_round: bool,
 }
 
-/// The CLI supplies local model execution. The router owns all enforcement.
+/// The CLI supplies judgement evidence. The router owns all enforcement.
 pub trait Judgement: Sync {
     fn enforces(&self) -> bool {
         true
@@ -75,6 +75,7 @@ struct Assessment {
     fired: BTreeSet<String>,
     findings: Findings,
     checked: BTreeSet<String>,
+    missing_judgement: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -82,8 +83,12 @@ struct Back {
     seq: u64,
     main: String,
     ready: String,
+    #[serde(default)]
+    rules_version: Option<u64>,
     #[serde(flatten)]
     state: FindingState,
+    // Only used when replaying an already posted sendback from before advisory routing.
+    #[serde(default)]
     bot_findings: bool,
     posted: bool,
 }
@@ -91,7 +96,6 @@ struct Back {
 #[derive(Default, Serialize, Deserialize)]
 struct Book {
     rounds: Vec<Back>,
-    waiting_bot: Option<CheckRequest>,
     #[serde(default)]
     routed: Option<Routed>,
     #[serde(default)]
@@ -161,12 +165,23 @@ struct Comments {
 
 impl Comments {
     async fn read(gh: &impl Gh, path: &str) -> Result<Self> {
+        Self::read_filtered(gh, path, |_| true).await
+    }
+
+    async fn read_filtered(
+        gh: &impl Gh,
+        path: &str,
+        keep: impl Fn(&Comment) -> bool + Send,
+    ) -> Result<Self> {
         let mut entries = Vec::new();
         for v in pages(gh, &format!("{path}?per_page=100")).await? {
+            let comment = Comment::from_rest(&v);
+            if !keep(&comment) {
+                continue;
+            }
             let id = v["id"]
                 .as_u64()
                 .ok_or_else(|| invalid("missing comment id"))?;
-            let comment = Comment::from_rest(&v);
             if comment.author.is_empty() || comment.created_at.is_empty() || !v["body"].is_string()
             {
                 return Err(invalid("incomplete pre-check comment"));
@@ -240,6 +255,31 @@ impl Comments {
                     .is_some_and(|(cleared, created)| cleared >= created)
             })
     }
+}
+
+/// Only a standing Ready by a configured GitHub author can trigger a focused
+/// merge review. Reuse the same ordering and withdrawal checks as pre-checks.
+pub(super) async fn merge_ready_mirrored(
+    gh: &impl Gh,
+    settings: &Settings,
+    repo: &str,
+    pr: u64,
+    head: &str,
+) -> Result<bool> {
+    let path = format!("repos/{}/issues/{pr}/comments", settings.full(repo));
+    let comments = Comments::read_filtered(gh, &path, |comment| {
+        bot::is_note_author(&comment.author, &settings.note_authors)
+    })
+    .await?;
+    Ok(comments
+        .ready(&settings.note_authors, head, 0)
+        .is_some_and(|(_, comment)| {
+            comment
+                .body
+                .lines()
+                .next()
+                .is_some_and(|line| super::marks_merge_only(line, head))
+        }))
 }
 
 pub fn ready_digest(id: u64, body: &str) -> String {
@@ -443,6 +483,9 @@ struct Job<'a, G> {
 
 impl<G: Gh> Job<'_, G> {
     fn rule_status<'a>(&self, rules: &'a Rules, id: &str, mechanical: bool) -> Option<&'a Status> {
+        if id == "PC-6" && mechanical {
+            return None;
+        }
         rules
             .rules
             .iter()
@@ -630,7 +673,10 @@ impl<G: Gh> Job<'_, G> {
         if let Some(last) = book.rounds.last()
             && last.seq == seq
         {
-            if last.main == main && last.ready == stamp {
+            if last.main == main
+                && last.ready == stamp
+                && last.rules_version.is_none_or(|saved| saved == version)
+            {
                 return self.sendback(&path, &mut book, &mut revision).await;
             }
             // The posted comment used an older snapshot. Its slot stays charged,
@@ -652,24 +698,6 @@ impl<G: Gh> Job<'_, G> {
             ready_digest: stamp.clone(),
             seq,
         };
-        if book.waiting_bot.as_ref().is_some_and(|waiting| {
-            waiting.seq == seq
-                && id != 0
-                && waiting.ready_comment != 0
-                && waiting.ready_comment != id
-        }) {
-            return Ok(true);
-        }
-        let may_wait = !bot_expired(&item.note, s.precheck_bot_wait, chrono::Utc::now());
-        if may_wait
-            && book.waiting_bot.as_ref() == Some(&request)
-            && matches!(
-                self.bot_state(&comments).await?,
-                BotState::Running | BotState::Requested | BotState::None
-            )
-        {
-            return Ok(false);
-        }
         let Some(assessment) = self
             .assess(rules.as_ref(), &request, evaluator, book.rounds.len() >= 2)
             .await?
@@ -687,7 +715,11 @@ impl<G: Gh> Job<'_, G> {
             {
                 observation.known.insert(rule.id.clone());
                 if !matches!(rule.status, Status::Retired)
-                    && (matches!(rule.kind, RuleKind::Mechanical) || evaluator.enforces())
+                    && if matches!(rule.kind, RuleKind::Mechanical) {
+                        rules.enabled(&rule.id, repo, &full)
+                    } else {
+                        evaluator.enforces()
+                    }
                 {
                     enabled.insert(rule.id.clone());
                 }
@@ -695,6 +727,9 @@ impl<G: Gh> Job<'_, G> {
         }
         observation.checked = Some(assessment.checked.intersection(&enabled).cloned().collect());
         observation.enabled = Some(enabled);
+        let judgement_note = assessment
+            .missing_judgement
+            .then_some("Judgement round missing.\n");
         let previous = book.previous();
         let state = FindingState::update(
             previous,
@@ -716,7 +751,6 @@ impl<G: Gh> Job<'_, G> {
                 .cloned()
                 .collect(),
         );
-        let immediate = state.findings.values().any(|f| f.mechanical) && book.rounds.len() < 2;
         let latest = Comments::read(gh, &path).await?;
         let (latest_id, latest_body) = latest.snapshot(s, head, seq);
         if ready_digest(latest_id, latest_body) != stamp
@@ -724,37 +758,13 @@ impl<G: Gh> Job<'_, G> {
         {
             return Ok(false);
         }
-        let mut bot_findings = immediate
-            && latest.entries.iter().any(|(_, c)| {
-                bot::is_bot(&c.author, &s.review_bot)
-                    && bot::state_records(&c.body).iter().any(|r| {
-                        r.commit_sha.as_deref() == Some(head) && r.has_any_findings == Some(true)
-                    })
-            });
-        let mut bot_note = None;
-        if !immediate {
-            let bot = self.bot_state(&latest).await?;
-            match bot {
-                BotState::Clean => (),
-                BotState::Findings => bot_findings = true,
-                BotState::Limit => bot_note = Some("Bot round missing (quota limit)."),
-                _ if bot_expired(&item.note, s.precheck_bot_wait, chrono::Utc::now()) => {
-                    bot_note = Some("Bot round missing or pending.")
-                }
-                _ => {
-                    book.waiting_bot = Some(request);
-                    self.save(&book, &mut revision).await?;
-                    return Ok(false);
-                }
-            }
-        }
         if self.main().await? != main {
             return Ok(false);
         }
         let Some((issue, _)) = self.owner().await? else {
             return Ok(false);
         };
-        if bus.precheck_rules_get().await?.map_or(0, |(_, rev)| rev) != version {
+        if self.rules_version().await? != version {
             return Ok(false);
         }
         let facts = Facts::load(bus, s, infos).await?;
@@ -767,7 +777,7 @@ impl<G: Gh> Job<'_, G> {
         {
             return self.finish_handoff(route, digest).await;
         }
-        if (!state.findings.is_empty() || bot_findings) && book.rounds.len() < 2 {
+        if !state.findings.is_empty() && book.rounds.len() < 2 {
             observation.sendback = true;
             observation.sent = state.findings.keys().cloned().collect();
             observation.expect(Kind::Sendback, &s.coord_seat, &item.note.sender, issue);
@@ -776,8 +786,9 @@ impl<G: Gh> Job<'_, G> {
                 seq,
                 main,
                 ready: stamp,
+                rules_version: Some(version),
                 state,
-                bot_findings,
+                bot_findings: false,
                 posted: false,
             });
             self.save(&book, &mut revision).await?;
@@ -800,6 +811,7 @@ impl<G: Gh> Job<'_, G> {
             };
             let mut note = forward_ready(&s.controller, item, Some(&route));
             let original_len = note.body.len();
+            note.body.push_str(judgement_note.unwrap_or_default());
             state.append_review_details(&mut note.body);
             if check_note(&note).is_err() {
                 note.body.truncate(original_len);
@@ -824,15 +836,9 @@ impl<G: Gh> Job<'_, G> {
         }
         let url = format!("https://github.com/{}/pull/{pr}", s.full(repo));
         let mut note = review_note(&action, &item.note, &url);
-        let body = &mut note.body;
-        if let Some(status) = bot_note {
-            body.push_str(status);
-            body.push('\n');
-        }
-        if bot_findings {
-            body.push_str("Outstanding bot findings on the PR review threads.\n");
-        }
-        state.append_review_details(body);
+        note.body.push_str(judgement_note.unwrap_or_default());
+        state.append_review_details(&mut note.body);
+        add_bot_threads(gh, s, &mut note).await?;
         observation.expect_note(&note);
         ledger::save(bus, lease, &s.full(repo), &observation).await?;
         book.pending_route = Some(Routed {
@@ -855,7 +861,7 @@ impl<G: Gh> Job<'_, G> {
         let note = forward_ready(&self.s.controller, self.item, Some(&handoff));
         let line = ready_forward_line(&note, Some(&handoff));
         super::record_handoff(self.bus, self.lease, self.s, self.item, &handoff, &note).await?;
-        deliver(self.bus, self.lease, self.item.seq, None, note).await?;
+        deliver(self.bus, self.lease, self.item, None, note).await?;
         *digest = line;
         Ok(true)
     }
@@ -866,13 +872,16 @@ impl<G: Gh> Job<'_, G> {
         Ok(ready_digest(id, body) == request.ready_digest
             && !comments.withdrawn(self.s, request.seq, &self.item.note.created_at)
             && self.main().await? == request.main
-            && self
-                .bus
-                .precheck_rules_get()
-                .await?
-                .map_or(0, |(_, rev)| rev)
-                == request.rules_version
+            && self.rules_version().await? == request.rules_version
             && self.owner().await?.is_some())
+    }
+
+    async fn rules_version(&self) -> Result<u64> {
+        Ok(self
+            .bus
+            .precheck_rules_get()
+            .await?
+            .map_or(0, |(_, revision)| revision))
     }
 
     async fn assess(
@@ -918,6 +927,7 @@ impl<G: Gh> Job<'_, G> {
                 {
                     JudgementResult::Pending => return Ok(None),
                     JudgementResult::Finished(judged) if evaluator.enforces() => {
+                        assessment.missing_judgement = judged.missing_round;
                         assessment.checked.extend(judged.checked_rules);
                         for (rule, detail) in judged.findings {
                             let Some(status @ (Status::Active | Status::Trial)) =
@@ -944,32 +954,6 @@ impl<G: Gh> Job<'_, G> {
         Ok(Some(assessment))
     }
 
-    async fn bot_state(&self, comments: &Comments) -> Result<BotState> {
-        let reviews = pages(
-            self.gh,
-            &format!(
-                "repos/{}/pulls/{}/reviews?per_page=100",
-                self.s.full(self.repo),
-                self.pr
-            ),
-        )
-        .await?;
-        let bot = BotView {
-            comments: comments
-                .entries
-                .iter()
-                .filter(|(_, c)| bot::is_bot(&c.author, &self.s.review_bot))
-                .map(|(_, c)| c.clone())
-                .collect(),
-            reviews: reviews
-                .iter()
-                .map(Review::from_rest)
-                .filter(|r| bot::is_bot(&r.author, &self.s.review_bot))
-                .collect(),
-        };
-        Ok(bot.state_at(self.head))
-    }
-
     async fn sendback(&self, path: &str, book: &mut Book, revision: &mut u64) -> Result<bool> {
         let last = book.rounds.last().expect("reserved sendback");
         let comments = Comments::read(self.gh, path).await?;
@@ -977,6 +961,8 @@ impl<G: Gh> Job<'_, G> {
         if ready_digest(id, body) != last.ready
             || comments.withdrawn(self.s, last.seq, &self.item.note.created_at)
             || self.main().await? != last.main
+            || (last.rules_version.is_some()
+                && last.rules_version != Some(self.rules_version().await?))
         {
             return Ok(false);
         }
@@ -1049,7 +1035,11 @@ impl<G: Gh> Job<'_, G> {
         {
             return Ok(true);
         }
-        if ready_digest(id, body) != delivered.ready || self.main().await? != delivered.main {
+        if ready_digest(id, body) != delivered.ready
+            || self.main().await? != delivered.main
+            || (delivered.rules_version.is_some()
+                && delivered.rules_version != Some(self.rules_version().await?))
+        {
             return Ok(false);
         }
         // This is a new event. The Ready may have been sent before its GitHub mirror.
@@ -1075,7 +1065,7 @@ impl<G: Gh> Job<'_, G> {
             .await?;
         }
         self.lease.confirm("routing").await?;
-        let ack = self.bus.send_with_id(&note, &id).await?;
+        let ack = self.bus.send_routed(self.item, &note, &id).await?;
         let sent = if ack.duplicate {
             // The publish acknowledgement alone does not identify which note won.
             self.bus
@@ -1097,15 +1087,6 @@ impl<G: Gh> Job<'_, G> {
         .await
         .map(|_| ())
     }
-}
-
-pub(super) fn bot_expired(
-    note: &Note,
-    wait: std::time::Duration,
-    now: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    hgl_ai_proto::parse_stamp(&note.created_at)
-        .is_some_and(|at| (now - at).to_std().is_ok_and(|age| age >= wait))
 }
 
 #[allow(clippy::too_many_arguments)]

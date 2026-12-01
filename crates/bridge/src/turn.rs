@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hgl_ai_proto::redact::single_line;
-use hgl_ai_proto::{Kind, Note, Role, TaskClass, TaskKey, TreeRecord};
+use hgl_ai_proto::{Kind, Note, Role, Runtime, TaskClass, TaskKey, TreeRecord};
 use hgl_ai_tree::{Create, Refresh, TASK_FILE};
 use tokio::sync::watch;
 
@@ -985,7 +985,20 @@ impl<B: BusApi> Bridge<B> {
         let marker = self.next_marker(&name);
         let before = if added_author { clean_head(&cwd) } else { None };
         // Running from here: the task is valid, its tree ready and its lock ours (hgl-ai#173).
-        let _running = crate::TurnMark::new(&job.seat, &job.target, &self.beat_now);
+        let _running = crate::TurnMark::new(
+            &job.seat,
+            &job.target,
+            job.notes.iter().map(|n| n.0).max(),
+            &self.beat_now,
+        );
+        if self.cfg.power.can_sleep
+            && !self
+                .power_event(hgl_ai_bus::power::PowerEvent::Heartbeat)
+                .await
+                .is_ok_and(|p| p.awake())
+        {
+            return Outcome::Busy("waiting for an awake claim".into());
+        }
         let sandbox = match crate::seatbelt::seat(
             &self.cfg,
             &self.opts,
@@ -1008,6 +1021,7 @@ impl<B: BusApi> Bridge<B> {
             r.runtime,
             &self.opts.usage_sources.credentials,
             &spec,
+            &proc::Masker::default(),
             proc::AgentLaunch::Seat(sandbox.as_ref()),
             limits,
             job.stop.clone(),
@@ -1148,6 +1162,11 @@ impl<B: BusApi> Bridge<B> {
                 "quota refusal".into()
             } else {
                 err
+            }),
+            Ended::Exited(code) if r.runtime == Runtime::Kimi => Outcome::Failed(match code {
+                4 => "Kimi session is in use".into(),
+                0 => "Kimi exited without a successful session result".into(),
+                _ => format!("Kimi turn failed (exit {code})"),
             }),
             Ended::Exited(code) => {
                 let tail = run

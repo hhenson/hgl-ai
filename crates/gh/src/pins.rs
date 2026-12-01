@@ -711,7 +711,7 @@ async fn made_before<G: Gh>(
 fn land_opts(o: &PinOpts, what: Option<String>) -> LandOpts {
     LandOpts {
         // Made by the tool, not an agent: no author family for a review receipt to differ
-        // from (ROLE-11); the review bot and the checks still gate it.
+        // from (ROLE-11); open blocking threads and checks still gate it.
         gate: gate::Opts {
             tool_made: true,
             ..gate::Opts::default()

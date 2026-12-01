@@ -5,8 +5,8 @@ use std::{collections::BTreeMap, path::Path};
 
 use hgl_ai_bus::{Bus, BusError};
 use hgl_ai_proto::build::{
-    BuildJob, Summary, TRAIN_BUILD_PREFIX, VerdictValue, VerdictWord, recipe_key, run_key,
-    train_build_prefix, verdict_key, verdict_prefix,
+    BuildJob, BuildStatus, Summary, TRAIN_BUILD_PREFIX, VerdictValue, VerdictWord, recipe_key,
+    run_key, train_build_prefix, verdict_key, verdict_prefix,
 };
 use hgl_ai_proto::{Kind, Note, Seat};
 
@@ -140,6 +140,59 @@ pub async fn recipe_history(bus: &Bus, repo: &str) -> Result<Vec<(u64, i64)>, St
         .collect())
 }
 
+pub const ABANDONED: &str = "abandoned after builder restart";
+pub const CANCELLED: &str = "cancelled while queued";
+pub const CARGO_CACHE_MISS: &str =
+    "offline builder Cargo cache cannot satisfy the dependency fetch";
+
+pub async fn run_update(bus: &Bus, s: &Summary, revision: u64) -> Result<(), StoreError> {
+    let bytes = serde_json::to_vec(&bounded(s)).map_err(|e| StoreError::Other(e.to_string()))?;
+    bus.build_update(&run_key(&s.id), &bytes, revision).await?;
+    Ok(())
+}
+
+/// Claim a run at the observed revision, including an absent or deleted run.
+pub(crate) async fn run_update_revision(
+    bus: &Bus,
+    s: &Summary,
+    revision: u64,
+) -> Result<(), StoreError> {
+    let bytes = serde_json::to_vec(&bounded(s)).map_err(|e| StoreError::Other(e.to_string()))?;
+    bus.build_update_revision(&run_key(&s.id), &bytes, revision)
+        .await?;
+    Ok(())
+}
+
+/// Competes with the builder's queued-to-running transition at the same revision.
+pub async fn cancel_queued(bus: &Bus, id: &str) -> Result<Summary, StoreError> {
+    let Some((s, revision)) = run_revision(bus, id).await? else {
+        return Err(StoreError::Other(format!("no build {id}")));
+    };
+    if s.status == BuildStatus::NotRun && s.reason.as_deref() == Some(CANCELLED) {
+        return Ok(s);
+    }
+    if s.status != BuildStatus::Queued {
+        return Err(StoreError::Other(format!("build {id} is {}", s.status)));
+    }
+    let cancelled = crate::driver::not_run(s, CANCELLED);
+    run_update(bus, &cancelled, revision).await?;
+    Ok(cancelled)
+}
+
+pub async fn run_revision(bus: &Bus, id: &str) -> Result<Option<(Summary, u64)>, StoreError> {
+    let Some(e) = bus.build_get(&run_key(id)).await? else {
+        return Ok(None);
+    };
+    let s: Summary = serde_json::from_slice(&e.value)
+        .map_err(|e| StoreError::Other(format!("run.{id}: {e}")))?;
+    if s.id != id {
+        return Err(StoreError::Other(
+            "build summary id differs from its key".into(),
+        ));
+    }
+    Ok(Some((s, e.revision)))
+}
+
 /// Put `run.<id>` (the bounded copy); a final one also trims to [`RUN_RETENTION`].
 pub async fn run_put(bus: &Bus, s: &Summary) -> Result<(), StoreError> {
     let b = bounded(s);
@@ -149,6 +202,60 @@ pub async fn run_put(bus: &Bus, s: &Summary) -> Result<(), StoreError> {
         trim(bus, RUN_RETENTION).await?;
     }
     Ok(())
+}
+
+/// Write only while this delivery still owns the build. A resumed writer with an
+/// outstanding CAS cannot overwrite the summary of the replacement builder.
+pub async fn run_put_claimed(
+    bus: &Bus,
+    s: &Summary,
+    job: &BuildJob,
+    seq: u64,
+) -> Result<bool, StoreError> {
+    let key = run_key(&s.id);
+    let value = serde_json::to_vec(&bounded(s))
+        .map_err(|_| StoreError::Other("encoding build summary".into()))?;
+    let mut attempts_left = 16;
+    loop {
+        attempts_left -= 1;
+        let revision = bus.build_revision(&key).await?;
+        if !crate::request::owns_delivery(bus, job, &s.host, seq).await? {
+            return Ok(false);
+        }
+        match bus.build_update_revision(&key, &value, revision).await {
+            Ok(_) => {
+                if s.status.is_final() {
+                    trim(bus, RUN_RETENTION).await?;
+                }
+                return Ok(true);
+            }
+            Err(BusError::Conflict { .. }) if attempts_left > 0 => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// A displaced builder may have had a verdict CAS outstanding at handoff.
+/// Its old verdict still identifies the pending build, but cannot judge it.
+pub async fn effective_verdict(bus: &Bus, text: &str) -> Result<Option<VerdictValue>, StoreError> {
+    let Some(mut v) = VerdictValue::parse(text) else {
+        return Ok(None);
+    };
+    if let Some(id) =
+        v.id.as_deref()
+            .filter(|id| hgl_ai_proto::build::check_build_id(id).is_ok())
+        && let Some(m) = crate::request::movement(bus, id).await?
+        && !m.owns_verdict(&v)
+    {
+        // Keep only a pending build hint so another gate can follow this ID.
+        v.word = VerdictWord::Running;
+        v.builder = None;
+        v.delivery = None;
+        v.tree = None;
+        v.until = None;
+        v.reason = None;
+    }
+    Ok(Some(v))
 }
 
 /// Whether a gate job already has a pass or fail for its exact pair and recipe.
@@ -161,14 +268,20 @@ pub(crate) async fn verdict_exists(
         return Ok(false);
     };
     let key = verdict_key(&job.repo, job.issue, name, &job.head, base, recipe);
-    let judged = |value: &str| {
-        VerdictValue::parse(value).is_some_and(|v| v.judged() && v.is_for(&job.head, base))
+    let judged = async |value: &str| -> Result<bool, StoreError> {
+        Ok(effective_verdict(bus, value)
+            .await?
+            .is_some_and(|v| v.judged() && v.is_for(&job.head, base)))
     };
-    Ok(bus
-        .verdict_get(&key)
-        .await?
-        .is_some_and(|e| judged(&e.value))
-        || bus.state_get(&key).await?.is_some_and(|e| judged(&e.value)))
+    if let Some(e) = bus.verdict_get(&key).await?
+        && judged(&e.value).await?
+    {
+        return Ok(true);
+    }
+    match bus.state_get(&key).await? {
+        Some(e) => judged(&e.value).await,
+        None => Ok(false),
+    }
 }
 
 /// Write a gate build's verdict (BUILD-15) from its summary, or `running` (bounded by
@@ -183,6 +296,27 @@ pub async fn verdict_put(
     job: &BuildJob,
     s: &Summary,
     running_until: Option<String>,
+) -> Result<bool, StoreError> {
+    verdict_put_for(bus, job, s, running_until, None).await
+}
+
+/// Publish a verdict for the builder's JetStream delivery.
+pub async fn verdict_put_claimed(
+    bus: &Bus,
+    job: &BuildJob,
+    s: &Summary,
+    running_until: Option<String>,
+    seq: u64,
+) -> Result<bool, StoreError> {
+    verdict_put_for(bus, job, s, running_until, Some(seq)).await
+}
+
+async fn verdict_put_for(
+    bus: &Bus,
+    job: &BuildJob,
+    s: &Summary,
+    running_until: Option<String>,
+    delivery: Option<u64>,
 ) -> Result<bool, StoreError> {
     let (Some(name), Some(base), Some(recipe)) = (&job.verdict, &job.base, s.recipe_rev) else {
         return Ok(true);
@@ -202,6 +336,7 @@ pub async fn verdict_put(
             id: Some(s.id.clone()),
             builder: Some(s.host.clone()),
             recipe: Some(recipe),
+            delivery,
             until: Some(until),
             tree: None,
             reason: None,
@@ -214,6 +349,7 @@ pub async fn verdict_put(
     // A build that stopped before its merge still judged nothing about this pair: say so
     // in its key.
     v.main = base.clone();
+    v.delivery = delivery;
     let key = verdict_key(&job.repo, job.issue, name, &job.head, base, recipe);
     let text = v.render();
     // Legacy writers arbitrate through HGL_STATE. If the new bucket already has a
@@ -222,11 +358,20 @@ pub async fn verdict_put(
     for _ in 0..16 {
         let new = bus.verdict_get(&key).await?;
         let old = bus.state_get(&key).await?;
-        let final_value = |value: &str| {
-            VerdictValue::parse(value).is_some_and(|v| v.judged() && v.is_for(&job.head, base))
-        };
-        let legacy_final = old.as_ref().is_some_and(|e| final_value(&e.value));
-        let new_final = new.as_ref().is_some_and(|e| final_value(&e.value));
+        if let Some(m) = crate::request::movement(bus, &job.id).await?
+            && !delivery.is_some_and(|seq| m.owns_delivery(job, &s.host, seq))
+        {
+            return Ok(false);
+        }
+        let final_value =
+            async |entry: Option<&hgl_ai_bus::StateEntry>| -> Result<bool, StoreError> {
+                let Some(e) = entry else { return Ok(false) };
+                Ok(effective_verdict(bus, &e.value)
+                    .await?
+                    .is_some_and(|v| v.judged() && v.is_for(&job.head, base)))
+            };
+        let legacy_final = final_value(old.as_ref()).await?;
+        let new_final = final_value(new.as_ref()).await?;
         if legacy_final && new_final {
             // Existing conflicting final values cannot safely be rewritten.
             return Ok(old.as_ref().is_some_and(|e| e.value == text)
@@ -389,6 +534,17 @@ pub async fn verdicts_sweep(
     ended: Option<&PrEnded>,
 ) -> Result<usize, StoreError> {
     let mut n = 0;
+    for key in bus.state_keys("gate.build.").await? {
+        if let Some(e) = bus.state_get(&key).await?
+            && now - e.created > max_age
+        {
+            match bus.state_update(&key, "", e.revision).await {
+                Ok(_) => n += 1,
+                Err(BusError::Conflict { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
     let mut prs = if ended.is_some() {
         train_requests(bus, TRAIN_BUILD_PREFIX).await?
     } else {
@@ -470,19 +626,27 @@ fn probe_denial(result: Result<(), BusError>, key: &str) -> Result<Option<String
 pub async fn trim(bus: &Bus, keep: usize) -> Result<usize, StoreError> {
     let keys = bus.build_keys("run.").await?;
     let n = keys.len().saturating_sub(keep);
-    for k in &keys[..n] {
-        bus.build_del(k).await?;
+    let cutoff = chrono::Utc::now().timestamp() - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
+    let mut removed = 0;
+    for key in &keys[..n] {
+        let Some(e) = bus.build_get(key).await? else {
+            continue;
+        };
+        if let Ok(s) = serde_json::from_slice::<Summary>(&e.value)
+            && e.created > cutoff
+            && (!s.status.is_final() || matches!(s.reason.as_deref(), Some(CANCELLED | ABANDONED)))
+        {
+            // A queued delivery can still arrive, including one the operator cancelled.
+            continue;
+        }
+        bus.build_del(key).await?;
+        removed += 1;
     }
-    Ok(n)
+    Ok(removed)
 }
 
 pub async fn run_get(bus: &Bus, id: &str) -> Result<Option<Summary>, StoreError> {
-    let Some(e) = bus.build_get(&run_key(id)).await? else {
-        return Ok(None);
-    };
-    serde_json::from_slice(&e.value)
-        .map(Some)
-        .map_err(|e| StoreError::Other(format!("run.{id}: {e}")))
+    Ok(run_revision(bus, id).await?.map(|(run, _)| run))
 }
 
 /// Recent runs, newest first: at most `limit`, of `repo` if given, failed ones only if
@@ -534,7 +698,45 @@ pub fn write_status(log_dir: &Path, s: &Summary) -> std::io::Result<()> {
 
 /// `<log_dir>/summary.json` and the final `status.json`.
 pub fn write_final(log_dir: &Path, s: &Summary) -> std::io::Result<()> {
-    let v = serde_json::to_vec_pretty(s).map_err(std::io::Error::other)?;
+    write_final_files(log_dir, s)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BuilderResult<S> {
+    #[serde(flatten)]
+    summary: S,
+    delivery: Option<u64>,
+}
+
+pub(crate) fn write_builder_final(dir: &Path, s: &Summary, seq: u64) -> std::io::Result<()> {
+    write_final_files(
+        dir,
+        &BuilderResult {
+            summary: s,
+            delivery: Some(seq),
+        },
+    )
+}
+
+pub(crate) fn saved_builder_result(
+    dir: &Path,
+    id: &str,
+    required_delivery: Option<u64>,
+) -> Option<Summary> {
+    saved_builder_generation(dir, id)
+        .filter(|(_, delivery)| required_delivery.is_none_or(|seq| *delivery == Some(seq)))
+        .map(|(summary, _)| summary)
+}
+
+pub(crate) fn saved_builder_generation(dir: &Path, id: &str) -> Option<(Summary, Option<u64>)> {
+    let bytes = std::fs::read(dir.join(SUMMARY_FILE)).ok()?;
+    let saved: BuilderResult<Summary> = serde_json::from_slice(&bytes).ok()?;
+    (saved.summary.id == id && saved.summary.status.is_final())
+        .then_some((saved.summary, saved.delivery))
+}
+
+fn write_final_files(log_dir: &Path, result: &impl serde::Serialize) -> std::io::Result<()> {
+    let v = serde_json::to_vec_pretty(result).map_err(std::io::Error::other)?;
     write_atomic(&log_dir.join(SUMMARY_FILE), &v)?;
     write_atomic(&log_dir.join(STATUS_FILE), &v)
 }
@@ -563,6 +765,96 @@ pub async fn send_receipt(
     s: &Summary,
     issue: u64,
 ) -> Result<(), StoreError> {
+    publish_receipt(bus, from, to, s, issue, None).await
+}
+
+/// The build-note sequence is the delivery generation, independent of which
+/// host later takes the same label. Recovery's terminal result has its own ID
+/// so that a late receipt from the expired delivery cannot suppress it.
+#[derive(Clone, Copy)]
+pub enum ReceiptGeneration {
+    Delivery(u64),
+    Expired(u64),
+}
+
+impl ReceiptGeneration {
+    fn message_id(self, to: &Seat) -> String {
+        match self {
+            Self::Delivery(seq) => format!("build-receipt-{seq}-{to}"),
+            Self::Expired(seq) => format!("build-expired-{seq}-{to}"),
+        }
+    }
+
+    fn from_message_id(id: &str, to: &Seat) -> Option<Self> {
+        let (kind, rest) = id.strip_prefix("build-")?.split_once('-')?;
+        let (seq, recipient) = rest.split_once('-')?;
+        if recipient != to.as_str() {
+            return None;
+        }
+        let seq = seq.parse().ok()?;
+        match kind {
+            "receipt" => Some(Self::Delivery(seq)),
+            "expired" => Some(Self::Expired(seq)),
+            _ => None,
+        }
+    }
+
+    fn sequence(self) -> u64 {
+        match self {
+            Self::Delivery(seq) | Self::Expired(seq) => seq,
+        }
+    }
+}
+
+/// Older untagged receipts still work for a build that has never moved. After
+/// handoff the broker's message ID and the retained job must both match.
+pub fn current_receipt(
+    movement: &crate::request::BuildMove,
+    reply: &hgl_ai_bus::StreamNote,
+    msg_id: Option<&str>,
+    summary: &Summary,
+) -> bool {
+    let note = &reply.note;
+    let job = &movement.job;
+    if note.recipient != job.reply_to
+        || job.check(note).is_err()
+        || summary.id != job.id
+        || summary.repo != job.repo
+        || summary.head != note.head
+        || summary.base != note.base
+        || hgl_ai_proto::build::builder_inbox(&summary.host)
+            .ok()
+            .as_ref()
+            != Some(&note.sender)
+    {
+        return false;
+    }
+    let generation = msg_id.and_then(|id| ReceiptGeneration::from_message_id(id, &note.recipient));
+    match (&movement.to, generation) {
+        (Some(_), Some(ReceiptGeneration::Delivery(seq))) => {
+            movement.owns_generation(&summary.host, seq) && seq < reply.seq
+        }
+        (None, Some(ReceiptGeneration::Expired(seq))) => {
+            seq == movement.through
+                && summary.status == hgl_ai_proto::build::BuildStatus::NotRun
+                && movement
+                    .from
+                    .as_ref()
+                    .is_none_or(|label| label == &summary.host)
+        }
+        _ => false,
+    }
+}
+
+/// A durable receipt identity shared by the executing builder and expiry recovery.
+pub async fn publish_receipt(
+    bus: &Bus,
+    from: &Seat,
+    to: &Seat,
+    s: &Summary,
+    issue: u64,
+    generation: Option<ReceiptGeneration>,
+) -> Result<(), StoreError> {
     let Some(head) = s
         .head
         .clone()
@@ -578,11 +870,21 @@ pub async fn send_receipt(
     n.head = Some(head);
     n.base = s.base.clone();
     n.issue = issue;
-    bus.send(&n).await?;
+    if let Some(generation) = generation {
+        let id = generation.message_id(to);
+        if bus
+            .retained_note(Some(to), generation.sequence(), &id)
+            .await?
+            .is_none()
+        {
+            bus.send_with_id(&n, &id).await?;
+        }
+    } else {
+        bus.send(&n).await?;
+    }
     Ok(())
 }
 
-/// A build summary from a receipt's body.
 /// The summary of build `id` from its receipt: a `receipt` from a builder
 /// (`builder-*`) whose summary is that build's. Anything else on the reply address is not
 /// the build's result.
@@ -594,12 +896,9 @@ pub fn parse_receipt(n: &Note, id: &str) -> Result<Summary, StoreError> {
         )));
     }
     let s: Summary = serde_json::from_str(n.body.trim())
-        .map_err(|e| StoreError::Other(format!("a build receipt that is not a summary: {e}")))?;
+        .map_err(|_| StoreError::Other("invalid build receipt summary".into()))?;
     if s.id != id {
-        return Err(StoreError::Other(format!(
-            "a receipt of build {}, not {id}",
-            s.id
-        )));
+        return Err(StoreError::Other("receipt build id mismatch".into()));
     }
     Ok(s)
 }
@@ -607,6 +906,22 @@ pub fn parse_receipt(n: &Note, id: &str) -> Result<Summary, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_result_after_handoff_belongs_to_the_redelivered_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let s: Summary = serde_json::from_value(serde_json::json!({
+            "v": 1, "id": "id", "repo": "repo", "host": "host", "platform": "linux",
+            "executor": "local", "status": "pass", "started_at": "now", "log_dir": "", "steps": []
+        }))
+        .unwrap();
+        write_final(dir.path(), &s).unwrap();
+        assert!(saved_builder_result(dir.path(), &s.id, None).is_some());
+        assert!(saved_builder_result(dir.path(), &s.id, Some(12)).is_none());
+        write_builder_final(dir.path(), &s, 12).unwrap();
+        assert!(saved_builder_result(dir.path(), &s.id, Some(12)).is_some());
+        assert!(saved_builder_result(dir.path(), &s.id, Some(18)).is_none());
+    }
 
     #[test]
     fn denied_gate_probe_names_the_failed_grant_and_recovery() {

@@ -34,6 +34,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     match args.cmd {
         Sub::Start { seat, cwd } => {
             let cfg = ctx.load_config()?;
+            super::client::require_legacy_mode(&cfg)?;
             let cwd = cwd.map(|p| std::path::absolute(&p).unwrap_or(p));
             agent::start(&sys, &cfg, seat.as_str(), cwd).map_err(lift)?;
             Ok(EXIT_OK)

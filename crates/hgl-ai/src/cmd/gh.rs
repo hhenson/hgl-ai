@@ -14,6 +14,7 @@ use hgl_ai_proto::Seat;
 
 use super::{Ctx, EXIT_OK, NotReady};
 
+mod bump;
 mod crossing;
 
 fn duration(s: &str) -> Result<Duration, String> {
@@ -104,13 +105,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ReleaseCmd,
     },
-    /// Preview a named release from the active hub configuration.
-    Bump {
-        #[arg(value_name = "REPO[:NAME]")]
-        release: String,
-        #[arg(long)]
-        dry_run: bool,
-    },
+    /// Plan a version bump using a repository's imported release.toml.
+    Bump(bump::Args),
     /// The Homebrew tap.
     Tap {
         #[command(subcommand)]
@@ -128,6 +124,28 @@ enum TrainCmd {
     Status { repo: String },
     /// Remove a car and mark following cars for rebuild.
     Drop { repo: String, pr: u64 },
+    /// Show or edit the preferred order.
+    Order {
+        repo: String,
+        #[command(subcommand)]
+        cmd: OrderCmd,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum OrderCmd {
+    Show,
+    Set {
+        prs: Vec<u64>,
+    },
+    Move {
+        pr: u64,
+        #[arg(long)]
+        before: u64,
+    },
+    Remove {
+        pr: u64,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -291,8 +309,7 @@ struct GateArgs {
     pr: u64,
     /// The full 40-character head the merge is for.
     head: String,
-    /// The bot reviewed HEAD with findings and every one is triaged (threads answered and resolved).
-    #[arg(long)]
+    #[arg(long, hide = true)]
     triaged: bool,
     /// The flagged added lines of HEAD were read and hold no real local path.
     #[arg(long)]
@@ -326,7 +343,6 @@ impl GateArgs {
             gate: Opts {
                 pinned_main: None,
                 train: false,
-                triaged: self.triaged,
                 hygiene_read: self.hygiene_read,
                 no_update: self.no_update,
                 closes: self.closes,
@@ -391,14 +407,8 @@ enum PinsCmd {
 
 #[derive(clap::Subcommand)]
 enum ReleaseCmd {
-    /// Validate and import release.toml to the hub.
-    Import {
-        #[arg(value_parser = crate::cmd::repo_arg)]
-        repo: String,
-        file: PathBuf,
-        #[arg(long)]
-        dry_run: bool,
-    },
+    /// Validate and import a checked-in release.toml to the hub as an admin.
+    Import(bump::ImportArgs),
     /// Hold the landing lock while every workflow run on SHA finishes; exit 0 when all are green.
     Watch {
         sha: String,
@@ -545,6 +555,71 @@ fn train_error(e: hgl_ai_gh::Error) -> anyhow::Error {
     }
 }
 
+/// One train pass per opted-in repository. Each pass can hand off only its front.
+fn coordinator_train_repos(settings: &Settings) -> impl Iterator<Item = &str> {
+    settings
+        .repos
+        .iter()
+        .map(String::as_str)
+        .filter(|repo| settings.train_allowed(repo) && settings.coordinator_lands(repo))
+}
+
+fn coordinator_train_settings(
+    cfg: &hgl_ai_config::Config,
+    s: &Settings,
+) -> anyhow::Result<Settings> {
+    let mut settings = s.clone();
+    settings.landing_host_id = Some(crossing::landing_host_id(cfg)?);
+    Ok(settings)
+}
+
+async fn coordinator_train_round(
+    ctx: &Ctx,
+    cfg: &hgl_ai_config::Config,
+    s: &Settings,
+    gh: &GhCli,
+    bus: &Bus,
+) {
+    let builds = match gate_builds(cfg) {
+        Ok(builds) => builds,
+        Err(_) => {
+            tracing::warn!("train builds unavailable");
+            return;
+        }
+    };
+    let settings = match coordinator_train_settings(cfg, s) {
+        Ok(settings) => settings,
+        Err(_) => {
+            tracing::warn!("train landing identity unavailable");
+            return;
+        }
+    };
+    for repo in coordinator_train_repos(&settings) {
+        let url = cfg.github.clone_url_for(repo);
+        match hgl_ai_gh::train::step_coordinator(gh, &settings, bus, repo, &url, Some(&builds))
+            .await
+        {
+            Ok(pass) => {
+                if let Some(front) = pass.front {
+                    match Box::pin(crossing::run(
+                        ctx,
+                        cfg,
+                        &settings,
+                        gh,
+                        crossing::Operation::TrainFront(front),
+                    ))
+                    .await
+                    {
+                        Ok(EXIT_OK) => {}
+                        _ => tracing::warn!("train front landing deferred for {repo}"),
+                    }
+                }
+            }
+            Err(_) => tracing::warn!("train pass deferred for {repo}"),
+        }
+    }
+}
+
 fn batch_error(e: hgl_ai_gh::Error) -> anyhow::Error {
     use hgl_ai_gh::Error;
     match e {
@@ -576,6 +651,10 @@ pub fn run(
         cmd @ (Cmd::Land(_) | Cmd::MergeIfClean(_) | Cmd::ApproveAndMerge { .. }) => {
             Box::pin(run_landing(ctx, cmd))
         }
+        Cmd::Bump(args) => Box::pin(bump::run(ctx, args)),
+        Cmd::Release {
+            cmd: ReleaseCmd::Import(args),
+        } => Box::pin(bump::import(ctx, args)),
         _ => Box::pin(run_github(ctx, args)),
     }
 }
@@ -593,7 +672,11 @@ async fn run_coordinator(
     let controller = cfg.controller()?;
     let sender = Seat::new(cfg.github.coord_seat.clone())?;
     let threshold = cfg.controller_inbox_overdue();
+    let power = Settings::from_config(&cfg)?;
     if once {
+        hgl_ai_gh::power::reconcile(&bus, &power, chrono::Utc::now().timestamp())
+            .await
+            .map_err(lift)?;
         let checked = inbox_watch::check(&bus, &controller, &sender, threshold).await;
         let args = Args {
             cmd: Box::new(Cmd::Coord { cmd: mode }),
@@ -616,8 +699,13 @@ async fn run_coordinator(
             tokio::time::sleep(retry).await;
         }
     };
+    let policy = cfg.node_policy();
+    let hub = policy
+        .main_node
+        .then_some((cfg.host.as_str(), policy.portable));
     tokio::select! {
         r = github => r,
+        () = hgl_ai_gh::power::run(&bus, &power, hub) => Ok(EXIT_OK),
         () = inbox_watch::run(&bus, &controller, &sender, threshold) => Ok(EXIT_OK),
     }
 }
@@ -700,55 +788,6 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     }
     let cfg = ctx.load_config()?;
     let s = Settings::from_config(&cfg)?;
-    match args.cmd.as_ref() {
-        Cmd::Bump {
-            release: selection,
-            dry_run,
-        } => {
-            anyhow::ensure!(*dry_run, "use --dry-run to preview a release");
-            let (repo, name) = selection
-                .split_once(':')
-                .map_or((selection.as_str(), None), |(r, n)| (r, Some(n)));
-            let repo = s.repo_name(repo);
-            let bus = Bus::connect(&cfg).await?;
-            let plan = release::plan(&bus, &repo, name).await.map_err(lift)?;
-            if ctx.json {
-                println!("{plan}");
-            } else {
-                println!("{}", serde_json::to_string_pretty(&plan)?);
-            }
-            return Ok(EXIT_OK);
-        }
-        Cmd::Release {
-            cmd:
-                ReleaseCmd::Import {
-                    repo,
-                    file,
-                    dry_run,
-                },
-        } => {
-            let repo = s.repo_name(repo);
-            let text = super::note::read_bounded(
-                std::fs::File::open(file)?,
-                "release.toml",
-                hgl_ai_bus::MAX_VALUE_BYTES,
-            )?;
-            let bus = Bus::connect(&cfg).await?;
-            let revision = release::import_config(&bus, &repo, &text, *dry_run)
-                .await
-                .map_err(lift)?;
-            let key = release::config_key(&repo);
-            if ctx.json {
-                println!("{}", serde_json::json!({"key":key,"revision":revision}));
-            } else if let Some(revision) = revision {
-                println!("{key} revision {revision}");
-            } else {
-                println!("would import {key}");
-            }
-            return Ok(EXIT_OK);
-        }
-        _ => {}
-    }
     if let Cmd::ReleaseStaleLand { repo, dry_run } = args.cmd.as_ref() {
         return crossing::release_stale(ctx, &cfg, repo, *dry_run).await;
     }
@@ -798,6 +837,9 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         } => {
             if interval.is_zero() {
                 anyhow::bail!("interval must be positive");
+            }
+            if s.review_bot.is_empty() {
+                return Ok(EXIT_OK);
             }
             let bus = Bus::connect(&cfg).await?;
             loop {
@@ -852,6 +894,9 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 },
         } => {
             use hgl_ai_gh::bot_request::{self, Request};
+            if s.review_bot.is_empty() {
+                return Err(NotReady("review bot is disabled".into()).into());
+            }
             let outcome = if dry_run {
                 bot_request::verify_owner(&gh, &s)
                     .await
@@ -927,7 +972,9 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 let bus = Bus::connect(&cfg).await?;
                 let judgement = super::precheck::judgement::Coordinator::new(&cfg)?;
                 let round =
-                    coord::run_with_judgement(&gh, &s, Some(&bus), &o, &mut out, &judgement);
+                    coord::run_with_hook(&gh, &s, Some(&bus), &o, &mut out, &judgement, || {
+                        coordinator_train_round(ctx, &cfg, &s, &gh, &bus)
+                    });
                 if once {
                     round.await.map_err(lift)?;
                     judgement.shadow_pass(&gh, &bus, &s).await?;
@@ -1024,9 +1071,7 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         )
                         .await
                     } else {
-                        if !cfg.github.landing_via_sudo {
-                            s.landing_host_id = Some(crossing::landing_host_id(&cfg)?);
-                        }
+                        s.landing_host_id = Some(crossing::landing_host_id(&cfg)?);
                         let builds = gate_builds(&cfg)?;
                         hgl_ai_gh::train::step(&gh, &s, &bus, &repo, &url, false, Some(&builds))
                             .await
@@ -1066,6 +1111,8 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         hgl_ai_gh::train::drop_car(&ReadOnly(gh), &s, &bus, &repo, pr, &url, true)
                             .await
                     } else {
+                        let mut s = s;
+                        s.landing_host_id = Some(crossing::landing_host_id(&cfg)?);
                         hgl_ai_gh::train::drop_car(&gh, &s, &bus, &repo, pr, &url, false).await
                     }
                     .map_err(train_error)?;
@@ -1075,6 +1122,32 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     println!(
                         "{} {repo}#{pr}; following cars require rebuild",
                         if dry_run { "would drop" } else { "dropped" }
+                    );
+                }
+                Some(TrainCmd::Order { repo, cmd }) => {
+                    use hgl_ai_gh::train::{OrderEdit, edit_order, preferred_order};
+                    let order = match cmd {
+                        OrderCmd::Show => preferred_order(&bus, &repo).await.map_err(lift)?,
+                        _ if dry_run => anyhow::bail!("order edits do not support dry-run"),
+                        OrderCmd::Set { prs } => edit_order(&bus, &repo, OrderEdit::Set(prs))
+                            .await
+                            .map_err(lift)?,
+                        OrderCmd::Move { pr, before } => {
+                            edit_order(&bus, &repo, OrderEdit::Move { pr, before })
+                                .await
+                                .map_err(lift)?
+                        }
+                        OrderCmd::Remove { pr } => edit_order(&bus, &repo, OrderEdit::Remove(pr))
+                            .await
+                            .map_err(lift)?,
+                    };
+                    println!(
+                        "{}",
+                        order
+                            .iter()
+                            .map(u64::to_string)
+                            .collect::<Vec<_>>()
+                            .join(" ")
                     );
                 }
             }
@@ -1113,6 +1186,12 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             println!("{}", r.line());
             Ok(EXIT_OK)
         }
+        Cmd::Bump(_)
+        | Cmd::Release {
+            cmd: ReleaseCmd::Import(_),
+        } => {
+            unreachable!("release planning command")
+        }
         Cmd::Release {
             cmd:
                 ReleaseCmd::Watch {
@@ -1147,10 +1226,6 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 Err(NotReady(release::verdict_line(false, &sha)).into())
             }
         }
-        Cmd::Bump { .. }
-        | Cmd::Release {
-            cmd: ReleaseCmd::Import { .. },
-        } => unreachable!("handled before GitHub setup"),
         Cmd::Tap {
             cmd:
                 TapCmd::Release {
@@ -1287,6 +1362,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn coordinator_train_holder_identifies_client_with_delegated_landing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = hgl_ai_config::Config::new("test");
+        cfg.paths.data_dir = dir.path().to_string_lossy().into_owned();
+        for delegated in [false, true] {
+            cfg.github.landing_via_sudo = delegated;
+            let settings = Settings::from_config(&cfg).unwrap();
+            let settings = coordinator_train_settings(&cfg, &settings).unwrap();
+            let id = crossing::landing_host_id(&cfg).unwrap();
+            assert_eq!(settings.landing_host_id.as_deref(), Some(id.as_str()));
+            assert!(hgl_ai_gh::lock::holder(&settings, "train").ends_with(&format!(") id {id}")));
+        }
+    }
+
+    #[test]
+    fn coordinator_train_requires_both_repository_opt_ins() {
+        let mut default_cfg = hgl_ai_config::Config::new("test");
+        default_cfg.github.repos.push("hgl-ai".into());
+        let default = Settings::from_config(&default_cfg).unwrap();
+        assert!(default.train_allowed("hgl-ai"));
+        assert!(!default.coordinator_lands("hgl-ai"));
+        assert!(!coordinator_train_repos(&default).any(|repo| repo == "hgl-ai"));
+        let mut cfg = hgl_ai_config::Config::new("test");
+        cfg.github.repos = vec!["alpha".into(), "beta".into(), "gamma".into()];
+        cfg.github.gate.clear();
+        cfg.github.gate.entry("alpha".into()).or_default().train = true;
+        cfg.github
+            .gate
+            .entry("beta".into())
+            .or_default()
+            .coordinator_lands = true;
+        let both = cfg.github.gate.entry("gamma".into()).or_default();
+        both.train = true;
+        both.coordinator_lands = true;
+        let settings = Settings::from_config(&cfg).unwrap();
+        assert!(settings.train_allowed("alpha"));
+        assert_eq!(
+            coordinator_train_repos(&settings).collect::<Vec<_>>(),
+            ["gamma"]
+        );
+    }
+
+    #[test]
     fn batch_hold_is_not_ready_and_reports_until() {
         let error = batch_error(hgl_ai_gh::Error::Held {
             until: "2026-11-30T00:00:00Z".into(),
@@ -1355,6 +1473,17 @@ mod tests {
     }
 
     #[test]
+    fn train_order_errors_keep_retry_and_hub_exit_codes() {
+        let locked = lift(hgl_ai_gh::Error::Locked("busy".into()));
+        assert_eq!(crate::cmd::exit_code_for(&locked), 3);
+        let unreachable = lift(hgl_ai_gh::Error::Bus(hgl_ai_bus::BusError::Unreachable {
+            url: "hub".into(),
+            reason: "offline".into(),
+        }));
+        assert_eq!(crate::cmd::exit_code_for(&unreachable), 10);
+    }
+
+    #[test]
     fn train_dry_run_applies_before_and_after_subcommands() {
         use clap::Parser;
         #[derive(Parser)]
@@ -1376,7 +1505,43 @@ mod tests {
                 }
             ));
         }
+        let parsed = Root::try_parse_from(["test", "train", "alpha", "--dry-run"]).unwrap();
+        assert!(matches!(
+            *parsed.args.cmd,
+            Cmd::Train {
+                dry_run: true,
+                cmd: None,
+                ..
+            }
+        ));
         assert!(Root::try_parse_from(["test", "train", "status", "alpha", "--dry-run"]).is_ok());
+    }
+
+    #[test]
+    fn train_order_commands_parse_owner_syntax() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Root {
+            #[command(flatten)]
+            args: Args,
+        }
+        for args in [
+            vec!["test", "train", "order", "alpha", "show"],
+            vec!["test", "train", "order", "alpha", "set", "3", "7"],
+            vec![
+                "test", "train", "order", "alpha", "move", "7", "--before", "3",
+            ],
+            vec!["test", "train", "order", "alpha", "remove", "7"],
+        ] {
+            let parsed = Root::try_parse_from(args).unwrap();
+            assert!(matches!(
+                *parsed.args.cmd,
+                Cmd::Train {
+                    cmd: Some(TrainCmd::Order { .. }),
+                    ..
+                }
+            ));
+        }
     }
 
     #[test]

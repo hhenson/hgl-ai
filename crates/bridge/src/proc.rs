@@ -18,7 +18,7 @@
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write as _};
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -34,14 +34,97 @@ use crate::lock::FileLock;
 pub const MARKER: &str = "HGL_AI_TURN";
 
 /// A command to start.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CmdSpec {
     pub program: PathBuf,
     pub args: Vec<OsString>,
     pub env: Vec<(OsString, OsString)>,
+    /// Start with only the supplied environment and unattended runtime settings.
+    pub isolated: bool,
     pub cwd: PathBuf,
     /// Prompt bytes delivered on a pipe, then EOF.
     pub input: Vec<u8>,
+}
+
+impl std::fmt::Debug for CmdSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CmdSpec")
+            .field("program", &self.program)
+            .field("args", &"[omitted]")
+            .field("env", &"[omitted]")
+            .field("isolated", &self.isolated)
+            .field("cwd", &self.cwd)
+            .field("input", &"[omitted]")
+            .finish()
+    }
+}
+
+/// Literal values to remove before output reaches any consumer.
+#[derive(Clone, Default)]
+pub struct Masker {
+    secrets: Vec<Vec<u8>>,
+}
+impl Masker {
+    pub fn add(&mut self, value: &[u8]) {
+        if !value.is_empty() && !self.secrets.iter().any(|s| s == value) {
+            self.secrets.push(value.to_vec());
+            self.secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        }
+    }
+    fn output(&self, input: &mut Vec<u8>, eof: bool) -> Vec<u8> {
+        let longest = self.secrets.first().map_or(1, Vec::len);
+        let safe = if eof {
+            input.len()
+        } else {
+            input.len().saturating_sub(longest - 1)
+        };
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos < safe {
+            if let Some(secret) = self.secrets.iter().find(|s| input[pos..].starts_with(s)) {
+                out.extend_from_slice(b"[redacted]");
+                pos += secret.len();
+            } else {
+                out.push(input[pos]);
+                pos += 1;
+            }
+        }
+        input.drain(..pos);
+        out
+    }
+    fn line(&self, line: &str) -> String {
+        String::from_utf8_lossy(&self.output(&mut line.as_bytes().to_vec(), true)).into_owned()
+    }
+}
+fn secret_key(key: &std::ffi::OsStr) -> bool {
+    matches!(
+        key.to_str(),
+        Some(
+            "GH_TOKEN"
+                | "GITHUB_TOKEN"
+                | "CLAUDE_CODE_OAUTH_TOKEN"
+                | "ANTHROPIC_API_KEY"
+                | "ANTHROPIC_AUTH_TOKEN"
+                | "OPENAI_API_KEY"
+                | "GEMINI_API_KEY"
+        )
+    )
+}
+fn launch_masker(policy: AgentEnv, spec: &CmdSpec) -> Masker {
+    let mut masker = Masker::default();
+    if !spec.isolated {
+        for (key, value) in std::env::vars_os() {
+            if policy.allows(&key) && secret_key(&key) {
+                masker.add(value.to_string_lossy().as_bytes());
+            }
+        }
+    }
+    for (key, value) in &spec.env {
+        if secret_key(key) {
+            masker.add(value.to_string_lossy().as_bytes());
+        }
+    }
+    masker
 }
 
 /// A request to stop a running turn.
@@ -137,6 +220,7 @@ pub async fn run_agent(
     runtime: Runtime,
     credentials: &ProbeCredentials,
     spec: &CmdSpec,
+    extra_masker: &Masker,
     launch: AgentLaunch<'_>,
     limits: Limits,
     stop: watch::Receiver<Stop>,
@@ -152,8 +236,20 @@ pub async fn run_agent(
         AgentLaunch::Seat(sandbox) => (sandbox, AgentEnv::Seat(runtime)),
         AgentLaunch::Screen(sandbox) => (sandbox, AgentEnv::Screen),
     };
+    let mut masker = launch_masker(env, spec);
+    for secret in &extra_masker.secrets {
+        masker.add(secret);
+    }
     if let Some(why) = missing_program(spec) {
         return not_started(Ended::CannotStart(why));
+    }
+    if runtime == Runtime::Kimi {
+        if !matches!(launch, AgentLaunch::Seat(_)) {
+            return not_started(Ended::CannotStart("Kimi requires a seat launch".into()));
+        }
+        if let Err(why) = crate::adapter::kimi::check_prompt(&spec.input) {
+            return not_started(Ended::CannotStart(why.into()));
+        }
     }
     let probe = match unattended::auth_probe(credentials, runtime) {
         Ok(probe) => probe,
@@ -166,6 +262,7 @@ pub async fn run_agent(
             program: spec.program.clone(),
             cwd: spec.cwd.clone(),
             env: spec.env.clone(),
+            isolated: spec.isolated,
             args: vec![arg.into()],
             input: Vec::new(),
         };
@@ -177,6 +274,7 @@ pub async fn run_agent(
         let check = run_with_env(
             env,
             &probe,
+            &masker,
             Limits {
                 timeout: limits.timeout.min(Duration::from_secs(20)),
                 ..limits
@@ -212,7 +310,7 @@ pub async fn run_agent(
         Err(e) => return not_started(Ended::CannotStart(format!("Seatbelt seat: {e}"))),
     };
     run_with_env(
-        env, &spec, limits, stop, lock, marker, slot, on_line, out_log, err_log,
+        env, &spec, &masker, limits, stop, lock, marker, slot, on_line, out_log, err_log,
     )
     .await
 }
@@ -252,6 +350,7 @@ pub async fn run(
     run_with_env(
         AgentEnv::Host,
         spec,
+        &launch_masker(AgentEnv::Host, spec),
         limits,
         stop,
         lock,
@@ -293,7 +392,45 @@ impl AgentEnv {
             ),
             Self::Seat(Runtime::Codex) => matches!(key, "CODEX_HOME" | "OPENAI_API_KEY"),
             Self::Seat(Runtime::Agy) => key == "GEMINI_API_KEY",
+            Self::Seat(Runtime::Kimi) => {
+                // On macOS the Seatbelt profile supplies its own tool paths.
+                matches!(key, "KIMI_CODE_HOME" | "HGL_AI_CONFIG")
+                    || (cfg!(target_os = "linux")
+                        && matches!(
+                            key,
+                            "CARGO_HOME"
+                                | "RUSTUP_HOME"
+                                | "GH_CONFIG_DIR"
+                                | "GIT_CONFIG_GLOBAL"
+                                | "XDG_CONFIG_HOME"
+                                | "XDG_RUNTIME_DIR"
+                                | "DBUS_SESSION_BUS_ADDRESS"
+                        ))
+            }
         }
+    }
+}
+
+fn configure_child_env(
+    cmd: &mut Command,
+    policy: AgentEnv,
+    spec: &CmdSpec,
+    filtered_inherited: Option<impl Iterator<Item = OsString>>,
+) {
+    if let Some(inherited) = filtered_inherited
+        && !matches!(policy, AgentEnv::Host)
+    {
+        // CapCommand replays explicit environment edits when creating the child.
+        for key in inherited {
+            if !policy.allows(&key) {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.envs(unattended::ENV.iter().copied());
+    }
+    // Explicit task and sandbox settings override any removals of inherited values.
+    if !spec.isolated {
+        cmd.envs(spec.env.iter().map(|(key, value)| (key, value)));
     }
 }
 
@@ -301,6 +438,7 @@ impl AgentEnv {
 async fn run_with_env(
     env: AgentEnv,
     spec: &CmdSpec,
+    masker: &Masker,
     limits: Limits,
     mut stop: watch::Receiver<Stop>,
     lock: Option<&FileLock>,
@@ -315,8 +453,11 @@ async fn run_with_env(
     }
     // For a locked turn the cap inherits the lock on fd 0 even through
     // systemd-run. Retain it on fd 9 while piping the finite prompt to the CLI.
-    let program = if lock.is_some() {
+    let kimi = matches!(env, AgentEnv::Seat(Runtime::Kimi));
+    let program = if lock.is_some() || kimi {
         std::path::Path::new("/bin/sh")
+    } else if spec.isolated {
+        std::path::Path::new("/usr/bin/env")
     } else {
         &spec.program
     };
@@ -324,23 +465,43 @@ async fn run_with_env(
         Ok(cmd) => cmd,
         Err(_) => return not_started(Ended::SpawnFailed("cannot prepare CLI".into())),
     };
-    if lock.is_some() {
-        cmd.args(["-c", r#"exec 9<&0; /bin/cat <&9 | "$@""#, "hgl-ai-turn"])
-            .arg(&spec.program);
+    if kimi {
+        let prompt_arg = crate::adapter::kimi::PROMPT_ARG;
+        let script = if lock.is_some() {
+            format!("exec 9<&0; {prompt_arg}")
+        } else {
+            prompt_arg.to_owned()
+        };
+        cmd.arg("-c").arg(script).arg("hgl-ai-turn");
+    } else if lock.is_some() {
+        cmd.args(["-c", r#"exec 9<&0; /bin/cat <&9 | "$@""#, "hgl-ai-turn"]);
     }
-    if cfg!(target_os = "macos") && !matches!(env, AgentEnv::Host) {
-        // CapCommand replays explicit environment edits when creating the child.
-        for (key, _) in std::env::vars_os() {
-            if !env.allows(&key) {
-                cmd.env_remove(key);
-            }
+    if spec.isolated {
+        if lock.is_some() || kimi {
+            cmd.arg("/usr/bin/env");
         }
-        cmd.envs(unattended::ENV.iter().copied());
+        cmd.arg("-i");
+        for (key, value) in unattended::ENV {
+            cmd.arg(format!("{key}={value}"));
+        }
+        for (key, value) in &spec.env {
+            let mut assignment = key.clone();
+            assignment.push("=");
+            assignment.push(value);
+            cmd.arg(assignment);
+        }
+        cmd.arg(format!("{MARKER}={marker}"));
     }
+    if lock.is_some() || spec.isolated || kimi {
+        cmd.arg(&spec.program);
+    }
+    configure_child_env(
+        &mut cmd,
+        env,
+        spec,
+        (kimi || cfg!(target_os = "macos")).then(|| std::env::vars_os().map(|(key, _)| key)),
+    );
     cmd.args(&spec.args).current_dir(&spec.cwd);
-    for (k, v) in &spec.env {
-        cmd.env(k, v);
-    }
     cmd.env(MARKER, marker);
     let (stdin, piped) = match lock {
         Some(l) => match l.input(&spec.input) {
@@ -410,12 +571,13 @@ async fn run_with_env(
         stopper: Some(stopper.clone()),
         tree: tree.clone(),
     };
+    let stderr_masker = masker.clone();
     let stdout = child.take_stdout().expect("piped");
     let stderr = child.take_stderr().expect("piped");
     let (ltx, mut lrx) = mpsc::channel::<Line>(64);
     let max = limits.max_line;
     let _reader = tokio::task::spawn_blocking(move || read_lines(stdout, max, ltx));
-    let err_task = tokio::task::spawn_blocking(move || read_tail(stderr, err_log));
+    let err_task = tokio::task::spawn_blocking(move || read_tail(stderr, err_log, &stderr_masker));
     let mut waiter = tokio::task::spawn_blocking(move || child.wait());
 
     let mut grace: Option<Instant> = None;
@@ -426,6 +588,7 @@ async fn run_with_env(
     let mut cg_tick = tokio::time::interval(Duration::from_millis(100));
     let mut on = |l: Line| match l {
         Line::Text(l) => {
+            let l = masker.line(&l);
             if let Some(f) = out_log.as_mut() {
                 let _ = writeln!(f, "{l}");
             }
@@ -553,13 +716,13 @@ pub(crate) fn missing_program(spec: &CmdSpec) -> Option<String> {
 }
 
 #[cfg(unix)]
-fn executable(p: &std::path::Path) -> bool {
+pub(crate) fn executable(p: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(not(unix))]
-fn executable(p: &std::path::Path) -> bool {
+pub(crate) fn executable(p: &std::path::Path) -> bool {
     p.is_file()
 }
 
@@ -984,23 +1147,27 @@ fn read_lines(r: impl Read, max: usize, tx: mpsc::Sender<Line>) {
     }
 }
 
-fn read_tail(mut r: impl Read, mut log: Option<std::fs::File>) -> String {
+fn read_tail(mut r: impl Read, mut log: Option<std::fs::File>, masker: &Masker) -> String {
     let mut tail: Vec<u8> = Vec::new();
+    let mut pending = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
-        match r.read(&mut buf) {
-            Ok(0) => break,
+        let n = match r.read(&mut buf) {
+            Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-            Ok(n) => {
-                if let Some(f) = log.as_mut() {
-                    let _ = f.write_all(&buf[..n]);
-                }
-                tail.extend_from_slice(&buf[..n]);
-                if tail.len() > 2 * STDERR_TAIL {
-                    tail.drain(..tail.len() - STDERR_TAIL);
-                }
-            }
+            Err(_) => 0,
+        };
+        pending.extend_from_slice(&buf[..n]);
+        let masked = masker.output(&mut pending, n == 0);
+        if let Some(f) = log.as_mut() {
+            let _ = f.write_all(&masked);
+        }
+        tail.extend_from_slice(&masked);
+        if tail.len() > 2 * STDERR_TAIL {
+            tail.drain(..tail.len() - STDERR_TAIL);
+        }
+        if n == 0 {
+            break;
         }
     }
     if tail.len() > STDERR_TAIL {
@@ -1011,6 +1178,46 @@ fn read_tail(mut r: impl Read, mut log: Option<std::fs::File>) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stderr_masks_split_reads_before_log_and_tail() {
+        struct Chunks(&'static [u8]);
+        impl std::io::Read for Chunks {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.len().min(out.len()).min(3);
+                out[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let mut masker = super::Masker::default();
+        masker.add(b"secret-token");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stderr");
+        let file = std::fs::File::create(&path).unwrap();
+        let tail = super::read_tail(Chunks(b"before secret-token after"), Some(file), &masker);
+        assert_eq!(tail, "before [redacted] after");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), tail);
+    }
+
+    #[test]
+    fn literal_masker_handles_split_and_overlapping_secrets() {
+        let mut m = super::Masker::default();
+        m.add(b"secret-token");
+        m.add(b"secret");
+        let mut pending = Vec::new();
+        let mut output = Vec::new();
+        for chunk in [b"before sec".as_slice(), b"ret-", b"token and secret!"] {
+            pending.extend_from_slice(chunk);
+            output.extend(m.output(&mut pending, false));
+        }
+        output.extend(m.output(&mut pending, true));
+        assert_eq!(output, b"before [redacted] and [redacted]!");
+        assert_eq!(
+            m.line(r#"{"token":"secret-token"}"#),
+            r#"{"token":"[redacted]"}"#
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -1019,6 +1226,8 @@ mod tests {
         assert!(!AgentEnv::Screen.allows("CLAUDE_CODE_OAUTH_TOKEN".as_ref()));
         for rt in Runtime::ALL {
             assert!(AgentEnv::Seat(*rt).allows("PATH".as_ref()));
+            assert!(AgentEnv::Seat(*rt).allows("GH_TOKEN".as_ref()));
+            assert!(AgentEnv::Seat(*rt).allows("GITHUB_TOKEN".as_ref()));
             assert!(!AgentEnv::Seat(*rt).allows("HGL_AI_HUB_CREDENTIAL".as_ref()));
             assert!(!AgentEnv::Seat(*rt).allows("SSH_AUTH_SOCK".as_ref()));
             assert_eq!(
@@ -1029,7 +1238,64 @@ mod tests {
                 AgentEnv::Seat(*rt).allows("OPENAI_API_KEY".as_ref()),
                 *rt == Runtime::Codex
             );
+            assert_eq!(
+                AgentEnv::Seat(*rt).allows("KIMI_CODE_HOME".as_ref()),
+                *rt == Runtime::Kimi
+            );
         }
+        let kimi = AgentEnv::Seat(Runtime::Kimi);
+        assert!(!kimi.allows("KIMI_MODEL_API_KEY".as_ref()));
+        assert!(!kimi.allows("GEMINI_API_KEY".as_ref()));
+    }
+
+    #[test]
+    fn seat_environment_preserves_kimi_linux_tool_config() {
+        let kimi = AgentEnv::Seat(Runtime::Kimi);
+        for key in [
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "GH_CONFIG_DIR",
+            "GIT_CONFIG_GLOBAL",
+            "XDG_CONFIG_HOME",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+        ] {
+            assert_eq!(
+                kimi.allows(key.as_ref()),
+                cfg!(target_os = "linux"),
+                "{key}"
+            );
+            assert!(!AgentEnv::Screen.allows(key.as_ref()), "{key}");
+        }
+    }
+
+    #[test]
+    fn macos_seat_keeps_task_environment_after_filtering_inherited_values() {
+        let mut spec = sh("", std::path::Path::new("."));
+        spec.env = vec![
+            ("CARGO_TARGET_DIR".into(), "task/build".into()),
+            ("HGL_AI_TASK_DIR".into(), "task".into()),
+        ];
+        let mut cmd = unattended::command(&spec.program).unwrap();
+        configure_child_env(
+            &mut cmd,
+            AgentEnv::Seat(Runtime::Codex),
+            &spec,
+            Some(
+                [
+                    "CARGO_TARGET_DIR",
+                    "HGL_AI_TASK_DIR",
+                    "HGL_AI_HUB_CREDENTIAL",
+                ]
+                .into_iter()
+                .map(OsString::from),
+            ),
+        );
+        let edits: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        let edit = |key: &str| edits.get(std::ffi::OsStr::new(key)).copied();
+        assert_eq!(edit("CARGO_TARGET_DIR"), Some(Some("task/build".as_ref())));
+        assert_eq!(edit("HGL_AI_TASK_DIR"), Some(Some("task".as_ref())));
+        assert_eq!(edit("HGL_AI_HUB_CREDENTIAL"), Some(None));
     }
 
     /// A value of `HGL_AI_TURN` unique per process and per call, as `Bridge::next_marker`
@@ -1047,6 +1313,7 @@ mod tests {
             program: "sh".into(),
             args: vec!["-c".into(), script.into()],
             env: vec![],
+            isolated: false,
             cwd: cwd.to_path_buf(),
             input: vec![],
         }

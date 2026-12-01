@@ -11,10 +11,11 @@ use hgl_ai_tree::stale::{self, human_age, human_bytes};
 use hgl_ai_tree::{IsClosed, Removed};
 use tokio::sync::watch;
 
-use crate::bus::BusApi;
+use crate::bus::{BusApi, LeaseApi};
 use crate::disk::GB;
 use crate::lock::FileLock;
 use crate::{Bridge, FETCH_STOP_TIMEOUT, Gate, RunState, down, lock};
+use hgl_ai_bus::power::{PowerEvent, Presence, ServiceRecord};
 
 impl<B: BusApi> Bridge<B> {
     /// Notes about the host come from the host label (a valid seat name, served by no one).
@@ -71,6 +72,29 @@ impl<B: BusApi> Bridge<B> {
 
     /// Write this bridge's heartbeat with the seats it serves now (§9).
     pub(crate) async fn beat(&self, control: &watch::Receiver<RunState>) {
+        let upgrading = matches!(*control.borrow(), RunState::Handover(_));
+        if let Err(e) = self.write_presence(upgrading, PowerEvent::Heartbeat).await {
+            tracing::warn!("heartbeat: {e}");
+        }
+    }
+
+    pub(crate) fn power_id(&self) -> &str {
+        self.instance
+            .rsplit('.')
+            .next()
+            .expect("bridge incarnation")
+    }
+
+    /// The platform hook quiesces children before Sleep and resumes only on Awake.
+    pub async fn power_event(&self, event: PowerEvent) -> hgl_ai_bus::Result<hgl_ai_proto::Power> {
+        self.write_presence(false, event).await
+    }
+
+    async fn write_presence(
+        &self,
+        upgrading: bool,
+        event: PowerEvent,
+    ) -> hgl_ai_bus::Result<hgl_ai_proto::Power> {
         let _heartbeat = self.heartbeat.lock().await;
         let seats: Vec<SeatRecord> = {
             let served = lock(&self.served);
@@ -91,11 +115,13 @@ impl<B: BusApi> Bridge<B> {
                 .collect()
         };
         let rec = HostRecord {
+            policy: self.cfg.node_policy(),
+            power: Default::default(),
             host: self.cfg.host.clone(),
             bridge: Some(BridgeInstance {
                 id: self.instance.clone(),
                 pid: std::process::id(),
-                upgrading: matches!(*control.borrow(), RunState::Handover(_)),
+                upgrading,
             }),
             seats,
             memcap_gb: self.cfg.limits.memcap_gb,
@@ -103,11 +129,54 @@ impl<B: BusApi> Bridge<B> {
             updated_at: hgl_ai_proto::utc_now_stamp(),
             accounts_capable: true,
         };
-        match tokio::time::timeout(FETCH_STOP_TIMEOUT, self.bus.host_put(&rec)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!("heartbeat: {e}"),
-            Err(_) => tracing::warn!("heartbeat timed out"),
-        }
+        let publish = async {
+            if !self.cfg.power.can_sleep {
+                if rec.policy.main_node {
+                    self.bus.main_event(&rec, event).await?;
+                }
+                self.bus.host_put(&rec).await?;
+                return Ok(hgl_ai_proto::Power::Awake);
+            }
+            if *self.power_lost.borrow() {
+                return Err(hgl_ai_bus::BusError::LeaseLost {
+                    name: "bridge power".into(),
+                });
+            }
+            let leases = self.leases.lock().await;
+            let claims = rec
+                .seats
+                .iter()
+                .map(|s| {
+                    leases.get(&s.seat).map(|l| l.lease.claim()).ok_or_else(|| {
+                        hgl_ai_bus::BusError::LeaseLost {
+                            name: hgl_ai_proto::seat_lock_key(&s.seat),
+                        }
+                    })
+                })
+                .collect::<hgl_ai_bus::Result<_>>()?;
+            let next = Presence {
+                member: ServiceRecord::Bridge(rec),
+                claims,
+                grace_secs: self.cfg.power.grace()?.as_secs() as i64,
+                power: Default::default(),
+                released: false,
+                recovery: None,
+                jobs: vec![],
+            };
+            let result = self.bus.power_event(self.power_id(), next, event).await;
+            self.power_awake
+                .send_replace(result.as_ref().is_ok_and(|p| p.awake()));
+            if matches!(result, Err(hgl_ai_bus::BusError::LeaseLost { .. })) {
+                self.power_lost.send_replace(true);
+                for held in leases.values() {
+                    held.seat.lost.send_replace(true);
+                }
+            }
+            result
+        };
+        tokio::time::timeout(FETCH_STOP_TIMEOUT, publish)
+            .await
+            .map_err(|_| hgl_ai_bus::BusError::Nats("heartbeat timed out".into()))?
     }
 
     pub(crate) async fn heartbeat_loop(

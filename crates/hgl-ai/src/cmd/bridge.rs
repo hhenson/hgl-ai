@@ -57,7 +57,7 @@ fn handover_timeout(s: &str) -> Result<Duration, String> {
 
 pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyhow::Result<i32> {
     match args.cmd {
-        Cmd::Run(a) => serve(ctx, a, notify_socket).await,
+        Cmd::Run(a) => Box::pin(serve(ctx, a, notify_socket)).await,
         Cmd::Status => super::state::hosts(ctx).await,
     }
 }
@@ -65,6 +65,37 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
 async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow::Result<i32> {
     if a.require_seatbelt {
         hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::Seat)?;
+    }
+    if a.seats.iter().any(Seat::is_precheck) {
+        anyhow::ensure!(
+            a.seats == [Seat::precheck()] && !a.systemd_notify,
+            "precheck runs as its own bridge service"
+        );
+        anyhow::ensure!(
+            !a.require_seatbelt,
+            "the installed seat profile cannot be requested for the dedicated precheck service"
+        );
+        let cfg = ctx.load_config()?;
+        let path = cfg
+            .precheck
+            .credential_file
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("set precheck.credential_file"))?;
+        let credential = hgl_ai_bus::read_credential(&hgl_ai_config::expand(path)?)?;
+        anyhow::ensure!(
+            matches!(&credential, Some(hgl_ai_bus::Credential::Nkey { role, .. })
+                if role.as_deref() == Some("precheck")),
+            "precheck needs its own precheck-role hub credential"
+        );
+        let mailbox = Bus::connect_with(&cfg.hub.url, credential).await?;
+        let host = Bus::connect(&cfg).await?;
+        let (tx, rx) = watch::channel(false);
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            tx.send_replace(true);
+        });
+        hgl_ai_bridge::precheck::serve(cfg, host, mailbox, rx).await?;
+        return Ok(EXIT_OK);
     }
     let notify_socket = if a.systemd_notify {
         anyhow::ensure!(
@@ -83,6 +114,7 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
         None
     };
     let cfg = ctx.load_config()?;
+    super::client::require_legacy_mode(&cfg)?;
     let timeout = a.handover_timeout.unwrap_or_else(|| cfg.turn_timeout());
     let control = if a.seats.iter().any(Seat::is_screen) {
         None
@@ -107,7 +139,7 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
                 if role.as_deref() == Some("screen")),
             "the screen needs its own screen-role hub credential"
         );
-        Some((Bus::connect_with(&cfg.hub.url, cred).await?, controller))
+        Some((Bus::connect_configured(&cfg, cred).await?, controller))
     } else {
         None
     };
