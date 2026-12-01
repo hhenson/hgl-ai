@@ -51,6 +51,32 @@ pub(super) fn hub() -> Option<Hub> {
     Some(h)
 }
 
+fn hub_with_auth(auth: &hgl_ai_install::nats::Auth<'_>) -> Option<Hub> {
+    use hgl_ai_install::nats::render_conf;
+    let bin = on_path("nats-server")?;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("store")).unwrap();
+    let conf = dir.path().join("nats.conf");
+    let rendered = render_conf("127.0.0.1", 0, &dir.path().join("store"), auth);
+    std::fs::write(&conf, rendered.replace("port: 0\n", "port: -1\n")).unwrap();
+    let child = Command::new(bin)
+        .arg("-c")
+        .arg(conf)
+        .arg("--ports_file_dir")
+        .arg(dir.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut h = Hub {
+        child,
+        _dir: dir,
+        url: String::new(),
+    };
+    h.url = hub_url(&h);
+    Some(h)
+}
+
 fn spawn_hub(bin: &std::path::Path, dir: &std::path::Path, port: &str) -> Child {
     Command::new(bin)
         .args(["-js", "-a", "127.0.0.1", "-p", port])
@@ -490,7 +516,7 @@ impl GateRig {
         hgl_ai_build::store::recipe_put(&b, GATE_RECIPE, None)
             .await
             .unwrap();
-        let name = hgl_ai_proto::build::Platform::current().unwrap().as_str();
+        let platform = hgl_ai_proto::build::Platform::current().unwrap();
         let (mut stop, mut svc) = (None, None);
         if let Some(builder_bus) = builder_bus {
             let mut cfg = hgl_ai_config::Config::new("lab1");
@@ -501,7 +527,7 @@ impl GateRig {
             let settings = Settings {
                 clone_url: Arc::new(move |_| origin.clone()),
                 toolchains: vec!["git".into()],
-                heartbeat: Duration::from_millis(300),
+                heartbeat: service::HEARTBEAT,
                 verdict_write_denial: None,
                 pr_ended: None,
             };
@@ -510,8 +536,14 @@ impl GateRig {
             svc = Some(tokio::spawn(service::serve(svc_bus, lanes, settings, rx)));
             stop = Some(tx);
             let deadline = Instant::now() + Duration::from_secs(30);
-            while b.builders().await.unwrap().is_empty() {
-                assert!(Instant::now() < deadline, "the builder did not register");
+            while !b
+                .builders()
+                .await
+                .unwrap()
+                .iter()
+                .any(|b| b.label == "lab1" && b.platform == platform && b.ready())
+            {
+                assert!(Instant::now() < deadline, "lab1 did not register as ready");
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
@@ -522,7 +554,7 @@ impl GateRig {
             seed,
             m1,
             head,
-            name,
+            name: platform.as_str(),
             stop,
             svc,
         }
@@ -694,6 +726,9 @@ mod tiers;
 mod train;
 #[path = "tests/live/train_front.rs"]
 mod train_front;
+
+#[path = "tests/live/power.rs"]
+mod power;
 
 #[cfg(feature = "integration-tests")]
 #[path = "tests/live/routing_tiers.rs"]
