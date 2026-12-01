@@ -212,14 +212,18 @@ fn role_check(
         Cmd::new("sudo").args(["-n", "-H", "-u", user, "--", exe])
     }
     .args(["seatbelt-probe", role, &console.to_string()]);
+    // Steps get the running job's effective PATH, which only `launchctl print` of the
+    // loaded job shows: its `environment`, else launchd's `default environment`. Not
+    // the plist on disk, which may differ, nor sudo's or doctor's own PATH. Without
+    // it the probe gets an empty PATH, and node is unverifiable, never Ok.
+    let step_path = (role == "builder-step")
+        .then(|| {
+            job_environment(job, "environment = {", "PATH")
+                .or_else(|| job_environment(job, "default environment = {", "PATH"))
+        })
+        .flatten();
     if role == "builder-step" {
-        // Steps get the loaded daemon's PATH; sudo and doctor's own PATH differ.
-        let Some(path) = job_environment(job, "PATH").or_else(|| {
-            service::daemon_property(sys, Service::Builder, "EnvironmentVariables.PATH")
-        }) else {
-            return Check::fail(name, "cannot read the builder's step PATH", fix);
-        };
-        cmd = cmd.args(["--step-path", &path]);
+        cmd = cmd.args(["--step-path", step_path.as_deref().unwrap_or("")]);
     }
     let expected = format!("Seatbelt {role} verified");
     let out = match sys.query(&cmd.timeout(PROBE)) {
@@ -230,7 +234,18 @@ fn role_check(
     let node = |c: NodeCanary| c.line();
     match (role, lines.as_slice()) {
         ("seat" | "fetch", [v]) if *v == expected => Check::ok(name, expected),
-        ("builder-step", [v, n]) if *v == expected && *n == node(NodeCanary::Passed) => {
+        ("builder-step", [v, n])
+            if *v == expected && step_path.is_none() && *n == node(NodeCanary::NotFound) =>
+        {
+            Check::warn(
+                name,
+                format!("{expected}; node canary unverifiable: the loaded job shows no PATH"),
+                "restart the builder daemon, then rerun doctor",
+            )
+        }
+        ("builder-step", [v, n])
+            if *v == expected && step_path.is_some() && *n == node(NodeCanary::Passed) =>
+        {
             Check::ok(name, format!("{expected}; {n}"))
         }
         ("builder-step", [v, n]) if *v == expected && *n == node(NodeCanary::NotFound) => {
@@ -248,11 +263,11 @@ fn role_check(
     }
 }
 
-/// `KEY => value` in the `environment = {` block of `launchctl print`.
-fn job_environment(job: &str, key: &str) -> Option<String> {
+/// `KEY => value` in one block (`environment = {`) of `launchctl print`.
+fn job_environment(job: &str, block: &str, key: &str) -> Option<String> {
     job.lines()
         .map(str::trim)
-        .skip_while(|l| *l != "environment = {")
+        .skip_while(|l| *l != block)
         .skip(1)
         .take_while(|l| *l != "}")
         .find_map(|l| l.strip_prefix(key)?.trim_start().strip_prefix("=> "))
@@ -523,26 +538,48 @@ mod tests {
             let c = profile_check(&f, Service::Builder, job, Some("owner"), "agents", 501);
             assert_eq!(c.level, level, "{c:?}");
         }
-        // No PATH in the loaded job: the plist's, else an explicit failure.
-        let bare = "program = /bin/hgl-ai\narguments = {\n--require-seatbelt\n}";
-        f.on(|c| {
+        // r5: the plist on disk says node is on /usr/local/bin, the loaded job has no
+        // `environment` PATH. The plist is never read: launchd's default PATH is used.
+        let defaults = "program = /bin/hgl-ai\narguments = {\n--require-seatbelt\n}\n\
+                        default environment = {\nPATH => /usr/bin:/bin\n}";
+        let plist_path_said_passed = |c: &crate::Cmd| {
             let a: Vec<_> = c.args.iter().map(String::as_str).collect();
             match (c.program.as_str(), a.as_slice()) {
                 ("plutil", ["-extract", "EnvironmentVariables.PATH", ..]) => {
                     Output::success("/usr/local/bin")
                 }
-                ("sudo", [.., "--step-path", "/usr/local/bin"]) => Output::success(
+                ("sudo", [.., "--step-path", "/usr/local/bin"]) => {
+                    Output::success("Seatbelt builder-step verified\nnode canary passed")
+                }
+                ("sudo", [.., "--step-path", "/usr/bin:/bin"]) => Output::success(
+                    "Seatbelt builder-step verified\nnode not found on the builder step PATH",
+                ),
+                ("sudo", [.., "--step-path", ""]) => Output::success(
                     "Seatbelt builder-step verified\nnode not found on the builder step PATH",
                 ),
                 _ => Output::failure(1, "unexpected"),
             }
-        });
+        };
+        f.on(plist_path_said_passed);
+        let c = profile_check(&f, Service::Builder, defaults, Some("owner"), "agents", 501);
+        assert_eq!(c.level, Level::Warn, "{c:?}");
+        assert!(c.line().contains("node not found"), "{c:?}");
+        // No PATH in the loaded job at all: an empty step PATH, node unverifiable.
+        let bare = "program = /bin/hgl-ai\narguments = {\n--require-seatbelt\n}";
+        f.on(plist_path_said_passed);
         let c = profile_check(&f, Service::Builder, bare, Some("owner"), "agents", 501);
         assert_eq!(c.level, Level::Warn, "{c:?}");
-        f.on(|_| Output::failure(1, "absent"));
+        assert!(c.line().contains("unverifiable"), "{c:?}");
+        // Even a probe claiming a pass is not Ok without the loaded job's PATH.
+        f.on(|_| Output::success("Seatbelt builder-step verified\nnode canary passed"));
         let c = profile_check(&f, Service::Builder, bare, Some("owner"), "agents", 501);
-        assert_eq!(c.level, Level::Fail);
-        assert!(c.line().contains("step PATH"), "{c:?}");
+        assert_eq!(c.level, Level::Fail, "{c:?}");
+        assert!(
+            !f.queries()
+                .iter()
+                .any(|q| q.contains("EnvironmentVariables.PATH")),
+            "the plist is never read"
+        );
     }
 
     #[test]
