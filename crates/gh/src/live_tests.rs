@@ -662,3 +662,7 @@ mod train_front;
 #[cfg(feature = "integration-tests")]
 #[path = "tests/live/routing_tiers.rs"]
 mod routing_tiers;
+
+#[cfg(feature = "integration-tests")]
+#[path = "tests/live/bump_import.rs"]
+mod bump_import;

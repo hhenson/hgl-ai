@@ -320,7 +320,7 @@ fn source_dir(arg: Option<PathBuf>) -> anyhow::Result<PathBuf> {
 }
 
 /// The repository: given, the task's, or the origin URL's last part.
-fn repo_name(arg: Option<String>, src: &Path) -> anyhow::Result<String> {
+pub(super) fn repo_name(arg: Option<String>, src: &Path) -> anyhow::Result<String> {
     if let Some(r) = arg {
         return Ok(r);
     }

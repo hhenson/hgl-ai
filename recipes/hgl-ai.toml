@@ -38,7 +38,7 @@ else
 fi
 """
 platforms = ["linux", "macos"]
-paths = ["crates/**", "Cargo.*", ".cargo/**", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**"]
+paths = ["release.toml", "containers/versions.toml", "crates/**", "Cargo.*", ".cargo/**", "web/**", "recipes/**", "ci/**", "examples/**", "packaging/**", "skill/**"]
 memcap_gb = 64
 time = "40m"
 parser = "cargo"
@@ -161,6 +161,16 @@ run = "cargo test -p hgl-ai --locked --features integration-tests --test bridge_
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/config/**", "crates/proto/**", "crates/bus/**", "crates/install/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "release-import-integration"
+run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib live_tests::bump_import"
+platforms = ["linux", "macos"]
+paths = ["release.toml", "crates/gh/src/bump*", "crates/gh/src/bump/**", "crates/gh/src/release/**", "crates/gh/src/tests/live/bump_import.rs", "crates/bus/**", "Cargo.*", "recipes/hgl-ai.toml"]
+memcap_gb = 32
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]

@@ -110,6 +110,19 @@ it as described in [From a single token](install-profiles.md#from-a-single-token
 
 ## Cut a release
 
+The lander imports changes to the repository's checked-in release.toml. An
+admin can also import it explicitly. Preview from the checkout or pass `REPO[:NAME]`.
+
+```sh
+hgl-ai gh release import hgl-ai release.toml
+hgl-ai gh bump hgl-ai --dry-run
+```
+
+The preview reports the imported configuration revision, the exact `main`
+commit, the next version and tag, and the release steps in order. Use
+`hgl-ai --json gh bump hgl-ai --dry-run` for machine output. Continue with
+the release procedure below after the preview.
+
 Set the `TAP_TOKEN` Actions secret on `hgl-ai` to a fine-grained personal access
 token scoped to `hhenson/homebrew-hgraph` only, with **Contents** and
 **Pull requests** read/write.

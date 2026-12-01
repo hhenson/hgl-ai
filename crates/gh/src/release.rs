@@ -13,8 +13,7 @@ use crate::lock::{LandLock, holder};
 use crate::{Result, Settings, invalid, short};
 
 mod config;
-pub(crate) use config::Config;
-pub use config::{config_key, import_config, plan};
+pub use config::{Config, Entry, config_key, import_config, load, plan};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
