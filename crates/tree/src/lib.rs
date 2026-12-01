@@ -832,11 +832,7 @@ impl Trees {
             };
         }
         let branch = out.stdout.trim();
-        let starts = slug::branch_starts(&self.github.branch_prefix, file.issue);
-        if file.local() == Some(branch)
-            || !starts.iter().any(|p| branch.starts_with(p))
-            || hgl_ai_proto::check_branch(branch).is_err()
-        {
+        if file.local() == Some(branch) || hgl_ai_proto::check_branch(branch).is_err() {
             return Ok(None);
         }
         Ok(Some(branch.to_string()))
@@ -863,6 +859,17 @@ impl Trees {
             ));
         }
         let src = dir.join("src");
+        if !self
+            .git
+            .run_bytes_env(
+                &src,
+                ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                &[],
+            )?
+            .is_empty()
+        {
+            return Ok(false);
+        }
         match self.refresh_to(&src, branch, branch, &pushed)? {
             Refresh::Blocked { .. } => return Ok(false),
             Refresh::Current | Refresh::Forwarded(_) => {}
@@ -871,6 +878,7 @@ impl Trees {
             .run(&src, ["branch", &format!("--set-upstream-to={tracking}")])?;
         file.branch = Some(branch.to_string());
         file.local_branch = None;
+        file.start = pushed;
         write_task(dir, file)?;
         Ok(true)
     }

@@ -17,6 +17,53 @@ use crate::lock::{self, FileLock};
 use crate::proc::{self, Ended, Limits, Stop, TreeId, TreeSlot};
 use crate::{Bridge, IssueTitle, SeatRt, prompt};
 
+/// PR numbers explicitly named in this task's notes, bounded before GitHub lookups.
+fn named_prs(notes: &[(u64, u64, Note)], repo: &str) -> Vec<u64> {
+    let prefix = format!("{repo}#");
+    let mut numbers = Vec::new();
+    for (_, _, note) in notes {
+        for word in note.body.split_whitespace() {
+            let word = word
+                .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | '.' | ':' | ';'));
+            let digits = word
+                .strip_prefix(&prefix)
+                .or_else(|| word.strip_prefix('#'));
+            if let Some(n) = digits
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|n| *n > 0)
+                && !numbers.contains(&n)
+            {
+                numbers.push(n);
+                if numbers.len() == 16 {
+                    return numbers;
+                }
+            }
+        }
+    }
+    numbers
+}
+
+fn candidate_head(
+    lookup: &dyn IssueTitle,
+    repo: &str,
+    issue: u64,
+    branch: &str,
+    prs: &[u64],
+) -> std::result::Result<Option<String>, String> {
+    if let Some(head) = lookup.task_branch_head(repo, issue, branch)? {
+        return Ok(Some(head));
+    }
+    for &pr in prs {
+        if pr != issue
+            && let Some((name, head)) = lookup.task_pr(repo, pr)?
+            && name == branch
+        {
+            return Ok(Some(head));
+        }
+    }
+    Ok(None)
+}
+
 /// Where a turn runs.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Target {
@@ -292,6 +339,13 @@ mod tests {
             start(&[rec("w1", Some(Simple), Some(3), Some(8))], 9),
             (own, None)
         );
+    }
+
+    #[test]
+    fn notes_name_prs_only_in_the_same_repository() {
+        let mut n = classed(1, Kind::Note, None);
+        n.2.body = "Review demo#41, #42 and other/demo#43; #42.".into();
+        assert_eq!(named_prs(&[n], "demo"), vec![41, 42]);
     }
 
     fn classed(seq: u64, kind: Kind, class: Option<TaskClass>) -> (u64, u64, Note) {
@@ -656,6 +710,12 @@ impl<B: BusApi> Bridge<B> {
                         // No GitHub call during a hold (ROLE-19).
                         let lookup = job.hold.is_none().then(|| self.deps.title.clone());
                         match tokio::task::spawn_blocking(move || {
+                            let c = if let (Create::Implement { base, .. }, Some(lookup)) = (&c, lookup.as_ref()) {
+                                match lookup.task_pr(&t.repo, t.issue).map_err(|_| hgl_ai_tree::TreeError::Invalid("could not check whether the task is a PR".into()))? {
+                                    Some((branch, head)) => Create::PullRequest { branch, verdict_heads: vec![head], base: base.clone() },
+                                    None => c,
+                                }
+                            } else { c };
                             trees.create_for_checked(&s, &t, &c, seq, &|| new_title(lookup.as_deref(), &t), &|branch| {
                                 let lookup = lookup.as_ref().ok_or_else(|| hgl_ai_tree::TreeError::Invalid("cannot check merged branches during a hold".into()))?;
                                 lookup.branch_merged(&t.repo, branch)
@@ -729,22 +789,17 @@ impl<B: BusApi> Bridge<B> {
                 // cannot be brought to the pushed branch, holds its notes and tells the
                 // controller.
                 if !*review && !pr_verdict {
-                    // A prior turn may have moved to another PR after its recorded PR
-                    // merged. Only recover when both GitHub and origin confirm it.
+                    // A different checkout needs an open task PR and an exact origin head.
                     if job.hold.is_none()
                         && let Ok(Some(branch)) = self.trees.adoption_candidate(&dir, &file)
-                        && let Some(old) = file.branch.clone()
                     {
                         let lookup = self.deps.title.clone();
                         let repo = task.repo.clone();
                         let candidate = branch.clone();
+                        let task_issue = task.issue;
+                        let prs = named_prs(&job.notes, &repo);
                         let proof = tokio::task::spawn_blocking(move || {
-                            if !lookup.branch_merged(&repo, &old)?
-                                || lookup.open_branch_head(&repo, &old)?.is_some()
-                            {
-                                return Ok(None);
-                            }
-                            lookup.open_branch_head(&repo, &candidate)
+                            candidate_head(lookup.as_ref(), &repo, task_issue, &candidate, &prs)
                         })
                         .await;
                         if let Ok(Ok(Some(head))) = proof {
@@ -1070,18 +1125,14 @@ impl<B: BusApi> Bridge<B> {
                 },
             ) = (file.as_mut(), &job.target)
             && let Ok(Some(branch)) = self.trees.adoption_candidate(&dir, f)
-            && let Some(old) = f.branch.clone()
         {
             let lookup = self.deps.title.clone();
             let repo = task.repo.clone();
             let candidate = branch.clone();
+            let task_issue = task.issue;
+            let prs = named_prs(&job.notes, &repo);
             let proof = tokio::task::spawn_blocking(move || {
-                if !lookup.branch_merged(&repo, &old)?
-                    || lookup.open_branch_head(&repo, &old)?.is_some()
-                {
-                    return Ok(None);
-                }
-                lookup.open_branch_head(&repo, &candidate)
+                candidate_head(lookup.as_ref(), &repo, task_issue, &candidate, &prs)
             })
             .await;
             if let Ok(Ok(Some(head))) = proof {

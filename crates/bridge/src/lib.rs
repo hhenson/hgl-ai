@@ -182,6 +182,23 @@ pub trait IssueTitle {
     fn branch_merged(&self, _repo: &str, _branch: &str) -> std::result::Result<bool, String> {
         Ok(false)
     }
+    /// Head of a same-repository open PR for this task and branch.
+    fn task_branch_head(
+        &self,
+        _repo: &str,
+        _issue: u64,
+        _branch: &str,
+    ) -> std::result::Result<Option<String>, String> {
+        Ok(None)
+    }
+    /// Head branch and commit if this task number itself names an open PR.
+    fn task_pr(
+        &self,
+        _repo: &str,
+        _issue: u64,
+    ) -> std::result::Result<Option<(String, String)>, String> {
+        Ok(None)
+    }
     /// Exact head of an open same-repository PR, if one exists for this branch.
     fn open_branch_head(
         &self,

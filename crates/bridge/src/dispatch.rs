@@ -68,11 +68,11 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %d.note().kind, from = %d.note().sender, "note");
-        if d.note().branch.is_some()
+        if (d.note().kind == Kind::Landed || d.note().branch.is_some() || d.note().pr.is_some())
             && !self.cfg.controller().is_ok_and(|s| d.note().sender == s)
             && d.note().sender.as_str() != self.cfg.github.coord_seat
         {
-            tracing::warn!(target: "hgl_ai_bridge", %seq, "PR branch verdict from an unexpected seat; terminated");
+            tracing::warn!(target: "hgl_ai_bridge", %seq, "PR-scoped note from an unexpected seat; terminated");
             let _ = d.term().await;
             return;
         }
@@ -163,8 +163,8 @@ impl<B: BusApi> Bridge<B> {
         // New landed notes identify the PR. A different tree for the same issue is
         // still active; a review tree identifies its PR by the reviewed head.
         let matches_tree = |review: bool| {
-            if note.kind != Kind::Landed || note.branch.is_none() {
-                return true; // Legacy notes and explicit closed notes retain their semantics.
+            if note.kind != Kind::Landed {
+                return true;
             }
             self.trees
                 .layout()
@@ -173,9 +173,10 @@ impl<B: BusApi> Bridge<B> {
                 .and_then(|dir| hgl_ai_tree::read_task(&dir).ok())
                 .is_some_and(|f| {
                     if review {
-                        f.head.as_deref() == note.head.as_deref() && note.head.is_some()
+                        note.pr == Some(task.issue)
+                            || f.head.as_deref() == note.head.as_deref() && note.head.is_some()
                     } else {
-                        f.branch.as_deref() == note.branch.as_deref()
+                        note.branch.is_some() && f.branch.as_deref() == note.branch.as_deref()
                     }
                 })
         };
@@ -207,6 +208,13 @@ impl<B: BusApi> Bridge<B> {
                     .is_ok_and(|dir| dir.exists())
         });
         let end = d.seq();
+        if !protected {
+            let cached = lock(&seat.ended).end(task.clone(), end);
+            if cached.is_err() {
+                st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                return;
+            }
+        }
         let ends = |start: Option<u64>| start.is_none_or(|s| s < end);
         let mut stopped = false;
         let mut kept = None;
@@ -276,6 +284,16 @@ impl<B: BusApi> Bridge<B> {
                     errors.push(format!("a process still held {}", lp.display()));
                 }
             }
+            let expected = if note.kind == Kind::Landed {
+                self.trees
+                    .layout()
+                    .task_dir(seat.name(), &task, review)
+                    .ok()
+                    .and_then(|dir| hgl_ai_tree::read_task(&dir).ok())
+                    .and_then(|file| if review { file.head } else { file.branch })
+            } else {
+                None
+            };
             let trees = self.trees.clone();
             let (s, t) = (seat.name().clone(), task.clone());
             let failed =
@@ -298,7 +316,7 @@ impl<B: BusApi> Bridge<B> {
             match failed {
                 // Owed apart from the end, which stands: tried again until it works.
                 Some(e) => {
-                    lock(&seat.cleanup).owe(&task, review, end, &e);
+                    lock(&seat.cleanup).owe_scoped(&task, review, end, &e, expected.as_deref());
                     errors.push(format!(
                         "{e} (the removal is tried again every {:?} until it works)",
                         self.opts.cleanup_retry
@@ -313,20 +331,11 @@ impl<B: BusApi> Bridge<B> {
         lock(&seat.busy_told).retain(|t| !cleared.contains(t));
         lock(&seat.prep_told).retain(|t| !cleared.contains(t));
         lock(&seat.blocked_told).retain(|t| !cleared.contains(t));
-        if protected {
-            // The issue still has another tree at this seat; an issue-wide end would
-            // suppress its queued and redelivered notes.
-            let _ = d.ack().await;
-            lock(&seat.failures).clear(d.seq());
-            return;
-        }
-        if let Err(e) = lock(&seat.ended).end(task.clone(), d.seq()) {
-            tracing::warn!(
-                target: "hgl_ai_bridge",
-                seat = %seat.name(), %task, "caching the end of the task: {e}"
-            );
-        }
-        let recorded = self.bus.ended_put(seat.name(), &task, d.seq()).await;
+        let recorded = if protected {
+            Ok(())
+        } else {
+            self.bus.ended_put(seat.name(), &task, d.seq()).await
+        };
         if !removed.is_empty() || stopped || !errors.is_empty() {
             let body = service::cleanup_body(
                 &self.cfg.host,
@@ -373,11 +382,17 @@ impl<B: BusApi> Bridge<B> {
                 .ok()
                 .filter(|p| p.exists())
             {
-                if hgl_ai_tree::read_task(&dir)
-                    .ok()
-                    .and_then(|f| f.seq)
-                    .is_some_and(|seq| seq > o.end)
-                {
+                let file = hgl_ai_tree::read_task(&dir).ok();
+                let changed = o.expected.as_deref().is_some_and(|expected| {
+                    file.as_ref().is_none_or(|f| {
+                        if o.review {
+                            f.head.as_deref() != Some(expected)
+                        } else {
+                            f.branch.as_deref() != Some(expected)
+                        }
+                    })
+                });
+                if changed || file.and_then(|f| f.seq).is_some_and(|seq| seq > o.end) {
                     lock(&seat.cleanup).settle(&task, o.review);
                     continue;
                 }

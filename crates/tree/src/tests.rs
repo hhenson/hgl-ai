@@ -2588,7 +2588,7 @@ fn failed_merged_lookup_refuses_assignment() {
 }
 
 #[test]
-fn adoption_refuses_other_tasks_and_a_moved_remote_head() {
+fn adoption_candidate_needs_external_proof_and_refuses_a_moved_remote_head() {
     let e = env();
     let mut c = e
         .trees
@@ -2598,7 +2598,13 @@ fn adoption_refuses_other_tasks_and_a_moved_remote_head() {
     e.git
         .run(&src, ["checkout", "-b", "codex/q232-other"])
         .unwrap();
-    assert_eq!(e.trees.adoption_candidate(&c.dir, &c.file).unwrap(), None);
+    assert_eq!(
+        e.trees
+            .adoption_candidate(&c.dir, &c.file)
+            .unwrap()
+            .as_deref(),
+        Some("codex/q232-other")
+    );
     e.git
         .run(&src, ["checkout", "-b", "codex/q231-new"])
         .unwrap();
@@ -2652,7 +2658,7 @@ fn adoption_retries_after_interrupted_task_record_write() {
 }
 
 #[test]
-fn adoption_keeps_local_commits_and_untracked_files() {
+fn adoption_refuses_untracked_files() {
     let e = env();
     let mut c = e
         .trees
@@ -2666,7 +2672,7 @@ fn adoption_keeps_local_commits_and_untracked_files() {
     let local = commit(&e.git, &src, "local", "local", "local");
     std::fs::write(src.join("untracked"), "keep").unwrap();
     assert!(
-        e.trees
+        !e.trees
             .adopt_branch(&c.dir, &mut c.file, branch, &pushed)
             .unwrap()
     );
@@ -2726,7 +2732,6 @@ fn adoption_fast_forwards_without_a_collision() {
     e.git.run(&e.seed, ["checkout", "-b", branch]).unwrap();
     let pushed = commit(&e.git, &e.seed, "remote", "remote", "remote");
     e.git.run(&e.seed, ["push", "origin", branch]).unwrap();
-    std::fs::write(src.join("untracked"), "keep").unwrap();
     assert!(
         e.trees
             .adopt_branch(&c.dir, &mut c.file, branch, &pushed)
@@ -2735,10 +2740,6 @@ fn adoption_fast_forwards_without_a_collision() {
     assert_eq!(
         e.git.run(&src, ["rev-parse", "HEAD"]).unwrap().trim(),
         pushed
-    );
-    assert_eq!(
-        std::fs::read_to_string(src.join("untracked")).unwrap(),
-        "keep"
     );
 }
 
@@ -2780,4 +2781,33 @@ fn failed_lock_probe_uses_age_fallback() {
     assert!(!held_open_or_age(failed(), Some(Duration::from_secs(3600))));
     assert!(held_open_or_age(Ok(true), Some(Duration::from_secs(3600))));
     assert!(!held_open_or_age(Ok(false), None));
+}
+
+#[test]
+fn adopt_clean_checked_out_pr_branch_and_record_start() {
+    let e = env();
+    let mut c = e
+        .trees
+        .create(&seat("w1"), &task(231), &implement("Old"))
+        .unwrap();
+    let src = c.dir.join("src");
+    let branch = "claude/spec-place-assignment";
+    e.git.run(&src, ["checkout", "-b", branch]).unwrap();
+    let head = commit(&e.git, &src, "new", "new", "new");
+    e.git.run(&src, ["push", "origin", branch]).unwrap();
+    assert_eq!(
+        e.trees
+            .adoption_candidate(&c.dir, &c.file)
+            .unwrap()
+            .as_deref(),
+        Some(branch)
+    );
+    assert!(
+        e.trees
+            .adopt_branch(&c.dir, &mut c.file, branch, &head)
+            .unwrap()
+    );
+    let file = read_task(&c.dir).unwrap();
+    assert_eq!(file.branch.as_deref(), Some(branch));
+    assert_eq!(file.start, head);
 }

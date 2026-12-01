@@ -1031,9 +1031,7 @@ pub(crate) async fn after_merge<G: Gh>(
                 if task != number {
                     let issue =
                         exec::get(gh, &format!("repos/{}/issues/{task}", s.full(repo))).await?;
-                    (issue.get("state").and_then(|v| v.as_str()) == Some("closed")
-                        && issue.get("pull_request").is_none())
-                    .then_some(task)
+                    is_closed_issue(&issue).then_some(task)
                 } else {
                     None
                 },
@@ -1120,6 +1118,11 @@ pub(crate) async fn after_merge<G: Gh>(
         intent::step(bus, lock, repo, number, p).await?;
     }
     Ok(what)
+}
+
+fn is_closed_issue(issue: &serde_json::Value) -> bool {
+    issue.get("state").and_then(|v| v.as_str()) == Some("closed")
+        && issue.get("pull_request").is_none()
 }
 
 /// Whether the pull request has a comment whose first line is `first`.
@@ -1452,6 +1455,7 @@ async fn send_landed(
             n.issue = *task;
             n.head = Some(head.to_string()).filter(|h| hgl_ai_proto::check_head(h).is_ok());
             n.branch = Some(branch.to_string());
+            n.pr = Some(number);
             n.base = Some(merge.to_string());
             // Not held: the notes record what GitHub did; their fixed ids drop a copy.
             bus.send(&n).await?;
@@ -1464,6 +1468,16 @@ async fn send_landed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closure_claim_requires_a_closed_issue() {
+        assert!(is_closed_issue(&serde_json::json!({"state":"closed"})));
+        assert!(!is_closed_issue(&serde_json::json!({"state":"open"})));
+        assert!(!is_closed_issue(
+            &serde_json::json!({"state":"closed", "pull_request": {}})
+        ));
+        assert!(!is_closed_issue(&serde_json::json!({})));
+    }
 
     #[test]
     fn only_note_authors_comments_name_seats_or_count_as_posted() {

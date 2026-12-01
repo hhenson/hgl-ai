@@ -8,10 +8,7 @@ async fn a_note_sent_before_its_task_ended_is_acked_without_a_turn() {
     let assign = note(Kind::Assign, "w1", 20, "[claude] Assign: demo#20 Twenty");
     let a = h.bus.push("w1", assign.clone());
     eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
-    let l = h.bus.push(
-        "w1",
-        note(Kind::Landed, "w1", 20, "[claude] Landed: demo#20"),
-    );
+    let l = h.bus.push("w1", landed_for(&h, "w1", 20, false));
     eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
     let dir = h.work().join("w1/demo-20");
     assert!(!dir.exists());
@@ -53,10 +50,7 @@ async fn a_seat_moved_to_another_host_keeps_its_ended_tasks() {
     );
     let a = h.bus.push("w1", assign.clone());
     eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
-    let l = h.bus.push(
-        "w1",
-        note(Kind::Landed, "w1", 21, "[claude] Landed: demo#21"),
-    );
+    let l = h.bus.push("w1", landed_for(&h, "w1", 21, false));
     eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
     assert_eq!(
         h.bus.ended("w1", "demo", 21),
@@ -119,10 +113,7 @@ async fn ended_tasks_wait_for_the_hub() {
 
     // The end cannot be recorded: the tree goes at once, the note is held and done again.
     h.bus.ended_down(false, true);
-    let l = h.bus.push(
-        "w1",
-        note(Kind::Landed, "w1", 22, "[claude] Landed: demo#22"),
-    );
+    let l = h.bus.push("w1", landed_for(&h, "w1", 22, false));
     eventually("landed held", || {
         h.bus.progressed(l) && !h.work().join("w1/demo-22").exists()
     })
@@ -152,7 +143,7 @@ async fn a_redelivered_end_leaves_a_restarted_task_running() {
     let assign = note(Kind::Assign, "w1", 40, "[claude] Assign: demo#40 Forty");
     let a = h.bus.push("w1", assign.clone());
     eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
-    let landed = note(Kind::Landed, "w1", 40, "[claude] Landed: demo#40");
+    let landed = landed_for(&h, "w1", 40, false);
     let l = h.bus.push("w1", landed.clone());
     eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
     let dir = h.work().join("w1/demo-40");
@@ -187,10 +178,7 @@ async fn an_end_redelivered_before_it_was_recorded_leaves_a_restart_alone() {
     let a = h.bus.push("w1", assign.clone());
     eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
     h.bus.ended_down(false, true);
-    let l = h.bus.push(
-        "w1",
-        note(Kind::Landed, "w1", 41, "[claude] Landed: demo#41"),
-    );
+    let l = h.bus.push("w1", landed_for(&h, "w1", 41, false));
     let dir = h.work().join("w1/demo-41");
     eventually("landed held, its tree removed", || !dir.exists()).await;
     assert!(h.bus.events(l).is_empty(), "{:?}", h.bus.events(l));
@@ -232,7 +220,7 @@ async fn a_late_end_hands_back_the_newer_notes_of_the_turn_it_stops() {
     );
     eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
     // Sent next, delivered after the question below.
-    let landed = note(Kind::Landed, "w1", 50, "[claude] Landed: demo#50");
+    let landed = landed_for(&h, "w1", 50, false);
     let l = h.bus.push("nobody", landed.clone());
     let q = h.bus.push(
         "w1",
@@ -289,5 +277,26 @@ async fn landing_one_branch_keeps_another_tree_for_the_same_issue() {
     assert!(!first.exists());
     assert!(second.exists(), "the other PR's tree must remain");
     assert_eq!(h.bus.ended("w2", "demo", 626), None);
+    stop(tx, j).await;
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn branchless_landing_does_not_remove_an_unidentified_tree() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 627, "[codex] Assign: demo#627"),
+    );
+    eventually("assigned", || h.bus.events(a) == [Ev::Ack]).await;
+    let l = h.bus.push(
+        "w1",
+        note(Kind::Landed, "w1", 627, "[codex] Landed: demo#20"),
+    );
+    eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
+    assert!(h.work().join("w1/demo-627").exists());
+    assert_eq!(h.bus.ended("w1", "demo", 627), None);
     stop(tx, j).await;
 }

@@ -351,10 +351,7 @@ async fn a_failed_removal_is_tried_again_until_it_works() {
     // No salvage directory can be made: the patch cannot be written, so nothing is removed.
     let salvage = h.work().join("salvage");
     std::fs::write(&salvage, "not a directory").unwrap();
-    let l = h.bus.push(
-        "w1",
-        note(Kind::Landed, "w1", 61, "[claude] Landed: demo#61"),
-    );
+    let l = h.bus.push("w1", landed_for(&h, "w1", 61, false));
     eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
     assert_eq!(h.bus.ended("w1", "demo", 61), Some(l), "the end stands");
     let told = h.bus.sent_containing("Cleanup: demo#61");

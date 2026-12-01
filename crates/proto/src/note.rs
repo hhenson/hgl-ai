@@ -52,6 +52,9 @@ pub struct Note {
     /// The PR's head branch on origin, for a verdict or landing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// Pull request number for a landed note, when its task is an issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
     /// Base branch or commit for `assign`; merge commit for `landed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
@@ -109,6 +112,7 @@ impl Note {
             priority: NotePriority::Normal,
             head: None,
             branch: None,
+            pr: None,
             base: None,
             by: None,
             class: None,
@@ -151,6 +155,11 @@ impl Note {
                 "a `{}` note needs a full head",
                 self.kind
             )));
+        }
+        if let Some(pr) = self.pr
+            && (pr == 0 || self.kind != Kind::Landed || self.repo.is_none() || self.issue == 0)
+        {
+            return Err(ProtoError::Note("a PR number needs a landed task".into()));
         }
         if let Some(branch) = &self.branch {
             if !matches!(self.kind, Kind::Sendback | Kind::Approved | Kind::Landed)
@@ -224,6 +233,7 @@ impl Note {
         let priority =
             (self.priority != NotePriority::Normal).then(|| format!("priority={}", self.priority));
         let branch = self.branch.as_ref().map(|b| format!("branch={b}"));
+        let pr = self.pr.map(|n| format!("pr={n}"));
         for field in [
             Some(self.recipient.as_str()),
             Some(self.kind.as_str()),
@@ -239,6 +249,7 @@ impl Note {
         .chain(class.as_deref().map(Some))
         .chain(priority.as_deref().map(Some))
         .chain(branch.as_deref().map(Some))
+        .chain(pr.as_deref().map(Some))
         .chain(self.sendback_class.map(|c| Some(c.as_str())))
         {
             // Tagged and length-prefixed: no two envelopes encode alike.
