@@ -903,7 +903,8 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
         outcome.failure = failure;
         Step::Done(outcome)
     };
-    let tiered = repo.eq_ignore_ascii_case(tier::LANDING_REPO);
+    let tiered =
+        repo.eq_ignore_ascii_case(tier::LANDING_REPO) || pr.branch.starts_with("release-bump/");
     let prefix = if tiered {
         format!("{repo} #{}", pr.number)
     } else {
@@ -928,7 +929,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     }
     let main = need!(f.main, Need::Main).as_str();
     if head != asked {
-        if f.verdict_base.is_some() {
+        if f.verdict_base.is_some() || pr.branch.starts_with("release-bump/") {
             return done(Kind::Blocked, format!("{prefix} head moved BLOCKED"), false);
         }
         let parents = need!(f.parents, Need::Parents);
@@ -944,7 +945,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     }
     if tiered && pr.base == "main" && !pr.draft {
         let reason = match *need!(f.tier, Need::Tier) {
-            LandingTier::Labeled(_) => Ok(()),
+            LandingTier::Labeled(_) | LandingTier::RecordedBump => Ok(()),
             LandingTier::Missing(minimum) => {
                 Err(format!("missing tier label (minimum tier-{minimum})"))
             }
@@ -963,7 +964,8 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             return done(Kind::Blocked, format!("{prefix} {why} BLOCKED"), false);
         }
     }
-    let needs_receipt = rules.receipt && !opts.tool_made;
+    let needs_receipt =
+        rules.receipt && !opts.tool_made && f.tier != Some(LandingTier::RecordedBump);
     let hosted_advisory = rules.hosted_advisory_after_builds();
     let threads = need!(f.threads, Need::Unresolved);
     let unresolved = threads.other + threads.bot_at(head);
