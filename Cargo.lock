@@ -1492,6 +1492,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml 0.8.23",
+ "toml_edit",
  "tracing",
 ]
 
@@ -1620,6 +1621,7 @@ dependencies = [
  "hgl-ai-bus",
  "hgl-ai-config",
  "hgl-ai-proto",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",

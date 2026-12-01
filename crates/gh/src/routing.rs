@@ -1139,9 +1139,9 @@ pub(crate) async fn round_with<G: Gh>(
     infos: &[PrInfo],
     judgement: &impl Judgement,
 ) -> Result<()> {
-    if settings.coord_seat == settings.controller || settings.coord_seat.is_reserved() {
-        return Ok(());
-    }
+    // Without a separate coordinator seat (manual routing: the controller's own seat or a
+    // reserved address) the round only records authorship; it routes nothing.
+    let manual = settings.coord_seat == settings.controller || settings.coord_seat.is_reserved();
     let lease = match LandLock::acquire_named(
         bus,
         LOCK,
@@ -1154,7 +1154,22 @@ pub(crate) async fn round_with<G: Gh>(
         Err(Error::Locked(_)) => return Ok(()),
         Err(e) => return Err(e),
     };
-    let result = run(gh, settings, bus, infos, &lease, judgement).await;
+    let result = async {
+        lease.confirm("recording PR authorship").await?;
+        let trees = bus.trees().await?;
+        crate::authors::record_round(bus, infos, &trees).await?;
+        record_controller_readys(bus, settings).await?;
+        if manual {
+            Ok(())
+        } else {
+            run(gh, settings, bus, infos, &lease, judgement).await
+        }
+    }
+    .await;
+    if manual {
+        lease.release().await;
+        return result;
+    }
     let result = if result.as_ref().is_err_and(stop_round) {
         result
     } else {
@@ -1165,6 +1180,24 @@ pub(crate) async fn round_with<G: Gh>(
     };
     lease.release().await;
     result
+}
+
+async fn record_controller_readys(bus: &Bus, settings: &Settings) -> Result<()> {
+    let mut from = 1;
+    loop {
+        let (notes, last) = bus
+            .read_page(std::slice::from_ref(&settings.controller), from, 256)
+            .await?;
+        for item in notes {
+            if item.note.kind == Kind::Ready {
+                crate::authors::record_ready(bus, &item.note).await?;
+            }
+        }
+        match last {
+            Some(seq) => from = seq + 1,
+            None => return Ok(()),
+        }
+    }
 }
 
 fn stop_round(error: &Error) -> bool {
@@ -1287,6 +1320,12 @@ async fn run<G: Gh>(
         Some(Facts::load(bus, settings, infos).await?)
     };
     for item in notes {
+        lease.confirm("recording Ready authorship").await?;
+        crate::authors::record_ready(bus, &item.note).await?;
+        #[cfg(test)]
+        if bus.state_get("test.fault.ready-authors").await?.is_some() {
+            return Err(invalid("stopped after recording Ready authorship"));
+        }
         let action = if !item.note.sender.is_reserved()
             && let Err(error) = state::check_receipt_format(&settings.owner, &item.note)
         {
@@ -2389,6 +2428,8 @@ mod tests {
                 .collect(),
             memcap_gb: 64,
             work_root_free_gb: 200,
+            min_free_gb: None,
+            free_measured: false,
             bridge: None,
             accounts_capable: false,
             updated_at: utc_now_stamp(),

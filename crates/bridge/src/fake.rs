@@ -46,6 +46,7 @@ struct Inner {
     deleted_hosts: Mutex<Vec<String>>,
     trees: Mutex<BTreeMap<String, TreeRecord>>,
     tree_put_down: AtomicBool,
+    state_down: AtomicBool,
     /// While set, each `tree_merge` waits for a permit ([`FakeBus::hold_tree_merges`]).
     merge_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// `tree_merge` calls waiting at the gate.
@@ -212,6 +213,11 @@ impl FakeBus {
         self.0.tree_put_down.store(down, Ordering::SeqCst);
     }
 
+    /// Every `state_get` fails while `down`.
+    pub fn set_state_down(&self, down: bool) {
+        self.0.state_down.store(down, Ordering::SeqCst);
+    }
+
     pub fn trees(&self) -> BTreeMap<String, TreeRecord> {
         g(&self.0.trees).clone()
     }
@@ -349,6 +355,16 @@ impl Registry for FakeBus {
         g(&self.0.trees).remove(key);
         Ok(())
     }
+    async fn tree_del_of(&self, rec: &TreeRecord) -> Result<()> {
+        let mut trees = g(&self.0.trees);
+        if trees
+            .get(&rec.key())
+            .is_some_and(|h| (&h.created_at, h.seq) == (&rec.created_at, rec.seq))
+        {
+            trees.remove(&rec.key());
+        }
+        Ok(())
+    }
     async fn trees(&self) -> Result<Vec<TreeRecord>> {
         Ok(g(&self.0.trees).values().cloned().collect())
     }
@@ -394,6 +410,9 @@ impl BusApi for FakeBus {
         Ok(())
     }
     async fn state_get(&self, key: &str) -> Result<Option<String>> {
+        if self.0.state_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
         Ok(g(&self.0.state).get(key).cloned())
     }
     async fn precheck_rules_get(&self) -> Result<Option<(String, u64)>> {
@@ -658,10 +677,14 @@ impl DeliveryApi for FakeDelivery {
 }
 
 /// A disk with a settable amount of free space.
+/// Free space as set; `u64::MAX` is a failed reading.
 pub struct FixedDisk(pub AtomicU64);
 
 impl DiskProbe for FixedDisk {
     fn free_bytes(&self, _: &Path) -> std::io::Result<u64> {
-        Ok(self.0.load(Ordering::SeqCst))
+        match self.0.load(Ordering::SeqCst) {
+            u64::MAX => Err(std::io::Error::other("no reading")),
+            b => Ok(b),
+        }
     }
 }

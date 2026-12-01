@@ -229,39 +229,66 @@ fn month_of(s: &str) -> Option<i8> {
 // ---- agy ----------------------------------------------------------------------------
 
 /// `agy -p "/usage"`: `<bucket>\t<window> Limit Remaining\t<pct>%\t<reset RFC 3339>`.
-/// A reset at the epoch is a window not started.
+/// A reset at the epoch is a window not started. A disabled window is unavailable until
+/// the same pool's weekly reset.
 pub fn agy_usage(text: &str) -> Parsed {
     let mut p = Parsed::default();
+    let mut disabled = Vec::new();
     for raw in text.lines() {
         let line = raw.trim_end();
         if line.trim().is_empty() {
             continue;
         }
         let f: Vec<&str> = line.split('\t').map(str::trim).collect();
-        let parsed = (f.len() == 4)
-            .then(|| {
-                let window = f[1].strip_suffix(" Limit Remaining")?;
-                let remaining = pct(f[2])?;
-                let reset = DateTime::parse_from_rfc3339(f[3]).ok()?.with_timezone(&Utc);
+        let parsed = match f.as_slice() {
+            [scope, limit, "disabled"] => agy_window(limit).map(|window| {
+                disabled.push(p.buckets.len());
+                UsageBucket {
+                    scope: agy_scope(scope),
+                    window,
+                    used_pct: 100.0,
+                    resets_at: None,
+                }
+            }),
+            [scope, limit, remaining, reset] => (|| {
+                let window = agy_window(limit)?;
+                let remaining = pct(remaining)?;
+                let reset = DateTime::parse_from_rfc3339(reset)
+                    .ok()?
+                    .with_timezone(&Utc);
                 Some(UsageBucket {
-                    scope: agy_scope(f[0]),
-                    window: match window {
-                        "Five Hour" => "5h".to_string(),
-                        "Weekly" => "week".to_string(),
-                        w => w.to_lowercase().replace(' ', "-"),
-                    },
+                    scope: agy_scope(scope),
+                    window,
                     used_pct: 100.0 - remaining,
                     resets_at: (reset.timestamp() > 0).then(|| utc_stamp(reset)),
                 })
-            })
-            .flatten();
+            })(),
+            _ => None,
+        };
         match parsed {
             Some(b) => p.buckets.push(b),
             None => p.keep(line),
         }
     }
+    for i in disabled {
+        let scope = p.buckets[i].scope.clone();
+        p.buckets[i].resets_at = p
+            .buckets
+            .iter()
+            .find(|b| b.scope == scope && b.window == "week")
+            .and_then(|b| b.resets_at.clone());
+    }
     p.keep_all_if_empty(text);
     p
+}
+
+fn agy_window(s: &str) -> Option<String> {
+    let window = s.strip_suffix(" Limit Remaining")?;
+    Some(match window {
+        "Five Hour" => "5h".to_string(),
+        "Weekly" => "week".to_string(),
+        w => w.to_lowercase().replace(' ', "-"),
+    })
 }
 
 fn agy_scope(s: &str) -> String {
@@ -524,7 +551,7 @@ mod tests {
                 b("gemini", "week", 19.0, Some("20261203T135517Z")),
                 b("gemini", "5h", 10.0, Some("20261127T195517Z")),
                 b("claude+gpt", "week", 10.0, Some("20261204T101428Z")),
-                b("claude+gpt", "5h", 0.0, None),
+                b("claude+gpt", "5h", 100.0, Some("20261204T101428Z")),
             ]
         );
         assert!(p.unparsed.is_empty());
@@ -532,6 +559,7 @@ mod tests {
         assert!(p.buckets.is_empty());
         assert_eq!(p.unparsed.len(), 2);
         assert_eq!(agy_scope("Other Models"), "other");
+        assert_eq!(agy_scope("Kimi Models"), "kimi");
     }
 
     #[test]

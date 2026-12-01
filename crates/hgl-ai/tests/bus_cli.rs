@@ -163,9 +163,15 @@ impl Hub {
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    fn start_landing_helper(&self, head: &str, main: &str, operation: &serde_json::Value) -> Child {
+    fn start_landing_helper(
+        &self,
+        repo: &str,
+        head: &str,
+        main: &str,
+        operation: &serde_json::Value,
+    ) -> Child {
         let mut child = self
-            .cmd(&["gh", "approve-and-merge", "hgl-ai", "7", head, main])
+            .cmd(&["gh", "approve-and-merge", repo, "7", head, main])
             .env("PATH", &self.dir.0)
             .env_remove("RUST_MIN_STACK")
             .stdout(Stdio::piped())
@@ -435,6 +441,8 @@ fn bridged_seats_refuse_interactive_waits() {
             }],
             memcap_gb: 64,
             work_root_free_gb: 812,
+            min_free_gb: None,
+            free_measured: false,
             updated_at: "20261127T083000Z".into(),
             bridge: None,
             accounts_capable: false,
@@ -942,6 +950,8 @@ fn high_priority_is_restricted_to_controller_and_triage_assignments() {
             }],
             memcap_gb: 64,
             work_root_free_gb: 100,
+            min_free_gb: None,
+            free_measured: false,
             updated_at: hgl_ai_proto::utc_now_stamp(),
         })
         .await
@@ -1235,8 +1245,8 @@ async fn nats_for(hub: &Hub, credential: &str) -> async_nats::jetstream::Context
     )
 }
 
-fn landing_operation(head: &str, timeout: u64, once: bool) -> serde_json::Value {
-    let gate = serde_json::json!({"repo":"hgl-ai","pr":7,"head":head,"triaged":false,
+fn landing_operation(repo: &str, head: &str, timeout: u64, once: bool) -> serde_json::Value {
+    let gate = serde_json::json!({"repo":repo,"pr":7,"head":head,"triaged":false,
             "hygiene_read":false,"no_update":false,"dry_run":false,"seats":[],"no_comment":true});
     if once {
         serde_json::json!({"Once":gate})
@@ -1252,9 +1262,10 @@ async fn terminated_landing_helper_releases_its_lease_before_exit() {
         return;
     };
     ok(&hub.run(&["init"]));
+    let repo = "hgl_spec";
     let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
-    cfg.github.repos = vec!["hgl-ai".into()];
-    cfg.github.gate.entry("hgl-ai".into()).or_default().train = true;
+    cfg.github.repos = vec![repo.into()];
+    cfg.github.gate.entry(repo.into()).or_default().train = true;
     cfg.save(&hub.config).unwrap();
     // A slow GitHub read gives the helper work in flight under the lock. The stub
     // also exits if a hard kill reparents it.
@@ -1266,18 +1277,30 @@ while kill -0 "$parent" 2>/dev/null; do /bin/sleep 0.1; done
 "#,
     );
     let bus = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
-    let key = "lock.land.hgl-ai";
+    let key = "lock.land.hgl_spec";
 
     let head = "1".repeat(40);
     let main = "2".repeat(40);
+    for args in [
+        vec!["gh", "approve-and-merge", "hgl-ai", "7", &head, &main],
+        vec!["gh", "release-stale-local", "hgl-ai"],
+    ] {
+        let denied = hub.run(&args);
+        assert!(!denied.status.success());
+        assert!(err(&denied).contains("invalid landing helper target"));
+    }
+    let recovery = hub.run(&["gh", "release-stale-local", repo, "--dry-run"]);
+    assert!(ok(&recovery).contains("lock.land.hgl_spec: already free"));
+
     let train = serde_json::json!({"cars":[{"pr":7,"own":head,"head":head,"ready_at":"20261129T000000Z"}],"left":[]});
     let revision = bus
-        .state_put("train.hgl-ai", &train.to_string())
+        .state_put("train.hgl_spec", &train.to_string())
         .await
         .unwrap();
-    let front = serde_json::json!({"TrainFront":{"repo":"hgl-ai","pr":7,"head":head,"main":main,"revision":revision}});
-    let land = |timeout| landing_operation(&head, timeout, false);
-    let helper = |operation: &serde_json::Value| hub.start_landing_helper(&head, &main, operation);
+    let front = serde_json::json!({"TrainFront":{"repo":repo,"pr":7,"head":head,"main":main,"revision":revision}});
+    let land = |timeout| landing_operation(repo, &head, timeout, false);
+    let helper =
+        |operation: &serde_json::Value| hub.start_landing_helper(repo, &head, &main, operation);
     bus.state_put("hold", "test hold").await.unwrap();
     for (op, report) in [
         (land(120), "hold active (test hold) HOLD"),
@@ -1299,7 +1322,7 @@ while kill -0 "$parent" 2>/dev/null; do /bin/sleep 0.1; done
         assert!(bus.lock_get(key).await.unwrap().is_none());
     }
     bus.state_del("hold").await.unwrap();
-    let recovery = ["gh", "release-stale-land", "hgl-ai"];
+    let recovery = ["gh", "release-stale-land", repo];
     for (op, sig) in [
         (land(120), Some(libc::SIGTERM)),
         (land(120), Some(libc::SIGKILL)),
@@ -1329,7 +1352,7 @@ while kill -0 "$parent" 2>/dev/null; do /bin/sleep 0.1; done
         if sig == Some(libc::SIGKILL) {
             let snapshot = bus.lock_snapshot(key).await.unwrap().unwrap();
             assert!(
-                ok(&hub.run(&["gh", "release-stale-land", "HGL-AI", "--dry-run"]))
+                ok(&hub.run(&["gh", "release-stale-land", "HGL_SPEC", "--dry-run"]))
                     .contains("would release")
             );
             assert!(ok(&hub.run(&recovery)).contains("released"));
@@ -1484,6 +1507,9 @@ async fn landing_commands_reach_the_gate_on_the_default_stack() {
         return;
     };
     ok(&hub.run(&["init"]));
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.github.repos.push("hgl-ai".into());
+    cfg.save(&hub.config).unwrap();
     let mut pr: serde_json::Value =
         serde_json::from_str(include_str!("../../gh/tests/fixtures/pr-open.json")).unwrap();
     let head = pr["head"]["sha"].as_str().unwrap().to_owned();
@@ -1523,9 +1549,10 @@ esac
                 .unwrap(),
             _ => hub
                 .start_landing_helper(
+                    "hgl-ai",
                     &head,
                     &main,
-                    &landing_operation(&head, 10, command == "Once"),
+                    &landing_operation("hgl-ai", &head, 10, command == "Once"),
                 )
                 .wait_with_output()
                 .unwrap(),

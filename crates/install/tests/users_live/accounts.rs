@@ -50,6 +50,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             "rule.>" => ("rule.seed", "other"),
                             "log.>" => ("log.seed", "other"),
                             "decisions.log" => ("decisions.log", "seed.a"),
+                            "authors.>" => ("authors.seed", "seed.a"),
                             _ => ("links.a.b", "d.a.b.c"),
                         };
                         let value = if keys == "decisions.log" {
@@ -58,6 +59,9 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             "seed"
                         };
                         assert_eq!(get(key).await.as_deref(), Some(value), "{what}");
+                        if keys == "authors.>" {
+                            continue;
+                        }
                         if bucket != hgl_ai_proto::KV_PRECHECK || role == Role::PrecheckRules {
                             assert_eq!(get(private).await, None, "{what}");
                         }
@@ -787,6 +791,8 @@ async fn doctor_boundary_fails_on_one_account_and_passes_on_accounts() {
             seats: Vec::new(),
             memcap_gb: 1,
             work_root_free_gb: 1,
+            min_free_gb: None,
+            free_measured: false,
             updated_at: hgl_ai_proto::utc_now_stamp(),
             bridge: None,
             accounts_capable,

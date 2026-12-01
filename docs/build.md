@@ -210,6 +210,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     verdict the gate reads. Build ids order nothing; they only need to be unique.
   - A recipe update needs new verdicts: the gate reads the current revision's key, so a
     pass under an older recipe no longer counts.
+  - The same tree keeps its verdict (hgl-ai#600). With the exact key empty, the gate,
+    `build gate` and PC-2 merge the head onto the base they act on (`git merge-tree`
+    on the exact commits). They take this pull request's `pass` for that verdict name
+    under the current recipe whose `tree=` matches, before asking a build. The value
+    must sit in its own key; a `fail` of that tree refuses reuse. A car built on its
+    proposed main so survives the landings ahead of it; a changed tree builds again.
   - Gate clients share a dispatch intent in `HGL_STATE/gate.build.<digest>` for the
     repository, head, main, current recipe revision and platform. Concurrent requests
     attach to one build ID. Recovery resumes an interrupted dispatch with that ID.

@@ -43,6 +43,24 @@ struct H {
     /// The issues whose title was asked for, in order.
     asked: Arc<std::sync::Mutex<Vec<u64>>>,
     title: Arc<dyn crate::IssueTitle + Send + Sync>,
+    /// Pull requests as GitHub would answer; one not here is unknown.
+    prs: Arc<FakePulls>,
+}
+
+/// GitHub's pull requests for a test: by number, and by the commits they contain.
+#[derive(Default)]
+struct FakePulls {
+    by_number: std::sync::Mutex<HashMap<u64, hgl_ai_tree::clean::PrState>>,
+    by_sha: std::sync::Mutex<HashMap<String, Vec<hgl_ai_tree::clean::Pull>>>,
+}
+
+impl hgl_ai_tree::clean::GitHubPulls for FakePulls {
+    fn pulls_with(&self, _: &str, sha: &str) -> Option<Vec<hgl_ai_tree::clean::Pull>> {
+        self.by_sha.lock().unwrap().get(sha).cloned()
+    }
+    fn pr_state(&self, _: &str, pr: u64) -> Option<hgl_ai_tree::clean::PrState> {
+        self.by_number.lock().unwrap().get(&pr).cloned()
+    }
 }
 
 struct Call {
@@ -193,6 +211,7 @@ fn harness() -> H {
         titles,
         asked,
         title,
+        prs: Arc::default(),
     };
     for rt in ["claude", "codex", "agy"] {
         h.script(rt, "echo no fake set >&2; exit 9");
@@ -345,6 +364,7 @@ esac"#,
         );
         let deps = Deps {
             closed: Arc::new(|_: &str, _: u64, _: bool| None),
+            pr: self.prs.clone(),
             title: self.title.clone(),
             disk: self.disk.clone(),
         };
@@ -516,6 +536,7 @@ async fn hanging_refreshes_stop_every_seat_before_its_lease_can_expire(n: usize)
 mod reuse;
 
 mod class;
+mod clean;
 mod disk;
 mod ends;
 mod failover;

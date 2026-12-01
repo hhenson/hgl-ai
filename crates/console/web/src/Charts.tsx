@@ -16,31 +16,33 @@ export function UsageMeters({ store }: { store: Store }) {
   useSyncExternalStore(store.onMeta, store.getMeta, store.getMeta);
   const all = store.rows("usage").filter((r) => r.used_pct != null);
   // IDs are internal record keys plus scope/window. A shared account has one record.
+  const pool = (r: (typeof all)[number]) => `${String(r.id).split("/")[0]}/${String(r.scope)}`;
   const longest = new Map<string, number>();
   for (const r of all) {
-    const account = String(r.id).split("/")[0];
     const minutes = windowMinutes(String(r.window));
-    if (minutes !== null) longest.set(account, Math.max(longest.get(account) ?? 0, minutes));
+    if (minutes !== null) longest.set(pool(r), Math.max(longest.get(pool(r)) ?? 0, minutes));
   }
   const rows = all.filter((r) => {
     const minutes = windowMinutes(String(r.window));
-    const max = longest.get(String(r.id).split("/")[0]);
+    const max = longest.get(pool(r));
     return max === undefined || minutes === max;
   });
   if (!rows.length) return <p className="meta mt-3">No usage record.</p>;
   return (
     <>
       <p className="caption">
-        Overall utilisation: percent used of the longest known window for each subscription; unknown windows are shown when no duration is known. The tick marks where the window's burn rate so far puts it at the reset.
+        Overall utilisation: percent used of the longest known window for each subscription pool; unknown windows are shown when no duration is known. The tick marks where the window's burn rate so far puts it at the reset.
       </p>
       <ul className="meters">
         {rows.map((r) => {
           const used = Number(r.used_pct);
-          const sev = (r.severity ?? "none") as Severity;
+          const activeLimit = all.find((l) => l.id !== r.id && pool(l) === pool(r) && l.limit_status === "Limit reached");
+          const activeResets = activeLimit ? stampMs(String(activeLimit.resets ?? "")) : null;
+          const sev = activeLimit ? "crit" : (r.severity ?? "none") as Severity;
           const projected = r.projected == null ? null : Math.min(100, Number(r.projected));
           const resets = stampMs(String(r.resets ?? ""));
           // A reading from before the window reset: what it said, not what is used now.
-          const reset = sev === "reset";
+          const reset = r.severity === "reset";
           const usedText = reset ? `${used}% at the last reading` : `${used}% used`;
           return (
             <li key={r.id} className={`meter sev-${sev}`}>
@@ -63,7 +65,14 @@ export function UsageMeters({ store }: { store: Store }) {
                 {resets !== null ? <> · {reset ? "reset" : "resets"} <Stamp at={resets} /></> : null}
                 {" · "}
                 <span className={`status sev-${sev}`}>
-                  <span aria-hidden="true">{ICON[sev]}</span> {String(r.limit_status ?? WORD[sev])}
+                  <span aria-hidden="true">{ICON[sev]}</span>{" "}
+                  {activeLimit ? (
+                    <>
+                      {`Limit reached (${String(activeLimit.window)} window`}
+                      {activeResets !== null && activeResets !== resets ? <>; resets <Stamp at={activeResets} /></> : null}
+                      )
+                    </>
+                  ) : String(r.limit_status ?? WORD[sev])}
                 </span>
                 {r.limit_status === "Limit reached" && r.risk === "limit reached" ? null : <>{": "}{String(r.risk ?? "")}</>}
               </p>

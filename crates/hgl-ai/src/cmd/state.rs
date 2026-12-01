@@ -286,6 +286,8 @@ mod tests {
             }],
             memcap_gb: 64,
             work_root_free_gb: 812,
+            min_free_gb: None,
+            free_measured: false,
             updated_at: "20261127T083000Z".into(),
             bridge: None,
             accounts_capable: false,
