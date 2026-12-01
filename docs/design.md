@@ -146,9 +146,6 @@ min_free_gb = 200                      # decimal GB free under work_root; no new
 stale_after = "3d"
 turn_timeout = "2h"
 failover_cooldown = "1h"               # back to the primary binding after a failover
-reclaim = "dry-run"                    # daily reclaim pass (PROTO-15): dry-run, on or off
-reclaim_idle = "7d"                    # an open task with no note and no open PR this long is reclaimed
-target_budget_gb = 50                  # decimal GB a quiet task tree's build dir may use
 
 [github]
 owner = "hhenson"

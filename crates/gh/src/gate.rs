@@ -2263,6 +2263,23 @@ async fn merge_step<G: Gh>(
     {
         p.hosted_advisory = advisory.map(str::to_owned);
     }
+    // The task, in the intent before the merge (hgl-ai#538, PROTO-25 rule 4): the
+    // coordinator leaves a task with a landing in flight to this landing, and the landed
+    // notes after the merge name the same task.
+    if let Change::Write(p) = &mut begun.change
+        && p.task.is_none()
+    {
+        p.task = match (opts.closes, bus) {
+            (Some(t), _) => Some(t),
+            (None, Some(b)) => Some(crate::state::pr_task(
+                &b.trees().await?,
+                repo,
+                &pr.branch,
+                number,
+            )),
+            (None, None) => None,
+        };
+    }
     let mut rec = match &begun.change {
         Change::Write(p) => Some(p.as_ref().clone()),
         _ => record,

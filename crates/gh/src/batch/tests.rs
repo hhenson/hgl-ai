@@ -322,6 +322,7 @@ async fn register(bus: &Bus, repo: &Repo) {
             class_seq: None,
             seq: None,
             handoff_seq: None,
+            generation: None,
         })
         .await
         .unwrap();
@@ -331,8 +332,6 @@ async fn register(bus: &Bus, repo: &Repo) {
         bridge: None,
         memcap_gb: 1,
         work_root_free_gb: 1,
-        min_free_gb: None,
-        free_measured: false,
         updated_at: hgl_ai_proto::utc_now_stamp(),
         accounts_capable: true,
         seats: vec![SeatRecord {

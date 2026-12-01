@@ -150,6 +150,7 @@ mod tests {
             note,
             ready_at: ready_at.map(String::from),
             ready_cleared: None,
+            ready_task: None,
             url: format!("https://github.com/o/{repo}/pull/{number}"),
             review_url: None,
         }

@@ -255,3 +255,78 @@ async fn a_late_end_hands_back_the_newer_notes_of_the_turn_it_stops() {
     );
     stop(tx, j).await;
 }
+
+/// hgl-ai#538 (PROTO-25 rule 5, review 6123144403): an end naming a generation removes a
+/// tree of that generation only. Replayed after the task was reassigned (after the hub's
+/// duplicate window), it is acked and touches nothing: the new tree stays, and the new
+/// generation's notes are not moot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_of_an_older_generation_leaves_a_reassigned_task_alone() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let dir = h.work().join("w1/demo-70");
+    let generation = |dir: &std::path::Path| hgl_ai_tree::read_task(dir).unwrap().generation;
+    let first = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 70, "[claude] Assign: demo#70 Seventy"),
+    );
+    eventually("first assign acked", || h.bus.events(first) == [Ev::Ack]).await;
+    assert_eq!(
+        generation(&dir),
+        Some(first),
+        "the assign's sequence is the generation"
+    );
+    let mut end = note(
+        Kind::Closed,
+        "all",
+        70,
+        "[coord] Closed: demo#70 (generation 1)",
+    );
+    end.generation = Some(first);
+    let e = h.bus.push("w1", end.clone());
+    eventually("the end acked", || h.bus.events(e) == [Ev::Ack]).await;
+    assert!(!dir.exists(), "its generation's tree removed");
+    assert_eq!(h.bus.ended("w1", "demo", 70), Some(e));
+    // Reassigned: a new generation.
+    let second = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 70, "[claude] Assign: demo#70 again"),
+    );
+    eventually("the reassignment runs", || {
+        h.bus.events(second) == [Ev::Ack]
+    })
+    .await;
+    assert_eq!(generation(&dir), Some(second));
+    // The old end published again, later in the stream.
+    let replay = h.bus.push("w1", end);
+    eventually("the replay acked", || h.bus.events(replay) == [Ev::Ack]).await;
+    assert!(dir.join("src").exists(), "the new generation's tree stays");
+    assert_eq!(
+        h.bus.ended("w1", "demo", 70),
+        Some(e),
+        "no end recorded for it"
+    );
+    // A note of the new generation sent before the replay still runs.
+    let calls = h.calls("codex").len();
+    let answer = h
+        .bus
+        .push("w1", note(Kind::Answer, "w1", 70, "[claude] Answer: go on"));
+    eventually("the new generation's note runs", || {
+        h.bus.events(answer) == [Ev::Ack]
+    })
+    .await;
+    assert_eq!(h.calls("codex").len(), calls + 1);
+    // An end of the current generation removes it.
+    let mut current = note(
+        Kind::Landed,
+        "all",
+        70,
+        "[coord] Landed: demo#70 (generation 2)",
+    );
+    current.generation = Some(second);
+    let c = h.bus.push("w1", current);
+    eventually("the current end acked", || h.bus.events(c) == [Ev::Ack]).await;
+    assert!(!dir.exists());
+    stop(tx, j).await;
+}

@@ -64,6 +64,11 @@ pub struct Note {
     pub class: Option<TaskClass>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sendback_class: Option<SendbackClass>,
+    /// `landed` and `closed`: the task generation they end, the stream sequence of its
+    /// `assign` (PROTO-25, hgl-ai#538). A bridge removes a tree only of that generation; a
+    /// note without one ends the task as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
     pub body: String,
 }
 
@@ -113,6 +118,7 @@ impl Note {
             by: None,
             class: None,
             sendback_class: None,
+            generation: None,
             body,
         }
     }
@@ -224,6 +230,7 @@ impl Note {
         let priority =
             (self.priority != NotePriority::Normal).then(|| format!("priority={}", self.priority));
         let branch = self.branch.as_ref().map(|b| format!("branch={b}"));
+        let generation = self.generation.map(|g| format!("generation={g}"));
         for field in [
             Some(self.recipient.as_str()),
             Some(self.kind.as_str()),
@@ -240,6 +247,8 @@ impl Note {
         .chain(priority.as_deref().map(Some))
         .chain(branch.as_deref().map(Some))
         .chain(self.sendback_class.map(|c| Some(c.as_str())))
+        // Only when set, so notes without one keep the ids they always had.
+        .chain(generation.as_deref().map(Some))
         {
             // Tagged and length-prefixed: no two envelopes encode alike.
             match field {

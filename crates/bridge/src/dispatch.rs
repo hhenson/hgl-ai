@@ -137,6 +137,18 @@ impl<B: BusApi> Bridge<B> {
         self.bus.ended_get(seat.name(), task).await
     }
 
+    /// The generation recorded in the seat's tree of `task` (PROTO-25): `None` when there is
+    /// no such tree, `Some(None)` when its `task.json` records none (or cannot be read).
+    fn tree_generation(&self, seat: &SeatRt, task: &TaskKey, review: bool) -> Option<Option<u64>> {
+        let dir = self
+            .trees
+            .layout()
+            .task_dir(seat.name(), task, review)
+            .ok()
+            .filter(|p| p.exists())?;
+        Some(hgl_ai_tree::read_task(&dir).ok().and_then(|f| f.generation))
+    }
+
     /// `landed` / `closed` (PROTO-14): stop the task's turn, drop its queued notes, remove
     /// the seat's trees of it, record the end on the hub, send a cleanup receipt; no agent
     /// turn. The note is acked once the end is recorded, else held and done again later. A
@@ -161,13 +173,51 @@ impl<B: BusApi> Bridge<B> {
             return;
         };
         let end = d.seq();
+        // An end naming a generation (PROTO-25) is that generation's only: a tree of another
+        // generation, or a reassignment on its way to this seat (an `assign` after it,
+        // queued or running), is newer work it never touches; it is acked and dropped, and
+        // records no end, so that work's notes stay live.
+        let only = note.generation;
+        if let Some(g) = only {
+            let trees: Vec<Option<u64>> = [false, true]
+                .into_iter()
+                .filter_map(|review| self.tree_generation(seat, &task, review))
+                .collect();
+            let mut queued: Vec<(u64, Kind, Option<TaskKey>)> = st
+                .pending
+                .iter()
+                .map(|p| (p.seq(), p.note().kind, p.note().task()))
+                .collect();
+            if let Some(r) = st.running.as_ref() {
+                queued.extend(
+                    lock(&r.deliveries)
+                        .iter()
+                        .map(|x| (x.seq(), x.note().kind, x.note().task())),
+                );
+            }
+            let newer_assign = queued
+                .iter()
+                .any(|(s, k, t)| *k == Kind::Assign && t.as_ref() == Some(&task) && *s > g);
+            if !trees.contains(&Some(g)) && (!trees.is_empty() || newer_assign) {
+                tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = end, %task, generation = g, ?trees, newer_assign, "an end of another generation; acked, nothing touched");
+                let _ = d.ack().await;
+                lock(&seat.failures).clear(end);
+                return;
+            }
+        }
         let ends = |start: Option<u64>| start.is_none_or(|s| s < end);
         let mut stopped = false;
         let mut kept = None;
         if let Some(r) = st.running.as_mut()
             && r.target.task() == Some(&task)
         {
-            if ends(r.start) {
+            let other_generation = only.is_some_and(|g| match &r.target {
+                Target::Tree { review, .. } => {
+                    self.tree_generation(seat, &task, *review) != Some(Some(g))
+                }
+                _ => false,
+            });
+            if ends(r.start) && !other_generation {
                 let _ = r.stop.send(Stop::Now);
                 let out = (&mut r.handle).await;
                 let r = st.running.take().expect("checked");
@@ -199,6 +249,14 @@ impl<B: BusApi> Bridge<B> {
             };
             if kept.as_ref() == Some(&target) {
                 tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = end, %target, "the running turn is of a restart after this end; left alone");
+                continue;
+            }
+            if let Some(g) = only
+                && self
+                    .tree_generation(seat, &task, review)
+                    .is_some_and(|recorded| recorded != Some(g))
+            {
+                tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = end, %target, generation = g, "a tree of another generation; left alone");
                 continue;
             }
             if let Some(dir) = self

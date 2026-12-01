@@ -197,40 +197,10 @@ pub struct Limits {
     /// its primary again (PROTO-17).
     #[serde(default = "default_failover_cooldown")]
     pub failover_cooldown: String,
-    /// The daily reclaim pass (hgl-ai#538): `dry-run` lists what it would remove, `on`
-    /// removes it, `off` skips it.
-    #[serde(default)]
-    pub reclaim: Reclaim,
-    /// A task whose implementor tree saw no note this long, with no open pull request, is
-    /// reclaimed (the coordinator sends its `closed` note).
-    #[serde(default = "default_reclaim_idle")]
-    pub reclaim_idle: String,
-    /// Decimal GB a quiet task tree's `build` directory (`CARGO_TARGET_DIR` and recipe
-    /// outputs) may use before the reclaim pass removes it.
-    #[serde(default = "default_target_budget_gb")]
-    pub target_budget_gb: u64,
 }
 
 pub fn default_failover_cooldown() -> String {
     "1h".into()
-}
-
-pub fn default_reclaim_idle() -> String {
-    "7d".into()
-}
-
-pub fn default_target_budget_gb() -> u64 {
-    50
-}
-
-/// `[limits] reclaim`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Reclaim {
-    #[default]
-    DryRun,
-    On,
-    Off,
 }
 
 impl Default for Limits {
@@ -241,9 +211,6 @@ impl Default for Limits {
             stale_after: "3d".into(),
             turn_timeout: "2h".into(),
             failover_cooldown: default_failover_cooldown(),
-            reclaim: Reclaim::default(),
-            reclaim_idle: default_reclaim_idle(),
-            target_budget_gb: default_target_budget_gb(),
         }
     }
 }
@@ -911,7 +878,6 @@ impl Config {
             &self.limits.stale_after,
             &self.limits.turn_timeout,
             &self.limits.failover_cooldown,
-            &self.limits.reclaim_idle,
             &self.precheck.bot_wait,
             &self.github.coord_interval,
             &self.github.release.timeout,
@@ -1032,9 +998,6 @@ impl Config {
     }
     pub fn turn_timeout(&self) -> Duration {
         parse_duration(&self.limits.turn_timeout).expect("validated")
-    }
-    pub fn reclaim_idle(&self) -> Duration {
-        parse_duration(&self.limits.reclaim_idle).expect("validated")
     }
     pub fn failover_cooldown(&self) -> Duration {
         parse_duration(&self.limits.failover_cooldown).expect("validated")

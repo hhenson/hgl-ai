@@ -101,8 +101,6 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         .collect(),
         memcap_gb: 64,
         work_root_free_gb: 200,
-        min_free_gb: None,
-        free_measured: false,
         updated_at: utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
@@ -126,6 +124,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         class_seq: None,
         seq: Some(handoff),
         handoff_seq: Some(handoff),
+        generation: None,
     };
     b.tree_put(&tree(&w1, 1)).await.unwrap();
 
@@ -605,8 +604,6 @@ async fn routing_replans_unsent_reviews_on_recovery() {
         }],
         memcap_gb: 64,
         work_root_free_gb: 200,
-        min_free_gb: None,
-        free_measured: false,
         updated_at: utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
@@ -630,6 +627,7 @@ async fn routing_replans_unsent_reviews_on_recovery() {
         class_seq: None,
         seq: Some(1),
         handoff_seq: Some(1),
+        generation: None,
     })
     .await
     .unwrap();

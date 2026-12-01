@@ -202,6 +202,9 @@ pub struct PrInfo {
     pub ready_at: Option<String>,
     /// `created_at` of the latest note comment that cleared Ready at this head.
     pub ready_cleared: Option<String>,
+    /// The issue its standing Ready names (`Ready: repo#issue at head`, by a note author):
+    /// the task this pull request at `head` is for (hgl-ai#538).
+    pub ready_task: Option<u64>,
     pub url: String,
     pub review_url: Option<String>,
 }
@@ -427,6 +430,11 @@ fn pr_info(
         note: note_state(&notes),
         ready_at: mark.at,
         ready_cleared: mark.cleared,
+        // The task the standing Ready names, in this repository only.
+        ready_task: mark
+            .task
+            .filter(|(r, _)| r.eq_ignore_ascii_case(repo))
+            .map(|(_, issue)| issue),
         url: p
             .get("url")
             .and_then(Value::as_str)

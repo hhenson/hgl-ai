@@ -1166,6 +1166,9 @@ async fn a_merge_still_pending_keeps_its_record() {
         .unwrap()
         .expect("the record is kept");
     assert_eq!((rec.head.as_str(), rec.merge()), (HEAD, None));
+    // hgl-ai#538 rule 4: the task is in the intent from before the merge, so the
+    // coordinator leaves it to this landing.
+    assert_eq!(rec.task, Some(980));
     // The lock is free again.
     LandLock::acquire(&b, "alpha", "other", Duration::ZERO)
         .await

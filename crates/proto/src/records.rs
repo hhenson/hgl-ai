@@ -135,13 +135,6 @@ pub struct HostRecord {
     pub seats: Vec<SeatRecord>,
     pub memcap_gb: u64,
     pub work_root_free_gb: u64,
-    /// The bridge's `[limits] min_free_gb`; older heartbeats lack it (hgl-ai#538).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_free_gb: Option<u64>,
-    /// `work_root_free_gb` is a reading: the bridge measured free space (a failed probe writes 0).
-    /// Older heartbeats lack it (hgl-ai#538).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub free_measured: bool,
     pub updated_at: String,
     /// This bridge's client supports role accounts. Older heartbeats lack the field.
     #[serde(default)]
@@ -192,6 +185,11 @@ pub struct TreeRecord {
     /// seat, which verdicts go to (PROTO-21). A reused tree takes the later handoff.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_seq: Option<u64>,
+    /// The task generation (hgl-ai#538, PROTO-25): the stream sequence of the newest `assign`
+    /// (a review tree: `review`) a turn in this tree ran. An ending note naming another
+    /// generation leaves the tree alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
 }
 
 impl TreeRecord {

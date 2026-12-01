@@ -40,8 +40,6 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
             .collect(),
         memcap_gb: 64,
         work_root_free_gb: 200,
-        min_free_gb: None,
-        free_measured: false,
         bridge: None,
         accounts_capable: false,
         updated_at: utc_now_stamp(),
@@ -65,6 +63,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
             class_seq: None,
             seq: Some(1),
             handoff_seq: Some(1),
+            generation: None,
         })
         .await
         .unwrap();

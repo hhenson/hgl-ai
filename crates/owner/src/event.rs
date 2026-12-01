@@ -100,25 +100,6 @@ impl Status {
     }
 }
 
-/// The level a coordinator disk report names (hgl-ai#538), beside the status fields as
-/// `disk_alert`. The console sends `low` and `critical` to its notification channels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiskAlert {
-    Clear,
-    Low,
-    Critical,
-}
-
-/// The disk alert of a status report's payload, if it is one.
-pub fn disk_alert(payload: &[u8]) -> Option<DiskAlert> {
-    #[derive(Deserialize)]
-    struct Marked {
-        disk_alert: Option<DiskAlert>,
-    }
-    serde_json::from_slice::<Marked>(payload).ok()?.disk_alert
-}
-
 /// A question as asked (OWN-2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ask {

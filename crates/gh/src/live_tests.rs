@@ -242,6 +242,7 @@ async fn register_pr_author(b: &Bus, repo: &str) {
         class_seq: None,
         seq: None,
         handoff_seq: None,
+        generation: None,
     };
     b.tree_put(&tree).await.unwrap();
 }
@@ -630,8 +631,6 @@ mod alerts;
 mod bot;
 #[path = "tests/live/buildwatch.rs"]
 mod buildwatch;
-#[path = "tests/live/disk.rs"]
-mod disk;
 #[path = "tests/live/ended.rs"]
 mod ended;
 #[path = "tests/live/gate.rs"]

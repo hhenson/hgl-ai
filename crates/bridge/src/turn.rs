@@ -182,6 +182,17 @@ pub fn newest_handoff(notes: &[(u64, u64, Note)]) -> Option<u64> {
     handoffs(notes).max()
 }
 
+/// The task generation these notes start (PROTO-25): the stream sequence of the newest
+/// `assign` among them, or for a review tree the newest `review`.
+pub fn newest_generation(notes: &[(u64, u64, Note)], review: bool) -> Option<u64> {
+    let kind = if review { Kind::Review } else { Kind::Assign };
+    notes
+        .iter()
+        .filter(|(_, _, n)| n.kind == kind)
+        .map(|(seq, _, _)| *seq)
+        .max()
+}
+
 /// The stream sequences of the `assign` and `sendback` notes among these.
 fn handoffs(notes: &[(u64, u64, Note)]) -> impl Iterator<Item = u64> + '_ {
     notes
@@ -232,6 +243,7 @@ mod tests {
             class_seq,
             seq: handoff_seq,
             handoff_seq,
+            generation: None,
         };
         let w1 = rec("w1", Some(Simple), Some(3), Some(3));
         let w2 = rec("w2", Some(Complex), Some(7), Some(7));
@@ -862,13 +874,20 @@ impl<B: BusApi> Bridge<B> {
             if let Some(n) = handoff {
                 f.handoff_seq = Some(n);
             }
+            // The task generation (PROTO-25): the newest `assign` (`review`, for a review
+            // tree) this tree ran. A reassignment makes a new one.
+            let generation =
+                newest_generation(&job.notes, !implementor).filter(|n| f.generation < Some(*n));
+            if let Some(n) = generation {
+                f.generation = Some(n);
+            }
             let reclassed = (f.class, f.class_seq) != (class, class_seq);
             if reclassed {
                 tracing::info!(seat = %name, target = %job.target, from = ?f.class, to = ?class, ?class_seq, "task class");
                 f.class = class;
                 f.class_seq = class_seq;
             }
-            if (added_author || reclassed || handoff.is_some())
+            if (added_author || reclassed || handoff.is_some() || generation.is_some())
                 && let Err(e) = hgl_ai_tree::write_task(&dir, f)
             {
                 return Outcome::PrepFailed(format!("recording the family and class: {e}"));

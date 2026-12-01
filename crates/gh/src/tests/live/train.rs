@@ -3180,6 +3180,7 @@ async fn author_merge_keeps_position_only_after_new_ready() {
         note: Some(NoteState::Ready),
         ready_at: None,
         ready_cleared: None,
+        ready_task: None,
         url: String::new(),
         review_url: None,
     };

@@ -58,8 +58,6 @@ async fn hosts_and_trees_round_trip(layout: Layout) {
         }],
         memcap_gb: 64,
         work_root_free_gb: 812,
-        min_free_gb: None,
-        free_measured: false,
         updated_at: "20261127T083000Z".into(),
         bridge: None,
         accounts_capable: true,
@@ -115,6 +113,7 @@ async fn hosts_and_trees_round_trip(layout: Layout) {
         class_seq: None,
         seq: None,
         handoff_seq: None,
+        generation: None,
     };
     let a = tree("w1", 992, false);
     let b = tree("r1", 992, true);
@@ -226,6 +225,7 @@ async fn concurrent_tree_merges_lose_nothing(layout: Layout) {
         class_seq: None,
         seq: Some(1),
         handoff_seq: None,
+        generation: None,
     };
     let mut tasks = Vec::new();
     for (i, f) in [Family::Gemini, Family::Gpt, Family::Claude, Family::Gpt]
@@ -307,8 +307,6 @@ async fn bridge_host_names_the_serving_host(layout: Layout) {
         }],
         memcap_gb: 64,
         work_root_free_gb: 812,
-        min_free_gb: None,
-        free_measured: false,
         updated_at: "20261127T083000Z".into(),
         bridge: None,
         accounts_capable: false,
@@ -436,8 +434,6 @@ async fn coordination_reads_use_granted_subjects(layout: Layout) {
         seats: vec![],
         memcap_gb: 32,
         work_root_free_gb: 100,
-        min_free_gb: None,
-        free_measured: false,
         updated_at: "20261129T040000Z".into(),
         bridge: None,
         accounts_capable: true,
@@ -459,6 +455,7 @@ async fn coordination_reads_use_granted_subjects(layout: Layout) {
         class_seq: None,
         seq: None,
         handoff_seq: None,
+        generation: None,
     };
     bus.host_put(&host).await.unwrap();
     bus.tree_put(&tree).await.unwrap();

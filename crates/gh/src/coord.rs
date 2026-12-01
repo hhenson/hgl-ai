@@ -341,6 +341,8 @@ pub async fn run_with_judgement<G: Gh>(
             Ok(())
         };
         let read = round(gh, s).await;
+        // The open pull requests this round read: their standing Ready names their tasks.
+        let read_infos: Option<Vec<PrInfo>> = read.as_ref().ok().map(|(i, _, _)| i.clone());
         if read.is_err()
             && let Err(e) = retry_alerts(bus, s).await
         {
@@ -489,7 +491,7 @@ pub async fn run_with_judgement<G: Gh>(
                 .as_deref()
                 .is_some_and(|h| table::hold_active(h, Utc::now()))
         {
-            match ended::round(gh, s, b).await {
+            match ended::round(gh, s, b, read_infos.as_deref()).await {
                 Err(Error::RateLimited(m)) => {
                     hold =
                         Some(on_rate_limit(gh, bus, last_rate.as_ref(), &m, Utc::now(), out).await);

@@ -365,6 +365,7 @@ mod tests {
             class_seq: Some(3),
             seq: Some(3),
             handoff_seq: Some(3),
+            generation: None,
         };
         let mut held = listed.clone();
         held.families = vec![Family::Claude, Family::Gpt];

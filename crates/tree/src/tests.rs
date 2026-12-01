@@ -2781,3 +2781,34 @@ fn failed_lock_probe_uses_age_fallback() {
     assert!(held_open_or_age(Ok(true), Some(Duration::from_secs(3600))));
     assert!(!held_open_or_age(Ok(false), None));
 }
+
+/// hgl-ai#538 (PROTO-25 rule 6): removal salvages first and stops when salvage fails: the
+/// tree, its uncommitted change and its record stay, and a removal once git works salvages
+/// the change before the tree goes.
+#[test]
+fn a_failed_salvage_stops_the_removal() {
+    let e = env();
+    let w1 = e
+        .trees
+        .create(&seat("w1"), &task(86), &implement("Salvage first"))
+        .unwrap();
+    let src = w1.dir.join("src");
+    std::fs::write(src.join("edited.txt"), "unsaved work\n").unwrap();
+    let (faulty, marker) = faulty_trees(&e);
+    std::fs::write(&marker, "diff").unwrap();
+    assert!(faulty.remove(&seat("w1"), &task(86), false).is_err());
+    std::fs::remove_file(&marker).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(src.join("edited.txt")).unwrap(),
+        "unsaved work\n"
+    );
+    assert!(w1.dir.join("task.json").is_file(), "the tree is whole");
+    let removed = e
+        .trees
+        .remove(&seat("w1"), &task(86), false)
+        .unwrap()
+        .unwrap();
+    assert!(!w1.dir.exists());
+    let saved = std::fs::read_to_string(removed.salvage.expect("salvaged")).unwrap();
+    assert!(saved.contains("unsaved work"), "{saved}");
+}

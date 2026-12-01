@@ -12,7 +12,6 @@ use tokio::sync::watch;
 
 use crate::bus::BusApi;
 use crate::disk::GB;
-use crate::disk_alert::{AlertState, DiskLevel};
 use crate::{Bridge, FETCH_STOP_TIMEOUT, Gate, RunState, down, lock};
 
 impl<B: BusApi> Bridge<B> {
@@ -68,143 +67,6 @@ impl<B: BusApi> Bridge<B> {
         g
     }
 
-    /// The controller's low-disk alert (hgl-ai#538, PROTO-26): once when free space under
-    /// `work_root` falls below twice `min_free_gb`, once below it and then every
-    /// [`Options::disk_alert_every`](crate::Options) while it lasts, once when it clears.
-    /// It names the largest directories, measured off the heartbeat. The alert is recorded
-    /// ([`crate::disk_alert`]) before it is sent and stays pending until the hub takes it:
-    /// a failed send is tried again at the next beat, a restart sends the same note.
-    pub(crate) fn disk_watch(self: &Arc<Self>) {
-        let min = self.cfg.limits.min_free_gb;
-        // No reading, no alert: an unknown is neither low nor clear.
-        let Some(free) = self.free_gb().filter(|_| min > 0) else {
-            return;
-        };
-        if self
-            .disk_sending
-            .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
-            return;
-        }
-        let me = self.clone();
-        tokio::spawn(async move {
-            me.disk_alert_once(free, min).await;
-            me.disk_sending
-                .store(false, std::sync::atomic::Ordering::SeqCst);
-        });
-    }
-
-    fn disk_alert_state(&self) -> Option<std::sync::MutexGuard<'_, Option<AlertState>>> {
-        let mut st = lock(&self.disk_alert);
-        if st.is_none() {
-            let data = match self.cfg.data_dir() {
-                Ok(d) => d,
-                Err(e) => {
-                    tracing::warn!("disk alert state: {e}");
-                    return None;
-                }
-            };
-            *st = Some(AlertState::load(
-                data.join("bridge").join("disk-alert.json"),
-            ));
-        }
-        Some(st)
-    }
-
-    fn save_disk_alert(st: &AlertState) {
-        if let Err(e) = st.save() {
-            tracing::warn!("saving the disk alert state: {e}");
-        }
-    }
-
-    async fn disk_alert_once(&self, free: u64, min: u64) {
-        let now = chrono::Utc::now();
-        let level = crate::disk_alert::level(free, min);
-        let pending = {
-            let Some(mut guard) = self.disk_alert_state() else {
-                return;
-            };
-            let st = guard.as_mut().expect("loaded");
-            match &st.pending {
-                Some(p) => Some(p.note.clone()),
-                None if st.due(level, now.timestamp(), self.opts.disk_alert_every) => None,
-                None => {
-                    let before = st.delivered;
-                    st.eased(level);
-                    if st.delivered != before {
-                        Self::save_disk_alert(st);
-                    }
-                    return;
-                }
-            }
-        };
-        let note = match pending {
-            Some(n) => n,
-            None => {
-                let body = self.disk_alert_body(level, free, min).await;
-                let to = match self.cfg.controller() {
-                    Ok(s) => s,
-                    Err(e) => return tracing::warn!("disk alert not sent: {e}"),
-                };
-                let mut n = Note::new(self.host_seat(), to, Kind::Note, body);
-                n.created_at = hgl_ai_proto::utc_stamp(now);
-                let Some(mut guard) = self.disk_alert_state() else {
-                    return;
-                };
-                let st = guard.as_mut().expect("loaded");
-                st.pending = Some(crate::disk_alert::Pending {
-                    level,
-                    note: n.clone(),
-                });
-                // Recorded first: a stop before the send leaves it to send.
-                Self::save_disk_alert(st);
-                n
-            }
-        };
-        match self.bus.send(&note).await {
-            Ok(()) => {
-                let Some(mut guard) = self.disk_alert_state() else {
-                    return;
-                };
-                let st = guard.as_mut().expect("loaded");
-                if st.pending.as_ref().is_some_and(|p| p.note == note) {
-                    st.delivered(now.timestamp());
-                    Self::save_disk_alert(st);
-                }
-            }
-            Err(e) => {
-                tracing::warn!("disk alert to the controller: {e}; tried again at the next beat")
-            }
-        }
-    }
-
-    async fn disk_alert_body(&self, level: Option<DiskLevel>, free: u64, min: u64) -> String {
-        let host = &self.cfg.host;
-        let Some(l) = level else {
-            return format!(
-                "[bridge] {host}: disk clear, {free} GB free under work_root (min_free_gb {min})."
-            );
-        };
-        let root = self.trees.layout().root().to_path_buf();
-        let largest = tokio::task::spawn_blocking(move || {
-            crate::reclaim::largest(&root, crate::reclaim::LARGEST)
-        })
-        .await
-        .unwrap_or_default();
-        let what = match l {
-            DiskLevel::Critical => format!(
-                "disk critical, {free} GB free under work_root, under min_free_gb {min}: no new tree until it clears"
-            ),
-            DiskLevel::Low => {
-                format!("disk low, {free} GB free under work_root, under twice min_free_gb {min}")
-            }
-        };
-        format!(
-            "[bridge] {host}: {what}. Largest under work_root: {}. Reclaim with `landed`/`closed` notes or `[limits] reclaim = \"on\"` (hgl-ai#538).",
-            crate::reclaim::render_largest(&largest)
-        )
-    }
-
     /// Write this bridge's heartbeat with the seats it serves now (§9).
     pub(crate) async fn beat(&self, control: &watch::Receiver<RunState>) {
         let _heartbeat = self.heartbeat.lock().await;
@@ -226,7 +88,6 @@ impl<B: BusApi> Bridge<B> {
                 })
                 .collect()
         };
-        let free = self.free_gb();
         let rec = HostRecord {
             host: self.cfg.host.clone(),
             bridge: Some(BridgeInstance {
@@ -236,9 +97,7 @@ impl<B: BusApi> Bridge<B> {
             }),
             seats,
             memcap_gb: self.cfg.limits.memcap_gb,
-            work_root_free_gb: free.unwrap_or(0),
-            min_free_gb: Some(self.cfg.limits.min_free_gb),
-            free_measured: free.is_some(),
+            work_root_free_gb: self.free_gb().unwrap_or(0),
             updated_at: hgl_ai_proto::utc_now_stamp(),
             accounts_capable: true,
         };
@@ -259,7 +118,6 @@ impl<B: BusApi> Bridge<B> {
             self.beat(&control).await;
             if *control.borrow() == RunState::Serving {
                 self.gate_check().await;
-                self.disk_watch();
             }
             tokio::select! {
                 _ = tokio::time::sleep(self.opts.heartbeat_every) => {}
@@ -421,39 +279,6 @@ impl<B: BusApi> Bridge<B> {
                     s.reason(),
                     s.record.path
                 );
-            }
-        }
-        let (root, budget, mode) = (
-            self.trees.layout().root().to_path_buf(),
-            self.cfg.limits.target_budget_gb.saturating_mul(GB),
-            self.cfg.limits.reclaim,
-        );
-        // The task trees listed, each judged under its own turn lock.
-        let tasks: Vec<_> = list.iter().map(|t| t.dir.clone()).collect();
-        let over = tokio::task::spawn_blocking(move || {
-            crate::reclaim::reclaim_builds(
-                &root,
-                &tasks,
-                budget,
-                mode,
-                std::time::SystemTime::now(),
-            )
-        })
-        .await
-        .unwrap_or_default();
-        if !over.is_empty() {
-            let _ = writeln!(
-                body,
-                "Build directories over {} GB (reclaim {}):",
-                self.cfg.limits.target_budget_gb,
-                match mode {
-                    hgl_ai_config::Reclaim::On => "on",
-                    hgl_ai_config::Reclaim::DryRun => "dry-run",
-                    hgl_ai_config::Reclaim::Off => "off",
-                }
-            );
-            for o in &over {
-                let _ = writeln!(body, "- {} {} {}", o.name, human_bytes(o.bytes), o.outcome);
             }
         }
         self.tell(&self.host_seat(), Kind::Note, None, body).await;
