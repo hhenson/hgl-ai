@@ -117,49 +117,125 @@ static READY_FAMILY_PAIR: LazyLock<Regex> = LazyLock::new(|| {
 static READY_MODEL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^(?:(?:model|author)\s*:\s*|model\s+)?(\S+)$").unwrap());
 
+/// A label word in its own matched emphasis or code: `**Family:**`, `*Model*:`, `` `Author:` ``.
+static READY_LABEL_MARKUP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(^|\s)(\*\*|__|\*|_|`)((?:model\s+family|family/model|model|author|family)(?:\s*[:=])?)(\*\*|__|\*|_|`)(\s|[:=]|$)",
+    )
+    .unwrap()
+});
+
 /// What a trusted Ready comment declares about its author's model family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReadyFamily {
     None,
     Declared(Family),
-    /// A `family` field whose whole value is not a family name: nothing is recorded from the
-    /// comment, and no other field of it stands in.
+    /// A declaration whose whole value is not a family name as written: nothing is recorded
+    /// from the comment, and no other field of it stands in.
     Invalid,
 }
 
+/// Text without its outer Markdown, and whether that was a code span, whose contents are
+/// literal.
+#[derive(Debug, Clone, Copy)]
+struct Unwrapped<'a> {
+    text: &'a str,
+    code: bool,
+}
+
 /// `text` without matched Markdown emphasis (`**x**`, `*x*`) and then one matched code span
-/// (`` `x` ``) around it. A code span's contents are literal, so nothing inside is removed.
-fn unwrapped(mut text: &str) -> &str {
+/// (`` `x` ``) around it. A wrapper counts only when its inner text holds no marker of its
+/// own kind, so `**a** **b**` and `` `a` `b` `` are two spans each and stay as they are.
+fn unwrapped(mut text: &str) -> Unwrapped<'_> {
     while let Some(inner) = ["**", "*"].iter().find_map(|w| {
         text.strip_prefix(w)
             .and_then(|t| t.strip_suffix(w))
-            .filter(|t| !t.is_empty())
+            .filter(|t| !t.is_empty() && !t.contains(w))
     }) {
         text = inner;
     }
-    text.strip_prefix('`')
+    match text
+        .strip_prefix('`')
         .and_then(|t| t.strip_suffix('`'))
-        .filter(|t| !t.is_empty())
-        .unwrap_or(text)
+        .filter(|t| !t.is_empty() && !t.contains('`'))
+    {
+        Some(inner) => Unwrapped {
+            text: inner,
+            code: true,
+        },
+        None => Unwrapped { text, code: false },
+    }
 }
 
-/// Whether `field` (an optional `Model:` label, then one word) names a model of `family`.
-fn names_model_of(field: &str, family: &str) -> bool {
-    READY_MODEL.captures(field).is_some_and(|m| {
-        unwrapped(&m[1])
-            .get(..family.len() + 1)
-            .is_some_and(|p| p.eq_ignore_ascii_case(&format!("{family}-")))
-    })
+/// `field` with each label word's own matched markup removed (`**Family:** x` reads as
+/// `Family: x`), so a marked label is checked like a plain one. Values keep their markup.
+fn unmarked_labels(field: &str) -> String {
+    let mut text = field.to_owned();
+    loop {
+        let next = READY_LABEL_MARKUP
+            .replace_all(&text, |c: &regex::Captures| {
+                if c[2] == c[4] {
+                    format!("{}{}{}", &c[1], &c[3], &c[5])
+                } else {
+                    c[0].to_owned()
+                }
+            })
+            .into_owned();
+        // Each pass only shortens the text, so this ends.
+        if next == text {
+            return text;
+        }
+        text = next;
+    }
+}
+
+/// One field of a Ready comment: its text without outer markup or label markup.
+struct Field {
+    text: String,
+    /// The whole field was a code span: nothing inside it is markup but a label's.
+    code: bool,
+}
+
+impl Field {
+    fn new(raw: &str) -> Field {
+        let outer = unwrapped(raw.trim());
+        Field {
+            text: unmarked_labels(outer.text),
+            code: outer.code,
+        }
+    }
+
+    /// A value captured from this field, as written: literal inside a code span, else
+    /// without its own matched markup.
+    fn value<'a>(&self, raw: &'a str) -> &'a str {
+        if self.code { raw } else { unwrapped(raw).text }
+    }
+
+    /// The model `text` of this field (an optional `Model:` label, then one word) names.
+    fn model<'a>(&self, text: &'a str) -> Option<&'a str> {
+        READY_MODEL
+            .captures(text)
+            .and_then(|m| m.get(1))
+            .map(|m| self.value(m.as_str()))
+    }
+}
+
+/// Whether `model` is a model of `family` (`<family>-...`).
+fn is_model_of(model: &str, family: &str) -> bool {
+    model
+        .get(..family.len() + 1)
+        .is_some_and(|p| p.eq_ignore_ascii_case(&format!("{family}-")))
 }
 
 /// The family a Ready comment declares. A comment is split into fields at punctuation, and
 /// only a whole field counts, so prose around a declaration never supplies the value:
-/// first the fields with the word `family` beside one value, where each whole value must be
-/// a valid family name or the comment is `Invalid`; else a lone family name whose model
-/// (`<family>-...`) is a field of the same line or the same field. A model alone declares
-/// nothing.
+/// first the fields with the word `family` (plain or in its own markup) beside one value,
+/// where each whole value must be a valid family name or the comment is `Invalid`; else a
+/// lone name whose model (`<family>-...`) is a field of the same line or the same field,
+/// and which must then be a family name as written or the comment is `Invalid`. A code
+/// span's contents are literal in both. A model alone declares nothing.
 pub(crate) fn ready_family(body: &str) -> ReadyFamily {
-    let lines: Vec<Vec<&str>> = body
+    let lines: Vec<Vec<Field>> = body
         .lines()
         .enumerate()
         .map(|(i, line)| {
@@ -170,10 +246,7 @@ pub(crate) fn ready_family(body: &str) -> ReadyFamily {
             } else {
                 line
             };
-            READY_FIELD_SPLIT
-                .split(line)
-                .map(|f| unwrapped(f.trim()))
-                .collect()
+            READY_FIELD_SPLIT.split(line).map(Field::new).collect()
         })
         .collect();
     // Every explicit field is checked: one invalid value rejects the comment in either order.
@@ -181,11 +254,24 @@ pub(crate) fn ready_family(body: &str) -> ReadyFamily {
         .iter()
         .flatten()
         .filter_map(|f| {
-            READY_FAMILY_FIRST
-                .captures(f)
-                .or_else(|| READY_FAMILY_LAST.captures(f))
+            let Some(m) = READY_FAMILY_FIRST
+                .captures(&f.text)
+                .or_else(|| READY_FAMILY_LAST.captures(&f.text))
+            else {
+                // Markup this parser does not read (`` `Family: ``x``` ``, `**Family:* x`)
+                // still makes a declaration, and fails closed rather than being skipped.
+                let bare: String = f.text.chars().filter(|c| !"*_`".contains(*c)).collect();
+                let declares =
+                    READY_FAMILY_FIRST.is_match(&bare) || READY_FAMILY_LAST.is_match(&bare);
+                return declares.then_some(None);
+            };
+            Some(
+                f.value(m.get(1)?.as_str())
+                    .to_ascii_lowercase()
+                    .parse()
+                    .ok(),
+            )
         })
-        .map(|m| unwrapped(&m[1]).to_ascii_lowercase().parse().ok())
         .collect();
     if let Some(first) = explicit.first() {
         return match first {
@@ -195,24 +281,35 @@ pub(crate) fn ready_family(body: &str) -> ReadyFamily {
     }
     for line in &lines {
         for (i, field) in line.iter().enumerate() {
-            let name = if let Some(m) = READY_FAMILY_ALONE.captures(field)
-                && line
-                    .iter()
-                    .enumerate()
-                    .any(|(j, other)| j != i && names_model_of(other, unwrapped(&m[1])))
-            {
-                m.get(1)
-            } else if let Some(m) = READY_FAMILY_PAIR.captures(field)
-                && names_model_of(&m[2], unwrapped(&m[1]))
-            {
-                m.get(1)
+            let (name, own_model) = if let Some(m) = READY_FAMILY_ALONE.captures(&field.text) {
+                (m.get(1), None)
+            } else if let Some(m) = READY_FAMILY_PAIR.captures(&field.text) {
+                (m.get(1), m.get(2))
             } else {
-                None
+                continue;
             };
-            if let Some(Ok(family)) =
-                name.map(|n| unwrapped(n.as_str()).to_ascii_lowercase().parse())
-            {
-                return ReadyFamily::Declared(family);
+            let Some(name) = name.map(|n| n.as_str()) else {
+                continue;
+            };
+            // The model is matched against the name without markup, so a marked name beside
+            // its model is still seen; it must then be a family name as written.
+            let bare = name.trim_matches(['*', '`']);
+            let paired = match own_model {
+                Some(model) => field
+                    .model(model.as_str())
+                    .is_some_and(|m| is_model_of(m, bare)),
+                None => line.iter().enumerate().any(|(j, other)| {
+                    j != i
+                        && other
+                            .model(&other.text)
+                            .is_some_and(|m| is_model_of(m, bare))
+                }),
+            };
+            if paired {
+                return match field.value(name).to_ascii_lowercase().parse() {
+                    Ok(family) => ReadyFamily::Declared(family),
+                    Err(_) => ReadyFamily::Invalid,
+                };
             }
         }
     }
@@ -1215,6 +1312,72 @@ mod tests {
             "2026-01-05T10:00:00Z",
         )]);
         assert!(info.ready_families.is_empty());
+    }
+
+    /// r5's PR-table cases at cc166411 (hgl-ai#655), through `parse_batch`: a label in its own
+    /// markup is a label, and a code span's contents stay literal through value validation.
+    #[test]
+    fn ready_markdown_edge_cases_through_the_pr_table() {
+        let families =
+            |body: &str| alpha11_with(&[("octo", body, "2026-01-05T10:00:00Z")]).ready_families;
+        let ready = "[codex] Ready: alpha#11 at 11111111";
+        assert_eq!(
+            families(&format!("{ready}\n**Family:** gpt")),
+            [Family::Gpt]
+        );
+        for body in [
+            format!("{ready}\n**Family:** bad_name\nFamily: claude"),
+            format!("{ready}\nFamily: claude\n**Family:** bad_name"),
+            format!("{ready}\n`Family: **gpt**`"),
+            format!("{ready} (`**gpt**`, gpt-6.2-sol)"),
+        ] {
+            assert_eq!(families(&body), [], "{body}");
+            assert_eq!(ready_family(&body), ReadyFamily::Invalid, "{body}");
+        }
+    }
+
+    /// Label markup is matched on the label alone, in every label form; values keep theirs.
+    #[test]
+    fn ready_family_reads_marked_labels_and_literal_code() {
+        let ready = "[codex] Ready: alpha#7 at 11111111";
+        for line in [
+            "**Family:** gpt",
+            "**Family**: gpt",
+            "*Family:* gpt",
+            "__Family:__ gpt",
+            "`Family:` gpt",
+            "`Family:` `gpt`",
+            "**Family:** **gpt**",
+            "**Family:** `gpt`, **Model:** `gpt-6.2-sol`",
+            "**Model family:** gpt",
+            "**Author:** gpt **family**",
+            "`**Family:** gpt`",
+            "**Model:** gpt-6.2-sol (gpt)",
+            "**Model:** `gpt`, `gpt-6.2-sol`",
+        ] {
+            let body = format!("{ready}\n{line}");
+            assert_eq!(ready_family(&body), declared(Family::Gpt), "{line}");
+        }
+        for line in [
+            "**Family:** bad_name",
+            "**Family:** **gpt*",
+            "`Family:` `**gpt**`",
+            "`Family: *gpt*`",
+            "`Family: ``gpt```",
+            "`gpt family**`, gpt-6.2-sol",
+            "`**gpt**`/gpt-6.2-sol",
+            "w4, `*gpt*`, `gpt-6.2-sol`",
+            "**Family:* gpt",
+            "**Family:** gpt\nFamily: ``bad_name```",
+        ] {
+            let body = format!("{ready}\n{line}");
+            assert_eq!(ready_family(&body), ReadyFamily::Invalid, "{line}");
+        }
+        // Prose stays prose.
+        for line in ["the **family** is done", "**Family** of models"] {
+            let body = format!("{ready}\n{line}");
+            assert_eq!(ready_family(&body), ReadyFamily::None, "{line}");
+        }
     }
 
     /// Real Ready comments from hgl-ai's last 200 pull requests (#153 to #648), host details
