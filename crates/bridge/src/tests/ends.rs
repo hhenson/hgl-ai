@@ -300,3 +300,50 @@ async fn branchless_landing_does_not_remove_an_unidentified_tree() {
     assert_eq!(h.bus.ended("w1", "demo", 627), None);
     stop(tx, j).await;
 }
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn landing_leaves_a_tree_checked_out_on_another_branch() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 628, "[codex] Assign: demo#628"),
+    );
+    eventually("assigned", || h.bus.events(a) == [Ev::Ack]).await;
+    let dir = h.work().join("w1/demo-628");
+    let landed = landed_for(&h, "w1", 628, false);
+    h.git
+        .run(&dir.join("src"), ["checkout", "-b", "claude/other-pr"])
+        .unwrap();
+    let l = h.bus.push("w1", landed);
+    eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
+    assert!(dir.join("src").exists());
+    assert_eq!(h.bus.ended("w1", "demo", 628), None);
+    stop(tx, j).await;
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn landing_resumes_a_removal_with_its_record_set_aside() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 629, "[codex] Assign: demo#629"),
+    );
+    eventually("assigned", || h.bus.events(a) == [Ev::Ack]).await;
+    let dir = h.work().join("w1/demo-629");
+    let landed = landed_for(&h, "w1", 629, false);
+    std::fs::rename(
+        dir.join(hgl_ai_tree::TASK_FILE),
+        dir.join(hgl_ai_tree::REMOVING_FILE),
+    )
+    .unwrap();
+    let l = h.bus.push("w1", landed);
+    eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
+    assert!(!dir.exists());
+    stop(tx, j).await;
+}

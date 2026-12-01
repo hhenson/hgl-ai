@@ -2783,6 +2783,7 @@ fn failed_lock_probe_uses_age_fallback() {
     assert!(!held_open_or_age(Ok(false), None));
 }
 
+#[cfg(feature = "integration-tests")]
 #[test]
 fn adopt_clean_checked_out_pr_branch_and_record_start() {
     let e = env();

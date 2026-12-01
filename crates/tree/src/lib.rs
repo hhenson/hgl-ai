@@ -834,6 +834,24 @@ impl Trees {
         })
     }
 
+    /// Whether the checkout is still on this task record's local branch.
+    pub fn checkout_matches(&self, dir: &Path, file: &TaskFile) -> Result<bool> {
+        let Some(local) = file.local() else {
+            return Ok(false);
+        };
+        let out = self.git.output(
+            &dir.join("src"),
+            ["symbolic-ref", "--quiet", "--short", "HEAD"],
+        )?;
+        if out.ok {
+            return Ok(out.stdout.trim() == local);
+        }
+        if out.code == Some(1) {
+            return Ok(false);
+        }
+        Err(TreeError::Invalid("could not read checkout branch".into()))
+    }
+
     /// The checked-out task branch when it differs from the recorded local branch.
     pub fn adoption_candidate(&self, dir: &Path, file: &TaskFile) -> Result<Option<String>> {
         if file.review {
@@ -1855,6 +1873,11 @@ fn held_open_or_age(probe: std::io::Result<bool>, age: Option<std::time::Duratio
 
 pub fn read_task(dir: &Path) -> Result<TaskFile> {
     read_task_file(&dir.join(TASK_FILE))
+}
+
+/// Read a tree record, including one set aside by an interrupted removal.
+pub fn read_task_or_removing(dir: &Path) -> Result<TaskFile> {
+    read_task(dir).or_else(|_| read_task_file(&dir.join(REMOVING_FILE)))
 }
 
 /// Read `p` as a regular file: never through a symlink, never waiting on a FIFO, at most

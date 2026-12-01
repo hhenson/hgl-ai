@@ -164,31 +164,56 @@ impl<B: BusApi> Bridge<B> {
             let _ = d.ack().await;
             return;
         };
-        // New landed notes identify the PR. A different tree for the same issue is
-        // still active; a review tree identifies its PR by the reviewed head.
-        let matches_tree = |review: bool| {
-            if note.kind != Kind::Landed {
-                return true;
-            }
-            self.trees
-                .layout()
-                .task_dir(seat.name(), &task, review)
-                .ok()
-                .and_then(|dir| hgl_ai_tree::read_task(&dir).ok())
-                .is_some_and(|f| {
-                    if review {
-                        note.pr == Some(task.issue)
-                            || f.head.as_deref() == note.head.as_deref() && note.head.is_some()
-                    } else {
-                        note.branch.is_some() && f.branch.as_deref() == note.branch.as_deref()
+        // A branch recorded in task.json is not enough: a turn may have checked out
+        // another PR without updating that record yet.
+        let mut matching = [note.kind != Kind::Landed; 2];
+        if note.kind == Kind::Landed {
+            for review in [false, true] {
+                let Some(dir) = self
+                    .trees
+                    .layout()
+                    .task_dir(seat.name(), &task, review)
+                    .ok()
+                else {
+                    continue;
+                };
+                let Ok(file) = hgl_ai_tree::read_task_or_removing(&dir) else {
+                    continue;
+                };
+                if review {
+                    matching[1] = note.pr == Some(task.issue)
+                        || note.head.is_some() && file.head.as_deref() == note.head.as_deref();
+                } else if note.branch.is_some() && file.branch.as_deref() == note.branch.as_deref()
+                {
+                    match self.cleanup_checkout_matches(&dir, &file).await {
+                        Ok(matches) => matching[0] = matches,
+                        Err(()) => {
+                            st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                            return;
+                        }
                     }
-                })
-        };
-        let matching = [matches_tree(false), matches_tree(true)];
+                }
+            }
+        }
         if !matching.iter().any(|m| *m) {
             // A previous attempt may have removed the tree before the hub accepted
             // its end. Finish that durable write before acknowledging a retry.
             let retry = lock(&seat.ended).get(&task) == Some(d.seq());
+            let other_tree = [false, true].into_iter().any(|review| {
+                self.trees
+                    .layout()
+                    .task_dir(seat.name(), &task, review)
+                    .is_ok_and(|dir| dir.exists())
+            });
+            if retry && other_tree {
+                if lock(&seat.ended).forget(&task, d.seq()).is_err() {
+                    st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                    return;
+                }
+                let _ = d.ack().await;
+                lock(&seat.failures).clear(d.seq());
+                return;
+            }
             if retry
                 && self
                     .bus
@@ -203,7 +228,7 @@ impl<B: BusApi> Bridge<B> {
             lock(&seat.failures).clear(d.seq());
             return;
         }
-        let protected = [false, true].into_iter().any(|review| {
+        let mut protected = [false, true].into_iter().any(|review| {
             !matching[review as usize]
                 && self
                     .trees
@@ -212,13 +237,6 @@ impl<B: BusApi> Bridge<B> {
                     .is_ok_and(|dir| dir.exists())
         });
         let end = d.seq();
-        if !protected {
-            let cached = lock(&seat.ended).end(task.clone(), end);
-            if cached.is_err() {
-                st.deferred.push((d, Instant::now() + self.opts.hub_retry));
-                return;
-            }
-        }
         let ends = |start: Option<u64>| start.is_none_or(|s| s < end);
         let mut stopped = false;
         let mut kept = None;
@@ -237,6 +255,42 @@ impl<B: BusApi> Bridge<B> {
                 stopped = true;
             } else {
                 kept = Some(r.target.clone());
+            }
+        }
+        // A running turn could have switched branches while it was stopping.
+        if stopped && note.kind == Kind::Landed && matching[0] {
+            let dir = self.trees.layout().task_dir(seat.name(), &task, false).ok();
+            if let Some((dir, file)) = dir.and_then(|dir| {
+                hgl_ai_tree::read_task_or_removing(&dir)
+                    .ok()
+                    .map(|file| (dir, file))
+            }) {
+                match self.cleanup_checkout_matches(&dir, &file).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        matching[0] = false;
+                        protected = true;
+                    }
+                    Err(()) => {
+                        st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                        return;
+                    }
+                }
+            } else {
+                matching[0] = false;
+                protected = true;
+            }
+        }
+        if !matching.iter().any(|m| *m) {
+            let _ = d.ack().await;
+            lock(&seat.failures).clear(d.seq());
+            return;
+        }
+        if !protected {
+            let cached = lock(&seat.ended).end(task.clone(), end);
+            if cached.is_err() {
+                st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                return;
             }
         }
         // Notes of the task still queued (the seat was busy elsewhere) would recreate its
@@ -274,7 +328,9 @@ impl<B: BusApi> Bridge<B> {
                 .ok()
                 .filter(|p| p.exists())
             {
-                let start = hgl_ai_tree::read_task(&dir).ok().and_then(|f| f.seq);
+                let start = hgl_ai_tree::read_task_or_removing(&dir)
+                    .ok()
+                    .and_then(|f| f.seq);
                 if !ends(start) {
                     tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = end, ?start, %target, "a tree made after this end; left alone");
                     continue;
@@ -293,7 +349,7 @@ impl<B: BusApi> Bridge<B> {
                     .layout()
                     .task_dir(seat.name(), &task, review)
                     .ok()
-                    .and_then(|dir| hgl_ai_tree::read_task(&dir).ok())
+                    .and_then(|dir| hgl_ai_tree::read_task_or_removing(&dir).ok())
                     .and_then(|file| if review { file.head } else { file.branch })
             } else {
                 None
@@ -366,6 +422,22 @@ impl<B: BusApi> Bridge<B> {
         }
     }
 
+    async fn cleanup_checkout_matches(
+        &self,
+        dir: &std::path::Path,
+        file: &hgl_ai_tree::TaskFile,
+    ) -> std::result::Result<bool, ()> {
+        // Once a removal has removed src, the preserved removal record identifies it.
+        if !dir.join("src").exists() && dir.join(hgl_ai_tree::REMOVING_FILE).is_file() {
+            return Ok(true);
+        }
+        let (trees, dir, file) = (self.trees.clone(), dir.to_path_buf(), file.clone());
+        tokio::task::spawn_blocking(move || trees.checkout_matches(&dir, &file))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())
+    }
+
     /// Try again the removals the seat owes (a failed removal on `landed` or `closed`): each
     /// whose tree no turn uses now. Reported when it works.
     pub(super) async fn retry_cleanup(&self, seat: &Arc<SeatRt>, st: &mut SeatState<B::Delivery>) {
@@ -386,7 +458,7 @@ impl<B: BusApi> Bridge<B> {
                 .ok()
                 .filter(|p| p.exists())
             {
-                let file = hgl_ai_tree::read_task(&dir).ok();
+                let file = hgl_ai_tree::read_task_or_removing(&dir).ok();
                 let changed = o.expected.as_deref().is_some_and(|expected| {
                     file.as_ref().is_none_or(|f| {
                         if o.review {
@@ -396,9 +468,27 @@ impl<B: BusApi> Bridge<B> {
                         }
                     })
                 });
-                if changed || file.and_then(|f| f.seq).is_some_and(|seq| seq > o.end) {
+                if changed
+                    || file
+                        .as_ref()
+                        .and_then(|f| f.seq)
+                        .is_some_and(|seq| seq > o.end)
+                {
                     lock(&seat.cleanup).settle(&task, o.review);
                     continue;
+                }
+                if o.expected.is_some()
+                    && !o.review
+                    && let Some(file) = file.as_ref()
+                {
+                    match self.cleanup_checkout_matches(&dir, file).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            lock(&seat.cleanup).settle(&task, o.review);
+                            continue;
+                        }
+                        Err(()) => continue,
+                    }
                 }
                 let lp = dir.join(lock::TURN_LOCK);
                 if lp.exists()
