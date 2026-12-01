@@ -11,6 +11,10 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
     for (role, who) in ROLE_USERS {
         let (conn, js) = hub.js_of(who).await;
         for row in access_table() {
+            if matches!(&row.target, Target::Keys { bucket, .. } if bucket == hgl_ai_proto::KV_PRECHECK_RUNS || bucket == hgl_ai_proto::KV_PRECHECK_REQUESTS)
+            {
+                continue; // The dedicated mailbox test uses immutable, typed records.
+            }
             let a = row.of(role);
             let what = format!("{who} ({role}) {:?} {a:?}", row.target);
             if a.reads() {
@@ -243,7 +247,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
         // (hgl-ai#105); only roles with access to all of them run it.
         if !matches!(
             role,
-            Role::Slack | Role::Screen | Role::ScreenRules | Role::PrecheckRules
+            Role::Slack | Role::Screen | Role::ScreenRules | Role::PrecheckRules | Role::Precheck
         ) {
             hgl_ai_install::hub::lasting_consumers(&js)
                 .await

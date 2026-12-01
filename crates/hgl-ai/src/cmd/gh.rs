@@ -14,6 +14,7 @@ use hgl_ai_proto::Seat;
 
 use super::{Ctx, EXIT_OK, NotReady};
 
+mod bump;
 mod crossing;
 
 fn duration(s: &str) -> Result<Duration, String> {
@@ -104,13 +105,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ReleaseCmd,
     },
-    /// Preview a named release from the active hub configuration.
-    Bump {
-        #[arg(value_name = "REPO[:NAME]")]
-        release: String,
-        #[arg(long)]
-        dry_run: bool,
-    },
+    /// Plan a version bump using a repository's imported release.toml.
+    Bump(bump::Args),
     /// The Homebrew tap.
     Tap {
         #[command(subcommand)]
@@ -413,14 +409,8 @@ enum PinsCmd {
 
 #[derive(clap::Subcommand)]
 enum ReleaseCmd {
-    /// Validate and import release.toml to the hub.
-    Import {
-        #[arg(value_parser = crate::cmd::repo_arg)]
-        repo: String,
-        file: PathBuf,
-        #[arg(long)]
-        dry_run: bool,
-    },
+    /// Validate and import a checked-in release.toml to the hub as an admin.
+    Import(bump::ImportArgs),
     /// Hold the landing lock while every workflow run on SHA finishes; exit 0 when all are green.
     Watch {
         sha: String,
@@ -657,6 +647,10 @@ pub fn run(
         cmd @ (Cmd::Land(_) | Cmd::MergeIfClean(_) | Cmd::ApproveAndMerge { .. }) => {
             Box::pin(run_landing(ctx, cmd))
         }
+        Cmd::Bump(args) => Box::pin(bump::run(ctx, args)),
+        Cmd::Release {
+            cmd: ReleaseCmd::Import(args),
+        } => Box::pin(bump::import(ctx, args)),
         _ => Box::pin(run_github(ctx, args)),
     }
 }
@@ -781,55 +775,6 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     }
     let cfg = ctx.load_config()?;
     let s = Settings::from_config(&cfg)?;
-    match args.cmd.as_ref() {
-        Cmd::Bump {
-            release: selection,
-            dry_run,
-        } => {
-            anyhow::ensure!(*dry_run, "use --dry-run to preview a release");
-            let (repo, name) = selection
-                .split_once(':')
-                .map_or((selection.as_str(), None), |(r, n)| (r, Some(n)));
-            let repo = s.repo_name(repo);
-            let bus = Bus::connect(&cfg).await?;
-            let plan = release::plan(&bus, &repo, name).await.map_err(lift)?;
-            if ctx.json {
-                println!("{plan}");
-            } else {
-                println!("{}", serde_json::to_string_pretty(&plan)?);
-            }
-            return Ok(EXIT_OK);
-        }
-        Cmd::Release {
-            cmd:
-                ReleaseCmd::Import {
-                    repo,
-                    file,
-                    dry_run,
-                },
-        } => {
-            let repo = s.repo_name(repo);
-            let text = super::note::read_bounded(
-                std::fs::File::open(file)?,
-                "release.toml",
-                hgl_ai_bus::MAX_VALUE_BYTES,
-            )?;
-            let bus = Bus::connect(&cfg).await?;
-            let revision = release::import_config(&bus, &repo, &text, *dry_run)
-                .await
-                .map_err(lift)?;
-            let key = release::config_key(&repo);
-            if ctx.json {
-                println!("{}", serde_json::json!({"key":key,"revision":revision}));
-            } else if let Some(revision) = revision {
-                println!("{key} revision {revision}");
-            } else {
-                println!("would import {key}");
-            }
-            return Ok(EXIT_OK);
-        }
-        _ => {}
-    }
     if let Cmd::ReleaseStaleLand { repo, dry_run } = args.cmd.as_ref() {
         return crossing::release_stale(ctx, &cfg, repo, *dry_run).await;
     }
@@ -1222,6 +1167,12 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             println!("{}", r.line());
             Ok(EXIT_OK)
         }
+        Cmd::Bump(_)
+        | Cmd::Release {
+            cmd: ReleaseCmd::Import(_),
+        } => {
+            unreachable!("release planning command")
+        }
         Cmd::Release {
             cmd:
                 ReleaseCmd::Watch {
@@ -1256,10 +1207,6 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 Err(NotReady(release::verdict_line(false, &sha)).into())
             }
         }
-        Cmd::Bump { .. }
-        | Cmd::Release {
-            cmd: ReleaseCmd::Import { .. },
-        } => unreachable!("handled before GitHub setup"),
         Cmd::Tap {
             cmd:
                 TapCmd::Release {

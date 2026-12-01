@@ -83,7 +83,12 @@ impl Local {
             && result.limit.is_none()
             && !result.stopped
         {
-            result.error = Some(step_diagnostic(log));
+            let tail = diagnostic_tail(log);
+            result.error = Some(if cargo_fetch_unavailable(&tail) {
+                crate::store::CARGO_CACHE_MISS.to_owned()
+            } else {
+                step_diagnostic(&tail)
+            });
         }
         Ok(result)
     }
@@ -364,35 +369,66 @@ impl HostOps for Local {
     }
 }
 
-/// Keep the command's own final diagnostic within the summary's output budget.
-fn step_diagnostic(log: &Path) -> String {
-    format!("Seatbelt builder-step: {}", log_tail(log))
-}
-
-/// The last non-blank line of `log`, redacted, escaped and bounded.
-pub(crate) fn log_tail(log: &Path) -> String {
+/// Inspect only complete lines at the end of a failed profiled step.
+fn diagnostic_tail(log: &Path) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let tail = || -> std::io::Result<String> {
         let mut file = std::fs::File::open(log)?;
         let len = file.metadata()?.len();
-        file.seek(SeekFrom::Start(len.saturating_sub(4096)))?;
+        file.seek(SeekFrom::Start(len.saturating_sub(8192)))?;
         let mut bytes = Vec::new();
-        file.take(4096).read_to_end(&mut bytes)?;
+        file.take(8192).read_to_end(&mut bytes)?;
         let text = String::from_utf8_lossy(&bytes);
-        // A partial first line could begin in the middle of a secret.
-        let complete = if len > 4096 {
+        Ok(if len > 8192 {
             text.split_once('\n').map_or("", |(_, rest)| rest)
         } else {
             &text
-        };
-        let line = complete
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("see step log");
-        Ok(hgl_ai_proto::redact::single_line(line.trim(), 384))
+        }
+        .to_owned())
     };
-    tail().unwrap_or_else(|_| "see step log".into())
+    tail().unwrap_or_default()
+}
+
+fn cargo_fetch_unavailable(tail: &str) -> bool {
+    let cargo = [
+        "failed to download",
+        "download of ",
+        "failed to get ",
+        "failed to fetch",
+        "unable to update",
+        "no matching package named",
+    ]
+    .iter()
+    .any(|s| tail.contains(s));
+    cargo
+        && [
+            "--offline",
+            "Could not resolve host",
+            "Could not resolve hostname",
+            "Operation not permitted",
+            "Permission denied",
+            "Network is unreachable",
+        ]
+        .iter()
+        .any(|s| tail.contains(s))
+}
+
+/// The last non-blank line of `log`, redacted, escaped and bounded for fetch diagnostics.
+pub(crate) fn log_tail(log: &Path) -> String {
+    diagnostic_line(&diagnostic_tail(log))
+}
+
+fn diagnostic_line(tail: &str) -> String {
+    let line = tail
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("see step log");
+    hgl_ai_proto::redact::single_line(line.trim(), 384)
+}
+
+fn step_diagnostic(tail: &str) -> String {
+    format!("Seatbelt builder-step: {}", diagnostic_line(tail))
 }
 
 /// User and system time of reaped children so far.
@@ -582,6 +618,39 @@ impl Executor for Local {
 
     fn prepare(&self, c: &Checkout) -> Result<Workspace, Prep> {
         checkout(self, &self.root.display().to_string(), c)
+    }
+
+    fn gate_preflight(&self, ws: &Workspace, log: &Path, cancel: &Cancel) -> Option<String> {
+        if self.platform != Platform::Macos || !Path::new(&ws.src).join("Cargo.lock").is_file() {
+            return None;
+        }
+        match hgl_ai_seatbelt::needs_profile(self.require_seatbelt) {
+            Ok(false) => return None,
+            Err(_) => return Some("could not determine the builder profile".into()),
+            Ok(true) => {}
+        }
+        // Fetch for this host using the same Cargo home and profile as the recipe.
+        let script = r#"host=$(rustc -vV | sed -n 's/^host: //p')
+cargo fetch --offline --locked --target "$host""#;
+        let step = StepSpec {
+            name: "cargo-preflight".into(),
+            cwd: ".".into(),
+            cargo: None,
+            script: script.into(),
+            env: Vec::new(),
+            mem_bytes: 1 << 30,
+            time: Duration::from_secs(120),
+            address_limit: false,
+        };
+        let cap = CapSpec::new(step.mem_bytes)
+            .with_time(step.time)
+            .with_address_limit(false);
+        match self.profiled_step(ws, &step, log, cancel, cap) {
+            Ok(r) if r.error.as_deref() == Some(crate::store::CARGO_CACHE_MISS) => r.error,
+            // An invalid manifest or lockfile is for the recipe to diagnose.
+            Ok(_) => None,
+            Err(_) => Some("could not start the offline Cargo preflight".into()),
+        }
     }
 
     fn fetch_dependencies(
@@ -1080,6 +1149,24 @@ touch "$TMPDIR/proof""#
     }
 
     #[test]
+    fn profiled_dependency_fetch_is_an_infrastructure_refusal() {
+        for tail in [
+            "error: failed to download `dep v1.2.3`\nCaused by: attempting to make an HTTP request, but --offline was specified",
+            "error: failed to get dep as a dependency\nCaused by: Could not resolve host: index.crates.io",
+            "error: no matching package named dep found\nAs a reminder, you are using offline mode (--offline)",
+        ] {
+            assert!(cargo_fetch_unavailable(tail));
+        }
+        for tail in [
+            "error: expected a semicolon",
+            "a network unit test: Permission denied",
+            "download of dep failed checksum verification",
+        ] {
+            assert!(!cargo_fetch_unavailable(tail));
+        }
+    }
+
+    #[test]
     fn builder_step_reason_bounds_and_redacts_the_command_error() {
         let log = tempfile::NamedTempFile::new().unwrap();
         let secret = format!("ghp_{}", "a".repeat(36));
@@ -1092,7 +1179,7 @@ touch "$TMPDIR/proof""#
             ),
         )
         .unwrap();
-        let message = step_diagnostic(log.path());
+        let message = step_diagnostic(&diagnostic_tail(log.path()));
         assert!(message.starts_with("Seatbelt builder-step: tool denied [redacted]"));
         assert!(!message.contains(&secret) && !message.contains('\x1b'));
         assert!(message.len() < 420);

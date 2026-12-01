@@ -529,8 +529,6 @@ pub async fn read(bus: &Bus, repo: &str, id: u64) -> Result<Batch> {
     Ok(batch)
 }
 
-const FAMILIES: [Family; 3] = [Family::Claude, Family::Gpt, Family::Gemini];
-
 fn eligible_families(trees: &[TreeRecord], repo: &str, members: &[Member]) -> Result<Vec<Family>> {
     let mut authors = BTreeSet::new();
     for member in members {
@@ -543,8 +541,9 @@ fn eligible_families(trees: &[TreeRecord], repo: &str, members: &[Member]) -> Re
         }
         authors.extend(families);
     }
-    let eligible: Vec<_> = FAMILIES
-        .into_iter()
+    let eligible: Vec<_> = Family::ALL
+        .iter()
+        .copied()
         .filter(|f| !authors.contains(f))
         .collect();
     if eligible.is_empty() {

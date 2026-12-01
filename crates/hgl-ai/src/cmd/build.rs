@@ -46,6 +46,8 @@ enum Cmd {
         #[arg(long, value_name = "DIR")]
         log_dir: Option<PathBuf>,
     },
+    /// Cancel a queued build on the hub.
+    Cancel { id: String },
     /// Wait for a build to end and print its summary. Exit as `build run`.
     Wait {
         id: String,
@@ -236,6 +238,12 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             }
         }
         Cmd::Status { id, log_dir } => status(ctx, &id, log_dir).await,
+        Cmd::Cancel { id } => {
+            check_build_id(&id)?;
+            let (_, bus) = connect(ctx).await?;
+            print_summary(ctx, &store::cancel_queued(&bus, &id).await?);
+            Ok(EXIT_OK)
+        }
         Cmd::Wait {
             id,
             timeout,
@@ -322,7 +330,7 @@ fn source_dir(arg: Option<PathBuf>) -> anyhow::Result<PathBuf> {
 }
 
 /// The repository: given, the task's, or the origin URL's last part.
-fn repo_name(arg: Option<String>, src: &Path) -> anyhow::Result<String> {
+pub(super) fn repo_name(arg: Option<String>, src: &Path) -> anyhow::Result<String> {
     if let Some(r) = arg {
         return Ok(r);
     }
@@ -696,6 +704,7 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         Git::default(),
     );
     let meta = Meta {
+        builder_job: false,
         id: id.clone(),
         repo: repo.clone(),
         head,

@@ -1,0 +1,281 @@
+//! Plan a bump from an imported release configuration using read-only GitHub calls.
+
+mod config;
+mod version;
+
+use std::fmt::{self, Write as _};
+
+use base64::Engine as _;
+use chrono::NaiveDate;
+use hgl_ai_proto::repo_key;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::exec::{Gh, ReadOnly};
+use crate::{Result, Settings, invalid, redacted_gh_error};
+
+pub use config::Release;
+pub(crate) use config::check_repo;
+pub use version::Part;
+
+use config::{Scheme, Source, Target, Trigger, TriggerKind, component};
+
+pub fn parse_selector(selector: &str) -> Result<(String, Option<String>)> {
+    let (repo, name) = match selector.split_once(':') {
+        Some((repo, name)) if check_repo(name).is_ok() => (repo, Some(name.to_string())),
+        Some(_) => return Err(invalid("expected a release selector REPO[:NAME]")),
+        None => (selector, None),
+    };
+    check_repo(repo)?;
+    Ok((repo_key(repo), name))
+}
+
+#[derive(Debug, Serialize)]
+pub struct Plan<'a> {
+    pub repo: &'a str,
+    pub release: &'a str,
+    pub config_revision: u64,
+    pub main: String,
+    pub current: String,
+    pub next: String,
+    pub scheme: Scheme,
+    pub tag: String,
+    pub files: Vec<&'a str>,
+    pub trigger: &'a Trigger,
+    pub targets: &'a [Target],
+    pub merge_targets: Vec<&'a str>,
+}
+
+impl fmt::Display for Plan<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "Dry run for {}:{}", self.repo, self.release)?;
+        writeln!(
+            f,
+            "Main {} (release config revision {})",
+            self.main, self.config_revision
+        )?;
+        writeln!(
+            f,
+            "Version {} -> {} (tag {})",
+            self.current, self.next, self.tag
+        )?;
+        writeln!(f, "Version files: {}", self.files.join(", "))?;
+        let trigger = match self.trigger.kind {
+            TriggerKind::Tag => "tag",
+            TriggerKind::WorkflowDispatch => "workflow-dispatch",
+            TriggerKind::None => "none",
+        };
+        write!(f, "Trigger: {trigger}")?;
+        if let Some(workflow) = &self.trigger.workflow {
+            write!(f, " {workflow}")?;
+        }
+        f.write_char('\n')?;
+        if !self.trigger.workflows.is_empty() {
+            writeln!(
+                f,
+                "Monitor: {} (timeout {})",
+                self.trigger.workflows.join(", "),
+                self.trigger.timeout
+            )?;
+        }
+        for target in self.targets {
+            match target {
+                Target::GithubRelease {
+                    name,
+                    assets,
+                    targets,
+                    ..
+                } => {
+                    writeln!(f, "Publish {name} (GitHub release)")?;
+                    for asset in assets {
+                        let asset = asset.replace("{version}", &self.next);
+                        if asset.contains("{target}") {
+                            for target in targets {
+                                writeln!(f, "  {}", asset.replace("{target}", target))?;
+                            }
+                        } else {
+                            writeln!(f, "  {asset}")?;
+                        }
+                    }
+                }
+                Target::HomebrewTap {
+                    name,
+                    repo,
+                    formula,
+                    ..
+                } => {
+                    let merge = if self.merge_targets.contains(&name.as_str()) {
+                        ", merge after checks"
+                    } else {
+                        ""
+                    };
+                    writeln!(f, "Publish {name} (Homebrew {repo}/{formula}{merge})")?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct PlanOpts<'a> {
+    pub repo: &'a str,
+    pub release: &'a Release,
+    pub revision: u64,
+    pub today: NaiveDate,
+    pub part: Option<Part>,
+    pub merge: Option<&'a str>,
+}
+
+pub async fn plan<'a, G: Gh>(
+    gh: &ReadOnly<G>,
+    settings: &Settings,
+    opts: PlanOpts<'a>,
+) -> Result<Plan<'a>> {
+    let PlanOpts {
+        repo,
+        release,
+        revision,
+        today,
+        part,
+        merge,
+    } = opts;
+    check_repo(repo)?;
+    check_repo(&settings.owner)?;
+    let merge_targets: Vec<_> = release
+        .targets
+        .iter()
+        .filter_map(|target| match target {
+            Target::HomebrewTap {
+                name,
+                merge: default,
+                ..
+            } if *default || merge == Some(name) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    if let Some(name) = merge
+        && !merge_targets.contains(&name)
+    {
+        return Err(invalid("--merge must name a configured Homebrew target"));
+    }
+
+    let full = settings.full(repo);
+    let api = format!("repos/{full}");
+    let read_main = || async {
+        crate::repo_config::main_head(gh, &full)
+            .await
+            .map_err(redacted_gh_error("could not read current main commit"))
+    };
+    let main = read_main().await?;
+    let (first, rest) = release
+        .version
+        .sources
+        .split_first()
+        .ok_or_else(|| invalid("release version has no sources"))?;
+    let current = read_source(gh, &api, &main, first).await?;
+    for source in rest {
+        if read_source(gh, &api, &main, source).await? != current {
+            return Err(invalid(format!(
+                "release version differs between {} and {}",
+                first.path(),
+                source.path()
+            )));
+        }
+    }
+
+    let tags = tags(gh, &api).await?;
+    let next = release.version.next(
+        &current,
+        tags.iter().map(|tag| tag.name.as_str()),
+        today,
+        part,
+    )?;
+    let tag = release.version.tag.replace("{version}", &next);
+    if !component(&tag) || tag.ends_with(".lock") {
+        return Err(invalid("computed release tag is invalid"));
+    }
+    if read_main().await? != main {
+        return Err(invalid(
+            "main advanced while planning the release; rerun the dry run",
+        ));
+    }
+
+    Ok(Plan {
+        repo,
+        release: release.name(repo),
+        config_revision: revision,
+        main,
+        current,
+        next,
+        scheme: release.version.scheme,
+        tag,
+        files: release.version.sources.iter().map(Source::path).collect(),
+        trigger: &release.trigger,
+        targets: &release.targets,
+        merge_targets,
+    })
+}
+
+async fn read_source<G: Gh>(
+    gh: &ReadOnly<G>,
+    api: &str,
+    main: &str,
+    source: &Source,
+) -> Result<String> {
+    #[derive(Deserialize)]
+    struct File {
+        #[serde(rename = "type")]
+        kind: String,
+        encoding: String,
+        content: String,
+    }
+
+    let path = format!("{api}/contents/{}?ref={main}", source.path());
+    let failed = || {
+        invalid(format!(
+            "invalid GitHub file response for {}",
+            source.path()
+        ))
+    };
+    // The Contents API base64-encodes files up to 1 MiB.
+    let file: File = get(gh, &path, 2 << 20).await?;
+    if file.kind != "file" || file.encoding != "base64" {
+        return Err(failed());
+    }
+    let encoded: Vec<_> = file
+        .content
+        .bytes()
+        .filter(|b| !matches!(b, b'\r' | b'\n'))
+        .collect();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| failed())?;
+    source.read(std::str::from_utf8(&decoded).map_err(|_| failed())?)
+}
+
+#[derive(Deserialize)]
+struct Tag {
+    name: String,
+}
+
+async fn tags<G: Gh>(gh: &ReadOnly<G>, api: &str) -> Result<Vec<Tag>> {
+    let output = gh
+        .read_bounded(&format!("{api}/tags?per_page=100"), true, 4 << 20)
+        .await
+        .map_err(redacted_gh_error("could not read GitHub release tags"))?;
+    let mut tags = Vec::new();
+    for page in serde_json::Deserializer::from_str(&output).into_iter::<Vec<Tag>>() {
+        tags.extend(page.map_err(|_| invalid("invalid GitHub tags response"))?);
+    }
+    Ok(tags)
+}
+
+async fn get<G: Gh, T: DeserializeOwned>(gh: &ReadOnly<G>, path: &str, limit: usize) -> Result<T> {
+    let output = gh
+        .read_bounded(path, false, limit)
+        .await
+        .map_err(redacted_gh_error("could not read release data from GitHub"))?;
+    serde_json::from_str(&output).map_err(|_| invalid("invalid GitHub release planning response"))
+}
+
+#[cfg(test)]
+mod tests;

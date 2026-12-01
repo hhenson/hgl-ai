@@ -31,9 +31,10 @@ pub struct JudgementEvaluation {
     /// Rules checked or excluded by the complete comparison for this Ready.
     pub checked_rules: BTreeSet<String>,
     pub findings: BTreeMap<String, String>,
+    pub missing_round: bool,
 }
 
-/// The CLI supplies local model execution. The router owns all enforcement.
+/// The CLI supplies judgement evidence. The router owns all enforcement.
 pub trait Judgement: Sync {
     fn enforces(&self) -> bool {
         true
@@ -75,6 +76,7 @@ struct Assessment {
     fired: BTreeSet<String>,
     findings: Findings,
     checked: BTreeSet<String>,
+    missing_judgement: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -82,6 +84,8 @@ struct Back {
     seq: u64,
     main: String,
     ready: String,
+    #[serde(default)]
+    rules_version: Option<u64>,
     #[serde(flatten)]
     state: FindingState,
     bot_findings: bool,
@@ -666,7 +670,10 @@ impl<G: Gh> Job<'_, G> {
         if let Some(last) = book.rounds.last()
             && last.seq == seq
         {
-            if last.main == main && last.ready == stamp {
+            if last.main == main
+                && last.ready == stamp
+                && last.rules_version.is_none_or(|saved| saved == version)
+            {
                 return self.sendback(&path, &mut book, &mut revision).await;
             }
             // The posted comment used an older snapshot. Its slot stays charged,
@@ -731,6 +738,9 @@ impl<G: Gh> Job<'_, G> {
         }
         observation.checked = Some(assessment.checked.intersection(&enabled).cloned().collect());
         observation.enabled = Some(enabled);
+        let judgement_note = assessment
+            .missing_judgement
+            .then_some("Judgement round missing.\n");
         let previous = book.previous();
         let state = FindingState::update(
             previous,
@@ -790,7 +800,7 @@ impl<G: Gh> Job<'_, G> {
         let Some((issue, _)) = self.owner().await? else {
             return Ok(false);
         };
-        if bus.precheck_rules_get().await?.map_or(0, |(_, rev)| rev) != version {
+        if self.rules_version().await? != version {
             return Ok(false);
         }
         let facts = Facts::load(bus, s, infos).await?;
@@ -812,6 +822,7 @@ impl<G: Gh> Job<'_, G> {
                 seq,
                 main,
                 ready: stamp,
+                rules_version: Some(version),
                 state,
                 bot_findings,
                 posted: false,
@@ -836,6 +847,7 @@ impl<G: Gh> Job<'_, G> {
             };
             let mut note = forward_ready(&s.controller, item, Some(&route));
             let original_len = note.body.len();
+            note.body.push_str(judgement_note.unwrap_or_default());
             state.append_review_details(&mut note.body);
             if check_note(&note).is_err() {
                 note.body.truncate(original_len);
@@ -865,6 +877,7 @@ impl<G: Gh> Job<'_, G> {
             body.push_str(status);
             body.push('\n');
         }
+        body.push_str(judgement_note.unwrap_or_default());
         if bot_findings {
             body.push_str("Outstanding bot findings on the PR review threads.\n");
         }
@@ -902,13 +915,16 @@ impl<G: Gh> Job<'_, G> {
         Ok(ready_digest(id, body) == request.ready_digest
             && !comments.withdrawn(self.s, request.seq, &self.item.note.created_at)
             && self.main().await? == request.main
-            && self
-                .bus
-                .precheck_rules_get()
-                .await?
-                .map_or(0, |(_, rev)| rev)
-                == request.rules_version
+            && self.rules_version().await? == request.rules_version
             && self.owner().await?.is_some())
+    }
+
+    async fn rules_version(&self) -> Result<u64> {
+        Ok(self
+            .bus
+            .precheck_rules_get()
+            .await?
+            .map_or(0, |(_, revision)| revision))
     }
 
     async fn assess(
@@ -954,6 +970,7 @@ impl<G: Gh> Job<'_, G> {
                 {
                     JudgementResult::Pending => return Ok(None),
                     JudgementResult::Finished(judged) if evaluator.enforces() => {
+                        assessment.missing_judgement = judged.missing_round;
                         assessment.checked.extend(judged.checked_rules);
                         for (rule, detail) in judged.findings {
                             let Some(status @ (Status::Active | Status::Trial)) =
@@ -1013,6 +1030,8 @@ impl<G: Gh> Job<'_, G> {
         if ready_digest(id, body) != last.ready
             || comments.withdrawn(self.s, last.seq, &self.item.note.created_at)
             || self.main().await? != last.main
+            || (last.rules_version.is_some()
+                && last.rules_version != Some(self.rules_version().await?))
         {
             return Ok(false);
         }
@@ -1085,7 +1104,11 @@ impl<G: Gh> Job<'_, G> {
         {
             return Ok(true);
         }
-        if ready_digest(id, body) != delivered.ready || self.main().await? != delivered.main {
+        if ready_digest(id, body) != delivered.ready
+            || self.main().await? != delivered.main
+            || (delivered.rules_version.is_some()
+                && delivered.rules_version != Some(self.rules_version().await?))
+        {
             return Ok(false);
         }
         // This is a new event. The Ready may have been sent before its GitHub mirror.

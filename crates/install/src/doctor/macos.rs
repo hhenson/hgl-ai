@@ -100,9 +100,8 @@ pub fn record_bridge_sign_in(sys: &dyn System, seats: &[SeatConfig]) -> crate::R
         .flat_map(SeatConfig::runtimes)
         .collect::<BTreeSet<_>>()
     {
-        let state = sys
-            .which(rt.as_str())
-            .and_then(|bin| signed_in(sys, rt, &bin));
+        let state =
+            crate::skill::runtime_bin(sys, None, rt).and_then(|bin| signed_in(sys, rt, &bin));
         report.runtimes.insert(rt, state);
     }
     let path = sys.env().config_dir().join(SIGN_IN_REPORT);

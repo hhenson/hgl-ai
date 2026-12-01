@@ -207,6 +207,39 @@ impl Bus {
                 created(bucket);
             }
         }
+        // Reject even headerless overwrites and rollups in the judgement mailbox.
+        for (bucket, subjects, max_age) in [
+            (
+                KV_PRECHECK_REQUESTS,
+                "precheck.request.*.*",
+                hgl_ai_proto::precheck::RUN_RETENTION,
+            ),
+            (KV_PRECHECK_RUNS, "precheck.>", Duration::ZERO),
+        ] {
+            let name = format!("KV_{bucket}");
+            let absent = self.js.get_stream(&name).await.is_err();
+            self.js
+                .create_or_update_stream(stream::Config {
+                    name,
+                    description: Some("hgl-ai immutable judgement run mailbox".into()),
+                    subjects: vec![format!("$KV.{bucket}.{subjects}")],
+                    storage: stream::StorageType::File,
+                    discard: stream::DiscardPolicy::New,
+                    discard_new_per_subject: true,
+                    max_messages_per_subject: 1,
+                    max_age,
+                    max_message_size: MAX_VALUE_BYTES as i32,
+                    allow_direct: true,
+                    deny_delete: true,
+                    deny_purge: true,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| nats("provisioning pre-check run mailbox", e))?;
+            if absent {
+                created(bucket);
+            }
+        }
         self.provision_canary().await?;
         Ok(())
     }

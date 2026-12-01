@@ -414,6 +414,7 @@ mod tests {
 
     pub(crate) fn sample() -> Summary {
         Summary {
+            builder_job: false,
             checkout_sha: None,
             tree: None,
             v: BUILD_VERSION,

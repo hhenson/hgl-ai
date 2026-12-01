@@ -2122,7 +2122,33 @@ async fn evaluate_with<G: Gh>(
                 )
                 .await?;
             }
-            Step::Done(o) => return Ok(o),
+            Step::Done(mut o) => {
+                if !act && builds.is_none() && o.waiting_for_verdict {
+                    let missing = f
+                        .verdicts
+                        .iter()
+                        .flatten()
+                        .filter_map(|(name, state)| {
+                            if !matches!(state, VerdictState::Missing(_)) {
+                                return None;
+                            }
+                            let platform = hgl_ai_proto::build::verdict_platform(name)?;
+                            Some(format!(
+                                "would request a build of {} on {platform}",
+                                f.pr.head
+                            ))
+                        })
+                        .collect::<Vec<_>>();
+                    if !missing.is_empty() {
+                        o.line = format!(
+                            "{} [{}] WAIT",
+                            o.line.trim_end_matches(" WAIT"),
+                            missing.join("; ")
+                        );
+                    }
+                }
+                return Ok(o);
+            }
             Step::Update(line) if !act => {
                 return Ok(Outcome::new(
                     Kind::WouldUpdate,
@@ -3036,8 +3062,13 @@ mod tests {
         let seat = Seat::new("r1").unwrap();
         let mut body = json("receipt.json");
         body["repo"] = "Owner/alpha".into();
-        for family in ["claude", "Claude"] {
-            body["family"] = family.into();
+        for (slug, family) in [
+            ("claude", Family::Claude),
+            ("Claude", Family::Claude),
+            ("kimi", Family::Kimi),
+            ("Kimi", Family::Kimi),
+        ] {
+            body["family"] = slug.into();
             let mut note = Note::new(
                 seat.clone(),
                 Seat::new("coord").unwrap(),
@@ -3051,7 +3082,7 @@ mod tests {
             assert_eq!(receipt.repo, "alpha");
             let receipts = Ok(vec![seen("r1", receipt)]);
             assert!(receipt_check(&Ok(vec![Family::Gpt]), &receipts, HEAD).is_ok());
-            assert!(receipt_check(&Ok(vec![Family::Claude]), &receipts, HEAD).is_err());
+            assert!(receipt_check(&Ok(vec![family]), &receipts, HEAD).is_err());
             assert!(receipt_check(&Ok(vec![Family::Gpt]), &receipts, MAIN).is_err());
         }
     }

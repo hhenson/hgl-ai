@@ -1480,6 +1480,7 @@ dependencies = [
  "hgl-ai-usage",
  "libc",
  "regex",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1631,11 +1632,14 @@ dependencies = [
  "jiff 1.0.3",
  "libc",
  "regex",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "serde_yaml_ng",
  "tempfile",
  "tokio",
+ "toml 0.8.23",
  "tracing",
 ]
 

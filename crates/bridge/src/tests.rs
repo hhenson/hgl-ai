@@ -517,6 +517,8 @@ mod class;
 mod disk;
 mod ends;
 mod failover;
+#[cfg(feature = "integration-tests")]
+mod kimi;
 mod leases;
 mod registry;
 mod trees;
