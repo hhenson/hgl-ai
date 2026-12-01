@@ -738,6 +738,8 @@ mod ready_checks;
 mod retarget;
 #[path = "tests/live/routing.rs"]
 mod routing;
+#[path = "tests/live/signoff.rs"]
+mod signoff;
 #[path = "tests/live/table.rs"]
 mod table;
 #[path = "tests/live/tiers.rs"]

@@ -32,7 +32,7 @@ name = "test"
 # Builders also run this imported recipe against checkouts predating the runner.
 run = """
 if [ -f ci/test-workspace.py ]; then
-  python3 ci/test-workspace.py --message-format=json
+  python3 ci/test-workspace.py --message-format=json --verify-test-list
 else
   cargo test --workspace --locked --message-format=json
 fi
@@ -77,7 +77,7 @@ needs = ["tool:cargo"]
 
 [[step]]
 name = "build-signal-integration"
-run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli -- --exact turn_sigint_then_term_stops_a_local_build hgl_recipe_selects_crate_changes_and_skips_docs"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli -- --exact turn_sigint_then_term_stops_a_local_build hgl_recipe_selects_crate_changes_and_skips_docs local_checkouts_sharing_a_build_root_run_their_own_tests"
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/build/**", "crates/cap/**", "crates/bridge/**", "crates/config/**", "crates/proto/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "ci/test-workspace.py", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64
