@@ -341,6 +341,28 @@ async fn invalid_login_refusal_does_not_probe_native_account() {
     assert!(h.calls("claude-usage").is_empty());
 }
 
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn login_profile_is_refused_on_non_linux() {
+    let mut h = harness();
+    let state = h.root.join("state-check");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    h.cfg.profile.insert(
+        "one".into(),
+        hgl_ai_config::Profile {
+            runtime: Runtime::Claude,
+            family: None,
+            env_file: None,
+            config_dir: Some(state.display().to_string()),
+        },
+    );
+    assert_eq!(
+        crate::seatbelt::checked_login_dir(&h.cfg, "one"),
+        Err("Claude login profiles require Linux")
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn invalid_login_profiles_are_not_used_for_account_probes() {
