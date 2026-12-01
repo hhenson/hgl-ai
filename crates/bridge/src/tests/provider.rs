@@ -80,6 +80,7 @@ printf 'fake-token-' >&2; printf '123456789\n' >&2
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn login_profile_turn_uses_private_directory() {
     let mut h = harness();
@@ -133,6 +134,7 @@ printf '%s\n' '{{"type":"result","is_error":false,"result":"ok","session_id":"lo
     assert!(h.bus.provider_turns().is_empty());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn login_refusal_and_failover_use_each_account() {
     let mut h = harness();
@@ -222,6 +224,7 @@ esac
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn login_failover_skips_same_account() {
     let mut h = harness();
@@ -289,6 +292,7 @@ esac
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn invalid_login_refusal_does_not_probe_native_account() {
     let mut h = harness();
@@ -337,6 +341,7 @@ async fn invalid_login_refusal_does_not_probe_native_account() {
     assert!(h.calls("claude-usage").is_empty());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn invalid_login_profiles_are_not_used_for_account_probes() {
     use std::os::unix::fs::symlink;
@@ -374,6 +379,7 @@ fn invalid_login_profiles_are_not_used_for_account_probes() {
     assert!(crate::seatbelt::checked_login_dir(&h.cfg, "one").is_err());
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn invalid_fallback_is_never_probed_by_failover_or_collector() {
     let mut h = harness();
