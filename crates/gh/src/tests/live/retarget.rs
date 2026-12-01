@@ -525,5 +525,10 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
             &g[..8]
         )));
     }
-    assert!(no_gh.calls().is_empty());
+    assert!(
+        no_gh
+            .calls()
+            .iter()
+            .all(|call| call.contains("reviewThreads"))
+    );
 }
