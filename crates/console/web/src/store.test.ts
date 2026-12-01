@@ -18,6 +18,24 @@ const tree = (seat: string, issue: number, review = false, last = "-\t-\t-\t-") 
   `# tree\tlab1\t${seat}\talpha\t${issue}\t${review ? "review" : "implement"}\t20261128T080000Z\t${last}\n`;
 
 describe("Store", () => {
+  it("shows idle implementors and unassigned issues from coordinator snapshots", () => {
+    const { s } = store();
+    s.setContext({ githubOwner: "o" });
+    s.put("HGL_STATE", "backlog", "# unassigned alpha 12\n# unassigned bad/repo 13\nalpha\t14\tcodex\t20261128T080000Z\tClaimable\n");
+    s.put("HGL_STATE", "dispatch.idle", JSON.stringify({
+      seats: { w2: { since: "20261128T090000Z" }, "bad/seat": { since: "20261128T080000Z" }, w3: { since: 42 } },
+    }));
+    s.flush();
+    expect(s.rows("unassigned")).toEqual([
+      { id: "alpha#12", issue: "alpha #12", issue_url: "https://github.com/o/alpha/issues/12" },
+    ]);
+    expect(s.rows("queue").map((row) => row.id)).toEqual(["alpha#14"]);
+    expect(s.rows("idle_implementors")).toEqual([{ id: "w2", seat: "w2", since: "20261128T090000Z" }]);
+    s.put("HGL_STATE", "dispatch.idle", '{"seats":{}}');
+    s.flush();
+    expect(s.rows("idle_implementors")).toEqual([]);
+  });
+
   it("shows the preferred train order and rejects malformed rows", () => {
     const { s } = store();
     s.put("HGL_STATE", "prs", "# train\talpha\t7\t1\tready\n# train\talpha\t9\t2\tauthor-working\n# train\tbad/repo\t1\t3\tready\n");

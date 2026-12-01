@@ -28,6 +28,7 @@ use crate::{Error, Result, Settings, intake, state, store};
 mod alerts;
 mod conflicts;
 mod harvest;
+mod idle;
 mod tiers;
 
 /// The shortest interval between rounds (docs/protocol.md §8).
@@ -404,6 +405,11 @@ where
         };
         if let Some(h) = hold.as_deref().filter(|h| table::hold_active(h, now)) {
             tracing::info!("hold until {}: no round", h.trim());
+            if let Some(b) = bus
+                && let Err(e) = idle::round(b, s, now, o.interval, false).await
+            {
+                tracing::warn!("observing idle implementation seats: {e}");
+            }
             if let Err(e) = retry_alerts(bus, s).await {
                 if o.once {
                     return Err(e);
@@ -588,6 +594,22 @@ where
                     Err(e) => tracing::warn!("backlog round failed: {e}"),
                 }
             }
+        }
+        let now = Utc::now();
+        if let Some(b) = bus
+            && let Err(e) = idle::round(
+                b,
+                s,
+                now,
+                o.interval,
+                !hold.as_deref().is_some_and(|h| table::hold_active(h, now)),
+            )
+            .await
+        {
+            if o.once {
+                return Err(e);
+            }
+            tracing::warn!("checking for idle implementation seats: {e}");
         }
         let started = Instant::now();
         if backlog::due(last_intake, started, BACKLOG_EVERY)

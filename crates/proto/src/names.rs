@@ -59,7 +59,16 @@ pub const VIEWER_INBOX: &str = "_INBOX_VIEWER";
 
 /// The `HGL_STATE` keys the console's page reads (`web/src/tables.ts`, `STATE_KEYS`);
 /// the `viewer` user may read no other.
-pub const VIEWER_STATE_KEYS: [&str; 6] = ["prs", "backlog", "landed.log", "tasks", "mode", "hold"];
+pub const DISPATCH_IDLE_STATE_KEY: &str = "dispatch.idle";
+pub const VIEWER_STATE_KEYS: [&str; 7] = [
+    "prs",
+    "backlog",
+    "landed.log",
+    "tasks",
+    "mode",
+    "hold",
+    DISPATCH_IDLE_STATE_KEY,
+];
 
 /// The Slack adapter's delivery state and thread mappings.
 pub const KV_SLACK: &str = "HGL_SLACK";

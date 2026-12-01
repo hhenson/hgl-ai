@@ -116,13 +116,23 @@ pub async fn withdraw(bus: &Bus, sender: &Seat, id: &str, reason: &str) -> Resul
 
 /// Post a status report (OWN-1).
 pub async fn status_post(bus: &Bus, sender: &Seat, body: &str) -> Result<u64> {
+    status_post_with_id(bus, sender, body, None).await
+}
+
+/// Post a retryable status while preserving the preceding review checkpoint.
+pub async fn status_post_with_id(
+    bus: &Bus,
+    sender: &Seat,
+    body: &str,
+    id: Option<&str>,
+) -> Result<u64> {
     let mut status = new_status(sender, body, None)?;
     let subject = event::status_subject();
     for _ in 0..8 {
         let last = bus.owner_event_last(&subject).await?;
         let previous = last.as_ref().map_or(0, |message| message.seq);
         status.review_checkpoint = last.and_then(|message| Status::checkpoint(&message.payload));
-        match publish_status_after(bus, &status, previous).await {
+        match publish_status_after(bus, &status, previous, id).await {
             Err(Error::Bus(BusError::Conflict { .. })) => continue,
             result => return result,
         }
@@ -139,13 +149,18 @@ pub async fn status_post_after(
     previous: u64,
 ) -> Result<u64> {
     let status = new_status(sender, body, review_checkpoint)?;
-    publish_status_after(bus, &status, previous).await
+    publish_status_after(bus, &status, previous, None).await
 }
 
-async fn publish_status_after(bus: &Bus, status: &Status, previous: u64) -> Result<u64> {
+async fn publish_status_after(
+    bus: &Bus,
+    status: &Status,
+    previous: u64,
+    id: Option<&str>,
+) -> Result<u64> {
     let payload = serde_json::to_vec(status).map_err(|e| invalid(e.to_string()))?;
     Ok(bus
-        .publish_event_after(&event::status_subject(), &payload, previous)
+        .publish_event_after_with_id(&event::status_subject(), &payload, previous, id)
         .await?
         .seq)
 }

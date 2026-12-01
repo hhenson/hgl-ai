@@ -201,7 +201,7 @@ is the URL fragment (`/telemetry#prs`):
 | Hosts and seats | live hosts: seat, what it does now (idle, or the task of its running turn), role, runtime, model, memory cap, free disk | `HGL_HOSTS`, `HGL_STATE/tasks` |
 | Tasks | issue, seat, implement or review, stage (assigned, in progress, ready, in review, sent back, approved, blocked, done), whether a turn runs now, the seat's last note and when, tree age, stale | `HGL_STATE/tasks`, `HGL_HOSTS` |
 | Pull requests | number, draft, review bot, unresolved threads, checks passed of all; when read | `HGL_STATE/prs` |
-| Queue | claimable issues in the order work is handed out (`codex-priority`, then `queue_priority`, then oldest), with the titles `backlog` stores (every repository's, private ones too, until hgl-ai#173) | `HGL_STATE/backlog` |
+| Queue | ordered claimable issues, open `codex` issues without a GitHub assignee, and idle implementor seats | `HGL_STATE/backlog`, `HGL_STATE/dispatch.idle` |
 | Backlog | open issues per repository and label as bars; open, opened, closed and net per day (burndown, 14 days) | `HGL_STATE/backlog`, `HGL_METRICS` |
 | Landings | Scheduled to land: per repository with a train, its cars in order, then the pull requests of the preferred order not entered: tier, author seat and family, state and why in one line (waiting for review or build, merge-only requested, would merge, merging, blocked, held, not entered), receipt at the head, local builds per platform, advisory review bot, time in state and since Ready; no titles (hgl-ai#173). Below, Landed: the newest 50 well-formed lines of `[github] repos`; the merge commit on a row's detail | `HGL_STATE/prs`, `HGL_BUILD/run.*`, `HGL_STATE/landed.log` |
 | Conversations | Recent conversation threads, including Slack design threads, with links to reply | Authenticated `GET /api/conversations?kind=conversation` |
@@ -226,6 +226,12 @@ repository per day.
   rows `REPO NUMBER CLASS CREATED TITLE`: `codex-priority` issues, then `codex`, each
   oldest first; `codex-claimed`, `codex-blocked`, `needs-owner`, `codex-ready` left out.
   Each class is its own connection, read to its last page.
+- The Queue tab shows the open `codex` issues without a GitHub assignee and
+  live implementor seats without a running turn or current implementation tree.
+  When the latest backlog reading still shows unassigned issues, the coordinator
+  alerts the controller at 30 minutes of observed seat idleness and posts an
+  owner status report at 60 minutes. Alerts wait during `hold` or `drain`.
+  The console viewer needs read access to `HGL_STATE/dispatch.idle`.
 - `HGL_METRICS/<repo>.<YYYYMMDD>`: `{repo, date, open, opened, closed, labels,
   taken_at}`, rewritten each backlog round; the day's last write is its sample.
 - A tree's stage is the kind of its seat's last note about the task (sent, got, or to

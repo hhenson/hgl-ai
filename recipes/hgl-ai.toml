@@ -158,7 +158,7 @@ needs = ["tool:cargo"]
 
 [[step]]
 name = "gh-routing-integration"
-run = "cargo test -p hgl-ai-gh --locked --features integration-tests live_tests::routing_tiers"
+run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- live_tests::routing_tiers coord::idle::tests::alerts_"
 platforms = ["linux", "macos"]
 paths = ["crates/gh/**", "crates/config/**", "crates/proto/**", "crates/bus/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 memcap_gb = 64
