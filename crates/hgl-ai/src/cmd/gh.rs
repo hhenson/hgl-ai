@@ -76,6 +76,7 @@ enum Cmd {
     /// Fixed recovery operation of the installed helper.
     #[command(hide = true)]
     ReleaseStaleLocal {
+        repo: String,
         #[arg(long)]
         dry_run: bool,
     },
@@ -782,8 +783,8 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     if let Cmd::ReleaseStaleLand { repo, dry_run } = args.cmd.as_ref() {
         return crossing::release_stale(ctx, &cfg, repo, *dry_run).await;
     }
-    if let Cmd::ReleaseStaleLocal { dry_run } = args.cmd.as_ref() {
-        return crossing::release_local(ctx, &cfg, "hgl-ai", *dry_run).await;
+    if let Cmd::ReleaseStaleLocal { repo, dry_run } = args.cmd.as_ref() {
+        return crossing::release_delegated(ctx, &cfg, repo, *dry_run).await;
     }
     let gh = match args.cmd.as_ref() {
         // Bot requests use the owner's gh login, including when polling the queue.

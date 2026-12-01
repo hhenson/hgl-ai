@@ -332,8 +332,8 @@ impl Settings {
     }
 
     /// Whether the coordinator lands `repo`'s pull requests (`[github.gate.<repo>]
-    /// coordinator_lands`). Never for a repository the owner merges (a specification
-    /// repository, `github.spec_repos` included), whatever the configuration says.
+    /// coordinator_lands`). Specification repositories, including `github.spec_repos`,
+    /// are excluded from this coordinator path.
     pub fn coordinator_lands(&self, repo: &str) -> bool {
         let repo = &self.repo_name(repo);
         !hgl_ai_config::github::owner_merged(repo, &self.spec_repos)
@@ -350,9 +350,7 @@ impl Settings {
 
     /// Whether the train is allowed to operate on this configured repository.
     pub fn train_allowed(&self, repo: &str) -> bool {
-        self.repos.iter().any(|r| r == repo)
-            && self.gates.get(repo).is_some_and(|g| g.train)
-            && !hgl_ai_config::github::owner_merged(repo, &self.spec_repos)
+        self.repos.iter().any(|r| r == repo) && self.gates.get(repo).is_some_and(|g| g.train)
     }
 
     /// `owner/name`
@@ -480,15 +478,16 @@ mod tests {
     #[test]
     fn train_requires_explicit_repo_opt_in() {
         let mut s = testutil::settings();
-        let repo = s
-            .repos
-            .iter()
-            .find(|r| !hgl_ai_config::github::owner_merged(r, &s.spec_repos))
-            .unwrap()
-            .clone();
-        assert!(!s.train_allowed(&repo));
-        s.gates.entry(repo.clone()).or_default().train = true;
-        assert!(s.train_allowed(&repo));
+        s.spec_repos.push("another-spec".into());
+        for repo in ["hgl_spec", "hgl_core", "another-spec"] {
+            assert!(!s.train_allowed(repo));
+            s.gates.entry(repo.into()).or_default().train = true;
+            s.repos.retain(|r| r != repo);
+            assert!(!s.train_allowed(repo));
+            s.repos.push(repo.into());
+            assert!(s.train_allowed(repo));
+            assert!(!s.coordinator_lands(repo));
+        }
     }
 
     #[test]

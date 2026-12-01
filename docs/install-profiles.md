@@ -111,15 +111,17 @@ the Ready head, timestamp and failure reason. The coordinator retries on later r
    upgrading an existing landing helper.
    Install its trusted fleet
    configuration at `/etc/hgl-ai/landing.toml`, root-owned and readable by
-   the lander. Use the same repository, gate, tier and review settings as the
-   controller. Set `[github] token_file` to a **fleet bot** token for ordinary
-   GitHub calls. Create an empty root-owned `/etc/hgl-ai/gh-empty` for the
-   privileged GitHub CLI's configuration.
+   the lander. Keep its parent directory writable only by root. In
+   `[github] repos`, list the repositories this helper may land. Match their
+   gate, tier and review settings to the controller. Set `[github] token_file`
+   to a **fleet bot** token for ordinary GitHub calls. Create an empty root-owned
+   `/etc/hgl-ai/gh-empty` for the privileged GitHub CLI's configuration.
 3. In the owner's GitHub developer settings, create a fine-grained PAT with
-   **Only select repositories → hgl-ai**, **Contents: read and write** and
-   **Pull requests: read and write**. Provision it with the secret manager
-   directly into the lander's private home, owned by the lander, mode 0600.
-   Set `[github] merge_token_file` in the lander's config to the canonical
+   **Only select repositories**, select the repositories the lander may land,
+   and grant **Contents: read and write** and **Pull requests: read and write**.
+   Provision it with the secret manager directly into the lander's private
+   home, owned by the lander, mode 0600. Set `[github] merge_token_file` in the
+   lander's config to the canonical
    absolute path. Every directory from the filesystem root must be owned by
    root or the lander, with group and other write disabled. The reader opens
    each component without following symlinks.
@@ -135,12 +137,13 @@ controller-login ALL=(hgl-lander) NOPASSWD: NOSETENV: HGL_LAND
 ```
 
 `gh land` and `gh merge-if-clean` invoke the helper with the repository, PR
-number, head and current main SHA. It accepts only `hgl-ai`, resets the
-environment and working directory, acquires the normal landing lock and runs
-the gate with its own config. Delegated requests use the registered task and
-require automatic gate checks. For a landing train, enable
-`[github.gate.hgl-ai] train = true` in both configurations and give the lander
-access to the train state. The helper rechecks the queued front under the lock.
+number, head and current main SHA. The helper resets the environment and working
+directory and authorizes the target against `[github] repos` in the root-owned
+landing config. It checks the registered task and applies the repository's gate
+under its landing lock. For each train repository, set
+`[github.gate.<repo>] train = true` in both configurations, give the lander
+access to the train state, and run one train timer for that repository.
+The helper rechecks the queued front under the lock.
 Automatic landings exclude PRs labelled `risk-high`, `hold`, or
 `needs-native-check` by default. Configure `auto_land_block_labels` in the
 repository's gate table in both the coordinator and lander. `risk-high` on the
@@ -164,23 +167,27 @@ The delegated operation has an 18-minute ceiling (or a shorter positive
 client allows another 20 seconds for startup and cleanup, then sends TERM to
 sudo and allows ten seconds before KILL.
 
-After a hard kill, run `hgl-ai gh release-stale-land hgl-ai --dry-run` from
+After a hard kill, run `hgl-ai gh release-stale-land <repo> --dry-run` from
 the landing client. Omit `--dry-run` to release. A train lease is checked on the client installation; a delegated landing lease
 is checked by the updated installed helper. Recovery requires the recorded
 host identity, a missing local PID, and the lease's observed revision. Older
 leases without an installation identity expire normally. Run `hgl-ai init`
 on the hub after upgrading to apply the five-minute lease expiry.
 
-Before applying the ruleset, merge a `CODEOWNERS` file on the PR base branch
-with a catch-all `* @<owner>` entry naming the single owner.
+For each repository, merge an agent-authored PR adding `.github/CODEOWNERS`
+on `main` with a catch-all `* @<owner>` entry. Add the repository to the
+lander PAT and `[github] repos` in the landing config. Set its gate and turn
+on its train as above. The owner can run the script below to install
+`gated_main`. Pass the owner, repository and a JSON array of required status
+checks. Omit the array for a repository with no required status checks.
 
-After deploying the landing binary, the owner applies the following JSON with
-`POST /repos/{owner}/hgl-ai/rulesets`. Verify that all three GitHub Actions
-checks are required on `main` before retiring `merge_by_admin`. Keep
-`protect_main` active for deletion and force-push protection.
-Keep strict up-to-date checks disabled (HPH, 2026-11-29, "Turn strict off").
+```sh
+set -eu
+owner=${1:?owner login required}
+repo=${2:?repository name required}
+checks=${3:-'[]'}
 
-```json
+jq -n --argjson checks "$checks" '
 {
   "name": "gated_main",
   "target": "branch",
@@ -193,18 +200,25 @@ Keep strict up-to-date checks disabled (HPH, 2026-11-29, "Turn strict off").
       "require_code_owner_review": true, "require_last_push_approval": true,
       "require_extra_approval_for_unattributed_changes": true,
       "required_review_thread_resolution": false, "allowed_merge_methods": ["merge"]
-    }},
+    }}
+  ] + (if ($checks | length) == 0 then [] else [
     {"type": "required_status_checks", "parameters": {
       "strict_required_status_checks_policy": false,
-      "required_status_checks": [
-        {"context": "lint", "integration_id": 15368},
-        {"context": "test (ubuntu-latest)", "integration_id": 15368},
-        {"context": "web", "integration_id": 15368}
-      ]
+      "required_status_checks": $checks
     }}
-  ]
+  ] end)
 }
+' | gh api --method POST "repos/$owner/$repo/rulesets" --input -
 ```
+
+For `hgl-ai`, pass the `lint`, `test (ubuntu-latest)` and `web` contexts with
+`"integration_id": 15368` on each. The specification repositories
+(`hgl_spec`, `hgl_core`, `hgl_std`) require a review receipt, with no named
+checks or local build verdicts. The gate still judges hosted checks that run.
+`hgraph` gates on hosted checks while its builders are being
+provisioned (#636). See the [gate tables](design.md#3-configuration) for the
+other repositories. Keep `protect_main` active for deletion and force-push
+protection and strict up-to-date checks disabled.
 
 The owner is the single code owner. Only the owner's approval satisfies the
 code-owner requirement; the lander supplies that approval at the exact head.
@@ -217,6 +231,8 @@ satisfies it. GitHub requires approval from someone other than the last pusher.
 Verify that a new bot push requires fresh approval, including when the old head
 received its approval after the push. On the first merged PR, verify the
 approval's `commit_id`, the PR's `merged_by.login` and the merge commit.
+Verify the required status checks in the ruleset and retire `merge_by_admin`
+after a test PR lands through the helper.
 
 During the intake cutover, deploy and verify the coordinator's triage delivery
 before disabling the interim `hgl-intakewatch` timer.
