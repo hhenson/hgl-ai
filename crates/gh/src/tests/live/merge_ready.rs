@@ -5,6 +5,8 @@ use serde_json::json;
 async fn history(bus: &Bus, settings: &crate::Settings, reviewer: &Seat, previous: &str) {
     register_pr_author(bus, "alpha").await;
     bus.host_put(&HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "test".into(),
         seats: vec![SeatRecord {
             seat: reviewer.clone(),
@@ -17,6 +19,8 @@ async fn history(bus: &Bus, settings: &crate::Settings, reviewer: &Seat, previou
         }],
         memcap_gb: 64,
         work_root_free_gb: 200,
+        min_free_gb: None,
+        free_measured: false,
         updated_at: utc_now_stamp(),
         bridge: None,
         accounts_capable: false,

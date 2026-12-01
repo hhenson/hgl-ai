@@ -203,8 +203,15 @@ pub(super) async fn release_stale(
 ) -> anyhow::Result<i32> {
     hgl_ai_proto::build::check_repo(repo).map_err(|_| anyhow::anyhow!("invalid repository"))?;
     if cfg.github.landing_via_sudo {
-        let cmd = stale_helper_command(repo, dry_run, ctx.json)?;
-        return supervise_client(cmd, &[], Duration::from_secs(30)).await;
+        let bus = Bus::connect(cfg).await?;
+        let key = hgl_ai_proto::land_lock_key(&hgl_ai_proto::repo_key(repo));
+        if let Some(lease) = bus.lock_snapshot(&key).await? {
+            let id = landing_host_id(cfg)?;
+            if !local_installation(lease.holder(), &cfg.host, &id) {
+                let cmd = stale_helper_command(repo, dry_run, ctx.json)?;
+                return supervise_client(cmd, &[], Duration::from_secs(30)).await;
+            }
+        }
     }
     release_local(ctx, cfg, repo, dry_run).await
 }
@@ -214,21 +221,29 @@ fn stale_helper_command(
     dry_run: bool,
     json: bool,
 ) -> anyhow::Result<tokio::process::Command> {
-    anyhow::ensure!(
-        repo.eq_ignore_ascii_case("hgl-ai"),
-        "invalid landing helper target"
-    );
+    check_repo(repo)?;
     // The same dedicated installation that recorded the holder checks its PID.
     let mut cmd = sudo_helper();
     cmd.args([
-        "release-stale",
+        "--release-stale",
+        repo,
         if dry_run { "check" } else { "release" },
         if json { "json" } else { "text" },
     ]);
     Ok(cmd)
 }
 
-pub(super) async fn release_local(
+pub(super) async fn release_delegated(
+    ctx: &Ctx,
+    cfg: &hgl_ai_config::Config,
+    repo: &str,
+    dry_run: bool,
+) -> anyhow::Result<i32> {
+    authorize_repo(cfg, repo)?;
+    release_local(ctx, cfg, repo, dry_run).await
+}
+
+async fn release_local(
     ctx: &Ctx,
     cfg: &hgl_ai_config::Config,
     repo: &str,
@@ -262,6 +277,10 @@ pub(super) async fn release_local(
     Ok(EXIT_OK)
 }
 
+fn local_installation(holder: &str, host: &str, id: &str) -> bool {
+    holder.starts_with(&format!("{host} pid ")) && holder.ends_with(&format!(") id {id}"))
+}
+
 fn dead_local_landing(holder: &str, host: &str, id: &str) -> bool {
     let Some((pid, _)) = holder
         .strip_prefix(&format!("{host} pid "))
@@ -279,9 +298,29 @@ fn dead_local_landing(holder: &str, host: &str, id: &str) -> bool {
         && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
-fn check_target(repo: &str, pr: u64, head: &str) -> anyhow::Result<()> {
+fn check_repo(repo: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
-        repo == "hgl-ai" && pr > 0 && hgl_ai_proto::check_head(head).is_ok(),
+        hgl_ai_proto::build::check_repo(repo).is_ok()
+            && !repo.starts_with('-')
+            && !repo.bytes().any(|b| b.is_ascii_uppercase()),
+        "invalid landing helper target"
+    );
+    Ok(())
+}
+
+fn authorize_repo(cfg: &hgl_ai_config::Config, repo: &str) -> anyhow::Result<()> {
+    check_repo(repo)?;
+    anyhow::ensure!(
+        cfg.github.repos.iter().any(|allowed| allowed == repo),
+        "invalid landing helper target"
+    );
+    Ok(())
+}
+
+fn check_target(repo: &str, pr: u64, head: &str) -> anyhow::Result<()> {
+    check_repo(repo)?;
+    anyhow::ensure!(
+        pr > 0 && hgl_ai_proto::check_head(head).is_ok(),
         "invalid landing helper target"
     );
     Ok(())
@@ -335,6 +374,9 @@ pub(super) async fn receive(
     head: &str,
     main: &str,
 ) -> anyhow::Result<i32> {
+    // The installed launcher fixes the config path. Authorize before reading stdin or
+    // contacting GitHub or the hub.
+    authorize_repo(cfg, repo)?;
     let start = Instant::now();
     let mut signals = Signals::install()?;
     // A caller can keep stdin open. A plain reader thread lets the helper exit even
@@ -460,8 +502,8 @@ mod tests {
         land: LandArgs,
     }
 
-    fn request(once: bool) -> Value {
-        let land = Args::parse_from(["test", "hgl-ai", "7", HEAD]).land;
+    fn request(repo: &str, once: bool) -> Value {
+        let land = Args::parse_from(["test", repo, "7", HEAD]).land;
         let operation = if once {
             Operation::Once(land.gate)
         } else {
@@ -475,10 +517,35 @@ mod tests {
     }
 
     #[test]
+    fn landing_helper_requires_a_canonical_repository_in_its_config() {
+        let mut cfg = hgl_ai_config::Config::new("test");
+        cfg.github.repos = vec!["hgl-ai".into(), "hgl_spec".into(), "hgl.other".into()];
+        cfg.github.gate.entry("hgraph".into()).or_default().train = true;
+        for repo in ["hgl-ai", "hgl_spec", "hgl.other"] {
+            assert!(authorize_repo(&cfg, repo).is_ok());
+        }
+        for repo in [
+            "hgraph",
+            "HGL-AI",
+            "hhenson/hgl-ai",
+            "--config",
+            ".git",
+            "",
+            "hgl-ai\n",
+        ] {
+            assert!(authorize_repo(&cfg, repo).is_err(), "{repo:?}");
+        }
+        // A malformed name is rejected even if present in the installed list.
+        cfg.github.repos.push("--config".into());
+        assert!(authorize_repo(&cfg, "--config").is_err());
+    }
+
+    #[test]
     fn delegated_requests_pin_target_and_reject_gate_overrides() {
-        let decode_body = |v: &Value| decode(v.to_string().as_bytes(), "hgl-ai", 7, HEAD, MAIN);
+        let repo = "hgl_spec";
+        let decode_body = |v: &Value| decode(v.to_string().as_bytes(), repo, 7, HEAD, MAIN);
         for once in [true, false] {
-            let body = request(once);
+            let body = request(repo, once);
             assert!(decode_body(&body).unwrap().json);
             let gate = if once {
                 "/operation/Once"
@@ -487,7 +554,7 @@ mod tests {
             };
             for (key, value) in [
                 ("pr", json!(8)),
-                ("repo", json!("other")),
+                ("repo", json!("hgl-ai")),
                 ("head", json!(MAIN)),
                 ("closes", json!(7)),
                 ("triaged", json!(true)),
@@ -501,18 +568,18 @@ mod tests {
                 assert!(!err.to_string().contains("private-marker"));
             }
         }
-        let body = request(true).to_string();
+        let body = request(repo, true).to_string();
         for (repo, pr, head, main) in [
-            ("other", 7, HEAD, MAIN),
-            ("hgl-ai", 0, HEAD, MAIN),
-            ("hgl-ai", 7, "--config", MAIN),
-            ("hgl-ai", 7, HEAD, "origin/main"),
+            ("hgl-ai", 7, HEAD, MAIN),
+            (repo, 0, HEAD, MAIN),
+            (repo, 7, "--config", MAIN),
+            (repo, 7, HEAD, "origin/main"),
         ] {
             assert!(decode(body.as_bytes(), repo, pr, head, main).is_err());
         }
         let oversized = vec![b'x'; REQUEST_LIMIT + 1];
         assert_eq!(
-            decode(&oversized[..], "hgl-ai", 7, HEAD, MAIN)
+            decode(&oversized[..], repo, 7, HEAD, MAIN)
                 .err()
                 .unwrap()
                 .to_string(),
@@ -541,7 +608,7 @@ mod tests {
 
     #[test]
     fn stale_recovery_uses_the_same_repo_for_local_and_delegated_commands() {
-        for name in ["HGL-AI", "Hgl-Ai", "hgl-ai"] {
+        for (name, expected) in [("HGL-AI", "hgl-ai"), ("Hgl_Spec", "hgl_spec")] {
             let cli = crate::Cli::try_parse_from([
                 "hgl-ai",
                 "gh",
@@ -556,8 +623,8 @@ mod tests {
             let Cmd::ReleaseStaleLand { repo, dry_run } = *args.cmd else {
                 panic!("expected stale recovery")
             };
-            assert_eq!(repo, "hgl-ai");
-            let cmd = stale_helper_command(name, dry_run, true).unwrap();
+            assert_eq!(repo, expected);
+            let cmd = stale_helper_command(&repo, dry_run, true).unwrap();
             assert_eq!(
                 cmd.as_std().get_args().collect::<Vec<_>>(),
                 [
@@ -566,13 +633,14 @@ mod tests {
                     "hgl-lander",
                     "--",
                     HELPER,
-                    "release-stale",
+                    "--release-stale",
+                    expected,
                     "check",
                     "json"
                 ]
             );
         }
-        assert!(stale_helper_command("other", false, false).is_err());
+        assert!(stale_helper_command("owner/repo", false, false).is_err());
     }
 
     #[test]
@@ -612,15 +680,15 @@ mod tests {
     #[test]
     fn delegated_train_front_pins_main_and_accepts_only_the_target() {
         let body = json!({"operation": {"TrainFront": {
-            "repo": "hgl-ai", "pr": 7, "head": HEAD, "main": MAIN, "revision": 42
+            "repo": "hgl_spec", "pr": 7, "head": HEAD, "main": MAIN, "revision": 42
         }}, "json": false});
-        let parse = |value: &Value| decode(value.to_string().as_bytes(), "hgl-ai", 7, HEAD, MAIN);
+        let parse = |value: &Value| decode(value.to_string().as_bytes(), "hgl_spec", 7, HEAD, MAIN);
         assert!(parse(&body).is_ok());
         for (key, value) in [
             ("pr", json!(8)),
             ("head", json!(MAIN)),
             ("main", json!(HEAD)),
-            ("repo", json!("other")),
+            ("repo", json!("hgl-ai")),
             ("triaged", json!(true)),
             ("what", json!("private-marker")),
         ] {
@@ -659,7 +727,7 @@ mod tests {
                 .output()
                 .unwrap()
         };
-        let out = run(&["hgl-ai", "7", HEAD, MAIN]);
+        let out = run(&["hgl_spec", "7", HEAD, MAIN]);
         assert!(out.status.success());
         assert_eq!(
             String::from_utf8(out.stdout)
@@ -671,13 +739,13 @@ mod tests {
                 "/etc/hgl-ai/landing.toml",
                 "gh",
                 "approve-and-merge",
-                "hgl-ai",
+                "hgl_spec",
                 "7",
                 HEAD,
                 MAIN
             ]
         );
-        let out = run(&["release-stale", "check", "json"]);
+        let out = run(&["--release-stale", "hgl_spec", "check", "json"]);
         assert!(out.status.success());
         assert_eq!(
             String::from_utf8(out.stdout)
@@ -690,21 +758,27 @@ mod tests {
                 "--json",
                 "gh",
                 "release-stale-local",
+                "hgl_spec",
                 "--dry-run"
             ]
         );
-        let out = run(&["release-stale", "release", "text"]);
+        let out = run(&["--release-stale", "hgl_spec", "release", "text"]);
         assert!(out.status.success());
         assert!(
             String::from_utf8(out.stdout)
                 .unwrap()
-                .ends_with("gh\nrelease-stale-local\n")
+                .ends_with("gh\nrelease-stale-local\nhgl_spec\n")
         );
         for args in [
-            vec!["release-stale", "release", "--config"],
-            vec!["release-stale", "other", "text"],
-            vec!["release-stale", "check", "text", "other"],
-            vec!["other", "7", HEAD, MAIN],
+            vec!["--release-stale", "hgl_spec", "release", "--config"],
+            vec!["--release-stale", "hgl_spec", "other", "text"],
+            vec!["--release-stale", "hgl_spec", "check", "text", "other"],
+            vec!["--release-stale", "owner/repo", "check", "text"],
+            vec!["owner/repo", "7", HEAD, MAIN],
+            vec!["--config", "7", HEAD, MAIN],
+            vec![".git", "7", HEAD, MAIN],
+            vec!["HGL-AI", "7", HEAD, MAIN],
+            vec!["hgl-ai", "0", HEAD, MAIN],
             vec!["hgl-ai", "--config", HEAD, MAIN],
             vec!["hgl-ai", "7", HEAD, "HEAD"],
             vec!["hgl-ai", "7", HEAD, MAIN, "--config"],

@@ -25,6 +25,8 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
     s.review_pools.insert("alpha".into(), pool.clone());
     s.review_pools.insert("hgl_core".into(), pool);
     let reviewers = HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "test".into(),
         seats: [(&r1, Family::Claude), (&r2, Family::Gemini)]
             .into_iter()
@@ -40,6 +42,8 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
             .collect(),
         memcap_gb: 64,
         work_root_free_gb: 200,
+        min_free_gb: None,
+        free_measured: false,
         bridge: None,
         accounts_capable: false,
         updated_at: utc_now_stamp(),

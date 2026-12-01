@@ -56,7 +56,48 @@ async fn read_batch(gh: &impl Gh, s: &Settings) -> Result<Value> {
     }
     let vars: Vec<(&str, String)> = vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
     let mut pages = exec::graphql(gh, &q, &vars, false).await?;
-    Ok(pages.remove(0))
+    let mut batch = pages.remove(0);
+    for (i, repo) in s.repos.iter().enumerate() {
+        if !s.train_allowed(repo) {
+            continue;
+        }
+        let path = format!("/data/r{i}/pullRequests");
+        let Some(prs) = batch.pointer(&path) else {
+            continue;
+        };
+        if prs
+            .pointer("/pageInfo/hasNextPage")
+            .and_then(Value::as_bool)
+            != Some(true)
+        {
+            continue;
+        }
+        let cursor = prs
+            .pointer("/pageInfo/endCursor")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::Invalid("missing open PR page cursor".into()))?;
+        let vars = [
+            ("owner", s.owner.clone()),
+            ("r0", repo.clone()),
+            ("endCursor", cursor.into()),
+        ];
+        let pages = exec::graphql(gh, &table::batch_query(1), &vars, true).await?;
+        for page in pages {
+            let next = page
+                .pointer("/data/r0/pullRequests/nodes")
+                .and_then(Value::as_array)
+                .ok_or_else(|| Error::Invalid("missing open PR page".into()))?;
+            let nodes = batch
+                .pointer_mut(&path)
+                .and_then(|prs| prs["nodes"].as_array_mut())
+                .ok_or_else(|| Error::Invalid("missing open PR list".into()))?;
+            nodes.extend_from_slice(next);
+            batch["data"][format!("r{i}")]["pullRequests"]["pageInfo"] =
+                page["data"]["r0"]["pullRequests"]["pageInfo"].clone();
+            batch["data"]["rateLimit"] = page["data"]["rateLimit"].clone();
+        }
+    }
+    Ok(batch)
 }
 
 fn parse_batch(s: &Settings, batch: &Value) -> Result<(Vec<PrInfo>, RateLimit, Vec<String>)> {
@@ -119,12 +160,14 @@ async fn publish(
     s: &Settings,
     t: &Table,
     infos: &[PrInfo],
+    batch: &Value,
     pending: &mut Vec<alerts::Entry>,
 ) -> Result<()> {
-    let (prev, revision) = match b.state_get(state::KEY_PRS).await? {
-        Some(e) => (Table::parse(&e.value).rows, e.revision),
-        None => (Vec::new(), 0),
-    };
+    let (previous_table, revision) = b
+        .state_get(state::KEY_PRS)
+        .await?
+        .map_or_else(Default::default, |e| (e.value, e.revision));
+    let prev = Table::parse(&previous_table).rows;
     let queue = alerts::stage(b, s, pending, &table::alerts(&prev, infos), revision).await?;
     let mut rendered = t.render();
     for repo in s.repos.iter().filter(|repo| s.train_allowed(repo)) {
@@ -176,6 +219,14 @@ async fn publish(
                 "# train\t{repo}\t{number}\t{}\t{status}\n",
                 position + 1
             ));
+        }
+    }
+    // Written with the table, before this round's train pass moves anything.
+    match Box::pin(crate::pipeline::lines(b, s, infos, batch, &previous_table)).await {
+        Ok(lines) => rendered.push_str(&lines),
+        Err(e) => {
+            tracing::warn!("the landing pipeline stays as it was: {e}");
+            rendered.push_str(&crate::pipeline::carried(&previous_table, s));
         }
     }
     b.state_update(state::KEY_PRS, &rendered, revision).await?;
@@ -409,13 +460,6 @@ where
             tokio::time::sleep(until.min(o.interval).max(Duration::from_secs(30))).await;
             continue;
         }
-        let drained = if let Some(b) = bus
-            && s.review_pools.is_empty()
-        {
-            routing::round_with(gh, s, b, &[], judgement).await
-        } else {
-            Ok(())
-        };
         let read = async {
             let batch = read_batch(gh, s).await?;
             let (infos, rate, missing) = parse_batch(s, &batch)?;
@@ -464,7 +508,7 @@ where
                         prev = t.rows;
                     }
                     Some(b) => {
-                        let published = publish(b, s, &t, &infos, &mut pending).await;
+                        let published = publish(b, s, &t, &infos, &batch, &mut pending).await;
                         let held = write_hold(b, &change, &rate, hold.as_deref()).await;
                         let res = published.and(held);
                         if let Err(e) = res {
@@ -519,7 +563,6 @@ where
                     }
                 }
                 if let Some(b) = bus
-                    && !s.review_pools.is_empty()
                     && !hold
                         .as_deref()
                         .is_some_and(|h| table::hold_active(h, Utc::now()))
@@ -556,12 +599,6 @@ where
             Err(e @ Error::Auth(_)) => return Err(e),
             Err(e) if o.once => return Err(e),
             Err(e) => tracing::warn!("round failed: {e}"),
-        }
-        if let Err(e) = drained {
-            if o.once {
-                return Err(e);
-            }
-            tracing::warn!("draining review notes: {e}");
         }
         if backlog::due(last_backlog, Instant::now(), BACKLOG_EVERY) {
             if let Some(h) = hold
@@ -636,6 +673,29 @@ mod tests {
             .on("query Backlog", &fixture("backlog-batch.json"))
             .on("query Intake", &empty_intake(3).to_string())
             .on("graphql", prs)
+    }
+
+    #[tokio::test]
+    async fn batched_train_pages_keep_the_final_cursor_and_all_nodes() {
+        use serde_json::json;
+        let mut s = three();
+        s.gates.entry("alpha".into()).or_default().train = true;
+        let page = |number, more, cursor| {
+            json!({"data":{"rateLimit":{"remaining":1000},"r0":{
+                "pullRequests":{"nodes":[{"number":number}], "pageInfo":{"hasNextPage":more,"endCursor":cursor}}
+            }}})
+        };
+        let gh = FakeGh::default()
+            .on("endCursor=second", &page(2, false, "end").to_string())
+            .on("api graphql", &page(1, true, "second").to_string());
+        let batch = read_batch(&gh, &s).await.unwrap();
+        let prs = &batch["data"]["r0"]["pullRequests"];
+        assert_eq!(prs["nodes"], json!([{"number":1},{"number":2}]));
+        assert_eq!(
+            prs["pageInfo"],
+            json!({"hasNextPage":false,"endCursor":"end"})
+        );
+        assert_eq!(gh.calls().len(), 2);
     }
 
     #[tokio::test]

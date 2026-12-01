@@ -6,9 +6,11 @@
 //! - it targets `main`, is open, is not a draft, and has no conflict or blocking review thread;
 //! - for hgl-ai, the tier label meets the minimum at the head being landed;
 //! - unless exempt, it has a clean review receipt (PROTO-19) from a model family none of the
-//!   task's authors used (ROLE-11), read from the hub. It can keep its parent's receipt if
-//!   updating from main only brings in unrelated paths. For hgl-ai, Git verifies receipt carry
-//!   through merges from main, including documentation-only conflict resolutions;
+//!   task's authors used (ROLE-11), read from the hub. The PR ledger must name its task;
+//!   families come from PR and task ledgers plus live trees of those tasks, `closes`, or the
+//!   PR's current branch. It can keep its parent's receipt if updating from main only brings
+//!   in unrelated paths. For hgl-ai, Git verifies receipt carry through merges from main,
+//!   including documentation-only conflict resolutions;
 //! - where the repository names local build verdicts, each passed for this head on this
 //!   `main`; then the branch is not brought up to date;
 //! - it is not behind `main`, or `main` moved only in files it does not touch and in none of
@@ -620,8 +622,36 @@ impl Kind {
     }
 }
 
+/// Bounded reasons that can be recorded and sent to the author on departure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateFailure {
+    Blocked,
+    Review,
+    Findings,
+    Unresolved,
+    ChecksFailed,
+    BuildFailed,
+    BuildNotRun,
+}
+
+impl GateFailure {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Blocked => "gate blocked",
+            Self::Review => "review receipt rejected",
+            Self::Findings => "review findings",
+            Self::Unresolved => "unresolved review threads",
+            Self::ChecksFailed => "checks failed",
+            Self::BuildFailed => "local build failed",
+            Self::BuildNotRun => "local build did not run",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
+    pub(crate) failure: GateFailure,
     /// Its status: read-only ([`Outcome::kind`]), so a landed kind exists only with its
     /// [`LandedMerge`].
     kind: Kind,
@@ -703,6 +733,7 @@ impl Outcome {
             landed: None,
             approved: false,
             waiting_for_verdict: false,
+            failure: GateFailure::Blocked,
         }
     }
 
@@ -740,6 +771,7 @@ impl Outcome {
             landed: Some(m.clone()),
             approved: false,
             waiting_for_verdict: false,
+            failure: GateFailure::Blocked,
         }
     }
 
@@ -777,6 +809,7 @@ impl Outcome {
             landed: None,
             approved: self.approved,
             waiting_for_verdict: false,
+            failure: GateFailure::Blocked,
         }
     }
     /// A landed outcome as such, or the outcome back when it is none.
@@ -867,7 +900,13 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     let head = pr.head.as_str();
     let done =
         |kind: Kind, line: String, retry: bool| Step::Done(Outcome::new(kind, line, retry, head));
-    let tiered = repo.eq_ignore_ascii_case(tier::LANDING_REPO);
+    let blocked = |failure: GateFailure, line: String, retry: bool| {
+        let mut outcome = Outcome::new(Kind::Blocked, line, retry, head);
+        outcome.failure = failure;
+        Step::Done(outcome)
+    };
+    let tiered =
+        repo.eq_ignore_ascii_case(tier::LANDING_REPO) || pr.branch.starts_with("release-bump/");
     let prefix = if tiered {
         format!("{repo} #{}", pr.number)
     } else {
@@ -892,7 +931,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     }
     let main = need!(f.main, Need::Main).as_str();
     if head != asked {
-        if f.verdict_base.is_some() {
+        if f.verdict_base.is_some() || pr.branch.starts_with("release-bump/") {
             return done(Kind::Blocked, format!("{prefix} head moved BLOCKED"), false);
         }
         let parents = need!(f.parents, Need::Parents);
@@ -908,7 +947,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     }
     if tiered && pr.base == "main" && !pr.draft {
         let reason = match *need!(f.tier, Need::Tier) {
-            LandingTier::Labeled(_) => Ok(()),
+            LandingTier::Labeled(_) | LandingTier::RecordedBump => Ok(()),
             LandingTier::Missing(minimum) => {
                 Err(format!("missing tier label (minimum tier-{minimum})"))
             }
@@ -927,7 +966,8 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             return done(Kind::Blocked, format!("{prefix} {why} BLOCKED"), false);
         }
     }
-    let needs_receipt = rules.receipt && !opts.tool_made;
+    let needs_receipt =
+        rules.receipt && !opts.tool_made && f.tier != Some(LandingTier::RecordedBump);
     let hosted_advisory = rules.hosted_advisory_after_builds();
     let threads = need!(f.threads, Need::Unresolved);
     let unresolved = threads.other + threads.bot_at(head);
@@ -945,8 +985,8 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
         );
     }
     if unresolved != 0 {
-        return done(
-            Kind::Blocked,
+        return blocked(
+            GateFailure::Unresolved,
             format!("{line} unresolved threads BLOCKED"),
             false,
         );
@@ -955,26 +995,35 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
         return done(Kind::Blocked, format!("{line} draft BLOCKED"), false);
     }
     if opts.train {
-        if !rules.verdicts.is_empty()
-            && let Some(reason) =
-                need!(f.verdicts, Need::Verdicts)
+        if !rules.verdicts.is_empty() {
+            let verdicts = need!(f.verdicts, Need::Verdicts);
+            // A failed build still needs a new Ready when another platform did not run.
+            let failure = if verdicts
+                .iter()
+                .any(|(_, v)| matches!(v, VerdictState::Fail(_)))
+            {
+                Some(GateFailure::BuildFailed)
+            } else if !f.train_conflict
+                && verdicts
                     .iter()
-                    .find_map(|(_, v)| match v {
-                        VerdictState::Fail(_) => Some("failed"),
-                        VerdictState::NotRun(_) if !f.train_conflict => Some("did not run"),
-                        _ => None,
-                    })
-        {
-            return done(
-                Kind::Blocked,
-                format!("{prefix} local build {reason} BLOCKED"),
-                false,
-            );
+                    .any(|(_, v)| matches!(v, VerdictState::NotRun(_)))
+            {
+                Some(GateFailure::BuildNotRun)
+            } else {
+                None
+            };
+            if let Some(failure) = failure {
+                return blocked(
+                    failure,
+                    format!("{prefix} {} BLOCKED", failure.reason()),
+                    false,
+                );
+            }
         }
         // Let an advisory repository obtain its local verdicts even if hosted CI has failed.
         if !hosted_advisory && need!(f.checks, Need::Checks).iter().any(CheckRun::failed) {
-            return done(
-                Kind::Blocked,
+            return blocked(
+                GateFailure::ChecksFailed,
                 format!("{prefix} checks failed BLOCKED"),
                 false,
             );
@@ -1016,8 +1065,8 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                                 if let Some(commit) =
                                     ancestors.iter().find(|sha| threads.bot_at(sha) != 0)
                                 {
-                                    return done(
-                                        Kind::Blocked,
+                                    return blocked(
+                                        GateFailure::Unresolved,
                                         format!(
                                             "{line} unresolved bot P0/P1 threads at carried commit {} BLOCKED",
                                             short(commit)
@@ -1048,8 +1097,12 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                     }
                 }
                 if carried.is_none() {
-                    return done(
-                        Kind::Blocked,
+                    return blocked(
+                        if verdicts.get(head) == Some(&Verdict::Findings) {
+                            GateFailure::Findings
+                        } else {
+                            GateFailure::Review
+                        },
                         format!("{line} reviewed no {why} BLOCKED"),
                         retry,
                     );
@@ -1358,9 +1411,7 @@ pub(crate) async fn has_carried_receipt<G: Gh>(
     if pr.head != head {
         return Ok(false);
     }
-    let trees = bus.trees().await?;
-    let issue = state::pr_task(&trees, repo, &pr.branch, number);
-    let authors = state::author_families(&trees, repo, issue);
+    let authors = crate::authors::authors(bus, repo, number, &pr.branch, None).await?;
     let mut facts = Facts {
         pr,
         ..Facts::default()
@@ -1390,14 +1441,18 @@ fn receipt_check<'a>(
     let authors = match authors {
         Ok(a) if a.is_empty() => {
             return Err((
-                "ROLE-11: no author family known (no implementor tree of the task records one); a receipt cannot be checked".into(),
+                "ROLE-11: no author family known (neither the PR author ledger nor an implementor tree records one); a receipt cannot be checked".into(),
                 false,
             ));
         }
         Ok(a) => a,
         Err(e) => {
             return Err((
-                format!("ROLE-11: the authors' families not read ({e})"),
+                if e == crate::authors::TASK_UNKNOWN {
+                    e.clone()
+                } else {
+                    format!("ROLE-11: the authors' families not read ({e})")
+                },
                 false,
             ));
         }
@@ -1642,6 +1697,13 @@ const RECEIPT_WINDOW: usize = 1000;
 /// The review receipts for `repo` #`pr` among the controller's notes on the hub (HGL_NOTES
 /// keeps 14 days): `receipt` notes whose body holds PROTO-19 JSON for this pull request.
 pub async fn receipts(bus: &Bus, s: &Settings, repo: &str, pr: u64) -> Result<Vec<SeenReceipt>> {
+    let mut out = all_receipts(bus, s).await?;
+    out.retain(|r| r.receipt.repo == repo && r.receipt.pr == pr);
+    Ok(out)
+}
+
+/// The review receipts of every pull request, as [`receipts`] reads them.
+pub(crate) async fn all_receipts(bus: &Bus, s: &Settings) -> Result<Vec<SeenReceipt>> {
     let hosts = bus.hosts().await?;
     let mut out = Vec::new();
     let mut from = 1;
@@ -1660,8 +1722,6 @@ pub async fn receipts(bus: &Bus, s: &Settings, repo: &str, pr: u64) -> Result<Ve
             let receipt =
                 state::bound_receipt(&s.owner, &sn.note, sn.note.recipient == s.controller);
             if let Some(r) = receipt
-                && r.repo == repo
-                && r.pr == pr
                 && state::reviewer_family_matches(&hosts, &r) != Some(false)
             {
                 let seen = SeenReceipt {
@@ -1745,10 +1805,21 @@ async fn fill<G: Gh>(
                 }
             }
             let mut out = Vec::new();
+            let trees =
+                crate::builds::LandingTrees::new(s.clone_url_for(repo), gh.git_read_token());
             for name in &rules.verdicts {
-                let st =
-                    crate::builds::verdict_state_with(bus, requests, repo, n, name, &head, base)
-                        .await?;
+                // Keep the two-bucket verdict read off the merge train's call stack.
+                let st = Box::pin(crate::builds::verdict_state_with(
+                    bus,
+                    requests,
+                    Some(&trees),
+                    repo,
+                    n,
+                    name,
+                    &head,
+                    base,
+                ))
+                .await?;
                 out.push((name.clone(), st));
             }
             f.verdicts = Some(out);
@@ -1827,10 +1898,14 @@ async fn fill<G: Gh>(
         Need::Authors => {
             f.authors = Some(match bus {
                 Some(b) => {
-                    let trees = b.trees().await?;
-                    let issue =
-                        closes.unwrap_or_else(|| state::pr_task(&trees, repo, &f.pr.branch, n));
-                    Ok(state::author_families(&trees, repo, issue))
+                    match crate::authors::authors(b, repo, f.pr.number, &f.pr.branch, closes).await
+                    {
+                        Ok(authors) => Ok(authors),
+                        Err(Error::Invalid(error)) if error == crate::authors::TASK_UNKNOWN => {
+                            Err(error)
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 None => Err(NO_HUB.into()),
             });
@@ -2630,6 +2705,15 @@ mod tests {
         assert_eq!(o.kind, Kind::Blocked, "{}", o.line);
         assert!(o.line.contains(word), "{}", o.line);
         assert!(o.line.ends_with("BLOCKED"));
+    }
+
+    #[test]
+    fn release_gate_refuses_a_push_even_when_it_only_merges_current_main() {
+        let mut f = allowed();
+        f.pr.branch = format!("release-bump/alpha/1.2.3/{MAIN}");
+        f.pr.head = "b".repeat(40);
+        f.parents = Some(vec![HEAD.into(), MAIN.into()]);
+        blocked(&f, "head moved");
     }
 
     #[test]
@@ -3489,6 +3573,33 @@ mod tests {
                 assert_eq!(outcome(&f, &rules, &opts).kind, Kind::Blocked);
             }
         }
+    }
+
+    #[test]
+    fn train_distinguishes_not_run_from_a_failed_build_on_any_platform() {
+        let rules = settings().gate_rules("hgl-ai");
+        let mut facts = allowed();
+        let opts = Opts {
+            train: true,
+            ..Default::default()
+        };
+        facts.verdicts = Some(vec![(
+            "macos".into(),
+            VerdictState::NotRun("unavailable".into()),
+        )]);
+        assert_eq!(
+            outcome(&facts, &rules, &opts).failure,
+            GateFailure::BuildNotRun
+        );
+        facts
+            .verdicts
+            .as_mut()
+            .unwrap()
+            .push(verdict("linux", false));
+        assert_eq!(
+            outcome(&facts, &rules, &opts).failure,
+            GateFailure::BuildFailed
+        );
     }
 
     #[test]

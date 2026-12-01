@@ -49,6 +49,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
 
 async fn collect(ctx: &Ctx, runtimes: &[Runtime], dry_run: bool) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
+    super::client::require_legacy_mode(&cfg)?;
     let selected: Vec<_> = Runtime::ALL
         .iter()
         .copied()

@@ -82,6 +82,8 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         },
     );
     let h = HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "test".into(),
         seats: [
             (&r1, Family::Claude),
@@ -101,6 +103,8 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         .collect(),
         memcap_gb: 64,
         work_root_free_gb: 200,
+        min_free_gb: None,
+        free_measured: false,
         updated_at: utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
@@ -443,8 +447,8 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
             "owner does not match",
         ),
         (
-            qualified.body.replace("Gemini", "secret-family"),
-            "family must be claude, gpt or gemini",
+            qualified.body.replace("Gemini", "secret_family"),
+            "invalid receipt family",
         ),
     ] {
         qualified.body = body;
@@ -564,6 +568,8 @@ async fn routing_replans_unsent_reviews_on_recovery() {
         },
     );
     b.host_put(&HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "test".into(),
         seats: vec![SeatRecord {
             seat: reviewer.clone(),
@@ -576,6 +582,8 @@ async fn routing_replans_unsent_reviews_on_recovery() {
         }],
         memcap_gb: 64,
         work_root_free_gb: 200,
+        min_free_gb: None,
+        free_measured: false,
         updated_at: utc_now_stamp(),
         bridge: None,
         accounts_capable: false,

@@ -196,8 +196,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `HGL_STATE` (`docs/protocol.md` §8): the key of exactly what it judges, the head, the `main` commit and the recipe revision.
     It writes `running` once checked out, bounded by `until` (its steps' time limits and
     15 minutes). Then it writes `pass`, `fail` (the failing step) or `not-run` (why), with
-    the build id, its label and `r<rev>`, before the final `run.<id>`. On `pass` and
-    `fail`, `tree=<40 hex>` follows the recipe revision when the builder recorded it. The gate and
+    the build id, its label and `r<rev>@<delivery>` before the final `run.<id>`.
+    The delivery is the build request’s JetStream sequence. After a handoff, the gate and
+    builder check it before accepting a verdict or skipping a build. On `pass` and `fail`, `tree=<40 hex>` follows the recipe and
+    delivery when the builder recorded the prepared checkout’s root tree. The gate and
     `build gate` prefer a final verdict in the new bucket, then a final legacy verdict.
     Otherwise they use the newest matching non-final copy by the hub's write time.
     Provision the new bucket and updated hub permissions before deploying these readers
@@ -208,6 +210,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     verdict the gate reads. Build ids order nothing; they only need to be unique.
   - A recipe update needs new verdicts: the gate reads the current revision's key, so a
     pass under an older recipe no longer counts.
+  - The same tree keeps its verdict (hgl-ai#600). With the exact key empty, the gate,
+    `build gate` and PC-2 merge the head onto the base they act on (`git merge-tree`
+    on the exact commits). They take this pull request's `pass` for that verdict name
+    under the current recipe whose `tree=` matches, before asking a build. The value
+    must sit in its own key; a `fail` of that tree refuses reuse. A car built on its
+    proposed main so survives the landings ahead of it; a changed tree builds again.
   - Gate clients share a dispatch intent in `HGL_STATE/gate.build.<digest>` for the
     repository, head, main, current recipe revision and platform. Concurrent requests
     attach to one build ID. Recovery resumes an interrupted dispatch with that ID.

@@ -69,8 +69,8 @@ findings, and a `done` note.
   `Approved` naming another head cleared it; failing such a comment, of the latest `ready`
   note at that exact head after any clearing comment. Where
   `[github.gate.<repo>] coordinator_lands` opts in (explicit configuration only), the
-  coordinator takes them as landing candidates in this order; it is never on for `hgl_spec`,
-  `hgl_core` or a repository in `github.spec_repos`.
+  coordinator takes them as landing candidates in this order. Repositories in
+  `github.spec_repos` require `owner_bar = true` to opt into coordinator landing or the train.
   On hgl-ai a clean reviewer receipt carries through merges of `main` with no
   conflict outside documentation files once the checks pass at the new head
   (ROLE-10, ROLE-11). A conflict resolved outside `docs/**` and `*.md` gets a
@@ -93,8 +93,10 @@ findings, and a `done` note.
   After fixing the builder, run `hgl-ai build gate REPO PR --wait`. It targets current
   `main`. If the proposed base is still the head of a car ahead, let the cars ahead land
   and retry against current `main`. Verify exit 0 and each platform's `pass` for the
-  required commits and recipe revision (BUILD-15). A removed car needs a newer Ready
-  before `hgl-ai gh train REPO` can admit it again. If it left with a built or
+  required commits and recipe revision (BUILD-15). A car removed because its build
+  did not run can re-enter with its standing Ready when the gate clears. A failed
+  build or review block requires a newer Ready. The train considers open Ready
+  PRs in Ready order, with `train.order.<repo>` overriding priority. If it left with a built or
   uncertain merge, its head must not contain an unlanded predecessor;
   `gh train status` shows the recorded barriers and who to contact if blocked.
   A pull request that fails leaves the train, and the ones behind it are rebuilt: only the

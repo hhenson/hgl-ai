@@ -2,6 +2,7 @@
 //! from the checkout. All variable paths are sandbox-exec parameters.
 pub mod at;
 pub mod deps;
+pub mod fetch_env;
 pub mod probe;
 
 use std::ffi::{OsStr, OsString};
@@ -204,14 +205,17 @@ pub fn grant_fetch_downloads(launch: &mut Launch, layout: &FetchLayout) -> io::R
 /// read only (not its `.git`), `run_dir` (a fresh `runs/<random>/`, which holds this
 /// launch's scratch) and the fetch cache's `cargo/` and `npm/` read and write, the npm
 /// global configuration and the toolchain roots read only. The fetch probe uses this
-/// same composition. Call [`Launch::keep_scratch`] when done.
+/// same composition. `rustup_home` is the one the fetch was planned with
+/// ([`fetch_env::Rust`]), granted as is (hgl-ai#617). Call [`Launch::keep_scratch`]
+/// when done.
 pub fn fetch_launch(
     home: &Path,
     checkout: &Path,
     layout: &FetchLayout,
     run_dir: &Path,
+    rustup_home: Option<&Path>,
 ) -> io::Result<Launch> {
-    let mut launch = Launch::new(
+    let launch = Launch::new(
         Role::Fetch,
         Network::Fetch,
         Mode::MultiUser,
@@ -220,7 +224,17 @@ pub fn fetch_launch(
         run_dir,
         None,
     )?;
-    launch.toolchain(home)?;
+    compose_fetch(launch, home, layout, rustup_home)
+}
+
+/// [`fetch_launch`]'s grants on a fetch-role `launch`.
+fn compose_fetch(
+    mut launch: Launch,
+    home: &Path,
+    layout: &FetchLayout,
+    rustup_home: Option<&Path>,
+) -> io::Result<Launch> {
+    launch.toolchain_with(home, rustup_home)?;
     launch.grant(&layout.cargo, true)?;
     launch.grant(&layout.npm, true)?;
     launch.grant(&layout.npm_globalconfig, false)?;
@@ -635,23 +649,38 @@ impl Launch {
         self.env.push((key.into(), val.as_ref().to_owned()));
     }
 
+    /// A read-only grant of `path` as given, already canonical: an absolute path with no
+    /// `.` or `..`. The sandbox matches resolved paths, so a link put in it later
+    /// grants nothing.
+    fn grant_resolved(&mut self, path: &Path) -> io::Result<()> {
+        use std::path::Component;
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+        {
+            return Err(io::Error::other("a resolved grant must be canonical"));
+        }
+        self.push_root(path, "file-read*");
+        Ok(())
+    }
+
     /// Extra tool, credential or checkout paths supplied by the supervisor.
     pub fn grant(&mut self, path: &Path, writable: bool) -> io::Result<PathBuf> {
-        let name = format!("ROOT{}", self.params.len());
-        let path = if writable {
-            writable_root(path)?
+        let (path, ops) = if writable {
+            (writable_root(path)?, "file-read* file-write*")
         } else {
-            path.canonicalize()?
+            (path.canonicalize()?, "file-read*")
         };
-        self.params
-            .push((name.clone(), path.clone().into_os_string()));
-        let ops = if writable {
-            "file-read* file-write*"
-        } else {
-            "file-read*"
-        };
-        self.profile.push_str(&format!("(allow {ops} (subpath (param \"{name}\")))\n(allow file-read-metadata (path-ancestors (param \"{name}\")))\n"));
+        self.push_root(&path, ops);
         Ok(path)
+    }
+
+    fn push_root(&mut self, path: &Path, ops: &str) {
+        let name = format!("ROOT{}", self.params.len());
+        self.params
+            .push((name.clone(), path.as_os_str().to_owned()));
+        self.profile.push_str(&format!("(allow {ops} (subpath (param \"{name}\")))\n(allow file-read-metadata (path-ancestors (param \"{name}\")))\n"));
     }
 
     /// The profile and environment of every builder step before its workspace
@@ -713,13 +742,18 @@ impl Launch {
 
     /// Read-only installed tools; do not grant the account's Cargo home (tokens).
     pub fn toolchain(&mut self, home: &Path) -> io::Result<()> {
+        self.toolchain_with(home, fetch_env::rustup_home(home).as_deref())
+    }
+
+    /// [`Launch::toolchain`] with the rustup home already resolved, canonical
+    /// ([`fetch_env::rustup_home`]): granted as that literal path, not resolved again,
+    /// so a link moved since grants nothing new (hgl-ai#617). A fetch passes the home it
+    /// planned with, the one its children's `RUSTUP_HOME` names.
+    pub fn toolchain_with(&mut self, home: &Path, rustup_home: Option<&Path>) -> io::Result<()> {
         self.grant(&std::env::current_exe()?, false)?;
-        let rustup = std::env::var_os("RUSTUP_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".rustup"));
-        if rustup.is_dir() {
-            let path = self.grant(&rustup, false)?;
-            self.set_env("RUSTUP_HOME", path);
+        if let Some(rustup) = rustup_home {
+            self.grant_resolved(rustup)?;
+            self.set_env("RUSTUP_HOME", rustup);
         }
         let cargo = std::env::var_os("CARGO_HOME")
             .map(PathBuf::from)
@@ -738,6 +772,17 @@ impl Launch {
 
     pub fn command(&self, program: impl AsRef<OsStr>) -> io::Result<Command> {
         self.with_launcher(Path::new(EXEC), program.as_ref())
+    }
+
+    /// `cmd` (program, arguments, working directory) under this profile. Its
+    /// environment is not carried: a fetch command is `env -i` with its own.
+    pub fn wrap(&self, cmd: &Command) -> io::Result<Command> {
+        let mut wrapped = self.command(cmd.get_program())?;
+        wrapped.args(cmd.get_args());
+        if let Some(dir) = cmd.get_current_dir() {
+            wrapped.current_dir(dir);
+        }
+        Ok(wrapped)
     }
 
     fn with_launcher(&self, launcher: &Path, program: &OsStr) -> io::Result<Command> {
@@ -816,6 +861,50 @@ mod tests {
         assert!(!profile_policy(true, false, || Ok(true)).unwrap());
         assert!(profile_policy(true, false, || Err(io::Error::other("unknown"))).is_err());
         assert!(!profile_policy(false, false, || panic!("no Seatbelt")).unwrap());
+    }
+
+    /// hgl-ai#617: the fetch grants the rustup home it was planned with, as that path,
+    /// and names it in `RUSTUP_HOME`; it does not resolve `~/.rustup` again, which
+    /// may have been moved to another tree since.
+    #[test]
+    fn the_fetch_grants_the_planned_rustup_home() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let (planned, moved) = (root.join("planned"), root.join("moved"));
+        for dir in [&home, &planned, &moved] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        symlink(&moved, home.join(".rustup")).unwrap();
+        assert_ne!(
+            fetch_env::rustup_home(&home).as_deref(),
+            Some(planned.as_path())
+        );
+        let layout = fetch_layout(&home).unwrap();
+        let run = fixture(&root, Role::Fetch, Mode::MultiUser);
+        let run = compose_fetch(run, &home, &layout, Some(&planned)).unwrap();
+        let roots: Vec<_> = run
+            .params
+            .iter()
+            .filter(|(k, _)| k.starts_with("ROOT"))
+            .map(|(_, v)| PathBuf::from(v))
+            .collect();
+        assert!(roots.contains(&planned), "{roots:?}");
+        assert!(!roots.iter().any(|r| r.starts_with(&moved)), "{roots:?}");
+        let env: Vec<_> = run.env.iter().filter(|(k, _)| k == "RUSTUP_HOME").collect();
+        assert_eq!(
+            env,
+            [&("RUSTUP_HOME".into(), planned.clone().into_os_string())]
+        );
+        // No planned home: none granted, none named.
+        let run = fixture(&root, Role::Fetch, Mode::MultiUser);
+        let run = compose_fetch(run, &home, &layout, None).unwrap();
+        assert!(!run.env.iter().any(|(k, _)| k == "RUSTUP_HOME"));
+        assert!(!run.params.iter().any(|(_, v)| *v == moved.as_os_str()));
+        // A planned home is canonical, never resolved here.
+        let mut run = fixture(&root, Role::Fetch, Mode::MultiUser);
+        assert!(run.grant_resolved(Path::new("relative")).is_err());
+        assert!(run.grant_resolved(&planned.join("../moved")).is_err());
     }
 
     #[test]

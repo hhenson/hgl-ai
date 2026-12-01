@@ -1,5 +1,7 @@
 //! Read-only credential preflight for unattended CLI probes. Never start a CLI
 //! or request access to a keyring to discover whether a login exists.
+pub use crate::kimi::kimi_file_login;
+
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::Read as _;

@@ -25,11 +25,11 @@
 //! offline again, which must succeed (Cargo's downloads against the lockfile's
 //! checksums, npm's installed tree against what this host is eligible for).
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::StepRun;
+use hgl_ai_seatbelt::fetch_env;
 
 /// The most lockfiles of one ecosystem a checkout may have before the fetch is refused.
 const LOCKS: usize = 16;
@@ -240,8 +240,9 @@ pub(crate) struct Paths {
     pub src: PathBuf,
     /// The fetch cache: `cargo/` and `npm/` fetch-writable, the rest the supervisor's.
     pub layout: hgl_ai_seatbelt::FetchLayout,
-    /// Passed on to Cargo where rustup manages it.
-    pub rustup_home: Option<PathBuf>,
+    /// What Cargo runs: the rustup home and, for a rustup proxy, its default toolchain
+    /// (hgl-ai#611), resolved once by the builder.
+    pub rust: hgl_ai_seatbelt::fetch_env::Rust,
 }
 
 /// The fetch programs, resolved by the builder (not from the checkout).
@@ -278,17 +279,11 @@ pub(crate) struct Fetch {
 impl Fetch {
     /// The fetcher's command for one run in `run`.
     pub(crate) fn command(&self, p: &Paths, run: &Path, offline: bool) -> Command {
-        let mut vars: Vec<(&str, OsString)> = vec![
-            ("HOME", run.join("home").into_os_string()),
-            ("TMPDIR", run.to_path_buf().into_os_string()),
-        ];
+        let mut vars = fetch_env::base(run);
         match &self.tool {
             Tool::Cargo(cargo) => {
-                vars.push(("CARGO_HOME", p.layout.cargo.clone().into_os_string()));
-                if let Some(r) = &p.rustup_home {
-                    vars.push(("RUSTUP_HOME", r.clone().into_os_string()));
-                }
-                let mut cmd = clean_command(cargo, run, &vars);
+                vars.extend(fetch_env::cargo(&p.layout.cargo, &p.rust));
+                let mut cmd = fetch_env::command(cargo, run, &vars);
                 cmd.args(["fetch", "--locked"]);
                 if offline {
                     cmd.arg("--offline");
@@ -297,21 +292,9 @@ impl Fetch {
                 cmd
             }
             Tool::Npm(npm, rel, _) => {
-                vars.extend([
-                    ("npm_config_cache", p.layout.npm.clone().into_os_string()),
-                    ("npm_config_userconfig", "/dev/null".into()),
-                    (
-                        "npm_config_globalconfig",
-                        p.layout.npm_globalconfig.clone().into_os_string(),
-                    ),
-                    ("npm_config_ignore_scripts", "true".into()),
-                    ("npm_config_audit", "false".into()),
-                    ("npm_config_fund", "false".into()),
-                    ("npm_config_update_notifier", "false".into()),
-                    ("COREPACK_ENABLE_STRICT", "0".into()),
-                ]);
-                let mut cmd = clean_command(npm, &run.join("stage").join(rel), &vars);
-                cmd.args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"]);
+                vars.extend(fetch_env::npm(&p.layout.npm, &p.layout.npm_globalconfig));
+                let mut cmd = fetch_env::command(npm, &run.join("stage").join(rel), &vars);
+                cmd.args(fetch_env::NPM_CI);
                 if offline {
                     cmd.arg("--offline");
                 }
@@ -456,25 +439,27 @@ fn stage_of(src: &Path) -> Result<Stage, String> {
     Ok(std::rc::Rc::new(files))
 }
 
-/// `/usr/bin/env -i NAME=VALUE ... PROGRAM`: nothing of the builder's environment
-/// reaches the fetcher but `PATH`, the locale and the developer directory.
-fn clean_command(program: &Path, cwd: &Path, vars: &[(&str, OsString)]) -> Command {
-    let mut cmd = Command::new("/usr/bin/env");
-    cmd.arg("-i");
-    for name in ["PATH", "LANG", "LC_ALL", "DEVELOPER_DIR"] {
-        if let Some(v) = std::env::var_os(name) {
-            let mut pair = OsString::from(format!("{name}="));
-            pair.push(v);
-            cmd.arg(pair);
-        }
+/// Whether `name` is a fetch log's name in a build's log directory, as [`plan`],
+/// [`run`] and [`prepare_shared`] name them: `fetch-cargo`, `fetch-npm-N` (each also
+/// with `-offline`) and `fetch-prepare`, then `.log` (hgl-ai#611: `build log` reads them).
+pub(crate) fn is_fetch_log(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_prefix("fetch-")
+        .and_then(|s| s.strip_suffix(".log"))
+    else {
+        return false;
+    };
+    if stem == "prepare" {
+        return true;
     }
-    for (name, v) in vars {
-        let mut pair = OsString::from(format!("{name}="));
-        pair.push(v);
-        cmd.arg(pair);
-    }
-    cmd.arg(program).current_dir(cwd);
-    cmd
+    let stem = stem.strip_suffix("-offline").unwrap_or(stem);
+    stem == "cargo"
+        || stem.strip_prefix("npm-").is_some_and(|n| {
+            !n.is_empty()
+                && n.len() <= 4
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && (n == "0" || !n.starts_with('0'))
+        })
 }
 
 /// The fetches `p.src` needs: one for its `Cargo.lock`, one for each
@@ -722,7 +707,7 @@ pub(crate) fn prepare_shared(
     let run = runs.create()?;
     let result = (|| {
         std::fs::create_dir(run.join("home")).map_err(|e| format!("the run directory: {e}"))?;
-        let mut cmd = clean_command(
+        let mut cmd = fetch_env::command(
             Path::new("/bin/mkdir"),
             &run,
             &[("HOME", run.join("home").into_os_string())],
@@ -837,13 +822,6 @@ pub(crate) fn link_step_cargo_home(step_home: &Path, fetch_home: &Path) -> Resul
     }
     Ok(())
 }
-/// The rustup home a fetch passes on: `RUSTUP_HOME`, else `~/.rustup`, if it exists.
-pub(crate) fn rustup_home(home: &Path) -> Option<PathBuf> {
-    let rustup = std::env::var_os("RUSTUP_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".rustup"));
-    rustup.is_dir().then_some(rustup)
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -900,7 +878,7 @@ mod tests {
         let paths = Paths {
             src,
             layout,
-            rustup_home: None,
+            rust: Default::default(),
         };
         Fixture { dir, paths, logs }
     }
@@ -1037,6 +1015,109 @@ mod tests {
         assert!(!l.npm_globalconfig.starts_with(&l.npm));
         assert!(!l.npm_globalconfig.starts_with(&l.runs));
         assert_eq!(fs::read(&l.npm_globalconfig).unwrap(), b"");
+    }
+
+    /// hgl-ai#611: inside the profile, node linked to Homebrew's OpenSSL exits when it
+    /// cannot read that OpenSSL's `openssl.cnf`, and the rustup proxy cannot read
+    /// Homebrew's fallback settings, so finds no default toolchain. Every fetch child
+    /// gets no OpenSSL configuration and a granted CA bundle; Cargo gets the rustup
+    /// home and the default toolchain the builder resolved.
+    #[test]
+    fn every_fetch_child_gets_the_pinned_environment() {
+        let mut f = fixture();
+        f.paths.rust = fetch_env::Rust {
+            rustup_home: Some("/rustup".into()),
+            toolchain: Some("stable-aarch64-apple-darwin".into()),
+        };
+        web(&f);
+        let plan = plan(&f.paths, &tools()).unwrap();
+        assert_eq!(plan.len(), 2);
+        let run = f.paths.layout.runs.join("run-x");
+        let bundle = fetch_env::ca_bundle().display();
+        for fetch in &plan {
+            for off in [true, false] {
+                let a = args(&fetch.command(&f.paths, &run, off));
+                let once = |k: &str| a.iter().filter(|x| x.starts_with(k)).count() == 1;
+                for key in ["OPENSSL_CONF=", "SSL_CERT_FILE=", "NODE_EXTRA_CA_CERTS="] {
+                    assert!(once(key), "{key}: {a:?}");
+                }
+                assert!(a.contains(&"OPENSSL_CONF=/dev/null".to_string()), "{a:?}");
+                for key in ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"] {
+                    assert!(a.contains(&format!("{key}={bundle}")), "{key}: {a:?}");
+                }
+                let cargo = matches!(fetch.tool, Tool::Cargo(_));
+                for want in [
+                    "RUSTUP_HOME=/rustup",
+                    "RUSTUP_TOOLCHAIN=stable-aarch64-apple-darwin",
+                ] {
+                    assert_eq!(
+                        a.contains(&want.to_string()),
+                        cargo,
+                        "{}: {a:?}",
+                        fetch.what
+                    );
+                }
+            }
+        }
+    }
+
+    /// hgl-ai#611: every log a fetch writes is one `build log` reads, and no other name.
+    #[test]
+    fn every_fetch_log_is_named_as_build_log_reads_it() {
+        let f = fixture();
+        let web = web(&f);
+        let other = web.parent().unwrap().join("other");
+        fs::create_dir_all(&other).unwrap();
+        fs::copy(
+            web.join("package-lock.json"),
+            other.join("package-lock.json"),
+        )
+        .unwrap();
+        fs::copy(web.join("package.json"), other.join("package.json")).unwrap();
+        let plan = plan(&f.paths, &tools()).unwrap();
+        assert_eq!(plan.len(), 3);
+        let offline = |log: &str| log.replace(".log", "-offline.log");
+        let mut names: Vec<String> = plan.iter().map(|p| p.log.clone()).collect();
+        names.extend(plan.iter().map(|p| offline(&p.log)));
+        // The names run and prepare_shared write, by running them.
+        let seen = RefCell::new(Vec::new());
+        let mut runner = |_: &Command, log: &Path, _: &Path| {
+            seen.borrow_mut()
+                .push(log.file_name().unwrap().to_string_lossy().into_owned());
+            exit(1)
+        };
+        let _ = run(
+            plan,
+            &f.paths,
+            &mut f.runs(),
+            &f.logs,
+            &Cancel::default(),
+            &mut runner,
+        );
+        prepare_shared(&f.paths, &mut f.runs(), &f.logs, &mut runner).unwrap_err();
+        names.extend(seen.into_inner());
+        assert!(names.contains(&"fetch-npm-1.log".to_string()), "{names:?}");
+        assert!(
+            names.contains(&"fetch-prepare.log".to_string()),
+            "{names:?}"
+        );
+        for n in &names {
+            assert!(is_fetch_log(n), "{n}");
+        }
+        for n in [
+            "fetch-.log",
+            "fetch-npm-.log",
+            "fetch-npm-01.log",
+            "fetch-npm-x.log",
+            "fetch-npm-0.log.bak",
+            "fetch-cargo-offline-offline.log",
+            "fetch-prepare-offline.log",
+            "fetch-npm-0/../x.log",
+            "cargo-preflight.log",
+            "fetch-cargo",
+        ] {
+            assert!(!is_fetch_log(n), "{n}");
+        }
     }
 
     #[test]
@@ -1955,12 +2036,222 @@ mod tests {
         move |cmd, log, _| crate::exec::local::run_capped(cmd, spec, log, cancel)
     }
 
+    /// hgl-ai#611: a rustup proxy's default toolchain is resolved by the builder, from a
+    /// neutral directory, with no auto-install; a proxy without a home or a default
+    /// stops planning, named. A cargo that is not the proxy gets no toolchain. Scripted
+    /// `rustup` stand-ins, run as real processes.
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn a_rustup_proxy_gets_its_default_toolchain_or_stops_planning() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("bin");
+        let other = d.path().join("other");
+        let rustup_home = d.path().join("rustup-home");
+        let neutral = d.path().join("neutral");
+        for dir in [&bin, &other, &rustup_home, &neutral] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let seen = d.path().join("seen");
+        let script = |out: &str, code: i32| {
+            format!(
+                "#!/bin/sh\necho \"$PWD $RUSTUP_HOME $RUSTUP_AUTO_INSTALL $*\" > '{}'\nprintf '{out}'\nexit {code}\n",
+                seen.display()
+            )
+        };
+        let write = |path: &Path, body: &str| {
+            fs::write(path, body).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // rustup-init's proxy: a link to rustup.
+        std::os::unix::fs::symlink("rustup", bin.join("cargo")).unwrap();
+        write(&other.join("cargo"), "#!/bin/sh\n");
+        let path = std::ffi::OsString::from(bin.as_os_str());
+        let home = d.path();
+        let resolve = |rh: Option<PathBuf>, cargo: &Path| {
+            fetch_env::resolve_rust(home, rh, cargo, &path, &neutral, fetch_env::RESOLVE_LIMIT)
+                .map_err(|e| e.to_string())
+        };
+        write(
+            &bin.join("rustup"),
+            &script("stable-aarch64-apple-darwin (default)\\n", 0),
+        );
+        let rust = resolve(Some(rustup_home.clone()), &bin.join("cargo")).unwrap();
+        assert_eq!(
+            rust.toolchain.as_deref(),
+            Some("stable-aarch64-apple-darwin")
+        );
+        assert_eq!(rust.rustup_home.as_deref(), Some(rustup_home.as_path()));
+        assert_eq!(
+            fs::read_to_string(&seen).unwrap().trim(),
+            format!(
+                "{} {} 0 show active-toolchain",
+                neutral.canonicalize().unwrap().display(),
+                rustup_home.display()
+            )
+        );
+        let not_proxy = resolve(Some(rustup_home.clone()), &other.join("cargo")).unwrap();
+        assert_eq!(not_proxy.toolchain, None);
+        let err = resolve(None, &bin.join("cargo")).unwrap_err();
+        assert!(err.contains("RUSTUP_HOME"), "{err}");
+        write(&bin.join("rustup"), &script("", 1));
+        let err = resolve(Some(rustup_home.clone()), &bin.join("cargo")).unwrap_err();
+        assert!(err.contains("no default toolchain"), "{err}");
+        write(&bin.join("rustup"), &script("x;y (default)\\n", 0));
+        assert!(resolve(Some(rustup_home), &bin.join("cargo")).is_err());
+        // hgl-ai#617: a standalone Cargo beside rustup, no rustup home: not the proxy, no
+        // toolchain, and planning goes on (rustup is not run).
+        let standalone = d.path().join("standalone");
+        fs::create_dir_all(&standalone).unwrap();
+        write(&standalone.join("rustup"), &script("", 1));
+        write(&standalone.join("cargo"), "#!/bin/sh\necho cargo 1.98.1\n");
+        let _ = fs::remove_file(&seen);
+        let path = std::ffi::OsString::from(standalone.as_os_str());
+        let resolve_in = |path: &std::ffi::OsStr, cargo: &Path, limit| {
+            fetch_env::resolve_rust(home, None, cargo, path, &neutral, limit)
+        };
+        let rust = resolve_in(&path, &standalone.join("cargo"), fetch_env::RESOLVE_LIMIT).unwrap();
+        assert_eq!(rust, fetch_env::Rust::default());
+        assert!(!seen.exists(), "rustup ran for a standalone cargo");
+        // A launcher that picks its tool by argument (`exec "/usr/bin/env" cargo "$@"`):
+        // the two wrappers are different tools, so a standalone cargo is not the proxy.
+        let launched = d.path().join("launched");
+        fs::create_dir_all(&launched).unwrap();
+        let env = d.path().join("env");
+        write(&env, "#!/bin/sh\nexec \"$@\"\n");
+        for tool in ["cargo", "rustup"] {
+            let body = format!("#!/bin/sh\nexec \"{}\" {tool} \"$@\"\n", env.display());
+            write(&launched.join(tool), &body);
+        }
+        let path = std::ffi::OsString::from(launched.as_os_str());
+        let rust = resolve_in(&path, &launched.join("cargo"), fetch_env::RESOLVE_LIMIT).unwrap();
+        assert_eq!(rust, fetch_env::Rust::default());
+        assert!(!seen.exists(), "rustup ran for a launched standalone cargo");
+    }
+
+    /// hgl-ai#617: rustup's resolution is bounded: a rustup still running at its limit
+    /// is killed and named; with no time left, rustup is not started. Real processes.
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn the_rustup_resolution_is_bounded() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let (bin, rh, neutral) = (
+            d.path().join("bin"),
+            d.path().join("rh"),
+            d.path().join("n"),
+        );
+        for dir in [&bin, &rh, &neutral] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let started = d.path().join("started");
+        let rustup = bin.join("rustup");
+        fs::write(
+            &rustup,
+            format!("#!/bin/sh\n: > '{}'\nexec sleep 30\n", started.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&rustup, fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("rustup", bin.join("cargo")).unwrap();
+        let path = std::ffi::OsString::from(bin.as_os_str());
+        let resolve = |limit| {
+            fetch_env::resolve_rust(
+                d.path(),
+                Some(rh.clone()),
+                &bin.join("cargo"),
+                &path,
+                &neutral,
+                limit,
+            )
+        };
+        assert_eq!(
+            resolve(std::time::Duration::ZERO),
+            Err(fetch_env::ResolveError::TimedOut)
+        );
+        assert!(!started.exists(), "rustup started with no time left");
+        let t = std::time::Instant::now();
+        assert_eq!(
+            resolve(std::time::Duration::from_millis(300)),
+            Err(fetch_env::ResolveError::TimedOut)
+        );
+        assert!(started.exists());
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            t.elapsed()
+        );
+    }
+
+    /// hgl-ai#617: node's CA-bundle check passes a bundle of certificates and fails an
+    /// empty, a junk or an unterminated one, where node lists its extra certificates and where it
+    /// cannot (the API removed). Real node.
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn the_node_ca_check_never_passes_unchecked() {
+        let node = crate::exec::local::find_on_path("node").expect("node on PATH");
+        let bundle = [
+            "/etc/ssl/cert.pem",
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+        ]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.is_file())
+        .expect("a system CA bundle");
+        let d = tempfile::tempdir().unwrap();
+        let empty = d.path().join("empty.pem");
+        fs::write(&empty, "").unwrap();
+        let junk = d.path().join("junk.pem");
+        fs::write(
+            &junk,
+            "-----BEGIN CERTIFICATE-----\nnot base64\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        // One CA, complete; then without its END line, which loads none (r6, #618).
+        let text = fs::read_to_string(bundle).unwrap();
+        let begin = text.find("-----BEGIN CERTIFICATE-----").unwrap();
+        let end = "-----END CERTIFICATE-----";
+        let close = begin + text[begin..].find(end).unwrap();
+        let one = d.path().join("one.pem");
+        fs::write(&one, format!("{}\n", &text[begin..close + end.len()])).unwrap();
+        let truncated = d.path().join("truncated.pem");
+        fs::write(&truncated, &text[begin..close]).unwrap();
+        for api in ["", "require('tls').getCACertificates=undefined;"] {
+            let script = format!("{api}{}", fetch_env::NODE_CA_CHECK);
+            for (file, ok) in [
+                (bundle, true),
+                (one.as_path(), true),
+                (truncated.as_path(), false),
+                (empty.as_path(), false),
+                (junk.as_path(), false),
+            ] {
+                let status = Command::new(&node)
+                    .args(["-e", &script])
+                    .env("NODE_EXTRA_CA_CERTS", file)
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .unwrap();
+                assert_eq!(status.success(), ok, "{api:?} {}", file.display());
+            }
+        }
+    }
+
     #[cfg(feature = "integration-tests")]
     fn with_rustup(f: &mut Fixture) {
-        f.paths.rustup_home = std::env::var_os("RUSTUP_HOME")
+        let home = std::env::var_os("HOME")
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".rustup")))
-            .filter(|p| p.is_dir());
+            .unwrap_or_default();
+        let cargo = crate::exec::local::find_on_path("cargo").expect("cargo on PATH");
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        f.paths.rust = fetch_env::resolve_rust(
+            &home,
+            fetch_env::rustup_home(&home),
+            &cargo,
+            &path,
+            &f.paths.layout.root,
+            fetch_env::RESOLVE_LIMIT,
+        )
+        .unwrap();
     }
 
     #[cfg(feature = "integration-tests")]
@@ -2116,7 +2407,7 @@ mod tests {
             .current_dir(&src)
             .env("CARGO_HOME", &step_home)
             .env("CARGO_TARGET_DIR", f.dir.path().join("target"))
-            .envs(f.paths.rustup_home.iter().map(|r| ("RUSTUP_HOME", r)))
+            .envs(f.paths.rust.rustup_home.iter().map(|r| ("RUSTUP_HOME", r)))
             .output()
             .unwrap();
         assert!(
@@ -2289,7 +2580,7 @@ mod tests {
             )
             .unwrap();
             let npm = crate::exec::local::find_on_path("npm").expect("npm on PATH");
-            let mut cmd = clean_command(
+            let mut cmd = fetch_env::command(
                 &npm,
                 &root,
                 &[
@@ -2298,8 +2589,15 @@ mod tests {
                 ],
             );
             cmd.args(["install", "--no-audit", "--no-fund"]);
-            let launch =
-                hgl_ai_seatbelt::fetch_launch(&home, checkout.path(), &layout, &run_dir).unwrap();
+            let rustup_home = fetch_env::rustup_home(&home);
+            let launch = hgl_ai_seatbelt::fetch_launch(
+                &home,
+                checkout.path(),
+                &layout,
+                &run_dir,
+                rustup_home.as_deref(),
+            )
+            .unwrap();
             let mut wrapped = launch.command(cmd.get_program()).unwrap();
             wrapped.args(cmd.get_args()).current_dir(&root);
             let out = wrapped.output().unwrap();

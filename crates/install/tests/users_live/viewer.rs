@@ -43,18 +43,28 @@ async fn the_viewer_reads_the_telemetry_and_nothing_else() {
     // A key the page reads, by its subject (a direct get for the last value).
     assert_eq!(v.state_get("mode").await.unwrap().unwrap().value, "normal");
     // No other key: not by its subject, nor named in a request's body.
+    seat_bus
+        .state_put("power.private", &format!("{SECRET} reservation"))
+        .await
+        .unwrap();
+    seat_bus.state_put("power", "[]").await.unwrap();
+    assert_eq!(v.state_get("power").await.unwrap().unwrap().value, "[]");
     let raw = hub.viewer().await;
     let secret = "$KV.HGL_STATE.decisions.log";
-    let mut asks: Vec<(String, serde_json::Value)> =
-        ["decisions.log", "coord.alerts", "verdict.alpha.7.linux"]
-            .iter()
-            .map(|k| {
-                (
-                    format!("$JS.API.DIRECT.GET.KV_HGL_STATE.$KV.HGL_STATE.{k}"),
-                    serde_json::json!({}),
-                )
-            })
-            .collect();
+    let mut asks: Vec<(String, serde_json::Value)> = [
+        "decisions.log",
+        "coord.alerts",
+        "verdict.alpha.7.linux",
+        "power.private",
+    ]
+    .iter()
+    .map(|k| {
+        (
+            format!("$JS.API.DIRECT.GET.KV_HGL_STATE.$KV.HGL_STATE.{k}"),
+            serde_json::json!({}),
+        )
+    })
+    .collect();
     asks.extend(
         [
             (
@@ -342,10 +352,14 @@ async fn the_page_watches_as_the_viewer() {
     seat_bus.state_put("mode", "drain").await.unwrap();
     seat_bus
         .host_put(&hgl_ai_proto::HostRecord {
+            policy: Default::default(),
+            power: Default::default(),
             host: "lab1".into(),
             seats: Vec::new(),
             memcap_gb: 64,
             work_root_free_gb: 100,
+            min_free_gb: None,
+            free_measured: false,
             updated_at: "20261128T000000Z".into(),
             bridge: None,
             accounts_capable: false,

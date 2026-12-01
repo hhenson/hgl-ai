@@ -107,6 +107,14 @@ impl Want<'_> {
     fn train_slot(&self) -> String {
         format!("{}{}", train_build_prefix(self.repo, self.pr), self.name)
     }
+    /// The dispatch intent all gates of this head, `main`, recipe and platform share.
+    fn pair(&self, platform: impl std::fmt::Display) -> String {
+        let of = format!(
+            "{} {} {} r{} {platform}",
+            self.repo, self.head, self.main, self.recipe
+        );
+        format!("gate.build.{}", hex::encode(&Sha256::digest(of)[..16]))
+    }
     fn matches(&self, a: &Asked) -> bool {
         a.head == self.head && a.main == self.main && a.recipe == self.recipe
     }
@@ -229,14 +237,111 @@ fn store_err(e: hgl_ai_build::store::StoreError) -> Error {
 fn alive(builders: &[BuilderRecord], label: &str) -> bool {
     builders
         .iter()
-        .any(|b| b.label == label && b.state != "retired")
+        .any(|b| b.label == label && b.power.awake() && b.state != "retired")
 }
 
 /// Takes queued jobs: active and reachable.
 fn taking(builders: &[BuilderRecord], label: &str) -> bool {
     builders
         .iter()
-        .any(|b| b.label == label && b.state == "active" && b.reachable)
+        .any(|b| b.label == label && b.power.awake() && b.state == "active" && b.reachable)
+}
+
+/// The trees that would land, read from the repository's remote once per (head, base)
+/// (hgl-ai#600). One gate evaluation shares one across its verdict names.
+pub(crate) struct LandingTrees {
+    url: String,
+    token: Option<String>,
+    seen: Mutex<BTreeMap<(String, String), Option<String>>>,
+}
+
+impl LandingTrees {
+    pub(crate) fn new(url: String, token: Option<&str>) -> LandingTrees {
+        LandingTrees {
+            url,
+            token: token.map(String::from),
+            seen: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// The tree of `head` merged onto `base`; `None` on a conflict or when Git cannot say,
+    /// so the gate asks for a build as it would without this.
+    async fn of(&self, head: &str, base: &str) -> Option<String> {
+        let pair = (head.to_string(), base.to_string());
+        if let Some(t) = self
+            .seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&pair)
+        {
+            return t.clone();
+        }
+        let tree = crate::train::history::merged_tree(&self.url, head, base, self.token.as_deref())
+            .await
+            .ok()
+            .flatten();
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(pair, tree.clone());
+        tree
+    }
+}
+
+/// hgl-ai#600: a `pass` this pull request's builder wrote under the current recipe for a
+/// build whose merged tree is the tree `w.head` on `w.main` would land: the same content
+/// built the same way, whatever head and `main` it was asked for. Each candidate must sit
+/// in its own (head, `main`, recipe) key and be its build's current writer's, as the
+/// exact key reads it ([`hgl_ai_build::store::effective_verdict`]). A `fail` of that tree under the recipe refuses
+/// reuse, so the gate builds again as it would without this. Git is read only when a
+/// candidate exists.
+async fn same_tree(bus: &Bus, trees: &LandingTrees, w: &Want<'_>) -> Result<Option<VerdictState>> {
+    let prefix = format!("{}{}.", verdict_prefix(w.repo, w.pr), w.name);
+    let own = w.key();
+    let mut found = Vec::new();
+    for key in bus.verdict_keys(&prefix).await? {
+        if key == own || key[prefix.len()..].contains('.') {
+            continue;
+        }
+        let Some(e) = bus.verdict_get(&key).await? else {
+            continue;
+        };
+        let raw = e.value.trim().to_string();
+        // A displaced builder's value judges nothing (it reads as `running`, no tree).
+        let Some(v) = Box::pin(hgl_ai_build::store::effective_verdict(bus, &raw))
+            .await
+            .map_err(store_err)?
+        else {
+            continue;
+        };
+        if v.judged()
+            && v.recipe == Some(w.recipe)
+            && v.tree.is_some()
+            && verdict_key(w.repo, w.pr, w.name, &v.head, &v.main, w.recipe) == key
+        {
+            found.push((raw, v));
+        }
+    }
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let Some(tree) = trees.of(w.head, w.main).await else {
+        return Ok(None);
+    };
+    Ok(reuse(&found, &tree))
+}
+
+/// The reused state among judged `found` values for `tree`: a `pass` when no `fail` of the
+/// same tree contradicts it.
+fn reuse(found: &[(String, VerdictValue)], tree: &str) -> Option<VerdictState> {
+    let same: Vec<_> = found
+        .iter()
+        .filter(|(_, v)| v.tree.as_deref() == Some(tree))
+        .collect();
+    if same.iter().any(|(_, v)| v.word != VerdictWord::Pass) {
+        return None;
+    }
+    same.first().map(|(raw, _)| VerdictState::Pass(raw.clone()))
 }
 
 /// The value in `key`: its text and what it says.
@@ -246,26 +351,245 @@ async fn read(bus: &Bus, key: &str, w: &Want<'_>) -> Result<(String, Option<Verd
         .as_ref()
         .map(|e| e.value.trim().to_string())
         .unwrap_or_default();
-    let v = VerdictValue::parse(&raw);
+    let v = Box::pin(hgl_ai_build::store::effective_verdict(bus, &raw))
+        .await
+        .map_err(store_err)?;
     if judged(&raw, &v, w).is_some() {
         return Ok((raw, v));
     }
     if let Some(legacy) = bus.state_get(key).await? {
         let text = legacy.value.trim().to_string();
-        let parsed = VerdictValue::parse(&text);
-        let legacy_matches = parsed.as_ref().is_some_and(|v| v.is_for(w.head, w.main));
-        let current_matches = v.as_ref().is_some_and(|v| v.is_for(w.head, w.main));
+        let parsed = Box::pin(hgl_ai_build::store::effective_verdict(bus, &text))
+            .await
+            .map_err(store_err)?;
+        // A displaced verdict retains only the pending build ID. It cannot
+        // shadow the active builder's running bound or not-run reason in the other bucket.
+        let rank = |v: Option<&VerdictValue>| {
+            v.filter(|v| v.is_for(w.head, w.main))
+                .map(|v| v.builder.is_some())
+        };
+        let legacy_rank = rank(parsed.as_ref());
+        let current_rank = rank(v.as_ref());
         if judged(&text, &parsed, w).is_some()
-            || (legacy_matches
-                && (!current_matches
-                    || current
-                        .as_ref()
-                        .is_none_or(|e| legacy.created_nanos > e.created_nanos)))
+            || legacy_rank > current_rank
+            || (legacy_rank.is_some()
+                && legacy_rank == current_rank
+                && current
+                    .as_ref()
+                    .is_none_or(|e| legacy.created_nanos > e.created_nanos))
         {
             return Ok((text, parsed));
         }
     }
     Ok((raw, v))
+}
+
+/// Follow the original request across builder handoffs, including a displaced
+/// verdict whose builder was cleared by effective_verdict.
+async fn observed_build<'a>(
+    bus: &Bus,
+    origin: &Want<'_>,
+    dispatch: Option<&'a Dispatch>,
+    value: Option<&'a VerdictValue>,
+) -> Result<Option<(&'a str, String, bool)>> {
+    let Some(id) = dispatch
+        .map(|d| d.asked.id.as_str())
+        .or_else(|| value?.id.as_deref())
+    else {
+        return Ok(None);
+    };
+    if hgl_ai_proto::build::check_build_id(id).is_ok()
+        && let Some(m) = Box::pin(request::movement(bus, id))
+            .await
+            .map_err(store_err)?
+        && m.job.repo == origin.repo
+        && m.job.head == origin.head
+        && m.job.base.as_deref() == Some(origin.main)
+        && m.job.verdict.as_deref() == Some(origin.name)
+        && m.job.issue == origin.pr
+        && m.job.recipe_rev.is_none_or(|rev| rev == origin.recipe)
+    {
+        let label = match m.to.or(m.from) {
+            Some(label) => Some(label),
+            None => store::run_get(bus, id)
+                .await
+                .map_err(store_err)?
+                .filter(|s| s.status == BuildStatus::NotRun)
+                .map(|s| s.host),
+        };
+        return Ok(label.map(|label| (id, label, true)));
+    }
+    Ok(dispatch
+        .map(|d| &d.asked.builder)
+        .or_else(|| value?.builder.as_ref())
+        .map(|label| (id, label.clone(), false)))
+}
+
+/// A verdict as the console shows it: `pass`, `fail`, `queued`, `building`, `not run` or
+/// `missing`, with the builder and job where known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Observed {
+    pub state: &'static str,
+    pub builder: Option<String>,
+    pub job: Option<String>,
+}
+
+impl Observed {
+    pub(crate) fn missing() -> Observed {
+        Observed {
+            state: "missing",
+            builder: None,
+            job: None,
+        }
+    }
+}
+
+/// Where the verdict `name` of exactly `head` on `main` under `recipe` stands. Reads only:
+/// asks for no build and changes nothing.
+pub(crate) async fn observe(
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    name: &str,
+    head: &str,
+    main: &str,
+    recipe: u64,
+) -> Result<Observed> {
+    let Some(platform) = verdict_platform(name) else {
+        return Ok(Observed::missing());
+    };
+    let w = Want {
+        repo,
+        pr,
+        name,
+        head,
+        main,
+        recipe,
+    };
+    // The dispatch intent as `resolve` takes it: of this pair, and not aged out.
+    let cutoff = chrono::Utc::now().timestamp() - hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64;
+    let dispatch = bus.state_get(&w.pair(platform)).await?.and_then(|e| {
+        serde_json::from_str::<Dispatch>(&e.value)
+            .ok()
+            .filter(|d| w.matches(&d.asked) && (d.exhausted || e.created > cutoff))
+    });
+    // Another pull request's request for the same pair: its key holds the verdict.
+    let origin = Want {
+        pr: dispatch.as_ref().and_then(|d| d.pr).unwrap_or(pr),
+        name: dispatch
+            .as_ref()
+            .and_then(|d| d.name.as_deref())
+            .unwrap_or(name),
+        ..w
+    };
+    let value = read(bus, &origin.key(), &origin)
+        .await?
+        .1
+        .filter(|v| v.is_for(head, main));
+    let own = if origin.pr != pr || origin.name != name {
+        read(bus, &w.key(), &w)
+            .await?
+            .1
+            .filter(|v| v.is_for(head, main) && v.judged())
+    } else {
+        None
+    };
+    let judged_of = |v: &VerdictValue| Observed {
+        state: if v.word == VerdictWord::Pass {
+            "pass"
+        } else {
+            "fail"
+        },
+        builder: v.builder.clone(),
+        job: v.id.clone(),
+    };
+    if let Some(v) = own.iter().chain(&value).find(|v| v.judged()) {
+        return Ok(judged_of(v));
+    }
+    // A value of an earlier attempt says nothing of the one asked for now.
+    let ours = value.filter(|v| {
+        dispatch
+            .as_ref()
+            .is_none_or(|d| v.id.as_deref() == Some(&d.asked.id))
+    });
+    let asked = Box::pin(observed_build(
+        bus,
+        &origin,
+        dispatch.as_ref(),
+        ours.as_ref(),
+    ))
+    .await?
+    .map(|(id, label, _)| (id.to_owned(), label));
+    let of = |state: &'static str, asked: Option<(String, String)>| {
+        let (job, builder) = asked.unzip();
+        Observed {
+            state,
+            builder,
+            job,
+        }
+    };
+    if dispatch.as_ref().is_some_and(|d| d.exhausted) {
+        return Ok(of("not run", asked));
+    }
+    let refused = ours.as_ref().filter(|v| v.word == VerdictWord::NotRun);
+    let Some((id, label)) = asked.clone() else {
+        return Ok(of(refused.map_or("missing", |_| "not run"), None));
+    };
+    let run = store::run_get(bus, &id)
+        .await
+        .map_err(store_err)?
+        .filter(|s| {
+            s.repo == repo
+                && s.head.as_deref() == Some(head)
+                && s.base.as_deref() == Some(main)
+                && s.host == label
+        });
+    let status = run.as_ref().map(|r| r.status);
+    if refused.is_some() || matches!(status, Some(BuildStatus::NotRun | BuildStatus::Stopped)) {
+        let reason = run
+            .as_ref()
+            .and_then(|r| r.not_run_reason())
+            .or_else(|| refused.and_then(|v| v.reason.clone()));
+        // These the gate asks again.
+        return Ok(match reason.as_deref() {
+            Some(store::CARGO_CACHE_MISS | store::ABANDONED | store::CANCELLED) => {
+                Observed::missing()
+            }
+            _ => of("not run", asked),
+        });
+    }
+    let builders = live_builders(bus).await?;
+    if status.is_none_or(|s| !s.is_final())
+        && builders
+            .iter()
+            .any(|b| b.label == label && !b.power.awake())
+    {
+        return Ok(of("building", asked));
+    }
+    if ours.as_ref().is_some_and(|v| v.expired(&utc_now_stamp())) {
+        return Ok(Observed::missing());
+    }
+    if status.is_some_and(|s| s.is_final()) {
+        // A final verdict is published before the summary. Re-read across the race.
+        let again = read(bus, &origin.key(), &origin).await?.1;
+        return Ok(again
+            .filter(|v| v.is_for(head, main) && v.judged())
+            .map_or_else(Observed::missing, |v| judged_of(&v)));
+    }
+    let queued = status == Some(BuildStatus::Queued);
+    if !alive(&builders, &label) || (queued && !taking(&builders, &label)) {
+        return Ok(Observed::missing());
+    }
+    let running = status == Some(BuildStatus::Running)
+        || ours.is_some_and(|v| v.word == VerdictWord::Running);
+    Ok(of(
+        if running && !queued {
+            "building"
+        } else {
+            "queued"
+        },
+        asked,
+    ))
 }
 
 /// `pass` or `fail` for the pair: the gate's answer.
@@ -293,12 +617,26 @@ pub async fn verdict_state(
     head: &str,
     main: &str,
 ) -> Result<VerdictState> {
-    verdict_state_with(bus, Requests::Landing(builds), repo, pr, name, head, main).await
+    verdict_state_with(
+        bus,
+        Requests::Landing(builds),
+        None,
+        repo,
+        pr,
+        name,
+        head,
+        main,
+    )
+    .await
 }
 
+/// [`verdict_state`] for a gate that may act. With `trees`, a `pass` of the tree that would
+/// land counts before any build is asked (hgl-ai#600).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn verdict_state_with(
     bus: Option<&Bus>,
     requests: Requests<'_>,
+    trees: Option<&LandingTrees>,
     repo: &str,
     pr: u64,
     name: &str,
@@ -339,17 +677,17 @@ pub(crate) async fn verdict_state_with(
         if let Some(j) = judged(&raw, &value, &w) {
             return Ok(j);
         }
+        if let Some(trees) = trees
+            && let Some(reused) = same_tree(bus, trees, &w).await?
+        {
+            return Ok(reused);
+        }
         let Some(platform) = verdict_platform(name) else {
             return Ok(VerdictState::Missing(Some(format!(
                 "{name} is not a builder platform"
             ))));
         };
-        let pair = format!(
-            "gate.build.{}",
-            hex::encode(
-                &Sha256::digest(format!("{repo} {head} {main} r{} {platform}", w.recipe))[..16]
-            )
-        );
+        let pair = w.pair(platform);
         match Box::pin(resolve(
             bus,
             requests,
@@ -438,6 +776,20 @@ async fn pending_legacy(
     Ok(None)
 }
 
+/// The builders heard from lately. JetStream expires each record two minutes after its
+/// last heartbeat; stale timestamps are rejected on hubs retaining records for longer.
+async fn live_builders(bus: &Bus) -> Result<Vec<BuilderRecord>> {
+    let cutoff = hgl_ai_proto::utc_stamp(
+        chrono::Utc::now() - chrono::Duration::seconds(hgl_ai_bus::HOSTS_TTL.as_secs() as i64),
+    );
+    Ok(bus
+        .builders()
+        .await?
+        .into_iter()
+        .filter(|b| !b.power.awake() || b.updated_at >= cutoff)
+        .collect())
+}
+
 async fn resolve(
     bus: &Bus,
     requests: Requests<'_>,
@@ -469,17 +821,7 @@ async fn resolve(
             dispatch = Some(d);
         }
     }
-    // JetStream expires each builder record two minutes after its last heartbeat.
-    // Also reject stale timestamps on hubs retaining records for longer.
-    let cutoff = hgl_ai_proto::utc_stamp(
-        chrono::Utc::now() - chrono::Duration::seconds(hgl_ai_bus::HOSTS_TTL.as_secs() as i64),
-    );
-    let builders: Vec<_> = bus
-        .builders()
-        .await?
-        .into_iter()
-        .filter(|b| b.updated_at >= cutoff)
-        .collect();
+    let builders = live_builders(bus).await?;
     if value.is_none() && dispatch.is_none() && entry.is_none() {
         dispatch = pending_legacy(bus, w, &builders).await?;
     }
@@ -507,10 +849,11 @@ async fn resolve(
     let value = value.as_ref();
     let memory = builds.and_then(|b| b.asked(w));
     let a = dispatch.as_ref().map(|d| &d.asked);
-    let observed = a.map(|a| (a.id.as_str(), a.builder.as_str())).or_else(|| {
-        let v = value?;
-        Some((v.id.as_deref()?, v.builder.as_deref()?))
-    });
+    let observed = Box::pin(observed_build(bus, &origin, dispatch.as_ref(), value)).await?;
+    let moved = observed.as_ref().is_some_and(|(_, _, moved)| *moved);
+    let observed = observed
+        .as_ref()
+        .map(|(id, label, _)| (*id, label.as_str()));
     let run = match observed {
         Some((id, label)) => store::run_get(bus, id)
             .await
@@ -546,7 +889,7 @@ async fn resolve(
             match reason.as_str() {
                 store::CARGO_CACHE_MISS => avoid = Some(label),
                 store::ABANDONED | store::CANCELLED => {}
-                _ if train || memory.as_ref().is_some_and(|a| a.id == id) => {
+                _ if moved || train || memory.as_ref().is_some_and(|a| a.id == id) => {
                     return Ok(VerdictState::NotRun(reason));
                 }
                 _ if builds.is_none() => {
@@ -555,6 +898,12 @@ async fn resolve(
                 _ => attempts = 0,
             }
             lost = Some(format!("{id} on {label}: {reason}"));
+        } else if run.as_ref().is_none_or(|s| !s.status.is_final())
+            && builders
+                .iter()
+                .any(|b| b.label == label && !b.power.awake())
+        {
+            return Ok(VerdictState::Building(format!("paused {id} on {label}")));
         } else if ours.is_some_and(|v| v.expired(&now)) {
             lost = Some(format!("{id} on {label} ran past its bound"));
         } else if run.as_ref().is_some_and(|s| s.status.is_final()) {
@@ -564,6 +913,9 @@ async fn resolve(
                 return Ok(state);
             }
             lost = Some(format!("{id} on {label} ended without its verdict"));
+        } else if moved && builds.is_none() {
+            // A durable handoff precedes its replacement's first heartbeat.
+            return Ok(VerdictState::Building(format!("building {id} on {label}")));
         } else if !alive(&builders, label) {
             avoid = Some(label);
             lost = Some(format!("builder {label} of {id} is gone"));
@@ -578,6 +930,7 @@ async fn resolve(
             ));
         } else if let Some(d) = dispatch.as_ref() {
             if !d.sent
+                && !moved
                 && let Some(builds) = builds
             {
                 let builder = builders
@@ -741,9 +1094,53 @@ pub async fn gate<G: crate::exec::Gh>(
     {
         return Ok((p.head, main, out));
     }
+    let trees = LandingTrees::new(s.clone_url_for(repo), gh.git_read_token());
     for name in rules.verdicts {
-        let st = verdict_state(Some(bus), Some(builds), repo, pr, &name, &p.head, &main).await?;
+        let st = verdict_state_with(
+            Some(bus),
+            Requests::Landing(Some(builds)),
+            Some(&trees),
+            repo,
+            pr,
+            &name,
+            &p.head,
+            &main,
+        )
+        .await?;
         out.push((name, st));
     }
     Ok((p.head, main, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn judged_value(main: char, word: &str, tree: char) -> (String, VerdictValue) {
+        let raw = format!(
+            "{} {} {word} build1 lab1 r2 tree={}",
+            "1".repeat(40),
+            main.to_string().repeat(40),
+            tree.to_string().repeat(40)
+        );
+        let v = VerdictValue::parse(&raw).unwrap();
+        (raw, v)
+    }
+
+    /// hgl-ai#600: a pass of the tree that would land is reused; another tree's is not;
+    /// a fail of the same tree refuses reuse.
+    #[test]
+    fn only_an_uncontradicted_pass_of_the_same_tree_is_reused() {
+        let t = "7".repeat(40);
+        let pass = judged_value('2', "pass", '7');
+        let other = judged_value('3', "pass", '8');
+        assert_eq!(
+            reuse(&[other.clone(), pass.clone()], &t),
+            Some(VerdictState::Pass(pass.0.clone()))
+        );
+        assert_eq!(reuse(std::slice::from_ref(&other), &t), None);
+        let fail = judged_value('4', "fail", '7');
+        assert_eq!(reuse(&[pass.clone(), fail.clone()], &t), None);
+        assert_eq!(reuse(&[fail], &t), None);
+    }
 }

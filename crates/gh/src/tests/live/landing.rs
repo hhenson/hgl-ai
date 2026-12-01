@@ -403,8 +403,20 @@ async fn split_pr_landing_tier_uses_registered_task_and_closes() {
     assert!(gh.calls().iter().all(|call| !call.contains("issues/980")));
 }
 
-async fn clean_gate_receipt(bus: &Bus, s: &crate::Settings, repo: &str, head: &str, main: &str) {
+pub(super) async fn clean_gate_receipt(
+    bus: &Bus,
+    s: &crate::Settings,
+    repo: &str,
+    head: &str,
+    main: &str,
+) {
     register_pr_author(bus, repo).await;
+    crate::authors::record(bus, repo, 980, [980], [hgl_ai_proto::Family::Gpt])
+        .await
+        .unwrap();
+    crate::authors::record(bus, repo, 7, [980], [hgl_ai_proto::Family::Gpt])
+        .await
+        .unwrap();
     let mut receipt = crate::state::parse_receipt(&fixture("receipt.json")).unwrap();
     receipt.repo = repo.into();
     receipt.head = head.into();
@@ -503,6 +515,122 @@ async fn both_landing_commands_merge_tier_one_with_a_receipt_and_no_bot() {
         let log = b.state_get(state::KEY_LANDED).await.unwrap().unwrap().value;
         assert_eq!(crate::progress::log_merges_of(&log, repo, 7), [MERGE]);
     }
+}
+
+#[tokio::test]
+async fn delegated_bump_landing_requires_the_recorded_exact_head() {
+    use serde_json::json;
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let repo = "hgl-ai";
+    let main = LAND_MAIN;
+    let mut s = settings();
+    s.pins.clear();
+    let gate = s.gates.get_mut(repo).unwrap();
+    gate.checks = vec!["lint".into()];
+    gate.verdicts.clear();
+    assert!(s.gate_rules(repo).receipt);
+
+    let mut pr = tiered_pr(&s, HEAD, main, &["tier-1"]);
+    let branch = format!("release-bump/{repo}/1.2.4/{main}");
+    pr["head"]["ref"] = json!(branch);
+    let pr = pr.to_string();
+    let config = "[[release]]\n[release.version]\nscheme='semver'\ntag='v{version}'\nsources=[{kind='file',path='docs/version.txt'}]\n[release.trigger]\nkind='tag'\ntimeout='1m'";
+    let tree = |sha| {
+        json!({"truncated":false,"tree":[{"path":"docs/version.txt","type":"blob","mode":"100644","sha":sha}]})
+            .to_string()
+    };
+    let fake = |gh: FakeGh, merge: bool| {
+        let gh = gh.approved_landing(&s.full(repo), HEAD, main, &pr)
+            .on("pulls/7/merge-async", MERGED_ASYNC)
+            .on("pulls/7/files", &fixture("pr-files.json"))
+            .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
+            .on("issues/7/comments", "[]")
+            .on("/events?per_page=100", "[]")
+            .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#)
+            .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#)
+            .on("git/ref/heads/main", &json!({"object":{"sha":main}}).to_string())
+            .on(&format!("contents/release.toml?ref={main}"), &config_file('a', config))
+            .on(&format!("git/trees/{main}"), &tree(main))
+            .on(&format!("git/trees/{HEAD}"), &tree(HEAD))
+            .on(&format!("contents/docs/version.txt?ref={main}"), &config_file('b', "1.2.3"))
+            .on(&format!("contents/docs/version.txt?ref={HEAD}"), &config_file('c', "1.2.4"))
+            .on(&format!("compare/{main}...{HEAD}?per_page=1"), r#"{"files":[{"filename":"docs/version.txt","status":"modified","additions":1,"deletions":1}]}"#)
+            .on("compare/", r#"{"ahead_by":0}"#)
+            .on("check-runs", r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
+            .on("/status?per_page", r#"{"statuses":[]}"#);
+        if merge {
+            // Two entry reads and two tier assessments, with two reads each.
+            (0..6)
+                .fold(gh, |gh, _| gh.once("pulls/7", &pr))
+                .on("pulls/7", &fixture("pr-merged.json"))
+        } else {
+            gh.on("pulls/7", &pr)
+        }
+    };
+    let opts = land::LandOpts {
+        gate: crate::gate::Opts {
+            pinned_main: Some(main.as_bytes().try_into().unwrap()),
+            no_update: true,
+            ..Default::default()
+        },
+        lock_wait: Duration::ZERO,
+        comment: false,
+        notify: false,
+        ..Default::default()
+    };
+    let gh = fake(FakeGh::default(), false);
+    let save_intent = async |head: &str| {
+        let intent =
+            json!({"name":repo,"base":main,"next":"1.2.4","head":head,"pr":7,"done":false});
+        b.build_put("bump.hgl-ai", &serde_json::to_vec(&intent).unwrap())
+            .await
+            .unwrap();
+    };
+    // An ordinary PR on the reserved branch still needs its own receipt. So does a
+    // new head of a recorded PR.
+    for recorded_head in [None, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")] {
+        if let Some(head) = recorded_head {
+            save_intent(head).await;
+        }
+        let stopped = land::land(&gh, &s, &b, repo, 7, HEAD, &opts).await.unwrap();
+        assert_eq!(stopped.outcome.kind(), crate::gate::Kind::Blocked);
+        assert!(stopped.outcome.line.contains(crate::authors::TASK_UNKNOWN));
+        assert_eq!(posts(&gh, "pulls/7/merge-async"), 0);
+    }
+
+    save_intent(HEAD).await;
+    let missing_check = fake(
+        FakeGh::default().on("check-runs", r#"{"check_runs":[]}"#),
+        false,
+    );
+    let waiting = land::land(&missing_check, &s, &b, repo, 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(
+        waiting.outcome.kind(),
+        crate::gate::Kind::Wait,
+        "{}",
+        waiting.outcome.line
+    );
+    assert!(
+        waiting
+            .outcome
+            .line
+            .contains("required-checks-missing: lint")
+    );
+    assert_eq!(posts(&missing_check, "pulls/7/merge-async"), 0);
+
+    let gh = fake(FakeGh::default(), true);
+    let landed = land::land(&gh, &s, &b, repo, 7, HEAD, &opts).await.unwrap();
+    assert_eq!(
+        landed.outcome.kind(),
+        crate::gate::Kind::Merged,
+        "{}",
+        landed.outcome.line
+    );
+    assert_eq!(posts(&gh, "pulls/7/merge-async"), 1);
 }
 
 #[tokio::test]
@@ -1043,6 +1171,12 @@ async fn split_pr_gate_and_landing_use_the_registered_task() {
             author.handoff_seq = Some(100);
             b.tree_put(&author).await.unwrap();
         }
+        crate::authors::record(&b, "alpha", task, [task], [Family::Gpt])
+            .await
+            .unwrap();
+        crate::authors::record(&b, "alpha", pr, [task], [Family::Gpt])
+            .await
+            .unwrap();
 
         let mut s = settings();
         s.repos = vec!["alpha".into()];
@@ -1063,6 +1197,7 @@ async fn split_pr_gate_and_landing_use_the_registered_task() {
         };
         let mut receipt: ReviewReceipt = serde_json::from_str(&fixture("receipt.json")).unwrap();
         receipt.pr = pr;
+        receipt.family = Family::Gemini;
         let mut note = Note::new(
             receipt.reviewer.clone(),
             s.controller.clone(),
@@ -1547,6 +1682,12 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
     let b = bus(&h).await;
     let repo = "hgl-ai";
     register_pr_author(&b, repo).await;
+    crate::authors::record(&b, repo, 980, [980], [Family::Gpt])
+        .await
+        .unwrap();
+    crate::authors::record(&b, repo, 7, [980], [Family::Gpt])
+        .await
+        .unwrap();
 
     let source = tempfile::tempdir().unwrap();
     let path = source.path();
@@ -1659,6 +1800,12 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         let hub = hub().unwrap();
         let bus = bus(&hub).await;
         register_pr_author(&bus, repo).await;
+        crate::authors::record(&bus, repo, 980, [980], [Family::Gpt])
+            .await
+            .unwrap();
+        crate::authors::record(&bus, repo, 7, [980], [Family::Gpt])
+            .await
+            .unwrap();
         let mut carried = receipt.clone();
         carried.repo = repo.into();
         carried.head.clone_from(&reviewed);
@@ -3851,39 +3998,14 @@ async fn delegated_landing_finishes_its_own_branch_update() {
 
 async fn delegated_build_rig() -> Option<(GateRig, Bus)> {
     use hgl_ai_install::{
-        nats::{Auth, render_conf},
+        nats::Auth,
         users::{Registry, Role},
     };
-    let bin = on_path("nats-server")?;
-    let dir = tempfile::tempdir().unwrap();
     let mut users = Registry::default();
     let lander = users.issue("lander", Role::Seat, false).unwrap();
     let builder = users.issue("builder", Role::Builder, false).unwrap();
     let admin = users.issue("admin", Role::Admin, false).unwrap();
-    std::fs::create_dir(dir.path().join("store")).unwrap();
-    let conf = dir.path().join("nats.conf");
-    let rendered = render_conf(
-        "127.0.0.1",
-        0,
-        &dir.path().join("store"),
-        &Auth::Users(&users),
-    );
-    std::fs::write(&conf, rendered.replace("port: 0\n", "port: -1\n")).unwrap();
-    let child = Command::new(bin)
-        .arg("-c")
-        .arg(conf)
-        .arg("--ports_file_dir")
-        .arg(dir.path())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut h = Hub {
-        child,
-        _dir: dir,
-        url: String::new(),
-    };
-    h.url = hub_url(&h);
+    let h = hub_with_auth(&Auth::Users(&users))?;
     let connect = async |credential: &str| {
         Bus::connect_with(&h.url, hgl_ai_bus::parse_credential(credential).unwrap())
             .await

@@ -239,8 +239,19 @@ fn host_line(h: &HostRecord) -> String {
             format!(" bridge {}", b.pid)
         }
     });
+    let power = h
+        .power
+        .paused()
+        .map(|p| format!(" {p}"))
+        .unwrap_or_default();
+    let policy = h.policy.label();
+    let policy = if policy.is_empty() {
+        String::new()
+    } else {
+        format!(" {policy}")
+    };
     format!(
-        "{}{bridge} at {} memcap {}G free {} GB: {seats}",
+        "{}{bridge}{policy}{power} at {} memcap {}G free {} GB: {seats}",
         h.host, h.updated_at, h.memcap_gb, h.work_root_free_gb
     )
 }
@@ -260,6 +271,8 @@ mod tests {
     #[test]
     fn host_lines() {
         let h = HostRecord {
+            policy: Default::default(),
+            power: Default::default(),
             host: "build-1".into(),
             seats: vec![SeatRecord {
                 seat: Seat::new("w3").unwrap(),
@@ -272,6 +285,8 @@ mod tests {
             }],
             memcap_gb: 64,
             work_root_free_gb: 812,
+            min_free_gb: None,
+            free_measured: false,
             updated_at: "20261127T083000Z".into(),
             bridge: None,
             accounts_capable: false,
@@ -287,6 +302,7 @@ mod tests {
         assert!(host_line(&h).ends_with("gpt-6.1-sol effort high"));
         h.seats[0].effort = None;
         h.seats[0].turn = Some(hgl_ai_proto::SeatTurn {
+            through: None,
             task: Some(hgl_ai_proto::TaskKey {
                 repo: "alpha".into(),
                 issue: 7,

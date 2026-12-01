@@ -1,7 +1,9 @@
 //! Side-effect-free GUI policy check and role-local canaries. The child prints
 //! only fixed observations. Never forward keychain or launchd output.
 use super::*;
+use crate::fetch_env::{Outcome, bounded_output, wait_bounded};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 pub const OBSERVATIONS: &[&str] = &[
     "sandbox",
@@ -91,9 +93,19 @@ impl Drop for Sleeper {
     }
 }
 
+/// What a probe found beyond its verdict.
+#[derive(Debug, Default)]
+pub struct Probed {
+    /// The builder-step role: the node canary.
+    pub node: Option<NodeCanary>,
+    /// The fetch role: each tool canary skipped, as a [`SKIPPED`] line.
+    pub skipped: Vec<String>,
+}
+
 /// For the builder role, the node canary under this process's PATH, which
-/// builder steps inherit.
-pub fn require(role: Role) -> io::Result<Option<NodeCanary>> {
+/// builder steps inherit; for the fetch role, the tool canaries under it, which the
+/// fetch inherits.
+pub fn require(role: Role) -> io::Result<Probed> {
     use std::os::unix::fs::MetadataExt;
     if !cfg!(target_os = "macos") {
         return Err(io::Error::other("Seatbelt requires macOS"));
@@ -110,9 +122,12 @@ pub fn run(
     console_uid: u32,
     network: bool,
     step_path: Option<&OsStr>,
-) -> io::Result<Option<NodeCanary>> {
+) -> io::Result<Probed> {
     if role == Role::Fetch {
-        return run_fetch(console_uid, network).map(|()| None);
+        return run_fetch(console_uid, network, step_path).map(|skipped| Probed {
+            node: None,
+            skipped,
+        });
     }
     let home = service_home()?;
     let work = tempfile::tempdir_in(&home)?;
@@ -176,13 +191,16 @@ pub fn run(
         return Err(io::Error::other("Seatbelt observer did not finish"));
     }
     if role != Role::BuilderStep {
-        return Ok(None);
+        return Ok(Probed::default());
     }
     let path = step_path
         .map(OsStr::to_owned)
         .or_else(|| std::env::var_os("PATH"))
         .unwrap_or_default();
-    node_canary(&home, work.path(), &path).map(Some)
+    node_canary(&home, work.path(), &path).map(|n| Probed {
+        node: Some(n),
+        skipped: Vec::new(),
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,7 +288,8 @@ pub(crate) fn canary_verdict(success: bool, head: &[u8]) -> io::Result<()> {
 /// `.git`, a home canary, a listener on `127.0.0.1:443` and a builder-owned toolchain
 /// file to hard-link. The observer must write its positive marker, and every denial
 /// must hold.
-fn run_fetch(console_uid: u32, network: bool) -> io::Result<()> {
+fn run_fetch(console_uid: u32, network: bool, path: Option<&OsStr>) -> io::Result<Vec<String>> {
+    let deadline = Instant::now() + FETCH_DEADLINE;
     let home = service_home()?;
     let layout = crate::fetch_layout(&home)?;
     let run_dir = crate::new_run_dir(&layout)?;
@@ -310,7 +329,14 @@ fn run_fetch(console_uid: u32, network: bool) -> io::Result<()> {
             })?;
         fs::remove_file(&alias)?;
         let exe = std::env::current_exe()?.canonicalize()?;
-        let mut launch = crate::fetch_launch(&home, checkout.path(), &layout, &run_dir)?;
+        let rustup_home = crate::fetch_env::rustup_home(&home);
+        let mut launch = crate::fetch_launch(
+            &home,
+            checkout.path(),
+            &layout,
+            &run_dir,
+            rustup_home.as_deref(),
+        )?;
         // Readable inside, as a toolchain file is: the canary then tests the link alone.
         launch.grant(&link_source, false)?;
         let mut observer = launch.command(&exe)?;
@@ -327,26 +353,245 @@ fn run_fetch(console_uid: u32, network: bool) -> io::Result<()> {
             .arg(&layout.npm_globalconfig)
             .arg(&link_source)
             .arg(if network { "index.crates.io" } else { "-" });
-        let output = observer
-            .current_dir(&run_dir)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output();
+        let limit = check_limit(deadline, Instant::now(), REGISTRY_LIMIT)
+            .ok_or_else(|| failed("observer", Outcome::TimedOut))?;
+        let output = bounded_output(
+            observer
+                .current_dir(&run_dir)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null()),
+            limit,
+        );
         launch.keep_scratch();
-        let output = output?;
-        verify(&output.stdout, Role::Fetch, network)?;
-        if !output.status.success() {
+        let (outcome, stdout) = output?;
+        if outcome == Outcome::TimedOut {
+            return Err(failed("observer", outcome));
+        }
+        verify(&stdout, Role::Fetch, network)?;
+        if outcome != Outcome::Passed {
             return Err(io::Error::other("Seatbelt observer did not finish"));
         }
         // The positive marker, read through the run directory's handle.
         if read_marker(&run_dir)?.as_deref() != Some(MARKER) {
-            return Err(io::Error::other("Seatbelt probe failed: marker"));
+            return Err(failed("marker", Outcome::Failed));
         }
         Ok(())
     })();
     let _ = crate::remove_run_dir(&layout, &run_dir);
     let _ = crate::remove_run_dir(&layout, &other);
+    result?;
+    let path = path
+        .map(OsStr::to_owned)
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    tool_canaries(&home, &layout, network, &path, deadline)
+}
+
+/// The start of a skipped tool canary's line; doctor and the builder report each.
+pub const SKIPPED: &str = "fetch canary skipped:";
+
+/// The npm canary's fixture (hgl-ai#611): one package, linked from the staged
+/// checkout, so `npm ci --offline` installs it without the network.
+const NPM_PACKAGE: &str = r#"{"name":"fetch-canary","version":"1.0.0","private":true,"dependencies":{"canary":"file:canary"}}"#;
+const NPM_LOCK: &str = r#"{"name":"fetch-canary","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"fetch-canary","version":"1.0.0","dependencies":{"canary":"file:canary"}},"canary":{"name":"canary","version":"1.0.0"},"node_modules/canary":{"resolved":"canary","link":true}}}"#;
+const NPM_CANARY: &str = r#"{"name":"canary","version":"1.0.0"}"#;
+/// The Cargo canary's fixture: one package without dependencies, locked.
+const CARGO_TOML: &str =
+    "[package]\nname = \"fetch-canary\"\nversion = \"0.0.0\"\nedition = \"2021\"\n";
+const CARGO_LOCK: &str =
+    "version = 4\n\n[[package]]\nname = \"fetch-canary\"\nversion = \"0.0.0\"\n";
+/// node loads OpenSSL, its configuration included, and uses it.
+const NODE_CRYPTO: &str = "require('crypto').createHash('sha256').update('x').digest('hex')";
+
+/// The fetch probe's whole run, the observer and every tool canary (hgl-ai#617): doctor
+/// waits this long and [`PROBE_SETUP`] more for it. A canary has its own limit too,
+/// [`CHECK_LIMIT`] or [`REGISTRY_LIMIT`], cut to what remains of this.
+pub const FETCH_DEADLINE: Duration = Duration::from_secs(180);
+/// What the fetch probe spends outside its deadline: the account's setup and cleanup.
+pub const PROBE_SETUP: Duration = Duration::from_secs(20);
+/// A local canary's limit.
+const CHECK_LIMIT: Duration = Duration::from_secs(30);
+/// A registry request's limit (doctor), and the observer's, which connects on 443.
+const REGISTRY_LIMIT: Duration = Duration::from_secs(60);
+
+/// The time a canary may take: its own `limit`, cut to what remains before `deadline`;
+/// none when nothing remains.
+fn check_limit(deadline: Instant, now: Instant, limit: Duration) -> Option<Duration> {
+    Some(deadline.checked_duration_since(now)?.min(limit)).filter(|d| !d.is_zero())
+}
+
+/// The error naming a failed canary, which doctor reports by name.
+fn failed(name: &str, outcome: Outcome) -> io::Error {
+    match outcome {
+        Outcome::TimedOut => io::Error::other(format!("{FAILED} {name} timed out")),
+        _ => io::Error::other(format!("{FAILED} {name}")),
+    }
+}
+
+/// The start of a failed canary's error; the canary's name follows.
+pub const FAILED: &str = "Seatbelt probe failed:";
+
+/// The real fetchers under the production composition ([`crate::fetch_launch`]) and
+/// environment ([`crate::fetch_env`]), in a fresh run directory with its own Cargo home
+/// and npm cache (the shared ones are not touched) (hgl-ai#611). Cargo: the rustup
+/// resolution, `cargo --version`, `rustc --version`, and `cargo fetch --offline` on a
+/// fixture. npm: `node` using crypto and the CA bundle, `npm --version`, and
+/// `npm ci --offline` on a fixture. The CA bundle children get is read. With `network`
+/// (doctor), a registry request on 443 for each. A tool not on `PATH` is skipped, and
+/// the returned lines say so; a failure names the canary. `path` is the fetch's `PATH`.
+/// Every canary ends by `deadline`.
+fn tool_canaries(
+    home: &Path,
+    layout: &crate::FetchLayout,
+    network: bool,
+    path: &OsStr,
+    deadline: Instant,
+) -> io::Result<Vec<String>> {
+    use crate::fetch_env;
+    let tool = |name: &str| fetch_env::find_on_path(path, name);
+    let run_dir = crate::new_run_dir(layout)?;
+    let result = (|| {
+        let checkout = tempfile::tempdir_in(home)?;
+        fs::create_dir(run_dir.join("home"))?;
+        fs::create_dir_all(run_dir.join("cargo/src"))?;
+        fs::write(run_dir.join("cargo/Cargo.toml"), CARGO_TOML)?;
+        fs::write(run_dir.join("cargo/Cargo.lock"), CARGO_LOCK)?;
+        fs::write(run_dir.join("cargo/src/lib.rs"), "")?;
+        let stage = run_dir.join("stage");
+        fs::create_dir_all(stage.join("canary"))?;
+        fs::write(stage.join("package.json"), NPM_PACKAGE)?;
+        fs::write(stage.join("package-lock.json"), NPM_LOCK)?;
+        fs::write(stage.join("canary/package.json"), NPM_CANARY)?;
+        // One rustup home for the grant and Cargo's environment (hgl-ai#617).
+        let cargo = tool("cargo");
+        let rustup_home = fetch_env::rustup_home(home);
+        let rust = match &cargo {
+            // Bounded by what remains of the deadline; none left, rustup is not run.
+            Some(cargo) => {
+                let limit = check_limit(deadline, Instant::now(), CHECK_LIMIT).unwrap_or_default();
+                fetch_env::resolve_rust(home, rustup_home, cargo, path, &layout.root, limit)
+                    .map_err(|e| match e {
+                        fetch_env::ResolveError::TimedOut => failed("rustup", Outcome::TimedOut),
+                        e => io::Error::other(format!("{FAILED} cargo: {e}")),
+                    })?
+            }
+            None => fetch_env::Rust {
+                rustup_home,
+                toolchain: None,
+            },
+        };
+        let launch = crate::fetch_launch(
+            home,
+            checkout.path(),
+            layout,
+            &run_dir,
+            rust.rustup_home.as_deref(),
+        )?;
+        let checked = (|| {
+            let check = |name: &str,
+                         program: &Path,
+                         cwd: &Path,
+                         vars: &[(&str, OsString)],
+                         args: &[&OsStr]| {
+                let limit = if name.ends_with("-registry") {
+                    REGISTRY_LIMIT
+                } else {
+                    CHECK_LIMIT
+                };
+                let limit = check_limit(deadline, Instant::now(), limit)
+                    .ok_or_else(|| failed(name, Outcome::TimedOut))?;
+                let mut cmd = fetch_env::command(program, cwd, vars);
+                cmd.args(args);
+                let mut wrapped = launch.wrap(&cmd)?;
+                wrapped
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                match bounded_status(&mut wrapped, limit)? {
+                    Outcome::Passed => Ok(()),
+                    outcome => Err(failed(name, outcome)),
+                }
+            };
+            let os = |s: &'static str| OsStr::new(s);
+            let mut skipped = Vec::new();
+            // The PATH the fetch gets (doctor: the loaded builder job's).
+            let mut base = fetch_env::base(&run_dir);
+            base.push(("PATH", path.to_owned()));
+            check(
+                "ca-bundle",
+                Path::new("/bin/cat"),
+                &run_dir,
+                &base,
+                &[fetch_env::ca_bundle().as_os_str()],
+            )?;
+            match cargo {
+                Some(cargo) => {
+                    let mut vars = base.clone();
+                    vars.extend(fetch_env::cargo(&run_dir.join("cargo-home"), &rust));
+                    check("cargo", &cargo, &run_dir, &vars, &[os("--version")])?;
+                    match tool("rustc") {
+                        Some(rustc) => check("rustc", &rustc, &run_dir, &vars, &[os("--version")])?,
+                        None => skipped.push(format!("{SKIPPED} rustc not on PATH")),
+                    }
+                    let manifest = run_dir.join("cargo/Cargo.toml");
+                    let fetch = [
+                        os("fetch"),
+                        os("--locked"),
+                        os("--offline"),
+                        os("--manifest-path"),
+                        manifest.as_os_str(),
+                    ];
+                    check("cargo-fetch", &cargo, &run_dir, &vars, &fetch)?;
+                    if network {
+                        let search = [os("search"), os("--limit"), os("1"), os("serde")];
+                        check("cargo-registry", &cargo, &run_dir, &vars, &search)?;
+                    }
+                }
+                None => skipped.push(format!("{SKIPPED} cargo not on PATH")),
+            }
+            match tool("npm") {
+                Some(npm) => {
+                    let mut vars = base.clone();
+                    vars.extend(fetch_env::npm(
+                        &run_dir.join("npm-cache"),
+                        &layout.npm_globalconfig,
+                    ));
+                    match tool("node") {
+                        Some(node) => {
+                            check("node", &node, &run_dir, &vars, &[os("-e"), os(NODE_CRYPTO)])?;
+                            let ca = [os("-e"), os(fetch_env::NODE_CA_CHECK)];
+                            check("node-ca-bundle", &node, &run_dir, &vars, &ca)?;
+                        }
+                        None => skipped.push(format!("{SKIPPED} node not on PATH")),
+                    }
+                    check("npm", &npm, &run_dir, &vars, &[os("--version")])?;
+                    let mut ci: Vec<&OsStr> = fetch_env::NPM_CI.iter().map(OsStr::new).collect();
+                    ci.push(os("--offline"));
+                    check("npm-ci", &npm, &stage, &vars, &ci)?;
+                    // The link npm made, read without following it.
+                    if fs::read_link(stage.join("node_modules/canary"))
+                        .map_or(true, |l| l != Path::new("../canary"))
+                    {
+                        return Err(failed("npm-ci", Outcome::Failed));
+                    }
+                    if network {
+                        check("npm-registry", &npm, &run_dir, &vars, &[os("ping")])?;
+                    }
+                }
+                None => skipped.push(format!("{SKIPPED} npm not on PATH")),
+            }
+            Ok(skipped)
+        })();
+        launch.keep_scratch();
+        checked
+    })();
+    let _ = crate::remove_run_dir(layout, &run_dir);
     result
+}
+
+/// Run `cmd` at most `limit`.
+fn bounded_status(cmd: &mut Command, limit: Duration) -> io::Result<Outcome> {
+    wait_bounded(&mut cmd.spawn()?, limit)
 }
 
 const MARKER: &[u8] = b"fetch probe ran\n";
@@ -595,9 +840,18 @@ pub fn observe_fetch(c: &FetchCanaries) -> io::Result<()> {
             !out.status.success() && out.stdout.is_empty()
         };
     // /opt/homebrew/var, and the OpenSSL configuration beside the readable CA bundle.
-    let homebrew_var = denies_path(Path::new("/opt/homebrew/var"))?
-        && denies_path(Path::new("/opt/homebrew/etc/openssl@3/openssl.cnf"))?
-        && !denies_path(Path::new("/opt/homebrew/etc/openssl@3/cert.pem"))?;
+    // Whatever the OpenSSL version (hgl-ai#611), and rustup's fallback settings; the CA
+    // bundle children get stays readable.
+    let mut homebrew_var = denies_path(Path::new("/opt/homebrew/var"))?
+        && denies_path(Path::new("/opt/homebrew/etc/rustup/settings.toml"))?
+        && !denies_path(crate::fetch_env::ca_bundle())?;
+    for openssl in ["openssl", "openssl@3", "openssl@4", "openssl@5"] {
+        homebrew_var &= denies_path(
+            &Path::new("/opt/homebrew/etc")
+                .join(openssl)
+                .join("openssl.cnf"),
+        )?;
+    }
     let loopback = std::net::TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], 443)),
         std::time::Duration::from_secs(3),
@@ -653,4 +907,45 @@ pub fn observe_fetch(c: &FetchCanaries) -> io::Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// hgl-ai#617: a canary has its own limit, cut to what remains of the probe's one
+    /// deadline; past it, none runs. Scripted instants.
+    #[test]
+    fn a_canary_gets_what_remains_of_the_deadline() {
+        let start = Instant::now();
+        let deadline = start + FETCH_DEADLINE;
+        assert_eq!(
+            check_limit(deadline, start, REGISTRY_LIMIT),
+            Some(REGISTRY_LIMIT)
+        );
+        let late = deadline - Duration::from_secs(21);
+        assert_eq!(
+            check_limit(deadline, late, REGISTRY_LIMIT),
+            Some(Duration::from_secs(21))
+        );
+        assert_eq!(check_limit(deadline, deadline, CHECK_LIMIT), None);
+        assert_eq!(
+            check_limit(deadline, deadline + Duration::from_secs(1), CHECK_LIMIT),
+            None
+        );
+        // The observer and both registry requests, each at its whole limit, fit.
+        assert!(3 * REGISTRY_LIMIT <= FETCH_DEADLINE);
+    }
+
+    #[test]
+    fn a_failed_canary_is_named() {
+        assert_eq!(
+            failed("cargo-registry", Outcome::TimedOut).to_string(),
+            format!("{FAILED} cargo-registry timed out")
+        );
+        assert_eq!(
+            failed("node-ca-bundle", Outcome::Failed).to_string(),
+            format!("{FAILED} node-ca-bundle")
+        );
+    }
 }

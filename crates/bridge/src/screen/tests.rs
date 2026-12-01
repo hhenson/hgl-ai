@@ -171,6 +171,7 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"```json\n{\"rule\"
     let trees = Trees::new(&cfg, Git::default()).unwrap();
     let deps = Deps {
         closed: Arc::new(hgl_ai_tree::stale::Unknown),
+        pr: Arc::new(hgl_ai_tree::stale::Unknown),
         title: Arc::new(|_: &str, _: u64| panic!("the screen has no issue-title lookup")),
         disk: Arc::new(Statvfs),
     };
@@ -775,6 +776,8 @@ fn old_quotes_are_eligible_and_unscoped_answers_expire() {
 fn overlapping_bridge_snapshots_do_not_make_the_same_sender_ambiguous() {
     let sender = Seat::new("w1").unwrap();
     let claim = HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "example-host".into(),
         bridge: None,
         seats: vec![hgl_ai_proto::SeatRecord {
@@ -788,6 +791,8 @@ fn overlapping_bridge_snapshots_do_not_make_the_same_sender_ambiguous() {
         }],
         memcap_gb: 1,
         work_root_free_gb: 1,
+        min_free_gb: None,
+        free_measured: false,
         updated_at: utc_now_stamp(),
         accounts_capable: true,
     };

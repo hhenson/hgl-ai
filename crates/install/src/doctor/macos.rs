@@ -3,7 +3,7 @@
 use super::*;
 use crate::client::macos::{OWNER_KEY, account_name};
 use hgl_ai_config::SeatConfig;
-use hgl_ai_seatbelt::probe::NodeCanary;
+use hgl_ai_seatbelt::probe::{FAILED, FETCH_DEADLINE, NodeCanary, PROBE_SETUP, SKIPPED};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -215,24 +215,60 @@ fn role_check(
     // loaded job shows: its `environment`, else launchd's `default environment`. Not
     // the plist on disk, which may differ, nor sudo's or doctor's own PATH. Without
     // it the probe gets an empty PATH, and node is unverifiable, never Ok.
-    let step_path = (role == "builder-step")
+    // The fetch's tool canaries (hgl-ai#611) find their tools on the same PATH.
+    let step_path = (role != "seat")
         .then(|| {
             job_environment(job, "environment = {", "PATH")
                 .or_else(|| job_environment(job, "default environment = {", "PATH"))
         })
         .flatten();
-    if role == "builder-step" {
+    // Never doctor's or sudo's own PATH: without the job's, an empty one, and the
+    // tools the job finds are unverifiable (hgl-ai#617).
+    if role != "seat" {
         cmd = cmd.args(["--step-path", step_path.as_deref().unwrap_or("")]);
     }
+    // The fetch probe has its own end-to-end deadline, its 60 s registry checks
+    // within it (hgl-ai#617).
+    let limit = if role == "fetch" {
+        FETCH_DEADLINE + PROBE_SETUP
+    } else {
+        PROBE
+    };
     let expected = format!("Seatbelt {role} verified");
-    let out = match sys.query(&cmd.timeout(PROBE)) {
-        Ok(o) if o.ok() => o.stdout,
-        _ => String::new(),
+    let (out, failed) = match sys.query(&cmd.timeout(limit)) {
+        Ok(o) if o.ok() => (o.stdout, None),
+        Ok(o) => (String::new(), failed_canary(&o.stderr)),
+        Err(_) => (String::new(), None),
     };
     let lines: Vec<_> = out.lines().map(str::trim).collect();
     let node = |c: NodeCanary| c.line();
     match (role, lines.as_slice()) {
-        ("seat" | "fetch", [v]) if *v == expected => Check::ok(name, expected),
+        ("seat", [v]) if *v == expected => Check::ok(name, expected),
+        ("fetch", [v]) if *v == expected && step_path.is_some() => Check::ok(name, expected),
+        // An empty PATH finds no tool: none of the job's was checked.
+        ("fetch", [v, skipped @ ..])
+            if *v == expected
+                && step_path.is_none()
+                && !skipped.is_empty()
+                && skipped.iter().all(|l| l.starts_with(SKIPPED)) =>
+        {
+            Check::warn(
+                name,
+                format!("{expected}; tool canaries unverifiable: the loaded job shows no PATH"),
+                "restart the builder daemon, then rerun doctor",
+            )
+        }
+        ("fetch", [v, skipped @ ..])
+            if *v == expected
+                && step_path.is_some()
+                && skipped.iter().all(|l| l.starts_with(SKIPPED)) =>
+        {
+            Check::warn(
+                name,
+                format!("{expected}; {}", skipped.join("; ")),
+                "install the tool on the builder daemon's PATH if a recipe needs it",
+            )
+        }
         ("builder-step", [v, n])
             if *v == expected && step_path.is_none() && *n == node(NodeCanary::NotFound) =>
         {
@@ -254,12 +290,37 @@ fn role_check(
                 "install node on the builder daemon's PATH if a recipe needs it",
             )
         }
-        _ => Check::fail(
-            name,
-            "could not verify all confinement probes as the daemon user",
-            fix,
-        ),
+        _ => match failed {
+            Some(canary) => Check::fail(name, format!("probe check {canary}"), fix),
+            None => Check::fail(
+                name,
+                "could not verify all confinement probes as the daemon user",
+                fix,
+            ),
+        },
     }
+}
+
+/// The canary a failed probe names on stderr (`... Seatbelt probe failed: NAME`, then
+/// ` timed out` where it did): "NAME failed" or "NAME timed out". The name is a short
+/// run of lowercase letters, digits, dashes and underscores; nothing else of stderr is repeated.
+fn failed_canary(stderr: &str) -> Option<String> {
+    let rest = stderr
+        .lines()
+        .find_map(|l| l.split_once(FAILED).map(|(_, r)| r.trim_start()))?;
+    let end = rest
+        .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_'))
+        .unwrap_or(rest.len());
+    let name = &rest[..end];
+    if name.is_empty() || name.len() > 32 {
+        return None;
+    }
+    let how = if rest[end..].starts_with(" timed out") {
+        "timed out"
+    } else {
+        "failed"
+    };
+    Some(format!("{name} {how}"))
 }
 
 /// `KEY => value` in one block (`environment = {`) of `launchctl print`.
@@ -452,6 +513,131 @@ mod tests {
     use crate::sys::fake::{Fake, dscl_user};
     use crate::{Os, Output};
 
+    /// hgl-ai#611: the fetch's tool canaries run on the loaded job's PATH; a skipped tool
+    /// is a warning naming it, anything else after the verdict a failure.
+    #[test]
+    fn the_fetch_probe_uses_the_job_path_and_reports_skipped_tools() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::MacOs);
+        let job = "program = /bin/hgl-ai\narguments = {\n--require-seatbelt\n}\n\
+                   environment = {\nPATH => /opt/homebrew/bin:/usr/bin\n}";
+        let verified = "Seatbelt fetch verified";
+        for (out, level) in [
+            (verified.to_owned(), Level::Ok),
+            (
+                format!("{verified}\n{SKIPPED} npm not on PATH"),
+                Level::Warn,
+            ),
+            (
+                format!("{verified}\nSeatbelt probe failed: npm"),
+                Level::Fail,
+            ),
+            (format!("{SKIPPED} npm not on PATH"), Level::Fail),
+        ] {
+            f.on(move |c| {
+                let a: Vec<_> = c.args.iter().map(String::as_str).collect();
+                match a.as_slice() {
+                    [
+                        "-n",
+                        "-H",
+                        "-u",
+                        "agents",
+                        "--",
+                        "/bin/hgl-ai",
+                        "seatbelt-probe",
+                        "fetch",
+                        "501",
+                        "--step-path",
+                        "/opt/homebrew/bin:/usr/bin",
+                    ] => Output::success(out.clone()),
+                    _ => Output::failure(1, "unexpected"),
+                }
+            });
+            let c = fetch_check(&f, job, Some("owner"), "agents", 501);
+            assert_eq!(c.level, level, "{c:?}");
+        }
+    }
+
+    /// hgl-ai#617: a loaded job with no PATH gets an explicit empty one, never doctor's
+    /// or sudo's; its tools are unverifiable, and a probe claiming them is not Ok.
+    #[test]
+    fn the_fetch_probe_without_a_job_path_is_unverifiable() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::MacOs);
+        let bare = "program = /bin/hgl-ai\narguments = {\n--require-seatbelt\n}";
+        let verified = "Seatbelt fetch verified";
+        let skipped = format!("{verified}\n{SKIPPED} cargo not on PATH\n{SKIPPED} npm not on PATH");
+        for (out, level) in [(skipped, Level::Warn), (verified.to_owned(), Level::Fail)] {
+            f.on(move |c| match c.args.as_slice() {
+                [.., role, _, flag, path]
+                    if role == "fetch" && flag == "--step-path" && path.is_empty() =>
+                {
+                    Output::success(out.clone())
+                }
+                _ => Output::success("Seatbelt fetch verified"),
+            });
+            let c = fetch_check(&f, bare, Some("owner"), "agents", 501);
+            assert_eq!(c.level, level, "{c:?}");
+            if level == Level::Warn {
+                assert!(c.line().contains("unverifiable"), "{c:?}");
+            }
+        }
+    }
+
+    /// hgl-ai#617: doctor waits for the fetch probe's whole deadline, which holds its
+    /// 60 s registry checks, and names the canary that failed or timed out.
+    #[test]
+    fn the_fetch_probe_gets_its_deadline_and_names_a_failed_canary() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::MacOs);
+        let job = "program = /bin/hgl-ai\narguments = {\n--require-seatbelt\n}\n\
+                   environment = {\nPATH => /usr/bin\n}";
+        let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+        let s = seen.clone();
+        f.on(move |c| {
+            s.set(c.timeout);
+            Output::success("Seatbelt fetch verified")
+        });
+        assert_eq!(
+            fetch_check(&f, job, Some("agents"), "agents", 501).level,
+            Level::Ok
+        );
+        let limit = seen.get().unwrap();
+        assert!(
+            limit > FETCH_DEADLINE && limit > Duration::from_secs(2 * 60),
+            "{limit:?}"
+        );
+        // The other roles keep the short limit.
+        profile_check(&f, Service::Builder, job, Some("agents"), "agents", 501);
+        assert_eq!(seen.get(), Some(PROBE));
+        for (stderr, want) in [
+            (
+                "hgl-ai: Seatbelt probe failed: cargo-registry timed out",
+                Some("probe check cargo-registry timed out"),
+            ),
+            (
+                "hgl-ai: Seatbelt probe failed: node-ca-bundle",
+                Some("probe check node-ca-bundle failed"),
+            ),
+            (
+                "hgl-ai: Seatbelt probe failed: cargo: no default toolchain (RUSTUP_HOME /Users/x)",
+                Some("probe check cargo failed"),
+            ),
+            ("hgl-ai: Seatbelt probe failed: \u{1b}[31mX", None),
+            ("hgl-ai: something else", None),
+        ] {
+            f.on(move |_| Output::failure(1, stderr));
+            let c = fetch_check(&f, job, Some("agents"), "agents", 501);
+            assert_eq!(c.level, Level::Fail, "{c:?}");
+            match want {
+                Some(w) => assert!(c.line().contains(w), "{c:?}"),
+                None => assert!(c.line().contains("could not verify"), "{c:?}"),
+            }
+            assert!(!c.line().contains("/Users/x"), "{c:?}");
+        }
+        assert!(failed_canary(&format!("{FAILED} {}", "a".repeat(33))).is_none());
+    }
+
     #[test]
     fn doctor_requires_the_loaded_profile_and_positive_probe_output() {
         let d = tempfile::tempdir().unwrap();
@@ -477,11 +663,15 @@ mod tests {
         f.on(|_| Output::success("Seatbelt fetch verified"));
         assert_eq!(
             fetch_check(&f, job, Some("agents"), "agents", 501).level,
-            Level::Ok
+            Level::Fail,
+            "tools found on no PATH"
         );
         let probed: Vec<_> = f.queries();
         assert!(
-            probed.last().unwrap().ends_with("seatbelt-probe fetch 501"),
+            probed
+                .last()
+                .unwrap()
+                .ends_with("seatbelt-probe fetch 501 --step-path "),
             "{probed:?}"
         );
         assert_eq!(
@@ -852,7 +1042,9 @@ fallback = [{ runtime = "codex", tier = "fast" }]
                                 rest @ ..,
                             ],
                         ) => Output::success(match (*role, rest) {
-                            ("seat" | "fetch", []) => format!("Seatbelt {role} verified"),
+                            ("seat", []) | ("fetch", ["--step-path", "/usr/bin"]) => {
+                                format!("Seatbelt {role} verified")
+                            }
                             ("builder-step", ["--step-path", "/usr/bin"]) => {
                                 format!("Seatbelt {role} verified\nnode canary passed")
                             }

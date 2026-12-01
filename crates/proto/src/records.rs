@@ -13,6 +13,13 @@ impl fmt::Display for TaskKey {
     }
 }
 
+/// Authorship stamped into an implementor's Ready from its `task.json` at send time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadyAuthors {
+    pub task: TaskKey,
+    pub families: Vec<Family>,
+}
+
 /// Review receipt (PROTO-19), carried as JSON in a `receipt` note's body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewReceipt {
@@ -78,7 +85,7 @@ fn receipt_family<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Family, D::E
     family
         .to_ascii_lowercase()
         .parse()
-        .map_err(|_| serde::de::Error::custom("receipt family must be claude, gpt or gemini"))
+        .map_err(|_| serde::de::Error::custom("invalid receipt family"))
 }
 
 /// Desk exit codes (PROTO-18).
@@ -109,6 +116,9 @@ pub struct SeatRecord {
 /// A seat's running turn, as its host advertises it (§9).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeatTurn {
+    /// Last inbox sequence admitted to this turn. Sleep recovery leaves later work queued.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<u64>,
     /// The task whose tree it runs in; absent for the seat's inbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<TaskKey>,
@@ -129,12 +139,23 @@ pub struct BridgeInstance {
 /// `HGL_HOSTS/bridge.<host>.<id>` (§9), or `HGL_HOSTS/<host>` for older bridges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostRecord {
+    #[serde(flatten)]
+    pub policy: crate::NodePolicy,
+    #[serde(default, skip_serializing_if = "crate::Power::awake")]
+    pub power: crate::Power,
     pub host: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge: Option<BridgeInstance>,
     pub seats: Vec<SeatRecord>,
     pub memcap_gb: u64,
     pub work_root_free_gb: u64,
+    /// The bridge's `[limits] min_free_gb`; older heartbeats lack it (hgl-ai#538).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_free_gb: Option<u64>,
+    /// `work_root_free_gb` is a reading: the bridge measured free space (a failed probe writes 0).
+    /// Older heartbeats lack it (hgl-ai#538).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub free_measured: bool,
     pub updated_at: String,
     /// This bridge's client supports role accounts. Older heartbeats lack the field.
     #[serde(default)]
@@ -142,6 +163,12 @@ pub struct HostRecord {
 }
 
 impl HostRecord {
+    /// A durable reservation can coexist briefly with a legacy advertisement.
+    pub fn sleeping_seat(hosts: &[Self], seat: &Seat) -> bool {
+        hosts
+            .iter()
+            .any(|h| !h.power.awake() && h.seats.iter().any(|s| &s.seat == seat))
+    }
     pub fn key(&self) -> String {
         self.bridge.as_ref().map_or_else(
             || self.host.clone(),

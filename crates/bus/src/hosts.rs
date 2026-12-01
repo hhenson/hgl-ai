@@ -3,6 +3,11 @@ use super::*;
 impl Bus {
     /// Write this bridge's heartbeat; it expires [`HOSTS_TTL`] after the last write.
     pub async fn host_put(&self, rec: &HostRecord) -> Result<()> {
+        if rec.policy.main_node && (rec.policy.can_sleep || !rec.power.awake()) {
+            return Err(BusError::Nats(
+                "main node cannot declare sleep capability or park work".into(),
+            ));
+        }
         let store = self.store(&self.hosts, KV_HOSTS).await?;
         put_json(store, &rec.key(), rec).await
     }
@@ -48,6 +53,29 @@ impl Bus {
         let store = self.store(&self.hosts, KV_HOSTS).await?;
         let mut hosts: Vec<HostRecord> =
             list_json_where(self, store, |k| !build::is_builder_key(k)).await?;
+        let now = chrono::Utc::now().timestamp();
+        for entry in Box::pin(self.power_entries()).await? {
+            if entry.presence.released {
+                continue;
+            }
+            if let power::ServiceRecord::Bridge(h) = entry.advertised(now) {
+                hosts.push(h);
+            }
+        }
+        for node in Box::pin(self.main_nodes()).await? {
+            if node.last_seen().is_none() {
+                continue;
+            }
+            let monitor = node.record();
+            if hosts.iter().any(|h| h.host == node.host) {
+                for h in hosts.iter_mut().filter(|h| h.host == node.host) {
+                    h.policy.main_node = true;
+                    h.policy.portable |= monitor.policy.portable;
+                }
+            } else {
+                hosts.push(monitor);
+            }
+        }
         hosts.sort_by(|a, b| a.host.cmp(&b.host));
         Ok(hosts)
     }
@@ -59,6 +87,11 @@ impl Bus {
             .hosts()
             .await?
             .into_iter()
+            .filter(|h| {
+                h.power
+                    .grace_until()
+                    .is_none_or(|end| chrono::Utc::now().timestamp() < end)
+            })
             .find(|h| h.seats.iter().any(|s| &s.seat == seat))
             .map(|h| h.host))
     }
@@ -126,6 +159,36 @@ impl Bus {
             .purge(key)
             .await
             .map_err(|e| nats(&format!("deleting tree {key}"), e))
+    }
+
+    /// Deregister `rec`'s tree only while the record held under its key is that tree's (the
+    /// same `created_at` and `seq`): a tree made anew at the key since keeps its record
+    /// (hgl-ai#538). A compare-and-delete, retried when a merge of the same tree raced it.
+    /// Deleting a missing key succeeds.
+    pub async fn tree_del_of(&self, rec: &TreeRecord) -> Result<()> {
+        let key = rec.key();
+        check_kv_key(&key)?;
+        let store = self.store(&self.trees, KV_TREES).await?;
+        for attempt in 0..APPEND_ATTEMPTS {
+            let Some(entry) = live_entry(store, &key).await? else {
+                return Ok(());
+            };
+            let held = serde_json::from_slice::<TreeRecord>(&entry.value).ok();
+            if held.is_none_or(|h| (&h.created_at, h.seq) != (&rec.created_at, rec.seq)) {
+                return Ok(());
+            }
+            match store
+                .purge_expect_revision(&key, Some(entry.revision))
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == kv::UpdateErrorKind::WrongLastRevision => {
+                    tokio::time::sleep(backoff(attempt)).await
+                }
+                Err(e) => return Err(nats(&format!("deleting tree {key}"), e)),
+            }
+        }
+        Err(BusError::Conflict { key, expected: 0 })
     }
 
     /// Every registered tree, ordered by key.

@@ -936,6 +936,9 @@ fn independent(
     seat: &Seat,
     authors: &[Family],
 ) -> bool {
+    if HostRecord::sleeping_seat(hosts, seat) {
+        return false;
+    }
     let mut records = hosts
         .iter()
         .flat_map(|host| &host.seats)
@@ -1136,9 +1139,9 @@ pub(crate) async fn round_with<G: Gh>(
     infos: &[PrInfo],
     judgement: &impl Judgement,
 ) -> Result<()> {
-    if settings.coord_seat == settings.controller || settings.coord_seat.is_reserved() {
-        return Ok(());
-    }
+    // Without a separate coordinator seat (manual routing: the controller's own seat or a
+    // reserved address) the round only records authorship; it routes nothing.
+    let manual = settings.coord_seat == settings.controller || settings.coord_seat.is_reserved();
     let lease = match LandLock::acquire_named(
         bus,
         LOCK,
@@ -1151,7 +1154,22 @@ pub(crate) async fn round_with<G: Gh>(
         Err(Error::Locked(_)) => return Ok(()),
         Err(e) => return Err(e),
     };
-    let result = run(gh, settings, bus, infos, &lease, judgement).await;
+    let result = async {
+        lease.confirm("recording PR authorship").await?;
+        let trees = bus.trees().await?;
+        crate::authors::record_round(bus, infos, &trees).await?;
+        record_controller_readys(bus, settings).await?;
+        if manual {
+            Ok(())
+        } else {
+            run(gh, settings, bus, infos, &lease, judgement).await
+        }
+    }
+    .await;
+    if manual {
+        lease.release().await;
+        return result;
+    }
     let result = if result.as_ref().is_err_and(stop_round) {
         result
     } else {
@@ -1162,6 +1180,24 @@ pub(crate) async fn round_with<G: Gh>(
     };
     lease.release().await;
     result
+}
+
+async fn record_controller_readys(bus: &Bus, settings: &Settings) -> Result<()> {
+    let mut from = 1;
+    loop {
+        let (notes, last) = bus
+            .read_page(std::slice::from_ref(&settings.controller), from, 256)
+            .await?;
+        for item in notes {
+            if item.note.kind == Kind::Ready {
+                crate::authors::record_ready(bus, &item.note).await?;
+            }
+        }
+        match last {
+            Some(seq) => from = seq + 1,
+            None => return Ok(()),
+        }
+    }
 }
 
 fn stop_round(error: &Error) -> bool {
@@ -1284,6 +1320,12 @@ async fn run<G: Gh>(
         Some(Facts::load(bus, settings, infos).await?)
     };
     for item in notes {
+        lease.confirm("recording Ready authorship").await?;
+        crate::authors::record_ready(bus, &item.note).await?;
+        #[cfg(test)]
+        if bus.state_get("test.fault.ready-authors").await?.is_some() {
+            return Err(invalid("stopped after recording Ready authorship"));
+        }
         let action = if !item.note.sender.is_reserved()
             && let Err(error) = state::check_receipt_format(&settings.owner, &item.note)
         {
@@ -1609,7 +1651,7 @@ async fn execute_merge_review(
                 let forwarded = forward_ready(&settings.controller, item, Some(&handoff));
                 record_handoff(bus, lease, settings, item, &handoff, &forwarded).await?;
                 let line = ready_forward_line(&forwarded, Some(&handoff));
-                return deliver(bus, lease, item.seq, line, forwarded).await;
+                return deliver(bus, lease, item, line, forwarded).await;
             }
             MergeReady::Superseded => {
                 events::record(bus, lease, settings, item, repo, *pr, "ready-merge-only-stale",
@@ -1633,7 +1675,7 @@ async fn execute_merge_review(
         body.push_str(details);
         let mut review = routed_note(to, note, Kind::Review, *pr, body);
         add_bot_threads(gh, settings, &mut review).await?;
-        deliver(bus, lease, item.seq, pending.line.clone(), review).await
+        deliver(bus, lease, item, pending.line.clone(), review).await
     }.await;
     if let Some(landing) = landing {
         landing.release().await;
@@ -1702,19 +1744,19 @@ async fn execute<G: Gh>(
             {
                 let note = forward(fallback, item);
                 record_note(bus, lease, s, item, *pr, &note, "receipt-forward").await?;
-                return deliver(bus, lease, item.seq, None, note).await;
+                return deliver(bus, lease, item, None, note).await;
             }
             let trees = bus.trees().await?;
             let issue = state::pr_task(&trees, repo, branch, *pr);
             let Some(owner) = state::current_implementor(&trees, repo, issue) else {
                 let note = forward(fallback, item);
                 record_note(bus, lease, s, item, *pr, &note, "receipt-forward").await?;
-                return deliver(bus, lease, item.seq, None, note).await;
+                return deliver(bus, lease, item, None, note).await;
             };
             let Some(receipt) = state::routed_receipt(&s.owner, n) else {
                 let note = forward(fallback, item);
                 record_note(bus, lease, s, item, *pr, &note, "receipt-forward").await?;
-                return deliver(bus, lease, item.seq, None, note).await;
+                return deliver(bus, lease, item, None, note).await;
             };
             let findings = format!(
                 "Review findings from {} ({} {}).\n\n{}\n\nLimitations: {}",
@@ -1803,7 +1845,7 @@ async fn execute<G: Gh>(
             }
             let note = forward_ready(&s.controller, item, None);
             record_note(bus, lease, s, item, *pr, &note, "superseded-forward").await?;
-            return deliver(bus, lease, item.seq, pending.delivered_line(&note), note).await;
+            return deliver(bus, lease, item, pending.delivered_line(&note), note).await;
         }
         Action::Candidate { pr } => {
             events::record(
@@ -1843,7 +1885,7 @@ async fn execute<G: Gh>(
     } else {
         record_note(bus, lease, s, item, pr, &note, rule).await?;
     }
-    deliver(bus, lease, item.seq, line, note).await
+    deliver(bus, lease, item, line, note).await
 }
 
 async fn record_handoff(
@@ -1986,12 +2028,13 @@ fn forward_ready(to: &Seat, item: &StreamNote, handoff: Option<&ReadyHandoff>) -
 async fn deliver(
     bus: &Bus,
     lease: &LandLock,
-    seq: u64,
+    item: &StreamNote,
     line: Option<String>,
     note: Note,
 ) -> Result<(Option<String>, Option<StreamNote>)> {
     lease.confirm("routing").await?;
-    let sent = bus.send_with_id(&note, &routed_id(seq)).await?;
+    let seq = item.seq;
+    let sent = bus.send_routed(item, &note, &routed_id(seq)).await?;
     if !sent.duplicate
         && let Some((repo, head)) = ready_identity(&note)
     {
@@ -2302,12 +2345,7 @@ mod tests {
                 Some("secret-owner/alpha"),
                 "owner does not match",
             ),
-            (
-                "alpha",
-                "secret-family\n",
-                None,
-                "family must be claude, gpt or gemini",
-            ),
+            ("alpha", "secret-family\n", None, "invalid receipt family"),
         ] {
             let mut note = make(repo, family, envelope);
             let original = note.clone();
@@ -2367,6 +2405,8 @@ mod tests {
             })
             .collect();
         let hosts = vec![HostRecord {
+            policy: Default::default(),
+            power: Default::default(),
             host: "test".into(),
             seats: [("r1", Family::Claude), ("r2", Family::Gemini)]
                 .into_iter()
@@ -2382,6 +2422,8 @@ mod tests {
                 .collect(),
             memcap_gb: 64,
             work_root_free_gb: 200,
+            min_free_gb: None,
+            free_measured: false,
             bridge: None,
             accounts_capable: false,
             updated_at: utc_now_stamp(),
@@ -2492,6 +2534,33 @@ mod tests {
         assert!(forwarded.body.contains("HGL_NOTES sequence 42"));
         assert_eq!(forwarded.sender, item.note.sender);
         assert_eq!(forwarded.head, item.note.head);
+    }
+
+    #[test]
+    fn sleeping_reviewers_are_excluded() {
+        let head = "b".repeat(40);
+        let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
+        let mut f = facts(
+            &mut s,
+            &mut infos,
+            &[(7, &head, "codex/q980-fix")],
+            &[(980, "codex/q980-fix")],
+        );
+        let r = Seat::new("r1").unwrap();
+        assert!(f.eligible(&f.pulls[0], &r, &[Family::Gpt]));
+        for p in [
+            hgl_ai_proto::Power::Sleeping {
+                since: 1,
+                grace_until: 3,
+            },
+            hgl_ai_proto::Power::PresumedAsleep {
+                since: 1,
+                grace_until: 3,
+            },
+        ] {
+            f.hosts[0].power = p;
+            assert!(!f.eligible(&f.pulls[0], &r, &[Family::Gpt]));
+        }
     }
 
     #[tokio::test]

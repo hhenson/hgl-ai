@@ -161,21 +161,43 @@ impl Local {
         let layout =
             hgl_ai_seatbelt::fetch_layout(&home).map_err(|e| format!("the fetch cache: {e}"))?;
         let src = PathBuf::from(&ws.src);
-        let paths = super::fetch::Paths {
-            src: src.clone(),
-            layout: layout.clone(),
-            rustup_home: super::fetch::rustup_home(&home),
-        };
         let tools = super::fetch::Tools {
             cargo: find_on_path("cargo"),
             npm: find_on_path("npm"),
+        };
+        // Resolved once, outside the profile, from a directory with no toolchain file
+        // (hgl-ai#611), where a Cargo fetch is planned; a rustup proxy without a default
+        // stops here, named. Every fetch launch grants this one rustup home and its
+        // children name it (hgl-ai#617).
+        let cargo_fetch = std::fs::symlink_metadata(src.join("Cargo.lock")).is_ok();
+        let rustup_home = hgl_ai_seatbelt::fetch_env::rustup_home(&home);
+        let rust = match tools.cargo.as_ref().filter(|_| cargo_fetch) {
+            Some(cargo) => hgl_ai_seatbelt::fetch_env::resolve_rust(
+                &home,
+                rustup_home,
+                cargo,
+                &std::env::var_os("PATH").unwrap_or_default(),
+                &layout.root,
+                hgl_ai_seatbelt::fetch_env::RESOLVE_LIMIT,
+            )
+            .map_err(|e| format!("cargo: {e}"))?,
+            None => hgl_ai_seatbelt::fetch_env::Rust {
+                rustup_home,
+                toolchain: None,
+            },
+        };
+        let paths = super::fetch::Paths {
+            src: src.clone(),
+            layout: layout.clone(),
+            rust,
         };
         let fetches = super::fetch::plan(&paths, &tools)?;
         // A fresh fetch profile for every child, scoped to its run directory; its
         // scratch is kept and goes with the run directory (A3).
         let mut runner = |cmd: &Command, log: &Path, run: &Path| {
-            let launched = hgl_ai_seatbelt::fetch_launch(&home, &src, &layout, run)
-                .and_then(|launch| wrap(&launch, cmd).map(|w| (launch, w)));
+            let rustup_home = paths.rust.rustup_home.as_deref();
+            let launched = hgl_ai_seatbelt::fetch_launch(&home, &src, &layout, run, rustup_home)
+                .and_then(|launch| launch.wrap(cmd).map(|w| (launch, w)));
             match launched {
                 Ok((launch, wrapped)) => {
                     let r = run_capped_piped(&wrapped, fetch_cap(), log, cancel);
@@ -208,16 +230,6 @@ fn step_cargo_home(cache: &Path, cargo: Option<&CargoPaths>) -> PathBuf {
         Some(CargoPaths::Task { home, .. }) => home.clone(),
         _ => cache.join("cargo"),
     }
-}
-
-/// `cmd` (program, arguments, working directory) under `launch`'s profile.
-fn wrap(launch: &hgl_ai_seatbelt::Launch, cmd: &Command) -> std::io::Result<Command> {
-    let mut wrapped = launch.command(cmd.get_program())?;
-    wrapped.args(cmd.get_args());
-    if let Some(dir) = cmd.get_current_dir() {
-        wrapped.current_dir(dir);
-    }
-    Ok(wrapped)
 }
 
 /// A fetch's memory and time.

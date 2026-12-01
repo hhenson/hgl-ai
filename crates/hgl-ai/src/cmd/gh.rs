@@ -76,6 +76,7 @@ enum Cmd {
     /// Fixed recovery operation of the installed helper.
     #[command(hide = true)]
     ReleaseStaleLocal {
+        repo: String,
         #[arg(long)]
         dry_run: bool,
     },
@@ -105,7 +106,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ReleaseCmd,
     },
-    /// Plan a version bump using a repository's imported release.toml.
+    /// Run an owner-authorised release from the imported release.toml, or preview it.
     Bump(bump::Args),
     /// The Homebrew tap.
     Tap {
@@ -527,7 +528,9 @@ pub(crate) fn gate_builds(
 pub(crate) fn lift(e: hgl_ai_gh::Error) -> anyhow::Error {
     match e {
         hgl_ai_gh::Error::Bus(b) => b.into(),
-        hgl_ai_gh::Error::Locked(m) | hgl_ai_gh::Error::LeaseLost(m) => NotReady(m).into(),
+        hgl_ai_gh::Error::Locked(m)
+        | hgl_ai_gh::Error::LeaseLost(m)
+        | hgl_ai_gh::Error::LandingStopped(m) => NotReady(m).into(),
         e @ hgl_ai_gh::Error::Held { .. } => NotReady(e.to_string()).into(),
         other => other.into(),
     }
@@ -564,6 +567,15 @@ fn coordinator_train_repos(settings: &Settings) -> impl Iterator<Item = &str> {
         .filter(|repo| settings.train_allowed(repo) && settings.coordinator_lands(repo))
 }
 
+fn coordinator_train_settings(
+    cfg: &hgl_ai_config::Config,
+    s: &Settings,
+) -> anyhow::Result<Settings> {
+    let mut settings = s.clone();
+    settings.landing_host_id = Some(crossing::landing_host_id(cfg)?);
+    Ok(settings)
+}
+
 async fn coordinator_train_round(
     ctx: &Ctx,
     cfg: &hgl_ai_config::Config,
@@ -578,16 +590,13 @@ async fn coordinator_train_round(
             return;
         }
     };
-    let mut settings = s.clone();
-    if !cfg.github.landing_via_sudo {
-        match crossing::landing_host_id(cfg) {
-            Ok(id) => settings.landing_host_id = Some(id),
-            Err(_) => {
-                tracing::warn!("train landing identity unavailable");
-                return;
-            }
+    let settings = match coordinator_train_settings(cfg, s) {
+        Ok(settings) => settings,
+        Err(_) => {
+            tracing::warn!("train landing identity unavailable");
+            return;
         }
-    }
+    };
     for repo in coordinator_train_repos(&settings) {
         let url = cfg.github.clone_url_for(repo);
         match hgl_ai_gh::train::step_coordinator(gh, &settings, bus, repo, &url, Some(&builds))
@@ -659,6 +668,7 @@ async fn run_coordinator(
     once: bool,
     interval: Option<Duration>,
 ) -> anyhow::Result<i32> {
+    use hgl_ai_gh::disk_watch;
     use hgl_ai_gh::tasks::inbox_watch;
 
     let cfg = ctx.load_config()?;
@@ -666,7 +676,18 @@ async fn run_coordinator(
     let controller = cfg.controller()?;
     let sender = Seat::new(cfg.github.coord_seat.clone())?;
     let threshold = cfg.controller_inbox_overdue();
+    let disk_limits = disk_watch::Limits {
+        default_min: cfg.limits.min_free_gb,
+        every: cfg.disk_alert_every(),
+    };
+    let power = Settings::from_config(&cfg)?;
     if once {
+        if let Err(e) = disk_watch::check(&bus, &sender, &disk_limits).await {
+            tracing::warn!("disk watch: {e}");
+        }
+        hgl_ai_gh::power::reconcile(&bus, &power, chrono::Utc::now().timestamp())
+            .await
+            .map_err(lift)?;
         let checked = inbox_watch::check(&bus, &controller, &sender, threshold).await;
         let args = Args {
             cmd: Box::new(Cmd::Coord { cmd: mode }),
@@ -689,9 +710,15 @@ async fn run_coordinator(
             tokio::time::sleep(retry).await;
         }
     };
+    let policy = cfg.node_policy();
+    let hub = policy
+        .main_node
+        .then_some((cfg.host.as_str(), policy.portable));
     tokio::select! {
         r = github => r,
+        () = hgl_ai_gh::power::run(&bus, &power, hub) => Ok(EXIT_OK),
         () = inbox_watch::run(&bus, &controller, &sender, threshold) => Ok(EXIT_OK),
+        () = disk_watch::run(&bus, &sender, &disk_limits) => Ok(EXIT_OK),
     }
 }
 
@@ -776,8 +803,8 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     if let Cmd::ReleaseStaleLand { repo, dry_run } = args.cmd.as_ref() {
         return crossing::release_stale(ctx, &cfg, repo, *dry_run).await;
     }
-    if let Cmd::ReleaseStaleLocal { dry_run } = args.cmd.as_ref() {
-        return crossing::release_local(ctx, &cfg, "hgl-ai", *dry_run).await;
+    if let Cmd::ReleaseStaleLocal { repo, dry_run } = args.cmd.as_ref() {
+        return crossing::release_delegated(ctx, &cfg, repo, *dry_run).await;
     }
     let gh = match args.cmd.as_ref() {
         // Bot requests use the owner's gh login, including when polling the queue.
@@ -1056,9 +1083,7 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         )
                         .await
                     } else {
-                        if !cfg.github.landing_via_sudo {
-                            s.landing_host_id = Some(crossing::landing_host_id(&cfg)?);
-                        }
+                        s.landing_host_id = Some(crossing::landing_host_id(&cfg)?);
                         let builds = gate_builds(&cfg)?;
                         hgl_ai_gh::train::step(&gh, &s, &bus, &repo, &url, false, Some(&builds))
                             .await
@@ -1098,6 +1123,8 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         hgl_ai_gh::train::drop_car(&ReadOnly(gh), &s, &bus, &repo, pr, &url, true)
                             .await
                     } else {
+                        let mut s = s;
+                        s.landing_host_id = Some(crossing::landing_host_id(&cfg)?);
                         hgl_ai_gh::train::drop_car(&gh, &s, &bus, &repo, pr, &url, false).await
                     }
                     .map_err(train_error)?;
@@ -1347,6 +1374,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn coordinator_train_holder_identifies_client_with_delegated_landing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = hgl_ai_config::Config::new("test");
+        cfg.paths.data_dir = dir.path().to_string_lossy().into_owned();
+        for delegated in [false, true] {
+            cfg.github.landing_via_sudo = delegated;
+            let settings = Settings::from_config(&cfg).unwrap();
+            let settings = coordinator_train_settings(&cfg, &settings).unwrap();
+            let id = crossing::landing_host_id(&cfg).unwrap();
+            assert_eq!(settings.landing_host_id.as_deref(), Some(id.as_str()));
+            assert!(hgl_ai_gh::lock::holder(&settings, "train").ends_with(&format!(") id {id}")));
+        }
+    }
+
+    #[test]
     fn coordinator_train_requires_both_repository_opt_ins() {
         let mut default_cfg = hgl_ai_config::Config::new("test");
         default_cfg.github.repos.push("hgl-ai".into());
@@ -1475,6 +1517,15 @@ mod tests {
                 }
             ));
         }
+        let parsed = Root::try_parse_from(["test", "train", "alpha", "--dry-run"]).unwrap();
+        assert!(matches!(
+            *parsed.args.cmd,
+            Cmd::Train {
+                dry_run: true,
+                cmd: None,
+                ..
+            }
+        ));
         assert!(Root::try_parse_from(["test", "train", "status", "alpha", "--dry-run"]).is_ok());
     }
 

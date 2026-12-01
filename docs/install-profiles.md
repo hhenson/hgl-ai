@@ -84,7 +84,9 @@ The server user's step of `server install`:
 `server uninstall` removes them, keeping the server user's home and JetStream store
 unless `--purge`, which also removes the user. On macOS `stop` unloads each daemon
 (`launchctl bootout`); `status` then reports it `installed, not loaded`, and `start`
-loads it (`bootstrap`) before `kickstart`.
+loads it (`bootstrap`) before `kickstart`. `uninstall` boots out only loaded
+daemons and removes every installed plist; if a daemon stays loaded, it reports it,
+purges nothing, and can be run again.
 
 For the coordinator token and its permissions, see the [credential table](install.md#credentials).
 
@@ -111,15 +113,17 @@ the Ready head, timestamp and failure reason. The coordinator retries on later r
    upgrading an existing landing helper.
    Install its trusted fleet
    configuration at `/etc/hgl-ai/landing.toml`, root-owned and readable by
-   the lander. Use the same repository, gate, tier and review settings as the
-   controller. Set `[github] token_file` to a **fleet bot** token for ordinary
-   GitHub calls. Create an empty root-owned `/etc/hgl-ai/gh-empty` for the
-   privileged GitHub CLI's configuration.
+   the lander. Keep its parent directory writable only by root. In
+   `[github] repos`, list the repositories this helper may land. Match their
+   gate, tier and review settings to the controller. Set `[github] token_file`
+   to a **fleet bot** token for ordinary GitHub calls. Create an empty root-owned
+   `/etc/hgl-ai/gh-empty` for the privileged GitHub CLI's configuration.
 3. In the owner's GitHub developer settings, create a fine-grained PAT with
-   **Only select repositories → hgl-ai**, **Contents: read and write** and
-   **Pull requests: read and write**. Provision it with the secret manager
-   directly into the lander's private home, owned by the lander, mode 0600.
-   Set `[github] merge_token_file` in the lander's config to the canonical
+   **Only select repositories**, select the repositories the lander may land,
+   and grant **Contents: read and write** and **Pull requests: read and write**.
+   Provision it with the secret manager directly into the lander's private
+   home, owned by the lander, mode 0600. Set `[github] merge_token_file` in the
+   lander's config to the canonical
    absolute path. Every directory from the filesystem root must be owned by
    root or the lander, with group and other write disabled. The reader opens
    each component without following symlinks.
@@ -135,12 +139,13 @@ controller-login ALL=(hgl-lander) NOPASSWD: NOSETENV: HGL_LAND
 ```
 
 `gh land` and `gh merge-if-clean` invoke the helper with the repository, PR
-number, head and current main SHA. It accepts only `hgl-ai`, resets the
-environment and working directory, acquires the normal landing lock and runs
-the gate with its own config. Delegated requests use the registered task and
-require automatic gate checks. For a landing train, enable
-`[github.gate.hgl-ai] train = true` in both configurations and give the lander
-access to the train state. The helper rechecks the queued front under the lock.
+number, head and current main SHA. The helper resets the environment and working
+directory and authorizes the target against `[github] repos` in the root-owned
+landing config. It checks the registered task and applies the repository's gate
+under its landing lock. For each train repository, set
+`[github.gate.<repo>] train = true` in both configurations, give the lander
+access to the train state, and run one train timer for that repository.
+The helper rechecks the queued front under the lock.
 Automatic landings exclude PRs labelled `risk-high`, `hold`, or
 `needs-native-check` by default. Configure `auto_land_block_labels` in the
 repository's gate table in both the coordinator and lander. `risk-high` on the
@@ -164,22 +169,27 @@ The delegated operation has an 18-minute ceiling (or a shorter positive
 client allows another 20 seconds for startup and cleanup, then sends TERM to
 sudo and allows ten seconds before KILL.
 
-After a hard kill, run `hgl-ai gh release-stale-land hgl-ai --dry-run` from
-the landing client. Omit `--dry-run` to release. A delegated client invokes the
-updated installed helper so the lander checks its own lease. Recovery
-requires the recorded host identity, a missing local PID, and the lease's
-observed revision. Older leases without an installation identity expire normally.
+After a hard kill, run `hgl-ai gh release-stale-land <repo> --dry-run` from
+the landing client. Omit `--dry-run` to release. A train lease is checked on the client installation; a delegated landing lease
+is checked by the updated installed helper. Recovery requires the recorded
+host identity, a missing local PID, and the lease's observed revision. Older
+leases without an installation identity expire normally. Run `hgl-ai init`
+on the hub after upgrading to apply the five-minute lease expiry.
 
-Before applying the ruleset, merge a `CODEOWNERS` file on the PR base branch
-with a catch-all `* @<owner>` entry naming the single owner.
+For each repository, merge an agent-authored PR adding `.github/CODEOWNERS`
+on `main` with a catch-all `* @<owner>` entry. Add the repository to the
+lander PAT and `[github] repos` in the landing config. Set its gate and turn
+on its train as above. The owner can run the script below to install
+`gated_main`. Pass the owner, repository and a JSON array of required status
+checks. Omit the array for a repository with no required status checks.
 
-After deploying the landing binary, the owner applies the following JSON with
-`POST /repos/{owner}/hgl-ai/rulesets`. Verify that all three GitHub Actions
-checks are required on `main` before retiring `merge_by_admin`. Keep
-`protect_main` active for deletion and force-push protection.
-Keep strict up-to-date checks disabled (HPH, 2026-11-29, "Turn strict off").
+```sh
+set -eu
+owner=${1:?owner login required}
+repo=${2:?repository name required}
+checks=${3:-'[]'}
 
-```json
+jq -n --argjson checks "$checks" '
 {
   "name": "gated_main",
   "target": "branch",
@@ -192,18 +202,25 @@ Keep strict up-to-date checks disabled (HPH, 2026-11-29, "Turn strict off").
       "require_code_owner_review": true, "require_last_push_approval": true,
       "require_extra_approval_for_unattributed_changes": true,
       "required_review_thread_resolution": false, "allowed_merge_methods": ["merge"]
-    }},
+    }}
+  ] + (if ($checks | length) == 0 then [] else [
     {"type": "required_status_checks", "parameters": {
       "strict_required_status_checks_policy": false,
-      "required_status_checks": [
-        {"context": "lint", "integration_id": 15368},
-        {"context": "test (ubuntu-latest)", "integration_id": 15368},
-        {"context": "web", "integration_id": 15368}
-      ]
+      "required_status_checks": $checks
     }}
-  ]
+  ] end)
 }
+' | gh api --method POST "repos/$owner/$repo/rulesets" --input -
 ```
+
+For `hgl-ai`, pass the `lint`, `test (ubuntu-latest)` and `web` contexts with
+`"integration_id": 15368` on each. The specification repositories
+(`hgl_spec`, `hgl_core`, `hgl_std`) require a review receipt, with no named
+checks or local build verdicts. The gate still judges hosted checks that run.
+`hgraph` gates on hosted checks while its builders are being
+provisioned (#636). See the [gate tables](design.md#3-configuration) for the
+other repositories. Keep `protect_main` active for deletion and force-push
+protection and strict up-to-date checks disabled.
 
 The owner is the single code owner. Only the owner's approval satisfies the
 code-owner requirement; the lander supplies that approval at the exact head.
@@ -216,6 +233,8 @@ satisfies it. GitHub requires approval from someone other than the last pusher.
 Verify that a new bot push requires fresh approval, including when the old head
 received its approval after the push. On the first merged PR, verify the
 approval's `commit_id`, the PR's `merged_by.login` and the merge commit.
+Verify the required status checks in the ruleset and retire `merge_by_admin`
+after a test PR lands through the helper.
 
 During the intake cutover, deploy and verify the coordinator's triage delivery
 before disabling the interim `hgl-intakewatch` timer.
@@ -449,20 +468,42 @@ fetches dependencies, with network, into the builder account's fetch cache,
 `runs/` holds one directory per fetcher run. `control/` holds npm's empty global
 configuration. The root, `runs/` and `control/` belong to the builder; a fetch
 cannot write them. The invariants note on hgl-ai#555 states the boundary.
+`hgl-ai build log ID fetch-npm-0.log` reads a fetch log by the name its error
+gives.
 
 Every fetcher (`cargo fetch`, `npm ci`, and the `mkdir` that makes the
 directories steps link to) runs under the Seatbelt fetch profile. That profile
 composes its own base, not `common.sb`. It can write only `cargo/`, `npm/` and
 its own fresh `runs/<random>/`, which also holds its temporary directories. It
 reads the checkout, but not its `.git`, the toolchain and system code, the
-Homebrew program trees and CA bundle files (no OpenSSL configuration), and a short list of `/private/etc`
-files. It connects only to port 443 and DNS, with loopback denied. It reads no
+Homebrew program trees and CA bundle, and a short list of `/private/etc`
+files; nothing else of `/opt/homebrew/etc`. It connects only to port 443 and
+DNS, with loopback denied. It reads no
 home, credential, keychain, account preferences, `/opt/homebrew/var`, step
 cache or other run directory. The builder writes a run directory only before
 its child starts: an empty `home/` and, for npm, a copy of the checkout. After
 that it only reads the fetch-writable trees, through no-follow directory
 handles, to verify. It removes each run directory the same way when its child
-has exited. It never writes `cargo/` or `npm/`. Steps read `cargo/` and `npm/`
+has exited.
+
+Every fetcher gets one environment, built by `fetch_env` for the fetch and its
+probe alike (hgl-ai#611): `env -i`, `PATH`, the locale, the developer
+directory, `OPENSSL_CONF=/dev/null` (Homebrew's OpenSSL configuration is a
+versioned path the profile denies, and node exits when it cannot read it), and
+`SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS`, Homebrew's CA bundle where present,
+else
+`/private/etc/ssl/cert.pem`. Cargo also gets `CARGO_HOME`, the canonical rustup
+home resolved once at planning, which every fetch launch grants as that path
+and names as `RUSTUP_HOME`, and, where `cargo` is a rustup proxy (it runs the
+same executable as `rustup`, through links or Homebrew's wrapper scripts; a
+standalone Cargo beside `rustup` is not one), `RUSTUP_TOOLCHAIN`: the default toolchain the
+builder resolves with `rustup show active-toolchain`, outside the profile, from
+the fetch cache's root. Inside the profile the proxy cannot read a fallback
+settings file under `/opt/homebrew/etc` (Homebrew's wrapper names one), so it
+would find no default. A proxy with no rustup home or no default stops the
+build at planning, naming it.
+
+The builder never writes `cargo/` or `npm/`. Steps read `cargo/` and `npm/`
 read-only. The steps' own Cargo home, `~/.cache/hgl-ai/seatbelt-builder/cargo`,
 keeps their extracted sources. Its `registry/cache`, `registry/index`,
 `git/db` and `git/checkouts` link into the fetch cache, and the builder
@@ -473,9 +514,24 @@ composition: a home canary unreadable, a positive marker written in its run
 directory, the checkout read-only and its `.git` unreadable, `cargo/` writable,
 the root, `runs/`, another run directory and the npm configuration not
 writable, account preferences and `/opt/homebrew/var` unreadable,
-`localhost:443` refused, and a hard link of a toolchain file not writable.
-`doctor` repeats the check as `Seatbelt fetch`, with a permitted connection on
-443 as well. The builder-step check, composed with the steps' grants, adds that
+`localhost:443` refused, a hard link of a toolchain file not writable, and
+`/opt/homebrew/etc`'s OpenSSL configurations and rustup settings unreadable.
+It then runs the real fetchers, with the fetch's environment, in a run
+directory of their own: `cat` of the CA bundle; the rustup resolution,
+`cargo --version`, `rustc --version` and `cargo fetch --offline` on a
+one-package fixture; `node` using crypto and holding the CA bundle (its
+extra certificates where node lists them, else the bundle parsed; never
+skipped), `npm --version` and
+`npm ci --offline` on a one-package fixture. `node --version` alone loads no
+OpenSSL configuration. A failing canary stops the builder, named; a tool not on
+its PATH is skipped with a warning. `doctor` repeats the check as
+`Seatbelt fetch`, on the loaded job's PATH, with a permitted connection on 443,
+`cargo search` and `npm ping` as well; a skipped tool is a warning. If the job
+shows no PATH, doctor passes an empty one and the tools are unverifiable (a
+warning). The whole probe has one deadline (180 s), each canary its own limit
+within it (60 s for a registry request); doctor waits for it, and a failure or
+timeout names the canary. The
+builder-step check, composed with the steps' grants, adds that
 a step reads `cargo/` but cannot read `runs/`.
 
 Inside the profile, configuration and project code are still kept out. Each
@@ -597,6 +653,69 @@ coordinator, console and Slack service accounts. It also checks admin group
 membership and access to the installing owner's home. To probe both accounts from the
 owner's shell, run `sudo -v` first. Service output goes to
 `/Library/Logs/hgl-ai/{bridge,builder}.log`.
+
+### Attended single-user Mac
+
+Use separate service accounts on shared or unattended hosts. The optional
+single-user client shares the console user's UID and kernel. It relies on
+Seatbelt around every seat and builder step. Builder steps can reach services
+on loopback. A Mac running the hub or a controller must stay awake.
+
+**Rollout.** This installer prepares private state. Activation requires both
+installed launchers to support the selected roles' single-user profile check.
+The required profile is the owner's 172-pass revision `bcfd2cbf`, including
+its final process-info rules. Recheck it in the owner's login after a macOS
+update. The launcher integration and live install are tracked on
+[#412](https://github.com/hhenson/hgl-ai/issues/412).
+
+Use a client configuration with the fleet's repository owner, bare repository
+names, GitHub note authors and seats. Set `single_user.fleet_bot` to the
+expected bot login in `github.note_authors`. Under `[single_user.seat_keys]`,
+map each permitted sender name to its publishing host's **public** user NKey.
+To receive screen answers and digests, set `screen` in that table to the
+screen-role credential's public NKey. The bridge publishes these messages
+on its screen connection. For controller ticks, map `console` to the
+console-role key. For forwarded Ready and Receipt notes, map the original
+sender and the configured coordinator seat to their respective public keys.
+The coordinator verifies the stored source signature before signing the
+forward with the original publisher's key identity.
+
+Install the signing update on the publishers and coordinator first. A key shared by
+several seats authenticates the host for all names mapped to that key. Owner
+notes use the console's protected subject. Single-user clients require a hub
+with separate role accounts. Setting `single_user.sleep_capable`
+to true requires a host without the hub or controller.
+
+From the console login, run
+
+```sh
+hgl-ai --config "$fleet_config" client install --single-user --host "$label" \
+  --hub "$hub" --token-file "$seat_credential"
+```
+
+Supply `--builder-token-file` with a separate builder-role NKey to include the
+builder. The installer creates `~/.hgl-ai-single-user` with mode 0700. Place
+the following files beneath it with mode 0600, then rerun the command.
+
+| File | Used for |
+| --- | --- |
+| `github.token` | A fleet bot token. Install checks the identity with `gh api user` in a clean environment. |
+| `cli-home/.codex/auth.json` | A Codex file login. The installer initializes `cli-home/.codex/config.toml` with file storage. |
+| `cli-home/.kimi-code/config.toml` and `cli-home/.kimi-code/credentials/<key>.json` | A managed Kimi file login. |
+| `claude.oauth` | A Claude setup token for the CLI process. |
+| `gemini.key` | A Gemini API key for agy. All agy bindings, including fallbacks, must use Gemini. |
+
+When the source configuration includes a screen, install also verifies and
+copies its screen-role credential and checks the logins for its bindings.
+Plain `hgl-ai doctor` uses the private installed configuration and seat key
+for its hub boundary check, including when an older default configuration
+exists.
+
+The bot token is required on every client. Vendor credentials are required
+for the configured runtimes. Keep the personal CLI homes and login keychain
+separate. Use `client uninstall --single-user` to remove the login items.
+Adding `--purge` also removes the generated configuration and copied hub
+credentials. The stack's vendor logins and worktrees are retained.
 
 ### Linux seat host and builder
 
