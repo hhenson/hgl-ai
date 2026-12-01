@@ -42,7 +42,16 @@ struct Credential {
 
 fn saved_oauth(home: &Path) -> Option<(Provider, Credential)> {
     let config = auth::read(&home.join("config.toml"))?;
-    let mut config: Config = toml::from_str(std::str::from_utf8(&config).ok()?).ok()?;
+    parse_oauth(&config, |name| {
+        auth::read(&home.join("credentials").join(name))
+    })
+}
+
+fn parse_oauth(
+    config: &[u8],
+    read: impl FnOnce(&str) -> Option<Vec<u8>>,
+) -> Option<(Provider, Credential)> {
+    let mut config: Config = toml::from_str(std::str::from_utf8(config).ok()?).ok()?;
     let provider: Provider = config
         .providers
         .remove("managed:kimi-code")?
@@ -61,15 +70,23 @@ fn saved_oauth(home: &Path) -> Option<(Provider, Credential)> {
     {
         return None;
     }
-    let path = home.join("credentials").join(format!("{key}.json"));
-    let credential: Credential = serde_json::from_slice(&auth::read(&path)?).ok()?;
+    let credential: Credential = serde_json::from_slice(&read(&format!("{key}.json"))?).ok()?;
     Some((provider, credential))
 }
 
+/// Validate a private Kimi file login using the caller's directory-relative reader.
+pub fn kimi_file_login(config: &[u8], read: impl FnOnce(&str) -> Option<Vec<u8>>) -> bool {
+    parse_oauth(config, read).is_some_and(|(_, c)| c.signed_in())
+}
+
+impl Credential {
+    fn signed_in(&self) -> bool {
+        !self.access_token.trim().is_empty() || !self.refresh_token.trim().is_empty()
+    }
+}
+
 pub(crate) fn signed_in(home: &Path) -> bool {
-    saved_oauth(home).is_some_and(|(_, c)| {
-        !c.access_token.trim().is_empty() || !c.refresh_token.trim().is_empty()
-    })
+    saved_oauth(home).is_some_and(|(_, c)| c.signed_in())
 }
 
 fn usage_base(provider: &Provider) -> Result<&'static str, String> {
