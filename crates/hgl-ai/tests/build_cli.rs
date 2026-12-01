@@ -544,6 +544,25 @@ fn builder_runs_a_remote_build_through_the_hub() {
         "{}",
         text(&o)
     );
+    assert!(!hub.run(&["build", "cancel", &id]).status.success());
+    // A queued hub job can be cancelled before any worker receives it.
+    let queued_id = "20261127-150000-aabbcc";
+    let mut queued = s.clone();
+    queued["id"] = queued_id.into();
+    queued["status"] = "queued".into();
+    runtime
+        .block_on(bus.build_put(
+            &hgl_ai_proto::build::run_key(queued_id),
+            &serde_json::to_vec(&queued).unwrap(),
+        ))
+        .unwrap();
+    for command in ["cancel", "status"] {
+        let output = hub.run(&["--json", "build", command, queued_id]);
+        assert!(output.status.success(), "{}", text(&output));
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["status"], "not-run");
+        assert_eq!(result["reason"], "cancelled while queued");
+    }
     let o = hub.run(&["build", "wait", &id, "--timeout", "10s"]);
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     // A note on the reply address that is not the builder's receipt (here one claiming a
@@ -1471,6 +1490,219 @@ fn missing_detached_status_reports_dead_process() {
         "{}",
         text(&o)
     );
+}
+
+#[test]
+fn local_task_builds_seed_and_reuse_an_isolated_cargo_home() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = Scratch::new("cargo-home");
+    let shared = dir.0.join("shared");
+    let archive = "registry/cache/demo/old.crate";
+    let index = "registry/index/demo/.cache/old";
+    for part in [
+        archive,
+        index,
+        "git/db/demo/HEAD",
+        "registry/src/demo/lib.rs",
+    ] {
+        let path = shared.join(part);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "seed\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    symlink("old.crate", shared.join("registry/cache/demo/alias")).unwrap();
+    std::fs::write(shared.join("config"), "[net]\noffline = true\n").unwrap();
+    std::fs::write(
+        shared.join("config.toml"),
+        "[source.vendored]\ndirectory = 'vendor'\n",
+    )
+    .unwrap();
+    for name in ["credentials", "credentials.toml"] {
+        std::fs::write(shared.join(name), "fixture\n").unwrap();
+    }
+    let task = dir.0.join("task");
+    std::fs::create_dir_all(task.join("src")).unwrap();
+    // Simulate interruption before the staged home was published.
+    let partial = task.join("cargo-home.seed");
+    std::fs::create_dir(&partial).unwrap();
+    std::fs::write(partial.join("partial"), "").unwrap();
+    let recipe = dir.0.join("recipe.toml");
+    std::fs::write(
+        &recipe,
+        r#"repo = "demo"
+[[step]]
+name = "cached"
+run = '''
+set -eu
+test "$CARGO_HOME" = "${HGL_AI_BUILD_DIR%/*}/cargo-home"
+test -s "$CARGO_HOME/registry/cache/demo/old.crate"
+test -s "$CARGO_HOME/registry/index/demo/.cache/old"
+test -s "$CARGO_HOME/git/db/demo/HEAD"
+grep -Fxq 'offline = true' "$CARGO_HOME/config"
+test -s "$CARGO_HOME/config.toml"
+test ! -e "$CARGO_HOME/credentials"
+test ! -e "$CARGO_HOME/credentials.toml"
+test ! -e "$CARGO_HOME/partial"
+test ! -e "$CARGO_HOME/registry/cache/demo/alias"
+test ! -e "$CARGO_HOME/registry/src"
+'''
+[[step]]
+name = "download"
+run = 'printf new > "$CARGO_HOME/registry/cache/demo/$HGL_AI_BUILD_ID.crate"'
+"#,
+    )
+    .unwrap();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+            .args(["--json", "build", "run", "demo", "--recipe"])
+            .arg(&recipe)
+            .env("HGL_AI_TASK_DIR", &task)
+            .env("HGL_AI_CONFIG", dir.0.join("missing"))
+            .env("CARGO_HOME", &shared)
+            .env_remove("HGL_AI_TURN")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let first = run();
+    let second = run();
+    let local = task.join("cargo-home");
+    for build in [first, second] {
+        let o = build.wait_with_output().unwrap();
+        assert!(o.status.success(), "{}", text(&o));
+        let s: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        let id = s["id"].as_str().unwrap();
+        let downloaded = format!("registry/cache/demo/{id}.crate");
+        assert!(local.join(&downloaded).is_file());
+        assert!(!shared.join(&downloaded).exists());
+    }
+    assert!(!partial.exists());
+
+    std::fs::write(local.join(archive), "local\n").unwrap();
+    // A home seeded before config carryover may have a cache and just one config file.
+    std::fs::remove_file(local.join("config.toml")).unwrap();
+    std::fs::write(local.join("config"), "[net]\noffline = true\n# task\n").unwrap();
+    let o = run().wait_with_output().unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(
+        std::fs::read_to_string(local.join("config")).unwrap(),
+        "[net]\noffline = true\n# task\n"
+    );
+    let config = std::fs::read_to_string(local.join("config.toml"))
+        .unwrap()
+        .parse::<toml::Table>()
+        .unwrap();
+    assert_eq!(
+        config["source"]["vendored"]["directory"].as_str().unwrap(),
+        dir.0.join("vendor").to_str().unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(local.join(archive)).unwrap(),
+        "local\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(shared.join(archive)).unwrap(),
+        "seed\n"
+    );
+}
+
+#[test]
+fn local_task_builds_use_the_inherited_config_relative_wrapper() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = Scratch::new("cargo-wrapper");
+    let src = dir.0.join("src");
+    // The sandbox permits checkout tools. Keep the fixture wrapper in that grant.
+    let inherited = src.join("inherited config");
+    let tools = inherited.join("tools");
+    let shared = inherited.join(".cargo");
+    std::fs::create_dir_all(&tools).unwrap();
+    std::fs::create_dir_all(&shared).unwrap();
+    let wrapper = tools.join("wrapper");
+    std::fs::write(
+        &wrapper,
+        "#!/bin/sh\nprintf used > \"$HGL_AI_BUILD_DIR/wrapper-used\"\nexec \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // CI places test scratch under the repository workspace's target directory.
+    std::fs::write(dir.0.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+    std::fs::create_dir_all(src.join("src")).unwrap();
+    std::fs::write(
+        src.join("Cargo.toml"),
+        "[package]\nname = 'wrapper-test'\nversion = '0.1.0'\nedition = '2021'\n\n[workspace]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("Cargo.lock"),
+        "version = 4\n[[package]]\nname = 'wrapper-test'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(src.join("src/lib.rs"), "pub fn example() {}\n").unwrap();
+    let recipe = dir.0.join("recipe.toml");
+    // The synthetic Cargo home has no toolchain shims. Use the installed binaries
+    // that built the harness, which the Seatbelt toolchain grant can reach.
+    let cargo_bin = Path::new(env!("CARGO"));
+    let cargo = toml::Value::String(cargo_bin.display().to_string());
+    let rustc = toml::Value::String(cargo_bin.with_file_name("rustc").display().to_string());
+    std::fs::write(
+        &recipe,
+        format!(
+            r#"repo = "demo"
+env = {{ FIXTURE_CARGO = {cargo}, RUSTC = {rustc} }}
+[[step]]
+name = "check"
+run = '''
+set -eu
+test "$CARGO_BUILD_BUILD_DIR" = "$HGL_AI_BUILD_DIR/intermediates"
+"$FIXTURE_CARGO" check --locked --offline
+'''
+"#
+        ),
+    )
+    .unwrap();
+    // A task must be able to build even when the host builder and the copied Cargo
+    // config point to intermediate paths that cannot be used as directories.
+    let builder_intermediates = dir.0.join("builder-intermediates");
+    let config_intermediates = inherited.join("config-intermediates");
+    std::fs::write(&builder_intermediates, "builder\n").unwrap();
+    std::fs::write(&config_intermediates, "config\n").unwrap();
+    for (name, inherited_intermediates) in [
+        ("config.toml", Some(&builder_intermediates)),
+        ("config", None),
+    ] {
+        let conf = shared.join(name);
+        std::fs::write(
+            &conf,
+            "[build]\nrustc-wrapper = 'tools/wrapper'\nbuild-dir = 'config-intermediates'\n",
+        )
+        .unwrap();
+        let task = dir.0.join(name);
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hgl-ai"));
+        cmd.args(["build", "run", "demo", "--recipe"])
+            .arg(&recipe)
+            .arg("--dir")
+            .arg(&src)
+            .env("HGL_AI_TASK_DIR", &task)
+            .env("HGL_AI_CONFIG", dir.0.join("missing"))
+            .env("CARGO_HOME", &shared)
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("CARGO_BUILD_RUSTC_WRAPPER");
+        if let Some(inherited_intermediates) = inherited_intermediates {
+            cmd.env("CARGO_BUILD_BUILD_DIR", inherited_intermediates);
+        } else {
+            cmd.env_remove("CARGO_BUILD_BUILD_DIR");
+        }
+        let o = cmd.output().unwrap();
+        assert!(o.status.success(), "{}", text(&o));
+        assert!(
+            task.join("build/wrapper-used").is_file(),
+            "{name}: wrapper did not run"
+        );
+        std::fs::remove_file(conf).unwrap();
+    }
 }
 
 #[test]

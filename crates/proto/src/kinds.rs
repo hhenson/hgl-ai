@@ -53,11 +53,11 @@ string_enum!(
 
 string_enum!(
     /// Agent command-line runtimes.
-    Runtime, "runtime", { Claude => "claude", Codex => "codex", Agy => "agy" });
+    Runtime, "runtime", { Claude => "claude", Codex => "codex", Agy => "agy", Kimi => "kimi" });
 
 string_enum!(
     /// Model vendor families (ROLE-11).
-    Family, "family", { Claude => "claude", Gpt => "gpt", Gemini => "gemini" });
+    Family, "family", { Claude => "claude", Gpt => "gpt", Gemini => "gemini", Kimi => "kimi" });
 
 string_enum!(
     /// Capability tiers (docs/roles.md §3).

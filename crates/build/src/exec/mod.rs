@@ -5,6 +5,7 @@
 //!
 //! Everything here blocks; async callers use `spawn_blocking`.
 
+pub(crate) mod fetch;
 pub mod local;
 pub mod ssh;
 
@@ -119,8 +120,8 @@ pub enum Prep {
 /// One step to run.
 #[derive(Debug, Clone)]
 pub struct StepSpec {
-    /// Cache lease assigned by the builder, before recipe environment overrides.
-    pub cargo_slot: Option<PathBuf>,
+    /// Cargo paths assigned by the supervisor.
+    pub cargo: Option<CargoPaths>,
     pub name: String,
     pub script: String,
     /// Relative to the checkout.
@@ -130,6 +131,30 @@ pub struct StepSpec {
     pub time: Duration,
     /// A per-process address-space limit where the cap uses one (off for sanitizers).
     pub address_limit: bool,
+}
+
+/// Writable Cargo paths come from the task or the builder's cache lease.
+#[derive(Debug, Clone)]
+pub enum CargoPaths {
+    Task { home: PathBuf, build: PathBuf },
+    BuilderLease(PathBuf),
+}
+
+impl CargoPaths {
+    pub(crate) fn environment(&self) -> Vec<(String, String)> {
+        match self {
+            Self::Task { home, build } => vec![
+                ("CARGO_HOME".into(), home.display().to_string()),
+                (
+                    "CARGO_BUILD_BUILD_DIR".into(),
+                    build.join("intermediates").display().to_string(),
+                ),
+            ],
+            Self::BuilderLease(slot) => {
+                vec![("CARGO_BUILD_BUILD_DIR".into(), slot.display().to_string())]
+            }
+        }
+    }
 }
 
 /// How a step ended.
@@ -188,6 +213,23 @@ pub trait Executor: Send + Sync {
     fn git(&self, cwd: &str, args: &[&str]) -> Result<Out, HostError>;
     /// Check out `c` in a job directory of its own.
     fn prepare(&self, c: &Checkout) -> Result<Workspace, Prep>;
+    /// Fill the dependency caches the steps then read offline, before the first step:
+    /// never inside a step's profile, with network, and running no project code (no
+    /// build scripts, no package scripts, no checkout configuration). Its logs go into
+    /// `log_dir`. `Err` says why; the build is then not run, never failed (hgl-ai#555).
+    fn fetch_dependencies(
+        &self,
+        _ws: &Workspace,
+        _cargo: Option<&CargoPaths>,
+        _log_dir: &Path,
+        _cancel: &Cancel,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// Check a gate checkout for executor-specific prerequisites before its recipe starts.
+    fn gate_preflight(&self, _ws: &Workspace, _log: &Path, _cancel: &Cancel) -> Option<String> {
+        None
+    }
     /// Run one step, its stdout and stderr together in `log` (a local file).
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun;
     /// Copy the files matching `patterns` (relative to the step's `cwd`; `$VAR` from

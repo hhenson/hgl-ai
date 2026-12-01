@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, bail};
 use hgl_ai_build::driver::{self, Meta, Options, Trigger};
 use hgl_ai_build::exec::local::Local;
-use hgl_ai_build::exec::{Cancel, Checkout, Executor, Prep, Workspace, ssh};
+use hgl_ai_build::exec::{Cancel, CargoPaths, Checkout, Executor, Prep, Workspace, ssh};
 use hgl_ai_build::recipe::{Recipe, sdk_var};
 use hgl_ai_build::{store, summary};
 use hgl_ai_bus::Bus;
@@ -26,6 +26,8 @@ use hgl_ai_tree::layout::{CLONES, INBOX, SALVAGE, parse_task_dir_name};
 
 use super::note::{duration, read_bounded};
 use super::{Ctx, EXIT_FAIL, EXIT_OK, NotReady};
+
+mod cargo_home;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -44,6 +46,8 @@ enum Cmd {
         #[arg(long, value_name = "DIR")]
         log_dir: Option<PathBuf>,
     },
+    /// Cancel a queued build on the hub.
+    Cancel { id: String },
     /// Wait for a build to end and print its summary. Exit as `build run`.
     Wait {
         id: String,
@@ -234,6 +238,12 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             }
         }
         Cmd::Status { id, log_dir } => status(ctx, &id, log_dir).await,
+        Cmd::Cancel { id } => {
+            check_build_id(&id)?;
+            let (_, bus) = connect(ctx).await?;
+            print_summary(ctx, &store::cancel_queued(&bus, &id).await?);
+            Ok(EXIT_OK)
+        }
         Cmd::Wait {
             id,
             timeout,
@@ -664,10 +674,11 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         ],
     );
     let dirty = status.as_ref().is_some_and(|s| !s.is_empty());
+    let task = task_dir();
     let build = a
         .build_dir
         .clone()
-        .or_else(|| task_dir().map(|t| t.join("build")))
+        .or_else(|| task.as_ref().map(|t| t.join("build")))
         .unwrap_or_else(|| data_dir(cfg.as_ref()).join("build-cache").join(&repo));
     std::fs::create_dir_all(&build)?;
     let build = std::path::absolute(&build).unwrap_or(build);
@@ -693,6 +704,7 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         Git::default(),
     );
     let meta = Meta {
+        builder_job: false,
         id: id.clone(),
         repo: repo.clone(),
         head,
@@ -704,6 +716,15 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         requester: Some(requester(cfg.as_ref())),
         recipe_rev: rev,
     };
+    let cargo = if let Some(task) = task {
+        let home = cargo_home::prepare(&task, &src).context("preparing the task Cargo home")?;
+        Some(CargoPaths::Task {
+            home,
+            build: std::path::absolute(task.join("build"))?,
+        })
+    } else {
+        None
+    };
     let opts = Options {
         only: a.steps.clone(),
         keep_going: a.keep_going,
@@ -713,6 +734,7 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             local_trigger(a.pr_base, status.as_deref() == Some(""))
         },
         env: driver::build_env(&id, &ws),
+        cargo,
         log_dir: run_dir.clone(),
     };
     let cancel = Cancel::default();

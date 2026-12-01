@@ -11,8 +11,8 @@ use hgl_ai_proto::build::Platform;
 use hgl_ai_tree::Git;
 
 use super::{
-    ARTIFACT_FILES, ARTIFACT_LIMIT, Cancel, Checkout, Executor, HostError, HostOps, Out, Prep,
-    Probe, StepRun, StepSpec, Workspace, checkout, expand_vars, remove_job, wildcard,
+    ARTIFACT_FILES, ARTIFACT_LIMIT, Cancel, CargoPaths, Checkout, Executor, HostError, HostOps,
+    Out, Prep, Probe, StepRun, StepSpec, Workspace, checkout, expand_vars, remove_job, wildcard,
 };
 
 pub struct Local {
@@ -62,7 +62,7 @@ impl Local {
         } else {
             Path::new(&ws.tmp)
         };
-        let cache = home.join(".cache/hgl-ai/seatbelt-builder");
+        let cache = hgl_ai_seatbelt::builder_cache(&home);
         std::fs::create_dir_all(&cache)?;
         let mut run = Launch::new(
             Role::BuilderStep,
@@ -73,12 +73,21 @@ impl Local {
             scratch,
             None,
         )?;
-        self.grant_step_paths(ws, step.cargo_slot.as_deref(), |path, write| {
+        self.grant_step_paths(ws, step.cargo.as_ref(), |path, write| {
             run.grant(path, write).map(drop)
         })?;
         run.toolchain(&home)?;
+        // The fetch's downloads, read-only (hgl-ai#559 A6): `cargo/` and `npm/` only, not
+        // the fetch cache's root (its `runs/` hold other builds' staged checkouts). The
+        // steps' Cargo home links to them, and npm reads them as its cache.
+        let fetched = hgl_ai_seatbelt::fetch_layout(&home)?;
+        hgl_ai_seatbelt::grant_fetch_downloads(&mut run, &fetched)?;
         run.set_env("CARGO_HOME", cache.join("cargo"));
-        run.set_env("npm_config_cache", cache.join("npm"));
+        run.set_env("npm_config_cache", &fetched.npm);
+        let npm_logs = cache.join("npm-logs");
+        std::fs::create_dir_all(&npm_logs)?;
+        run.set_env("npm_config_logs_dir", npm_logs);
+        run.set_env("npm_config_update_notifier", "false");
         // Recipe variables reach only env inside the sandbox, never the launcher
         // or dynamic loader. Drop the daemon's credentials before starting sh.
         let mut cmd = run.command("/usr/bin/env")?;
@@ -95,7 +104,12 @@ impl Local {
             && result.limit.is_none()
             && !result.stopped
         {
-            result.error = Some(step_diagnostic(log));
+            let tail = diagnostic_tail(log);
+            result.error = Some(if cargo_fetch_unavailable(&tail) {
+                crate::store::CARGO_CACHE_MISS.to_owned()
+            } else {
+                step_diagnostic(&tail)
+            });
         }
         Ok(result)
     }
@@ -103,7 +117,7 @@ impl Local {
     fn grant_step_paths(
         &self,
         ws: &Workspace,
-        cargo_slot: Option<&Path>,
+        cargo: Option<&CargoPaths>,
         mut grant: impl FnMut(&Path, bool) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         if ws.job.is_none() {
@@ -113,12 +127,22 @@ impl Local {
         if let Some(clone) = &ws.clone {
             grant(Path::new(clone), false)?;
         }
-        if let Some(slot) = cargo_slot {
-            if slot.parent() != Some(self.cargo_cache_dir().as_path()) {
-                return Err(std::io::Error::other("unexpected Cargo lease directory"));
+        match cargo {
+            Some(CargoPaths::BuilderLease(slot)) => {
+                if slot.parent() != Some(self.cargo_cache_dir().as_path()) {
+                    return Err(std::io::Error::other("unexpected Cargo lease directory"));
+                }
+                std::fs::create_dir_all(slot)?;
+                grant(slot, true)?;
             }
-            std::fs::create_dir_all(slot)?;
-            grant(slot, true)?;
+            Some(CargoPaths::Task { home, build }) => {
+                grant(home, true)?;
+                if build != Path::new(&ws.build) {
+                    std::fs::create_dir_all(build)?;
+                    grant(build, true)?;
+                }
+            }
+            None => {}
         }
         for sdk in self.sdk.keys().filter_map(|k| self.sdk(k)) {
             if Path::new(&sdk).try_exists()? {
@@ -131,6 +155,95 @@ impl Local {
     fn cargo_cache_dir(&self) -> PathBuf {
         self.root.join("cargo-cache").join(self.platform.as_str())
     }
+
+    /// How this host's macOS steps for `ws` run.
+    fn mac_mode(&self, ws: &Workspace) -> std::io::Result<MacStepMode> {
+        let foreground = ws.job.is_none() && !self.require_seatbelt;
+        let needs_profile = hgl_ai_seatbelt::needs_profile(self.require_seatbelt)?;
+        MacStepMode::select(
+            needs_profile,
+            foreground,
+            hgl_ai_seatbelt::is_console_developer,
+        )
+    }
+
+    /// The fetch phase of profiled steps (hgl-ai#555, #559 invariants A): every fetcher
+    /// a child under the fetch profile in a fresh run directory, the directories steps
+    /// link to made the same way, then the steps' Cargo home linked to them. Other modes
+    /// have the network they need.
+    fn profiled_fetch(
+        &self,
+        ws: &Workspace,
+        cargo: Option<&CargoPaths>,
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<(), String> {
+        let home = hgl_ai_seatbelt::service_home().map_err(|e| e.to_string())?;
+        let layout =
+            hgl_ai_seatbelt::fetch_layout(&home).map_err(|e| format!("the fetch cache: {e}"))?;
+        let src = PathBuf::from(&ws.src);
+        let paths = super::fetch::Paths {
+            src: src.clone(),
+            layout: layout.clone(),
+            rustup_home: super::fetch::rustup_home(&home),
+        };
+        let tools = super::fetch::Tools {
+            cargo: find_on_path("cargo"),
+            npm: find_on_path("npm"),
+        };
+        let fetches = super::fetch::plan(&paths, &tools)?;
+        // A fresh fetch profile for every child, scoped to its run directory; its
+        // scratch is kept and goes with the run directory (A3).
+        let mut runner = |cmd: &Command, log: &Path, run: &Path| {
+            let launched = hgl_ai_seatbelt::fetch_launch(&home, &src, &layout, run)
+                .and_then(|launch| wrap(&launch, cmd).map(|w| (launch, w)));
+            match launched {
+                Ok((launch, wrapped)) => {
+                    let r = run_capped_piped(&wrapped, fetch_cap(), log, cancel);
+                    launch.keep_scratch();
+                    r
+                }
+                Err(e) => StepRun {
+                    error: Some(format!("Seatbelt fetch: {e}")),
+                    ..StepRun::default()
+                },
+            }
+        };
+        let mut runs = super::fetch::LayoutRuns(&layout);
+        if !fetches.is_empty() {
+            tracing::info!(
+                what = ?fetches.iter().map(|f| f.what.as_str()).collect::<Vec<_>>(),
+                "fetching dependencies under the fetch profile"
+            );
+            super::fetch::run(fetches, &paths, &mut runs, log_dir, cancel, &mut runner)?;
+        }
+        super::fetch::prepare_shared(&paths, &mut runs, log_dir, &mut runner)?;
+        let step_home = step_cargo_home(&hgl_ai_seatbelt::builder_cache(&home), cargo);
+        super::fetch::link_step_cargo_home(&step_home, &layout.cargo)
+    }
+}
+
+/// The Cargo home a profiled step uses: the task's, else the builder cache's.
+fn step_cargo_home(cache: &Path, cargo: Option<&CargoPaths>) -> PathBuf {
+    match cargo {
+        Some(CargoPaths::Task { home, .. }) => home.clone(),
+        _ => cache.join("cargo"),
+    }
+}
+
+/// `cmd` (program, arguments, working directory) under `launch`'s profile.
+fn wrap(launch: &hgl_ai_seatbelt::Launch, cmd: &Command) -> std::io::Result<Command> {
+    let mut wrapped = launch.command(cmd.get_program())?;
+    wrapped.args(cmd.get_args());
+    if let Some(dir) = cmd.get_current_dir() {
+        wrapped.current_dir(dir);
+    }
+    Ok(wrapped)
+}
+
+/// A fetch's memory and time.
+fn fetch_cap() -> CapSpec {
+    CapSpec::new(8 << 30).with_time(Duration::from_secs(30 * 60))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -164,6 +277,13 @@ impl MacStepMode {
     }
 }
 
+fn task_environment(step: &StepSpec) -> Vec<(String, String)> {
+    match &step.cargo {
+        Some(cargo @ CargoPaths::Task { .. }) => cargo.environment(),
+        _ => Vec::new(),
+    }
+}
+
 /// Recipe variables are passed after env -i, never to sandbox-exec or its loader.
 fn step_environment(
     cmd: &mut Command,
@@ -190,6 +310,10 @@ fn step_environment(
         pair.push(val);
         cmd.arg(pair);
     }
+    // Task paths were selected by the supervisor and are shared across step modes.
+    for (key, value) in task_environment(step) {
+        cmd.arg(format!("{key}={value}"));
+    }
     cmd.args(["/bin/sh", "-c", &step.script]);
     Ok(())
 }
@@ -204,6 +328,16 @@ fn inherited_step(step: &StepSpec, cwd: &Path, tmp: &Path) -> std::io::Result<Co
     step_environment(&mut cmd, step, &paths)?;
     cmd.current_dir(cwd);
     Ok(cmd)
+}
+
+fn direct_step(ws: &Workspace, step: &StepSpec) -> Command {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(&step.script)
+        .current_dir(Path::new(&ws.src).join(&step.cwd))
+        .envs(step.env.iter().map(|(key, value)| (key, value)))
+        .envs(task_environment(step));
+    cmd
 }
 
 /// Pin the root and each directory before enumerating or opening an artifact.
@@ -256,33 +390,66 @@ impl HostOps for Local {
     }
 }
 
-/// Keep the command's own final diagnostic within the summary's output budget.
-fn step_diagnostic(log: &Path) -> String {
+/// Inspect only complete lines at the end of a failed profiled step.
+fn diagnostic_tail(log: &Path) -> String {
     use std::io::{Read, Seek, SeekFrom};
     let tail = || -> std::io::Result<String> {
         let mut file = std::fs::File::open(log)?;
         let len = file.metadata()?.len();
-        file.seek(SeekFrom::Start(len.saturating_sub(4096)))?;
+        file.seek(SeekFrom::Start(len.saturating_sub(8192)))?;
         let mut bytes = Vec::new();
-        file.take(4096).read_to_end(&mut bytes)?;
+        file.take(8192).read_to_end(&mut bytes)?;
         let text = String::from_utf8_lossy(&bytes);
-        // A partial first line could begin in the middle of a secret.
-        let complete = if len > 4096 {
+        Ok(if len > 8192 {
             text.split_once('\n').map_or("", |(_, rest)| rest)
         } else {
             &text
-        };
-        let line = complete
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("see step log");
-        Ok(hgl_ai_proto::redact::single_line(line.trim(), 384))
+        }
+        .to_owned())
     };
-    format!(
-        "Seatbelt builder-step: {}",
-        tail().unwrap_or_else(|_| "see step log".into())
-    )
+    tail().unwrap_or_default()
+}
+
+fn cargo_fetch_unavailable(tail: &str) -> bool {
+    let cargo = [
+        "failed to download",
+        "download of ",
+        "failed to get ",
+        "failed to fetch",
+        "unable to update",
+        "no matching package named",
+    ]
+    .iter()
+    .any(|s| tail.contains(s));
+    cargo
+        && [
+            "--offline",
+            "Could not resolve host",
+            "Could not resolve hostname",
+            "Operation not permitted",
+            "Permission denied",
+            "Network is unreachable",
+        ]
+        .iter()
+        .any(|s| tail.contains(s))
+}
+
+/// The last non-blank line of `log`, redacted, escaped and bounded for fetch diagnostics.
+pub(crate) fn log_tail(log: &Path) -> String {
+    diagnostic_line(&diagnostic_tail(log))
+}
+
+fn diagnostic_line(tail: &str) -> String {
+    let line = tail
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("see step log");
+    hgl_ai_proto::redact::single_line(line.trim(), 384)
+}
+
+fn step_diagnostic(tail: &str) -> String {
+    format!("Seatbelt builder-step: {}", diagnostic_line(tail))
 }
 
 /// User and system time of reaped children so far.
@@ -301,7 +468,6 @@ fn children_cpu() -> Duration {
 /// Run `cmd` under `spec` with stdout and stderr into `log`. The shared runner of local
 /// steps and of `build shell`'s probes.
 pub fn run_capped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
-    let started = Instant::now();
     let mut r = StepRun {
         cap: Some(spec.mem_bytes),
         ..StepRun::default()
@@ -320,11 +486,86 @@ pub fn run_capped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> 
             return r;
         }
     };
+    run_capped_with(cmd, spec, file.into(), err.into(), cancel, r)
+}
+
+/// The most bytes of a fetch's output kept in its log.
+const FETCH_LOG_BYTES: u64 = 64 << 20;
+
+/// [`run_capped`] for a child that must not hold the supervisor's log (hgl-ai#559 A5):
+/// its stdout and stderr are the write ends of one pipe, and a supervisor thread copies
+/// at most [`FETCH_LOG_BYTES`] of it into `log`. The child never has a descriptor of the
+/// log file, which it could seek, truncate or keep after the build.
+pub fn run_capped_piped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
+    use std::io::{Read as _, Write as _};
+    let mut r = StepRun {
+        cap: Some(spec.mem_bytes),
+        ..StepRun::default()
+    };
+    let mut file = match std::fs::File::create(log) {
+        Ok(f) => f,
+        Err(e) => {
+            r.error = Some(format!("{}: {e}", log.display()));
+            return r;
+        }
+    };
+    // Both ends close on exec: the child gets only the write end, as its stdout and
+    // stderr.
+    let (mut reader, writer) = match std::io::pipe() {
+        Ok(p) => p,
+        Err(e) => {
+            r.error = Some(format!("a pipe for the fetch's output: {e}"));
+            return r;
+        }
+    };
+    let err = match writer.try_clone() {
+        Ok(w) => w,
+        Err(e) => {
+            r.error = Some(format!("a pipe for the fetch's output: {e}"));
+            return r;
+        }
+    };
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 64 << 10];
+        let mut kept = 0u64;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let room = FETCH_LOG_BYTES.saturating_sub(kept) as usize;
+                    if room > 0 {
+                        let _ = file.write_all(&buf[..n.min(room)]);
+                        kept += n.min(room) as u64;
+                    }
+                }
+            }
+        }
+        let _ = done.send(());
+    });
+    // The CapCommand, and with it this process's copies of the write end, is consumed
+    // by the spawn.
+    let r = run_capped_with(cmd, spec, writer.into(), err.into(), cancel, r);
+    // A descendant that outlives the child may still hold the pipe: the copy is waited
+    // for briefly, then left to end on its own.
+    let _ = finished.recv_timeout(Duration::from_secs(5));
+    r
+}
+
+fn run_capped_with(
+    cmd: &Command,
+    spec: CapSpec,
+    stdout: Stdio,
+    stderr: Stdio,
+    cancel: &Cancel,
+    mut r: StepRun,
+) -> StepRun {
+    let started = Instant::now();
     let before = children_cpu();
     let child = CapCommand::new(spec, cmd)
         .stdin(Stdio::null())
-        .stdout(file)
-        .stderr(err)
+        .stdout(stdout)
+        .stderr(stderr)
         .spawn();
     let child = match child {
         Ok(c) => c,
@@ -400,30 +641,65 @@ impl Executor for Local {
         checkout(self, &self.root.display().to_string(), c)
     }
 
-    fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c")
-            .arg(&step.script)
-            .current_dir(Path::new(&ws.src).join(&step.cwd));
-        for (k, v) in &step.env {
-            cmd.env(k, v);
+    fn gate_preflight(&self, ws: &Workspace, log: &Path, cancel: &Cancel) -> Option<String> {
+        if self.platform != Platform::Macos || !Path::new(&ws.src).join("Cargo.lock").is_file() {
+            return None;
         }
+        match hgl_ai_seatbelt::needs_profile(self.require_seatbelt) {
+            Ok(false) => return None,
+            Err(_) => return Some("could not determine the builder profile".into()),
+            Ok(true) => {}
+        }
+        // Fetch for this host using the same Cargo home and profile as the recipe.
+        let script = r#"host=$(rustc -vV | sed -n 's/^host: //p')
+cargo fetch --offline --locked --target "$host""#;
+        let step = StepSpec {
+            name: "cargo-preflight".into(),
+            cwd: ".".into(),
+            cargo: None,
+            script: script.into(),
+            env: Vec::new(),
+            mem_bytes: 1 << 30,
+            time: Duration::from_secs(120),
+            address_limit: false,
+        };
+        let cap = CapSpec::new(step.mem_bytes)
+            .with_time(step.time)
+            .with_address_limit(false);
+        match self.profiled_step(ws, &step, log, cancel, cap) {
+            Ok(r) if r.error.as_deref() == Some(crate::store::CARGO_CACHE_MISS) => r.error,
+            // An invalid manifest or lockfile is for the recipe to diagnose.
+            Ok(_) => None,
+            Err(_) => Some("could not start the offline Cargo preflight".into()),
+        }
+    }
+
+    fn fetch_dependencies(
+        &self,
+        ws: &Workspace,
+        cargo: Option<&CargoPaths>,
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<(), String> {
+        if self.platform != Platform::Macos {
+            return Ok(());
+        }
+        match self.mac_mode(ws) {
+            Ok(MacStepMode::MultiUser) => self.profiled_fetch(ws, cargo, log_dir, cancel),
+            Ok(_) => Ok(()),
+            Err(e) => Err(format!("Seatbelt builder-step: {e}")),
+        }
+    }
+
+    fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
         let spec = CapSpec::new(step.mem_bytes)
             .with_time(step.time)
             .with_address_limit(step.address_limit);
         if self.platform != Platform::Macos {
-            return run_capped(&cmd, spec, log, cancel);
+            return run_capped(&direct_step(ws, step), spec, log, cancel);
         }
 
-        let foreground = ws.job.is_none() && !self.require_seatbelt;
-        hgl_ai_seatbelt::needs_profile(self.require_seatbelt)
-            .and_then(|needs_profile| {
-                MacStepMode::select(
-                    needs_profile,
-                    foreground,
-                    hgl_ai_seatbelt::is_console_developer,
-                )
-            })
+        self.mac_mode(ws)
             .and_then(|mode| {
                 tracing::info!(mode = mode.label(), "macOS local build step");
                 match mode {
@@ -436,7 +712,9 @@ impl Executor for Local {
                         )?;
                         Ok(run_capped(&cmd, spec, log, cancel))
                     }
-                    MacStepMode::ConsoleUser => Ok(run_capped(&cmd, spec, log, cancel)),
+                    MacStepMode::ConsoleUser => {
+                        Ok(run_capped(&direct_step(ws, step), spec, log, cancel))
+                    }
                 }
             })
             .unwrap_or_else(|e| StepRun {
@@ -714,13 +992,145 @@ touch "$TMPDIR/proof""#
             mem_bytes: 1 << 30,
             time: Duration::from_secs(10),
             address_limit: true,
-            cargo_slot: None,
+            cargo: None,
         };
         let mut cmd = inherited_step(&step, &cwd, &tmp).unwrap();
         cmd.env("HGL_AI_HUB_CREDENTIAL", "fixture")
             .env("CODEX_HOME", "fixture");
         assert!(cmd.status().unwrap().success());
         assert!(tmp.join("proof").is_file());
+    }
+
+    #[test]
+    fn supervisor_task_cargo_paths_win_in_each_macos_step_mode() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let ws = Workspace {
+            src: root.display().to_string(),
+            build: root.join("build").display().to_string(),
+            tmp: root.display().to_string(),
+            job: None,
+            clone: None,
+            base_sha: None,
+        };
+        let step = StepSpec {
+            cargo: Some(CargoPaths::Task {
+                home: root.join("cargo-home"),
+                build: root.join("build"),
+            }),
+            name: "task-cargo".into(),
+            cwd: ".".into(),
+            env: vec![
+                ("CARGO_HOME".into(), "recipe-cargo-home".into()),
+                (
+                    "CARGO_BUILD_BUILD_DIR".into(),
+                    "recipe-intermediates".into(),
+                ),
+            ],
+            script: "true".into(),
+            mem_bytes: 1 << 30,
+            time: Duration::from_secs(10),
+            address_limit: true,
+        };
+        for mode in [
+            MacStepMode::MultiUser,
+            MacStepMode::Inherited,
+            MacStepMode::ConsoleUser,
+        ] {
+            let cmd = match mode {
+                MacStepMode::MultiUser => {
+                    let mut cmd = Command::new("/usr/bin/env");
+                    let launcher_paths = [("CARGO_HOME".into(), "builder-cargo-home".into())];
+                    step_environment(&mut cmd, &step, &launcher_paths).unwrap();
+                    cmd.current_dir(&root);
+                    cmd
+                }
+                MacStepMode::Inherited => inherited_step(&step, &root, &root).unwrap(),
+                MacStepMode::ConsoleUser => direct_step(&ws, &step),
+            };
+            for (name, expected) in [
+                ("CARGO_HOME", root.join("cargo-home")),
+                ("CARGO_BUILD_BUILD_DIR", root.join("build/intermediates")),
+            ] {
+                let actual = if mode == MacStepMode::ConsoleUser {
+                    cmd.get_envs()
+                        .find_map(|(key, value)| if key == name { value } else { None })
+                } else {
+                    let prefix = format!("{name}=");
+                    cmd.get_args()
+                        .filter_map(|arg| arg.to_str()?.strip_prefix(&prefix))
+                        .last()
+                        .map(std::ffi::OsStr::new)
+                };
+                assert_eq!(
+                    actual,
+                    Some(expected.as_os_str()),
+                    "{}: {name}",
+                    mode.label()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multi_user_task_cargo_grants_are_separate_from_builder_leases() {
+        let fixture = tempfile::tempdir().unwrap();
+        let task = fixture.path().join("task");
+        let home = task.join("cargo-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let build = task.join("build");
+        let output = fixture.path().join("custom-build-dir");
+        let ws = Workspace {
+            src: task.display().to_string(),
+            build: output.display().to_string(),
+            tmp: task.display().to_string(),
+            job: None,
+            clone: None,
+            base_sha: None,
+        };
+        let local = Local::new(fixture.path().into(), BTreeMap::new(), Git::default());
+        let mut grants = Vec::new();
+        local
+            .grant_step_paths(
+                &ws,
+                Some(&CargoPaths::Task {
+                    home: home.clone(),
+                    build: build.clone(),
+                }),
+                |path, write| {
+                    assert!(path.is_dir());
+                    grants.push((path.to_owned(), write));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            grants,
+            [(output, true), (home, true), (build.clone(), true)]
+        );
+        let mut lease_grant = None;
+        let slot = local.cargo_cache_dir().join("slot");
+        let job = Workspace {
+            job: Some(task.display().to_string()),
+            ..ws
+        };
+        local
+            .grant_step_paths(
+                &job,
+                Some(&CargoPaths::BuilderLease(slot.clone())),
+                |path, write| {
+                    lease_grant = Some((path.to_owned(), write));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(lease_grant, Some((slot, true)));
+        let error = local
+            .grant_step_paths(&job, Some(&CargoPaths::BuilderLease(build)), |_, _| {
+                panic!("a task directory is not a builder lease")
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "unexpected Cargo lease directory");
     }
 
     #[test]
@@ -760,6 +1170,24 @@ touch "$TMPDIR/proof""#
     }
 
     #[test]
+    fn profiled_dependency_fetch_is_an_infrastructure_refusal() {
+        for tail in [
+            "error: failed to download `dep v1.2.3`\nCaused by: attempting to make an HTTP request, but --offline was specified",
+            "error: failed to get dep as a dependency\nCaused by: Could not resolve host: index.crates.io",
+            "error: no matching package named dep found\nAs a reminder, you are using offline mode (--offline)",
+        ] {
+            assert!(cargo_fetch_unavailable(tail));
+        }
+        for tail in [
+            "error: expected a semicolon",
+            "a network unit test: Permission denied",
+            "download of dep failed checksum verification",
+        ] {
+            assert!(!cargo_fetch_unavailable(tail));
+        }
+    }
+
+    #[test]
     fn builder_step_reason_bounds_and_redacts_the_command_error() {
         let log = tempfile::NamedTempFile::new().unwrap();
         let secret = format!("ghp_{}", "a".repeat(36));
@@ -772,7 +1200,7 @@ touch "$TMPDIR/proof""#
             ),
         )
         .unwrap();
-        let message = step_diagnostic(log.path());
+        let message = step_diagnostic(&diagnostic_tail(log.path()));
         assert!(message.starts_with("Seatbelt builder-step: tool denied [redacted]"));
         assert!(!message.contains(&secret) && !message.contains('\x1b'));
         assert!(message.len() < 420);

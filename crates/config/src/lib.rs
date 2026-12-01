@@ -487,6 +487,14 @@ pub fn default_models() -> BTreeMap<Family, TierModels> {
             Family::Gemini,
             m("gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash"),
         ),
+        (
+            Family::Kimi,
+            m(
+                "kimi-code/k3.1-pro",
+                "kimi-code/k3",
+                "kimi-code/kimi-for-coding",
+            ),
+        ),
     ])
 }
 
@@ -635,6 +643,7 @@ pub fn native_family(r: Runtime) -> Family {
         Runtime::Claude => Family::Claude,
         Runtime::Codex => Family::Gpt,
         Runtime::Agy => Family::Gemini,
+        Runtime::Kimi => Family::Kimi,
     }
 }
 
@@ -644,6 +653,7 @@ pub fn runtime_supports(r: Runtime, f: Family) -> bool {
         Runtime::Claude => f == Family::Claude,
         Runtime::Codex => f == Family::Gpt,
         Runtime::Agy => matches!(f, Family::Gemini | Family::Claude | Family::Gpt),
+        Runtime::Kimi => f == Family::Kimi,
     }
 }
 
@@ -666,16 +676,26 @@ pub fn model_args(r: &Resolved) -> Vec<String> {
     let e = r.effort.as_deref();
     let mut a: Vec<String> = match r.runtime {
         Runtime::Claude => vec!["--model".into(), r.model.clone()],
-        Runtime::Codex => vec!["-m".into(), r.model.clone()],
+        Runtime::Codex | Runtime::Kimi => vec!["-m".into(), r.model.clone()],
         Runtime::Agy => vec!["--model".into(), agy_model(&r.model, e)],
     };
     if let Some(e) = e {
         match r.runtime {
             Runtime::Codex => a.extend(["-c".into(), format!("model_reasoning_effort={e}")]),
             Runtime::Claude | Runtime::Agy => a.extend(["--effort".into(), e.to_string()]),
+            Runtime::Kimi => {}
         }
     }
     a
+}
+
+pub const KIMI_HOME: &str = ".kimi-code";
+pub const KIMI_BIN_DIR: &str = ".kimi-code/bin";
+
+/// Model overrides passed through environment variables instead of command-line flags.
+pub fn model_env(r: &Resolved) -> Option<(&'static str, &str)> {
+    let effort = r.effort.as_deref()?;
+    (r.runtime == Runtime::Kimi).then_some(("KIMI_MODEL_THINKING_EFFORT", effort))
 }
 
 /// The Codex permission profile a turn runs under ([`codex_profile`]).
@@ -948,6 +968,10 @@ impl Config {
         if !runtime_supports(b.runtime, family) {
             return Err(format!("runtime {} cannot run a {family} model", b.runtime));
         }
+        if b.runtime == Runtime::Kimi && b.effort.as_deref().is_some_and(|e| !EFFORTS.contains(&e))
+        {
+            return Err("Kimi effort must be low, medium, high, xhigh or max".into());
+        }
         Ok(Resolved {
             runtime: b.runtime,
             family,
@@ -1003,7 +1027,13 @@ impl Config {
             .get(name)
             .or_else(|| self.seat(name.as_str()).map(|seat| &seat.binding))
             .ok_or_else(|| ConfigError::Invalid("unknown precheck model binding".into()))?;
-        self.resolve(binding).map_err(ConfigError::Invalid)
+        let binding = self.resolve(binding).map_err(ConfigError::Invalid)?;
+        if binding.runtime == Runtime::Kimi {
+            return Err(ConfigError::Invalid(format!(
+                "precheck.models: {name} uses Kimi, whose print mode enables tools"
+            )));
+        }
+        Ok(binding)
     }
 
     /// Whose original inbox subjects the shadow screen receives.

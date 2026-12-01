@@ -1124,13 +1124,21 @@ async fn r2_a_later_failure_keeps_an_earlier_unanswered_request() {
         return;
     };
     let k = opts(Lander::Coordinator);
-    let gh = scripted(answer(false, "", EOF), None, &open());
+    let gh = auto_land_fixture(
+        scripted(answer(false, "", EOF), None, &open()),
+        "hhenson/alpha",
+        "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+    );
     let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &k)
         .await
         .unwrap();
     assert_eq!(l.outcome.kind(), G::Wait, "{}", l.outcome.line);
     let failed = "{\"status\":\"failed\",\"details\":{\"message\":\"x\"}}";
-    let gh = scripted(answer(true, PENDING, ""), Some(failed), &open());
+    let gh = auto_land_fixture(
+        scripted(answer(true, PENDING, ""), Some(failed), &open()),
+        "hhenson/alpha",
+        "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+    );
     let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &k)
         .await
         .unwrap();

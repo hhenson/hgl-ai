@@ -10,7 +10,276 @@ use crate::{Error, Result};
 pub enum Prediction {
     Contained,
     Clean(String),
-    Conflict,
+    Conflict(Vec<String>),
+}
+
+async fn fetch_commits(url: &str, shas: &[&str], token: Option<&str>) -> Result<tempfile::TempDir> {
+    for sha in shas {
+        hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    }
+    let dir = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
+    success(
+        dir.path(),
+        &[
+            "init",
+            "--bare",
+            "--quiet",
+            "--template=",
+            "--object-format=sha1",
+        ],
+        None,
+    )
+    .await?;
+    let mut args = vec![
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-auto-gc",
+        "--",
+        url,
+    ];
+    args.extend_from_slice(shas);
+    success_authenticated(dir.path(), &args, None, token).await?;
+    Ok(dir)
+}
+
+async fn merge_tree(path: &Path, head: &str, ahead: &str) -> Result<Prediction> {
+    let merged = run(
+        path,
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            "-z",
+            head,
+            ahead,
+        ],
+        Some(head),
+    )
+    .await?;
+    let mut fields = merged.stdout.split(|&byte| byte == 0);
+    match merged.status.code() {
+        Some(0) => {
+            let tree = std::str::from_utf8(fields.next().unwrap_or_default())
+                .map_err(|_| Error::Invalid("invalid merge tree ID".into()))?;
+            hgl_ai_proto::check_head(tree)
+                .map_err(|_| Error::Invalid("invalid merge tree ID".into()))?;
+            Ok(Prediction::Clean(tree.to_string()))
+        }
+        Some(1) => Ok(Prediction::Conflict(
+            fields
+                .skip(1)
+                .take_while(|path| !path.is_empty())
+                .take(16)
+                .map(display_conflict_path)
+                .collect(),
+        )),
+        _ => Err(Error::Invalid("git merge-tree failed".into())),
+    }
+}
+
+fn display_conflict_path(path: &[u8]) -> String {
+    let Ok(path) = std::str::from_utf8(path) else {
+        return "[non-UTF-8 path]".into();
+    };
+    if path.len() > 160 || crate::precheck::sensitive(path) || crate::precheck::redact(path) != path
+    {
+        return "[redacted path]".into();
+    }
+    format!("{path:?}")
+}
+
+/// Check every supplied PR independently against the same exact main snapshot.
+pub(crate) async fn count_conflicts(
+    url: &str,
+    main: &str,
+    heads: &[&str],
+    token: Option<&str>,
+) -> Result<usize> {
+    if heads.is_empty() {
+        return Ok(0);
+    }
+    let mut shas = vec![main];
+    shas.extend_from_slice(heads);
+    shas.sort_unstable();
+    shas.dedup();
+    let dir = fetch_commits(url, &shas, token).await?;
+    let mut conflicts = 0;
+    for head in heads {
+        let output = run(
+            dir.path(),
+            &["merge-tree", "--write-tree", "--no-messages", head, main],
+            Some(head),
+        )
+        .await?;
+        match output.status.code() {
+            Some(0) => {}
+            Some(1) => conflicts += 1,
+            _ => return Err(Error::Invalid("git merge-tree failed".into())),
+        }
+    }
+    Ok(conflicts)
+}
+
+/// A departed car's unlanded predecessors must not be in a new candidate's history.
+pub(crate) async fn readmission_safe(
+    url: &str,
+    head: &str,
+    main: &str,
+    left: &[super::Left],
+    pr: u64,
+    token: Option<&str>,
+) -> Result<bool> {
+    Ok(readmission_block(url, head, main, left, pr, token)
+        .await?
+        .is_none())
+}
+
+pub(crate) async fn readmission_block(
+    url: &str,
+    head: &str,
+    main: &str,
+    left: &[super::Left],
+    pr: u64,
+    token: Option<&str>,
+) -> Result<Option<String>> {
+    let mut barriers = Vec::new();
+    let mut legacy = Vec::new();
+    for departure in left.iter().filter(|entry| entry.pr == pr) {
+        if let Some(original) = &departure.restore_head {
+            legacy.push(original.clone());
+        }
+        let Some(contaminated) = departure.contaminated_head.as_deref() else {
+            if !departure.contaminated_ahead.is_empty() {
+                return Err(Error::Invalid("missing stored train head".into()));
+            }
+            continue;
+        };
+        hgl_ai_proto::check_head(contaminated)
+            .map_err(|_| Error::Invalid("invalid stored train head".into()))?;
+        if departure.contaminated_ahead.is_empty() {
+            barriers.push(contaminated.to_string());
+        } else {
+            barriers.extend(departure.contaminated_ahead.iter().cloned());
+        }
+    }
+    if barriers.is_empty() && legacy.is_empty() {
+        return Ok(None);
+    }
+    barriers.sort();
+    barriers.dedup();
+    legacy.sort();
+    legacy.dedup();
+    for sha in barriers
+        .iter()
+        .chain(&legacy)
+        .map(String::as_str)
+        .chain([head, main])
+    {
+        hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    }
+    let dir = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
+    let path = dir.path();
+    success(
+        path,
+        &[
+            "init",
+            "--bare",
+            "--quiet",
+            "--template=",
+            "--object-format=sha1",
+        ],
+        None,
+    )
+    .await?;
+    let args = [
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-auto-gc",
+        "--",
+        url,
+        head,
+        main,
+    ];
+    success_authenticated(path, &args, None, token).await?;
+    for barrier in &barriers {
+        if !has_commit(path, barrier).await? {
+            continue;
+        }
+        let in_main = run(path, &["merge-base", "--is-ancestor", barrier, main], None).await?;
+        match in_main.status.code() {
+            Some(0) => continue,
+            Some(1) => {}
+            _ => return Err(Error::Invalid("git merge-base failed".into())),
+        }
+        let in_head = run(path, &["merge-base", "--is-ancestor", barrier, head], None).await?;
+        match in_head.status.code() {
+            Some(0) => return Ok(Some(barrier.clone())),
+            Some(1) => {}
+            _ => return Err(Error::Invalid("git merge-base failed".into())),
+        }
+    }
+    // Older snapshots saved only the original head. Permit forward work or a
+    // rebase onto main, but reject merges from anything outside that baseline.
+    for original in &legacy {
+        let original_exists = has_commit(path, original).await?;
+        if !(original_exists && is_ancestor(path, original, head).await?)
+            && !is_ancestor(path, main, head).await?
+        {
+            return Ok(Some(original.clone()));
+        }
+        let mut args = vec!["rev-list", "--parents", head, "--not", main];
+        if original_exists {
+            args.push(original);
+        }
+        let history = run(path, &args, None).await?;
+        if !history.status.success() {
+            return Err(Error::Invalid("git history check failed".into()));
+        }
+        let history = String::from_utf8(history.stdout)
+            .map_err(|_| Error::Invalid("invalid Git history".into()))?;
+        for line in history.lines() {
+            for parent in line.split_whitespace().skip(2) {
+                hgl_ai_proto::check_head(parent)
+                    .map_err(|_| Error::Invalid("invalid Git history".into()))?;
+                if !is_ancestor(path, parent, main).await?
+                    && !(original_exists && is_ancestor(path, parent, original).await?)
+                {
+                    return Ok(Some(parent.to_string()));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn has_commit(path: &Path, sha: &str) -> Result<bool> {
+    let commit = format!("{sha}^{{commit}}");
+    match run(path, &["cat-file", "-e", &commit], None)
+        .await?
+        .status
+        .code()
+    {
+        Some(0) => Ok(true),
+        Some(1 | 128) => Ok(false),
+        _ => Err(Error::Invalid("git cat-file failed".into())),
+    }
+}
+
+async fn is_ancestor(path: &Path, ancestor: &str, head: &str) -> Result<bool> {
+    match run(path, &["merge-base", "--is-ancestor", ancestor, head], None)
+        .await?
+        .status
+        .code()
+    {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(Error::Invalid("git merge-base failed".into())),
+    }
 }
 
 /// Fetch the two exact commits into a disposable bare repository and predict their merge.
@@ -36,67 +305,22 @@ pub(super) async fn predict_position(
     token: Option<&str>,
     front: bool,
 ) -> Result<Prediction> {
-    for sha in [head, ahead] {
-        hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
-    }
-    let dir = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
+    let dir = fetch_commits(url, &[head, ahead], token).await?;
     let path = dir.path();
-    success(
-        path,
-        &[
-            "init",
-            "--bare",
-            "--quiet",
-            "--template=",
-            "--object-format=sha1",
-        ],
-        None,
-    )
-    .await?;
-    success_authenticated(
-        path,
-        &[
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--no-auto-gc",
-            "--",
-            url,
-            head,
-            ahead,
-        ],
-        None,
-        token,
-    )
-    .await?;
     let ancestor = run(path, &["merge-base", "--is-ancestor", ahead, head], None).await?;
     match ancestor.status.code() {
         Some(0) => return Ok(Prediction::Contained),
         Some(1) => (),
         _ => return Err(Error::Invalid("git merge-base failed".into())),
     }
-    let merged = run(
-        path,
-        &["merge-tree", "--write-tree", head, ahead],
-        Some(head),
-    )
-    .await?;
-    match merged.status.code() {
-        Some(0) => {
-            let output = String::from_utf8(merged.stdout)
-                .map_err(|_| Error::Invalid("git merge-tree gave invalid output".into()))?;
-            let tree = output.lines().next().unwrap_or_default();
-            hgl_ai_proto::check_head(tree)
-                .map_err(|_| Error::Invalid("invalid merge tree ID".into()))?;
-            if front && only_merge_commits_contained(path, head, ahead, tree).await? {
-                return Ok(Prediction::Contained);
-            }
-            Ok(Prediction::Clean(tree.to_string()))
-        }
-        Some(1) => Ok(Prediction::Conflict),
-        _ => Err(Error::Invalid("git merge-tree failed".into())),
+    let result = merge_tree(path, head, ahead).await?;
+    if let Prediction::Clean(tree) = &result
+        && front
+        && only_merge_commits_contained(path, head, ahead, tree).await?
+    {
+        return Ok(Prediction::Contained);
     }
+    Ok(result)
 }
 
 /// GitHub lands each predecessor with a merge commit. Keep the reviewed car
@@ -217,36 +441,10 @@ pub(super) async fn predict_chain_with_token(
     cars: &[(u64, String)],
     token: Option<&str>,
 ) -> Result<Vec<(u64, Prediction)>> {
-    hgl_ai_proto::check_head(main).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
-    for (_, head) in cars {
-        hgl_ai_proto::check_head(head).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
-    }
-    let dir = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
+    let mut shas = vec![main];
+    shas.extend(cars.iter().map(|(_, head)| head.as_str()));
+    let dir = fetch_commits(url, &shas, token).await?;
     let path = dir.path();
-    success(
-        path,
-        &[
-            "init",
-            "--bare",
-            "--quiet",
-            "--template=",
-            "--object-format=sha1",
-        ],
-        None,
-    )
-    .await?;
-    let mut args = vec![
-        "fetch",
-        "--quiet",
-        "--no-tags",
-        "--no-write-fetch-head",
-        "--no-auto-gc",
-        "--",
-        url,
-        main,
-    ];
-    args.extend(cars.iter().map(|(_, head)| head.as_str()));
-    success_authenticated(path, &args, None, token).await?;
     let mut ahead = main.to_string();
     let mut output = Vec::new();
     for (pr, head) in cars {
@@ -263,25 +461,11 @@ pub(super) async fn predict_chain_with_token(
             Some(1) => (),
             _ => return Err(Error::Invalid("git merge-base failed".into())),
         }
-        let merged = run(
-            path,
-            &["merge-tree", "--write-tree", head, &ahead],
-            Some(head),
-        )
-        .await?;
-        match merged.status.code() {
-            Some(1) => {
-                output.push((*pr, Prediction::Conflict));
-                break;
-            }
-            Some(0) => (),
-            _ => return Err(Error::Invalid("git merge-tree failed".into())),
-        }
-        let stdout = String::from_utf8(merged.stdout)
-            .map_err(|_| Error::Invalid("git merge-tree gave invalid output".into()))?;
-        let tree = stdout.lines().next().unwrap_or_default();
-        hgl_ai_proto::check_head(tree)
-            .map_err(|_| Error::Invalid("invalid merge tree ID".into()))?;
+        let prediction = merge_tree(path, head, &ahead).await?;
+        let Prediction::Clean(tree) = &prediction else {
+            output.push((*pr, prediction));
+            break;
+        };
         if output.is_empty() && only_merge_commits_contained(path, head, main, tree).await? {
             output.push((*pr, Prediction::Contained));
             ahead = head.clone();
@@ -310,7 +494,7 @@ pub(super) async fn predict_chain_with_token(
         let synthetic = text.trim();
         hgl_ai_proto::check_head(synthetic)
             .map_err(|_| Error::Invalid("invalid synthetic commit ID".into()))?;
-        output.push((*pr, Prediction::Clean(tree.to_string())));
+        output.push((*pr, prediction));
         ahead = synthetic.to_string();
     }
     Ok(output)
@@ -795,8 +979,25 @@ mod tests {
         let conflict = repo.commit("shared", "main\n");
         assert_eq!(
             predict(url, &car, &conflict).await.unwrap(),
-            Prediction::Conflict
+            Prediction::Conflict(vec!["\"shared\"".into()])
         );
+        assert_eq!(
+            count_conflicts(url, &conflict, &[&base, &car, &clean, &conflict], None)
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn conflict_paths_escape_control_characters_and_redact_secrets() {
+        assert_eq!(display_conflict_path(b"path\n\tname"), "\"path\\n\\tname\"");
+        assert_eq!(
+            display_conflict_path(format!("ghp_{}", "a".repeat(36)).as_bytes()),
+            "[redacted path]"
+        );
+        assert_eq!(display_conflict_path(&[b'a'; 161]), "[redacted path]");
+        assert_eq!(display_conflict_path(&[0xff]), "[non-UTF-8 path]");
     }
     #[tokio::test]
     async fn reset_requires_every_first_parent_merge_to_be_recorded() {
@@ -932,7 +1133,10 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(&planned[0], (1, Prediction::Clean(_))));
-        assert_eq!(planned[1], (2, Prediction::Conflict));
+        assert_eq!(
+            planned[1],
+            (2, Prediction::Conflict(vec!["\"shared\"".into()]))
+        );
     }
     #[tokio::test]
     async fn untrusted_branch_and_remote_errors_are_not_echoed() {

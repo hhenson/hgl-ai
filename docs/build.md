@@ -74,8 +74,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   see `HGL_SDK_NAME`); `tool:NAME` by a command on `PATH`; `step:NAME` by that earlier step
   passing. A missing SDK or tool is *not run*, not a failure.
 - Steps see `HGL_AI_BUILD_ID`, `HGL_AI_SRC`, `HGL_AI_BUILD_DIR` (CMake trees go there),
-  `CARGO_TARGET_DIR` and `TMPDIR` inside the build workspace. Cached jobs also set
-  `CARGO_BUILD_BUILD_DIR`. Values in `env` expand `$VAR` from these variables.
+  `CARGO_TARGET_DIR` and `TMPDIR` inside the build workspace. Local task runs set
+  `CARGO_BUILD_BUILD_DIR` inside the task, and cached builder jobs set it to their cache
+  slot. Values in `env` expand `$VAR` from these variables.
 - `artifacts` are copied to `<log dir>/artifacts/<step>/`; `junit` and `catch2` read the
   `.xml` ones (else the log). `lines` takes `patterns = { error = [...], warning = [...] }`
   with named groups `file`, `line`, `col`, `code`, `message`.
@@ -155,7 +156,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     must be running and retain the run.
   - `hgl-ai builder drain|retire|resume LABEL` sets `HGL_STATE/builder.<label>`;
     `mode = drain` drains every builder. A shutdown cancels running builds and returns
-    their jobs to the inbox.
+    their jobs to the inbox. On restart a builder marks its abandoned running jobs
+    `not-run` before accepting deliveries. `hgl-ai build cancel ID` cancels a queued
+    build atomically. A builder reports the cancellation when it receives that job.
   - Cargo 1.91+ reuses intermediates in `cargo-cache/<platform>/` under the executor's
     work directory. A cache slot belongs to one repository and one job at a time.
     It uses a stable checkout path under `jobs/`, with a fresh checkout and fresh final
@@ -205,23 +208,21 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     verdict the gate reads. Build ids order nothing; they only need to be unique.
   - A recipe update needs new verdicts: the gate reads the current revision's key, so a
     pass under an older recipe no longer counts.
-  - Once a command has asked for a build, it waits for that build while it may come
-    (queued with a builder that takes jobs, or running there). It ignores any older
-    `running` in the key, and asks again only when its build is lost: its builder gone
-    from `HGL_HOSTS` or retired, a queued job's builder not taking jobs, past `until`, or
-    an end without its verdict. A `running` it did not ask for is waited on unless it is
-    lost the same way. One command asks a pair at most 3 times, then reports it not run.
-  - The train uses proposed main as its build base. Under the landing lock it keeps the
-    latest request per PR and verdict on the hub, resumes dispatch with the same job ID,
-    and waits for queued jobs across invocations. The train checks for merge conflicts
-    before dispatching. A stored `not-run` blocks admission or removes the car unless
-    Git confirms a conflict, which follows the merge-only sendback. Later train passes
-    keep that result for the same head, proposed base and recipe revision.
+  - Gate clients share a dispatch intent in `HGL_STATE/gate.build.<digest>` for the
+    repository, head, main, current recipe revision and platform. Concurrent requests
+    attach to one build ID. Recovery resumes an interrupted dispatch with that ID.
+    Train requests use proposed main and check for conflicts under the landing lock.
+    Landing and train dry runs report the missing builds without taking that lock.
+  - The gate replaces abandoned builds, including a running job whose builder has
+    missed two minutes of heartbeats. A macOS builder using the builder-step profile
+    checks its Cargo cache offline before running a gate checkout with a root
+    `Cargo.lock`. A cache miss or a network-denied dependency fetch yields `not-run`.
+    The gate retries on another builder. A code failure remains final for its pair.
   - Verdict keys go on facts, never on a note's word (notes are not authenticated,
     hgl-ai#16). On a `landed` or `closed` note, a builder asks GitHub for the pull
     request's state. Once GitHub confirms a merge or closure, the builder purges the PR's
     verdicts and durable train requests. Its hourly sweep also finds PRs with only a
-    request slot, including candidates closed before admission. Only verdict keys expire
+    request slot, including candidates closed before admission. Verdict keys and shared dispatch intents expire
     after 15 days, measured from the hub's write time. While GitHub is on hold or
     unreachable, request slots stay queued for a later sweep.
   - `hgl-ai build gate REPO PR [--wait] [--timeout DUR]` does the same by hand. It prints

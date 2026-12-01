@@ -41,15 +41,18 @@ pub async fn run(
     marker: &str,
     login: Login,
 ) -> ModelRun {
-    let mut reply = RunReply::unavailable(ModelStatus::Failed);
-    let Ok(dir) = tempfile::Builder::new().prefix("precheck-").tempdir() else {
-        return ModelRun {
-            reply,
-            started: false,
-            quota: false,
-        };
+    let unavailable = || ModelRun {
+        reply: RunReply::unavailable(ModelStatus::Failed),
+        started: false,
+        quota: false,
     };
-    let mut spec = command(bin, model, dir.path(), prompt);
+    let Ok(dir) = tempfile::Builder::new().prefix("precheck-").tempdir() else {
+        return unavailable();
+    };
+    let Some(mut spec) = command(bin, model, dir.path(), prompt) else {
+        return unavailable();
+    };
+    let mut reply = RunReply::unavailable(ModelStatus::Failed);
     let credentials = match login {
         Login::Saved => {
             spec.isolated = true;
@@ -145,7 +148,7 @@ fn login_env() -> Vec<(OsString, OsString)> {
 
 // Use the configured logins in a fresh directory with no checkout, without the
 // bridge's agent permissions. The PR content stays on stdin.
-fn command(bin: &Path, binding: &Resolved, cwd: &Path, prompt: &str) -> CmdSpec {
+fn command(bin: &Path, binding: &Resolved, cwd: &Path, prompt: &str) -> Option<CmdSpec> {
     let (mut args, input) = match binding.runtime {
         Runtime::Codex => (
             vec![
@@ -234,19 +237,20 @@ fn command(bin: &Path, binding: &Resolved, cwd: &Path, prompt: &str) -> CmdSpec 
             .collect(),
             prompt.as_bytes().to_vec(),
         ),
+        Runtime::Kimi => return None,
     };
     args.extend(model_args(binding));
     if binding.runtime == Runtime::Codex {
         args.push("-".into());
     }
-    CmdSpec {
+    Some(CmdSpec {
         program: bin.to_owned(),
         isolated: false,
         args: args.into_iter().map(Into::into).collect(),
         env: Vec::new(),
         cwd: cwd.to_path_buf(),
         input,
-    }
+    })
 }
 
 #[derive(Default)]
@@ -322,6 +326,7 @@ fn usage(runtime: Runtime, v: &Value) -> Option<Tokens> {
             "thinking_tokens",
             "cache_creation_input_tokens",
         ),
+        Runtime::Kimi => return None,
     };
     let n = |key: &str| v[key].as_u64().unwrap_or_default();
     Some(Tokens {
