@@ -164,6 +164,13 @@ pub fn cargo_gaps(cargo_home: &Path, lock: &str) -> Result<CargoGaps, String> {
         if !valid_name(name) || !valid_version(version) {
             return Err("Cargo.lock: a package name or version no registry allows".into());
         }
+        // The fetch profile reaches only 443: every source is HTTPS (r5, invariants B).
+        let https = ["registry+https://", "sparse+https://", "git+https://"]
+            .iter()
+            .any(|t| source.starts_with(t));
+        if !https {
+            return Err("Cargo.lock: a source that is not HTTPS (registry, sparse or git)".into());
+        }
         if let Some((_, rev)) = source.strip_prefix("git+").and_then(|s| s.rsplit_once('#'))
             && (rev.len() != 40 || !rev.bytes().all(|b| b.is_ascii_hexdigit()))
         {
@@ -498,6 +505,29 @@ mod tests {
             2
         );
         fs::remove_file(&linked).unwrap();
+    }
+
+    /// hgl-ai#559 r5 (6124071168) 4: the fetch reaches only 443, so every Cargo source
+    /// is HTTPS; anything else is refused before a fetch is scheduled.
+    #[test]
+    fn a_source_that_is_not_https_is_an_error() {
+        let home = tempfile::tempdir().unwrap();
+        for source in [
+            "registry+http://registry.example/index",
+            "sparse+http://index.example/",
+            "git+http://example.invalid/g#0123456789abcdef0123456789abcdef01234567",
+            "git+ssh://git@example.invalid/g#0123456789abcdef0123456789abcdef01234567",
+            "registry+file:///srv/registry",
+        ] {
+            let l =
+                format!("[[package]]\nname = \"x\"\nversion = \"1.0.0\"\nsource = \"{source}\"\n");
+            assert_eq!(
+                cargo_gaps(home.path(), &l).unwrap_err(),
+                "Cargo.lock: a source that is not HTTPS (registry, sparse or git)",
+                "{source}"
+            );
+        }
+        assert!(cargo_gaps(home.path(), &lock(&checksum())).is_ok());
     }
 
     #[test]

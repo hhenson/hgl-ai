@@ -194,7 +194,7 @@ impl Local {
                 .and_then(|launch| wrap(&launch, cmd).map(|w| (launch, w)));
             match launched {
                 Ok((launch, wrapped)) => {
-                    let r = run_capped(&wrapped, fetch_cap(), log, cancel);
+                    let r = run_capped_piped(&wrapped, fetch_cap(), log, cancel);
                     launch.keep_scratch();
                     r
                 }
@@ -432,7 +432,6 @@ fn children_cpu() -> Duration {
 /// Run `cmd` under `spec` with stdout and stderr into `log`. The shared runner of local
 /// steps and of `build shell`'s probes.
 pub fn run_capped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
-    let started = Instant::now();
     let mut r = StepRun {
         cap: Some(spec.mem_bytes),
         ..StepRun::default()
@@ -451,11 +450,86 @@ pub fn run_capped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> 
             return r;
         }
     };
+    run_capped_with(cmd, spec, file.into(), err.into(), cancel, r)
+}
+
+/// The most bytes of a fetch's output kept in its log.
+const FETCH_LOG_BYTES: u64 = 64 << 20;
+
+/// [`run_capped`] for a child that must not hold the supervisor's log (hgl-ai#559 A5):
+/// its stdout and stderr are the write ends of one pipe, and a supervisor thread copies
+/// at most [`FETCH_LOG_BYTES`] of it into `log`. The child never has a descriptor of the
+/// log file, which it could seek, truncate or keep after the build.
+pub fn run_capped_piped(cmd: &Command, spec: CapSpec, log: &Path, cancel: &Cancel) -> StepRun {
+    use std::io::{Read as _, Write as _};
+    let mut r = StepRun {
+        cap: Some(spec.mem_bytes),
+        ..StepRun::default()
+    };
+    let mut file = match std::fs::File::create(log) {
+        Ok(f) => f,
+        Err(e) => {
+            r.error = Some(format!("{}: {e}", log.display()));
+            return r;
+        }
+    };
+    // Both ends close on exec: the child gets only the write end, as its stdout and
+    // stderr.
+    let (mut reader, writer) = match std::io::pipe() {
+        Ok(p) => p,
+        Err(e) => {
+            r.error = Some(format!("a pipe for the fetch's output: {e}"));
+            return r;
+        }
+    };
+    let err = match writer.try_clone() {
+        Ok(w) => w,
+        Err(e) => {
+            r.error = Some(format!("a pipe for the fetch's output: {e}"));
+            return r;
+        }
+    };
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 64 << 10];
+        let mut kept = 0u64;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let room = FETCH_LOG_BYTES.saturating_sub(kept) as usize;
+                    if room > 0 {
+                        let _ = file.write_all(&buf[..n.min(room)]);
+                        kept += n.min(room) as u64;
+                    }
+                }
+            }
+        }
+        let _ = done.send(());
+    });
+    // The CapCommand, and with it this process's copies of the write end, is consumed
+    // by the spawn.
+    let r = run_capped_with(cmd, spec, writer.into(), err.into(), cancel, r);
+    // A descendant that outlives the child may still hold the pipe: the copy is waited
+    // for briefly, then left to end on its own.
+    let _ = finished.recv_timeout(Duration::from_secs(5));
+    r
+}
+
+fn run_capped_with(
+    cmd: &Command,
+    spec: CapSpec,
+    stdout: Stdio,
+    stderr: Stdio,
+    cancel: &Cancel,
+    mut r: StepRun,
+) -> StepRun {
+    let started = Instant::now();
     let before = children_cpu();
     let child = CapCommand::new(spec, cmd)
         .stdin(Stdio::null())
-        .stdout(file)
-        .stderr(err)
+        .stdout(stdout)
+        .stderr(stderr)
         .spawn();
     let child = match child {
         Ok(c) => c,

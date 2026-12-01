@@ -1021,6 +1021,8 @@ mod tests {
             "\"/opt/homebrew/var",
             "(subpath \"/private/etc\")",
             "(subpath \"/opt/homebrew\")",
+            "(subpath \"/opt/homebrew/etc/openssl@3\")",
+            "(subpath \"/opt/homebrew/etc/ca-certificates\")",
             "*:80",
             "network-bind",
             "network-inbound",

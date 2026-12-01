@@ -450,7 +450,7 @@ directories steps link to) runs under the Seatbelt fetch profile. That profile
 composes its own base, not `common.sb`. It can write only `cargo/`, `npm/` and
 its own fresh `runs/<random>/`, which also holds its temporary directories. It
 reads the checkout, but not its `.git`, the toolchain and system code, the
-Homebrew program trees and CA bundles, and a short list of `/private/etc`
+Homebrew program trees and CA bundle files (no OpenSSL configuration), and a short list of `/private/etc`
 files. It connects only to port 443 and DNS, with loopback denied. It reads no
 home, credential, keychain, account preferences, `/opt/homebrew/var`, step
 cache or other run directory. The builder writes a run directory only before
@@ -481,10 +481,12 @@ this host is eligible for. Lockfile names and versions are validated before
 they become names. npm runs on its run directory's copy of the checkout with
 no `.npmrc` in any case (the volume's own lookup confirms it), with
 `/dev/null` as its user configuration and the builder's empty file as its global
-one. An npm lockfile or `npm-shrinkwrap.json` naming a git or `http:` source,
+one. A Cargo source that is not HTTPS is refused. An npm lockfile or
+`npm-shrinkwrap.json` naming a git or `http:` source,
 or a local path outside the checkout, is refused. A checkout with a symlink
 out of its tree is refused. A failed fetch reports the build `not-run`, never
-`fail`; its logs are `fetch-*.log` beside the step logs. `doctor`, run as the
+`fail`; its logs are `fetch-*.log` beside the step logs, written by the builder
+from the fetch's output pipe (the fetch never holds the log file). `doctor`, run as the
 builder account, checks main's `Cargo.lock` against the downloads and warns
 about anything missing and about a clone it cannot inspect.
 

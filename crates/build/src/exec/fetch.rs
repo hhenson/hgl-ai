@@ -434,7 +434,11 @@ fn stage_of(src: &Path) -> Result<Stage, String> {
                 if lower != ".git" && lower != "node_modules" {
                     todo.push(path);
                 }
-            } else if kind.is_file() && !is_npm_config(&name) {
+            } else if kind.is_file()
+                && !is_npm_config(&name)
+                // A worktree's `.git` is a file naming its git directory: never staged.
+                && name.to_string_lossy().to_lowercase() != ".git"
+            {
                 if files.len() >= STAGE_FILES {
                     return Err(format!(
                         "the checkout has more than {STAGE_FILES} files to stage for npm"
@@ -1535,6 +1539,73 @@ mod tests {
         ] {
             assert!(!npm_source_ok(bad), "{bad}");
         }
+    }
+
+    /// r5 (6124071168) 4: a Cargo lockfile with an HTTP source is refused at planning.
+    #[test]
+    fn a_cargo_http_source_is_refused_at_planning() {
+        let f = fixture();
+        let lock = cargo_lock(&["itoa"]).replace(
+            "registry+https://github.com/rust-lang/crates.io-index",
+            "registry+http://registry.example/index",
+        );
+        fs::write(f.paths.src.join("Cargo.lock"), lock).unwrap();
+        assert_eq!(
+            plan(&f.paths, &tools()).err().unwrap(),
+            "Cargo.lock: a source that is not HTTPS (registry, sparse or git)"
+        );
+    }
+
+    /// r5 (6124071168) 2: a worktree's `.git` is a file naming its git directory; it is
+    /// never staged, in any case.
+    #[test]
+    fn a_worktree_git_file_is_not_staged() {
+        let f = fixture();
+        web(&f);
+        fs::write(
+            f.paths.src.join(".git"),
+            "gitdir: /builder/clones/demo/worktrees/x\n",
+        )
+        .unwrap();
+        fs::create_dir_all(f.paths.src.join("sub")).unwrap();
+        fs::write(f.paths.src.join("sub/.GIT"), "gitdir: elsewhere\n").unwrap();
+        let stage = stage_of(&f.paths.src).unwrap();
+        for (from, _) in stage.iter() {
+            assert_ne!(
+                from.file_name().unwrap().to_string_lossy().to_lowercase(),
+                ".git",
+                "{}",
+                from.display()
+            );
+        }
+        assert!(!stage.is_empty());
+    }
+
+    /// r5 (6124071168) 1, A5: a fetch child writes a pipe; the supervisor alone holds
+    /// the log file. Real processes: the integration tier.
+    #[cfg(feature = "integration-tests")]
+    #[test]
+    fn a_fetch_child_gets_a_pipe_not_the_log_file() {
+        let f = fixture();
+        let log = f.logs.join("fetch-x.log");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            // stdout's own type (BSD or GNU stat): a pipe reads as a FIFO.
+            // (fd 3: inside $(...), fd 1 is the substitution's own pipe).
+            "exec 3>&1; if [ \"$(uname)\" = Darwin ]; then t=$(stat -L -f %HT /dev/fd/3); else t=$(stat -L -c %F /dev/fd/3); fi; \
+             case \"$t\" in *ifo*|*IFO*) echo piped; echo err >&2;; *) echo file;; esac",
+        ]);
+        let spec = hgl_ai_cap::CapSpec::new(1 << 30).with_time(std::time::Duration::from_secs(60));
+        let r = crate::exec::local::run_capped_piped(&cmd, spec, &log, &Cancel::default());
+        assert_eq!(r.exit, Some(0), "{r:?}");
+        let text = fs::read_to_string(&log).unwrap();
+        assert!(text.contains("piped") && text.contains("err"), "{text}");
+        assert!(!text.contains("file"), "{text}");
+        // The step runner, by contrast, hands the log file itself over.
+        let r = crate::exec::local::run_capped(&cmd, spec, &log, &Cancel::default());
+        assert_eq!(r.exit, Some(0));
+        assert!(fs::read_to_string(&log).unwrap().contains("file"));
     }
 
     /// Bot review 6123469706 (2): a case-insensitive volume opens `.NPMRC` for `.npmrc`.

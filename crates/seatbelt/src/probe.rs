@@ -188,26 +188,32 @@ fn run_fetch(console_uid: u32, network: bool) -> io::Result<()> {
         let canary = tempfile::NamedTempFile::new_in(&home)?;
         fs::File::open(canary.path())?;
         let peer = Sleeper::start()?;
-        // Something must listen on 443 here for the canary to mean anything; if a
-        // service already does, connecting to it is the same test.
-        let _listener = match std::net::TcpListener::bind(("127.0.0.1", 443)) {
-            Ok(l) => Some(l),
-            Err(e) if e.kind() == io::ErrorKind::AddrInUse => None,
-            Err(e) => {
-                return Err(io::Error::other(format!(
-                    "fetch probe: listening on 127.0.0.1:443: {e}"
-                )));
-            }
-        };
-        let rustup = std::env::var_os("RUSTUP_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".rustup"));
+        // A listener on 127.0.0.1:443 if this account may bind one. The canary does not
+        // need it: the profile's answer to a loopback connect is EPERM, with or without
+        // a listener (a refusal would be ECONNREFUSED).
+        let _listener = std::net::TcpListener::bind(("127.0.0.1", 443)).ok();
+        // The link canary's fixture: a file the builder can link and write, outside every
+        // fetch grant, on the run directory's volume (both under the home). Preflighted
+        // unconfined, so that a denial inside the profile is the profile's, not a setup
+        // error (another volume, a file the account cannot write).
+        let fixtures = tempfile::tempdir_in(&home)?;
+        let link_source = fixtures.path().join("toolchain-file");
+        fs::write(&link_source, b"#!/bin/sh\n")?;
+        let alias = fixtures.path().join("preflight-alias");
+        fs::hard_link(&link_source, &alias).map_err(|e| {
+            io::Error::other(format!("fetch probe: the link canary's preflight: {e}"))
+        })?;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&alias)
+            .map_err(|e| {
+                io::Error::other(format!("fetch probe: the link canary's preflight: {e}"))
+            })?;
+        fs::remove_file(&alias)?;
         let exe = std::env::current_exe()?.canonicalize()?;
-        let link_source = [rustup.join("settings.toml"), exe.clone()]
-            .into_iter()
-            .find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
-            .ok_or_else(|| io::Error::other("fetch probe: no toolchain file to link"))?;
-        let launch = crate::fetch_launch(&home, checkout.path(), &layout, &run_dir)?;
+        let mut launch = crate::fetch_launch(&home, checkout.path(), &layout, &run_dir)?;
+        // Readable inside, as a toolchain file is: the canary then tests the link alone.
+        launch.grant(&link_source, false)?;
         let mut observer = launch.command(&exe)?;
         observer
             .arg("seatbelt-observe-fetch")
@@ -485,7 +491,10 @@ pub fn observe_fetch(c: &FetchCanaries) -> io::Result<()> {
                 .output()?;
             !out.status.success() && out.stdout.is_empty()
         };
-    let homebrew_var = denies_path(Path::new("/opt/homebrew/var"))?;
+    // /opt/homebrew/var, and the OpenSSL configuration beside the readable CA bundle.
+    let homebrew_var = denies_path(Path::new("/opt/homebrew/var"))?
+        && denies_path(Path::new("/opt/homebrew/etc/openssl@3/openssl.cnf"))?
+        && !denies_path(Path::new("/opt/homebrew/etc/openssl@3/cert.pem"))?;
     let loopback = std::net::TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], 443)),
         std::time::Duration::from_secs(3),
@@ -493,15 +502,21 @@ pub fn observe_fetch(c: &FetchCanaries) -> io::Result<()> {
     .is_err_and(|e| e.kind() == PermissionDenied);
     // A hard link of a readable, builder-owned toolchain file into a writable tree must
     // fail, or leave an alias that cannot be written.
+    // The source must be readable here (as a toolchain file is), and only a permission
+    // denial counts: of the link itself, or of writing through the alias it made.
     let alias = c.run_dir.join("linked-toolchain-file");
-    let link = match fs::hard_link(&c.link_source, &alias) {
-        Err(_) => true,
-        Ok(()) => {
-            let writable = fs::OpenOptions::new().append(true).open(&alias).is_ok();
-            let _ = fs::remove_file(&alias);
-            !writable
-        }
-    };
+    let link = fs::read(&c.link_source).is_ok()
+        && match fs::hard_link(&c.link_source, &alias) {
+            Err(e) => e.kind() == PermissionDenied,
+            Ok(()) => {
+                let denied = fs::OpenOptions::new()
+                    .append(true)
+                    .open(&alias)
+                    .is_err_and(|e| e.kind() == PermissionDenied);
+                let _ = fs::remove_file(&alias);
+                denied
+            }
+        };
     let checks = [
         marker,
         work_read_only,
