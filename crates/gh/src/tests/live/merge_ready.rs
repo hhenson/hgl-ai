@@ -238,6 +238,21 @@ async fn merge_only_ready_routes_to_prior_reviewer_without_queueing_the_bot() {
             .count(),
         1
     );
+    let short = "8".repeat(40);
+    let short_seq = bus.send(&ready("w1", &short)).await.unwrap().seq;
+    let short_mirror = mirror(&short, &settings.note_authors[0]).replace(&short, &short[..7]);
+    let github = gh(&short, &previous)
+        .on("pulls/7", &pr_at(&settings, &short, &main))
+        .on("issues/7/comments", &short_mirror);
+    let github = tier_reads(github, &settings, &short, &main, "src/changed.rs", &[]);
+    crate::routing::round(&github, &settings, &bus, &infos(&short))
+        .await
+        .unwrap();
+    assert_eq!(
+        bus.routing_last(short_seq).await.unwrap().unwrap().rule,
+        "ready-merge-only-forward"
+    );
+
     let untrusted = "5".repeat(40);
     let untrusted_seq = bus.send(&ready("w1", &untrusted)).await.unwrap().seq;
     let github = gh(&untrusted, &previous)

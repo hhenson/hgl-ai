@@ -271,7 +271,16 @@ pub(super) async fn merge_ready_mirrored(
         bot::is_note_author(&comment.author, &settings.note_authors)
     })
     .await?;
-    Ok(comments.ready(&settings.note_authors, head, 0).is_some())
+    Ok(comments
+        .ready(&settings.note_authors, head, 0)
+        .is_some_and(|(_, comment)| {
+            comment
+                .body
+                .lines()
+                .next()
+                .and_then(bot::note_header)
+                .is_some_and(|(_, sha)| sha.is_some_and(|sha| sha.len() >= 8))
+        }))
 }
 
 pub fn ready_digest(id: u64, body: &str) -> String {
@@ -578,6 +587,9 @@ impl<G: Gh> Job<'_, G> {
             let escalated = escalation
                 .as_ref()
                 .is_some_and(|h| n == &forward_ready(&s.controller, item, Some(h)));
+            if escalation.is_some() && !observed {
+                ledger::complete_handoff(bus, lease, &s.full(repo), pr, seq, &sent).await?;
+            }
             if ours || forwarded || observed || escalated {
                 if let Some(h) = &escalation {
                     *digest = ready_forward_line(n, Some(h));
@@ -840,7 +852,11 @@ impl<G: Gh> Job<'_, G> {
             let (line, sent) =
                 execute_merge_review(gh, s, bus, lease, item, &pending, &details, infos).await?;
             if let Some(sent) = sent {
-                ledger::complete(bus, lease, &s.full(repo), pr, seq, &sent).await?;
+                if sent.note.kind == Kind::Ready {
+                    ledger::complete_handoff(bus, lease, &s.full(repo), pr, seq, &sent).await?;
+                } else {
+                    ledger::complete(bus, lease, &s.full(repo), pr, seq, &sent).await?;
+                }
             }
             *digest = line;
             return Ok(true);

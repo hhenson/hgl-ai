@@ -325,57 +325,61 @@ async fn no_open_finding_routes_clear_unknown_and_off_rules() {
 
 #[tokio::test]
 async fn parked_merge_only_ready_routes_instead_of_waiting_forever() {
-    let Some(mut f) = Flow::new(&[]).await else {
-        return;
-    };
-    let previous = "b".repeat(40);
-    let main = "a".repeat(40);
-    let body = format!("[codex] (w1) Ready: alpha#7 at {HEAD} (merge only)\nunit tests");
-    f.comment("fleet", &body);
-    let mut note = Note::new(
-        Seat::new("w1").unwrap(),
-        f.settings.coord_seat.clone(),
-        Kind::Ready,
-        body,
-    );
-    note.repo = Some("alpha".into());
-    note.issue = 980;
-    note.head = Some(HEAD.into());
-    let seq = f.bus.send(&note).await.unwrap().seq;
-    f.run(&f.gh(FakeGh::default()), &Pending).await.unwrap();
-    assert!(f.outputs(seq).await.is_empty());
+    for trusted_mirror in [true, false] {
+        let Some(mut f) = Flow::new(&[]).await else {
+            return;
+        };
+        let previous = "b".repeat(40);
+        let main = "a".repeat(40);
+        let body = format!("[codex] (w1) Ready: alpha#7 at {HEAD} (merge only)\nunit tests");
+        f.comment("fleet", &body);
+        if !trusted_mirror {
+            f.comments[0]["user"]["login"] = json!("outsider");
+        }
+        let mut note = Note::new(
+            Seat::new("w1").unwrap(),
+            f.settings.coord_seat.clone(),
+            Kind::Ready,
+            body,
+        );
+        note.repo = Some("alpha".into());
+        note.issue = 980;
+        note.head = Some(HEAD.into());
+        let seq = f.bus.send(&note).await.unwrap().seq;
+        f.run(&f.gh(FakeGh::default()), &Pending).await.unwrap();
+        assert!(f.outputs(seq).await.is_empty());
 
-    let mut review = Note::new(
-        f.settings.controller.clone(),
-        Seat::new("r1").unwrap(),
-        Kind::Review,
-        "Review",
-    );
-    review.repo = Some("alpha".into());
-    review.issue = 7;
-    review.head = Some(previous.clone());
-    f.bus.send(&review).await.unwrap();
-    let mut receipt = Note::new(
-        Seat::new("r1").unwrap(),
-        f.settings.controller.clone(),
-        Kind::Receipt,
-        json!({
-            "repo": "alpha", "pr": 7, "head": previous, "main": main,
-            "reviewer": "r1", "family": "claude", "model": "test", "verdict": "clean",
-            "evidence": "reviewed", "limitations": "test"
-        })
-        .to_string(),
-    );
-    receipt.repo = Some("alpha".into());
-    receipt.issue = 7;
-    receipt.head = Some(previous.clone());
-    f.bus.send(&receipt).await.unwrap();
+        let mut review = Note::new(
+            f.settings.controller.clone(),
+            Seat::new("r1").unwrap(),
+            Kind::Review,
+            "Review",
+        );
+        review.repo = Some("alpha".into());
+        review.issue = 7;
+        review.head = Some(previous.clone());
+        f.bus.send(&review).await.unwrap();
+        let mut receipt = Note::new(
+            Seat::new("r1").unwrap(),
+            f.settings.controller.clone(),
+            Kind::Receipt,
+            json!({
+                "repo": "alpha", "pr": 7, "head": previous, "main": main,
+                "reviewer": "r1", "family": "claude", "model": "test", "verdict": "clean",
+                "evidence": "reviewed", "limitations": "test"
+            })
+            .to_string(),
+        );
+        receipt.repo = Some("alpha".into());
+        receipt.issue = 7;
+        receipt.head = Some(previous.clone());
+        f.bus.send(&receipt).await.unwrap();
 
-    let mut pr = crate::testutil::tiered_pr(&f.settings, HEAD, &main, &[]);
-    for side in ["base", "head"] {
-        pr[side]["repo"]["full_name"] = f.settings.full("alpha").into();
-    }
-    let gh = f.gh(
+        let mut pr = crate::testutil::tiered_pr(&f.settings, HEAD, &main, &[]);
+        for side in ["base", "head"] {
+            pr[side]["repo"]["full_name"] = f.settings.full("alpha").into();
+        }
+        let gh = f.gh(
         FakeGh::default()
             .on("api repos/hhenson/alpha/pulls/7", &pr.to_string())
             .on(
@@ -397,25 +401,54 @@ async fn parked_merge_only_ready_routes_instead_of_waiting_forever() {
                 &json!({"number":980,"labels":[],"repository_url":"https://api.github.com/repos/hhenson/alpha"}).to_string(),
             ),
     );
-    f.run(&gh, &())
-        .await
-        .unwrap_or_else(|error| panic!("{error:?}: {:?}", gh.calls()));
-    let outputs = f.outputs(seq).await;
-    let routed: Vec<_> = outputs
-        .iter()
-        .filter(|note| note.kind == Kind::Review && note.head.as_deref() == Some(HEAD))
-        .collect();
-    assert_eq!(routed.len(), 1, "{outputs:?}");
-    assert_eq!(routed[0].recipient.as_str(), "r1");
-    assert!(routed[0].body.contains(&format!(
-        "Review only the merge of {main} and its resolution since {previous}"
-    )));
-    assert_eq!(
-        f.bus.routing_last(seq).await.unwrap().unwrap().rule,
-        "ready-merge-only-review"
-    );
-    f.run(&gh, &()).await.unwrap();
-    assert_eq!(f.outputs(seq).await, outputs);
+        f.run(&gh, &())
+            .await
+            .unwrap_or_else(|error| panic!("{error:?}: {:?}", gh.calls()));
+        let outputs = f.outputs(seq).await;
+        let routed: Vec<_> = outputs
+            .iter()
+            .filter(|note| note.kind == Kind::Review && note.head.as_deref() == Some(HEAD))
+            .collect();
+        if trusted_mirror {
+            assert_eq!(routed.len(), 1, "{outputs:?}");
+            assert_eq!(routed[0].recipient.as_str(), "r1");
+            assert!(routed[0].body.contains(&format!(
+                "Review only the merge of {main} and its resolution since {previous}"
+            )));
+            assert_eq!(
+                f.bus.routing_last(seq).await.unwrap().unwrap().rule,
+                "ready-merge-only-review"
+            );
+        } else {
+            assert!(routed.is_empty(), "{outputs:?}");
+            assert!(
+                outputs.iter().any(|note| {
+                    note.kind == Kind::Ready && note.recipient == f.settings.controller
+                }),
+                "{outputs:?}"
+            );
+            assert_eq!(
+                f.bus.routing_last(seq).await.unwrap().unwrap().rule,
+                "ready-merge-only-forward"
+            );
+        }
+        let key = f
+            .bus
+            .state_keys("precheck.ready.")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|key| key.ends_with(&format!(".{seq}")))
+            .unwrap();
+        let observation: Value =
+            serde_json::from_str(&f.bus.state_get(&key).await.unwrap().unwrap().value).unwrap();
+        assert!(
+            !observation["delivered"].is_null(),
+            "trusted mirror: {trusted_mirror}"
+        );
+        f.run(&gh, &()).await.unwrap();
+        assert_eq!(f.outputs(seq).await, outputs);
+    }
 }
 
 #[tokio::test]

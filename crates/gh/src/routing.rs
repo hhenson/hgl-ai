@@ -154,7 +154,7 @@ impl PullHistory {
         let round = self
             .reviewed_heads
             .iter()
-            .filter(|sha| *sha != head)
+            .filter(|sha| *sha != head && !self.merge_reviews.contains(*sha))
             .count()
             + 1;
         let prior = self.outstanding.as_ref().map(|(seat, _)| seat).or_else(|| {
@@ -254,11 +254,10 @@ impl History {
                 if n.sender == settings.controller || n.sender == settings.coord_seat =>
             {
                 let history = self.pulls.entry(key).or_default();
-                if n.sender == settings.coord_seat
-                    && n.body
-                        .lines()
-                        .nth(2)
-                        .is_some_and(|line| line.starts_with("Review only the merge of "))
+                if n.body
+                    .lines()
+                    .nth(2)
+                    .is_some_and(|line| line.starts_with("Review only the merge of "))
                 {
                     history.merge_reviews.insert(head.clone());
                 }
@@ -1594,7 +1593,16 @@ async fn execute_merge_review(
         } else {
             false
         };
-        match merge_review_current(gh, settings, bus, note, &pending.action, infos).await? {
+        match Box::pin(merge_review_current(
+            gh,
+            settings,
+            bus,
+            note,
+            &pending.action,
+            infos,
+        ))
+        .await?
+        {
             MergeReady::Review => {}
             MergeReady::Forward(reason) => {
                 let handoff = ReadyHandoff::without_history(*pr, reason);
@@ -2801,6 +2809,51 @@ mod tests {
         assert_eq!(
             past.unwrap()
                 .handoff(7, &current, ReadyReason::ReviewedTwice)
+                .round,
+            Some(3)
+        );
+
+        let train_merge = "f".repeat(40);
+        let mut train_request = request(&train_merge);
+        train_request.body =
+            "[coord] Review: alpha#7\n\nReview only the merge of main since the prior head.".into();
+        for (seq, note) in [
+            (10, train_request),
+            (11, receipt(&train_merge, "controller merge delta")),
+        ] {
+            f.history.record(
+                StreamNote { seq, note },
+                None,
+                &f.pulls,
+                f.settings,
+                &f.hosts,
+            );
+        }
+        let past = f.history.pulls.get(&TaskKey {
+            repo: "alpha".into(),
+            issue: 7,
+        });
+        assert!(!past.unwrap().reviewed_heads.contains(&train_merge));
+        assert_eq!(
+            past.unwrap()
+                .handoff(7, &current, ReadyReason::ReviewedTwice)
+                .round,
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn consecutive_merge_heads_do_not_inflate_the_rework_round() {
+        let mut past = PullHistory::default();
+        past.reviewed_heads.extend([
+            "a".repeat(40),
+            "b".repeat(40),
+            "c".repeat(40),
+            "d".repeat(40),
+        ]);
+        past.merge_reviews.extend(["c".repeat(40), "d".repeat(40)]);
+        assert_eq!(
+            past.handoff(7, &"e".repeat(40), ReadyReason::ReviewedTwice)
                 .round,
             Some(3)
         );
