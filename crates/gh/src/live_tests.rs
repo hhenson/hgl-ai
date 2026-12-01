@@ -676,6 +676,8 @@ mod lock;
 mod merge_ready;
 #[path = "tests/live/pins.rs"]
 mod pins;
+#[path = "tests/live/pipeline.rs"]
+mod pipeline_live;
 #[path = "tests/live/precheck.rs"]
 mod precheck;
 #[path = "tests/live/ready_checks.rs"]

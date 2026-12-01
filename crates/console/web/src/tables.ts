@@ -3,7 +3,7 @@
 // and a stable id from the value otherwise (`alpha#12` in `prs`).
 
 import type { Row } from "./diff";
-import { age, parseBacklog, parseLanded, parsePrs, parseTrees, span, stage, stampMs } from "./parse";
+import { age, parseBacklog, parseLanded, parsePipeline, parsePrs, parseTrees, type PipelineBuild, span, stage, stampMs } from "./parse";
 
 /** Not `HGL_TREES`: its records hold paths; the trees come in `HGL_STATE/tasks`. */
 export const BUCKETS = ["HGL_HOSTS", "HGL_STATE", "HGL_METRICS", "HGL_BUILD", "HGL_USAGE"] as const;
@@ -47,6 +47,8 @@ export interface TableDef {
   caption: string;
   empty: string;
   sort?: [string, "asc" | "desc"];
+  /** Sorts the rows `sort` leaves equal. */
+  sortNext?: [string, "asc" | "desc"];
   columns: Column[];
   /** Fields shown only in the detail of a selected row. */
   detail?: Column[];
@@ -150,9 +152,32 @@ export const BURNDOWN: TableDef = {
     c("closed", "Closed", "num"), c("net", "Net", "num"),
   ],
 };
+export const SCHEDULED: TableDef = {
+  id: "scheduled",
+  caption: "Scheduled to land: the train's cars, then the others of the preferred order; select a row for the gate's line",
+  empty: "Nothing scheduled to land.",
+  sort: ["repo", "asc"],
+  sortNext: ["position", "asc"],
+  columns: [
+    c("repo", "Repository"),
+    c("position", "Order", "rank"),
+    c("pr", "Pull request", "text", { href: "pr_url" }),
+    c("place", "Train"),
+    c("tier", "Tier", "num"),
+    c("author", "Author"),
+    c("state", "State"),
+    c("why", "Why", "long"),
+    c("receipt", "Receipt"),
+    c("builds", "Local builds", "long"),
+    c("bot", "Review bot", "text", { tip: "Advisory: only its open P0 and P1 threads block, until resolved" }),
+    c("since", "In state since", "stamp"),
+    c("ready", "Ready since", "stamp"),
+  ],
+  detail: [c("head", "Head", "code"), c("base", "Built on", "code"), c("jobs", "Build jobs", "code"), c("gate", "Gate line", "code")],
+};
 export const LANDINGS: TableDef = {
   id: "landings",
-  caption: "The newest landings first; select a row for its merge commit",
+  caption: "Landed: the newest first; select a row for its merge commit",
   empty: "Nothing landed yet.",
   sort: ["when", "desc"],
   columns: [c("when", "Landed", "stamp"), c("pr", "Pull request", "text", { href: "pr_url" })],
@@ -207,7 +232,7 @@ export const TABS: Tab[] = [
   { id: "backlog", label: "Backlog", tables: [LABELS, BURNDOWN], chart: "backlog" },
   { id: "conversations", label: "Conversations", tables: [] },
   { id: "reports", label: "Status reports", tables: [] },
-  { id: "landings", label: "Landings", tables: [LANDINGS] },
+  { id: "landings", label: "Landings", tables: [SCHEDULED, LANDINGS] },
   { id: "fleet", label: "Fleet", tables: [FLEET] },
   { id: "builds", label: "Builds", tables: [RUNS, BUILDERS] },
   { id: "usage", label: "Usage", tables: [USAGE], chart: "usage" },
@@ -342,6 +367,15 @@ const opt = <T,>(v: T | undefined | null) => (v === undefined ? null : v);
 
 function sortedKeys(m: Map<string, string>): string[] {
   return [...m.keys()].sort();
+}
+
+/** A build's run record says where its job is now, before the coordinator reads again. */
+function liveBuild(b: PipelineBuild, head: string, runs: Map<string, string>): PipelineBuild {
+  if (!b.job || (b.state !== "queued" && b.state !== "building")) return b;
+  const run = json(runs.get(`run.${b.job}`) ?? "");
+  if (run?.head !== head) return b;
+  const state = ({ queued: "queued", running: "building", pass: "pass", fail: "fail", "not-run": "not run", stopped: "not run" } as Record<string, string>)[run.status];
+  return state ? { ...b, state } : b;
 }
 
 /** Every table's rows, in display order. */
@@ -511,6 +545,32 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     }
   }
 
+  out.scheduled = parsePipeline(state("prs")).rows.map((p) => {
+    const builds = p.builds.map((b) => liveBuild(b, p.head, raw.HGL_BUILD));
+    const shown = builds.map((b) => `${b.platform}: ${b.state}${b.builder && b.state !== "pass" ? ` on ${b.builder}` : ""}`);
+    return {
+      id: `${p.repo}#${p.pr}`,
+      repo: p.repo,
+      position: p.position,
+      place: p.car ? "in train" : "waiting",
+      pr: `${p.repo} #${p.pr}`,
+      pr_url: gh.pull(p.repo, p.pr),
+      tier: p.tier,
+      author: p.author,
+      state: p.state,
+      why: p.why,
+      receipt: p.receipt ?? "none at this head",
+      builds: shown.join("; ") || null,
+      bot: p.bot === null ? null : BOT[p.bot] ?? p.bot,
+      since: p.since,
+      ready: p.ready,
+      head: p.head,
+      base: p.base,
+      jobs: builds.flatMap((b) => (b.job ? [`${b.platform} ${b.job}`] : [])).join(", ") || null,
+      gate: p.gate,
+    };
+  });
+
   const seen = new Map<string, number>();
   const landed = parseLanded(state("landed.log"), ctx.githubRepos ?? []);
   out.landings = landed
@@ -624,7 +684,13 @@ export function notes(raw: Raw, now: number): Record<string, TabNote> {
     "The order the coordinator hands work out (docs/work.md WORK-1, WORK-3): issues labelled codex-priority, " +
     `then those labelled codex; within each${first || ", every repository alike"}; then oldest first. `;
   const backlogRead = stampMs(backlog.read);
+  const pipeline = stampMs(parsePipeline(raw.HGL_STATE.get("prs") ?? "").read);
   return {
+    landings: {
+      prefix: "Scheduled to land, as the coordinator last saw it. ",
+      readAt: pipeline,
+      suffix: pipeline !== null && now - pipeline > PRS_STALE_MS ? " Stale: the coordinator reads every 5 minutes." : "",
+    },
     prs: { prefix: "", readAt: at, suffix: stale },
     queue: { prefix: order, readAt: backlogRead, suffix: "" },
     backlog: { prefix: "", readAt: backlogRead, suffix: "" },
