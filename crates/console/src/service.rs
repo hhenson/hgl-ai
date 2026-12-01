@@ -106,6 +106,8 @@ pub async fn tell_status<S: DiskStore>(
     let Some(n) = on_status(app, payload) else {
         return Ok(());
     };
+    // One writer of the record at a time (PC-11): snapshot, write and memory together.
+    let write = app.disk_write.lock().await;
     let next = {
         let d = app.disk.lock().expect("disk");
         if seq <= d.through {
@@ -121,25 +123,34 @@ pub async fn tell_status<S: DiskStore>(
         next
     };
     store.put(&next).await?;
-    {
-        let mut d = app.disk.lock().expect("disk");
-        d.through = d.through.max(seq);
-        if !d.unsent.iter().any(|(s, _, _)| *s == seq) {
-            d.unsent.push(next.unsent.last().expect("pushed").clone());
-        }
-    }
+    *app.disk.lock().expect("disk") = next;
+    drop(write);
     send_disk(app, seq, n, store).await;
     Ok(())
 }
 
-/// Send the disk notification of status `seq` if no other attempt holds it (one sender per
-/// sequence, rule 12); taken, it leaves the unsent list, written with `put`.
+/// Send the disk notification of status `seq` if it is still unsent and no other attempt
+/// holds it (one sender per sequence, rule 12); taken, it leaves the unsent list, written
+/// with `put` under the record's write lock.
 async fn send_disk<S: DiskStore>(app: &App, seq: u64, n: Notification, store: &S) -> bool {
-    if !app.disk_sending.lock().expect("sending").insert(seq) {
-        return false;
+    {
+        // Claimed only while still unsent: a notice another attempt delivered since a
+        // retry listed it is not sent again.
+        let mut sending = app.disk_sending.lock().expect("sending");
+        let unsent = app
+            .disk
+            .lock()
+            .expect("disk")
+            .unsent
+            .iter()
+            .any(|(s, _, _)| *s == seq);
+        if !unsent || !sending.insert(seq) {
+            return false;
+        }
     }
     let sent = notify(app, n).await;
     if sent {
+        let _write = app.disk_write.lock().await;
         let left = {
             let mut d = app.disk.lock().expect("disk");
             d.unsent.retain(|(s, _, _)| *s != seq);
@@ -1551,6 +1562,80 @@ pub(crate) mod tests {
         assert!(store.last.lock().unwrap().is_none());
         up.disk_sending.lock().unwrap().remove(&5);
         assert_eq!(disk_retry(&up, &store).await, 0);
+    }
+
+    /// Review 6123558518 (P2): a notice another attempt delivered after a retry listed it is
+    /// not sent again: the claim needs it still unsent.
+    #[tokio::test]
+    async fn a_delivered_notice_is_not_claimed_again() {
+        let d = tempfile::tempdir().unwrap();
+        let up = app(d.path());
+        let store = MemStore::default();
+        *up.disk.lock().unwrap() = crate::DiskNotices {
+            through: 6,
+            unsent: vec![],
+        };
+        let n = Notification {
+            title: "Disk low on hub".into(),
+            priority: NPriority::High,
+            link: String::new(),
+        };
+        assert!(!send_disk(&up, 6, n, &store).await);
+        assert!(store.last.lock().unwrap().is_none(), "nothing written");
+    }
+
+    /// A store whose first write waits until released: the write of a retry held while a
+    /// new status is handled.
+    #[derive(Default)]
+    struct GateStore {
+        last: std::sync::Mutex<Option<crate::DiskNotices>>,
+        hold: std::sync::atomic::AtomicBool,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl DiskStore for GateStore {
+        async fn put(&self, d: &crate::DiskNotices) -> Result<(), String> {
+            if self.hold.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            *self.last.lock().unwrap() = Some(d.clone());
+            Ok(())
+        }
+    }
+
+    /// Review 6123558518 (P1, PC-11): a retry's write of its delivered notice, held while a
+    /// new status is recorded, must not land over that status: one writer of the record at
+    /// a time, so the hub ends with the new status handled.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_write_never_overwrites_a_newer_status() {
+        let d = tempfile::tempdir().unwrap();
+        let up = app(d.path());
+        let store = GateStore::default();
+        *up.disk.lock().unwrap() = crate::DiskNotices {
+            through: 7,
+            unsent: vec![(7, "Disk low on hub".into(), false)],
+        };
+        store.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+        let report = disk_report(&up, "critical");
+        let retry = disk_retry(&up, &store);
+        let status = async {
+            store.entered.notified().await;
+            // The new status, handled while the retry's write is held, then the release.
+            let told = tell_status(&up, 8, &report, &store);
+            let release = async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                store.release.notify_one();
+            };
+            let (told, ()) = tokio::join!(told, release);
+            told.unwrap();
+        };
+        tokio::join!(retry, status);
+        let last = store.last.lock().unwrap().clone().unwrap();
+        assert_eq!(last.through, 8, "{last:?}");
+        assert!(last.unsent.is_empty(), "both delivered: {last:?}");
+        assert_eq!(*up.disk.lock().unwrap(), last);
     }
 
     #[test]

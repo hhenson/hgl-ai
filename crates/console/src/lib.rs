@@ -66,6 +66,8 @@ pub struct App {
     pub(crate) disk: Mutex<DiskNotices>,
     /// The status sequences a disk notification is being sent for: one sender each.
     pub(crate) disk_sending: Mutex<std::collections::HashSet<u64>>,
+    /// Held across each snapshot, hub write and memory update of `disk`: one writer at a time.
+    pub(crate) disk_write: tokio::sync::Mutex<()>,
     /// The state kept on the hub has been taken back.
     pub(crate) restored: std::sync::atomic::AtomicBool,
     /// This app's fold, watched and steered by its own test only.
@@ -104,6 +106,7 @@ impl App {
             unsent_p1: Mutex::default(),
             disk: Mutex::default(),
             disk_sending: Mutex::default(),
+            disk_write: tokio::sync::Mutex::new(()),
             restored: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fold_probe: Default::default(),
