@@ -74,6 +74,8 @@ async fn setup(b: &Bus) -> (crate::Settings, Seat, Seat, Seat) {
             .collect(),
         memcap_gb: 64,
         work_root_free_gb: 200,
+        min_free_gb: None,
+        free_measured: false,
         updated_at: utc_now_stamp(),
         bridge: None,
         accounts_capable: false,

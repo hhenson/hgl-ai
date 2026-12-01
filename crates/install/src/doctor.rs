@@ -2915,6 +2915,8 @@ mod tests {
             seats: Vec::new(),
             memcap_gb: 0,
             work_root_free_gb: 0,
+            min_free_gb: None,
+            free_measured: false,
             updated_at: "20261128T000000Z".into(),
             bridge: None,
             accounts_capable,
