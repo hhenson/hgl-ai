@@ -623,6 +623,7 @@ async fn mechanical_lost_post_race_replay_and_two_round_limit() {
 
     // Independent review findings still get the ordinary first review sendback.
     let r = hgl_ai_proto::ReviewReceipt {
+        kind: hgl_ai_proto::ReceiptKind::Review,
         repo: "alpha".into(),
         pr: 7,
         head: HEAD.into(),
