@@ -1618,7 +1618,7 @@ async fn execute_merge_review(
                 let forwarded = forward_ready(&settings.controller, item, Some(&handoff));
                 record_handoff(bus, lease, settings, item, &handoff, &forwarded).await?;
                 let line = ready_forward_line(&forwarded, Some(&handoff));
-                return deliver(bus, lease, item.seq, line, forwarded).await;
+                return deliver(bus, lease, item, line, forwarded).await;
             }
             MergeReady::Superseded => {
                 events::record(bus, lease, settings, item, repo, *pr, "ready-merge-only-stale",
@@ -1641,7 +1641,7 @@ async fn execute_merge_review(
         );
         let mut review = routed_note(to, note, Kind::Review, *pr, body);
         add_bot_threads(gh, settings, &mut review).await?;
-        deliver(bus, lease, item.seq, pending.line.clone(), review).await
+        deliver(bus, lease, item, pending.line.clone(), review).await
     }.await;
     if let Some(landing) = landing {
         landing.release().await;

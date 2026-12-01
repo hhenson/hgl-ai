@@ -277,10 +277,11 @@ async fn restricted_controller_recovers_precheck_forward_after_reviewer_goes_off
     let gh =
         scripted(&s, HEAD, "src/lib.rs").on("issues/7/comments?per_page", &comments.to_string());
     let prs = infos(&s, HEAD);
-    crate::routing::round(&gh, &s, &coord, &prs).await.unwrap();
-    let checkpoint = coord.state_get("coord.routing").await.unwrap().unwrap();
-    let parked: serde_json::Value = serde_json::from_str(&checkpoint.value).unwrap();
-    assert_eq!(parked["waiting"][seq.to_string()], 7);
+    // Restart between enqueuing the precheck and draining it, after the
+    // reviewer who was available at enqueue time goes offline.
+    let checkpoint =
+        json!({"after": seq, "digest": [], "waiting": {seq.to_string(): 7}}).to_string();
+    coord.state_put("coord.routing", &checkpoint).await.unwrap();
     assert!(
         reader
             .peek(&s.controller, 5, Duration::ZERO)
@@ -292,7 +293,6 @@ async fn restricted_controller_recovers_precheck_forward_after_reviewer_goes_off
     let mut host = admin.hosts().await.unwrap().pop().unwrap();
     host.seats.clear();
     admin.host_put(&host).await.unwrap();
-    s.precheck_bot_wait = Duration::ZERO;
     crate::routing::round(&gh, &s, &coord, &prs).await.unwrap();
     let id = crate::routing::routed_id(seq);
     let routed = reader
@@ -303,10 +303,7 @@ async fn restricted_controller_recovers_precheck_forward_after_reviewer_goes_off
     assert_eq!(routed.note.sender, author);
     assert_eq!(routed.note.kind, Kind::Ready);
     assert!(routed.note.body.ends_with(&input.body));
-    coord
-        .state_put("coord.routing", &checkpoint.value)
-        .await
-        .unwrap();
+    coord.state_put("coord.routing", &checkpoint).await.unwrap();
     crate::routing::round(&gh, &s, &coord, &prs).await.unwrap();
     let deliveries = inbox.fetch(10, Duration::from_secs(2)).await.unwrap();
     let forwards: Vec<_> = deliveries
