@@ -64,6 +64,11 @@ describe("Store", () => {
     expect(built()).toBe("linux: pass; macos: building on mac1");
     expect(s.rows("scheduled")[0]).toMatchObject({ state: "building on macos", eta: "~8m" });
     expect(s.rows("scheduled")[1].eta).toBe("~8m");
+    for (const [status, step] of [["fail", "build failed on macos"], ["pass", "waiting for gate"]]) {
+      s.put("HGL_BUILD", "run.b-2", JSON.stringify({ id: "b-2", repo: "alpha", base: "aaaa", platform: "macos", head: "1111", status }));
+      s.flush();
+      expect(s.rows("scheduled")[0].state).toBe(step);
+    }
     s.put("HGL_BUILD", "run.b-2", JSON.stringify({ id: "b-2", repo: "alpha", base: "bbbb", platform: "macos", head: "1111", status: "fail" }));
     s.flush();
     expect(built()).toBe("linux: pass; macos: queued on mac1");
@@ -71,6 +76,12 @@ describe("Store", () => {
     s.put("HGL_BUILD", "run.b-2", JSON.stringify({ id: "b-2", repo: "alpha", base: "aaaa", platform: "macos", head: "2222", status: "fail" }));
     s.flush();
     expect(built()).toBe("linux: pass; macos: queued on mac1");
+    // The next published sequence moves #8 to the front in the existing grid.
+    s.put("HGL_STATE", "prs", car(8, 1, { car: true }) + car(9, 2, { car: true }));
+    s.flush();
+    expect(s.rows("scheduled").map((r) => [r.pr, r.position, r.rides])).toEqual([
+      ["alpha #8", 1, "main"], ["alpha #9", 2, "main + #8"],
+    ]);
   });
 
   it("turns a put or delete into one transaction of the rows that changed", () => {

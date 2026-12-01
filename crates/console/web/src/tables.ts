@@ -390,6 +390,16 @@ function liveBuild(b: PipelineBuild, p: Scheduled, runs: Map<string, string>): P
   return state ? { ...b, state } : b;
 }
 
+function currentStep(p: Scheduled, builds: PipelineBuild[]): string {
+  if (p.state !== "waiting for build") return p.state;
+  for (const [state, label] of [["fail", "build failed"], ["not run", "build did not run"], ["building", "building"], ["paused", "build paused"]]) {
+    const platforms = builds.filter((b) => b.state === state).map((b) => b.platform);
+    if (platforms.length) return `${label} on ${platforms.join(", ")}`;
+  }
+  if (builds.length && builds.every((b) => b.state === "pass")) return "waiting for gate";
+  return p.state;
+}
+
 /** Median successful run duration by repository and platform, from retained build history. */
 function typicalDurations(runs: Map<string, string>): Map<string, number> {
   const samples = new Map<string, number[]>();
@@ -630,7 +640,6 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     const builds = p.builds.map((b) => liveBuild(b, p, raw.HGL_BUILD));
     const shown = builds.map((b) => `${b.platform}: ${b.state}${b.builder && b.state !== "pass" ? ` on ${b.builder}` : ""}`);
     const train = trains.get(p.repo) ?? { ahead: [], remaining: 0 };
-    const running = builds.filter((b) => b.state === "building").map((b) => b.platform);
     const row = {
       id: `${p.repo}#${p.pr}`,
       repo: p.repo,
@@ -639,7 +648,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       pr_url: gh.pull(p.repo, p.pr),
       tier: p.tier,
       author: p.author,
-      state: p.state === "waiting for build" && running.length ? `building on ${running.join(", ")}` : p.state,
+      state: currentStep(p, builds),
       why: p.state === "waiting for build" && builds.some((b, i) => b.state !== p.builds[i].state) ? null : p.why,
       receipt: p.receipt ?? "none at this head",
       builds: shown.join("; ") || null,
