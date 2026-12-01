@@ -308,10 +308,7 @@ async fn a_prep_failure_before_does_not_suppress_blocked() {
 async fn cleanup_names_the_trees_own_branch() {
     let Moved { h, branch, .. } = moved_to_w2().await;
     let (tx, j) = h.start(&["w2"]);
-    let l = h.bus.push(
-        "w2",
-        note(Kind::Landed, "w2", 55, "[claude] Landed: demo#55"),
-    );
+    let l = h.bus.push("w2", landed_for(&h, "w2", 55, false));
     eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
     let done = h.bus.sent_containing("Cleanup: demo#55 on build-1/w2");
     assert_eq!(done.len(), 1, "{done:?}");

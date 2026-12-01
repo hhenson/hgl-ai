@@ -165,8 +165,11 @@ wrong. For spec repositories (`hgl_spec`, `hgl_core`, `hgl_std`), set
 `owner_bar = true`. Route review to Astra high, falling back to Carbon high.
 Merge only with architect sign-off and no open owner question.
 
-Give the lander access to the train state. The helper rechecks the queued
-front under the lock. After manually landing a car with `hgl-ai gh land`,
+Give the lander access to the train state.
+Run `hgl-ai doctor` from the train login to verify each repository's opt-in
+through the installed helper. The helper rechecks the queued front under the lock.
+The train logs the helper's diagnostics and exit status.
+After manually landing a car with `hgl-ai gh land`,
 run `hgl-ai gh train drop <repo> <pr>` so the train advances.
 
 Automatic landings exclude PRs labelled `risk-high`, `hold`, or

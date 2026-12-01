@@ -63,6 +63,24 @@ impl hgl_ai_tree::clean::GitHubPulls for FakePulls {
     }
 }
 
+fn landed_for(h: &H, seat_name: &str, issue: u64, review: bool) -> Note {
+    let dir = h.work().join(seat_name).join(format!(
+        "demo-{issue}{}",
+        if review { "-review" } else { "" }
+    ));
+    let f = hgl_ai_tree::read_task(&dir).unwrap();
+    let mut n = note(
+        Kind::Landed,
+        seat_name,
+        issue,
+        &format!("[claude] Landed: demo#{issue}"),
+    );
+    n.sender = seat(&h.cfg.github.controller);
+    n.branch = f.branch.or_else(|| Some("review/pr".into()));
+    n.head = f.head;
+    n
+}
+
 struct Call {
     args: Vec<String>,
     cwd: String,

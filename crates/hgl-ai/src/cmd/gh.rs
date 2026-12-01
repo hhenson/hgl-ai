@@ -80,6 +80,9 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Read the installed helper's train opt-in for doctor.
+    #[command(hide = true)]
+    CheckTrainLocal { repo: String },
     /// Open or rebuild a draft for batch review.
     Batch {
         #[arg(long, global = true)]
@@ -117,6 +120,8 @@ enum Cmd {
     Approve(VerdictArgs),
     /// Send findings back on an exact head: one GitHub comment, then a `sendback` note.
     Sendback(VerdictArgs),
+    /// Record the architect's design sign-off at an exact head.
+    Signoff(SignoffArgs),
 }
 
 #[derive(clap::Subcommand)]
@@ -268,6 +273,19 @@ struct VerdictArgs {
     /// Send the note only (the comment is already on GitHub).
     #[arg(long)]
     no_comment: bool,
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(clap::Args)]
+struct SignoffArgs {
+    #[arg(value_parser = crate::cmd::repo_arg)]
+    repo: String,
+    pr: u64,
+    head: String,
+    /// Sign-off evidence as Markdown. `-` reads standard input.
+    #[arg(long)]
+    body_file: PathBuf,
     #[arg(long)]
     dry_run: bool,
 }
@@ -800,6 +818,13 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     }
     let cfg = ctx.load_config()?;
     let s = Settings::from_config(&cfg)?;
+    if let Cmd::CheckTrainLocal { repo } = args.cmd.as_ref() {
+        return Ok(if s.train_allowed(repo) {
+            EXIT_OK
+        } else {
+            super::EXIT_NOT_READY
+        });
+    }
     if let Cmd::ReleaseStaleLand { repo, dry_run } = args.cmd.as_ref() {
         return crossing::release_stale(ctx, &cfg, repo, *dry_run).await;
     }
@@ -1001,7 +1026,9 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             }
             Ok(EXIT_OK)
         }
-        Cmd::ReleaseStaleLand { .. } | Cmd::ReleaseStaleLocal { .. } => {
+        Cmd::ReleaseStaleLand { .. }
+        | Cmd::ReleaseStaleLocal { .. }
+        | Cmd::CheckTrainLocal { .. } => {
             unreachable!("handled before GitHub auth")
         }
         Cmd::Batch { dry_run, cmd } => {
@@ -1276,6 +1303,47 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         } => unreachable!("handled before the configuration is read"),
         Cmd::Approve(a) => verdict(&cfg, &s, gh, a, hgl_ai_proto::Kind::Approved).await,
         Cmd::Sendback(a) => verdict(&cfg, &s, gh, a, hgl_ai_proto::Kind::Sendback).await,
+        Cmd::Signoff(a) => signoff(&cfg, &s, gh, a).await,
+    }
+}
+
+async fn signoff(
+    cfg: &hgl_ai_config::Config,
+    s: &Settings,
+    gh: GhCli,
+    a: SignoffArgs,
+) -> anyhow::Result<i32> {
+    let caller = std::env::var("HGL_AI_SEAT").unwrap_or_default();
+    let seat = cfg
+        .seat(&caller)
+        .filter(|seat| seat.role == hgl_ai_proto::Role::Architect)
+        .ok_or_else(|| NotReady("sign-off requires the architect role".into()))?;
+    let read = |reader: &mut dyn std::io::Read| {
+        super::note::read_bounded(reader, "sign-off body", 32 * 1024)
+    };
+    let evidence = if a.body_file.as_os_str() == "-" {
+        read(&mut std::io::stdin().lock())?
+    } else {
+        read(&mut std::fs::File::open(a.body_file)?)?
+    };
+    let bus = Bus::connect(cfg).await?;
+    let request = verdict::SignoffRequest {
+        repo: &a.repo,
+        pr: a.pr,
+        head: &a.head,
+        seat: &seat.name,
+        evidence: &evidence,
+        dry_run: a.dry_run,
+    };
+    match verdict::signoff(&gh, s, &bus, request)
+        .await
+        .map_err(lift)?
+    {
+        verdict::VerdictOutcome::Sent(line) | verdict::VerdictOutcome::Would(line) => {
+            println!("{line}");
+            Ok(EXIT_OK)
+        }
+        verdict::VerdictOutcome::Refused(line) => Err(NotReady(line).into()),
     }
 }
 
