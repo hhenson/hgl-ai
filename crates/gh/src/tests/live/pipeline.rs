@@ -39,6 +39,7 @@ fn info(number: u64, head: &str, ready: bool) -> PrInfo {
         branch: format!("codex/q{number}-x"),
         base: "main".into(),
         note: ready.then_some(NoteState::Ready),
+        ready_families: Vec::new(),
         ready_at: ready.then(|| "2026-12-01T00:00:00Z".into()),
         ready_cleared: None,
         url: String::new(),

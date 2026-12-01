@@ -99,10 +99,13 @@ pub(crate) struct PrAuthor {
 static READY_RUNTIME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^\[([a-z0-9_.-]+)\]").unwrap());
 static READY_AUTHOR: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bauthor\s+([a-z0-9][a-z0-9_-]{0,31})\s*,\s*family\s+([a-z0-9]+)\s*,\s*model\s+([a-z0-9](?:[a-z0-9_.:/-]{0,126}[a-z0-9])?)").unwrap()
+    Regex::new(r"(?i)\bauthor\s+([a-z0-9][a-z0-9_-]{0,31})\s*[;,]\s*family\s+([a-z][a-z0-9-]{0,22})\s*[;,]\s*model\s+([a-z0-9](?:[a-z0-9_.:/-]{0,126}[a-z0-9])?)").unwrap()
 });
 static READY_MODEL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bmodel:\s*([a-z0-9]+)\s+family\s*,\s*([a-z0-9](?:[a-z0-9_.:/-]{0,126}[a-z0-9])?)\s*\(([a-z0-9][a-z0-9_-]{0,31})\)").unwrap()
+    Regex::new(r"(?i)\bmodel:\s*([a-z][a-z0-9-]{0,22})\s+family\s*,\s*([a-z0-9](?:[a-z0-9_.:/-]{0,126}[a-z0-9])?)\s*\(([a-z0-9][a-z0-9_-]{0,31})\)").unwrap()
+});
+static READY_SEAT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bseat\s+([a-z0-9][a-z0-9_-]{0,31})\s*[;,]\s*family\s+([a-z][a-z0-9-]{0,22})\s*[;,]\s*model\s+([a-z0-9](?:[a-z0-9_.:/-]{0,126}[a-z0-9])?)").unwrap()
 });
 
 fn valid_model(model: &str) -> bool {
@@ -129,12 +132,18 @@ impl PrAuthor {
                 fields.get(2)?.as_str(),
                 fields.get(3)?.as_str(),
             )
-        } else {
-            let fields = READY_MODEL.captures(body)?;
+        } else if let Some(fields) = READY_MODEL.captures(body) {
             (
                 fields.get(3)?.as_str(),
                 fields.get(1)?.as_str(),
                 fields.get(2)?.as_str(),
+            )
+        } else {
+            let fields = READY_SEAT.captures(body)?;
+            (
+                fields.get(1)?.as_str(),
+                fields.get(2)?.as_str(),
+                fields.get(3)?.as_str(),
             )
         };
         let seat = Seat::new(seat.to_ascii_lowercase()).ok()?;
@@ -989,6 +998,25 @@ mod tests {
                 model: "claude-opus-5-5".into(),
             }
         );
+    }
+
+    #[test]
+    fn ready_609_semicolon_wording_records_its_author() {
+        let author = PrAuthor::from_ready(&crate::testutil::fixture("ready-609.txt")).unwrap();
+        assert_eq!(
+            author,
+            PrAuthor {
+                seat: Seat::new("w12").unwrap(),
+                runtime: Runtime::Kimi,
+                family: Family::Kimi,
+                model: "kimi-code/k3.1-pro".into(),
+            }
+        );
+        let hyphenated = PrAuthor::from_ready(
+            "[codex] Ready: alpha#7 at 11111111\nAuthor w1, family custom-family, model test.",
+        )
+        .unwrap();
+        assert_eq!(hyphenated.family.as_str(), "custom-family");
     }
 
     #[test]

@@ -148,26 +148,52 @@ pub(crate) async fn record_round(bus: &Bus, infos: &[PrInfo], trees: &[TreeRecor
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadyRecord {
+    Unstamped,
+    Recorded,
+    Unmatched,
+    Ambiguous,
+}
+
 /// Record a stamped Ready before routing advances its source cursor.
-pub(crate) async fn record_ready(bus: &Bus, infos: &[PrInfo], note: &Note) -> Result<()> {
+pub(crate) async fn record_ready(bus: &Bus, infos: &[PrInfo], note: &Note) -> Result<ReadyRecord> {
     let Some(stamp) = &note.ready_authors else {
-        return Ok(());
+        return Ok(ReadyRecord::Unstamped);
     };
     let (Some(repo), Some(head)) = (note.repo.as_deref(), note.head.as_deref()) else {
-        return Ok(());
+        return Ok(ReadyRecord::Unmatched);
     };
-    let mut matches = infos
-        .iter()
-        .filter(|info| info.row.repo == repo && info.row.head == head);
-    let Some(info) = matches.next() else {
-        return Ok(());
-    };
-    if matches.next().is_some() {
-        return Err(invalid(
-            "Ready head matches more than one open pull request",
-        ));
-    }
     let trees = bus.trees().await?;
+    let at_head = infos
+        .iter()
+        .filter(|info| info.row.repo == repo && info.row.head == head)
+        .collect::<Vec<_>>();
+    let by_pr = at_head
+        .iter()
+        .copied()
+        .filter(|info| info.row.number == note.issue)
+        .collect::<Vec<_>>();
+    let by_task = at_head
+        .iter()
+        .copied()
+        .filter(|info| {
+            info.row.number == stamp.task.issue
+                || trees.iter().any(|tree| {
+                    !tree.review
+                        && tree.task == stamp.task
+                        && tree.branch.as_deref() == Some(info.branch.as_str())
+                })
+        })
+        .collect::<Vec<_>>();
+    let matches = if by_pr.is_empty() { by_task } else { by_pr };
+    let [info] = matches.as_slice() else {
+        return Ok(if matches.is_empty() {
+            ReadyRecord::Unmatched
+        } else {
+            ReadyRecord::Ambiguous
+        });
+    };
     let mut families = stamp.families.iter().copied().collect::<BTreeSet<_>>();
     families.extend(
         trees
@@ -175,7 +201,8 @@ pub(crate) async fn record_ready(bus: &Bus, infos: &[PrInfo], note: &Note) -> Re
             .filter(|tree| !tree.review && tree.task == stamp.task)
             .flat_map(|tree| tree.families.iter().copied()),
     );
-    record(bus, repo, info.row.number, [stamp.task.issue], families).await
+    record(bus, repo, info.row.number, [stamp.task.issue], families).await?;
+    Ok(ReadyRecord::Recorded)
 }
 
 /// The gate's read-only author set: durable ledger facts plus every live tree they name.
@@ -228,12 +255,14 @@ mod tests {
             "family claude w10 model-x\nfamily gpt\ntask 10\ntask 2\n"
         );
         assert!(!ledger.render().contains("head"));
+        assert!("unknown".parse::<Family>().is_ok());
+        assert!(Ledger::parse("family unknown\n").is_some());
         for bad in [
             "",
             "garbage\n",
             "task nope\n",
             "task 0\n",
-            "family unknown\n",
+            "family Unknown\n",
             "family gpt seat\n",
         ] {
             assert!(Ledger::parse(bad).is_none(), "{bad:?}");
