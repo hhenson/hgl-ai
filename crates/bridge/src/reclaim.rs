@@ -104,18 +104,33 @@ fn modified(p: &Path) -> Option<SystemTime> {
 
 /// The tree's last turn or build: the newest of its [`TRACES`], their entries, and
 /// `task.json`. Not the turn lock: taking it writes it, the pass's own take included.
-pub fn last_use(task: &Path) -> Option<SystemTime> {
-    let mut newest = modified(&task.join("task.json"));
+/// `Err` when a trace that is there cannot be read (review 6123977261): its evidence is
+/// unknown, so the tree is not judged idle. A trace directory that does not exist is none.
+pub fn last_use(task: &Path) -> Result<Option<SystemTime>, &'static str> {
+    const UNREAD: &str = "its turn traces cannot be read";
+    let stamp = |p: &Path| -> Result<Option<SystemTime>, &'static str> {
+        match std::fs::symlink_metadata(p) {
+            Ok(m) => m.modified().map(Some).map_err(|_| UNREAD),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(UNREAD),
+        }
+    };
+    let mut newest = stamp(&task.join("task.json"))?;
     for t in TRACES {
         let d = task.join(t);
-        newest = newest.max(modified(&d));
-        if let Ok(rd) = std::fs::read_dir(&d) {
-            for e in rd.flatten() {
-                newest = newest.max(modified(&e.path()));
+        newest = newest.max(stamp(&d)?);
+        match std::fs::read_dir(&d) {
+            Ok(rd) => {
+                for e in rd {
+                    let e = e.map_err(|_| UNREAD)?;
+                    newest = newest.max(stamp(&e.path())?);
+                }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(UNREAD),
         }
     }
-    newest
+    Ok(newest)
 }
 
 fn rel(root: &Path, p: &Path) -> String {
@@ -180,7 +195,9 @@ fn take_turn_lock(dir: &Path) -> Lock {
     let path = dir.join(TURN_LOCK);
     let f = match std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        // Non-blocking: a FIFO planted as `turn.lock` returns at once, and is refused as no
+        // regular file (review 6124043474).
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&path)
     {
         Ok(f) => f,
@@ -315,9 +332,15 @@ fn reclaim_with(
         if bytes <= budget {
             continue;
         }
-        let idle = last_use(dir)
-            .and_then(|t| now.duration_since(t).ok())
-            .unwrap_or(Duration::ZERO);
+        let idle = match last_use(dir) {
+            Ok(used) => used
+                .and_then(|t| now.duration_since(t).ok())
+                .unwrap_or(Duration::ZERO),
+            Err(why) => {
+                report.lines.push(skip(dir, why));
+                continue;
+            }
+        };
         if idle < QUIET {
             report
                 .lines
@@ -710,5 +733,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Review 6124043474 (P2): a FIFO planted as `turn.lock` is refused at once; the pass
+    /// does not wait for a writer.
+    #[test]
+    fn a_fifo_turn_lock_is_refused_without_blocking() {
+        let d = tempfile::tempdir().unwrap();
+        let l = layout(&d);
+        let (dir, f) = tree(&l, "w1", 1, OLD);
+        let lock = dir.join(TURN_LOCK);
+        std::fs::remove_file(&lock).unwrap();
+        let c = std::ffi::CString::new(lock.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let trees = vec![(dir.clone(), f)];
+        let root = d.path().to_path_buf();
+        std::thread::spawn(move || {
+            let l = Layout::new(root.display().to_string()).unwrap();
+            let _ = tx.send(reclaim(&l, &trees, 0, Reclaim::DryRun, SystemTime::now()));
+        });
+        let r = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the pass returned");
+        assert!(
+            r.render()
+                .contains("skip w1/demo-1 its turn lock is not a file\n"),
+            "{}",
+            r.render()
+        );
+        untouched(&dir);
+    }
+
+    /// Review 6123977261 (P2): a turn trace that is there but cannot be read is uncertain
+    /// evidence of use: no action. A trace directory that is not there is none.
+    #[test]
+    fn an_unreadable_turn_trace_is_no_action() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let l = layout(&d);
+        let (dir, f) = tree(&l, "w1", 1, OLD);
+        let trees = [(dir.clone(), f)];
+        std::fs::set_permissions(dir.join("log"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let r = reclaim(&l, &trees, 0, Reclaim::On, SystemTime::now());
+        std::fs::set_permissions(dir.join("log"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            r.render()
+                .contains("skip w1/demo-1 its turn traces cannot be read\n"),
+            "{}",
+            r.render()
+        );
+        untouched(&dir);
+        // No `log` at all: no evidence, judged on the rest.
+        std::fs::remove_dir_all(dir.join("log")).unwrap();
+        let r = reclaim(&l, &trees, 0, Reclaim::DryRun, SystemTime::now());
+        assert_eq!(r.removed(), ["w1/demo-1/build"], "{}", r.render());
     }
 }
