@@ -282,6 +282,7 @@ impl Fetch {
             ("HOME", run.join("home").into_os_string()),
             ("TMPDIR", run.to_path_buf().into_os_string()),
         ];
+        vars.extend(p.layout.child_env());
         match &self.tool {
             Tool::Cargo(cargo) => {
                 vars.push(("CARGO_HOME", p.layout.cargo.clone().into_os_string()));
@@ -297,21 +298,9 @@ impl Fetch {
                 cmd
             }
             Tool::Npm(npm, rel, _) => {
-                vars.extend([
-                    ("npm_config_cache", p.layout.npm.clone().into_os_string()),
-                    ("npm_config_userconfig", "/dev/null".into()),
-                    (
-                        "npm_config_globalconfig",
-                        p.layout.npm_globalconfig.clone().into_os_string(),
-                    ),
-                    ("npm_config_ignore_scripts", "true".into()),
-                    ("npm_config_audit", "false".into()),
-                    ("npm_config_fund", "false".into()),
-                    ("npm_config_update_notifier", "false".into()),
-                    ("COREPACK_ENABLE_STRICT", "0".into()),
-                ]);
+                vars.extend(p.layout.npm_env(&p.layout.npm));
                 let mut cmd = clean_command(npm, &run.join("stage").join(rel), &vars);
-                cmd.args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"]);
+                cmd.args(hgl_ai_seatbelt::NPM_CI);
                 if offline {
                     cmd.arg("--offline");
                 }
@@ -475,6 +464,29 @@ fn clean_command(program: &Path, cwd: &Path, vars: &[(&str, OsString)]) -> Comma
     }
     cmd.arg(program).current_dir(cwd);
     cmd
+}
+
+/// Whether `name` is a fetch log's name in a build's log directory, as [`plan`],
+/// [`run`] and [`prepare_shared`] name them: `fetch-cargo`, `fetch-npm-N` (each also
+/// with `-offline`) and `fetch-prepare`, then `.log` (hgl-ai#611: `build log` reads them).
+pub(crate) fn is_fetch_log(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_prefix("fetch-")
+        .and_then(|s| s.strip_suffix(".log"))
+    else {
+        return false;
+    };
+    if stem == "prepare" {
+        return true;
+    }
+    let stem = stem.strip_suffix("-offline").unwrap_or(stem);
+    stem == "cargo"
+        || stem.strip_prefix("npm-").is_some_and(|n| {
+            !n.is_empty()
+                && n.len() <= 4
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && (n == "0" || !n.starts_with('0'))
+        })
 }
 
 /// The fetches `p.src` needs: one for its `Cargo.lock`, one for each
@@ -1029,14 +1041,109 @@ mod tests {
         let f = fixture();
         let l = &f.paths.layout;
         let step_cache = hgl_ai_seatbelt::builder_cache(&f.home());
-        for own in [&l.cargo, &l.npm, &l.runs, &l.npm_globalconfig] {
+        for own in [
+            &l.cargo,
+            &l.npm,
+            &l.runs,
+            &l.npm_globalconfig,
+            &l.openssl_conf,
+        ] {
             assert!(!own.starts_with(&step_cache), "{}", own.display());
             assert!(own.starts_with(&l.root));
         }
-        assert!(!l.npm_globalconfig.starts_with(&l.cargo));
-        assert!(!l.npm_globalconfig.starts_with(&l.npm));
-        assert!(!l.npm_globalconfig.starts_with(&l.runs));
-        assert_eq!(fs::read(&l.npm_globalconfig).unwrap(), b"");
+        for control in [&l.npm_globalconfig, &l.openssl_conf] {
+            assert!(!control.starts_with(&l.cargo));
+            assert!(!control.starts_with(&l.npm));
+            assert!(!control.starts_with(&l.runs));
+            assert_eq!(fs::read(control).unwrap(), b"");
+        }
+    }
+
+    /// hgl-ai#611: node and Cargo linked to Homebrew's OpenSSL open its `openssl.cnf`,
+    /// which the fetch profile denies; node then exits at startup. Every fetch child
+    /// gets the supervisor's empty configuration in its place, and one a child wrote is
+    /// emptied again at the next layout.
+    #[test]
+    fn every_fetch_child_gets_the_empty_openssl_configuration() {
+        let f = fixture();
+        web(&f);
+        let plan = plan(&f.paths, &tools()).unwrap();
+        assert_eq!(plan.len(), 2);
+        let conf = &f.paths.layout.openssl_conf;
+        let want = format!("OPENSSL_CONF={}", conf.display());
+        let run = f.paths.layout.runs.join("run-x");
+        for fetch in &plan {
+            for off in [true, false] {
+                let a = args(&fetch.command(&f.paths, &run, off));
+                assert_eq!(
+                    a.iter().filter(|x| x.starts_with("OPENSSL_CONF=")).count(),
+                    1
+                );
+                assert!(a.contains(&want), "{}: {a:?}", fetch.what);
+            }
+        }
+        fs::write(conf, "openssl_conf = evil\n").unwrap();
+        hgl_ai_seatbelt::fetch_layout(&f.home()).unwrap();
+        assert_eq!(fs::read(conf).unwrap(), b"");
+    }
+
+    /// hgl-ai#611: every log a fetch writes is one `build log` reads, and no other name.
+    #[test]
+    fn every_fetch_log_is_named_as_build_log_reads_it() {
+        let f = fixture();
+        let web = web(&f);
+        let other = web.parent().unwrap().join("other");
+        fs::create_dir_all(&other).unwrap();
+        fs::copy(
+            web.join("package-lock.json"),
+            other.join("package-lock.json"),
+        )
+        .unwrap();
+        fs::copy(web.join("package.json"), other.join("package.json")).unwrap();
+        let plan = plan(&f.paths, &tools()).unwrap();
+        assert_eq!(plan.len(), 3);
+        let offline = |log: &str| log.replace(".log", "-offline.log");
+        let mut names: Vec<String> = plan.iter().map(|p| p.log.clone()).collect();
+        names.extend(plan.iter().map(|p| offline(&p.log)));
+        // The names run and prepare_shared write, by running them.
+        let seen = RefCell::new(Vec::new());
+        let mut runner = |_: &Command, log: &Path, _: &Path| {
+            seen.borrow_mut()
+                .push(log.file_name().unwrap().to_string_lossy().into_owned());
+            exit(1)
+        };
+        let _ = run(
+            plan,
+            &f.paths,
+            &mut f.runs(),
+            &f.logs,
+            &Cancel::default(),
+            &mut runner,
+        );
+        prepare_shared(&f.paths, &mut f.runs(), &f.logs, &mut runner).unwrap_err();
+        names.extend(seen.into_inner());
+        assert!(names.contains(&"fetch-npm-1.log".to_string()), "{names:?}");
+        assert!(
+            names.contains(&"fetch-prepare.log".to_string()),
+            "{names:?}"
+        );
+        for n in &names {
+            assert!(is_fetch_log(n), "{n}");
+        }
+        for n in [
+            "fetch-.log",
+            "fetch-npm-.log",
+            "fetch-npm-01.log",
+            "fetch-npm-x.log",
+            "fetch-npm-0.log.bak",
+            "fetch-cargo-offline-offline.log",
+            "fetch-prepare-offline.log",
+            "fetch-npm-0/../x.log",
+            "cargo-preflight.log",
+            "fetch-cargo",
+        ] {
+            assert!(!is_fetch_log(n), "{n}");
+        }
     }
 
     #[test]

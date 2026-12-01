@@ -447,8 +447,11 @@ Confined steps build offline. Before the first step of a build, the builder
 fetches dependencies, with network, into the builder account's fetch cache,
 `~/.cache/hgl-ai/seatbelt-fetch`. Its `cargo/` and `npm/` hold the downloads.
 `runs/` holds one directory per fetcher run. `control/` holds npm's empty global
-configuration. The root, `runs/` and `control/` belong to the builder; a fetch
-cannot write them. The invariants note on hgl-ai#555 states the boundary.
+configuration and an empty `openssl.cnf`, every fetcher's `OPENSSL_CONF`: a
+node or Cargo linked to Homebrew's OpenSSL would otherwise open Homebrew's,
+which the profile denies (hgl-ai#611). The root, `runs/` and `control/` belong
+to the builder; a fetch cannot write them. `hgl-ai build log ID fetch-npm-0.log`
+reads a fetch log by the name its error gives. The invariants note on hgl-ai#555 states the boundary.
 
 Every fetcher (`cargo fetch`, `npm ci`, and the `mkdir` that makes the
 directories steps link to) runs under the Seatbelt fetch profile. That profile
@@ -474,6 +477,9 @@ directory, the checkout read-only and its `.git` unreadable, `cargo/` writable,
 the root, `runs/`, another run directory and the npm configuration not
 writable, account preferences and `/opt/homebrew/var` unreadable,
 `localhost:443` refused, and a hard link of a toolchain file not writable.
+Where npm is on its PATH, it then runs `npm ci --offline` on a one-package
+fixture as the fetch runs npm; `node --version` alone loads no OpenSSL
+configuration.
 `doctor` repeats the check as `Seatbelt fetch`, with a permitted connection on
 443 as well. The builder-step check, composed with the steps' grants, adds that
 a step reads `cargo/` but cannot read `runs/`.

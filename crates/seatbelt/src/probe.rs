@@ -346,6 +346,86 @@ fn run_fetch(console_uid: u32, network: bool) -> io::Result<()> {
     })();
     let _ = crate::remove_run_dir(&layout, &run_dir);
     let _ = crate::remove_run_dir(&layout, &other);
+    result?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    match find_program(&path, "npm") {
+        Some(npm) => npm_canary(&home, &layout, &npm, &path),
+        // The fetch fills no npm cache either; the step that needs npm reports it.
+        None => Ok(()),
+    }
+}
+
+/// The first `program` on `path`, as the fetch finds its fetchers.
+fn find_program(path: &OsStr, program: &str) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(program))
+        .find(|p| p.is_file())
+}
+
+/// The npm canary's lockfile (hgl-ai#611): one package, linked from the staged
+/// checkout, so `npm ci --offline` installs it without the network.
+const NPM_CANARY_LOCK: &str = r#"{"name":"fetch-canary","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"fetch-canary","version":"1.0.0","dependencies":{"canary":"file:canary"}},"canary":{"name":"canary","version":"1.0.0"},"node_modules/canary":{"resolved":"canary","link":true}}}"#;
+const NPM_CANARY_PACKAGE: &str = r#"{"name":"canary","version":"1.0.0"}"#;
+
+/// `npm ci --offline` on a one-package fixture, as the fetch runs npm: the production
+/// composition ([`crate::fetch_launch`]) in a fresh run directory, `env -i` with the
+/// fetch children's environment, the run directory's own npm cache (the shared one is
+/// not touched). `node --version` (the builder-step canary) does not load OpenSSL's
+/// configuration; an install does, and node exits when the profile denies it
+/// (hgl-ai#611). The installed link is checked from outside.
+fn npm_canary(
+    home: &Path,
+    layout: &crate::FetchLayout,
+    npm: &Path,
+    path: &OsStr,
+) -> io::Result<()> {
+    let run_dir = crate::new_run_dir(layout)?;
+    let result = (|| {
+        let checkout = tempfile::tempdir_in(home)?;
+        let stage = run_dir.join("stage");
+        fs::create_dir_all(stage.join("canary"))?;
+        fs::create_dir(run_dir.join("home"))?;
+        fs::write(stage.join("canary/package.json"), NPM_CANARY_PACKAGE)?;
+        fs::write(
+            stage.join("package.json"),
+            r#"{"name":"fetch-canary","version":"1.0.0","private":true,"dependencies":{"canary":"file:canary"}}"#,
+        )?;
+        fs::write(stage.join("package-lock.json"), NPM_CANARY_LOCK)?;
+        let launch = crate::fetch_launch(home, checkout.path(), layout, &run_dir)?;
+        let mut cmd = launch.command("/usr/bin/env")?;
+        cmd.arg("-i");
+        let mut vars = vec![
+            ("PATH", path.to_owned()),
+            ("HOME", run_dir.join("home").into_os_string()),
+            ("TMPDIR", run_dir.clone().into_os_string()),
+        ];
+        vars.extend(layout.child_env());
+        vars.extend(layout.npm_env(&run_dir.join("npm-cache")));
+        for (name, v) in vars {
+            let mut pair = OsString::from(format!("{name}="));
+            pair.push(v);
+            cmd.arg(pair);
+        }
+        let status = cmd
+            .arg(npm)
+            .args(crate::NPM_CI)
+            .arg("--offline")
+            .current_dir(&stage)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        launch.keep_scratch();
+        // The link npm made, read without following it.
+        let installed = fs::read_link(stage.join("node_modules/canary"));
+        if status?.success() && installed.is_ok_and(|l| l == Path::new("../canary")) {
+            Ok(())
+        } else {
+            Err(io::Error::other("Seatbelt probe failed: npm"))
+        }
+    })();
+    let _ = crate::remove_run_dir(layout, &run_dir);
     result
 }
 
