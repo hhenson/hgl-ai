@@ -72,7 +72,7 @@ impl Entry {
         })
     }
 
-    fn report(s: &Settings, body: String) -> Self {
+    pub(super) fn report(s: &Settings, body: String) -> Self {
         Self {
             note: Note::new(s.coord_seat.clone(), s.controller.clone(), Kind::Note, body),
             finding: None,

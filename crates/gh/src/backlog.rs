@@ -274,6 +274,7 @@ const QUEUE_ROW_FIELDS: &str = "fragment IssueQueueRow on Issue {
 /// The later pages of one repository's issues with `label`, page by page.
 pub fn page_query() -> String {
     "query Page($owner: String!, $name: String!, $label: String!, $endCursor: String) {
+  rateLimit { cost remaining resetAt limit }
   repository(owner: $owner, name: $name) {
     issues(states: OPEN, labels: [$label], first: 100, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) {
       pageInfo { hasNextPage endCursor }
@@ -535,11 +536,14 @@ pub async fn read<G: Gh>(gh: &G, s: &Settings, now: DateTime<Utc>) -> Result<Rea
             ("label", label.to_string()),
             ("endCursor", cursor),
         ];
-        later.push((
-            repo,
-            label,
-            exec::graphql(gh, &page_query(), &vars, true).await?,
-        ));
+        r.rate.before_next_page(s.hold_below)?;
+        let pages = exec::graphql_pages(gh, &page_query(), &vars, true, Some(s.hold_below)).await?;
+        for page in &pages {
+            let mut rate = table::parse_rate(&page["data"])?;
+            rate.cost += r.rate.cost;
+            r.rate = rate;
+        }
+        later.push((repo, label, pages));
     }
     add_pages(&mut r, &s.repos, &later);
     prioritise(&mut r.backlog, &s.queue_priority);
@@ -657,6 +661,7 @@ mod tests {
         assert_eq!(
             r.rate,
             RateLimit {
+                limit: 5000,
                 cost: 10,
                 remaining: 4930,
                 reset_at: "2026-01-05T12:55:49Z".into()
@@ -702,7 +707,7 @@ mod tests {
             serde_json::json!({ "totalCount": 0 });
         let alpha = first.pointer_mut("/data/r0/claimable/pageInfo").unwrap();
         *alpha = serde_json::json!({ "hasNextPage": true, "endCursor": "Y3Vyc29y" });
-        let page2 = serde_json::json!({ "data": { "repository": { "issues": {
+        let page2 = serde_json::json!({ "data": { "rateLimit": {"cost":1,"remaining":4929,"resetAt":"2026-01-05T12:55:49Z"}, "repository": { "issues": {
             "pageInfo": { "hasNextPage": false, "endCursor": null },
             "nodes": [{ "number": 999, "title": "Late", "createdAt": "2026-03-01T00:00:00Z",
                         "assignees": { "totalCount": 0 },

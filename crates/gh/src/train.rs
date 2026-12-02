@@ -3568,12 +3568,34 @@ async fn open_prs(
     settings: &crate::Settings,
     repo: &str,
 ) -> Result<Vec<crate::table::PrInfo>> {
-    let (infos, _, unavailable) = crate::coord::round(gh, settings).await?;
-    if unavailable.iter().any(|r| r == repo) {
-        return Err(Error::Invalid(
-            "repository unavailable in coordinator batch".into(),
-        ));
+    let vars = [("owner", settings.owner.clone()), ("r0", repo.to_owned())];
+    let pages = crate::exec::graphql_pages(
+        gh,
+        &crate::table::train_query(),
+        &vars,
+        true,
+        Some(settings.hold_below),
+    )
+    .await?;
+    let mut infos = Vec::new();
+    let now = hgl_ai_proto::utc_now_stamp();
+    for page in pages {
+        if !page["data"]["r0"]["pullRequests"]["nodes"].is_array() {
+            return Err(Error::Invalid(
+                "repository unavailable in train read".into(),
+            ));
+        }
+        let (rows, _, _) = crate::table::parse_batch(
+            &page,
+            &[repo.to_owned()],
+            &settings.review_bot,
+            &settings.note_authors,
+            &settings.owner,
+            &now,
+        )?;
+        infos.extend(rows);
     }
+    infos.sort_by_key(|i| i.row.number);
     Ok(infos)
 }
 
@@ -3711,7 +3733,26 @@ pub async fn step_coordinator<G: crate::exec::Gh>(
         })
 }
 
+/// A fresh negative observation can defer discovery for one coordinator interval.
+fn observed_idle(table: &str, repo: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    let marker = format!("# train-idle\t{repo}");
+    if !table.lines().any(|l| l == marker) {
+        return false;
+    }
+    table
+        .lines()
+        .find_map(|l| l.strip_prefix("# read ").and_then(crate::table::parse_time))
+        .and_then(|read| (now - read).to_std().ok())
+        .is_some_and(|age| age < crate::coord::MIN_INTERVAL)
+}
+
 #[allow(clippy::too_many_arguments)]
+#[tracing::instrument(
+    target = "hgl_ai_gh::budget",
+    name = "train_step",
+    skip_all,
+    fields(repo)
+)]
 async fn step_pass<G: crate::exec::Gh>(
     gh: &G,
     settings: &crate::Settings,
@@ -3739,6 +3780,19 @@ async fn step_pass<G: crate::exec::Gh>(
             "train deferred while GitHub is on hold".into(),
         ));
     }
+    // Only skip a no-op. A pending write, departed car or order edit still needs reconciliation.
+    let snapshot = read(bus, repo).await?;
+    if snapshot.train.pending.is_none()
+        && snapshot.train.cars.is_empty()
+        && snapshot.train.left.is_empty()
+        && preferred_order(bus, repo).await?.is_empty()
+        && bus
+            .state_get(crate::state::KEY_PRS)
+            .await?
+            .is_some_and(|e| observed_idle(&e.value, repo, chrono::Utc::now()))
+    {
+        return Ok(Pass::default());
+    }
     if dry_run {
         let gate = GateAdapter {
             gh,
@@ -3748,7 +3802,7 @@ async fn step_pass<G: crate::exec::Gh>(
             url,
             builds: None,
         };
-        let mut snapshot = read(bus, repo).await?;
+        let mut snapshot = snapshot;
         let mut lines = Vec::new();
         if let Some(p) = snapshot.train.pending {
             if p.op == Operation::Merge {
@@ -4318,6 +4372,12 @@ pub async fn drop_car<G: crate::exec::Gh>(
 }
 
 /// Read each car's gate at its recorded head. The gate refuses an intervening push.
+#[tracing::instrument(
+    target = "hgl_ai_gh::budget",
+    name = "train_status",
+    skip_all,
+    fields(repo)
+)]
 pub async fn status<G: crate::exec::Gh>(
     gh: &G,
     settings: &crate::Settings,
@@ -4936,6 +4996,16 @@ mod tests {
         assert!(ready_candidate(info, &left).is_none());
     }
 
+    #[test]
+    fn idle_hint_is_scoped_and_expires() {
+        let table = "# read 20261202T030000Z\n# train-idle\talpha\n";
+        let at = |stamp| crate::table::parse_time(stamp).unwrap();
+        assert!(observed_idle(table, "alpha", at("20261202T030459Z")));
+        assert!(!observed_idle(table, "beta", at("20261202T030001Z")));
+        assert!(!observed_idle(table, "alpha", at("20261202T030500Z")));
+        assert!(!observed_idle(table, "alpha", at("20261202T025959Z")));
+    }
+
     #[tokio::test]
     async fn only_allowed_github_authors_can_supply_ready() {
         let mut settings = crate::testutil::settings();
@@ -4946,6 +5016,9 @@ mod tests {
             .await
             .unwrap();
         assert!(ready.iter().any(|candidate| candidate.number == 11));
+        let call = &allowed.calls()[0];
+        assert!(call.contains("query TrainReady") && call.contains("r0=alpha"));
+        assert!(!call.contains("r1=") && !call.contains("reviewThreads"));
         let forged = fixture.replace("\"login\": \"octo\"", "\"login\": \"stranger\"");
         let foreign = crate::exec::fake::FakeGh::default().on("api graphql", &forged);
         let (_, ready) = ready_candidates(&foreign, &settings, "alpha", &[])

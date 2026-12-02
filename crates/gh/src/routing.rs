@@ -1129,6 +1129,7 @@ pub(crate) async fn round<G: Gh>(
     round_with(gh, settings, bus, infos, &()).await
 }
 
+#[tracing::instrument(target = "hgl_ai_gh::budget", name = "review_routing", skip_all)]
 pub(crate) async fn round_with<G: Gh>(
     gh: &G,
     settings: &Settings,

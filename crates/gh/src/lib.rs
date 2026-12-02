@@ -73,6 +73,8 @@ pub enum Error {
     Command { args: String, msg: String },
     #[error("GitHub API rate limit reached: {0}")]
     RateLimited(String),
+    #[error("GraphQL reserve reached during discovery, retry after {}", .0.reset_at)]
+    GraphqlReserve(table::RateLimit),
     /// Another landing holds the repository's landing lock: try again later.
     #[error("{0}")]
     Locked(String),

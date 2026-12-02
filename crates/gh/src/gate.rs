@@ -1561,7 +1561,8 @@ fn receipt_check<'a>(
     Err((why, at_head.is_empty()))
 }
 
-const THREADS_QUERY: &str = "query($owner: String!, $name: String!, $endCursor: String) {
+const THREADS_QUERY: &str = "query ReviewThreads($owner: String!, $name: String!, $endCursor: String) {
+  rateLimit { cost remaining resetAt limit }
   repository(owner: $owner, name: $name) { pullRequest(number: NUMBER) {
     reviewThreads(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes {
       isResolved
