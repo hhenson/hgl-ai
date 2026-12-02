@@ -1219,8 +1219,7 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
     if actual != ahead {
         return Err(Error::Invalid("car ahead changed".into()));
     }
-    let prediction =
-        history::predict_position(url, &car.head, ahead, gh.git_read_token(), index == 0).await?;
+    let prediction = history::predict_position(url, &car.head, ahead, gh.git_read_token()).await?;
     let history::Prediction::Clean(tree) = &prediction else {
         return Ok(prediction);
     };
@@ -4414,7 +4413,6 @@ async fn step_pass<G: crate::exec::Gh>(
                             &cars[index - 1].1
                         },
                         gh.git_read_token(),
-                        index == 0,
                     )
                     .await?,
                     history::Prediction::Contained
