@@ -578,7 +578,7 @@ and bridge output masking does not cover files the agent writes itself.
 
 Status: **proposed, not implemented** (hgl-ai#742). Each rule is marked *agreed* (the
 owner's recorded words, or a rule already in docs/protocol.md), *proposed* (this
-design) or *open* (an owner thread on hgl-ai#742).
+design) or *open* (an owner thread on hgl-ai#742; the three opened on 2026-12-02 are answered).
 
 Owner, HPH 2026-12-02 (hgl-ai#742): "it feels like the hub would hold a timer generator
 that managed timer requests by bridges / agents. This could use a timer queue on nats
@@ -629,7 +629,7 @@ The four failures of 2026-12-02 and what answers each:
 - **TIMER-3 — Two deliveries.**
   - `call` (*proposed*): a fire event on the non-persisted stream, to the registrant's
     own subject. For services: the train runner, the coordinator.
-  - `note` (*open*, thread Q2): the generator publishes an ordinary note for the seat on
+  - `note` (*agreed*, thread `q-c60e1e75`: "As an ordinary note with an expiry, through the seat's inbox; service fires stay non-persisted"): the generator publishes an ordinary note for the seat on
     `hgl.notes.timer.<seat>`; the seat's bridge delivers it (PROTO-5), with PROTO-8
     retries, the controller's deferral and `note wait` unchanged. A fire event is
     published as well, for the record. Target: a seat, `all`, or `role:<role>`
@@ -700,7 +700,9 @@ fire is pulled by a consumer filtered to the registrant's own subject, an answer
     lease (`HGL_LOCKS/seat.<seat>`) and `HGL_HOSTS` gives the seat a listed role. Seats
     of one host share its key, so this stops another host, not another seat of the
     controller's host; the same holds for notes today. A controller on a host of its
-    own closes it.
+    own closes it, and so does a key of the seat's own: with `[timer.seat_keys]` (seat
+    to public NKey) on the generator, a listed seat's request must carry that key's
+    signature. TIMER-17 requires it on a single-user host.
 
 - **TIMER-5 — Schedule forms** (*proposed*).
   - `every DUR`: fixed rate on multiples since the epoch, with an optional offset
@@ -780,7 +782,8 @@ fire is pulled by a consumer filtered to the registrant's own subject, an answer
   owner. The generator signs as coordinator-routed notes are signed, so a restricted
   controller checks the timer key in place of the console's.
 - Bodies and `detail` lines are bounded and redacted before `st`, alerts and logs.
-- **Where train steps run** (*open*, thread Q1; the suggestion). A long-lived train
+- **Where train steps run** (*agreed*, thread `q-48e3329e`: "A dedicated account
+  hgl-train with one sudoers line and its own copy of the bot token"). A long-lived train
   runner, `hgl-ai train run`, a system service of a dedicated account `hgl-train` on the
   lander's host. It registers `train.<repo>` (`after 3m`, or the repository's own
   period) for each repository with `train = true` and without `coordinator_lands`, and
@@ -791,7 +794,7 @@ fire is pulled by a consumer filtered to the registrant's own subject, an answer
   approval and merge at the exact gated head. The helper takes only repository, PR, head
   and main, and decides everything itself, so its caller needs no trust beyond being
   named in sudoers.
-- **Owner-approved changes needed for Q1's suggestion:**
+- **Owner-approved changes** (*agreed*, thread `q-48e3329e`):
   1. An OS account `hgl-train`, home mode 0700.
   2. One sudoers line: `hgl-train ALL=(hgl-lander) NOPASSWD: NOSETENV: HGL_LAND`. The
      controller login's line stays for `gh land` by hand.
@@ -800,6 +803,29 @@ fire is pulled by a consumer filtered to the registrant's own subject, an answer
      that login can read it today.
   4. Hub users: one of role `timer`, one for the runner; `server install` again for the
      grants, `hgl-ai init` for the stream and bucket.
+- **TIMER-17 — A single-user host has controls in place of accounts** (*proposed*; the
+  requirement is the owner's, thread `q-48e3329e`: "the Mac single user option needs to
+  have appropriate controls in place since we don't have user accounts to manage this
+  with there"). On the attended single-user Mac (docs/install-profiles.md) every process
+  shares one UID, and Seatbelt around each seat and builder step is the boundary.
+  1. **No lander, no train runner.** A merge token must not share a UID with a seat.
+     `train run` refuses to start on a single-user install, and `doctor` fails a merge
+     token or a landing sudoers rule there. Trains stay on a host with accounts.
+  2. **Keys are private state.** The generator's signing key (when the hub is that Mac)
+     and each service's hub credential are files of mode 0600 under the single-user
+     private directory, one per service, run as login items outside Seatbelt.
+  3. **The seat and builder-step profiles deny** reading that directory, writing the
+     services' configuration and launch items, and starting, stopping or signalling
+     the timer service (`launchctl`, `kill`). A profile check proves each denial; the
+     launcher refuses to start a seat when the check fails, as for the existing
+     single-user profile check.
+  4. **A requesting seat has its own key.** The controller's and triage's timer requests
+     are signed with a per-seat key that only that seat's profile may read
+     (`[timer.seat_keys]`, TIMER-16); a worker or reviewer on the same Mac cannot sign
+     as the controller. The hub runs role accounts, which single-user clients already
+     require.
+  5. **Fires stay harmless.** With no train runner there, a fire on this host starts
+     only a tick, a note or a builder's own action inside its Seatbelt step.
 
 ### 10.7 Observability and alerts
 
@@ -880,6 +906,9 @@ by the receiver, as now (a train pass defers under `hold`), not by the generator
   actions refused; a fire or `done` from another key ignored (PC-12);
 - bodies and `detail` bounded and redacted (PC-4);
 - misfire rules: `once`, `skip`, a late one-shot;
+- TIMER-17: `train run` refuses a single-user install; a request for the controller
+  signed with the host key where a seat key is configured is refused; the profile check
+  lists each denial (the denials themselves run in the macOS integration tier);
 - the bridge: an expired timer note takes no turn; several fires of one timer give one;
   a `tick` from `timer` releases the deferred batch;
 - the runner with scripted GitHub: a fire gives one pass; a pass past `max_run` gives
