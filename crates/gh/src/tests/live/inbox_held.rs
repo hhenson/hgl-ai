@@ -86,13 +86,6 @@ async fn a_held_delivery_waits_for_its_tick_but_a_decision_behind_it_alerts() {
         .await
         .unwrap();
     ds[1].ack().await.unwrap();
-    // The bridge records an ack made above its held delivery.
-    let rec = InboxHeld {
-        held: [held].into(),
-        acked: [handled].into(),
-        ..Default::default()
-    };
-    bus.inbox_held_put(controller, &rec).await.unwrap();
     let t0 = ds[0].published_at;
     check(t0 + minutes(25)).await;
     assert_eq!(
@@ -115,6 +108,13 @@ async fn a_held_delivery_waits_for_its_tick_but_a_decision_behind_it_alerts() {
         .seq;
     let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
     assert_eq!(ds.iter().map(|d| d.seq).collect::<Vec<_>>(), [decision]);
+    // The bridge lists the delivered decision as owed.
+    let owing = InboxHeld {
+        held: [held].into(),
+        owed: [decision].into(),
+        ..Default::default()
+    };
+    bus.inbox_held_put(controller, &owing).await.unwrap();
     let t1 = ds[0].published_at;
     check(t1 + minutes(10)).await;
     assert_eq!(
@@ -136,7 +136,11 @@ async fn a_held_delivery_waits_for_its_tick_but_a_decision_behind_it_alerts() {
         reports[0].body
     );
 
-    // The decision is handled; the held note still waits for its tick.
+    // The decision is handled: it leaves the record, then is acked. The held note
+    // still waits for its tick.
+    bus.inbox_held_put(controller, &holding([held]))
+        .await
+        .unwrap();
     ds[0].ack().await.unwrap();
     check(t1 + minutes(22)).await;
     assert_eq!(
@@ -325,10 +329,11 @@ async fn a_partial_listing_dates_from_the_newest_note() {
     }
 }
 
-/// r6 P2: acknowledgements the bridge records keep later handled notes from standing in
-/// for an unread decision.
+/// r6 6156137262: a decision the record lists as owed keeps its date however many later
+/// notes are handled, including past the listing limit. Without that evidence the report
+/// names no note.
 #[tokio::test]
-async fn recorded_acks_keep_an_unread_decision_dated() {
+async fn owed_evidence_keeps_an_unread_decision_dated() {
     let Some(h) = hub() else { return };
     let bus = bus(&h).await;
     let s = settings();
@@ -337,11 +342,16 @@ async fn recorded_acks_keep_an_unread_decision_dated() {
     let held = bus.send(&routine(controller)).await.unwrap().seq;
     let unread = bus.send(&decision(controller, "unread")).await.unwrap().seq;
     let mut later = Vec::new();
-    for body in ["later 1", "later 2"] {
-        later.push(bus.send(&decision(controller, body)).await.unwrap().seq);
+    for i in 0..4 {
+        later.push(
+            bus.send(&decision(controller, &format!("later {i}")))
+                .await
+                .unwrap()
+                .seq,
+        );
     }
     let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
-    assert_eq!(ds.len(), 4);
+    assert_eq!(ds.len(), 6);
     for d in &ds[2..] {
         d.ack().await.unwrap();
     }
@@ -350,7 +360,7 @@ async fn recorded_acks_keep_an_unread_decision_dated() {
         .await
         .unwrap();
     let bound = bus.oldest_waiting_note(controller).await.unwrap().unwrap();
-    assert_eq!(bound.seq, later[1], "unrecorded acks leave only a bound");
+    assert_eq!(bound.seq, later[3], "handled notes leave only a bound");
     assert!(!bound.known);
     check_at(&bus, controller, &s.coord_seat, THRESHOLD, &move || {
         t1 + minutes(21)
@@ -367,12 +377,25 @@ async fn recorded_acks_keep_an_unread_decision_dated() {
         "a bound names no note: {}",
         reports[0].body
     );
+
     let rec = InboxHeld {
         held: [held].into(),
-        acked: later.iter().copied().collect(),
+        owed: [unread].into(),
         ..Default::default()
     };
     bus.inbox_held_put(controller, &rec).await.unwrap();
+    for max_listed in [1, 2, hgl_ai_bus::MAX_LISTED] {
+        let note = bus
+            .oldest_waiting_note_listing(controller, max_listed)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (note.seq, note.known),
+            (unread, true),
+            "listing {max_listed}"
+        );
+    }
     check_at(&bus, controller, &s.coord_seat, THRESHOLD, &move || {
         t1 + minutes(21)
     })
@@ -381,5 +404,112 @@ async fn recorded_acks_keep_an_unread_decision_dated() {
     assert!(matches!(
         last_check(&bus, controller).await.result,
         InboxCheckResult::Overdue(note) if note.seq == unread && note.known
+    ));
+
+    // A record listing more owed deliveries than are pending is out of date.
+    let stale = InboxHeld {
+        held: [held].into(),
+        owed: [unread, later[0]].into(),
+        ..Default::default()
+    };
+    bus.inbox_held_put(controller, &stale).await.unwrap();
+    let note = bus.oldest_waiting_note(controller).await.unwrap().unwrap();
+    assert!(!note.known, "{note:?}");
+}
+
+/// r6 6156137262: a listing cut short still dates a delivery adopted at a restart from
+/// the restart, not from the newest publication.
+#[tokio::test]
+async fn a_partial_listing_keeps_restart_dates() {
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    let s = settings();
+    let controller = &s.controller;
+    let mut inbox = bus.inbox(controller).await.unwrap();
+    let adopted = bus.send(&routine(controller)).await.unwrap().seq;
+    for i in 0..3 {
+        bus.send(&decision(controller, &format!("handled {i}")))
+            .await
+            .unwrap();
+    }
+    let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    assert_eq!(ds.len(), 4);
+    for d in &ds[1..] {
+        d.ack().await.unwrap();
+    }
+    let restart = ds[3].published_at + minutes(30);
+    let rec = InboxHeld {
+        settling: [(adopted, restart)].into(),
+        ..Default::default()
+    };
+    bus.inbox_held_put(controller, &rec).await.unwrap();
+    for max_listed in [1, hgl_ai_bus::MAX_LISTED] {
+        let note = bus
+            .oldest_waiting_note_listing(controller, max_listed)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(note.published_at, restart, "listing {max_listed}");
+        assert!(!note.known);
+    }
+}
+
+/// r6 6156137262: the record must be unchanged across the consumer read. If it keeps
+/// changing, the check fails instead of subtracting a hold that was settled meanwhile.
+#[tokio::test]
+async fn a_record_that_keeps_changing_fails_the_check() {
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    let s = settings();
+    let controller = &s.controller;
+    let mut inbox = bus.inbox(controller).await.unwrap();
+    let pending = bus
+        .send(&decision(controller, "pending"))
+        .await
+        .unwrap()
+        .seq;
+    let held = bus.send(&routine(controller)).await.unwrap().seq;
+    let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    assert_eq!(ds.len(), 2);
+    bus.inbox_held_put(controller, &holding([held]))
+        .await
+        .unwrap();
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let writer = Bus::connect_url(&h.url, None).await.unwrap();
+    // Each attempt sees the record rewritten; the last also settles and acks the hold.
+    let between = async || {
+        let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let rec = InboxHeld {
+            settling: [(held, Utc::now())].into(),
+            owed: [pending].into(),
+            held: Default::default(),
+        };
+        if n.is_multiple_of(2) {
+            writer.inbox_held_put(controller, &rec).await.unwrap();
+        } else {
+            writer
+                .inbox_held_put(controller, &holding([held]))
+                .await
+                .unwrap();
+        }
+        if n == 2 {
+            ds[1].ack().await.unwrap();
+        }
+    };
+    assert!(
+        bus.oldest_waiting_note_between(controller, hgl_ai_bus::MAX_LISTED, between)
+            .await
+            .is_err()
+    );
+    let before = Utc::now();
+    check_at(&bus, controller, &s.coord_seat, THRESHOLD, &move || {
+        before + minutes(21)
+    })
+    .await
+    .unwrap();
+    // With the record steady, the pending decision is found.
+    assert!(matches!(
+        last_check(&bus, controller).await.result,
+        InboxCheckResult::Overdue(note) if note.seq == pending
     ));
 }

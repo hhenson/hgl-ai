@@ -293,15 +293,16 @@ impl<B: BusApi> Bridge<B> {
                 // Complete the batch before acknowledging the tick. A crash or a
                 // lost ack leaves the remaining originals and their tick replayable.
                 let complete = self.settle_tick_batch(seat, st, &r.tick_seqs, &ds).await;
+                // The turn's notes have left the loop's state; the record drops them
+                // before their acks. Unconfirmed, their acks proceed: the record can then
+                // only show handled work as owed, never hide it.
+                self.release_watch(seat, st).await;
                 for d in &ds {
                     if !complete && d.note().kind == Kind::Tick {
                         let _ = d.nak(self.opts.nak_delay).await;
-                    } else if d.ack().await.is_ok() {
-                        st.watch_acked(d.seq());
+                    } else {
+                        let _ = d.ack().await;
                     }
-                }
-                if seat.cfg.headless {
-                    self.sync_watch_record(seat.name(), st).await;
                 }
                 let mut f = lock(&seat.failures);
                 seqs.iter().for_each(|s| f.clear(*s));
@@ -309,18 +310,14 @@ impl<B: BusApi> Bridge<B> {
             Outcome::Stopped => {
                 // Its task ended (`landed`, `closed`): the notes sent before the end are moot;
                 // later ones are newer intent and run again.
+                self.release_watch(seat, st).await;
                 for d in ds {
                     if end.is_none_or(|e| d.seq() < e) {
-                        if d.ack().await.is_ok() {
-                            st.watch_acked(d.seq());
-                        }
+                        let _ = d.ack().await;
                         lock(&seat.failures).clear(d.seq());
                     } else {
                         let _ = d.nak(self.opts.nak_delay).await;
                     }
-                }
-                if seat.cfg.headless {
-                    self.sync_watch_record(seat.name(), st).await;
                 }
             }
             Outcome::Quota(msg) => {
@@ -370,6 +367,7 @@ impl<B: BusApi> Bridge<B> {
             }
             Outcome::CannotStart(msg) => {
                 // A retry fails alike: drop the notes at once and say which.
+                self.release_watch(seat, st).await;
                 for d in &ds {
                     let _ = d.term().await;
                     lock(&seat.failures).clear(d.seq());

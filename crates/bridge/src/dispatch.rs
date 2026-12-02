@@ -60,7 +60,9 @@ impl<B: BusApi> Bridge<B> {
             return;
         }
         if let Some(p) = st.tick_batch.get_mut(&seq) {
+            // Redelivered, so outstanding: an unconfirmed ack was not taken.
             *p = d;
+            st.watch.settling.remove(&seq);
             return;
         }
         if let Some((p, _)) = st.deferred.iter_mut().find(|(p, _)| p.seq() == seq) {
@@ -75,6 +77,13 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         if !*self.power_awake.borrow() {
+            st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+            return;
+        }
+        // The watchdog record may list this delivery from an earlier pass: drop it there
+        // before any path below acknowledges it (hgl-ai#731).
+        st.watch.adopted_owed.remove(&seq);
+        if seat.cfg.headless && st.watch_lists(seq) && !self.release_watch(seat, st).await {
             st.deferred.push((d, Instant::now() + self.opts.hub_retry));
             return;
         }
@@ -127,7 +136,7 @@ impl<B: BusApi> Bridge<B> {
                 return;
             }
             self.end_task(seat, d, st, control).await;
-        } else if seat.cfg.headless && self.defer_delivery(seat.name(), st, &d).await {
+        } else if seat.cfg.headless && self.defer_delivery(st, &d).await {
             st.tick_batch.insert(seq, d);
         } else {
             st.pending.push(d);
@@ -310,10 +319,15 @@ impl<B: BusApi> Bridge<B> {
                 !protected && p.seq() < d.seq() && p.note().task().as_ref() == Some(&task)
             });
         st.pending = rest;
-        for p in moot {
-            tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = p.seq(), kind = %p.note().kind, %task, "a queued note of an ended task; acked");
-            let _ = p.ack().await;
-            lock(&seat.failures).clear(p.seq());
+        if !moot.is_empty() && !self.release_watch(seat, st).await {
+            // The record may still list them: they stay queued, moot again next time.
+            st.pending.extend(moot);
+        } else {
+            for p in moot {
+                tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = p.seq(), kind = %p.note().kind, %task, "a queued note of an ended task; acked");
+                let _ = p.ack().await;
+                lock(&seat.failures).clear(p.seq());
+            }
         }
         let mut removed = Vec::new();
         let mut errors = Vec::new();

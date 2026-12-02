@@ -119,12 +119,12 @@ impl<B: BusApi> Bridge<B> {
         }
     }
 
-    /// Whether to hold `d` for the next tick. The audit comes first; then the delivery
-    /// is recorded as held for the inbox watchdog (hgl-ai#731). Without either it wakes
-    /// the controller, so the record never lists a note a turn will acknowledge.
+    /// Whether to hold `d` for the next tick (the audit records the decision first). The
+    /// watchdog record lists it as held from before the hold. A write that fails leaves
+    /// the record unknown: the delivery is held all the same, which the record may list
+    /// or not but never lists as anything else, and the next write repeats it.
     pub(crate) async fn defer_delivery(
         &self,
-        seat: &Seat,
         st: &mut SeatState<B::Delivery>,
         d: &B::Delivery,
     ) -> bool {
@@ -140,22 +140,8 @@ impl<B: BusApi> Bridge<B> {
         if rule.is_none() {
             return false;
         }
-        let mut rec = st.watch_record();
-        rec.held.insert(seq);
-        rec.settling.remove(&seq);
-        rec.acked.remove(&seq);
-        if let Err(e) = self.put_watch_record(seat, st, rec).await {
-            tracing::warn!(
-                seq,
-                "could not record a delivery held for the tick; waking the controller: {e}"
-            );
-            if let Err(e) = self.bus.screen_delivery(&Self::intake_log(seq, None)).await {
-                tracing::warn!(seq, "could not correct the intake audit to forward: {e}");
-            }
-            return false;
-        }
         st.watch.settling.remove(&seq);
-        st.watch.acked.remove(&seq);
+        st.watch.adopted_owed.remove(&seq);
         true
     }
 }

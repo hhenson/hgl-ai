@@ -835,7 +835,8 @@ impl<B: BusApi> Bridge<B> {
         let mut fetch_deadline = None;
         let mut st: SeatState<B::Delivery> = SeatState::new();
         if seat.cfg.headless {
-            self.adopt_watch_record(seat.name(), &mut st).await;
+            // Adopt the previous bridge's record before taking any delivery.
+            let _ = self.sync_watch_record(seat.name(), &mut st).await;
         }
         let mut stopping = false;
         let mut forced = false;
@@ -922,6 +923,9 @@ impl<B: BusApi> Bridge<B> {
             }
             // When an idle seat may start something it holds: a target no longer busy, the
             // end of a quota hold.
+            if seat.cfg.headless && !forced {
+                self.refresh_watch_record(seat.name(), &mut st).await;
+            }
             let wake = if !stopping && st.running.is_none() && !st.pending.is_empty() {
                 let quota = *lock(&seat.quota_until);
                 st.busy.values().copied().chain(quota).min()

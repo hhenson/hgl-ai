@@ -46,7 +46,13 @@ struct Inner {
     /// Each held set recorded per seat, with the sequences acked by then.
     held: Mutex<HashMap<Seat, Vec<HeldRecord>>>,
     held_now: Mutex<HashMap<Seat, hgl_ai_bus::InboxHeld>>,
-    held_failures: Mutex<usize>,
+    /// Held-record writes that would settle the given sequence, failed so many times.
+    settle_failures: Mutex<Option<(u64, usize)>>,
+    /// Held-record writes that commit but lose their reply.
+    held_lost_replies: Mutex<usize>,
+    held_read_failures: Mutex<usize>,
+    /// Acks the hub takes but whose confirmation is lost, once each.
+    lost_acks: Mutex<std::collections::HashSet<u64>>,
     quota_refusals: Mutex<Vec<QuotaRefusal>>,
     provider_turns: Mutex<Vec<ProviderTurnUsage>>,
     usage: Mutex<Vec<UsageRecord>>,
@@ -124,9 +130,25 @@ impl FakeBus {
     pub fn set_held_record(&self, seat: &str, rec: hgl_ai_bus::InboxHeld) {
         g(&self.0.held_now).insert(Seat::new(seat).unwrap(), rec);
     }
-    /// Fail the next `n` held-set records.
-    pub fn fail_held_records(&self, n: usize) {
-        *g(&self.0.held_failures) = n;
+    /// Fail the next `n` held-record writes that settle `seq`.
+    pub fn fail_settling(&self, seq: u64, n: usize) {
+        *g(&self.0.settle_failures) = Some((seq, n));
+    }
+    /// Commit the next `n` held-record writes but report them failed.
+    pub fn lose_held_record_replies(&self, n: usize) {
+        *g(&self.0.held_lost_replies) = n;
+    }
+    /// Fail the next `n` held-record reads.
+    pub fn fail_held_reads(&self, n: usize) {
+        *g(&self.0.held_read_failures) = n;
+    }
+    /// Take the ack of `seq` but report it failed, once.
+    pub fn lose_ack_reply(&self, seq: u64) {
+        g(&self.0.lost_acks).insert(seq);
+    }
+    /// The held record as the hub holds it.
+    pub fn held_record(&self, seat: &str) -> Option<hgl_ai_bus::InboxHeld> {
+        g(&self.0.held_now).get(&Seat::new(seat).unwrap()).cloned()
     }
     pub fn set_precheck_rules(&self, value: String, revision: u64) {
         *g(&self.0.precheck_rules) = Some((value, revision));
@@ -450,12 +472,13 @@ impl BusApi for FakeBus {
         Ok(())
     }
     async fn inbox_held(&self, seat: &Seat, rec: &hgl_ai_bus::InboxHeld) -> Result<()> {
-        let mut failures = g(&self.0.held_failures);
-        if *failures > 0 {
-            *failures -= 1;
-            return Err(BusError::Nats("held record refused".into()));
+        if let Some((seq, n)) = g(&self.0.settle_failures).as_mut()
+            && *n > 0
+            && rec.settling.contains_key(seq)
+        {
+            *n -= 1;
+            return Err(BusError::Nats("settling refused".into()));
         }
-        drop(failures);
         let acked = g(&self.0.events)
             .iter()
             .filter(|(_, e)| *e == Ev::Ack)
@@ -466,9 +489,20 @@ impl BusApi for FakeBus {
             .or_default()
             .push((rec.clone(), acked));
         g(&self.0.held_now).insert(seat.clone(), rec.clone());
+        let mut lost = g(&self.0.held_lost_replies);
+        if *lost > 0 {
+            *lost -= 1;
+            return Err(BusError::Nats("held record reply lost".into()));
+        }
         Ok(())
     }
     async fn inbox_held_get(&self, seat: &Seat) -> Result<hgl_ai_bus::InboxHeld> {
+        let mut failures = g(&self.0.held_read_failures);
+        if *failures > 0 {
+            *failures -= 1;
+            return Err(BusError::Nats("held record unreadable".into()));
+        }
+        drop(failures);
         Ok(g(&self.0.held_now).get(seat).cloned().unwrap_or_default())
     }
     async fn send(&self, note: &Note) -> Result<()> {
@@ -725,6 +759,9 @@ impl DeliveryApi for FakeDelivery {
     }
     async fn ack(&self) -> Result<()> {
         self.record(Ev::Ack);
+        if g(&self.bus.0.lost_acks).remove(&self.seq) {
+            return Err(BusError::Nats("ack confirmation lost".into()));
+        }
         Ok(())
     }
     async fn nak(&self, delay: Duration) -> Result<()> {

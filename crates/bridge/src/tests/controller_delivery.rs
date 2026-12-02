@@ -29,90 +29,128 @@ fn disk_notice() -> Note {
     )
 }
 
-/// The inbox watchdog's record (hgl-ai#731). It adopts what a previous bridge held, lists
-/// a delivery as held only from before the hold until it settles under its tick (never
-/// past its ack), records acks above an older unacknowledged delivery, and without a
-/// record write wakes the controller or leaves the tick's batch held.
+/// The inbox watchdog's record (hgl-ai#731), against lost replies (r6 6156137262). It is
+/// written only after the previous one is adopted, keeps a settling date across an
+/// unreadable start, repeats a write whose reply was lost, lists the running turn as
+/// owed, keeps an unconfirmed ack settling, and never lists an acknowledged delivery as
+/// held or owed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn watchdog_record_never_lists_an_acknowledged_delivery_as_held() {
+async fn watchdog_record_survives_lost_replies_and_never_lists_acked_work() {
     use hgl_ai_bus::InboxHeld;
 
     let mut h = harness();
     headless_controller(&mut h);
+    let gate = h.calls.join("go");
+    h.script(
+        "codex",
+        &format!(
+            "while [ ! -e '{}' ]; do sleep 0.05; done\ncat '{}'",
+            gate.display(),
+            fixture("codex-ok.jsonl")
+        ),
+    );
+    let tick_date = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH + chrono::Duration::days(20000);
     h.bus.set_held_record(
         "claude",
         InboxHeld {
             held: [900].into(),
-            ..Default::default()
+            settling: [(901, tick_date)].into(),
+            owed: [902].into(),
         },
     );
+    h.bus.fail_held_reads(1);
     let (tx, j) = h.start(&["claude"]);
-    eventually("the previous hold is adopted", || {
+    eventually("the previous record is adopted", || {
         !h.bus.held_records("claude").is_empty()
     })
     .await;
     let adopted = h.bus.held_records("claude")[0].0.clone();
-    assert!(adopted.held.is_empty(), "{adopted:?}");
-    assert_eq!(adopted.settling.keys().copied().collect::<Vec<_>>(), [900]);
+    assert_eq!(adopted.settling.get(&901), Some(&tick_date), "{adopted:?}");
+    assert!(adopted.settling.contains_key(&900), "{adopted:?}");
+    assert!(adopted.owed.contains(&902) && adopted.held.is_empty());
 
-    h.bus.fail_held_records(1);
-    let woken = h.bus.push("claude", disk_notice());
-    eventually("an unrecorded hold wakes the controller", || {
-        h.bus.events(woken) == [Ev::Ack]
-    })
-    .await;
-    let audit: Vec<_> = h
-        .bus
-        .delivery_decisions()
-        .into_iter()
-        .filter(|log| log.seq == woken)
-        .map(|log| log.action)
-        .collect();
-    assert_eq!(audit, [ScreenAction::Defer, ScreenAction::Forward]);
-
+    // The write that lists the hold commits, but its reply is lost: still held.
+    h.bus.lose_held_record_replies(1);
     let held = h.bus.push("claude", disk_notice());
     eventually("held for the tick", || h.bus.progressed(held)).await;
-    let handled = h
-        .bus
-        .push("claude", message(Kind::Blocked, "w1", "handled at once"));
-    eventually("the decision is handled", || {
-        h.bus.events(handled) == [Ev::Ack]
-    })
-    .await;
-    eventually("its ack is recorded above the held delivery", || {
+    eventually("the lost write is repeated", || {
         h.bus
             .held_records("claude")
-            .last()
-            .is_some_and(|(rec, _)| rec.held.contains(&held) && rec.acked.contains(&handled))
+            .iter()
+            .filter(|(rec, _)| rec.held.contains(&held))
+            .count()
+            >= 2
+    })
+    .await;
+    assert!(h.bus.held_record("claude").unwrap().held.contains(&held));
+    assert!(h.bus.events(held).is_empty());
+
+    // A running decision is owed; its record entry goes before its ack.
+    let decision = h.bus.push(
+        "claude",
+        message(
+            Kind::Note,
+            "coord",
+            "[coord] Alert: a review needs attention",
+        ),
+    );
+    eventually("the running decision is owed", || {
+        h.bus
+            .held_record("claude")
+            .is_some_and(|rec| rec.owed.contains(&decision))
+    })
+    .await;
+    std::fs::write(&gate, "").unwrap();
+    eventually("the decision is handled", || {
+        h.bus.events(decision) == [Ev::Ack]
     })
     .await;
 
-    // The batch cannot leave the held record: nothing in it is acknowledged.
-    h.bus.fail_held_records(crate::inbox_record::SETTLE_TRIES);
+    // First the batch cannot leave the held record: nothing is acked and the tick
+    // returns. Then the hub takes the held delivery's ack but the reply is lost: it
+    // stays settling, and the tick returns until a later ack is confirmed.
+    h.bus.fail_settling(held, crate::inbox_record::SETTLE_TRIES);
+    h.bus.lose_ack_reply(held);
     let tick = h
         .bus
         .push("claude", message(Kind::Tick, "console", "tick checklist"));
-    eventually("the tick is returned", || {
-        h.bus.events(tick).iter().any(|e| matches!(e, Ev::Nak(_)))
-    })
-    .await;
-    assert!(h.bus.events(held).is_empty());
-    eventually("the tick settles on its redelivery", || {
+    eventually("the tick settles", || {
         h.bus.events(tick).last() == Some(&Ev::Ack)
     })
     .await;
-    assert_eq!(h.bus.events(held), [Ev::Ack]);
+    let naks = |seq| {
+        h.bus
+            .events(seq)
+            .iter()
+            .filter(|e| matches!(e, Ev::Nak(_)))
+            .count()
+    };
+    assert_eq!(naks(tick), 2, "{:?}", h.bus.events(tick));
+    assert_eq!(
+        h.bus.events(held),
+        [Ev::Ack, Ev::Ack],
+        "one lost, one confirmed"
+    );
+    eventually("the record empties", || {
+        h.bus.held_record("claude") == Some(InboxHeld::default())
+    })
+    .await;
 
     let records = h.bus.held_records("claude");
     for (rec, acked) in &records {
         assert!(rec.held.is_disjoint(acked), "{rec:?} after acks {acked:?}");
+        assert!(rec.owed.is_disjoint(acked), "{rec:?} after acks {acked:?}");
     }
-    let settling = records
+    let first_ack = records
         .iter()
-        .find(|(rec, _)| rec.settling.contains_key(&held))
-        .expect("the batch settles before its ack");
-    assert!(!settling.1.contains(&held));
-    assert_eq!(records.last().unwrap().0, InboxHeld::default());
+        .position(|(_, acked)| acked.contains(&held))
+        .expect("the held delivery's ack");
+    assert!(
+        records[first_ack..]
+            .iter()
+            .any(|(rec, _)| rec.settling.contains_key(&held)),
+        "an unconfirmed ack stays settling"
+    );
     stop(tx, j).await;
 }
 

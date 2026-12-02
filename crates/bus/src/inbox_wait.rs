@@ -21,14 +21,17 @@ pub const MAX_LISTED: usize = 1024;
 /// Record reads around the consumer read before the watchdog accepts a snapshot.
 const SNAPSHOT_TRIES: usize = 3;
 
+/// Owed entries one check reads as evidence.
+const MAX_EVIDENCE: usize = 64;
+
 /// The `HGL_STATE` key holding [`InboxHeld`] for `seat`.
 pub fn inbox_held_key(seat: &Seat) -> String {
     format!("inbox.held.{seat}")
 }
 
-/// What a seat's bridge knows of its unacknowledged deliveries, for the watchdog. Each
-/// entry is written only while true: `held` before a delivery is held and until it moves
-/// to `settling`, `acked` after the hub confirms the ack.
+/// What a seat's bridge knows of its unacknowledged deliveries, for the watchdog. The
+/// bridge removes an entry before it acknowledges the delivery, so `held` and `owed`
+/// list only unacknowledged deliveries; `settling` may also list acknowledged ones.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxHeld {
     /// Held unacknowledged for the next tick: not owed.
@@ -38,14 +41,14 @@ pub struct InboxHeld {
     /// deliveries an earlier bridge held.
     #[serde(default)]
     pub settling: BTreeMap<u64, DateTime<Utc>>,
-    /// Acknowledged while an older delivery was not.
+    /// Delivered and not yet acknowledged, not held: each one is owed a turn.
     #[serde(default)]
-    pub acked: BTreeSet<u64>,
+    pub owed: BTreeSet<u64>,
 }
 
 impl InboxHeld {
     pub fn is_empty(&self) -> bool {
-        self.held.is_empty() && self.settling.is_empty() && self.acked.is_empty()
+        self.held.is_empty() && self.settling.is_empty() && self.owed.is_empty()
     }
 }
 
@@ -79,26 +82,48 @@ impl Bus {
     }
 
     /// [`Bus::oldest_waiting_note`], listing at most `max_listed` delivered notes.
-    ///
-    /// Undelivered notes are owed from their publish time. Of the delivered ones, the
-    /// count left after `held` is owed; the candidates are the delivered notes neither
-    /// held nor acknowledged, each dated no earlier than its `settling` time. The bound
-    /// is the latest date that `owed` candidates could all share, so it never makes an
-    /// unread note look older than it is. Uses stream lookups alone.
     pub async fn oldest_waiting_note_listing(
         &self,
         seat: &Seat,
         max_listed: usize,
     ) -> Result<Option<InboxNote>> {
+        self.oldest_waiting_note_between(seat, max_listed, async || {})
+            .await
+    }
+
+    /// [`Bus::oldest_waiting_note_listing`], running `between` after each record read
+    /// and before the consumer read (tests race a bridge there).
+    ///
+    /// Undelivered notes are owed from their publish time. Of the delivered ones, the
+    /// count left after `held` is owed. A delivery listed as `owed` is known unread.
+    /// Otherwise the candidates are the delivered notes not held, each dated no earlier
+    /// than its `settling` time, and the bound is the latest date that `owed`
+    /// candidates could all share, so it never makes an unread note look older than it
+    /// is. The record must be unchanged across the consumer read; if it keeps changing,
+    /// the check fails rather than guess. Uses stream lookups alone.
+    #[doc(hidden)]
+    pub async fn oldest_waiting_note_between(
+        &self,
+        seat: &Seat,
+        max_listed: usize,
+        between: impl AsyncFn(),
+    ) -> Result<Option<InboxNote>> {
         let (stream, info, rec) = {
             let mut tries = 0;
             loop {
                 let (rec, revision) = self.inbox_held(seat).await?;
+                between().await;
                 let (stream, info) = self.inbox_consumer(seat).await?;
                 tries += 1;
                 // A record written during the consumer read may describe a later state.
-                if tries >= SNAPSHOT_TRIES || self.inbox_held(seat).await?.1 == revision {
+                if self.inbox_held(seat).await?.1 == revision {
                     break (stream, info, rec);
+                }
+                if tries >= SNAPSHOT_TRIES {
+                    return Err(nats(
+                        "reading the inbox watchdog record",
+                        "it kept changing during the inbox read",
+                    ));
                 }
             }
         };
@@ -145,9 +170,7 @@ impl Bus {
                     if m.sequence > delivered {
                         break;
                     }
-                    if !rec.held.contains(&m.sequence)
-                        && !rec.acked.contains(&m.sequence)
-                        && since.is_none_or(|start| m.time >= start)
+                    if !rec.held.contains(&m.sequence) && since.is_none_or(|start| m.time >= start)
                     {
                         let published_at = raw_time(&m);
                         let since = rec
@@ -163,17 +186,76 @@ impl Bus {
                     seq = m.sequence + 1;
                 }
             }
-            if complete {
+            let bound = if complete {
                 owed_bound(listed, owed)
             } else {
-                // Unlisted notes may be newer than any listed one: date from the newest.
-                self.newest_inbox_note(&stream, &subjects).await?
-            }
+                // Unlisted notes may be newer than any listed one, or settle later: date
+                // from the latest of either.
+                let latest_settling = rec
+                    .settling
+                    .range(floor + 1..=delivered)
+                    .map(|(_, at)| *at)
+                    .max();
+                self.newest_inbox_note(&stream, &subjects)
+                    .await?
+                    .map(|n| InboxNote {
+                        published_at: latest_settling
+                            .map_or(n.published_at, |at| at.max(n.published_at)),
+                        ..n
+                    })
+            };
+            let evidence = self
+                .owed_evidence(&stream, &subjects, &rec, floor, delivered, owed)
+                .await?;
+            [bound, evidence]
+                .into_iter()
+                .flatten()
+                .min_by_key(|n| (n.published_at, !n.known))
         };
         Ok([undelivered, in_flight]
             .into_iter()
             .flatten()
-            .min_by_key(|n| n.published_at))
+            .min_by_key(|n| (n.published_at, !n.known)))
+    }
+
+    /// The oldest delivery the record lists as owed: known unread, since the bridge drops
+    /// an entry before its ack. A record listing more owed deliveries than are pending
+    /// is out of date and proves nothing.
+    async fn owed_evidence(
+        &self,
+        stream: &async_nats::jetstream::stream::Stream<()>,
+        subjects: &[(String, Option<time::OffsetDateTime>)],
+        rec: &InboxHeld,
+        floor: u64,
+        delivered: u64,
+        owed: usize,
+    ) -> Result<Option<InboxNote>> {
+        let listed: Vec<u64> = rec
+            .owed
+            .range(floor + 1..=delivered)
+            .filter(|s| !rec.held.contains(s))
+            .copied()
+            .collect();
+        if listed.is_empty() || listed.len() > owed {
+            return Ok(None);
+        }
+        for seq in listed.into_iter().take(MAX_EVIDENCE) {
+            let Some(m) = self.stream_raw(STREAM_NOTES, stream, seq, None).await? else {
+                continue;
+            };
+            let on_inbox = subjects.iter().any(|(subject, since)| {
+                m.subject.as_str() == subject && since.is_none_or(|start| m.time >= start)
+            });
+            if on_inbox {
+                // Sequence order is publish order: the first is the oldest.
+                return Ok(Some(InboxNote {
+                    seq,
+                    published_at: raw_time(&m),
+                    known: true,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     /// The newest note on any of `subjects`, delivered or not.
@@ -278,7 +360,7 @@ mod tests {
         let rec = InboxHeld {
             held: [4].into(),
             settling: [(3, DateTime::<Utc>::UNIX_EPOCH)].into(),
-            acked: [5].into(),
+            owed: [5].into(),
         };
         let text = serde_json::to_string(&rec).unwrap();
         assert_eq!(serde_json::from_str::<InboxHeld>(&text).unwrap(), rec);
