@@ -856,8 +856,8 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     user's name by default, as `server user add build-1` already has it), and a
     `timer-seat` entry its `seat`. The generator maps a signer to its registry entry,
     then to `HGL_HOSTS`' record and the lease holder of that label. The same mapping
-    accepts a bridge's `dlv`: written under the bridge's own user, and taken only
-    when that user's host holds the recipient seat's lease.
+    places a bridge's `dlv`: written under the bridge's own user, and confirmed by
+    the holder recorded at the fire or the lease at the read (TIMER-21).
   - **A shared login gets no seat authority.** Processes of one login without a
     sandbox can read each other's files and memory, so no key and no local service can
     tell its seats apart there. Such a host gets no `timer-seat` credential: the
@@ -917,7 +917,7 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     new `seq`, `due`, `fired_at` (the instant of this write) and `deadline`
     (`fired_at` plus `max_run`); a republish changes neither; (2) publish; (3) `st`: `running`, and `next` for `every`, `cron`
     and `at`; (4) on the result, `st`: `idle` with `last`, and `next` for `after`.
-  - **Generator, a `note`.** (1) the same write, with the recipients; (2) publish to
+  - **Generator, a `note`.** (1) the same write, with the recipients and the host holding each seat's lease (TIMER-21); (2) publish to
     each; (3) when the hub has acknowledged every publish, `st`: `idle`, `last` as
     `published`, and `next` (for `after`, from that moment). A note is never
     `running` and has no `max_run`: the hub's acknowledgement releases the schedule,
@@ -985,8 +985,22 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
   `dlv.<bridge user>.<seat>.<user>.<name>`, under that fire's `gen` and `seq`: `delivered` (a turn, or `note wait`, took
   it), `turn-ok` or `turn-failed`, `expired` (past `not_after`, no turn), `coalesced`
   (a newer fire of the timer was delivered in its place) or `deferred` (held for the
-  tick, hgl-ai#727). The generator takes a `dlv` only when its writer's host (TIMER-16) holds the
-  seat's lease. It files each status under the fire it names: the entry of `recent`
+  tick, hgl-ai#727). Whose word a `dlv` is, is settled without
+  needing the lease to be the same later, since a bridge may release or hand over
+  the seat before the generator reads the record (a `turn-ok` written during an
+  outage, the seat moved since):
+  - the fenced `firing` write records, for each recipient, the host holding the
+    seat's lease at that moment (`to: [{seat, host}]`), read from `HGL_LOCKS`;
+  - a `dlv` is **confirmed** when its writer's host (TIMER-16) is that recorded
+    holder, or holds the seat's lease when the generator reads the record;
+  - a `dlv` from any other bridge (the seat moved after the publish and again before
+    the read; or no host held it at the publish) is filed as **reported**: its
+    status is shown, marked as not confirmed, and a confirmed record for the same
+    fire and seat replaces it. It is never dropped as `expired`;
+  - nothing but the display depends on a `dlv`: the schedule was released by the
+    hub's acknowledgement (TIMER-10).
+
+  The generator files each status under the fire it names: the entry of `recent`
   (and `last`, when it is the same fire) with that `gen` and `seq`, per recipient for
   `all` and a role. Feedback for fire N that arrives after N+1 has fired updates N's
   entry and leaves `last` alone; feedback for a fire older than `recent` holds is
@@ -1013,14 +1027,31 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     `recent` (it is no longer shown), or when the timer is gone.
   - **A writer finds its records by its own index, not by listing.** `idx.<user>` in
     the same bucket names every `res` and `dlv` key that user still has there. The
-    writer adds a key to its index before it creates the record and takes it out
-    after the removal below, each by compare-and-set. A restarted or replaced
-    writer reads the one index key it is granted and checks each entry against
-    `st`, so a record whose fire left `recent`, or whose timer went, while the writer
-    was down is still found and removed. The index holds only what is outstanding;
-    the bridge works through it on each write and in its daily report. An index
-    entry without a record (a stop between the two writes) is dropped on the next
-    pass.
+    writer adds an entry (the key and a nonce) to its index before it creates the
+    record and takes it out after the removal below, each by compare-and-set. A
+    restarted or replaced writer reads the one index key it is granted and checks
+    each entry against `st`, so a record whose fire left `recent`, or whose timer
+    went, while the writer was down is still found and removed. The index holds only
+    what is outstanding; the bridge works through it on each write and in its daily
+    report.
+  - **An entry without a record is settled on the record's key.** A creator may be
+    between its two writes, in this process or another of the same user, so a sweep
+    must not just drop the entry (the reviewer's interleaving: the entry removed,
+    then the record created, then a restart, and nothing names the record). Both
+    sides write the record's key conditional on the revision at which they read it
+    absent, so exactly one wins:
+    - the creator creates the record at that revision; refused, it starts again from
+      the index entry;
+    - the sweep writes a `void` record at that revision; refused, a record exists and
+      the entry stays. Having won, it purges the `void` and then removes the entry
+      with that nonce.
+    - A creator that loses to a `void` adds a fresh entry with a new nonce before it
+      tries again, so the sweep's removal of the old nonce cannot take the new one.
+      After its create the creator reads the index and adds its entry again if it
+      is not there.
+    - A stop at any point leaves an entry with a record, an entry with a `void`, or
+      an entry with nothing: each is handled by the next pass, and no record exists
+      without an entry. `doctor` on the hub, which can list, still counts any.
   - **Removal frees the storage.** A compare-and-delete leaves a marker and the
     key's history in the stream for ever (the reviewer's fixture: 32 keys deleted,
     32 subjects and 96 messages left). So removal is a purge of that one subject,
@@ -1262,8 +1293,16 @@ time:
   redelivery and with it removed after;
 - a bridge stops after `st` records `turn-ok` and before removing its `dlv`; the fire
   leaves `recent` and, in a second case, the timer goes; a fresh bridge process
-  finds the record through `idx` and removes it; an index entry with no record is
-  dropped;
+  finds the record through `idx` and removes it;
+- the index interleaving, on file-backed JetStream in the live tier too: a sweep runs
+  between a creator's index write and its record create, with a stop and a fresh
+  process after each step of both sides; in every order the record is named by an
+  entry or does not exist, and a `void` is never read as a result;
+- delivery authority: a bridge writes `turn-ok` during a generator outage, then
+  releases the seat, and in a second case hands it to another host, before recovery:
+  the status is filed as confirmed from the holder recorded at the fire, not
+  `expired`; a record from a bridge that was neither that holder nor the holder at
+  the read is shown as reported, and a confirmed one replaces it;
 - a late scheduled fire through a generator restart: issued at 110 for a slot due at
   100, it is still `running` at 405 and `timeout` at 410;
 - delivery feedback for fire 4 after fires 5 to 8 reported, and after a bridge
