@@ -171,12 +171,20 @@ jobs:
       - run: python3 ci/test-workspace.py
         env:
           HGL_AI_OOM_TESTS: "1"
+      - name: Client relabel integration
+        if: ${{ !cancelled() }}
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          target/debug/hgl-ai build run hgl-ai --recipe recipes/hgl-ai.toml \
+            --steps client-relabel-integration --pr-base "$PR_BASE" \
+            --build-dir "$GITHUB_WORKSPACE" --log-dir "$RUNNER_TEMP/build-logs"
       - name: Path-gated CLI integration tests
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           target/debug/hgl-ai build run hgl-ai --recipe recipes/hgl-ai.toml \
-            --steps build-signal-integration,build-handoff-integration,receipt-cli-integration,gh-bot-integration,gh-gate-integration,fetch-integration,bridge-kimi-integration,client-relabel-integration --pr-base "$PR_BASE" \
+            --steps build-signal-integration,build-handoff-integration,receipt-cli-integration,gh-bot-integration,gh-gate-integration,fetch-integration,bridge-kimi-integration --pr-base "$PR_BASE" \
             --build-dir "$GITHUB_WORKSPACE" --log-dir "$RUNNER_TEMP/build-logs"
       - name: Hub health integration
         env:

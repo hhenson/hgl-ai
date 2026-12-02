@@ -171,7 +171,7 @@ fn relabel_keeps_existing_checkouts_and_refuses_busy_clients() {
             .unwrap()
             .unwrap()
             .value
-            .as_ref(),
+            .as_slice(),
         br#"{"host":"old-host"}"#
     );
     let expected: Vec<TreeRecord> = before
