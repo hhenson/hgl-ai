@@ -668,7 +668,7 @@ The four failures of 2026-12-02 and what answers each:
 | Consumer | `timer-<user>`, one per `call` registrant | durable, filter the one concrete subject `hgl.timer.fire.<user>`, explicit ack, `ack_wait` 60 s; provisioned by the admin (TIMER-20), never made by a client |
 | Consumer | `req-intake`, the generator's intake (a name no `timer-<user>` can take) | durable, filter `hgl.timer.req.>`, explicit ack; provisioned by the admin; only `timer` pulls and acknowledges |
 | KV | `HGL_TIMERS` | file storage, history 5; the generator is its only writer, and every write is fenced (TIMER-18) |
-| KV | `HGL_TIMER_RESULTS` | file storage, history 5, no age limit on records, per-message TTL allowed for purge markers; registrants' results and bridges' deliveries, removed only by TIMER-22 |
+| KV | `HGL_TIMER_RESULTS` | file storage, history 5, no age limit on records, per-message TTL allowed for purge markers; registrants' results, removed only by TIMER-22 |
 
 | Subject or key | Writer | Content |
 | --- | --- | --- |
@@ -678,8 +678,6 @@ The four failures of 2026-12-02 and what answers each:
 | `HGL_TIMERS/def.<user>.<name>` | `timer` only | the accepted registration (with any note body or `data`), its `gen` and the request's signer |
 | `HGL_TIMERS/st.<user>.<name>` | `timer` only | state (TIMER-9), with the owner and a one-line schedule; no body, `data` or `detail` |
 | `HGL_TIMER_RESULTS/res.<user>.<name>` | that user | the registrant's durable result of a `call`: `{gen, seq, state: started\|done, status, exit, ms, detail}`; `detail` is one bounded, redacted line |
-| `HGL_TIMER_RESULTS/dlv.<bridge user>.<seat>.<user>.<name>.<gen>.<seq>` | that bridge's user, serving `<seat>` | one fire's delivery to one seat, signed: `{status, at}` (TIMER-21) |
-| `HGL_TIMER_RESULTS/idx.<user>` | that user | the `res` and `dlv` keys that user still has in the bucket (TIMER-22) |
 | `HGL_TIMERS/win.<user>.<name>` | `timer` only | a window's level (TIMER-8) |
 | `HGL_TIMERS/req.<requester>.<request id>` | `timer` only | a request's result (accepted, the `seq` a `fire` got, or refused with its reason); removed after 1 h |
 | `HGL_TIMERS/act.<user>` | `timer` only, from the service's signed request | the actions a service accepts in a `call` registered for it (TIMER-16) |
@@ -714,7 +712,7 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     host's shared `seat` user, `viewer`, `slack`,
     `screen`, `screen-rules`, `precheck` and `precheck-rules` get nothing here, so
     `precheck-rules` still holds no other write (docs/protocol.md §10);
-  - read and write `res.U.>` and `idx.U` in `HGL_TIMER_RESULTS`, pull and acknowledge on `timer-U` alone
+  - read and write `res.U.>` in `HGL_TIMER_RESULTS`, pull and acknowledge on `timer-U` alone
     (`CONSUMER.MSG.NEXT.HGL_TIMER.timer-U`, `$JS.ACK.HGL_TIMER.timer-U.>`), only for a
     `call` registrant; no consumer create, update or delete on `HGL_TIMER` for anyone
     but the admin;
@@ -726,21 +724,21 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     needs a wildcard watch, which a role account cannot make. The console's user and
     the controller's own user (TIMER-16) also read every `def` and `res`; a shared
     host user never does;
-  - a bridge's user reads and writes `dlv.U.>` and `idx.U` in `HGL_TIMER_RESULTS`
-    (TIMER-21, TIMER-22): it reads its own record back after a restart to move it on
-    by compare-and-set. No writer lists that bucket;
   - `timer`:
     - publish `hgl.timer.fire.>` and `hgl.notes.timer.>`; pull and acknowledge on
       `req-intake`; `STREAM.INFO.HGL_TIMER` and `CONSUMER.INFO.HGL_TIMER.*` for
       TIMER-20's readiness;
     - read, list and write `HGL_TIMERS`; read and list `HGL_TIMER_RESULTS`. While a
-      call runs it reads that one `res` key every 2 s, and a note's `dlv` keys by
-      name; it makes no consumer on either bucket;
+      call runs it reads that one `res` key every 2 s. It purges a `res` there by
+      TIMER-22, which is a write on that key's subject; it makes no consumer on
+      either bucket;
     - `HGL_LOCKS`: `STREAM.INFO.KV_HGL_LOCKS`, which `Bus::lock_acquire` reads to
       identify the bucket before its first write; read and write `timer.generator`
       (contention and a refresh's recovery read the key itself); read `seat.*`. Read
       and list `HGL_HOSTS`;
-    - it writes no result and creates no stream and no consumer.
+    - it creates no stream and no consumer. The purge grant lets it write a result's
+      subject; that adds nothing to what it decides already, since `st` is its own
+      record of every result.
 
   The generator checks again what the hub enforced: a request's signer is the
   requester `U` whose subject carried it, and a `res` is read only at its owner's key. It reads the hub user registry again whenever
@@ -855,9 +853,7 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     registry does: an entry gains `host`, the label of the host that uses it (the
     user's name by default, as `server user add build-1` already has it), and a
     `timer-seat` entry its `seat`. The generator maps a signer to its registry entry,
-    then to `HGL_HOSTS`' record and the lease holder of that label. The same mapping
-    places a bridge's `dlv`: written under the bridge's own user, and confirmed by
-    the holder recorded at the fire or the lease at the read (TIMER-21).
+    then to `HGL_HOSTS`' record and the lease holder of that label.
   - **A shared login gets no seat authority.** Processes of one login without a
     sandbox can read each other's files and memory, so no key and no local service can
     tell its seats apart there. Such a host gets no `timer-seat` credential: the
@@ -903,25 +899,25 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
 ### 10.5 State, restart and duplicates
 
 - **TIMER-9 — What is kept** (*agreed*: the fire queue is not persisted; the rest
-  *proposed*). On disk: registrations and state (`HGL_TIMERS`), each `call`'s result and
-  each note's delivery (`HGL_TIMER_RESULTS`). In memory (`HGL_TIMER`): fires and requests; a hub restart
+  *proposed*). On disk: registrations and state (`HGL_TIMERS`), and each `call`'s result
+  (`HGL_TIMER_RESULTS`). In memory (`HGL_TIMER`): fires and requests; a hub restart
   drops them, and nothing is decided by what the stream remembers. `st` holds `{gen,
   owner, schedule, armed, next, phase, seq, due, fired_at, deadline, to, request,
   queued, last: {seq, due, fired_at, done_at, status, exit, ms}, fails, misses, paused_until, recent[16]}`;
   `schedule` is one line (`after 3m`), and a result's `detail` stays in `res`.
   `status` is
   `ok`, `fail`, `deferred`, `timeout`, `expired`, `superseded`, `late`, `no-target`,
-  `missed`, or for a note `published` and then the bridge's word (TIMER-21).
+  `missed`, or for a note `published` or `unconfirmed` (TIMER-21).
 - **TIMER-10 — One action per fire, decided on disk** (*proposed*).
   - **Generator, a `call`.** (1) a fenced `st` write (TIMER-18): `phase: firing`, the
     new `seq`, `due`, `fired_at` (the instant of this write) and `deadline`
     (`fired_at` plus `max_run`); a republish changes neither; (2) publish; (3) `st`: `running`, and `next` for `every`, `cron`
     and `at`; (4) on the result, `st`: `idle` with `last`, and `next` for `after`.
-  - **Generator, a `note`.** (1) the same write, with the recipients and the host holding each seat's lease (TIMER-21); (2) publish to
+  - **Generator, a `note`.** (1) the same write, with the recipients; (2) publish to
     each; (3) when the hub has acknowledged every publish, `st`: `idle`, `last` as
     `published`, and `next` (for `after`, from that moment). A note is never
     `running` and has no `max_run`: the hub's acknowledgement releases the schedule,
-    and what a seat does with the note is TIMER-21's, apart from the schedule.
+    and what a seat does with the note is outside the timer (TIMER-21).
   - **Registrant.** It pulls a fire, verifies the generator's signature, and reads its
     own `res` and the timer's `st`. A `res` at this `gen` and `seq` that is `done`, or
     at a higher one: acknowledge, do nothing. The same when `st` does not hold this
@@ -956,15 +952,15 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
        `expired`: a miss for a recurring timer, which goes on by TIMER-12; for a
        one-shot the terminal outcome `missed` and an alert, kept as `finished` for
        TIMER-5's 24 h.
-  - **Notes** are on disk in `HGL_NOTES`, whose dedup window is 24 h. For a note timer
-    found in `firing`, the generator first reads the `dlv` record of each recorded
-    recipient for that `gen` and `seq`. A record there proves the note was published
-    to that seat before the stop: the fire is `published`, and that recipient takes
-    the record's status (a `turn-ok` written during a nine-day outage is filed). A
-    recipient without a record gets the note published again, but only within
-    `not_after`, which is at most 12 h, so the same id is always inside the dedup
-    window; past it that recipient is `expired`. The fire is `expired` only when no
-    recipient has a record.
+  - **Notes** are on disk in `HGL_NOTES`, whose dedup window is 24 h. The only
+    evidence that may skip a publish is the hub's own: its acknowledgement of that
+    message id. For a note timer found in `firing`, within `not_after` (at most 12 h,
+    so always inside the dedup window) the generator publishes to every recorded
+    recipient again with the original id. The hub stores the note, or answers that it
+    is a duplicate; either way the recipient has it once, and the fire is
+    `published`. Past `not_after` nothing is published and nothing proves the first
+    attempt: the fire is `unconfirmed`, a status of its own, with an alert for a
+    one-shot. No report from a seat or a bridge takes part in this.
 - **TIMER-11 — Outcomes, long steps and overlap** (*proposed*).
   - **One fire in flight per timer.** While one runs, a slot that comes due is not
     fired. When the result or a `timeout` arrives and slots came due meanwhile:
@@ -980,89 +976,43 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     a step that outlives `max_run` delays the next and never overlaps it.
   - **After a failure.** After `fail` or `timeout` an `after` timer fires again after
     `first`, doubling to its period.
-- **TIMER-21 — A note's outcome is its delivery** (*proposed*). `published` says only
-  that the hub took the note. The bridge serving the recipient then writes
-  `dlv.<bridge user>.<seat>.<user>.<name>`, under that fire's `gen` and `seq`: `delivered` (a turn, or `note wait`, took
-  it), `turn-ok` or `turn-failed`, `expired` (past `not_after`, no turn), `coalesced`
-  (a newer fire of the timer was delivered in its place) or `deferred` (held for the
-  tick, hgl-ai#727). Whose word a `dlv` is, is settled without
-  needing the lease to be the same later, since a bridge may release or hand over
-  the seat before the generator reads the record (a `turn-ok` written during an
-  outage, the seat moved since):
-  - the fenced `firing` write records, for each recipient, the host holding the
-    seat's lease at that moment (`to: [{seat, host}]`), read from `HGL_LOCKS`;
-  - a `dlv` is **confirmed** when its writer's host (TIMER-16) is that recorded
-    holder, or holds the seat's lease when the generator reads the record;
-  - a `dlv` from any other bridge (the seat moved after the publish and again before
-    the read; or no host held it at the publish) is filed as **reported**: its
-    status is shown, marked as not confirmed, and a confirmed record for the same
-    fire and seat replaces it. It is never dropped as `expired`;
-  - nothing but the display depends on a `dlv`: the schedule was released by the
-    hub's acknowledgement (TIMER-10).
-
-  The generator files each status under the fire it names: the entry of `recent`
-  (and `last`, when it is the same fire) with that `gen` and `seq`, per recipient for
-  `all` and a role. Feedback for fire N that arrives after N+1 has fired updates N's
-  entry and leaves `last` alone; feedback for a fire older than `recent` holds is
-  counted and dropped. There is one record per fire and recipient, so a report on
-  fire 4 after fires 5 to 8 were reported erases nothing; the generator reads by
-  name the records of the fires still in `recent` that have no final status. A
-  restarted bridge reads its own record and moves it on by compare-and-set. A record
-  stays until TIMER-22 lets its writer remove it.
-  Delivery is read from disk, so a generator
-  restart loses none: a fire with no `dlv` stays `published`, which the console
-  shows as unconfirmed, as it does for a bridge without this.
-- **TIMER-22 — Results are kept until the generator has recorded them** (*proposed*).
+- **TIMER-21 — A note's outcome is its publication** (*proposed*). The timer's
+  contract for a note ends when the hub has acknowledged it: `published`, with the
+  note's stream sequence per recipient in `st`, so the note can be looked up. What
+  the seat then does is the notes' own business and is seen where notes are seen
+  today: the tasks table, the controller's inbox watchdog, and the delivery evidence
+  a headless controller's bridge already records. A bridge acknowledges a timer note
+  past its `not_after` without a turn and delivers only the newest fire of a timer
+  (TIMER-3); it reports nothing back to the timer service.
+  - **Why no delivery feedback here.** Earlier revisions had the bridge report each
+    fire's delivery into the timer's state. Three review rounds showed what that
+    needs to be right: proof of who held the seat at the moment of delivery, which
+    nothing durable records; per-fire records with their own retention, discovery
+    and reclamation; and care that a report never decides a publish. None of it
+    changes when a timer fires or what it sends. It is left out, and can be added
+    later as its own design on top of a durable record of seat tenure.
+- **TIMER-22 — A result is kept until the generator has recorded it** (*proposed*).
   Nothing in `HGL_TIMER_RESULTS` expires by age: a one-shot that succeeded while the
-  generator was down for longer than any age limit would be read as `missed`, and a
-  weekly note would lose its delivery. A record goes only by reconciliation, and only
-  its writer removes it.
-  - **`res`** is one key per timer, replaced by the next fire, so it does not grow. Its
-    registrant removes it when the timer is gone (no `def`), or when `st` shows that
-    `gen` and `seq` recorded with a terminal status in `last` or `recent` and the
-    timer is `finished`. By then `st` refuses that fire (TIMER-10), so removing `res`
-    before or after a redelivery makes no second action.
-  - **`dlv`** is one key per fire and recipient. Its bridge removes it when `st` shows
-    that fire's entry carrying the same final status, when the fire has left
-    `recent` (it is no longer shown), or when the timer is gone.
-  - **A writer finds its records by its own index, not by listing.** `idx.<user>` in
-    the same bucket names every `res` and `dlv` key that user still has there. The
-    writer adds an entry (the key and a nonce) to its index before it creates the
-    record and takes it out after the removal below, each by compare-and-set. A
-    restarted or replaced writer reads the one index key it is granted and checks
-    each entry against `st`, so a record whose fire left `recent`, or whose timer
-    went, while the writer was down is still found and removed. The index holds only
-    what is outstanding; the bridge works through it on each write and in its daily
-    report.
-  - **An entry without a record is settled on the record's key.** A creator may be
-    between its two writes, in this process or another of the same user, so a sweep
-    must not just drop the entry (the reviewer's interleaving: the entry removed,
-    then the record created, then a restart, and nothing names the record). Both
-    sides write the record's key conditional on the revision at which they read it
-    absent, so exactly one wins:
-    - the creator creates the record at that revision; refused, it starts again from
-      the index entry;
-    - the sweep writes a `void` record at that revision; refused, a record exists and
-      the entry stays. Having won, it purges the `void` and then removes the entry
-      with that nonce.
-    - A creator that loses to a `void` adds a fresh entry with a new nonce before it
-      tries again, so the sweep's removal of the old nonce cannot take the new one.
-      After its create the creator reads the index and adds its entry again if it
-      is not there.
-    - A stop at any point leaves an entry with a record, an entry with a `void`, or
-      an entry with nothing: each is handled by the next pass, and no record exists
-      without an entry. `doctor` on the hub, which can list, still counts any.
-  - **Removal frees the storage.** A compare-and-delete leaves a marker and the
-    key's history in the stream for ever (the reviewer's fixture: 32 keys deleted,
-    32 subjects and 96 messages left). So removal is a purge of that one subject,
-    conditional on the revision the writer read, whose marker carries a TTL of 1 h:
-    the history goes at once and the marker after the hour. A key that `st` does not
-    yet show as recorded is never purged. The exact headers are fixed by the live
-    test below; this design has not run them.
-  - A generator down for any length finds every unrecorded result still there, and a
-    writer down for any length leaves only records its index names. `doctor` on the
-    hub, which can list the bucket, counts records no index names and records whose
-    timer is gone.
+  generator was down for longer than any age limit would be read as `missed`.
+  - **`res`** is one key per timer, replaced by its registrant at the next fire, so
+    the bucket holds at most one record per `call` timer.
+  - **Only the generator removes one**, and only when it no longer decides anything:
+    the timer is gone (no `def`), or it is `finished` and `st` holds that `gen` and
+    `seq` with a terminal status. By then `st` refuses that fire (TIMER-10), so a
+    redelivery before or after the removal repeats nothing. The generator can list
+    the bucket, so it finds every such record itself, at start and each hour; no
+    writer keeps an index and none has to discover its own leftovers.
+  - **Order.** The fenced `st` write that records the result comes first, then the
+    removal. A stop between them leaves a record the next pass removes. A registrant
+    that was paused and writes a `res` for a timer already gone leaves a record the
+    next listing removes; it acts on nothing, since `st` no longer holds that fire.
+  - **Removal frees the storage.** A compare-and-delete leaves a marker and the key's
+    history in the stream for ever (the reviewer's fixture: 32 keys deleted, 32
+    subjects and 96 messages left). So removal is a purge of that one subject,
+    conditional on the revision the generator read, whose marker carries a TTL of
+    1 h. A registrant's write in between moves the revision and the purge is
+    refused; the generator reads again. The exact headers are fixed by the live test
+    below; this design has not run them.
 - **TIMER-12 — Missed fires** (*proposed*). Per timer, `misfire`: `once` (default: on
   return, one fire for the newest missed slot when it is within `grace`, at most
   10 min, else none) or `skip`. Never one per missed slot. A one-shot late beyond its
@@ -1257,10 +1207,14 @@ time:
 - a note's id and time: a manual and an `after` fire validate as notes; two timers
   with one text to one seat in one second are two notes; a role's recipients are the
   same on a retry after a partial fan-out;
-- TIMER-21: each `dlv` status, and one from a host without the seat's lease ignored;
-  two ticks in a row with the first's feedback arriving after the second fired: each
-  entry has its own status and `last` is the second's; a note timer is `idle` once
-  the hub acknowledged the publish, with no `timeout`;
+- TIMER-21: a note timer is `idle` with `published` and the note's sequence once the
+  hub acknowledged the publish, with no `timeout`; two ticks in a row are two fires;
+- note recovery, checking the original message id each time: stopped in `firing`
+  before any publish and restarted inside `not_after`, each recipient gets the note
+  once; stopped after the publish, the republish is answered as a duplicate and the
+  recipient still has one note; restarted past `not_after`, nothing is published and
+  the fire is `unconfirmed`; a record written by a bridge or a seat changes none of
+  these;
 - TIMER-18: a holder that stalls before its first `def` write and resumes after a
   takeover has that write refused, and the successor arms nothing from it;
 - recovery with the registrant kept alive across a generator restart: a `started`
@@ -1274,39 +1228,24 @@ time:
 - a request for the controller's authority from a host's shared user is refused; one
   from a `timer-seat` user whose host does not hold the seat's lease is refused;
   `client install` refuses a `timer-seat` credential in a login shared with an
-  implementor seat, and `doctor` fails there; a `dlv` under another bridge's user, or
-  from a host without the seat's lease, is ignored;
+  implementor seat, and `doctor` fails there;
 - `--for`: the requester reads its own result, the owner's `def` and fire subject
   carry the timer, and a requester other than the console or the controller is
   refused;
 - listing: `timer list` from a role account returns every `st` key, with the
   `StreamInfo` grant and without a watch;
 - TIMER-22, on scripted time: a one-shot that succeeds while the generator is down
-  for eight days is recorded `ok`, not `missed`; a weekly note's delivery reported
-  during a nine-day outage is filed, also when the generator stopped after the
-  publish and before its `published` write: the recipient's final status is
-  `turn-ok`, not `expired`; a `dlv` is removed only after `st` carries its status or
-  the fire left `recent`; a stop between the generator's record and the writer's
-  removal leaves a record that the next pass removes (PC-10);
+  for eight days is recorded `ok`, not `missed`; a `res` is removed only after `st`
+  holds its terminal status; a stop between the record and the removal leaves a
+  `res` that the next pass removes (PC-10);
 - a registrant writes `done`, stops before its acknowledgement, the generator records
   it and the fire is redelivered: one action, with `res` removed before the
   redelivery and with it removed after;
-- a bridge stops after `st` records `turn-ok` and before removing its `dlv`; the fire
-  leaves `recent` and, in a second case, the timer goes; a fresh bridge process
-  finds the record through `idx` and removes it;
-- the index interleaving, on file-backed JetStream in the live tier too: a sweep runs
-  between a creator's index write and its record create, with a stop and a fresh
-  process after each step of both sides; in every order the record is named by an
-  entry or does not exist, and a `void` is never read as a result;
-- delivery authority: a bridge writes `turn-ok` during a generator outage, then
-  releases the seat, and in a second case hands it to another host, before recovery:
-  the status is filed as confirmed from the holder recorded at the fire, not
-  `expired`; a record from a bridge that was neither that holder nor the holder at
-  the read is shown as reported, and a confirmed one replaces it;
+- a registrant paused before its `res` write resumes after the timer is cancelled and
+  removed: it acts on nothing, and the record it leaves is found by the generator's
+  listing and removed;
 - a late scheduled fire through a generator restart: issued at 110 for a slot due at
   100, it is still `running` at 405 and `timeout` at 410;
-- delivery feedback for fire 4 after fires 5 to 8 reported, and after a bridge
-  restart: fire 4's entry in `recent` takes it;
 - a `--for` registration: the result is under the requester and its retry finds it;
 - `note wait` and `note peek` apply the same expiry, newest-fire rule and banner as the
   bridge; a timer note under the routed-note signing domain is refused;
@@ -1336,11 +1275,10 @@ Live NATS JetStream (the path-gated integration tier):
   acknowledge), requests, `res` and `def`; a client cannot create a consumer on
   `HGL_TIMER`; a call-capable user named `requests` has its own `timer-requests`
   beside `req-intake`, each with its own filter;
-- TIMER-22 on role accounts: a bridge and a registrant reach their own `idx`, `res`
-  and `dlv` keys and cannot list the bucket or read another user's index; after 32
-  delivery keys are reconciled and purged and their markers expire, the stream
-  holds no subject or message of theirs, while one unreconciled key and its value
-  survive; a purge at a stale revision is refused;
+- TIMER-22 on role accounts, file-backed: after 32 finished timers' results are
+  recorded and purged and the markers expire, the stream holds no subject or message
+  of theirs, while one unrecorded `res` and its value survive; a purge at a stale
+  revision is refused; a registrant cannot list the bucket or read another's `res`;
 - the lease with the timer credential on role accounts: acquired at start, contended
   by a second generator, and acquired again after it is lost;
 - a user added and one rotated while the unit runs: both can register without a
