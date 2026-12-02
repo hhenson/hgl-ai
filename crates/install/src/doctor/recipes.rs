@@ -47,7 +47,13 @@ fn read_source(
         cmd = cmd.env("GH_TOKEN", token);
     }
     match sys.query(&cmd) {
-        Ok(out) if out.ok() && out.stdout.as_bytes() == active => SourceRead::Match,
+        // Reaching the limit may close the pipe and kill the writer with SIGPIPE.
+        Ok(out) if out.stdout.len() >= READ_LIMIT as usize => SourceRead::Different,
+        Ok(out)
+            if out.ok() && !out.stdout_invalid && out.stdout.as_bytes() == active =>
+        {
+            SourceRead::Match
+        }
         Ok(out) if out.ok() => SourceRead::Different,
         Ok(out) if out.stderr.contains("HTTP 404") || out.stdout.contains("HTTP 404") => {
             SourceRead::Missing
@@ -289,6 +295,48 @@ mod tests {
                 .iter()
                 .all(|(_, cmd)| cmd.output_limit() == READ_LIMIT)
         );
+    }
+
+    #[test]
+    fn lossy_utf8_and_sigpipe_overflow_are_not_matches() {
+        let dir = tempdir().unwrap();
+        let f = Fake::new(dir.path(), Os::Linux);
+        let cfg = Config::new("test");
+        let gh = Path::new("/usr/bin/gh");
+        f.on(|_| Output {
+            stdout: "\u{fffd}".into(),
+            stdout_invalid: true,
+            ..Output::success("")
+        });
+        assert!(matches!(
+            read_source(
+                &f,
+                &cfg,
+                gh,
+                None,
+                "alpha",
+                "recipes/alpha.toml",
+                "\u{fffd}".as_bytes(),
+            ),
+            SourceRead::Different
+        ));
+
+        f.on(|_| Output {
+            stdout: "x".repeat(READ_LIMIT as usize),
+            ..Output::default()
+        });
+        assert!(matches!(
+            read_source(
+                &f,
+                &cfg,
+                gh,
+                None,
+                "alpha",
+                "recipes/alpha.toml",
+                &vec![b'x'; MAX_VALUE_BYTES],
+            ),
+            SourceRead::Different
+        ));
     }
 
     #[tokio::test]
