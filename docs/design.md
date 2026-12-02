@@ -921,7 +921,7 @@ it is unique.
   have appropriate controls in place since we don't have user accounts to manage this
   with there"). On the attended single-user Mac (docs/install-profiles.md) every process
   shares one UID, and Seatbelt around each seat and builder step is the boundary.
-  1. **No lander, no train runner.** A merge token must not share a UID with a seat.
+  1. **No lander, no train runner** (pending the owner's confirmation in `q-48e3329e`)**.** A merge token must not share a UID with a seat.
      `train run` refuses to start on a single-user install, and `doctor` fails a merge
      token or a landing sudoers rule there. Trains stay on a host with accounts.
   2. **Keys are private state.** The generator's signing key (when the hub is that Mac)
