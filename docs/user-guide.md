@@ -345,33 +345,23 @@ If an agent cannot go on, you see a `Blocked` comment saying why. More:
 
 ### How a change lands
 
-- **One train per repository.** `hgl-ai`, `hgraph`, `hgl_spec`, `hgl_core`,
-  `hgl_std`, `hgl-compiler`, `hgl-runtime` and `hgl-project` each land through
-  their own train: approved pull requests (cars) land one at a time, in order.
-  While the front car waits, the cars behind it build on the `main` they will
-  land on. The console Landings tab shows the real order.
-- **No admin merges.** The ruleset disables admin merges and bypasses; the lander
-  supplies the exact-head approval ([ROLE-2](roles.md#1-team)).
-- **The gate is our own builders.** A repository's local verdicts must pass at
-  the exact head on the current `main` ([BUILD-15](build.md)). Today: `hgl-ai`
-  macOS and Linux, `hgl-compiler` Linux and macOS. Windows is required for
-  `hgraph` only, for now. Which verdicts each repository needs is
-  configuration: [design](design.md#3-configuration).
-- **Hosted CI is advisory.** It runs on pull requests and `main`, and no longer
-  blocks a merge where builder verdicts are required ([ROLE-20](roles.md#2-gates)).
-  A failure on `main` is fixed forward; a revert is for a fundamentally wrong
-  change. An automatic alert for it is planned (#672).
-- **Specification owner bar.** `hgl_spec` and `hgl_core` need the architect's
-  sign-off (or your exact-head approval), an independent review (Astra high,
-  else Carbon high) and no open `needs-owner` question on any issue bound to the
-  pull request. `hgl_std` needs only the independent review. A pull request
-  you wrote cannot get the lander's approval, so you merge it yourself; agents
-  open the specification pull requests from the bot account. Rules:
-  [landing gates](owner.md#landing-gates).
-- **Your caps.** Open pull requests per repository: `hgl-ai` 6, `hgraph` 2 to 3,
-  `hgl-compiler` 2. Priority order for `hgraph`: build effort first, then
-  changes that affect the compiler. The controller keeps them; no code
-  enforces them yet (#522, #660).
+Mechanics: [builders and the gate](how-it-works.md#builders-and-the-gate).
+Rules: [landing gates](owner.md#landing-gates).
+
+- **One train per repository**, no admin merges ([ROLE-2](roles.md#1-team)).
+  The console Landings tab shows each train's real order.
+- **Our builders decide.** Today: `hgl-ai` macOS and Linux, `hgl-compiler`
+  Linux and macOS; Windows for `hgraph` only. Hosted CI is advisory; a failure
+  on `main` is fixed forward ([ROLE-20](roles.md#2-gates)).
+- **Specification owner bar** (`hgl_spec`, `hgl_core`): the architect's sign-off
+  or your exact-head approval, an independent review (Astra high, else Carbon
+  high), and no open owner question on the pull request or a linked issue.
+  `hgl_std` needs only the independent review. Agents open these pull requests
+  from the bot account.
+- **Your own pull requests** cannot get the lander's approval; you merge them.
+- **Your caps.** Open pull requests: `hgl-ai` 6, `hgraph` 2 to 3,
+  `hgl-compiler` 2. `hgraph` order: build effort, then changes that affect the
+  compiler. The controller keeps them; no code enforces them yet (#522, #660).
 
 ### Deploy
 

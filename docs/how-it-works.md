@@ -177,9 +177,9 @@ for one review by an independent reviewer. More: [gates](roles.md#2-gates).
 Building and testing are done by a tool, not judged by a model.
 
 - A **recipe** lists a repository's build and test steps. It is stored on the
-  hub. Only the hub's admin imports it, since every builder runs it. That holds
-  for a review-only import too (#686), and for a recipe for another repository
-  kept here: the lander activates only the landing repository's own (#702).
+  hub. Only the hub's admin imports it, since every builder runs it, including
+  a review-only import (#686). On landing, the lander activates only the
+  landing repository's own recipe; an admin imports any other (#702).
 - `hgl-ai build run` runs the steps under limits and returns a short summary.
   Agents read the summary, not the logs.
 - A **builder** is a service that takes build jobs for its platform. A Windows
@@ -198,12 +198,13 @@ the repository:
 - the local build verdicts the repository names. Our own builders decide; hosted
   CI is advisory where verdicts are required, and a failure on `main` is fixed
   forward ([ROLE-20](roles.md#2-gates); an alert for it is planned, #672). For
-  `hgl-ai`, docs, Markdown and workflow-only changes skip macOS. The train applies
-  this rule to each car;
+  `hgl-ai`, docs, Markdown and workflow-only changes skip the local verdicts and
+  still need the hosted checks ([BUILD-15](build.md)). The train applies this
+  rule to each car;
 - for `hgl_spec` and `hgl_core`, the **owner bar**: the architect's sign-off or
   the owner's exact-head approval, an independent review that excludes the
-  authors' and the signer's families, and no open owner question on a bound
-  issue ([landing gates](owner.md#landing-gates)). The owner's own pull request
+  authors' and the signer's families, and no open owner question on the pull
+  request or a linked issue ([landing gates](owner.md#landing-gates)). The owner's own pull request
   cannot get the lander's approval, so the owner merges it.
 
 Landings happen one at a time per repository under a hub lock. Each step is
@@ -222,10 +223,8 @@ the train and land on its own is planned (#231, #123). A merge queue that builds
 batches on every platform is proposed, with no issue yet
 ([build.md §3](build.md#3-the-merge-queue)).
 
-The owner caps open pull requests per repository (`hgl-ai` 6, `hgraph` 2 to 3,
-`hgl-compiler` 2) and orders `hgraph` work: build effort first, then changes that
-affect the compiler. The controller keeps both; code will enforce the caps later
-(#522, #660).
+The owner's open pull request caps and priority orders:
+[user guide](user-guide.md#how-a-change-lands).
 
 More: [builds](build.md).
 
