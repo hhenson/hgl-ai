@@ -448,6 +448,8 @@ struct SeatState<D> {
     tick_batch: std::collections::BTreeMap<u64, Arc<D>>,
     /// The inbox watchdog's record beside `tick_batch` (hgl-ai#731).
     watch: inbox_record::WatchRecord,
+    /// Deliveries done with, waiting for the record to drop them before their ack.
+    releasing: Vec<(Arc<D>, inbox_record::Release)>,
     running: Option<Running<D>>,
     /// Targets not started before the time: a turn lock held elsewhere, a tree that could
     /// not be prepared.
@@ -464,6 +466,7 @@ impl<D> SeatState<D> {
             pending: Vec::new(),
             tick_batch: Default::default(),
             watch: Default::default(),
+            releasing: Vec::new(),
             running: None,
             busy: HashMap::new(),
             deferred: Vec::new(),
@@ -930,6 +933,7 @@ impl<B: BusApi> Bridge<B> {
             // end of a quota hold.
             if seat.cfg.headless && !forced {
                 self.refresh_watch_record(seat.name(), &mut st).await;
+                self.flush_releasing(seat, &mut st, 1).await;
             }
             let wake = if !stopping && st.running.is_none() && !st.pending.is_empty() {
                 let quota = *lock(&seat.quota_until);
@@ -1004,7 +1008,8 @@ impl<B: BusApi> Bridge<B> {
             .pending
             .drain(..)
             .chain(st.deferred.drain(..).map(|(d, _)| d))
-            .chain(st.tick_batch.into_values());
+            .chain(st.tick_batch.into_values())
+            .chain(st.releasing.drain(..).map(|(d, _)| d));
         let nak_delay = if matches!(*control.borrow(), RunState::Handover(_)) {
             Duration::ZERO
         } else {

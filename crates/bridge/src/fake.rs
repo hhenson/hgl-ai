@@ -49,6 +49,10 @@ struct Inner {
     held_now: Mutex<HashMap<Seat, hgl_ai_bus::InboxHeld>>,
     /// Held-record writes that would settle the given sequence, failed so many times.
     settle_failures: Mutex<Option<(u64, usize)>>,
+    /// Held-record writes that would drop the given sequence from `owed`, failed so
+    /// many times.
+    removal_failures: Mutex<Option<(u64, usize)>>,
+    held_refused: std::sync::atomic::AtomicBool,
     /// Held-record writes that commit but lose their reply.
     held_lost_replies: Mutex<usize>,
     held_read_failures: Mutex<usize>,
@@ -130,6 +134,16 @@ impl FakeBus {
     /// Seed the watchdog record a previous bridge left for `seat`.
     pub fn set_held_record(&self, seat: &str, rec: hgl_ai_bus::InboxHeld) {
         g(&self.0.held_now).insert(Seat::new(seat).unwrap(), rec);
+    }
+    /// Refuse every held-record write while `on`.
+    pub fn refuse_held_records(&self, on: bool) {
+        self.0
+            .held_refused
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Fail the next `n` held-record writes that drop `seq` from `owed`.
+    pub fn fail_removal(&self, seq: u64, n: usize) {
+        *g(&self.0.removal_failures) = Some((seq, n));
     }
     /// Fail the next `n` held-record writes that settle `seq`.
     pub fn fail_settling(&self, seq: u64, n: usize) {
@@ -473,6 +487,24 @@ impl BusApi for FakeBus {
         Ok(())
     }
     async fn inbox_held(&self, seat: &Seat, rec: &hgl_ai_bus::InboxHeld) -> Result<()> {
+        if self
+            .0
+            .held_refused
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(BusError::Nats("held record refused".into()));
+        }
+        let listed = g(&self.0.held_now).get(seat).is_some_and(|now| {
+            g(&self.0.removal_failures).is_some_and(|(seq, n)| {
+                n > 0 && now.owed.contains(&seq) && !rec.owed.contains(&seq)
+            })
+        });
+        if listed {
+            if let Some((_, n)) = g(&self.0.removal_failures).as_mut() {
+                *n -= 1;
+            }
+            return Err(BusError::Nats("removal refused".into()));
+        }
         if let Some((seq, n)) = g(&self.0.settle_failures).as_mut()
             && *n > 0
             && rec.settling.contains_key(seq)

@@ -538,14 +538,16 @@ defer = [{ id = "routed-ready", kind = "ready", source = "routed" }]
 The bridge holds deferred originals on the durable inbox until a successful
 console tick turn. Restarting or moving the seat replays outstanding deliveries.
 For the inbox watchdog, the bridge keeps a record in `HGL_STATE/inbox.held.<seat>`.
-It lists held deliveries and owed ones (queued, deferred or running). A delivery
-leaves the record before it is acked. Before a tick's acks, the record moves the
-batch to settling, which is owed from the tick's publish time. If that write
-fails, nothing is acked and the tick returns. An ack whose confirmation is lost
-stays settling. A write that fails may still have committed, so the next write
-repeats it in full. A restarted bridge writes nothing until it has read the
-previous record. It then treats the previous holds as settling until they are
-redelivered.
+It lists held deliveries and owed ones (queued, deferred or running). The bridge
+acks or terminates a delivery only after a confirmed write has dropped it from
+the record. Until then the delivery waits where no turn can start it. Before a
+tick's acks, the record moves the batch to settling, which is owed from the
+tick's publish time. If that write fails, nothing is acked and the tick returns.
+An ack whose confirmation is lost stays settling, and a later handle of a note
+whose ack was confirmed is not held again. A write that fails may still have
+committed, so the next write repeats it in full. A restarted bridge writes and
+removes nothing until it has read the previous record. It then treats the
+previous holds as settling until they are redelivered.
 
 JetStream reports how many deliveries are unacknowledged, but not which. The
 watchdog subtracts held deliveries from that count. An owed delivery in the
@@ -553,8 +555,9 @@ record is a known unread note. Otherwise the watchdog dates the remaining count
 from the latest unheld notes that could account for it, or, if its listing is
 cut short, from the newest note or settling time. An overdue alert may come late,
 but never early. It names a note only when that note is known to be unread;
-otherwise it reports only how long a note has waited. If the record changes
-during every read, the check fails instead of guessing. A stopped controller
+otherwise it reports only how long a note has waited. If the record (or its
+deletion) changes during every read, the check fails instead of guessing. Owed
+deliveries are read before the listing, which has a time budget. A stopped controller
 leaves its next tick unread, and that tick raises the alert.
 
 The host credential writes delivery evidence under `HGL_SCREEN/intake.>`.

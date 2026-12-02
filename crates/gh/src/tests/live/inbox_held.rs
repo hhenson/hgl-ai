@@ -476,7 +476,6 @@ async fn a_record_that_keeps_changing_fails_the_check() {
         .unwrap();
     let calls = std::sync::atomic::AtomicUsize::new(0);
     let writer = Bus::connect_url(&h.url, None).await.unwrap();
-    // Each attempt sees the record rewritten; the last also settles and acks the hold.
     let between = async || {
         let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let rec = InboxHeld {
@@ -484,7 +483,12 @@ async fn a_record_that_keeps_changing_fails_the_check() {
             owed: [pending].into(),
             held: Default::default(),
         };
-        if n.is_multiple_of(2) {
+        // The record flips around every consumer read. On the last, the hold settles
+        // and is acked, as a tick would.
+        if n == 5 {
+            writer.inbox_held_put(controller, &rec).await.unwrap();
+            ds[1].ack().await.unwrap();
+        } else if n.is_multiple_of(2) {
             writer.inbox_held_put(controller, &rec).await.unwrap();
         } else {
             writer
@@ -492,14 +496,16 @@ async fn a_record_that_keeps_changing_fails_the_check() {
                 .await
                 .unwrap();
         }
-        if n == 2 {
-            ds[1].ack().await.unwrap();
-        }
     };
     assert!(
-        bus.oldest_waiting_note_between(controller, hgl_ai_bus::MAX_LISTED, between)
-            .await
-            .is_err()
+        bus.oldest_waiting_note_between(
+            controller,
+            hgl_ai_bus::MAX_LISTED,
+            hgl_ai_bus::SCAN_BUDGET,
+            between
+        )
+        .await
+        .is_err()
     );
     let before = Utc::now();
     check_at(&bus, controller, &s.coord_seat, THRESHOLD, &move || {
@@ -512,4 +518,128 @@ async fn a_record_that_keeps_changing_fails_the_check() {
         last_check(&bus, controller).await.result,
         InboxCheckResult::Overdue(note) if note.seq == pending
     ));
+}
+
+/// r6 6156880875: a hold written before the consumer read and deleted after it leaves an
+/// absent key either side. The deletion's revision differs, so the snapshot is retried
+/// and the handled hold is not named as unread.
+#[tokio::test]
+async fn a_hold_deleted_during_the_read_is_not_taken_for_an_absent_record() {
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    let s = settings();
+    let controller = &s.controller;
+    let mut inbox = bus.inbox(controller).await.unwrap();
+    let held = bus.send(&routine(controller)).await.unwrap().seq;
+    let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    assert_eq!(ds.len(), 1);
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let writer = Bus::connect_url(&h.url, None).await.unwrap();
+    let between = async || match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+        // Before the first consumer read: the bridge holds the delivery.
+        0 => writer
+            .inbox_held_put(controller, &holding([held]))
+            .await
+            .unwrap(),
+        // After it: the tick settles it, acks it and empties the record.
+        1 => {
+            let settling = InboxHeld {
+                settling: [(held, Utc::now())].into(),
+                ..Default::default()
+            };
+            writer.inbox_held_put(controller, &settling).await.unwrap();
+            ds[0].ack().await.unwrap();
+            writer
+                .inbox_held_put(controller, &InboxHeld::default())
+                .await
+                .unwrap();
+        }
+        _ => {}
+    };
+    let note = bus
+        .oldest_waiting_note_between(
+            controller,
+            hgl_ai_bus::MAX_LISTED,
+            hgl_ai_bus::SCAN_BUDGET,
+            between,
+        )
+        .await
+        .unwrap();
+    assert_eq!(note, None, "the handled hold is not unread");
+    assert!(
+        calls.load(std::sync::atomic::Ordering::SeqCst) > 2,
+        "retried"
+    );
+}
+
+/// r6 6156880875: a delivery a restarted bridge adopted from a hold, then owes, is owed
+/// from the restart: time held for the tick does not count.
+#[tokio::test]
+async fn owed_evidence_keeps_the_restart_date() {
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    let s = settings();
+    let controller = &s.controller;
+    let mut inbox = bus.inbox(controller).await.unwrap();
+    let adopted = bus.send(&routine(controller)).await.unwrap().seq;
+    let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    let t0 = ds[0].published_at;
+    let restart = t0 + minutes(30);
+    let rec = InboxHeld {
+        settling: [(adopted, restart)].into(),
+        owed: [adopted].into(),
+        ..Default::default()
+    };
+    bus.inbox_held_put(controller, &rec).await.unwrap();
+    let note = bus.oldest_waiting_note(controller).await.unwrap().unwrap();
+    assert_eq!((note.seq, note.published_at), (adopted, restart));
+    assert!(!note.known, "dated from the restart, not its queue time");
+    let check = async |at: DateTime<Utc>| {
+        check_at(&bus, controller, &s.coord_seat, THRESHOLD, &move || at)
+            .await
+            .unwrap();
+        last_check(&bus, controller).await.result
+    };
+    assert_eq!(check(restart + minutes(5)).await, InboxCheckResult::Clear);
+    assert!(matches!(
+        check(restart + minutes(21)).await,
+        InboxCheckResult::Overdue(n) if n.seq == adopted
+    ));
+}
+
+/// r6 6156880875: owed evidence is read before the listing, so a listing that runs out
+/// of time still returns the known overdue decision.
+#[tokio::test]
+async fn owed_evidence_survives_a_listing_out_of_time() {
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    let s = settings();
+    let controller = &s.controller;
+    let mut inbox = bus.inbox(controller).await.unwrap();
+    let unread = bus.send(&decision(controller, "unread")).await.unwrap().seq;
+    for i in 0..3 {
+        bus.send(&decision(controller, &format!("handled {i}")))
+            .await
+            .unwrap();
+    }
+    let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    for d in &ds[1..] {
+        d.ack().await.unwrap();
+    }
+    let rec = InboxHeld {
+        owed: [unread].into(),
+        ..Default::default()
+    };
+    bus.inbox_held_put(controller, &rec).await.unwrap();
+    let note = bus
+        .oldest_waiting_note_between(
+            controller,
+            hgl_ai_bus::MAX_LISTED,
+            Duration::ZERO,
+            async || {},
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((note.seq, note.known), (unread, true));
 }

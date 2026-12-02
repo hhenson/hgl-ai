@@ -154,6 +154,143 @@ async fn watchdog_record_survives_lost_replies_and_never_lists_acked_work() {
     stop(tx, j).await;
 }
 
+/// r6 6156880875: deliveries done with are acked only once the record drops them. A
+/// completed turn's notes wait while writes are refused, and moot queued notes wait
+/// where no turn can start them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acks_wait_for_the_record_and_moot_notes_cannot_run() {
+    let mut h = harness();
+    headless_controller(&mut h);
+    let gate = h.calls.join("go");
+    h.script(
+        "codex",
+        &format!(
+            "while [ ! -e '{}' ]; do sleep 0.05; done\ncat '{}'",
+            gate.display(),
+            fixture("codex-ok.jsonl")
+        ),
+    );
+    let (tx, j) = h.start(&["claude"]);
+    let decision = h.bus.push(
+        "claude",
+        message(
+            Kind::Note,
+            "coord",
+            "[coord] Alert: a review needs attention",
+        ),
+    );
+    eventually("the decision runs", || h.calls("codex").len() == 1).await;
+    let assign = h
+        .bus
+        .push("claude", note(Kind::Assign, "claude", 7, "work"));
+    eventually("the assignment waits behind the turn", || {
+        h.bus.progressed(assign)
+            && h.bus
+                .held_record("claude")
+                .is_some_and(|rec| rec.owed.contains(&assign))
+    })
+    .await;
+    // Ending the task makes the assignment moot, but its removal is refused.
+    h.bus.fail_removal(assign, usize::MAX);
+    let closed = h
+        .bus
+        .push("claude", note(Kind::Closed, "claude", 7, "closed"));
+    eventually("the end is handled", || {
+        h.bus.events(closed).last() == Some(&Ev::Ack)
+    })
+    .await;
+    // The decision's turn ends while writes are refused.
+    h.bus.refuse_held_records(true);
+    std::fs::write(&gate, "").unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(
+        h.bus.events(decision).is_empty(),
+        "not acked before the record"
+    );
+    assert!(h.bus.events(assign).is_empty());
+    assert_eq!(h.calls("codex").len(), 1, "the moot assignment never runs");
+
+    h.bus.refuse_held_records(false);
+    h.bus.fail_removal(assign, 0);
+    eventually("both are acked once the record drops them", || {
+        h.bus.events(decision) == [Ev::Ack] && h.bus.events(assign) == [Ev::Ack]
+    })
+    .await;
+    assert_eq!(h.calls("codex").len(), 1);
+    for (rec, acked) in h.bus.held_records("claude") {
+        assert!(rec.owed.is_disjoint(&acked), "{rec:?} after acks {acked:?}");
+    }
+    stop(tx, j).await;
+}
+
+/// r6 6156880875: a handle buffered before this bridge's confirmed ack is not held
+/// again, and one whose ack is unconfirmed stays settling rather than held. The
+/// previous record is adopted before a delivery is removed from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplicates_of_acked_notes_are_not_held_again() {
+    use hgl_ai_bus::InboxHeld;
+
+    let mut h = harness();
+    headless_controller(&mut h);
+    // The previous bridge owed this decision; the first reads of its record fail.
+    let owed = h.bus.push(
+        "claude",
+        message(
+            Kind::Note,
+            "coord",
+            "[coord] Alert: owed before the restart",
+        ),
+    );
+    h.bus.set_held_record(
+        "claude",
+        InboxHeld {
+            owed: [owed].into(),
+            ..Default::default()
+        },
+    );
+    h.bus.fail_held_reads(crate::inbox_record::SETTLE_TRIES);
+    let (tx, j) = h.start(&["claude"]);
+    eventually("the owed decision is handled", || {
+        h.bus.events(owed) == [Ev::Ack]
+    })
+    .await;
+
+    let held = h.bus.push("claude", disk_notice());
+    let unconfirmed = h.bus.push("claude", disk_notice());
+    eventually("both held", || {
+        h.bus.progressed(held) && h.bus.progressed(unconfirmed)
+    })
+    .await;
+    h.bus.lose_ack_reply(unconfirmed);
+    let tick = h
+        .bus
+        .push("claude", message(Kind::Tick, "console", "tick checklist"));
+    eventually("the tick returns for the unconfirmed ack", || {
+        h.bus.events(tick).iter().any(|e| matches!(e, Ev::Nak(_)))
+    })
+    .await;
+    // Handles of both, buffered before the acks, arrive after them.
+    h.bus.redeliver("claude", held, disk_notice());
+    h.bus.redeliver("claude", unconfirmed, disk_notice());
+    eventually("the tick settles", || {
+        h.bus.events(tick).last() == Some(&Ev::Ack)
+    })
+    .await;
+    eventually("the stale handle is acked", || {
+        h.bus.events(held) == [Ev::Ack, Ev::Ack]
+    })
+    .await;
+    eventually("the record empties", || {
+        h.bus.held_record("claude") == Some(InboxHeld::default())
+    })
+    .await;
+    for (rec, acked) in h.bus.held_records("claude") {
+        assert!(rec.held.is_disjoint(&acked), "{rec:?} after acks {acked:?}");
+        assert!(rec.owed.is_disjoint(&acked), "{rec:?} after acks {acked:?}");
+    }
+    stop(tx, j).await;
+}
+
 /// On live JetStream the held delivery stays unacknowledged and recorded, across a bridge
 /// restart, until a tick turn succeeds. That acknowledges it and clears the record and
 /// the pending state.
@@ -228,17 +365,24 @@ async fn live_tick_acks_the_held_delivery_and_clears_its_pending_state() {
         .await
         .unwrap()
         .seq;
-    until("the tick acknowledges every delivery", || async {
-        bus.oldest_inbox_note(&controller).await.unwrap().is_none()
-    })
-    .await;
-    until("the record is cleared", || async {
-        bus.state_get(&hgl_ai_bus::inbox_held_key(&controller))
+    // A notice the restarted bridge publishes after the tick waits for the next one.
+    until("the tick acknowledges every delivery up to it", || async {
+        bus.oldest_inbox_note(&controller)
             .await
             .unwrap()
-            .is_none()
+            .is_none_or(|n| n.seq > tick)
     })
     .await;
+    until("the record lists nothing up to the tick", || async {
+        let rec = record().await;
+        rec.held.range(..=tick).next().is_none() && rec.settling.is_empty() && rec.owed.is_empty()
+    })
+    .await;
+    assert_eq!(
+        bus.oldest_waiting_note(&controller).await.unwrap(),
+        None,
+        "nothing is owed"
+    );
     let calls = h.calls("codex");
     assert_eq!(calls.len(), 1, "only the tick woke the controller");
     let (_, deferred) = calls[0]

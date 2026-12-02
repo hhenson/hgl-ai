@@ -54,15 +54,24 @@ impl<B: BusApi> Bridge<B> {
             return;
         }
         let seq = d.seq();
+        // A handle buffered before this bridge's confirmed ack of the same note: the
+        // note is done, and must not be held or run again (hgl-ai#731).
+        if seat.cfg.headless && st.watch.was_acked(seq) {
+            let _ = d.ack().await;
+            return;
+        }
         // A redelivery of a note already held: keep the newest handle, run it once.
         if let Some(p) = st.pending.iter_mut().find(|p| p.seq() == seq) {
             *p = d;
             return;
         }
-        if let Some(p) = st.tick_batch.get_mut(&seq) {
-            // Redelivered, so outstanding: an unconfirmed ack was not taken.
+        if let Some((p, _)) = st.releasing.iter_mut().find(|(p, _)| p.seq() == seq) {
             *p = d;
-            st.watch.settling.remove(&seq);
+            return;
+        }
+        if let Some(p) = st.tick_batch.get_mut(&seq) {
+            // A settling entry stays: its ack may have been taken even so.
+            *p = d;
             return;
         }
         if let Some((p, _)) = st.deferred.iter_mut().find(|(p, _)| p.seq() == seq) {
@@ -81,11 +90,20 @@ impl<B: BusApi> Bridge<B> {
             return;
         }
         // The watchdog record may list this delivery from an earlier pass: drop it there
-        // before any path below acknowledges it (hgl-ai#731).
-        st.watch.adopted_owed.remove(&seq);
-        if seat.cfg.headless && st.watch_lists(seq) && !self.release_watch(seat, st).await {
-            st.deferred.push((d, Instant::now() + self.opts.hub_retry));
-            return;
+        // before any path below acknowledges it (hgl-ai#731). The previous bridge's
+        // record is adopted first, so the removal is not undone by adopting it later.
+        if seat.cfg.headless {
+            let removed = match self.adopt_watch_record(seat.name(), st).await {
+                Ok(()) => {
+                    st.watch.adopted_owed.remove(&seq);
+                    !st.watch_lists(seq) || self.release_watch(seat, st).await
+                }
+                Err(_) => false,
+            };
+            if !removed {
+                st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                return;
+            }
         }
         tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %d.note().kind, from = %d.note().sender, "note");
         if (d.note().kind.ends_task() || d.note().branch.is_some() || d.note().pr.is_some())
@@ -522,16 +540,18 @@ impl<B: BusApi> Bridge<B> {
                 !protected && p.seq() < d.seq() && p.note().task().as_ref() == Some(&task)
             });
         st.pending = rest;
-        if !moot.is_empty() && !self.release_watch(seat, st).await {
-            // The record may still list them: they stay queued, moot again next time.
-            st.pending.extend(moot);
-        } else {
-            for p in moot {
-                tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = p.seq(), kind = %p.note().kind, %task, "a queued note of an ended task; acked");
-                let _ = p.ack().await;
-                lock(&seat.failures).clear(p.seq());
-            }
+        for p in &moot {
+            tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = p.seq(), kind = %p.note().kind, %task, "a queued note of an ended task; acked");
+            lock(&seat.failures).clear(p.seq());
         }
+        // Acked once the watchdog record drops them; until then no turn can start them.
+        self.release(
+            seat,
+            st,
+            moot.into_iter()
+                .map(|p| (p, crate::inbox_record::Release::Ack)),
+        )
+        .await;
         let mut removed = Vec::new();
         let mut errors = Vec::new();
         let mut cleared = Vec::new();
@@ -786,8 +806,8 @@ impl<B: BusApi> Bridge<B> {
         }
     }
 
-    /// Terminate a note that failed `n` times and send it, with the reason, to the
-    /// controller as a `note`.
+    /// Report a note that failed `n` times, with the reason, to the controller as a
+    /// `note`. The caller terminates it.
     pub(super) async fn dead_letter(
         &self,
         seat: &Arc<SeatRt>,
@@ -797,7 +817,6 @@ impl<B: BusApi> Bridge<B> {
     ) {
         let note = d.note();
         let seq = d.seq();
-        let _ = d.term().await;
         lock(&seat.failures).clear(seq);
         tracing::error!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %note.kind, failures = n, "dead letter: {why}");
         if note.kind == Kind::Note && note.body.starts_with(DEAD_LETTER) {
