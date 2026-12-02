@@ -43,9 +43,9 @@ TLS is `rustls` with `ring` only. Rust 1.89 or later.
 
 The signed-in console (`crates/console/web`) is a React 18 single-page app in
 TypeScript (strict), built by Vite: AG Grid React (Community) for the tables, Tailwind
-and Radix for tabs and the light and dark theme, TanStack Query for the console's
-JSON API, and `@nats-io/nats-core` with `@nats-io/kv` to watch the hub's buckets over
-WebSocket (docs/owner.md §3). Versions are exact, with a lockfile. Its build output,
+and Radix for tabs, a small CSS token layer for the light and dark themes, TanStack
+Query for the console's JSON API, and `@nats-io/nats-core` with `@nats-io/kv` to watch
+the hub's buckets over WebSocket (docs/owner.md §3). Versions are exact, with a lockfile. Its build output,
 `web/dist`, is checked in and embedded (`include_dir`), so building the binary needs no
 Node; changing the page means `npm ci && npm run build` in `web/` and committing
 `dist` with the sources. CI and the `web` step of `recipes/hgl-ai.toml` (Node 22) run
