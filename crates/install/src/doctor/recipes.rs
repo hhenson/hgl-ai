@@ -49,9 +49,7 @@ fn read_source(
     match sys.query(&cmd) {
         // Reaching the limit may close the pipe and kill the writer with SIGPIPE.
         Ok(out) if out.stdout.len() >= READ_LIMIT as usize => SourceRead::Different,
-        Ok(out)
-            if out.ok() && !out.stdout_invalid && out.stdout.as_bytes() == active =>
-        {
+        Ok(out) if out.ok() && !out.stdout_invalid && out.stdout.as_bytes() == active => {
             SourceRead::Match
         }
         Ok(out) if out.ok() => SourceRead::Different,
