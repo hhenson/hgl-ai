@@ -1849,6 +1849,15 @@ fn retirement_reads_only_the_record() {
         intent.mark(s);
     }
     assert!(!crate::intent::retirable(&intent), "no merge");
+    // A train landing is the coordinator's; retire leaves the lander to discharge (hgl-ai#715).
+    let mut train = Progress::recorded(HEAD, Some(MERGE)).of(Lander::Coordinator);
+    for s in crate::intent::STEPS {
+        train.mark(s);
+    }
+    assert!(
+        crate::intent::retirable(&train),
+        "any lander's finished record"
+    );
 }
 
 /// Section 2, I4: every GitHub call under the lock, reads included, comes after the lease

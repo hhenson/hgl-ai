@@ -698,6 +698,14 @@ impl Facts<'_> {
         let past = self.history.pulls.get(&key).unwrap_or(&empty);
 
         Ok(match n.kind {
+            // A reviewer seat closing a review it was asked for (hgl-ai#695): the receipt
+            // is the verdict, so this is neither an author's Ready nor an escalation.
+            Kind::Ready
+                if !current.contains(&n.sender)
+                    && past.reviews.keys().any(|(_, seat)| *seat == n.sender) =>
+            {
+                Action::AlreadyRouted
+            }
             Kind::Ready if current.as_slice() == std::slice::from_ref(&n.sender) => {
                 if !pull.pr.risk_high {
                     if past.merge_reviews.contains(head) {

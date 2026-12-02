@@ -607,7 +607,12 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         ))
         .into());
     }
-    let cfg = if ctx.config_path()?.try_exists()? {
+    let config_guard = ctx
+        .config_path()?
+        .try_exists()?
+        .then(|| super::client::relabel::guard_client(ctx))
+        .transpose()?;
+    let cfg = if config_guard.is_some() {
         Some(ctx.load_config()?)
     } else {
         None

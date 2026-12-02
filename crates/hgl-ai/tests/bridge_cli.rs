@@ -18,6 +18,10 @@ mod handover;
 #[path = "bridge_cli/precheck.rs"]
 mod precheck;
 
+#[cfg(feature = "integration-tests")]
+#[path = "bridge_cli/relabel.rs"]
+mod relabel;
+
 /// A scratch directory under cargo's target tmp dir, removed on drop.
 struct Scratch(PathBuf);
 
@@ -127,6 +131,74 @@ esac
 fn isolate(c: &mut Command, dir: &Path) {
     c.env("GIT_CONFIG_GLOBAL", dir.join("gitconfig"))
         .env("GIT_CONFIG_NOSYSTEM", "1");
+}
+
+#[test]
+fn seat_add_rejects_invalid_profiles_without_writing_config() {
+    let d = Scratch::new("profile-seat");
+    let (mut cfg, path) = config(&d.0, "nats://127.0.0.1:1", &d.0.join("none.token"));
+    cfg.profile.insert(
+        "vendor".into(),
+        hgl_ai_config::Profile {
+            runtime: Runtime::Claude,
+            family: Some("vendor".parse().unwrap()),
+            env_file: Some("/missing.env".into()),
+            config_dir: None,
+        },
+    );
+    cfg.save(&path).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    for args in [
+        vec![
+            "--runtime",
+            "claude",
+            "--profile",
+            "missing",
+            "--model",
+            "m",
+        ],
+        vec!["--runtime", "codex", "--profile", "vendor", "--model", "m"],
+        vec![
+            "--runtime",
+            "claude",
+            "--profile",
+            "vendor",
+            "--tier",
+            "frontier",
+        ],
+    ] {
+        let mut cmd = vec!["seat", "add", "w1", "--role", "implementor"];
+        cmd.extend(args);
+        let output = hgl(&path, &cmd).output().unwrap();
+        assert!(!output.status.success());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    let output = hgl(
+        &path,
+        &[
+            "seat",
+            "add",
+            "w1",
+            "--role",
+            "implementor",
+            "--runtime",
+            "claude",
+            "--profile",
+            "vendor",
+            "--model",
+            "m",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(output.status.success(), "{}", err(&output));
+    assert_eq!(
+        Config::load(&path).unwrap().seats[0]
+            .binding
+            .profile
+            .as_deref(),
+        Some("vendor")
+    );
 }
 
 #[test]

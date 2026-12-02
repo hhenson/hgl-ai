@@ -544,6 +544,30 @@ A hub installed before hub users keeps its shared token (`[server] auth =
 
 ## Multi-host and builders: clients
 
+### Renaming a host
+
+Wait for turns and builds to finish, then stop the bridge and builder services
+for the host. Keep them stopped until every client config has been relabelled.
+Run these commands as the bridge user, or the user running both services.
+
+```sh
+hgl-ai client relabel NEW --dry-run
+hgl-ai client relabel NEW
+```
+
+Run the same commands with `--builder-only` as any separate builder user.
+Use the global `--config` option for a service with a private config path.
+Restart with the new label after both edits. If interrupted, rerun the same
+command before restarting. Allow any abandoned hub lease to expire first.
+
+The command moves the tree registrations and retires the old client heartbeats,
+including their main-node reports. Pending owner alerts are preserved.
+The worktrees stay on disk, with their task sequences and metadata intact.
+JetStream assigns new revisions to the new keys. Past build records keep
+their original labels. New disk readings use the new label, idle tracking
+uses seat names, and Landings uses repository and PR numbers. The server
+and coordinator can keep their own config and service label.
+
 ### macOS seat host and builder
 
 Run `client install` from the owner's login. On macOS it creates or verifies
@@ -1057,3 +1081,12 @@ required for the write boundary.
    service credential for the mailbox. Run `hgl-ai doctor` as the bridge user
    to check the credential and saved CLI logins. Restart the bridge service and
    coordinator after changing their bindings.
+
+A Claude provider profile reads its private env file as the bridge user. Set its
+mode to `0600`, use a separate Claude configuration directory, and keep the env
+file outside task and clone writable roots. `hgl-ai doctor` validates the file
+and sends a one-token request to the configured provider; it does not print the
+provider response. Add a seat with `hgl-ai seat add --profile NAME` alongside
+its runtime and model or tier. For a separate Claude account use a login profile with `config_dir`; `doctor`
+checks its private directory and prints sign-in commands. Login profiles require
+Linux. See the profile examples in `docs/design.md`.

@@ -9,6 +9,8 @@ use hgl_ai_install::{
 use super::server::{lift, real_system};
 use super::{Ctx, EXIT_OK, EXIT_UNREACHABLE};
 
+pub(super) mod relabel;
+
 #[derive(clap::Args)]
 pub struct Args {
     #[command(subcommand)]
@@ -17,6 +19,8 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Sub {
+    /// Rename this client's host label and move its registered worktrees.
+    Relabel(relabel::Args),
     /// Write config.toml, copy the token, check the hub, install the skill and the bridge
     /// and builder services.
     Install(InstallArgs),
@@ -133,6 +137,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let dry = DryRun::new(&real);
     let pick = |d: bool| -> &dyn System { if d { &dry } else { &real } };
     let (a, daemon, check_credential) = match args.cmd {
+        Sub::Relabel(a) => return Box::pin(relabel::run(ctx, a)).await,
         Sub::Train { cmd } => {
             match cmd {
                 TrainTimers::Install {

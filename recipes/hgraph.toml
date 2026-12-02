@@ -1,5 +1,23 @@
-# hgraph (draft): CMake configure, build, ctest (README "Build & test").
-# The dependency prefix is configurable per builder:
+# hgraph (draft): the native C++ and Python wheel jobs of hgraph's CI as steps.
+# GitHub CI stays hgraph's merge gate; these steps let seats validate on a builder.
+#
+# Linux (hgl-ai#636) follows .github/workflows/native-cpp.yml (native Release),
+# a Debug AddressSanitizer build of the same targets, and the core wheel of
+# release-platform-wheel.yml with test-platform-wheel.yml's Python suite.
+# `deps` fetches the tools CI installs, by exact pin, into a cache per builder
+# account (${XDG_CACHE_HOME:-~/.cache}/hgl-ai/hgraph); no host package is
+# installed. uv is checksum-verified; uv provides a managed CPython 3.12 and
+# installs cmake, ninja, pyarrow (Arrow, HGRAPH_USE_PYARROW_ARROW) and the wheel
+# build tools from binary wheels. A new pin set bumps TOOLS (a new directory).
+# The later Linux steps source "$HGL_AI_BUILD_DIR/hgraph-deps.env". Linux steps
+# have the network, so CMake's FetchContent dependencies download at configure.
+# GCC 14 (CI's) is used when installed, else the default compiler.
+# Not run here: CI's Kafka broker, h2spec and S3 (Docker) conformance.
+# ASan runs without leak detection, as hgraph's debugging guide does
+# (leaks: hgraph#1915, hgraph#1950).
+#
+# macOS and Windows keep the earlier steps, with configure as configure-host
+# (host cmake and ninja); slices of #636 to follow:
 #   [builder.sdk]
 #   hgraph-deps = "~/sdk/hgraph-deps"   # a prefix with fmt, spdlog, simdjson, Catch2
 # It goes on CMAKE_PREFIX_PATH; without one, CMake fetches what is missing.
@@ -7,22 +25,102 @@
 repo = "hgraph"
 
 [[step]]
+name = "deps"
+run = '''
+set -eu
+TOOLS=tools-r1
+cache="${XDG_CACHE_HOME:-${HOME:?HOME is not set}/.cache}/hgl-ai/hgraph"
+case "$cache" in *"'"*) echo "deps: cache path has a quote: $cache" >&2; exit 1;; esac
+t="$cache/$TOOLS"
+mkdir -p "$cache"
+export UV_CACHE_DIR="$cache/uv-cache" UV_PYTHON_INSTALL_DIR="$cache/python"
+export UV_PYTHON_PREFERENCE=only-managed UV_NO_PROGRESS=1
+# uv installs on one thread per CPU; on a many-CPU host under an address-space
+# cap that aborts (hgl-ai#692 review). Bound it here and in the env file.
+export UV_CONCURRENT_INSTALLS=4
+exec 9>"$t.lock"
+flock -w 1800 9
+if [ ! -f "$t/.complete" ]; then
+  rm -rf "$t"
+  mkdir -p "$t/bin"
+  case "$(uname -m)" in
+    x86_64) arch=x86_64; sum=600cf9a742aca00d292673b16b5acffaa7b8c269a364ad0c2e79498dcb1fe101;;
+    aarch64) arch=aarch64; sum=bb66cb52e7b1823aed1183630d8d8e5c958840d584a4c55ec10a4cfc168dcca2;;
+    *) echo "deps: no pinned uv for $(uname -m)" >&2; exit 1;;
+  esac
+  curl -fsSL --proto '=https' --tlsv1.2 -o "$t/uv.tar.gz" \
+    "https://github.com/astral-sh/uv/releases/download/0.12.3/uv-$arch-unknown-linux-gnu.tar.gz"
+  echo "$sum  $t/uv.tar.gz" | sha256sum -c -
+  tar -xzf "$t/uv.tar.gz" -C "$t/bin" --strip-components=1
+  rm "$t/uv.tar.gz"
+  "$t/bin/uv" venv --python 3.12 "$t/venv"
+  "$t/bin/uv" pip install --python "$t/venv/bin/python" --only-binary :all: \
+    cmake==4.4.2 ninja==1.13.0 pyarrow==26.0.0 \
+    build==1.5.0 scikit-build-core==1.0.3 nanobind==2.13.0
+  touch "$t/.complete"
+fi
+flock -u 9
+cc=$(command -v gcc-14 || command -v cc)
+cxx=$(command -v g++-14 || command -v c++)
+jobs=$(nproc); [ "$jobs" -le 16 ] || jobs=16
+{
+  echo "export HGRAPH_CACHE='$cache' HGRAPH_TOOLS='$t'"
+  echo 'export PATH="$HGRAPH_TOOLS/venv/bin:$HGRAPH_TOOLS/bin:$PATH"'
+  echo 'export UV_CACHE_DIR="$HGRAPH_CACHE/uv-cache" UV_PYTHON_INSTALL_DIR="$HGRAPH_CACHE/python"'
+  echo 'export UV_PYTHON_PREFERENCE=only-managed UV_NO_PROGRESS=1 UV_CONCURRENT_INSTALLS=4'
+  echo "export CC='$cc' CXX='$cxx' CMAKE_BUILD_PARALLEL_LEVEL=$jobs"
+} > "$HGL_AI_BUILD_DIR/hgraph-deps.env"
+. "$HGL_AI_BUILD_DIR/hgraph-deps.env"
+python --version; cmake --version | head -1; ninja --version; "$CXX" --version | head -1
+python -c 'import pyarrow; print("pyarrow", pyarrow.__version__)'
+python tools/shared_artifacts.py
+'''
+platforms = ["linux"]
+memcap_gb = 8
+time = "40m"
+parser = "lines"
+patterns = { error = ['^deps: (?P<message>.+)', '^(?P<message>error: .+)', '^(?P<message>.+: FAILED)$'] }
+needs = ["tool:curl", "tool:flock", "tool:sha256sum", "tool:tar", "tool:git"]
+
+[[step]]
 name = "configure"
+run = '''
+. "$HGL_AI_BUILD_DIR/hgraph-deps.env" && cmake -S . -B "$HGL_AI_BUILD_DIR/hgraph" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DHGRAPH_BUILD_PYTHON_BINDINGS=OFF \
+  -DHGRAPH_ENABLE_PYTHON_USER_NODES=OFF -DHGRAPH_ENABLE_IDE_PYTHON_HEADER_HINTS=OFF \
+  -DHGRAPH_USE_PYARROW_ARROW=ON -DPython_EXECUTABLE="$HGRAPH_TOOLS/venv/bin/python" \
+  -DHGRAPH_FETCH_SIMDJSON=ON -DHGRAPH_FETCH_DATE=ON -DHGRAPH_ENABLE_DEBUGGER_SMOKE_TESTS=ON \
+  -DHGRAPH_WARNINGS_AS_ERRORS=ON -DHGRAPH_BUILD_KAFKA_EXTENSION=ON \
+  -DHGRAPH_KAFKA_FORCE_FETCH_LIBRDKAFKA=ON -DHGRAPH_BUILD_ANALYTICS_EXTENSION=ON \
+  -DHGRAPH_BUILD_WEB_EXTENSION=ON -DHGRAPH_BUILD_PERSISTENCE_EXTENSION=ON \
+  -DHGRAPH_BUILD_FABRIC_EXTENSION=ON
+'''
+platforms = ["linux"]
+memcap_gb = 8
+time = "30m"
+parser = "gcc"
+needs = ["step:deps"]
+
+[[step]]
+# macOS and Windows: host cmake and ninja.
+name = "configure-host"
 run.default = 'cmake -S . -B "$HGL_AI_BUILD_DIR/hgraph" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DHGRAPH_BUILD_PYTHON_BINDINGS=OFF -DHGRAPH_WARNINGS_AS_ERRORS=ON -DCMAKE_PREFIX_PATH="${HGL_SDK_HGRAPH_DEPS:-}"'
 run.windows = 'cmake -S . -B "$env:HGL_AI_BUILD_DIR/hgraph" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DHGRAPH_BUILD_PYTHON_BINDINGS=OFF -DHGRAPH_WARNINGS_AS_ERRORS=ON -DCMAKE_PREFIX_PATH="$env:HGL_SDK_HGRAPH_DEPS"'
-memcap_gb = 4
-time = "15m"
+platforms = ["macos", "windows"]
+memcap_gb = 8
+time = "30m"
 parser = "gcc"
 needs = ["tool:cmake", "tool:ninja"]
 
 [[step]]
 name = "build"
-run = 'cmake --build "$HGL_AI_BUILD_DIR/hgraph" --parallel'
+run.linux = '. "$HGL_AI_BUILD_DIR/hgraph-deps.env" && cmake --build "$HGL_AI_BUILD_DIR/hgraph"'
+run.default = 'cmake --build "$HGL_AI_BUILD_DIR/hgraph" --parallel'
 platforms = ["linux", "macos"]
 memcap_gb = 64
-time = "60m"
+time = "90m"
 parser = "gcc"
-needs = ["step:configure"]
+needs = ["step:configure", "step:configure-host"]
 
 [[step]]
 name = "build-msvc"
@@ -30,12 +128,93 @@ run = 'cmake --build "$env:HGL_AI_BUILD_DIR/hgraph" --parallel'
 platforms = ["windows"]
 time = "90m"
 parser = "msvc"
-needs = ["step:configure"]
+needs = ["step:configure-host"]
 
 [[step]]
 name = "test"
+run.linux = '. "$HGL_AI_BUILD_DIR/hgraph-deps.env" && ctest --test-dir "$HGL_AI_BUILD_DIR/hgraph" --output-on-failure --parallel 8'
 run.default = 'ctest --test-dir "$HGL_AI_BUILD_DIR/hgraph" --output-on-failure --parallel 4'
 run.windows = 'ctest --test-dir "$env:HGL_AI_BUILD_DIR/hgraph" --output-on-failure --parallel 4'
 memcap_gb = 32
 time = "40m"
 parser = "ctest"
+
+# --- Linux: the same targets in Debug with AddressSanitizer ---
+
+[[step]]
+name = "asan-configure"
+run = '''
+. "$HGL_AI_BUILD_DIR/hgraph-deps.env" && cmake -S . -B "$HGL_AI_BUILD_DIR/hgraph-asan" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Debug -DHGRAPH_ENABLE_ASAN=ON -DBUILD_TESTING=ON \
+  -DHGRAPH_BUILD_PYTHON_BINDINGS=OFF -DHGRAPH_ENABLE_PYTHON_USER_NODES=OFF \
+  -DHGRAPH_ENABLE_IDE_PYTHON_HEADER_HINTS=OFF \
+  -DHGRAPH_USE_PYARROW_ARROW=ON -DPython_EXECUTABLE="$HGRAPH_TOOLS/venv/bin/python" \
+  -DHGRAPH_FETCH_SIMDJSON=ON -DHGRAPH_FETCH_DATE=ON -DHGRAPH_WARNINGS_AS_ERRORS=ON \
+  -DHGRAPH_BUILD_KAFKA_EXTENSION=ON -DHGRAPH_KAFKA_FORCE_FETCH_LIBRDKAFKA=ON \
+  -DHGRAPH_BUILD_ANALYTICS_EXTENSION=ON -DHGRAPH_BUILD_WEB_EXTENSION=ON \
+  -DHGRAPH_BUILD_PERSISTENCE_EXTENSION=ON -DHGRAPH_BUILD_FABRIC_EXTENSION=ON
+'''
+platforms = ["linux"]
+memcap_gb = 8
+time = "30m"
+parser = "gcc"
+needs = ["step:deps"]
+
+[[step]]
+name = "asan-build"
+run = '. "$HGL_AI_BUILD_DIR/hgraph-deps.env" && cmake --build "$HGL_AI_BUILD_DIR/hgraph-asan"'
+platforms = ["linux"]
+address_limit = false
+memcap_gb = 64
+time = "120m"
+parser = "gcc"
+needs = ["step:asan-configure"]
+
+[[step]]
+name = "asan-test"
+run = '. "$HGL_AI_BUILD_DIR/hgraph-deps.env" && ctest --test-dir "$HGL_AI_BUILD_DIR/hgraph-asan" --output-on-failure --parallel 8'
+platforms = ["linux"]
+# hgraph's ASan workflow (docs/source/developer_guide/debugging.rst): leaks are
+# a separate, dedicated run.
+env = { ASAN_OPTIONS = "detect_leaks=0:halt_on_error=1:abort_on_error=1" }
+address_limit = false
+memcap_gb = 64
+time = "60m"
+parser = "ctest"
+needs = ["step:asan-build"]
+
+# --- Linux: the core Python wheel (stable ABI) and its Python suite ---
+
+[[step]]
+name = "wheel"
+run = '''
+. "$HGL_AI_BUILD_DIR/hgraph-deps.env" && rm -rf "$HGL_AI_BUILD_DIR/dist" &&
+CMAKE_GENERATOR=Ninja CMAKE_ARGS=-DHGRAPH_WARNINGS_AS_ERRORS=ON \
+python -m build --wheel --no-isolation --skip-dependency-check \
+  "-Cbuild-dir=$HGL_AI_BUILD_DIR/wheel-build" --outdir "$HGL_AI_BUILD_DIR/dist" .
+'''
+platforms = ["linux"]
+memcap_gb = 64
+time = "90m"
+parser = "gcc"
+needs = ["step:deps"]
+
+[[step]]
+name = "wheel-test"
+run = '''
+set -eu
+. "$HGL_AI_BUILD_DIR/hgraph-deps.env"
+export UV_PROJECT_ENVIRONMENT="$HGL_AI_BUILD_DIR/wheel-venv"
+uv sync --frozen --all-extras --all-groups --no-install-workspace --python 3.12
+set -- "$HGL_AI_BUILD_DIR"/dist/hgraph-*.whl
+[ "$#" -eq 1 ] && [ -f "$1" ] || { echo "wheel-test: expected one hgraph wheel, found: $*" >&2; exit 1; }
+uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python" "$1"
+uv run --no-sync --no-build python -c "import importlib.metadata as m, _hgraph; print(m.version('hgraph'), _hgraph.__file__)"
+uv run --no-sync --no-build python -m pytest python/tests -q -m "not wip" --junitxml="$HGL_AI_BUILD_DIR/pytest.xml"
+'''
+platforms = ["linux"]
+memcap_gb = 32
+time = "60m"
+parser = "junit"
+artifacts = ["$HGL_AI_BUILD_DIR/pytest.xml"]
+needs = ["step:wheel"]
