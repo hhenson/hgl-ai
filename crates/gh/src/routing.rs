@@ -841,10 +841,19 @@ impl Facts<'_> {
                 }
         });
         match (same.next(), same.next()) {
-            (Some(p), None) if p.pr.row.head != head => Action::Superseded {
-                pr: p.number(),
-                branch: receipt.is_none().then(|| p.pr.branch.clone()),
-            },
+            (Some(p), None)
+                if p.pr.row.head != head
+                    && !(n.kind == Kind::Ready
+                        && p.pr
+                            .train_merge
+                            .as_ref()
+                            .is_some_and(|merge| merge.own == head)) =>
+            {
+                Action::Superseded {
+                    pr: p.number(),
+                    branch: receipt.is_none().then(|| p.pr.branch.clone()),
+                }
+            }
             _ => self.forward(),
         }
     }

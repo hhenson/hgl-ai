@@ -628,7 +628,9 @@ task ledger before routing filters or cursor advancement, without a head or PR l
 round fills every live tree's task ledger, binds PRs only from PR-addressed stamps or trees
 on their branches, and adds trusted Ready-comment families without binding tasks. Manual
 routing (the coordinator is the controller's seat or a reserved address) records the same
-and routes nothing. A comment declares a family only in a whole field: `family gpt`, `GPT
+and routes nothing. From the inbox, an implementor can retry Ready for an open PR
+without a task tree. This uses the existing authorship ledger and Ready comment.
+A comment declares a family only in a whole field: `family gpt`, `GPT
 family`, or a family beside its `<family>-` model; a model alone declares none, and an
 invalid declared value records nothing from the comment. The gate
 requires the PR ledger's own task line, then reads PR and task ledger families plus live

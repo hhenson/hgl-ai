@@ -237,9 +237,15 @@ impl Left {
         hgl_ai_proto::redact::single_line(&self.why, 100)
     }
 
-    pub(crate) fn needs_ready(&self, ready: Option<chrono::DateTime<chrono::Utc>>) -> bool {
+    pub(crate) fn needs_ready(
+        &self,
+        head: &str,
+        ready: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> bool {
         let Some(ready) = ready else { return true };
-        self.infrastructure.is_none()
+        self.infrastructure
+            .as_ref()
+            .is_none_or(|saved| saved.head != head)
             && crate::table::parse_time(&self.at).is_none_or(|at| ready <= at)
     }
 
@@ -941,7 +947,7 @@ pub(crate) fn ready_after_departure(
 ) -> bool {
     left.iter()
         .filter(|left| left.pr == candidate.number)
-        .all(|left| !left.needs_ready(Some(candidate.ready_at)))
+        .all(|left| !left.needs_ready(&candidate.head, Some(candidate.ready_at)))
 }
 
 async fn same_repo_pr<G: crate::exec::Gh>(
@@ -2108,15 +2114,15 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
         _ => return Err(Error::Invalid("another train operation is pending".into())),
     };
     if let Some(p) = &snapshot.train.pending {
-        // Older pending thread departures recorded the new-Ready wording. Their
+        // Older pending departures recorded the new-Ready wording. Their
         // GitHub comment and note must still be completed with the saved body.
-        let legacy_thread_body = failure == GateFailure::Unresolved
+        let legacy_body = failure.carries_ready()
             && p.notes[0].body
                 == body.replace(
                     "The train will retry admission when the gate clears.",
                     "Send a new Ready after resolving the block.",
                 );
-        if p.notes[0].body != body && !legacy_thread_body {
+        if p.notes[0].body != body && !legacy_body {
             return Err(Error::Invalid("unexpected train departure note".into()));
         }
     } else {
@@ -3467,9 +3473,10 @@ fn ready_candidate(
         return None;
     }
     let ready_at = info
-        .ready_at
-        .as_deref()
-        .and_then(crate::table::parse_time)
+        .train_ready_at
+        .as_ref()
+        .or(info.ready_at.as_ref())
+        .and_then(|at| crate::table::parse_time(at))
         .or_else(|| {
             let saved = standing_ready(info, left)?;
             let at = crate::table::parse_time(&saved.ready_at)?;
@@ -3507,7 +3514,7 @@ pub(crate) fn ready_order(
 pub(crate) fn missing_carried_ready(info: &crate::table::PrInfo, left: &[Left]) -> bool {
     !info.row.draft
         && info.comment_gap
-        && standing_ready(info, left).is_some()
+        && (standing_ready(info, left).is_some() || info.train_merge.is_some())
         && !matches!(
             info.note,
             Some(
@@ -3519,8 +3526,35 @@ pub(crate) fn missing_carried_ready(info: &crate::table::PrInfo, left: &[Left]) 
         && ready_candidate(info, left).is_none()
 }
 
-/// Only a departure with an exact standing Ready and an unread comment window can
-/// need an extra GitHub read. The console renders the pending check from its batch.
+/// Walk only GitHub-signed train merges of this PR. An author's merge, even when
+/// followed by a train merge, requires a Ready on the author's new head.
+async fn verified_train_own(
+    gh: &impl crate::exec::Gh,
+    settings: &crate::Settings,
+    info: &crate::table::PrInfo,
+) -> Result<Option<String>> {
+    let Some(merge) = &info.train_merge else {
+        return Ok(None);
+    };
+    let own = &merge.own;
+    let mut parent = merge.parent.clone();
+    for _ in 0..64 {
+        if &parent == own {
+            return Ok(Some(own.clone()));
+        }
+        let Some(prior) =
+            crate::table::TrainMerge::read(gh, settings, &info.row.repo, info.row.number, &parent)
+                .await?
+                .filter(|prior| &prior.own == own)
+        else {
+            break;
+        };
+        parent = prior.parent;
+    }
+    Ok(None)
+}
+
+/// Fill a Ready hidden by the comment window or a chain of signed train merges.
 async fn complete_departed_ready(
     gh: &impl crate::exec::Gh,
     settings: &crate::Settings,
@@ -3531,8 +3565,22 @@ async fn complete_departed_ready(
     use crate::bot;
     for info in infos
         .iter_mut()
-        .filter(|i| i.row.repo == repo && missing_carried_ready(i, left))
+        .filter(|i| i.row.repo == repo && !i.row.draft)
     {
+        let gap = missing_carried_ready(info, left);
+        let chain = info.ready_at.is_none()
+            && matches!(
+                info.note,
+                Some(bot::NoteState::Ready | bot::NoteState::Approved)
+            )
+            && info.train_merge.as_ref().is_some_and(|m| m.parent != m.own);
+        if !gap && !chain {
+            continue;
+        }
+        let own = verified_train_own(gh, settings, info).await?;
+        if !gap && own.is_none() {
+            continue;
+        }
         let raw = crate::exec::get_list(
             gh,
             &format!(
@@ -3546,6 +3594,9 @@ async fn complete_departed_ready(
         let notes = bot::by_note_authors(&comments, &settings.note_authors);
         info.note = bot::note_state(&notes);
         info.ready_at = bot::ready_mark(&notes, &info.row.head).at;
+        info.train_ready_at = own
+            .as_deref()
+            .and_then(|own| bot::ready_mark_for_train(&notes, &info.row.head, Some(own), None).at);
         info.carried_ready_at = bot::carried_ready_at(&notes, &info.row.head).map(str::to_owned);
         info.comment_gap = false;
     }
@@ -3630,7 +3681,7 @@ async fn notify_departed(
             .iter()
             .find(|c| c.number == departure.pr)
             .map(|c| c.ready_at);
-        let needs_ready = departure.needs_ready(at);
+        let needs_ready = departure.needs_ready(&info.row.head, at);
         if !needs_ready && !departure.has_history() {
             continue;
         }
@@ -4020,10 +4071,11 @@ async fn step_pass<G: crate::exec::Gh>(
             .collect::<std::collections::BTreeSet<_>>();
         for left in &departures {
             if !existing.contains(&left.pr)
-                && infos
+                && let Some(info) = infos
                     .iter()
-                    .any(|i| i.row.repo == repo && i.row.number == left.pr)
+                    .find(|i| i.row.repo == repo && i.row.number == left.pr)
                 && left.needs_ready(
+                    &info.row.head,
                     ready
                         .iter()
                         .find(|c| c.number == left.pr)
@@ -4404,7 +4456,7 @@ pub async fn status<G: crate::exec::Gh>(
         let wait = left
             .history_wait(&url, &info.row.head, main.as_deref(), gh.git_read_token())
             .await;
-        let action = match (left.needs_ready(at), wait) {
+        let action = match (left.needs_ready(&info.row.head, at), wait) {
             (true, Some(w)) => format!("waiting for a newer Ready; {}", w.message()),
             (false, Some(w)) => w.message(),
             (true, None) => "waiting for a newer Ready".into(),
@@ -4897,7 +4949,7 @@ mod tests {
             ready_at: crate::table::parse_time("20261129T010000Z").unwrap(),
             url: String::new(),
         };
-        let left = vec![Left {
+        let mut left = vec![Left {
             pr: 7,
             why: "gate blocked".into(),
             infrastructure: None,
@@ -4907,8 +4959,122 @@ mod tests {
             contaminated_ahead: vec![],
         }];
         assert!(!ready_after_departure(&left, &candidate));
+        left[0].infrastructure = Some(StandingReady {
+            head: candidate.head.clone(),
+            ready_at: candidate.ready_at.to_rfc3339(),
+        });
+        assert!(ready_after_departure(&left, &candidate));
+        candidate.head = "b".repeat(40);
+        assert!(!ready_after_departure(&left, &candidate));
         candidate.ready_at = crate::table::parse_time("20261129T010001Z").unwrap();
         assert!(ready_after_departure(&left, &candidate));
+    }
+
+    #[tokio::test]
+    async fn train_ready_at_own_requires_a_signed_train_merge_chain() {
+        use crate::exec::fake::FakeGh;
+        use serde_json::json;
+        let settings = crate::testutil::settings();
+        let own = "a".repeat(40);
+        let head = "b".repeat(40);
+        let prior = "c".repeat(40);
+        let at = "2026-12-02T10:00:00Z";
+        let commit = |oid: &str, pr: u64, parent: &str, signer: &str, signed: bool| {
+            json!({
+                "oid": oid, "messageHeadline": format!("Train merge for #{pr} (own {own})"),
+                "author": {"user": {"login": signer}},
+                "signature": {"isValid": signed, "wasSignedByGitHub": signed},
+                "parents": {"totalCount": 2, "nodes": [{"oid": parent}]}
+            })
+        };
+        let body = format!("[codex] Ready: alpha#11 at {own}");
+        let ready = json!({"body": body, "createdAt": at, "author": {"login": "octo"}});
+        let sent_back = json!({"body": "[claude] Sent back: resolve conflicts",
+            "createdAt": "2026-12-02T10:02:00Z", "author": {"login": "octo"}});
+        let rest = json!([{"body":body,"created_at":at,"user":{"login":"octo"}}]);
+        let chain =
+            json!({"data":{"repository":{"object":commit(&prior, 11, &own, "octo", true)}}});
+        let authored_merge = json!({"data":{"repository":{"object":{
+            "oid":prior, "messageHeadline":"Resolve conflicts"
+        }}}});
+        for (tip, comments, parent, stands) in [
+            (
+                commit(&head, 11, &own, "octo", true),
+                json!([ready]),
+                &chain,
+                true,
+            ),
+            (
+                commit(&head, 11, &prior, "octo", true),
+                json!([ready]),
+                &chain,
+                true,
+            ),
+            (
+                commit(&head, 11, &prior, "octo", true),
+                json!([ready]),
+                &authored_merge,
+                false,
+            ),
+            (
+                commit(&head, 12, &own, "octo", true),
+                json!([ready]),
+                &chain,
+                false,
+            ),
+            (
+                commit(&head, 11, &own, "stranger", true),
+                json!([ready]),
+                &chain,
+                false,
+            ),
+            (
+                commit(&head, 11, &own, "octo", false),
+                json!([ready]),
+                &chain,
+                false,
+            ),
+            (
+                commit(&prior, 11, &own, "octo", true),
+                json!([ready]),
+                &chain,
+                false,
+            ),
+            (
+                commit(&head, 11, &own, "octo", true),
+                json!([ready, sent_back]),
+                &chain,
+                false,
+            ),
+        ] {
+            let batch = json!({"data":{"rateLimit":{"remaining":4900},
+                "r0":{"pullRequests":{"nodes":[{
+                    "number":11, "headRefOid":head, "baseRefName":"main",
+                    "commits":{"nodes":[{"commit":tip}]}, "late":{"nodes":comments}
+                }]}}
+            }});
+            let gh = FakeGh::default()
+                .on("query TrainMergeParent", &parent.to_string())
+                .on("query TrainReady", &batch.to_string())
+                .on("issues/11/comments?", &rest.to_string());
+            let (infos, candidates) = ready_candidates(&gh, &settings, "alpha", &[])
+                .await
+                .unwrap();
+            assert!(
+                infos[0].ready_at.is_none(),
+                "exact-head users still require the PR head"
+            );
+            if stands {
+                assert_eq!(candidates.len(), 1);
+                assert_eq!(candidates[0].head, head);
+                assert_eq!(
+                    candidates[0].ready_at,
+                    crate::table::parse_time(at).unwrap()
+                );
+            } else {
+                assert!(candidates.is_empty(), "{batch}");
+            }
+        }
     }
 
     #[tokio::test]
