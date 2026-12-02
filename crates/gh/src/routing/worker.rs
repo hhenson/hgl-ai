@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hgl_ai_config::{Config, ImplementorPool};
-use hgl_ai_proto::{HostRecord, Role, Seat, SeatRecord, TaskKey, Tier, TreeRecord};
+use hgl_ai_config::{Config, ImplementorPool, TierModels};
+use hgl_ai_proto::{Family, HostRecord, Role, Seat, SeatRecord, TaskKey, Tier, TreeRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -123,9 +123,9 @@ fn pick(
     labels: &[String],
     availability: &[Availability<'_>],
     waiting: &Waiting<'_>,
-    cfg: &Config,
+    pool: &ImplementorPool,
+    models: &BTreeMap<Family, TierModels>,
 ) -> Recommendation {
-    let pool = &cfg.github.implementor_pool;
     let complex = labels.iter().any(|l| {
         l.eq_ignore_ascii_case("complex")
             || l.eq_ignore_ascii_case("tier-3")
@@ -174,8 +174,7 @@ fn pick(
                 Tier::Fast => return false,
             };
             aliases.contains(&record.model)
-                || cfg
-                    .models
+                || models
                     .get(&record.family)
                     .is_some_and(|models| models.get(tier) == record.model)
         })
@@ -348,7 +347,50 @@ pub async fn recommend(
     let pool = &cfg.github.implementor_pool;
     let availability = inspect(pool, &hosts, &trees);
     let waiting = waiting_on_review(gh, settings, pool, &availability).await?;
-    Ok(pick(&labels, &availability, &waiting, cfg))
+    Ok(pick(&labels, &availability, &waiting, pool, &cfg.models))
+}
+
+/// A conflict is follow-up work for an already claimed task. Use the same pool
+/// and availability rules as the queue picker without requiring claimable labels.
+pub(crate) async fn merge_worker(
+    gh: &impl Gh,
+    bus: &hgl_ai_bus::Bus,
+    settings: &Settings,
+    trees: &[TreeRecord],
+    task: &TaskKey,
+    author: &Seat,
+) -> Result<Option<Seat>> {
+    let pool = &settings.implementor_pool;
+    if pool.seats.is_empty() {
+        return Ok(None);
+    }
+    let hosts = bus.hosts().await?;
+    let mut active = hosts
+        .iter()
+        .filter(|host| host.power.awake())
+        .flat_map(|host| &host.seats)
+        .filter(|record| &record.seat == author);
+    if !active.next().is_some_and(|record| {
+        record.role == Role::Implementor
+            && record
+                .turn
+                .as_ref()
+                .and_then(|turn| turn.task.as_ref())
+                .is_some_and(|other| other != task)
+    }) || active.next().is_some()
+    {
+        return Ok(None);
+    }
+    let mut availability = inspect(pool, &hosts, trees);
+    availability.retain(|candidate| candidate.seat != author);
+    let waiting = waiting_on_review(gh, settings, pool, &availability).await?;
+    let labels = match state::current_implementor(trees, &task.repo, task.issue)
+        .and_then(|tree| tree.class)
+    {
+        Some(hgl_ai_proto::TaskClass::Complex) => vec!["complex".to_owned()],
+        _ => Vec::new(),
+    };
+    Ok(pick(&labels, &availability, &waiting, pool, &settings.models).seat)
 }
 
 #[cfg(test)]
@@ -381,7 +423,8 @@ mod tests {
             &labels.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
             &inspect(&cfg.github.implementor_pool, hosts, &[]),
             &Waiting::new(),
-            cfg,
+            &cfg.github.implementor_pool,
+            &cfg.models,
         )
     }
 
@@ -463,7 +506,8 @@ mod tests {
                 &[],
                 &inspect(&cfg.github.implementor_pool, &hosts, trees),
                 &Waiting::new(),
-                cfg,
+                &cfg.github.implementor_pool,
+                &cfg.models,
             )
         };
         assert_eq!(recommend(&cfg, &trees).seat.unwrap().as_str(), "balanced");
@@ -489,7 +533,8 @@ mod tests {
             &[],
             &inspect(&cfg.github.implementor_pool, &hosts, &trees),
             &Waiting::new(),
-            &cfg,
+            &cfg.github.implementor_pool,
+            &cfg.models,
         );
         assert_eq!(
             serde_json::to_value(result).unwrap(),
@@ -580,7 +625,7 @@ mod tests {
             let waiting = waiting_on_review(&gh, &settings, pool, &candidates)
                 .await
                 .unwrap();
-            let result = pick(&[], &candidates, &waiting, &cfg);
+            let result = pick(&[], &candidates, &waiting, pool, &cfg.models);
             assert_eq!(result.seat.unwrap().as_str(), expected);
             assert_eq!(gh.calls().len(), calls);
         }

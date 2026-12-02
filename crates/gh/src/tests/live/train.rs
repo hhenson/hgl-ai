@@ -565,6 +565,211 @@ async fn conflicting_train_pair() {
     assert_eq!(routes(&other).await.len(), 2, "only one stalled decision");
 }
 
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn busy_author_front_handoff_yields_and_returns_to_its_position() {
+    use serde_json::json;
+
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let main = commit_on(&r.seed, "main", &r.m1, "g.txt", "main's g\n");
+    let branch = "codex/980-format-patterns";
+    let old = commit_on(&r.seed, branch, &r.m1, "g.txt", "branch's g\n");
+    let tail = commit_on(&r.seed, "tail", &main, "tail.txt", "tail\n");
+    register_pr_author(&r.b, "demo").await;
+    let w1 = Seat::new("w1").unwrap();
+    let w2 = Seat::new("w2").unwrap();
+    let host = serde_json::from_value(json!({
+        "host": "test", "memcap_gb": 1, "work_root_free_gb": 1, "updated_at": "now",
+        "seats": [
+            {"seat":"w1", "role":"implementor", "runtime":"codex", "family":"gpt", "model":"gpt",
+             "turn":{"started_at":"now", "task":{"repo":"demo", "issue":981}}},
+            {"seat":"w2", "role":"implementor", "runtime":"codex", "family":"gpt", "model":"gpt"}
+        ]
+    }))
+    .unwrap();
+    r.b.host_put(&host).await.unwrap();
+    let mut s = without_receipts(settings(), &["demo"]);
+    s.repos = vec!["demo".into()];
+    s.implementor_pool.seats = vec![w1.clone(), w2.clone()];
+    s.gates.get_mut("demo").unwrap().train = true;
+    let origin = r.seed.parent().unwrap().join("origin.git");
+    let url = origin.to_str().unwrap();
+    let start = "2026-11-29T00:00:00Z";
+    let node = |number: u64, head: &str, at: &str| {
+        json!({"number":number,"headRefOid":head,"baseRefName":"main",
+            "late":{"nodes":[{"author":{"login":"octo"},"createdAt":at,
+            "body":format!("[codex] Ready: demo#{number} at {head}")}]}})
+    };
+    let pr = |number, head: &str, branch, mergeable| {
+        json!({"number":number,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":mergeable,
+            "mergeable_state":if mergeable {"clean"} else {"dirty"},
+            "head":{"sha":head,"ref":branch},"base":{"ref":"main"},"draft":false})
+        .to_string()
+    };
+    let github = |head: &str, at: &str| {
+        let batch = json!({"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{
+            "nodes":[node(7,head,at),node(8,&tail,start)]}}}})
+        .to_string();
+        auto_land_fixture(
+            FakeGh::default()
+                .on(
+                    "pullRequest(number:",
+                    r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+                )
+                .on("api graphql", &batch)
+                .on("pulls/7", &pr(7, head, branch, head != old))
+                .on("pulls/8", &pr(8, &tail, "tail", true))
+                .on(
+                    "git/ref/heads/main",
+                    &json!({"object":{"sha":main}}).to_string(),
+                )
+                .on(
+                    "issues/8/comments?",
+                    &fixture("comments-clean.json").replace(HEAD, &tail),
+                )
+                .on("compare/", r#"{"status":"ahead","ahead_by":0}"#)
+                .on("/check-runs?", r#"{"check_runs":[]}"#)
+                .on("/status?", r#"{"statuses":[]}"#),
+            &s.full("demo"),
+            &main,
+        )
+    };
+    let pass = async |gh: &FakeGh| train::step_coordinator(gh, &s, &r.b, "demo", url, None).await;
+    let lock = LandLock::acquire(&r.b, "demo", "setup", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&r.b, "demo").await.unwrap();
+    snapshot.train.cars.push(train::Car {
+        pr: 7,
+        own: old.clone(),
+        head: old.clone(),
+        ready_at: start.into(),
+        ahead: None,
+        merge: None,
+        asked: None,
+        asked_at: None,
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
+        review_asked: None,
+        rebuild: false,
+        unproven: false,
+        tool_merges: vec![],
+    });
+    train::write(&r.b, "demo", &lock, &mut snapshot)
+        .await
+        .unwrap();
+    lock.release().await;
+
+    let comments = fixture("comments-clean.json").replace(HEAD, &old);
+    let interrupted = github(&old, start)
+        .on("issues/7/comments?", &comments)
+        .fail("-X POST", "interrupted");
+    let failure = pass(&interrupted).await.unwrap_err();
+    let pending = train::read(&r.b, "demo")
+        .await
+        .unwrap()
+        .train
+        .pending
+        .unwrap_or_else(|| panic!("{failure:?}; calls: {:?}", interrupted.calls()));
+    assert_eq!(pending.op, train::Operation::Sendback);
+    assert_eq!(pending.notes[0].recipient, w2);
+    assert_eq!(pending.notes[0].issue, 980);
+    assert_eq!(pending.notes[0].branch.as_deref(), Some(branch));
+    assert_eq!(pending.notes[1].recipient, w1);
+    assert!(pending.notes[1].task().is_none());
+    assert!(pending.notes[1].body.contains("Stand down"));
+    let posted = json!([{"user":{"login":"octo"},"body":pending.notes[0].body}]);
+    let restarted = github(&old, start).on("issues/7/comments?", &posted.to_string());
+    pass(&restarted).await.unwrap();
+    let notes =
+        r.b.read_notes(&[w1, w2], 1, 10, Duration::ZERO)
+            .await
+            .unwrap();
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[0].note, pending.notes[1]);
+    assert_eq!(notes[1].note, pending.notes[0]);
+    assert!(
+        !restarted
+            .calls()
+            .iter()
+            .any(|call| call.contains("-X POST"))
+    );
+    let status = train::status(&restarted, &s, &r.b, "demo").await.unwrap();
+    assert!(status[0].contains("waiting for w2 for "), "{status:?}");
+
+    let lock = LandLock::acquire(&r.b, "demo", "advance clock fixture", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&r.b, "demo").await.unwrap();
+    snapshot.train.cars[0].asked_at = Some("20200101T000000Z".into());
+    train::write(&r.b, "demo", &lock, &mut snapshot)
+        .await
+        .unwrap();
+    let landing = crate::progress::Progress::intent_by(&old, crate::intent::Lander::Coordinator);
+    r.b.state_put("landing.demo.7", &serde_json::to_string(&landing).unwrap())
+        .await
+        .unwrap();
+    lock.release().await;
+    assert!(pass(&restarted).await.unwrap().front.is_some());
+    assert!(
+        train::read(&r.b, "demo")
+            .await
+            .unwrap()
+            .train
+            .left
+            .is_empty()
+    );
+    r.b.state_del("landing.demo.7").await.unwrap();
+
+    let yielded = pass(&restarted).await.unwrap();
+    assert!(yielded.front.is_none());
+    assert!(yielded.lines[0].starts_with("#7: yielded"));
+    assert_eq!(pass(&restarted).await.unwrap().lines, ["#8: entered train"]);
+    let saved = train::read(&r.b, "demo").await.unwrap().train;
+    assert_eq!(saved.cars[0].pr, 8);
+    assert_eq!(saved.left[0].pr, 7);
+
+    git(&r.seed, &["checkout", "--quiet", branch]);
+    git(
+        &r.seed,
+        &[
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "-s",
+            "ours",
+            &main,
+            "-m",
+            "Resolve conflict",
+        ],
+    );
+    git(&r.seed, &["push", "--quiet", "origin", branch]);
+    let merged = git(&r.seed, &["rev-parse", "HEAD"]);
+    assert!(
+        train::requested_merge_base(&restarted, &s, &r.b, "demo", 7, &old, &merged, &main, &tail)
+            .await
+            .unwrap(),
+        "the merge-only review can still recognize its requested main after yielding"
+    );
+    let at = (hgl_ai_proto::parse_stamp(&saved.left[0].at).unwrap() + chrono::Duration::seconds(1))
+        .to_rfc3339();
+    let ready = github(&merged, &at).on(
+        "issues/7/comments?",
+        &fixture("comments-clean.json").replace(HEAD, &merged),
+    );
+    assert_eq!(pass(&ready).await.unwrap().lines, ["#7: returned to train"]);
+    let saved = train::read(&r.b, "demo").await.unwrap().train;
+    assert!(saved.left.is_empty());
+    assert_eq!(
+        saved.cars.iter().map(|car| car.pr).collect::<Vec<_>>(),
+        [7, 8]
+    );
+    assert_eq!(saved.cars[0].head, merged);
+}
+
 #[tokio::test]
 async fn train_build_request_recovers_each_interrupted_dispatch() {
     use crate::builds::{Requests, VerdictState, verdict_state_with};
@@ -744,6 +949,9 @@ async fn train_rechecks_transient_departure(failure: crate::gate::GateFailure) {
             merge: None,
             asked: None,
             asked_at: None,
+            waiting_on: None,
+            delegated: false,
+            yielded_at: None,
             review_asked: None,
             rebuild: false,
             unproven: false,
@@ -1434,6 +1642,9 @@ async fn sendback_refuses_a_retargeted_predecessor_before_recording_or_posting()
             merge: None,
             asked: None,
             asked_at: None,
+            waiting_on: None,
+            delegated: false,
+            yielded_at: None,
             review_asked: None,
             rebuild: false,
             unproven: false,
@@ -1616,6 +1827,9 @@ async fn recorded_merge_survives_lag_and_settles_without_rebuilding_followers() 
             merge: None,
             asked: None,
             asked_at: None,
+            waiting_on: None,
+            delegated: false,
+            yielded_at: None,
             review_asked: None,
             rebuild: false,
             unproven: false,
@@ -1796,6 +2010,9 @@ async fn refused_merge_response_is_durable_and_cancels_immediately() {
         merge: None,
         asked: None,
         asked_at: None,
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
         review_asked: None,
         rebuild: false,
         unproven: false,
@@ -1859,6 +2076,9 @@ async fn stale_review_intent_is_cancelled_after_restart() {
         merge: None,
         asked: None,
         asked_at: None,
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
         review_asked: None,
         rebuild: false,
         unproven: false,
@@ -1929,6 +2149,9 @@ async fn dropping_a_car_marks_only_following_cars_and_refuses_pending() {
             merge: None,
             asked: None,
             asked_at: None,
+            waiting_on: None,
+            delegated: false,
+            yielded_at: None,
             review_asked: None,
             rebuild: false,
             unproven: false,
@@ -2115,6 +2338,9 @@ async fn rebuild_reset_resumes_after_push() {
         merge: Some(train::MergeKind::Tool),
         asked: None,
         asked_at: None,
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
         review_asked: None,
         rebuild: true,
         unproven: false,
@@ -2190,6 +2416,9 @@ async fn split_pr_sendback_saves_the_registered_task_and_head_branch() {
         merge: None,
         asked: None,
         asked_at: None,
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
         review_asked: None,
         rebuild: false,
         unproven: false,
@@ -2350,6 +2579,9 @@ async fn sendback_ignores_foreign_copy_and_resumes_with_same_note() {
         merge: None,
         asked: None,
         asked_at: None,
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
         review_asked: None,
         rebuild: false,
         unproven: false,
@@ -2492,6 +2724,9 @@ async fn merge_recovery_proves_tree_parents_and_recorded_response() {
         merge: None,
         asked: None,
         asked_at: None,
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
         review_asked: None,
         rebuild: false,
         unproven: false,
@@ -2617,6 +2852,9 @@ async fn unproven_merge_is_never_reset_or_propagated() {
         merge: None,
         asked: None,
         asked_at: None,
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
         review_asked: None,
         rebuild: false,
         unproven: false,
@@ -2970,6 +3208,9 @@ async fn excluded_proven_car_resets_before_departure_and_recovers() {
         merge: Some(train::MergeKind::Tool),
         asked: None,
         asked_at: None,
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
         review_asked: None,
         rebuild: false,
         unproven: false,
@@ -3142,6 +3383,7 @@ async fn excluded_built_car_requires_fresh_ready_and_safe_history() {
         restore_head: Some(own.clone()),
         contaminated_head: None,
         contaminated_ahead: vec![],
+        yielded: None,
     }];
     assert!(
         !train::history::readmission_safe(url, &dirty, &main, &legacy, 7, None)
@@ -3174,6 +3416,9 @@ async fn excluded_built_car_requires_fresh_ready_and_safe_history() {
         merge: Some(train::MergeKind::Tool),
         asked: None,
         asked_at: None,
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
         review_asked: None,
         rebuild: false,
         unproven: true,
@@ -3247,6 +3492,7 @@ async fn excluded_built_car_requires_fresh_ready_and_safe_history() {
         restore_head: Some(ahead.clone()),
         contaminated_head: None,
         contaminated_ahead: vec![],
+        yielded: None,
         ..snapshot.train.left[0].clone()
     }];
     assert!(
@@ -3453,6 +3699,9 @@ async fn excluded_car_leaves_and_followers_rebuild() {
         merge: None,
         asked: None,
         asked_at: None,
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
         review_asked: None,
         rebuild: true,
         unproven: false,
@@ -3722,6 +3971,9 @@ async fn merge_review_retry_reuses_persisted_note() {
         merge: Some(train::MergeKind::Author),
         asked: None,
         asked_at: None,
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
         review_asked: None,
         rebuild: false,
         unproven: false,
@@ -3814,6 +4066,9 @@ async fn driver_reports_built_car_without_writes() {
         merge: Some(train::MergeKind::Author),
         asked: None,
         asked_at: None,
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
         review_asked: None,
         rebuild: false,
         unproven: false,
@@ -3963,6 +4218,9 @@ async fn non_front_docs_merge_carries_before_car_ahead_lands() {
         ahead: None,
         asked: None,
         asked_at: None,
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
         review_asked: None,
         rebuild: false,
         unproven: false,
@@ -4046,6 +4304,9 @@ async fn asked_car_with_failed_gate_would_leave() {
         merge: None,
         asked: Some("b".repeat(40)),
         asked_at: None,
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
         review_asked: None,
         rebuild: false,
         unproven: false,
@@ -4101,6 +4362,9 @@ async fn failed_middle_car_comments_once_and_marks_followers_for_rebuild() {
             merge: None,
             asked: None,
             asked_at: None,
+            waiting_on: None,
+            delegated: false,
+            yielded_at: None,
             review_asked: None,
             rebuild: false,
             unproven: false,
@@ -4201,6 +4465,9 @@ async fn failed_car_removal_resumes_after_comment() {
             merge: None,
             asked: None,
             asked_at: None,
+            waiting_on: None,
+            delegated: false,
+            yielded_at: None,
             review_asked: None,
             rebuild: false,
             unproven: false,
@@ -4311,6 +4578,9 @@ async fn dry_run_predicts_three_car_train_without_writes() {
             merge: None,
             asked: None,
             asked_at: None,
+            waiting_on: None,
+            delegated: false,
+            yielded_at: None,
             review_asked: None,
             rebuild: false,
             unproven: false,
@@ -4367,7 +4637,7 @@ async fn dry_run_predicts_three_car_train_without_writes() {
     assert_eq!(
         lines,
         [
-            "#1: waiting for author",
+            "#1: waiting for author (merge-only Ready, wait time unknown)",
             "#2: waiting for car ahead",
             "#3: waiting for car ahead"
         ]
@@ -4410,6 +4680,9 @@ async fn failed_car_finishes_removal_if_gate_changes_after_comment() {
             merge: None,
             asked: None,
             asked_at: None,
+            waiting_on: None,
+            delegated: false,
+            yielded_at: None,
             review_asked: None,
             rebuild: false,
             unproven: false,
@@ -4511,6 +4784,9 @@ async fn inactive_changed_head_with_deleted_branch_leaves_in_live_and_dry_run() 
                 merge: None,
                 asked: None,
                 asked_at: None,
+                waiting_on: None,
+                delegated: false,
+                yielded_at: None,
                 review_asked: None,
                 rebuild: false,
                 unproven: false,
@@ -4584,6 +4860,9 @@ async fn dry_runs_do_not_acquire_the_landing_lock() {
         merge: None,
         asked: None,
         asked_at: None,
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
         review_asked: None,
         rebuild: false,
         unproven: false,
@@ -4671,6 +4950,9 @@ async fn merged_built_departures_clear_history_in_both_paths() {
             merge: Some(train::MergeKind::Tool),
             asked: None,
             asked_at: None,
+            waiting_on: None,
+            delegated: false,
+            yielded_at: None,
             review_asked: None,
             rebuild: false,
             unproven: true,
@@ -4745,6 +5027,9 @@ async fn inactive_middle_car_leaves_and_followers_rebuild() {
             merge: None,
             asked: None,
             asked_at: None,
+            waiting_on: None,
+            delegated: false,
+            yielded_at: None,
             review_asked: None,
             rebuild: false,
             unproven: false,
@@ -4853,6 +5138,9 @@ async fn three_car_step_builds_then_detects_conflict_after_restart() {
             merge: None,
             asked: None,
             asked_at: None,
+            waiting_on: None,
+            delegated: false,
+            yielded_at: None,
             review_asked: None,
             rebuild: false,
             unproven: false,
@@ -5035,6 +5323,9 @@ async fn changed_gate_refuses_merge_before_post() {
             merge: None,
             asked: None,
             asked_at: None,
+            waiting_on: None,
+            delegated: false,
+            yielded_at: None,
             review_asked: None,
             rebuild: false,
             unproven: false,
@@ -5087,6 +5378,9 @@ async fn changed_nonfront_car_leaves_without_rewriting_its_branch() {
             merge: None,
             asked: None,
             asked_at: None,
+            waiting_on: None,
+            delegated: false,
+            yielded_at: None,
             review_asked: None,
             rebuild: false,
             unproven: false,
@@ -5195,6 +5489,9 @@ async fn author_merge_keeps_position_only_after_new_ready() {
         merge: None,
         asked: Some(ahead),
         asked_at: Some("20261129T010000Z".into()),
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
         review_asked: None,
         rebuild: false,
         unproven: false,
@@ -5298,6 +5595,9 @@ async fn inactive_and_moved_removals_resume_after_note_once() {
                 merge: None,
                 asked: None,
                 asked_at: None,
+                waiting_on: None,
+                delegated: false,
+                yielded_at: None,
                 review_asked: None,
                 rebuild: false,
                 unproven: false,
@@ -5435,6 +5735,9 @@ async fn one_pass_builds_successive_clean_cars_after_read_back() {
             merge: None,
             asked: None,
             asked_at: None,
+            waiting_on: None,
+            delegated: false,
+            yielded_at: None,
             review_asked: None,
             rebuild: false,
             unproven: false,
