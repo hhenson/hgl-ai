@@ -552,7 +552,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
         doing_url: url,
         since: t ? opt(t.started_at) : null,
         role: s.role,
-        runtime: s.runtime,
+        runtime: s.profile ? `${s.runtime}@${s.profile}` : s.runtime,
         model: s.model,
         effort: opt(s.effort),
       } });
@@ -768,7 +768,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     const label = json(raw.HGL_USAGE.get(`label.${u.account}`) ?? "")?.label;
     const base = {
       login: typeof label === "string" && label ? label : u.runtime || "Unlabelled subscription",
-      runtime: u.runtime,
+      runtime: u.profile ? `${u.runtime}@${u.profile}` : u.runtime,
       host: u.host,
       plan: opt(u.plan),
       observed: opt(u.observed_at),
