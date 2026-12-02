@@ -1468,24 +1468,16 @@ pub(crate) async fn has_carried_receipt<G: Gh>(
     if pr.head != head {
         return Ok(false);
     }
-    let mut authors = crate::authors::authors(bus, repo, number, &pr.branch, None).await?;
-    let mut facts = Facts {
-        pr,
-        main: Some(ahead.to_owned()),
+    let branch = pr.branch.clone();
+    let carry = carry_authors(gh, s, bus, repo, number, &branch, Some(pr), ahead).await?;
+    if !carry.signed {
+        return Ok(false);
+    }
+    let facts = Facts {
+        authors: Some(Ok(carry.families)),
+        receipts: Some(Ok(receipts_on_main(gh, s, bus, repo, number).await?)),
         ..Facts::default()
     };
-    if rules.owner_bar {
-        let signoff = signoff::check(gh, s, Some(bus), repo, &facts, &rules).await?;
-        if matches!(
-            signoff,
-            signoff::Signoff::Missing | signoff::Signoff::Unverified(_)
-        ) {
-            return Ok(false);
-        }
-        signoff.add_families(&mut authors);
-    }
-    facts.authors = Some(Ok(authors));
-    facts.receipts = Some(Ok(receipts_on_main(gh, s, bus, repo, number).await?));
     let verdicts = carry_verdicts(&facts);
     if verdicts.get(head) == Some(&Verdict::Findings) {
         return Ok(false);
@@ -1501,6 +1493,66 @@ pub(crate) async fn has_carried_receipt<G: Gh>(
     .await
     .map_err(Error::Invalid)?
     .is_some())
+}
+
+/// The families ROLE-11 counts as authors for a carried receipt, as the train reads them: the
+/// gate's author set and, when the repository has an owner bar, the architect who signed off.
+pub(crate) struct CarryAuthors {
+    pub(crate) families: Vec<Family>,
+    /// False when the owner bar's sign-off is missing or unverified: the train counts no
+    /// carried receipt then.
+    pub(crate) signed: bool,
+}
+
+/// `pr` is the pull request as read now, when the caller has it; only the owner bar reads it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn carry_authors<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    branch: &str,
+    pr: Option<Pr>,
+    main: &str,
+) -> Result<CarryAuthors> {
+    let rules = s.gate_rules(repo);
+    let mut families = crate::authors::authors(bus, repo, number, branch, None).await?;
+    if !rules.owner_bar {
+        return Ok(CarryAuthors {
+            families,
+            signed: true,
+        });
+    }
+    let pr = match pr {
+        Some(pr) => pr,
+        None => fetch_pr(gh, s, repo, number).await?,
+    };
+    let facts = Facts {
+        pr,
+        main: Some(main.to_owned()),
+        ..Facts::default()
+    };
+    let signoff = signoff::check(gh, s, Some(bus), repo, &facts, &rules).await?;
+    let signed = !matches!(
+        signoff,
+        signoff::Signoff::Missing | signoff::Signoff::Unverified(_)
+    );
+    if signed {
+        signoff.add_families(&mut families);
+    }
+    Ok(CarryAuthors { families, signed })
+}
+
+/// Whether a stack delta review's omitted base is on `main`: it counts only then.
+pub(crate) async fn review_base_on_main(
+    gh: &impl Gh,
+    s: &Settings,
+    repo: &str,
+    main: &str,
+    base: &str,
+) -> Result<bool> {
+    stack::on_main(gh, &s.full(repo), main, base).await
 }
 
 /// Whether a review of `from` still reaches `head`: each first-parent step back to `from`

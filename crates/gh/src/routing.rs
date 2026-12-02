@@ -2404,12 +2404,6 @@ async fn carried_receipt<G: Gh>(
     if repo != crate::gate::RECEIPT_CARRY_REPO || !s.gate_rules(repo).receipt {
         return Ok(Carried::No);
     }
-    // The gate's own author set; without one the gate cannot check a receipt either.
-    let authors = match crate::authors::authors(bus, repo, pr, branch, None).await {
-        Ok(authors) => authors,
-        Err(Error::Invalid(_)) => return Ok(Carried::Unconfirmed),
-        Err(error) => return Err(error),
-    };
     let mut ahead = None;
     if s.train_allowed(repo) {
         let cars = crate::train::read(bus, repo).await?.train.cars;
@@ -2427,6 +2421,15 @@ async fn carried_receipt<G: Gh>(
     let bases: Vec<&str> = std::iter::once(main.as_str())
         .chain(ahead.as_deref())
         .collect();
+    // The families the train counts as authors, the signing architect's among them under an
+    // owner bar; without an author set the gate cannot check a receipt either.
+    let base = ahead.as_deref().unwrap_or(&main);
+    let carry = match crate::gate::carry_authors(gh, s, bus, repo, pr, branch, None, base).await {
+        Ok(carry) => carry,
+        Err(Error::Invalid(_)) => return Ok(Carried::Unconfirmed),
+        Err(error) => return Err(error),
+    };
+    let authors = carry.families;
     let carries = crate::gate::review_carries_to(
         gh,
         s,
@@ -2446,13 +2449,20 @@ async fn carried_receipt<G: Gh>(
     }
     let sender = &item.note.sender;
     let trees = bus.trees().await?;
-    // A stack delta review counts only once its base is on `main`: the controller decides.
+    // A stack delta review counts once its base is on `main`; before, it is the controller's.
+    let base_landed = match &receipt.review_base {
+        Some(base) if receipt.verdict == Verdict::Clean => {
+            crate::gate::review_base_on_main(gh, s, repo, &main, base).await?
+        }
+        _ => true,
+    };
     // Like a receipt at the exact head, one nobody asked for, or for a parked pull
-    // request, is the controller's.
+    // request, is the controller's; so is one the train would not count (no sign-off).
     let independent = receipt.verdict == Verdict::Clean
         && requested
         && !draft
-        && receipt.review_base.is_none()
+        && carry.signed
+        && base_landed
         && state::reviewer_family_matches(&bus.hosts().await?, &receipt) == Some(true)
         && !authors.is_empty()
         && !authors.contains(&receipt.family)

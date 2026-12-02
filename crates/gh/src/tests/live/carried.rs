@@ -20,7 +20,7 @@ async fn scenarios() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     let seat = |name| Seat::new(name).unwrap();
-    let (r1, w1) = (seat("r1"), seat("w1"));
+    let (r1, w1, a1) = (seat("r1"), seat("w1"), seat("a1"));
 
     let source = tempfile::tempdir().unwrap();
     let path = source.path();
@@ -31,7 +31,10 @@ async fn scenarios() {
         git(path, &["commit", "--quiet", "-m", text]);
         git(path, &["rev-parse", "HEAD"])
     };
+    // Seven lines: a change on the first and a change on the last merge without a conflict.
+    let lines = |first: &str, last: &str| format!("{first}\nb\nc\nd\ne\nf\n{last}\n");
     write("code.rs", "base");
+    write("delay.rs", &lines("delay = 0ms", "unit = ms"));
     let base = git(path, &["rev-parse", "HEAD"]);
     // A pull request's reviewed commit, on its own branch off the first `main`.
     let reviewed = |name: &str| {
@@ -54,6 +57,8 @@ async fn scenarios() {
         "late",
         "parked",
         "delta",
+        "signer",
+        "landed",
         "changed",
         "followed",
         "ahead-car",
@@ -64,11 +69,17 @@ async fn scenarios() {
         "pushed",
         "conflict",
     ];
-    let olds: std::collections::BTreeMap<&str, String> =
+    let mut olds: std::collections::BTreeMap<&str, String> =
         names.iter().map(|&name| (name, reviewed(name))).collect();
+    // A pull request that changes the delay's first line.
+    git(path, &["switch", "--quiet", "-c", "semantic", &base]);
+    let delay = write("delay.rs", &lines("delay = 2ms", "unit = ms"));
+    olds.insert("semantic", delay);
     git(path, &["switch", "--quiet", "main"]);
-    // `main` gains a version bump, which no pull request here touches.
+    // `main` gains a version bump, which no pull request here touches, and changes the unit
+    // of the delay on the last line of a file the pull request changed.
     write("Cargo.toml", "bump");
+    write("delay.rs", &lines("delay = 0ms", "unit = s"));
 
     let mut heads: std::collections::BTreeMap<&str, String> = names
         .iter()
@@ -80,6 +91,12 @@ async fn scenarios() {
         })
         .map(|&name| (name, merge(name, "main", &[])))
         .collect();
+    // Git merges that unit change into the reviewed file without a conflict.
+    heads.insert("semantic", merge("semantic", "main", &[]));
+    assert_eq!(
+        git(path, &["show", "HEAD:delay.rs"]),
+        lines("delay = 2ms", "unit = s").trim_end()
+    );
     // A merge carrying an edit of its own.
     merge("changed", "main", &[]);
     std::fs::write(path.join("code.rs"), "edited in the merge").unwrap();
@@ -124,16 +141,19 @@ async fn scenarios() {
         power: Default::default(),
         min_free_gb: None,
         free_measured: false,
-        seats: vec![SeatRecord {
-            profile: None,
-            seat: r1.clone(),
-            role: Role::Reviewer,
-            runtime: Runtime::Agy,
-            family: Family::Claude,
-            model: "claude-test".into(),
-            effort: None,
-            turn: None,
-        }],
+        seats: [(&r1, Role::Reviewer), (&a1, Role::Architect)]
+            .into_iter()
+            .map(|(seat, role)| SeatRecord {
+                profile: None,
+                seat: seat.clone(),
+                role,
+                runtime: Runtime::Agy,
+                family: Family::Claude,
+                model: "claude-test".into(),
+                effort: None,
+                turn: None,
+            })
+            .collect(),
         memcap_gb: 64,
         work_root_free_gb: 200,
         bridge: None,
@@ -182,7 +202,7 @@ async fn scenarios() {
         .0
     };
     let batch = |head: &str| batch_with(head, false);
-    let github_with = |head: &str, draft: bool| {
+    let github_on = |head: &str, draft: bool, compare: &str| {
         FakeGh::default()
             .on(
                 "pulls/7",
@@ -195,12 +215,13 @@ async fn scenarios() {
                 "git/ref/heads/main",
                 &serde_json::json!({"object": {"sha": main}}).to_string(),
             )
-            // A delta review's base is off `main` in every scenario here.
+            // A delta review's base is off `main` unless a scenario says it landed.
             .on(
                 "compare/",
-                &serde_json::json!({"status": "diverged"}).to_string(),
+                &serde_json::json!({"status": compare}).to_string(),
             )
     };
+    let github_with = |head: &str, draft: bool| github_on(head, draft, "diverged");
     let github = |head: &str| github_with(head, false);
     let receipt_based = |head: &str, verdict, review_base: Option<String>| {
         let body = serde_json::to_string(&ReviewReceipt {
@@ -293,7 +314,9 @@ async fn scenarios() {
             ("receipt-carried", "candidate")
         );
 
-        for name in ["conflict", "changed", "followed"] {
+        // A clean merge of main's change into a file the pull request changed is no evidence
+        // either (hgl-ai#606, r6).
+        for name in ["conflict", "changed", "followed", "semantic"] {
             let (_, notes) = route(name, Verdict::Clean).await;
             only_digest(&notes, dropped(name));
         }
@@ -304,6 +327,7 @@ async fn scenarios() {
             ("conflict", false),
             ("changed", false),
             ("followed", false),
+            ("semantic", false),
         ] {
             let gh = github(&heads[name]);
             let carried =
@@ -552,6 +576,69 @@ async fn scenarios() {
         let carried =
             crate::gate::has_carried_receipt(&gh, &s, &b, REPO, 7, &heads["delta"], &main).await;
         assert!(!carried.unwrap());
+
+        // A stack delta review whose base has landed counts like any other (r6, P3).
+        ask("landed").await;
+        let landed = receipt_based(&olds["landed"], Verdict::Clean, Some(base.clone()));
+        let seq = b.send(&landed).await.unwrap().seq;
+        crate::routing::round(
+            &github_on(&heads["landed"], false, "ahead"),
+            &s,
+            &b,
+            &batch(&heads["landed"]),
+        )
+        .await
+        .unwrap();
+        only_digest(&after(seq).await, candidate("landed"));
+
+        // Under an owner bar the architect who signed off is an author, as for the train: a
+        // reviewer of that family is the controller's, not a candidate (r6, P2).
+        let mut barred = s.clone();
+        barred.gates.entry(REPO.into()).or_default().owner_bar = true;
+        let signoff = ReviewReceipt {
+            kind: ReceiptKind::Signoff,
+            review_base: None,
+            repo: REPO.into(),
+            pr: 7,
+            head: heads["signer"].clone(),
+            main: base.clone(),
+            reviewer: a1.clone(),
+            family: Family::Claude,
+            model: "claude-test".into(),
+            verdict: Verdict::Clean,
+            evidence: "Design signed off.".into(),
+            limitations: String::new(),
+            findings: Vec::new(),
+            disputes: Default::default(),
+        };
+        let mut note = Note::new(
+            a1.clone(),
+            s.controller.clone(),
+            Kind::Receipt,
+            serde_json::to_string(&signoff).unwrap(),
+        );
+        note.repo = Some(REPO.into());
+        note.issue = 7;
+        note.head = Some(heads["signer"].clone());
+        b.send(&note).await.unwrap();
+        ask("signer").await;
+        let seq = b
+            .send(&receipt(&olds["signer"], Verdict::Clean))
+            .await
+            .unwrap()
+            .seq;
+        let gh = github(&heads["signer"]);
+        crate::routing::round(&gh, &barred, &b, &batch(&heads["signer"]))
+            .await
+            .unwrap();
+        forwarded(&after(seq).await, "signer");
+        let (head, owner) = (&heads["signer"], &barred);
+        let barred_carries =
+            crate::gate::has_carried_receipt(&gh, owner, &b, REPO, 7, head, &main).await;
+        let open_carries =
+            crate::gate::has_carried_receipt(&gh, &s, &b, REPO, 7, head, &main).await;
+        assert!(!barred_carries.unwrap());
+        assert!(open_carries.unwrap());
 
         // The reviewer's family worked on the task: not a candidate. The ledger only grows,
         // so this goes last.
