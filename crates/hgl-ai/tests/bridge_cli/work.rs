@@ -1,8 +1,8 @@
 //! hgl-ai#498: `hgl-ai work checkpoint` and `work status` in a task tree, and, against a
-//! live hub (PC-10, #399): a bridge killed after its turn-end
-//! commit, before origin took the push, pushes it once when it is started again, and never
-//! pushes it a second time. The bridge's `git` is a wrapper first on its `PATH` that counts
-//! pushes and fails them while `<host>/push-off` exists.
+//! live hub (PC-10, #399): a bridge killed in its turn-end push, before the push or after
+//! origin took it but before the record, finishes it once when it is started again and
+//! never pushes it a second time. The bridge's `git` is a wrapper first on its `PATH` that
+//! logs pushes and holds one at a stop point while a flag file exists.
 
 use super::*;
 
@@ -13,6 +13,9 @@ fn real_git() -> PathBuf {
         .expect("git on PATH")
 }
 
+/// Pushes are logged to `<dir>/pushes`. While `<dir>/hold-before` exists a push waits
+/// before it reaches origin, then fails; while `<dir>/hold-after` exists it waits after
+/// origin took it. A waiting push touches `<dir>/at-push`.
 fn git_wrapper(dir: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let bin = dir.join("bin");
@@ -24,8 +27,18 @@ fn git_wrapper(dir: &Path) {
             r#"#!/bin/sh
 for a in "$@"; do
   if [ "$a" = push ]; then
-    if [ -f '{d}/push-off' ]; then echo push-failed >> '{d}/pushes'; echo 'fatal: unable to access origin' >&2; exit 128; fi
-    echo push >> '{d}/pushes'; break
+    if [ -f '{d}/hold-before' ]; then
+      echo push-held >> '{d}/pushes'; touch '{d}/at-push'
+      while [ -f '{d}/hold-before' ]; do sleep 0.05; done
+      exit 128
+    fi
+    '{git}' "$@"; rc=$?
+    echo push >> '{d}/pushes'
+    if [ -f '{d}/hold-after' ]; then
+      touch '{d}/at-push'
+      while [ -f '{d}/hold-after' ]; do sleep 0.05; done
+    fi
+    exit $rc
   fi
 done
 exec '{git}' "$@"
@@ -46,10 +59,11 @@ fn pushes(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The bridge is killed while its turn-end push waits at `hold` (`hold-before` or
+/// `hold-after`), then started again; `expected` is the push log after two more turns.
 #[cfg(feature = "integration-tests")]
-#[test]
-fn a_bridge_killed_between_commit_and_push_pushes_once_after_restart() {
-    let d = Scratch::new("work");
+fn killed_in_the_push_finishes_once(hold: &str, expected: &[&str]) {
+    let d = Scratch::new(hold);
     let Some(hub) = Hub::start(&d.0) else { return };
     let g = git(&d.0);
     let (_bare, seed) = remote(&g, &d.0, "demo");
@@ -70,16 +84,7 @@ fn a_bridge_killed_between_commit_and_push_pushes_once_after_restart() {
     let log = || std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default();
     let tree = dir.join("work/w1/demo-5");
     let work = || hgl_ai_tree::work::read_work(&tree).unwrap_or_default();
-
-    std::fs::write(dir.join("push-off"), "").unwrap();
-    let mut bridge = start_bridge(&d.0, &dir, &p);
-    send_w1(&p, "assign", "5", "[claude] Assign: demo#5 Five");
-    until("the turn-end commit, its push owed", 60, &log, || {
-        work().pending.is_some() && work().held.is_some()
-    });
-    let made = work().pending.unwrap();
-    let branch = hgl_ai_tree::read_task(&tree).unwrap().branch.unwrap();
-    let origin = || {
+    let origin = |branch: &str| {
         g.run(
             &seed,
             ["ls-remote", "origin", &format!("refs/heads/{branch}")],
@@ -89,39 +94,87 @@ fn a_bridge_killed_between_commit_and_push_pushes_once_after_restart() {
         .next()
         .map(str::to_string)
     };
-    assert_eq!(origin(), None);
-    // Killed, not stopped: no shutdown step runs.
+
+    std::fs::write(dir.join(hold), "").unwrap();
+    let mut bridge = start_bridge(&d.0, &dir, &p);
+    send_w1(&p, "assign", "5", "[claude] Assign: demo#5 Five");
+    until(
+        "the turn-end push waits at its stop point",
+        60,
+        &log,
+        || dir.join("at-push").exists(),
+    );
+    let branch = hgl_ai_tree::read_task(&tree).unwrap().branch.unwrap();
+    let made = g
+        .run(&tree.join("src"), ["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
+    assert_eq!(work().pending.as_deref(), Some(made.as_str()), "owed first");
+    let taken = (hold == "hold-after").then(|| made.clone());
+    assert_eq!(origin(&branch), taken);
+    // Killed, not stopped: no shutdown step runs, and the record still owes the push.
     bridge.0.kill().unwrap();
     bridge.0.wait().unwrap();
     drop(bridge);
+    std::fs::remove_file(dir.join(hold)).unwrap();
+    assert_eq!(work().pending.as_deref(), Some(made.as_str()));
+    // JetStream releases a crashed holder's delivery when its ack timer expires (300 s);
+    // released now, as the startup drain test does.
+    release_unacked(&hub, "w1");
 
-    std::fs::remove_file(dir.join("push-off")).unwrap();
     fake_codex(&dir, "");
     let bridge = start_bridge(&d.0, &dir, &p);
+    // The redelivered assignment runs again, then a later note of the task.
+    until("the redelivered assignment ran", 60, &log, || {
+        call_count(&dir) == 2 && log().contains("turn ended")
+    });
     send_w1(&p, "question", "5", "[claude] Question: demo#5 status?");
-    until("the owed commit is pushed", 60, &log, || {
-        origin().as_deref() == Some(made.as_str())
+    until("the next turn ran", 60, &log, || {
+        call_count(&dir) == 3 && log().matches("turn ended").count() >= 2
     });
-    until("the step is recorded", 30, &log, || {
-        work().pending.is_none()
-    });
-    assert_eq!(pushes(&dir), ["push-failed", "push"], "{}", log());
-    send_w1(&p, "question", "5", "[claude] Question: demo#5 again?");
-    until("the second turn ran", 60, &log, || call_count(&dir) == 3);
-    until("its turn end ran", 30, &log, || {
-        log().matches("turn ended").count() >= 2
-    });
-    assert_eq!(
-        pushes(&dir),
-        ["push-failed", "push"],
-        "no duplicate push\n{}",
-        log()
-    );
+    assert_eq!(pushes(&dir), expected, "{}", log());
+    assert_eq!(origin(&branch).as_deref(), Some(made.as_str()));
     let rec = work();
     assert_eq!((rec.pending, rec.held), (None, None));
-    assert_eq!(origin().as_deref(), Some(made.as_str()));
     stop_bridge(bridge, &log);
     drop(hub);
+}
+
+/// Fetch the seat's one unacknowledged delivery through a short ack timer and nak it.
+#[cfg(feature = "integration-tests")]
+fn release_unacked(hub: &Hub, seat: &str) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
+            .await
+            .unwrap();
+        let mut inbox = bus
+            .inbox_with(
+                &Seat::new(seat).unwrap(),
+                hgl_ai_bus::InboxOptions {
+                    ack_wait: Duration::from_secs(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let held = inbox.fetch(1, Duration::from_secs(15)).await.unwrap();
+        assert_eq!(held.len(), 1, "the killed turn's delivery");
+        held[0].nak(Duration::ZERO).await.unwrap();
+    });
+}
+
+#[cfg(feature = "integration-tests")]
+#[test]
+fn a_bridge_killed_before_its_push_pushes_once_after_restart() {
+    killed_in_the_push_finishes_once("hold-before", &["push-held", "push"]);
+}
+
+#[cfg(feature = "integration-tests")]
+#[test]
+fn a_bridge_killed_after_origin_took_its_push_never_pushes_again() {
+    killed_in_the_push_finishes_once("hold-after", &["push"]);
 }
 
 /// `hgl-ai work` in a turn's tree: a refused checkpoint names the line, a good one commits

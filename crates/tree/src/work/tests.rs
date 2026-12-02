@@ -1,5 +1,6 @@
 //! Commits and pushes against a local bare "remote" (no network). Pushes are counted by a
-//! `git` wrapper that logs each `push` it runs.
+//! `git` wrapper that logs each `push` it runs, and fails pushes while `<root>/push-off`
+//! exists and `ls-remote` while `<root>/remote-off` does.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
@@ -13,6 +14,7 @@ struct Env {
     git: crate::Git,
     seed: PathBuf,
     pushes: PathBuf,
+    root: PathBuf,
     trees: Trees,
     dir: PathBuf,
     file: TaskFile,
@@ -52,8 +54,18 @@ fn env() -> Env {
     std::fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = push ] && echo push >> '{}' && break; done\nexec git \"$@\"\n",
-            pushes.display()
+            r#"#!/bin/sh
+for a in "$@"; do
+  case "$a" in
+    push) [ -f '{r}/push-off' ] && {{ echo 'fatal: unable to access origin' >&2; exit 128; }}
+          echo push >> '{p}'; break;;
+    ls-remote) [ -f '{r}/remote-off' ] && {{ echo 'fatal: unable to access origin' >&2; exit 128; }}; break;;
+  esac
+done
+exec git "$@"
+"#,
+            p = pushes.display(),
+            r = root.display()
         ),
     )
     .unwrap();
@@ -94,6 +106,7 @@ fn env() -> Env {
         git,
         seed,
         pushes,
+        root,
         trees,
         dir: made.dir,
         file: made.file,
@@ -535,4 +548,216 @@ fn added_lines_are_numbered_in_the_new_file() {
         got,
         ["a.txt:1:new", "a.txt:2:++x", "a.txt:7:seven", "b:1:b1"]
     );
+}
+
+impl Env {
+    fn flag(&self, name: &str, on: bool) {
+        let p = self.root.join(name);
+        if on {
+            std::fs::write(p, "").unwrap();
+        } else {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+    fn git_dir(&self) -> PathBuf {
+        self.trees
+            .git
+            .checkout_git_dir(&self.src())
+            .unwrap()
+            .unwrap()
+    }
+}
+
+/// Review 14993 P1: an owed commit is never replaced by one that lacks it.
+#[test]
+fn an_owed_commit_is_never_replaced_by_one_lacking_it() {
+    let e = env();
+    e.flag("push-off", true);
+    e.write("a.txt", "one\n");
+    let owed = match e.turn_end().unwrap_err() {
+        Refused::Push { local, remote, .. } => {
+            assert_eq!(remote, None);
+            local
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(e.record().pending.as_deref(), Some(owed.as_str()));
+    e.git
+        .run(&e.src(), ["reset", "--quiet", "--hard", &e.file.start])
+        .unwrap();
+    e.write("b.txt", "two\n");
+    match e.checkpoint("Replacement").unwrap_err() {
+        Refused::Blocked(why) => {
+            assert!(
+                why.contains(&owed) && why.contains("owed to origin"),
+                "{why}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.head(), e.file.start, "nothing committed");
+    assert_eq!(e.status(), "?? b.txt\n", "nothing staged");
+    assert_eq!(e.record().pending.as_deref(), Some(owed.as_str()));
+    // Brought back: the next commit holds the debt, and its push pays it.
+    e.git
+        .run(&e.src(), ["merge", "--quiet", "--ff-only", &owed])
+        .unwrap();
+    e.flag("push-off", false);
+    let done = e.checkpoint("B").unwrap();
+    assert!(done.pushed);
+    assert_eq!(e.rev(&e.src(), "HEAD^"), owed);
+    assert_eq!(e.record().pending, None);
+    assert_eq!(e.pushes(), 1);
+}
+
+/// Review 14993 P1: the debt is written before origin is read.
+#[test]
+fn an_unreachable_origin_leaves_the_new_commit_owed() {
+    let e = env();
+    e.flag("remote-off", true);
+    e.write("a.txt", "one\n");
+    assert!(e.trees.work_turn_end(&e.dir, &e.file, &rules()).is_err());
+    let made = e.head();
+    assert_ne!(made, e.file.start);
+    let rec = e.record();
+    assert_eq!(rec.pending.as_deref(), Some(made.as_str()));
+    assert!(rec.held.unwrap().starts_with("commit or push failed"));
+    e.flag("remote-off", false);
+    let done = e.turn_end().unwrap();
+    assert_eq!(
+        (done.commit, done.head.as_str(), done.pushed),
+        (None, made.as_str(), true)
+    );
+    assert_eq!(e.record().pending, None);
+    assert_eq!(e.pushes(), 1);
+}
+
+/// Review 14993 P1: a rewind past a pushed commit is blocked before anything is staged.
+#[test]
+fn a_rewind_past_a_pushed_commit_is_blocked_before_staging() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    let pushed = e.turn_end().unwrap().head;
+    e.git
+        .run(&e.src(), ["reset", "--quiet", "--hard", "HEAD^"])
+        .unwrap();
+    for dirty in [false, true] {
+        if dirty {
+            e.write("b.txt", "two\n");
+        }
+        match e.checkpoint("Again").unwrap_err() {
+            Refused::Blocked(why) => {
+                assert!(why.contains(&pushed) && why.contains("on origin"), "{why}")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(e.head(), e.file.start);
+        assert!(e.record().held.is_some(), "the refusal stays held");
+    }
+    assert_eq!(e.status(), "?? b.txt\n", "nothing staged");
+    assert_eq!(e.pushes(), 1);
+}
+
+/// Review 14993 P2: the tree's own index is not changed by a refusal, and a copy left by a
+/// step stopped after staging is not the index.
+#[test]
+fn the_trees_own_index_is_untouched_by_a_refusal_or_a_stopped_step() {
+    let e = env();
+    let index = e.git_dir().join("index");
+    let copy = e.git_dir().join("hgl-ai-work.index");
+    std::fs::write(&copy, "left by a killed step").unwrap();
+    e.write("ok.txt", "fine\n");
+    e.write("x.orig", "left over\n");
+    let before = std::fs::read(&index).unwrap();
+    let status = e.status();
+    assert!(matches!(
+        e.checkpoint("Add").unwrap_err(),
+        Refused::Hygiene(_)
+    ));
+    assert_eq!(std::fs::read(&index).unwrap(), before);
+    assert_eq!(e.status(), status);
+    assert!(!copy.exists());
+    std::fs::remove_file(e.src().join("x.orig")).unwrap();
+    let done = e.checkpoint("Add").unwrap();
+    assert_eq!(done.commit.as_deref(), Some(e.head().as_str()));
+    assert_eq!(e.status(), "", "the index matches the commit");
+}
+
+/// Review 14993 P2: markers of a path's own `conflict-marker-size`.
+#[test]
+fn conflict_markers_of_a_configured_size_are_refused() {
+    let e = env();
+    let src = e.src();
+    e.write(".gitattributes", "c.txt conflict-marker-size=10\n");
+    e.write("c.txt", "base\n");
+    e.checkpoint("Base").unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", "-b", "side"])
+        .unwrap();
+    e.write("c.txt", "side\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "side"])
+        .unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    e.write("c.txt", "ours\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "ours"])
+        .unwrap();
+    assert!(!e.git.output(&src, ["merge", "side"]).unwrap().ok);
+    let text = std::fs::read_to_string(src.join("c.txt")).unwrap();
+    assert!(text.starts_with("<<<<<<<<<< "), "{text}");
+    e.git.run(&src, ["add", "c.txt"]).unwrap();
+    let pushed = e.pushes();
+    match e.turn_end().unwrap_err() {
+        Refused::Conflict(n) => {
+            assert_eq!(n.items, vec!["c.txt:1".to_string(), "c.txt:5".to_string()])
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.pushes(), pushed);
+    assert!(is_marker("<<< x", 3) && is_marker(">>>>>>>", 7) && is_marker("||||||| base", 7));
+    assert!(!is_marker("<<<<<<<< x", 7) && !is_marker("<<<<<<<x", 7) && !is_marker("<<", 3));
+}
+
+/// Review 14993 P2: no hook runs in a step, the fetch of origin's head included.
+#[test]
+fn no_hook_runs_in_a_step() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    let clone = e.root.join("work/clones/demo");
+    let hooks = e.root.join("hooks");
+    let ran = e.root.join("hook-ran");
+    std::fs::create_dir_all(&hooks).unwrap();
+    for hook in [
+        "reference-transaction",
+        "post-commit",
+        "pre-push",
+        "pre-commit",
+    ] {
+        let p = hooks.join(hook);
+        let body = format!("#!/bin/sh\necho {hook} >> \"{}\"\n", ran.display());
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let hooks_path = hooks.display().to_string();
+    e.git
+        .run(&clone, ["config", "core.hooksPath", &hooks_path])
+        .unwrap();
+    e.write("a.txt", "one\n");
+    e.turn_end().unwrap();
+    e.write("b.txt", "two\n");
+    e.checkpoint("B").unwrap();
+    e.trees.work_status(&e.dir, &e.file).unwrap();
+    assert!(
+        !ran.exists(),
+        "{}",
+        std::fs::read_to_string(&ran).unwrap_or_default()
+    );
+    // The hooks do run for git without the step's settings.
+    e.git
+        .run(&clone, ["update-ref", "refs/x", "refs/remotes/origin/main"])
+        .unwrap();
+    assert!(ran.exists());
 }

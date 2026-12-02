@@ -51,10 +51,15 @@ pub struct WorkRecord {
     /// The running or last turn's seat and model, written by the bridge at turn start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<Stamp>,
-    /// The commit origin's branch was last seen at, after a push or a check.
+    /// The branch on origin `pushed` and `pending` are of; another one clears them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The commit origin's branch was last seen at, after a push or a check. HEAD must
+    /// keep holding it: the bridge never rewrites what it pushed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pushed: Option<String>,
-    /// A commit whose push is owed: written before the push, cleared once origin has it.
+    /// A commit whose push is owed: written after the commit and before any remote I/O,
+    /// replaced only by a commit holding it, cleared only once origin holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<String>,
     /// Why the last step left the tree as it was or kept its commit local; the next prompt
@@ -474,6 +479,26 @@ impl Trees {
         if !unmerged.is_empty() {
             return Ok(Err(Refused::Conflict(unmerged)));
         }
+        let head = self.rev(&src, "HEAD")?;
+        if rec.branch.as_deref() != Some(branch) {
+            // A tree moved to another branch (an adopted pull request): a new history.
+            rec.branch = Some(branch.to_string());
+            rec.pushed = None;
+            rec.pending = None;
+        }
+        // Before anything is staged: HEAD still holds what was pushed and what is owed.
+        for (what, at) in [
+            ("owed to origin", rec.pending.clone()),
+            ("on origin", rec.pushed.clone()),
+        ] {
+            if let Some(at) = at
+                && !self.holds(&src, &head, &at)?
+            {
+                return Ok(Err(Refused::Blocked(format!(
+                    "history rewritten: HEAD {head} lacks {at}, the commit {what}; bring it back (git merge {at})"
+                ))));
+            }
+        }
         let msg = match message(
             text.map_or_else(|| wip_message(file, &stamp.seat), str::to_string)
                 .as_str(),
@@ -483,7 +508,7 @@ impl Trees {
             Ok(m) => m,
             Err(r) => return Ok(Err(r)),
         };
-        let before = self.rev(&src, "HEAD")?;
+        let before = head;
         let commit = match self.commit_all(&src, &git_dir, merging, &msg, rules)? {
             Ok(c) => c,
             Err(r) => return Ok(Err(r)),
@@ -498,9 +523,12 @@ impl Trees {
                 )));
             }
         }
-        if until != Until::Push {
+        // Owed before any remote I/O (PC-10). HEAD holds the debt it replaces (checked above).
+        if rec.pushed.as_deref() != Some(head.as_str()) {
             rec.pending = Some(head.clone());
             write_work(dir, rec)?;
+        }
+        if until != Until::Push {
             return Ok(Ok(Done {
                 commit,
                 head,
@@ -535,8 +563,9 @@ impl Trees {
         })
     }
 
-    /// Stage every change, check it, commit. `Ok(None)`: nothing to commit. A refusal puts
-    /// the index back as it was.
+    /// Stage every change in a copy of the index, check it, commit from that copy, then
+    /// make it the index. `Ok(None)`: nothing to commit. The tree's own index is never
+    /// changed by a refusal or by a step stopped before its commit.
     fn commit_all(
         &self,
         src: &Path,
@@ -546,69 +575,88 @@ impl Trees {
         rules: &Rules,
     ) -> Result<std::result::Result<Option<String>, Refused>> {
         let index = git_dir.join("index");
-        let backup = git_dir.join("hgl-ai-work.index");
-        let _ = std::fs::remove_file(&backup);
-        let had_index = index.is_file();
-        if had_index {
-            std::fs::copy(&index, &backup).map_err(|e| TreeError::io(&backup, e))?;
+        let staged = git_dir.join("hgl-ai-work.index");
+        // A copy left by a stopped step is ours alone: replaced.
+        let _ = std::fs::remove_file(&staged);
+        if index.is_file() {
+            std::fs::copy(&index, &staged).map_err(|e| TreeError::io(&staged, e))?;
         }
-        let restore = || {
-            if had_index {
-                let _ = std::fs::rename(&backup, &index);
-            }
-        };
-        let checked = (|| -> Result<std::result::Result<bool, Refused>> {
-            self.git.run(src, args(&["add", "--all"]))?;
+        let env = [("GIT_INDEX_FILE", staged.as_os_str())];
+        let out = (|| -> Result<std::result::Result<Option<String>, Refused>> {
+            self.git.run_env(src, args(&["add", "--all"]), &env)?;
             let changed = !self
                 .git
-                .check(src, ["diff", "--cached", "--quiet", "HEAD", "--"])?;
+                .output_env(src, ["diff", "--cached", "--quiet", "HEAD", "--"], &env)?
+                .ok;
             if !changed && !merging {
-                return Ok(Ok(false));
-            }
-            if let Err(r) = self.check_staged(src, merging, rules)? {
-                return Ok(Err(r));
-            }
-            Ok(Ok(true))
-        })();
-        match checked {
-            Ok(Ok(true)) => {}
-            Ok(Ok(false)) => {
-                let _ = std::fs::remove_file(&backup);
                 return Ok(Ok(None));
             }
-            Ok(Err(r)) => {
-                restore();
+            if let Err(r) = self.check_staged(src, merging, rules, &env)? {
                 return Ok(Err(r));
             }
-            Err(e) => {
-                restore();
-                return Err(e);
+            let msg_file = git_dir.join("HGL_AI_WORK_MSG");
+            let _ = std::fs::remove_file(&msg_file);
+            write_new(&msg_file, msg.as_bytes())?;
+            let mut a = args(&[
+                "commit",
+                "--quiet",
+                "--no-verify",
+                "--cleanup=verbatim",
+                "-F",
+            ]);
+            a.push(msg_file.display().to_string());
+            let made = self.git.output_env(src, &a, &env);
+            let _ = std::fs::remove_file(&msg_file);
+            let made = made?;
+            if !made.ok {
+                return Err(TreeError::Git {
+                    args: "commit".into(),
+                    code: made.code,
+                    stderr: single_line(made.stderr.trim(), 512),
+                });
+            }
+            // The index now matches the commit; a step stopped before this leaves the old
+            // one, which the next step's `add --all` brings up to the worktree again.
+            std::fs::rename(&staged, &index).map_err(|e| TreeError::io(&index, e))?;
+            Ok(Ok(Some(self.rev(src, "HEAD")?)))
+        })();
+        let _ = std::fs::remove_file(&staged);
+        out
+    }
+
+    /// Whether `head` holds `commit` (is it or descends from it).
+    fn holds(&self, src: &Path, head: &str, commit: &str) -> Result<bool> {
+        Ok(head == commit
+            || self
+                .git
+                .check(src, ["merge-base", "--is-ancestor", commit, head])?)
+    }
+
+    /// Each path's `conflict-marker-size` attribute (default 7).
+    fn marker_sizes(
+        &self,
+        src: &Path,
+        paths: &[String],
+        env: &[(&str, &OsStr)],
+    ) -> Result<std::collections::HashMap<String, usize>> {
+        let mut sizes = std::collections::HashMap::new();
+        for chunk in paths.chunks(200) {
+            let mut a = args(&["check-attr", "-z", "--cached", "conflict-marker-size", "--"]);
+            a.extend(chunk.iter().cloned());
+            let out = self.git.run_bytes_env(src, &a, env)?;
+            let fields: Vec<&[u8]> = out.split(|&b| b == 0).collect();
+            for f in fields.chunks(3) {
+                if let [path, _, value] = f {
+                    let n = std::str::from_utf8(value)
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .filter(|n| *n > 0)
+                        .unwrap_or(7);
+                    sizes.insert(String::from_utf8_lossy(path).into_owned(), n);
+                }
             }
         }
-        let msg_file = git_dir.join("HGL_AI_WORK_MSG");
-        let _ = std::fs::remove_file(&msg_file);
-        write_new(&msg_file, msg.as_bytes())?;
-        let mut a = args(&[
-            "commit",
-            "--quiet",
-            "--no-verify",
-            "--cleanup=verbatim",
-            "-F",
-        ]);
-        a.push(msg_file.display().to_string());
-        let made = self.git.output(src, &a);
-        let _ = std::fs::remove_file(&msg_file);
-        let made = made?;
-        if !made.ok {
-            restore();
-            return Err(TreeError::Git {
-                args: "commit".into(),
-                code: made.code,
-                stderr: single_line(made.stderr.trim(), 512),
-            });
-        }
-        let _ = std::fs::remove_file(&backup);
-        Ok(Ok(Some(self.rev(src, "HEAD")?)))
+        Ok(sizes)
     }
 
     /// The staged change against HEAD: hygiene files and lines, sizes, conflict markers.
@@ -617,6 +665,7 @@ impl Trees {
         src: &Path,
         merging: bool,
         rules: &Rules,
+        env: &[(&str, &OsStr)],
     ) -> Result<std::result::Result<(), Refused>> {
         let names = self.git.run_bytes_env(
             src,
@@ -630,7 +679,7 @@ impl Trees {
                 "HEAD",
                 "--",
             ]),
-            &[],
+            env,
         )?;
         let (mut hygiene, mut size) = (Named::default(), Named::default());
         for p in crate::nul_paths(&names).filter(|p| !p.is_empty()) {
@@ -648,7 +697,7 @@ impl Trees {
                 size.push(&format!("{name} ({} bytes)", m.len()));
             }
         }
-        let diff = self.git.run(
+        let diff = self.git.run_env(
             src,
             args(&[
                 "diff",
@@ -661,18 +710,23 @@ impl Trees {
                 "HEAD",
                 "--",
             ]),
+            env,
         )?;
+        let added = added_lines(&diff);
+        // In a merge, conflict markers of each path's own size (`conflict-marker-size`).
+        let sizes = if merging {
+            let mut paths: Vec<String> = added.iter().map(|(p, _, _)| p.clone()).collect();
+            paths.dedup();
+            self.marker_sizes(src, &paths, env)?
+        } else {
+            Default::default()
+        };
         let mut markers = Named::default();
-        for (path, line, text) in added_lines(&diff) {
+        for (path, line, text) in &added {
             if rules.lines.iter().any(|r| r.is_match(text)) {
                 hygiene.push(&format!("{path}:{line}"));
             }
-            if merging
-                && (text.starts_with("<<<<<<< ")
-                    || text.starts_with(">>>>>>> ")
-                    || text == "<<<<<<<"
-                    || text == ">>>>>>>")
-            {
+            if merging && is_marker(text, sizes.get(path).copied().unwrap_or(7)) {
                 markers.push(&format!("{path}:{line}"));
             }
         }
@@ -695,7 +749,7 @@ impl Trees {
         let heads = format!("refs/heads/{branch}");
         let listed = self
             .git
-            .run_bytes_env(&clone, ["ls-remote", "origin", &heads], &[])?;
+            .run_bytes_env(&clone, args(&["ls-remote", "origin", &heads]), &[])?;
         let found = listed
             .split(|&b| b == b'\n')
             .filter_map(|line| {
@@ -709,15 +763,9 @@ impl Trees {
         };
         hgl_ai_proto::check_head(&sha)
             .map_err(|_| TreeError::Invalid("origin listed an invalid head".into()))?;
-        self.git.run(
-            &clone,
-            [
-                "fetch",
-                "--quiet",
-                "origin",
-                &format!("+{heads}:refs/remotes/origin/{branch}"),
-            ],
-        )?;
+        let tracking = format!("+{heads}:refs/remotes/origin/{branch}");
+        self.git
+            .run(&clone, args(&["fetch", "--quiet", "origin", &tracking]))?;
         Ok(Some(sha))
     }
 
@@ -735,7 +783,7 @@ impl Trees {
             |a: &str, b: &str| self.git.check(src, ["merge-base", "--is-ancestor", a, b]);
         let remote = self.origin_head(file, branch)?;
         if let Some(r) = &remote {
-            if r == head || is_ancestor(head, r)? {
+            if self.holds(src, r, head)? {
                 // Origin has it: pushed by an earlier step or by the agent itself.
                 rec.pushed = Some(r.clone());
                 rec.pending = None;
@@ -758,9 +806,12 @@ impl Trees {
                 }));
             }
         }
-        // Owed before it is made: a step stopped from here finds the record (PC-10).
-        rec.pending = Some(head.to_string());
-        write_work(dir, rec)?;
+        // Owed: written before the remote was read, unless origin was thought to hold HEAD
+        // (it lost it since). HEAD holds any earlier debt (checked before staging).
+        if rec.pending.as_deref() != Some(head) {
+            rec.pending = Some(head.to_string());
+            write_work(dir, rec)?;
+        }
         let mut a = args(&["push", "--porcelain", "--no-verify", "origin"]);
         a.push(format!("{head}:refs/heads/{branch}"));
         let out = self.git.output(src, &a)?;
@@ -837,6 +888,14 @@ impl Trees {
             record: read_work(dir)?,
         })
     }
+}
+
+/// A conflict marker of `size`: that many `<`, `>` or `|`, then a space or the line end.
+fn is_marker(text: &str, size: usize) -> bool {
+    b"<>|".iter().any(|&c| {
+        let b = text.as_bytes();
+        b.len() >= size && b[..size].iter().all(|&x| x == c) && (b.len() == size || b[size] == b' ')
+    })
 }
 
 /// `git` arguments with the write-safety settings first.

@@ -473,22 +473,30 @@ standing Ready while it is retained.
   4. Every step takes `work.lock`, then reads the head. A commit carries the trailers
      `Hgl-Ai-Seat`, `Hgl-Ai-Model` and `Hgl-Ai-Task`; lines of the agent's message that
      look like them are dropped. It uses the host's git identity (the fleet bot) and runs
-     no hook.
-  5. Refused, with the files or lines named (bounded, escaped), and with the index put
-     back: an empty message; unmerged paths; conflict markers in a merge's resolution; a
+     no hook: every git command of a step, the fetch of origin's head included, sets
+     `core.hooksPath=/dev/null` and `core.fsmonitor=false`.
+  5. Before anything is staged, HEAD must hold the commit `work.json` records as on
+     origin (`pushed`) and the one owed to it (`pending`); else the step is blocked as
+     rewritten history, naming the commit. Changes are staged and checked in a copy of the
+     index; the commit is made from the copy, which then replaces the index. A refusal, or
+     a step stopped before its commit, leaves the tree's index as it was. Refused, with
+     the files or lines named (bounded, escaped): an empty message; unmerged paths;
+     conflict markers, of each path's `conflict-marker-size`, in a merge's resolution; a
      file or added line `[github] hygiene_files`/`hygiene_lines` matches; a file over
      `[bridge] max_file_bytes` (default 5 MB). HEAD detached or on another branch, or a
      rebase, cherry-pick, revert or bisect in progress, is blocked. At turn end the tree
      stays as it is, and `work.json` `held` records why for the next prompt.
   6. A commit the agent made on the tree's branch is adopted and pushed. A push is
      `git push origin <head>:refs/heads/<branch>`, never forced, made only when origin's
-     branch lacks HEAD. It is written as owed (`pending`) before it is made and cleared once
-     origin has it. A step stopped between the two finds origin holding the commit and
+     branch lacks HEAD. HEAD is written as owed (`pending`) after the commit and before
+     origin is read, replacing only a debt it holds, and cleared once origin holds it. A
+     step stopped between the two finds origin holding the commit and
      pushes nothing again; one stopped before the push pushes once. A branch pushed by the
      turn itself is not pushed again.
   7. Origin's branch with commits HEAD lacks refuses the push: the commit stays local and
-     `held` names both commits. HEAD lacking a commit it pushed (rewritten history) is
-     blocked. Each step's outcome replaces `held`.
+     `held` names both commits; the commit stays owed. Each step's outcome replaces
+     `held`. `pushed` and `pending` belong to one branch (`work.json` `branch`); a tree on
+     another branch starts them anew.
 
 ## 6. Seats and failover
 
