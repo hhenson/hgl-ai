@@ -279,6 +279,7 @@ mod tests {
             class_seq,
             seq: handoff_seq,
             handoff_seq,
+            assign_done_seq: None,
         };
         let w1 = rec("w1", Some(Simple), Some(3), Some(3));
         let w2 = rec("w2", Some(Complex), Some(7), Some(7));
