@@ -1038,7 +1038,10 @@ A sendback reserves its slot before posting a marked PR comment. A retry
 recognizes the allowed author's marker and the retained note's message ID.
 If replanning a current parked Ready produces neither a review nor a more
 specific handoff, the coordinator escalates it with `no automatic review route`
-instead of leaving it waiting without a disposition.
+instead of leaving it waiting without a disposition. A `ready` from a seat that
+holds a review request on the PR, and is not its implementor, is review-done:
+dropped with no escalation or re-route (hgl-ai#695). Reviewers still send
+receipts.
 
 A pre-check sendback carries `sendback_class: "precheck"`. It goes to the current
 author and carries no task difficulty. Review sendbacks omit this field and
