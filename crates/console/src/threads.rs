@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 use crate::{
     App, Session,
     api::{ApiError, CsrfForm, error, poster, session},
+    decisions::{self as log, Filter, Source},
+    runbook as rb,
 };
 
 type AppState = State<Arc<App>>;
@@ -102,7 +104,7 @@ pub struct Search {
     kind: String,
 }
 
-fn search_date(d: &str) -> Option<NaiveDate> {
+pub(crate) fn search_date(d: &str) -> Option<NaiveDate> {
     let d = d.trim();
     let b = d.as_bytes();
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
@@ -111,7 +113,7 @@ fn search_date(d: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()
 }
 
-fn in_dates(
+pub(crate) fn in_dates(
     stamp: &str,
     since: Option<NaiveDate>,
     until: Option<NaiveDate>,
@@ -214,13 +216,150 @@ pub async fn thread(State(app): AppState, h: HeaderMap, Path(id): Path<String>) 
     Ok(Json(detail(&t, slack)))
 }
 
-pub async fn decisions(State(app): AppState, h: HeaderMap) -> ApiResult {
-    let lines = owner::decisions_tail(reader(&app, &h)?, 25)
+/// The controller log's query: every field is text so a malformed value never echoes
+/// the request in an extractor diagnostic.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct DecisionSearch {
+    source: String,
+    since: String,
+    until: String,
+    issue: String,
+    q: String,
+    page: String,
+    limit: String,
+}
+
+/// `GET /api/decisions`: the log newest first, parsed and filtered (hgl-ai#728).
+pub async fn decisions(
+    State(app): AppState,
+    h: HeaderMap,
+    Query(f): Query<DecisionSearch>,
+) -> ApiResult {
+    let bus = reader(&app, &h)?;
+    let source = match f.source.trim() {
+        "" => None,
+        s => Some(Source::parse(s).ok_or_else(|| {
+            error(
+                StatusCode::BAD_REQUEST,
+                "source is owner, controller or other",
+            )
+        })?),
+    };
+    let filter = Filter {
+        source,
+        since: search_date(&f.since),
+        until: search_date(&f.until),
+        issue: f.issue.trim().to_string(),
+        q: f.q.trim().to_string(),
+    };
+    let lines = owner::decisions_tail(bus, owner::DECISIONS_KEEP)
         .await
         .map_err(|_| unavailable())?;
-    Ok(Json(json!(
-        lines.iter().map(|line| redact(line)).collect::<Vec<_>>()
-    )))
+    let controller = app.controller.to_string();
+    let entries: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .map(|(ordinal, line)| {
+            let mut e = log::parse_line(line, &controller);
+            e.ordinal = ordinal;
+            e
+        })
+        .rev()
+        .filter(|e| filter.keep(e, app.cfg.owner.timezone))
+        .collect();
+    let total = entries.len();
+    let limit = f.limit.trim().parse::<usize>().unwrap_or(50).clamp(1, 200);
+    let page = f.page.trim().parse::<usize>().unwrap_or(0);
+    let rows: Vec<_> = entries
+        .into_iter()
+        .skip(page.saturating_mul(limit))
+        .take(limit)
+        .collect();
+    Ok(Json(json!({
+        "total": total,
+        "page": page,
+        "pages": total.div_ceil(limit),
+        "limit": limit,
+        "entries": rows,
+    })))
+}
+
+/// `GET /api/runbook`: the current runbook and its revision history's metadata.
+pub async fn runbook(State(app): AppState, h: HeaderMap) -> ApiResult {
+    let bus = reader(&app, &h)?;
+    let mut current = None;
+    let mut problem = None;
+    match bus.state_get(rb::KEY).await {
+        Ok(Some(e)) => match rb::parse(rb::KEY, &e.value) {
+            Ok(d) => current = Some(d),
+            Err(msg) => problem = Some(crate::text::clean(&msg, 512)),
+        },
+        Ok(None) => {}
+        Err(_) => return Err(unavailable()),
+    }
+    let mut history = Vec::new();
+    match bus.state_keys(&format!("{}.", rb::KEY)).await {
+        Ok(keys) => {
+            for key in keys {
+                let Some(revision) = rb::key_revision(&key) else {
+                    continue;
+                };
+                let Ok(Some(e)) = bus.state_get(&key).await else {
+                    continue;
+                };
+                let Ok(doc) = rb::parse(&key, &e.value) else {
+                    continue;
+                };
+                if doc.revision == revision {
+                    history.push(doc.meta());
+                }
+            }
+            history.sort_by_key(|a| std::cmp::Reverse(a.revision));
+            history.truncate(rb::MAX_HISTORY);
+        }
+        Err(_) => return Err(unavailable()),
+    }
+    Ok(Json(
+        json!({ "current": current, "history": history, "error": problem }),
+    ))
+}
+
+/// `GET /api/runbook/{revision}`: one stored revision, with its text, for the diff.
+pub async fn runbook_revision(
+    State(app): AppState,
+    h: HeaderMap,
+    Path(revision): Path<String>,
+) -> ApiResult {
+    let bus = reader(&app, &h)?;
+    let parsed = revision
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| revision.parse::<u64>().ok())
+        .flatten()
+        .filter(|&n| n > 0 && !revision.starts_with('0'));
+    let missing = || {
+        error(
+            StatusCode::NOT_FOUND,
+            "No runbook revision has that number.",
+        )
+    };
+    let Some(n) = parsed else {
+        return Err(missing());
+    };
+    let key = rb::revision_key(n);
+    match bus.state_get(&key).await {
+        Ok(Some(e)) => match rb::parse(&key, &e.value) {
+            Ok(doc) if doc.revision == n => Ok(Json(json!(doc))),
+            Ok(_) => Err(missing()),
+            Err(_) => Err(error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "That runbook revision cannot be read.",
+            )),
+        },
+        Ok(None) => Err(missing()),
+        Err(_) => Err(unavailable()),
+    }
 }
 
 #[derive(Deserialize)]
