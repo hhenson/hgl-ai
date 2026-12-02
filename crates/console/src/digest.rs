@@ -133,10 +133,10 @@ pub(crate) async fn round(
                 else {
                     return;
                 };
-                let watchdog =
-                    inbox_watch.is_some() && status.sender.as_str() == app.cfg.github.coord_seat;
+                let from_coord = status.sender.as_str() == app.cfg.github.coord_seat;
+                let watchdog = inbox_watch.is_some() && from_coord;
                 if status.v == EVENT_VERSION
-                    && (status.sender == app.controller || watchdog)
+                    && (status.sender == app.controller || from_coord)
                     && parse_stamp(&status.at).is_some()
                     && !status.body.trim().is_empty()
                 {
