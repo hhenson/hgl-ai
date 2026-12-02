@@ -237,6 +237,7 @@ async fn report_checks_tree_after_taking_registry_file_lock() {
         .unwrap();
     let deps = Deps {
         closed: Arc::new(|_: &str, _: u64, _: bool| None),
+        pr: Arc::new(hgl_ai_tree::stale::Unknown),
         title: h.title.clone(),
         disk: h.disk.clone(),
     };
@@ -351,10 +352,7 @@ async fn a_failed_removal_is_tried_again_until_it_works() {
     // No salvage directory can be made: the patch cannot be written, so nothing is removed.
     let salvage = h.work().join("salvage");
     std::fs::write(&salvage, "not a directory").unwrap();
-    let l = h.bus.push(
-        "w1",
-        note(Kind::Landed, "w1", 61, "[claude] Landed: demo#61"),
-    );
+    let l = h.bus.push("w1", landed_for(&h, "w1", 61, false));
     eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
     assert_eq!(h.bus.ended("w1", "demo", 61), Some(l), "the end stands");
     let told = h.bus.sent_containing("Cleanup: demo#61");

@@ -15,8 +15,8 @@ pub mod routing;
 pub mod screen;
 pub mod usage;
 pub use usage::{
-    KV_USAGE, QuotaRefusal, STREAM_USAGE, USAGE_PREFIX, UsageBucket, UsageLabel, UsageRecord,
-    account_fingerprint, check_account, check_label, usage_key, usage_label_key,
+    KV_USAGE, ProviderTurnUsage, QuotaRefusal, STREAM_USAGE, USAGE_PREFIX, UsageBucket, UsageLabel,
+    UsageRecord, account_fingerprint, check_account, check_label, usage_key, usage_label_key,
 };
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -60,7 +60,9 @@ macro_rules! string_enum {
 mod kinds;
 mod names;
 mod note;
+mod power;
 mod records;
+pub use power::{NodePolicy, Power};
 mod seat;
 
 pub use kinds::*;

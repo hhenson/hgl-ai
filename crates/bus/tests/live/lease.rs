@@ -328,3 +328,56 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     a_release_after_a_refresh_whose_answer_came_late_deletes_the_lease,
     a_lease_with_the_same_holder_and_second_is_not_ours,
 } }
+
+#[tokio::test]
+async fn an_account_seat_confirms_its_reserved_generation_after_a_jetstream_restart() {
+    use hgl_ai_bus::power::{PowerEvent, Presence, ServiceRecord};
+    let Some(mut h) = Hub::start(Layout::Accounts) else {
+        return;
+    };
+    let b = h.ready().await;
+    let lease = b.lock_acquire("seat.w1", "first").await.unwrap();
+    let rec: HostRecord = serde_json::from_value(serde_json::json!({"host":"worker",
+        "can_sleep":true,"seats":[{"seat":"w1","role":"implementor","runtime":"codex","family":"gpt","model":"worker"}],
+        "memcap_gb":1,"work_root_free_gb":1,"updated_at":"now"})).unwrap();
+    let p = Presence {
+        member: ServiceRecord::Bridge(rec),
+        claims: vec![lease.claim()],
+        grace_secs: 2700,
+        power: Default::default(),
+        released: false,
+        jobs: vec![],
+        recovery: None,
+    };
+    b.power_event("restart", p.clone(), PowerEvent::Heartbeat)
+        .await
+        .unwrap();
+    let sleep = b
+        .power_event("restart", p.clone(), PowerEvent::Sleep)
+        .await
+        .unwrap();
+    // Remove the underlying message as MaxAge would, without a delete marker.
+    let stream = h.raw().await.get_stream("KV_HGL_LOCKS").await.unwrap();
+    stream
+        .purge()
+        .filter("$KV.HGL_LOCKS.seat.w1")
+        .await
+        .unwrap();
+    drop(b);
+    h.restart();
+    let worker = h.ready().await;
+    assert_eq!(worker.hosts().await.unwrap()[0].power, sleep);
+    assert!(worker.lock_get("seat.w1").await.unwrap().is_none());
+    assert!(matches!(
+        worker.lock_acquire("seat.w1", "second").await,
+        Err(BusError::Held { .. })
+    ));
+    worker
+        .power_event("restart", p, PowerEvent::Wake)
+        .await
+        .unwrap();
+    assert_eq!(
+        worker.lock_get("seat.w1").await.unwrap().as_ref(),
+        Some(lease.record())
+    );
+}

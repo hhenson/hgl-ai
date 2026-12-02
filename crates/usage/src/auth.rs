@@ -1,5 +1,7 @@
 //! Read-only credential preflight for unattended CLI probes. Never start a CLI
 //! or request access to a keyring to discover whether a login exists.
+pub use crate::kimi::kimi_file_login;
+
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::Read as _;
@@ -34,6 +36,12 @@ impl ProbeCredentials {
         let mut file_only = self.clone();
         file_only.claude_env = false;
         file_only
+    }
+
+    pub fn claude_login(&self, dir: &Path) -> Self {
+        let mut login = self.screen();
+        login.claude = Some(dir.to_path_buf());
+        login
     }
 
     /// Judge availability using the same saved CLI logins as the precheck worker.

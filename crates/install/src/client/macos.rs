@@ -178,13 +178,7 @@ impl<'a> Account<'a> {
     }
 }
 
-pub fn install(
-    sys: &dyn System,
-    o: &ClientOpts,
-    user: Option<&str>,
-    builder_token: Option<&str>,
-    print_only: bool,
-) -> Result<()> {
+pub(super) fn validate_options(o: &ClientOpts) -> Result<()> {
     // The script and its confirmation must never contain inline credentials.
     if !o.hub.split_once("://").is_some_and(|(scheme, address)| {
         matches!(scheme, "nats" | "tls" | "ws" | "wss")
@@ -199,6 +193,17 @@ pub fn install(
     hgl_ai_config::Config::new(&o.host)
         .validate()
         .map_err(|_| other("invalid host label"))?;
+    Ok(())
+}
+
+pub fn install(
+    sys: &dyn System,
+    o: &ClientOpts,
+    user: Option<&str>,
+    builder_token: Option<&str>,
+    print_only: bool,
+) -> Result<()> {
+    validate_options(o)?;
     let owner = crate::doctor::user_name(sys)
         .filter(|s| account_name(s) && s != "root")
         .ok_or_else(|| other("run macOS client install as the owner, from their login"))?;

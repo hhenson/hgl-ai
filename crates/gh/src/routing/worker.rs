@@ -28,6 +28,7 @@ pub struct Candidate {
 #[serde(rename_all = "snake_case")]
 pub enum Exclusion {
     ConfiguredExclusion,
+    Sleeping,
     NoLiveRecord,
     DuplicateLiveRecords,
     WrongRole,
@@ -71,6 +72,9 @@ fn live_implementor<'a>(
 ) -> std::result::Result<&'a SeatRecord, Exclusion> {
     if pool.exclude.contains(seat) {
         return Err(Exclusion::ConfiguredExclusion);
+    }
+    if HostRecord::sleeping_seat(hosts, seat) {
+        return Err(Exclusion::Sleeping);
     }
     let mut records = hosts
         .iter()
@@ -403,6 +407,25 @@ mod tests {
         );
         hosts[0].seats[0].turn = Some(serde_json::from_value(json!({"started_at":"now"})).unwrap());
         assert_eq!(selected(&cfg, &hosts, &[]).seat, None);
+    }
+
+    #[test]
+    fn sleeping_workers_are_excluded_even_when_preferred() {
+        let (cfg, mut hosts) = fixtures();
+        assert!(hosts[0].power.awake(), "old bridge records are awake");
+        for power in [
+            hgl_ai_proto::Power::Sleeping {
+                since: 1,
+                grace_until: 3,
+            },
+            hgl_ai_proto::Power::PresumedAsleep {
+                since: 1,
+                grace_until: 3,
+            },
+        ] {
+            hosts[0].power = power;
+            assert!(selected(&cfg, &hosts, &["tier-3"]).seat.is_none());
+        }
     }
 
     fn tree(issue: u64) -> TreeRecord {

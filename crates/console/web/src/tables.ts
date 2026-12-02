@@ -3,14 +3,14 @@
 // and a stable id from the value otherwise (`alpha#12` in `prs`).
 
 import type { Row } from "./diff";
-import { age, parseBacklog, parseLanded, parsePipeline, parsePrs, parseTrees, type PipelineBuild, span, stage, stampMs } from "./parse";
+import { age, parseBacklog, parseLanded, parsePipeline, parsePrs, parseTrees, type PipelineBuild, type Scheduled, span, stage, stampMs } from "./parse";
 
 /** Not `HGL_TREES`: its records hold paths; the trees come in `HGL_STATE/tasks`. */
 export const BUCKETS = ["HGL_HOSTS", "HGL_STATE", "HGL_METRICS", "HGL_BUILD", "HGL_USAGE"] as const;
 export type Bucket = (typeof BUCKETS)[number];
 /** The `HGL_STATE` keys the page reads, each watched on its own: the hub's `viewer` user
  *  may read no other (`VIEWER_STATE_KEYS` in crates/proto). */
-export const STATE_KEYS = ["prs", "backlog", "landed.log", "tasks", "mode", "hold"] as const;
+export const STATE_KEYS = ["prs", "backlog", "landed.log", "tasks", "mode", "hold", "power"] as const;
 /** What one watch covers: a whole bucket, or one key of it. */
 export interface Source {
   bucket: Bucket;
@@ -75,10 +75,10 @@ const c = (field: string, header: string, kind: Kind = "text", more: Partial<Col
 
 export const HOSTS: TableDef = {
   id: "hosts",
-  caption: "Live bridges and their seats (heartbeats lapse after two minutes)",
+  caption: "Bridges and their seats",
   empty: "No live host.",
   columns: [
-    c("seat", "Seat"),
+    c("seat", "Seat"), c("power", "Power"),
     c("doing", "Doing now", "long", { href: "doing_url", tip: "Idle, or the task of the turn the seat runs now" }),
     c("since", "Turn started", "stamp"),
     c("role", "Role"), c("host", "Host"), c("bridge", "Bridge PID", "num"), c("handover", "Handover"),
@@ -120,7 +120,7 @@ export const PRS: TableDef = {
   detail: [c("head", "Head", "code"), c("rollup", "Checks rollup"), c("read", "Read", "stamp")],
 };
 export const TRAIN: TableDef = {
-  id: "train", caption: "Preferred train order", empty: "No preferred order.",
+  id: "train", caption: "Admission preference set by train order", empty: "No preferred order.",
   columns: [c("repo", "Repository"), c("position", "Order", "num"), c("pr", "Pull request", "text", { href: "pr_url" }), c("state", "State")],
 };
 export const QUEUE: TableDef = {
@@ -152,28 +152,33 @@ export const BURNDOWN: TableDef = {
     c("closed", "Closed", "num"), c("net", "Net", "num"),
   ],
 };
+const pipelineColumns = [
+  c("state", "Current step"), c("why", "Why", "long"), c("builds", "Local builds", "long"),
+  c("tier", "Tier", "num"), c("author", "Author"), c("receipt", "Receipt"),
+  c("bot", "Review bot", "text", { tip: "Advisory: only its open P0 and P1 threads block, until resolved" }),
+  c("since", "In state since", "stamp"), c("ready", "Ready since", "stamp"),
+];
+const pipelinePr = c("pr", "Pull request", "text", { href: "pr_url" });
 export const SCHEDULED: TableDef = {
-  id: "scheduled",
-  caption: "Scheduled to land: the train's cars, then the others of the preferred order; select a row for the gate's line",
-  empty: "Nothing scheduled to land.",
-  sort: ["repo", "asc"],
-  sortNext: ["position", "asc"],
+  id: "scheduled", caption: "Admitted train cars", empty: "No admitted cars.",
+  sort: ["repo", "asc"], sortNext: ["position", "asc"],
   columns: [
-    c("repo", "Repository"),
-    c("position", "Order", "rank"),
-    c("pr", "Pull request", "text", { href: "pr_url" }),
-    c("place", "Train"),
-    c("tier", "Tier", "num"),
-    c("author", "Author"),
-    c("state", "State"),
-    c("why", "Why", "long"),
-    c("receipt", "Receipt"),
-    c("builds", "Local builds", "long"),
-    c("bot", "Review bot", "text", { tip: "Advisory: only its open P0 and P1 threads block, until resolved" }),
-    c("since", "In state since", "stamp"),
-    c("ready", "Ready since", "stamp"),
+    c("repo", "Repository"), c("position", "Position", "rank"), pipelinePr,
+    c("rides", "Proposed main", "long"),
+    c("eta", "Estimated landing", "text", { tip: "Based on typical successful build times for this repository and platform, including cars ahead. Excludes dispatch and merge delays." }),
+    ...pipelineColumns,
   ],
   detail: [c("head", "Head", "code"), c("base", "Built on", "code"), c("jobs", "Build jobs", "code"), c("gate", "Gate line", "code")],
+};
+export const ADMISSION: TableDef = {
+  id: "admission", caption: "Awaiting admission in preferred order, then Ready and departed pull requests",
+  empty: "No pull requests awaiting admission.",
+  sort: ["repo", "asc"], sortNext: ["position", "asc"],
+  columns: [
+    c("repo", "Repository"), c("position", "Queue position", "rank"), pipelinePr,
+    c("preference", "Admission preference", "num"), ...pipelineColumns,
+  ],
+  detail: SCHEDULED.detail,
 };
 export const LANDINGS: TableDef = {
   id: "landings",
@@ -207,7 +212,7 @@ export const BUILDERS: TableDef = {
   empty: "No live builder.",
   columns: [
     c("builder", "Builder"), c("platform", "Platform"), c("arch", "Arch"), c("executor", "Executor"),
-    c("state", "State"), c("reachable", "Reachable"), c("busy", "Busy", "num"), c("slots", "Slots", "num"),
+    c("power", "Power"), c("state", "State"), c("reachable", "Reachable"), c("busy", "Busy", "num"), c("slots", "Slots", "num"),
     c("free_gb", "Free disk (GB)", "num"), c("toolchains", "Toolchains", "long"), c("updated", "Updated", "stamp"),
   ],
 };
@@ -232,7 +237,7 @@ export const TABS: Tab[] = [
   { id: "backlog", label: "Backlog", tables: [LABELS, BURNDOWN], chart: "backlog" },
   { id: "conversations", label: "Conversations", tables: [] },
   { id: "reports", label: "Status reports", tables: [] },
-  { id: "landings", label: "Landings", tables: [SCHEDULED, LANDINGS] },
+  { id: "landings", label: "Landings", tables: [SCHEDULED, ADMISSION, LANDINGS] },
   { id: "fleet", label: "Fleet", tables: [FLEET] },
   { id: "builds", label: "Builds", tables: [RUNS, BUILDERS] },
   { id: "usage", label: "Usage", tables: [USAGE], chart: "usage" },
@@ -369,13 +374,80 @@ function sortedKeys(m: Map<string, string>): string[] {
   return [...m.keys()].sort();
 }
 
-/** A build's run record says where its job is now, before the coordinator reads again. */
-function liveBuild(b: PipelineBuild, head: string, runs: Map<string, string>): PipelineBuild {
-  if (!b.job || (b.state !== "queued" && b.state !== "building")) return b;
+/** A live update must belong to the exact job and proposed main in the snapshot. */
+function jobRun(b: PipelineBuild, p: Scheduled, runs: Map<string, string>): Json | null {
+  if (!b.job) return null;
   const run = json(runs.get(`run.${b.job}`) ?? "");
-  if (run?.head !== head) return b;
-  const state = ({ queued: "queued", running: "building", pass: "pass", fail: "fail", "not-run": "not run", stopped: "not run" } as Record<string, string>)[run.status];
+  return run?.id === b.job && run.repo === p.repo && run.platform === b.platform &&
+    run.head === p.head && run.base === p.base ? run : null;
+}
+
+function runStatus(run: Json, sleepingBuilders: Set<string>): string {
+  return ["running", "queued"].includes(run.status) && sleepingBuilders.has(run.host) ? "paused" : run.status;
+}
+
+function liveBuild(b: PipelineBuild, p: Scheduled, runs: Map<string, string>, sleepingBuilders: Set<string>): PipelineBuild {
+  if (b.state !== "queued" && b.state !== "building") return b;
+  const run = jobRun(b, p, runs);
+  if (!run) return b.builder && sleepingBuilders.has(b.builder) ? { ...b, state: "paused" } : b;
+  const state = ({ queued: "queued", running: "building", paused: "paused", pass: "pass", fail: "fail", "not-run": "not run", stopped: "not run" } as Record<string, string>)[runStatus(run, sleepingBuilders)];
   return state ? { ...b, state } : b;
+}
+
+function waitingForBuild(state: string): boolean {
+  return state === "waiting for build" || state === "building ahead";
+}
+
+function currentStep(p: Scheduled, builds: PipelineBuild[]): string {
+  if (!waitingForBuild(p.state)) return p.state;
+  for (const [state, label] of [["fail", "build failed"], ["not run", "build did not run"], ["building", "building"], ["paused", "build paused"]]) {
+    const platforms = builds.filter((b) => b.state === state).map((b) => b.platform);
+    if (platforms.length) return `${label} on ${platforms.join(", ")}`;
+  }
+  if (builds.length && builds.every((b) => b.state === "pass")) return "waiting for gate";
+  return p.state;
+}
+
+/** Median successful run duration by repository and platform, from retained build history. */
+function typicalDurations(runs: Map<string, string>): Map<string, number> {
+  const samples = new Map<string, number[]>();
+  for (const [key, value] of runs) {
+    if (!key.startsWith("run.")) continue;
+    const run = json(value);
+    if (run?.status !== "pass" || !Number.isFinite(run.wall_ms) || run.wall_ms <= 0) continue;
+    const group = `${run.repo}/${run.platform}`;
+    const times = samples.get(group) ?? [];
+    times.push(run.wall_ms);
+    samples.set(group, times);
+  }
+  const typical = new Map<string, number>();
+  for (const [group, times] of samples) {
+    times.sort((a, b) => a - b);
+    const mid = Math.floor(times.length / 2);
+    typical.set(group, times.length % 2 ? times[mid] : (times[mid - 1] + times[mid]) / 2);
+  }
+  return typical;
+}
+
+/** Parallel platforms finish at the slowest required build. Human and hosted waits
+ * have no local duration. Don't promise an instant finish once a run exceeds its median. */
+function buildRemaining(p: Scheduled, builds: PipelineBuild[], typical: Map<string, number>,
+                        runs: Map<string, string>, now: number): number | null {
+  if (p.state === "would merge" || p.state === "merging") return 0;
+  if ((!waitingForBuild(p.state) && p.state !== "entered") || builds.length === 0) return null;
+  let remaining = 0;
+  for (const b of builds) {
+    if (b.state === "pass") continue;
+    if (!["queued", "building", "missing"].includes(b.state)) return null;
+    const duration = typical.get(`${p.repo}/${b.platform}`);
+    if (duration === undefined) return null;
+    const run = b.state === "building" ? jobRun(b, p, runs) : null;
+    const started = run?.status === "running" ? stampMs(run.started_at) : null;
+    const left = duration - (started === null ? 0 : Math.max(0, now - started));
+    if (left <= 0) return null;
+    remaining = Math.max(remaining, left);
+  }
+  return remaining;
 }
 
 /** Every table's rows, in display order. */
@@ -389,12 +461,34 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   const seatRows = new Map<string, { revision?: number; written: number; row: Row; turn: Json }>();
   out.hosts = [];
   out.builders = [];
+  const records = new Map<string, Json>();
+  const sleepingBuilders = new Set<string>();
   for (const key of sortedKeys(raw.HGL_HOSTS)) {
     const at = ctx.hostsAt?.get(key);
     if (at !== undefined && ctx.now - at > ctx.hostsTtlMs) continue;
     const v = json(raw.HGL_HOSTS.get(key)!);
-    if (!v) continue;
+    if (v) records.set(key, v);
+  }
+  const durable = json(state("power"));
+  if (Array.isArray(durable)) {
+    for (const member of durable) {
+      const h = member?.bridge;
+      if (h) {
+        const peers = h.main_node && !h.bridge ? [...records].filter(([, other]) => other.host === h.host) : [];
+        if (peers.length) {
+          for (const [key, other] of peers) records.set(key, { ...other, main_node: true, portable: other.portable || h.portable });
+        } else {
+          records.set(h.bridge ? `bridge.${h.host}.${h.bridge.id}` : h.host, h);
+        }
+      }
+      if (member?.builder) records.set(`builder.${member.builder.label}`, member.builder);
+    }
+  }
+  for (const [key, v] of records) {
+    const at = ctx.hostsAt?.get(key);
+    const power = v.power?.state ?? "awake";
     if (key.startsWith("builder.")) {
+      if (power !== "awake") sleepingBuilders.add(v.label);
       const tools = Object.entries((v.toolchains ?? {}) as Record<string, string>).map(([k, t]) => `${k} ${t}`);
       out.builders.push({
         id: key,
@@ -402,7 +496,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
         platform: v.platform,
         arch: v.arch,
         executor: v.proxy ? `${v.executor} via ${v.proxy}` : v.executor,
-        state: v.state,
+        state: v.state, power,
         reachable: v.reachable ? "yes" : v.reason ? `no: ${v.reason}` : "no",
         busy: v.busy,
         slots: v.slots,
@@ -415,7 +509,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     const seats = (v.seats ?? []) as Json[];
     const bridge = v.bridge as Json | undefined;
     const host = {
-      host: v.host, bridge: bridge?.pid ?? null, memcap_gb: v.memcap_gb, free_gb: v.work_root_free_gb,
+      power: v.main_node ? (v.can_sleep ? "invalid: main node claims sleep capability" : v.portable ? "main node (laptop: must stay awake)" : "main node") : power, host: v.host, bridge: bridge?.pid ?? null, memcap_gb: v.memcap_gb, free_gb: v.work_root_free_gb,
       handover: bridge?.upgrading ? `Upgrading: ${seats.filter((s) => s.turn).length} turns left` : null,
     };
     const none = { seat: null, doing: null, doing_url: null, since: null, role: null, runtime: null, model: null, effort: null };
@@ -441,7 +535,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
         id,
         ...host,
         seat: s.seat,
-        doing,
+        doing: t && power !== "awake" ? `paused: ${doing}` : doing,
         doing_url: url,
         since: t ? opt(t.started_at) : null,
         role: s.role,
@@ -453,7 +547,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   }
   for (const [id, seat] of seatRows) {
     out.hosts.push(seat.row);
-    if (seat.turn) turns.set(id, seat.turn);
+    if (seat.turn) turns.set(id, { ...seat.turn, power: seat.row.power === "sleeping" || seat.row.power === "presumed-asleep" ? seat.row.power : "awake" });
   }
 
   out.tasks = [];
@@ -473,7 +567,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       seat: t.seat,
       work: t.review ? "review" : "implement",
       stage: stage(l, !!t.review),
-      turn: here ? "running" : "idle",
+      turn: here ? (turn.power === "awake" ? "running" : "paused") : "idle",
       turn_since: here ? opt(turn.started_at) : null,
       last: l ? `${l.kind}, ${l.sender} to ${l.recipient}` : null,
       last_at: l ? l.at : null,
@@ -545,20 +639,25 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     }
   }
 
-  out.scheduled = parsePipeline(state("prs")).rows.map((p) => {
-    const builds = p.builds.map((b) => liveBuild(b, p.head, raw.HGL_BUILD));
+  out.scheduled = [];
+  out.admission = [];
+  const trains = new Map<string, { ahead: number[]; remaining: number | null }>();
+  const pipeline = parsePipeline(state("prs")).rows;
+  const typical = pipeline.some((p) => p.car && p.builds.length) ? typicalDurations(raw.HGL_BUILD) : new Map<string, number>();
+  for (const p of pipeline) {
+    const builds = p.builds.map((b) => liveBuild(b, p, raw.HGL_BUILD, sleepingBuilders));
     const shown = builds.map((b) => `${b.platform}: ${b.state}${b.builder && b.state !== "pass" ? ` on ${b.builder}` : ""}`);
-    return {
+    const train = trains.get(p.repo) ?? { ahead: [], remaining: 0 };
+    const row = {
       id: `${p.repo}#${p.pr}`,
       repo: p.repo,
       position: p.position,
-      place: p.car ? "in train" : "waiting",
       pr: `${p.repo} #${p.pr}`,
       pr_url: gh.pull(p.repo, p.pr),
       tier: p.tier,
       author: p.author,
-      state: p.state,
-      why: p.why,
+      state: currentStep(p, builds),
+      why: waitingForBuild(p.state) && builds.some((b, i) => b.state !== p.builds[i].state) ? null : p.why,
       receipt: p.receipt ?? "none at this head",
       builds: shown.join("; ") || null,
       bot: p.bot === null ? null : BOT[p.bot] ?? p.bot,
@@ -569,7 +668,19 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       jobs: builds.flatMap((b) => (b.job ? [`${b.platform} ${b.job}`] : [])).join(", ") || null,
       gate: p.gate,
     };
-  });
+    if (p.car) {
+      const complete = train.ahead.length === p.position - 1;
+      const own = buildRemaining(p, builds, typical, raw.HGL_BUILD, ctx.now);
+      train.remaining = complete && own !== null && train.remaining !== null ? Math.max(own, train.remaining) : null;
+      const rides = complete ? ["main", ...train.ahead.map((pr) => `#${pr}`)].join(" + ") : "Unknown";
+      const eta = train.remaining === null ? "Unknown" : train.remaining === 0 ? "Builds complete" : `~${span(Math.ceil(train.remaining / 60000))}`;
+      out.scheduled.push({ ...row, rides, eta });
+      train.ahead.push(p.pr);
+      trains.set(p.repo, train);
+    } else {
+      out.admission.push({ ...row, position: p.position - train.ahead.length, preference: p.preference });
+    }
+  }
 
   const seen = new Map<string, number>();
   const landed = parseLanded(state("landed.log"), ctx.githubRepos ?? []);
@@ -614,7 +725,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       head: (s.head ?? "").slice(0, 8),
       host: s.host,
       platform: s.platform,
-      status: s.status,
+      status: runStatus(s, sleepingBuilders),
       started: opt(s.started_at),
       wall_s: Math.floor((s.wall_ms ?? 0) / 1000),
       errors: s.errors_total ?? 0,
@@ -631,7 +742,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     // The label in force, not the one the record was written with.
     const label = json(raw.HGL_USAGE.get(`label.${u.account}`) ?? "")?.label;
     const base = {
-      login: typeof label === "string" && label ? label : "Unlabelled subscription",
+      login: typeof label === "string" && label ? label : u.runtime || "Unlabelled subscription",
       runtime: u.runtime,
       host: u.host,
       plan: opt(u.plan),
@@ -643,9 +754,11 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     if (!buckets.length) out.usage.push({ id: key, ...base, ...none });
     for (const b of buckets) {
       const r = runOut(b.used_pct, stampMs(b.resets_at ?? ""), b.window, stampMs(u.observed_at ?? ""), ctx.now);
+      const agyScope = ({ gemini: "Gemini", "claude+gpt": "Claude+GPT", kimi: "Kimi" } as Record<string, string>)[b.scope] ?? b.scope;
       out.usage.push({
         id: `${key}/${b.scope}/${b.window}`,
         ...base,
+        login: u.runtime === "agy" ? `${base.login}: ${agyScope}` : base.login,
         scope: b.scope,
         window: b.window,
         // Classified on the reading as it came; rounded only to show.

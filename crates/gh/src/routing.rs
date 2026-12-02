@@ -23,6 +23,7 @@ const LOCK: &str = "lock.coord.routing";
 const ROUND_NOTES: usize = 64;
 const HISTORY_PAGE: usize = 512;
 const MAX_OUTSTANDING_PRS: usize = 2;
+const MAX_MERGE_ONLY_COMMITS: usize = 64;
 
 /// Keep the ordinary sender command usable on both routed and controller-managed repos.
 pub fn redirect(g: &Github, note: &mut Note) -> Result<()> {
@@ -41,6 +42,12 @@ pub fn redirect(g: &Github, note: &mut Note) -> Result<()> {
             }
             return Ok(());
         };
+        if receipt.kind == hgl_ai_proto::ReceiptKind::Signoff {
+            if !to_controller {
+                return Err(invalid("sign-off receipts go to the controller"));
+            }
+            return Ok(());
+        }
         routed.repo = Some(receipt.repo);
         routed.issue = receipt.pr;
     } else if routed.kind != Kind::Ready {
@@ -136,7 +143,9 @@ struct PullHistory {
     /// The latest review request still without a receipt at the previously reviewed
     /// head, which the pull request has left: a `ready` at the new head retargets it.
     outstanding: Option<(Seat, String)>,
-    prior_clean: Option<(Seat, String)>,
+    /// The excluded base of a stack delta, by original receipt sequence.
+    delta_bases: BTreeMap<u64, String>,
+    prior_clean: Option<(Seat, String, Option<String>)>,
     merge_reviews: BTreeSet<String>,
     sent_back: bool,
 }
@@ -154,7 +163,7 @@ impl PullHistory {
         let round = self
             .reviewed_heads
             .iter()
-            .filter(|sha| *sha != head)
+            .filter(|sha| *sha != head && !self.merge_reviews.contains(*sha))
             .count()
             + 1;
         let prior = self.outstanding.as_ref().map(|(seat, _)| seat).or_else(|| {
@@ -254,12 +263,10 @@ impl History {
                 if n.sender == settings.controller || n.sender == settings.coord_seat =>
             {
                 let history = self.pulls.entry(key).or_default();
-                if n.sender == settings.coord_seat
-                    && n.body
-                        .lines()
-                        .nth(2)
-                        .is_some_and(|line| line.starts_with("Review only the merge of "))
-                {
+                if n.body.lines().nth(2).is_some_and(|line| {
+                    line.starts_with("Review only the merge of ")
+                        || line.starts_with("Review only the merge and its resolution since ")
+                }) {
                     history.merge_reviews.insert(head.clone());
                 }
                 history
@@ -286,12 +293,16 @@ impl History {
                         .filter(|(_, request)| **request < seq)
                         .max_by_key(|(_, request)| **request)
                         .is_some_and(|((head, _), _)| head == &review.0)
+                    && !past.merge_reviews.contains(&review.0)
                 {
                     past.reviewed_heads.insert(review.0.clone());
                 }
                 let latest = past.receipts.entry(review).or_insert((0, receipt.verdict));
                 if seq >= latest.0 {
                     *latest = (seq, receipt.verdict);
+                    if let Some(base) = receipt.review_base {
+                        past.delta_bases.insert(seq, base);
+                    }
                 }
             }
             _ => {}
@@ -335,12 +346,18 @@ impl History {
             past.prior_clean = answered
                 .clone()
                 .max_by_key(|(request, seq, _, _)| (*request, *seq))
-                .and_then(|(_, _, (sha, seat), verdict)| {
+                .and_then(|(_, seq, (sha, seat), verdict)| {
                     (*verdict == Verdict::Clean
                         && !answered.clone().any(|(_, _, (head, _), verdict)| {
                             head == sha && *verdict == Verdict::Findings
                         }))
-                    .then(|| (seat.clone(), sha.clone()))
+                    .then(|| {
+                        (
+                            seat.clone(),
+                            sha.clone(),
+                            past.delta_bases.get(seq).cloned(),
+                        )
+                    })
                 });
             past.receipts.retain(|(sha, seat), (seq, verdict)| {
                 if sha == head {
@@ -651,7 +668,7 @@ impl Facts<'_> {
 
         Ok(match n.kind {
             Kind::Ready if current.as_slice() == std::slice::from_ref(&n.sender) => {
-                if !pull.pr.risk_high && marked_merge_only(n) {
+                if !pull.pr.risk_high {
                     if past.merge_reviews.contains(head) {
                         return Ok(Action::AlreadyRouted);
                     }
@@ -724,7 +741,7 @@ impl Facts<'_> {
         authors: &[Family],
         pool: &hgl_ai_config::ReviewPool,
     ) -> Result<Option<Action>> {
-        let Some((to, prior)) = &past.prior_clean else {
+        let Some((to, prior, review_base)) = &past.prior_clean else {
             return Ok(None);
         };
         let info = pull.pr;
@@ -737,45 +754,25 @@ impl Facts<'_> {
         {
             return Ok(None);
         }
-        let main = merge_review_main(gh, self.settings, repo).await?;
-        let path = format!("repos/{}/git/commits/{head}", self.settings.full(repo));
-        let response = gh
-            .read_bounded(&path, false, 256 * 1024)
-            .await
-            .map_err(crate::redacted_gh_error("reading merge-only Ready commit"))?;
-        let commit: serde_json::Value = serde_json::from_str(&response)
-            .map_err(|_| invalid("invalid merge-only Ready commit response"))?;
-        let Some([first, second]) = commit["parents"].as_array().map(Vec::as_slice) else {
-            return Ok(None);
-        };
-        let Some(merge_base) = second["sha"]
-            .as_str()
-            .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
+        let Some(chain) = merge_chain(
+            gh,
+            self.settings,
+            self.bus,
+            repo,
+            pull.number(),
+            prior,
+            head,
+            None,
+        )
+        .await?
         else {
             return Ok(None);
         };
-        if commit["sha"].as_str() != Some(head) || first["sha"].as_str() != Some(prior) {
+        let MergeChain { main, merge_base } = chain;
+        if let Some(base) = review_base
+            && !crate::gate::stack::on_main(gh, &self.settings.full(repo), &main, base).await?
+        {
             return Ok(None);
-        }
-        if merge_base != main {
-            let Some(bus) = self.bus.filter(|_| self.settings.train_allowed(repo)) else {
-                return Ok(None);
-            };
-            if !crate::train::requested_merge_base(
-                gh,
-                self.settings,
-                bus,
-                repo,
-                pull.number(),
-                prior,
-                head,
-                merge_base,
-                &main,
-            )
-            .await?
-            {
-                return Ok(None);
-            }
         }
         Ok(Some(Action::MergeReview {
             pr: pull.number(),
@@ -936,6 +933,9 @@ fn independent(
     seat: &Seat,
     authors: &[Family],
 ) -> bool {
+    if HostRecord::sleeping_seat(hosts, seat) {
+        return false;
+    }
     let mut records = hosts
         .iter()
         .flat_map(|host| &host.seats)
@@ -1136,9 +1136,9 @@ pub(crate) async fn round_with<G: Gh>(
     infos: &[PrInfo],
     judgement: &impl Judgement,
 ) -> Result<()> {
-    if settings.coord_seat == settings.controller || settings.coord_seat.is_reserved() {
-        return Ok(());
-    }
+    // Without a separate coordinator seat (manual routing: the controller's own seat or a
+    // reserved address) the round only records authorship; it routes nothing.
+    let manual = settings.coord_seat == settings.controller || settings.coord_seat.is_reserved();
     let lease = match LandLock::acquire_named(
         bus,
         LOCK,
@@ -1151,7 +1151,22 @@ pub(crate) async fn round_with<G: Gh>(
         Err(Error::Locked(_)) => return Ok(()),
         Err(e) => return Err(e),
     };
-    let result = run(gh, settings, bus, infos, &lease, judgement).await;
+    let result = async {
+        lease.confirm("recording PR authorship").await?;
+        let trees = bus.trees().await?;
+        crate::authors::record_round(bus, infos, &trees).await?;
+        record_controller_readys(bus, settings).await?;
+        if manual {
+            Ok(())
+        } else {
+            run(gh, settings, bus, infos, &lease, judgement).await
+        }
+    }
+    .await;
+    if manual {
+        lease.release().await;
+        return result;
+    }
     let result = if result.as_ref().is_err_and(stop_round) {
         result
     } else {
@@ -1162,6 +1177,24 @@ pub(crate) async fn round_with<G: Gh>(
     };
     lease.release().await;
     result
+}
+
+async fn record_controller_readys(bus: &Bus, settings: &Settings) -> Result<()> {
+    let mut from = 1;
+    loop {
+        let (notes, last) = bus
+            .read_page(std::slice::from_ref(&settings.controller), from, 256)
+            .await?;
+        for item in notes {
+            if item.note.kind == Kind::Ready {
+                crate::authors::record_ready(bus, &item.note).await?;
+            }
+        }
+        match last {
+            Some(seq) => from = seq + 1,
+            None => return Ok(()),
+        }
+    }
 }
 
 fn stop_round(error: &Error) -> bool {
@@ -1284,6 +1317,12 @@ async fn run<G: Gh>(
         Some(Facts::load(bus, settings, infos).await?)
     };
     for item in notes {
+        lease.confirm("recording Ready authorship").await?;
+        crate::authors::record_ready(bus, &item.note).await?;
+        #[cfg(test)]
+        if bus.state_get("test.fault.ready-authors").await?.is_some() {
+            return Err(invalid("stopped after recording Ready authorship"));
+        }
         let action = if !item.note.sender.is_reserved()
             && let Err(error) = state::check_receipt_format(&settings.owner, &item.note)
         {
@@ -1426,29 +1465,101 @@ pub(crate) async fn add_bot_threads(
     Ok(())
 }
 
-fn marked_merge_only(note: &Note) -> bool {
-    note.body
-        .lines()
-        .next()
-        .zip(note.head.as_deref())
-        .is_some_and(|(line, head)| marks_merge_only(line, head))
-}
-
-fn marks_merge_only(line: &str, head: &str) -> bool {
-    line.rsplit_once(" (")
-        .is_some_and(|(header, suffix)| {
-            matches!(suffix, "merge only)" | "merge-only)")
-                && matches!(bot::note_header(header), Some((NoteState::Ready, Some(sha)))
-                    if sha.len() >= 8 && head.get(..sha.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(sha)))
-        })
-}
-
 async fn merge_review_main(gh: &impl Gh, s: &Settings, repo: &str) -> Result<String> {
     crate::gate::main_head(gh, s, repo)
         .await
         .map_err(crate::redacted_gh_error(
             "reading main for merge-only Ready",
         ))
+}
+
+struct MergeChain {
+    main: String,
+    merge_base: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn merge_chain(
+    gh: &impl Gh,
+    s: &Settings,
+    bus: Option<&Bus>,
+    repo: &str,
+    pr: u64,
+    prior: &str,
+    head: &str,
+    main: Option<&str>,
+) -> Result<Option<MergeChain>> {
+    let mut current = head.to_owned();
+    let mut steps = Vec::new();
+    for _ in 0..MAX_MERGE_ONLY_COMMITS {
+        let path = format!("repos/{}/git/commits/{current}", s.full(repo));
+        let response = gh
+            .read_bounded(&path, false, 256 * 1024)
+            .await
+            .map_err(crate::redacted_gh_error("reading merge-only Ready commit"))?;
+        let commit: serde_json::Value = serde_json::from_str(&response)
+            .map_err(|_| invalid("invalid merge-only Ready commit response"))?;
+        let Some([first, second]) = commit["parents"].as_array().map(Vec::as_slice) else {
+            return Ok(None);
+        };
+        if commit["sha"].as_str() != Some(current.as_str()) {
+            return Ok(None);
+        }
+        let Some(first) = first["sha"]
+            .as_str()
+            .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
+        else {
+            return Ok(None);
+        };
+        let Some(second) = second["sha"]
+            .as_str()
+            .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
+        else {
+            return Ok(None);
+        };
+        steps.push((current.clone(), second.to_owned()));
+        if first == prior {
+            let main = match main {
+                Some(main) => main.to_owned(),
+                None => merge_review_main(gh, s, repo).await?,
+            };
+            for (index, (merge, base)) in steps.iter().enumerate() {
+                if base == &main {
+                    continue;
+                }
+                if index == 0 {
+                    let Some(bus) = bus.filter(|_| s.train_allowed(repo)) else {
+                        return Ok(None);
+                    };
+                    if !crate::train::requested_merge_base(
+                        gh, s, bus, repo, pr, prior, merge, base, &main,
+                    )
+                    .await?
+                    {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                let comparison = crate::exec::get(
+                    gh,
+                    &format!("repos/{}/compare/{base}...{main}", s.full(repo)),
+                )
+                .await
+                .map_err(crate::redacted_gh_error(
+                    "checking an intermediate merge-only base",
+                ))?;
+                if !matches!(comparison["status"].as_str(), Some("ahead" | "identical")) {
+                    return Ok(None);
+                }
+            }
+            return Ok(Some(MergeChain {
+                main,
+                merge_base: steps[0].1.clone(),
+            }));
+        }
+        current = first.to_owned();
+    }
+    Ok(None)
 }
 
 enum MergeReady {
@@ -1533,12 +1644,13 @@ async fn merge_review_current(
     }
     if merge_review_main(gh, s, repo).await? != *main
         || !checks::merge_ready_mirrored(gh, s, repo, *pr, head).await?
-        || (merge_base != main
-            && (!s.train_allowed(repo)
-                || !crate::train::requested_merge_base(
-                    gh, s, bus, repo, *pr, prior, head, merge_base, main,
-                )
-                .await?))
+    {
+        return Ok(fallback);
+    }
+    let chain = merge_chain(gh, s, Some(bus), repo, *pr, prior, head, Some(main)).await?;
+    if chain
+        .as_ref()
+        .is_none_or(|chain| chain.merge_base.as_str() != merge_base.as_str())
     {
         return Ok(fallback);
     }
@@ -1558,15 +1670,22 @@ async fn merge_review_current(
     }
 }
 
-async fn execute_merge_review(
+#[allow(clippy::too_many_arguments)]
+async fn execute_merge_review<D, Fut>(
     gh: &impl Gh,
     settings: &Settings,
     bus: &Bus,
     lease: &LandLock,
     item: &StreamNote,
     pending: &Pending,
+    details: &str,
     infos: &[PrInfo],
-) -> Result<(Option<String>, Option<StreamNote>)> {
+    deliver_note: D,
+) -> Result<(Option<String>, Option<StreamNote>)>
+where
+    D: FnOnce(Note, Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<(Option<String>, Option<StreamNote>)>>,
+{
     let Action::MergeReview {
         pr,
         to,
@@ -1608,14 +1727,23 @@ async fn execute_merge_review(
         } else {
             false
         };
-        match merge_review_current(gh, settings, bus, note, &pending.action, infos).await? {
+        match Box::pin(merge_review_current(
+            gh,
+            settings,
+            bus,
+            note,
+            &pending.action,
+            infos,
+        ))
+        .await?
+        {
             MergeReady::Review => {}
             MergeReady::Forward(reason) => {
                 let handoff = ReadyHandoff::without_history(*pr, reason);
                 let forwarded = forward_ready(&settings.controller, item, Some(&handoff));
                 record_handoff(bus, lease, settings, item, &handoff, &forwarded).await?;
                 let line = ready_forward_line(&forwarded, Some(&handoff));
-                return deliver(bus, lease, item.seq, line, forwarded).await;
+                return deliver_note(forwarded, line).await;
             }
             MergeReady::Superseded => {
                 events::record(bus, lease, settings, item, repo, *pr, "ready-merge-only-stale",
@@ -1633,12 +1761,13 @@ async fn execute_merge_review(
             bus, lease, settings, item, repo, *pr, "ready-merge-only-review",
             "review", Some(to.as_str()), "one merge of the requested base after the prior clean review",
         ).await?;
-        let body = format!(
+        let mut body = format!(
             "[coord] Review: {repo}#{pr} at {head}\n\nReview only the merge of {merge_base} and its resolution since {prior}.\nCurrent main {main}.\n"
         );
+        body.push_str(details);
         let mut review = routed_note(to, note, Kind::Review, *pr, body);
         add_bot_threads(gh, settings, &mut review).await?;
-        deliver(bus, lease, item.seq, pending.line.clone(), review).await
+        deliver_note(review, pending.line.clone()).await
     }.await;
     if let Some(landing) = landing {
         landing.release().await;
@@ -1681,7 +1810,18 @@ async fn execute<G: Gh>(
             note
         }
         Action::MergeReview { .. } => {
-            return execute_merge_review(gh, s, bus, lease, item, pending, infos).await;
+            return Box::pin(execute_merge_review(
+                gh,
+                s,
+                bus,
+                lease,
+                item,
+                pending,
+                "",
+                infos,
+                |note, line| async move { deliver(bus, lease, item, line, note).await },
+            ))
+            .await;
         }
         Action::Sendback {
             pr,
@@ -1707,19 +1847,19 @@ async fn execute<G: Gh>(
             {
                 let note = forward(fallback, item);
                 record_note(bus, lease, s, item, *pr, &note, "receipt-forward").await?;
-                return deliver(bus, lease, item.seq, None, note).await;
+                return deliver(bus, lease, item, None, note).await;
             }
             let trees = bus.trees().await?;
             let issue = state::pr_task(&trees, repo, branch, *pr);
             let Some(owner) = state::current_implementor(&trees, repo, issue) else {
                 let note = forward(fallback, item);
                 record_note(bus, lease, s, item, *pr, &note, "receipt-forward").await?;
-                return deliver(bus, lease, item.seq, None, note).await;
+                return deliver(bus, lease, item, None, note).await;
             };
             let Some(receipt) = state::routed_receipt(&s.owner, n) else {
                 let note = forward(fallback, item);
                 record_note(bus, lease, s, item, *pr, &note, "receipt-forward").await?;
-                return deliver(bus, lease, item.seq, None, note).await;
+                return deliver(bus, lease, item, None, note).await;
             };
             let findings = format!(
                 "Review findings from {} ({} {}).\n\n{}\n\nLimitations: {}",
@@ -1848,7 +1988,7 @@ async fn execute<G: Gh>(
             }
             let note = forward_ready(&s.controller, item, None);
             record_note(bus, lease, s, item, *pr, &note, "superseded-forward").await?;
-            return deliver(bus, lease, item.seq, pending.delivered_line(&note), note).await;
+            return deliver(bus, lease, item, pending.delivered_line(&note), note).await;
         }
         Action::Candidate { pr } => {
             events::record(
@@ -1888,7 +2028,7 @@ async fn execute<G: Gh>(
     } else {
         record_note(bus, lease, s, item, pr, &note, rule).await?;
     }
-    deliver(bus, lease, item.seq, line, note).await
+    deliver(bus, lease, item, line, note).await
 }
 
 async fn record_handoff(
@@ -2032,12 +2172,13 @@ fn forward_ready(to: &Seat, item: &StreamNote, handoff: Option<&ReadyHandoff>) -
 async fn deliver(
     bus: &Bus,
     lease: &LandLock,
-    seq: u64,
+    item: &StreamNote,
     line: Option<String>,
     note: Note,
 ) -> Result<(Option<String>, Option<StreamNote>)> {
     lease.confirm("routing").await?;
-    let sent = bus.send_with_id(&note, &routed_id(seq)).await?;
+    let seq = item.seq;
+    let sent = bus.send_routed(item, &note, &routed_id(seq)).await?;
     if !sent.duplicate
         && let Some((repo, head)) = ready_identity(&note)
     {
@@ -2354,10 +2495,12 @@ mod tests {
         let reviewer = Seat::new("r1").unwrap();
         let head = "a".repeat(40);
         let receipt = ReviewReceipt {
+            kind: hgl_ai_proto::ReceiptKind::Review,
             repo: "hgl-compiler".into(),
             pr: 17,
             head: head.clone(),
             main: "b".repeat(40),
+            review_base: None,
             reviewer: reviewer.clone(),
             family: Family::Claude,
             model: "claude-test".into(),
@@ -2510,10 +2653,13 @@ mod tests {
             })
             .collect();
         let hosts = vec![HostRecord {
+            policy: Default::default(),
+            power: Default::default(),
             host: "test".into(),
             seats: [("r1", Family::Claude), ("r2", Family::Gemini)]
                 .into_iter()
                 .map(|(name, family)| SeatRecord {
+                    profile: None,
                     seat: seat(name),
                     role: Role::Reviewer,
                     runtime: Runtime::Agy,
@@ -2525,6 +2671,8 @@ mod tests {
                 .collect(),
             memcap_gb: 64,
             work_root_free_gb: 200,
+            min_free_gb: None,
+            free_measured: false,
             bridge: None,
             accounts_capable: false,
             updated_at: utc_now_stamp(),
@@ -2635,6 +2783,33 @@ mod tests {
         assert!(forwarded.body.contains("HGL_NOTES sequence 42"));
         assert_eq!(forwarded.sender, item.note.sender);
         assert_eq!(forwarded.head, item.note.head);
+    }
+
+    #[test]
+    fn sleeping_reviewers_are_excluded() {
+        let head = "b".repeat(40);
+        let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
+        let mut f = facts(
+            &mut s,
+            &mut infos,
+            &[(7, &head, "codex/q980-fix")],
+            &[(980, "codex/q980-fix")],
+        );
+        let r = Seat::new("r1").unwrap();
+        assert!(f.eligible(&f.pulls[0], &r, &[Family::Gpt]));
+        for p in [
+            hgl_ai_proto::Power::Sleeping {
+                since: 1,
+                grace_until: 3,
+            },
+            hgl_ai_proto::Power::PresumedAsleep {
+                since: 1,
+                grace_until: 3,
+            },
+        ] {
+            f.hosts[0].power = p;
+            assert!(!f.eligible(&f.pulls[0], &r, &[Family::Gpt]));
+        }
     }
 
     #[tokio::test]
@@ -2841,7 +3016,7 @@ mod tests {
 
     #[tokio::test]
     async fn third_round_counts_distinct_heads_with_matching_receipts() {
-        let gh = crate::exec::fake::FakeGh::default();
+        let gh = crate::exec::fake::FakeGh::default().on("git/commits/", "{}");
         let [first, second, current] = ["a".repeat(40), "b".repeat(40), "c".repeat(40)];
         let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
         let mut f = facts(
@@ -2863,10 +3038,12 @@ mod tests {
             n.kind = Kind::Receipt;
             n.sender = r1.clone();
             n.body = serde_json::to_string(&ReviewReceipt {
+                kind: hgl_ai_proto::ReceiptKind::Review,
                 repo: "alpha".into(),
                 pr: 7,
                 head: head.into(),
                 main: "d".repeat(40),
+                review_base: None,
                 reviewer: r1.clone(),
                 family: Family::Claude,
                 model: "test".into(),
@@ -2929,6 +3106,150 @@ mod tests {
                 "alpha#7 at {current} → forwarded to controller (repeat review escalation; round 3; prior reviewer r1)"
             )
         );
+
+        let merge = "e".repeat(40);
+        let mut merge_request = request(&merge);
+        merge_request.sender = f.settings.coord_seat.clone();
+        merge_request.body =
+            "[coord] Review: alpha#7\n\nReview only the merge of main since the prior head.".into();
+        for (seq, note) in [(8, merge_request), (9, receipt(&merge, "merge delta"))] {
+            f.history.record(
+                StreamNote { seq, note },
+                None,
+                &f.pulls,
+                f.settings,
+                &f.hosts,
+            );
+        }
+        let past = f.history.pulls.get(&TaskKey {
+            repo: "alpha".into(),
+            issue: 7,
+        });
+        assert!(!past.unwrap().reviewed_heads.contains(&merge));
+        assert_eq!(
+            past.unwrap()
+                .handoff(7, &current, ReadyReason::ReviewedTwice)
+                .round,
+            Some(3)
+        );
+
+        let train_merge = "f".repeat(40);
+        let mut train_request = request(&train_merge);
+        train_request.body =
+            "[claude] Review: alpha#7\n\nReview only the merge and its resolution since the prior head.".into();
+        for (seq, note) in [
+            (10, train_request),
+            (11, receipt(&train_merge, "controller merge delta")),
+        ] {
+            f.history.record(
+                StreamNote { seq, note },
+                None,
+                &f.pulls,
+                f.settings,
+                &f.hosts,
+            );
+        }
+        let past = f.history.pulls.get(&TaskKey {
+            repo: "alpha".into(),
+            issue: 7,
+        });
+        assert!(!past.unwrap().reviewed_heads.contains(&train_merge));
+        assert_eq!(
+            past.unwrap()
+                .handoff(7, &current, ReadyReason::ReviewedTwice)
+                .round,
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn consecutive_merge_heads_do_not_inflate_the_rework_round() {
+        let mut past = PullHistory::default();
+        past.reviewed_heads.extend([
+            "a".repeat(40),
+            "b".repeat(40),
+            "c".repeat(40),
+            "d".repeat(40),
+        ]);
+        past.merge_reviews.extend(["c".repeat(40), "d".repeat(40)]);
+        assert_eq!(
+            past.handoff(7, &"e".repeat(40), ReadyReason::ReviewedTwice)
+                .round,
+            Some(3)
+        );
+    }
+
+    #[tokio::test]
+    async fn consecutive_main_merges_route_as_one_merge_delta() {
+        for (status, merge_only) in [("ahead", true), ("diverged", false)] {
+            let gh = crate::exec::fake::FakeGh::default();
+            let prior = "a".repeat(40);
+            let intermediate = "b".repeat(40);
+            let tip = "c".repeat(40);
+            let old_main = "d".repeat(40);
+            let main = "e".repeat(40);
+            let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
+            let mut f = facts(
+                &mut s,
+                &mut infos,
+                &[(7, &tip, "codex/q980-fix")],
+                &[(980, "codex/q980-fix")],
+            );
+            let reviewer = Seat::new("r1").unwrap();
+            let past = f
+                .history
+                .pulls
+                .entry(TaskKey {
+                    repo: "alpha".into(),
+                    issue: 7,
+                })
+                .or_default();
+            past.reviewed_heads.extend([prior.clone(), "9".repeat(40)]);
+            past.prior_clean = Some((reviewer.clone(), prior.clone(), None));
+            past.earlier.insert(
+                reviewer.clone(),
+                EarlierReview {
+                    seq: 1,
+                    focused_head: None,
+                },
+            );
+            let gh = gh
+                .on(
+                    &format!("git/commits/{tip}"),
+                    &serde_json::json!({"sha": tip, "parents": [{"sha": intermediate}, {"sha": main}]}).to_string(),
+                )
+                .on(
+                    &format!("git/commits/{intermediate}"),
+                    &serde_json::json!({"sha": intermediate, "parents": [{"sha": prior}, {"sha": old_main}]}).to_string(),
+                )
+                .on(
+                    "git/ref/heads/main",
+                    &serde_json::json!({"object": {"sha": main}}).to_string(),
+                )
+                .on(
+                    &format!("compare/{old_main}...{main}"),
+                    &serde_json::json!({"status": status}).to_string(),
+                );
+            let action = f.plan(&gh, &ready(980, &tip)).await.unwrap();
+            if merge_only {
+                assert!(matches!(
+                    action,
+                    Action::MergeReview { pr: 7, to, prior: p, merge_base, .. }
+                        if to == reviewer && p == prior && merge_base == main
+                ));
+            } else {
+                assert!(matches!(
+                    action,
+                    Action::Forward {
+                        ready: Some(ReadyHandoff {
+                            reason: ReadyReason::ReviewedTwice,
+                            ..
+                        }),
+                        ..
+                    }
+                ));
+            }
+        }
     }
 
     #[tokio::test]
@@ -2994,7 +3315,7 @@ mod tests {
 
     #[tokio::test]
     async fn retarget_picks_the_review_still_out_at_the_previous_head() {
-        let gh = crate::exec::fake::FakeGh::default();
+        let gh = crate::exec::fake::FakeGh::default().on("git/commits/", "{}");
         let (old, new) = ("a".repeat(40), "b".repeat(40));
         let (mut s, mut infos) = (crate::testutil::settings(), Vec::new());
         let mut f = facts(

@@ -2,12 +2,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::process::{Output, Stdio};
-use std::time::Duration;
 
 use hgl_ai_proto::Verdict;
 
+use crate::train::history::{fetch_commits, run};
+
 type Proof<T> = Result<T, String>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Policy {
+    Review,
+    Signoff,
+}
 
 /// A merged commit counts when it is reachable from one of `bases`: `main`, and for a
 /// receipt waiting on a train, the car ahead.
@@ -16,36 +22,15 @@ pub(super) async fn from_remote(
     head: &str,
     bases: &[&str],
     verdicts: &BTreeMap<&str, Verdict>,
+    token: Option<&str>,
+    policy: Policy,
 ) -> Proof<Option<Vec<String>>> {
-    for sha in std::iter::once(&head).chain(bases) {
-        hgl_ai_proto::check_head(sha).map_err(|e| e.to_string())?;
-    }
-    // Use a disposable bare repository so neither a seat's checkout nor its refs are needed.
-    let scratch = tempfile::tempdir().map_err(|e| format!("could not create Git scratch: {e}"))?;
+    let mut wanted = vec![head];
+    wanted.extend_from_slice(bases);
+    let scratch = fetch_commits(url, &wanted, token)
+        .await
+        .map_err(|e| e.to_string())?;
     let git = scratch.path();
-    success(
-        git,
-        &[
-            "init",
-            "--bare",
-            "--quiet",
-            "--template=",
-            "--object-format=sha1",
-        ],
-    )
-    .await?;
-    let mut fetch = vec![
-        "fetch",
-        "--quiet",
-        "--no-tags",
-        "--no-write-fetch-head",
-        "--no-auto-gc",
-        "--",
-        url,
-        head,
-    ];
-    fetch.extend_from_slice(bases);
-    success(git, &fetch).await?;
 
     // ROLE-11 (HPH 2026-11-29, hgl-ai#231): a merge carries when what it merged is
     // reachable from `main`: a commit of `main`, or the head of a train car ahead once that
@@ -84,7 +69,8 @@ pub(super) async fn from_remote(
             ],
             Some(parent),
         )
-        .await?;
+        .await
+        .map_err(|e| e.to_string())?;
         if !matches!(automatic.status.code(), Some(0 | 1)) {
             return Err(format!("git merge-tree exited with {}", automatic.status));
         }
@@ -95,7 +81,14 @@ pub(super) async fn from_remote(
         hgl_ai_proto::check_head(auto_tree)
             .map_err(|_| "git merge-tree gave invalid tree".to_string())?;
         let mut conflicts = BTreeSet::new();
-        if automatic.status.code() == Some(1) {
+        if policy == Policy::Signoff {
+            if !automatic.status.success()
+                || auto_tree != *tree
+                || !same_changes(git, parent, merged, tree).await?
+            {
+                return Ok(None);
+            }
+        } else if automatic.status.code() == Some(1) {
             let mut terminated = false;
             for path in fields {
                 if path.is_empty() {
@@ -111,30 +104,27 @@ pub(super) async fn from_remote(
                 return Err("git merge-tree gave invalid conflict paths".into());
             }
         }
-        let diff = run(
-            git,
-            &[
-                "diff-tree",
-                "-r",
-                "--no-renames",
-                "--name-only",
-                "-z",
-                auto_tree,
-                tree,
-            ],
-            None,
-        )
-        .await?;
-        if !diff.status.success() {
-            return Err(format!("git diff-tree exited with {}", diff.status));
-        }
-        if diff
-            .stdout
-            .split(|&b| b == 0)
-            .filter(|p| !p.is_empty())
-            .any(|p| !conflicts.contains(p))
-        {
-            return Ok(None);
+        if policy == Policy::Review && auto_tree != *tree {
+            let diff = output(
+                git,
+                &[
+                    "diff-tree",
+                    "-r",
+                    "--no-renames",
+                    "--name-only",
+                    "-z",
+                    auto_tree,
+                    tree,
+                ],
+            )
+            .await?;
+            if diff
+                .split(|&b| b == 0)
+                .filter(|p| !p.is_empty())
+                .any(|p| !conflicts.contains(p))
+            {
+                return Ok(None);
+            }
         }
         ancestors.push((*parent).to_string());
         match verdicts.get(parent) {
@@ -145,55 +135,46 @@ pub(super) async fn from_remote(
     }
 }
 
+/// A clean auto-merge can still change an approved file. Compare the PR's
+/// changes on both bases, including paths, modes and full object IDs.
+async fn same_changes(git: &Path, parent: &str, merged: &str, tree: &str) -> Proof<bool> {
+    let bases = success(git, &["merge-base", "--all", parent, merged]).await?;
+    let [base] = bases.split_whitespace().collect::<Vec<_>>()[..] else {
+        return Ok(false);
+    };
+    let changes = |from, to| {
+        [
+            "diff-tree",
+            "-r",
+            "--raw",
+            "--no-abbrev",
+            "--no-renames",
+            "--no-commit-id",
+            "-z",
+            from,
+            to,
+            "--",
+        ]
+    };
+    Ok(output(git, &changes(base, parent)).await? == output(git, &changes(merged, tree)).await?)
+}
+
 fn documentation(path: &[u8]) -> bool {
     path.starts_with(b"docs/") || path.ends_with(b".md")
 }
 
 async fn success(git: &Path, args: &[&str]) -> Proof<String> {
-    stdout(args[0], run(git, args, None).await?)
+    String::from_utf8(output(git, args).await?)
+        .map_err(|_| format!("git {} gave invalid output", args[0]))
 }
 
-fn stdout(command: &str, out: Output) -> Proof<String> {
+async fn output(git: &Path, args: &[&str]) -> Proof<Vec<u8>> {
+    let out = run(git, args, None).await.map_err(|e| e.to_string())?;
     if !out.status.success() {
         // Git errors can contain the clone URL, including embedded credentials.
-        return Err(format!("git {command} exited with {}", out.status));
+        return Err(format!("git {} exited with {}", args[0], out.status));
     }
-    String::from_utf8(out.stdout).map_err(|_| format!("git {command} gave invalid output"))
-}
-
-async fn run(git: &Path, args: &[&str], attr_source: Option<&str>) -> Proof<Output> {
-    let mut cmd = tokio::process::Command::new("git");
-    cmd.current_dir(git)
-        .arg("--git-dir=.")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .env_remove("GIT_GRAFT_FILE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_SHALLOW_FILE")
-        .env_remove("GIT_WORK_TREE")
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    if args[0] != "fetch" {
-        // Fetch uses the host's Git authentication. The remerge isolates host settings.
-        cmd.args(["-c", "core.attributesFile=/dev/null"])
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .env_remove("GIT_CONFIG_COUNT")
-            .env_remove("GIT_ATTR_SOURCE")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", git.join("unused-global-config"))
-            .env("GIT_ATTR_NOSYSTEM", "1");
-    }
-    if let Some(commit) = attr_source {
-        cmd.arg(format!("--attr-source={commit}"));
-    }
-    let command = args[0];
-    tokio::time::timeout(Duration::from_secs(60), cmd.args(args).output())
-        .await
-        .map_err(|_| format!("git {command} timed out"))?
-        .map_err(|e| format!("could not run git {command}: {e}"))
+    Ok(out.stdout)
 }
 
 #[cfg(test)]
@@ -262,6 +243,8 @@ mod tests {
                     .iter()
                     .map(|&head| (head, Verdict::Clean))
                     .collect(),
+                None,
+                Policy::Review,
             )
             .await
             .unwrap()
@@ -304,6 +287,33 @@ mod tests {
         repo.advance_main("code.rs", "main");
         repo.git(&["merge", "--no-ff", "--no-edit", "-Xours", "main"]);
         assert_eq!(repo.carry(&[&reviewed]).await, None);
+    }
+
+    #[tokio::test]
+    async fn signoff_rejects_clean_merges_that_change_an_approved_file() {
+        let repo = History::new();
+        repo.advance_main("guide.md", "first\nsecond\nthird\nfourth\nfifth\n");
+        repo.git(&["merge", "--ff-only", "main"]);
+        let signed = repo.commit("guide.md", "pr\nsecond\nthird\nfourth\nfifth\n");
+        let main = repo.advance_main("guide.md", "first\nsecond\nthird\nfourth\nmain\n");
+        repo.git(&["merge", "--no-ff", "--no-edit", "main"]);
+        assert_eq!(
+            repo.carry(&[&signed]).await.as_deref(),
+            Some(signed.as_str())
+        );
+        assert_eq!(
+            from_remote(
+                repo.0.path().to_str().unwrap(),
+                &repo.git(&["rev-parse", "HEAD"]),
+                &main,
+                &BTreeMap::from([(signed.as_str(), Verdict::Clean)]),
+                None,
+                Policy::Signoff,
+            )
+            .await
+            .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
