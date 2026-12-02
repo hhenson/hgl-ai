@@ -864,6 +864,12 @@ enum Phase {
     Kill(Instant),
 }
 
+// Start the grace only after the entire signal operation, including process discovery.
+fn term_phase(send_term: impl FnOnce(), now: impl FnOnce() -> Instant) -> Phase {
+    send_term();
+    Phase::Term(now())
+}
+
 impl CapChild {
     pub fn id(&self) -> u32 {
         self.child.id()
@@ -943,8 +949,10 @@ impl CapChild {
                     if over_time || stop {
                         time_limit = over_time;
                         stopped = !over_time;
-                        signal_tree(me, scope_cg.as_deref(), libc::SIGTERM, None, pgid);
-                        phase = Phase::Term(now);
+                        phase = term_phase(
+                            || signal_tree(me, scope_cg.as_deref(), libc::SIGTERM, None, pgid),
+                            Instant::now,
+                        );
                     } else if self.method == Method::Rlimit && now >= next_sample {
                         next_sample = now + SAMPLE;
                         let (members, rss) = tree_rss(me);
@@ -1319,6 +1327,20 @@ pub fn run_with(spec: &CapSpec, method: Method, argv: &[OsString]) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn term_grace_starts_after_signal_delivery() {
+        let start = Instant::now();
+        let clock = std::cell::Cell::new(start);
+        let grace = Duration::from_secs(1);
+        let phase = term_phase(|| clock.set(start + grace), || clock.get());
+        let Phase::Term(since) = phase else {
+            panic!("expected TERM phase");
+        };
+        // A delayed signal operation must not consume any of the grace period.
+        assert!(clock.get().duration_since(since) < grace);
+        assert_eq!(since, start + grace);
+    }
 
     #[test]
     fn sizes() {

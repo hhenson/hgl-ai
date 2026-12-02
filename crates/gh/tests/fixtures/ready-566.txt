@@ -1,0 +1,2 @@
+[claude] Ready: hgl-ai#538 part B at b2e73480bba8dfd9a259449ea2f0f829e43ec3a0
+PR hhenson/hgl-ai#566 (low-disk alerts, rules 11-12 of the architect's note on #538), head b2e73480bba8dfd9a259449ea2f0f829e43ec3a0. Model: claude family, claude-opus-5-5 (w10).

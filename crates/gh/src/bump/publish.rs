@@ -1,0 +1,553 @@
+//! Checks on the tagged commit and the exact tap PR head. Assets are identified
+//! by GitHub's digest of their uploaded bytes, including the checksum sidecars.
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::{
+    Release,
+    config::{TapFlow, Target, component},
+    execute::{Record, check_pull, sha, wait, write},
+    file_contents, get,
+};
+use crate::{Result, Settings, exec::Gh, guard::Guard, invalid};
+
+// Every tap template consumes the complete set of GitHub release assets.
+fn assets_first(targets: &[Target]) -> impl Iterator<Item = &Target> {
+    let (assets, taps): (Vec<_>, Vec<_>) = targets
+        .iter()
+        .partition(|target| matches!(target, Target::GithubRelease { .. }));
+    assets.into_iter().chain(taps)
+}
+
+fn archives(target: &Target, version: &str) -> Vec<(String, String)> {
+    let Target::GithubRelease {
+        assets, targets, ..
+    } = target
+    else {
+        return vec![];
+    };
+    let mut result = Vec::new();
+    for asset in assets {
+        let name = asset.replace("{version}", version);
+        if asset.contains("{target}") {
+            result.extend(
+                targets
+                    .iter()
+                    .map(|t| (t.clone(), name.replace("{target}", t))),
+            );
+        } else {
+            result.push((name.clone(), name));
+        }
+    }
+    result
+}
+
+/// Check the full set of names and render the tagged template before creating
+/// a bump PR. A configuration error can then be fixed without publishing a tag.
+pub(super) async fn validate_targets<G: Gh>(
+    gh: &G,
+    full: &str,
+    release: &Release,
+    r: &Record,
+) -> Result<()> {
+    let mut names = BTreeSet::new();
+    let mut outputs = Outputs::new();
+    let has_tap = release
+        .targets
+        .iter()
+        .any(|t| matches!(t, Target::HomebrewTap { .. }));
+    let mut report_size = 0;
+    for target in assets_first(&release.targets) {
+        match target {
+            Target::GithubRelease { .. } => {
+                for (key, name) in archives(target, &r.next) {
+                    if !component(&name)
+                        || !names.insert(name.clone())
+                        || !names.insert(format!("{name}.sha256"))
+                    {
+                        return Err(invalid("invalid or duplicate expanded release asset name"));
+                    }
+                    report_size += name.len() + 80;
+                    if report_size > hgl_ai_bus::MAX_NOTE_BYTES / 2 {
+                        return Err(invalid("asset report exceeds hub publication limit"));
+                    }
+                    if has_tap && outputs.insert(key, (name, "0".repeat(64))).is_some() {
+                        return Err(invalid("tap template has ambiguous asset targets"));
+                    }
+                }
+            }
+            Target::HomebrewTap {
+                template,
+                formula: formula_name,
+                ..
+            } => {
+                let path = template
+                    .clone()
+                    .unwrap_or_else(|| format!("packaging/{formula_name}.rb.tmpl"));
+                let text = file_contents(gh, &format!("repos/{full}"), &r.base, &path).await?;
+                formula(&text, full, r, &outputs)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn workflow_ids<G: Gh>(gh: &G, api: &str, r: &Release) -> Result<Vec<u64>> {
+    #[derive(Deserialize)]
+    struct Page {
+        workflows: Vec<Workflow>,
+    }
+    #[derive(Deserialize)]
+    struct Workflow {
+        id: u64,
+        name: String,
+        state: String,
+    }
+    let data = gh
+        .read_bounded(
+            &format!("{api}/actions/workflows?per_page=100"),
+            true,
+            2 << 20,
+        )
+        .await
+        .map_err(crate::redacted_gh_error("could not read release workflows"))?;
+    let mut workflows = Vec::new();
+    for page in serde_json::Deserializer::from_str(&data).into_iter::<Page>() {
+        workflows.extend(
+            page.map_err(|_| invalid("invalid GitHub workflows page"))?
+                .workflows,
+        );
+    }
+    let mut ids = Vec::new();
+    for name in &r.trigger.workflows {
+        let mut matches = workflows
+            .iter()
+            .filter(|w| w.name == *name && w.state == "active");
+        let id = matches
+            .next()
+            .filter(|w| w.id > 0)
+            .ok_or_else(|| invalid("configured release workflow is missing or disabled"))?
+            .id;
+        if matches.next().is_some() {
+            return Err(invalid("ambiguous release workflow name"));
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+pub(super) async fn preflight<G: Gh>(gh: &G, api: &str, r: &Release) -> Result<()> {
+    let blockers: Vec<Value> = get(
+        gh,
+        &format!("{api}/issues?state=open&labels=release-blocker&per_page=1"),
+        1 << 20,
+    )
+    .await?;
+    if !blockers.is_empty() {
+        return Err(invalid(
+            "open release-blocker issue or PR; land or resolve it before release",
+        ));
+    }
+    for id in workflow_ids(gh, api, r).await? {
+        for status in ["queued", "in_progress", "waiting", "requested", "pending"] {
+            let page: Value = get(
+                gh,
+                &format!("{api}/actions/workflows/{id}/runs?status={status}&per_page=1"),
+                1 << 20,
+            )
+            .await?;
+            if !page["workflow_runs"]
+                .as_array()
+                .ok_or_else(|| invalid("invalid release workflow response"))?
+                .is_empty()
+            {
+                return Err(invalid(
+                    "release workflow already in flight; retry after it finishes",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn watch<G: Gh>(
+    gh: &G,
+    api: &str,
+    r: &Release,
+    tag: &str,
+    commit: &str,
+    deadline: tokio::time::Instant,
+    interval: Duration,
+) -> Result<()> {
+    for id in workflow_ids(gh, api, r).await? {
+        loop {
+            let page: Value = get(
+                gh,
+                &format!(
+                    "{api}/actions/workflows/{id}/runs?event=push&head_sha={commit}&per_page=100"
+                ),
+                4 << 20,
+            )
+            .await?;
+            let runs = page["workflow_runs"]
+                .as_array()
+                .ok_or_else(|| invalid("invalid release workflow runs response"))?;
+            // A push of main and the tag may use the same SHA. Require the tag run.
+            let runs: Vec<_> = runs
+                .iter()
+                .filter(|run| {
+                    run["event"] == "push"
+                        && run["head_branch"] == tag
+                        && run["head_sha"] == commit
+                        && run["workflow_id"] == id
+                })
+                .collect();
+            if let Some(run) = runs
+                .iter()
+                .find(|r| r["status"] == "completed" && r["conclusion"] != "success")
+            {
+                let rid = run["id"]
+                    .as_u64()
+                    .ok_or_else(|| invalid("release workflow returned an invalid run ID"))?;
+                return Err(invalid(format!(
+                    "release workflow {id} failed in run {rid}; rerun the failed jobs, then rerun gh bump"
+                )));
+            }
+            if !runs.is_empty()
+                && runs
+                    .iter()
+                    .all(|r| r["status"] == "completed" && r["conclusion"] == "success")
+            {
+                break;
+            }
+            wait(deadline,interval,"timed out waiting for the configured workflows on the tag; inspect the tagged run and rerun gh bump").await?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    state: String,
+    size: u64,
+    digest: Option<String>,
+}
+
+async fn release_assets<G: Gh>(gh: &G, api: &str, tag: &str) -> Result<BTreeMap<String, Asset>> {
+    let release: Value = get(gh, &format!("{api}/releases/tags/{tag}"), 4 << 20).await?;
+    if release["tag_name"] != tag || release["draft"] != false {
+        return Err(invalid("published release for the planned tag is missing"));
+    }
+    let id = release["id"]
+        .as_u64()
+        .ok_or_else(|| invalid("invalid published release ID"))?;
+    let pages = gh
+        .read_bounded(
+            &format!("{api}/releases/{id}/assets?per_page=100"),
+            true,
+            4 << 20,
+        )
+        .await
+        .map_err(crate::redacted_gh_error(
+            "could not read published release assets",
+        ))?;
+    let mut found = BTreeMap::new();
+    for page in serde_json::Deserializer::from_str(&pages).into_iter::<Vec<Asset>>() {
+        for asset in page.map_err(|_| invalid("invalid release assets response"))? {
+            if found.insert(asset.name.clone(), asset).is_some() {
+                return Err(invalid("duplicate published asset name"));
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn checksum<'a>(assets: &'a BTreeMap<String, Asset>, name: &str) -> Result<&'a str> {
+    let asset = assets
+        .get(name)
+        .filter(|a| a.state == "uploaded" && a.size != 0)
+        .ok_or_else(|| invalid("published release asset or sidecar missing or empty"))?;
+    asset
+        .digest
+        .as_deref()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .filter(|d| {
+            d.len() == 64
+                && d.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+        .ok_or_else(|| invalid("published asset lacks a GitHub SHA-256 digest"))
+}
+
+fn verify_asset(assets: &BTreeMap<String, Asset>, name: &str) -> Result<String> {
+    let digest = checksum(assets, name)?;
+    let sidecar = checksum(assets, &format!("{name}.sha256"))?;
+    // Verify the uploaded sidecar is precisely a sha256sum line for this asset.
+    if !["  ", " *"].iter().any(|sep| {
+        hex::encode(Sha256::digest(format!("{digest}{sep}{name}\n").as_bytes())) == sidecar
+    }) {
+        return Err(invalid(
+            "uploaded checksum sidecar differs from the asset's SHA-256",
+        ));
+    }
+    Ok(digest.into())
+}
+
+type Outputs = BTreeMap<String, (String, String)>;
+
+fn formula(template: &str, full: &str, r: &Record, outputs: &Outputs) -> Result<String> {
+    let mut expected = template
+        .replace("{{repo}}", full)
+        .replace("{{version}}", &r.next);
+    for (platform, (asset, digest)) in outputs {
+        let url = format!(
+            "https://github.com/{full}/releases/download/{}/{asset}",
+            r.tag
+        );
+        let url_key = format!("{{{{url:{platform}}}}}");
+        let sum_key = format!("{{{{sha256:{platform}}}}}");
+        if !expected.contains(&url_key) || !expected.contains(&sum_key) {
+            return Err(invalid("tap template does not cover the verified assets"));
+        }
+        expected = expected.replace(&url_key, &url).replace(&sum_key, digest);
+    }
+    if outputs.is_empty() || expected.contains("{{") {
+        return Err(invalid(
+            "tap template contains unresolved asset placeholders",
+        ));
+    }
+    Ok(expected)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn verify<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    guard: Guard<'_>,
+    release: &Release,
+    full: &str,
+    r: &Record,
+    commit: &str,
+    merge_targets: &[String],
+    deadline: tokio::time::Instant,
+    interval: Duration,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let api = format!("repos/{full}");
+    let mut outputs = Outputs::new();
+    let mut assets = Vec::new();
+    let mut taps = Vec::new();
+    for target in assets_first(&release.targets) {
+        match target {
+            Target::GithubRelease { .. } => {
+                let files = release_assets(gh, &api, &r.tag).await?;
+                for (platform, name) in archives(target, &r.next) {
+                    if !component(&name) {
+                        return Err(invalid("invalid expanded release asset name"));
+                    }
+                    let digest = verify_asset(&files, &name)?;
+                    assets.push(format!("{name} sha256:{digest}"));
+                    outputs.insert(platform, (name, digest));
+                }
+            }
+            Target::HomebrewTap {
+                name,
+                repo,
+                formula: formula_name,
+                flow: TapFlow::WorkflowPr,
+                template,
+                branch,
+                ..
+            } => {
+                let template_path = template
+                    .clone()
+                    .unwrap_or_else(|| format!("packaging/{formula_name}.rb.tmpl"));
+                let template = file_contents(gh, &api, commit, &template_path).await?;
+                let expected = formula(&template, full, r, &outputs)?;
+                let tap = s.full(repo);
+                let branch = branch
+                    .as_ref()
+                    .map(|b| b.replace("{version}", &r.next))
+                    .unwrap_or_else(|| format!("{}{formula_name}-{}", s.branch_prefix, r.next));
+                if !branch.split('/').all(component) {
+                    return Err(invalid("invalid tap branch"));
+                }
+                let number = verify_tap(
+                    gh,
+                    s,
+                    guard,
+                    &tap,
+                    &branch,
+                    formula_name,
+                    &expected,
+                    merge_targets.contains(name),
+                    deadline,
+                    interval,
+                )
+                .await?;
+                taps.push(format!("https://github.com/{tap}/pull/{number}"));
+            }
+            _ => return Err(invalid("no execution adapter for this publish target")),
+        }
+    }
+    Ok((assets, taps))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_tap<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    guard: Guard<'_>,
+    tap: &str,
+    branch: &str,
+    formula_name: &str,
+    expected: &str,
+    merge: bool,
+    deadline: tokio::time::Instant,
+    interval: Duration,
+) -> Result<u64> {
+    let api = format!("repos/{tap}");
+    let path = format!("Formula/{formula_name}.rb");
+    let matches: Vec<Value> = get(
+        gh,
+        &format!(
+            "{api}/pulls?state=all&base=main&head={}:{branch}&per_page=2",
+            s.owner
+        ),
+        1 << 20,
+    )
+    .await?;
+    let [pr] = matches.as_slice() else {
+        return Err(invalid(
+            "expected one workflow-created tap PR; inspect the release tap job and resume",
+        ));
+    };
+    let number = pr["number"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| invalid("invalid tap PR number"))?;
+    let head = sha(&pr["head"]["sha"])?.to_string();
+    loop {
+        let pr_path = format!("{api}/pulls/{number}");
+        let pr: Value = get(gh, &pr_path, 1 << 20).await?;
+        check_pull(&pr, tap, branch, &head, &s.owner)?;
+        if pr["changed_files"] != 1 {
+            return Err(invalid("tap PR must change only the configured formula"));
+        }
+        let base = sha(&pr["base"]["sha"])?;
+        // GitHub's PR file list retains the original diff after the PR merges.
+        // Bracket this mutable endpoint with reads of the exact PR head and base.
+        let files: Vec<Value> = get(gh, &format!("{pr_path}/files?per_page=2"), 2 << 20).await?;
+        if files.len() != 1
+            || files[0]["filename"] != path
+            || !matches!(files[0]["status"].as_str(), Some("added" | "modified"))
+        {
+            return Err(invalid(
+                "tap PR includes changes outside the configured formula",
+            ));
+        }
+        super::files::regular_formula(gh, &api, &head, &path).await?;
+        if file_contents(gh, &api, &head, &path).await? != expected {
+            return Err(invalid(
+                "tap formula differs from the tagged template and verified asset checksums",
+            ));
+        }
+        let latest: Value = get(gh, &pr_path, 1 << 20).await?;
+        check_pull(&latest, tap, branch, &head, &s.owner)?;
+        if latest["base"]["sha"] != base || latest["merged"] != pr["merged"] {
+            return Err(invalid("tap PR changed during formula verification; retry"));
+        }
+        if pr["merged"] == true {
+            let landed = sha(&pr["merge_commit_sha"])?;
+            super::files::regular_formula(gh, &api, landed, &path).await?;
+            if file_contents(gh, &api, landed, &path).await? != expected {
+                return Err(invalid("merged tap formula differs from verified release"));
+            }
+            return Ok(number);
+        }
+        if pr["state"] != "open" || pr["draft"] != false {
+            return Err(invalid("tap PR is closed or a draft"));
+        }
+        if crate::repo_config::main_head(gh, tap).await? != base {
+            return Err(invalid("tap main moved while verifying; rerun gh bump"));
+        }
+        if !merge {
+            return Ok(number);
+        }
+        if pr["mergeable_state"] == "clean"
+            && pr["mergeable"] == true
+            && green(gh, &api, &head).await?
+        {
+            let latest: Value = get(gh, &pr_path, 1 << 20).await?;
+            check_pull(&latest, tap, branch, &head, &s.owner)?;
+            if latest["base"]["sha"] != base || latest["mergeable_state"] != "clean" {
+                return Err(invalid("tap base or mergeability changed; rerun gh bump"));
+            }
+            let response = write(
+                gh,
+                guard,
+                "PUT",
+                &format!("{pr_path}/merge"),
+                json!({"sha":head}),
+                "merging verified tap PR at its exact head",
+            )
+            .await?;
+            if response["merged"] != true {
+                return Err(invalid("GitHub refused the tap merge; rerun gh bump"));
+            }
+            continue;
+        }
+        wait(
+            deadline,
+            interval,
+            "tap CI is pending or merge is blocked; resolve the tap PR and rerun gh bump",
+        )
+        .await?;
+    }
+}
+
+async fn green<G: Gh>(gh: &G, api: &str, head: &str) -> Result<bool> {
+    let checks: Value = get(
+        gh,
+        &format!("{api}/commits/{head}/check-runs?filter=latest&per_page=100"),
+        3 << 20,
+    )
+    .await?;
+    let checks_list = checks["check_runs"]
+        .as_array()
+        .ok_or_else(|| invalid("invalid tap check runs"))?;
+    if checks["total_count"].as_u64() != Some(checks_list.len() as u64) {
+        return Err(invalid("incomplete tap checks response"));
+    }
+    let statuses: Value = get(
+        gh,
+        &format!("{api}/commits/{head}/status?per_page=100"),
+        3 << 20,
+    )
+    .await?;
+    if statuses["sha"] != head {
+        return Err(invalid("tap statuses refer to another head"));
+    }
+    let status_list = statuses["statuses"]
+        .as_array()
+        .ok_or_else(|| invalid("invalid tap statuses"))?;
+    let mut has_check = !status_list.is_empty() && statuses["state"] == "success";
+    if !status_list.is_empty() && !has_check {
+        return Ok(false);
+    }
+    for c in checks_list {
+        if c["head_sha"] != head || c["status"] != "completed" {
+            return Ok(false);
+        }
+        match c["conclusion"].as_str() {
+            Some("success") => has_check = true,
+            Some("neutral" | "skipped") => (),
+            _ => return Ok(false),
+        }
+    }
+    Ok(has_check)
+}

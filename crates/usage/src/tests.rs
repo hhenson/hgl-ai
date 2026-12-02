@@ -68,6 +68,7 @@ fn sources(dir: &Path) -> Sources {
     )
     .unwrap();
     Sources {
+        claude_dir: None,
         credentials: auth::ProbeCredentials::new(Some(dir), |k| {
             (k == "CODEX_HOME").then(|| codex.clone().into_os_string())
         }),
@@ -181,6 +182,7 @@ async fn a_failing_source_skips_its_runtime_only() {
 fn show_table() {
     let now = parse_stamp("20261127T180000Z").unwrap();
     let r = UsageRecord {
+        profile: None,
         runtime: Runtime::Codex,
         account: "0123456789ab".into(),
         label: Some("team".into()),

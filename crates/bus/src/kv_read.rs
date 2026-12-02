@@ -14,20 +14,35 @@ pub(crate) async fn keys(
     store: &kv::Store,
     keep: impl Fn(&str) -> bool,
 ) -> Result<Vec<String>> {
+    Box::pin(filtered_keys(bus, store, ">", keep)).await
+}
+
+pub(crate) async fn filtered_keys(
+    bus: &Bus,
+    store: &kv::Store,
+    filter: &str,
+    keep: impl Fn(&str) -> bool,
+) -> Result<Vec<String>> {
     let mut out = if bus.uses_local_nkey_api() {
-        keys_by_subject(store, keep).await?
+        keys_by_subject(store, filter, keep).await?
     } else {
         let mut out = Vec::new();
-        read(bus, store, ">", DeliverPolicy::LastPerSubject, true, |m| {
-            let key = m
-                .subject
-                .strip_prefix(&store.prefix)
-                .ok_or_else(|| nats("listing keys", format!("unexpected subject {}", m.subject)))?;
-            if is_put(m.headers.as_ref()) && keep(key) {
-                out.push(key.to_string());
-            }
-            Ok(())
-        })
+        read(
+            bus,
+            store,
+            filter,
+            DeliverPolicy::LastPerSubject,
+            true,
+            |m| {
+                let key = m.subject.strip_prefix(&store.prefix).ok_or_else(|| {
+                    nats("listing keys", format!("unexpected subject {}", m.subject))
+                })?;
+                if is_put(m.headers.as_ref()) && keep(key) {
+                    out.push(key.to_string());
+                }
+                Ok(())
+            },
+        )
         .await?;
         out
     };
@@ -38,10 +53,14 @@ pub(crate) async fn keys(
 
 // Deployed single-account NKey grants can predate KV pulls. Stream-info and get
 // already suffice to list keys on those hubs.
-async fn keys_by_subject(store: &kv::Store, keep: impl Fn(&str) -> bool) -> Result<Vec<String>> {
+async fn keys_by_subject(
+    store: &kv::Store,
+    filter: &str,
+    keep: impl Fn(&str) -> bool,
+) -> Result<Vec<String>> {
     let mut subjects = store
         .stream
-        .info_with_subjects(format!("{}>", store.prefix))
+        .info_with_subjects(format!("{}{filter}", store.prefix))
         .await
         .map_err(|e| nats("listing keys", e))?;
     let mut out = Vec::new();

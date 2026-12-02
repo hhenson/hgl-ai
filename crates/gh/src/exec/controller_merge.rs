@@ -268,6 +268,7 @@ mod tests {
             dir.path(),
             r#"
 case "$*" in
+  "api --method GET --hostname github.com --include -- repos/o/r/pulls?state=open&per_page=100" | \
   "api --method GET --hostname github.com --include -- repos/o/r/pulls/7/reviews?per_page=100")
     test "$GH_TOKEN" = bot-example
     echo '[]' ;;

@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 
 use hgl_ai_proto::build::{BuilderRecord, Platform};
 
+#[cfg(feature = "integration-tests")]
+#[path = "build_cli/handoff.rs"]
+mod handoff;
+
 /// This host's platform: the one its builder advertises and builds.
 fn platform() -> &'static str {
     Platform::current()
@@ -1656,7 +1660,7 @@ env = {{ FIXTURE_CARGO = {cargo}, RUSTC = {rustc} }}
 name = "check"
 run = '''
 set -eu
-test "$CARGO_BUILD_BUILD_DIR" = "$HGL_AI_BUILD_DIR/intermediates"
+test "$CARGO_BUILD_BUILD_DIR" = "${{CARGO_TARGET_DIR%/target}}/intermediates"
 "$FIXTURE_CARGO" check --locked --offline
 '''
 "#
@@ -1703,6 +1707,78 @@ test "$CARGO_BUILD_BUILD_DIR" = "$HGL_AI_BUILD_DIR/intermediates"
         );
         std::fs::remove_file(conf).unwrap();
     }
+}
+
+#[cfg(feature = "integration-tests")]
+#[test]
+fn local_checkouts_sharing_a_build_root_run_their_own_tests() {
+    let dir = Scratch::new("checkout-tests");
+    let task = dir.0.join("task");
+    let build = dir.0.join("shared-build");
+    let recipe = dir.0.join("recipe.toml");
+    let cargo = Path::new(env!("CARGO"));
+    std::fs::create_dir(&task).unwrap();
+    std::fs::write(
+        &recipe,
+        format!(
+            r#"repo = "demo"
+env = {{ FIXTURE_CARGO = {}, RUSTC = {}, CARGO_TARGET_DIR = "wrong", CARGO_BUILD_BUILD_DIR = "wrong" }}
+[[step]]
+name = "test"
+run = 'printf "%s\n" "$CARGO_TARGET_DIR" "$CARGO_BUILD_BUILD_DIR" && "$FIXTURE_CARGO" test --lib --locked --offline'
+parser = "cargo"
+"#,
+            toml::Value::String(cargo.display().to_string()),
+            toml::Value::String(cargo.with_file_name("rustc").display().to_string())
+        ),
+    ).unwrap();
+    let mut outputs = Vec::new();
+    for name in ["first", "second"] {
+        let src = dir.0.join(name);
+        std::fs::create_dir_all(src.join("src")).unwrap();
+        std::fs::write(
+            src.join("Cargo.toml"),
+            "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n[workspace]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("Cargo.lock"),
+            "version = 4\n[[package]]\nname='probe'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        std::fs::write(src.join("src/lib.rs"), format!("#[test] fn {name}() {{}}")).unwrap();
+        git(&src, &["init", "-q"]);
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-qm", name]);
+        let out = Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+            .args(["--json", "build", "run", "demo", "--recipe"])
+            .arg(&recipe)
+            .arg("--dir")
+            .arg(&src)
+            .arg("--build-dir")
+            .arg(&build)
+            .env("HGL_AI_TASK_DIR", &task)
+            .env("HGL_AI_CONFIG", dir.0.join("missing"))
+            .env("CARGO_HOME", dir.0.join("empty-home"))
+            .env("CARGO_BUILD_BUILD_DIR", dir.0.join("inherited"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+        let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(summary["tests"]["passed"], 1);
+        let log_dir = task
+            .join("build-logs")
+            .join(summary["id"].as_str().unwrap());
+        let log = std::fs::read_to_string(log_dir.join("test.log")).unwrap();
+        assert!(log.contains(&format!("test {name} ... ok")), "{log}");
+        let mut lines = log.lines();
+        let target = PathBuf::from(lines.next().unwrap());
+        let intermediate = PathBuf::from(lines.next().unwrap());
+        assert!(target.starts_with(&build) && intermediate.starts_with(&build));
+        outputs.push((target, intermediate));
+    }
+    assert_ne!(outputs[0].0, outputs[1].0);
+    assert_ne!(outputs[0].1, outputs[1].1);
 }
 
 #[test]
@@ -1756,14 +1832,10 @@ printf '%s\n%s\n' "$TMPDIR" "$CARGO_TARGET_DIR"'''
     let summary: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     let run = logs.join(summary["id"].as_str().unwrap());
     let actual = std::fs::read_to_string(run.join("env.log")).unwrap();
-    assert_eq!(
-        actual,
-        format!(
-            "{}\n{}\n",
-            run.join("tmp").display(),
-            build.join("target").display()
-        )
-    );
+    let (tmp, target) = actual.trim_end().split_once('\n').unwrap();
+    assert_eq!(Path::new(tmp), run.join("tmp"));
+    assert!(Path::new(target).starts_with(build.join("cargo")));
+    assert!(Path::new(target).ends_with("target"));
 }
 
 #[test]

@@ -185,6 +185,7 @@ fn controllers_are_not_served_unless_named() {
         name: seat("claude"),
         role: Role::Controller,
         binding: Binding {
+            profile: None,
             runtime: Runtime::Claude,
             family: None,
             tier: Some(Tier::Frontier),
@@ -203,6 +204,7 @@ fn controllers_are_not_served_unless_named() {
     );
     let deps = Deps {
         closed: Arc::new(|_: &str, _: u64, _: bool| None),
+        pr: Arc::new(hgl_ai_tree::stale::Unknown),
         title: h.title.clone(),
         disk: h.disk.clone(),
     };
@@ -229,6 +231,7 @@ fn controllers_are_not_served_unless_named() {
     );
     let deps = Deps {
         closed: Arc::new(|_: &str, _: u64, _: bool| None),
+        pr: Arc::new(hgl_ai_tree::stale::Unknown),
         title: h.title.clone(),
         disk: h.disk.clone(),
     };
@@ -241,8 +244,11 @@ async fn a_seat_another_hosts_bridge_serves_is_not_served() {
     let h = harness();
     h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
     h.bus.put_host(hgl_ai_proto::HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "build-2".into(),
         seats: vec![hgl_ai_proto::SeatRecord {
+            profile: None,
             seat: seat("w1"),
             role: Role::Implementor,
             runtime: Runtime::Codex,
@@ -253,6 +259,8 @@ async fn a_seat_another_hosts_bridge_serves_is_not_served() {
         }],
         memcap_gb: 64,
         work_root_free_gb: 500,
+        min_free_gb: None,
+        free_measured: false,
         updated_at: hgl_ai_proto::utc_now_stamp(),
         bridge: None,
         accounts_capable: false,

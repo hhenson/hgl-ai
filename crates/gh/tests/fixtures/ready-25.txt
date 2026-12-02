@@ -1,0 +1,4 @@
+[claude] (w1) Ready: hgl-ai#17 at 2e2e4c4a
+Model: claude family, claude-opus-5-5 (claude runtime)
+The pre-existing early family recording is filed as #34.
+Checks: unit tests passed.

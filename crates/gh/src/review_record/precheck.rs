@@ -222,11 +222,40 @@ pub(crate) async fn complete(
     seq: u64,
     sent: &StreamNote,
 ) -> Result<bool> {
+    complete_with(bus, lock, full, pr, seq, sent, false).await
+}
+
+pub(crate) async fn complete_handoff(
+    bus: &Bus,
+    lock: &LandLock,
+    full: &str,
+    pr: u64,
+    seq: u64,
+    sent: &StreamNote,
+) -> Result<bool> {
+    complete_with(bus, lock, full, pr, seq, sent, true).await
+}
+
+async fn complete_with(
+    bus: &Bus,
+    lock: &LandLock,
+    full: &str,
+    pr: u64,
+    seq: u64,
+    sent: &StreamNote,
+    handoff: bool,
+) -> Result<bool> {
     let key = format!("{}{seq}", ready_prefix(full, pr));
     let Some(entry) = bus.state_get(&key).await? else {
         return Ok(false);
     };
     let mut round: Observation = decode(&entry.value)?;
+    if handoff {
+        if sent.note.kind != Kind::Ready {
+            return Ok(false);
+        }
+        round.expect_note(&sent.note);
+    }
     let Some(delivered) = round.delivery(sent) else {
         return Ok(false);
     };

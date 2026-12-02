@@ -452,3 +452,102 @@ async fn sessions_and_the_p2_batch_survive_a_restart() {
         "pruned"
     );
 }
+
+/// hgl-ai#586: a malformed `disk.notices` keeps its restore retrying without preventing
+/// the console's HTTP listener from serving unrelated pages.
+#[tokio::test]
+async fn unreadable_disk_notices_do_not_block_http_startup() {
+    let Some(hub) = start_hub() else { return };
+    let admin = Bus::connect_with(&hub.url, Some(hub.creds["hub-admin"].clone()))
+        .await
+        .unwrap();
+    admin.provision().await.unwrap();
+    let console_bus = Bus::connect_with(&hub.url, Some(hub.creds["console"].clone()))
+        .await
+        .unwrap();
+    console_bus
+        .console_put("disk.notices", &"not a disk-notice record")
+        .await
+        .unwrap();
+    let (pem, public) = apple_key();
+    let providers = Providers::start(public).await;
+    let mut h = Harness::new(&providers, &pem);
+    h.cfg.hub.url = hub.url.clone();
+    h.cfg.hub.token_file = hub.cred_files["console"].display().to_string();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    h.cfg.console.as_mut().unwrap().listen = format!("127.0.0.1:{port}");
+    let server = tokio::spawn(hgl_ai_console::service::run(h.cfg.clone()));
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:{port}/signin");
+    let response = until("HTTP while disk restoration keeps failing", || async {
+        client.get(&url).send().await.ok()
+    })
+    .await;
+    assert_eq!(response.status(), 200);
+    assert!(
+        console_bus
+            .console_get::<hgl_ai_console::DiskNotices>("disk.notices")
+            .await
+            .is_err(),
+        "the key is still unreadable while HTTP works"
+    );
+    server.abort();
+}
+
+/// A healthy restart through `run` attaches the persisted sessions before the listener
+/// accepts its first authenticated request, rather than redirecting once and recovering.
+#[tokio::test]
+async fn run_restores_sessions_before_the_first_request() {
+    let Some(hub) = start_hub() else { return };
+    let admin = Bus::connect_with(&hub.url, Some(hub.creds["hub-admin"].clone()))
+        .await
+        .unwrap();
+    admin.provision().await.unwrap();
+    let console_bus = Arc::new(
+        Bus::connect_with(&hub.url, Some(hub.creds["console"].clone()))
+            .await
+            .unwrap(),
+    );
+    let (pem, public) = apple_key();
+    let providers = Providers::start(public).await;
+    let mut h = Harness::new(&providers, &pem);
+    h.cfg.hub.url = hub.url.clone();
+    h.cfg.hub.token_file = hub.cred_files["console"].display().to_string();
+
+    let app = Arc::new(App::new(h.cfg.clone()).unwrap());
+    app.set_hub(console_bus.clone());
+    hgl_ai_console::service::restore(&app, &console_bus).await;
+    let base = serve(app).await;
+    let (mut browser, _key) = signed_in(&base).await;
+    until("the persisted session", || async {
+        let sessions = console_bus.console_list::<Value>("session.").await.unwrap();
+        (!sessions.is_empty()).then_some(())
+    })
+    .await;
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let addr = format!("127.0.0.1:{port}");
+    h.cfg.console.as_mut().unwrap().listen = addr.clone();
+    let server = tokio::spawn(hgl_ai_console::service::run(h.cfg.clone()));
+    until("the restarted listener", || async {
+        tokio::net::TcpStream::connect(&addr).await.ok().map(|_| ())
+    })
+    .await;
+    browser.base = format!("http://{addr}");
+    assert_eq!(
+        browser.get("/telemetry").await.status(),
+        200,
+        "the first request with the saved cookie succeeds"
+    );
+    server.abort();
+}

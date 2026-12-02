@@ -33,8 +33,8 @@ impl<B: BusApi> Bridge<B> {
             sync,
             stopped,
             inbox,
-            self.opts.fetch_max,
-            self.opts.fetch_wait,
+            (self.opts.fetch_max, self.opts.fetch_wait),
+            self.power_awake.subscribe(),
         )
         .await;
     }
@@ -67,12 +67,16 @@ impl<B: BusApi> Bridge<B> {
                 return;
             }
         }
+        if !*self.power_awake.borrow() {
+            st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+            return;
+        }
         tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %d.note().kind, from = %d.note().sender, "note");
-        if d.note().branch.is_some()
+        if (d.note().kind.ends_task() || d.note().branch.is_some() || d.note().pr.is_some())
             && !self.cfg.controller().is_ok_and(|s| d.note().sender == s)
             && d.note().sender.as_str() != self.cfg.github.coord_seat
         {
-            tracing::warn!(target: "hgl_ai_bridge", %seq, "PR branch verdict from an unexpected seat; terminated");
+            tracing::warn!(target: "hgl_ai_bridge", %seq, "task-ending or PR-scoped note from an unexpected seat; terminated");
             let _ = d.term().await;
             return;
         }
@@ -160,12 +164,73 @@ impl<B: BusApi> Bridge<B> {
             let _ = d.ack().await;
             return;
         };
+        // A branch recorded in task.json is not enough: a turn may have checked out
+        // another PR without updating that record yet.
+        let mut matching = [note.kind != Kind::Landed; 2];
+        if note.kind == Kind::Landed {
+            for review in [false, true] {
+                let Some(dir) = self
+                    .trees
+                    .layout()
+                    .task_dir(seat.name(), &task, review)
+                    .ok()
+                else {
+                    continue;
+                };
+                let Ok(file) = hgl_ai_tree::read_task_or_removing(&dir) else {
+                    continue;
+                };
+                if review {
+                    matching[1] = note.pr == Some(task.issue)
+                        || note.head.is_some() && file.head.as_deref() == note.head.as_deref();
+                } else if note.branch.is_some() && file.branch.as_deref() == note.branch.as_deref()
+                {
+                    match self.cleanup_checkout_matches(&dir, &file).await {
+                        Ok(matches) => matching[0] = matches,
+                        Err(()) => {
+                            st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        // A cached end means a previous attempt began ending this task but might not
+        // have recorded it on the hub. A later tree does not cancel that obligation.
+        let retry = lock(&seat.ended).get(&task) == Some(d.seq());
+        if !matching.iter().any(|m| *m) {
+            if retry
+                && self
+                    .bus
+                    .ended_put(seat.name(), &task, d.seq())
+                    .await
+                    .is_err()
+            {
+                st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                return;
+            }
+            let _ = d.ack().await;
+            lock(&seat.failures).clear(d.seq());
+            return;
+        }
+        let mut protected = [false, true].into_iter().any(|review| {
+            !matching[review as usize]
+                && self
+                    .trees
+                    .layout()
+                    .task_dir(seat.name(), &task, review)
+                    .is_ok_and(|dir| dir.exists())
+        });
         let end = d.seq();
         let ends = |start: Option<u64>| start.is_none_or(|s| s < end);
         let mut stopped = false;
         let mut kept = None;
         if let Some(r) = st.running.as_mut()
             && r.target.task() == Some(&task)
+            && match &r.target {
+                Target::Tree { review, .. } => matching[*review as usize],
+                _ => false,
+            }
         {
             if ends(r.start) {
                 let _ = r.stop.send(Stop::Now);
@@ -177,12 +242,64 @@ impl<B: BusApi> Bridge<B> {
                 kept = Some(r.target.clone());
             }
         }
+        // A running turn could have switched branches while it was stopping.
+        if stopped && note.kind == Kind::Landed && matching[0] {
+            let dir = self.trees.layout().task_dir(seat.name(), &task, false).ok();
+            if let Some((dir, file)) = dir.and_then(|dir| {
+                hgl_ai_tree::read_task_or_removing(&dir)
+                    .ok()
+                    .map(|file| (dir, file))
+            }) {
+                if file.branch.as_deref() != note.branch.as_deref() {
+                    matching[0] = false;
+                    protected = true;
+                } else {
+                    match self.cleanup_checkout_matches(&dir, &file).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            matching[0] = false;
+                            protected = true;
+                        }
+                        Err(()) => {
+                            st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                            return;
+                        }
+                    }
+                }
+            } else {
+                matching[0] = false;
+                protected = true;
+            }
+        }
+        if !matching.iter().any(|m| *m) {
+            if retry
+                && self
+                    .bus
+                    .ended_put(seat.name(), &task, d.seq())
+                    .await
+                    .is_err()
+            {
+                st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                return;
+            }
+            let _ = d.ack().await;
+            lock(&seat.failures).clear(d.seq());
+            return;
+        }
+        if !protected {
+            let cached = lock(&seat.ended).end(task.clone(), end);
+            if cached.is_err() {
+                st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                return;
+            }
+        }
         // Notes of the task still queued (the seat was busy elsewhere) would recreate its
         // tree and run a turn after the removal: they are moot. Notes sent after this one
         // (a later seq) are newer intent and stay.
-        let (moot, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut st.pending)
-            .into_iter()
-            .partition(|p| p.seq() < d.seq() && p.note().task().as_ref() == Some(&task));
+        let (moot, rest): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut st.pending).into_iter().partition(|p| {
+                !protected && p.seq() < d.seq() && p.note().task().as_ref() == Some(&task)
+            });
         st.pending = rest;
         for p in moot {
             tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = p.seq(), kind = %p.note().kind, %task, "a queued note of an ended task; acked");
@@ -193,6 +310,9 @@ impl<B: BusApi> Bridge<B> {
         let mut errors = Vec::new();
         let mut cleared = Vec::new();
         for review in [false, true] {
+            if !matching[review as usize] {
+                continue;
+            }
             let target = Target::Tree {
                 task: task.clone(),
                 review,
@@ -208,7 +328,9 @@ impl<B: BusApi> Bridge<B> {
                 .ok()
                 .filter(|p| p.exists())
             {
-                let start = hgl_ai_tree::read_task(&dir).ok().and_then(|f| f.seq);
+                let start = hgl_ai_tree::read_task_or_removing(&dir)
+                    .ok()
+                    .and_then(|f| f.seq);
                 if !ends(start) {
                     tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = end, ?start, %target, "a tree made after this end; left alone");
                     continue;
@@ -222,6 +344,16 @@ impl<B: BusApi> Bridge<B> {
                     errors.push(format!("a process still held {}", lp.display()));
                 }
             }
+            let expected = if note.kind == Kind::Landed {
+                self.trees
+                    .layout()
+                    .task_dir(seat.name(), &task, review)
+                    .ok()
+                    .and_then(|dir| hgl_ai_tree::read_task_or_removing(&dir).ok())
+                    .and_then(|file| if review { file.head } else { file.branch })
+            } else {
+                None
+            };
             let trees = self.trees.clone();
             let (s, t) = (seat.name().clone(), task.clone());
             let failed =
@@ -244,7 +376,7 @@ impl<B: BusApi> Bridge<B> {
             match failed {
                 // Owed apart from the end, which stands: tried again until it works.
                 Some(e) => {
-                    lock(&seat.cleanup).owe(&task, review, end, &e);
+                    lock(&seat.cleanup).owe_scoped(&task, review, end, &e, expected.as_deref());
                     errors.push(format!(
                         "{e} (the removal is tried again every {:?} until it works)",
                         self.opts.cleanup_retry
@@ -259,13 +391,11 @@ impl<B: BusApi> Bridge<B> {
         lock(&seat.busy_told).retain(|t| !cleared.contains(t));
         lock(&seat.prep_told).retain(|t| !cleared.contains(t));
         lock(&seat.blocked_told).retain(|t| !cleared.contains(t));
-        if let Err(e) = lock(&seat.ended).end(task.clone(), d.seq()) {
-            tracing::warn!(
-                target: "hgl_ai_bridge",
-                seat = %seat.name(), %task, "caching the end of the task: {e}"
-            );
-        }
-        let recorded = self.bus.ended_put(seat.name(), &task, d.seq()).await;
+        let recorded = if protected && !retry {
+            Ok(())
+        } else {
+            self.bus.ended_put(seat.name(), &task, d.seq()).await
+        };
         if !removed.is_empty() || stopped || !errors.is_empty() {
             let body = service::cleanup_body(
                 &self.cfg.host,
@@ -292,6 +422,22 @@ impl<B: BusApi> Bridge<B> {
         }
     }
 
+    async fn cleanup_checkout_matches(
+        &self,
+        dir: &std::path::Path,
+        file: &hgl_ai_tree::TaskFile,
+    ) -> std::result::Result<bool, ()> {
+        // Once a removal has removed src, the preserved removal record identifies it.
+        if !dir.join("src").exists() && dir.join(hgl_ai_tree::REMOVING_FILE).is_file() {
+            return Ok(true);
+        }
+        let (trees, dir, file) = (self.trees.clone(), dir.to_path_buf(), file.clone());
+        tokio::task::spawn_blocking(move || trees.checkout_matches(&dir, &file))
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())
+    }
+
     /// Try again the removals the seat owes (a failed removal on `landed` or `closed`): each
     /// whose tree no turn uses now. Reported when it works.
     pub(super) async fn retry_cleanup(&self, seat: &Arc<SeatRt>, st: &mut SeatState<B::Delivery>) {
@@ -312,6 +458,38 @@ impl<B: BusApi> Bridge<B> {
                 .ok()
                 .filter(|p| p.exists())
             {
+                let file = hgl_ai_tree::read_task_or_removing(&dir).ok();
+                let changed = o.expected.as_deref().is_some_and(|expected| {
+                    file.as_ref().is_none_or(|f| {
+                        if o.review {
+                            f.head.as_deref() != Some(expected)
+                        } else {
+                            f.branch.as_deref() != Some(expected)
+                        }
+                    })
+                });
+                if changed
+                    || file
+                        .as_ref()
+                        .and_then(|f| f.seq)
+                        .is_some_and(|seq| seq > o.end)
+                {
+                    lock(&seat.cleanup).settle(&task, o.review);
+                    continue;
+                }
+                if o.expected.is_some()
+                    && !o.review
+                    && let Some(file) = file.as_ref()
+                {
+                    match self.cleanup_checkout_matches(&dir, file).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            lock(&seat.cleanup).settle(&task, o.review);
+                            continue;
+                        }
+                        Err(()) => continue,
+                    }
+                }
                 let lp = dir.join(lock::TURN_LOCK);
                 if lp.exists()
                     && matches!(FileLock::turn_patiently(&lp).await, Ok(None))
@@ -431,7 +609,13 @@ impl<B: BusApi> Bridge<B> {
     /// `runtime family/model`.
     pub(super) fn describe(&self, b: &Binding) -> String {
         match self.cfg.resolve(b) {
-            Ok(r) => format!("{} {}/{}", r.runtime, r.family, r.model),
+            Ok(r) => {
+                let runtime = r
+                    .profile
+                    .as_ref()
+                    .map_or_else(|| r.runtime.to_string(), |p| format!("{}@{p}", r.runtime));
+                format!("{} {}/{}", runtime, r.family, r.model)
+            }
             Err(e) => format!("{} ({e})", b.runtime),
         }
     }
