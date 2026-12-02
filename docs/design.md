@@ -818,7 +818,10 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     for a `put` (`last_request`), in the `removing` `st` for a cancel. A repeat of
     that request id is answered from there before any generation check, so the
     `put` that installed B is not told `stale` because the timer is now B. Another
-    request id that targets A is `stale`.
+    request id that targets A is `stale`. A marker is never replaced before its
+    answer exists: reconciliation at start, and every `put` or removal before it
+    changes a timer, first writes the `req` result for the marker it finds without
+    one.
   - **Removal is one recoverable sequence**, for a cancel and for a finished one-shot
     after its 24 h: (1) a fenced `st` write `removing` at that `gen`, with the
     cancel's request id; (2) for a window, `win` is rewritten at that `gen` with
@@ -955,27 +958,40 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     | Guarantee | Authority | Record | Fence |
     | --- | --- | --- | --- |
     | A fire comes only from a registered timer at its current generation | the generator, on a request signed by a hub user that TIMER-16 allows | `def` and its `gen` | the lease `timer.generator` and the epoch over `HGL_TIMERS` (TIMER-18); per-user grants (TIMER-19) |
-    | An action starts only after that fire was admitted to its registrant | the generator, on a `claim` signed by the owner under the lease `timer.reg.<user>` | `claimed_at` in `st` | the same epoch; `start_within` on the registrant |
+    | The decision to start an action is made only after that fire was admitted to its registrant, and inside `start_within` | the generator, on a `claim` signed by the owner under the lease `timer.reg.<user>` | `claimed_at` in `st` | the same epoch; `start_within` on the registrant |
     | Every fire ends in one recorded outcome, and only the generator moves the schedule | the generator | `st`: `last`, `recent`, `next` | the same epoch; one event handled at a time |
-    | A repeated or overlapping action changes nothing it should not | the action | the action's own | the action's resource: its lock, with the fencing token (below) |
-  - **What it does not, and cannot.** At most once, and one at a time. An admitted
-    action may run again (a cut-off run), may overlap an earlier run (a registrant
-    handed over while its child still works; a supervisor paused with a live child
-    cannot stop it), may start within `start_within` after its fire was settled,
-    and may still be running after `timeout`. No clock or lease at the timer closes
-    these: only the resource the action changes can. So:
-    - **Every action carries its own fence.** A service lists an action in
-      `act.<user>` with how a repeat or an overlap is made harmless, and a `call`
-      for an action without that entry is refused. The first ones: a train step
-      (the landing lock, fenced, docs/protocol.md §8); a builder's build of `main`
-      (the build's create-only dispatch intent and the builder lease); the
-      coordinator's window edge and harvest period (a level read again; a cursor
-      moved by compare-and-set).
-    - **A fencing token.** An admission returns `{gen, seq, n}`, `n` counting that
-      fire's admissions. The registrant gives it to the action, and an action that
-      writes hub state under its own lock records the newest token it has seen and
-      refuses an older one, so a superseded run changes nothing after its
-      successor started.
+    | A repeated, overlapping or late action changes only what its own resource lets it | the action | the action's own | exactly what that resource enforces, listed per action below; nothing more is claimed |
+  - **What it does not, and cannot.** At most once, one at a time, or an end by a
+    time. An admitted action may run again (a cut-off run); may overlap an earlier
+    run (a registrant handed over while its child still works: a supervisor paused
+    with a live child cannot stop it, so a takeover never proves the earlier action
+    ended); may be dispatched after its fire was settled (the registrant decided
+    inside `start_within` and was suspended before it launched the child); and may
+    still be running after `timeout`. The timer bounds the *decision* to start,
+    never the action's effect. No clock or lease at the timer does more: only the
+    resource the action changes can. So:
+    - **Every action is listed with the fence its resource enforces**, in
+      `act.<user>`, and a `call` for an action not listed is refused. The claim made
+      for an action is that fence and no more:
+
+      | Action | What its resource enforces | What it does not |
+      | --- | --- | --- |
+      | train step | the landing records and the merge: writes fenced by the landing epoch (docs/protocol.md §8), so a superseded step cannot record or request a merge | `train.<repo>` is written by a per-key revision check after the lock is confirmed, so a former holder can commit one stale train-state update (the reviewer's fixture; it exists with today's user timers; hgl-ai#765). The train cutover (§10.8 step 1) waits on that issue |
+      | builder's build of `main` | one build per inputs: a create-only dispatch intent; one serving process: the builder lease | a second dispatch for other inputs |
+      | coordinator's window edge | none needed: the level is read again at each decision | — |
+      | coordinator's harvest period | the cursor moves by compare-and-set under its lease | — |
+    - **One timer per protected action.** Where an action's entry says `exclusive`
+      (a train step for a repository), the generator refuses a second live timer of
+      that owner for the same action and argument. So one timer's history orders
+      every admission to that resource.
+    - **A fencing token for a resource that can use one.** An admission returns
+      `{gen, seq, n}`, `n` counting that fire's admissions; within one timer, and
+      across its re-registration (a `gen` only rises), a later admission's token is
+      greater. With one timer per protected action, tokens at a resource are
+      comparable. An action whose resource stores the newest token and checks it in
+      the same write as each change refuses a superseded run. No action does that
+      today; hgl-ai#765 is where the train's would go. Until an action's entry says
+      so, the token is carried and recorded, and promises nothing.
   - **Generator, a `call`.** (1) a fenced `st` write (TIMER-18): `phase: firing`, the
     new `seq`, `due`, `fired_at` (the instant of this write) and `deadline`
     (`fired_at` plus `max_run`); a republish changes neither; (2) publish; (3) `st`:
@@ -989,9 +1005,9 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
   - **Registrant.** One process per hub user serves that user's fires, holding the
     lease `HGL_LOCKS/timer.reg.<user>` as a builder holds `builder.<label>`. A second
     instance waits. A registrant that cannot confirm its lease for half its
-    `max_age` starts nothing more and stops its running action, or, where an action
-    cannot be stopped (the delegated landing helper), relies on that action's own
-    lock; so it has stopped before another instance can take the lease. It pulls a
+    `max_age` decides no further start and stops its running action where it can.
+    That limits overlap; it does not exclude it (a paused supervisor runs none of
+    this), and what then holds is the action's own fence, above. It pulls a
     fire, verifies the generator's signature, and sends a `claim` for that `gen` and
     `seq`, naming its lease token. `admitted`: it may start (below), then sends `done`
     with the outcome and repeats it, at most 60 s apart, until the generator gives a
@@ -1013,11 +1029,11 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
       unclaimed fire's expiry never falls after its deadline.
 
     A second `claim` for a claimed fire, while these hold, is admitted again: it is
-    a run that was cut off (the same instance after a restart, or the next lease
-    holder, whose predecessor has stopped by the lease rule), and the action
-    repeats. A `call` is therefore at least once inside its `deadline`, and a
-    registrant's action must be safe to repeat (a train pass is, under the landing
-    lock).
+    taken as a run that was cut off (the same instance after a restart, or the next
+    lease holder), and the action repeats; the earlier run may in fact still be
+    working. A `call` is therefore at least once inside its `deadline`, and a
+    registrant's action must be safe to repeat (a train pass is for its merges; see the
+    table above).
   - **Permission to start is short and is measured by the registrant.** An
     `admitted` answer carries `start_within`: the lesser of 30 s and the time left
     to the `deadline` when the generator wrote the admission. The registrant may
@@ -1030,8 +1046,10 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     process that was paused, a new process handling a redelivery: none may start;
     each claims again with a new request id, and the generator decides again (a
     settled fire is refused). A claim's request id is never used by another process
-    or after its `start_within`. This bounds when a start is decided; an action that
-    has started runs to its own end, as before.
+    or after its `start_within`. This bounds when a start is *decided*. A registrant
+    suspended between that decision and launching its child launches it on resume,
+    whatever the time; and an action that has started runs to its own end. Neither
+    is bounded by the timer.
   - **Settlement** is also one fenced `st` write, and it ends admission:
     - `done` from the owner for the claimed fire: the result is recorded, and for
       `after` the next fire is set from that moment;
@@ -1062,7 +1080,9 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     - the fire is of the generation before a schedule edit and was running when the
       edit came: `st` keeps it as `prev: {gen, seq}` until its result or its
       `report_by`. Its `done` is recorded in `recent` as `superseded` with the
-      result: `recorded-superseded`;
+      result: `recorded-superseded`. There is one `prev`: while it is outstanding a
+      further schedule-changing `put` is refused as `busy`, to be sent again, so no
+      edit displaces a fire whose result is still owed;
     - anything else: the fire left `recent`, the timer is `removing` or gone, or the
       name was removed and registered again (its `gen` is neither the current one
       nor `prev`): `stale`. Nothing is recorded but a count on the timer, if it
@@ -1105,7 +1125,8 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     | Generator away while a registrant repeats `done` | handled before the `timeout` write: `recorded`; after it: `recorded-late`, and for `after` the next fire was set at the `timeout`. No claim is admitted past the original `deadline` |
     | Generator stops after a late `done` changed its entry, before its answer | the repeat is answered `recorded-late` from the entry's flag |
 
-    No action starts while the generator cannot answer; none was issued then either.
+    No start is decided while the generator cannot answer; no fire was issued then
+    either.
     A registrant may keep an unreported result in its own state to send after a
     restart; the design does not require it.
   - **Notes** are on disk in `HGL_NOTES`, whose dedup window is 24 h. The only
@@ -1129,7 +1150,8 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     result that arrives after its `timeout` is `recorded-late` (TIMER-10). The
     registrant, one process by its lease, also runs one action per timer: a fire that arrives while the last still runs
     waits (`in_progress` every 20 s) and then runs, or is dropped past `not_after`. So
-    a step that outlives `max_run` delays the next and never overlaps it.
+    within one registrant process a step that outlives `max_run` delays the next;
+    across a handoff the action's own fence decides (TIMER-10).
   - **After a failure.** After `fail` or `timeout` an `after` timer fires again after
     `first`, doubling to its period.
 - **TIMER-21 — A note's outcome is its publication** (*proposed*). The timer's
@@ -1295,7 +1317,8 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
 *Proposed.* Each step keeps the old path until its cutover; the order keeps `main`
 working.
 
-1. **Trains.** The runner registers; an old user timer beside it is safe (the landing
+1. **Trains.** After hgl-ai#765 (the train state under the landing fence). The runner
+   registers; an old user timer beside it is safe (the landing
    lock refuses the overlap) and redundant. Cutover per repository: after the runner's
    first clean pass, `client train uninstall` on the owner's login. `client train
    install` then refuses a repository whose `train-<repo>` is registered, and is
@@ -1412,11 +1435,21 @@ Unit, on scripted time:
   refused once the fire is settled; the same with the registrant's host suspended
   for 30 s while the hub's clock runs (the suspend-counting clock sees it); the
   first send's time is kept across retries of one request id;
-- fences: a `call` for an action with no fence entry in `act` is refused; with a
-  supervisor paused and its child still working, the successor is admitted with a
-  higher token and the child's later write under the action's lock is refused
-  (shown for the train step with the landing lock, and for a scripted action that
-  records tokens);
+- fences: a `call` for an action not listed in `act` is refused; a second live timer
+  for an `exclusive` action and argument is refused. With a supervisor paused and
+  its child still working, the successor is admitted with a greater token; for a
+  scripted action that checks the token in its write, the child's later write is
+  refused; for the train step, the child's landing-record write is refused and its
+  `train.<repo>` update is not (the gap of hgl-ai#765, asserted as it is until that
+  issue closes);
+- the decision boundary: a registrant suspended after its start decision and before
+  launching its child launches it on resume after the deadline; the fire reads
+  `timeout`, and a late `done` is `recorded-late`;
+- two edits while a call runs: the second schedule-changing `put` is `busy` until the
+  first fire's result or its `report_by`, then accepted;
+- a `put` X installs B and the generator stops before X's answer; after restart a
+  `put` Y edits B to C: X's result exists before Y's change, and X repeated is
+  answered accepted;
 - handoff of a pulled fire: A's claim arrives after B took the lease; A is refused
   for the holder, does not acknowledge, and B pulls and runs the fire once; a redelivery to a new process starts nothing on
   the old answer; a claim's request id reused by another process is refused;
