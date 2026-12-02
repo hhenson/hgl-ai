@@ -121,6 +121,8 @@ Use the JSON body below for `receipt`.
 - All scratch goes inside `$HGL_AI_TASK_DIR` (`TMPDIR` and `CARGO_TARGET_DIR`
   point there), never `/tmp`.
 - Never remove worktrees or branches; the bridge does on `landed` or `closed`.
+- Prefer `gh api repos/OWNER/REPO/issues/N` or `pulls/N` for seat reads.
+  These use the REST allowance and leave GraphQL points for reviews and gates.
 - While `hgl-ai state get hold` has a value, defer every GitHub call that can wait.
 - When `mode` is `drain`, finish in-flight work and take nothing new.
 - `ready`, `blocked`, `sendback`, `approved`, `landed` also get one GitHub

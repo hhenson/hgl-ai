@@ -91,7 +91,7 @@ async fn poll_counts_conflicts_across_open_pr_pages() {
     settings.clone_url = dir.path().to_str().unwrap().to_owned();
     let batch = |main: &str| {
         json!({"data": {
-            "rateLimit": {"cost": 1, "remaining": 1000, "resetAt": "2100-01-01T00:00:00Z"},
+            "rateLimit": {"cost": 1, "remaining": 1001, "resetAt": "2100-01-01T00:00:00Z"},
             "r0": {"main": {"target": {"oid": main}}, "pullRequests": {
                 "totalCount": 3,
                 "pageInfo": {"hasNextPage": true, "endCursor": "pr-page-one"},
@@ -100,10 +100,10 @@ async fn poll_counts_conflicts_across_open_pr_pages() {
         }})
         .to_string()
     };
-    let more = json!({"data": {"repository": {"pullRequests": {
-        "pageInfo": {"hasNextPage": false},
-        "nodes": [{"number": 2, "headRefOid": conflicting}, {"number": 3, "headRefOid": base}]
-    }}}})
+    let more = json!([
+        {"number": 1, "head":{"sha":clean}}, {"number": 2,"head":{"sha":conflicting}},
+        {"number": 3,"head":{"sha":base}}
+    ])
     .to_string();
     let opts = CoordOpts {
         once: true,
@@ -115,7 +115,7 @@ async fn poll_counts_conflicts_across_open_pr_pages() {
             .on("auth status", "")
             .on("query Backlog", &fixture("backlog-batch.json"))
             .on("query Intake", &empty_intake(1).to_string())
-            .on("endCursor=pr-page-one", &more)
+            .on("pulls?state=open&per_page=100", &more)
             .on("graphql", &batch(main));
         coord::run(&gh, &settings, Some(&bus), &opts, &mut Vec::new())
             .await
@@ -124,6 +124,27 @@ async fn poll_counts_conflicts_across_open_pr_pages() {
         assert_eq!(Table::parse(&table.value).conflicts, Some(expected));
         assert!(gh.calls().iter().all(|call| !call.contains("-X POST")));
     }
+    // The full coordinator observation, including a repo with no open PRs, drives the timer.
+    settings.gates.entry("alpha".into()).or_default().train = true;
+    let idle = FakeGh::default()
+        .on("auth status", "")
+        .on("query Backlog", &fixture("backlog-batch.json"))
+        .on("query Intake", &empty_intake(1).to_string())
+        .on("query CoordinatorScan", r#"{"data":{"rateLimit":{"cost":1,"remaining":4998},"r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}"#);
+    coord::run(&idle, &settings, Some(&bus), &opts, &mut Vec::new())
+        .await
+        .unwrap();
+    let timer = FakeGh::default();
+    let pass = Box::pin(crate::train::step(
+        &timer, &settings, &bus, "alpha", "", false, None,
+    ))
+    .await
+    .unwrap();
+    assert!(pass.lines.is_empty() && pass.front.is_none());
+    assert!(
+        timer.calls().is_empty(),
+        "an idle timer must make zero GitHub requests"
+    );
 }
 
 #[tokio::test]
@@ -210,7 +231,7 @@ async fn a_round_writes_the_table_alerts_and_hold() {
     // The allowance runs low: the round writes `hold`; the backlog round and the next round
     // do not run.
     let low = fixture("coord-batch.json")
-        .replace("\"remaining\": 4945", "\"remaining\": 40")
+        .replace("\"remaining\": 4945", "\"remaining\": 1000")
         .replace("2026-01-05T12:55:49Z", "2100-01-01T00:00:00Z");
     let gh = FakeGh::default()
         .on("auth status", "")
@@ -224,6 +245,10 @@ async fn a_round_writes_the_table_alerts_and_hold() {
         b.state_get(state::KEY_HOLD).await.unwrap().unwrap().value,
         "2100-01-01T00:00:00Z"
     );
+    let budget_alert = inbox.fetch(1, Duration::from_secs(2)).await.unwrap();
+    assert_eq!(budget_alert.len(), 1);
+    assert!(budget_alert[0].note.body.contains("1000 of 5000"));
+    budget_alert[0].ack().await.unwrap();
     assert!(!gh.calls().iter().any(|c| c.contains("query Backlog")));
     assert!(
         b.state_get(state::KEY_BACKLOG).await.unwrap().is_some(),

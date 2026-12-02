@@ -96,21 +96,21 @@ fn display_conflict_path(path: &[u8]) -> String {
 }
 
 /// Check every supplied PR independently against the same exact main snapshot.
-pub(crate) async fn count_conflicts(
+pub(crate) async fn conflicting_heads(
     url: &str,
     main: &str,
     heads: &[&str],
     token: Option<&str>,
-) -> Result<usize> {
+) -> Result<std::collections::BTreeSet<String>> {
     if heads.is_empty() {
-        return Ok(0);
+        return Ok(Default::default());
     }
     let mut shas = vec![main];
     shas.extend_from_slice(heads);
     shas.sort_unstable();
     shas.dedup();
     let dir = fetch_commits(url, &shas, token).await?;
-    let mut conflicts = 0;
+    let mut conflicts = std::collections::BTreeSet::new();
     for head in heads {
         let output = run(
             dir.path(),
@@ -120,7 +120,9 @@ pub(crate) async fn count_conflicts(
         .await?;
         match output.status.code() {
             Some(0) => {}
-            Some(1) => conflicts += 1,
+            Some(1) => {
+                conflicts.insert((*head).to_owned());
+            }
             _ => return Err(Error::Invalid("git merge-tree failed".into())),
         }
     }
@@ -1052,10 +1054,10 @@ mod tests {
             Prediction::Conflict(vec!["\"shared\"".into()])
         );
         assert_eq!(
-            count_conflicts(url, &conflict, &[&base, &car, &clean, &conflict], None)
+            conflicting_heads(url, &conflict, &[&base, &car, &clean, &conflict], None)
                 .await
                 .unwrap(),
-            1
+            [car].into()
         );
     }
 
