@@ -2340,17 +2340,11 @@ fn a_leftover_merge_is_salvaged_whole() {
 /// the returned marker file, while that file exists.
 fn faulty_trees(e: &Env) -> (Trees, PathBuf) {
     let marker = e.root.join("fail-arg");
-    let wrapper = e.root.join("git-faulty");
-    std::fs::write(
-        &wrapper,
-        format!(
-            "#!/bin/sh\nif [ -e '{m}' ]; then want=$(cat '{m}'); for a in \"$@\"; do if [ \"$a\" = \"$want\" ]; then echo 'fatal: injected' >&2; exit 128; fi; done; fi\nexec git \"$@\"\n",
-            m = marker.display()
-        ),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Do not write an executable while other tests spawn processes: a fork can
+    // inherit its writable descriptor and make exec fail with ETXTBSY on Linux.
+    let wrapper = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-fixtures/git-faulty");
+    let mut env = e.git.env.clone();
+    env.push(("HGL_TEST_FAIL_ARG".into(), marker.as_os_str().to_owned()));
     let github = Github {
         clone_url: format!("{}/{{repo}}.git", e.root.display()),
         ..Github::default()
@@ -2361,7 +2355,7 @@ fn faulty_trees(e: &Env) -> (Trees, PathBuf) {
         &github,
         Git {
             program: wrapper,
-            env: e.git.env.clone(),
+            env,
         },
     );
     (trees, marker)

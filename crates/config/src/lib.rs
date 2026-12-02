@@ -1287,6 +1287,18 @@ impl Config {
         Ok(s)
     }
 
+    /// Repositories with a landing train: listed, with `[github.gate.<repo>] train = true`
+    /// (a specification repository also needs `owner_bar`, checked by `validate`). The same
+    /// rule as the train's own `Settings::train_allowed`.
+    pub fn train_repos(&self) -> Vec<&str> {
+        let g = &self.github;
+        g.repos
+            .iter()
+            .map(String::as_str)
+            .filter(|repo| g.gate.get(*repo).is_some_and(|gate| gate.train))
+            .collect()
+    }
+
     pub fn precheck_binding(&self, name: &Seat) -> Result<Resolved> {
         let binding = self
             .precheck
@@ -1781,7 +1793,7 @@ anchor = "x"
     }
 
     #[test]
-    fn hgl_example_preserves_compiled_github_defaults() {
+    fn hgl_example_preserves_fleet_defaults_and_enables_spec_owner_bar() {
         let text = format!(
             "host = \"example\"\n{}",
             include_str!("../../../examples/hgl-github.toml")
@@ -1794,6 +1806,9 @@ anchor = "x"
         };
         expected.gate.get_mut("hgl-ai").unwrap().tier3_paths =
             Some(github::default_tier3_paths("hgl-ai"));
+        for spec in &expected.spec_repos {
+            expected.gate.get_mut(spec).unwrap().owner_bar = true;
+        }
         assert_eq!(cfg.github, expected);
         let saved = toml::to_string(&cfg).unwrap();
         let reloaded: Config = toml::from_str(&saved).unwrap();

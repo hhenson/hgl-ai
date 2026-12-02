@@ -202,6 +202,7 @@ async fn power_expired_build_reasks_the_exact_envelope_once_or_reports_not_run()
         let id = hgl_ai_proto::build::new_build_id();
         let reply = hgl_ai_proto::build::reply_seat(&id).unwrap();
         let job = BuildJob {
+            train_base: Vec::new(),
             v: 1,
             id: id.clone(),
             repo: "demo".into(),

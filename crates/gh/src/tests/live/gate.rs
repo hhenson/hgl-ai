@@ -229,6 +229,7 @@ async fn the_same_tree_after_a_landing_ahead_reuses_the_verdict() {
     let moved = hgl_ai_build::request::BuildMove {
         through: u64::MAX - 1,
         job: BuildJob {
+            train_base: Vec::new(),
             v: hgl_ai_proto::build::BUILD_VERSION,
             id: id.clone(),
             repo: "demo".into(),
@@ -334,6 +335,7 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
     };
     let platform = hgl_ai_proto::build::Platform::current().unwrap();
     let parked = hgl_ai_proto::build::BuilderRecord {
+        projected_bases: true,
         power: Default::default(),
         label: "parked".into(),
         inbox: hgl_ai_proto::build::builder_inbox("parked").unwrap(),
@@ -421,6 +423,7 @@ async fn a_lost_running_with_a_queued_replacement_is_asked_once() {
     // r3's minor: that build, stopped and queued again, with `parked` now draining: lost,
     // and asked of another builder (here none is live).
     let job = BuildJob {
+        train_base: Vec::new(),
         v: hgl_ai_proto::build::BUILD_VERSION,
         id: "20261127-120000-ffffff".into(),
         repo: "demo".into(),
@@ -670,6 +673,7 @@ async fn a_preexisting_builder_delivery_can_supply_another_pr_on_the_same_pair()
         ("20261127-150000-fedcba", Some(r.name.to_owned())),
     ] {
         let job = BuildJob {
+            train_base: Vec::new(),
             v: BUILD_VERSION,
             id: id.into(),
             repo: "demo".into(),

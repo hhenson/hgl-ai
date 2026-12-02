@@ -28,8 +28,8 @@ use serde::de::DeserializeOwned;
 
 use crate::{
     Bus, BusError, HUB_API_PREFIX, InboxNote, MAX_NOTE_BYTES, Result, SendReceipt,
-    check_inbox_seat, check_kv_key, keys, kv_read, list_json, live_entry, missing, nats,
-    publish_error, put_json,
+    check_inbox_seat, check_kv_key, keys, kv_read, list_json, list_json_strict, live_entry,
+    missing, nats, publish_error, put_json,
 };
 
 /// One message of a stream, as a feed or a history read returns it.
@@ -402,10 +402,27 @@ impl Bus {
         payload: &[u8],
         previous: u64,
     ) -> Result<SendReceipt> {
+        self.publish_event_after_with_id(subject, payload, previous, None)
+            .await
+    }
+
+    /// Compare-and-append an owner event, with a stable ID for retries after a lost reply.
+    pub async fn publish_event_after_with_id(
+        &self,
+        subject: &str,
+        payload: &[u8],
+        previous: u64,
+        id: Option<&str>,
+    ) -> Result<SendReceipt> {
+        let publish = Publish::build().expected_last_subject_sequence(previous);
         self.publish_owner_event(
             subject,
             payload,
-            Publish::build().expected_last_subject_sequence(previous),
+            if let Some(id) = id {
+                publish.message_id(id)
+            } else {
+                publish
+            },
             Some(previous),
         )
         .await
@@ -808,6 +825,12 @@ impl Bus {
     pub async fn threads<T: DeserializeOwned>(&self) -> Result<Vec<T>> {
         let store = self.store(&self.threads, KV_THREADS).await?;
         list_json(self, store).await
+    }
+
+    /// Every live thread record. An unreadable record makes the whole read fail.
+    pub async fn threads_strict<T: DeserializeOwned>(&self) -> Result<Vec<T>> {
+        let store = self.store(&self.threads, KV_THREADS).await?;
+        list_json_strict(self, store).await
     }
 
     /// Write `HGL_METRICS/<repo>.<date>` (the coordinator's daily sample).

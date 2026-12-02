@@ -77,18 +77,13 @@ pub async fn signoff<G: Gh>(
             "{repo}#{number} is not open at the requested head in {full}"
         )));
     }
-    let trees = bus.trees().await?;
-    if state::is_tree_author(&trees, seat, &repo, number, &pr.branch, None) {
-        return Ok(VerdictOutcome::Refused(
-            "an author seat cannot sign off".into(),
-        ));
-    }
     let receipt = ReviewReceipt {
         kind: ReceiptKind::Signoff,
         repo: repo.clone(),
         pr: number,
         head: head.into(),
         main: gate::main_head(gh, s, &repo).await?,
+        review_base: None,
         reviewer: seat.clone(),
         family: architect.family,
         model: architect.model.clone(),

@@ -18,6 +18,24 @@ const tree = (seat: string, issue: number, review = false, last = "-\t-\t-\t-") 
   `# tree\tlab1\t${seat}\talpha\t${issue}\t${review ? "review" : "implement"}\t20261128T080000Z\t${last}\n`;
 
 describe("Store", () => {
+  it("shows idle implementors and unassigned issues from coordinator snapshots", () => {
+    const { s } = store();
+    s.setContext({ githubOwner: "o" });
+    s.put("HGL_STATE", "backlog", "# unassigned alpha 12\n# unassigned bad/repo 13\nalpha\t14\tcodex\t20261128T080000Z\tClaimable\n");
+    s.put("HGL_STATE", "dispatch.idle", JSON.stringify({
+      seats: { w2: { since: "20261128T090000Z" }, "bad/seat": { since: "20261128T080000Z" }, w3: { since: 42 } },
+    }));
+    s.flush();
+    expect(s.rows("unassigned")).toEqual([
+      { id: "alpha#12", issue: "alpha #12", issue_url: "https://github.com/o/alpha/issues/12" },
+    ]);
+    expect(s.rows("queue").map((row) => row.id)).toEqual(["alpha#14"]);
+    expect(s.rows("idle_implementors")).toEqual([{ id: "w2", seat: "w2", since: "20261128T090000Z" }]);
+    s.put("HGL_STATE", "dispatch.idle", '{"seats":{}}');
+    s.flush();
+    expect(s.rows("idle_implementors")).toEqual([]);
+  });
+
   it("shows the preferred train order and rejects malformed rows", () => {
     const { s } = store();
     s.put("HGL_STATE", "prs", "# train\talpha\t7\t1\tready\n# train\talpha\t9\t2\tauthor-working\n# train\tbad/repo\t1\t3\tready\n");
@@ -29,24 +47,26 @@ describe("Store", () => {
   it("shows what is scheduled to land, and a build job as its run record has it", () => {
     const { s } = store();
     const car = (pr: number, position: number, more: object) =>
-      `# car\t${JSON.stringify({ repo: "alpha", pr, position, head: "1111", state: "waiting for build", since: "20261128T090000Z", ...more })}\n`;
+      `# car\t${JSON.stringify({ repo: "alpha", pr, position, head: "1111", base: "aaaa", state: "waiting for build", since: "20261128T090000Z", ...more })}\n`;
     s.put("HGL_STATE", "prs",
       "# read 20261128T095500Z\n# pipeline 20261128T095600Z\n" +
       car(9, 1, { car: true, tier: 2, why: "macos queued", bot: "clean", builds: [
         { platform: "linux", state: "pass", builder: "lin1", job: "b-1" },
         { platform: "macos", state: "queued", builder: "mac1", job: "b-2" },
       ] }) +
-      car(7, 2, { state: "held", receipt: "r1 (gpt): clean" }) +
+      car(8, 2, { car: true, state: "would merge" }) +
+      car(7, 3, { state: "held", preference: 1, receipt: "r1 (gpt): clean" }) +
       car(3, 1, { repo: "beta", car: true, state: "would merge" }) +
       "# car\tnot json\n# car\t{\"repo\":\"bad/repo\",\"pr\":1}\n");
     s.setContext({ githubOwner: "o" });
     s.flush();
     // Each repository's own order, and the cars told from those waiting to enter.
-    expect(s.rows("scheduled").map((r) => [r.repo, r.position, r.place, r.pr, r.state, r.builds, r.receipt])).toEqual([
-      ["alpha", 1, "in train", "alpha #9", "waiting for build", "linux: pass; macos: queued on mac1", "none at this head"],
-      ["alpha", 2, "waiting", "alpha #7", "held", null, "r1 (gpt): clean"],
-      ["beta", 1, "in train", "beta #3", "would merge", null, "none at this head"],
+    expect(s.rows("scheduled").map((r) => [r.pr, r.position, r.rides, r.state, r.eta])).toEqual([
+      ["alpha #9", 1, "main", "waiting for build", "Unknown"],
+      ["alpha #8", 2, "main + #9", "would merge", "Unknown"],
+      ["beta #3", 1, "main", "would merge", "Builds complete"],
     ]);
+    expect(s.rows("admission")).toMatchObject([{ pr: "alpha #7", position: 1, preference: 1, state: "held" }]);
     const sorted = columnDefs(SCHEDULED, [], "UTC").filter((c) => c.sort).map((c) => [c.field, c.sort, c.sortIndex]);
     expect(sorted).toEqual([["repo", "asc", 0], ["position", "asc", 1]]);
     expect(s.rows("scheduled")[0].pr_url).toBe("https://github.com/o/alpha/pull/9");
@@ -55,13 +75,65 @@ describe("Store", () => {
 
     // The job starts: the run record says so before the coordinator reads again.
     const built = () => s.rows("scheduled")[0].builds;
-    s.put("HGL_BUILD", "run.b-2", JSON.stringify({ id: "b-2", head: "1111", status: "running" }));
+    s.put("HGL_BUILD", "run.last", JSON.stringify({ repo: "alpha", platform: "macos", status: "pass", wall_ms: 10 * 60000 }));
+    s.put("HGL_BUILD", "run.other", JSON.stringify({ repo: "beta", platform: "macos", status: "pass", wall_ms: 60 * 60000 }));
+    s.put("HGL_BUILD", "run.b-2", JSON.stringify({ id: "b-2", repo: "alpha", base: "aaaa", platform: "macos", host: "mac1", head: "1111", status: "running", started_at: "20261128T095800Z" }));
     s.flush();
     expect(built()).toBe("linux: pass; macos: building on mac1");
-    // A run of another head says nothing of this one.
-    s.put("HGL_BUILD", "run.b-2", JSON.stringify({ id: "b-2", head: "2222", status: "fail" }));
+    expect(s.rows("scheduled")[0]).toMatchObject({ state: "building on macos", eta: "~8m" });
+    expect(s.rows("scheduled")[1].eta).toBe("~8m");
+    s.put("HGL_STATE", "power", JSON.stringify([{ builder: { label: "mac1", power: { state: "asleep" } } }]));
+    s.flush();
+    expect(s.rows("scheduled")[0]).toMatchObject({ state: "build paused on macos", eta: "Unknown" });
+    expect(s.rows("runs").find((r) => r.run === "b-2")?.status).toBe("paused");
+    for (const [status, step] of [["fail", "build failed on macos"], ["pass", "waiting for gate"]]) {
+      s.put("HGL_BUILD", "run.b-2", JSON.stringify({ id: "b-2", repo: "alpha", base: "aaaa", platform: "macos", head: "1111", status }));
+      s.flush();
+      expect(s.rows("scheduled")[0].state).toBe(step);
+    }
+    s.put("HGL_STATE", "power", null);
+    s.put("HGL_BUILD", "run.b-2", JSON.stringify({ id: "b-2", repo: "alpha", base: "bbbb", platform: "macos", head: "1111", status: "fail" }));
     s.flush();
     expect(built()).toBe("linux: pass; macos: queued on mac1");
+    // A run of another head says nothing of this one.
+    s.put("HGL_BUILD", "run.b-2", JSON.stringify({ id: "b-2", repo: "alpha", base: "aaaa", platform: "macos", head: "2222", status: "fail" }));
+    s.flush();
+    expect(built()).toBe("linux: pass; macos: queued on mac1");
+    // The next published sequence moves #8 to the front in the existing grid.
+    s.put("HGL_STATE", "prs", car(8, 1, { car: true }) + car(9, 2, { car: true }));
+    s.flush();
+    expect(s.rows("scheduled").map((r) => [r.pr, r.position, r.rides])).toEqual([
+      ["alpha #8", 1, "main"], ["alpha #9", 2, "main + #8"],
+    ]);
+  });
+
+  it("tracks a projected follower's build between pipeline snapshots", () => {
+    const { s } = store();
+    const car = (pr: number, position: number, state: string, more = {}) =>
+      `# car\t${JSON.stringify({ repo: "alpha", car: true, head: "2222", base: "bbbb", since: "20261128T090000Z", pr, position, state, ...more })}\n`;
+    s.put("HGL_STATE", "prs", car(7, 1, "would merge") +
+      car(8, 2, "building ahead", { why: "macos queued", builds: [{ platform: "macos", state: "queued", builder: "mac1", job: "b-8" }] }) +
+      car(9, 3, "would merge"));
+    s.put("HGL_BUILD", "run.last", JSON.stringify({ repo: "alpha", platform: "macos", status: "pass", wall_ms: 10 * 60000 }));
+    const run = (status: string) => s.put("HGL_BUILD", "run.b-8", JSON.stringify({
+      id: "b-8", repo: "alpha", platform: "macos", host: "mac1", head: "2222", base: "bbbb", started_at: "20261128T095800Z", status,
+    }));
+    const check = (state: string, eta: string, why: string | null = null) => {
+      s.flush();
+      expect(s.rows("scheduled")[1]).toMatchObject({ state, eta, why });
+      expect(s.rows("scheduled")[2].eta).toBe(eta);
+    };
+    check("building ahead", "~10m", "macos queued");
+    run("running");
+    check("building on macos", "~8m");
+    s.put("HGL_STATE", "power", JSON.stringify([{ builder: { label: "mac1", power: { state: "asleep" } } }]));
+    check("build paused on macos", "Unknown");
+    run("fail");
+    check("build failed on macos", "Unknown");
+    run("not-run");
+    check("build did not run on macos", "Unknown");
+    run("pass");
+    check("waiting for gate", "Builds complete");
   });
 
   it("turns a put or delete into one transaction of the rows that changed", () => {

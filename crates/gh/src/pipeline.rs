@@ -30,7 +30,7 @@ const READ_LINE: &str = "# pipeline ";
 const CAR_LINE: &str = "# car\t";
 /// Gate results kept per repository, the latest written.
 const GATES_KEEP: usize = 64;
-/// Pull requests shown per repository.
+/// Candidates and departures shown per repository, after all admitted cars.
 const ENTRIES_KEEP: usize = 40;
 const REASON_BYTES: usize = 240;
 const GATE_BYTES: usize = 480;
@@ -107,6 +107,8 @@ pub(crate) struct Seen {
     pr: u64,
     head: String,
     base: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prefix: Option<String>,
     word: String,
     retry: bool,
     approved: bool,
@@ -128,6 +130,7 @@ impl Seen {
             pr,
             head: outcome.head().to_string(),
             base: base.to_string(),
+            prefix: None,
             word: outcome.kind().word().to_string(),
             retry: outcome.retry,
             approved: outcome.approved(),
@@ -154,6 +157,7 @@ fn parse_gates(value: &str) -> Vec<Seen> {
 }
 
 /// Keep the gate's result for the page. The caller holds the repository's landing lock.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn record(
     bus: &Bus,
     repo: &str,
@@ -162,6 +166,7 @@ pub(crate) async fn record(
     base: &str,
     outcome: &Outcome,
     branch: &str,
+    prefix: Option<String>,
 ) -> Result<()> {
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
         return Err(Error::Invalid("wrong landing lock for gate result".into()));
@@ -172,11 +177,12 @@ pub(crate) async fn record(
         .as_ref()
         .map(|e| parse_gates(&e.value))
         .unwrap_or_default();
-    let seen = Seen::of(pr, base, outcome, branch);
+    let mut seen = Seen::of(pr, base, outcome, branch);
+    seen.prefix = prefix;
     if all.contains(&seen) {
         return Ok(());
     }
-    all.retain(|s| s.pr != pr);
+    all.retain(|s| s.pr != pr || s.prefix.is_some() != seen.prefix.is_some());
     all.push(seen);
     let drop = all.len().saturating_sub(GATES_KEEP);
     all.drain(..drop);
@@ -208,6 +214,9 @@ pub(crate) struct Entry {
     position: usize,
     /// Whether this PR is already in the train.
     car: bool,
+    /// Position in the preferred order for admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preference: Option<usize>,
     head: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base: Option<String>,
@@ -350,6 +359,7 @@ fn receipt_of(all: &[SeenReceipt], repo: &str, pr: u64, head: &str) -> Option<St
 /// What decides a pull request's state.
 struct Facts<'a> {
     car: Option<(usize, &'a Car)>,
+    ahead_rebuilding: bool,
     head: &'a str,
     /// The pending train operation on this pull request.
     pending: Option<Operation>,
@@ -412,7 +422,7 @@ fn judge(f: &Facts) -> (&'static str, Option<String>) {
         Some(Operation::Review) => {
             return ("waiting for review", some("asking for a merge-only review"));
         }
-        Some(Operation::Reset) => return ("entered", some("resetting the branch")),
+        Some(Operation::Reset) => return ("rebuilding", some("resetting the branch")),
         Some(_) => return ("blocked", some("leaving the train")),
         None => {}
     }
@@ -436,7 +446,7 @@ fn judge(f: &Facts) -> (&'static str, Option<String>) {
     if let Some((_, car)) = f.car {
         if let Some(ahead) = &car.asked {
             return (
-                "merge-only requested",
+                "waiting for author",
                 some(&format!(
                     "from {}: merge {} only",
                     f.author,
@@ -445,7 +455,13 @@ fn judge(f: &Facts) -> (&'static str, Option<String>) {
             );
         }
         if car.rebuild {
-            return ("entered", some("to be rebuilt: a car ahead left"));
+            return ("rebuilding", some("to be rebuilt on its new base"));
+        }
+        if f.ahead_rebuilding {
+            return (
+                "waiting for car ahead",
+                some("a predecessor needs rebuilding"),
+            );
         }
         if car.head != f.head {
             return ("entered", some("the head moved since the train read it"));
@@ -468,6 +484,14 @@ fn judge(f: &Facts) -> (&'static str, Option<String>) {
             return ("not entered", some("not Ready at this head"));
         }
     }
+    // The builder may start before the train records a gate result for this pair.
+    if f.seen.is_none()
+        && f.builds
+            .iter()
+            .any(|b| matches!(b.state.as_str(), "queued" | "building"))
+    {
+        return ("waiting for build", some(&build_words(f.builds)));
+    }
     let Some(seen) = f.seen else {
         return match f.car {
             Some(_) => ("entered", some("no gate result for this head and base yet")),
@@ -481,6 +505,14 @@ fn judge(f: &Facts) -> (&'static str, Option<String>) {
         } else {
             some(&builds)
         };
+        if seen.prefix.is_some()
+            && f.car.is_some_and(|(i, _)| i > 0)
+            && f.builds
+                .iter()
+                .any(|b| matches!(b.state.as_str(), "queued" | "building"))
+        {
+            return ("building ahead", why);
+        }
         return ("waiting for build", why);
     }
     if seen.word == Kind::Hold.word() {
@@ -509,6 +541,13 @@ fn judge(f: &Facts) -> (&'static str, Option<String>) {
     }
     if seen.word == Kind::Blocked.word() && !seen.retry {
         return ("blocked", gate_reason(seen));
+    }
+    if seen.word == Kind::Wait.word()
+        && ["checks-not-done:", "required-checks-missing:"]
+            .iter()
+            .any(|marker| seen.reason.contains(marker))
+    {
+        return ("waiting for hosted checks", gate_reason(seen));
     }
     ("waiting", gate_reason(seen))
 }
@@ -554,6 +593,7 @@ async fn builds_of(
 async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> Result<Vec<Entry>> {
     let s = round.s;
     let mut order = crate::train::preferred_order(bus, repo).await?;
+    let preferred_len = order.len();
     let train: Train = crate::train::read(bus, repo).await?.train;
     let gates = bus
         .state_get(&gate_key(repo))
@@ -564,7 +604,7 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
         .await
         .map_err(|_| Error::Invalid("unreadable build recipe".into()))?
         .map(|r| r.revision);
-    let info = |pr: u64| {
+    let info_for = |pr: u64| {
         round
             .infos
             .iter()
@@ -584,19 +624,19 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
     let waiting = order
         .iter()
         .copied()
-        .filter(|pr| !train.cars.iter().any(|c| c.pr == *pr) && info(*pr).is_some());
+        .filter(|pr| !train.cars.iter().any(|c| c.pr == *pr) && info_for(*pr).is_some());
     let listed: Vec<(u64, Option<usize>)> = train
         .cars
         .iter()
         .enumerate()
         .map(|(i, c)| (c.pr, Some(i)))
-        .chain(waiting.map(|pr| (pr, None)))
-        .take(ENTRIES_KEEP)
+        .chain(waiting.take(ENTRIES_KEEP).map(|pr| (pr, None)))
         .collect();
     let mut out = Vec::new();
+    let first_rebuild = train.cars.iter().position(|c| c.rebuild);
     for (position, (pr, index)) in listed.into_iter().enumerate() {
         let car = index.map(|i| (i, &train.cars[i]));
-        let info = info(pr);
+        let info = info_for(pr);
         let head = match (info, car) {
             (Some(info), _) => info.row.head.clone(),
             (None, Some((_, car))) => car.head.clone(),
@@ -611,13 +651,31 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
             Some((i, _)) => train.cars.get(i - 1),
             None => train.cars.last(),
         };
+        let ahead_rebuilding = first_rebuild.is_some_and(|i| i < index.unwrap_or(train.cars.len()));
         let base = match ahead {
+            _ if ahead_rebuilding => None,
             Some(ahead) => Some(ahead.head.clone()).filter(|h| check_head(h).is_ok()),
             None => read.main.clone(),
         };
-        let seen = gates
-            .iter()
-            .find(|g| g.pr == pr && g.head == head && Some(&g.base) == base.as_ref());
+        let prefix = index.filter(|i| *i > 0).and_then(|i| {
+            let ahead = &train.cars[..i];
+            let current = ahead.iter().all(|c| {
+                !c.rebuild && info_for(c.pr).is_some_and(|p| p.row.head == c.head && !p.row.draft)
+            });
+            let main = read.main.as_deref()?;
+            current.then(|| crate::train::ahead::prefix_key(main, ahead))
+        });
+        let projected = prefix.as_ref().and_then(|prefix| {
+            gates
+                .iter()
+                .find(|g| g.pr == pr && g.head == head && g.prefix.as_ref() == Some(prefix))
+        });
+        let seen = projected.or_else(|| {
+            gates.iter().find(|g| {
+                g.pr == pr && g.head == head && g.prefix.is_none() && Some(&g.base) == base.as_ref()
+            })
+        });
+        let base = projected.map(|g| g.base.clone()).or(base);
         let labels = read.labels.get(&pr).map(Vec::as_slice).unwrap_or_default();
         let held = held_by(s, repo, labels);
         let authors = author_of(
@@ -650,6 +708,7 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
         let receipt = receipt_of(&round.receipts, repo, pr, &head);
         let (state, why) = judge(&Facts {
             car,
+            ahead_rebuilding,
             head: &head,
             pending: train.pending.as_ref().filter(|p| p.pr == pr).map(|p| p.op),
             landing: crate::intent::record_exists(bus, repo, pr).await?,
@@ -659,7 +718,12 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
             left: left.as_deref(),
             left_gate: gates
                 .iter()
-                .find(|g| g.pr == pr && g.head == head && g.word == Kind::Blocked.word())
+                .find(|g| {
+                    g.pr == pr
+                        && g.head == head
+                        && g.prefix.is_none()
+                        && g.word == Kind::Blocked.word()
+                })
                 .map(|g| g.reason.as_str()),
             seen,
             receipts: s.gate_rules(repo).receipt,
@@ -716,7 +780,7 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
         let since = round
             .before
             .get(&(repo.to_string(), pr))
-            .filter(|e| e.state == state && e.head == head)
+            .filter(|e| e.state == state && e.head == head && e.base == base)
             .map_or_else(|| round.now.clone(), |e| e.since.clone());
         let author = (!authors.is_empty()).then(|| {
             let text = authors
@@ -731,6 +795,10 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
             pr,
             position: position + 1,
             car: car.is_some(),
+            preference: order[..preferred_len]
+                .iter()
+                .position(|n| *n == pr)
+                .map(|i| i + 1),
             head,
             base,
             tier: tier_of(labels),

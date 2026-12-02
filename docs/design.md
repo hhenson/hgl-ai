@@ -64,6 +64,7 @@ hgl-ai server user add NAME --role ROLE [--nkey PUBKEY] [--rotate]
 hgl-ai server user list|remove NAME
 hgl-ai client install --hub URL --token-file FILE --host LABEL [--work-root DIR] [--no-builder]
 hgl-ai client uninstall
+hgl-ai client train install|uninstall     the landing train's user timers (Linux)
 hgl-ai init                               provision stream and buckets (idempotent)
 hgl-ai doctor                             check config, hub, CLIs, skills, services, disk
 
@@ -210,9 +211,12 @@ train = true
 checks = ["docs/readthedocs.org:hgl-project"]   # a commit status
 
 [github.gate.hgl_spec]
+owner_bar = true                      # architect sign-off and no open owner question
+# owner_question_labels = ["needs-owner"]  # default
 review_receipt = true                 # also hgl_core and hgl_std; no named checks or verdicts
 
 [github.gate.hgl_core]
+owner_bar = true
 review_receipt = true
 
 [github.gate.hgl_std]

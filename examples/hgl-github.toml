@@ -46,9 +46,11 @@ tier3_paths = [
 checks = ["docs/readthedocs.org:hgl-project"]
 
 [github.gate.hgl_spec]
+owner_bar = true
 review_receipt = true
 
 [github.gate.hgl_core]
+owner_bar = true
 review_receipt = true
 
 [github.gate.hgl_std]

@@ -6,6 +6,7 @@
 //! # open <repo> <count>
 //! # label <repo> <label> <count>
 //! # priority <repo> <repo> ...
+//! # unassigned <repo> <number>
 //! REPO<TAB>NUMBER<TAB>codex-priority|codex<TAB>CREATED<TAB>TITLE
 //! ```
 //!
@@ -85,6 +86,8 @@ pub struct Backlog {
     pub priority: Vec<String>,
     /// Open issues with a complete label list and no security label.
     pub screenable: BTreeSet<(String, u64)>,
+    /// Open `codex` issues whose GitHub assignee count is zero.
+    pub unassigned: BTreeSet<(String, u64)>,
 }
 
 /// Tabs, CR and LF as spaces.
@@ -111,6 +114,9 @@ impl Backlog {
         }
         for (repo, number) in &self.screenable {
             s.push_str(&format!("# screen {repo} {number}\n"));
+        }
+        for (repo, number) in &self.unassigned {
+            s.push_str(&format!("# unassigned {repo} {number}\n"));
         }
         for r in &self.queue {
             s.push_str(&format!(
@@ -145,6 +151,14 @@ impl Backlog {
                 && let Ok(number) = number.parse()
             {
                 b.screenable.insert((repo.into(), number));
+            } else if let Some((repo, number)) = line
+                .strip_prefix("# unassigned ")
+                .and_then(|s| s.split_once(' '))
+                && hgl_ai_proto::build::check_repo(repo).is_ok()
+                && let Ok(number) = number.parse::<u64>()
+                && number > 0
+            {
+                b.unassigned.insert((repo.into(), number));
             } else if let Some(rest) = line.strip_prefix("# label ") {
                 if let Some((repo, rest)) = rest.split_once(' ')
                     && let Some((label, n)) = rest.rsplit_once(' ')
@@ -246,22 +260,31 @@ fragment B on Repository {{
 }}
 fragment Q on IssueConnection {{
   pageInfo {{ hasNextPage endCursor }}
-  nodes {{ number title createdAt labels(first: 30) {{ nodes {{ name }} }} }}
-}}"
+  nodes {{ ...IssueQueueRow }}
+}}
+{QUEUE_ROW_FIELDS}"
     )
 }
+
+const QUEUE_ROW_FIELDS: &str = "fragment IssueQueueRow on Issue {
+  number title createdAt labels(first: 30) { nodes { name } }
+  assignees(first: 1) { totalCount }
+}";
 
 /// The later pages of one repository's issues with `label`, page by page.
 pub fn page_query() -> String {
     "query Page($owner: String!, $name: String!, $label: String!, $endCursor: String) {
+  rateLimit { cost remaining resetAt limit }
   repository(owner: $owner, name: $name) {
     issues(states: OPEN, labels: [$label], first: 100, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) {
       pageInfo { hasNextPage endCursor }
-      nodes { number title createdAt labels(first: 30) { nodes { name } } }
+      nodes { ...IssueQueueRow }
     }
   }
 }"
     .to_string()
+        + "\n"
+        + QUEUE_ROW_FIELDS
 }
 
 /// The query's variables for the UTC day of `now`.
@@ -367,6 +390,14 @@ pub fn parse_batch(v: &Value, repos: &[String], now: DateTime<Utc>) -> Result<Re
                 .map(|number| (repo.clone(), number)),
         );
         for (alias, label) in [("priority", PRIORITY), ("claimable", CLAIMABLE)] {
+            if label == CLAIMABLE {
+                b.unassigned.extend(
+                    nodes(r, &[alias])
+                        .iter()
+                        .filter_map(unassigned)
+                        .map(|number| (repo.clone(), number)),
+                );
+            }
             queue.extend(
                 nodes(r, &[alias]).iter().filter_map(candidate).map(
                     |(number, priority, created, title)| (i, number, priority, created, title),
@@ -422,6 +453,11 @@ fn non_security_issue(issue: &Value) -> Option<u64> {
     issue.get("number")?.as_u64()
 }
 
+fn unassigned(issue: &Value) -> Option<u64> {
+    let number = issue.get("number")?.as_u64()?;
+    (number > 0 && count(issue, &["assignees", "totalCount"]) == Some(0)).then_some(number)
+}
+
 type Candidate = (usize, u64, bool, DateTime<Utc>, String);
 
 /// The claimable queue: `codex-priority` first, then `codex`, each oldest first across
@@ -444,7 +480,7 @@ fn order(mut queue: Vec<Candidate>, repos: &[String]) -> Vec<QueueRow> {
 }
 
 /// Add the later pages `read` fetched to the queue.
-pub fn add_pages(r: &mut Reading, repos: &[String], pages: &[(String, Vec<Value>)]) {
+pub fn add_pages(r: &mut Reading, repos: &[String], pages: &[(String, &str, Vec<Value>)]) {
     let index = |repo: &str| repos.iter().position(|x| x == repo);
     let mut queue: Vec<Candidate> = r
         .backlog
@@ -460,7 +496,7 @@ pub fn add_pages(r: &mut Reading, repos: &[String], pages: &[(String, Vec<Value>
             ))
         })
         .collect();
-    for (repo, pp) in pages {
+    for (repo, label, pp) in pages {
         let Some(i) = index(repo) else { continue };
         for p in pp {
             let conn = p.pointer("/data/repository/issues");
@@ -470,6 +506,11 @@ pub fn add_pages(r: &mut Reading, repos: &[String], pages: &[(String, Vec<Value>
                 .into_iter()
                 .flatten()
             {
+                if *label == CLAIMABLE
+                    && let Some(number) = unassigned(n)
+                {
+                    r.backlog.unassigned.insert((repo.clone(), number));
+                }
                 if let Some((number, priority, created, title)) = candidate(n) {
                     queue.push((i, number, priority, created, title));
                 }
@@ -484,7 +525,7 @@ pub async fn read<G: Gh>(gh: &G, s: &Settings, now: DateTime<Utc>) -> Result<Rea
     let q = batch_query(s.repos.len(), s.screen_intake);
     let vars = variables(s, now);
     let vars: Vec<(&str, String)> = vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-    let pages = exec::graphql(gh, &q, &vars, false).await?;
+    let pages = exec::graphql_pages(gh, &q, &vars, false, Some(s.hold_below)).await?;
     let mut r = parse_batch(&pages[0], &s.repos, now)?;
     // A class with more than a page: the rest, page by page, from after the first.
     let mut later = Vec::new();
@@ -495,7 +536,14 @@ pub async fn read<G: Gh>(gh: &G, s: &Settings, now: DateTime<Utc>) -> Result<Rea
             ("label", label.to_string()),
             ("endCursor", cursor),
         ];
-        later.push((repo, exec::graphql(gh, &page_query(), &vars, true).await?));
+        r.rate.before_next_page(s.hold_below)?;
+        let pages = exec::graphql_pages(gh, &page_query(), &vars, true, Some(s.hold_below)).await?;
+        for page in &pages {
+            let mut rate = table::parse_rate(&page["data"])?;
+            rate.cost += r.rate.cost;
+            r.rate = rate;
+        }
+        later.push((repo, label, pages));
     }
     add_pages(&mut r, &s.repos, &later);
     prioritise(&mut r.backlog, &s.queue_priority);
@@ -613,6 +661,7 @@ mod tests {
         assert_eq!(
             r.rate,
             RateLimit {
+                limit: 5000,
                 cost: 10,
                 remaining: 4930,
                 reset_at: "2026-01-05T12:55:49Z".into()
@@ -646,11 +695,22 @@ mod tests {
     #[tokio::test]
     async fn a_long_queue_is_read_to_the_end() {
         let mut first = json("backlog-batch.json");
+        let items = first
+            .pointer_mut("/data/r0/claimable/nodes")
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        items[0]["assignees"] = serde_json::json!({ "totalCount": 0 });
+        items[1]["assignees"] = serde_json::json!({ "totalCount": 1 });
+        let first_unassigned = items[0]["number"].as_u64().unwrap();
+        first["data"]["r0"]["priority"]["nodes"][0]["assignees"] =
+            serde_json::json!({ "totalCount": 0 });
         let alpha = first.pointer_mut("/data/r0/claimable/pageInfo").unwrap();
         *alpha = serde_json::json!({ "hasNextPage": true, "endCursor": "Y3Vyc29y" });
-        let page2 = serde_json::json!({ "data": { "repository": { "issues": {
+        let page2 = serde_json::json!({ "data": { "rateLimit": {"cost":1,"remaining":4929,"resetAt":"2026-01-05T12:55:49Z"}, "repository": { "issues": {
             "pageInfo": { "hasNextPage": false, "endCursor": null },
             "nodes": [{ "number": 999, "title": "Late", "createdAt": "2026-03-01T00:00:00Z",
+                        "assignees": { "totalCount": 0 },
                         "labels": { "nodes": [{ "name": "codex" }] } }]
         }}}});
         let mut s = settings();
@@ -665,6 +725,11 @@ mod tests {
         );
         let last = r.backlog.queue.last().unwrap();
         assert_eq!((last.repo.as_str(), last.number), ("alpha", 999));
+        assert_eq!(
+            r.backlog.unassigned,
+            [("alpha".into(), first_unassigned), ("alpha".into(), 999)].into()
+        );
+        assert_eq!(Backlog::parse(&r.backlog.render()), r.backlog);
         let calls = gh.calls();
         let page = calls
             .iter()

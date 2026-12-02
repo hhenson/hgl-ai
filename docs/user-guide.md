@@ -213,7 +213,8 @@ Phone push (ntfy), Slack webhook or email for urgent questions. See
 Lets the controller merge through a locked-down helper that holds your merge
 token. Agents never see the token. Follow
 [auto-land setup](install-profiles.md#auto-land-owner-setup). Without it, you
-approve and merge in GitHub.
+approve and merge in GitHub. With a landing train, a
+[train timer](install-profiles.md#landing-train-timer) runs it without an operator.
 
 ## Daily use
 

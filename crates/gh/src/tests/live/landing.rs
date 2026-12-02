@@ -464,6 +464,10 @@ async fn both_landing_commands_merge_tier_one_with_a_receipt_and_no_bot() {
         .unwrap();
         let gh = FakeGh::default()
             .approved_landing(&s.full(repo), HEAD, main, &pr)
+            .on(
+                &format!("git/commits/{TEST_MERGE}"),
+                &serde_json::json!({"parents":[{"sha":main},{"sha":HEAD}]}).to_string(),
+            )
             .on("pulls/7/merge-async", MERGED_ASYNC)
             .on("pulls/7/files", &fixture("pr-files.json"))
             .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
@@ -3918,6 +3922,10 @@ async fn delegated_landing_finishes_its_own_branch_update() {
         let tree = git(path, &["rev-parse", &format!("{candidate}^{{tree}}")]);
         let gh = FakeGh::default()
             .on("git/ref/heads/main", &serde_json::json!({"object":{"sha":main}}).to_string())
+            .on(
+                &format!("git/commits/{TEST_MERGE}"),
+                &serde_json::json!({"parents":[{"sha":main},{"sha":candidate}]}).to_string(),
+            )
             .on("git/commits/", &serde_json::json!({"sha":candidate, "tree":{"sha":tree}, "parents":[{"sha":head},{"sha":main}]}).to_string())
             .on("pulls/7/files", &fixture("pr-files.json"))
             .on("v3.diff", &fixture("pr.diff"))
@@ -4017,7 +4025,7 @@ async fn delegated_build_rig() -> Option<(GateRig, Bus)> {
         connect(&lander).await,
     );
     admin.provision().await.unwrap();
-    Some((GateRig::with_hub(h, admin, Some(builder)).await, lander))
+    Some((GateRig::with_hub(h, admin, Some(builder), 1).await, lander))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

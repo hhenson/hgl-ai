@@ -224,7 +224,12 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   - Gate clients share a dispatch intent in `HGL_STATE/gate.build.<digest>` for the
     repository, head, main, current recipe revision and platform. Concurrent requests
     attach to one build ID. Recovery resumes an interrupted dispatch with that ID.
-    Train requests use proposed main and check for conflicts under the landing lock.
+    Under the landing lock, the train fills free builder slots with approved followers,
+    stopping at a conflict. Each job uses main plus all preceding cars. For a clean
+    merge that exists only in the projection, the job carries its ordered source commits
+    in `train_base`. A builder advertising `projected_bases` recreates those merges
+    and verifies the requested base SHA before checkout. The console shows queued
+    and running follower jobs as **building ahead**.
     Landing and train dry runs report the missing builds without taking that lock.
   - The gate replaces abandoned builds, including a running job whose builder has
     missed two minutes of heartbeats. A macOS builder using the builder-step profile

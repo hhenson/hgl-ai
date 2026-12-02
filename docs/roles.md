@@ -73,6 +73,8 @@ In practice:
   is agreed splits it into bounded tasks for triage, in an order that keeps `main` working
   (quiet windows on hot files). Does not approve or merge; implements only a spike that
   proves a design, never on `main` directly (HPH, 2026-11-27).
+  Records that an owner-bar PR matches the agreed design with
+  `hgl-ai gh signoff REPO PR HEAD --body-file FILE`.
 - **ROLE-5 — Implementor** (`w1`..`wN`). One bounded issue at a time in the
   worktree its bridge made. Runs formatting, lints and tests under the memory
   cap before `ready` with the exact head. Answers a `sendback` with new
@@ -133,9 +135,10 @@ In practice:
   at its exact head from a model family that did not work on the task, or a
   receipt that carries from a reviewed parent. The bridges record the authors'
   families in `HGL_TREES`. Set `[github.gate.<repo>] review_receipt = false` to
-  exempt a repository. When the optional review bot is configured, its open P0 and P1
-  threads at the landing head or along the verified receipt-carry chain also
-  block. Set `[github] review_bot = ""` to
+  exempt a repository. An architect can sign off on an owner-bar PR they authored.
+  The sign-off family counts among the author families. When the optional review
+  bot is configured, its open P0 and P1 threads at the landing head or along the
+  verified receipt-carry chain also block. Set `[github] review_bot = ""` to
   disable it. The coordinator sends the open threads at the current head to the
   reviewer, who replies to each thread and sends back fixes, defers to an issue,
   or dismisses the finding. For hgl-ai a receipt carries from a first-parent
@@ -279,6 +282,7 @@ Assignment agreed with the owner, 2026-11-27 (HPH: "lets use that for now"), fro
 | Implementation, cross-cutting refactors (analyser, IR) | Opus high | Astra 6.2 xhigh | Terra |
 | Implementation, tooling (hgl-ai, scripts, CI) | Opus high | Sol 6.2 xhigh | — |
 | Review (gate) | Neon xhigh or Carbon high | Astra 6.2 xhigh (fast) | Opus (lenient verdicts) |
+| Review (specification and Core) | Astra 6.2 high | Carbon high | — |
 | Review (design, code, logic) | Carbon high | Neon xhigh | — |
 | Build agent, mechanical | Sol 6.2 high | Hydrogen high | — |
 | Coordinator, bridge, builder, merge queue | no model | — | — |
@@ -320,6 +324,9 @@ sending the assignment. An empty pool chooses none.
 
 When ROLE-11 requires a receipt, its reviewer is never of the author's family.
 A change a GPT model wrote needs a Neon or Carbon receipt in that case.
+The controller routes specification and Core reviews by hand, following the
+owner's 2026-12-01 preference in [#641](https://github.com/hhenson/hgl-ai/issues/641)
+within ROLE-11's eligibility rules.
 
 - **ROLE-14 — Spread by subscription.** The table spreads work over the three
   subscriptions (GPT implements runtime work, Claude refactors and tooling, Gemini

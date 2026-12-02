@@ -303,6 +303,7 @@ impl crate::exec::Gh for Before {
 }
 
 const MERGE: &str = "01e99ea5e46457bac035ca8a2699b6b6575b32ed";
+const TEST_MERGE: &str = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
 
 async fn register_pr_author(b: &Bus, repo: &str) {
     let tree = hgl_ai_proto::TreeRecord {
@@ -520,17 +521,20 @@ const GATE_RECIPE: &str = "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"
 
 impl GateRig {
     async fn start(builder: bool) -> Option<GateRig> {
+        Self::start_with_slots(u32::from(builder)).await
+    }
+    async fn start_with_slots(slots: u32) -> Option<GateRig> {
         let h = hub()?;
         let b = bus(&h).await;
-        let builder_bus = if builder {
+        let builder_bus = if slots > 0 {
             Some(Bus::connect_url(&h.url, None).await.unwrap())
         } else {
             None
         };
-        Some(Self::with_hub(h, b, builder_bus).await)
+        Some(Self::with_hub(h, b, builder_bus, slots).await)
     }
 
-    async fn with_hub(h: Hub, b: Bus, builder_bus: Option<Bus>) -> GateRig {
+    async fn with_hub(h: Hub, b: Bus, builder_bus: Option<Bus>, slots: u32) -> GateRig {
         use hgl_ai_build::service::{self, Settings};
         use std::sync::Arc;
         let tmp = tempfile::tempdir().unwrap();
@@ -556,6 +560,7 @@ impl GateRig {
             let mut cfg = hgl_ai_config::Config::new("lab1");
             cfg.paths.work_root = root.join("work").display().to_string();
             cfg.paths.data_dir = root.join("data").display().to_string();
+            cfg.builder.concurrency = slots;
             let lanes = service::lanes(&cfg, std::path::PathBuf::from("ssh")).unwrap();
             let origin = bare.display().to_string();
             let settings = Settings {

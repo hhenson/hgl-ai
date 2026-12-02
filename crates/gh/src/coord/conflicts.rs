@@ -2,19 +2,25 @@ use serde_json::Value;
 
 use crate::{Error, Result, Settings, exec, invalid, table, train::history};
 
-const MORE_HEADS: &str = r#"query ConflictHeads($owner: String!, $name: String!, $endCursor: String!) {
-  repository(owner: $owner, name: $name) {
-    pullRequests(states: OPEN, first: 100, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) {
-      pageInfo { hasNextPage endCursor }
-      nodes { number headRefOid }
-    }
-  }
-}"#;
+use std::collections::BTreeMap;
+
+/// A merge-tree result is immutable for the same (main, head). Keep only open heads.
+#[derive(Default)]
+pub(super) struct Cache {
+    repos: BTreeMap<String, RepoCache>,
+}
+
+#[derive(Default)]
+struct RepoCache {
+    main: String,
+    heads: BTreeMap<String, bool>,
+}
 
 pub(super) async fn survey(
     gh: &impl exec::Gh,
     settings: &Settings,
     batch: &Value,
+    cache: &mut Cache,
 ) -> Result<Option<(usize, usize)>> {
     let mut counts = None;
     for (index, repo) in settings.repos.iter().enumerate() {
@@ -22,7 +28,8 @@ pub(super) async fn survey(
         let Some(main) = reading.pointer("/main/target/oid").and_then(Value::as_str) else {
             continue;
         };
-        match check_repo(gh, settings, repo, reading, main).await {
+        let entry = cache.repos.entry(repo.clone()).or_default();
+        match check_repo(gh, settings, repo, reading, main, entry).await {
             Ok((conflict, checked)) => {
                 let (all_conflicts, all_checked) = counts.get_or_insert((0, 0));
                 *all_conflicts += conflict;
@@ -41,24 +48,31 @@ async fn check_repo(
     repo: &str,
     reading: &Value,
     main: &str,
+    cache: &mut RepoCache,
 ) -> Result<(usize, usize)> {
     let connection = &reading["pullRequests"];
     let mut prs = std::collections::BTreeMap::new();
     add_heads(&mut prs, connection)?;
     if connection["pageInfo"]["hasNextPage"].as_bool() == Some(true) {
-        let cursor = connection["pageInfo"]["endCursor"]
-            .as_str()
-            .ok_or_else(|| invalid("missing open PR cursor"))?;
-        let vars = [
-            ("owner", settings.owner.clone()),
-            ("name", repo.to_owned()),
-            ("endCursor", cursor.to_owned()),
-        ];
-        let pages = exec::graphql(gh, MORE_HEADS, &vars, true)
+        // The coordinator limits its rich table for repos without trains. REST can list
+        // all heads without spending GraphQL points on the rest of this survey.
+        let path = format!(
+            "repos/{}/pulls?state=open&per_page=100",
+            settings.full(repo)
+        );
+        let listed = exec::get_list(gh, &path)
             .await
             .map_err(crate::redacted_gh_error("reading open PR heads"))?;
-        for page in &pages {
-            add_heads(&mut prs, &page["data"]["repository"]["pullRequests"])?;
+        prs.clear();
+        for pr in listed {
+            let number = pr["number"]
+                .as_u64()
+                .ok_or_else(|| invalid("invalid PR number"))?;
+            let head = pr
+                .pointer("/head/sha")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("missing PR head"))?;
+            prs.insert(number, head.to_owned());
         }
     }
     if connection["totalCount"]
@@ -67,21 +81,36 @@ async fn check_repo(
     {
         return Err(invalid("incomplete open PR heads"));
     }
-    let heads = prs.into_values().collect::<Vec<_>>();
-    let checked = heads.len();
-    let heads = heads.iter().map(String::as_str).collect::<Vec<_>>();
+    if cache.main != main {
+        cache.main = main.to_owned();
+        cache.heads.clear();
+    }
+    let open: std::collections::BTreeSet<_> = prs.values().map(String::as_str).collect();
+    cache.heads.retain(|head, _| open.contains(head.as_str()));
+    let missing: Vec<_> = open
+        .into_iter()
+        .filter(|head| !cache.heads.contains_key(*head))
+        .collect();
     let conflicts = tokio::time::timeout(
         std::time::Duration::from_secs(90),
-        history::count_conflicts(
+        history::conflicting_heads(
             &settings.clone_url_for(repo),
             main,
-            &heads,
+            &missing,
             gh.git_read_token(),
         ),
     )
     .await
     .map_err(|_| invalid("checking PR conflicts timed out"))??;
-    Ok((conflicts, checked))
+    for head in missing {
+        cache
+            .heads
+            .insert(head.to_owned(), conflicts.contains(head));
+    }
+    Ok((
+        prs.values().filter(|head| cache.heads[*head]).count(),
+        prs.len(),
+    ))
 }
 
 fn add_heads(prs: &mut std::collections::BTreeMap<u64, String>, connection: &Value) -> Result<()> {

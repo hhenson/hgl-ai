@@ -114,7 +114,7 @@ fn fake_gh(bin: &Path) {
         &gh,
         r###"#!/bin/sh
 case "$1 $2" in
-  'pr list') echo '[]';;
+  'api repos/'*'/pulls') echo '[]';;
   'api repos/'*'/issues/'*) printf '{"number":%s,"state":"open"}\n' "${2##*/}";;
   *) exit 1;;
 esac

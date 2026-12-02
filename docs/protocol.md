@@ -528,6 +528,10 @@ standing Ready while it is retained.
 }
 ```
 
+  For a stack delta review, include `review_base` with the full predecessor SHA
+  used for the diff. The gate counts a clean delta receipt once that SHA is
+  reachable from the current `main`. Full reviews omit `review_base`.
+
   `findings` and `disputes` are optional. In each finding, `rule` is an
   existing pre-check ID that should have caught it. Omit `rule` for an
   uncovered finding. Mark every disputed ID `upheld` or `false-positive`.
@@ -535,12 +539,33 @@ standing Ready while it is retained.
   with the screened head and main and the dispute decisions.
 
   `verdict` is `clean` or `findings`. `family` is the model's vendor family
-  (`claude`, `gpt`, `gemini`); the controller checks it against the author's.
+  (for example `claude`, `gpt`, `gemini`, `kimi`), which the controller checks
+  against the author's. `hgl-ai note send --kind receipt` requires this JSON or
+  the batch form below. In a review checkout, the CLI checks the PR number
+  against the assigned review task. The coordinator alerts the sender and
+  controller when it encounters an invalid review receipt in either inbox.
   The merge gate reads receipts from the controller's and coordinator's notes in `HGL_NOTES`
   (14 days): `receipt` notes whose body holds this JSON (alone, or inside text or
   a fenced block) for the pull request, whose `reviewer` is the seat that sent
   the note. The authors' families are those the bridges record in the task's
   implementor trees (`families` in `task.json` and `HGL_TREES`).
+
+  Architect sign-off uses the same JSON with `"kind":"signoff"` and
+  `"verdict":"clean"`. `gh signoff` posts one comment at the full head before
+  sending the receipt to the controller. The gate checks the sender against the
+  registered architect role and family, including when the architect authored
+  the PR. Sign-off applies to the recorded head and can carry through
+  verified, conflict-free ROLE-11 merges that leave the PR's own diff unchanged.
+  An explicit GitHub approval from the owner at the current head also satisfies the gate.
+  Independent review still applies when `review_receipt` is enabled.
+
+  The owner-question gate covers the PR, GitHub closing references, explicit
+  `--closes`, and, for same-repository PRs, registered and recorded task
+  bindings and issue numbers from the branch. A configured label or an open
+  `HGL_THREADS` question blocks landing. Failed reads block landing. If only
+  the branch names an issue and its initial label read returns 404, the gate
+  still checks hub questions for that issue. `hgl-ai ask` in a task tree uses
+  that task's `repo#number` when `--issue` is omitted.
 
   A batch receipt has the same `repo`, `main`, `reviewer`, `family`, `model`
   and `limitations` fields. It has `batch` (the batch number), `tip` (the full
@@ -573,14 +598,15 @@ standing Ready while it is retained.
 | Key | Writer | Content |
 | --- | --- | --- |
 | `main` | controller | `updated <UTC>`, then `<repo> main <sha>` lines and the wrapper's pins. Rewritten after each merge. |
-| `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). With a train, then `# pipeline <UTC>` and `# car <JSON>` lines (below). At most every 5 min; stale after 15 min. |
+| `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). With a train, then `# pipeline <UTC>` and `# car <JSON>` lines (below). A complete scan may add `# train-idle<TAB>REPO` to defer empty train discovery for five minutes. Stale after 15 min. |
 | `authors.<repo>.<number>` | coordinator under its routing lock | Append-only authorship for a pull request or issue number: sorted `task ISSUE` and `family FAMILY` lines (optionally first-writer seat and model after the family). CAS union only; no head, narrowing, replacement or deletion. |
 | `coord.gate.<repo>` | acting train passes | JSON array, at most 64: the gate's last result per pull request (head, base, word, retry, approved, building, one-line reason and line, redacted and bounded). Written under the landing lock; the `# car` lines are made from it. |
 | `coord.routing` | coordinator service | Note cursor, pending review route and controller digest. The coordinator saves progress under `lock.coord.routing`. |
 | `landed.log` | controller | `<UTC> <repo> #<pr> <merge sha>` per merge, followed by a tab and the review record JSON. Readers also accept older four-field rows. |
-| `hold` | coordinator, controller | Present while the GitHub API allowance is spent; value is the reset time. Defer every call that can wait. |
+| `hold` | coordinator, controller | The coordinator alerts the controller and holds until reset at 20% of the GraphQL limit or the configured point floor, whichever is higher. Defer every call that can wait. |
 | `mode` | controller | `normal` (default) or `drain`: finish in-flight work, take nothing new. |
-| `backlog` | coordinator service | Open issues by label and the claimable queue (docs/owner.md §3). Every 15 min. |
+| `backlog` | coordinator service | Open issues by label, the claimable queue, and `# unassigned REPO NUMBER` for open `codex` issues without a GitHub assignee (docs/owner.md §3). Every 15 min. |
+| `dispatch.idle` | coordinator service | JSON observation time and idle start per seat, with delivery flags for the controller and owner alerts. |
 | `tasks` | coordinator service | The last note about each task with a worktree: rows `REPO ISSUE KIND SENDER RECIPIENT AT`, tab-separated, sorted; then `# tree HOST SEAT REPO ISSUE implement\|review CREATED KIND SENDER RECIPIENT AT` per worktree (no path; the newest note about the task that the seat sent or got, or that went to `all`; `-` with none). Read from the notes stream every 10 s; written when it changes. |
 | `decisions.log` | controller, console | The controller's decision log (OWN-8): newest 2000 lines. |
 | `landing.<repo>.<pr>` | `gh land`, `gh merge-if-clean` | JSON `{"head","merge","done","by","sent","uuid","last_failure","retired","branch","pins","notes_at","landed_body","config_revisions","hosted_advisory","task","updated_at"}`: what a landing has done. Written under the landing lock from right before the merge call, every write fenced (below), by the intent's state table only (crates/gh/src/intent.rs); deleted when every step is done. An optional `hosted_advisory` keeps the gate's report for the landed note. A failed request records its UUID and sanitized reason in `last_failure`. A confirmed failure retires the matching intent with `retired: true` at the same key, readable until the next attempt. |
@@ -612,6 +638,7 @@ Builders write verdicts to both buckets until cutover. Gate readers prefer a fin
 `# car <JSON>` is one pull request scheduled to land, for the console's page: per
 repository with a train, the cars in order, then open PRs in preferred and Ready order,
 then open departures waiting for a Ready. Fields: `repo`, `pr`, `position`, `car`,
+`preference` (optional rank in the admission preference list),
 `head`, `base`, `tier`, `author`, `state`, `why`, `receipt`, `bot`, `builds`
 (`platform`, `state`, `builder`, `job`), `since` (this state at this head),
 `ready`, `gate`; absent ones are unknown. The coordinator writes the lines in

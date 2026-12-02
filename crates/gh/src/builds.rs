@@ -69,6 +69,25 @@ struct Dispatch {
     name: Option<String>,
 }
 
+/// A hold prevents reconstructing projected bases from Git. The dispatch
+/// journal supplies possible bases even before the first builder verdict.
+pub(crate) async fn requested_bases_on_hold(
+    bus: &Bus,
+) -> Result<BTreeMap<String, std::collections::BTreeSet<String>>> {
+    let mut bases = BTreeMap::new();
+    for key in bus.state_keys("gate.build.").await? {
+        if let Some(entry) = bus.state_get(&key).await?
+            && let Ok(dispatch) = serde_json::from_str::<Dispatch>(&entry.value)
+        {
+            bases
+                .entry(dispatch.asked.head)
+                .or_insert_with(std::collections::BTreeSet::new)
+                .insert(dispatch.asked.main);
+        }
+    }
+    Ok(bases)
+}
+
 /// All gates share the dispatch intent. Train writes additionally require the landing lock.
 #[derive(Clone, Copy)]
 pub(crate) enum Requests<'a> {
@@ -86,6 +105,7 @@ pub struct GateBuilds {
     /// Who asked, in the summaries.
     pub requester: String,
     asked: Mutex<BTreeMap<String, Asked>>,
+    ahead: Option<Vec<String>>,
 }
 
 /// What one verdict needs: the gate's pull request, name, head, `main` and the recipe
@@ -136,7 +156,14 @@ impl GateBuilds {
             sender,
             requester: requester.into(),
             asked: Mutex::new(BTreeMap::new()),
+            ahead: None,
         }
+    }
+
+    pub(crate) fn ahead(&self, parts: &[String]) -> Self {
+        let mut builds = Self::new(self.sender.clone(), &self.requester);
+        builds.ahead = Some(parts.to_vec());
+        builds
     }
 
     /// The build asked for `w`'s exact head, `main` and recipe, if any.
@@ -151,6 +178,7 @@ impl GateBuilds {
 
     fn job(&self, w: &Want<'_>, id: &str) -> Result<BuildJob> {
         Ok(BuildJob {
+            train_base: self.ahead.clone().unwrap_or_default(),
             v: BUILD_VERSION,
             id: id.to_string(),
             repo: w.repo.to_string(),
@@ -175,7 +203,7 @@ impl GateBuilds {
         builder: &BuilderRecord,
         id: &str,
         recovering: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         hgl_ai_proto::build::check_build_id(id)?;
         let msg_id = format!("train-build-{id}");
         if recovering
@@ -184,7 +212,7 @@ impl GateBuilds {
                 .await?
                 .is_some()
         {
-            return Ok(());
+            return Ok(true);
         }
         let job = self.job(w, id)?;
         let note = request::note(self.sender.clone(), builder, &job).map_err(store_err)?;
@@ -195,7 +223,17 @@ impl GateBuilds {
             .as_ref()
             .is_some_and(|s| s.status != BuildStatus::Queued)
         {
-            return Ok(());
+            return Ok(true);
+        }
+        if recovering
+            && self.ahead.is_some()
+            && (self.ahead.as_ref().is_some_and(|parts| !parts.is_empty())
+                && !builder.projected_bases
+                || Box::pin(spare_builders(bus, vec![builder.clone()], builder.platform))
+                    .await?
+                    .is_empty())
+        {
+            return Ok(false);
         }
         if run.is_none() {
             confirm_dispatch(bus, lock).await?;
@@ -209,7 +247,7 @@ impl GateBuilds {
         }
         confirm_dispatch(bus, lock).await?;
         bus.send_with_id(&note, &msg_id).await?;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -688,15 +726,43 @@ pub(crate) async fn verdict_state_with(
             ))));
         };
         let pair = w.pair(platform);
-        match Box::pin(resolve(
+        // Repository leases serialize each train, but separate trains can
+        // compete for the same last slot before the builder's next heartbeat.
+        let capacity = if let Requests::Train(Some((builds, _))) = requests
+            && builds.ahead.is_some()
+        {
+            match Box::pin(LandLock::acquire_named(
+                bus,
+                &format!("lock.build.ahead.{platform}"),
+                builds.sender.as_str(),
+                std::time::Duration::ZERO,
+            ))
+            .await
+            {
+                Ok(lease) => Some(lease),
+                Err(Error::Locked(_)) => {
+                    return Ok(VerdictState::Missing(Some(
+                        "another train is scheduling builds".into(),
+                    )));
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let result = Box::pin(resolve(
             bus,
             requests,
             &w,
             &pair,
             value.filter(|v| v.is_for(head, main)),
+            capacity.as_ref(),
         ))
-        .await
-        {
+        .await;
+        if let Some(lease) = capacity {
+            lease.release().await;
+        }
+        match result {
             Err(Error::Bus(BusError::Conflict { .. })) => continue,
             result => return result,
         }
@@ -790,12 +856,87 @@ async fn live_builders(bus: &Bus) -> Result<Vec<BuilderRecord>> {
         .collect())
 }
 
+pub(crate) async fn free_builders(bus: &Bus, names: &[String]) -> Result<Vec<BuilderRecord>> {
+    let live = live_builders(bus).await?;
+    let mut free = Vec::new();
+    for platform in names
+        .iter()
+        .filter_map(|name| verdict_platform(name))
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        free.extend(spare_builders(bus, live.clone(), platform).await?);
+    }
+    Ok(free)
+}
+
+/// Heartbeats cover running slots. Also count outstanding deliveries whose
+/// summaries are still queued, including jobs just sent in this pass.
+async fn spare_builders(
+    bus: &Bus,
+    builders: Vec<BuilderRecord>,
+    platform: hgl_ai_proto::build::Platform,
+) -> Result<Vec<BuilderRecord>> {
+    let mut free = Vec::new();
+    for mut builder in builders
+        .into_iter()
+        .filter(|b| b.platform == platform && b.ready())
+    {
+        let mut queued = std::collections::BTreeSet::new();
+        let mut running = std::collections::BTreeSet::new();
+        if let Some(first) = bus.oldest_inbox_note(&builder.inbox).await? {
+            let mut from = first.seq;
+            loop {
+                let (notes, last) = bus
+                    .read_page(std::slice::from_ref(&builder.inbox), from, 64)
+                    .await?;
+                for item in notes {
+                    let n = item.note;
+                    if n.kind != hgl_ai_proto::Kind::Build {
+                        continue;
+                    }
+                    let Ok(job) = serde_json::from_str::<BuildJob>(&n.body) else {
+                        continue;
+                    };
+                    if job.check(&n).is_err() {
+                        continue;
+                    }
+                    let Some(run) = store::run_get(bus, &job.id).await.map_err(store_err)? else {
+                        continue;
+                    };
+                    if run.host == builder.label {
+                        match run.status {
+                            BuildStatus::Queued => {
+                                queued.insert(job.id);
+                            }
+                            BuildStatus::Running => {
+                                running.insert(job.id);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let Some(seq) = last else { break };
+                from = seq + 1;
+            }
+        }
+        builder.busy = builder
+            .busy
+            .max(running.len() as u32)
+            .saturating_add(queued.len() as u32);
+        if builder.ready() {
+            free.push(builder);
+        }
+    }
+    Ok(free)
+}
+
 async fn resolve(
     bus: &Bus,
     requests: Requests<'_>,
     w: &Want<'_>,
     pair: &str,
     mut value: Option<VerdictValue>,
+    capacity: Option<&LandLock>,
 ) -> Result<VerdictState> {
     let (builds, lock) = match requests {
         Requests::Landing(builds) => (builds, None),
@@ -937,9 +1078,14 @@ async fn resolve(
                     .iter()
                     .find(|b| b.label == label)
                     .expect("live builder");
-                builds
+                if !builds
                     .dispatch(bus, &origin, lock, builder, id, true)
-                    .await?;
+                    .await?
+                {
+                    return Ok(VerdictState::Missing(Some(format!(
+                        "waiting for a free slot on {label}"
+                    ))));
+                }
                 let mut d = dispatch.expect("observed request");
                 d.sent = true;
                 d.pr.get_or_insert(w.pr);
@@ -998,7 +1144,19 @@ async fn resolve(
     let live: Vec<_> = builders
         .into_iter()
         .filter(|b| Some(b.label.as_str()) != avoid)
+        .filter(|b| builds.ahead.as_ref().is_none_or(|parts| parts.is_empty()) || b.projected_bases)
         .collect();
+    let live = if builds.ahead.is_some() {
+        let free = Box::pin(spare_builders(bus, live, platform)).await?;
+        if free.is_empty() {
+            return Ok(VerdictState::Missing(Some(format!(
+                "no free {platform} builder slot"
+            ))));
+        }
+        free
+    } else {
+        live
+    };
     let Some(builder) = request::choose(&live, platform, None) else {
         let why = format!("no live {platform} builder is registered");
         return Ok(VerdictState::Missing(Some(match lost {
@@ -1006,6 +1164,9 @@ async fn resolve(
             None => why,
         })));
     };
+    if let Some(capacity) = capacity {
+        capacity.confirm("train build slot").await?;
+    }
     let a = Asked {
         head: w.head.into(),
         main: w.main.into(),

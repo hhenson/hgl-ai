@@ -118,7 +118,7 @@ needs = ["tool:cargo", "tool:nats-server"]
 
 [[step]]
 name = "gh-gate-integration"
-run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib live_tests::gate::gate_builds_write_verdicts_and_a_moved_main_is_built_again -- --exact"
+run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- live_tests::gate::gate_builds_write_verdicts_and_a_moved_main_is_built_again live_tests::pipeline_live::order_edits_move_waiting_cars_in_status_and_the_published_pipeline live_tests::train_front::a_built_front_lands_before_a_preferred_waiting_car live_tests::train::queued_cars_build_the_entire_prefix_up_to_free_slots live_tests::train::stacked_pr_waits_for_predecessor_and_then_uses_its_delta_receipt gate::owner_questions::tests"
 platforms = ["linux", "macos"]
 # The test harness and its workspace dependencies.
 paths = [
@@ -226,9 +226,19 @@ needs = ["tool:cargo"]
 
 [[step]]
 name = "gh-routing-integration"
-run = "cargo test -p hgl-ai-gh --locked --features integration-tests live_tests::routing_tiers"
+run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- live_tests::routing_tiers coord::idle::tests::alerts_"
 platforms = ["linux", "macos"]
 paths = ["crates/gh/**", "crates/config/**", "crates/proto/**", "crates/bus/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "receipt-cli-integration"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test bus_cli note_send_requires_proto19_review_receipts -- --exact"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/src/cmd/note.rs", "crates/hgl-ai/tests/bus_cli.rs", "crates/gh/**", "crates/config/**", "crates/proto/**", "crates/bus/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 memcap_gb = 64
 time = "10m"
 parser = "lines"

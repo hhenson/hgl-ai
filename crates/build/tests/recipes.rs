@@ -19,3 +19,56 @@ fn every_recipe_here_validates() {
     }
     assert!(n >= 3, "{n} recipes");
 }
+
+fn hgraph() -> Recipe {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/hgraph.toml");
+    Recipe::parse(&std::fs::read_to_string(p).unwrap()).unwrap()
+}
+
+/// hgl-ai#692 review: Linux steps use the cmake and ninja `deps` provisions, so no
+/// Linux step may need them on the host PATH (that made `configure` not-run on a
+/// host without them). macOS and Windows still check their host tools.
+#[test]
+fn hgraph_linux_steps_need_no_host_cmake_or_ninja() {
+    use hgl_ai_build::recipe::Need;
+    use hgl_ai_proto::build::Platform;
+    let r = hgraph();
+    let host_tool = |s: &hgl_ai_build::Step| {
+        s.needs()
+            .into_iter()
+            .any(|n| matches!(&n, Need::Tool(t) if t == "cmake" || t == "ninja"))
+    };
+    let linux = r.plan(Platform::Linux, None).unwrap();
+    assert_eq!(linux.first().map(|s| s.name.as_str()), Some("deps"));
+    for s in &linux {
+        assert!(
+            !host_tool(s),
+            "linux step {} needs host cmake or ninja",
+            s.name
+        );
+    }
+    for p in [Platform::Macos, Platform::Windows] {
+        let plan = r.plan(p, None).unwrap();
+        let configure = plan.iter().find(|s| s.name == "configure-host").unwrap();
+        assert!(
+            host_tool(configure),
+            "{p}: configure-host checks host tools"
+        );
+        assert!(plan.iter().all(|s| s.name != "deps"), "{p}: no deps step");
+    }
+}
+
+/// hgl-ai#692 review: an unbounded `uv pip install` aborted under an address-space
+/// cap on a many-CPU host. The bound must be exported before the first install.
+#[test]
+fn hgraph_deps_bounds_uv_installs_before_installing() {
+    use hgl_ai_proto::build::Platform;
+    let r = hgraph();
+    let deps = r.steps.iter().find(|s| s.name == "deps").unwrap();
+    let run = deps.run_for(Platform::Linux).unwrap();
+    let bound = run
+        .find("export UV_CONCURRENT_INSTALLS=")
+        .expect("bound exported");
+    let install = run.find("uv\" pip install").expect("an install");
+    assert!(bound < install, "the bound follows the first install");
+}

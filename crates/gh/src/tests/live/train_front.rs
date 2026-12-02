@@ -66,6 +66,10 @@ fn front_github(
             .on("pulls/7/reviews", "[]")
             .on("pulls/7", pr)
             .on("pulls/8", &open.replace("\"number\": 7", "\"number\": 8"))
+            .on(
+                &format!("git/commits/{TEST_MERGE}"),
+                &json!({"parents":[{"sha":main},{"sha":head}]}).to_string(),
+            )
             .on("/comments?", comments)
             .on("compare/", r#"{"ahead_by":0,"files":[]}"#)
             .on("check-runs", r#"{"check_runs":[]}"#)
@@ -73,6 +77,132 @@ fn front_github(
         "hhenson/alpha",
         main,
     )
+}
+
+fn merged_front_github(head: &str, main: &str, open: &str, comments: &str) -> FakeGh {
+    let mut gh = FakeGh::default()
+        .on("merge-async --input", MERGED_ASYNC)
+        .on("-X POST", "{}");
+    // The gate and approval checks read the open PR before the merge read-back.
+    for _ in 0..7 {
+        gh = gh.once("api repos/hhenson/alpha/pulls/7", open);
+    }
+    front_github(
+        gh,
+        head,
+        main,
+        open,
+        &fixture("pr-merged.json").replace(HEAD, head),
+        comments,
+    )
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn a_built_front_lands_before_a_preferred_waiting_car() {
+    use hgl_ai_proto::build::verdict_key;
+
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let url = r.seed.to_str().unwrap();
+    let mut s = front_settings(url);
+    s.gates.get_mut("alpha").unwrap().verdicts = vec![r.name.into()];
+    let (_, rev) =
+        hgl_ai_build::store::recipe_put(&r.b, &GATE_RECIPE.replace("demo", "alpha"), None)
+            .await
+            .unwrap();
+    register_pr_author(&r.b, "alpha").await;
+    let open = fixture("pr-open.json").replace(HEAD, &r.head);
+    let comments = fixture("comments-clean.json").replace(HEAD, &r.head);
+    let gh = front_github(FakeGh::default(), &r.head, &r.m1, &open, &open, &comments);
+    let front = front_car(&r.head);
+    let tail = Car {
+        pr: 8,
+        ..front_car(&r.m1)
+    };
+    let train = train::Train {
+        cars: vec![front.clone(), tail],
+        ..Default::default()
+    };
+    let state = serde_json::to_string(&train).unwrap();
+    let exact = verdict_key("alpha", 7, r.name, &r.head, &r.m1, rev);
+    // A preference already on the hub must let the ordinary departure path
+    // consume a negative result at the base that produced it.
+    r.b.state_put("train.order.alpha", "8 7").await.unwrap();
+    for (word, reason) in [
+        ("fail", "local build failed"),
+        ("not-run", "local build did not run"),
+    ] {
+        let revision = r.b.state_put("train.alpha", &state).await.unwrap();
+        r.b.verdict_put(
+            &exact,
+            &format!(
+                "{} {} {word} 20261201-081500-aaaaaa builder r{rev}",
+                r.head, r.m1
+            ),
+        )
+        .await
+        .unwrap();
+        let mut posted: Vec<Value> = serde_json::from_str(&comments).unwrap();
+        posted.push(json!({"user":{"login":"octo"}, "body":format!("[{}] Train: alpha#7 at {} gate blocked (train revision {revision})", s.controller_runtime, r.head)}));
+        let gh = front_github(
+            FakeGh::default(),
+            &r.head,
+            &r.m1,
+            &open,
+            &open,
+            &json!(posted).to_string(),
+        );
+        let pass = train::step(&gh, &s, &r.b, "alpha", url, false, None)
+            .await
+            .unwrap();
+        assert_eq!(pass.lines, ["#7: left after gate failure"]);
+        let after = train::read(&r.b, "alpha").await.unwrap().train;
+        assert_eq!(after.left[0].why, reason);
+        assert_eq!(after.cars[0].pr, 8);
+    }
+    r.b.state_put("train.alpha", &state).await.unwrap();
+    let tree = git(&r.seed, &["rev-parse", "feature^{tree}"]);
+    // The exact build, then a pass on a different base with the same landing tree.
+    for base in [&r.m1, &r.head] {
+        let key = verdict_key("alpha", 7, r.name, &r.head, base, rev);
+        r.b.verdict_put(
+            &key,
+            &format!(
+                "{} {base} pass 20261201-081500-aaaaaa builder r{rev} tree={tree}",
+                r.head
+            ),
+        )
+        .await
+        .unwrap();
+        train::edit_order(&gh, &s, &r.b, "alpha", train::OrderEdit::Set(vec![8, 7]))
+            .await
+            .unwrap();
+        assert_eq!(
+            train::read(&r.b, "alpha").await.unwrap().train.cars,
+            train.cars
+        );
+        let pass = train::step(&gh, &s, &r.b, "alpha", url, false, None)
+            .await
+            .unwrap();
+        let target = pass.front.unwrap();
+        assert_eq!(target.pr, front.pr);
+        if base == &r.head {
+            let merged = merged_front_github(&r.head, &r.m1, &open, &comments);
+            assert_eq!(
+                Box::pin(land_front(&merged, &s, &r.b, &target))
+                    .await
+                    .unwrap(),
+                GateKind::Merged
+            );
+            assert_eq!(
+                train::read(&r.b, "alpha").await.unwrap().train.cars,
+                train.cars[1..]
+            );
+        }
+        r.b.verdict_del(&key).await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -239,6 +369,27 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
     assert!(untouched.calls().is_empty());
     let target = pass(&plan, false).await.front.unwrap();
 
+    // After the predecessor lands, the open PR can still advertise its previous
+    // successful test merge. Recheck without posting an approval or merge intent.
+    let old_test_merge = "7".repeat(40);
+    let stale = github(
+        FakeGh::default()
+            .on(
+                &format!("git/commits/{old_test_merge}"),
+                &json!({"parents":[{"sha":git(path, &["rev-parse", "main^^"])},{"sha":head}]})
+                    .to_string(),
+            )
+            .on("pulls/7/reviews", "[]"),
+        &open.replace(TEST_MERGE, &old_test_merge),
+    );
+    assert_eq!(
+        land_front(&stale, &s, &owner, &target).await.unwrap(),
+        GateKind::Wait
+    );
+    assert_eq!(posts(&stale, "reviews"), 0);
+    assert_eq!(posts(&stale, "merge-async"), 0);
+    assert!(!crate::intent::record_exists(&b, "alpha", 7).await.unwrap());
+
     for gh in [
         github(FakeGh::default(), &open.replace(&head, HEAD)),
         github(FakeGh::default().on("check-runs", r#"{"check_runs":[{"id":1,"name":"secret-marker","status":"completed","conclusion":"failure"}]}"#), &open),
@@ -289,7 +440,14 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
 
     // The owner sent one PUT but lost the response. Keep both the car and its intent.
     let sent = github(
-        FakeGh::default().fail("pulls/7/merge-async --input", "EOF"),
+        FakeGh::default()
+            .on("--include -- repos/hhenson/alpha/pulls/7/reviews", "[]")
+            .on(
+                "pulls/7/reviews --input",
+                &json!({"id":9,"user":{"login":"hhenson"},"state":"APPROVED","commit_id":head})
+                    .to_string(),
+            )
+            .fail("pulls/7/merge-async --input", "EOF"),
         &open,
     );
     assert_eq!(
@@ -297,6 +455,7 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
         GateKind::Wait
     );
     assert_eq!(posts(&sent, "merge-async"), 1);
+    assert_eq!(posts(&sent, "reviews"), 1);
     let intent = crate::progress::read(&b, "alpha", 7)
         .await
         .unwrap()
@@ -598,20 +757,7 @@ async fn interrupted_front_requests_the_new_recipe_once_and_lands() {
         (head, Some(main), 7, Some(r.name))
     );
     pass(new, &job.id).await;
-    let merged = fixture("pr-merged.json").replace(HEAD, head);
-    let gh = github(
-        FakeGh::default()
-            .on("merge-async --input", MERGED_ASYNC)
-            .on("-X POST", "{}")
-            .once("api repos/hhenson/alpha/pulls/7", &open)
-            .once("api repos/hhenson/alpha/pulls/7", &open)
-            .once("api repos/hhenson/alpha/pulls/7", &open)
-            .once("api repos/hhenson/alpha/pulls/7", &open)
-            .once("api repos/hhenson/alpha/pulls/7", &open)
-            .once("api repos/hhenson/alpha/pulls/7", &open)
-            .once("api repos/hhenson/alpha/pulls/7", &open),
-        &merged,
-    );
+    let gh = merged_front_github(head, main, &open, &comments);
     assert_eq!(
         land(&gh, &step().await.front.unwrap()).await,
         GateKind::Merged,
