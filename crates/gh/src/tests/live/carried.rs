@@ -6,6 +6,11 @@ const REPO: &str = "hgl-ai";
 /// superseded when the merge carries; a conflicting merge or a changed diff still drops it.
 #[tokio::test]
 async fn coordinator_keeps_receipts_that_carry_across_a_train_merge() {
+    // The scenarios make a large future: keep it off the 2 MiB test thread's stack.
+    Box::pin(scenarios()).await;
+}
+
+async fn scenarios() {
     use hgl_ai_config::ReviewPool;
     use hgl_ai_proto::{
         Family, HostRecord, ReceiptKind, ReviewReceipt, Role, Runtime, SeatRecord, TaskKey,
