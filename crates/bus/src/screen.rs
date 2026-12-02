@@ -1,5 +1,7 @@
 //! Subject-scoped access to the screen's KV records and the decision log.
 
+use std::collections::BTreeMap;
+
 use async_nats::jetstream::{
     self,
     context::{Publish, PublishErrorKind},
@@ -8,8 +10,7 @@ use async_nats::jetstream::{
 };
 use futures::TryStreamExt;
 use hgl_ai_proto::{
-    HUB_API_PREFIX, KEY_DECISIONS, KV_SCREEN, KV_STATE, Note, SCREEN_LOG_KEYS, STREAM_NOTES,
-    parse_stamp,
+    HUB_API_PREFIX, KEY_DECISIONS, KV_SCREEN, KV_STATE, Note, STREAM_NOTES, parse_stamp,
     screen::{ScreenLog, ScreenRule, check_rule_id},
 };
 use serde::Serialize;
@@ -250,49 +251,76 @@ impl Bus {
         Ok(())
     }
 
-    /// Read screen results strictly after the original HGL_NOTES sequence.
-    pub async fn screen_log(&self, since: u64) -> Result<Vec<ScreenLog>> {
+    // The seat credential can publish intake evidence, but cannot read or edit the
+    // model's rules or shadow records. This log never authorizes a delivery decision.
+    async fn intake_put(&self, key: &str, value: &impl Serialize) -> Result<()> {
+        let subject = self.kv_subject(KV_SCREEN, key);
+        let payload = encode(key, value)?;
+        self.guarded(&subject, async {
+            self.js
+                .publish(subject.clone(), payload.into())
+                .await
+                .map_err(|e| nats("publishing controller intake", e))?
+                .await
+                .map_err(|e| nats("recording controller intake", e))?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn screen_delivery(&self, entry: &ScreenLog) -> Result<()> {
+        entry.validate_delivery()?;
+        self.intake_put(&format!("intake.delivery.{}", entry.seq), entry)
+            .await
+    }
+
+    pub async fn screen_turn(&self, trigger: hgl_ai_proto::Kind, seq: u64) -> Result<()> {
+        let key = format!("intake.turn.{trigger}.{seq}.{}", crate::lease_token());
+        self.intake_put(&key, &seq).await
+    }
+
+    pub async fn screen_turn_counts(&self, since: u64) -> Result<BTreeMap<String, usize>> {
         let kv = self.screen_kv().await?;
-        let stream = kv.stream().await?;
-        let prefix = format!("$KV.{KV_SCREEN}.log.");
-        let info = format!("{}.STREAM.INFO.KV_{KV_SCREEN}", kv.api);
-        let mut keys = self
-            .guarded(&info, async {
-                let mut subjects = stream
-                    .info_with_subjects(format!("$KV.{KV_SCREEN}.{SCREEN_LOG_KEYS}"))
-                    .await
-                    .map_err(|e| nats("listing screen log", e))?;
-                let mut keys = Vec::new();
-                while let Some((subject, _)) = subjects
-                    .try_next()
-                    .await
-                    .map_err(|e| nats("listing screen log", e))?
-                {
-                    if let Some(seq) = subject
-                        .strip_prefix(&prefix)
-                        .and_then(|s| s.parse::<u64>().ok())
-                        && seq > since
-                    {
-                        keys.push(seq);
-                    }
-                }
-                Ok(keys)
-            })
-            .await?;
-        keys.sort_unstable();
-        keys.dedup();
-        let mut entries = Vec::with_capacity(keys.len());
-        for seq in keys {
-            let key = format!("log.{seq}");
-            if let Some(m) = kv.get(&key).await?.filter(is_put) {
-                let entry: ScreenLog = decode(&key, &m)?;
-                entry.validate()?;
-                if entry.seq != seq {
-                    return Err(nats(&key, "record sequence differs from key"));
-                }
-                entries.push(entry);
+        let mut counts = BTreeMap::new();
+        for key in kv.keys("intake.turn.").await? {
+            let mut parts = key.split('.');
+            if let (Some(kind), Some(seq), Some(_)) = (parts.next(), parts.next(), parts.next())
+                && seq.parse::<u64>().is_ok_and(|s| s > since)
+            {
+                *counts.entry(kind.to_owned()).or_default() += 1;
             }
         }
+        Ok(counts)
+    }
+
+    /// Both stages' decisions, ordered by original sequence, delivery stage first.
+    pub async fn screen_log(&self, since: u64) -> Result<Vec<ScreenLog>> {
+        let kv = self.screen_kv().await?;
+        let mut entries = Vec::new();
+        for prefix in ["intake.delivery.", "log."] {
+            for key in kv.keys(prefix).await? {
+                let Ok(seq) = key.parse::<u64>() else {
+                    continue;
+                };
+                if seq <= since {
+                    continue;
+                }
+                let key = format!("{prefix}{seq}");
+                if let Some(m) = kv.get(&key).await?.filter(is_put) {
+                    let entry: ScreenLog = decode(&key, &m)?;
+                    if prefix == "intake.delivery." {
+                        entry.validate_delivery()?;
+                    } else {
+                        entry.validate()?;
+                    }
+                    if entry.seq != seq {
+                        return Err(nats(&key, "record sequence differs from key"));
+                    }
+                    entries.push(entry);
+                }
+            }
+        }
+        entries.sort_by_key(|entry| entry.seq);
         Ok(entries)
     }
 
@@ -407,6 +435,31 @@ impl ScopedKv<'_> {
                     }
                     Err(e) => Err(nats(&format!("writing {} {key}", self.bucket), e)),
                 }
+            })
+            .await
+    }
+
+    async fn keys(&self, prefix: &str) -> Result<Vec<String>> {
+        let stream = self.stream().await?;
+        let prefix = format!("$KV.{}.{prefix}", self.bucket);
+        let info = format!("{}.STREAM.INFO.KV_{}", self.api, self.bucket);
+        self.bus
+            .guarded(&info, async {
+                let mut subjects = stream
+                    .info_with_subjects(format!("{prefix}>"))
+                    .await
+                    .map_err(|e| nats("listing screen records", e))?;
+                let mut keys = Vec::new();
+                while let Some((subject, _)) = subjects
+                    .try_next()
+                    .await
+                    .map_err(|e| nats("listing screen records", e))?
+                {
+                    if let Some(key) = subject.strip_prefix(&prefix) {
+                        keys.push(key.to_owned());
+                    }
+                }
+                Ok(keys)
             })
             .await
     }

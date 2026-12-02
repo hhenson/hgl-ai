@@ -288,6 +288,7 @@ mod tests {
         Alert {
             repo: "alpha".into(),
             number: 11,
+            task: None,
             head: "1".repeat(40),
             note: NoteState::Ready,
             finding: true,

@@ -43,6 +43,7 @@ pub struct Note {
     /// Issue or pull request number; 0 where there is none.
     #[serde(default)]
     pub issue: u64,
+    #[serde(deserialize_with = "delivery_kind")]
     pub kind: Kind,
     /// Missing on older notes means normal priority.
     #[serde(default, skip_serializing_if = "NotePriority::is_normal")]
@@ -71,6 +72,13 @@ pub struct Note {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sendback_class: Option<SendbackClass>,
     pub body: String,
+}
+
+// Keep newer wire kinds distinguishable from malformed envelopes. Only controller
+// intake opts into delivery; publishers and other consumers keep strict validation.
+fn delivery_kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Kind, D::Error> {
+    let name = String::deserialize(d)?;
+    Ok(name.parse().unwrap_or(Kind::Unknown))
 }
 
 /// An owner's handle (OWN-10): the name they choose to sign with, 1 to 31 characters of
@@ -127,6 +135,13 @@ impl Note {
 
     /// Check the envelope against the protocol's rules before sending.
     pub fn validate(&self) -> Result<(), ProtoError> {
+        self.validate_delivery(false)
+    }
+
+    pub fn validate_delivery(&self, allow_unknown: bool) -> Result<(), ProtoError> {
+        if self.kind == Kind::Unknown && !allow_unknown {
+            return Err(ProtoError::Note("unknown note kind".into()));
+        }
         if self.v != NOTE_VERSION {
             return Err(ProtoError::Note(format!("unsupported version {}", self.v)));
         }

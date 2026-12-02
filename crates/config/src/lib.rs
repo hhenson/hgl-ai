@@ -10,8 +10,11 @@ use serde::{Deserialize, Serialize};
 pub mod builder;
 pub mod console;
 pub mod github;
+mod work_labels;
+pub use work_labels::{WorkLabel, WorkLabels};
 mod owner;
 pub mod provider;
+pub mod screen;
 pub mod slack;
 pub use builder::{Builder, Remote};
 pub use console::{
@@ -111,6 +114,8 @@ pub struct Config {
     pub profile: BTreeMap<String, Profile>,
     #[serde(default, rename = "seat")]
     pub seats: Vec<SeatConfig>,
+    #[serde(default, skip_serializing_if = "screen::Controller::is_default")]
+    pub controller: screen::Controller,
     /// Tool-free controller screen, served by `bridge run --seat screen`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen: Option<Screen>,
@@ -379,9 +384,12 @@ pub struct Github {
     )]
     pub coord_interval: String,
     /// Repositories whose claimable issues the backlog's queue puts first, in this order
-    /// (within `codex-priority`, then within `codex`); the rest follow.
+    /// (within priority, then within ready); the rest follow.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queue_priority: Vec<String>,
+    /// Work label name overrides by repository.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub work_labels: BTreeMap<String, WorkLabels>,
     /// Explicit allowlist and preferences for the read-only worker picker.
     #[serde(default, skip_serializing_if = "ImplementorPool::is_default")]
     pub implementor_pool: ImplementorPool,
@@ -477,6 +485,15 @@ impl Github {
                 }
             }
         }
+        for (repo, labels) in &self.work_labels {
+            check("work_labels", repo)?;
+            if !self.repos.contains(repo) {
+                return Err(format!("github.work_labels.{repo}: unknown repository"));
+            }
+            labels
+                .validate()
+                .map_err(|e| format!("github.work_labels.{repo}: {e}"))?;
+        }
         for repo in self.review_pools.keys() {
             check("review_pools", repo)?;
         }
@@ -540,6 +557,7 @@ impl Default for Github {
             coord_seat: github::coord_seat(),
             coord_interval: github::coord_interval(),
             queue_priority: Vec::new(),
+            work_labels: BTreeMap::new(),
             implementor_pool: ImplementorPool::default(),
             hold_below: github::hold_below(),
             spec_repos: Vec::new(),
@@ -889,6 +907,7 @@ impl Config {
             models: default_models(),
             profile: BTreeMap::new(),
             seats: Vec::new(),
+            controller: Default::default(),
             screen: None,
             server: None,
             owner: Owner::default(),
@@ -959,6 +978,7 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.controller.validate()?;
         self.power.grace()?;
         if self.node_policy().main_node && self.power.can_sleep {
             return Err(ConfigError::Invalid(
