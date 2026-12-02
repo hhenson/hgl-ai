@@ -176,11 +176,17 @@ on unix a file open to group or others is refused.
 
 ## 3. Telemetry
 
-The signed-in SPA serves status at `/`, questions at `/questions`, conversations at
-`/conversations` and individual threads at `/t/<id>`. It reads reports, decisions and
-threads through the console's JSON API. Starting a conversation, answering, messaging
-and closing send JSON with the session's CSRF token. The console publishes the event
-under the signed-in owner's identity.
+The signed-in SPA serves an overview at `/`, status reports at `/status`, questions at
+`/questions`, conversations at `/conversations` and individual threads at `/t/<id>`. It
+reads reports, decisions and threads through the console's JSON API. Starting a
+conversation, answering, messaging and closing send JSON with the session's CSRF token.
+The console publishes the event under the signed-in owner's identity.
+
+Every page shares one shell: a sidebar with the owner sections and the operations
+sections, a breadcrumb bar, and the signed-in user's account. The theme follows the OS
+until the owner chooses System, Light or Dark; the choice is kept in the browser, and a
+small same-origin script applies it before first paint. On a narrow screen the sidebar
+is a drawer; wide telemetry tables scroll sideways.
 
 The telemetry page (`/telemetry`, React, TypeScript and AG Grid) reads the hub itself:
 it watches the telemetry buckets over the hub's WebSocket

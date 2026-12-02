@@ -334,6 +334,75 @@ async fn active_configuration_writes_require_the_lander_or_admin() {
     }
 }
 
+/// hgl-ai#736: only the coordinator writes the per-PR author ledgers (`authors.>`), in both
+/// layouts. In the accounts layout a seat's, builder's or lander's bucket-wide
+/// `HGL_STATE.>` import covers the keys, so the account's own deny is what refuses them.
+/// (The accounts write sweep cannot see this: it subtracts every pattern a role's rows
+/// cover.) Integration tier (hgl-ai#305): it needs `nats-server`, which the recipe step
+/// `author-ledger-integration` declares, so a missing broker is not a pass.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn author_ledger_writes_require_the_coord() {
+    for accounts in [false, true] {
+        let Some(hub) = Hub::start_layout(accounts, &[], |_, conf| conf) else {
+            panic!("the integration tier needs nats-server on PATH");
+        };
+        let admin = hub.bus("hub-admin").await;
+        admin.provision().await.unwrap();
+        let coord = hub.bus("hub-coord").await;
+        let key = "authors.alpha.7";
+        let first = coord.state_create(key, "family gpt\n").await.unwrap();
+        let mut others = vec!["build-1", "lab2", "lab1-builder", "hub-lander"];
+        if accounts {
+            others.push("console");
+        }
+        for who in others {
+            let b = hub.bus(who).await;
+            let what = format!("accounts {accounts}: {who}");
+            // Every write kind a ledger takes is refused ...
+            let wrote = [
+                b.state_put(key, "family claude\n").await.is_ok(),
+                b.state_update(key, "family claude\n", first).await.is_ok(),
+                b.state_create("authors.alpha.8", "family claude\n")
+                    .await
+                    .is_ok(),
+                b.state_del(key).await.is_ok(),
+            ];
+            assert_eq!(wrote, [false; 4], "{what}");
+            // ... the ledger is untouched, and the rest of the bucket still writes.
+            let (entry, rev) = admin.state_last(key).await.unwrap();
+            assert_eq!(entry.unwrap().value, "family gpt\n", "{what}");
+            assert_eq!(rev, first, "{what}");
+            assert!(
+                admin.state_get("authors.alpha.8").await.unwrap().is_none(),
+                "{what}"
+            );
+            if who != "console" {
+                b.state_put("mode", "normal").await.unwrap();
+            }
+        }
+        // It reads the ledger, as the coordinator's checks need.
+        for who in ["build-1", "lab1-builder", "hub-lander"] {
+            let b = hub.bus(who).await;
+            assert_eq!(
+                b.state_get(key).await.unwrap().unwrap().value,
+                "family gpt\n",
+                "accounts {accounts}: {who}"
+            );
+        }
+        // The coordinator's own write is the one that succeeds.
+        let second = coord
+            .state_update(key, "family claude\nfamily gpt\n", first)
+            .await
+            .unwrap();
+        assert!(second > first);
+        assert_eq!(
+            admin.state_get(key).await.unwrap().unwrap().value,
+            "family claude\nfamily gpt\n"
+        );
+    }
+}
+
 fn seat(s: &str) -> Seat {
     Seat::new(s).unwrap()
 }

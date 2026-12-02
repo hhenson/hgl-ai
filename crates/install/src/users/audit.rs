@@ -19,6 +19,22 @@ pub struct Audit {
     pub problems: Vec<String>,
 }
 
+/// Whether every subject `required` matches is matched by `pattern` too (`*` is one token,
+/// a final `>` one or more): a broader deny refuses what a narrower one would.
+pub(super) fn subject_covered(pattern: &str, required: &str) -> bool {
+    let p: Vec<&str> = pattern.split('.').collect();
+    let r: Vec<&str> = required.split('.').collect();
+    for (i, t) in p.iter().enumerate() {
+        match (*t, r.get(i)) {
+            (">", at) => return at.is_some(),
+            ("*", Some(&x)) if x != ">" => {}
+            (t, Some(&x)) if t != "*" && t == x => {}
+            _ => return false,
+        }
+    }
+    p.len() == r.len()
+}
+
 /// Check a hub's `nats.conf` against the registry and the access table (hgl-ai#141):
 /// each role's users in its own account and nowhere else, the admin alone in `HUB`,
 /// JetStream in `HUB` only, no stream exports, and service exports from `HUB` only, each
@@ -63,7 +79,32 @@ pub fn audit(text: &str, reg: &Registry) -> std::result::Result<Audit, String> {
                 continue;
             };
             match by_key.get(nkey) {
-                Some(user) => placed.entry(&user.nkey).or_default().push(name),
+                Some(user) => {
+                    placed.entry(&user.nkey).or_default().push(name);
+                    // Effective publish permissions: the narrowed keys its role's rows do
+                    // not write must be denied, or an import covers them (hgl-ai#736). A
+                    // file rendered before the deny existed has none.
+                    if let Some(role) = ACCOUNT_ROLES.iter().find(|r| r.account() == name.as_str())
+                    {
+                        let denied: Vec<&str> = u
+                            .get("permissions")
+                            .and_then(|p| p.get("publish"))
+                            .and_then(|p| p.get("deny"))
+                            .map(Value::items)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(Value::as_str)
+                            .collect();
+                        for subject in publish_deny(*role) {
+                            if !denied.iter().any(|d| subject_covered(d, &subject)) {
+                                problems.push(format!(
+                                    "{name} user {} may publish {subject}: its publish permissions lack the deny",
+                                    user.name
+                                ));
+                            }
+                        }
+                    }
+                }
                 None => problems.push(format!(
                     "{name} has a user the registry lacks ({})",
                     fingerprint(nkey)

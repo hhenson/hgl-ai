@@ -15,6 +15,7 @@ pub fn page(title: &str, body: &str) -> String {
         "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <meta name=\"color-scheme\" content=\"light dark\"><title>{title} · hgl-ai console</title>\
+         <script src=\"/app/assets/theme-v1.js\"></script>\
          <link rel=\"stylesheet\" href=\"/app/signin.css\">\
          <script src=\"/app/passkey.js\" defer></script></head><body>\
          <a class=\"skip\" href=\"#main\">Skip to content</a><header>hgl-ai console</header>\

@@ -1219,20 +1219,38 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                 false,
             );
         }
-        let pending: Vec<(&str, Option<&str>)> = v
-            .iter()
-            .filter_map(|(n, r)| match r {
-                VerdictState::Building(d) => Some((n.as_str(), Some(d.as_str()))),
-                VerdictState::Missing(d) => Some((n.as_str(), d.as_deref())),
-                _ => None,
-            })
-            .collect();
-        if !pending.is_empty() || v.len() < rules.verdicts.len() {
-            let names: Vec<&str> = pending.iter().map(|p| p.0).collect();
-            let details: Vec<String> = pending
-                .iter()
-                .filter_map(|(n, d)| d.map(|d| format!("{n}: {d}")))
-                .collect();
+        let mut names: Vec<&str> = Vec::new();
+        let mut details: Vec<String> = Vec::new();
+        for required in &rules.verdicts {
+            if names.contains(&required.as_str()) {
+                continue;
+            }
+            let mut passed = false;
+            let mut open = false;
+            for (name, state) in v {
+                if name != required {
+                    continue;
+                }
+                match state {
+                    VerdictState::Pass(_) => passed = true,
+                    VerdictState::Building(d) => {
+                        open = true;
+                        details.push(format!("{required}: {d}"));
+                    }
+                    VerdictState::Missing(d) => {
+                        open = true;
+                        if let Some(d) = d {
+                            details.push(format!("{required}: {d}"));
+                        }
+                    }
+                    VerdictState::Fail(_) | VerdictState::NotRun(_) => {}
+                }
+            }
+            if !passed || open {
+                names.push(required.as_str());
+            }
+        }
+        if !names.is_empty() {
             let details = if details.is_empty() {
                 String::new()
             } else {
@@ -3948,6 +3966,135 @@ mod tests {
         f.verdicts = Some(vec![verdict("macos", false)]);
         assert_eq!(outcome(&f, &r, &Opts::default()).kind, Kind::Blocked);
         f.verdicts = Some(vec![verdict("macos", true)]);
+        assert!(matches!(
+            decide(&f, REPO, HEAD, &r, &Opts::default()),
+            Step::Merge(line) if line.contains("local-build-pass-on-main")
+        ));
+    }
+
+    #[test]
+    fn local_verdicts_are_checked_by_name() {
+        let mut r = settings().gate_rules("hgl-ai");
+        r.verdicts = vec!["linux".into()];
+        let mut f = allowed();
+        // Equal count with the wrong name waits and names the missing required verdict.
+        f.verdicts = Some(vec![verdict("macos", true)]);
+        let o = outcome(&f, &r, &Opts::default());
+        assert_eq!(
+            (o.kind, o.retry, o.waiting_for_verdict),
+            (Kind::Wait, true, true)
+        );
+        assert!(
+            o.line.contains("no-local-build-verdict (linux) WAIT"),
+            "{}",
+            o.line
+        );
+
+        // Equal count with a duplicated name waits and names the uncovered required verdict.
+        r.verdicts = vec!["linux".into(), "mac".into()];
+        f.verdicts = Some(vec![verdict("linux", true), verdict("linux", true)]);
+        let o = outcome(&f, &r, &Opts::default());
+        assert_eq!(
+            (o.kind, o.retry, o.waiting_for_verdict),
+            (Kind::Wait, true, true)
+        );
+        assert!(
+            o.line.contains("no-local-build-verdict (mac) WAIT"),
+            "{}",
+            o.line
+        );
+
+        // Missing entries with no VerdictState::Missing row still list all uncovered names,
+        // alongside any pending details on present entries.
+        r.verdicts = vec!["linux".into(), "mac".into(), "windows".into()];
+        f.verdicts = Some(vec![
+            verdict("linux", true),
+            (
+                "mac".into(),
+                VerdictState::Building("asked 20261202-130000-abcdef of mac1".into()),
+            ),
+        ]);
+        let o = outcome(&f, &r, &Opts::default());
+        assert_eq!(
+            (o.kind, o.retry, o.waiting_for_verdict),
+            (Kind::Wait, true, true)
+        );
+        assert!(
+            o.line.contains(
+                "no-local-build-verdict (mac,windows) [mac: asked 20261202-130000-abcdef of mac1] WAIT"
+            ),
+            "{}",
+            o.line
+        );
+
+        // A duplicate required name with a non-passing entry still waits instead of passing.
+        r.verdicts = vec!["linux".into()];
+        f.verdicts = Some(vec![
+            verdict("linux", true),
+            (
+                "linux".into(),
+                VerdictState::Missing(Some("for main 0b0b0b0b".into())),
+            ),
+        ]);
+        let o = outcome(&f, &r, &Opts::default());
+        assert_eq!(
+            (o.kind, o.retry, o.waiting_for_verdict),
+            (Kind::Wait, true, true)
+        );
+        assert!(
+            o.line
+                .contains("no-local-build-verdict (linux) [linux: for main 0b0b0b0b] WAIT"),
+            "{}",
+            o.line
+        );
+
+        // A failing required verdict stays blocked even when another required name is missing
+        // or the failing name also has a passing entry.
+        r.verdicts = vec!["linux".into(), "mac".into()];
+        for verdicts in [
+            vec![verdict("linux", false), verdict("mac", true)],
+            vec![verdict("linux", false)],
+            vec![
+                verdict("linux", true),
+                verdict("linux", false),
+                verdict("mac", true),
+            ],
+        ] {
+            f.verdicts = Some(verdicts);
+            let o = outcome(&f, &r, &Opts::default());
+            assert_eq!((o.kind, o.retry), (Kind::Blocked, false), "{}", o.line);
+            assert!(o.line.contains("local build failed"), "{}", o.line);
+            let train = outcome(
+                &f,
+                &r,
+                &Opts {
+                    train: true,
+                    ..Opts::default()
+                },
+            );
+            assert_eq!(
+                (train.kind, train.failure),
+                (Kind::Blocked, GateFailure::BuildFailed),
+                "{}",
+                train.line
+            );
+        }
+
+        // Empty verdicts list names every missing configured verdict.
+        f.verdicts = Some(vec![]);
+        let o = outcome(&f, &r, &Opts::default());
+        assert_eq!(
+            (o.kind, o.retry, o.waiting_for_verdict),
+            (Kind::Wait, true, true)
+        );
+        assert!(
+            o.line.contains("no-local-build-verdict (linux,mac) WAIT"),
+            "{}",
+            o.line
+        );
+
+        // Passing verdicts for every required name satisfy the gate regardless of order.
+        f.verdicts = Some(vec![verdict("mac", true), verdict("linux", true)]);
         assert!(matches!(
             decide(&f, REPO, HEAD, &r, &Opts::default()),
             Step::Merge(line) if line.contains("local-build-pass-on-main")
