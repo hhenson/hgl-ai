@@ -4,6 +4,8 @@ use hgl_ai_proto::{
     STREAM_OWNER,
 };
 
+use hgl_ai_proto::runbook::KEY as RUNBOOK_KEY;
+
 use super::{Access, Row, Target, all, keys, kv, row};
 
 pub(super) fn rows() -> Vec<Row> {
@@ -16,6 +18,19 @@ pub(super) fn rows() -> Vec<Row> {
             keys(KV_STATE, "authors.>"),
             [R, RW, R, R, No, R, No, No, No],
         ),
+        // The controller's runbook and its history (hgl-ai#721): instructions every
+        // headless controller turn follows, so only the lander publishes them.
+        Row {
+            lander: RW,
+            ..row(keys(KV_STATE, RUNBOOK_KEY), [R, R, R, R, No, R, No, No, No])
+        },
+        Row {
+            lander: RW,
+            ..row(
+                keys(KV_STATE, &format!("{RUNBOOK_KEY}.>")),
+                [R, R, R, R, No, R, No, No, No],
+            )
+        },
         row(
             keys(KV_STATE, KEY_DECISIONS),
             [No, No, No, W, No, No, RW, No, No],

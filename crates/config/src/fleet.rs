@@ -148,8 +148,14 @@ impl Fleet {
                 ));
             }
         }
+        if self.open_prs.len() > MAX_CAPS || self.track.len() > MAX_TRACK {
+            return Err(format!(
+                "fleet: at most {MAX_CAPS} open_prs caps and {MAX_TRACK} tracked programmes"
+            ));
+        }
         for t in &self.track {
             if !issue_ok(&t.issue)
+                || t.issue.len() > MAX_ISSUE
                 || t.through == Some(0)
                 || t.note.as_deref().is_some_and(|n| !text_ok(n))
             {
@@ -231,7 +237,12 @@ pub fn render(cfg: &crate::Config) -> String {
     );
     let post = f.status_post_every.as_deref().map_or_else(
         || "at every tick".to_string(),
-        |p| format!("every {} (the tick note says when one is due)", text(p)),
+        |p| {
+            format!(
+                "every {} (tick step 7 decides from `hgl-ai status list`)",
+                text(p)
+            )
+        },
     );
     let _ = writeln!(head, "- Ticks: {tick}; status post {post}.");
     head.push_str("- Owner-only (escalate; never do):");
@@ -267,6 +278,18 @@ pub fn render(cfg: &crate::Config) -> String {
         let _ = write!(head, "; routed by hand: {spec}");
     }
     head.push_str(".\n");
+    if !f.track.is_empty() {
+        head.push_str("- Tracked programmes (tick step 8):");
+        for t in &f.track {
+            let _ = write!(head, " {}", text(&t.issue));
+            if let Some(n) = t.through {
+                let _ = write!(head, " through phase {n}");
+            }
+            head.push(';');
+        }
+        head.pop();
+        head.push_str(".\n");
+    }
     debug_assert!(head.len() <= MAX_HEAD, "{}", head.len());
     let mut s = String::new();
     if f.open_prs.is_empty() {
@@ -322,20 +345,17 @@ pub fn render(cfg: &crate::Config) -> String {
             let _ = writeln!(s, "  - {}: {}", text(repo), parts.join("; "));
         }
     }
-    if !f.track.is_empty() {
-        s.push_str("- Tracked programmes (tick step 8):");
-        for t in &f.track {
-            let _ = write!(s, " {}", text(&t.issue));
-            if let Some(n) = t.through {
-                let _ = write!(s, " through phase {n}");
-            }
-            if let Some(n) = &t.note {
-                let _ = write!(s, " ({})", text(n));
-            }
-            s.push(';');
-        }
-        s.pop();
-        s.push_str(".\n");
+    let notes: Vec<_> = f
+        .track
+        .iter()
+        .filter_map(|t| {
+            t.note
+                .as_ref()
+                .map(|n| format!("{}: {}", text(&t.issue), text(n)))
+        })
+        .collect();
+    if !notes.is_empty() {
+        let _ = writeln!(s, "- Tracked programme notes: {}.", notes.join("; "));
     }
     // Preferences last: only their tail can be cut.
     if f.prefer.is_empty() {
@@ -367,16 +387,24 @@ pub fn render(cfg: &crate::Config) -> String {
         }
     }
     let room = MAX_POLICY.saturating_sub(head.len());
-    head.push_str(&truncate(&s, room));
+    head.push_str(&truncate_within(&s, room));
     head
 }
+
+const MARKER_MAX: usize = 96;
 
 /// Longest rendered list of repositories in the protected head; the rest are counted.
 pub const MAX_LIST: usize = 1 << 10;
 /// Longest total of the owner-only actions.
 pub const MAX_OWNER_ONLY: usize = 2 << 10;
 /// Bound of the protected head: cadence, owner-only actions and three repository lists.
-pub const MAX_HEAD: usize = 512 + MAX_OWNER_ONLY + 64 + 3 * (MAX_LIST + 128);
+pub const MAX_HEAD: usize =
+    512 + MAX_OWNER_ONLY + 64 + 3 * (MAX_LIST + 128) + 64 + MAX_TRACK * (MAX_ISSUE + 32);
+/// Most tracked programmes, and the longest tracked issue reference.
+pub const MAX_TRACK: usize = 8;
+pub const MAX_ISSUE: usize = 100;
+/// Most open-PR caps.
+pub const MAX_CAPS: usize = 64;
 const _: () = assert!(MAX_HEAD < MAX_POLICY);
 
 /// `items` joined with ", " up to [`MAX_LIST`] bytes; the rest as "and N more".
@@ -395,17 +423,21 @@ fn capped(items: impl Iterator<Item = String>) -> String {
     out
 }
 
-/// `body` cut to at most `max` bytes on a character boundary, marked when cut.
-fn truncate(body: &str, max: usize) -> String {
+/// `body` cut, marker included, to at most `max` bytes on a character boundary.
+fn truncate_within(body: &str, max: usize) -> String {
     if body.len() <= max {
         return body.to_string();
     }
-    let mut end = max;
+    if max < MARKER_MAX {
+        return String::new();
+    }
+    // The marker's numbers are at most 20 digits each.
+    let mut end = max - MARKER_MAX;
     while !body.is_char_boundary(end) {
         end -= 1;
     }
     format!(
-        "{}\n[... truncated by the bridge: {} of {} bytes shown]",
+        "{}\n[... truncated by the bridge: {} of {} bytes shown]\n",
         &body[..end],
         end,
         body.len()
@@ -471,7 +503,7 @@ mod tests {
             MAX_ROWS
         ];
         let p = render(&c);
-        assert!(p.len() <= MAX_POLICY + 100, "{}", p.len());
+        assert!(p.len() <= MAX_POLICY, "{}", p.len());
         let head_end = p.find("- Open-PR caps").unwrap();
         assert!(head_end <= MAX_HEAD, "{head_end}");
         for needle in [
@@ -484,6 +516,39 @@ mod tests {
         ] {
             assert!(p.contains(needle), "missing {needle:?} in\n{p}");
         }
+    }
+
+    /// r6: 200 open-PR caps pushed the only tracked programme out of the policy.
+    #[test]
+    fn tracked_programmes_survive_the_most_caps_and_preferences_allowed() {
+        let mut c = parse("[[fleet.track]]\nissue = \"demo#7\"\nthrough = 6\nnote = \"console\"\n")
+            .unwrap();
+        c.fleet.open_prs = (0..MAX_CAPS)
+            .map(|i| (format!("repo-{i:03}-{}", "x".repeat(60)), 4))
+            .collect();
+        c.fleet.prefer = vec![
+            Preference {
+                work: Some("w".repeat(150)),
+                note: Some("n".repeat(150)),
+                seats: vec![Seat::new("w1").unwrap()],
+                ..Default::default()
+            };
+            MAX_ROWS
+        ];
+        c.validate().unwrap();
+        let p = render(&c);
+        assert!(p.len() <= MAX_POLICY, "{}", p.len());
+        assert!(
+            p.contains("- Tracked programmes (tick step 8): demo#7 through phase 6."),
+            "{p}"
+        );
+        assert!(p.contains("[... truncated by the bridge"));
+        let mut too_many = c.fleet.clone();
+        too_many.open_prs.insert("one-more".into(), 1);
+        assert!(too_many.validate().is_err());
+        let mut long = c.fleet.clone();
+        long.track[0].issue = format!("{}#7", "r".repeat(MAX_ISSUE));
+        assert!(long.validate().is_err());
     }
 
     #[test]

@@ -13,7 +13,7 @@ Tick checklist:
 4. A train front car whose PR merged but whose record is stuck: check the coordinator released it; if not, `hgl-ai gh train drop REPO PR` and file it.
 5. Free capacity per repository under its open-PR cap: first clear trees of closed issues (`hgl-ai tree list --stale`), which count as load; then assign a named eligible issue: list the eligible seats with `hgl-ai gh pick-worker --json REPO ISSUE`, take the first matching work preference's first eligible seat (else the picker's choice), and recheck that it is free.
 6. Clear stale `needs-owner`, `hold` and freeze labels on items whose owner thread is answered.
-7. Post the periodic status (`hgl-ai status post`) when the tick note says a status report is due (`[fleet] status_post_every`; every tick when unset), and after a notable event: Markdown sections, leading with what each landing lets the owner do.
+7. Post the periodic status (`hgl-ai status post`) when it is due under the status cadence in the fleet policy below (every tick when it says "at every tick"): due when the newest periodic report in `hgl-ai status list` is older than the cadence less half a tick. Post also after a notable event. Reports are Markdown sections, leading with what each landing lets the owner do.
 8. Each tracked programme in the policy, up to its last tracked phase: read the parent issue's phase plan, check the current phase's issues and PRs, and when it is done (or the plan allows overlap) get the next phase moving: have triage slice it, or assign its ready issues under step 5. Report the current phase in the status.
 
 Note rules:

@@ -407,6 +407,37 @@ mod tests {
                 .iter()
                 .any(|d| d == "$KV.HGL_STATE.authors.>")
         );
+        // Only the lander publishes the controller's runbook and its history (hgl-ai#721).
+        let runbook = [
+            "$KV.HGL_STATE.controller.runbook",
+            "$KV.HGL_STATE.controller.runbook.>",
+        ];
+        for role in [Role::Seat, Role::Coord, Role::Builder] {
+            let p = permissions(role).unwrap();
+            for k in runbook {
+                assert!(p.publish_deny.iter().any(|d| d == k), "{role:?} {k}");
+            }
+        }
+        let lander = permissions(Role::Lander).unwrap();
+        assert!(!lander.publish_deny.iter().any(|d| d.contains("runbook")));
+        assert!(
+            !permissions(Role::Console)
+                .unwrap()
+                .publish_allow
+                .iter()
+                .any(|a| a.contains("runbook") || a == "$KV.HGL_STATE.>")
+        );
+        for row in access_table() {
+            if let Target::Keys { bucket, keys } = &row.target
+                && bucket == "HGL_STATE"
+                && keys.starts_with("controller.runbook")
+            {
+                for role in ACCOUNT_ROLES.into_iter().filter(|r| *r != Role::Lander) {
+                    assert!(!row.of(role).writes(), "{role:?} writes {keys}");
+                }
+                assert!(row.of(Role::Lander).writes() && row.of(Role::Seat).reads());
+            }
+        }
         let console = permissions(Role::Console).unwrap();
         for s in [
             "hgl.owner.thread.*",
@@ -778,6 +809,15 @@ mod tests {
             [
                 "$KV.HGL_BUILD.recipe.>".into(),
                 "$KV.HGL_BUILD.release.>".into(),
+            ],
+        );
+        // The lander alone publishes the controller's runbook (hgl-ai#721).
+        let at = lander.iter().position(|s| s == "$KV.HGL_STATE.>").unwrap() + 1;
+        lander.splice(
+            at..at,
+            [
+                "$KV.HGL_STATE.controller.runbook".into(),
+                "$KV.HGL_STATE.controller.runbook.>".into(),
             ],
         );
         assert_eq!(writes(Role::Lander), lander);

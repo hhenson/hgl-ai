@@ -102,6 +102,23 @@ pub(super) async fn load_controller_runbook(
             None
         }
     };
+    // The revision a turn records must name its archived text (hgl-ai#728): a current
+    // document without a matching archive is not used.
+    let hub = match hub {
+        Some(r) => {
+            let key = hgl_ai_proto::runbook::revision_key(r.revision);
+            match bus.state_get(&key).await {
+                Ok(Some(v)) if hgl_ai_proto::runbook::Runbook::parse(&v).is_ok_and(|a| a == r) => {
+                    Some(r)
+                }
+                _ => {
+                    tracing::warn!(%seat, revision = r.revision, "hub runbook does not match its archive; using the built-in runbook");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
     let (text, revision) = controller_runbook(hub.as_ref(), cfg);
     tracing::info!(%seat, revision, "controller turn runbook");
     (text, revision)
@@ -688,7 +705,7 @@ note = "console phases"
         let mut cfg = policy_config();
         let p = fleet_policy(&cfg);
         for needle in [
-            "- Ticks: every 1h (`[console] status_every`); status post every 3h (the tick note says when one is due).",
+            "- Ticks: every 1h (`[console] status_every`); status post every 3h (tick step 7 decides from `hgl-ai status list`).",
             "- Open-PR caps: demo 4; other repositories uncapped.",
             "  - class simple, work docs, 22:00-06:00 Asia/Dubai: seats w2; models m-light (off-peak metered)",
             "- Worker pool: w1, w2; free below 2 active tasks; excluded w3.",
@@ -698,7 +715,8 @@ note = "console phases"
             "no receipt required: notes",
             "routed by hand: spec",
             "- Owner-only (escalate; never do): release tags; ",
-            "- Tracked programmes (tick step 8): demo#9 through phase 6 (console phases).",
+            "- Tracked programmes (tick step 8): demo#9 through phase 6.",
+            "- Tracked programme notes: demo#9: console phases.",
         ] {
             assert!(p.contains(needle), "missing {needle:?} in\n{p}");
         }
@@ -720,7 +738,7 @@ note = "console phases"
             assert!(p.contains(needle), "missing {needle:?} in\n{p}");
         }
         cfg.github.spec_repos = vec!["s".repeat(4 * MAX_POLICY)];
-        assert!(fleet_policy(&cfg).len() <= MAX_POLICY + 100);
+        assert!(fleet_policy(&cfg).len() <= MAX_POLICY);
     }
 
     #[test]
@@ -751,7 +769,7 @@ note = "console phases"
         ] {
             assert!(p.contains(needle), "missing {needle:?} in\n{p}");
         }
-        assert!(p.len() <= MAX_POLICY + 100, "{}", p.len());
+        assert!(p.len() <= MAX_POLICY, "{}", p.len());
     }
 
     #[tokio::test]
@@ -776,6 +794,13 @@ note = "console phases"
         bus.set_state(hgl_ai_proto::runbook::KEY, "{\"v\":1}");
         assert_eq!(load_controller_runbook(&bus, &s, &cfg).await.1, 0);
         bus.set_state(hgl_ai_proto::runbook::KEY, &doc.to_json());
+        // Without its archive, or with a different one, the document is not used.
+        assert_eq!(load_controller_runbook(&bus, &s, &cfg).await.1, 0);
+        let mut other = doc.clone();
+        other.text = "REWRITTEN".into();
+        bus.set_state(&hgl_ai_proto::runbook::revision_key(7), &other.to_json());
+        assert_eq!(load_controller_runbook(&bus, &s, &cfg).await.1, 0);
+        bus.set_state(&hgl_ai_proto::runbook::revision_key(7), &doc.to_json());
         let (text, rev) = load_controller_runbook(&bus, &s, &cfg).await;
         assert_eq!(rev, 7);
         assert!(
@@ -828,7 +853,7 @@ note = "console phases"
             "take the first matching work preference's first eligible seat",
             "or one whose action is `escalate`",
             "a hand-written Ready comment",
-            "when the tick note says a status report is due",
+            "when it is due under the status cadence in the fleet policy below",
             "exactly one canonical Ready comment at the full current head",
             "not `train status`",
             "Never record a ruling from a non-answer",

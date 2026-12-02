@@ -97,7 +97,7 @@ async fn a_headless_controller_turn_per_trigger_carries_runbook_and_policy() {
             "Tick checklist:",
             "Never record a ruling from a non-answer",
             "Fleet policy (this host's configuration):",
-            "- Ticks: the console's `status_every`; status post every 3h (the tick note says when one is due).",
+            "- Ticks: the console's `status_every`; status post every 3h (tick step 7 decides from `hgl-ai status list`).",
             "- Open-PR caps: demo 3; other repositories uncapped.",
             "- Worker pool: w1; free below 2 active tasks.",
             "- Owner-only (escalate; never do): specification and language rulings;",
@@ -123,6 +123,8 @@ async fn a_headless_controller_turn_per_trigger_carries_runbook_and_policy() {
         text: "HUB RUNBOOK: tick step 8 tracks demo#9.\n".into(),
     };
     h.bus.set_state(hgl_ai_proto::runbook::KEY, &doc.to_json());
+    h.bus
+        .set_state(&hgl_ai_proto::runbook::revision_key(4), &doc.to_json());
     let tick = Note::new(
         Seat::console(),
         seat("claude"),

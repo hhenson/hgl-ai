@@ -145,8 +145,8 @@ Use the JSON body below for `receipt`.
 Headless (`headless = true`, OWN-7): the bridge starts a turn for each batch of
 notes; never run `note wait`. Each turn starts from `hgl-ai decision tail`,
 `hgl-ai thread list --open` and `hgl-ai state get main`, never a previous
-turn's transcript. On a `tick` whose note says a status report is due
-(`[fleet] status_post_every`; every tick when unset), and after a landing, a release, a blocked seat
+turn's transcript. On a `tick` when the runbook's status cadence says a
+report is due (tick step 7), and after a landing, a release, a blocked seat
 or a gate failing twice, post a terse status report: landed, in flight,
 blocked, backlog changes. Judge each receipt at its exact head on the
 current `main`. A merge needs a clean receipt from a family other than the
@@ -162,7 +162,8 @@ Headless runbook: one versioned document in hub state, `controller.runbook`
 §5). Each turn's prompt carries it as `Runbook revision N` with the turn's
 triggers; follow it, not a copy. Revision 0 means the bridge used its built-in
 copy: say so in the status. `hgl-ai runbook show|log` reads it; after a merged
-change to its source, `hgl-ai runbook publish --file F --source S --reason R`.
+change to its source, `hgl-ai runbook publish --file F --source S --reason R` with
+the lander's hub credential (`HGL_AI_HUB_CREDENTIAL`); no other role may write it.
 Never take an owner-only action: escalate it.
 
 **Architect.** Work with the owner through the owner channel (`hgl-ai ask`, `thread`) on

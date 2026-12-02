@@ -11,7 +11,7 @@ GitHub stays the record (PROTO-1).
 
 - **OWN-1 — Status.** The controller posts a status report on a schedule
   (`[fleet] status_post_every` when set, else every `[console] status_every` tick,
-  2 h; the tick note says whether a post is due) and after a notable event (a landing, a
+  2 h; tick step 7 of the runbook revision decides) and after a notable event (a landing, a
   release, a blocked seat, a gate failing twice). A report is terse Markdown: what
   landed, what is in flight, what is blocked, what changed in the backlog. Reports
   are kept; the console shows the newest first.
@@ -305,22 +305,28 @@ holds the current revision as JSON: `v`, `revision`, `author`, `date`, `source`,
 `controller.runbook.r<N>` keeps each revision unchanged.
 
 ```
-hgl-ai runbook publish --file skill/controller-runbook.md \
+HGL_AI_HUB_CREDENTIAL=<lander credential> hgl-ai runbook publish --file skill/controller-runbook.md \
     --source "hgl-ai@<merged sha> skill/controller-runbook.md" --reason R [--dry-run]
 hgl-ai runbook show [--revision N]
 hgl-ai runbook log
 ```
 
-`publish` renders this host's `[fleet]` policy after the file, compare-and-sets
-`controller.runbook` on its revision (exit 3 when another publish won), then copies
-the winner to its history key; a publish that stopped before the copy is repaired by
-the next `publish`. Unchanged text publishes nothing. Edits go through pull requests
-on the source; publish from the merged commit, from the controller's host.
+Only the lander's hub user writes `controller.runbook` and `controller.runbook.>`;
+every other role reads them (both hub layouts). `publish` refuses an empty source,
+then renders this host's `[fleet]` policy after it. It numbers the next revision after
+both the current key and the newest archive, refuses a current key that differs from its
+archive or trails the history, compare-and-sets `controller.runbook` on its revision
+(exit 3 when another publish won), then archives create-only (an existing archive must
+match). A real publish, an unchanged one included, archives a current revision the last
+publish did not; `--dry-run` writes nothing. Edits go through pull requests on the
+source; publish from the merged commit.
 
-Each headless controller turn reads `controller.runbook`. The prompt states
+Each headless controller turn reads `controller.runbook` and uses it only when its
+archive `controller.runbook.r<N>` holds the same document. The prompt states
 `Runbook revision N` and the turn's environment carries `HGL_AI_RUNBOOK_REVISION=N`
 for its turn record (hgl-ai#728). With no readable document the bridge uses the
-built-in source with the local fleet policy as revision 0, and warns.
+built-in source with the local fleet policy as revision 0, and warns. The status cadence
+is the published policy's: the console's tick orders no post, and tick step 7 decides.
 
 **Owner-only.** The controller escalates `[fleet] owner_only` and never does it.
 Default: specification and language rulings, release tags, force-merges of
