@@ -51,6 +51,7 @@ async fn scenarios() {
         "findings",
         "authored",
         "unasked",
+        "late",
         "parked",
         "delta",
         "changed",
@@ -469,6 +470,29 @@ async fn scenarios() {
     .await
     .unwrap();
     forwarded(&after(seq).await, "unasked");
+    assert_eq!(
+        b.routing_last(seq).await.unwrap().unwrap().rule,
+        "receipt-carried-forward"
+    );
+
+    // A request that comes after the receipt, before the next round, answers nothing: the
+    // controller gets the original.
+    let seq = b
+        .send(&receipt(&olds["late"], Verdict::Clean))
+        .await
+        .unwrap()
+        .seq;
+    ask("late").await;
+    crate::routing::round(&github(&heads["late"]), &s, &b, &batch(&heads["late"]))
+        .await
+        .unwrap();
+    // The request itself reaches the reviewer's inbox between the two.
+    let notes: Vec<_> = after(seq)
+        .await
+        .into_iter()
+        .filter(|n| n.note.kind != Kind::Review)
+        .collect();
+    forwarded(&notes, "late");
     assert_eq!(
         b.routing_last(seq).await.unwrap().unwrap().rule,
         "receipt-carried-forward"

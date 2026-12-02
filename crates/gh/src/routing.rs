@@ -147,9 +147,9 @@ struct PullHistory {
     delta_bases: BTreeMap<u64, String>,
     prior_clean: Option<(Seat, String, Option<String>)>,
     merge_reviews: BTreeSet<String>,
-    /// Every review request seen, by head and reviewer, for heads the pull request has
+    /// The first review request seen (stream sequence), by head and reviewer, for heads the pull request has
     /// since left: a receipt that carries to a new head must answer one of them.
-    requested: BTreeSet<(String, Seat)>,
+    requested: BTreeMap<(String, Seat), u64>,
     sent_back: bool,
 }
 
@@ -274,7 +274,9 @@ impl History {
                 }
                 history
                     .requested
-                    .insert((head.clone(), n.recipient.clone()));
+                    .entry((head.clone(), n.recipient.clone()))
+                    .and_modify(|first| *first = (*first).min(item.seq))
+                    .or_insert(item.seq);
                 history
                     .reviews
                     .insert((head, n.recipient.clone()), item.seq);
@@ -481,10 +483,11 @@ enum Action {
         /// request open on it.
         #[serde(default)]
         branch: Option<String>,
-        /// A receipt answers a review request at its head. Without the record (an older
-        /// outbox) a receipt that carries goes to the controller.
+        /// The first review request at the receipt's head to its sender, by stream sequence:
+        /// a receipt carries only if that came before the receipt. Without it (or from an
+        /// older outbox) a receipt that carries goes to the controller.
         #[serde(default)]
-        requested: bool,
+        request: Option<u64>,
     },
     Sendback {
         pr: u64,
@@ -828,14 +831,15 @@ impl Facts<'_> {
             (Some(p), None) if p.pr.row.head != head => Action::Superseded {
                 pr: p.number(),
                 branch: receipt.is_none().then(|| p.pr.branch.clone()),
-                requested: receipt.as_ref().is_some_and(|r| {
+                request: receipt.as_ref().and_then(|r| {
                     let key = TaskKey {
                         repo: key.repo.clone(),
                         issue: p.number(),
                     };
-                    self.history.pulls.get(&key).is_some_and(|past| {
-                        past.requested.contains(&(r.head.clone(), n.sender.clone()))
-                    })
+                    let past = self.history.pulls.get(&key)?;
+                    past.requested
+                        .get(&(r.head.clone(), n.sender.clone()))
+                        .copied()
                 }),
             },
             _ => self.forward(),
@@ -1961,7 +1965,7 @@ async fn execute<G: Gh>(
         Action::Superseded {
             pr,
             branch,
-            requested,
+            request,
         } => {
             // The batch may predate the note, the pull request may have closed for a
             // replacement on its branch, or the pool may have gone since the plan (a
@@ -1976,7 +1980,7 @@ async fn execute<G: Gh>(
                         pr: *pr,
                         branch: &current.branch,
                         head: to,
-                        requested: *requested,
+                        requested: request.is_some_and(|first| first < item.seq),
                         draft: current.draft,
                     };
                     match carried_receipt(gh, s, bus, item, &moved).await? {
