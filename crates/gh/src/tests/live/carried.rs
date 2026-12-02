@@ -283,271 +283,283 @@ async fn scenarios() {
         assert_eq!(notes[0].note.head.as_deref(), Some(olds[name].as_str()));
     };
 
-    let (seq, notes) = route("clean", Verdict::Clean).await;
-    only_digest(&notes, candidate("clean"));
-    let event = b.routing_last(seq).await.unwrap().unwrap();
-    assert_eq!(
-        (event.rule.as_str(), event.action.as_str()),
-        ("receipt-carried", "candidate")
-    );
-
-    for name in ["conflict", "changed", "followed"] {
-        let (_, notes) = route(name, Verdict::Clean).await;
-        only_digest(&notes, dropped(name));
-    }
-
-    // The gate counts the same receipt at the clean merge's head, and at no other.
-    for (name, counts) in [
-        ("clean", true),
-        ("conflict", false),
-        ("changed", false),
-        ("followed", false),
-    ] {
-        let gh = github(&heads[name]);
-        let carried =
-            crate::gate::has_carried_receipt(&gh, &s, &b, REPO, 7, &heads[name], &main).await;
-        assert_eq!(carried.unwrap(), counts, "{name}");
-    }
-
-    // Findings still apply to the unchanged diff: the controller gets them.
-    let (_, notes) = route("findings", Verdict::Findings).await;
-    forwarded(&notes, "findings");
-    assert!(notes[1].note.body.contains("forwarded receipt from r1"));
-
-    // Another review's findings on the way to the new head stop the carry.
-    let mut found = receipt(&middle, Verdict::Findings);
-    found.recipient = s.controller.clone();
-    b.send(&found).await.unwrap();
-    let (_, notes) = route("between", Verdict::Clean).await;
-    // `after` also returns nothing sent before `seq`.
-    only_digest(&notes, dropped("between"));
-
-    // A failed read leaves the receipt in the outbox; the replay routes it once.
-    // The first matching entry answers, so the failure goes ahead of `main`'s answer.
-    let failing = FakeGh::default()
-        .push_fail_once("git/ref/heads/main", "HTTP 502: Bad Gateway")
-        .on(
-            "pulls/7",
-            &fixture("pr-open.json")
-                .replace(HEAD, &heads["replayed"])
-                .replace("codex/980-format-patterns", "codex/q980-fix"),
+    // Each stretch is its own boxed future, so no frame grows past the 2 MiB test stack.
+    Box::pin(async {
+        let (seq, notes) = route("clean", Verdict::Clean).await;
+        only_digest(&notes, candidate("clean"));
+        let event = b.routing_last(seq).await.unwrap().unwrap();
+        assert_eq!(
+            (event.rule.as_str(), event.action.as_str()),
+            ("receipt-carried", "candidate")
         );
-    ask("replayed").await;
-    let seq = b
-        .send(&receipt(&olds["replayed"], Verdict::Clean))
-        .await
-        .unwrap()
-        .seq;
-    assert!(
-        crate::routing::round(&failing, &s, &b, &batch(&heads["replayed"]))
+
+        for name in ["conflict", "changed", "followed"] {
+            let (_, notes) = route(name, Verdict::Clean).await;
+            only_digest(&notes, dropped(name));
+        }
+
+        // The gate counts the same receipt at the clean merge's head, and at no other.
+        for (name, counts) in [
+            ("clean", true),
+            ("conflict", false),
+            ("changed", false),
+            ("followed", false),
+        ] {
+            let gh = github(&heads[name]);
+            let carried =
+                crate::gate::has_carried_receipt(&gh, &s, &b, REPO, 7, &heads[name], &main).await;
+            assert_eq!(carried.unwrap(), counts, "{name}");
+        }
+    })
+    .await;
+    Box::pin(async {
+        // Findings still apply to the unchanged diff: the controller gets them.
+        let (_, notes) = route("findings", Verdict::Findings).await;
+        forwarded(&notes, "findings");
+        assert!(notes[1].note.body.contains("forwarded receipt from r1"));
+
+        // Another review's findings on the way to the new head stop the carry.
+        let mut found = receipt(&middle, Verdict::Findings);
+        found.recipient = s.controller.clone();
+        b.send(&found).await.unwrap();
+        let (_, notes) = route("between", Verdict::Clean).await;
+        // `after` also returns nothing sent before `seq`.
+        only_digest(&notes, dropped("between"));
+
+        // A failed read leaves the receipt in the outbox; the replay routes it once.
+        // The first matching entry answers, so the failure goes ahead of `main`'s answer.
+        let failing = FakeGh::default()
+            .push_fail_once("git/ref/heads/main", "HTTP 502: Bad Gateway")
+            .on(
+                "pulls/7",
+                &fixture("pr-open.json")
+                    .replace(HEAD, &heads["replayed"])
+                    .replace("codex/980-format-patterns", "codex/q980-fix"),
+            );
+        ask("replayed").await;
+        let seq = b
+            .send(&receipt(&olds["replayed"], Verdict::Clean))
             .await
-            .is_err()
-    );
-    assert!(after(seq).await.is_empty());
-    for _ in 0..2 {
+            .unwrap()
+            .seq;
+        assert!(
+            crate::routing::round(&failing, &s, &b, &batch(&heads["replayed"]))
+                .await
+                .is_err()
+        );
+        assert!(after(seq).await.is_empty());
+        for _ in 0..2 {
+            crate::routing::round(
+                &github(&heads["replayed"]),
+                &s,
+                &b,
+                &batch(&heads["replayed"]),
+            )
+            .await
+            .unwrap();
+        }
+        only_digest(&after(seq).await, candidate("replayed"));
+
+        // A proof that cannot run drops nothing.
+        let mut unreadable = s.clone();
+        unreadable.receipt_carry_url = path.join("missing").to_str().unwrap().into();
+        let seq = b
+            .send(&receipt(&olds["unread"], Verdict::Clean))
+            .await
+            .unwrap()
+            .seq;
         crate::routing::round(
-            &github(&heads["replayed"]),
-            &s,
+            &github(&heads["unread"]),
+            &unreadable,
             &b,
-            &batch(&heads["replayed"]),
+            &batch(&heads["unread"]),
         )
         .await
         .unwrap();
-    }
-    only_digest(&after(seq).await, candidate("replayed"));
-
-    // A proof that cannot run drops nothing.
-    let mut unreadable = s.clone();
-    unreadable.receipt_carry_url = path.join("missing").to_str().unwrap().into();
-    let seq = b
-        .send(&receipt(&olds["unread"], Verdict::Clean))
-        .await
-        .unwrap()
-        .seq;
-    crate::routing::round(
-        &github(&heads["unread"]),
-        &unreadable,
-        &b,
-        &batch(&heads["unread"]),
-    )
-    .await
-    .unwrap();
-    let notes = after(seq).await;
-    assert_eq!(notes.len(), 1, "{notes:?}");
-    assert_eq!(
-        (notes[0].note.kind, &notes[0].note.recipient),
-        (Kind::Receipt, &s.controller)
-    );
-    assert_eq!(notes[0].note.head.as_deref(), Some(olds["unread"].as_str()));
-    assert_eq!(
-        b.routing_last(seq).await.unwrap().unwrap().rule,
-        "superseded-forward"
-    );
-
-    // A merge of the car ahead counts for the car behind it, and only for it.
-    let (_, notes) = route("ahead-car", Verdict::Clean).await;
-    only_digest(&notes, dropped("ahead-car"));
-    let car = |pr, head: &str| crate::train::Car {
-        pr,
-        own: head.into(),
-        ready_at: utc_now_stamp(),
-        head: head.into(),
-        ahead: None,
-        merge: None,
-        asked: None,
-        asked_at: None,
-        review_asked: None,
-        rebuild: false,
-        unproven: false,
-        tool_merges: Vec::new(),
-    };
-    let lock = crate::lock::LandLock::acquire(&b, REPO, "test", Duration::ZERO)
-        .await
-        .unwrap();
-    let mut snapshot = crate::train::read(&b, REPO).await.unwrap();
-    snapshot.train.cars = vec![car(6, &front), car(7, &heads["ahead-car"])];
-    crate::train::write(&b, REPO, &lock, &mut snapshot)
+        let notes = after(seq).await;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(
+            (notes[0].note.kind, &notes[0].note.recipient),
+            (Kind::Receipt, &s.controller)
+        );
+        assert_eq!(notes[0].note.head.as_deref(), Some(olds["unread"].as_str()));
+        assert_eq!(
+            b.routing_last(seq).await.unwrap().unwrap().rule,
+            "superseded-forward"
+        );
+    })
+    .await;
+    Box::pin(async {
+        // A merge of the car ahead counts for the car behind it, and only for it.
+        let (_, notes) = route("ahead-car", Verdict::Clean).await;
+        only_digest(&notes, dropped("ahead-car"));
+        let car = |pr, head: &str| crate::train::Car {
+            pr,
+            own: head.into(),
+            ready_at: utc_now_stamp(),
+            head: head.into(),
+            ahead: None,
+            merge: None,
+            asked: None,
+            asked_at: None,
+            review_asked: None,
+            rebuild: false,
+            unproven: false,
+            tool_merges: Vec::new(),
+        };
+        let lock = crate::lock::LandLock::acquire(&b, REPO, "test", Duration::ZERO)
+            .await
+            .unwrap();
+        let mut snapshot = crate::train::read(&b, REPO).await.unwrap();
+        snapshot.train.cars = vec![car(6, &front), car(7, &heads["ahead-car"])];
+        crate::train::write(&b, REPO, &lock, &mut snapshot)
+            .await
+            .unwrap();
+        lock.release().await;
+        // A later receipt: a resend of the dropped note would be a duplicate.
+        let mut again = receipt(&olds["ahead-car"], Verdict::Clean);
+        again.created_at = "20260101T000000Z".into();
+        again.body.push('\n');
+        let seq = b.send(&again).await.unwrap().seq;
+        crate::routing::round(
+            &github(&heads["ahead-car"]),
+            &s,
+            &b,
+            &batch(&heads["ahead-car"]),
+        )
         .await
         .unwrap();
-    lock.release().await;
-    // A later receipt: a resend of the dropped note would be a duplicate.
-    let mut again = receipt(&olds["ahead-car"], Verdict::Clean);
-    again.created_at = "20260101T000000Z".into();
-    again.body.push('\n');
-    let seq = b.send(&again).await.unwrap().seq;
-    crate::routing::round(
-        &github(&heads["ahead-car"]),
-        &s,
-        &b,
-        &batch(&heads["ahead-car"]),
-    )
-    .await
-    .unwrap();
-    only_digest(&after(seq).await, candidate("ahead-car"));
+        only_digest(&after(seq).await, candidate("ahead-car"));
 
-    // The train merges between planning a sendback and posting it.
-    let old = &olds["pushed"];
-    let mut request = Note::new(
-        s.controller.clone(),
-        r1.clone(),
-        Kind::Review,
-        "Review before the train merge",
-    );
-    request.repo = Some(REPO.into());
-    request.issue = 7;
-    request.head = Some(old.clone());
-    b.send(&request).await.unwrap();
-    let gh = github(&heads["pushed"]).on("comments?per_page", "[]");
-    let seq = b.send(&receipt(old, Verdict::Findings)).await.unwrap().seq;
-    crate::routing::round(&gh, &s, &b, &batch(old))
+        // The train merges between planning a sendback and posting it.
+        let old = &olds["pushed"];
+        let mut request = Note::new(
+            s.controller.clone(),
+            r1.clone(),
+            Kind::Review,
+            "Review before the train merge",
+        );
+        request.repo = Some(REPO.into());
+        request.issue = 7;
+        request.head = Some(old.clone());
+        b.send(&request).await.unwrap();
+        let gh = github(&heads["pushed"]).on("comments?per_page", "[]");
+        let seq = b.send(&receipt(old, Verdict::Findings)).await.unwrap().seq;
+        crate::routing::round(&gh, &s, &b, &batch(old))
+            .await
+            .unwrap();
+        forwarded(&after(seq).await, "pushed");
+        assert_eq!(posts(&gh, "comments"), 0);
+
+        // A stack delta review counts only once its base is on `main`: the controller decides.
+        let delta = receipt_based(&olds["stacked"], Verdict::Clean, Some(front.clone()));
+        let seq = b.send(&delta).await.unwrap().seq;
+        // With a delta receipt on the pull request the proof reads `main`'s ancestry from GitHub.
+        let gh = github(&heads["stacked"]);
+        crate::routing::round(&gh, &s, &b, &batch(&heads["stacked"]))
+            .await
+            .unwrap();
+        forwarded(&after(seq).await, "stacked");
+    })
+    .await;
+    Box::pin(async {
+        // A receipt nobody asked for goes to the controller, as at the exact head.
+        let seq = b
+            .send(&receipt(&olds["unasked"], Verdict::Clean))
+            .await
+            .unwrap()
+            .seq;
+        crate::routing::round(
+            &github(&heads["unasked"]),
+            &s,
+            &b,
+            &batch(&heads["unasked"]),
+        )
         .await
         .unwrap();
-    forwarded(&after(seq).await, "pushed");
-    assert_eq!(posts(&gh, "comments"), 0);
+        forwarded(&after(seq).await, "unasked");
+        assert_eq!(
+            b.routing_last(seq).await.unwrap().unwrap().rule,
+            "receipt-carried-forward"
+        );
 
-    // A stack delta review counts only once its base is on `main`: the controller decides.
-    let delta = receipt_based(&olds["stacked"], Verdict::Clean, Some(front.clone()));
-    let seq = b.send(&delta).await.unwrap().seq;
-    // With a delta receipt on the pull request the proof reads `main`'s ancestry from GitHub.
-    let gh = github(&heads["stacked"]);
-    crate::routing::round(&gh, &s, &b, &batch(&heads["stacked"]))
+        // A request that comes after the receipt, before the next round, answers nothing: the
+        // controller gets the original.
+        let seq = b
+            .send(&receipt(&olds["late"], Verdict::Clean))
+            .await
+            .unwrap()
+            .seq;
+        ask("late").await;
+        crate::routing::round(&github(&heads["late"]), &s, &b, &batch(&heads["late"]))
+            .await
+            .unwrap();
+        // The request itself reaches the reviewer's inbox between the two.
+        let notes: Vec<_> = after(seq)
+            .await
+            .into_iter()
+            .filter(|n| n.note.kind != Kind::Review)
+            .collect();
+        forwarded(&notes, "late");
+        assert_eq!(
+            b.routing_last(seq).await.unwrap().unwrap().rule,
+            "receipt-carried-forward"
+        );
+
+        // A parked (draft) pull request is no landing candidate: the controller keeps the receipt.
+        ask("parked").await;
+        let seq = b
+            .send(&receipt(&olds["parked"], Verdict::Clean))
+            .await
+            .unwrap()
+            .seq;
+        crate::routing::round(
+            &github_with(&heads["parked"], true),
+            &s,
+            &b,
+            &batch_with(&heads["parked"], true),
+        )
         .await
         .unwrap();
-    forwarded(&after(seq).await, "stacked");
+        forwarded(&after(seq).await, "parked");
+        assert_eq!(
+            b.routing_last(seq).await.unwrap().unwrap().rule,
+            "receipt-carried-forward"
+        );
+    })
+    .await;
+    Box::pin(async {
+        // A clean delta review whose base is off `main` clears no findings, as for the gate:
+        // the coordinator and the gate agree the receipt does not reach the new head.
+        ask("delta").await;
+        for mut note in [
+            receipt(&delta_middle, Verdict::Findings),
+            receipt_based(&delta_middle, Verdict::Clean, Some(front.clone())),
+        ] {
+            note.recipient = s.controller.clone();
+            b.send(&note).await.unwrap();
+        }
+        let gh = github(&heads["delta"]);
+        let seq = b
+            .send(&receipt(&olds["delta"], Verdict::Clean))
+            .await
+            .unwrap()
+            .seq;
+        crate::routing::round(&gh, &s, &b, &batch(&heads["delta"]))
+            .await
+            .unwrap();
+        only_digest(&after(seq).await, dropped("delta"));
+        let carried =
+            crate::gate::has_carried_receipt(&gh, &s, &b, REPO, 7, &heads["delta"], &main).await;
+        assert!(!carried.unwrap());
 
-    // A receipt nobody asked for goes to the controller, as at the exact head.
-    let seq = b
-        .send(&receipt(&olds["unasked"], Verdict::Clean))
-        .await
-        .unwrap()
-        .seq;
-    crate::routing::round(
-        &github(&heads["unasked"]),
-        &s,
-        &b,
-        &batch(&heads["unasked"]),
-    )
-    .await
-    .unwrap();
-    forwarded(&after(seq).await, "unasked");
-    assert_eq!(
-        b.routing_last(seq).await.unwrap().unwrap().rule,
-        "receipt-carried-forward"
-    );
-
-    // A request that comes after the receipt, before the next round, answers nothing: the
-    // controller gets the original.
-    let seq = b
-        .send(&receipt(&olds["late"], Verdict::Clean))
-        .await
-        .unwrap()
-        .seq;
-    ask("late").await;
-    crate::routing::round(&github(&heads["late"]), &s, &b, &batch(&heads["late"]))
-        .await
-        .unwrap();
-    // The request itself reaches the reviewer's inbox between the two.
-    let notes: Vec<_> = after(seq)
-        .await
-        .into_iter()
-        .filter(|n| n.note.kind != Kind::Review)
-        .collect();
-    forwarded(&notes, "late");
-    assert_eq!(
-        b.routing_last(seq).await.unwrap().unwrap().rule,
-        "receipt-carried-forward"
-    );
-
-    // A parked (draft) pull request is no landing candidate: the controller keeps the receipt.
-    ask("parked").await;
-    let seq = b
-        .send(&receipt(&olds["parked"], Verdict::Clean))
-        .await
-        .unwrap()
-        .seq;
-    crate::routing::round(
-        &github_with(&heads["parked"], true),
-        &s,
-        &b,
-        &batch_with(&heads["parked"], true),
-    )
-    .await
-    .unwrap();
-    forwarded(&after(seq).await, "parked");
-    assert_eq!(
-        b.routing_last(seq).await.unwrap().unwrap().rule,
-        "receipt-carried-forward"
-    );
-
-    // A clean delta review whose base is off `main` clears no findings, as for the gate:
-    // the coordinator and the gate agree the receipt does not reach the new head.
-    ask("delta").await;
-    for mut note in [
-        receipt(&delta_middle, Verdict::Findings),
-        receipt_based(&delta_middle, Verdict::Clean, Some(front.clone())),
-    ] {
-        note.recipient = s.controller.clone();
-        b.send(&note).await.unwrap();
-    }
-    let gh = github(&heads["delta"]);
-    let seq = b
-        .send(&receipt(&olds["delta"], Verdict::Clean))
-        .await
-        .unwrap()
-        .seq;
-    crate::routing::round(&gh, &s, &b, &batch(&heads["delta"]))
-        .await
-        .unwrap();
-    only_digest(&after(seq).await, dropped("delta"));
-    let carried =
-        crate::gate::has_carried_receipt(&gh, &s, &b, REPO, 7, &heads["delta"], &main).await;
-    assert!(!carried.unwrap());
-
-    // The reviewer's family worked on the task: not a candidate. The ledger only grows,
-    // so this goes last.
-    b.tree_put(&tree(vec![Family::Gpt, Family::Claude]))
-        .await
-        .unwrap();
-    let (_, notes) = route("authored", Verdict::Clean).await;
-    forwarded(&notes, "authored");
+        // The reviewer's family worked on the task: not a candidate. The ledger only grows,
+        // so this goes last.
+        b.tree_put(&tree(vec![Family::Gpt, Family::Claude]))
+            .await
+            .unwrap();
+        let (_, notes) = route("authored", Verdict::Clean).await;
+        forwarded(&notes, "authored");
+    })
+    .await;
 }
