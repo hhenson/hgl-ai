@@ -101,6 +101,8 @@ enum Command {
     Screen(cmd::screen::Args),
     /// Inspect coordinator routing decisions.
     Route(cmd::route::Args),
+    /// The controller's versioned runbook and fleet policy in hub state.
+    Runbook(cmd::runbook::Args),
     /// The owner's web console.
     Console(cmd::console::Args),
     /// The Slack Socket Mode adapter for owner questions.
@@ -317,6 +319,7 @@ fn dispatch(
         Command::Decision(a) => Box::pin(cmd::owner::decision(ctx, a)),
         Command::Screen(a) => Box::pin(cmd::screen::run(ctx, a)),
         Command::Route(a) => Box::pin(cmd::route::run(ctx, a)),
+        Command::Runbook(a) => Box::pin(cmd::runbook::run(ctx, a)),
         Command::Console(a) => Box::pin(cmd::console::run(ctx, a)),
         Command::Slack(a) => Box::pin(cmd::slack::run(ctx, a)),
         Command::Usage(a) => Box::pin(cmd::usage::run(ctx, a)),
@@ -337,6 +340,23 @@ mod tests {
         let group = cli.find_subcommand_mut(group).unwrap();
         let command = group.find_subcommand_mut(command).unwrap();
         command.render_long_help().to_string()
+    }
+
+    /// r6 on hgl-ai#726: the help still promised exit 1 for an absence.
+    #[test]
+    fn status_list_help_documents_the_periodic_outcomes() {
+        let h = help("status", "list")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for needle in [
+            "`found: …` or, a confirmed absence, `absent: …`; both exit 0",
+            "exits non-zero and prints neither",
+            "post only on `absent:`",
+        ] {
+            assert!(h.contains(needle), "missing {needle:?} in {h}");
+        }
+        assert!(!h.contains("exit status 1 when there is none"), "{h}");
     }
 
     #[test]

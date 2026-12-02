@@ -1,0 +1,41 @@
+# HGL fleet policy for the headless controller (OWN-7, hgl-ai#721). Merge into the
+# controller host's configuration. Pools, gates and the worker allowlist stay under
+# [github] (examples/hgl-github.toml); the tick cadence is [console] status_every.
+# The caps are starting values; the owner sets them.
+# Off-peak review preference (DeepSeek reviewers plus Kimi outside the weekday UTC
+# peaks) is a review-pool schedule, not a work preference: see hgl-ai#545.
+[fleet]
+status_post_every = "3h"
+
+[fleet.open_prs]
+hgl-compiler = 6
+hgl-ai = 4
+hgl_spec = 2
+hgl_core = 2
+
+# The console redesign (hgl-ai#728): phases 1-2, then 3-4, then 5-6 (HPH, 2026-12-02).
+[[fleet.track]]
+issue = "hgl-ai#728"
+through = 6
+note = "console redesign; owner order: 1-2, 3-4, 5-6"
+
+# docs/roles.md §3, first and second choices; the first matching row wins.
+[[fleet.prefer]]
+class = "simple"
+models = ["gpt-6.1-terra", "gemini-4-hydrogen", "claude-sonnet-5-5"]
+
+[[fleet.prefer]]
+work = "tooling (hgl-ai, scripts, CI)"
+models = ["claude-opus-5-5", "gpt-6.2-sol"]
+
+[[fleet.prefer]]
+work = "runtime and semantics"
+models = ["gpt-6.2-sol", "gpt-6.2-astra", "gemini-4-neon"]
+
+[[fleet.prefer]]
+work = "checker edge cases"
+models = ["gemini-4-neon", "gpt-6.2-astra"]
+
+[[fleet.prefer]]
+work = "cross-cutting refactors (analyser, IR)"
+models = ["claude-opus-5-5", "gpt-6.2-astra"]

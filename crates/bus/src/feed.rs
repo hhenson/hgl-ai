@@ -515,6 +515,27 @@ impl Bus {
             .await
     }
 
+    /// The first message on `filter` since `since` that `found` accepts: every retained
+    /// message is visited, so no count of newer messages can hide it.
+    pub async fn history_find(
+        &self,
+        stream: &str,
+        filter: &str,
+        since: chrono::DateTime<chrono::Utc>,
+        mut found: impl FnMut(&StreamMsg) -> bool,
+    ) -> Result<Option<StreamMsg>> {
+        let mut hit = None;
+        self.scan_history(stream, vec![filter.into()], since, |message| {
+            if found(&message) {
+                hit = Some(message);
+                return false;
+            }
+            true
+        })
+        .await?;
+        Ok(hit)
+    }
+
     /// Find a retained routing event by ID, irrespective of its age.
     pub async fn routing_find(
         &self,
