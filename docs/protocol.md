@@ -483,10 +483,14 @@ standing Ready while it is retained.
      branch moves to it by compare-and-set on the head read (`update-ref --create-reflog`;
      a branch moved meanwhile refuses it), then the copy replaces the index. A refusal, or
      a step stopped before the branch moved, leaves the tree's index as it was. The next
-     step finishes a journaled commit first: on the branch, the merge state and the index
-     are finished and it is owed; at its parent with the branch's reflog never holding it,
-     it was never applied and is dropped; otherwise it is owed, and a HEAD lacking it is
-     refused. The commit made, or with none the head read, is the exact commit recorded and
+     step finishes a journaled commit first, and owes it in every case. On the branch: its
+     own merge (`MERGE_HEAD` naming exactly its merge heads, journaled) is ended, and its
+     own index (unchanged since, by SHA-256, journaled) becomes the commit's; a merge or
+     index of anyone else's is left. At its parent, with no merge but its own in progress
+     and every path it changed as it left them in the tree, the exact commit is applied by
+     compare-and-set. Otherwise the branch is left, and a HEAD lacking the commit is refused.
+     No reflog is read. The patch's file sections pair with `--name-status -z` entries (a
+     typechange is two sections of one path); counts that differ fail the step. The commit made, or with none the head read, is the exact commit recorded and
      pushed; HEAD is not read again. Refused, with
      the files or lines named (bounded, escaped): an empty message; unmerged paths;
      conflict markers, of each path's `conflict-marker-size`, in a merge's resolution; a

@@ -545,7 +545,9 @@ fn added_lines_are_numbered_in_the_new_file() {
     // The second header carries the trailing tab git writes after a name with a space;
     // sections, not header names, identify the files.
     let diff = "diff --git a.txt a.txt\n--- a.txt\n+++ a.txt\n@@ -1 +1,2 @@\n-old\n+new\n+++x\n@@ -5,0 +7 @@\n+seven\ndiff --git two words two words\n--- two words\t\n+++ two words\t\n@@ -0,0 +1 @@\n+b1\n";
-    let got: Vec<_> = added_lines(diff)
+    let (added, sections) = added_lines(diff);
+    assert_eq!(sections, 2);
+    let got: Vec<_> = added
         .into_iter()
         .map(|(i, l, t)| format!("{i}:{l}:{t}"))
         .collect();
@@ -801,20 +803,21 @@ fn a_commit_killed_before_its_record_stays_owed_after_a_rewind() {
         None,
         "killed before the debt was written"
     );
+    // Review 15638 P1: rewound with the commit's changes gone and no reflog to read.
+    e.git
+        .run(&e.src(), ["reflog", "expire", "--expire=now", "--all"])
+        .unwrap();
     e.git
         .run(&e.src(), ["reset", "--quiet", "--hard", &e.file.start])
         .unwrap();
+    std::fs::remove_file(e.src().join("a.txt")).unwrap();
     e.write("b.txt", "two\n");
     match e.checkpoint("Replacement").unwrap_err() {
         Refused::Blocked(why) => assert!(why.contains(&made) && why.contains("owed"), "{why}"),
         other => panic!("{other:?}"),
     }
     assert_eq!(e.head(), e.file.start);
-    assert_eq!(
-        e.status(),
-        "?? a.txt\n?? b.txt\n",
-        "nothing staged or committed"
-    );
+    assert_eq!(e.status(), "?? b.txt\n", "nothing staged or committed");
     let rec = e.record();
     assert_eq!(
         (rec.pending.as_deref(), rec.committing),
@@ -854,12 +857,103 @@ fn a_commit_killed_before_the_branch_moved_is_made_again() {
     e.stopped_at(Until::Journal);
     assert_eq!(e.head(), e.file.start);
     assert!(e.record().committing.is_some());
+    let journaled = e.record().committing.unwrap().commit;
     let done = e.turn_end().unwrap();
-    assert!(done.commit.is_some() && done.pushed);
-    assert_eq!(e.rev(&e.src(), "HEAD^"), e.file.start);
+    // The exact journaled commit is applied, not a replacement.
+    assert_eq!(
+        (done.commit, done.head.as_str(), done.pushed),
+        (None, journaled.as_str(), true)
+    );
+    assert_eq!(e.origin().as_deref(), Some(journaled.as_str()));
     assert_eq!(e.status(), "");
     assert_eq!(e.record().committing, None);
     assert_eq!(e.pushes(), 1);
+}
+
+/// Review 15638 P1: rewound to the parent with the commit's changes still in the tree (and
+/// no reflog): the exact commit is applied again and reaches origin, the new work on it.
+#[test]
+fn a_rewind_keeping_the_commits_changes_applies_the_exact_commit() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    e.stopped_at(Until::Ref);
+    let made = e.head();
+    e.git
+        .run(&e.src(), ["reflog", "expire", "--expire=now", "--all"])
+        .unwrap();
+    e.git
+        .run(&e.src(), ["reset", "--quiet", "--soft", &e.file.start])
+        .unwrap();
+    e.write("b.txt", "two\n");
+    let done = e.checkpoint("B").unwrap();
+    assert!(done.pushed);
+    assert_eq!(e.rev(&e.src(), "HEAD^"), made);
+    assert_eq!(e.origin().as_deref(), Some(done.head.as_str()));
+    assert_eq!(e.status(), "");
+    assert_eq!(e.pushes(), 1);
+}
+
+/// Review 15638 P1: stopped after the index was replaced and before the debt was written,
+/// then a merge of the user's own conflicts: the retry leaves that merge and its unmerged
+/// index, refuses, and owes the commit; no markers are committed or pushed.
+#[test]
+fn a_users_merge_after_a_stopped_step_is_left_alone() {
+    let e = env();
+    let src = e.src();
+    e.write("c.txt", "base\n");
+    e.checkpoint("Base").unwrap();
+    e.git.run(&src, ["branch", "side"]).unwrap();
+    e.git.run(&src, ["checkout", "--quiet", "side"]).unwrap();
+    e.write("c.txt", "side\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "side"])
+        .unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    e.write("c.txt", "ours\n");
+    e.stopped_at(Until::Installed);
+    let made = e.head();
+    assert_eq!(e.status(), "", "the index was installed");
+    assert!(!e.git.output(&src, ["merge", "side"]).unwrap().ok);
+    let side = e.rev(&src, "side");
+    match e.turn_end().unwrap_err() {
+        Refused::Conflict(n) => assert_eq!(n.items, ["c.txt"]),
+        other => panic!("{other:?}"),
+    }
+    let merge_head = std::fs::read_to_string(e.git_dir().join("MERGE_HEAD")).unwrap();
+    assert_eq!(
+        merge_head.trim(),
+        side,
+        "the user's merge is still in progress"
+    );
+    let unmerged = e
+        .git
+        .run(&src, ["diff", "--name-only", "--diff-filter=U"])
+        .unwrap();
+    assert_eq!(unmerged, "c.txt\n", "its unmerged index is kept");
+    assert_eq!(e.head(), made);
+    let rec = e.record();
+    assert_eq!(
+        (rec.pending.as_deref(), rec.committing),
+        (Some(made.as_str()), None)
+    );
+    assert_eq!(e.pushes(), 1, "only the base was pushed");
+}
+
+/// Review 15638 P2: a tracked file turned into a symlink (two patch sections, one path).
+#[test]
+fn a_file_turned_into_a_symlink_is_committed() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    e.checkpoint("A").unwrap();
+    std::fs::remove_file(e.src().join("a.txt")).unwrap();
+    std::os::unix::fs::symlink("README", e.src().join("a.txt")).unwrap();
+    let done = e.checkpoint("Link").unwrap();
+    assert!(done.commit.is_some() && done.pushed);
+    let tree = e.git.run(&e.src(), ["ls-tree", "HEAD", "a.txt"]).unwrap();
+    assert!(tree.starts_with("120000 "), "{tree}");
+    assert_eq!(e.status(), "");
 }
 
 /// Review 15402 P1: a HEAD moved by another process mid-step neither replaces the debt nor

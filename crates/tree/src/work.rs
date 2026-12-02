@@ -82,6 +82,14 @@ pub struct WorkRecord {
 pub struct Journal {
     pub commit: String,
     pub parent: String,
+    /// The merge heads the commit took from `MERGE_HEAD`; empty for one parent. Only a
+    /// `MERGE_HEAD` naming exactly these is the commit's to finish.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged: Vec<String>,
+    /// SHA-256 of the tree's index when the commit was made: only that index is the
+    /// commit's to replace; one changed since is left as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<String>,
 }
 
 /// Who a commit is for: the turn's seat and model.
@@ -236,6 +244,9 @@ pub(crate) enum Until {
     /// After the branch moved, before the index and the debt are written.
     #[cfg(test)]
     Ref,
+    /// After the index was replaced, before the debt is written.
+    #[cfg(test)]
+    Installed,
 }
 
 pub fn read_work(dir: &Path) -> Result<WorkRecord> {
@@ -360,7 +371,7 @@ pub fn wip_message(file: &TaskFile, seat: &str) -> String {
 /// Added lines of a `-U0` diff: (the file's section, counted from 0 in the order git lists
 /// them, line in the new file, text). Sections pair with `--name-only -z` names of the same
 /// diff, so a path is never read from a patch header (quoted, or with a trailing tab).
-fn added_lines(diff: &str) -> Vec<(usize, u64, &str)> {
+fn added_lines(diff: &str) -> (Vec<(usize, u64, &str)>, usize) {
     let mut out = Vec::new();
     let mut section: Option<usize> = None;
     let (mut old_left, mut new_left, mut line) = (0u64, 0u64, 0u64);
@@ -396,7 +407,7 @@ fn added_lines(diff: &str) -> Vec<(usize, u64, &str)> {
             (old_left, new_left, line) = (o, n, start);
         }
     }
-    out
+    (out, section.map_or(0, |i| i + 1))
 }
 
 impl Trees {
@@ -532,8 +543,8 @@ impl Trees {
         };
         let staged = git_dir.join(STAGED_INDEX);
         let prepared = self.prepare_commit(&src, &git_dir, &before, merging, &msg, rules);
-        let commit = match prepared {
-            Ok(Ok(Some(c))) => Some(c),
+        let journal = match prepared {
+            Ok(Ok(Some(j))) => Some(j),
             Ok(Ok(None)) => None,
             Ok(Err(r)) => {
                 let _ = std::fs::remove_file(&staged);
@@ -544,18 +555,17 @@ impl Trees {
                 return Err(e);
             }
         };
-        let head = match &commit {
+        let commit = journal.as_ref().map(|j| j.commit.clone());
+        let head = match journal {
             None => {
                 let _ = std::fs::remove_file(&staged);
                 before
             }
-            Some(c) => {
+            Some(j) => {
+                let c = &j.commit;
                 // Journaled before the branch moves (PC-10): a step stopped from here on
                 // finds it.
-                rec.committing = Some(Journal {
-                    commit: c.clone(),
-                    parent: before.clone(),
-                });
+                rec.committing = Some(j.clone());
                 write_work(dir, rec)?;
                 #[cfg(test)]
                 if until == Until::Journal {
@@ -586,7 +596,11 @@ impl Trees {
                 if until == Until::Ref {
                     return Err(TreeError::Invalid("stopped after the branch moved".into()));
                 }
-                self.after_commit(&src, &git_dir, Some(&staged))?;
+                self.finish_commit(&src, &git_dir, &j, Some(&staged))?;
+                #[cfg(test)]
+                if until == Until::Installed {
+                    return Err(TreeError::Invalid("stopped after the index".into()));
+                }
                 rec.committing = None;
                 c.clone()
             }
@@ -631,10 +645,11 @@ impl Trees {
         Ok(None)
     }
 
-    /// Finish a journaled commit. On the branch: the index and merge state are finished, and
-    /// it is owed. Never applied (HEAD at its parent, and the branch's reflog never held it):
-    /// dropped, the changes are still in the tree. Otherwise it is owed, and a HEAD that
-    /// lacks it is then refused as rewritten history.
+    /// Finish a journaled commit; it is owed in every case. On the branch: its own merge
+    /// state and its own index are finished. At its parent, with no merge but its own in
+    /// progress and every path it changed still as it left them in the tree: the exact
+    /// commit is applied (it never was, or was undone keeping its changes). Otherwise the
+    /// branch is left, and a HEAD lacking the commit is then refused as rewritten history.
     fn finish_journal(
         &self,
         dir: &Path,
@@ -645,29 +660,32 @@ impl Trees {
         rec: &mut WorkRecord,
     ) -> Result<()> {
         let head = self.rev(src, "HEAD")?;
-        let applied = if head == j.commit {
-            self.after_commit(src, git_dir, None)?;
-            true
-        } else if head == j.parent {
-            let log = self.git.output(
+        if head == j.commit {
+            self.finish_commit(src, git_dir, j, None)?;
+        } else if head == j.parent
+            && merge_heads(git_dir)?.is_none_or(|m| m == j.merged)
+            && self.tree_holds(src, git_dir, j)?
+        {
+            let moved = self.git.output(
                 src,
                 args(&[
-                    "log",
-                    "-g",
-                    "--format=%H",
+                    "update-ref",
+                    "--create-reflog",
+                    "-m",
+                    "hgl-ai work: commit (recovered)",
                     &format!("refs/heads/{local}"),
-                    "--",
+                    &j.commit,
+                    &j.parent,
                 ]),
             )?;
-            log.stdout.lines().any(|l| l.trim() == j.commit)
-        } else {
-            true
-        };
-        if applied
-            && rec
-                .pending
-                .as_ref()
-                .is_none_or(|p| self.holds(src, &j.commit, p).unwrap_or(false))
+            if moved.ok {
+                self.finish_commit(src, git_dir, j, None)?;
+            }
+        }
+        if rec
+            .pending
+            .as_ref()
+            .is_none_or(|p| self.holds(src, &j.commit, p).unwrap_or(false))
         {
             rec.pending = Some(j.commit.clone());
         }
@@ -675,20 +693,102 @@ impl Trees {
         write_work(dir, rec)
     }
 
-    /// After the branch moved to a commit: the merge state goes, and the index becomes the
-    /// commit's (`staged`, the copy it was made from, or else HEAD's tree).
-    fn after_commit(&self, src: &Path, git_dir: &Path, staged: Option<&Path>) -> Result<()> {
-        if git_dir.join("MERGE_HEAD").is_file() {
+    /// Whether every path `j` changed is in the tree as `j` left it (staged in a copy of
+    /// the index from the worktree).
+    fn tree_holds(&self, src: &Path, git_dir: &Path, j: &Journal) -> Result<bool> {
+        let changed = self.git.run_bytes_env(
+            src,
+            args(&[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                &j.parent,
+                &j.commit,
+                "--",
+            ]),
+            &[],
+        )?;
+        let paths: Vec<&[u8]> = crate::nul_paths(&changed)
+            .filter(|p| !p.is_empty())
+            .collect();
+        let staged = self.staging_copy(git_dir)?;
+        let env = [
+            ("GIT_INDEX_FILE", staged.as_os_str()),
+            ("GIT_LITERAL_PATHSPECS", OsStr::new("1")),
+        ];
+        let out = (|| -> Result<bool> {
+            self.git.run_env(src, args(&["add", "--all"]), &env[..1])?;
+            for chunk in paths.chunks(200) {
+                let mut a: Vec<std::ffi::OsString> = args(&[
+                    "diff",
+                    "--cached",
+                    "--quiet",
+                    "--no-renames",
+                    &j.commit,
+                    "--",
+                ])
+                .into_iter()
+                .map(Into::into)
+                .collect();
+                a.extend(chunk.iter().map(|p| os_path(p).into_os_string()));
+                if !self.git.output_env(src, &a, &env)?.ok {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })();
+        let _ = std::fs::remove_file(&staged);
+        out
+    }
+
+    /// After the branch moved to `j`: its own merge state goes, and its own index (the one
+    /// it was made from, unchanged since) becomes the commit's: `staged`, the copy it was
+    /// made from, or else the commit's tree. A merge or index of anyone else's is left.
+    fn finish_commit(
+        &self,
+        src: &Path,
+        git_dir: &Path,
+        j: &Journal,
+        staged: Option<&Path>,
+    ) -> Result<()> {
+        if !j.merged.is_empty() && merge_heads(git_dir)?.as_ref() == Some(&j.merged) {
             self.git.run(src, args(&["merge", "--quit"]))?;
         }
         let index = git_dir.join("index");
+        let ours = file_hash(&index)? == j.index;
         match staged {
-            Some(s) => std::fs::rename(s, &index).map_err(|e| TreeError::io(&index, e)),
-            None => {
-                crate::clear_stale_index_lock(src);
-                self.git.run(src, args(&["read-tree", "HEAD"])).map(|_| ())
+            Some(s) if ours => std::fs::rename(s, &index).map_err(|e| TreeError::io(&index, e)),
+            Some(s) => {
+                let _ = std::fs::remove_file(s);
+                Ok(())
             }
+            None if ours => {
+                crate::clear_stale_index_lock(src);
+                self.git
+                    .run(src, args(&["read-tree", &j.commit]))
+                    .map(|_| ())
+            }
+            None => Ok(()),
         }
+    }
+
+    /// The copy of the index a step stages in, made anew; a lock on it no running process
+    /// holds is removed (only steps use it, under the work lock this step holds).
+    fn staging_copy(&self, git_dir: &Path) -> Result<PathBuf> {
+        let index = git_dir.join("index");
+        let staged = git_dir.join(STAGED_INDEX);
+        let lock = git_dir.join(format!("{STAGED_INDEX}.lock"));
+        if lock.exists() && !crate::clear_stale_lock(&lock) {
+            return Err(TreeError::Invalid(
+                "the staging index is locked by a running git".into(),
+            ));
+        }
+        let _ = std::fs::remove_file(&staged);
+        if index.is_file() {
+            std::fs::copy(&index, &staged).map_err(|e| TreeError::io(&staged, e))?;
+        }
+        Ok(staged)
     }
 
     /// Why HEAD is not on the tree's own branch, if it is not.
@@ -711,7 +811,7 @@ impl Trees {
 
     /// Stage every change in a copy of the index ([`STAGED_INDEX`]), check it, and make the
     /// commit object on `before` without moving any ref. `Ok(None)`: nothing to commit. The
-    /// tree's own index is not touched; the copy is left for [`Trees::after_commit`].
+    /// tree's own index is not touched; the copy is left for [`Trees::finish_commit`].
     fn prepare_commit(
         &self,
         src: &Path,
@@ -720,21 +820,9 @@ impl Trees {
         merging: bool,
         msg: &str,
         rules: &Rules,
-    ) -> Result<std::result::Result<Option<String>, Refused>> {
-        let index = git_dir.join("index");
-        let staged = git_dir.join(STAGED_INDEX);
-        // The copy and its lock are only used under the work lock, which this step holds:
-        // a lock no running process has open was left by a killed step.
-        let lock = git_dir.join(format!("{STAGED_INDEX}.lock"));
-        if lock.exists() && !crate::clear_stale_lock(&lock) {
-            return Err(TreeError::Invalid(
-                "the staging index is locked by a running git".into(),
-            ));
-        }
-        let _ = std::fs::remove_file(&staged);
-        if index.is_file() {
-            std::fs::copy(&index, &staged).map_err(|e| TreeError::io(&staged, e))?;
-        }
+    ) -> Result<std::result::Result<Option<Journal>, Refused>> {
+        let index_hash = file_hash(&git_dir.join("index"))?;
+        let staged = self.staging_copy(git_dir)?;
         let env = [("GIT_INDEX_FILE", staged.as_os_str())];
         self.git.run_env(src, args(&["add", "--all"]), &env)?;
         let changed = !self
@@ -753,14 +841,13 @@ impl Trees {
         }
         let tree = self.git.run_env(src, args(&["write-tree"]), &env)?;
         let mut a = args(&["commit-tree", tree.trim(), "-p", before]);
-        if merging {
-            let merge_head = std::fs::read_to_string(git_dir.join("MERGE_HEAD"))
-                .map_err(|e| TreeError::io(&git_dir.join("MERGE_HEAD"), e))?;
-            for p in merge_head.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                hgl_ai_proto::check_head(p)
-                    .map_err(|_| TreeError::Invalid("MERGE_HEAD holds an invalid commit".into()))?;
-                a.extend(["-p".to_string(), p.to_string()]);
-            }
+        let merged = if merging {
+            merge_heads(git_dir)?.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for p in &merged {
+            a.extend(["-p".to_string(), p.clone()]);
         }
         let msg_file = git_dir.join("HGL_AI_WORK_MSG");
         let _ = std::fs::remove_file(&msg_file);
@@ -771,7 +858,12 @@ impl Trees {
         let commit = made?.trim().to_string();
         hgl_ai_proto::check_head(&commit)
             .map_err(|_| TreeError::Invalid("commit-tree printed no commit".into()))?;
-        Ok(Ok(Some(commit)))
+        Ok(Ok(Some(Journal {
+            commit,
+            parent: before.to_string(),
+            merged,
+            index: index_hash,
+        })))
     }
 
     /// Whether `head` holds `commit` (is it or descends from it).
@@ -844,8 +936,24 @@ impl Trees {
                 size.push(&format!("{name} ({} bytes)", m.len()));
             }
         }
-        // Every file of the patch, in its order: section `i` of the patch is `names[i]`.
-        let names = listed(&[])?;
+        // Every file section of the patch, in its order: section `i` is `names[i]`. A
+        // typechange (`T`, a file to a symlink, say) is two sections of one path.
+        let names: Vec<Vec<u8>> = {
+            let mut a = args(&["diff", "--cached", "--name-status", "--no-renames", "-z"]);
+            a.extend([base.to_string(), "--".to_string()]);
+            let out = self.git.run_bytes_env(src, &a, env)?;
+            let fields: Vec<&[u8]> = out.split(|&b| b == 0).collect();
+            let mut names = Vec::new();
+            for pair in fields.chunks(2) {
+                if let [status, path] = pair
+                    && !status.is_empty()
+                {
+                    let n = if status.first() == Some(&b'T') { 2 } else { 1 };
+                    names.extend(std::iter::repeat_n(path.to_vec(), n));
+                }
+            }
+            names
+        };
         let diff = self.git.run_env(
             src,
             args(&[
@@ -861,7 +969,13 @@ impl Trees {
             ]),
             env,
         )?;
-        let added = added_lines(&diff);
+        let (added, sections) = added_lines(&diff);
+        if sections != names.len() {
+            return Err(TreeError::Invalid(format!(
+                "the staged patch has {sections} file sections, its file list {}",
+                names.len()
+            )));
+        }
         // In a merge, conflict markers of each path's own size (`conflict-marker-size`).
         let sizes = if merging {
             let mut sections: Vec<usize> = added.iter().map(|(i, _, _)| *i).collect();
@@ -1046,6 +1160,37 @@ impl Trees {
             changed,
             record: read_work(dir)?,
         })
+    }
+}
+
+/// The commits `MERGE_HEAD` names; `None` with no merge in progress.
+fn merge_heads(git_dir: &Path) -> Result<Option<Vec<String>>> {
+    let p = git_dir.join("MERGE_HEAD");
+    let text = match crate::read_regular(&p) {
+        Ok(t) => t,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(TreeError::io(&p, e)),
+    };
+    let heads: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    for h in &heads {
+        hgl_ai_proto::check_head(h)
+            .map_err(|_| TreeError::Invalid("MERGE_HEAD holds an invalid commit".into()))?;
+    }
+    Ok(Some(heads))
+}
+
+/// SHA-256 of a file's bytes; `None` when it does not exist.
+fn file_hash(p: &Path) -> Result<Option<String>> {
+    use sha2::{Digest, Sha256};
+    match std::fs::read(p) {
+        Ok(b) => Ok(Some(hex::encode(Sha256::digest(&b)))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(TreeError::io(p, e)),
     }
 }
 
