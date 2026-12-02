@@ -217,17 +217,104 @@ pub async fn periodic_status(
     interval: &str,
 ) -> Result<Option<(u64, Status)>> {
     let since = start - chrono::Duration::minutes(1);
+    let mut unreadable = None;
     let hit = bus
-        .history_find(STREAM_OWNER, &event::status_subject(), since, |m| {
-            serde_json::from_slice::<Status>(&m.payload)
-                .is_ok_and(|s| hgl_ai_proto::runbook::is_periodic_for(&s.body, interval))
-        })
+        .history_find(
+            STREAM_OWNER,
+            &event::status_subject(),
+            since,
+            |m| match periodic_match(&m.payload, interval) {
+                Some(found) => found,
+                None => {
+                    unreadable.get_or_insert(m.seq);
+                    false
+                }
+            },
+        )
         .await?;
-    Ok(hit.and_then(|m| {
-        serde_json::from_slice::<Status>(&m.payload)
-            .ok()
-            .map(|s| (m.seq, s))
-    }))
+    periodic_result(
+        hit.map(|m| {
+            let status = serde_json::from_slice::<Status>(&m.payload).ok();
+            (m.seq, status)
+        }),
+        unreadable,
+        interval,
+    )
+}
+
+/// Whether a stored report is the periodic one for `interval`, read from its `body` field
+/// alone, so another field it cannot decode does not hide the heading; `None` when not even
+/// the body can be read.
+fn periodic_match(payload: &[u8], interval: &str) -> Option<bool> {
+    let v: serde_json::Value = serde_json::from_slice(payload).ok()?;
+    let body = v.get("body")?.as_str()?;
+    Some(hgl_ai_proto::runbook::is_periodic_for(body, interval))
+}
+
+/// The lookup's answer: a readable match; a confirmed absence only when every report in
+/// the window was read; otherwise a failed read, never an absence, so no duplicate is
+/// authorized (r6 on hgl-ai#726).
+fn periodic_result(
+    hit: Option<(u64, Option<Status>)>,
+    unreadable: Option<u64>,
+    interval: &str,
+) -> Result<Option<(u64, Status)>> {
+    match (hit, unreadable) {
+        (Some((seq, Some(s))), _) => Ok(Some((seq, s))),
+        (Some((seq, None)), _) => Err(invalid(format!(
+            "the periodic status for {interval} (seq {seq}) is unreadable"
+        ))),
+        (None, Some(seq)) => Err(invalid(format!(
+            "status report seq {seq} is unreadable; it may be the periodic status for {interval}"
+        ))),
+        (None, None) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod periodic_tests {
+    use super::*;
+
+    const I: &str = "20261202T030000Z";
+
+    fn report(body: &str, checkpoint: serde_json::Value) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "v": 1, "sender": "controller", "at": "20261202T030500Z",
+            "body": body, "review_checkpoint": checkpoint,
+        }))
+        .unwrap()
+    }
+
+    /// r6: an exact heading whose `review_checkpoint` did not decode returned absent.
+    #[test]
+    fn an_unreadable_periodic_report_is_a_failed_read_not_an_absence() {
+        let heading = format!("Periodic status for {I}\n## Landed");
+        let bad = report(&heading, serde_json::json!({"not": "a checkpoint"}));
+        assert!(serde_json::from_slice::<Status>(&bad).is_err());
+        assert_eq!(periodic_match(&bad, I), Some(true));
+        let status = serde_json::from_slice::<Status>(&bad).ok();
+        assert!(periodic_result(Some((2, status)), None, I).is_err());
+        // An undecodable report in the window, the match unknown: a failed read too.
+        assert_eq!(periodic_match(b"not json", I), None);
+        assert_eq!(periodic_match(br#"{"v":1}"#, I), None);
+        assert!(periodic_result(None, Some(5), I).is_err());
+        // A readable match is found, and only a fully read window is an absence.
+        let good = report(&heading, serde_json::Value::Null);
+        let s = serde_json::from_slice::<Status>(&good).ok();
+        assert!(s.is_some());
+        assert_eq!(
+            periodic_result(Some((3, s)), Some(9), I)
+                .unwrap()
+                .unwrap()
+                .0,
+            3
+        );
+        assert!(periodic_result(None, None, I).unwrap().is_none());
+        assert_eq!(
+            periodic_match(&report("## Landed", serde_json::Value::Null), I),
+            Some(false)
+        );
+    }
 }
 
 /// Every thread, newest first.

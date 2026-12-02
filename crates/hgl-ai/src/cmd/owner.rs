@@ -284,7 +284,10 @@ enum StatusCmd {
         #[arg(long, default_value_t = 20)]
         max: usize,
         /// Only the periodic report for this interval (`YYYYMMDDTHHMMSSZ`, tick step 7),
-        /// read from every report since it began; exit status 1 when there is none.
+        /// read from every report since it began. Prints `found: …` or, a confirmed
+        /// absence, `absent: …`; both exit 0. A failed or incomplete read (an unreachable
+        /// hub, an unreadable report) exits non-zero and prints neither: post only on
+        /// `absent:`.
         #[arg(long, value_name = "INTERVAL", conflicts_with_all = ["days", "max"])]
         periodic: Option<String>,
     },

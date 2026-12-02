@@ -290,6 +290,23 @@ mod tests {
         command.render_long_help().to_string()
     }
 
+    /// r6 on hgl-ai#726: the help still promised exit 1 for an absence.
+    #[test]
+    fn status_list_help_documents_the_periodic_outcomes() {
+        let h = help("status", "list")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for needle in [
+            "`found: …` or, a confirmed absence, `absent: …`; both exit 0",
+            "exits non-zero and prints neither",
+            "post only on `absent:`",
+        ] {
+            assert!(h.contains(needle), "missing {needle:?} in {h}");
+        }
+        assert!(!h.contains("exit status 1 when there is none"), "{h}");
+    }
+
     #[test]
     fn help_names_accepted_values() {
         let roles: Vec<&str> = Role::ALL.iter().map(|r| r.as_str()).collect();

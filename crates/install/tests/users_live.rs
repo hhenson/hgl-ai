@@ -542,6 +542,24 @@ async fn a_periodic_report_is_found_after_10001_landing_reports() {
             .unwrap()
             .is_none()
     );
+    // r6: that interval's exact heading in a report another field of which does not decode
+    // is a failed read, not an absence that would authorize a duplicate.
+    let bad = serde_json::json!({
+        "v": 1, "sender": "controller", "at": hgl_ai_proto::utc_now_stamp(),
+        "body": hgl_ai_proto::runbook::periodic_heading(&later),
+        "review_checkpoint": {"not": "a checkpoint"},
+    });
+    admin
+        .publish(subject.clone(), serde_json::to_vec(&bad).unwrap().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    assert!(
+        hgl_ai_owner::periodic_status(&bus, start, &later)
+            .await
+            .is_err()
+    );
 }
 
 fn seat(s: &str) -> Seat {
