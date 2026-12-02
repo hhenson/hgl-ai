@@ -134,7 +134,7 @@ impl<B: BusApi> Bridge<B> {
                         self.drop_assign(seat, d, &task, &why, st).await;
                         return;
                     }
-                    let _ = d.ack().await;
+                    self.ack_direct(seat, st, &d).await;
                     lock(&seat.failures).clear(seq);
                     return;
                 }
@@ -142,7 +142,7 @@ impl<B: BusApi> Bridge<B> {
                     // The end it made is recorded: a redelivery after a lost ack. Whatever
                     // runs in the task now is a restart, newer than this note.
                     tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %d.note().kind, %task, "an ending note whose end is recorded already; acked");
-                    let _ = d.ack().await;
+                    self.ack_direct(seat, st, &d).await;
                     return;
                 }
                 Ok(end) => {
@@ -321,7 +321,7 @@ impl<B: BusApi> Bridge<B> {
                             %task,
                             "reporting dropped assign: {e}"
                         );
-                        let _ = d.ack().await;
+                        self.ack_direct(seat, st, &d).await;
                         lock(&seat.failures).clear(seq);
                         return;
                     }
@@ -360,7 +360,7 @@ impl<B: BusApi> Bridge<B> {
             }
             lock(&seat.assign_drops).record(seq);
         }
-        let _ = d.ack().await;
+        self.ack_direct(seat, st, &d).await;
         lock(&seat.failures).clear(seq);
     }
 
@@ -400,7 +400,7 @@ impl<B: BusApi> Bridge<B> {
                 "a `{}` note without a task; acked",
                 note.kind
             );
-            let _ = d.ack().await;
+            self.ack_direct(seat, st, &d).await;
             return;
         };
         // A branch recorded in task.json is not enough: a turn may have checked out
@@ -448,7 +448,7 @@ impl<B: BusApi> Bridge<B> {
                 st.deferred.push((d, Instant::now() + self.opts.hub_retry));
                 return;
             }
-            let _ = d.ack().await;
+            self.ack_direct(seat, st, &d).await;
             lock(&seat.failures).clear(d.seq());
             return;
         }
@@ -521,7 +521,7 @@ impl<B: BusApi> Bridge<B> {
                 st.deferred.push((d, Instant::now() + self.opts.hub_retry));
                 return;
             }
-            let _ = d.ack().await;
+            self.ack_direct(seat, st, &d).await;
             lock(&seat.failures).clear(d.seq());
             return;
         }
@@ -657,7 +657,7 @@ impl<B: BusApi> Bridge<B> {
         }
         match recorded {
             Ok(()) => {
-                let _ = d.ack().await;
+                self.ack_direct(seat, st, &d).await;
                 lock(&seat.failures).clear(d.seq());
             }
             Err(e) => {

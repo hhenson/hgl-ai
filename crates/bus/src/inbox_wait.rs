@@ -277,14 +277,28 @@ impl Bus {
                     .map(|(_, at)| *at)
                     .max();
                 // Out of time, no bound stands: what was found alone answers.
-                self.newest_inbox_note(&stream, &subjects, deadline, &lookup)
+                let Some(newest) = self
+                    .newest_inbox_note(&stream, &subjects, deadline, &lookup)
                     .await?
-                    .flatten()
-                    .map(|n| InboxNote {
-                        published_at: latest_settling
-                            .map_or(n.published_at, |at| at.max(n.published_at)),
-                        ..n
-                    })
+                else {
+                    // Owed work is pending and the deadline left it undated. Without
+                    // evidence or an undelivered note, say so rather than report clear.
+                    if evidence.is_none() && undelivered.is_none() {
+                        return Err(nats(
+                            "reading the controller inbox",
+                            "the check ran out of time before it could date pending work",
+                        ));
+                    }
+                    return Ok([undelivered, evidence]
+                        .into_iter()
+                        .flatten()
+                        .min_by_key(|n| (n.published_at, !n.known)));
+                };
+                newest.map(|n| InboxNote {
+                    published_at: latest_settling
+                        .map_or(n.published_at, |at| at.max(n.published_at)),
+                    ..n
+                })
             };
             [bound, evidence]
                 .into_iter()

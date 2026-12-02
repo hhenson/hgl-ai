@@ -471,6 +471,97 @@ async fn a_near_limit_mixed_record_keeps_its_restart_date() {
     stop(tx, j).await;
 }
 
+/// r6 6160003185: an adopted delivery acked directly (here a note of a task that has
+/// since ended, acked as moot) retires its restart date once the ack is confirmed. An
+/// unconfirmed ack keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_direct_ack_retires_an_adopted_date() {
+    use crate::BusApi;
+    use hgl_ai_bus::InboxHeld;
+
+    let mut h = harness();
+    headless_controller(&mut h);
+    let confirmed = h.bus.push("claude", note(Kind::Note, "claude", 7, "moot"));
+    let unconfirmed = h
+        .bus
+        .push("claude", note(Kind::Note, "claude", 7, "moot, reply lost"));
+    let task = TaskKey {
+        repo: "demo".into(),
+        issue: 7,
+    };
+    h.bus
+        .ended_put(&seat("claude"), &task, unconfirmed + 100)
+        .await
+        .unwrap();
+    h.bus.set_held_record(
+        "claude",
+        InboxHeld {
+            held: [confirmed, unconfirmed].into(),
+            ..Default::default()
+        },
+    );
+    h.bus.lose_ack_reply(unconfirmed);
+    let (tx, j) = h.start(&["claude"]);
+    eventually("both acked directly", || {
+        h.bus.events(confirmed) == [Ev::Ack] && h.bus.events(unconfirmed) == [Ev::Ack]
+    })
+    .await;
+    eventually("the confirmed one's date is retired", || {
+        h.bus.held_record("claude").is_some_and(|rec| {
+            !rec.settling.contains_key(&confirmed) && rec.settling.contains_key(&unconfirmed)
+        })
+    })
+    .await;
+    stop(tx, j).await;
+}
+
+/// r6 6160003185: a legal record whose settling entries fill it keeps every date when a
+/// restart adopts its hold. The dates merge onto the latest, so none moves earlier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_full_of_settling_dates_keeps_them_on_adoption() {
+    use hgl_ai_bus::InboxHeld;
+
+    let mut h = harness();
+    headless_controller(&mut h);
+    let before = chrono::Utc::now() - chrono::Duration::minutes(30);
+    let base = 1_000_000_000u64;
+    let record = |count: u64| InboxHeld {
+        held: [base].into(),
+        owed: [base + 1].into(),
+        settling: (1..=count)
+            .map(|i| (base + 1 + i * 10_007, before))
+            .collect(),
+    };
+    // The largest such record the KV value limit allows.
+    let (mut lo, mut hi) = (1u64, 400_000u64);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if serde_json::to_string(&record(mid)).unwrap().len() <= hgl_ai_bus::MAX_VALUE_BYTES {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let previous = record(lo);
+    let size = serde_json::to_string(&previous).unwrap().len();
+    assert!(size > hgl_ai_bus::MAX_VALUE_BYTES - 16, "{size}");
+    h.bus.set_held_record("claude", previous.clone());
+    let (tx, j) = h.start(&["claude"]);
+    eventually("adopted", || !h.bus.held_records("claude").is_empty()).await;
+    let adopted = h.bus.held_records("claude")[0].0.clone();
+    assert!(serde_json::to_string(&adopted).unwrap().len() <= hgl_ai_bus::MAX_VALUE_BYTES);
+    assert_eq!(
+        adopted.settling.len(),
+        previous.settling.len() + 1,
+        "every date kept, the hold's added"
+    );
+    for (seq, at) in &previous.settling {
+        assert!(adopted.settling[seq] >= *at, "{seq} moved earlier");
+    }
+    assert!(adopted.settling[&base] >= before);
+    stop(tx, j).await;
+}
+
 /// On live JetStream the held delivery stays unacknowledged and recorded, across a bridge
 /// restart, until a tick turn succeeds. That acknowledges it and clears the record and
 /// the pending state.

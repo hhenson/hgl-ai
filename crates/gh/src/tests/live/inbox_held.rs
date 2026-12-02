@@ -738,3 +738,30 @@ async fn no_lookup_outlives_the_budget() {
     assert_eq!((note.seq, note.known), (first, true));
     assert!(took < budget + Duration::from_millis(700), "took {took:?}");
 }
+
+/// r6 6160003185: when the deadline leaves pending work undated and nothing else dates
+/// it, the check fails (the watchdog records Unavailable) instead of reporting clear.
+#[tokio::test]
+async fn pending_work_left_undated_by_the_deadline_is_unavailable_not_clear() {
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    let s = settings();
+    let controller = &s.controller;
+    let mut inbox = bus.inbox(controller).await.unwrap();
+    bus.send(&decision(controller, "unread")).await.unwrap();
+    let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    assert_eq!(ds.len(), 1);
+    let read = bus
+        .oldest_waiting_note_between(
+            controller,
+            hgl_ai_bus::MAX_LISTED,
+            Duration::from_millis(300),
+            async || {},
+            async || tokio::time::sleep(Duration::from_millis(500)).await,
+        )
+        .await;
+    assert!(read.is_err(), "{read:?}");
+    // With time to read, the same inbox is dated.
+    let note = bus.oldest_waiting_note(controller).await.unwrap().unwrap();
+    assert_eq!(note.seq, ds[0].seq);
+}

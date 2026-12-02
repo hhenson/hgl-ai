@@ -552,7 +552,8 @@ the next write repeats it in full. A restarted bridge writes and removes nothing
 until it has read the previous record. It then treats the previous holds as
 settling, and keeps each adopted entry until its own delivery is handled, held
 again or six hours pass. The record lists at most the 1,024 oldest owed
-deliveries. Settling sequences are stored as gaps under
+deliveries. If a record left near the KV limit cannot take the adoption, its
+adopted dates move to the latest of them, so none moves earlier. Settling sequences are stored as gaps under
 one timestamp, so a restarted bridge can always rewrite a full record. The bridge
 stops holding notes when the record nears the KV value limit.
 
@@ -565,7 +566,8 @@ but never early. It names a note only when that note is known to be unread;
 otherwise it reports only how long a note has waited. If the record (or its
 deletion) changes during every read, the check fails instead of guessing. Owed
 deliveries are read before the listing. The whole check has a time budget, and
-when it runs out the evidence already found stands. A stopped controller leaves
+when it runs out the evidence already found stands. If the budget leaves pending
+work undated, the check is unavailable rather than clear. A stopped controller leaves
 its next tick unread, and that tick raises the alert.
 
 The host credential writes delivery evidence under `HGL_SCREEN/intake.>`.

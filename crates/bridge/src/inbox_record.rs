@@ -85,6 +85,24 @@ impl WatchRecord {
         self.acked.push_back((seq, self.received));
     }
 
+    /// Move every settling date not of this bridge's tick batch to the latest of them.
+    pub(crate) fn coarsen_adopted<D>(&mut self, batch: &BTreeMap<u64, Arc<D>>) {
+        let Some(latest) = self
+            .settling
+            .iter()
+            .filter(|(s, _)| !batch.contains_key(s))
+            .map(|(_, at)| *at)
+            .max()
+        else {
+            return;
+        };
+        for (seq, at) in self.settling.iter_mut() {
+            if !batch.contains_key(seq) {
+                *at = latest;
+            }
+        }
+    }
+
     /// A delivery was taken from the inbox. A handle fetched before an ack reaches the
     /// loop within `drain` deliveries of it (the channel and one fetch); older acks
     /// are forgotten.
@@ -223,11 +241,19 @@ impl<B: BusApi> Bridge<B> {
             return Ok(());
         }
         let mut rec = rec;
-        if serde_json::to_string(&rec).map_or(0, |t| t.len()) > hgl_ai_bus::MAX_VALUE_BYTES {
-            // Only a record left by an older bridge gets here. Dropping adopted settling
-            // dates lets the record shrink and the loop make progress; those deliveries
-            // are then dated from their publication, which can only alert early.
-            tracing::warn!(%seat, "the inbox watchdog record is over the KV limit; dropping adopted settling dates");
+        let size = |rec: &InboxHeld| serde_json::to_string(rec).map_or(usize::MAX, |t| t.len());
+        if size(&rec) > hgl_ai_bus::MAX_VALUE_BYTES {
+            // Only a record left near the limit by an earlier bridge gets here. First
+            // move every adopted settling date to the latest of them: one group instead
+            // of several, each date only later, so an alert can only come later.
+            tracing::warn!(%seat, "the inbox watchdog record is over the KV limit; merging adopted settling dates");
+            st.watch.coarsen_adopted(&st.tick_batch);
+            rec = st.watch_record();
+        }
+        if size(&rec) > hgl_ai_bus::MAX_VALUE_BYTES {
+            // Still over: drop the adopted dates so the loop can make progress. Those
+            // deliveries are then dated from their publication.
+            tracing::warn!(%seat, "the inbox watchdog record is still over the KV limit; dropping adopted settling dates");
             let batch = &st.tick_batch;
             st.watch.settling.retain(|s, _| batch.contains_key(s));
             rec = st.watch_record();
@@ -293,6 +319,20 @@ impl<B: BusApi> Bridge<B> {
         st: &mut SeatState<B::Delivery>,
     ) -> bool {
         !seat.cfg.headless || self.sync_watch_record(seat.name(), st).await.is_ok()
+    }
+
+    /// Acknowledge a delivery directly (a moot or ending note the record no longer
+    /// lists). A confirmed ack retires its adopted watchdog entries; an unconfirmed one
+    /// leaves them, as the delivery may still be outstanding.
+    pub(crate) async fn ack_direct(
+        &self,
+        seat: &Arc<SeatRt>,
+        st: &mut SeatState<B::Delivery>,
+        d: &B::Delivery,
+    ) {
+        if d.ack().await.is_ok() && seat.cfg.headless {
+            st.watch.confirmed(d.seq());
+        }
     }
 
     /// Acknowledge or terminate deliveries that have left the loop's state, once the
