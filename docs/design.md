@@ -626,10 +626,11 @@ The four failures of 2026-12-02 and what answers each:
     inaccessible (`InaccessiblePaths`), `NoNewPrivileges` and a read-only system; on
     macOS a Seatbelt profile with the same denials. It keeps no local state. `doctor`
     checks the unit's restrictions.
-  - **NATS message schedules are not the clock.** They work here: the reviewer's probe
-    on 2.15.3 accepted `allow_msg_schedules` on a memory stream and delivered an
-    overdue `@at`, and ADR-51 gives a recovered one-shot immediate delivery and a TTL.
-    They would replace only the wake-up. Still the generator's work with them:
+  - **NATS message schedules are not the clock.** They work here: the reviewers'
+    probes on 2.15.3 accepted `allow_msg_schedules` on memory and file streams, with
+    `@at`, `@every` and `Nats-Schedule-TTL`; a five- or six-field cron was refused
+    (10189); a file stream fired an overdue `@at` at once after a restart, and a
+    memory stream was gone. They would replace only the wake-up. Still the generator's work with them:
     authority (TIMER-16), outcomes, the fixed-delay re-arm, the per-timer catch-up and
     overlap rules, the armed check and alerts, and seeding the schedules again after a
     hub restart, since a schedule is a message of the memory stream. A second clock in
@@ -645,7 +646,9 @@ The four failures of 2026-12-02 and what answers each:
     own subject. For services: the train runner, the coordinator.
   - `note` (*agreed*, thread `q-c60e1e75`: "As an ordinary note with an expiry, through the seat's inbox; service fires stay non-persisted"): the generator publishes an ordinary note for the seat on
     `hgl.notes.timer.<seat>`; the seat's bridge delivers it (PROTO-5), with PROTO-8
-    retries, the controller's deferral and `note wait` unchanged. Target: a seat,
+    retries and the controller's deferral unchanged. The expiry, the newest-fire rule
+    and the banner (TIMER-13) are in `bus`, shared by the bridge, `note wait` and
+    `note peek`, since `note wait` does not pass through the bridge. Target: a seat,
     `all`, or `role:<role>`. A role's recipients are resolved from `HGL_HOSTS` once,
     in the write that precedes the publish (TIMER-10), so a retry sends to the same
     set; none live is outcome `no-target`.
@@ -655,22 +658,22 @@ The four failures of 2026-12-02 and what answers each:
 | Primitive | Name | Settings |
 | --- | --- | --- |
 | Stream | `HGL_TIMER`, subjects `hgl.timer.>` | **memory** storage, `max_age` 1 h; a wake-up only, nothing decides by it (TIMER-10) |
-| Consumer | `timer-<user>`, one per `call` registrant | durable, filter `hgl.timer.fire.<user>.>`, explicit ack, `ack_wait` 60 s; made by the generator, never by a client |
+| Consumer | `timer-<user>`, one per `call` registrant | durable, filter the one concrete subject `hgl.timer.fire.<user>`, explicit ack, `ack_wait` 60 s; provisioned by the admin (TIMER-20), never made by a client |
 | KV | `HGL_TIMERS` | file storage, history 5 |
-| Heartbeat | `HGL_HOSTS/timer.<host>` | every 30 s: instance, lease, `ready`, the stream's creation time, counts of timers, armed, overdue |
 
 | Subject or key | Writer | Content |
 | --- | --- | --- |
-| `hgl.timer.req.<user>` | that user | a signed request with a request id: `put`, `cancel`, `fire`, `pause`, `resume` |
-| `hgl.timer.fire.<user>.<name>` | `timer` only | a signed fire: id, `gen`, `seq`, `due`, `not_after`, the registrant's opaque `data` (at most 1 KiB) |
-| `hgl.notes.timer.<seat>` (in `HGL_NOTES`) | `timer` only | sender `timer` (reserved, PROTO-7); kind `note` or `tick`; `timer: {id, gen, seq, owner}`; `not_after` |
-| `HGL_TIMERS/def.<user>.<name>` | `timer` only | the accepted registration, its `gen` and the request's signer |
-| `HGL_TIMERS/st.<user>.<name>` | `timer` only, fenced (TIMER-18) | state (TIMER-9); no payload, so the `viewer` may watch it |
-| `HGL_TIMERS/res.<user>.<name>` | that user | the registrant's durable result of a `call`: `{gen, seq, state: started\|done, status, exit, ms, detail}` |
+| `hgl.timer.req.<user>` | that user, of a role TIMER-16 lists | a signed request with a request id: `put`, `cancel`, `fire`, `pause`, `resume` |
+| `hgl.timer.fire.<user>` | `timer` only | a signed fire: `name`, `gen`, `seq`, `due`, `not_after`, the registrant's opaque `data` (at most 1 KiB) |
+| `hgl.notes.timer.<seat>` (in `HGL_NOTES`) | `timer` only | sender `timer` (reserved, PROTO-7); kind `note` or `tick`; `timer: {id, gen, seq, owner}`; `not_after`. `all` and a role are one note per seat here; there is no broadcast subject |
+| `HGL_TIMERS/def.<user>.<name>` | `timer` only | the accepted registration (with any note body or `data`), its `gen` and the request's signer |
+| `HGL_TIMERS/st.<user>.<name>` | `timer` only, fenced (TIMER-18) | state (TIMER-9), with the owner and a one-line schedule; no body, `data` or `detail` |
+| `HGL_TIMERS/res.<user>.<name>` | that user | the registrant's durable result of a `call`: `{gen, seq, state: started\|done, status, exit, ms, detail}`; `detail` is one bounded, redacted line |
 | `HGL_TIMERS/dlv.<seat>.<user>.<name>` | the bridge serving `<seat>` | a note's delivery: `{gen, seq, status}`, signed |
 | `HGL_TIMERS/win.<user>.<name>` | `timer` only | a window's level (TIMER-8) |
 | `HGL_TIMERS/req.<user>.<request id>` | `timer` only | a request's result (accepted, the `seq` a `fire` got, or refused with its reason); removed after 1 h |
 | `HGL_TIMERS/act.<user>` | `timer` only, from the service's signed request | the actions a service accepts in a `call` registered for it (TIMER-16) |
+| `HGL_TIMERS/gen` | `timer` only | the generator's heartbeat, every 30 s: instance, lease, `ready`, the stream's creation time, counts of timers, armed, overdue. Not in `HGL_HOSTS`: `Bus::hosts` and the console's Hosts table read every record there but `builder.*` as a bridge's |
 
 `<user>` is the registrant's hub user; `<name>` is one token matching
 `^[a-z0-9][a-z0-9_=-]{0,63}$`. A train's is `train-<repo>`, the repository lowercased
@@ -680,32 +683,50 @@ it is unique.
 
 - **TIMER-19 — Grants are per user, not per role** (*proposed*). Every path is the
   JetStream API through a service import, as the role-account layout requires (no
-  stream export; the reviewer's probe on 2.15.3 confirmed publish with its ack, and a
-  filtered pull with its ack, across accounts). Today's renderer gives every user of a
-  role the same publishes (`accounts.rs`), and a client-chosen filter proves nothing.
-  So the renderer writes these rows per user `U`, inside the role account's imports:
-  - publish `hgl.timer.req.U`; write `res.U.>` (only a `call` registrant);
-  - pull and acknowledge on `timer-U` alone (`CONSUMER.MSG.NEXT.HGL_TIMER.timer-U`,
-    `$JS.ACK.HGL_TIMER.timer-U.>`); no consumer create, update or delete on `HGL_TIMER`;
-  - read `def.U.>` and `req.U.>`; read all of `st`, `win` and `act`. The console and
-    the controller's key also read every `def`.
-  - `timer`: publish `hgl.timer.fire.>` and `hgl.notes.timer.>`, write `HGL_TIMERS`
-    but `res` and `dlv`, and create `HGL_TIMER` and its `timer-*` consumers only.
+  stream export). Both reviewers probed 2.15.3: a publish with its ack and a pull with
+  its ack work across accounts; a role account cannot publish a consumer-create
+  subject with a wildcard filter (`Invalid Publish Subject`) nor a `filter_subjects`
+  list (10137). So a fire's subject is one concrete token per registrant, with the
+  timer's name in the payload, and its consumer is a provisioned feed
+  (`Target::ProvisionedFeed`), as the screen's inbox is. Today's renderer gives every
+  user of a role one shared publish list (`accounts.rs`), and a client-chosen filter
+  proves nothing. So the renderer writes these rows per user `U`:
+  - publish `hgl.timer.req.U`, only for a user of a role in TIMER-16's table (`seat`,
+    `coord`, `builder`, `lander`, the train runner's, `console`). `viewer`, `slack`,
+    `screen`, `screen-rules`, `precheck` and `precheck-rules` get nothing here, so
+    `precheck-rules` still holds no other write (docs/protocol.md §10);
+  - write `res.U.>`, pull and acknowledge on `timer-U` alone
+    (`CONSUMER.MSG.NEXT.HGL_TIMER.timer-U`, `$JS.ACK.HGL_TIMER.timer-U.>`), only for a
+    `call` registrant; no consumer create, update or delete on `HGL_TIMER` for anyone
+    but the admin;
+  - read `def.U.>` and `req.U.>`; read `st`, `win`, `act` and `gen`. The console and
+    the controller's seat key (TIMER-16) also read every `def` and `res`;
+  - a bridge's user writes `dlv.<seat>.>` (TIMER-21);
+  - `timer`: publish `hgl.timer.fire.>` and `hgl.notes.timer.>`, and write
+    `HGL_TIMERS` but `res` and `dlv`. It creates no stream and no consumer.
 
   The generator checks again what the hub enforced: a request's signer is `U`, and a
-  `res` is read only at its owner's key. Test: of two users of one role, neither can
-  pull or acknowledge the other's consumer, publish its requests, write its `res` or
-  read its `def`.
-- **TIMER-20 — The generator provisions its stream, and waits for it** (*proposed*).
-  A hub restart removes a memory stream and its durable consumers (the reviewer's
-  probe: error 10059 for both; the file streams stay), and admin provisioning runs
-  only at install and `init`. The generator creates the stream and one `timer-<user>` per `call` registrant in `def`:
-  at start, when a registration adds a registrant, and whenever a publish or its
-  minute check finds the stream absent or its creation time changed, whether or not
-  the generator itself restarted. It fires nothing until both are verified
-  (`ready` in its heartbeat; `generator down` after 1 min without). A new creation
-  time starts TIMER-10's recovery for every timer in flight. A registrant that finds
-  no consumer retries with a backoff; it never creates one.
+  `res` is read only at its owner's key. It reads the hub user registry again whenever
+  the file changes, since `server user add` and `--rotate` reload the hub without
+  restarting its services. Test: of two users of one role, neither can pull or
+  acknowledge the other's consumer, publish its requests, write its `res` or read its
+  `def`.
+- **TIMER-20 — Provisioning after a hub restart is the admin's; the generator waits**
+  (*proposed*; depends on hgl-ai#749). A standalone hub restart removes every
+  memory stream with its consumers (both reviewers' probes: error 10059 for
+  `HGL_TIMER` and for `KV_HGL_HOSTS`; the file streams stay). The hub service starts
+  only `nats-server`, and stream creation is the admin's alone. hgl-ai#749 is that
+  defect for `HGL_HOSTS` today. Its fix, a provisioning step on every hub start, must
+  also make `HGL_TIMER` and one `timer-<user>` per hub user of a `call` role; `hgl-ai
+  init` and `server user add` make the same. The timer service is not sliced before
+  that step exists.
+  - **The generator** makes nothing. At start, every minute, and on a publish that
+    finds no stream, it reads the stream's creation time and its consumers. It fires
+    nothing until both are there (`ready` in `gen`; alert `generator down` after
+    1 min without). A new creation time, with the generator alive or restarted,
+    starts TIMER-10's recovery for every timer in flight.
+  - **A registrant** that finds no stream or no consumer opens them again with a
+    backoff, and never creates one.
 
 ### 10.4 Registration and schedules
 
@@ -729,6 +750,10 @@ it is unique.
   - **Requests are idempotent by their id.** A retried request finds its result. A
     `fire` records its request id and the `seq` it was given in the `st` write that
     allocates it, so a lost reply never allocates a second manual fire.
+  - **A request can be lost; the client bounds its wait.** Requests are in the memory
+    stream. A client waits 10 s for its result, sends the same request id again up to
+    three times with a backoff, then fails with exit 10. A service keeps retrying its
+    start-up registrations with a backoff and says so in its log and heartbeat.
 
 - **TIMER-16 — Who may request a timer** (*agreed*, thread `q-15f82015`; the examples
   and limits are *proposed*). HPH, 2026-12-02: "workers, reviewers definitely don't get
@@ -748,7 +773,19 @@ it is unique.
   | Implementor, reviewer, architect, screen | nothing | ask the controller, who may register one for them |
 
   Limits for a seat's timers: 16 live per seat, a period of at least 5 min, a body of at
-  most 4 KiB; a service's period is at least 10 s.
+  most 4 KiB; a service's period is at least 10 s. A note to `all` or to `role:<role>`
+  is the owner's and the controller's alone; triage and a builder address only
+  themselves.
+
+  ```toml
+  [timer]                                # hub host only; read by `hgl-ai timer run`
+  # grace = "10m"                        # the most a missed fire may be late (TIMER-12)
+  # seat_limit = 16                      # live timers per seat
+
+  [timer.seat_keys]                      # seat = its public NKey; required for a seat's requests
+  controller = "U..."
+  triage = "U..."
+  ```
   - **For another component.** The owner and the controller name the registrant with
     `--for`. A `note` goes to any seat or role. A `call` goes to a service only for an
     action that service lists in `HGL_TIMERS/act.<user>` (the train runner: `step
@@ -771,7 +808,8 @@ it is unique.
   - `after DUR`: fixed delay from the previous outcome (today's train rule).
   - `cron EXPR` with an IANA zone: five fields. A local time that a zone change skips
     does not fire; one that repeats fires once.
-  - `at TIME` or `in DUR`: once; the registration goes after its outcome.
+  - `at TIME` or `in DUR` (an `at` computed when accepted): once. Its `def` and `st`
+    stay as `finished` for 24 h after the outcome, for `timer list` and `show`, then go.
   - `window`: spans by weekday and time in a zone, with excepted dates (TIMER-8).
 - **TIMER-6 — Always armed** (*proposed*). Accepting a registration computes `next`:
   `after` first fires `first` (default 30 s) after acceptance, the others at their next
@@ -779,7 +817,9 @@ it is unique.
   loop checks the same every pass and alerts if it finds one.
 - **TIMER-7 — A fire is `gen`, `seq` and `due`** (*proposed*). `seq` counts a timer's
   fires, scheduled and manual alike, and only rises; it is allocated in the write that
-  precedes the publish. `due` is the scheduled UTC instant (`every`, `cron`, `at`) or
+  precedes the publish. Order is by `gen` then `seq`, never by comparing a time with a
+  counter. The schedule has its own cursor, `next`, which only a scheduled fire and a
+  new `gen` move: a manual fire leaves it alone. `due` is the scheduled UTC instant (`every`, `cron`, `at`) or
   the instant of that write (`after`, a manual fire), kept in `st` so a retry repeats
   it. A fire's `Nats-Msg-Id` is `timer.<user>.<name>.g<gen>.<seq>`. A note's
   `created_at` is `due`, a valid compact UTC time in every form, and its
@@ -799,8 +839,10 @@ it is unique.
   *proposed*). On disk (`HGL_TIMERS`): registrations, state, each `call`'s result and
   each note's delivery. In memory (`HGL_TIMER`): fires and requests; a hub restart
   drops them, and nothing is decided by what the stream remembers. `st` holds `{gen,
-  armed, next, phase, seq, due, to, request, queued, last: {seq, due, fired_at,
-  done_at, status, detail}, fails, misses, paused_until, recent[16]}`; `status` is
+  owner, schedule, armed, next, phase, seq, due, to, request, queued, last: {seq, due,
+  fired_at, done_at, status, exit, ms}, fails, misses, paused_until, recent[16]}`;
+  `schedule` is one line (`after 3m`), and a result's `detail` stays in `res`.
+  `status` is
   `ok`, `fail`, `deferred`, `timeout`, `expired`, `superseded`, `late`, `no-target`,
   `missed`, or for a note `published` and then the bridge's word (TIMER-21).
 - **TIMER-10 — One action per fire, decided on disk** (*proposed*).
@@ -811,8 +853,10 @@ it is unique.
   - **Registrant.** It pulls a fire, verifies the generator's signature, and reads its
     own `res`. A `res` at this `gen` and `seq` that is `done`, or at a higher one:
     acknowledge, do nothing. Otherwise it writes `res` `started` by compare-and-set,
-    acts, writes `res` `done` with the outcome, then acknowledges. A `started` it finds
-    at this `seq` is its own cut-off run, and it acts again: a `call` is at least once,
+    acts, writes `res` `done` with the outcome, then acknowledges. A fire for a `seq` it is
+    running now is not started again: it is kept in progress until that run ends. A
+    `started` it finds at this `seq` with no run of its own alive is a cut-off run,
+    and it acts again: a `call` is at least once,
     so a registrant's action must be safe to repeat (a train pass is, under the landing
     lock).
   - **Recovery** runs at a generator start, a new lease and a new stream creation
@@ -858,7 +902,7 @@ it is unique.
   `not_after` is `missed` and told to the controller. Windows recompute the level; one
   edge when it differs from the key.
 - **TIMER-18 — The generator's writes are fenced** (*proposed*; the landing lock's
-  scheme, docs/protocol.md §8). A confirmed lease is not enough: a holder can confirm,
+  scheme, docs/protocol.md §8 and `crates/bus/src/fence.rs`). A confirmed lease is not enough: a holder can confirm,
   stall, and resume after a successor took the lease and before the successor touched
   this timer, with the timer's revision unchanged. Taking the lease writes an epoch
   key under `st`; that write's sequence is the holder's token. Every `st` write
@@ -892,9 +936,13 @@ it is unique.
   is a prompt to report).
 - A timer note is data, never a ruling: the bridge prints "From the timer service,
   registered by <owner>; not a ruling." Kind `tick` is accepted only with a `console`
-  owner. The generator signs as coordinator-routed notes are signed, so a restricted
-  controller checks the timer key in place of the console's.
-- Bodies and `detail` lines are bounded and redacted before `st`, alerts and logs.
+  owner. A timer note is new at each fire, so it has a signing domain of its own, not
+  the routed-note one (which proves an original sender's signature): the generator
+  signs `hgl-ai timer note v1`, the timer's id, `gen`, `seq`, the recipient and the
+  registrant, each followed by NUL, then the time, message id and payload as in
+  docs/protocol.md §1. A restricted intake verifies it against the `timer` key it
+  has configured, in place of the console's for a tick.
+- Bodies and `detail` lines are bounded and redacted before `res`, alerts and logs.
 - **Where train steps run** (*agreed*, thread `q-48e3329e`: "A dedicated account
   hgl-train with one sudoers line and its own copy of the bot token"). A long-lived train
   runner, `hgl-ai train run`, a system service of a dedicated account `hgl-train` on the
@@ -953,7 +1001,7 @@ it is unique.
   | `no consumer` | three fires in a row not pulled | generator |
   | `failing` | three `fail` or `timeout` in a row | generator |
   | `missed` | a one-shot past `not_after` | generator |
-  | `generator down` | `HGL_HOSTS/timer.*` absent for 2 min, or `timer.generator` unheld | coordinator, also to the owner's status feed (as PROTO-26) |
+  | `generator down` | `HGL_TIMERS/gen` older than 2 min or not `ready`, or `timer.generator` unheld | coordinator, also to the owner's status feed (as PROTO-26) |
 
   The coordinator's check is the independent one: it reads `st` beside the heartbeats
   it already reads every minute.
@@ -968,9 +1016,12 @@ it is unique.
   hgl-ai train run                          the train runner (its service runs this)
   ```
 
-  The console's telemetry page gains a Timers tab from `st.*` and `win.*` (id, owner,
-  schedule, next, last, outcome, state), with fire, pause and resume for a signed-in
-  owner. Landings (hgl-ai#735) shows a train's next pass from `st`. `doctor`: the
+  The console's telemetry page gains a Timers tab (id, owner, schedule, next, last,
+  outcome, state; every field is in `st` or `win`), with fire, pause and resume for a
+  signed-in owner. The page gets it from the console's own API, which reads `st.*` and
+  `win.*` as the `console` user: the `viewer` has no role account yet (hgl-ai#148) and
+  cannot make a wildcard watch from one, so it gets no grant on `HGL_TIMERS` here. A
+  finished one-shot shows for 24 h (TIMER-5). Landings (hgl-ai#735) shows a train's next pass from `st`. `doctor`: the
   service and its lease (hub); no unarmed or overdue timer; a `hgl-ai-train@` user
   timer beside a registered `train-<repo>` fails.
 
@@ -986,7 +1037,9 @@ working.
    removed a release later. The publisher glue and `train.timers` go at the same time.
 2. **Controller tick and status schedule.** The console registers `status` (`every
    status_every`, kind `tick`) in place of `tick_loop`. In this order: `hgl-ai init`
-   adds `hgl.notes.timer.<seat>` to every durable inbox's filters; the bridges are
+   adds `hgl.notes.timer.<seat>` to every durable inbox's filters (`configure_inbox`,
+   and `Bus::peek`'s read), `timer` joins the reserved names (PROTO-7) and the
+   controller's defer rules know a `tick` from it; the bridges are
    upgraded and advertise `timer_notes` in `HGL_HOSTS`; only when the controller's
    inbox has the filter and its bridge the capability does the console register and
    stop its own loop (`doctor` and the console check both, and the old loop stays
@@ -1011,7 +1064,8 @@ by the receiver, as now (a train pass defers under `hold`), not by the generator
 
 ### 10.9 Tests
 
-*Proposed.* Unit, on scripted time:
+*Proposed.* The PC rules cited are `trial` in `HGL_PRECHECK` today. Unit, on scripted
+time:
 - schedule arithmetic: epoch multiples, cron with zone changes, `after`, windows at
   UTC weekday, weekend and excepted-date boundaries (hgl-ai#545's cases);
 - TIMER-6 as a property: every accepted registration has a `next`;
@@ -1031,6 +1085,11 @@ by the receiver, as now (a train pass defers under `hold`), not by the generator
   with one text to one seat in one second are two notes; a role's recipients are the
   same on a retry after a partial fan-out;
 - TIMER-21: each `dlv` status, and one from a host without the seat's lease ignored;
+- `note wait` and `note peek` apply the same expiry, newest-fire rule and banner as the
+  bridge; a timer note under the routed-note signing domain is refused;
+- a note to `all` or a role from triage or a builder refused; the registry read again
+  after a user is added or rotated; a finished one-shot listed for 24 h, then gone;
+- a request with no result: the client retries one id three times, then exits 10;
 - unsigned, wrongly signed and over-limit requests refused; each row of TIMER-16's
   table, with an implementor's and a reviewer's request refused, a seat named by a host
   that does not hold its lease refused, and a `--for` call outside the service's listed
@@ -1048,11 +1107,14 @@ by the receiver, as now (a train pass defers under `hold`), not by the generator
 
 Live NATS JetStream (the path-gated integration tier):
 - the grants on role accounts: a seat cannot publish `hgl.timer.fire.>` or
-  `hgl.notes.timer.>`, nor write `st`; the `viewer` watches `st.*` and writes nothing;
+  `hgl.notes.timer.>`, nor write `st`; `viewer`, `slack`, `screen`, `screen-rules`,
+  `precheck` and `precheck-rules` cannot publish a request; the `viewer` reads nothing
+  of `HGL_TIMERS`;
 - TIMER-19: two users of one role, each refused the other's consumer (pull and
   acknowledge), requests, `res` and `def`; a client cannot create a consumer on
   `HGL_TIMER`;
-- TIMER-20: a hub restart with the generator kept alive, and one with it restarted:
+- TIMER-20, with the hub-start provisioning of hgl-ai#749: a hub restart with the
+  generator kept alive, and one with it restarted:
   no fire before the stream and consumers are back; a fire in flight is published
   again and acted on once; one whose `res` was `done` is not repeated;
 - on Linux, the generator's unit cannot read the coordinator's token or the admin
