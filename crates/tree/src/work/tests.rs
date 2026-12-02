@@ -1,6 +1,7 @@
 //! Commits and pushes against a local bare "remote" (no network). Pushes are counted by a
 //! `git` wrapper that logs each `push` it runs, and fails pushes while `<root>/push-off`
-//! exists and `ls-remote` while `<root>/remote-off` does.
+//! exists and `ls-remote` while `<root>/remote-off` does. `<root>/on-diff`, when present,
+//! runs once at the step's `diff --cached --quiet`: another process acting mid-step.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
@@ -60,6 +61,8 @@ for a in "$@"; do
     push) [ -f '{r}/push-off' ] && {{ echo 'fatal: unable to access origin' >&2; exit 128; }}
           echo push >> '{p}'; break;;
     ls-remote) [ -f '{r}/remote-off' ] && {{ echo 'fatal: unable to access origin' >&2; exit 128; }}; break;;
+    --cached) case " $* " in *" --quiet "*) ;; *) break;; esac
+      if [ -f '{r}/on-diff' ]; then mv '{r}/on-diff' '{r}/on-diff.run'; sh '{r}/on-diff.run'; fi; break;;
   esac
 done
 exec git "$@"
@@ -539,15 +542,14 @@ fn status_reports_branch_heads_and_changed_files() {
 
 #[test]
 fn added_lines_are_numbered_in_the_new_file() {
-    let diff = "diff --git a b\n--- a.txt\n+++ a.txt\n@@ -1 +1,2 @@\n-old\n+new\n+++x\n@@ -5,0 +7 @@\n+seven\n--- b\n+++ b\n@@ -0,0 +1 @@\n+b1\n";
+    // The second header carries the trailing tab git writes after a name with a space;
+    // sections, not header names, identify the files.
+    let diff = "diff --git a.txt a.txt\n--- a.txt\n+++ a.txt\n@@ -1 +1,2 @@\n-old\n+new\n+++x\n@@ -5,0 +7 @@\n+seven\ndiff --git two words two words\n--- two words\t\n+++ two words\t\n@@ -0,0 +1 @@\n+b1\n";
     let got: Vec<_> = added_lines(diff)
         .into_iter()
-        .map(|(p, l, t)| format!("{p}:{l}:{t}"))
+        .map(|(i, l, t)| format!("{i}:{l}:{t}"))
         .collect();
-    assert_eq!(
-        got,
-        ["a.txt:1:new", "a.txt:2:++x", "a.txt:7:seven", "b:1:b1"]
-    );
+    assert_eq!(got, ["0:1:new", "0:2:++x", "0:7:seven", "1:1:b1"]);
 }
 
 impl Env {
@@ -759,5 +761,225 @@ fn no_hook_runs_in_a_step() {
     e.git
         .run(&clone, ["update-ref", "refs/x", "refs/remotes/origin/main"])
         .unwrap();
+    assert!(ran.exists());
+}
+
+impl Env {
+    /// A step stopped at `until`, as a bridge killed there would be.
+    fn stopped_at(&self, until: Until) {
+        assert!(
+            self.trees
+                .work_step(&self.dir, &self.file, None, &rules(), until)
+                .is_err()
+        );
+    }
+    /// Run `script` once at the next step's `diff --cached --quiet`.
+    fn on_diff(&self, script: &str) {
+        std::fs::write(self.root.join("on-diff"), script).unwrap();
+    }
+    /// A shell line that moves the tree's branch to `to`, as another process would.
+    fn move_branch(&self, to: &str) -> String {
+        format!(
+            "env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE git -C '{}' update-ref refs/heads/{} {to}\n",
+            self.src().display(),
+            self.file.local().unwrap()
+        )
+    }
+}
+
+/// Review 15402 P1: killed after the branch moved and before the debt was written, then
+/// rewound: the commit is still owed, and the rewind is refused.
+#[test]
+fn a_commit_killed_before_its_record_stays_owed_after_a_rewind() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    e.stopped_at(Until::Ref);
+    let made = e.head();
+    assert_ne!(made, e.file.start);
+    assert_eq!(
+        e.record().pending,
+        None,
+        "killed before the debt was written"
+    );
+    e.git
+        .run(&e.src(), ["reset", "--quiet", "--hard", &e.file.start])
+        .unwrap();
+    e.write("b.txt", "two\n");
+    match e.checkpoint("Replacement").unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains(&made) && why.contains("owed"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.head(), e.file.start);
+    assert_eq!(
+        e.status(),
+        "?? a.txt\n?? b.txt\n",
+        "nothing staged or committed"
+    );
+    let rec = e.record();
+    assert_eq!(
+        (rec.pending.as_deref(), rec.committing),
+        (Some(made.as_str()), None)
+    );
+    assert_eq!(e.pushes(), 0);
+}
+
+/// Review 15402 P2: killed after the branch moved and before the index was replaced: the
+/// retry, with nothing new, finishes the index and pushes the commit once.
+#[test]
+fn a_commit_killed_before_its_index_is_finished_by_the_retry() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    e.git.run(&e.src(), ["add", "a.txt"]).unwrap();
+    e.write("a.txt", "one, then more\n");
+    e.stopped_at(Until::Ref);
+    let made = e.head();
+    assert_ne!(e.status(), "", "the index is still the old one");
+    let done = e.turn_end().unwrap();
+    assert_eq!(
+        (done.commit, done.head.as_str(), done.pushed),
+        (None, made.as_str(), true)
+    );
+    assert_eq!(e.status(), "", "the index is the commit's");
+    assert_eq!(e.origin().as_deref(), Some(made.as_str()));
+    assert_eq!(e.record().committing, None);
+    assert_eq!(e.pushes(), 1);
+}
+
+/// Killed after the journal and before the branch moved: never applied, so the retry
+/// commits the same changes and pushes once.
+#[test]
+fn a_commit_killed_before_the_branch_moved_is_made_again() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    e.stopped_at(Until::Journal);
+    assert_eq!(e.head(), e.file.start);
+    assert!(e.record().committing.is_some());
+    let done = e.turn_end().unwrap();
+    assert!(done.commit.is_some() && done.pushed);
+    assert_eq!(e.rev(&e.src(), "HEAD^"), e.file.start);
+    assert_eq!(e.status(), "");
+    assert_eq!(e.record().committing, None);
+    assert_eq!(e.pushes(), 1);
+}
+
+/// Review 15402 P1: a HEAD moved by another process mid-step neither replaces the debt nor
+/// is pushed: the step pushes the exact head it checked, or commits nothing.
+#[test]
+fn a_head_moved_mid_step_is_never_the_one_recorded_or_pushed() {
+    let e = env();
+    e.flag("push-off", true);
+    e.write("a.txt", "one\n");
+    let owed = match e.turn_end().unwrap_err() {
+        Refused::Push { local, .. } => local,
+        other => panic!("{other:?}"),
+    };
+    e.flag("push-off", false);
+    // Clean retry: the branch is reset to the parent after the step read HEAD.
+    e.on_diff(&e.move_branch(&e.file.start));
+    let done = e.turn_end().unwrap();
+    assert_eq!((done.commit, done.head.as_str()), (None, owed.as_str()));
+    assert_eq!(e.origin().as_deref(), Some(owed.as_str()));
+    assert_eq!(e.record().pending, None);
+    // With changes: the commit's compare-and-set refuses the moved branch.
+    e.git
+        .run(&e.src(), ["reset", "--quiet", "--hard", &owed])
+        .unwrap();
+    e.write("b.txt", "two\n");
+    e.on_diff(&e.move_branch(&e.file.start));
+    assert!(
+        e.trees
+            .work_checkpoint(&e.dir, &e.file, "B", &rules())
+            .is_err()
+    );
+    assert_eq!(e.head(), e.file.start, "only the other process moved it");
+    let rec = e.record();
+    assert_eq!(
+        (rec.committing, rec.pushed.as_deref()),
+        (None, Some(owed.as_str()))
+    );
+    assert_eq!(e.pushes(), 1);
+}
+
+/// Review 15402 P2: a staging-index lock left by a killed `git add` is recovered; one a
+/// running process holds is not taken.
+#[test]
+fn a_stale_staging_index_lock_is_recovered() {
+    let e = env();
+    let lock = e.git_dir().join("hgl-ai-work.index.lock");
+    let held = std::fs::File::create(&lock).unwrap();
+    e.write("a.txt", "one\n");
+    assert!(
+        e.trees
+            .work_checkpoint(&e.dir, &e.file, "A", &rules())
+            .is_err()
+    );
+    assert!(lock.exists(), "held open: left");
+    // Released, and old enough to count as stale where no process listing is available.
+    held.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
+        .unwrap();
+    drop(held);
+    let done = e.checkpoint("A").unwrap();
+    assert!(done.commit.is_some() && done.pushed);
+    assert!(!lock.exists());
+}
+
+/// Review 15402 P2: the marker size of a path with a space (its patch header ends in a tab).
+#[test]
+fn marker_sizes_follow_the_exact_path() {
+    let e = env();
+    let src = e.src();
+    e.write(".gitattributes", "two?words.txt conflict-marker-size=10\n");
+    e.write("two words.txt", "base\n");
+    e.checkpoint("Base").unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", "-b", "side"])
+        .unwrap();
+    e.write("two words.txt", "side\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "side"])
+        .unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    e.write("two words.txt", "ours\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "ours"])
+        .unwrap();
+    assert!(!e.git.output(&src, ["merge", "side"]).unwrap().ok);
+    let text = std::fs::read_to_string(src.join("two words.txt")).unwrap();
+    assert!(text.starts_with("<<<<<<<<<< "), "{text}");
+    e.git.run(&src, ["add", "two words.txt"]).unwrap();
+    let pushed = e.pushes();
+    match e.turn_end().unwrap_err() {
+        Refused::Conflict(n) => assert_eq!(n.items, ["two words.txt:1", "two words.txt:5"]),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.pushes(), pushed);
+}
+
+/// Review 15402 P2: no step invokes a configured file monitor.
+#[test]
+fn no_file_monitor_runs_in_a_step() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    let clone = e.root.join("work/clones/demo");
+    let ran = e.root.join("fsmonitor-ran");
+    let hook = e.root.join("fsmonitor-hook");
+    let body = format!("#!/bin/sh\necho ran >> \"{}\"\nexit 1\n", ran.display());
+    std::fs::write(&hook, body).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let hook_path = hook.display().to_string();
+    e.git
+        .run(&clone, ["config", "core.fsmonitor", &hook_path])
+        .unwrap();
+    e.write("a.txt", "one\n");
+    e.turn_end().unwrap();
+    e.write("b.txt", "two\n");
+    e.checkpoint("B").unwrap();
+    e.trees.work_status(&e.dir, &e.file).unwrap();
+    assert!(!ran.exists(), "the file monitor ran in a step");
+    // It does run for git without the step's settings.
+    let _ = e.git.output(&e.src(), ["diff", "--cached", "--quiet"]);
+    let _ = e.git.output(&e.src(), ["status", "--porcelain"]);
     assert!(ran.exists());
 }

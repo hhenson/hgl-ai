@@ -22,6 +22,8 @@ use crate::{Result, TaskFile, TreeError, Trees};
 
 /// The work record beside `task.json`.
 pub const WORK_FILE: &str = "work.json";
+/// The copy of the index a step stages and checks in, in the checkout's git directory.
+const STAGED_INDEX: &str = "hgl-ai-work.index";
 /// The lock every commit and push of the tree is made under.
 pub const WORK_LOCK: &str = "work.lock";
 /// The trailers a bridge commit carries. Lines of the agent's message that look like them
@@ -62,6 +64,10 @@ pub struct WorkRecord {
     /// replaced only by a commit holding it, cleared only once origin holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<String>,
+    /// A commit made and about to become the branch head: written before the branch moves,
+    /// so the next step finishes it, or finds it never applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committing: Option<Journal>,
     /// Why the last step left the tree as it was or kept its commit local; the next prompt
     /// opens with it. Bounded and escaped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -69,6 +75,13 @@ pub struct WorkRecord {
     /// When `held` was set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_at: Option<String>,
+}
+
+/// A commit and the head it was made on, journaled before the branch moves to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Journal {
+    pub commit: String,
+    pub parent: String,
 }
 
 /// Who a commit is for: the turn's seat and model.
@@ -214,8 +227,15 @@ pub struct Status {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Until {
     Push,
+    /// After the commit is the branch head and owed.
     #[cfg(test)]
     Commit,
+    /// After the journal is written, before the branch moves.
+    #[cfg(test)]
+    Journal,
+    /// After the branch moved, before the index and the debt are written.
+    #[cfg(test)]
+    Ref,
 }
 
 pub fn read_work(dir: &Path) -> Result<WorkRecord> {
@@ -337,15 +357,19 @@ pub fn wip_message(file: &TaskFile, seat: &str) -> String {
     format!("wip: {}#{} turn end ({seat})", file.repo, file.issue)
 }
 
-/// Added lines of a `-U0` diff: (path, line in the new file, text).
-fn added_lines(diff: &str) -> Vec<(String, u64, &str)> {
+/// Added lines of a `-U0` diff: (the file's section, counted from 0 in the order git lists
+/// them, line in the new file, text). Sections pair with `--name-only -z` names of the same
+/// diff, so a path is never read from a patch header (quoted, or with a trailing tab).
+fn added_lines(diff: &str) -> Vec<(usize, u64, &str)> {
     let mut out = Vec::new();
-    let mut path = String::new();
+    let mut section: Option<usize> = None;
     let (mut old_left, mut new_left, mut line) = (0u64, 0u64, 0u64);
     for l in diff.lines() {
         if old_left > 0 || new_left > 0 {
             if let Some(t) = l.strip_prefix('+') {
-                out.push((path.clone(), line, t));
+                if let Some(i) = section {
+                    out.push((i, line, t));
+                }
                 line += 1;
                 new_left = new_left.saturating_sub(1);
             } else if l.starts_with('-') {
@@ -357,8 +381,8 @@ fn added_lines(diff: &str) -> Vec<(String, u64, &str)> {
             }
             continue;
         }
-        if let Some(p) = l.strip_prefix("+++ ") {
-            path = p.to_string();
+        if l.starts_with("diff --git ") {
+            section = Some(section.map_or(0, |i| i + 1));
         } else if let Some(h) = l.strip_prefix("@@ ") {
             // `@@ -a[,b] +c[,d] @@`
             let mut parts = h.split(' ');
@@ -465,39 +489,37 @@ impl Trees {
         if let Some(why) = self.off_branch(&src, local)? {
             return Ok(Err(Refused::Blocked(why)));
         }
+        if rec.branch.as_deref() != Some(branch) {
+            // A tree moved to another branch (an adopted pull request): a new history.
+            rec.branch = Some(branch.to_string());
+            rec.pushed = None;
+            rec.pending = None;
+            rec.committing = None;
+        }
+        // A commit a stopped step journaled: finished, or found never applied.
+        if let Some(j) = rec.committing.clone() {
+            self.finish_journal(dir, &src, &git_dir, local, &j, rec)?;
+        }
         let merging = git_dir.join("MERGE_HEAD").is_file();
         if let Some(op) = operation(&git_dir).filter(|op| *op != "merge") {
             return Ok(Err(Refused::Blocked(format!("a {op} is in progress"))));
         }
         let mut unmerged = Named::default();
-        let out =
-            self.git
-                .run_bytes_env(&src, ["diff", "--name-only", "--diff-filter=U", "-z"], &[])?;
+        let out = self.git.run_bytes_env(
+            &src,
+            args(&["diff", "--name-only", "--diff-filter=U", "-z"]),
+            &[],
+        )?;
         for p in crate::nul_paths(&out).filter(|p| !p.is_empty()) {
             unmerged.push(&String::from_utf8_lossy(p));
         }
         if !unmerged.is_empty() {
             return Ok(Err(Refused::Conflict(unmerged)));
         }
-        let head = self.rev(&src, "HEAD")?;
-        if rec.branch.as_deref() != Some(branch) {
-            // A tree moved to another branch (an adopted pull request): a new history.
-            rec.branch = Some(branch.to_string());
-            rec.pushed = None;
-            rec.pending = None;
-        }
-        // Before anything is staged: HEAD still holds what was pushed and what is owed.
-        for (what, at) in [
-            ("owed to origin", rec.pending.clone()),
-            ("on origin", rec.pushed.clone()),
-        ] {
-            if let Some(at) = at
-                && !self.holds(&src, &head, &at)?
-            {
-                return Ok(Err(Refused::Blocked(format!(
-                    "history rewritten: HEAD {head} lacks {at}, the commit {what}; bring it back (git merge {at})"
-                ))));
-            }
+        // The head every later check and the commit are made on; HEAD is not read again.
+        let before = self.rev(&src, "HEAD")?;
+        if let Some(why) = self.lacks_recorded(&src, &before, rec)? {
+            return Ok(Err(Refused::Blocked(why)));
         }
         let msg = match message(
             text.map_or_else(|| wip_message(file, &stamp.seat), str::to_string)
@@ -508,26 +530,76 @@ impl Trees {
             Ok(m) => m,
             Err(r) => return Ok(Err(r)),
         };
-        let before = head;
-        let commit = match self.commit_all(&src, &git_dir, merging, &msg, rules)? {
-            Ok(c) => c,
-            Err(r) => return Ok(Err(r)),
-        };
-        let head = self.rev(&src, "HEAD")?;
-        if let Some(c) = &commit {
-            // Check-then-act: the commit sits on the head read before it.
-            let parent = self.rev(&src, format!("{c}^1"))?;
-            if parent != before {
-                return Err(TreeError::Invalid(format!(
-                    "HEAD moved during the commit: {before} then {parent}"
-                )));
+        let staged = git_dir.join(STAGED_INDEX);
+        let prepared = self.prepare_commit(&src, &git_dir, &before, merging, &msg, rules);
+        let commit = match prepared {
+            Ok(Ok(Some(c))) => Some(c),
+            Ok(Ok(None)) => None,
+            Ok(Err(r)) => {
+                let _ = std::fs::remove_file(&staged);
+                return Ok(Err(r));
             }
+            Err(e) => {
+                let _ = std::fs::remove_file(&staged);
+                return Err(e);
+            }
+        };
+        let head = match &commit {
+            None => {
+                let _ = std::fs::remove_file(&staged);
+                before
+            }
+            Some(c) => {
+                // Journaled before the branch moves (PC-10): a step stopped from here on
+                // finds it.
+                rec.committing = Some(Journal {
+                    commit: c.clone(),
+                    parent: before.clone(),
+                });
+                write_work(dir, rec)?;
+                #[cfg(test)]
+                if until == Until::Journal {
+                    return Err(TreeError::Invalid("stopped after the journal".into()));
+                }
+                // Compare-and-set on the head read above: a HEAD moved meanwhile refuses it.
+                let moved = self.git.output(
+                    &src,
+                    args(&[
+                        "update-ref",
+                        "--create-reflog",
+                        "-m",
+                        "hgl-ai work: commit",
+                        &format!("refs/heads/{local}"),
+                        c,
+                        &before,
+                    ]),
+                )?;
+                if !moved.ok {
+                    let _ = std::fs::remove_file(&staged);
+                    rec.committing = None;
+                    write_work(dir, rec)?;
+                    return Err(TreeError::Invalid(format!(
+                        "HEAD moved from {before} during the commit; nothing committed"
+                    )));
+                }
+                #[cfg(test)]
+                if until == Until::Ref {
+                    return Err(TreeError::Invalid("stopped after the branch moved".into()));
+                }
+                self.after_commit(&src, &git_dir, Some(&staged))?;
+                rec.committing = None;
+                c.clone()
+            }
+        };
+        // The exact commit selected must hold what was pushed and what is owed.
+        if let Some(why) = self.lacks_recorded(&src, &head, rec)? {
+            return Ok(Err(Refused::Blocked(why)));
         }
-        // Owed before any remote I/O (PC-10). HEAD holds the debt it replaces (checked above).
+        // Owed before any remote I/O (PC-10).
         if rec.pushed.as_deref() != Some(head.as_str()) {
             rec.pending = Some(head.clone());
-            write_work(dir, rec)?;
         }
+        write_work(dir, rec)?;
         if until != Until::Push {
             return Ok(Ok(Done {
                 commit,
@@ -542,6 +614,80 @@ impl Trees {
                 pushed,
             })),
             Err(r) => Ok(Err(r)),
+        }
+    }
+
+    /// Why `head` cannot carry the record: it lacks the commit on origin or the one owed.
+    fn lacks_recorded(&self, src: &Path, head: &str, rec: &WorkRecord) -> Result<Option<String>> {
+        for (what, at) in [("owed to origin", &rec.pending), ("on origin", &rec.pushed)] {
+            if let Some(at) = at
+                && !self.holds(src, head, at)?
+            {
+                return Ok(Some(format!(
+                    "history rewritten: HEAD {head} lacks {at}, the commit {what}; bring it back (git merge {at})"
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Finish a journaled commit. On the branch: the index and merge state are finished, and
+    /// it is owed. Never applied (HEAD at its parent, and the branch's reflog never held it):
+    /// dropped, the changes are still in the tree. Otherwise it is owed, and a HEAD that
+    /// lacks it is then refused as rewritten history.
+    fn finish_journal(
+        &self,
+        dir: &Path,
+        src: &Path,
+        git_dir: &Path,
+        local: &str,
+        j: &Journal,
+        rec: &mut WorkRecord,
+    ) -> Result<()> {
+        let head = self.rev(src, "HEAD")?;
+        let applied = if head == j.commit {
+            self.after_commit(src, git_dir, None)?;
+            true
+        } else if head == j.parent {
+            let log = self.git.output(
+                src,
+                args(&[
+                    "log",
+                    "-g",
+                    "--format=%H",
+                    &format!("refs/heads/{local}"),
+                    "--",
+                ]),
+            )?;
+            log.stdout.lines().any(|l| l.trim() == j.commit)
+        } else {
+            true
+        };
+        if applied
+            && rec
+                .pending
+                .as_ref()
+                .is_none_or(|p| self.holds(src, &j.commit, p).unwrap_or(false))
+        {
+            rec.pending = Some(j.commit.clone());
+        }
+        rec.committing = None;
+        write_work(dir, rec)
+    }
+
+    /// After the branch moved to a commit: the merge state goes, and the index becomes the
+    /// commit's (`staged`, the copy it was made from, or else HEAD's tree).
+    fn after_commit(&self, src: &Path, git_dir: &Path, staged: Option<&Path>) -> Result<()> {
+        if git_dir.join("MERGE_HEAD").is_file() {
+            self.git.run(src, args(&["merge", "--quit"]))?;
+        }
+        let index = git_dir.join("index");
+        match staged {
+            Some(s) => std::fs::rename(s, &index).map_err(|e| TreeError::io(&index, e)),
+            None => {
+                crate::clear_stale_index_lock(src);
+                self.git.run(src, args(&["read-tree", "HEAD"])).map(|_| ())
+            }
         }
     }
 
@@ -563,65 +709,69 @@ impl Trees {
         })
     }
 
-    /// Stage every change in a copy of the index, check it, commit from that copy, then
-    /// make it the index. `Ok(None)`: nothing to commit. The tree's own index is never
-    /// changed by a refusal or by a step stopped before its commit.
-    fn commit_all(
+    /// Stage every change in a copy of the index ([`STAGED_INDEX`]), check it, and make the
+    /// commit object on `before` without moving any ref. `Ok(None)`: nothing to commit. The
+    /// tree's own index is not touched; the copy is left for [`Trees::after_commit`].
+    fn prepare_commit(
         &self,
         src: &Path,
         git_dir: &Path,
+        before: &str,
         merging: bool,
         msg: &str,
         rules: &Rules,
     ) -> Result<std::result::Result<Option<String>, Refused>> {
         let index = git_dir.join("index");
-        let staged = git_dir.join("hgl-ai-work.index");
-        // A copy left by a stopped step is ours alone: replaced.
+        let staged = git_dir.join(STAGED_INDEX);
+        // The copy and its lock are only used under the work lock, which this step holds:
+        // a lock no running process has open was left by a killed step.
+        let lock = git_dir.join(format!("{STAGED_INDEX}.lock"));
+        if lock.exists() && !crate::clear_stale_lock(&lock) {
+            return Err(TreeError::Invalid(
+                "the staging index is locked by a running git".into(),
+            ));
+        }
         let _ = std::fs::remove_file(&staged);
         if index.is_file() {
             std::fs::copy(&index, &staged).map_err(|e| TreeError::io(&staged, e))?;
         }
         let env = [("GIT_INDEX_FILE", staged.as_os_str())];
-        let out = (|| -> Result<std::result::Result<Option<String>, Refused>> {
-            self.git.run_env(src, args(&["add", "--all"]), &env)?;
-            let changed = !self
-                .git
-                .output_env(src, ["diff", "--cached", "--quiet", "HEAD", "--"], &env)?
-                .ok;
-            if !changed && !merging {
-                return Ok(Ok(None));
+        self.git.run_env(src, args(&["add", "--all"]), &env)?;
+        let changed = !self
+            .git
+            .output_env(
+                src,
+                args(&["diff", "--cached", "--quiet", before, "--"]),
+                &env,
+            )?
+            .ok;
+        if !changed && !merging {
+            return Ok(Ok(None));
+        }
+        if let Err(r) = self.check_staged(src, before, merging, rules, &env)? {
+            return Ok(Err(r));
+        }
+        let tree = self.git.run_env(src, args(&["write-tree"]), &env)?;
+        let mut a = args(&["commit-tree", tree.trim(), "-p", before]);
+        if merging {
+            let merge_head = std::fs::read_to_string(git_dir.join("MERGE_HEAD"))
+                .map_err(|e| TreeError::io(&git_dir.join("MERGE_HEAD"), e))?;
+            for p in merge_head.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                hgl_ai_proto::check_head(p)
+                    .map_err(|_| TreeError::Invalid("MERGE_HEAD holds an invalid commit".into()))?;
+                a.extend(["-p".to_string(), p.to_string()]);
             }
-            if let Err(r) = self.check_staged(src, merging, rules, &env)? {
-                return Ok(Err(r));
-            }
-            let msg_file = git_dir.join("HGL_AI_WORK_MSG");
-            let _ = std::fs::remove_file(&msg_file);
-            write_new(&msg_file, msg.as_bytes())?;
-            let mut a = args(&[
-                "commit",
-                "--quiet",
-                "--no-verify",
-                "--cleanup=verbatim",
-                "-F",
-            ]);
-            a.push(msg_file.display().to_string());
-            let made = self.git.output_env(src, &a, &env);
-            let _ = std::fs::remove_file(&msg_file);
-            let made = made?;
-            if !made.ok {
-                return Err(TreeError::Git {
-                    args: "commit".into(),
-                    code: made.code,
-                    stderr: single_line(made.stderr.trim(), 512),
-                });
-            }
-            // The index now matches the commit; a step stopped before this leaves the old
-            // one, which the next step's `add --all` brings up to the worktree again.
-            std::fs::rename(&staged, &index).map_err(|e| TreeError::io(&index, e))?;
-            Ok(Ok(Some(self.rev(src, "HEAD")?)))
-        })();
-        let _ = std::fs::remove_file(&staged);
-        out
+        }
+        let msg_file = git_dir.join("HGL_AI_WORK_MSG");
+        let _ = std::fs::remove_file(&msg_file);
+        write_new(&msg_file, msg.as_bytes())?;
+        a.extend(["-F".to_string(), msg_file.display().to_string()]);
+        let made = self.git.run(src, &a);
+        let _ = std::fs::remove_file(&msg_file);
+        let commit = made?.trim().to_string();
+        hgl_ai_proto::check_head(&commit)
+            .map_err(|_| TreeError::Invalid("commit-tree printed no commit".into()))?;
+        Ok(Ok(Some(commit)))
     }
 
     /// Whether `head` holds `commit` (is it or descends from it).
@@ -632,17 +782,21 @@ impl Trees {
                 .check(src, ["merge-base", "--is-ancestor", commit, head])?)
     }
 
-    /// Each path's `conflict-marker-size` attribute (default 7).
+    /// Each path's `conflict-marker-size` attribute (default 7), by exact path bytes.
     fn marker_sizes(
         &self,
         src: &Path,
-        paths: &[String],
+        paths: &[&[u8]],
         env: &[(&str, &OsStr)],
-    ) -> Result<std::collections::HashMap<String, usize>> {
+    ) -> Result<std::collections::HashMap<Vec<u8>, usize>> {
         let mut sizes = std::collections::HashMap::new();
         for chunk in paths.chunks(200) {
-            let mut a = args(&["check-attr", "-z", "--cached", "conflict-marker-size", "--"]);
-            a.extend(chunk.iter().cloned());
+            let mut a: Vec<std::ffi::OsString> =
+                args(&["check-attr", "-z", "--cached", "conflict-marker-size", "--"])
+                    .into_iter()
+                    .map(Into::into)
+                    .collect();
+            a.extend(chunk.iter().map(|p| os_path(p).as_os_str().to_owned()));
             let out = self.git.run_bytes_env(src, &a, env)?;
             let fields: Vec<&[u8]> = out.split(|&b| b == 0).collect();
             for f in fields.chunks(3) {
@@ -652,51 +806,46 @@ impl Trees {
                         .and_then(|v| v.parse::<usize>().ok())
                         .filter(|n| *n > 0)
                         .unwrap_or(7);
-                    sizes.insert(String::from_utf8_lossy(path).into_owned(), n);
+                    sizes.insert(path.to_vec(), n);
                 }
             }
         }
         Ok(sizes)
     }
 
-    /// The staged change against HEAD: hygiene files and lines, sizes, conflict markers.
+    /// The staged change against `base`: hygiene files and lines, sizes, conflict markers.
     fn check_staged(
         &self,
         src: &Path,
+        base: &str,
         merging: bool,
         rules: &Rules,
         env: &[(&str, &OsStr)],
     ) -> Result<std::result::Result<(), Refused>> {
-        let names = self.git.run_bytes_env(
-            src,
-            args(&[
-                "diff",
-                "--cached",
-                "--name-only",
-                "--no-renames",
-                "-z",
-                "--diff-filter=AMT",
-                "HEAD",
-                "--",
-            ]),
-            env,
-        )?;
+        let listed = |filter: &[&str]| -> Result<Vec<Vec<u8>>> {
+            let mut a = args(&["diff", "--cached", "--name-only", "--no-renames", "-z"]);
+            a.extend(filter.iter().map(|f| f.to_string()));
+            a.extend([base.to_string(), "--".to_string()]);
+            let out = self.git.run_bytes_env(src, &a, env)?;
+            Ok(crate::nul_paths(&out)
+                .filter(|p| !p.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect())
+        };
         let (mut hygiene, mut size) = (Named::default(), Named::default());
-        for p in crate::nul_paths(&names).filter(|p| !p.is_empty()) {
-            let name = String::from_utf8_lossy(p);
+        for p in listed(&["--diff-filter=AMT"])? {
+            let name = String::from_utf8_lossy(&p);
             if rules.files.iter().any(|r| r.is_match(&name)) {
                 hygiene.push(&name);
             }
-            #[cfg(unix)]
-            let at = src.join(<OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(p));
-            #[cfg(not(unix))]
-            let at = src.join(name.as_ref());
-            if let Ok(m) = std::fs::symlink_metadata(&at)
+            if let Ok(m) = std::fs::symlink_metadata(src.join(os_path(&p)))
                 && m.len() > rules.max_file_bytes
             {
                 size.push(&format!("{name} ({} bytes)", m.len()));
             }
         }
+        // Every file of the patch, in its order: section `i` of the patch is `names[i]`.
+        let names = listed(&[])?;
         let diff = self.git.run_env(
             src,
             args(&[
@@ -707,7 +856,7 @@ impl Trees {
                 "--no-color",
                 "--no-ext-diff",
                 "--no-prefix",
-                "HEAD",
+                base,
                 "--",
             ]),
             env,
@@ -715,19 +864,29 @@ impl Trees {
         let added = added_lines(&diff);
         // In a merge, conflict markers of each path's own size (`conflict-marker-size`).
         let sizes = if merging {
-            let mut paths: Vec<String> = added.iter().map(|(p, _, _)| p.clone()).collect();
-            paths.dedup();
+            let mut sections: Vec<usize> = added.iter().map(|(i, _, _)| *i).collect();
+            sections.dedup();
+            let paths: Vec<&[u8]> = sections
+                .iter()
+                .filter_map(|i| names.get(*i).map(Vec::as_slice))
+                .collect();
             self.marker_sizes(src, &paths, env)?
         } else {
             Default::default()
         };
         let mut markers = Named::default();
-        for (path, line, text) in &added {
+        for (i, line, text) in &added {
+            let Some(path) = names.get(*i) else {
+                return Err(TreeError::Invalid(
+                    "the staged patch and its file list differ".into(),
+                ));
+            };
+            let label = || format!("{}:{line}", String::from_utf8_lossy(path));
             if rules.lines.iter().any(|r| r.is_match(text)) {
-                hygiene.push(&format!("{path}:{line}"));
+                hygiene.push(&label());
             }
             if merging && is_marker(text, sizes.get(path).copied().unwrap_or(7)) {
-                markers.push(&format!("{path}:{line}"));
+                markers.push(&label());
             }
         }
         Ok(if !markers.is_empty() {
@@ -887,6 +1046,18 @@ impl Trees {
             changed,
             record: read_work(dir)?,
         })
+    }
+}
+
+/// A path git printed, as the path it names.
+fn os_path(p: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        PathBuf::from(<OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(p))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(p).into_owned())
     }
 }
 

@@ -1806,20 +1806,26 @@ pub fn clear_stale_index_lock(src: &Path) -> bool {
     let Some(lock) = git_dir(src).map(|g| g.join("index.lock")) else {
         return false;
     };
+    clear_stale_lock(&lock)
+}
+
+/// Remove a git lock file no running process holds open (a killed git left it).
+pub(crate) fn clear_stale_lock(lock: &Path) -> bool {
+    let lock = lock.to_path_buf();
     let Ok(meta) = std::fs::metadata(&lock) else {
         return false;
     };
     if held_open(&lock, &meta) {
-        tracing::info!(lock = %lock.display(), "index.lock is held by a running process; left");
+        tracing::info!(lock = %lock.display(), "a git lock is held by a running process; left");
         return false;
     }
     match std::fs::remove_file(&lock) {
         Ok(()) => {
-            tracing::warn!(lock = %lock.display(), "removed a stale index.lock");
+            tracing::warn!(lock = %lock.display(), "removed a stale git lock");
             true
         }
         Err(e) => {
-            tracing::warn!(lock = %lock.display(), "removing a stale index.lock: {e}");
+            tracing::warn!(lock = %lock.display(), "removing a stale git lock: {e}");
             false
         }
     }

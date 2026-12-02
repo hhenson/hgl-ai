@@ -478,8 +478,16 @@ standing Ready while it is retained.
   5. Before anything is staged, HEAD must hold the commit `work.json` records as on
      origin (`pushed`) and the one owed to it (`pending`); else the step is blocked as
      rewritten history, naming the commit. Changes are staged and checked in a copy of the
-     index; the commit is made from the copy, which then replaces the index. A refusal, or
-     a step stopped before its commit, leaves the tree's index as it was. Refused, with
+     index (a lock on it no running process holds is removed) and made into a commit
+     object on that head. The commit is journaled in `work.json` (`committing`), then the
+     branch moves to it by compare-and-set on the head read (`update-ref --create-reflog`;
+     a branch moved meanwhile refuses it), then the copy replaces the index. A refusal, or
+     a step stopped before the branch moved, leaves the tree's index as it was. The next
+     step finishes a journaled commit first: on the branch, the merge state and the index
+     are finished and it is owed; at its parent with the branch's reflog never holding it,
+     it was never applied and is dropped; otherwise it is owed, and a HEAD lacking it is
+     refused. The commit made, or with none the head read, is the exact commit recorded and
+     pushed; HEAD is not read again. Refused, with
      the files or lines named (bounded, escaped): an empty message; unmerged paths;
      conflict markers, of each path's `conflict-marker-size`, in a merge's resolution; a
      file or added line `[github] hygiene_files`/`hygiene_lines` matches; a file over
