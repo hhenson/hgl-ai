@@ -246,19 +246,46 @@ pub async fn periodic_status(
 /// alone, so another field it cannot decode does not hide the heading; `None` when not even
 /// the body can be read.
 fn periodic_match(payload: &[u8], interval: &str) -> Option<bool> {
-    /// Exactly one string `body`: a duplicate field is an error (a generic JSON value keeps
-    /// only the last one, which can hide the heading), other fields are ignored.
-    #[derive(serde::Deserialize)]
-    struct Body {
-        body: String,
+    let b: PeriodicBody = serde_json::from_slice(payload).ok()?;
+    Some(hgl_ai_proto::runbook::is_periodic_for(&b.0, interval))
+}
+
+/// A stored report's `body`, read the way an ordinary status read accepts the record:
+/// an object only (a sequence or scalar is refused; serde would otherwise read a sequence
+/// positionally), exactly one string `body` (a duplicate is refused), and every other
+/// field skipped unparsed, so metadata a `Value` would reject (`1e400`, deep nesting)
+/// does not make a readable report unreadable.
+struct PeriodicBody(String);
+
+impl<'de> serde::Deserialize<'de> for PeriodicBody {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = PeriodicBody;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a status report object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<PeriodicBody, A::Error> {
+                let mut body: Option<String> = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "body" {
+                        if body.is_some() {
+                            return Err(serde::de::Error::duplicate_field("body"));
+                        }
+                        body = Some(map.next_value()?);
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                body.map(PeriodicBody)
+                    .ok_or_else(|| serde::de::Error::missing_field("body"))
+            }
+        }
+        d.deserialize_map(V)
     }
-    // An object only: serde would also read a sequence (`["…"]`) positionally as `Body`.
-    let v: serde_json::Value = serde_json::from_slice(payload).ok()?;
-    if !v.is_object() {
-        return None;
-    }
-    let b: Body = serde_json::from_slice(payload).ok()?;
-    Some(hgl_ai_proto::runbook::is_periodic_for(&b.body, interval))
 }
 
 /// The lookup's answer: a readable match; a confirmed absence only when every report in
@@ -317,6 +344,23 @@ mod periodic_tests {
         assert_eq!(periodic_match(rev.as_bytes(), I), None);
         assert_eq!(periodic_match(br#"{"body":7}"#, I), None);
         // r6: a top-level array was read positionally as a body; only an object is a report.
+        // r6: metadata an ordinary status read skips (an out-of-range number, 130 nested
+        // arrays) leaves the report readable: a match, or a non-match that is no error.
+        let deep = format!("{}{}", "[".repeat(130), "]".repeat(130));
+        for extra in ["1e400".to_string(), deep] {
+            let matching = format!(r#"{{"v":1,"x":{extra},"body":"Periodic status for {I}"}}"#);
+            assert_eq!(
+                periodic_match(matching.as_bytes(), I),
+                Some(true),
+                "{extra:.20}"
+            );
+            let ordinary = format!(r#"{{"body":"landed","x":{extra}}}"#);
+            assert_eq!(
+                periodic_match(ordinary.as_bytes(), I),
+                Some(false),
+                "{extra:.20}"
+            );
+        }
         assert_eq!(periodic_match(br#"["landed"]"#, I), None);
         let heading_array = format!(r#"["Periodic status for {I}"]"#);
         assert_eq!(periodic_match(heading_array.as_bytes(), I), None);
