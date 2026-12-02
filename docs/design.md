@@ -887,6 +887,14 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     host's shared user gets none of this. A request from a `timer-seat` user is taken
     only when its registry entry's host holds that seat's lease; otherwise it is
     refused, with the reason.
+  - **A seat no bridge serves** (*proposed*, with hgl-ai#755 and its open thread
+    `q-28dea0f6`). For a request signed by a `timer-seat` user for an interactive
+    seat without a serving bridge, the generator reads the seat's role from the
+    admin-set `seat_role` on the signer's hub registry entry and verifies that the
+    signer's host holds the seat's live lease. So a cold session, with no
+    `HGL_HOSTS` heartbeat yet, can register a timer; and the registry is the stronger
+    source, since a seat's user can write `HGL_HOSTS`. The bridge-served rule above
+    is unchanged.
   - **Signer to host.** Neither a host record nor a lease records a key, so the
     registry does: an entry gains `host`, the label of the host that uses it (the
     user's name by default, as `server user add build-1` already has it), and a
