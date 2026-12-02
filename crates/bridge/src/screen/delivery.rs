@@ -1,5 +1,5 @@
 //! First-stage rules run on the controller's original delivery.
-use hgl_ai_config::controller::Source;
+use hgl_ai_config::screen::Source;
 use hgl_ai_proto::{
     Kind, Note, Seat,
     routing::RoutingEvent,

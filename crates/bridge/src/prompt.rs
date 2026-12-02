@@ -14,6 +14,8 @@ use crate::bus::BusApi;
 pub const MAX_PROMPT: usize = hgl_ai_bus::MAX_NOTE_BYTES + (64 << 10);
 
 pub struct Context<'a> {
+    /// Informational deliveries carried by a console tick, excluded from its triggers.
+    pub deferred: &'a [Item<'a>],
     pub host: &'a str,
     pub seat: &'a Seat,
     /// The controller's seat (`[github] controller`), named so replies reach it.
@@ -108,10 +110,7 @@ fn author_checklist(value: &str, revision: u64, repo: Option<(&str, &str)>) -> R
 pub type Item<'a> = (u64, u64, &'a Note);
 
 pub fn build(c: &Context, notes: &[Item]) -> String {
-    build_with_tick_batch(c, notes, &[])
-}
-
-pub fn build_with_tick_batch(c: &Context, notes: &[Item], deferred: &[Item]) -> String {
+    let deferred = c.deferred;
     let mut s = String::new();
     let _ = writeln!(
         s,
@@ -363,6 +362,7 @@ mod tests {
 
     fn ctx<'a>(t: Option<&'a TaskFile>, s: &'a Seat) -> Context<'a> {
         Context {
+            deferred: &[],
             host: "build-1",
             seat: s,
             controller: None,

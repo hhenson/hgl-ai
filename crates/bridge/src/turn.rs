@@ -1018,6 +1018,7 @@ impl<B: BusApi> Bridge<B> {
             .as_ref()
             .and_then(|f| f.sessions.get(&session_key))
             .cloned();
+        let tick_items: Vec<_> = job.tick_notes.iter().map(|(s, d, n)| (*s, *d, n)).collect();
         let items: Vec<prompt::Item> = job.notes.iter().map(|(s, d, n)| (*s, *d, n)).collect();
         let controller = self.cfg.controller().ok();
         let author_checklist = if seat.cfg.role == Role::Implementor {
@@ -1031,9 +1032,9 @@ impl<B: BusApi> Bridge<B> {
         } else {
             None
         };
-        let tick_items: Vec<_> = job.tick_notes.iter().map(|(s, d, n)| (*s, *d, n)).collect();
-        let text = prompt::build_with_tick_batch(
+        let text = prompt::build(
             &prompt::Context {
+                deferred: &tick_items,
                 host: &self.cfg.host,
                 seat: &name,
                 controller: controller.as_ref(),
@@ -1049,7 +1050,6 @@ impl<B: BusApi> Bridge<B> {
                 author_checklist: author_checklist.as_deref(),
             },
             &items,
-            &tick_items,
         );
         let program = self
             .opts
