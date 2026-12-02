@@ -704,14 +704,19 @@ async fn advanced_conflicting_main_routes_the_front_without_helper_approval() {
         &open,
         &comments,
     );
-    for (tick, expected) in ["sent merge-only sendback", "waiting for author"]
+    for (tick, expected) in ["sent merge-only sendback", "waiting for w1 for "]
         .into_iter()
         .enumerate()
     {
         let pass = train::step(&gh, &s, &b, "alpha", &s.clone_url, false, None)
             .await
             .unwrap();
-        assert_eq!(pass.lines, [format!("#7: {expected}")], "tick {tick}");
+        assert_eq!(pass.lines.len(), 1, "tick {tick}");
+        assert!(
+            pass.lines[0].starts_with(&format!("#7: {expected}")),
+            "tick {tick}: {:?}",
+            pass.lines
+        );
         assert!(pass.front.is_none());
         assert_eq!(posts(&gh, "reviews"), 0);
         assert_eq!(posts(&gh, "issues/7/comments"), 1, "tick {tick}");

@@ -352,6 +352,7 @@ pub async fn recommend(
 
 /// A conflict is follow-up work for an already claimed task. Use the same pool
 /// and availability rules as the queue picker without requiring claimable labels.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn merge_worker(
     gh: &impl Gh,
     bus: &hgl_ai_bus::Bus,
@@ -359,6 +360,9 @@ pub(crate) async fn merge_worker(
     trees: &[TreeRecord],
     task: &TaskKey,
     author: &Seat,
+    pr: &crate::gate::Pr,
+    original_head: &str,
+    main: &str,
 ) -> Result<Option<Seat>> {
     let pool = &settings.implementor_pool;
     if pool.seats.is_empty() {
@@ -382,7 +386,50 @@ pub(crate) async fn merge_worker(
         return Ok(None);
     }
     let mut availability = inspect(pool, &hosts, trees);
-    availability.retain(|candidate| candidate.seat != author);
+    availability.retain(|candidate| candidate.seat != author && candidate.record.is_ok());
+    if availability.is_empty() {
+        return Ok(None);
+    }
+    if settings.gate_rules(&task.repo).receipt {
+        let authors = crate::gate::carry_authors(
+            gh,
+            settings,
+            bus,
+            &task.repo,
+            pr.number,
+            &pr.branch,
+            Some(pr.clone()),
+            main,
+        )
+        .await?;
+        if !authors.signed {
+            return Ok(None);
+        }
+        let receipts =
+            crate::gate::receipts_on_main(gh, settings, bus, &task.repo, pr.number).await?;
+        let reviewers: BTreeSet<_> = receipts
+            .iter()
+            .filter(|r| {
+                r.receipt.head == original_head
+                    && crate::gate::independent_clean(r, &authors.families)
+                    && state::reviewer_family_matches(&hosts, &r.receipt) == Some(true)
+                    && super::independent(
+                        &hosts,
+                        trees,
+                        &task.repo,
+                        task.issue,
+                        &r.receipt.reviewer,
+                        &authors.families,
+                    )
+            })
+            .map(|r| r.receipt.family)
+            .collect();
+        availability.retain(|candidate| {
+            candidate
+                .record
+                .is_ok_and(|record| reviewers.iter().any(|family| *family != record.family))
+        });
+    }
     let waiting = waiting_on_review(gh, settings, pool, &availability).await?;
     let labels = match state::current_implementor(trees, &task.repo, task.issue)
         .and_then(|tree| tree.class)

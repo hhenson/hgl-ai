@@ -567,6 +567,71 @@ async fn conflicting_train_pair() {
 
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
+async fn merge_worker_preserves_the_live_independent_receipt() {
+    use hgl_ai_proto::{HostRecord, TaskKey};
+    use serde_json::json;
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let main = "b".repeat(40);
+    let mut s = settings();
+    let repo = "demo";
+    s.repos = vec![repo.into()];
+    s.gates.entry(repo.into()).or_default().review_receipt = true;
+    let seat = |name| Seat::new(name).unwrap();
+    s.implementor_pool.seats = vec![seat("w2")];
+    super::landing::clean_gate_receipt(&b, &s, repo, HEAD, &main).await;
+    let trees = b.trees().await.unwrap();
+    let task = TaskKey {
+        repo: repo.into(),
+        issue: 980,
+    };
+    let pr = crate::gate::Pr::from_rest(&crate::testutil::json("pr-open.json")).unwrap();
+    let mut host: HostRecord = serde_json::from_value(json!({
+        "host": "test", "memcap_gb": 1, "work_root_free_gb": 1, "updated_at": "now",
+        "seats": [
+            {"seat":"w1", "role":"implementor", "runtime":"codex", "family":"gpt", "model":"gpt",
+             "turn":{"started_at":"now", "task":{"repo":"demo", "issue":981}}},
+            {"seat":"w2", "role":"implementor", "runtime":"claude", "family":"claude", "model":"sonnet"},
+            {"seat":"w3", "role":"implementor", "runtime":"codex", "family":"gpt", "model":"gpt"},
+            {"seat":"r1", "role":"reviewer", "runtime":"claude", "family":"claude", "model":"opus"}
+        ]
+    })).unwrap();
+    let gh = FakeGh::default();
+    let pick = async |settings: &crate::Settings| {
+        crate::routing::worker::merge_worker(
+            &gh,
+            &b,
+            settings,
+            &trees,
+            &task,
+            &seat("w1"),
+            &pr,
+            HEAD,
+            &main,
+        )
+        .await
+        .unwrap()
+    };
+    b.host_put(&host).await.unwrap();
+    assert_eq!(
+        pick(&s).await,
+        None,
+        "w2 would disqualify the only clean receipt"
+    );
+    s.implementor_pool.seats.push(seat("w3"));
+    assert_eq!(pick(&s).await, Some(seat("w3")));
+    host.seats.pop();
+    b.host_put(&host).await.unwrap();
+    assert_eq!(
+        pick(&s).await,
+        None,
+        "the merge-only reviewer must still be live"
+    );
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
 async fn busy_author_front_handoff_yields_and_returns_to_its_position() {
     use serde_json::json;
 
@@ -577,6 +642,7 @@ async fn busy_author_front_handoff_yields_and_returns_to_its_position() {
     let branch = "codex/980-format-patterns";
     let old = commit_on(&r.seed, branch, &r.m1, "g.txt", "branch's g\n");
     let tail = commit_on(&r.seed, "tail", &main, "tail.txt", "tail\n");
+    let dependent = commit_on(&r.seed, "dependent", &main, "dependent.txt", "dependent\n");
     register_pr_author(&r.b, "demo").await;
     let w1 = Seat::new("w1").unwrap();
     let w2 = Seat::new("w2").unwrap();
@@ -608,9 +674,9 @@ async fn busy_author_front_handoff_yields_and_returns_to_its_position() {
             "head":{"sha":head,"ref":branch},"base":{"ref":"main"},"draft":false})
         .to_string()
     };
-    let github = |head: &str, at: &str| {
+    let github = |head: &str, observed: &str, at: &str| {
         let batch = json!({"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{
-            "nodes":[node(7,head,at),node(8,&tail,start)]}}}})
+            "nodes":[node(7,observed,at),node(8,&tail,start)]}}}})
         .to_string();
         auto_land_fixture(
             FakeGh::default()
@@ -664,7 +730,7 @@ async fn busy_author_front_handoff_yields_and_returns_to_its_position() {
     lock.release().await;
 
     let comments = fixture("comments-clean.json").replace(HEAD, &old);
-    let interrupted = github(&old, start)
+    let interrupted = github(&old, &old, start)
         .on("issues/7/comments?", &comments)
         .fail("-X POST", "interrupted");
     let failure = pass(&interrupted).await.unwrap_err();
@@ -682,7 +748,7 @@ async fn busy_author_front_handoff_yields_and_returns_to_its_position() {
     assert!(pending.notes[1].task().is_none());
     assert!(pending.notes[1].body.contains("Stand down"));
     let posted = json!([{"user":{"login":"octo"},"body":pending.notes[0].body}]);
-    let restarted = github(&old, start).on("issues/7/comments?", &posted.to_string());
+    let restarted = github(&old, &old, start).on("issues/7/comments?", &posted.to_string());
     pass(&restarted).await.unwrap();
     let notes =
         r.b.read_notes(&[w1, w2], 1, 10, Duration::ZERO)
@@ -705,6 +771,15 @@ async fn busy_author_front_handoff_yields_and_returns_to_its_position() {
         .unwrap();
     let mut snapshot = train::read(&r.b, "demo").await.unwrap();
     snapshot.train.cars[0].asked_at = Some("20200101T000000Z".into());
+    snapshot.train.cars.push(train::Car {
+        pr: 9,
+        own: dependent.clone(),
+        head: dependent.clone(),
+        asked: Some(old.clone()),
+        waiting_on: Some(Seat::new("w3").unwrap()),
+        delegated: false,
+        ..snapshot.train.cars[0].clone()
+    });
     train::write(&r.b, "demo", &lock, &mut snapshot)
         .await
         .unwrap();
@@ -724,14 +799,6 @@ async fn busy_author_front_handoff_yields_and_returns_to_its_position() {
     );
     r.b.state_del("landing.demo.7").await.unwrap();
 
-    let yielded = pass(&restarted).await.unwrap();
-    assert!(yielded.front.is_none());
-    assert!(yielded.lines[0].starts_with("#7: yielded"));
-    assert_eq!(pass(&restarted).await.unwrap().lines, ["#8: entered train"]);
-    let saved = train::read(&r.b, "demo").await.unwrap().train;
-    assert_eq!(saved.cars[0].pr, 8);
-    assert_eq!(saved.left[0].pr, 7);
-
     git(&r.seed, &["checkout", "--quiet", branch]);
     git(
         &r.seed,
@@ -748,21 +815,83 @@ async fn busy_author_front_handoff_yields_and_returns_to_its_position() {
     );
     git(&r.seed, &["push", "--quiet", "origin", branch]);
     let merged = git(&r.seed, &["rev-parse", "HEAD"]);
+    // The open-PR batch still sees the old head when the individual PR read sees the merge.
+    let stale = github(&merged, &old, start);
+    let yielded = pass(&stale).await.unwrap();
+    assert!(yielded.front.is_none());
+    assert!(yielded.lines[0].starts_with("#7: yielded"));
+    assert_eq!(pass(&stale).await.unwrap().lines, ["#8: entered train"]);
+    let saved = train::read(&r.b, "demo").await.unwrap().train;
+    assert_eq!(saved.cars[0].pr, 8);
+    assert_eq!(
+        saved.left.iter().map(|left| left.pr).collect::<Vec<_>>(),
+        [7, 9]
+    );
+    assert_eq!(saved.left[1].why, "requested predecessor yielded");
+    git(&r.seed, &["checkout", "--quiet", "dependent"]);
+    git(
+        &r.seed,
+        &[
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "-s",
+            "ours",
+            &old,
+            "-m",
+            "Merge requested predecessor",
+        ],
+    );
+    git(&r.seed, &["push", "--quiet", "origin", "dependent"]);
+    let dependent_merge = git(&r.seed, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        train::history::readmission_block(url, &dependent_merge, &main, &saved.left, 9, None)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(old.as_str()),
+        "the parked follower cannot return with the unlanded predecessor in its history"
+    );
     assert!(
         train::requested_merge_base(&restarted, &s, &r.b, "demo", 7, &old, &merged, &main, &tail)
             .await
             .unwrap(),
         "the merge-only review can still recognize its requested main after yielding"
     );
-    let at = (hgl_ai_proto::parse_stamp(&saved.left[0].at).unwrap() + chrono::Duration::seconds(1))
-        .to_rfc3339();
-    let ready = github(&merged, &at).on(
+    let ready = github(&merged, &merged, "2026-11-29T00:00:02Z").on(
         "issues/7/comments?",
         &fixture("comments-clean.json").replace(HEAD, &merged),
     );
+    let lock = LandLock::acquire(&r.b, "demo", "live follower request", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&r.b, "demo").await.unwrap();
+    snapshot.train.cars[0].asked = Some(main.clone());
+    snapshot.train.cars[0].asked_at = Some(hgl_ai_proto::utc_now_stamp());
+    train::write(&r.b, "demo", &lock, &mut snapshot)
+        .await
+        .unwrap();
+    lock.release().await;
+    let waiting = pass(&ready).await.unwrap();
+    assert!(waiting.lines[0].starts_with("#8: waiting"));
+    let lock = LandLock::acquire(&r.b, "demo", "settle follower request", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snapshot = train::read(&r.b, "demo").await.unwrap();
+    assert_eq!(snapshot.train.cars.len(), 1);
+    assert_eq!(snapshot.train.cars[0].asked.as_deref(), Some(main.as_str()));
+    assert!(!snapshot.train.cars[0].rebuild);
+    snapshot.train.cars[0].asked = None;
+    train::write(&r.b, "demo", &lock, &mut snapshot)
+        .await
+        .unwrap();
+    lock.release().await;
     assert_eq!(pass(&ready).await.unwrap().lines, ["#7: returned to train"]);
     let saved = train::read(&r.b, "demo").await.unwrap().train;
-    assert!(saved.left.is_empty());
+    assert_eq!(
+        saved.left.iter().map(|left| left.pr).collect::<Vec<_>>(),
+        [9]
+    );
     assert_eq!(
         saved.cars.iter().map(|car| car.pr).collect::<Vec<_>>(),
         [7, 8]
@@ -2515,13 +2644,43 @@ async fn split_pr_sendback_saves_the_registered_task_and_head_branch() {
         .on("pulls/238", &pr)
         .on("git/ref/heads/main", &main)
         .on("issues/238/comments?", &trusted);
+    b.state_put("test.fault.train-sendback-after-note", "on")
+        .await
+        .unwrap();
     assert!(
         train::resume(&gh, &s, &b, "alpha", &lock, &mut snap, "unused")
+            .await
+            .is_err()
+    );
+    assert!(snap.train.pending.is_some());
+    b.state_del("test.fault.train-sendback-after-note")
+        .await
+        .unwrap();
+    lock.release().await;
+
+    // The author already has the request. Recover it even when the branch,
+    // main and the comment window have moved.
+    let lock = LandLock::acquire(&b, "alpha", "recover delivery", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    let moved = FakeGh::default()
+        .on("pulls/238", &pr.replace(HEAD, &"c".repeat(40)))
+        .on("git/ref/heads/main", &main.replace(&ahead, &"d".repeat(40)))
+        .on("issues/238/comments?", "[]");
+    assert!(
+        train::resume(&moved, &s, &b, "alpha", &lock, &mut snap, "unused")
             .await
             .unwrap()
     );
     assert!(snap.train.pending.is_none());
     assert_eq!(snap.train.cars[0].asked.as_deref(), Some(ahead.as_str()));
+    assert_eq!(
+        snap.train.cars[0].waiting_on.as_ref(),
+        Some(&saved.recipient)
+    );
+    assert!(!snap.train.cars[0].delegated);
+    assert!(moved.calls().is_empty());
     assert_eq!(posts(&gh, "issues/238/comments"), 0);
     let (received, _) = b
         .read_page(&[saved.recipient.clone(), tree.seat], 1, 100)

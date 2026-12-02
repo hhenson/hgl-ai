@@ -1424,7 +1424,7 @@ fn moved_in(mine: &FileList, theirs: &FileList, global_paths: &[String]) -> Opti
     (!w.is_empty()).then(|| w.trim_end().to_string())
 }
 
-fn independent_clean(r: &SeenReceipt, authors: &[Family]) -> bool {
+pub(crate) fn independent_clean(r: &SeenReceipt, authors: &[Family]) -> bool {
     r.receipt.reviewer.as_str() == r.sender
         && r.receipt.verdict == Verdict::Clean
         && !authors.contains(&r.receipt.family)
