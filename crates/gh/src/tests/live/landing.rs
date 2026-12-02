@@ -183,10 +183,15 @@ async fn hgl_ai_landing_activates_another_repositorys_recipe_and_reports_its_rev
     assert_eq!(stopped.outcome.kind(), crate::gate::Kind::Partial);
     b.state_del("test.fault.config-imported").await.unwrap();
 
-    let landed = land::land(&gh, &s, &b, "hgl-ai", 7, HEAD, &opts)
+    let restarted_bus = bus(&h).await;
+    let landed = land::land(&gh, &s, &restarted_bus, "hgl-ai", 7, HEAD, &opts)
         .await
         .unwrap();
-    let recipe = b.build_get("recipe.alpha").await.unwrap().unwrap();
+    let recipe = restarted_bus
+        .build_get("recipe.alpha")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(recipe.value, LAND_RECIPE.as_bytes());
     let line = format!("Imported recipe.alpha revision {}.", recipe.revision);
     assert!(landed.after.contains(&line), "{:?}", landed.after);
