@@ -16,7 +16,8 @@
 # ASan runs without leak detection, as hgraph's debugging guide does
 # (leaks: hgraph#1915, hgraph#1950).
 #
-# macOS and Windows keep the earlier steps (slices of #636 to follow):
+# macOS and Windows keep the earlier steps, with configure as configure-host
+# (host cmake and ninja); slices of #636 to follow:
 #   [builder.sdk]
 #   hgraph-deps = "~/sdk/hgraph-deps"   # a prefix with fmt, spdlog, simdjson, Catch2
 # It goes on CMAKE_PREFIX_PATH; without one, CMake fetches what is missing.
@@ -34,6 +35,9 @@ t="$cache/$TOOLS"
 mkdir -p "$cache"
 export UV_CACHE_DIR="$cache/uv-cache" UV_PYTHON_INSTALL_DIR="$cache/python"
 export UV_PYTHON_PREFERENCE=only-managed UV_NO_PROGRESS=1
+# uv installs on one thread per CPU; on a many-CPU host under an address-space
+# cap that aborts (hgl-ai#692 review). Bound it here and in the env file.
+export UV_CONCURRENT_INSTALLS=4
 exec 9>"$t.lock"
 flock -w 1800 9
 if [ ! -f "$t/.complete" ]; then
@@ -63,7 +67,7 @@ jobs=$(nproc); [ "$jobs" -le 16 ] || jobs=16
   echo "export HGRAPH_CACHE='$cache' HGRAPH_TOOLS='$t'"
   echo 'export PATH="$HGRAPH_TOOLS/venv/bin:$HGRAPH_TOOLS/bin:$PATH"'
   echo 'export UV_CACHE_DIR="$HGRAPH_CACHE/uv-cache" UV_PYTHON_INSTALL_DIR="$HGRAPH_CACHE/python"'
-  echo 'export UV_PYTHON_PREFERENCE=only-managed UV_NO_PROGRESS=1'
+  echo 'export UV_PYTHON_PREFERENCE=only-managed UV_NO_PROGRESS=1 UV_CONCURRENT_INSTALLS=4'
   echo "export CC='$cc' CXX='$cxx' CMAKE_BUILD_PARALLEL_LEVEL=$jobs"
 } > "$HGL_AI_BUILD_DIR/hgraph-deps.env"
 . "$HGL_AI_BUILD_DIR/hgraph-deps.env"
@@ -76,10 +80,11 @@ memcap_gb = 8
 time = "40m"
 parser = "lines"
 patterns = { error = ['^deps: (?P<message>.+)', '^(?P<message>error: .+)', '^(?P<message>.+: FAILED)$'] }
+needs = ["tool:curl", "tool:flock", "tool:sha256sum", "tool:tar", "tool:git"]
 
 [[step]]
 name = "configure"
-run.linux = '''
+run = '''
 . "$HGL_AI_BUILD_DIR/hgraph-deps.env" && cmake -S . -B "$HGL_AI_BUILD_DIR/hgraph" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DHGRAPH_BUILD_PYTHON_BINDINGS=OFF \
   -DHGRAPH_ENABLE_PYTHON_USER_NODES=OFF -DHGRAPH_ENABLE_IDE_PYTHON_HEADER_HINTS=OFF \
@@ -90,12 +95,22 @@ run.linux = '''
   -DHGRAPH_BUILD_WEB_EXTENSION=ON -DHGRAPH_BUILD_PERSISTENCE_EXTENSION=ON \
   -DHGRAPH_BUILD_FABRIC_EXTENSION=ON
 '''
-run.default = 'cmake -S . -B "$HGL_AI_BUILD_DIR/hgraph" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DHGRAPH_BUILD_PYTHON_BINDINGS=OFF -DHGRAPH_WARNINGS_AS_ERRORS=ON -DCMAKE_PREFIX_PATH="${HGL_SDK_HGRAPH_DEPS:-}"'
-run.windows = 'cmake -S . -B "$env:HGL_AI_BUILD_DIR/hgraph" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DHGRAPH_BUILD_PYTHON_BINDINGS=OFF -DHGRAPH_WARNINGS_AS_ERRORS=ON -DCMAKE_PREFIX_PATH="$env:HGL_SDK_HGRAPH_DEPS"'
+platforms = ["linux"]
 memcap_gb = 8
 time = "30m"
 parser = "gcc"
-needs = ["step:deps", "tool:cmake", "tool:ninja"]
+needs = ["step:deps"]
+
+[[step]]
+# macOS and Windows: host cmake and ninja.
+name = "configure-host"
+run.default = 'cmake -S . -B "$HGL_AI_BUILD_DIR/hgraph" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DHGRAPH_BUILD_PYTHON_BINDINGS=OFF -DHGRAPH_WARNINGS_AS_ERRORS=ON -DCMAKE_PREFIX_PATH="${HGL_SDK_HGRAPH_DEPS:-}"'
+run.windows = 'cmake -S . -B "$env:HGL_AI_BUILD_DIR/hgraph" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DHGRAPH_BUILD_PYTHON_BINDINGS=OFF -DHGRAPH_WARNINGS_AS_ERRORS=ON -DCMAKE_PREFIX_PATH="$env:HGL_SDK_HGRAPH_DEPS"'
+platforms = ["macos", "windows"]
+memcap_gb = 8
+time = "30m"
+parser = "gcc"
+needs = ["tool:cmake", "tool:ninja"]
 
 [[step]]
 name = "build"
@@ -105,7 +120,7 @@ platforms = ["linux", "macos"]
 memcap_gb = 64
 time = "90m"
 parser = "gcc"
-needs = ["step:configure"]
+needs = ["step:configure", "step:configure-host"]
 
 [[step]]
 name = "build-msvc"
@@ -113,7 +128,7 @@ run = 'cmake --build "$env:HGL_AI_BUILD_DIR/hgraph" --parallel'
 platforms = ["windows"]
 time = "90m"
 parser = "msvc"
-needs = ["step:configure"]
+needs = ["step:configure-host"]
 
 [[step]]
 name = "test"
