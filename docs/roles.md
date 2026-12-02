@@ -120,7 +120,7 @@ In practice:
   | Implementor | its issue and pull request, their threads and checks | checkpoint, description, Ready, Blocked, a thread reply, a re-run on its own pull request |
   | Reviewer | the pull request, its threads and checks | the review at its exact head with the receipt, thread replies and dismissals |
   | Triage | the backlog, issues and their comments | labels, issue edits, slices, duplicates closed |
-  | Architect | issues, pull requests and reviews | design issues and slices, the sign-off |
+  | Architect | issues, pull requests and reviews | design issues and slices, the sign-off; on an assigned design, the work verbs of an implementor |
   | Controller | all of it | approve, sendback, bot request, tier and other labels, re-runs, landing, batches, pins, releases |
   | Every seat | every mirrored item | a stamped comment, a new unlabelled issue (ROLE-13), `risk-high` |
 

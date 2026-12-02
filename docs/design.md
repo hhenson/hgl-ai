@@ -648,8 +648,11 @@ duplicate pushes.
 - **ACCESS-5 — What an unconfined turn can still do** (*proposed*; the limit of
   hgl-ai#473, stated the same way). On a shared-user host a turn can read its bridge's
   hub key and so ask as that bridge. It gains only the catalogue, for the seats and
-  tasks of that host, recorded and rate-limited; it gains no token, no merge and no
-  other host's seats. Closing that is hgl-ai#479 and hgl-ai#16, not this design.
+  tasks the hub user registry and the task records give that user (ACCESS-19),
+  recorded and rate-limited; it gains no token, no merge and no other host's seats.
+  Closing that is hgl-ai#479 and hgl-ai#16, not this design. A seat with more than a
+  task seat's authority (controller, triage, architect) is therefore never asked for
+  through a shared login's key (ACCESS-20).
 
 ### 11.3 Read model
 
@@ -659,15 +662,22 @@ duplicate pushes.
 
   | Key | Content |
   | --- | --- |
-  | `i.<repo>.<n>` | an issue or pull request: kind, title, state, author, labels, assignees, body, created, updated, `read_at`; for a pull request also head, base, draft, mergeable, `closes`, reviews (id, author, state, commit, time, body) and checks (name, state, conclusion, run, job, link) at the head |
+  | `i.<repo>.<n>` | an issue or pull request: kind, title, state, author, labels, assignees, body, created, updated, `read_at`; for a pull request also head, base, draft, mergeable, `closes`; the number of pages of each kind below |
   | `c.<repo>.<n>.<k>` | comments, page `k`: id, author, author class, time, edited, body |
-  | `t.<repo>.<n>` | review threads: id, path, line, commit, resolved, outdated, and their comments |
+  | `r.<repo>.<n>.<k>` | reviews, page `k`: id, author, author class, state, commit, time, body |
+  | `t.<repo>.<n>.<k>` | review threads, page `k`: id, path, line, commit, resolved, outdated, and their comments |
+  | `ti.<repo>.<n>.<k>` | the thread index, page `k`: id, path, line, resolved, outdated; no text |
+  | `k.<repo>.<n>.<k>` | checks at the head, page `k`: name, state, conclusion, run, job, link |
   | `x.<repo>` | the mirror's cursor and the time of its last full pass |
-  | `q.<credential>` | the allowance GitHub reports: limit, used, remaining, reset |
-  | `n.<credential>.<service>.<hour>` | calls a service made (ACCESS-18) |
+  | `q.<principal>.<resource>` | what GitHub reports for a rate-limit principal and resource: limit, used, remaining, reset |
 
-  A value is at most 512 KiB: a body is cut at 64 KiB with `truncated`, a page holds
-  at most 50 comments. Author class is `owner`, `fleet` (`[github] note_authors`),
+  Every kind pages by encoded bytes: a page is closed before it would pass 256 KiB,
+  whatever the count, so no value nears the 512 KiB limit. One body is cut at 64 KiB
+  with `truncated`; a thread's comments that alone pass a page continue on the next
+  with the thread's id repeated. A page is written before the item record that counts
+  it, so a reader never follows a count to a missing page. The index lets a reviewer
+  list every open thread id without reading text. Author class is `owner`, `fleet`
+  (`[github] note_authors`),
   `bot` or `other`, set by the mirror from the login (PC-12). A check's log is not
   mirrored: `hgl-ai gh log` asks the coordinator, which fetches a finished job's log
   once into an object store, bounded, kept 7 days, and read by byte range as
@@ -678,7 +688,7 @@ duplicate pushes.
   | --- | --- | --- |
   | Head, draft, check rollup, bot state, unresolved count | the `prs` round, as now | 5 min |
   | A changed item: comment, label, body, review, thread | per repository, one conditional REST list of items updated since the cursor, every 60 s (a 304 is free); then one GraphQL read per batch of changed items | 2 min |
-  | Checks by name at a head | with the item, when the `prs` round shows the head or rollup changed | 5 min |
+  | Checks by name at a head; each thread's resolved flag | their own bound, not the item's cursor or the rollup: the `prs` round's one batched read also returns the named checks and the thread flags of every open pull request that is not a draft, and the mirror writes the pages that differ. A check finishing while another starts changes neither the head nor a pending rollup | 5 min |
   | The item an operation wrote | the gateway tells the coordinator, which reads it then; the operation's result already carries what was written | 10 s |
   | The task's issue and pull request at turn start | the bridge asks before it writes the prompt, waits 10 s at most, and otherwise names the stored age | 10 s |
   | Any item, on request | `--fresh`: once per item per 30 s, 30 an hour per seat | 10 s |
@@ -688,7 +698,8 @@ duplicate pushes.
   Every read prints the item's age; one older than 15 min is marked stale, as `prs` is.
   Webhooks are not used: the hub has no public endpoint.
 - **ACCESS-8 — Budget** (*proposed*; the first numbers, to be replaced by hgl-ai#753's
-  measurements). Per hour: the mirror 1,500 GraphQL points and 500 counted REST calls;
+  measurements). Per hour and rate-limit principal (ACCESS-18), in charged units: the
+  mirror 1,500 GraphQL points and 500 counted REST calls;
   the gateway 1,000 REST calls and GitHub's own limit on created content; bridges and
   turns none. 20% of each allowance stays reserved for landing (hgl-ai#698). Below the
   reserve the mirror stretches its 60 s pass to 5 min and refuses `--fresh`, and the
@@ -698,14 +709,16 @@ duplicate pushes.
   credential, which may read `HGL_GH` and write nothing in it.
 
   ```
-  hgl-ai gh show REPO N [--comments [--since ID]] [--threads [--open]] [--checks] [--fresh]
+  hgl-ai gh show REPO N [--comments [--since ID]] [--reviews] [--threads [--open]] [--checks] [--page K] [--fresh]
   hgl-ai gh list REPO [--pr|--issue] [--state S] [--label L]... [--search TEXT] [--limit K]
   hgl-ai gh log REPO PR CHECK [--bytes A-B]
   hgl-ai work status                         the task's own branch and pull request (#497)
   ```
 
-  `list --search` matches titles and bodies in the mirror; it is triage's duplicate
-  search. Mirrored text is data from outside: output names each author's class, is
+  Output that stops before the last page ends with the next `--page`; `--threads
+  --open` without a page lists every open thread's id, path and line from the index,
+  through its last page. `list --search` matches titles and bodies in the mirror; it
+  is triage's duplicate search. Mirrored text is data from outside: output names each author's class, is
   bounded and passes the turn's masker (PC-4). Only repositories of `[github] repos`
   are mirrored. A public page elsewhere is ordinary web reading, without a credential,
   and outside this rule.
@@ -723,39 +736,100 @@ duplicate pushes.
     must not delay a Ready. It is not the train runner: it takes requests from every
     seat and must have no path to the lander.
   - *The train runner* (§10.6) runs the controller's operations that need a clone or
-    the landing lock.
+    the landing lock, asked for on its own channel (ACCESS-20).
 - **ACCESS-11 — A request** (*proposed*). Signed by the asking hub user; published to
-  `hgl.gh.req.<user>` on the file-backed work queue `HGL_GH_REQ`; its id is derived
-  from seat, task, operation, target, head and a digest of the text, so a retry is the
-  same request. The gateway checks the signer against the hub user registry, the seat
-  against the hosts that signer serves, the role from its own configuration (never
-  from the request), then the operation's rule. The result is `op.<user>.<id>` in
-  `HGL_GH_OPS`: operation, seat, target, head, `done`, `refused` or `failed` with one
-  bounded line, and GitHub's ids. The CLI waits for it; a refusal is the command's
-  error, in the turn.
+  `hgl.gh.req.<user>` on the file-backed work queue `HGL_GH_REQ`. It carries an
+  invocation id: random, made once when the command starts, kept by the bridge's turn
+  endpoint (or the interactive CLI) and sent again unchanged on every retry and
+  redelivery of that one command. A second run of the same command is a new id and a
+  new intent, whatever its fields. The gateway stores the digest of an id's content
+  and refuses the id with other content. It checks the signer against the hub user
+  registry, the seat against the seats the registry gives that user, the role from its
+  own configuration (never from the request), the task record (ACCESS-19), then the
+  operation's rule. The result is `op.<user>.<id>` in `HGL_GH_OPS`: operation, seat,
+  target, head, `done`, `refused` or `failed` with one bounded line, and GitHub's ids.
+  The CLI waits for it; a refusal is the command's error, in the turn.
+- **ACCESS-19 — Task authority is the gateway's record** (*proposed*). A seat's hub
+  user may write all of `HGL_TREES` (crates/install/src/users/access_state.rs), so a
+  tree record proves nothing, and neither does a lease. The gateway keeps its own:
+  - `task.<repo>.<issue>` in `HGL_GH_OPS`, written by the gateway alone: seat, hub
+    user, generation, branch, and the pull request once opened. It is made and
+    replaced only from an `assign`, or a `sendback` with `--to` (ROLE-15), that the
+    gateway reads from the notes stream itself and whose signature verifies against
+    the key configured for its sender (controller, triage or coordinator; hgl-ai#473).
+    The generation is that note's stream sequence. `landed` and `closed` end it.
+  - The branch is fixed at the `claim`: the bridge proposes it; the gateway takes it
+    when it has the configured form for that issue and no other live record holds it,
+    or when it is the head branch of the pull request the moving sendback names. Later
+    requests cannot change it.
+  - `rev.<repo>.<pr>.<seat>`, the same for a `review` note: head, main, generation.
+  - Which seats a hub user may ask for is the registry's `seats` for that user,
+    written by the admin (`server user add --seats`); moving a seat to another host is
+    a registry change.
+
+  A task request names seat, task and generation, and is refused unless the record
+  has that seat, that signer's user, that generation and, for a push or pull request
+  step, that repository and branch. A foreign or superseded assignment is refused
+  whatever `HGL_TREES` says. Seats of one unconfined login share a user and are not
+  told apart (ACCESS-5).
+- **ACCESS-20 — The controller's channel to the train runner** (*proposed*).
+  - **Request.** `hgl.train.req.<user>` on a file-backed work queue
+    `HGL_TRAIN_REQ`; one provisioned consumer `train-requests`, pulled and
+    acknowledged by the runner's user alone. The gateway has no grant on it.
+  - **Who may publish.** The controller seat's own hub user and the console (the
+    owner, signed in). No host's shared `seat` user. The runner checks the signer's
+    registry entry again: a privileged-seat entry whose `seat` is the configured
+    controller, or the console's.
+  - **What.** One action from the list the runner publishes in `HGL_TIMERS/act.<user>`
+    (TIMER-16), extended by `land`, `merge-if-clean`, `batch open|drop`, `pins sync`,
+    `release watch`, `bump` and `tap release` with their existing arguments. A timer's
+    fire and a request name the same actions and reach the same code; neither names a
+    command.
+  - **Result.** `op.<user>.<id>` in `HGL_TRAIN_OPS`, written by the runner alone, read
+    by that requester and the console: `started`, then `done`, `refused` or `failed`
+    with the command's bounded summary and exit. The verb waits, or returns the id
+    with `--detach` for `gh wait ID`, as a detached build does. Invocation ids as
+    ACCESS-11; a step already done is not done again (the landing intent's own table).
+  - **The privileged user.** #746 gives a seat that may request timers a hub user of
+    its own (role `timer-seat`, with its `seat` in the registry). The same user asks
+    the gateway for controller, triage and architect operations and, the
+    controller's, asks the runner. One key per such seat.
+  - **On an unconfined shared login** that key is not placed (TIMER-16). There the
+    gateway and the runner refuse controller, triage and architect operations, and
+    the owner runs them at the console. The supported layout for a controller that
+    lands, batches and pins by itself is an account of its own on the hub host, or
+    a Seatbelt profile that alone may read its key (decision C).
 - **ACCESS-12 — Once** (*proposed*). Every comment, review and issue the gateway makes
-  carries a hidden marker with the request id. Before it acts the gateway looks for the
-  marker, so a crash between the GitHub call and the result finishes once (PC-10). An
+  carries a hidden marker with the invocation id. Before it acts the gateway looks for the
+  marker, so a crash between the GitHub call and the result finishes once (PC-10). What
+  must happen once per head whoever asks (a Ready, a review, an approval, a sign-off)
+  is found by a second marker naming operation and head, so a second command is
+  answered with the first one's result. A re-run is counted per head and check in the
+  gateway's record: two commands are two re-runs, each redelivered without a third,
+  and a third command is refused. An
   operation at a head is refused when the pull request's head differs (PC-1). The
   gateway writes the runtime tag and seat (WORK-4) itself. The first words `Claimed`,
   `Ready:`, `Blocked:`, `Sent back:`, `Approved:`, `Landed:`, `Done:` and the sign-off
   line are made only by their own operation, and a free comment starting with one is
   refused: the gate reads a line a program wrote.
 - **ACCESS-13 — The catalogue** (*proposed*). In a task turn the target is the task's;
-  the agent names none.
+  the agent names none. A *work seat* is the seat a task record (ACCESS-19) names for a
+  task with a tree and a branch, whatever its role: an implementor, or an architect
+  assigned a design. The `work` verbs and `ready` are admitted by that record, not by
+  the role.
 
   | Operation | Asked with | Who | Done by |
   | --- | --- | --- | --- |
   | Claim: comment, label | (tree creation) | — | bridge, gateway |
-  | Commit | `work checkpoint`, turn end | implementor | bridge |
+  | Commit | `work checkpoint`, turn end | work seat | bridge |
   | Push the task branch, never forced | (after a commit) | — | bridge, gateway (ACCESS-14) |
   | Open the draft pull request; title, `Closes` | (first push) | — | bridge, gateway |
-  | Description | `work describe` | implementor | bridge, gateway |
-  | Ready: body, out of draft, comment, label, then the note | `note send --kind ready` | implementor | bridge, gateway |
+  | Description | `work describe` | work seat | bridge, gateway |
+  | Ready: body, out of draft, comment, label, then the note | `note send --kind ready` | work seat | bridge, gateway |
   | Blocked: comment, label, then the note | `note send --kind blocked` | any task seat | bridge, gateway |
   | Done: comment, then the note | `note send --kind done` | any task seat | bridge, gateway |
-  | Reply on a thread of the task's pull request; resolve | `work reply THREAD --body-file F [--resolve]` | implementor, reviewer | gateway |
-  | Re-run failed checks at the pushed head, twice a head at most | `work rerun [CHECK]` | implementor | gateway |
+  | Reply on a thread of the task's pull request; resolve | `work reply THREAD --body-file F [--resolve]` | work seat, reviewer | gateway |
+  | Re-run failed checks at the pushed head, twice a head at most | `work rerun [CHECK]` | work seat | gateway |
   | Review at the assigned head (body, inline findings), then the receipt | `note send --kind receipt --body-file R [--findings-file F] [--member PR]` | reviewer | bridge, gateway |
   | Comment on an issue or pull request | `gh comment REPO N --body-file F` | any seat; 10 an hour per seat and item (decision B) | gateway |
   | An owner ruling, quoted from the thread record | `thread post ID REPO N` | any seat | gateway |
@@ -776,12 +850,21 @@ duplicate pushes.
   `risk-high`. An operation not in the table does not exist; a missing one is an issue,
   not a workaround.
 - **ACCESS-14 — A push is a bundle** (*proposed*; part of decision A). The bridge makes
-  a Git bundle from the branch's pushed head to the new commit, puts it in an object
-  store and asks for `push` with both commits. The gateway fetches it into its own
-  clone, checks that the branch is that task's registered branch (`HGL_TREES`), that
-  the remote head is the old commit, and the hygiene and size rules, then pushes
-  without force. A refusal names both commits, as #498 has it. #498 lands with a
-  direct push; the bundle replaces the transport behind the same step.
+  a Git bundle from the branch's pushed head (for a new branch, from the task's base
+  commit on `main`) to the new commit, puts it in an object store and asks for `push`
+  with `old` (a commit, or `none` for a new branch) and `new`. The gateway fetches it
+  into its own clone, checks the branch against the task record (ACCESS-19) and the
+  hygiene and size rules, then reads the remote branch:
+
+  | Remote branch | Result |
+  | --- | --- |
+  | at `new` | `done`, nothing pushed: an earlier attempt's push succeeded before its result was stored |
+  | at `old` | pushed without force, the remote's value given as the expected one |
+  | absent, and `old` is `none` | created, on condition that it is still absent |
+  | anything else, an existing branch for `none` included | refused, naming `old`, `new` and the remote commit |
+
+  #498 lands with a direct push; the bundle replaces the transport behind the same
+  step, and the same four states hold for either.
 - **ACCESS-15 — Advice to #499 and #500** (*proposed*). Write their GitHub steps in
   `crates/gh` as functions over the `Gh` executor, called by the bridge. Moving them
   behind the gateway then changes the caller only.
@@ -793,17 +876,17 @@ duplicate pushes.
 | Implementor | `work status`, `gh show` of its issue and pull request, `gh log` | `work checkpoint`, `describe`, `reply`, `rerun`; `ready`, `blocked` | `git push`, `gh pr`, the Ready comment and labels (#503 is replaced: no credential, not a narrower one) |
 | Reviewer | `gh show --threads --checks` of the pull request; the diff from its tree | the receipt with its findings; `work reply` | `gh pr review`, thread calls |
 | Triage | `state get backlog`, `gh list`, `gh show` | `gh label`, `gh issue new\|edit\|close`; `assign` notes | `gh issue`, `gh label` |
-| Architect | `gh show`, `gh list` | `gh issue new\|edit`, `gh comment`, `thread post`, `gh signoff`; a design pull request as an implementor's | `gh issue`, `gh pr` |
+| Architect | `gh show`, `gh list` | `gh issue new\|edit`, `gh comment`, `thread post`, `gh signoff`; on an assigned design it is the work seat: `work checkpoint`, `describe`, `reply`, `rerun`, `ready` | `gh issue`, `gh pr`, `git push` |
 | Controller | `state get prs`, `gh show`, `gh tier` | the existing `gh` verbs, `gh label`, `gh rerun`, `gh close` | the token in its process; its verbs keep their names |
 | Bridge | `HGL_GH` for the title, the task's pull request and heads | asks the gateway | its REST reads and `token_file` |
 
-An interactive controller's verbs make the same request, signed with the operator's own
-key (hgl-ai#473). Checks against GitHub that a controller verb makes today (the head
-for `approve`) move with the verb into the gateway.
+An interactive seat's verbs make the same requests under ACCESS-21; a controller's are
+signed by its own hub user (ACCESS-20). Checks against GitHub that a controller verb
+makes today (the head for `approve`) move with the verb into the gateway.
 
 ### 11.6 Cut-over
 
-Each step keeps `main` working and can be turned back until step 10.
+Each step keeps `main` working and can be turned back until step 11.
 
 | Step | What lands | Depends on |
 | --- | --- | --- |
@@ -815,11 +898,35 @@ Each step keeps `main` working and can be turned back until step 10.
 | 6 | Triage and architect: `issue edit\|close`, `signoff` through the gateway | 4 |
 | 7 | Implementor: #498–#502 as agreed, then their GitHub steps and the push behind the gateway, `work rerun`, #504 | 4, #497's slices |
 | 8 | Controller: `approve`, `sendback`, `rerun`, `close` through the gateway; landing, batch, pins and release through the train runner | 4, §10's train runner |
-| 9 | Per role, when its row is live on every host and its shim count is zero for 3 days: the skill and prompt for that role stop naming `gh` and Git remotes; then `[bridge.github] <role> = "deny"`. Order: reviewer, triage, implementor, architect, controller | 5–8 |
-| 10 | `deny` is the default and `agent` is removed; the seat users' `gh` sign-ins and `token_file` leave worker hosts; `doctor` fails on any credential a turn can reach; doc sweep (docs/work.md §2, docs/protocol.md PROTO-1, docs/install.md) | 9 for every role |
+| 9 | Per role, as soon as its row is live on every host: the skill and prompt for that role stop naming `gh` and Git remotes and name the `hgl-ai` verbs. Order: reviewer, triage, implementor, architect, controller | 5–8 |
+| 10 | Per credential group (ACCESS-16), when every role it holds has had step 9 and its shim count has then been zero for 3 days: the group switches to `deny` in one step. Order: worker logins, then triage's and the architect's, the controller's last | 9 for each role in the group; ACCESS-20's layout for the controller's |
+| 11 | `deny` is the default and `agent` is removed; `doctor` fails on any credential a turn or session can reach; doc sweep (docs/work.md §2, docs/protocol.md PROTO-1, docs/install.md) | 10 for every group |
+
+The zero count in step 10 is measured after the instructions changed, so it shows the
+new instructions suffice. ACCESS-22 says what it does not show.
 
 - **ACCESS-16 — What `deny` does** (*proposed*). `[bridge.github] <role>` is `agent`
-  (today), `observe` or `deny`. In `deny`, for that role's turns:
+  (today), `observe` or `deny`.
+  - **A credential group** is the set of seats that can read one another's files: every
+    seat of one login without confinement; one seat alone where an account of its own
+    or a Seatbelt profile isolates it. A group switches whole. On a shared Linux login
+    a reviewer in `deny` beside an implementor in `agent` would start with the old
+    sign-in still readable, so the bridge refuses a configuration where roles of one
+    unconfined login differ, and names them.
+  - **The switch** is one `client install` step per group, in this order: it checks
+    that nothing of the group's bridge still needs a host credential (steps 3 and 7
+    are live there); removes the login's `gh` sign-in, any Git credential helper entry
+    for GitHub and `token_file`, and the token variables from the bridge service's
+    environment; stops the group's interactive sessions (ACCESS-21); sets `deny` for
+    the group's roles; runs the probe (ACCESS-17) in a turn launch of each role. A
+    failed probe leaves the group in `observe` with the credential gone, and says what
+    was found. Turning back before step 11 is placing the credential again and
+    setting `observe`.
+  - Under decision A (b) or (c) a token stays on the host for the bridge. An
+    unconfined login then cannot pass the probe and stays in `observe` until
+    hgl-ai#479 isolates it; only an isolated group reaches `deny`.
+
+  In `deny`, for that role's turns:
   - `AgentEnv::Seat` and `AgentEnv::Provider` stop allowing `GH_TOKEN` and
     `GITHUB_TOKEN`, with `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` and `GH_HOST`;
     the Kimi list loses `GH_CONFIG_DIR`. The filter runs for every runtime on Linux
@@ -830,32 +937,91 @@ Each step keeps `main` working and can be turned back until step 10.
   - The Seatbelt profile drops its grants of the `gh` directory and `token_file`.
   - The bridge runs the probe of ACCESS-17 in the turn's own launch and does not start
     the seat when it finds a credential.
+- **ACCESS-21 — Interactive sessions** (*proposed*). `hgl-ai agent start`
+  (crates/install/src/agent.rs) starts the runtime in tmux with a few variables added
+  to whatever the tmux server holds; it never passes `AgentEnv`.
+  - **One policy.** The environment policy, the probe and the shim move out of the
+    bridge into a crate both launchers use. `agent start` runs the runtime under a
+    cleared environment built from that policy (not `new-session -e` on top of the
+    server's), with the shim first on `PATH`, the empty `GH_CONFIG_DIR` and the
+    bridge-style Git configuration, and on macOS inside the seat's Seatbelt profile.
+  - **Check at launch.** In `deny`, `agent start` runs the probe in that launch and
+    refuses to start when it finds a credential, a synthetic inherited one included.
+  - **Existing sessions.** A session records the policy it was started under in a
+    tmux session option. `agent attach`, and `note wait`, `note peek` and every asking
+    verb run inside a session, refuse one started under an older policy and say to
+    stop and start it. The group's switch (ACCESS-16) stops its sessions, and is not
+    done while one of an older policy lives; `doctor` fails on one.
+  - **Asking.** An interactive seat's verbs sign with its own hub user and make the
+    same requests (ACCESS-11, ACCESS-20); with no bridge, the CLI keeps the invocation
+    id in the session's task directory.
+  - **Limit.** A model CLI a person starts by hand in their own shell, with their own
+    sign-in, is outside the fleet: it has no seat, and the seat verbs refuse a process
+    that carries `HGL_AI_SEAT` without the session's policy record.
 
 ### 11.7 Canary
 
 - **ACCESS-17 — Three checks** (*proposed*).
   1. *Probe* (it cannot). Inside the same environment policy and profile as a turn:
      no token variable, `gh auth token` fails, `git credential fill` for `github.com`
-     gives nothing, the known token files cannot be read. Run by `doctor` and by the
-     bridge at start. On a shared-user Linux host the file check can only report the
-     limit; with ACCESS-4 as suggested there is no file to find.
+     gives nothing, the known token files cannot be read. Run by `doctor`, by the
+     bridge at start, by `agent start` and by the group's switch. On an unconfined
+     login the file check passes only when the files are gone, which is why a group
+     switches whole (ACCESS-16).
   2. *Shim* (it tried). `gh` first on a turn's `PATH` is an `hgl-ai` shim. In
      `observe` it records seat, role, task and the verb (two words, no values) and
      runs the real `gh`. In `deny` it refuses and names the `hgl-ai` verb to use. One
      alert a seat and turn to the controller: `agent called GitHub`.
   3. *Ledger* (something did). ACCESS-18.
-- **ACCESS-18 — The ledger** (*proposed*). Each service counts the GitHub calls it
-  makes, per credential and hour, in `HGL_GH`. Each round the coordinator compares the
-  sum with the use GitHub reports for that credential. More than 20 unexplained calls
-  in two rounds running is the alert `GitHub calls outside the services`, to the
-  controller and the owner's feed, once per incident. It needs no host privilege and
-  catches any path that uses a fleet credential, a copied token included. It does not
-  name the seat (the shim does), does not see Git transport, and does not cover the
-  owner's own sign-in. It alerts truly only once agents stop using the credential it
-  watches; until then it measures. The console shows each credential's remaining
-  allowance and alerts below 20% (hgl-ai#753, items 4 and 5).
-- Not chosen now: blocking GitHub's addresses for turns. Linux has no per-turn
-  network rule without root, and the macOS seat profile needs the proxy for it.
+- **ACCESS-18 — The ledger** (*proposed*).
+  - **Unit.** GitHub counts per rate-limit principal (a login, or an app
+    installation), per resource (`core`, `graphql`, `search`) and per reset window.
+    Two tokens of one login are one principal and share one `used`. REST charges one
+    per counted response and nothing for a 304; GraphQL charges points. So the ledger
+    is kept by principal, resource and window, in charged units, never by token or by
+    call.
+  - **Counters.** Each service adds what GitHub charged its own requests (one per
+    counted REST response; a query's `rateLimit.cost`) to
+    `n.<service user>.<principal>.<resource>.<reset>` in `HGL_GH_OPS`, a key only that
+    service's user writes. The mirror stays the coordinator's alone (ACCESS-6). A
+    service names its principal from the login its token reports at start.
+  - **Compare.** Each round the coordinator reads GitHub's `used` for each principal
+    and resource (`q.`), sums the counters of that window and takes the difference. A
+    counter is written before the request's answer is used, and requests in flight
+    are allowed for by a tolerance of 20 units. An excess above it in two rounds
+    running, or at a window's close, is the alert `GitHub calls outside the
+    services`, to the controller and the owner's feed, once per incident. A new reset
+    time starts new keys; a window is judged against its own counters only.
+  - It needs no host privilege and catches any path that uses a fleet principal, a
+    copied token included. It does not name the seat (the shim does), does not see Git
+    transport, and does not cover the owner's own sign-in. While agents still share a
+    principal with the services it measures and cannot alert. The console shows each
+    principal's remaining allowance and alerts below 20% (hgl-ai#753, items 4 and 5).
+- **ACCESS-22 — What the canary establishes** (*proposed*).
+
+  | Signal | Shows | Does not show |
+  | --- | --- | --- |
+  | Probe passes | no GitHub credential is in the launch's environment or readable files | what the network allows |
+  | Shim count zero | no `gh` was run by name in a turn or session | a `gh` run by full path, `curl`, a web fetch, Git over HTTPS |
+  | Ledger quiet | no fleet principal was used outside the services | anything done without a credential |
+
+  All mirrored repositories checked are public, so an agent can read an issue or pull
+  request from GitHub without a credential, and all three stay quiet. What holds after
+  cut-over, by platform:
+
+  | | Writes, and reads of a private repository | Reads of a public repository |
+  | --- | --- | --- |
+  | Linux, shared login | prevented with decision A (a): no credential on the host. Detected only with (b) or (c) | not enforced; taught, and never needed |
+  | Linux, an account per seat | prevented | not enforced |
+  | macOS, Seatbelt | prevented: the profile grants no credential | not enforced: the seat profile allows any host on port 443 |
+
+  So ACCESS-1's "holds no credential" and ACCESS-3 are enforced, and ACCESS-2 is
+  enforced only where reading needs a credential. A direct anonymous read spends none
+  of the fleet's allowance and can write nothing. Enforcing it means an egress proxy
+  for turns, which is not chosen now: Linux has no per-turn network rule without
+  root, and the macOS seat profile needs the proxy for it. Step 10's zero count is
+  therefore evidence that agents follow the new instructions, not proof that none
+  reads GitHub.
 
 ### 11.8 Shared with the timer service (§10)
 
@@ -863,9 +1029,9 @@ Each step keeps `main` working and can be turned back until step 10.
 | --- | --- |
 | Grants per hub user (TIMER-19) | one change to the grant renderer serves both: `hgl.gh.req.<user>`, `op.<user>.>` and the `HGL_GH` read beside the timer rows |
 | Signed request, request id, durable result per requester (TIMER-4, TIMER-10) | one library in `crates/bus`; the streams and buckets stay separate |
-| Signer to host to seat, from the hub user registry (TIMER-16) | the same check; a privileged seat's own hub user (`timer-seat`) is also what asks for a controller, triage or architect operation, so there is one key per such seat |
-| Provisioning at every hub start (TIMER-20, hgl-ai#749) | also makes `HGL_GH_REQ` and its consumers; the gateway waits as the generator does |
-| Train runner under `hgl-train` (§10.6) | runs the controller's landing, batch, pins and release operations; the lander is unchanged |
+| Signer to seat, from the hub user registry (TIMER-16) | a privileged seat's own hub user (`timer-seat`) is also what asks for a controller, triage or architect operation, so there is one key per such seat, and none on an unconfined shared login (ACCESS-20). This design does not take a lease or `HGL_HOSTS` as authority, since a seat's user can write both: a user's seats are the registry's (ACCESS-19). §10's lease check stays an extra check for timers |
+| Provisioning at every hub start (TIMER-20, hgl-ai#749) | also makes `HGL_GH_REQ`, `HGL_TRAIN_REQ` and their consumers; the gateway and the runner wait as the generator does |
+| Train runner under `hgl-train` (§10.6) | runs the controller's landing, batch, pins and release operations, asked for on `hgl.train.req.<user>` (ACCESS-20) with the same action list a timer's `call` uses (`act`); the lander is unchanged |
 | Alerts (TIMER-14) | the same form and the owner's feed; the coordinator watches the gateway's heartbeat as it watches the generator's |
 | Single-user Mac (TIMER-17) | holds no merge token (§10) and, with ACCESS-4, no GitHub token at all; the seat profile loses its GitHub grants |
 | Timers | the mirror's passes are service loops and stay internal (§10's migration); a controller's "look again later" is its own timer |
@@ -883,6 +1049,12 @@ Neither service is built inside the other, and neither is sliced before hgl-ai#7
 - **B. Free comments.** (a) Any seat may comment on any mirrored issue or pull
   request, stamped and limited (suggested). (b) Only on its own task's items; others
   go through the controller.
+- **C. Where the controller runs** (with #746's TIMER-16, which already withholds a
+  privileged key from an unconfined shared login). (a) The controller, and triage and
+  the architect, get an account of their own on the hub host, or a Seatbelt profile
+  on a Mac, before step 8; they then ask for their operations themselves (suggested).
+  (b) They stay on a shared login, and the owner runs approve, sendback, landing,
+  batch, pins, release and triage's edits at the console.
 
 ### 11.10 Tests
 
@@ -892,17 +1064,22 @@ live NATS JetStream; real `gh` and Seatbelt runs sit in the path-gated integrati
 
 | Rule | Test |
 | --- | --- |
-| ACCESS-6, 7 | a changed comment, label, review and thread reach `HGL_GH` in one pass; a 304 makes no second call; a deleted comment goes at the full pass; a value over the bound is cut and marked; an item over 15 min prints stale |
+| ACCESS-6, 9 | comments, reviews and threads whose bodies are each within the bound and together pass several pages: every page is under 256 KiB encoded, `--page` reaches the last, and `--threads --open` lists every open thread id; a body over the bound is cut and marked; a reader between a page write and the item write finds no missing page |
+| ACCESS-7 | a changed comment, label, review and thread reach `HGL_GH` in one pass; a 304 makes no second call; a deleted comment goes at the full pass; an item over 15 min prints stale; with the head, the item's cursor and a pending rollup all unchanged, one check finishing as another starts, and a thread resolved, reach the mirror in the next round |
 | ACCESS-8 | below the reserve the pass stretches, `--fresh` is refused, a Ready is still made and a comment is deferred |
 | ACCESS-9 | author class for owner, fleet, bot and other logins; a secret in a mirrored body is masked in output (PC-4) |
-| ACCESS-11 | of two users of one role neither reads or writes the other's request or result (live); a seat its signer's host does not serve is refused; a role claimed in the request is ignored (PC-12) |
-| ACCESS-12 | stop after each GitHub call and restart: one comment, one review, one issue (PC-10); two requests with one id race to one result (PC-11); a head that moved is refused (PC-1); a free comment starting `Ready:` is refused |
-| ACCESS-13 | the table as data: every operation against every role, allowed and refused; `risk-high` added by a worker, removed by none; a third re-run at one head refused; `thread post` text equals the thread record |
-| ACCESS-14 | a bundle whose old commit is not the remote head, a foreign branch, a forced history and a hygiene hit are refused; restart between fetch and push pushes once |
-| ACCESS-16 | `AgentEnv::Seat(rt).allows("GH_TOKEN")` is false for every runtime in `deny` and the Linux filter runs (today's test asserts the opposite); the profile has no GitHub grant; `git push` in a tree fails without a prompt |
+| ACCESS-11 | of two users of one role neither reads or writes the other's request or result (live); a seat the registry does not give the signer is refused; a role claimed in the request is ignored (PC-12); one id with other content is refused |
+| ACCESS-12 | stop after each GitHub call and restart: one comment, one review, one issue (PC-10); two requests with one id race to one result (PC-11); a head that moved is refused (PC-1); a free comment starting `Ready:` is refused; two deliberate re-runs of one failed check at one head are two re-runs, each redelivered makes no third, and a third command is refused; Ready twice at one head by two commands is one comment and one note |
+| ACCESS-13 | the table as data: every operation against every role, allowed and refused; `risk-high` added by a worker, removed by none; `thread post` text equals the thread record; an architect assigned a design, with `deny` on, goes from the bridge's checkout through `work checkpoint`, `describe` and `ready` to an open pull request, and an architect without the assignment is refused the same verbs |
+| ACCESS-14 | each of the four states, by bundle and by direct push: a new branch created; a retry after the push succeeded and before the result was stored is `done` with nothing pushed; an existing branch at `old` advanced; an unrelated tip, and an existing branch for `none`, refused with the three commits. Also a foreign branch, a forced history and a hygiene hit refused |
+| ACCESS-19 | with a matching `HGL_TREES` record written by the requester: a request for a task assigned to another seat, for a superseded generation, and for another branch of its own task are each refused; an `assign` with a bad signature makes no record; a ROLE-15 move replaces the record and the old seat is refused (live for the grants: a seat user cannot write `task.` or `rev.`) |
+| ACCESS-20 | live: the controller's own user asks for `pins sync` and reads the runner's `started` and `done`; a host's shared seat user cannot publish the request, and a request it forges under another subject is refused by the signer check; the gateway's user cannot pull `train-requests`; a redelivered `land` after the merge finishes the remaining steps once |
+| ACCESS-16 | `AgentEnv::Seat(rt).allows("GH_TOKEN")` is false for every runtime in `deny` and the Linux filter runs (today's test asserts the opposite); the profile has no GitHub grant; `git push` in a tree fails without a prompt. A host with a reviewer and an implementor on one login: `deny` for the reviewer alone is refused by the configuration check; with the old sign-in still present the switch's probe fails and no seat starts in `deny`; after the switch step both roles' first launches pass the probe and run |
+| ACCESS-21 | an interactive controller started with a synthetic `GH_TOKEN` and a sign-in directory in the parent environment and in the tmux server's: in `deny` the launch holds neither, and with a readable token file `agent start` refuses; a session of an older policy is refused by `attach`, `note wait` and an asking verb, and fails `doctor`; a process with `HGL_AI_SEAT` and no policy record is refused |
 | ACCESS-17 | the probe finds a planted variable, sign-in, credential helper and token file, and the bridge then refuses the seat; the shim records in `observe` and refuses in `deny`, with one alert |
-| ACCESS-18 | scripted counts and reported use: an excess in two rounds alerts once, in one round does not |
-| Step 9 | a lint over `skill/SKILL.md` and the bridge prompt: no `gh api`, `gh pr`, `gh issue`, `git push` once a role is `deny` |
+| ACCESS-18 | scripted charges and reported use: two tokens of one login reconcile as one principal with no alert; a query charged several points counts its points; a reset starts new keys and the old window is judged alone; an excess in two rounds alerts once, in one round does not; a counter key is writable by its own service user only (live) |
+| ACCESS-22 | none: it states limits. Step 10's criterion is checked by the shim count's test |
+| Step 9 | a lint over `skill/SKILL.md` and the bridge prompt: no `gh api`, `gh pr`, `gh issue`, `git push` for a role once its step 9 has landed |
 
 Not verified: that every review-thread change moves an item's `updated` time (the full
 pass covers a miss); whether GitHub's reported use counts a 304 (documented as not);
