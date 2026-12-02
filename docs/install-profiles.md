@@ -560,7 +560,8 @@ Use the global `--config` option for a service with a private config path.
 Restart with the new label after both edits. If interrupted, rerun the same
 command before restarting. Allow any abandoned hub lease to expire first.
 
-The command moves the tree registrations and retires the old heartbeats.
+The command moves the tree registrations and retires the old client heartbeats,
+including their main-node reports. Pending owner alerts are preserved.
 The worktrees stay on disk, with their task sequences and metadata intact.
 JetStream assigns new revisions to the new keys. Past build records keep
 their original labels. New disk readings use the new label, idle tracking

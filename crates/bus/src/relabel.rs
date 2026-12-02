@@ -15,8 +15,10 @@ pub struct TreeRelabel<'a> {
 }
 
 pub struct HostRelabel<'a> {
+    bus: &'a Bus,
     store: &'a kv::Store,
     entries: Vec<kv::Entry>,
+    main_client_label: Option<String>,
 }
 
 impl Bus {
@@ -75,7 +77,7 @@ impl Bus {
         Ok(TreeRelabel { store, moves })
     }
 
-    /// Snapshot the old advertisements, including the pre-incarnation bridge key.
+    /// Plan retirement of the old advertisements and main-node client reporters.
     pub async fn plan_host_relabel(
         &self,
         old: &str,
@@ -100,7 +102,16 @@ impl Bus {
                 entries.push(e);
             }
         }
-        Ok(HostRelabel { store, entries })
+        let main_client_label = self
+            .main_has_client_reporters(old)
+            .await?
+            .then(|| old.to_owned());
+        Ok(HostRelabel {
+            bus: self,
+            store,
+            entries,
+            main_client_label,
+        })
     }
 }
 
@@ -148,9 +159,16 @@ impl HostRelabel<'_> {
         self.entries.iter().map(|e| e.key.as_str())
     }
 
+    pub fn retires_main_node_clients(&self) -> bool {
+        self.main_client_label.is_some()
+    }
+
     pub async fn apply(self) -> Result<()> {
         for e in self.entries {
             purge(self.store, &e).await?;
+        }
+        if let Some(host) = self.main_client_label {
+            self.bus.main_retire_clients(&host).await?;
         }
         Ok(())
     }

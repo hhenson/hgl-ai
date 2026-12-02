@@ -1,6 +1,6 @@
 use super::*;
 use hgl_ai_bridge::lock::{FileLock, TURN_LOCK};
-use hgl_ai_bus::Bus;
+use hgl_ai_bus::{Bus, HOSTS_TTL, power::PowerEvent};
 use hgl_ai_proto::{HostRecord, TreeRecord, build::builder_key, utc_now_stamp};
 
 #[test]
@@ -272,4 +272,78 @@ fn relabel_keeps_existing_checkouts_and_refuses_busy_clients() {
     assert_eq!(registered(), restored);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), config_text);
     assert!(!recovery.exists());
+}
+
+#[test]
+fn relabel_retires_main_node_clients_and_preserves_the_coordinator() {
+    let d = Scratch::new("relabel-main");
+    let Some(hub) = Hub::start(&d.0) else { return };
+    let token = d.0.join("hub.token");
+    std::fs::write(&token, &hub.token).unwrap();
+    let (_, path) = config(&d.0, &hub.url, &token);
+    let init = hgl(&path, &["init"]).output().unwrap();
+    assert!(init.status.success(), "{}", err(&init));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let bus = rt
+        .block_on(Bus::connect(&Config::load(&path).unwrap()))
+        .unwrap();
+
+    let now = 1_000;
+    for (old, keep_coordinator) in [("client-main", false), ("shared-main", true)] {
+        let mut cfg = Config::load(&path).unwrap();
+        cfg.host = old.into();
+        cfg.power.main_node = true;
+        cfg.save(&path).unwrap();
+        let new = format!("{old}-new");
+        let key = format!("mainnode.{old}");
+        rt.block_on(async {
+            if keep_coordinator {
+                bus.main_event(old, false, "coordinator", PowerEvent::Heartbeat, now)
+                    .await
+                    .unwrap();
+            }
+            bus.main_event(old, true, "bridge-id", PowerEvent::Heartbeat, now + 1)
+                .await
+                .unwrap();
+            let event = if keep_coordinator {
+                PowerEvent::Sleep
+            } else {
+                PowerEvent::Heartbeat
+            };
+            bus.main_event(old, true, "builder-id", event, now + 2)
+                .await
+                .unwrap();
+        });
+        let before = rt.block_on(bus.state_get(&key)).unwrap().unwrap();
+        let preview = hgl(&path, &["client", "relabel", &new, "--dry-run"])
+            .output()
+            .unwrap();
+        assert!(preview.status.success(), "{}", err(&preview));
+        assert!(out(&preview).contains(&key), "{}", out(&preview));
+        let after = rt.block_on(bus.state_get(&key)).unwrap().unwrap();
+        assert_eq!(before.revision, after.revision);
+        let changed = hgl(&path, &["client", "relabel", &new]).output().unwrap();
+        assert!(changed.status.success(), "{}", err(&changed));
+
+        if keep_coordinator {
+            let nodes = rt.block_on(bus.main_nodes()).unwrap();
+            let node = nodes.iter().find(|n| n.host == old).unwrap();
+            assert_eq!(node.last_seen(), Some(now));
+            assert!(!node.record().policy.portable);
+            assert_eq!(node.alerts.len(), 1, "the pending sleep alert survives");
+            assert!(node.alerts[0].explicit);
+            assert_eq!(node.alerts[0].at, now + 2);
+        } else {
+            // An observer past the heartbeat TTL cannot report an outage for a retired label.
+            rt.block_on(bus.main_check(old, now + 2 + HOSTS_TTL.as_secs() as i64))
+                .unwrap();
+            assert!(rt.block_on(bus.state_get(&key)).unwrap().is_none());
+            assert!(rt.block_on(bus.hosts()).unwrap().is_empty());
+            let reused = hgl(&path, &["client", "relabel", old]).output().unwrap();
+            assert!(reused.status.success(), "{}", err(&reused));
+        }
+    }
 }

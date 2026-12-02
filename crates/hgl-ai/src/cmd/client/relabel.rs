@@ -171,6 +171,7 @@ impl Relabel<'_> {
         } = self.rename;
         let labels = Box::pin(quiet_labels(bus, self.cfg, old, new, *builder_only)).await?;
         let heartbeats = bus.plan_host_relabel(old, &labels, !builder_only).await?;
+        let retire_main_node_clients = heartbeats.retires_main_node_clients();
         let trees = if *builder_only {
             None
         } else {
@@ -187,6 +188,9 @@ impl Relabel<'_> {
             for key in heartbeats.keys() {
                 println!("would retire HGL_HOSTS/{key}");
             }
+            if retire_main_node_clients {
+                println!("would retire client heartbeats in HGL_STATE/mainnode.{old}");
+            }
             println!("would set host = {new:?} in {}", self.path.display());
             return Ok(());
         }
@@ -202,6 +206,9 @@ impl Relabel<'_> {
         let count = heartbeats.keys().count();
         heartbeats.apply().await?;
         println!("retired {count} HGL_HOSTS records");
+        if retire_main_node_clients {
+            println!("retired client heartbeats in HGL_STATE/mainnode.{old}");
+        }
         if self.cfg.host != *new {
             ensure!(
                 fs::read_to_string(self.path)? == original,
