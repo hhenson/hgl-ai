@@ -301,7 +301,8 @@ cars, capacity, stale labels, status, tracked programmes) and the note rules.
 **Hub document.** The runbook and the fleet policy run as one versioned document in
 `HGL_STATE`, which the console's Runbook page shows (hgl-ai#728). `controller.runbook`
 holds the current revision as JSON: `v`, `revision`, `author`, `date`, `source`,
-`reason`, `text` (the runbook, then the rendered fleet policy; at most 32 KiB).
+`reason`, `text` (the runbook, then the rendered fleet policy; at most 32 KiB), and
+optional `status_post_secs` (the periodic status cadence).
 `controller.runbook.r<N>` keeps each revision unchanged.
 
 ```
@@ -327,7 +328,10 @@ archive `controller.runbook.r<N>` holds the same document. The prompt states
 `Runbook revision N` and the turn's environment carries `HGL_AI_RUNBOOK_REVISION=N`
 for its turn record (hgl-ai#728). With no readable document the bridge uses the
 built-in source with the local fleet policy as revision 0, and warns. The status cadence
-is the published policy's: the console's tick orders no post, and tick step 7 decides.
+is the published policy's: the console's tick orders no post. For each tick the bridge
+names its periodic interval (the tick's UTC time rounded down to a multiple of the cadence
+since the epoch; the tick itself without one), and the periodic report for it starts
+`Periodic status for <interval>`, so a landing report never counts as periodic.
 
 **Owner-only.** The controller escalates `[fleet] owner_only` and never does it.
 Default: specification and language rulings, release tags, force-merges of

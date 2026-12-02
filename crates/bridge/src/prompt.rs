@@ -37,6 +37,8 @@ pub struct Context<'a> {
     /// The runbook and fleet policy of a headless controller turn
     /// ([`load_controller_runbook`]).
     pub controller_runbook: Option<&'a str>,
+    /// The periodic status cadence of that runbook, in seconds; absent: every tick.
+    pub status_post_secs: Option<u64>,
 }
 
 /// The built-in runbook, the fallback when the hub holds no readable `controller.runbook`
@@ -51,8 +53,8 @@ pub use hgl_ai_config::fleet::{MAX_POLICY, render as fleet_policy};
 pub fn controller_runbook(
     hub: Option<&hgl_ai_proto::runbook::Runbook>,
     cfg: &hgl_ai_config::Config,
-) -> (String, u64) {
-    match hub {
+) -> ControllerRunbook {
+    let (text, revision) = match hub {
         Some(r) => (
             format!(
                 "Runbook revision {} from hub state `{}` (by {}, {}; {}):\n{}\n",
@@ -75,7 +77,53 @@ pub fn controller_runbook(
             ),
             0,
         ),
+    };
+    let status_post_secs = match hub {
+        Some(r) => r.status_post_secs,
+        None => cfg
+            .fleet
+            .status_post_every
+            .as_deref()
+            .and_then(hgl_ai_config::parse_duration)
+            .map(|d| d.as_secs()),
+    };
+    ControllerRunbook {
+        text,
+        revision,
+        status_post_secs,
     }
+}
+
+/// What a controller turn runs under: the runbook text, its revision (0: built-in) and
+/// its periodic status cadence in seconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControllerRunbook {
+    pub text: String,
+    pub revision: u64,
+    pub status_post_secs: Option<u64>,
+}
+
+/// Each tick's periodic status interval (tick step 7), computed here so the decision does
+/// not depend on telling a periodic report from a landing report by its time.
+fn tick_lines(notes: &[Item], cadence: Option<u64>) -> String {
+    let mut s = String::new();
+    for (_, _, n) in notes {
+        if n.kind != hgl_ai_proto::Kind::Tick {
+            continue;
+        }
+        let Some(at) = hgl_ai_proto::parse_stamp(&n.created_at) else {
+            continue;
+        };
+        let interval = hgl_ai_proto::runbook::periodic_interval(at, cadence);
+        let _ = writeln!(
+            s,
+            "Tick {}: its periodic status interval is {interval}. Unless `hgl-ai status list` \
+             already has a report whose first line is `Periodic status for {interval}`, post \
+             one with that first line. Other reports (a landing, a blocked seat) do not count.",
+            n.created_at
+        );
+    }
+    s
 }
 
 /// Read the hub's runbook for a controller turn; a missing, unreadable or invalid one
@@ -84,7 +132,7 @@ pub(super) async fn load_controller_runbook(
     bus: &impl BusApi,
     seat: &Seat,
     cfg: &hgl_ai_config::Config,
-) -> (String, u64) {
+) -> ControllerRunbook {
     let hub = match bus.state_get(hgl_ai_proto::runbook::KEY).await {
         Ok(Some(v)) => match hgl_ai_proto::runbook::Runbook::parse(&v) {
             Ok(r) => Some(r),
@@ -119,9 +167,9 @@ pub(super) async fn load_controller_runbook(
         }
         None => None,
     };
-    let (text, revision) = controller_runbook(hub.as_ref(), cfg);
-    tracing::info!(%seat, revision, "controller turn runbook");
-    (text, revision)
+    let runbook = controller_runbook(hub.as_ref(), cfg);
+    tracing::info!(%seat, revision = runbook.revision, "controller turn runbook");
+    runbook
 }
 
 /// The distinct note kinds of a batch, in order: the runbook lines this turn follows.
@@ -288,6 +336,7 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
             if let Some(runbook) = c.controller_runbook {
                 s.push_str(runbook);
             }
+            s.push_str(&tick_lines(notes, c.status_post_secs));
         }
         Role::Triage => s.push_str(
             "Read the repository’s work labels with `hgl-ai gh labels show REPO`. Write the names it reports. Assign claimable or priority issues only. The PR-ready label belongs on a pull request at its Ready head.\n",
@@ -476,6 +525,7 @@ mod tests {
             mode: None,
             author_checklist: None,
             controller_runbook: None,
+            status_post_secs: None,
         }
     }
 
@@ -785,23 +835,26 @@ note = "console phases"
             source: "hgl-ai@0123abcd skill/controller-runbook.md".into(),
             reason: "phase tracking".into(),
             text: "HUB RUNBOOK TEXT\n- tick: hub checklist\n".into(),
+            status_post_secs: Some(3 * 3600),
         };
         // Missing, invalid, then valid; a hub outage falls back too.
-        let (text, rev) = load_controller_runbook(&bus, &s, &cfg).await;
+        let rb = load_controller_runbook(&bus, &s, &cfg).await;
+        let (text, rev) = (rb.text, rb.revision);
         assert_eq!(rev, 0);
         assert!(text.starts_with("Runbook revision 0: the bridge's built-in fallback"));
         assert!(text.contains("Controller runbook (OWN-7") && text.contains("Fleet policy"));
         bus.set_state(hgl_ai_proto::runbook::KEY, "{\"v\":1}");
-        assert_eq!(load_controller_runbook(&bus, &s, &cfg).await.1, 0);
+        assert_eq!(load_controller_runbook(&bus, &s, &cfg).await.revision, 0);
         bus.set_state(hgl_ai_proto::runbook::KEY, &doc.to_json());
         // Without its archive, or with a different one, the document is not used.
-        assert_eq!(load_controller_runbook(&bus, &s, &cfg).await.1, 0);
+        assert_eq!(load_controller_runbook(&bus, &s, &cfg).await.revision, 0);
         let mut other = doc.clone();
         other.text = "REWRITTEN".into();
         bus.set_state(&hgl_ai_proto::runbook::revision_key(7), &other.to_json());
-        assert_eq!(load_controller_runbook(&bus, &s, &cfg).await.1, 0);
+        assert_eq!(load_controller_runbook(&bus, &s, &cfg).await.revision, 0);
         bus.set_state(&hgl_ai_proto::runbook::revision_key(7), &doc.to_json());
-        let (text, rev) = load_controller_runbook(&bus, &s, &cfg).await;
+        let rb = load_controller_runbook(&bus, &s, &cfg).await;
+        let (text, rev) = (rb.text, rb.revision);
         assert_eq!(rev, 7);
         assert!(
             text.starts_with(
@@ -815,15 +868,69 @@ note = "console phases"
             "one document, not two"
         );
         bus.set_state_down(true);
-        assert_eq!(load_controller_runbook(&bus, &s, &cfg).await.1, 0);
+        assert_eq!(load_controller_runbook(&bus, &s, &cfg).await.revision, 0);
+    }
+
+    /// r6: with hourly ticks and a three-hour cadence, a 00:00 periodic report and a 02:00
+    /// landing report must leave 03:00 due; the tick line names the interval to check.
+    #[test]
+    fn each_tick_names_the_periodic_interval_it_serves() {
+        let s = seat("controller");
+        let mut c = ctx(None, &s);
+        c.role = Role::Controller;
+        c.status_post_secs = Some(3 * 3600);
+        let tick = |stamp: &str| {
+            let mut n = Note::new(Seat::console(), s.clone(), Kind::Tick, "[console] Tick");
+            n.created_at = stamp.into();
+            n
+        };
+        let (two, three) = (tick("20261202T020000Z"), tick("20261202T030000Z"));
+        let p = build(&c, &[(1, 1, &two), (2, 1, &three)]);
+        for needle in [
+            "Tick 20261202T020000Z: its periodic status interval is 20261202T000000Z.",
+            "Tick 20261202T030000Z: its periodic status interval is 20261202T030000Z.",
+            "`Periodic status for 20261202T030000Z`",
+            "Other reports (a landing, a blocked seat) do not count.",
+        ] {
+            assert!(p.contains(needle), "missing {needle:?} in\n{p}");
+        }
+        // Without a cadence every tick is its own interval; other roles get no tick line.
+        c.status_post_secs = None;
+        assert!(build(&c, &[(1, 1, &two)]).contains("interval is 20261202T020000Z."));
+        let w = ctx(None, &s);
+        assert!(!build(&w, &[(1, 1, &two)]).contains("periodic status interval"));
+    }
+
+    #[tokio::test]
+    async fn the_hub_documents_cadence_wins_over_the_local_one() {
+        let mut cfg = policy_config();
+        cfg.fleet.status_post_every = Some("1h".into());
+        let mut doc = hgl_ai_proto::runbook::Runbook {
+            v: 1,
+            revision: 2,
+            author: "controller".into(),
+            date: "20261202T140000Z".into(),
+            source: "src".into(),
+            reason: "r".into(),
+            text: "T".into(),
+            status_post_secs: Some(3 * 3600),
+        };
+        assert_eq!(
+            controller_runbook(Some(&doc), &cfg).status_post_secs,
+            Some(3 * 3600)
+        );
+        doc.status_post_secs = None;
+        assert_eq!(controller_runbook(Some(&doc), &cfg).status_post_secs, None);
+        assert_eq!(controller_runbook(None, &cfg).status_post_secs, Some(3600));
     }
 
     #[test]
     fn a_controller_turn_names_its_triggers_and_carries_runbook_and_policy() {
         let s = seat("claude");
         let cfg = policy_config();
-        let (policy, revision) = controller_runbook(None, &cfg);
-        assert_eq!(revision, 0);
+        let rb = controller_runbook(None, &cfg);
+        assert_eq!(rb.revision, 0);
+        let policy = rb.text;
         let mut c = ctx(None, &s);
         c.role = Role::Controller;
         c.controller_runbook = Some(&policy);
@@ -853,7 +960,7 @@ note = "console phases"
             "take the first matching work preference's first eligible seat",
             "or one whose action is `escalate`",
             "a hand-written Ready comment",
-            "when it is due under the status cadence in the fleet policy below",
+            "for the interval each tick line below names",
             "exactly one canonical Ready comment at the full current head",
             "not `train status`",
             "Never record a ruling from a non-answer",

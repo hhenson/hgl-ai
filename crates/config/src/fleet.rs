@@ -227,70 +227,12 @@ pub fn render(cfg: &crate::Config) -> String {
             .join(", ")
     };
     let f = &cfg.fleet;
-    // The cadence, owner-only actions and family rules come first and are never cut. Their
-    // size is bounded on its own: owner_only by validation (MAX_OWNER_ONLY), each list of
-    // repositories by MAX_LIST, so the head stays under MAX_HEAD whatever the gate map holds.
-    let mut head = String::from("Fleet policy (this host's configuration):\n");
-    let tick = cfg.console.as_ref().map_or_else(
-        || "the console's `status_every`".to_string(),
-        |c| format!("every {} (`[console] status_every`)", text(&c.status_every)),
-    );
-    let post = f.status_post_every.as_deref().map_or_else(
-        || "at every tick".to_string(),
-        |p| {
-            format!(
-                "every {} (tick step 7 decides from `hgl-ai status list`)",
-                text(p)
-            )
-        },
-    );
-    let _ = writeln!(head, "- Ticks: {tick}; status post {post}.");
-    head.push_str("- Owner-only (escalate; never do):");
-    for a in &f.owner_only {
-        let _ = write!(head, " {};", text(a));
+    let mut head = render_head(cfg);
+    // `check_head` holds a valid configuration's head to MAX_HEAD; an unvalidated one is
+    // still cut to the policy bound rather than overflow it.
+    if head.len() > MAX_HEAD {
+        head = truncate_within(&head, MAX_POLICY);
     }
-    head.pop();
-    head.push_str(
-        ".\n- Family rules: a merge needs a clean receipt from a family other than the author's (ROLE-11)",
-    );
-    let names = |pick: &dyn Fn(&crate::RepoGate) -> bool| {
-        capped(
-            cfg.github
-                .gate
-                .iter()
-                .filter(|(_, g)| pick(g))
-                .map(|(r, _)| text(r)),
-        )
-    };
-    let bar = names(&|g| g.owner_bar);
-    if !bar.is_empty() {
-        let _ = write!(
-            head,
-            "; owner bar, also excluding the signing architect's family: {bar}"
-        );
-    }
-    let open = names(&|g| !g.review_receipt);
-    if !open.is_empty() {
-        let _ = write!(head, "; no receipt required: {open}");
-    }
-    if !cfg.github.spec_repos.is_empty() {
-        let spec = capped(cfg.github.spec_repos.iter().map(|r| text(r)));
-        let _ = write!(head, "; routed by hand: {spec}");
-    }
-    head.push_str(".\n");
-    if !f.track.is_empty() {
-        head.push_str("- Tracked programmes (tick step 8):");
-        for t in &f.track {
-            let _ = write!(head, " {}", text(&t.issue));
-            if let Some(n) = t.through {
-                let _ = write!(head, " through phase {n}");
-            }
-            head.push(';');
-        }
-        head.pop();
-        head.push_str(".\n");
-    }
-    debug_assert!(head.len() <= MAX_HEAD, "{}", head.len());
     let mut s = String::new();
     if f.open_prs.is_empty() {
         s.push_str("- Open-PR caps: none configured.\n");
@@ -389,6 +331,90 @@ pub fn render(cfg: &crate::Config) -> String {
     let room = MAX_POLICY.saturating_sub(head.len());
     head.push_str(&truncate_within(&s, room));
     head
+}
+
+/// The protected head of the policy, as rendered (escaped): cadence, owner-only actions,
+/// family rules and tracked programmes. Never cut; [`check_head`] bounds it.
+pub fn render_head(cfg: &crate::Config) -> String {
+    let text = |t: &str| single_line(t.trim(), MAX_TEXT);
+    let f = &cfg.fleet;
+    // The cadence, owner-only actions and family rules come first and are never cut. Their
+    // size is bounded on its own: owner_only by validation (MAX_OWNER_ONLY), each list of
+    // repositories by MAX_LIST, so the head stays under MAX_HEAD whatever the gate map holds.
+    let mut head = String::from("Fleet policy (this host's configuration):\n");
+    let tick = cfg.console.as_ref().map_or_else(
+        || "the console's `status_every`".to_string(),
+        |c| format!("every {} (`[console] status_every`)", text(&c.status_every)),
+    );
+    let post = f.status_post_every.as_deref().map_or_else(
+        || "at every tick".to_string(),
+        |p| {
+            format!(
+                "every {} (tick step 7 decides from `hgl-ai status list`)",
+                text(p)
+            )
+        },
+    );
+    let _ = writeln!(head, "- Ticks: {tick}; status post {post}.");
+    head.push_str("- Owner-only (escalate; never do):");
+    for a in &f.owner_only {
+        let _ = write!(head, " {};", text(a));
+    }
+    head.pop();
+    head.push_str(
+        ".\n- Family rules: a merge needs a clean receipt from a family other than the author's (ROLE-11)",
+    );
+    let names = |pick: &dyn Fn(&crate::RepoGate) -> bool| {
+        capped(
+            cfg.github
+                .gate
+                .iter()
+                .filter(|(_, g)| pick(g))
+                .map(|(r, _)| text(r)),
+        )
+    };
+    let bar = names(&|g| g.owner_bar);
+    if !bar.is_empty() {
+        let _ = write!(
+            head,
+            "; owner bar, also excluding the signing architect's family: {bar}"
+        );
+    }
+    let open = names(&|g| !g.review_receipt);
+    if !open.is_empty() {
+        let _ = write!(head, "; no receipt required: {open}");
+    }
+    if !cfg.github.spec_repos.is_empty() {
+        let spec = capped(cfg.github.spec_repos.iter().map(|r| text(r)));
+        let _ = write!(head, "; routed by hand: {spec}");
+    }
+    head.push_str(".\n");
+    if !f.track.is_empty() {
+        head.push_str("- Tracked programmes (tick step 8):");
+        for t in &f.track {
+            let _ = write!(head, " {}", text(&t.issue));
+            if let Some(n) = t.through {
+                let _ = write!(head, " through phase {n}");
+            }
+            head.push(';');
+        }
+        head.pop();
+        head.push_str(".\n");
+    }
+    head
+}
+
+/// The rendered head fits [`MAX_HEAD`]: raw byte limits cannot see escaping (a decomposed
+/// character renders several times longer), so the configuration is checked as rendered.
+pub fn check_head(cfg: &crate::Config) -> Result<(), String> {
+    let n = render_head(cfg).len();
+    if n > MAX_HEAD {
+        return Err(format!(
+            "fleet: the protected policy (cadence, owner_only, family rules, tracked \
+             programmes) renders to {n} bytes; the limit is {MAX_HEAD}"
+        ));
+    }
+    Ok(())
 }
 
 const MARKER_MAX: usize = 96;
@@ -549,6 +575,49 @@ mod tests {
         let mut long = c.fleet.clone();
         long.track[0].issue = format!("{}#7", "r".repeat(MAX_ISSUE));
         assert!(long.validate().is_err());
+    }
+
+    /// r6: raw-byte limits passed decomposed owner-only actions whose escaped rendering,
+    /// with full gate lists and eight programmes, made the protected head exceed 8 KiB.
+    #[test]
+    fn the_protected_head_is_checked_as_rendered() {
+        let mut c = parse("").unwrap();
+        let long = |i: usize| format!("repo-{i:03}-{}", "r".repeat(40));
+        c.github.spec_repos = (0..120).map(long).collect();
+        for i in 0..120 {
+            let mut g = c.github.gate.values().next().cloned().unwrap();
+            g.owner_bar = true;
+            g.review_receipt = i % 2 == 0;
+            c.github.gate.insert(long(i), g);
+        }
+        c.fleet.track = (1..=MAX_TRACK)
+            .map(|i| Track {
+                issue: format!("{}#{i}", "t".repeat(80)),
+                through: Some(6),
+                note: None,
+            })
+            .collect();
+        // Raw: 32 actions of 41 bytes, well under MAX_OWNER_ONLY; rendered: 7 bytes per mark.
+        c.fleet.owner_only = (0..MAX_ROWS)
+            .map(|i| {
+                format!(
+                    "{}{}",
+                    char::from(b'a' + (i % 26) as u8),
+                    "\u{301}".repeat(20)
+                )
+            })
+            .collect();
+        c.fleet.validate().unwrap();
+        let head = render_head(&c);
+        assert!(head.len() > MAX_HEAD, "{}", head.len());
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("renders to"), "{err}");
+        // Unvalidated, it is still cut to the bound rather than overflow it.
+        assert!(render(&c).len() <= MAX_POLICY, "{}", render(&c).len());
+        // The same shape in ASCII passes, and renders within the bound.
+        c.fleet.owner_only = (0..MAX_ROWS).map(|i| format!("action {i}")).collect();
+        c.validate().unwrap();
+        assert!(render(&c).len() <= MAX_POLICY);
     }
 
     #[test]

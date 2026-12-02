@@ -77,6 +77,19 @@ fn plan(
     if body.trim().is_empty() {
         return Err("the runbook source is empty".into());
     }
+    // The request itself (author, source, reason, date) is valid before any plan that
+    // writes, an unchanged one's archive repair included.
+    Runbook {
+        v: 1,
+        revision: 1,
+        author: author.trim().to_string(),
+        date: date.clone(),
+        source: source.trim().to_string(),
+        reason: reason.trim().to_string(),
+        text: body.to_string(),
+        status_post_secs: None,
+    }
+    .validate()?;
     let text = format!("{}\n\n{}", body.trim_end(), policy);
     let (revision, repair) = match &hub.current {
         Some(c) => {
@@ -111,6 +124,7 @@ fn plan(
         source: source.trim().to_string(),
         reason: reason.trim().to_string(),
         text,
+        status_post_secs: None,
     };
     doc.validate()?;
     Ok(Plan::Publish { doc, repair })
@@ -231,13 +245,21 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             if *repair && let Some(c) = &hub.current {
                 archive(&bus, c).await?;
             }
-            let doc = match plan {
+            let mut doc = match plan {
                 Plan::Unchanged { revision, .. } => {
                     println!("unchanged: revision {revision} already has this text");
                     return Ok(EXIT_OK);
                 }
                 Plan::Publish { doc, .. } => doc,
             };
+            // The cadence the bridge turns into each tick's periodic interval; the policy
+            // text names it too, so a changed cadence is a new revision.
+            doc.status_post_secs = cfg
+                .fleet
+                .status_post_every
+                .as_deref()
+                .and_then(hgl_ai_config::parse_duration)
+                .map(|d| d.as_secs());
             bus.state_replace(KEY, &doc.to_json(), rev)
                 .await
                 .map_err(|e| match e {
@@ -365,6 +387,36 @@ mod tests {
         let c = doc_of(publish(&hub(None, None, 0), "c").unwrap());
         let resumed = doc_of(publish(&hub(None, None, 2), "c").unwrap());
         assert_eq!((c.revision, resumed.revision), (1, 3));
+    }
+
+    /// r6: an unchanged publish with an empty reason exited 0 and repaired the archive.
+    #[test]
+    fn an_invalid_request_is_refused_even_when_the_text_is_unchanged() {
+        let one = doc_of(publish(&hub(None, None, 0), "a").unwrap());
+        let missing_archive = hub(Some(&one), None, 0);
+        for (author, source, reason) in [("a", "s", ""), ("", "s", "r"), ("a", " ", "r")] {
+            assert!(
+                plan(
+                    &missing_archive,
+                    "a",
+                    "POLICY",
+                    author,
+                    source,
+                    reason,
+                    NOW.into()
+                )
+                .is_err(),
+                "{author:?} {source:?} {reason:?}"
+            );
+        }
+        // A valid unchanged retry still repairs the archive.
+        assert_eq!(
+            publish(&missing_archive, "a").unwrap(),
+            Plan::Unchanged {
+                revision: 1,
+                repair: true
+            }
+        );
     }
 
     #[test]

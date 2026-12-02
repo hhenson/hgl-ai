@@ -120,6 +120,7 @@ async fn a_headless_controller_turn_per_trigger_carries_runbook_and_policy() {
         date: "20261202T140000Z".into(),
         source: "demo@0123abcd skill/controller-runbook.md".into(),
         reason: "test".into(),
+        status_post_secs: None,
         text: "HUB RUNBOOK: tick step 8 tracks demo#9.\n".into(),
     };
     h.bus.set_state(hgl_ai_proto::runbook::KEY, &doc.to_json());

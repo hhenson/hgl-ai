@@ -1051,7 +1051,8 @@ impl<B: BusApi> Bridge<B> {
                 hold: job.hold.as_deref(),
                 mode: job.mode.as_deref(),
                 author_checklist: author_checklist.as_deref(),
-                controller_runbook: runbook.as_ref().map(|(text, _)| text.as_str()),
+                controller_runbook: runbook.as_ref().map(|r| r.text.as_str()),
+                status_post_secs: runbook.as_ref().and_then(|r| r.status_post_secs),
             },
             &items,
         );
@@ -1085,7 +1086,7 @@ impl<B: BusApi> Bridge<B> {
             ("HGL_AI_ROLE", seat.cfg.role.as_str().into()),
         ];
         spec.env.extend(env.into_iter().map(|(k, v)| (k.into(), v)));
-        if let Some((_, revision)) = &runbook {
+        if let Some(revision) = runbook.as_ref().map(|r| r.revision) {
             // The revision this turn runs under, for its turn record (hgl-ai#728).
             spec.env.push((
                 "HGL_AI_RUNBOOK_REVISION".into(),

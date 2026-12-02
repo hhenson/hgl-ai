@@ -40,6 +40,22 @@ pub struct Runbook {
     pub reason: String,
     /// The runbook and the fleet policy, Markdown.
     pub text: String,
+    /// The periodic status cadence in seconds (`[fleet] status_post_every`); absent: a
+    /// periodic report every tick. The bridge turns it into each tick's interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_post_secs: Option<u64>,
+}
+
+/// The periodic status interval a tick at `at` serves: `at` rounded down to a multiple
+/// of `cadence` seconds since the epoch, or `at` itself without a cadence (tick step 7).
+pub fn periodic_interval(at: chrono::DateTime<chrono::Utc>, cadence: Option<u64>) -> String {
+    let t = at.timestamp();
+    let start = match cadence {
+        Some(c) if c > 0 => t - t.rem_euclid(c as i64),
+        _ => t,
+    };
+    chrono::DateTime::from_timestamp(start, 0)
+        .map_or_else(|| crate::utc_stamp(at), crate::utc_stamp)
 }
 
 impl Runbook {
@@ -64,6 +80,9 @@ impl Runbook {
                     "runbook: {name} must be one line of 1 to {MAX_FIELD} bytes"
                 ));
             }
+        }
+        if self.status_post_secs == Some(0) {
+            return Err("runbook: status_post_secs must be positive".into());
         }
         if self.text.trim().is_empty() || self.text.len() > MAX_TEXT {
             return Err(format!("runbook: text must be 1 to {MAX_TEXT} bytes"));
@@ -103,6 +122,7 @@ mod tests {
             source: "hgl-ai@0123abcd skill/controller-runbook.md".into(),
             reason: "add phase tracking".into(),
             text: "# Runbook\n\n- tick: …\n".into(),
+            status_post_secs: Some(3 * 3600),
         }
     }
 
@@ -110,7 +130,8 @@ mod tests {
     fn a_runbook_round_trips_and_rejects_bad_fields() {
         let d = doc();
         assert_eq!(Runbook::parse(&d.to_json()).unwrap(), d);
-        let bad: [fn(&mut Runbook); 8] = [
+        let bad: [fn(&mut Runbook); 9] = [
+            |d| d.status_post_secs = Some(0),
             |d| d.v = 2,
             |d| d.revision = 0,
             |d| d.date = "2026-12-02".into(),
@@ -129,6 +150,28 @@ mod tests {
         let mut extra: serde_json::Value = serde_json::from_str(&doc().to_json()).unwrap();
         extra["extra"] = 1.into();
         assert!(Runbook::parse(&extra.to_string()).is_err());
+    }
+
+    #[test]
+    fn a_tick_serves_the_interval_its_time_rounds_down_to() {
+        use chrono::TimeZone;
+        let at = |h, m| chrono::Utc.with_ymd_and_hms(2026, 12, 2, h, m, 0).unwrap();
+        let three = Some(3 * 3600);
+        // Hourly ticks with a three-hour cadence: 00, 01 and 02 share one interval.
+        for h in 0..3 {
+            assert_eq!(periodic_interval(at(h, 0), three), "20261202T000000Z");
+        }
+        assert_eq!(periodic_interval(at(3, 0), three), "20261202T030000Z");
+        assert_eq!(periodic_interval(at(5, 59), three), "20261202T030000Z");
+        // Without a cadence every tick is its own interval.
+        assert_eq!(periodic_interval(at(1, 0), None), "20261202T010000Z");
+        // An old document without the field still parses.
+        let mut v: serde_json::Value = serde_json::from_str(&doc().to_json()).unwrap();
+        v.as_object_mut().unwrap().remove("status_post_secs");
+        assert_eq!(
+            Runbook::parse(&v.to_string()).unwrap().status_post_secs,
+            None
+        );
     }
 
     #[test]
