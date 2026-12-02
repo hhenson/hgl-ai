@@ -276,6 +276,38 @@ async fn a_missing_cli_drops_the_note_once_and_tells_the_controller() {
     ] {
         assert!(told[0].body.contains(&part), "{part}: {}", told[0].body);
     }
+    // The startup check told the controller first, before the note was dropped
+    // (hgl-ai#713), naming only the runtime that is missing.
+    let sent = h.bus.sent();
+    let alert = sent
+        .iter()
+        .position(|n| n.body.contains("at startup, cannot start"))
+        .expect("a startup alert");
+    let dropped = sent
+        .iter()
+        .position(|n| n.body.contains("cannot start a turn in"))
+        .unwrap();
+    assert!(alert < dropped, "the alert precedes the drop");
+    let alert = &sent[alert];
+    assert_eq!(alert.recipient.as_str(), "claude");
+    assert_eq!(alert.sender.as_str(), "w1");
+    assert!(alert.body.contains("codex (") && alert.body.contains("missing-codex"));
+    assert!(!alert.body.contains("agy ("), "{}", alert.body);
+    assert!(alert.body.contains("these runtimes"), "{}", alert.body);
+    assert_eq!(h.bus.sent_containing("at startup, cannot start").len(), 1);
+    stop(tx, j).await;
+}
+
+/// Every runtime of every served seat starts: no startup alert (hgl-ai#713).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn installed_clis_raise_no_startup_alert() {
+    let h = harness();
+    let (tx, j) = h.start(&["w1", "r1"]);
+    eventually("the startup report", || {
+        !h.bus.sent_containing("work_root uses").is_empty()
+    })
+    .await;
+    assert!(h.bus.sent_containing("at startup, cannot start").is_empty());
     stop(tx, j).await;
 }
 

@@ -39,6 +39,67 @@ pub(super) fn client_path(sys: &dyn System) -> String {
     dirs.join(":")
 }
 
+/// What the installed bridge service itself sees (hgl-ai#713): the CLIs of `used` on the
+/// `PATH` its unit records (the caller's own `PATH` does not count), and on Linux, the
+/// same drop-in environment on both A/B units, so a handover keeps it.
+pub(super) fn bridge_service_checks(sys: &dyn System, used: &[Runtime]) -> Vec<Check> {
+    let mut out = Vec::new();
+    if sys.env().os == crate::Os::Linux
+        && let Some([(a, ea), (b, eb)]) = service::slot_environments(sys)
+    {
+        let keys: std::collections::BTreeSet<&String> = ea.keys().chain(eb.keys()).collect();
+        let differ: Vec<&str> = keys
+            .into_iter()
+            .filter(|k| ea.get(*k) != eb.get(*k))
+            .map(String::as_str)
+            .collect();
+        out.push(if differ.is_empty() {
+            Check::ok("bridge slots", format!("{a} and {b} drop-ins agree"))
+        } else {
+            Check::warn(
+                "bridge slots",
+                format!(
+                    "the drop-ins of {a} and {b} set {} differently; a handover changes them",
+                    differ.join(", ")
+                ),
+                "make both units' drop-in directories hold the same operator drop-ins (all \
+                 but 90-hgl-ai-retirement.conf); `hgl-ai client install` carries the running \
+                 unit's to the incoming one",
+            )
+        });
+    }
+    let Some(path) = service::recorded_path(sys, Service::Bridge) else {
+        return out;
+    };
+    if used.is_empty() {
+        return out;
+    }
+    // A turn's runtime is looked up there, with Cargo's `bin` added by the bridge.
+    let path = format!("{path}:{}", sys.env().home.join(".cargo/bin").display());
+    let missing: Vec<&str> = used
+        .iter()
+        .filter(|&&rt| crate::skill::runtime_bin(sys, Some(&path), rt).is_none())
+        .map(|rt| rt.as_str())
+        .collect();
+    out.push(if missing.is_empty() {
+        Check::ok(
+            "bridge PATH",
+            "every seat runtime is on the bridge service's PATH",
+        )
+    } else {
+        Check::warn(
+            "bridge PATH",
+            format!(
+                "not on the bridge service's PATH: {}; their turns cannot start and drop notes",
+                missing.join(", ")
+            ),
+            "add their directories to the bridge unit's PATH (a drop-in, or rerun `hgl-ai \
+             client install` from a shell that finds them), then restart the bridge",
+        )
+    });
+    out
+}
+
 /// This OS user's name, from `id -un`.
 pub(crate) fn user_name(sys: &dyn System) -> Option<String> {
     sys.query(&Cmd::new("id").arg("-un"))
