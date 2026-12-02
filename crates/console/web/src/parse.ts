@@ -195,6 +195,7 @@ export interface Backlog {
   read: string;
   labels: { repo: string; label: string; open: number }[];
   queue: QueueRow[];
+  unassigned: { repo: string; number: number }[];
   /** Open issues per repository. */
   open: Map<string, number>;
   /** `github.queue_priority`: the repositories first in the queue. */
@@ -202,9 +203,9 @@ export interface Backlog {
 }
 
 /** `HGL_STATE/backlog`: `# read`, `# open REPO N`, `# label REPO LABEL N`, `# priority REPO...`,
- *  then the queue. */
+ *  `# unassigned REPO NUMBER`, then the queue. */
 export function parseBacklog(text: string): Backlog {
-  const b: Backlog = { read: "", labels: [], queue: [], open: new Map(), priority: [] };
+  const b: Backlog = { read: "", labels: [], queue: [], unassigned: [], open: new Map(), priority: [] };
   for (const line of text.split("\n")) {
     if (line.startsWith("# read ")) {
       b.read = line.slice(7).trim();
@@ -213,6 +214,11 @@ export function parseBacklog(text: string): Backlog {
     } else if (line.startsWith("# open ")) {
       const w = line.slice(7).trim().split(" ");
       if (w.length === 2 && /^\d+$/.test(w[1])) b.open.set(w[0], +w[1]);
+    } else if (line.startsWith("# unassigned ")) {
+      const [repo, number, extra] = line.slice(13).split(" ");
+      if (extra === undefined && /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,99}$/.test(repo) && /^[1-9]\d*$/.test(number)) {
+        b.unassigned.push({ repo, number: +number });
+      }
     } else if (line.startsWith("# label ")) {
       const w = line.slice(8).trim().split(" ");
       const n = Number(w[w.length - 1]);

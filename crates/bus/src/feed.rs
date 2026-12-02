@@ -402,10 +402,27 @@ impl Bus {
         payload: &[u8],
         previous: u64,
     ) -> Result<SendReceipt> {
+        self.publish_event_after_with_id(subject, payload, previous, None)
+            .await
+    }
+
+    /// Compare-and-append an owner event, with a stable ID for retries after a lost reply.
+    pub async fn publish_event_after_with_id(
+        &self,
+        subject: &str,
+        payload: &[u8],
+        previous: u64,
+        id: Option<&str>,
+    ) -> Result<SendReceipt> {
+        let publish = Publish::build().expected_last_subject_sequence(previous);
         self.publish_owner_event(
             subject,
             payload,
-            Publish::build().expected_last_subject_sequence(previous),
+            if let Some(id) = id {
+                publish.message_id(id)
+            } else {
+                publish
+            },
             Some(previous),
         )
         .await
