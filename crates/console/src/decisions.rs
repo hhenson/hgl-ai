@@ -191,7 +191,9 @@ fn stamp(token: &str) -> Option<String> {
 }
 
 /// The first `repo#number` token in a text, with the punctuation a sentence puts around
-/// it removed. Only for linking and the issue filter; the text itself is untouched.
+/// it removed. The token is cleaned like every displayed field: a repository name can
+/// look credential-shaped, so the raw bytes never reach the API or the page. Only for
+/// linking and the issue filter; the text itself is untouched.
 fn issue_token(text: &str) -> Option<String> {
     text.split_whitespace().find_map(|raw| {
         let t = raw.trim_matches(|c: char| {
@@ -226,7 +228,7 @@ fn issue_token(text: &str) -> Option<String> {
             && number.len() <= 10
             && !number.starts_with('0')
             && number.bytes().all(|b| b.is_ascii_digit());
-        (repo_ok && number_ok).then(|| format!("{repo}#{number}"))
+        (repo_ok && number_ok).then(|| clean(&format!("{repo}#{number}"), FIELD_MAX))
     })
 }
 
@@ -390,5 +392,36 @@ mod tests {
         assert_eq!(issue_token("hgl-ai#01"), None);
         assert_eq!(issue_token("../x#1"), None);
         assert_eq!(issue_token("no issue"), None);
+    }
+
+    /// PC-4 (r14 receipt 15033): a credential-shaped repository name is extracted into
+    /// `issue`, which is serialized and rendered. Every extraction path cleans it.
+    #[test]
+    fn a_credential_shaped_issue_token_is_redacted_in_the_serialized_entry() {
+        let secret = "ghp_abcdefghijklmnopqrst";
+        let lines = [
+            // A judgement, a malformed owner line, and another writer's line.
+            format!("20261130T210000Z controller: landed {secret}#728"),
+            format!("20261130T210000Z q-0123abcd {secret}#7 broken"),
+            format!("20261130T210000Z screen rule add {secret}#9"),
+        ];
+        for (i, line) in lines.iter().enumerate() {
+            let e = entry(line);
+            assert_eq!(
+                e.issue.as_deref(),
+                Some(["[redacted]#728", "[redacted]#7", "[redacted]#9"][i]),
+                "{line}"
+            );
+            let json = serde_json::to_string(&e).unwrap();
+            assert!(!json.contains(secret), "the secret reached the API: {json}");
+            assert!(json.contains("[redacted]#"), "{json}");
+        }
+        // A real issue is unchanged, and the filter still matches the cleaned value.
+        assert_eq!(
+            entry("20261130T210000Z controller: see hgl-ai#728")
+                .issue
+                .as_deref(),
+            Some("hgl-ai#728")
+        );
     }
 }

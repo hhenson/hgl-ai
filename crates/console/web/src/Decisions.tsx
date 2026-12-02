@@ -152,6 +152,7 @@ export function Decisions({ search, session }: { search: string; session: Sessio
           ))}
         </nav>
         <form
+          key={search}
           className="owner-form filters"
           onSubmit={(event) => {
             event.preventDefault();
