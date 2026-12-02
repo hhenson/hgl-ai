@@ -3355,6 +3355,7 @@ mod tests {
                 task: None,
                 review: false,
                 started_at: String::new(),
+                runbook: None,
             }),
         });
         let detail = bridge_running_detail(&f, &[old], "example");

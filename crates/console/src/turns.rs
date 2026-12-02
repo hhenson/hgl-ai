@@ -1,0 +1,340 @@
+//! The agent activity reader (hgl-ai#728 phase 3): completed turn records from
+//! `HGL_TURNS`, newest first, filtered and paged; one record for the turn page. The
+//! console's hub user is the only reader. Every text is redacted again here before the
+//! API serves it, and reading never changes the hub.
+
+use std::sync::Arc;
+
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+};
+use chrono::{Duration, Utc};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use hgl_ai_proto::STREAM_TURNS;
+use hgl_ai_proto::turns::{TURNS_PREFIX, TurnRecord};
+
+use crate::App;
+use crate::api::ApiError;
+use crate::api::error;
+use crate::threads::{reader, unavailable};
+
+type AppState = State<Arc<App>>;
+type ApiResult = Result<Json<Value>, ApiError>;
+
+/// Records read per request; the stream keeps 14 days, so this bounds one page's scan.
+const READ_MAX: usize = 1000;
+/// Detail lookups reach the whole retention window, plus a day of clock skew.
+const DETAIL_DAYS: i64 = 15;
+const PAGE: usize = 50;
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct TurnSearch {
+    seat: String,
+    role: String,
+    outcome: String,
+    task: String,
+    q: String,
+    window: String,
+    page: String,
+    limit: String,
+}
+
+/// The windows the page offers (the stream itself keeps 14 days).
+fn window(s: &str) -> Result<Duration, ApiError> {
+    match s.trim() {
+        "" | "24h" => Ok(Duration::hours(24)),
+        "7d" => Ok(Duration::days(7)),
+        "14d" => Ok(Duration::days(14)),
+        _ => Err(error(StatusCode::BAD_REQUEST, "window is 24h, 7d or 14d")),
+    }
+}
+
+fn label(window: &Duration) -> &'static str {
+    match window.num_hours() {
+        168 => "7d",
+        336 => "14d",
+        _ => "24h",
+    }
+}
+
+/// The fields every filter compares; empty means any.
+#[derive(Default)]
+struct Filter {
+    seat: String,
+    role: String,
+    outcome: String,
+    task: String,
+    q: String,
+}
+
+impl Filter {
+    fn new(f: &TurnSearch) -> Self {
+        Filter {
+            seat: f.seat.trim().to_ascii_lowercase(),
+            role: f.role.trim().to_ascii_lowercase(),
+            outcome: f.outcome.trim().to_ascii_lowercase(),
+            task: f.task.trim().to_ascii_lowercase(),
+            q: f.q.trim().to_ascii_lowercase(),
+        }
+    }
+
+    fn keep(&self, r: &TurnRecord) -> bool {
+        if !self.seat.is_empty() && !r.seat.as_str().to_ascii_lowercase().contains(&self.seat) {
+            return false;
+        }
+        if !self.role.is_empty() && r.role.as_str() != self.role {
+            return false;
+        }
+        if !self.outcome.is_empty() && r.outcome != self.outcome {
+            return false;
+        }
+        if !self.task.is_empty() && !task_text(r).to_ascii_lowercase().contains(&self.task) {
+            return false;
+        }
+        if self.q.is_empty() {
+            return true;
+        }
+        let q = &self.q;
+        let mut hits = vec![
+            r.seat.as_str().to_string(),
+            r.host.clone(),
+            r.model.clone(),
+            r.outcome.clone(),
+            task_text(r),
+        ];
+        hits.extend(r.summary.clone());
+        hits.extend(r.error.clone());
+        hits.extend(r.effort.clone());
+        hits.extend(r.trigger.iter().map(|t| t.preview.clone()));
+        for a in &r.actions {
+            match a {
+                hgl_ai_proto::turns::TurnAction::Note { to, repo, .. } => {
+                    hits.push(to.to_string());
+                    hits.extend(repo.clone());
+                }
+                hgl_ai_proto::turns::TurnAction::Github { op, repo, .. } => {
+                    hits.push(op.clone());
+                    hits.extend(repo.clone());
+                }
+                hgl_ai_proto::turns::TurnAction::Command { argv, .. } => hits.push(argv.clone()),
+                hgl_ai_proto::turns::TurnAction::Decision { text, .. } => hits.push(text.clone()),
+                hgl_ai_proto::turns::TurnAction::Status { .. } => {}
+            }
+        }
+        hits.iter().any(|s| s.to_ascii_lowercase().contains(q))
+    }
+}
+
+fn task_text(r: &TurnRecord) -> String {
+    match &r.target {
+        hgl_ai_proto::turns::TurnTarget::Inbox => "inbox".into(),
+        hgl_ai_proto::turns::TurnTarget::Tree { repo, issue, .. } => format!("{repo}#{issue}"),
+    }
+}
+
+/// Parse, verify and serve-time redact one stored record.
+fn read(payload: &[u8], subject: &str, now: &str) -> Option<TurnRecord> {
+    let mut record: TurnRecord = serde_json::from_slice(payload).ok()?;
+    if subject != record.subject() {
+        return None;
+    }
+    record.sanitize(None, now);
+    record.fit();
+    Some(record)
+}
+
+/// `GET /api/turns`: completed turns in the selected window, newest first.
+pub async fn list(State(app): AppState, h: HeaderMap, Query(f): Query<TurnSearch>) -> ApiResult {
+    let bus = reader(&app, &h)?;
+    let window = window(&f.window)?;
+    let since = Utc::now() - window;
+    let msgs = bus
+        .history(STREAM_TURNS, &format!("{TURNS_PREFIX}.>"), since, READ_MAX)
+        .await
+        .map_err(|_| unavailable())?;
+    let now = hgl_ai_proto::utc_now_stamp();
+    let filter = Filter::new(&f);
+    let mut entries: Vec<TurnRecord> = msgs
+        .iter()
+        .filter_map(|m| read(&m.payload, &m.subject, &now))
+        .filter(|r| filter.keep(r))
+        .collect();
+    entries.reverse();
+    let limit = f
+        .limit
+        .trim()
+        .parse::<usize>()
+        .unwrap_or(PAGE)
+        .clamp(1, 200);
+    let page = f.page.trim().parse::<usize>().unwrap_or(0);
+    let total = entries.len();
+    let rows: Vec<_> = entries
+        .into_iter()
+        .skip(page.saturating_mul(limit))
+        .take(limit)
+        .collect();
+    Ok(Json(json!({
+        "total": total,
+        "page": page,
+        "pages": total.div_ceil(limit),
+        "limit": limit,
+        "window": label(&window),
+        "truncated": total == READ_MAX,
+        "entries": rows,
+    })))
+}
+
+/// `GET /api/turns/<id>`: one record, or 404 when retention has passed it.
+pub async fn detail(State(app): AppState, h: HeaderMap, Path(id): Path<String>) -> ApiResult {
+    let bus = reader(&app, &h)?;
+    if !hgl_ai_proto::turns::check_id(&id) {
+        return Err(error(StatusCode::NOT_FOUND, "No turn has that id."));
+    }
+    let subject = format!("{TURNS_PREFIX}.{id}");
+    let since = Utc::now() - Duration::days(DETAIL_DAYS);
+    let msgs = bus
+        .history(STREAM_TURNS, &subject, since, 1)
+        .await
+        .map_err(|_| unavailable())?;
+    let Some(msg) = msgs.into_iter().next_back() else {
+        return Err(error(StatusCode::NOT_FOUND, "No turn has that id."));
+    };
+    let now = hgl_ai_proto::utc_now_stamp();
+    match read(&msg.payload, &msg.subject, &now) {
+        Some(record) => Ok(Json(json!(record))),
+        None => Err(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "That turn record cannot be read.",
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hgl_ai_proto::turns::{RECORD_VERSION, TurnAction, TurnTarget, TurnTrigger};
+    use hgl_ai_proto::{Family, Kind, Role, Runtime, Seat};
+
+    fn record(id: &str, seat: &str, outcome: &str) -> TurnRecord {
+        TurnRecord {
+            v: RECORD_VERSION,
+            id: id.into(),
+            host: "build-1".into(),
+            seat: Seat::new(seat).unwrap(),
+            role: Role::Architect,
+            runtime: Runtime::Claude,
+            family: Family::Claude,
+            model: "claude-opus-5-5".into(),
+            effort: Some("high".into()),
+            target: TurnTarget::Tree {
+                repo: "hgl-ai".into(),
+                issue: 728,
+                review: false,
+            },
+            started_at: "20261202T143100Z".into(),
+            ended_at: "20261202T143512Z".into(),
+            duration_ms: 1000,
+            outcome: outcome.into(),
+            trigger: vec![],
+            actions: vec![],
+            summary: None,
+            error: None,
+            thinking: None,
+            runbook: None,
+            files_changed: 0,
+        }
+    }
+
+    #[test]
+    fn filters_match_seat_role_outcome_task_and_text() {
+        let mut r = record(
+            "20261202T143100Z-build-1-architect-1-1",
+            "architect",
+            "clean",
+        );
+        r.summary = Some("Reviewed hgl-ai#728".into());
+        r.trigger.push(TurnTrigger {
+            seq: 1,
+            delivery: 1,
+            kind: Kind::Review,
+            from: Seat::new("controller").unwrap(),
+            to: Seat::new("architect").unwrap(),
+            repo: Some("hgl-ai".into()),
+            issue: 728,
+            at: "20261202T143050Z".into(),
+            preview: "Review the head".into(),
+        });
+        r.actions.push(TurnAction::Command {
+            at: "20261202T143200Z".into(),
+            argv: "cargo test -p hgl-ai-console".into(),
+            exit: Some(0),
+        });
+        let keep = |seat: &str, role: &str, outcome: &str, task: &str, q: &str| {
+            Filter::new(&TurnSearch {
+                seat: seat.into(),
+                role: role.into(),
+                outcome: outcome.into(),
+                task: task.into(),
+                q: q.into(),
+                ..TurnSearch::default()
+            })
+            .keep(&r)
+        };
+        assert!(keep("", "", "", "", ""));
+        assert!(keep("ARCH", "", "", "", ""));
+        assert!(!keep("w1", "", "", "", ""));
+        assert!(keep("", "architect", "", "", ""));
+        assert!(!keep("", "controller", "", "", ""));
+        assert!(keep("", "", "clean", "", ""));
+        assert!(keep("", "", "", "hgl-ai#728", ""));
+        assert!(!keep("", "", "", "hgl-ai#729", ""));
+        for q in ["reviewed", "cargo test", "review the head", "opus"] {
+            assert!(keep("", "", "", "", q), "{q}");
+        }
+        assert!(!keep("", "", "", "", "landed"));
+    }
+
+    #[test]
+    fn the_windows_are_the_three_the_page_offers() {
+        assert_eq!(window("").unwrap(), Duration::hours(24));
+        assert_eq!(window("7d").unwrap(), Duration::days(7));
+        assert_eq!(window("14d").unwrap(), Duration::days(14));
+        assert!(window("30d").is_err());
+        assert!(window("yesterday").is_err());
+        assert_eq!(label(&window("24h").unwrap()), "24h");
+        assert_eq!(label(&window("7d").unwrap()), "7d");
+    }
+
+    #[test]
+    fn a_served_record_is_redacted_again_and_must_name_its_subject() {
+        let mut r = record(
+            "20261202T143100Z-build-1-architect-1-1",
+            "architect",
+            "clean",
+        );
+        r.summary = Some("token=ghp_abcdefghijklmnop and /home/owner/x".into());
+        let payload = serde_json::to_vec(&r).unwrap();
+        let subject = r.subject();
+        let served = read(&payload, &subject, "20261202T150000Z").unwrap();
+        let text = serde_json::to_string(&served).unwrap();
+        assert!(
+            !text.contains("ghp_") && !text.contains("/home/owner"),
+            "{text}"
+        );
+        assert!(read(&payload, "hgl.turns.record.other", "20261202T150000Z").is_none());
+        assert!(read(b"not json", &subject, "20261202T150000Z").is_none());
+    }
+
+    #[test]
+    fn ids_must_be_turn_ids() {
+        assert!(hgl_ai_proto::turns::check_id(
+            "20261202T143100Z-build-1-architect-1-1"
+        ));
+        assert!(!hgl_ai_proto::turns::check_id("../../x"));
+    }
+}

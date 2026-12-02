@@ -130,6 +130,74 @@ export interface RunbookPage {
 export const getRunbook = () => request<RunbookPage>("/api/runbook");
 export const getRunbookRevision = (revision: number) => request<RunbookDoc>(`/api/runbook/${revision}`);
 
+export interface TurnTrigger {
+  seq: number;
+  delivery: number;
+  kind: string;
+  from: string;
+  to: string;
+  repo?: string;
+  issue?: number;
+  at: string;
+  preview: string;
+}
+
+export type TurnAction =
+  | { kind: "note"; at: string; note_kind: string; to: string; repo?: string; issue?: number; head?: string }
+  | { kind: "github"; at: string; op: string; repo?: string; issue?: number; head?: string }
+  | { kind: "command"; at: string; argv: string; exit?: number }
+  | { kind: "decision"; at: string; text: string }
+  | { kind: "status"; at: string };
+
+export type TurnTarget =
+  | { kind: "inbox" }
+  | { kind: "tree"; repo: string; issue: number; review: boolean };
+
+export interface TurnRecord {
+  v: number;
+  id: string;
+  host: string;
+  seat: string;
+  role: string;
+  runtime: string;
+  family: string;
+  model: string;
+  effort?: string;
+  target: TurnTarget;
+  started_at: string;
+  ended_at: string;
+  duration_ms: number;
+  outcome: string;
+  trigger: TurnTrigger[];
+  actions: TurnAction[];
+  summary?: string;
+  error?: string;
+  runbook?: { key: string; revision: number };
+  files_changed?: number;
+}
+
+export interface TurnPage {
+  total: number;
+  page: number;
+  pages: number;
+  limit: number;
+  window: string;
+  truncated: boolean;
+  entries: TurnRecord[];
+}
+
+/** Completed turns in the selected window, newest first: filters and paging are the server's. */
+export function getTurns(query: Record<string, string | number> = {}) {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== "" && value !== undefined) params.set(key, String(value));
+  }
+  const q = params.toString();
+  return request<TurnPage>(`/api/turns${q ? `?${q}` : ""}`);
+}
+
+export const getTurn = (id: string) => request<TurnRecord>(`/api/turns/${encodeURIComponent(id)}`);
+
 export function postOwner(path: string, csrf: string, fields: Record<string, string>) {
   return request<{ id: string; filed: boolean }>(path, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...fields, csrf }),

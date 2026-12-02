@@ -43,6 +43,7 @@ struct Inner {
     controller_turns: Mutex<Vec<(Kind, u64)>>,
     quota_refusals: Mutex<Vec<QuotaRefusal>>,
     provider_turns: Mutex<Vec<ProviderTurnUsage>>,
+    turns: Mutex<Vec<hgl_ai_proto::turns::TurnRecord>>,
     usage: Mutex<Vec<UsageRecord>>,
     state: Mutex<HashMap<String, String>>,
     precheck_rules: Mutex<Option<(String, u64)>>,
@@ -106,6 +107,9 @@ impl FakeBus {
     }
     pub fn controller_turns(&self) -> Vec<(Kind, u64)> {
         g(&self.0.controller_turns).clone()
+    }
+    pub fn turns(&self) -> Vec<hgl_ai_proto::turns::TurnRecord> {
+        g(&self.0.turns).clone()
     }
     pub fn set_precheck_rules(&self, value: String, revision: u64) {
         *g(&self.0.precheck_rules) = Some((value, revision));
@@ -538,6 +542,11 @@ impl BusApi for FakeBus {
     }
     async fn provider_turn(&self, event: &ProviderTurnUsage, _turn_id: &str) -> Result<()> {
         g(&self.0.provider_turns).push(event.clone());
+        Ok(())
+    }
+    async fn turn_put(&self, rec: &hgl_ai_proto::turns::TurnRecord) -> Result<()> {
+        rec.validate().map_err(BusError::Nats)?;
+        g(&self.0.turns).push(rec.clone());
         Ok(())
     }
     async fn quota_refusal(&self, event: &QuotaRefusal, _: &str) -> Result<()> {

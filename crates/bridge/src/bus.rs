@@ -73,6 +73,11 @@ pub trait BusApi: Registry + Send + Sync + 'static {
     /// The live host records (`HGL_HOSTS`).
     fn hosts(&self) -> impl Future<Output = Result<Vec<HostRecord>>> + Send;
     fn usage_put(&self, rec: UsageRecord) -> impl Future<Output = Result<()>> + Send;
+    /// Publish one completed turn's record to `HGL_TURNS` (hgl-ai#728).
+    fn turn_put(
+        &self,
+        rec: &hgl_ai_proto::turns::TurnRecord,
+    ) -> impl Future<Output = Result<()>> + Send;
     fn quota_refusal(
         &self,
         event: &QuotaRefusal,
@@ -244,6 +249,9 @@ impl BusApi for hgl_ai_bus::Bus {
             Err(e) => tracing::warn!(account = %rec.account, "reading the usage label: {e}"),
         }
         hgl_ai_bus::Bus::usage_put(self, &rec).await.map(drop)
+    }
+    async fn turn_put(&self, rec: &hgl_ai_proto::turns::TurnRecord) -> Result<()> {
+        hgl_ai_bus::Bus::turn_put(self, rec).await.map(drop)
     }
     async fn quota_refusal(&self, event: &QuotaRefusal, turn_id: &str) -> Result<()> {
         self.usage_quota_refusal(event, turn_id).await.map(drop)

@@ -666,6 +666,71 @@ async fn coordinator_train_round(
     }
 }
 
+/// A GitHub write a command makes, for the turn record (hgl-ai#728): only mutating
+/// commands, and only when they are not a dry run.
+struct GhAudit {
+    op: &'static str,
+    repo: String,
+    issue: u64,
+    head: Option<String>,
+}
+
+fn audit_gh(cmd: &Cmd) -> Option<GhAudit> {
+    let a = |op, repo: &str, issue: u64, head: Option<&str>| {
+        Some(GhAudit {
+            op,
+            repo: repo.to_string(),
+            issue,
+            head: head.map(String::from),
+        })
+    };
+    match cmd {
+        Cmd::Approve(v) | Cmd::Sendback(v) if !v.dry_run && !v.no_comment => {
+            a("comment", &v.repo, v.pr, Some(&v.head))
+        }
+        Cmd::Signoff(v) if !v.dry_run => a("comment", &v.repo, v.pr, Some(&v.head)),
+        Cmd::Land(l) if !l.gate.dry_run => a("merge", &l.gate.repo, l.gate.pr, Some(&l.gate.head)),
+        Cmd::MergeIfClean(g) if !g.dry_run => a("merge", &g.repo, g.pr, Some(&g.head)),
+        Cmd::ApproveAndMerge { repo, pr, head, .. } => a("merge", repo, *pr, Some(head)),
+        Cmd::Batch { dry_run, cmd } if !*dry_run => match cmd {
+            BatchCmd::Open { repo, .. } => a("batch", repo, 0, None),
+            BatchCmd::Drop { repo, .. } => a("batch", repo, 0, None),
+        },
+        Cmd::Train {
+            dry_run,
+            cmd: Some(cmd),
+            ..
+        } if !*dry_run => match cmd {
+            TrainCmd::Drop { repo, pr } => a("train", repo, *pr, None),
+            TrainCmd::Order { repo, .. } => a("train", repo, 0, None),
+            TrainCmd::Status { .. } => None,
+        },
+        Cmd::Labels {
+            cmd: LabelsCmd::Migrate { repo, apply, .. },
+        } if *apply => a("label", repo, 0, None),
+        Cmd::Bot {
+            cmd:
+                BotCmd::Request {
+                    repo,
+                    pr,
+                    head,
+                    dry_run,
+                },
+        } if !*dry_run => a("review-request", repo, *pr, Some(head)),
+        Cmd::Pins {
+            cmd: PinsCmd::Sync { dry_run: false, .. },
+        } => a("pins", "", 0, None),
+        Cmd::Bump(_) => a("release", "", 0, None),
+        Cmd::Release {
+            cmd: ReleaseCmd::Import(_),
+        } => a("release", "", 0, None),
+        Cmd::Tap {
+            cmd: TapCmd::Release { .. },
+        } => a("tap", "", 0, None),
+        _ => None,
+    }
+}
+
 fn batch_error(e: hgl_ai_gh::Error) -> anyhow::Error {
     use hgl_ai_gh::Error;
     match e {
@@ -784,7 +849,8 @@ async fn run_landing(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<i32> {
         GhLaunch::Operator
     };
     let gh = configured_gh(&cfg, launch)?;
-    match cmd {
+    let audit = audit_gh(&cmd);
+    let result = match cmd {
         Cmd::MergeIfClean(a) => {
             Box::pin(crossing::run(
                 ctx,
@@ -818,10 +884,27 @@ async fn run_landing(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<i32> {
             }
         },
         _ => unreachable!("landing command"),
+    };
+    if result.as_ref().is_ok_and(|code| *code == EXIT_OK)
+        && let Some(a) = audit
+    {
+        super::audit::github(a.op, &a.repo, a.issue, a.head.as_deref());
     }
+    result
 }
 
 async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
+    let audit = audit_gh(&args.cmd);
+    let result = Box::pin(run_github_inner(ctx, args)).await;
+    if result.as_ref().is_ok_and(|code| *code == EXIT_OK)
+        && let Some(a) = audit
+    {
+        super::audit::github(a.op, &a.repo, a.issue, a.head.as_deref());
+    }
+    result
+}
+
+async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     if let Cmd::Tap {
         cmd:
             TapCmd::Formula {
