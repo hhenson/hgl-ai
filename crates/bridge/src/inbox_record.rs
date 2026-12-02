@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use hgl_ai_bus::InboxHeld;
+use hgl_ai_bus::{InboxHeld, Released};
 use hgl_ai_proto::{Kind, Seat};
 
 use crate::{Bridge, BusApi, DeliveryApi, SeatRt, SeatState, lock};
@@ -23,14 +23,29 @@ use crate::{Bridge, BusApi, DeliveryApi, SeatRt, SeatState, lock};
 /// Writes tried before acknowledging what the record lists.
 pub(crate) const SETTLE_TRIES: usize = 3;
 
-/// Confirmed acks remembered, so a duplicate handle buffered before one is recognised.
-const ACKED_REMEMBERED: usize = 4096;
+/// Room the bridge leaves under the KV value limit when it adds a hold, so a
+/// restarted bridge can always rewrite the record.
+const RECORD_HEADROOM: usize = 4096;
 
 /// What a delivery that has left the loop's state is waiting to receive.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Release {
     Ack,
     Term,
+    /// Terminate, then report the dead letter: `failures` and `why`.
+    DeadLetter {
+        failures: u32,
+        why: String,
+    },
+}
+
+impl Release {
+    fn wire(&self) -> Released {
+        match self {
+            Release::Ack => Released::Ack,
+            Release::Term | Release::DeadLetter { .. } => Released::Term,
+        }
+    }
 }
 
 /// The bridge's side of the record, beside the seat loop's own state.
@@ -43,8 +58,13 @@ pub(crate) struct WatchRecord {
     pub adopted_owed: BTreeSet<u64>,
     /// Whether the previous bridge's record has been read and adopted.
     adopted: bool,
-    /// Sequences whose ack the hub confirmed, oldest first, bounded.
-    acked: std::collections::VecDeque<u64>,
+    /// Sequences whose ack the hub confirmed, with the deliveries received by then,
+    /// oldest first: kept until no handle buffered before the ack can still arrive.
+    acked: std::collections::VecDeque<(u64, u64)>,
+    /// Deliveries taken from the inbox so far.
+    received: u64,
+    /// Handled deliveries the previous bridge had yet to release.
+    pub adopted_released: BTreeMap<u64, Released>,
     /// The record last confirmed written; `None` when unknown.
     written: Option<InboxHeld>,
 }
@@ -53,15 +73,26 @@ impl WatchRecord {
     /// The hub confirmed the ack of `seq`.
     pub(crate) fn confirmed(&mut self, seq: u64) {
         self.settling.remove(&seq);
-        self.acked.push_back(seq);
-        if self.acked.len() > ACKED_REMEMBERED {
+        self.acked.push_back((seq, self.received));
+    }
+
+    /// A delivery was taken from the inbox. A handle fetched before an ack reaches the
+    /// loop within `drain` deliveries of it (the channel and one fetch); older acks
+    /// are forgotten.
+    pub(crate) fn received(&mut self, drain: u64) {
+        self.received += 1;
+        while self
+            .acked
+            .front()
+            .is_some_and(|(_, at)| self.received - at > drain)
+        {
             self.acked.pop_front();
         }
     }
 
     /// Whether `seq` was acknowledged here: any later handle of it is a stale duplicate.
     pub(crate) fn was_acked(&self, seq: u64) -> bool {
-        self.acked.contains(&seq)
+        self.acked.iter().any(|(s, _)| *s == seq)
     }
 }
 
@@ -88,11 +119,39 @@ impl<D: DeliveryApi> SeatState<D> {
             .chain(self.watch.adopted_owed.iter().copied())
             .filter(|s| !self.tick_batch.contains_key(s))
             .collect();
+        let mut released: BTreeMap<u64, Released> = self
+            .watch
+            .adopted_released
+            .iter()
+            .map(|(s, r)| (*s, *r))
+            .collect();
+        released.extend(self.releasing.iter().map(|(d, how)| (d.seq(), how.wire())));
         InboxHeld {
             held,
             settling: self.watch.settling.clone(),
             owed,
+            released,
         }
+    }
+
+    /// Whether the loop holds a delivery of `seq` anywhere but the tick batch.
+    fn has_delivery(&self, seq: u64) -> bool {
+        self.pending.iter().any(|d| d.seq() == seq)
+            || self.deferred.iter().any(|(d, _)| d.seq() == seq)
+            || self.releasing.iter().any(|(d, _)| d.seq() == seq)
+            || self
+                .running
+                .as_ref()
+                .is_some_and(|r| lock(&r.deliveries).iter().any(|d| d.seq() == seq))
+    }
+
+    /// Whether the record could take one more hold and still be rewritten by a restarted
+    /// bridge within the KV value limit.
+    pub(crate) fn room_for_hold(&self, seq: u64) -> bool {
+        let mut rec = self.watch_record();
+        rec.held.insert(seq);
+        serde_json::to_string(&rec)
+            .is_ok_and(|text| text.len() + RECORD_HEADROOM <= hgl_ai_bus::MAX_VALUE_BYTES)
     }
 
     /// Whether the last record written may list `seq` as owed or held.
@@ -124,6 +183,7 @@ impl<B: BusApi> Bridge<B> {
             st.watch.settling.entry(seq).or_insert(now);
         }
         st.watch.adopted_owed.extend(previous.owed);
+        st.watch.adopted_released.extend(previous.released);
         st.watch.adopted = true;
         Ok(())
     }
@@ -137,6 +197,16 @@ impl<B: BusApi> Bridge<B> {
     ) -> hgl_ai_bus::Result<()> {
         if st.watch.written.as_ref() == Some(&rec) {
             return Ok(());
+        }
+        let mut rec = rec;
+        if serde_json::to_string(&rec).map_or(0, |t| t.len()) > hgl_ai_bus::MAX_VALUE_BYTES {
+            // Only a record left by an older bridge gets here. Dropping adopted settling
+            // dates lets the record shrink and the loop make progress; those deliveries
+            // are then dated from their publication, which can only alert early.
+            tracing::warn!(%seat, "the inbox watchdog record is over the KV limit; dropping adopted settling dates");
+            let batch = &st.tick_batch;
+            st.watch.settling.retain(|s, _| batch.contains_key(s));
+            rec = st.watch_record();
         }
         // A failed put may have committed: what the hub holds is unknown until a write
         // is confirmed.
@@ -231,10 +301,17 @@ impl<B: BusApi> Bridge<B> {
         for (d, how) in std::mem::take(&mut st.releasing) {
             let done = match how {
                 Release::Ack => d.ack().await,
-                Release::Term => d.term().await,
+                Release::Term | Release::DeadLetter { .. } => d.term().await,
             };
-            if done.is_ok() && seat.cfg.headless {
+            if done.is_err() {
+                continue;
+            }
+            if seat.cfg.headless {
                 st.watch.confirmed(d.seq());
+            }
+            // Reported once the note can no longer run again.
+            if let Release::DeadLetter { failures, why } = &how {
+                self.dead_letter(seat, &d, *failures, why).await;
             }
         }
     }
@@ -285,9 +362,46 @@ impl<B: BusApi> Bridge<B> {
         }
         // What the previous bridge held or owed has reached this one by now: held
         // again, or owed as any other note. Unconfirmed acks stay settling.
-        let batch = &st.tick_batch;
-        st.watch.settling.retain(|s, _| batch.contains_key(s));
+        // Retire only what settled. A former hold forwarded to a turn keeps its restart
+        // date while it is pending.
+        let keep: BTreeSet<u64> = st
+            .watch
+            .settling
+            .keys()
+            .copied()
+            .filter(|s| st.tick_batch.contains_key(s) || st.has_delivery(*s))
+            .collect();
+        st.watch.settling.retain(|s, _| keep.contains(s));
         st.watch.adopted_owed.clear();
+        st.watch.adopted_released.clear();
         complete
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WatchRecord;
+
+    /// r6 6158102452: a confirmed ack is remembered however many follow it, until enough
+    /// deliveries have arrived that no handle fetched before it can still be queued.
+    #[test]
+    fn an_ack_is_remembered_until_buffered_handles_drain() {
+        let drain = 73;
+        let mut w = WatchRecord::default();
+        w.confirmed(2);
+        for seq in 3..5_000 {
+            w.confirmed(seq);
+        }
+        assert!(w.was_acked(2), "a large tick does not evict it");
+        for _ in 0..drain {
+            w.received(drain);
+        }
+        assert!(
+            w.was_acked(2),
+            "a handle fetched before the ack may still arrive"
+        );
+        w.received(drain);
+        assert!(!w.was_acked(2));
+        assert!(w.acked.is_empty(), "memory drains with deliveries");
     }
 }

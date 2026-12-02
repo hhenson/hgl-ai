@@ -813,7 +813,7 @@ impl<B: BusApi> Bridge<B> {
         seat: &Arc<SeatRt>,
         control: watch::Receiver<RunState>,
     ) -> LoopEnd {
-        let (tx, rx) = mpsc::channel(64);
+        let (tx, rx) = mpsc::channel(INBOX_CHANNEL);
         let (sync_tx, sync_rx) = mpsc::unbounded_channel();
         let (fetch_stop, fetch_stop_rx) = watch::channel(false);
         let fetcher =
@@ -951,6 +951,9 @@ impl<B: BusApi> Bridge<B> {
                     Some(Some(d)) if stopping => st.pending.push(Arc::new(d)),
                     Some(Some(d)) => {
                         caught_up = false;
+                        // A handle fetched before an ack arrives within the channel and
+                        // one fetch of it.
+                        st.watch.received((INBOX_CHANNEL + self.opts.fetch_max + 1) as u64);
                         self.on_delivery(seat, Arc::new(d), &mut st, &control).await;
                     }
                     Some(None) if !stopping => { caught_up = true; sync_pending = false; },
@@ -1049,6 +1052,9 @@ fn newest<D: DeliveryApi>(ds: Vec<Arc<D>>) -> Vec<Arc<D>> {
 
 /// Maximum inbox events handled per seat loop iteration.
 const DELIVERY_BATCH: usize = 16;
+
+/// Deliveries the fetcher may queue for a seat loop.
+const INBOX_CHANNEL: usize = 64;
 /// Short pulls bound sync and shutdown latency without cancelling a pull holding deliveries.
 const FETCH_POLL: Duration = Duration::from_millis(200);
 /// Allow an in-flight pull to hand its deliveries back, even if the hub is down.

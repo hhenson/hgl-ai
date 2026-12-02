@@ -481,7 +481,7 @@ async fn a_record_that_keeps_changing_fails_the_check() {
         let rec = InboxHeld {
             settling: [(held, Utc::now())].into(),
             owed: [pending].into(),
-            held: Default::default(),
+            ..Default::default()
         };
         // The record flips around every consumer read. On the last, the hold settles
         // and is acked, as a tick would.
@@ -501,8 +501,9 @@ async fn a_record_that_keeps_changing_fails_the_check() {
         bus.oldest_waiting_note_between(
             controller,
             hgl_ai_bus::MAX_LISTED,
-            hgl_ai_bus::SCAN_BUDGET,
-            between
+            hgl_ai_bus::CHECK_BUDGET,
+            between,
+            async || {}
         )
         .await
         .is_err()
@@ -560,8 +561,9 @@ async fn a_hold_deleted_during_the_read_is_not_taken_for_an_absent_record() {
         .oldest_waiting_note_between(
             controller,
             hgl_ai_bus::MAX_LISTED,
-            hgl_ai_bus::SCAN_BUDGET,
+            hgl_ai_bus::CHECK_BUDGET,
             between,
+            async || {},
         )
         .await
         .unwrap();
@@ -637,9 +639,56 @@ async fn owed_evidence_survives_a_listing_out_of_time() {
             hgl_ai_bus::MAX_LISTED,
             Duration::ZERO,
             async || {},
+            async || {},
         )
         .await
         .unwrap()
         .unwrap();
     assert_eq!((note.seq, note.known), (unread, true));
+}
+
+/// r6 6158102452: the whole check, owed evidence included, keeps to its budget, and the
+/// evidence already found stands when the budget runs out. 65 owed decisions, each
+/// lookup slowed to 250 ms.
+#[tokio::test]
+async fn a_slow_hub_still_reports_found_evidence_within_the_budget() {
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    let s = settings();
+    let controller = &s.controller;
+    let mut inbox = bus.inbox(controller).await.unwrap();
+    let mut owed = std::collections::BTreeSet::new();
+    for i in 0..65 {
+        owed.insert(
+            bus.send(&decision(controller, &format!("decision {i}")))
+                .await
+                .unwrap()
+                .seq,
+        );
+    }
+    let ds = inbox.fetch(100, Duration::ZERO).await.unwrap();
+    assert_eq!(ds.len(), 65);
+    let first = *owed.first().unwrap();
+    let rec = InboxHeld {
+        owed,
+        ..Default::default()
+    };
+    bus.inbox_held_put(controller, &rec).await.unwrap();
+    let started = std::time::Instant::now();
+    let note = bus
+        .oldest_waiting_note_between(
+            controller,
+            hgl_ai_bus::MAX_LISTED,
+            Duration::from_secs(2),
+            async || {},
+            async || tokio::time::sleep(Duration::from_millis(250)).await,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let took = started.elapsed();
+    assert_eq!((note.seq, note.known), (first, true));
+    // The budget, the lookup that crosses it, and the newest-note lookups of a cut
+    // listing: well under the 16 s that 64 sequential evidence reads would take.
+    assert!(took < Duration::from_secs(5), "took {took:?}");
 }

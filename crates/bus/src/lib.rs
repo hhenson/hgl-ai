@@ -57,7 +57,7 @@ use std::time::{Duration, Instant};
 pub use cred::{Credential, parse_credential, read_credential};
 pub use feed::{Feed, StreamMsg};
 pub use fence::{FENCE_MIN_SERVER, fence_supported, server_version};
-pub use inbox_wait::{InboxHeld, MAX_LISTED, SCAN_BUDGET, inbox_held_key};
+pub use inbox_wait::{CHECK_BUDGET, InboxHeld, MAX_LISTED, Released, inbox_held_key};
 pub use screen::{ScreenAnswer, ScreenRuleEntry};
 pub use usage::UsagePut;
 

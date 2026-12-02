@@ -140,6 +140,17 @@ impl<B: BusApi> Bridge<B> {
         if rule.is_none() {
             return false;
         }
+        if !st.room_for_hold(seq) {
+            // A restarted bridge must be able to rewrite the watchdog record.
+            tracing::warn!(
+                seq,
+                "the inbox watchdog record is full; waking the controller"
+            );
+            if let Err(e) = self.bus.screen_delivery(&Self::intake_log(seq, None)).await {
+                tracing::warn!(seq, "could not correct the intake audit to forward: {e}");
+            }
+            return false;
+        }
         st.watch.settling.remove(&seq);
         st.watch.adopted_owed.remove(&seq);
         true

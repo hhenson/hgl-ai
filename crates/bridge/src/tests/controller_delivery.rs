@@ -56,6 +56,7 @@ async fn watchdog_record_survives_lost_replies_and_never_lists_acked_work() {
             held: [900].into(),
             settling: [(901, tick_date)].into(),
             owed: [902].into(),
+            ..Default::default()
         },
     );
     h.bus.fail_held_reads(1);
@@ -287,6 +288,124 @@ async fn duplicates_of_acked_notes_are_not_held_again() {
     for (rec, acked) in h.bus.held_records("claude") {
         assert!(rec.held.is_disjoint(&acked), "{rec:?} after acks {acked:?}");
         assert!(rec.owed.is_disjoint(&acked), "{rec:?} after acks {acked:?}");
+    }
+    stop(tx, j).await;
+}
+
+/// r6 6158102452: a dead letter is reported once the note is terminated, not before;
+/// a terminal decision the previous bridge recorded is carried out on redelivery
+/// without running the note again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dead_letters_report_after_termination_and_survive_a_restart() {
+    use hgl_ai_bus::{InboxHeld, Released};
+
+    let mut h = harness();
+    headless_controller(&mut h);
+    h.opts.max_failures = 1;
+    h.script("codex", "echo failing on purpose >&2; exit 9");
+    let dead_letters = |h: &H| h.bus.sent_containing("[bridge] Dead letter:").len();
+
+    let failing = h.bus.push(
+        "claude",
+        message(Kind::Note, "coord", "[coord] Alert: this turn fails"),
+    );
+    h.bus.fail_removal(failing, usize::MAX);
+    let (tx, j) = h.start(&["claude"]);
+    eventually("the turn fails", || h.calls("codex").len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(
+        h.bus.events(failing).is_empty(),
+        "not terminated before the record"
+    );
+    assert_eq!(dead_letters(&h), 0, "not reported before termination");
+    h.bus.fail_removal(failing, 0);
+    eventually("terminated", || h.bus.events(failing) == [Ev::Term]).await;
+    eventually("reported once", || dead_letters(&h) == 1).await;
+    stop(tx, j).await;
+
+    // A restarted bridge finds a terminal decision it did not make.
+    let decided = h.bus.push(
+        "claude",
+        message(Kind::Note, "coord", "[coord] Alert: decided before"),
+    );
+    h.bus.set_held_record(
+        "claude",
+        InboxHeld {
+            released: [(decided, Released::Term)].into(),
+            ..Default::default()
+        },
+    );
+    let (tx, j) = h.start(&["claude"]);
+    eventually("terminated without running", || {
+        h.bus.events(decided) == [Ev::Term]
+    })
+    .await;
+    eventually("reported once", || dead_letters(&h) == 2).await;
+    assert_eq!(h.calls("codex").len(), 1, "the decided note did not run");
+    stop(tx, j).await;
+}
+
+/// r6 6158102452: settling one tick's batch keeps the restart date of a former hold
+/// that is pending on another path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settling_a_batch_keeps_other_restart_dates() {
+    use hgl_ai_bus::InboxHeld;
+
+    let mut h = harness();
+    headless_controller(&mut h);
+    let gate = h.calls.join("go");
+    h.script(
+        "codex",
+        &format!(
+            "while [ ! -e '{}' ]; do sleep 0.05; done\ncat '{}'",
+            gate.display(),
+            fixture("codex-ok.jsonl")
+        ),
+    );
+    let former = 500;
+    h.bus.set_held_record(
+        "claude",
+        InboxHeld {
+            held: [former].into(),
+            ..Default::default()
+        },
+    );
+    let (tx, j) = h.start(&["claude"]);
+    eventually("the previous hold is adopted", || {
+        h.bus
+            .held_records("claude")
+            .first()
+            .is_some_and(|(rec, _)| rec.settling.contains_key(&former))
+    })
+    .await;
+    let restart = h.bus.held_records("claude")[0].0.settling[&former];
+    let held = h.bus.push("claude", disk_notice());
+    eventually("held", || h.bus.progressed(held)).await;
+    let tick = h
+        .bus
+        .push("claude", message(Kind::Tick, "console", "tick checklist"));
+    eventually("the tick runs", || h.calls("codex").len() == 1).await;
+    // The former hold comes back as a decision and waits behind the tick's turn.
+    h.bus.redeliver(
+        "claude",
+        former,
+        message(Kind::Note, "coord", "[coord] Alert: forwarded now"),
+    );
+    eventually("it waits", || h.bus.progressed(former)).await;
+    std::fs::write(&gate, "").unwrap();
+    eventually("the tick settles and the former hold runs", || {
+        h.bus.events(tick) == [Ev::Ack] && h.bus.events(former) == [Ev::Ack]
+    })
+    .await;
+    let between: Vec<_> = h
+        .bus
+        .held_records("claude")
+        .into_iter()
+        .filter(|(_, acked)| acked.contains(&held) && !acked.contains(&former))
+        .collect();
+    assert!(!between.is_empty());
+    for (rec, _) in between {
+        assert_eq!(rec.settling.get(&former), Some(&restart), "{rec:?}");
     }
     stop(tx, j).await;
 }

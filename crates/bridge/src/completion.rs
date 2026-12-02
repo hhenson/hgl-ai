@@ -491,15 +491,22 @@ impl<B: BusApi> Bridge<B> {
             done.push(d.seq());
             dead.push((d, n));
         }
+        // Reported once terminated, so a note that runs again after a restart is
+        // reported once.
         self.release(
             seat,
             st,
-            dead.iter().map(|(d, _)| (d.clone(), Release::Term)),
+            dead.into_iter().map(|(d, failures)| {
+                (
+                    d,
+                    Release::DeadLetter {
+                        failures,
+                        why: why.to_owned(),
+                    },
+                )
+            }),
         )
         .await;
-        for (d, n) in &dead {
-            self.dead_letter(seat, d, *n, why).await;
-        }
         for d in ds {
             if !done.contains(&d.seq()) {
                 let _ = d.nak(self.opts.nak_delay).await;

@@ -24,9 +24,10 @@ const SNAPSHOT_TRIES: usize = 3;
 /// Owed entries one check reads as evidence.
 const MAX_EVIDENCE: usize = 64;
 
-/// Time one check may spend listing delivered notes; past it, the listing is cut short.
-/// The watchdog gives a whole check 20 seconds.
-pub const SCAN_BUDGET: std::time::Duration = std::time::Duration::from_secs(8);
+/// Time one check may spend on stream lookups: owed evidence first, then the listing.
+/// Past it, what was found stands and the listing is cut short. The watchdog gives a
+/// whole check 20 seconds.
+pub const CHECK_BUDGET: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// The `HGL_STATE` key holding [`InboxHeld`] for `seat`.
 pub fn inbox_held_key(seat: &Seat) -> String {
@@ -49,15 +50,32 @@ pub struct InboxHeld {
     /// Delivered and not yet acknowledged, not held: each one is owed a turn.
     #[serde(default)]
     pub owed: BTreeSet<u64>,
+    /// Handled: to be acknowledged or terminated, also after a restart, without running
+    /// again. Not owed; the watchdog treats them as any unlisted delivery.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub released: BTreeMap<u64, Released>,
+}
+
+/// What a handled delivery is waiting to receive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Released {
+    Ack,
+    Term,
 }
 
 impl InboxHeld {
     pub fn is_empty(&self) -> bool {
-        self.held.is_empty() && self.settling.is_empty() && self.owed.is_empty()
+        self.held.is_empty()
+            && self.settling.is_empty()
+            && self.owed.is_empty()
+            && self.released.is_empty()
     }
 }
 
-/// `settling` on the wire: `[[time, [seq, ...]], ...]`.
+/// `settling` on the wire: `[[time, [first, gap, gap, ...]], ...]`, each group's
+/// sequences as gaps from the previous one. Settling a held list therefore takes less
+/// room than holding it, so adoption can always rewrite a record that fit.
 mod grouped {
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -72,16 +90,33 @@ mod grouped {
         for (seq, at) in map {
             by_time.entry(*at).or_default().insert(*seq);
         }
-        by_time.into_iter().collect::<Vec<_>>().serialize(s)
+        by_time
+            .into_iter()
+            .map(|(at, seqs)| {
+                let mut last = 0;
+                let gaps: Vec<u64> = seqs
+                    .into_iter()
+                    .map(|seq| {
+                        let gap = seq - last;
+                        last = seq;
+                        gap
+                    })
+                    .collect();
+                (at, gaps)
+            })
+            .collect::<Vec<_>>()
+            .serialize(s)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(
         d: D,
     ) -> Result<BTreeMap<u64, DateTime<Utc>>, D::Error> {
-        let groups = Vec::<(DateTime<Utc>, BTreeSet<u64>)>::deserialize(d)?;
+        let groups = Vec::<(DateTime<Utc>, Vec<u64>)>::deserialize(d)?;
         let mut map = BTreeMap::new();
-        for (at, seqs) in groups {
-            for seq in seqs {
+        for (at, gaps) in groups {
+            let mut seq = 0u64;
+            for gap in gaps {
+                seq = seq.saturating_add(gap);
                 let held: &mut DateTime<Utc> = map.entry(seq).or_insert(at);
                 *held = (*held).max(at);
             }
@@ -124,13 +159,13 @@ impl Bus {
         seat: &Seat,
         max_listed: usize,
     ) -> Result<Option<InboxNote>> {
-        self.oldest_waiting_note_between(seat, max_listed, SCAN_BUDGET, async || {})
+        self.oldest_waiting_note_between(seat, max_listed, CHECK_BUDGET, async || {}, async || {})
             .await
     }
 
-    /// [`Bus::oldest_waiting_note_listing`], listing for at most `scan_budget` and
-    /// running `between` just before and just after each consumer read (tests race a
-    /// bridge there).
+    /// [`Bus::oldest_waiting_note_listing`], spending at most `budget` on stream
+    /// lookups, running `between` just before and just after each consumer read and
+    /// `lookup` before each stream lookup (tests race a bridge, and slow the hub, there).
     ///
     /// Undelivered notes are owed from their publish time. Of the delivered ones, the
     /// count left after `held` is owed. A delivery listed as `owed` is known unread.
@@ -144,9 +179,11 @@ impl Bus {
         &self,
         seat: &Seat,
         max_listed: usize,
-        scan_budget: std::time::Duration,
+        budget: std::time::Duration,
         between: impl AsyncFn(),
+        lookup: impl AsyncFn(),
     ) -> Result<Option<InboxNote>> {
+        let deadline = std::time::Instant::now() + budget;
         let (stream, info, rec) = {
             let mut tries = 0;
             loop {
@@ -194,9 +231,15 @@ impl Bus {
             let subjects = Self::inbox_subjects(seat, Some(&info));
             // Known evidence first, so a slow listing cannot cost the check its answer.
             let evidence = self
-                .owed_evidence(&stream, &subjects, &rec, floor, delivered, owed)
+                .owed_evidence(
+                    &stream,
+                    &subjects,
+                    &rec,
+                    (floor, delivered, owed),
+                    deadline,
+                    &lookup,
+                )
                 .await?;
-            let deadline = std::time::Instant::now() + scan_budget;
             let mut listed = Vec::new();
             let mut complete = true;
             'subjects: for (subject, since) in &subjects {
@@ -206,6 +249,7 @@ impl Bus {
                         complete = false;
                         break 'subjects;
                     }
+                    lookup().await;
                     let Some(m) = self
                         .stream_raw(STREAM_NOTES, &stream, seq, Some(subject))
                         .await?
@@ -241,7 +285,7 @@ impl Bus {
                     .range(floor + 1..=delivered)
                     .map(|(_, at)| *at)
                     .max();
-                self.newest_inbox_note(&stream, &subjects)
+                self.newest_inbox_note(&stream, &subjects, &lookup)
                     .await?
                     .map(|n| InboxNote {
                         published_at: latest_settling
@@ -268,9 +312,9 @@ impl Bus {
         stream: &async_nats::jetstream::stream::Stream<()>,
         subjects: &[(String, Option<time::OffsetDateTime>)],
         rec: &InboxHeld,
-        floor: u64,
-        delivered: u64,
-        owed: usize,
+        (floor, delivered, owed): (u64, u64, usize),
+        deadline: std::time::Instant,
+        lookup: &impl AsyncFn(),
     ) -> Result<Option<InboxNote>> {
         let listed: Vec<u64> = rec
             .owed
@@ -283,6 +327,11 @@ impl Bus {
         }
         let mut oldest: Option<InboxNote> = None;
         for seq in listed.into_iter().take(MAX_EVIDENCE) {
+            // Each entry is known unread: past the deadline, the oldest found stands.
+            if oldest.is_some() && std::time::Instant::now() >= deadline {
+                break;
+            }
+            lookup().await;
             let Some(m) = self.stream_raw(STREAM_NOTES, stream, seq, None).await? else {
                 continue;
             };
@@ -316,9 +365,11 @@ impl Bus {
         &self,
         stream: &async_nats::jetstream::stream::Stream<()>,
         subjects: &[(String, Option<time::OffsetDateTime>)],
+        lookup: &impl AsyncFn(),
     ) -> Result<Option<InboxNote>> {
         let mut newest: Option<InboxNote> = None;
         for (subject, _) in subjects {
+            lookup().await;
             let m = self
                 .guarded(
                     &self.api_subject(&format!("STREAM.MSG.GET.{STREAM_NOTES}")),
@@ -410,38 +461,45 @@ mod tests {
         let key = inbox_held_key(&Seat::new("controller").unwrap());
         assert_eq!(key, "inbox.held.controller");
         crate::check_state_key(&key).unwrap();
+        let at = DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::nanoseconds(1_234_567_891);
         let rec = InboxHeld {
             held: [4].into(),
-            settling: [(3, DateTime::<Utc>::UNIX_EPOCH)].into(),
+            settling: [(3, at), (9, at), (1_000_000, DateTime::<Utc>::UNIX_EPOCH)].into(),
             owed: [5].into(),
+            released: [(6, Released::Ack), (7, Released::Term)].into(),
         };
         let text = serde_json::to_string(&rec).unwrap();
         assert_eq!(serde_json::from_str::<InboxHeld>(&text).unwrap(), rec);
-    }
-
-    /// r6 6156880875: a record of held deliveries that fits still fits once they all
-    /// settle under one restart time.
-    #[test]
-    fn settled_holds_take_no_more_room_than_held_ones() {
-        let held = InboxHeld {
-            held: (1..=30_000u64).map(|s| s * 7).collect(),
-            ..Default::default()
-        };
-        let settled = InboxHeld {
-            settling: held
-                .held
-                .iter()
-                .map(|s| (*s, DateTime::<Utc>::UNIX_EPOCH))
-                .collect(),
-            ..Default::default()
-        };
-        let held_len = serde_json::to_string(&held).unwrap().len();
-        let settled_len = serde_json::to_string(&settled).unwrap().len();
-        assert!(settled_len < held_len + 64, "{settled_len} vs {held_len}");
-        assert!(settled_len < crate::MAX_VALUE_BYTES);
         assert_eq!(
             serde_json::from_str::<InboxHeld>("{}").unwrap(),
             InboxHeld::default()
         );
+    }
+
+    /// r6 6158102452: a record of holds at the KV limit still fits once its holds all
+    /// settle under one restart time, as a restarted bridge adopts them.
+    #[test]
+    fn a_full_record_of_holds_fits_once_adopted() {
+        // Ten-digit sequences, each costing 11 bytes in the held list: fill to the limit.
+        let empty = serde_json::to_string(&InboxHeld {
+            held: [1_000_000_000].into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .len();
+        let count = (crate::MAX_VALUE_BYTES - empty) / 11 + 1;
+        let held = InboxHeld {
+            held: (0..count as u64).map(|i| 1_000_000_000 + 3 * i).collect(),
+            ..Default::default()
+        };
+        let held_len = serde_json::to_string(&held).unwrap().len();
+        assert!(held_len > crate::MAX_VALUE_BYTES - 16, "{held_len}");
+        let restart = Utc::now();
+        let adopted = InboxHeld {
+            settling: held.held.iter().map(|s| (*s, restart)).collect(),
+            ..Default::default()
+        };
+        let adopted_len = serde_json::to_string(&adopted).unwrap().len();
+        assert!(adopted_len < held_len / 2, "{adopted_len} vs {held_len}");
     }
 }
