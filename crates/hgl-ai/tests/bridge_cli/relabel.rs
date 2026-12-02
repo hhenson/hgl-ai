@@ -82,6 +82,8 @@ fn relabel_keeps_existing_checkouts_and_refuses_busy_clients() {
             // Exercise fields only the registry has. Rebuilding from disk would lose them.
             record.handoff_seq = Some(72);
             record.families.push(hgl_ai_proto::Family::Claude);
+            // The bridge's first report will refresh the size of each adopted tree.
+            record.size_bytes = 0;
             record
         })
         .collect();
@@ -207,41 +209,21 @@ fn relabel_keeps_existing_checkouts_and_refuses_busy_clients() {
             .iter()
             .any(|h| h.host == "new-host" && h.seats.len() == 3)
     });
-    for tree in &work {
-        let rec = &tree.record;
-        let issue = rec.task.issue.to_string();
-        let args = [
-            "note",
-            "send",
-            "--from",
-            "claude",
-            "--to",
-            rec.seat.as_str(),
-            "--kind",
-            if rec.review { "note" } else { "assign" },
-            "--repo",
-            "demo",
-            "--issue",
-            &issue,
-            "--body",
-            "Use the existing tree",
-        ];
-        let o = hgl(&path, &args).output().unwrap();
-        assert!(o.status.success(), "{}", err(&o));
-    }
-    let calls = codex_home(&dir).join("calls");
+    // Reconcile via the real bridge's startup report. The change in size proves it
+    // adopted each checkout under the new key while retaining registry-only fields.
     until(
-        "all three turns ran in their existing checkouts",
-        30,
+        "the renamed bridge refreshed all three records",
+        20,
         &log,
         || {
-            std::fs::read_to_string(&calls).is_ok_and(|calls| {
-                work.iter().all(|tree| {
-                    calls
-                        .lines()
-                        .any(|line| Path::new(line) == tree.dir.join("src"))
-                })
-            })
+            let mut refreshed = registered();
+            if refreshed.iter().any(|r| r.size_bytes == 0) {
+                return false;
+            }
+            for record in &mut refreshed {
+                record.size_bytes = 0;
+            }
+            refreshed == expected
         },
     );
     stop_bridge(daemon, &log);

@@ -548,7 +548,7 @@ A hub installed before hub users keeps its shared token (`[server] auth =
 
 Wait for turns and builds to finish, then stop the bridge and builder services
 for the host. Keep them stopped until every client config has been relabelled.
-Run as the bridge user, or the user running both services:
+Run these commands as the bridge user, or the user running both services.
 
 ```sh
 hgl-ai client relabel NEW --dry-run
