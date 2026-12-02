@@ -234,8 +234,13 @@ stream sequence if the body will not fit. The digest records the same handoff.
 A `ready` or receipt at a head the pull request has left is dropped with one digest
 line, once GitHub has the same pull request open into `main` (on the branch the `ready`
 was matched through) at another head and the repository still routes automatically. A
-findings receipt whose sendback check finds such a push is dropped the same way. A
-`ready` at a new head while a review is out at the previously reviewed head retargets
+findings receipt whose sendback check finds such a push is dropped the same way.
+Neither drop applies on `hgl-ai` to a receipt whose review carries to the current head
+(ROLE-11, counting the train car ahead as merged): a clean independent one is a landing
+candidate, which the gate counts once the merged commits are on `main`; any other goes
+to the controller, as does one whose proof cannot run (hgl-ai#606). Under an owner bar the
+signing architect's family counts as an author, and a stack delta review counts once its
+base is on `main`, as for the train. A `ready` at a new head while a review is out at the previously reviewed head retargets
 that review, to the same reviewer when ROLE-11 and the pool allow. A request is out
 until its reviewer sends a receipt at its head after it; a forwarded receipt counts at the
 original's place, which its `Nats-Msg-Id` `coord-routing-<seq>` names even after the original

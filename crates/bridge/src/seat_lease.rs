@@ -233,6 +233,7 @@ impl<B: BusApi> Bridge<B> {
 
     pub(super) async fn keep_alive(&self, st: &SeatState<B::Delivery>) {
         let mut all: Vec<Arc<B::Delivery>> = st.pending.to_vec();
+        all.extend(st.tick_batch.values().cloned());
         all.extend(st.deferred.iter().map(|(d, _)| d.clone()));
         if let Some(r) = &st.running {
             all.extend(lock(&r.deliveries).iter().cloned());

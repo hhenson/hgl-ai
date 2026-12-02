@@ -222,7 +222,6 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
     git(path, &["commit", "-qm", "first car"]);
     git(path, &["switch", "-qc", "front"]);
     git(path, &["commit", "-qm", "front", "--allow-empty"]);
-    let head = git(path, &["rev-parse", "HEAD"]);
     git(path, &["switch", "-q", "main"]);
     git(
         path,
@@ -233,6 +232,10 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
         &["merge", "--no-ff", "-qm", "land predecessor", "predecessor"],
     );
     let main = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["switch", "-q", "front"]);
+    git(path, &["merge", "--no-ff", "-qm", "refresh front", "main"]);
+    let head = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["switch", "-q", "main"]);
     // A different PR merge with the same tree and ordinary commits. Its
     // second parent (the PR head) is missing from this car.
     let missing_predecessor = git(
@@ -515,6 +518,204 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
             .count(),
         1
     );
+}
+
+async fn assert_stale_pair_is_not_approved(s: &crate::Settings, b: &Bus, head: &str, main: &str) {
+    let revision = b.state_get("train.alpha").await.unwrap().unwrap().revision;
+    let target: train::Front = serde_json::from_value(json!({
+        "repo":"alpha","pr":7,"head":head,"main":main,"revision":revision
+    }))
+    .unwrap();
+    let open = fixture("pr-open.json").replace(HEAD, head);
+    let comments = fixture("comments-clean.json").replace(HEAD, head);
+    for _ in 0..2 {
+        let gh = front_github(
+            FakeGh::default()
+                .on("--include -- repos/hhenson/alpha/pulls/7/reviews", "[]")
+                .on(
+                    "pulls/7/reviews --input",
+                    &json!({"id":9,"user":{"login":"hhenson"},"state":"APPROVED","commit_id":head})
+                        .to_string(),
+                )
+                .on(
+                    "merge-async --input",
+                    r#"{"status":"failed","details":{"uuid":"u-stale","reason_code":"REVIEW_REQUIRED","message":"Review required"}}"#,
+                ),
+            head,
+            main,
+            &open,
+            &open,
+            &comments,
+        );
+        assert_eq!(
+            crate::merge::POLL_TICKS
+                .scope((0..0).into(), land_front(&gh, s, b, &target))
+                .await
+                .unwrap(),
+            GateKind::Blocked
+        );
+        assert_eq!(posts(&gh, "reviews"), 0, "{:?}", gh.calls());
+        assert_eq!(posts(&gh, "merge-async"), 0, "{:?}", gh.calls());
+        assert!(!crate::intent::record_exists(b, "alpha", 7).await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn advanced_main_refreshes_a_clean_front_before_helper_approval() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    git(path, &["init", "-q", "--template=", "-b", "main"]);
+    git(path, &["commit", "-qm", "base", "--allow-empty"]);
+    git(path, &["switch", "-qc", "predecessor"]);
+    git(path, &["commit", "-qm", "predecessor", "--allow-empty"]);
+    git(path, &["switch", "-qc", "codex/980-format-patterns"]);
+    git(path, &["commit", "-qm", "front", "--allow-empty"]);
+    let head = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["switch", "-q", "main"]);
+    git(
+        path,
+        &["merge", "--no-ff", "-qm", "land predecessor", "predecessor"],
+    );
+    let main = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["switch", "-q", "codex/980-format-patterns"]);
+    git(path, &["merge", "--no-ff", "-qm", "refresh front", "main"]);
+    let refreshed = git(path, &["rev-parse", "HEAD"]);
+    let tree = git(path, &["rev-parse", "HEAD^{tree}"]);
+    git(path, &["switch", "-q", "main"]);
+    git(
+        path,
+        &["update-ref", "refs/heads/codex/980-format-patterns", &head],
+    );
+
+    let s = front_settings(path.to_str().unwrap());
+    register_pr_author(&b, "alpha").await;
+    let lock = LandLock::acquire(&b, "alpha", "setup", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    snap.train.cars.push(front_car(&head));
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    lock.release().await;
+    assert_stale_pair_is_not_approved(&s, &b, &head, &main).await;
+
+    let open = fixture("pr-open.json").replace(HEAD, &head);
+    let comments = fixture("comments-clean.json").replace(HEAD, &head);
+    let gh = front_github(
+        FakeGh::default().on("-X POST", &json!({"sha":refreshed}).to_string()),
+        &head,
+        &main,
+        &open,
+        &open,
+        &comments,
+    );
+    let pass = train::step(&gh, &s, &b, "alpha", &s.clone_url, false, None)
+        .await
+        .unwrap();
+    assert_eq!(pass.lines, ["#7: made or awaiting merge"]);
+    assert!(pass.front.is_none());
+    assert_eq!(posts(&gh, "reviews"), 0);
+    git(
+        path,
+        &[
+            "update-ref",
+            "refs/heads/codex/980-format-patterns",
+            &refreshed,
+        ],
+    );
+
+    let open = fixture("pr-open.json").replace(HEAD, &refreshed);
+    let comments = fixture("comments-clean.json").replace(HEAD, &refreshed);
+    let gh = front_github(
+        FakeGh::default().on(
+            &format!("git/commits/{refreshed}"),
+            &json!({"tree":{"sha":tree},"parents":[{"sha":head},{"sha":main}]}).to_string(),
+        ),
+        &refreshed,
+        &main,
+        &open,
+        &open,
+        &comments,
+    );
+    train::step(&gh, &s, &b, "alpha", &s.clone_url, false, None)
+        .await
+        .unwrap();
+    let pass = train::step(&gh, &s, &b, "alpha", &s.clone_url, false, None)
+        .await
+        .unwrap();
+    let target = pass.front.unwrap();
+    assert_eq!(
+        (target.head.as_str(), target.main.as_str()),
+        (refreshed.as_str(), main.as_str())
+    );
+    assert_eq!(posts(&gh, "reviews"), 0);
+}
+
+#[tokio::test]
+async fn advanced_conflicting_main_routes_the_front_without_helper_approval() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    git(path, &["init", "-q", "--template=", "-b", "main"]);
+    std::fs::write(path.join("shared"), "base\n").unwrap();
+    git(path, &["add", "shared"]);
+    git(path, &["commit", "-qm", "base"]);
+    git(path, &["switch", "-qc", "codex/980-format-patterns"]);
+    std::fs::write(path.join("shared"), "front\n").unwrap();
+    git(path, &["commit", "-qam", "front"]);
+    let head = git(path, &["rev-parse", "HEAD"]);
+    git(path, &["switch", "-q", "main"]);
+    std::fs::write(path.join("shared"), "main\n").unwrap();
+    git(path, &["commit", "-qam", "advance main"]);
+    let main = git(path, &["rev-parse", "HEAD"]);
+
+    let s = front_settings(path.to_str().unwrap());
+    register_pr_author(&b, "alpha").await;
+    let lock = LandLock::acquire(&b, "alpha", "setup", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    snap.train.cars.push(front_car(&head));
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    lock.release().await;
+    assert_stale_pair_is_not_approved(&s, &b, &head, &main).await;
+
+    let open = fixture("pr-open.json").replace(HEAD, &head);
+    let comments = fixture("comments-clean.json").replace(HEAD, &head);
+    let heading = format!(
+        "[{}] Sent back: alpha#7 at {head} merge {main}",
+        s.controller_runtime
+    );
+    let posted = json!([{"user":{"login":s.note_authors[0]},"body":heading}]).to_string();
+    let gh = front_github(
+        FakeGh::default()
+            .once("issues/7/comments?", "[]")
+            .once("issues/7/comments?", "[]")
+            .on("issues/7/comments?", &posted)
+            .on("-X POST", "{}"),
+        &head,
+        &main,
+        &open,
+        &open,
+        &comments,
+    );
+    for (tick, expected) in ["sent merge-only sendback", "waiting for author"]
+        .into_iter()
+        .enumerate()
+    {
+        let pass = train::step(&gh, &s, &b, "alpha", &s.clone_url, false, None)
+            .await
+            .unwrap();
+        assert_eq!(pass.lines, [format!("#7: {expected}")], "tick {tick}");
+        assert!(pass.front.is_none());
+        assert_eq!(posts(&gh, "reviews"), 0);
+        assert_eq!(posts(&gh, "issues/7/comments"), 1, "tick {tick}");
+    }
+    let car = train::read(&b, "alpha").await.unwrap().train.cars.remove(0);
+    assert_eq!(car.head, head);
+    assert_eq!(car.asked.as_deref(), Some(main.as_str()));
 }
 
 #[tokio::test]

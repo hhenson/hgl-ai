@@ -165,6 +165,9 @@ struct PullHistory {
     delta_bases: BTreeMap<u64, String>,
     prior_clean: Option<(Seat, String, Option<String>)>,
     merge_reviews: BTreeSet<String>,
+    /// The first review request seen (stream sequence), by head and reviewer, for heads the pull request has
+    /// since left: a receipt that carries to a new head must answer one of them.
+    requested: BTreeMap<(String, Seat), u64>,
     sent_back: bool,
 }
 
@@ -287,6 +290,11 @@ impl History {
                 }) {
                     history.merge_reviews.insert(head.clone());
                 }
+                history
+                    .requested
+                    .entry((head.clone(), n.recipient.clone()))
+                    .and_modify(|first| *first = (*first).min(item.seq))
+                    .or_insert(item.seq);
                 history
                     .reviews
                     .insert((head, n.recipient.clone()), item.seq);
@@ -486,13 +494,18 @@ enum Action {
         existing_review: bool,
     },
     /// A `ready` or `receipt` at a head the pull request has left: dropped once GitHub
-    /// confirms it, with a digest line.
+    /// confirms it, with a digest line, unless a receipt carries to the new head.
     Superseded {
         pr: u64,
         /// The branch a `ready` was matched through; GitHub must still have the pull
         /// request open on it.
         #[serde(default)]
         branch: Option<String>,
+        /// The first review request at the receipt's head to its sender, by stream sequence:
+        /// a receipt carries only if that came before the receipt. Without it (or from an
+        /// older outbox) a receipt that carries goes to the controller.
+        #[serde(default)]
+        request: Option<u64>,
     },
     Sendback {
         pr: u64,
@@ -502,6 +515,12 @@ enum Action {
         fallback: Seat,
     },
     Candidate {
+        pr: u64,
+    },
+    /// A `ready` at the head of a draft pull request: the author is told, and the note
+    /// is planned again each round until the pull request leaves draft.
+    Draft {
+        repo: String,
         pr: u64,
     },
     AlreadyRouted,
@@ -669,6 +688,9 @@ impl Facts<'_> {
                 }
         });
         let Some(pull) = matching.next() else {
+            if let Some(pr) = self.draft(n, &key, head) {
+                return Ok(Action::Draft { repo: key.repo, pr });
+            }
             return Ok(self.superseded(n, &key, head));
         };
         if matching.next().is_some() {
@@ -811,6 +833,27 @@ impl Facts<'_> {
         }))
     }
 
+    /// A `ready` from the only implementor of exactly one draft pull request at its head:
+    /// parked until the pull request leaves draft (hgl-ai#688).
+    fn draft(&self, n: &Note, key: &TaskKey, head: &str) -> Option<u64> {
+        if n.kind != Kind::Ready {
+            return None;
+        }
+        let mut drafts = self.pulls.iter().filter(|p| {
+            p.pr.row.repo == key.repo
+                && p.pr.row.head == head
+                && p.pr.row.draft
+                && p.pr.base == "main"
+                && (p.number() == key.issue || p.issue == key.issue)
+        });
+        match (drafts.next(), drafts.next()) {
+            (Some(p), None) if p.current_seats(&self.trees) == [n.sender.clone()] => {
+                Some(p.number())
+            }
+            _ => None,
+        }
+    }
+
     /// A note naming exactly one routed pull request whose head has moved on. A receipt
     /// names its pull request. A `ready` must come from the sender's implementor tree on
     /// the pull request's branch, and the pull request or that tree must be the task the
@@ -852,6 +895,16 @@ impl Facts<'_> {
                 Action::Superseded {
                     pr: p.number(),
                     branch: receipt.is_none().then(|| p.pr.branch.clone()),
+                    request: receipt.as_ref().and_then(|r| {
+                        let key = TaskKey {
+                            repo: key.repo.clone(),
+                            issue: p.number(),
+                        };
+                        let past = self.history.pulls.get(&key)?;
+                        past.requested
+                            .get(&(r.head.clone(), n.sender.clone()))
+                            .copied()
+                    }),
                 }
             }
             _ => self.forward(),
@@ -1021,6 +1074,10 @@ impl Pending {
                 label(*pr),
                 item.note.sender
             )),
+            Action::Draft { pr, .. } => Some(format!(
+                "{} → parked: draft, routed once marked ready",
+                label(*pr)
+            )),
             Action::Forward { .. }
             | Action::RejectReceipt { .. }
             | Action::Sendback { .. }
@@ -1045,6 +1102,7 @@ impl Pending {
             | Action::MergeReview { .. }
             | Action::Candidate { .. }
             | Action::Superseded { .. }
+            | Action::Draft { .. }
             | Action::AlreadyRouted => None,
         }
     }
@@ -1076,6 +1134,14 @@ struct Checkpoint {
     /// Source sequence to PR number. Bodies stay in HGL_NOTES.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     waiting: BTreeMap<u64, u64>,
+    /// Source sequence to repository and PR number of a `ready` parked while its PR is
+    /// a draft.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    drafts: BTreeMap<u64, (String, u64)>,
+    /// The parked source whose outcome the next digest reports. The parking round's
+    /// digest already used `after`'s ID, so this one needs its own (hgl-ai#688).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    undraft_digest: Option<u64>,
     // The previous checkpoint format kept a tentative plan. Recover any message
     // it already published before processing the original input again.
     #[serde(rename = "pending", skip_serializing_if = "Option::is_none")]
@@ -1096,7 +1162,17 @@ impl Checkpoint {
     }
 
     fn finish(&mut self, seq: u64, line: Option<String>) {
-        self.after = seq;
+        if let Some(Pending {
+            seq: parked,
+            action: Action::Draft { repo, pr },
+            ..
+        }) = &self.outbox
+            && *parked == seq
+        {
+            self.drafts.insert(seq, (repo.clone(), *pr));
+        }
+        // A parked draft Ready finishes after later notes.
+        self.after = self.after.max(seq);
         self.outbox = None;
         self.add_line(line);
     }
@@ -1118,10 +1194,11 @@ impl Checkpoint {
         retry: bool,
     ) -> Result<()> {
         if !self.digest.is_empty() {
-            let id = self.checked_digest.map_or_else(
-                || format!("coord-routing-digest-{}", self.after),
-                |seq| format!("coord-routing-digest-checked-{seq}"),
-            );
+            let id = match (self.checked_digest, self.undraft_digest) {
+                (Some(seq), _) => format!("coord-routing-digest-checked-{seq}"),
+                (None, Some(seq)) => format!("coord-routing-digest-undraft-{seq}"),
+                (None, None) => format!("coord-routing-digest-{}", self.after),
+            };
             if !retry
                 || bus
                     .retained_note(Some(&settings.controller), self.after + 1, &id)
@@ -1148,6 +1225,7 @@ impl Checkpoint {
             }
             self.digest.clear();
             self.checked_digest = None;
+            self.undraft_digest = None;
             self.save(bus, lease, revision).await?;
         }
         Ok(())
@@ -1161,7 +1239,8 @@ pub(crate) async fn round<G: Gh>(
     bus: &Bus,
     infos: &[PrInfo],
 ) -> Result<()> {
-    round_with(gh, settings, bus, infos, &()).await
+    // Boxed as the coordinator boxes it: tests await many rounds in one body.
+    Box::pin(round_with(gh, settings, bus, infos, &())).await
 }
 
 pub(crate) async fn round_with<G: Gh>(
@@ -1194,7 +1273,9 @@ pub(crate) async fn round_with<G: Gh>(
         if manual {
             Ok(())
         } else {
-            run(gh, settings, bus, infos, &lease, judgement).await
+            // Boxed: the routing pass is most of this future, and a debug build gives each
+            // inline await of it a separate stack slot in every caller's poll frame.
+            Box::pin(run(gh, settings, bus, infos, &lease, judgement)).await
         }
     }
     .await;
@@ -1205,7 +1286,16 @@ pub(crate) async fn round_with<G: Gh>(
     let result = if result.as_ref().is_err_and(stop_round) {
         result
     } else {
-        match watchdog::alert(gh, settings, bus, infos, &lease, chrono::Utc::now()).await {
+        match Box::pin(watchdog::alert(
+            gh,
+            settings,
+            bus,
+            infos,
+            &lease,
+            chrono::Utc::now(),
+        ))
+        .await
+        {
             Err(e) if stop_round(&e) => Err(e),
             alerts => result.and(alerts),
         }
@@ -1390,7 +1480,7 @@ async fn run<G: Gh>(
     }
     // A parked Ready occupies at most 43 bytes in the checkpoint map. Leave
     // ample room for the normal outbox and digest under the hub's value limit.
-    let room = 4096usize.saturating_sub(c.waiting.len());
+    let room = 4096usize.saturating_sub(c.waiting.len() + c.drafts.len());
     let (notes, last) = if room == 0 {
         (Vec::new(), None)
     } else {
@@ -1428,32 +1518,53 @@ async fn run<G: Gh>(
             }
             facts.plan(gh, n).await?
         };
-        if let Some(pr) = screen_review(bus, &action).await? {
-            c.waiting.insert(item.seq, pr);
-            c.finish(item.seq, None);
-            c.save(bus, lease, &mut revision).await?;
-            continue;
-        }
-        c.outbox = Some(Pending::new(&item, action));
-        c.save(bus, lease, &mut revision).await?;
-        let (line, sent) = execute(
+        let route = Route {
             gh,
             settings,
             bus,
             lease,
             infos,
-            &item,
-            c.outbox.as_ref().unwrap(),
-        )
-        .await?;
-        if let (Some(facts), Some(sent)) = (&mut facts, sent) {
-            let id = routed_id(item.seq);
-            facts
-                .history
-                .record(sent, Some(&id), &facts.pulls, settings, &facts.hosts);
+        };
+        // Boxed: two inline copies of this future overflow a test thread's stack.
+        Box::pin(route.dispatch(&mut c, &mut revision, &mut facts, &item, action)).await?;
+    }
+    // A Ready parked on a draft is planned again with this round's pull requests.
+    for seq in c.drafts.keys().copied().collect::<Vec<_>>() {
+        let (notes, _) = bus
+            .read_page(std::slice::from_ref(&settings.coord_seat), seq, 1)
+            .await?;
+        let Some(item) = notes.into_iter().find(|item| item.seq == seq) else {
+            tracing::warn!(seq, "parked draft Ready is no longer retained");
+            let (repo, pr) = c.drafts.remove(&seq).expect("listed parked Ready");
+            c.undraft_digest = Some(seq);
+            c.add_line(Some(format!(
+                "{repo}#{pr} → parked Ready at note {seq} expired before the PR left draft; route it by hand"
+            )));
+            c.save(bus, lease, &mut revision).await?;
+            continue;
+        };
+        let action = if settings.review_pools.is_empty() {
+            Action::forward(&settings.controller)
+        } else {
+            let facts = match &facts {
+                Some(facts) => facts,
+                None => facts.insert(Facts::load(bus, settings, infos).await?),
+            };
+            facts.plan(gh, &item.note).await?
+        };
+        if matches!(action, Action::Draft { .. }) {
+            continue;
         }
-        c.finish(item.seq, line);
-        c.save(bus, lease, &mut revision).await?;
+        c.drafts.remove(&seq);
+        c.undraft_digest = Some(seq);
+        let route = Route {
+            gh,
+            settings,
+            bus,
+            lease,
+            infos,
+        };
+        Box::pin(route.dispatch(&mut c, &mut revision, &mut facts, &item, action)).await?;
     }
     // Keep the digest ID tied to its routed input when the page ends with
     // controller inbox traffic. A replay can read the earlier digest itself.
@@ -1475,6 +1586,54 @@ async fn run<G: Gh>(
         &mut revision,
     )
     .await
+}
+
+struct Route<'r, G> {
+    gh: &'r G,
+    settings: &'r Settings,
+    bus: &'r Bus,
+    lease: &'r LandLock,
+    infos: &'r [PrInfo],
+}
+
+impl<G: Gh> Route<'_, G> {
+    /// Park, or record and carry out, one planned note; the checkpoint keeps the plan
+    /// across the side effect.
+    async fn dispatch(
+        &self,
+        c: &mut Checkpoint,
+        revision: &mut u64,
+        facts: &mut Option<Facts<'_>>,
+        item: &StreamNote,
+        action: Action,
+    ) -> Result<()> {
+        let (bus, lease) = (self.bus, self.lease);
+        if let Some(pr) = screen_review(bus, &action).await? {
+            c.waiting.insert(item.seq, pr);
+            c.finish(item.seq, None);
+            return c.save(bus, lease, revision).await;
+        }
+        c.outbox = Some(Pending::new(item, action));
+        c.save(bus, lease, revision).await?;
+        let (line, sent) = execute(
+            self.gh,
+            self.settings,
+            bus,
+            lease,
+            self.infos,
+            item,
+            c.outbox.as_ref().unwrap(),
+        )
+        .await?;
+        if let (Some(facts), Some(sent)) = (facts, sent) {
+            let id = routed_id(item.seq);
+            facts
+                .history
+                .record(sent, Some(&id), &facts.pulls, self.settings, &facts.hosts);
+        }
+        c.finish(item.seq, line);
+        c.save(bus, lease, revision).await
+    }
 }
 
 fn check_incoming_receipt(settings: &Settings, note: &Note) -> Result<()> {
@@ -2017,22 +2176,25 @@ async fn execute<G: Gh>(
                 Posting::Refused
             };
             match posting {
-                // The push answers the findings: the receipt is superseded, as above.
-                Posting::Moved(to) => {
-                    events::record(
-                        bus,
-                        lease,
-                        s,
-                        item,
-                        repo,
-                        *pr,
-                        "receipt-superseded",
-                        "superseded",
-                        None,
-                        "head changed",
-                    )
-                    .await?;
-                    return Ok((Some(superseded_line(n, *pr, &to)), None));
+                // The push answers the findings: the receipt is superseded, as below.
+                // A merge that carries answers nothing: the controller gets them.
+                Posting::Moved(current) => {
+                    // Its own future: `execute` is already one of the largest in routing.
+                    let moved = Moved {
+                        pr: *pr,
+                        branch,
+                        head: &current.head,
+                        requested: true,
+                        draft: false,
+                        snapshot: &current,
+                    };
+                    match Box::pin(findings_after_push(gh, s, bus, lease, item, &moved)).await? {
+                        Pushed::Dropped(digest) => return Ok((Some(digest), None)),
+                        Pushed::Forward(digest) => {
+                            line = digest;
+                            forward(fallback, item)
+                        }
+                    }
                 }
                 Posting::Posted => {
                     let trees = bus.trees().await?;
@@ -2053,40 +2215,21 @@ async fn execute<G: Gh>(
                 }
             }
         }
-        Action::Superseded { pr, branch } => {
-            // The batch may predate the note, the pull request may have closed for a
-            // replacement on its branch, or the pool may have gone since the plan (a
-            // replayed outbox): drop the note only if GitHub has the same open pull
-            // request at another head and the repository still routes automatically.
-            if automatic(s, repo) {
-                let current = crate::gate::fetch_pr(gh, s, repo, *pr).await?;
-                if moved_on(&current, head, branch.as_deref()) {
-                    events::record(
-                        bus,
-                        lease,
-                        s,
-                        item,
-                        repo,
-                        *pr,
-                        "superseded",
-                        "superseded",
-                        None,
-                        "head changed",
-                    )
-                    .await?;
-                    return Ok((Some(superseded_line(n, *pr, &current.head)), None));
-                }
-            }
-            let note = forward_ready(&s.controller, item, None);
-            record_note(bus, lease, s, item, *pr, &note, "superseded-forward").await?;
-            return deliver(
+        Action::Superseded {
+            pr,
+            branch,
+            request,
+        } => {
+            // Its own future: `execute` is already one of the largest in routing.
+            return Box::pin(execute_superseded(
+                gh,
+                s,
                 bus,
-                &s.coord_seat,
                 lease,
                 item,
-                pending.delivered_line(&note),
-                note,
-            )
+                pending,
+                (*pr, branch.as_deref(), *request),
+            ))
             .await;
         }
         Action::Candidate { pr } => {
@@ -2101,6 +2244,37 @@ async fn execute<G: Gh>(
                 "candidate",
                 None,
                 "clean receipt",
+            )
+            .await?;
+            return Ok((line, None));
+        }
+        Action::Draft { pr, .. } => {
+            // Its own message ID: the later review takes this input's routed ID.
+            let id = format!("coord-draft-{}", item.seq);
+            if bus
+                .retained_note(Some(&n.sender), item.seq + 1, &id)
+                .await?
+                .is_none()
+            {
+                let body = format!(
+                    "[coord] Parked: {repo}#{pr} at {} is a draft. Your Ready routes for review once the PR is marked ready.",
+                    short(head)
+                );
+                let notice = routed_note(&s.coord_seat, &n.sender, n, Kind::Note, n.issue, body);
+                lease.confirm("reporting a draft Ready").await?;
+                bus.send_with_id(&notice, &id).await?;
+            }
+            events::record(
+                bus,
+                lease,
+                s,
+                item,
+                repo,
+                *pr,
+                "ready-draft",
+                "park",
+                Some(n.sender.as_str()),
+                "pull request is a draft",
             )
             .await?;
             return Ok((line, None));
@@ -2193,6 +2367,7 @@ async fn record_note(
         "precheck-sendback" => "active pre-check findings",
         "receipt-forward" => "sendback could not be routed automatically",
         "superseded-forward" => "supersession could not be confirmed",
+        "receipt-carried-forward" => "receipt carried across a merge",
         _ => "controller handles this note",
     };
     events::record(
@@ -2314,6 +2489,265 @@ fn superseded_line(n: &Note, pr: u64, current: &str) -> String {
     )
 }
 
+/// A note at a head the pull request has left. The batch may predate the note, the pull
+/// request may have closed for a replacement on its branch, or the pool may have gone since
+/// the plan (a replayed outbox): drop the note only if GitHub has the same open pull request
+/// at another head and the repository still routes automatically. A receipt whose review
+/// carries to that head is not superseded (hgl-ai#606).
+async fn execute_superseded<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    lease: &LandLock,
+    item: &StreamNote,
+    pending: &Pending,
+    (pr, branch, request): (u64, Option<&str>, Option<u64>),
+) -> Result<(Option<String>, Option<StreamNote>)> {
+    let n = &item.note;
+    let raw = n.repo.as_deref().unwrap_or("");
+    let repo = if n.kind == Kind::Receipt {
+        state::receipt_repo(&s.owner, raw).unwrap_or_default()
+    } else {
+        raw
+    };
+    let head = n.head.as_deref().unwrap_or("");
+    if automatic(s, repo) {
+        let current = crate::gate::fetch_pr(gh, s, repo, pr).await?;
+        if moved_on(&current, head, branch) {
+            let to = &current.head;
+            let moved = Moved {
+                pr,
+                branch: &current.branch,
+                head: to,
+                requested: request.is_some_and(|first| first < item.seq),
+                draft: current.draft,
+                snapshot: &current,
+            };
+            match carried_receipt(gh, s, bus, item, &moved).await? {
+                Carried::No => {
+                    let rule = ("superseded", "superseded", "head changed");
+                    let (rule, action, why) = rule;
+                    events::record(bus, lease, s, item, repo, pr, rule, action, None, why).await?;
+                    return Ok((Some(superseded_line(n, pr, to)), None));
+                }
+                Carried::Candidate => {
+                    let why = "clean receipt carried across a merge";
+                    let (rule, action) = ("receipt-carried", "candidate");
+                    events::record(bus, lease, s, item, repo, pr, rule, action, None, why).await?;
+                    return Ok((Some(carried_candidate_line(n, pr, to)), None));
+                }
+                Carried::Controller => {
+                    let note = forward(&s.controller, item);
+                    record_note(bus, lease, s, item, pr, &note, "receipt-carried-forward").await?;
+                    let line = carried_forward_line(n, pr, to);
+                    return deliver(bus, &s.coord_seat, lease, item, Some(line), note).await;
+                }
+                Carried::Unconfirmed => {}
+            }
+        }
+    }
+    let note = forward_ready(&s.controller, item, None);
+    record_note(bus, lease, s, item, pr, &note, "superseded-forward").await?;
+    deliver(
+        bus,
+        &s.coord_seat,
+        lease,
+        item,
+        pending.delivered_line(&note),
+        note,
+    )
+    .await
+}
+
+/// What became of findings whose sendback comment found a push.
+enum Pushed {
+    /// The push answered them: dropped, with this digest line.
+    Dropped(String),
+    /// The merge carries them: they go to the controller, with this digest line if any.
+    Forward(Option<String>),
+}
+
+async fn findings_after_push<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    lease: &LandLock,
+    item: &StreamNote,
+    moved: &Moved<'_>,
+) -> Result<Pushed> {
+    let n = &item.note;
+    let repo = state::receipt_repo(&s.owner, n.repo.as_deref().unwrap_or("")).unwrap_or_default();
+    Ok(match carried_receipt(gh, s, bus, item, moved).await? {
+        Carried::No => {
+            let (rule, action, why) = ("receipt-superseded", "superseded", "head changed");
+            events::record(bus, lease, s, item, repo, moved.pr, rule, action, None, why).await?;
+            Pushed::Dropped(superseded_line(n, moved.pr, moved.head))
+        }
+        Carried::Unconfirmed => Pushed::Forward(None),
+        Carried::Candidate | Carried::Controller => {
+            Pushed::Forward(Some(carried_forward_line(n, moved.pr, moved.head)))
+        }
+    })
+}
+
+fn carried_candidate_line(n: &Note, pr: u64, current: &str) -> String {
+    format!(
+        "{}#{pr} at {} → landing candidate (clean receipt by {} carries to {}; \
+         the gate counts it once the merged commits are on main)",
+        n.repo.as_deref().unwrap_or(""),
+        n.head.as_deref().unwrap_or(""),
+        n.sender,
+        short(current)
+    )
+}
+
+fn carried_forward_line(n: &Note, pr: u64, current: &str) -> String {
+    format!(
+        "{}#{pr} at {} → forwarded receipt from {}: it carries to {}",
+        n.repo.as_deref().unwrap_or(""),
+        n.head.as_deref().unwrap_or(""),
+        n.sender,
+        short(current)
+    )
+}
+
+/// What a receipt at a head the pull request has left says about its head now.
+enum Carried {
+    /// The pull request's own work changed: the receipt is superseded.
+    No,
+    /// A clean independent review that carries.
+    Candidate,
+    /// It carries, and needs the controller: findings, or an unconfirmed reviewer.
+    Controller,
+    /// The proof could not run: nothing is dropped.
+    Unconfirmed,
+}
+
+/// The pull request at the head it has moved to.
+#[derive(Clone, Copy)]
+struct Moved<'a> {
+    pr: u64,
+    branch: &'a str,
+    head: &'a str,
+    /// The receipt answers a review request at its own head.
+    requested: bool,
+    /// GitHub says the pull request is a draft: parked, not a landing candidate.
+    draft: bool,
+    /// The pull request as read for this classification: everything bound to a head below,
+    /// the owner's approval included, is read at `head` from this, never from a later read.
+    snapshot: &'a crate::gate::Pr,
+}
+
+/// ROLE-11 carry from the receipt's head to `head`. A train car also counts the car ahead
+/// as merged: its receipt carries once that car lands, so it must not be dropped before.
+async fn carried_receipt<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    item: &StreamNote,
+    moved: &Moved<'_>,
+) -> Result<Carried> {
+    let Moved {
+        pr,
+        branch,
+        head,
+        requested,
+        draft,
+        snapshot,
+    } = *moved;
+    let Some(receipt) = state::routed_receipt(&s.owner, &item.note) else {
+        return Ok(Carried::No);
+    };
+    let repo = receipt.repo.as_str();
+    if repo != crate::gate::RECEIPT_CARRY_REPO || !s.gate_rules(repo).receipt {
+        return Ok(Carried::No);
+    }
+    let mut ahead = None;
+    if s.train_allowed(repo) {
+        let cars = crate::train::read(bus, repo).await?.train.cars;
+        let index = cars.iter().position(|car| car.pr == pr);
+        if let Some(index) = index.and_then(|index| index.checked_sub(1)) {
+            ahead = Some(cars[index].head.clone());
+        }
+    }
+    // Read after the train: a car ahead that left the train by landing is on this `main`.
+    let main = crate::gate::main_head(gh, s, repo)
+        .await
+        .map_err(crate::redacted_gh_error(
+            "reading main for a carried receipt",
+        ))?;
+    let bases: Vec<&str> = std::iter::once(main.as_str())
+        .chain(ahead.as_deref())
+        .collect();
+    // The families the train counts as authors, the signing architect's among them under an
+    // owner bar; without an author set the gate cannot check a receipt either.
+    let base = ahead.as_deref().unwrap_or(&main);
+    let carry = match crate::gate::carry_authors(
+        gh,
+        s,
+        bus,
+        repo,
+        pr,
+        branch,
+        Some(snapshot.clone()),
+        base,
+    )
+    .await
+    {
+        Ok(carry) => carry,
+        Err(Error::Invalid(_)) => return Ok(Carried::Unconfirmed),
+        Err(error) => return Err(error),
+    };
+    let authors = carry.families;
+    let carries = crate::gate::review_carries_to(
+        gh,
+        s,
+        bus,
+        repo,
+        pr,
+        authors.clone(),
+        &receipt.head,
+        head,
+        &bases,
+    )
+    .await;
+    match carries {
+        Ok(false) => return Ok(Carried::No),
+        Err(_) => return Ok(Carried::Unconfirmed),
+        Ok(true) => {}
+    }
+    let sender = &item.note.sender;
+    let trees = bus.trees().await?;
+    // A stack delta review counts once its base is on `main`; before, it is the controller's.
+    let base_landed = match &receipt.review_base {
+        Some(base) if receipt.verdict == Verdict::Clean => {
+            crate::gate::review_base_on_main(gh, s, repo, &main, base).await?
+        }
+        _ => true,
+    };
+    // Like a receipt at the exact head, one nobody asked for, or for a parked pull
+    // request, is the controller's; so is one the train would not count (no sign-off).
+    let independent = receipt.verdict == Verdict::Clean
+        && requested
+        && !draft
+        && carry.signed
+        && base_landed
+        && state::reviewer_family_matches(&bus.hosts().await?, &receipt) == Some(true)
+        && !authors.is_empty()
+        && !authors.contains(&receipt.family)
+        && !trees.iter().any(|t| {
+            !t.review
+                && t.task.repo == repo
+                && t.branch.as_deref() == Some(branch)
+                && &t.seat == sender
+        });
+    Ok(if independent {
+        Carried::Candidate
+    } else {
+        Carried::Controller
+    })
+}
+
 /// Whether the repository's pool still routes notes automatically, as `plan` requires.
 fn automatic(s: &Settings, repo: &str) -> bool {
     s.review_pools
@@ -2336,7 +2770,7 @@ enum Posting {
     Posted,
     /// GitHub has the same open pull request at this other head and no comment was
     /// posted.
-    Moved(String),
+    Moved(Box<crate::gate::Pr>),
     Refused,
 }
 
@@ -2411,7 +2845,7 @@ async fn comment<G: Gh>(
     let current = crate::gate::fetch_pr(gh, s, repo, pr).await?;
     // A comment already posted at this head stays with the controller.
     if !already_posted && moved_on(&current, head, Some(branch)) {
-        return Ok(Posting::Moved(current.head));
+        return Ok(Posting::Moved(Box::new(current)));
     }
     if current.head != head
         || current.branch != branch
@@ -3363,7 +3797,7 @@ mod tests {
         for issue in [980, 7] {
             assert!(matches!(
                 f.plan(&gh, &ready(issue, &old)).await.unwrap(),
-                Action::Superseded { pr: 7, branch: Some(b) } if b == "codex/q980-fix"
+                Action::Superseded { pr: 7, branch: Some(b), .. } if b == "codex/q980-fix"
             ));
         }
     }
