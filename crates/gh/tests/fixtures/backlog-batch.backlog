@@ -13,9 +13,9 @@
 # label beta needs-owner 1
 # label gamma codex 2
 # label gamma codex-ready 1
-alpha	105	codex-priority	20260103T080000Z	Priority work
-beta	8	codex-priority	20260106T000000Z	Priority without codex
-alpha	101	codex	20260101T100000Z	Fix the parser for tabs
-beta	3	codex	20260101T100000Z	Opened with alpha 101
-gamma	21	codex	20260101T100000Z	Line one  line two
-alpha	107	codex	20260104T120000Z	Document the loop
+alpha	105	priority	20260103T080000Z	Priority work
+beta	8	priority	20260106T000000Z	Priority without codex
+alpha	101	ready	20260101T100000Z	Fix the parser for tabs
+beta	3	ready	20260101T100000Z	Opened with alpha 101
+gamma	21	ready	20260101T100000Z	Line one  line two
+alpha	107	ready	20260104T120000Z	Document the loop

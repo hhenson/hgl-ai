@@ -37,6 +37,7 @@ pub mod gate;
 pub mod guard;
 mod intake;
 pub mod intent;
+pub mod labels;
 pub mod land;
 pub mod landing;
 pub mod lock;
@@ -63,7 +64,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use hgl_ai_config::{Config, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap, parse_duration};
+use hgl_ai_config::{
+    Config, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap, WorkLabels, parse_duration,
+};
 use hgl_ai_proto::Seat;
 use regex::Regex;
 
@@ -199,6 +202,7 @@ pub struct Settings {
     pub hold_below: u64,
     /// `github.queue_priority`: repositories first in the backlog's queue.
     pub queue_priority: Vec<String>,
+    work_labels: BTreeMap<String, WorkLabels>,
     review_pools: BTreeMap<String, ReviewPool>,
     spec_repos: Vec<String>,
     global_paths: Vec<String>,
@@ -297,6 +301,7 @@ impl Settings {
             coord_interval: dur("github.coord_interval", &g.coord_interval)?,
             hold_below: g.hold_below,
             queue_priority: g.queue_priority.clone(),
+            work_labels: g.work_labels.clone(),
             review_pools: g.review_pools.clone(),
             spec_repos: g.spec_repos.clone(),
             global_paths: g.global_paths.clone(),
@@ -313,6 +318,12 @@ impl Settings {
             data_dir: cfg.data_dir()?,
             api_retry: Duration::from_secs(2),
         })
+    }
+
+    pub fn work_labels(&self, repo: &str) -> &WorkLabels {
+        self.work_labels
+            .get(&self.repo_name(repo))
+            .unwrap_or(WorkLabels::defaults())
     }
 
     /// The compiled gate rules of `repo`.

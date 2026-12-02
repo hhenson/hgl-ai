@@ -648,7 +648,10 @@ pub enum GateFailure {
 
 impl GateFailure {
     pub(crate) fn carries_ready(self) -> bool {
-        matches!(self, Self::Unresolved | Self::BuildNotRun | Self::Stacked)
+        matches!(
+            self,
+            Self::Unresolved | Self::ChecksFailed | Self::BuildNotRun | Self::Stacked
+        )
     }
 
     pub(crate) fn reason(self) -> &'static str {

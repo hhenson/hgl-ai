@@ -43,6 +43,8 @@ fn info(number: u64, head: &str, ready: bool) -> PrInfo {
         ready_at: ready.then(|| "2026-12-01T00:00:00Z".into()),
         ready_cleared: None,
         carried_ready_at: None,
+        train_merge: None,
+        train_ready_at: None,
         comment_gap: false,
         url: String::new(),
         review_url: None,
