@@ -12,7 +12,10 @@ async fn backlog_batches_allow_ack_extensions_and_lease_loss() {
     let bridge = h.bridge(&h.cfg, h.bus.clone());
     let count = 4 * crate::DELIVERY_BATCH;
     let seqs: Vec<_> = (0..count)
-        .map(|_| h.bus.push("w1", note(Kind::Assign, "w1", 7, "backlog")))
+        .map(|i| {
+            h.bus
+                .push("w1", note(Kind::Assign, "w1", i as u64 + 1, "backlog"))
+        })
         .collect();
     let (tx, rx) = tokio::sync::mpsc::channel(count);
     let mut inbox = h.bus.inbox(seat.name()).await.unwrap();

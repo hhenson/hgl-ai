@@ -39,6 +39,14 @@ pub struct Car {
     pub asked: Option<String>,
     #[serde(default)]
     pub asked_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<hgl_ai_proto::Seat>,
+    /// A delegated request keeps the same writer until the requested head moves.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegated: bool,
+    /// Keep the old front position ahead of ordinary admissions and later returns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yielded_at: Option<String>,
     pub review_asked: Option<String>,
     /// A predecessor left; this car must be reset and rebuilt before use.
     #[serde(default)]
@@ -91,6 +99,20 @@ impl Pending {
                 .as_deref()
                 .is_none_or(|branch| branch == pr.branch && pr.head_is_on(repo))
         })
+    }
+
+    fn sendback_delivery(&self, repo: &str) -> Result<(&hgl_ai_proto::Note, String)> {
+        let note = self
+            .notes
+            .first()
+            .filter(|note| note.kind == hgl_ai_proto::Kind::Sendback)
+            .ok_or_else(|| Error::Invalid("pending sendback note is missing".into()))?;
+        let id = if self.result.is_some() {
+            sendback_id(repo, self.pr, &self.from, &self.to)
+        } else {
+            note.msg_id()
+        };
+        Ok((note, id))
     }
 }
 
@@ -204,6 +226,20 @@ pub struct Left {
     /// Predecessors included in that head; a predecessor already on main is safe.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contaminated_ahead: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yielded: Option<Yielded>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Yielded {
+    from: String,
+    base: String,
+    priority_at: Option<String>,
+    /// GitHub's Ready time at admission, used for a response on a different head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ready_after: Option<String>,
+    #[serde(default)]
+    delegated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,16 +279,25 @@ impl Left {
         ready: Option<chrono::DateTime<chrono::Utc>>,
     ) -> bool {
         let Some(ready) = ready else { return true };
+        // A Ready on the new head may already exist when a pass reads the old
+        // comment snapshot and then yields. Compare GitHub timestamps in that case.
+        let cutoff = self
+            .yielded
+            .as_ref()
+            .filter(|request| request.from != head)
+            .and_then(|request| request.ready_after.as_deref())
+            .unwrap_or(&self.at);
         self.infrastructure
             .as_ref()
             .is_none_or(|saved| saved.head != head)
-            && crate::table::parse_time(&self.at).is_none_or(|at| ready <= at)
+            && crate::table::parse_time(cutoff).is_none_or(|at| ready <= at)
     }
 
     fn has_history(&self) -> bool {
         self.restore_head.is_some()
             || self.contaminated_head.is_some()
             || !self.contaminated_ahead.is_empty()
+            || self.yielded.is_some()
     }
 
     async fn history_wait(
@@ -311,6 +356,7 @@ impl Left {
             restore_head: None,
             contaminated_head: built.then(|| car.head.clone()),
             contaminated_ahead: if built { ahead } else { Vec::new() },
+            yielded: None,
         }
     }
 }
@@ -375,6 +421,7 @@ async fn reorder_waiting(
     let mut start = 0;
     for (i, car) in train.cars.iter().enumerate().rev() {
         if car.asked.is_some()
+            || car.yielded_at.is_some()
             || train.pending.as_ref().is_some_and(|p| p.pr == car.pr)
             || crate::intent::record_exists(gate.bus, gate.repo, car.pr).await?
         {
@@ -398,13 +445,7 @@ async fn reorder_waiting(
     };
     // Every following base may change, including a tail car still at the same
     // index. Pristine branches can go straight to the gate at their new base.
-    for car in &mut suffix[first..] {
-        car.rebuild |= car.head != car.own
-            || car.ahead.is_some()
-            || car.merge.is_some()
-            || car.unproven
-            || !car.tool_merges.is_empty();
-    }
+    mark_rebuild(&mut suffix[first..]);
     Ok(true)
 }
 
@@ -575,13 +616,16 @@ pub trait Admission: Sync {
         &self,
         left: &[Left],
         candidate: &crate::candidates::Candidate,
-        _main: &str,
+        main: &str,
     ) -> impl std::future::Future<Output = Result<bool>> + Send {
         let safe = !left.iter().any(|l| {
             l.pr == candidate.number
                 && (l.restore_head.is_some()
                     || l.contaminated_head.is_some()
-                    || !l.contaminated_ahead.is_empty())
+                    || !l.contaminated_ahead.is_empty()
+                    || l.yielded
+                        .as_ref()
+                        .is_some_and(|request| request.base != main))
         });
         async move { Ok(safe) }
     }
@@ -895,36 +939,43 @@ pub(crate) async fn requested_merge_base(
     main: &str,
 ) -> Result<bool> {
     let train = read(bus, repo).await?.train;
-    let Some((index, car)) = train.cars.iter().enumerate().find(|(_, car)| car.pr == pr) else {
+    if let Some((index, car)) = train.cars.iter().enumerate().find(|(_, car)| car.pr == pr) {
+        if car.rebuild
+            || !((car.head == prior && car.asked.as_deref() == Some(base))
+                || (car.head == head
+                    && car.merge == Some(MergeKind::Author)
+                    && car.ahead.as_deref() == Some(base)))
+        {
+            return Ok(false);
+        }
+        if let Some(index) = index.checked_sub(1) {
+            let previous = &train.cars[index];
+            if previous.head != base {
+                return Ok(false);
+            }
+            let current = crate::gate::fetch_pr(gh, settings, repo, previous.pr)
+                .await
+                .map_err(crate::redacted_gh_error(
+                    "checking the requested train predecessor",
+                ))?;
+            if current.head != base || current.draft || current.base != "main" {
+                return Ok(false);
+            }
+            if current.state == "open" && !current.merged {
+                return Ok(true);
+            }
+            if !current.merged {
+                return Ok(false);
+            }
+        }
+    } else if !train.left.iter().any(|left| {
+        left.pr == pr
+            && left
+                .yielded
+                .as_ref()
+                .is_some_and(|request| request.from == prior && request.base == base)
+    }) {
         return Ok(false);
-    };
-    if car.rebuild
-        || !((car.head == prior && car.asked.as_deref() == Some(base))
-            || (car.head == head
-                && car.merge == Some(MergeKind::Author)
-                && car.ahead.as_deref() == Some(base)))
-    {
-        return Ok(false);
-    }
-    if let Some(index) = index.checked_sub(1) {
-        let previous = &train.cars[index];
-        if previous.head != base {
-            return Ok(false);
-        }
-        let current = crate::gate::fetch_pr(gh, settings, repo, previous.pr)
-            .await
-            .map_err(crate::redacted_gh_error(
-                "checking the requested train predecessor",
-            ))?;
-        if current.head != base || current.draft || current.base != "main" {
-            return Ok(false);
-        }
-        if current.state == "open" && !current.merged {
-            return Ok(true);
-        }
-        if !current.merged {
-            return Ok(false);
-        }
     }
     let comparison = crate::exec::get(
         gh,
@@ -965,8 +1016,27 @@ async fn same_repo_pr<G: crate::exec::Gh>(
     .then_some(parsed))
 }
 
-/// Add newly approved Ready candidates in the supplied Ready order. A candidate that
-/// enters late is always appended; existing cars never move.
+fn yielded_for(left: &[Left], pr: u64) -> Option<&Yielded> {
+    left.iter()
+        .rev()
+        .find(|left| left.pr == pr)?
+        .yielded
+        .as_ref()
+}
+
+fn admission_index(cars: &[Car], pr: u64, request: Option<&Yielded>) -> usize {
+    match request.and_then(|request| request.priority_at.as_ref()) {
+        None => cars.len(),
+        Some(priority_at) => cars.partition_point(|car| {
+            car.yielded_at
+                .as_ref()
+                .is_some_and(|at| (at, car.pr) < (priority_at, pr))
+        }),
+    }
+}
+
+/// Append ordinary Ready candidates. A yielded front car returns ahead of
+/// ordinary admissions, in its original order relative to other returned cars.
 #[allow(clippy::too_many_arguments)]
 pub async fn admit<G: crate::exec::Gh, A: Admission>(
     gh: &G,
@@ -979,10 +1049,34 @@ pub async fn admit<G: crate::exec::Gh, A: Admission>(
     gate: &A,
     dry_run: bool,
 ) -> Result<Vec<u64>> {
-    key(repo)?;
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
         return Err(Error::Invalid("wrong landing lock for train".into()));
     }
+    admit_candidates(
+        gh,
+        settings,
+        bus,
+        repo,
+        (!dry_run).then_some(lock),
+        snapshot,
+        candidates,
+        gate,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn admit_candidates<G: crate::exec::Gh, A: Admission>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: Option<&LandLock>,
+    snapshot: &mut Snapshot,
+    candidates: &[crate::candidates::Candidate],
+    gate: &A,
+) -> Result<Vec<u64>> {
+    key(repo)?;
     if snapshot.train.pending.is_some() {
         return Err(Error::Invalid(
             "settle the pending train operation before admission".into(),
@@ -1006,6 +1100,13 @@ pub async fn admit<G: crate::exec::Gh, A: Admission>(
             continue;
         }
         let main = crate::gate::main_head(gh, settings, repo).await?;
+        let request = yielded_for(&snapshot.train.left, candidate.number);
+        if request.is_some_and(|request| {
+            request.from == candidate.head && (request.delegated || request.base == main)
+        }) {
+            // The same conflicting head would reissue a live merge request.
+            continue;
+        }
         if !matches!(
             gate.readmission_safe(&snapshot.train.left, candidate, &main)
                 .await,
@@ -1013,11 +1114,32 @@ pub async fn admit<G: crate::exec::Gh, A: Admission>(
         ) {
             continue;
         }
-        let prior = snapshot.train.cars.last();
+        let index = admission_index(&snapshot.train.cars, candidate.number, request);
+        if snapshot.train.cars[index..]
+            .iter()
+            .any(|car| car.asked.is_some())
+        {
+            // A position change would invalidate requests already delivered to writers.
+            continue;
+        }
+        if request.is_some()
+            && let Some(front) = snapshot.train.cars.first()
+            && crate::intent::record_exists(bus, repo, front.pr).await?
+        {
+            continue;
+        }
+        let prior = index.checked_sub(1).map(|i| &snapshot.train.cars[i]);
         let Some(base) = proposed_main(gh, settings, repo, prior, &main).await? else {
+            if request.is_some() {
+                continue;
+            }
             break;
         };
-        let build_base = dry_run_tail.unwrap_or(&base);
+        let build_base = if request.is_some() {
+            &base
+        } else {
+            dry_run_tail.unwrap_or(&base)
+        };
         if !gate.approved(candidate, build_base).await? {
             continue;
         }
@@ -1027,36 +1149,58 @@ pub async fn admit<G: crate::exec::Gh, A: Admission>(
         let Some(latest) = same_repo_pr(gh, settings, repo, candidate.number).await? else {
             continue;
         };
-        if latest.state != "open" || latest.draft || latest.merged || latest.head != candidate.head
+        if latest.state != "open"
+            || latest.draft
+            || latest.merged
+            || latest.head != candidate.head
+            || latest.base != "main"
         {
             continue;
         }
         added.push(candidate.number);
-        if dry_run {
-            dry_run_tail = Some(&candidate.head);
-        } else {
+        if let Some(lock) = lock {
+            let yielded_at = request.and_then(|request| request.priority_at.clone());
             snapshot
                 .train
                 .left
                 .retain(|left| left.pr != candidate.number);
-            snapshot.train.cars.push(Car {
-                pr: candidate.number,
-                own: candidate.head.clone(),
-                ready_at: candidate.ready_at.to_rfc3339(),
-                head: candidate.head.clone(),
-                ahead: None,
-                merge: None,
-                asked: None,
-                asked_at: None,
-                review_asked: None,
-                rebuild: false,
-                unproven: false,
-                tool_merges: vec![],
-            });
+            mark_rebuild(&mut snapshot.train.cars[index..]);
+            snapshot.train.cars.insert(
+                index,
+                Car {
+                    pr: candidate.number,
+                    own: candidate.head.clone(),
+                    ready_at: candidate.ready_at.to_rfc3339(),
+                    head: candidate.head.clone(),
+                    ahead: None,
+                    merge: None,
+                    asked: None,
+                    asked_at: None,
+                    waiting_on: None,
+                    delegated: false,
+                    yielded_at,
+                    review_asked: None,
+                    rebuild: false,
+                    unproven: false,
+                    tool_merges: vec![],
+                },
+            );
             write(bus, repo, lock, snapshot).await?;
+        } else if index == snapshot.train.cars.len() {
+            dry_run_tail = Some(&candidate.head);
         }
     }
     Ok(added)
+}
+
+fn mark_rebuild(cars: &mut [Car]) {
+    for car in cars {
+        car.rebuild |= car.head != car.own
+            || car.ahead.is_some()
+            || car.merge.is_some()
+            || car.unproven
+            || !car.tool_merges.is_empty();
+    }
 }
 
 /// Build one car, saving a pending intent before the merge and recording the API's
@@ -1111,8 +1255,7 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
     if actual != ahead {
         return Err(Error::Invalid("car ahead changed".into()));
     }
-    let prediction =
-        history::predict_position(url, &car.head, ahead, gh.git_read_token(), index == 0).await?;
+    let prediction = history::predict_position(url, &car.head, ahead, gh.git_read_token()).await?;
     let history::Prediction::Clean(tree) = &prediction else {
         return Ok(prediction);
     };
@@ -1299,6 +1442,8 @@ pub async fn rebuild_reset<G: crate::exec::Gh>(
         saved.merge = None;
         saved.asked = None;
         saved.asked_at = None;
+        saved.waiting_on = None;
+        saved.delegated = false;
         saved.review_asked = None;
         saved.rebuild = false;
         saved.tool_merges.clear();
@@ -1437,8 +1582,8 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
             || p.to != ahead
             || p.notes.is_empty()
             || p.notes
-                .iter()
-                .any(|n| n.body.lines().next() != Some(first.as_str()))
+                .first()
+                .is_some_and(|n| n.body.lines().next() != Some(first.as_str()))
         {
             return Err(Error::Invalid("another train operation is pending".into()));
         }
@@ -1460,7 +1605,7 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
         {
             return Err(Error::Invalid("train heads changed before sendback".into()));
         }
-        if car.asked.as_deref() == Some(ahead) {
+        if car.asked.is_some() {
             return Ok(());
         }
         if !pr.head_is_on(&full_repo) {
@@ -1494,7 +1639,7 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
             ));
         };
         let mut body = format!(
-            "{first}\n\nMerge {ahead} into the branch at {} and resolve conflicts only. Send Ready at the resulting head with (merge only) on its first line.\nCurrent main {main}.\n",
+            "{first}\n\nMerge {ahead} into the branch at {} and resolve conflicts only. Before pushing, confirm the remote branch is still at that head. Use a normal push. Send Ready at the resulting head with (merge only) on its first line.\nCurrent main {main}.\n",
             car.head
         );
         if let Some((_, paths)) = conflict
@@ -1505,13 +1650,40 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
                 body.push_str(&format!("    {path}\n"));
             }
         }
+        let sender = if coordinator {
+            &settings.coord_seat
+        } else {
+            &settings.controller
+        };
+        // A sendback already delivered to the author is a live grant to work
+        // on this branch. Only transfer a new request.
+        let delegate = if coordinator && index == 0 && car.asked.is_none() {
+            crate::routing::worker::merge_worker(
+                gh,
+                bus,
+                settings,
+                &trees,
+                &hgl_ai_proto::TaskKey {
+                    repo: repo.into(),
+                    issue,
+                },
+                seat,
+                &pr,
+                &car.own,
+                &main,
+            )
+            .await?
+        } else {
+            None
+        };
+        if let Some(delegate) = &delegate {
+            body.push_str(&format!(
+                "\n{delegate} owns this merge. {seat} stands down on this branch.\n"
+            ));
+        }
         let mut note = Note::new(
-            if coordinator {
-                settings.coord_seat.clone()
-            } else {
-                settings.controller.clone()
-            },
-            seat.clone(),
+            sender.clone(),
+            delegate.as_ref().unwrap_or(seat).clone(),
             Kind::Sendback,
             body,
         );
@@ -1519,12 +1691,23 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
         note.issue = issue;
         note.head = Some(car.head.clone());
         note.branch = Some(pr.branch.clone());
+        let mut notes = vec![note];
+        if let Some(delegate) = delegate {
+            // Inbox delivery avoids starting a turn in the original author's
+            // worktree. The exact-branch sendback transfers the task to the delegate.
+            notes.push(Note::new(
+                sender.clone(),
+                seat.clone(),
+                Kind::Note,
+                format!("[{sender}] Merge handoff for {repo}#{} at {}. {delegate} is handling the merge of {ahead}. Stand down on this PR branch and leave further changes to {delegate}.", car.pr, car.head),
+            ));
+        }
         snapshot.train.pending = Some(Pending {
             op: Operation::Sendback,
             pr: car.pr,
             from: car.head.clone(),
             to: ahead.to_string(),
-            notes: vec![note],
+            notes,
             result: Some(main),
             tree: None,
             at: None,
@@ -1644,8 +1827,17 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
                     == Some(ahead)
             }
         };
+    let (primary, primary_id) = pending.sendback_delivery(repo)?;
     if !position_matches {
-        snapshot.train.pending = None;
+        if bus
+            .retained_note(Some(&primary.recipient), 1, &primary_id)
+            .await?
+            .is_some()
+        {
+            remember_sendback(snapshot, index)?;
+        } else {
+            snapshot.train.pending = None;
+        }
         return write(bus, repo, lock, snapshot).await;
     }
     if coordinator && exists {
@@ -1661,30 +1853,46 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
         )
         .await?;
     }
-    for note in &pending.notes {
+    // Deliver the stand-down before dispatching the exact-branch sendback.
+    for (index, note) in pending.notes.iter().enumerate().rev() {
         if hold_now(bus).await?.is_some() {
             return Err(Error::Locked(
                 "train deferred while GitHub is on hold".into(),
             ));
         }
         lock.confirm("train sendback note").await?;
-        let id = if pending.result.is_some() {
-            id.clone()
+        let delivery_id = if index == 0 {
+            primary_id.clone()
         } else {
-            note.msg_id()
+            format!("{id}-stand-down")
         };
         if bus
-            .retained_note(Some(&note.recipient), 1, &id)
+            .retained_note(Some(&note.recipient), 1, &delivery_id)
             .await?
             .is_none()
         {
-            bus.send_with_id(note, &id).await?;
+            bus.send_with_id(note, &delivery_id).await?;
         }
     }
-    snapshot.train.cars[index].asked = Some(ahead.to_string());
-    snapshot.train.cars[index].asked_at = pending.notes.first().map(|n| n.created_at.clone());
+    #[cfg(test)]
+    crate::progress::fault(bus, "train-sendback-after-note").await?;
+    remember_sendback(snapshot, index)?;
+    write(bus, repo, lock, snapshot).await
+}
+
+fn remember_sendback(snapshot: &mut Snapshot, index: usize) -> Result<()> {
+    let pending = snapshot.train.pending.as_ref().expect("sendback intent");
+    let car = &mut snapshot.train.cars[index];
+    if pending.pr != car.pr || pending.from != car.head {
+        return Err(Error::Invalid(
+            "pending sendback does not match its car".into(),
+        ));
+    }
+    car.asked = Some(pending.to.clone());
+    car.asked_at.get_or_insert_with(hgl_ai_proto::utc_now_stamp);
+    car.waiting_on = pending.notes.first().map(|n| n.recipient.clone());
+    car.delegated = pending.notes.len() > 1;
     snapshot.train.pending = None;
-    write(bus, repo, lock, snapshot).await?;
     Ok(())
 }
 
@@ -1692,6 +1900,131 @@ fn sendback_id(repo: &str, pr: u64, head: &str, ahead: &str) -> String {
     use sha2::{Digest, Sha256};
     let key = format!("{repo}#{pr} {head} {ahead}");
     format!("train-conflict-{:x}", Sha256::digest(key))
+}
+
+impl Car {
+    fn author_wait(&self, now: chrono::DateTime<chrono::Utc>) -> Option<chrono::Duration> {
+        let started = crate::table::parse_time(self.asked_at.as_deref()?)?;
+        Some((now - started).max(chrono::Duration::zero()))
+    }
+
+    fn wait_status(&self, now: chrono::DateTime<chrono::Utc>) -> String {
+        let who = self
+            .waiting_on
+            .as_ref()
+            .map_or("author", |seat| seat.as_str());
+        match self.author_wait(now) {
+            Some(wait) => format!(
+                "waiting for {who} for {}m (merge-only Ready)",
+                wait.num_minutes()
+            ),
+            None => format!("waiting for {who} (merge-only Ready, wait time unknown)"),
+        }
+    }
+
+    fn wait_expired(&self, now: chrono::DateTime<chrono::Utc>, minutes: u32) -> bool {
+        self.author_wait(now)
+            .is_some_and(|wait| wait >= chrono::Duration::minutes(minutes.into()))
+    }
+
+    fn preview_wait(
+        &self,
+        index: usize,
+        minutes: u32,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> String {
+        let status = self.wait_status(now);
+        if index == 0 && self.wait_expired(now, minutes) {
+            format!("#{}: would yield after timeout ({status})", self.pr)
+        } else {
+            format!("#{}: {status}", self.pr)
+        }
+    }
+}
+
+/// The departure, priority, and provenance are one train-state write. No
+/// branch is changed, and the existing request can still produce a Ready.
+async fn yield_front(
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    snapshot: &mut Snapshot,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    let at = hgl_ai_proto::utc_stamp(now);
+    let mut removed_heads = std::collections::HashSet::new();
+    let mut departures = Vec::new();
+    for (index, car) in snapshot.train.cars.iter().enumerate() {
+        let Some(base) = &car.asked else {
+            if index == 0 {
+                return Err(Error::Invalid("front car has no merge request".into()));
+            }
+            continue;
+        };
+        if index != 0 && !removed_heads.contains(base.as_str()) {
+            continue;
+        }
+        check_removal(bus, repo, car.pr, lock).await?;
+        let reason = if index == 0 {
+            "author wait timed out"
+        } else {
+            "requested predecessor yielded"
+        };
+        let mut left = Left::from_car(car, reason, at.clone());
+        left.yielded = Some(Yielded {
+            from: car.head.clone(),
+            base: base.clone(),
+            priority_at: (index == 0).then(|| car.yielded_at.clone().unwrap_or_else(|| at.clone())),
+            ready_after: Some(car.ready_at.clone()),
+            delegated: car.delegated,
+        });
+        removed_heads.insert(car.head.as_str());
+        departures.push(left);
+    }
+    snapshot
+        .train
+        .cars
+        .retain(|car| !departures.iter().any(|left| left.pr == car.pr));
+    mark_rebuild(&mut snapshot.train.cars);
+    snapshot.train.left.extend(departures);
+    write(bus, repo, lock, snapshot).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn waiting_for_merge(
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    snapshot: &mut Snapshot,
+    index: usize,
+    car: &Car,
+    dry_run: bool,
+) -> Result<String> {
+    let now = chrono::Utc::now();
+    if index == 0 && car.wait_expired(now, settings.train_wait_minutes(repo)) {
+        if !dry_run {
+            yield_front(bus, repo, lock, snapshot, now).await?;
+        }
+        return Ok(format!(
+            "#{}: {} after timeout ({})",
+            car.pr,
+            if dry_run { "would yield" } else { "yielded" },
+            car.wait_status(now)
+        ));
+    }
+    if !dry_run && index == 0 && car.author_wait(now).is_none() {
+        // A legacy request without a timestamp gets a full wait window.
+        snapshot.train.cars[index].asked_at = Some(hgl_ai_proto::utc_stamp(now));
+        write(bus, repo, lock, snapshot).await?;
+    }
+    if !dry_run
+        && snapshot.coordinator
+        && let Some(base) = &car.asked
+    {
+        alert_stalled_author(settings, bus, lock, repo, car, base, now).await?;
+    }
+    Ok(format!("#{}: {}", car.pr, car.wait_status(now)))
 }
 
 async fn alert_stalled_author(
@@ -1975,6 +2308,8 @@ pub async fn adopt_author<G: crate::exec::Gh>(
     saved.merge = Some(MergeKind::Author);
     saved.asked = None;
     saved.asked_at = None;
+    saved.waiting_on = None;
+    saved.delegated = false;
     saved.review_asked = None;
     write(bus, repo, lock, snapshot).await?;
     Ok(true)
@@ -2771,6 +3106,19 @@ pub async fn resume<G: crate::exec::Gh>(
         .iter()
         .position(|car| car.pr == pending.pr)
         .ok_or_else(|| Error::Invalid("pending train car is missing".into()))?;
+    if pending.op == Operation::Sendback {
+        let (note, id) = pending.sendback_delivery(repo)?;
+        if bus
+            .retained_note(Some(&note.recipient), 1, &id)
+            .await?
+            .is_some()
+        {
+            // Keep the grant even if the GitHub comment or position has changed.
+            remember_sendback(snapshot, index)?;
+            write(bus, repo, lock, snapshot).await?;
+            return Ok(true);
+        }
+    }
     if pending.op == Operation::Merge {
         if pending
             .at
@@ -3192,13 +3540,18 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
             };
             if merge_only {
                 if !dry_run
-                    && let Some(info) = info
+                    && let Some(info) = info.filter(|info| info.row.head == pr.head)
                     && adopt_author(gh, settings, bus, repo, lock, snapshot, index, info, url)
                         .await?
                 {
                     lines.push(format!("#{}: adopted author merge", car.pr));
                 } else {
-                    lines.push(format!("#{}: waiting for author Ready", car.pr));
+                    lines.push(
+                        waiting_for_merge(
+                            settings, bus, repo, lock, snapshot, index, &car, dry_run,
+                        )
+                        .await?,
+                    );
                 }
             } else if dry_run {
                 lines.push(format!("#{}: would leave after branch change", car.pr));
@@ -3219,7 +3572,7 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
                             break;
                         }
                     };
-                    if can_reset {
+                    if can_reset && car.asked.is_none() {
                         snapshot.train.cars[index].rebuild = true;
                         write(bus, repo, lock, snapshot).await?;
                         rebuild_reset(gh, settings, bus, repo, lock, snapshot, index, url).await?;
@@ -3288,6 +3641,18 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
             ));
             break;
         }
+        if car.asked.is_some()
+            && (car.rebuild
+                || car.delegated
+                || (index == 0
+                    && car.wait_expired(chrono::Utc::now(), settings.train_wait_minutes(repo))))
+        {
+            lines.push(
+                waiting_for_merge(settings, bus, repo, lock, snapshot, index, &car, dry_run)
+                    .await?,
+            );
+            break;
+        }
         if car.rebuild {
             let proven = !car.unproven
                 && history::reset_proven_with_token(
@@ -3343,12 +3708,11 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
             }
             break;
         }
-        if car.asked.as_deref() == Some(&ahead) {
-            if !dry_run && snapshot.coordinator {
-                alert_stalled_author(settings, bus, lock, repo, &car, &ahead, chrono::Utc::now())
-                    .await?;
-            }
-            lines.push(format!("#{}: waiting for author", car.pr));
+        if car.asked.is_some() {
+            lines.push(
+                waiting_for_merge(settings, bus, repo, lock, snapshot, index, &car, dry_run)
+                    .await?,
+            );
             break;
         }
         let waiting = matches!(gate, CarGate::Wait | CarGate::BuildWait);
@@ -3472,21 +3836,22 @@ fn ready_candidate(
     if info.row.draft {
         return None;
     }
-    let ready_at = info
-        .train_ready_at
-        .as_ref()
-        .or(info.ready_at.as_ref())
-        .and_then(|at| crate::table::parse_time(at))
-        .or_else(|| {
-            let saved = standing_ready(info, left)?;
-            let at = crate::table::parse_time(&saved.ready_at)?;
-            (info
-                .carried_ready_at
-                .as_deref()
-                .and_then(crate::table::parse_time)
-                == Some(at))
-            .then_some(at)
-        })?;
+    let ready_at = if yielded_for(left, info.row.number).is_some() {
+        info.ready_at.as_ref()
+    } else {
+        info.train_ready_at.as_ref().or(info.ready_at.as_ref())
+    }
+    .and_then(|at| crate::table::parse_time(at))
+    .or_else(|| {
+        let saved = standing_ready(info, left)?;
+        let at = crate::table::parse_time(&saved.ready_at)?;
+        (info
+            .carried_ready_at
+            .as_deref()
+            .and_then(crate::table::parse_time)
+            == Some(at))
+        .then_some(at)
+    })?;
     Some(crate::candidates::Candidate {
         repo: info.row.repo.clone(),
         number: info.row.number,
@@ -3511,10 +3876,68 @@ pub(crate) fn ready_order(
     ready
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn admit_returning<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: Option<&LandLock>,
+    snapshot: &mut Snapshot,
+    infos: &[crate::table::PrInfo],
+    gate: &GateAdapter<'_, G>,
+) -> Result<Option<Pass>> {
+    let left = &snapshot.train.left;
+    if left.iter().all(|left| left.yielded.is_none()) {
+        return Ok(None);
+    }
+    let mut returning = ready_order(infos, repo, left);
+    returning.retain(|candidate| {
+        yielded_for(left, candidate.number).is_some() && ready_after_departure(left, candidate)
+    });
+    if returning.is_empty() {
+        return Ok(None);
+    }
+    returning.sort_by_key(|candidate| {
+        let priority =
+            yielded_for(left, candidate.number).and_then(|request| request.priority_at.as_deref());
+        (priority.is_none(), priority, candidate.number)
+    });
+    let dry_run = lock.is_none();
+    if let Some(car) = snapshot.train.cars.first() {
+        let pr = crate::gate::fetch_pr(gh, settings, repo, car.pr).await?;
+        if front::resume_merged(bus, repo, car, &pr).await {
+            let main = crate::gate::main_head(gh, settings, repo).await?;
+            return Ok(Some(
+                Front::new(repo, car, main, snapshot.revision)
+                    .pass(dry_run, "resume front landing"),
+            ));
+        }
+    }
+    let added = Box::pin(admit_candidates(
+        gh, settings, bus, repo, lock, snapshot, &returning, gate,
+    ))
+    .await?;
+    let action = if dry_run {
+        "would return to train"
+    } else {
+        "returned to train"
+    };
+    Ok((!added.is_empty()).then(|| {
+        added
+            .into_iter()
+            .map(|pr| format!("#{pr}: {action}"))
+            .collect::<Vec<_>>()
+            .into()
+    }))
+}
+
 pub(crate) fn missing_carried_ready(info: &crate::table::PrInfo, left: &[Left]) -> bool {
     !info.row.draft
         && info.comment_gap
-        && (standing_ready(info, left).is_some() || info.train_merge.is_some())
+        && (standing_ready(info, left).is_some()
+            || info.train_merge.is_some()
+            || yielded_for(left, info.row.number).is_some())
         && !matches!(
             info.note,
             Some(
@@ -3671,6 +4094,15 @@ async fn notify_departed(
     let trees = bus.trees().await?;
     let mut main = None;
     for departure in left {
+        if departure
+            .yielded
+            .as_ref()
+            .is_some_and(|request| request.delegated || request.priority_at.is_some())
+        {
+            // The original merge-only request remains live. A generic alert
+            // could reopen the same branch with the author after a handoff.
+            continue;
+        }
         let Some(info) = infos
             .iter()
             .find(|i| i.row.repo == repo && i.row.number == departure.pr)
@@ -3869,6 +4301,21 @@ async fn step_pass<G: crate::exec::Gh>(
         let (infos, mut ready) = ready_candidates(gh, settings, repo, &snapshot.train.left).await?;
         let preferred = preferred_order(bus, repo).await?;
         reorder_waiting(&gate, &mut snapshot.train, &preferred).await?;
+        if let Some(pass) = Box::pin(admit_returning(
+            gh,
+            settings,
+            bus,
+            repo,
+            None,
+            &mut snapshot,
+            &infos,
+            &gate,
+        ))
+        .await?
+        {
+            return Ok(pass);
+        }
+        ready.retain(|candidate| yielded_for(&snapshot.train.left, candidate.number).is_none());
         prioritize(&mut ready, &preferred);
         let departures = snapshot.train.left.clone();
         let existing = snapshot
@@ -3933,17 +4380,16 @@ async fn step_pass<G: crate::exec::Gh>(
                 } else {
                     false
                 };
-                lines.push(format!(
-                    "#{}: {}",
-                    car.pr,
-                    if valid_ready && valid_merge {
-                        "would adopt author merge"
-                    } else if valid_merge {
-                        "waiting for author Ready"
-                    } else {
-                        "would leave after branch change"
-                    }
-                ));
+                let line = match (valid_merge, valid_ready) {
+                    (true, true) => format!("#{}: would adopt author merge", car.pr),
+                    (true, false) => car.preview_wait(
+                        index,
+                        settings.train_wait_minutes(repo),
+                        chrono::Utc::now(),
+                    ),
+                    (false, _) => format!("#{}: would leave after branch change", car.pr),
+                };
+                lines.push(line);
                 stopped_at = Some(index);
                 break;
             }
@@ -3985,6 +4431,17 @@ async fn step_pass<G: crate::exec::Gh>(
                 stopped_at = Some(index);
                 break;
             }
+            let now = chrono::Utc::now();
+            let wait_limit = settings.train_wait_minutes(repo);
+            if car.asked.is_some()
+                && (car.rebuild
+                    || car.delegated
+                    || (index == 0 && car.wait_expired(now, wait_limit)))
+            {
+                lines.push(car.preview_wait(index, wait_limit, now));
+                stopped_at = Some(index);
+                break;
+            }
             if car.rebuild {
                 let proven = !car.unproven
                     && history::reset_proven_with_token(
@@ -4021,8 +4478,8 @@ async fn step_pass<G: crate::exec::Gh>(
                 stopped_at = Some(index);
                 break;
             }
-            if car.asked.as_deref() == Some(base) {
-                lines.push(format!("#{}: waiting for author", car.pr));
+            if car.asked.is_some() {
+                lines.push(car.preview_wait(index, wait_limit, now));
                 stopped_at = Some(index);
                 break;
             }
@@ -4038,7 +4495,6 @@ async fn step_pass<G: crate::exec::Gh>(
                             &cars[index - 1].1
                         },
                         gh.git_read_token(),
-                        index == 0,
                     )
                     .await?,
                     history::Prediction::Contained
@@ -4247,6 +4703,28 @@ async fn step_pass<G: crate::exec::Gh>(
         if reorder_waiting(&gate, &mut snapshot.train, &order).await? {
             write(bus, repo, &lock, &mut snapshot).await?;
         }
+        if snapshot
+            .train
+            .left
+            .iter()
+            .any(|left| left.yielded.is_some())
+        {
+            complete_departed_ready(gh, settings, repo, &mut infos, &snapshot.train.left).await?;
+            if let Some(pass) = Box::pin(admit_returning(
+                gh,
+                settings,
+                bus,
+                repo,
+                Some(&lock),
+                &mut snapshot,
+                &infos,
+                &gate,
+            ))
+            .await?
+            {
+                return Ok(pass);
+            }
+        }
         let revision = snapshot.revision;
         let mut pass = step_existing(
             gh,
@@ -4284,6 +4762,7 @@ async fn step_pass<G: crate::exec::Gh>(
         if settled {
             return Ok(pass);
         }
+        ready.retain(|candidate| yielded_for(&snapshot.train.left, candidate.number).is_none());
         prioritize(&mut ready, &order);
         let added = admit(
             gh,
@@ -4429,7 +4908,7 @@ pub async fn status<G: crate::exec::Gh>(
 ) -> Result<Vec<String>> {
     let snapshot = read(bus, repo).await?;
     let mut lines = Vec::new();
-    if let Some(pending) = snapshot.train.pending {
+    if let Some(pending) = &snapshot.train.pending {
         lines.push(format!("pending {:?} for #{}", pending.op, pending.pr));
     }
     let (open, ready) = if snapshot.train.left.is_empty() {
@@ -4494,26 +4973,28 @@ pub async fn status<G: crate::exec::Gh>(
     };
     let mut rides = String::from("main");
     let mut ahead_rebuilding = false;
+    let now = chrono::Utc::now();
     for (index, car) in snapshot.train.cars.iter().enumerate() {
-        let step = if car.rebuild {
-            "rebuild required"
-        } else if car.asked.is_some() {
-            "waiting for author"
+        let step = if car.asked.is_some() {
+            car.wait_status(now)
+        } else if car.rebuild {
+            "rebuild required".into()
         } else if ahead_rebuilding {
-            "waiting for car ahead"
+            "waiting for car ahead".into()
         } else if let Some(prior) = index.checked_sub(1).map(|i| &snapshot.train.cars[i]) {
             if hold_now(bus).await?.is_some() {
-                "HOLD"
+                "HOLD".into()
             } else if predecessor_head(&checked, settings, repo, prior)
                 .await?
                 .is_none()
             {
-                "waiting for car ahead"
+                "waiting for car ahead".into()
             } else {
                 gate.evaluate(car.pr, &car.head, &prior.head)
                     .await?
                     .kind()
                     .word()
+                    .into()
             }
         } else {
             crate::land::plan(gh, settings, Some(bus), repo, car.pr, &car.head, &opts)
@@ -4521,6 +5002,7 @@ pub async fn status<G: crate::exec::Gh>(
                 .outcome
                 .kind()
                 .word()
+                .into()
         };
         lines.push(format!(
             "#{} (position {}, on {rides}){}: {step} {}",
@@ -4838,6 +5320,9 @@ mod tests {
             merge: None,
             asked: Some(ahead.clone()),
             asked_at: None,
+            waiting_on: None,
+            delegated: false,
+            yielded_at: None,
             review_asked: None,
             rebuild: false,
             unproven: false,
@@ -4897,6 +5382,9 @@ mod tests {
                     merge: Some(MergeKind::Tool),
                     asked: None,
                     asked_at: None,
+                    waiting_on: None,
+                    delegated: false,
+                    yielded_at: None,
                     review_asked: None,
                     rebuild: false,
                     unproven: false,
@@ -4957,6 +5445,7 @@ mod tests {
             restore_head: None,
             contaminated_head: None,
             contaminated_ahead: vec![],
+            yielded: None,
         }];
         assert!(!ready_after_departure(&left, &candidate));
         left[0].infrastructure = Some(StandingReady {
@@ -4968,6 +5457,33 @@ mod tests {
         assert!(!ready_after_departure(&left, &candidate));
         candidate.ready_at = crate::table::parse_time("20261129T010001Z").unwrap();
         assert!(ready_after_departure(&left, &candidate));
+    }
+
+    #[test]
+    fn yielded_ready_uses_departure_time_only_for_the_unchanged_head() {
+        let from = "a".repeat(40);
+        let resolved = "b".repeat(40);
+        let ready = |at| crate::table::parse_time(at);
+        let left = Left {
+            pr: 7,
+            why: "author wait timed out".into(),
+            infrastructure: None,
+            at: "20261129T020000Z".into(),
+            restore_head: None,
+            contaminated_head: None,
+            contaminated_ahead: vec![],
+            yielded: Some(Yielded {
+                from: from.clone(),
+                base: "c".repeat(40),
+                priority_at: Some("20261129T010000Z".into()),
+                ready_after: Some("20261129T013000Z".into()),
+                delegated: false,
+            }),
+        };
+        assert!(left.needs_ready(&from, ready("20261129T015959Z")));
+        assert!(!left.needs_ready(&from, ready("20261129T020001Z")));
+        assert!(left.needs_ready(&resolved, ready("20261129T013000Z")));
+        assert!(!left.needs_ready(&resolved, ready("20261129T015959Z")));
     }
 
     #[tokio::test]

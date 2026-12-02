@@ -320,7 +320,10 @@ standing Ready while it is retained.
   acknowledging the note it records the end in `HGL_ENDED` (§8) when no other tree
   of that issue remains at the seat; a note of that
   task to that seat with a lower stream sequence is then moot, on any host, and
-  is acknowledged without a turn. A note of a task is held while `HGL_ENDED`
+  is acknowledged without a turn. An `assign` is idempotent per `repo#issue` and seat
+  (hgl-ai#467): a duplicate for a task the seat already holds (running, queued, on disk,
+  completed in `task.json`/`HGL_TREES`, or registered in `HGL_TREES`), or saw end, is
+  acknowledged without a turn and reported once to its sender. A note of a task is held while `HGL_ENDED`
   cannot be read, an ending note while its end cannot be recorded (PROTO-8). An ending
   note whose end `HGL_ENDED` already holds (a redelivery) is acknowledged
   without action. An ending note acts only on a tree made for a note with a

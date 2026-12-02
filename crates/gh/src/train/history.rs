@@ -1,5 +1,4 @@
 //! Isolated Git history checks for train branch building.
-use std::collections::HashSet;
 use std::path::Path;
 use std::process::{Output, Stdio};
 use std::time::Duration;
@@ -157,6 +156,12 @@ pub(crate) async fn readmission_block(
         if let Some(original) = &departure.restore_head {
             legacy.push(original.clone());
         }
+        if let Some(request) = &departure.yielded
+            && request.base != main
+        {
+            // Work on a still-live request may have merged its base after the car left.
+            barriers.push(request.base.clone());
+        }
         let Some(contaminated) = departure.contaminated_head.as_deref() else {
             if !departure.contaminated_ahead.is_empty() {
                 return Err(Error::Invalid("missing stored train head".into()));
@@ -300,7 +305,7 @@ pub(crate) async fn predict_with_token(
     ahead: &str,
     token: Option<&str>,
 ) -> Result<Prediction> {
-    predict_position(url, head, ahead, token, false).await
+    predict_position(url, head, ahead, token).await
 }
 
 /// The tree of `head` merged onto `base` (hgl-ai#600): `head`'s own tree when it already
@@ -320,13 +325,12 @@ pub(crate) async fn merged_tree(
     }
 }
 
-/// At the front, main can be ahead only by merge commits for earlier cars.
+/// A position is contained only when its exact base is an ancestor of its head.
 pub(super) async fn predict_position(
     url: &str,
     head: &str,
     ahead: &str,
     token: Option<&str>,
-    front: bool,
 ) -> Result<Prediction> {
     let dir = fetch_commits(url, &[head, ahead], token).await?;
     let path = dir.path();
@@ -336,68 +340,7 @@ pub(super) async fn predict_position(
         Some(1) => (),
         _ => return Err(Error::Invalid("git merge-base failed".into())),
     }
-    let result = merge_tree(path, head, ahead).await?;
-    if let Prediction::Clean(tree) = &result
-        && front
-        && only_merge_commits_contained(path, head, ahead, tree).await?
-    {
-        return Ok(Prediction::Contained);
-    }
-    Ok(result)
-}
-
-/// GitHub lands each predecessor with a merge commit. Keep the reviewed car
-/// head if merging main would leave its tree identical and it already contains
-/// every landed PR head. Only the first-parent chain of two-parent landing
-/// merges may be missing.
-async fn only_merge_commits_contained(
-    path: &Path,
-    head: &str,
-    main: &str,
-    merged_tree: &str,
-) -> Result<bool> {
-    let tree = run(path, &["rev-parse", &format!("{head}^{{tree}}")], None).await?;
-    if !tree.status.success() {
-        return Err(Error::Invalid("could not read train head tree".into()));
-    }
-    if tree.stdout.trim_ascii() != merged_tree.as_bytes() {
-        return Ok(false);
-    }
-    let range = format!("{head}..{main}");
-    let history = run(
-        path,
-        &[
-            "rev-list",
-            "--parents",
-            "--topo-order",
-            "--reverse",
-            &range,
-            "--",
-        ],
-        None,
-    )
-    .await?;
-    if !history.status.success() {
-        return Err(Error::Invalid("could not check train head history".into()));
-    }
-    let history = String::from_utf8(history.stdout)
-        .map_err(|_| Error::Invalid("git rev-list gave invalid output".into()))?;
-    // Parents precede their children. A PR parent missing from head must therefore
-    // already be in this set, even if the PR parent is itself a merge.
-    let mut missing = HashSet::new();
-    for line in history.lines() {
-        let mut fields = line.split_ascii_whitespace();
-        let (Some(commit), Some(_main_parent), Some(pr_parent), None) =
-            (fields.next(), fields.next(), fields.next(), fields.next())
-        else {
-            return Ok(false);
-        };
-        if missing.contains(pr_parent) {
-            return Ok(false);
-        }
-        missing.insert(commit);
-    }
-    Ok(true)
+    merge_tree(path, head, ahead).await
 }
 
 /// Read the exact remote branch head without relying on the PR cache.
@@ -467,7 +410,7 @@ pub(super) async fn predict_chain_with_token(
     let mut project = Projection::fetch(url, main, cars, token).await?;
     let mut output = Vec::new();
     for (pr, head) in cars {
-        let prediction = project.advance(head, output.is_empty()).await?;
+        let prediction = project.advance(head).await?;
         let conflict = matches!(prediction, Prediction::Conflict(_));
         output.push((*pr, prediction));
         if conflict {
@@ -508,7 +451,7 @@ impl Projection {
             .ok_or_else(|| crate::invalid("invalid Git scratch path"))
     }
 
-    pub async fn advance(&mut self, head: &str, front: bool) -> Result<Prediction> {
+    pub async fn advance(&mut self, head: &str) -> Result<Prediction> {
         let path = self.dir.path();
         if is_ancestor(path, &self.base, head).await? {
             self.base = head.into();
@@ -517,11 +460,6 @@ impl Projection {
         }
         let prediction = merge_tree(path, head, &self.base).await?;
         if let Prediction::Clean(tree) = &prediction {
-            if front && only_merge_commits_contained(path, head, &self.base, tree).await? {
-                self.base = head.into();
-                self.parts.clear();
-                return Ok(Prediction::Contained);
-            }
             let commit = run(
                 path,
                 &hgl_ai_proto::build::train_commit_args(tree, head, &self.base),

@@ -399,12 +399,14 @@ mod tests {
             class_seq: Some(3),
             seq: Some(3),
             handoff_seq: Some(3),
+            assign_done_seq: None,
         };
         let mut held = listed.clone();
         held.families = vec![Family::Claude, Family::Gpt];
         held.class = Some(TaskClass::Standard);
         held.class_seq = Some(9);
         held.handoff_seq = Some(9);
+        held.assign_done_seq = Some(3);
         held.size_bytes = 1;
 
         let mut m = listed.clone();
@@ -412,6 +414,7 @@ mod tests {
         assert_eq!(m.families, [Family::Gpt, Family::Claude]);
         assert_eq!((m.class, m.class_seq), (Some(TaskClass::Standard), Some(9)));
         assert_eq!(m.handoff_seq, Some(9));
+        assert_eq!(m.assign_done_seq, Some(3));
         assert_eq!(m.size_bytes, 7, "the listing measures the size");
 
         // A fresher listing is kept whole.

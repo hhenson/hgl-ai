@@ -287,9 +287,43 @@ impl<B: BusApi> Bridge<B> {
             lock(&seat.prep_told).remove(&r.target);
             lock(&seat.blocked_told).remove(&r.target);
         }
+        // When an ending note stopped this turn, notes sent before the end are moot
+        // regardless of how the turn exited (e.g. non-zero exit on SIGTERM).
+        let ds = if let Some(e) = end
+            && !matches!(out.outcome, Outcome::Clean | Outcome::Stopped)
+        {
+            let mut keep = Vec::new();
+            for d in ds {
+                if d.seq() < e {
+                    let _ = d.ack().await;
+                    lock(&seat.failures).clear(d.seq());
+                } else {
+                    keep.push(d);
+                }
+            }
+            if keep.is_empty() {
+                return;
+            }
+            keep
+        } else {
+            ds
+        };
         match out.outcome {
             Outcome::Clean => {
                 seat.exhausted_told.store(false, Ordering::Relaxed);
+                if end.is_none()
+                    && let Target::Tree {
+                        task,
+                        review: false,
+                    } = &r.target
+                    && let Some(assign_seq) = ds
+                        .iter()
+                        .filter(|d| d.note().kind == Kind::Assign)
+                        .map(|d| d.seq())
+                        .max()
+                {
+                    self.mark_assign_done(seat.name(), task, assign_seq).await;
+                }
                 // Complete the batch before acknowledging the tick. A crash or a
                 // lost ack leaves the remaining originals and their tick replayable.
                 let complete = self.settle_tick_batch(seat, st, &r.tick_seqs, &ds).await;
@@ -404,6 +438,35 @@ impl<B: BusApi> Bridge<B> {
                         .await;
                 }
             }
+        }
+    }
+
+    /// Record on disk and in `HGL_TREES` that the `assign` at `seq` completed cleanly so a
+    /// redelivery after a lost ack or restart starts no second turn (hgl-ai#467).
+    async fn mark_assign_done(&self, seat: &Seat, task: &TaskKey, seq: u64) {
+        let Ok(dir) = self.trees.layout().task_dir(seat, task, false) else {
+            return;
+        };
+        let key = hgl_ai_proto::tree_key(self.trees.host(), seat, task, false);
+        let _reg = self.registry_lock(&key).await;
+        let Ok(mut f) = hgl_ai_tree::read_task(&dir) else {
+            return;
+        };
+        if f.assign_done_seq.is_some_and(|done| done >= seq) {
+            return;
+        }
+        f.assign_done_seq = Some(seq);
+        if let Err(e) = hgl_ai_tree::write_task(&dir, &f) {
+            tracing::warn!(target: "hgl_ai_bridge", %seat, %task, seq, "recording completed assign: {e}");
+            return;
+        }
+        let size_dir = dir.clone();
+        let size = tokio::task::spawn_blocking(move || hgl_ai_tree::dir_size(&size_dir))
+            .await
+            .unwrap_or(0);
+        let rec = self.trees.record(&dir, &f, size);
+        if let Err(e) = self.bus.tree_put(&rec).await {
+            tracing::warn!(target: "hgl_ai_bridge", %seat, %task, seq, "registering completed assign: {e}");
         }
     }
 
