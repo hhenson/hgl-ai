@@ -132,6 +132,10 @@ pub struct TaskFile {
     /// (PROTO-21): verdicts go to the task's tree with the newest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_seq: Option<u64>,
+    /// The stream sequence of the newest `assign` whose turn completed cleanly in this tree
+    /// (hgl-ai#467): a redelivery of that assignment after a lost ack starts no second turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assign_done_seq: Option<u64>,
     /// Implementor trees: the local branch when it differs from the remote branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_branch: Option<String>,
@@ -621,6 +625,7 @@ impl Trees {
             class: None,
             class_seq: None,
             handoff_seq: None,
+            assign_done_seq: None,
         })
     }
 
@@ -830,6 +835,7 @@ impl Trees {
             class: None,
             class_seq: None,
             handoff_seq: None,
+            assign_done_seq: None,
             local_branch: None,
         })
     }
@@ -1403,6 +1409,7 @@ impl Trees {
                     class: None,
                     class_seq: None,
                     handoff_seq: None,
+                    assign_done_seq: None,
                     seq: None,
                 },
             };
@@ -1428,6 +1435,7 @@ impl Trees {
             class_seq: f.class_seq,
             seq: f.seq,
             handoff_seq: f.handoff_seq,
+            assign_done_seq: f.assign_done_seq,
         }
     }
 

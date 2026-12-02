@@ -8,6 +8,7 @@
 //! the seat leases' refresh) and a daily report of stale trees and disk use.
 
 pub mod adapter;
+mod assign_drops;
 pub mod bus;
 mod cleanup;
 pub mod disk;
@@ -45,6 +46,7 @@ pub use bus::{BusApi, DeliveryApi, InboxApi, LeaseApi};
 pub use disk::{DiskProbe, Statvfs};
 pub use hgl_ai_cap::Method as CapMethod;
 
+use crate::assign_drops::AssignDrops;
 use crate::cleanup::Cleanup;
 use crate::ended::EndedTasks;
 use crate::failures::Failures;
@@ -319,6 +321,7 @@ struct SeatRt {
     lost: watch::Sender<bool>,
     lost_why: Mutex<String>,
     ended: Mutex<EndedTasks>,
+    assign_drops: Mutex<AssignDrops>,
     failures: Mutex<Failures>,
     /// Tree removals that failed, tried again until they work.
     cleanup: Mutex<Cleanup>,
@@ -397,6 +400,7 @@ impl SeatRt {
             blocked_told: Mutex::default(),
             lost: watch::Sender::new(false),
             ended: Mutex::default(),
+            assign_drops: Mutex::default(),
             failures: Mutex::default(),
             quota_until: Mutex::new(None),
             failed_over_at: Mutex::new(None),
@@ -408,6 +412,7 @@ impl SeatRt {
         let bridge = data.join("bridge");
         let file = format!("{}.json", self.name());
         *lock(&self.ended) = EndedTasks::load(bridge.join("ended").join(&file));
+        *lock(&self.assign_drops) = AssignDrops::load(bridge.join("assign-drops").join(&file));
         *lock(&self.failures) = Failures::load(bridge.join("failures").join(&file));
         *lock(&self.cleanup) = Cleanup::load(bridge.join("cleanup").join(&file));
     }
