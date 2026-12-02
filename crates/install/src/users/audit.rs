@@ -19,6 +19,22 @@ pub struct Audit {
     pub problems: Vec<String>,
 }
 
+/// Whether every subject `required` matches is matched by `pattern` too (`*` is one token,
+/// a final `>` one or more): a broader deny refuses what a narrower one would.
+pub(super) fn subject_covered(pattern: &str, required: &str) -> bool {
+    let p: Vec<&str> = pattern.split('.').collect();
+    let r: Vec<&str> = required.split('.').collect();
+    for (i, t) in p.iter().enumerate() {
+        match (*t, r.get(i)) {
+            (">", at) => return at.is_some(),
+            ("*", Some(&x)) if x != ">" => {}
+            (t, Some(&x)) if t != "*" && t == x => {}
+            _ => return false,
+        }
+    }
+    p.len() == r.len()
+}
+
 /// Check a hub's `nats.conf` against the registry and the access table (hgl-ai#141):
 /// each role's users in its own account and nowhere else, the admin alone in `HUB`,
 /// JetStream in `HUB` only, no stream exports, and service exports from `HUB` only, each
@@ -80,7 +96,7 @@ pub fn audit(text: &str, reg: &Registry) -> std::result::Result<Audit, String> {
                             .filter_map(Value::as_str)
                             .collect();
                         for subject in publish_deny(*role) {
-                            if !denied.contains(&subject.as_str()) {
+                            if !denied.iter().any(|d| subject_covered(d, &subject)) {
                                 problems.push(format!(
                                     "{name} user {} may publish {subject}: its publish permissions lack the deny",
                                     user.name

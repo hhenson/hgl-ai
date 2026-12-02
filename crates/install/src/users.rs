@@ -1109,6 +1109,57 @@ mod tests {
         );
         assert_ne!(wrong, text);
         assert!(!audit(&wrong, &reg).unwrap().problems.is_empty());
+        // A broader deny that covers the whole required pattern is not a missing one; a
+        // narrower or overlapping one is (r5 on hgl-ai#738).
+        let one_seat_deny = |deny: &str| {
+            let text = text.replacen(
+                &format!(", deny = [\"{}\"", publish_deny(Role::Seat)[0]),
+                &format!(", deny = [\"{deny}\""),
+                1,
+            );
+            audit(&text, &reg)
+                .unwrap()
+                .problems
+                .into_iter()
+                .filter(|p| p.starts_with("SEAT user "))
+                .collect::<Vec<_>>()
+        };
+        for broad in [
+            "JS.HUB.API.$KV.HGL_STATE.>",
+            "JS.HUB.API.$KV.*.>",
+            "JS.HUB.API.>",
+            ">",
+        ] {
+            assert_eq!(one_seat_deny(broad), Vec::<String>::new(), "{broad}");
+        }
+        for narrow in [
+            "JS.HUB.API.$KV.HGL_STATE.authors.*",
+            "JS.HUB.API.$KV.HGL_STATE.authors.alpha.>",
+            "JS.HUB.API.$KV.HGL_STATE.*",
+            "JS.HUB.API.$KV.HGL_BUILD.>",
+        ] {
+            assert!(!one_seat_deny(narrow).is_empty(), "{narrow}");
+        }
+        // The comparison itself: a pattern covers a required one when everything the
+        // required one matches is matched.
+        for (pattern, required, covered) in [
+            ("a.>", "a.b.>", true),
+            ("a.>", "a.>", true),
+            ("a.*.>", "a.b.>", true),
+            ("a.b.>", "a.>", false),
+            ("a.*", "a.>", false),
+            ("a.*", "a.b", true),
+            ("a.b", "a.*", false),
+            ("a.b.>", "a.b", false),
+            (">", "a", true),
+            ("a.b", "a.b.c", false),
+        ] {
+            assert_eq!(
+                subject_covered(pattern, required),
+                covered,
+                "{pattern} {required}"
+            );
+        }
 
         let (service, roles) = exports()
             .into_iter()
