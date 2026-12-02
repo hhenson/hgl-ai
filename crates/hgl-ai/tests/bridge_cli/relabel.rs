@@ -1,0 +1,293 @@
+use super::*;
+use hgl_ai_bridge::lock::{FileLock, TURN_LOCK};
+use hgl_ai_bus::Bus;
+use hgl_ai_proto::{HostRecord, TreeRecord, build::builder_key, utc_now_stamp};
+
+#[test]
+fn relabel_keeps_existing_checkouts_and_refuses_busy_clients() {
+    let d = Scratch::new("relabel");
+    let Some(hub) = Hub::start(&d.0) else { return };
+    let token = d.0.join("hub.token");
+    std::fs::write(&token, &hub.token).unwrap();
+    let (dir, path) = seat_host(&d.0, &hub, &token, "old-host", "");
+    let g = git(&d.0);
+    let (origin, _) = remote(&g, &d.0, "demo");
+    let head = g.run(&origin, ["rev-parse", "refs/heads/main"]).unwrap();
+    let head = head.trim();
+    let mut cfg = Config::load(&path).unwrap();
+    let mut w2 = cfg.seats[0].clone();
+    w2.name = Seat::new("w2").unwrap();
+    let mut reviewer = w2.clone();
+    reviewer.name = Seat::new("r1").unwrap();
+    reviewer.role = Role::Reviewer;
+    cfg.seats.extend([w2, reviewer]);
+    cfg.save(&path).unwrap();
+    let config_text = format!(
+        "# Keep this comment\n{}",
+        std::fs::read_to_string(&path).unwrap()
+    );
+    std::fs::write(&path, &config_text).unwrap();
+    let o = hgl(&path, &["init"]).output().unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    let trees = Trees::new(&cfg, g).unwrap();
+    let task = |issue| TaskKey {
+        repo: "demo".into(),
+        issue,
+    };
+    let implement = Create::Implement {
+        title: "Existing".into(),
+        base: None,
+    };
+    let work = [
+        trees
+            .create(&Seat::new("w1").unwrap(), &task(1), &implement)
+            .unwrap(),
+        trees
+            .create(&Seat::new("w2").unwrap(), &task(2), &implement)
+            .unwrap(),
+        trees
+            .create(
+                &Seat::new("r1").unwrap(),
+                &task(3),
+                &Create::Review {
+                    head: head.into(),
+                    base: None,
+                },
+            )
+            .unwrap(),
+    ];
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let bus = rt.block_on(Bus::connect(&cfg)).unwrap();
+    let instance = HostRecord {
+        host: cfg.host.clone(),
+        policy: Default::default(),
+        power: Default::default(),
+        bridge: None,
+        seats: vec![],
+        memcap_gb: 4,
+        work_root_free_gb: 100,
+        min_free_gb: Some(1),
+        free_measured: true,
+        updated_at: utc_now_stamp(),
+        accounts_capable: true,
+    };
+    let records: Vec<_> = work
+        .iter()
+        .map(|tree| {
+            std::fs::write(tree.dir.join("src/relabel-marker"), tree.record.key()).unwrap();
+            let mut record = tree.record.clone();
+            // Exercise fields only the registry has. Rebuilding from disk would lose them.
+            record.handoff_seq = Some(72);
+            record.families.push(hgl_ai_proto::Family::Claude);
+            record
+        })
+        .collect();
+    rt.block_on(async {
+        bus.host_put(&instance).await.unwrap();
+        bus.build_put("run.history", br#"{"host":"old-host"}"#)
+            .await
+            .unwrap();
+        for record in &records {
+            bus.tree_put(record).await.unwrap();
+        }
+    });
+    let registered = || rt.block_on(bus.trees()).unwrap();
+    let before = registered();
+    let rename = |extra: &[&str]| {
+        hgl(&path, &[&["client", "relabel", "new-host"], extra].concat())
+            .output()
+            .unwrap()
+    };
+    let preview = rename(&["--dry-run"]);
+    assert!(preview.status.success(), "{}", err(&preview));
+    for rec in &records {
+        assert!(out(&preview).contains(&rec.key()), "{}", out(&preview));
+    }
+    assert_eq!(registered(), before);
+    assert_eq!(rt.block_on(bus.hosts()).unwrap(), [instance]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), config_text);
+    assert!(!path.with_extension("toml.relabel").exists());
+
+    let config_in_use = std::fs::File::open(&dir).unwrap();
+    config_in_use.try_lock_shared().unwrap();
+    let refused = rename(&[]);
+    assert_eq!(refused.status.code(), Some(3), "{}", err(&refused));
+    assert!(
+        err(&refused).contains("using this configuration"),
+        "{}",
+        err(&refused)
+    );
+    drop(config_in_use);
+    let lock = FileLock::turn(&work[0].dir.join(TURN_LOCK))
+        .unwrap()
+        .unwrap();
+    let refused = rename(&[]);
+    assert_eq!(refused.status.code(), Some(3), "{}", err(&refused));
+    assert!(
+        err(&refused).contains("turn lock is held"),
+        "{}",
+        err(&refused)
+    );
+    drop(lock);
+    let lease = rt
+        .block_on(bus.lock_acquire(&builder_key("old-host"), "old-host pid 1 (builder)"))
+        .unwrap();
+    let refused = rename(&[]);
+    assert_eq!(refused.status.code(), Some(3), "{}", err(&refused));
+    assert!(err(&refused).contains("service lease"), "{}", err(&refused));
+    assert!(rt.block_on(lease.release()).unwrap());
+    assert_eq!(registered(), before);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), config_text);
+
+    let mut collision = records[0].clone();
+    collision.host = "new-host".into();
+    rt.block_on(bus.tree_put(&collision)).unwrap();
+    let refused = rename(&[]);
+    assert!(
+        err(&refused).contains("already has tree records"),
+        "{}",
+        err(&refused)
+    );
+    assert_eq!(Config::load(&path).unwrap().host, "old-host");
+    assert!(registered().contains(&collision));
+    rt.block_on(bus.tree_del(&collision.key())).unwrap();
+    assert_eq!(registered(), before);
+
+    let changed = rename(&[]);
+    assert!(changed.status.success(), "{}", err(&changed));
+    assert!(
+        out(&changed).contains("moved 3 HGL_TREES records"),
+        "{}",
+        out(&changed)
+    );
+    let config_new = config_text.replace("host = \"old-host\"", "host = \"new-host\"");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), config_new);
+    assert!(rt.block_on(bus.hosts()).unwrap().is_empty());
+    assert_eq!(
+        rt.block_on(bus.build_get("run.history"))
+            .unwrap()
+            .unwrap()
+            .value
+            .as_ref(),
+        br#"{"host":"old-host"}"#
+    );
+    let expected: Vec<TreeRecord> = before
+        .into_iter()
+        .map(|mut r| {
+            r.host = "new-host".into();
+            r
+        })
+        .collect();
+    assert_eq!(registered(), expected);
+
+    let builder_dir = d.0.join("builder");
+    std::fs::create_dir(&builder_dir).unwrap();
+    let (_, builder_path) = config(&builder_dir, &hub.url, &token);
+    let mut builder_cfg = Config::load(&builder_path).unwrap();
+    builder_cfg.host = "old-host".into();
+    builder_cfg.save(&builder_path).unwrap();
+    let o = hgl(
+        &builder_path,
+        &["client", "relabel", "new-host", "--builder-only"],
+    )
+    .output()
+    .unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(Config::load(&builder_path).unwrap().host, "new-host");
+    assert_eq!(registered(), expected);
+
+    let daemon = start_bridge_with(&d.0, &dir, &path, &[]);
+    let log = || std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default();
+    until("the renamed bridge lists all seats", 20, &log, || {
+        rt.block_on(bus.hosts())
+            .unwrap()
+            .iter()
+            .any(|h| h.host == "new-host" && h.seats.len() == 3)
+    });
+    for tree in &work {
+        let rec = &tree.record;
+        let issue = rec.task.issue.to_string();
+        let args = [
+            "note",
+            "send",
+            "--from",
+            "claude",
+            "--to",
+            rec.seat.as_str(),
+            "--kind",
+            if rec.review { "note" } else { "assign" },
+            "--repo",
+            "demo",
+            "--issue",
+            &issue,
+            "--body",
+            "Use the existing tree",
+        ];
+        let o = hgl(&path, &args).output().unwrap();
+        assert!(o.status.success(), "{}", err(&o));
+    }
+    let calls = codex_home(&dir).join("calls");
+    until(
+        "all three turns ran in their existing checkouts",
+        30,
+        &log,
+        || {
+            std::fs::read_to_string(&calls).is_ok_and(|calls| {
+                work.iter().all(|tree| {
+                    calls
+                        .lines()
+                        .any(|line| Path::new(line) == tree.dir.join("src"))
+                })
+            })
+        },
+    );
+    stop_bridge(daemon, &log);
+    for tree in &work {
+        assert_eq!(
+            std::fs::read_to_string(tree.dir.join("src/relabel-marker"))
+                .unwrap_or_else(|e| panic!("{} lost its marker: {e}", tree.record.key())),
+            tree.record.key()
+        );
+        assert_eq!(
+            hgl_ai_tree::read_task(&tree.dir).unwrap().created_at,
+            tree.file.created_at
+        );
+    }
+    let after_turns = registered();
+    assert_eq!(after_turns.len(), 3);
+    assert!(after_turns.iter().all(|r| r.host == "new-host"));
+
+    // Resume after copying all but one record and retiring one old key.
+    let recovery = path.with_extension("toml.relabel");
+    std::fs::write(
+        &recovery,
+        br#"{"old":"new-host","new":"old-host","builder_only":false}"#,
+    )
+    .unwrap();
+    let restored: Vec<_> = after_turns
+        .iter()
+        .cloned()
+        .map(|mut r| {
+            r.host = "old-host".into();
+            r
+        })
+        .collect();
+    rt.block_on(async {
+        bus.tree_put(&restored[0]).await.unwrap();
+        bus.tree_del(&after_turns[0].key()).await.unwrap();
+        bus.tree_put(&restored[1]).await.unwrap();
+    });
+    let interrupted = hgl(&path, &["bridge", "run"]).output().unwrap();
+    assert_eq!(interrupted.status.code(), Some(3), "{}", err(&interrupted));
+    assert!(err(&interrupted).contains("interrupted client relabel"));
+    let o = hgl(&path, &["client", "relabel", "old-host"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(registered(), restored);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), config_text);
+    assert!(!recovery.exists());
+}
