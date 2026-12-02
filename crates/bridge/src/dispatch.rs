@@ -93,11 +93,20 @@ impl<B: BusApi> Bridge<B> {
             return;
         }
         // Every note passes here before it can start a turn.
+        let mut known_end = None;
         if let Some(task) = d.note().task() {
             match self.known_end(seat, &task, seq).await {
                 Ok(Some(end)) if seq < end => {
                     // Sent before its task ended, delivered after (hgl-ai#2): moot.
                     tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %d.note().kind, %task, "a note of an ended task sent before its end; acked");
+                    if d.note().kind == Kind::Assign {
+                        let why = format!(
+                            "seat {} already saw this task end at seq {end}",
+                            seat.name()
+                        );
+                        self.drop_assign(seat, d, &task, &why, st).await;
+                        return;
+                    }
                     let _ = d.ack().await;
                     lock(&seat.failures).clear(seq);
                     return;
@@ -109,7 +118,9 @@ impl<B: BusApi> Bridge<B> {
                     let _ = d.ack().await;
                     return;
                 }
-                Ok(_) => {}
+                Ok(end) => {
+                    known_end = end;
+                }
                 Err(e) => {
                     // Without the hub's answer the note may be moot: no turn; held, kept
                     // alive, and looked at again (no delivery spent, PROTO-8).
@@ -127,11 +138,203 @@ impl<B: BusApi> Bridge<B> {
                 return;
             }
             self.end_task(seat, d, st, control).await;
+        } else if d.note().kind == Kind::Assign
+            && let Some(task) = d.note().task()
+        {
+            let effective_end = known_end.max(lock(&seat.ended).get(&task));
+            match self
+                .held_assign_reason(seat, &task, seq, effective_end, st)
+                .await
+            {
+                Ok(Some(why)) => {
+                    self.drop_assign(seat, d, &task, &why, st).await;
+                }
+                Ok(None) => {
+                    if *control.borrow() != RunState::Serving || *seat.lost.borrow() {
+                        st.pending.push(d);
+                    } else if seat.cfg.headless && self.defer_delivery(&d).await {
+                        st.tick_batch.insert(seq, d);
+                    } else {
+                        st.pending.push(d);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(target: "hgl_ai_bridge", seat = %seat.name(), seq, %task, "reading {}: {e}; held, looked at again in {:?}", hgl_ai_proto::KV_TREES, self.opts.hub_retry);
+                    st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                }
+            }
         } else if seat.cfg.headless && self.defer_delivery(&d).await {
             st.tick_batch.insert(seq, d);
         } else {
             st.pending.push(d);
         }
+    }
+
+    /// Whether `seat` already holds `task` for another (or already completed) assignment
+    /// (hgl-ai#467). Returns `Some(reason)` when the `assign` at `seq` is a duplicate to drop.
+    async fn held_assign_reason(
+        &self,
+        seat: &SeatRt,
+        task: &TaskKey,
+        seq: u64,
+        ended: Option<u64>,
+        st: &SeatState<B::Delivery>,
+    ) -> std::result::Result<Option<String>, BusError> {
+        let live = |tree_seq: Option<u64>| ended.is_none_or(|e| tree_seq.is_some_and(|s| s > e));
+        if let Some(r) = st.running.as_ref()
+            && r.target
+                == (Target::Tree {
+                    task: task.clone(),
+                    review: false,
+                })
+            && live(r.start)
+        {
+            return Ok(Some(format!(
+                "seat {} is already running a turn for this task",
+                seat.name()
+            )));
+        }
+        if let Some(p) = st.pending.iter().find(|p| {
+            p.note().kind == Kind::Assign
+                && p.note().task().as_ref() == Some(task)
+                && ended.is_none_or(|e| p.seq() > e)
+        }) {
+            return Ok(Some(format!(
+                "seat {} already has queued assign seq {}",
+                seat.name(),
+                p.seq()
+            )));
+        }
+        if let Some(dir) = self.trees.existing(seat.name(), task, false)
+            && let Ok(file) = hgl_ai_tree::read_task(&dir)
+            && live(file.handoff_seq.max(file.seq))
+        {
+            if file.assign_done_seq.is_some_and(|done| done >= seq) {
+                return Ok(Some(format!(
+                    "seat {} already completed assign seq {}",
+                    seat.name(),
+                    seq
+                )));
+            }
+            if file.seq != Some(seq) {
+                let held = file
+                    .handoff_seq
+                    .max(file.seq)
+                    .map(|s| format!(" from seq {s}"))
+                    .unwrap_or_default();
+                return Ok(Some(format!(
+                    "seat {} already holds a live tree for this task{held}",
+                    seat.name()
+                )));
+            }
+            // The same unfinished assign retrying after a crash or failure: let it run.
+            return Ok(None);
+        }
+        let recs = self.bus.trees().await?;
+        for rec in recs
+            .iter()
+            .filter(|r| r.seat == *seat.name() && r.task == *task && !r.review)
+        {
+            if !live(rec.handoff_seq.max(rec.seq)) {
+                continue;
+            }
+            if rec.assign_done_seq.is_some_and(|done| done >= seq) {
+                return Ok(Some(format!(
+                    "seat {} already completed assign seq {} on {}",
+                    seat.name(),
+                    seq,
+                    rec.host
+                )));
+            }
+            if rec.seq != Some(seq) {
+                let held = rec
+                    .handoff_seq
+                    .max(rec.seq)
+                    .map(|s| format!(" from seq {s}"))
+                    .unwrap_or_default();
+                return Ok(Some(format!(
+                    "seat {} already holds a live tree on {}{held}",
+                    seat.name(),
+                    rec.host
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Drop a duplicate or stale `assign` without starting a turn, and report it once to
+    /// the sender (hgl-ai#467).
+    async fn drop_assign(
+        &self,
+        seat: &Arc<SeatRt>,
+        d: Arc<B::Delivery>,
+        task: &TaskKey,
+        why: &str,
+        st: &mut SeatState<B::Delivery>,
+    ) {
+        let seq = d.seq();
+        tracing::info!(
+            target: "hgl_ai_bridge",
+            seat = %seat.name(),
+            seq,
+            %task,
+            %why,
+            "duplicate or stale assign; dropped"
+        );
+        if !lock(&seat.assign_drops).contains(seq) {
+            let sender = &d.note().sender;
+            let to = if sender.is_reserved() || hgl_ai_proto::build::is_build_address(sender) {
+                match self.cfg.controller() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "hgl_ai_bridge",
+                            seat = %seat.name(),
+                            seq,
+                            %task,
+                            "reporting dropped assign: {e}"
+                        );
+                        let _ = d.ack().await;
+                        lock(&seat.failures).clear(seq);
+                        return;
+                    }
+                }
+            } else {
+                sender.clone()
+            };
+            let body = format!(
+                "[bridge] {}/{}: dropped duplicate `assign` (seq {seq}) for {}#{}: {why}.",
+                self.cfg.host,
+                seat.name(),
+                task.repo,
+                task.issue
+            );
+            let mut reply = hgl_ai_proto::Note::new(seat.name().clone(), to, Kind::Note, body);
+            reply.repo = Some(task.repo.clone());
+            reply.issue = task.issue;
+            let id = format!(
+                "assign-drop/{}/{}/{}/{seq}",
+                seat.name(),
+                task.repo,
+                task.issue
+            );
+            if let Err(e) = self.bus.send_with_id(&reply, &id).await {
+                tracing::warn!(
+                    target: "hgl_ai_bridge",
+                    seat = %seat.name(),
+                    seq,
+                    %task,
+                    "reporting dropped assign to {}: {e}; held, looked at again in {:?}",
+                    reply.recipient,
+                    self.opts.hub_retry
+                );
+                st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                return;
+            }
+            lock(&seat.assign_drops).record(seq);
+        }
+        let _ = d.ack().await;
+        lock(&seat.failures).clear(seq);
     }
 
     /// The end of `task` for the seat that rules on its note at stream sequence `seq`: this

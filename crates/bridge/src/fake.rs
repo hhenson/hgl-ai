@@ -37,6 +37,7 @@ struct Inner {
     queues: Mutex<HashMap<Seat, VecDeque<Queued>>>,
     notify: Notify,
     sent: Mutex<Vec<Note>>,
+    sent_ids: Mutex<std::collections::HashSet<String>>,
     routes: Mutex<HashMap<u64, hgl_ai_proto::routing::RoutingEvent>>,
     decisions: Mutex<Vec<hgl_ai_proto::screen::ScreenLog>>,
     controller_turns: Mutex<Vec<(Kind, u64)>>,
@@ -440,6 +441,23 @@ impl BusApi for FakeBus {
             });
         }
         g(&self.0.sent).push(note.clone());
+        Ok(())
+    }
+    async fn send_with_id(&self, note: &Note, id: &str) -> Result<()> {
+        note.validate().map_err(BusError::Proto)?;
+        if let Some(n) = g(&self.0.send_failures)
+            .get_mut(&note.kind)
+            .filter(|n| **n > 0)
+        {
+            *n -= 1;
+            return Err(BusError::Unreachable {
+                url: "fake".into(),
+                reason: "send failed".into(),
+            });
+        }
+        if g(&self.0.sent_ids).insert(id.to_string()) {
+            g(&self.0.sent).push(note.clone());
+        }
         Ok(())
     }
     async fn state_get(&self, key: &str) -> Result<Option<String>> {
