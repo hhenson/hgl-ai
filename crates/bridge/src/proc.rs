@@ -748,6 +748,21 @@ pub(crate) fn missing_program(spec: &CmdSpec) -> Option<String> {
     })
 }
 
+/// Why `program` cannot start as a turn's runtime here (see [`missing_program`]), checked
+/// on the `PATH` a turn gets (hgl-ai#713).
+pub(crate) fn missing_runtime(program: &std::path::Path) -> Option<String> {
+    missing_program(&CmdSpec {
+        program: program.to_path_buf(),
+        args: Vec::new(),
+        env: crate::adapter::turn_path()
+            .map(|path| vec![("PATH".into(), path)])
+            .unwrap_or_default(),
+        isolated: false,
+        cwd: PathBuf::new(),
+        input: Vec::new(),
+    })
+}
+
 #[cfg(unix)]
 pub(crate) fn executable(p: &std::path::Path) -> bool {
     use std::os::unix::fs::PermissionsExt;

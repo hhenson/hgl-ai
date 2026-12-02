@@ -1,5 +1,96 @@
 use super::*;
 
+/// hgl-ai#715: a train landing records `by: coordinator`. Once the wrapper's pins are
+/// current the sync discharges it like the controller's own record, so the train's front
+/// handoff advances the car instead of reporting `PARTIAL` forever.
+#[tokio::test]
+async fn a_train_landed_record_owing_pins_is_discharged_and_the_front_moves_on() {
+    use crate::intent::Lander;
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["hgl-compiler".into()];
+    s.gates.entry("hgl-compiler".into()).or_default().train = true;
+    // The train landed hgl-compiler#7: every step done but the pins, the coordinator's.
+    let mut p = crate::progress::Progress::recorded(HEAD, Some(MERGE)).of(Lander::Coordinator);
+    p.pins = true;
+    for step in crate::intent::STEPS {
+        p.mark(step);
+    }
+    crate::progress::put_for_test(&b, "hgl-compiler", 7, &p)
+        .await
+        .unwrap();
+    // Its front car, as the train left it when the landing went for the pins.
+    let lock = LandLock::acquire(&b, "hgl-compiler", "setup", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = crate::train::read(&b, "hgl-compiler").await.unwrap();
+    snap.train.cars.push(crate::train::Car {
+        pr: 7,
+        own: HEAD.into(),
+        head: HEAD.into(),
+        ready_at: "20261129T000000Z".into(),
+        ahead: None,
+        merge: None,
+        asked: None,
+        asked_at: None,
+        review_asked: None,
+        rebuild: false,
+        unproven: false,
+        tool_merges: vec![],
+    });
+    crate::train::write(&b, "hgl-compiler", &lock, &mut snap)
+        .await
+        .unwrap();
+    lock.release().await;
+    let revision = b
+        .state_get("train.hgl-compiler")
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let front: crate::train::Front = serde_json::from_value(serde_json::json!({
+        "repo": "hgl-compiler",
+        "pr": 7,
+        "head": HEAD,
+        "main": "0a".repeat(20),
+        "revision": revision,
+    }))
+    .unwrap();
+    let kind = crate::train::land_front(
+        &pins_current_gh(60, MERGE),
+        &s,
+        &b,
+        &front,
+        controller_builds().into(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        kind,
+        crate::gate::Kind::Resumed,
+        "the retry finishes the landing"
+    );
+    assert!(
+        crate::progress::read(&b, "hgl-compiler", 7)
+            .await
+            .unwrap()
+            .is_none(),
+        "the train-landed record is retired once the pins are current"
+    );
+    assert!(
+        crate::train::read(&b, "hgl-compiler")
+            .await
+            .unwrap()
+            .train
+            .cars
+            .is_empty(),
+        "the train moves on"
+    );
+}
+
 #[tokio::test]
 async fn wrapper_main_must_still_match_after_the_locked_pin_scan() {
     let Some(h) = hub() else { return };

@@ -877,7 +877,7 @@ impl<G: Gh> Job<'_, G> {
                 .await;
         }
         let url = format!("https://github.com/{}/pull/{pr}", s.full(repo));
-        let mut note = review_note(&action, &item.note, &url);
+        let mut note = review_note(&s.coord_seat, &action, &item.note, &url);
         note.body.push_str(judgement_note.unwrap_or_default());
         state.append_review_details(&mut note.body);
         add_bot_threads(gh, s, &mut note).await?;
@@ -903,7 +903,15 @@ impl<G: Gh> Job<'_, G> {
         let note = forward_ready(&self.s.controller, self.item, Some(&handoff));
         let line = ready_forward_line(&note, Some(&handoff));
         super::record_handoff(self.bus, self.lease, self.s, self.item, &handoff, &note).await?;
-        deliver(self.bus, self.lease, self.item, None, note).await?;
+        deliver(
+            self.bus,
+            &self.s.coord_seat,
+            self.lease,
+            self.item,
+            None,
+            note,
+        )
+        .await?;
         *digest = line;
         Ok(true)
     }
@@ -1035,6 +1043,7 @@ impl<G: Gh> Job<'_, G> {
             self.head,
         );
         let mut note = routed_note(
+            &self.s.coord_seat,
             &self.item.note.sender,
             &self.item.note,
             Kind::Sendback,
@@ -1111,7 +1120,10 @@ impl<G: Gh> Job<'_, G> {
         let seq = self.item.seq;
         let id = routed_id(seq);
         self.lease.confirm("routing").await?;
-        let ack = self.bus.send_routed(self.item, &note, &id).await?;
+        let ack = self
+            .bus
+            .send_routed_by(&self.s.coord_seat, self.item, &note, &id)
+            .await?;
         let sent = if ack.duplicate {
             // The publish acknowledgement alone does not identify which note won.
             self.bus
@@ -1150,7 +1162,7 @@ pub(super) async fn drain(
     let mut failed_prs = BTreeSet::new();
     for (seq, pr) in c.waiting.clone() {
         let (notes, _) = bus
-            .read_page(std::slice::from_ref(&s.coord_seat), seq, 1)
+            .read_page(&[s.coord_seat.clone(), s.controller.clone()], seq, 1)
             .await?;
         if let Some(item) = notes.first().filter(|item| item.seq == seq)
             && let (Some(repo), Some(head)) = (item.note.repo.as_deref(), item.note.head.as_deref())

@@ -1212,3 +1212,127 @@ async fn dotted_repositories_and_forwarded_note_kinds_do_not_wedge_routing() {
         assert!(b.publish_routing(subject, b"{}", "invalid").await.is_err());
     }
 }
+
+#[tokio::test]
+async fn a_reviewers_ready_on_its_reviewed_pr_is_review_done_not_an_escalation() {
+    use hgl_ai_config::ReviewPool;
+    use hgl_ai_proto::{
+        Family, HostRecord, Note, Role, Runtime, SeatRecord, TaskKey, TreeRecord, utc_now_stamp,
+    };
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    let (r1, w1) = (Seat::new("r1").unwrap(), Seat::new("w1").unwrap());
+    s.review_pools.insert(
+        "alpha".into(),
+        ReviewPool {
+            seats: vec![r1.clone()],
+            ..Default::default()
+        },
+    );
+    b.host_put(&HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
+        host: "test".into(),
+        seats: vec![SeatRecord {
+            profile: None,
+            seat: r1.clone(),
+            role: Role::Reviewer,
+            runtime: Runtime::Agy,
+            family: Family::Gemini,
+            model: "gemini".into(),
+            effort: None,
+            turn: None,
+        }],
+        memcap_gb: 64,
+        work_root_free_gb: 200,
+        min_free_gb: None,
+        free_measured: false,
+        updated_at: utc_now_stamp(),
+        bridge: None,
+        accounts_capable: false,
+    })
+    .await
+    .unwrap();
+    b.tree_put(&TreeRecord {
+        host: "test".into(),
+        seat: w1.clone(),
+        task: TaskKey {
+            repo: "alpha".into(),
+            issue: 980,
+        },
+        review: false,
+        path: "tree".into(),
+        branch: Some("codex/q980-fix".into()),
+        created_at: utc_now_stamp(),
+        size_bytes: 0,
+        families: vec![Family::Gpt],
+        class: None,
+        class_seq: None,
+        seq: Some(1),
+        handoff_seq: Some(1),
+    })
+    .await
+    .unwrap();
+    let infos = {
+        let response = serde_json::json!({"data": {
+            "rateLimit": {"cost": 1, "remaining": 1000, "resetAt": "2100-01-01T00:00:00Z"},
+            "r0": {"pullRequests": {"nodes": [
+                {"number": 7, "headRefOid": HEAD, "headRefName": "codex/q980-fix", "baseRefName": "main"}
+            ]}}
+        }});
+        crate::table::parse_batch(
+            &response,
+            &s.repos,
+            &s.review_bot,
+            &s.note_authors,
+            &s.owner,
+            &utc_now_stamp(),
+        )
+        .unwrap()
+        .0
+    };
+    let ready = |from: &Seat, body: &str| {
+        let mut n = Note::new(from.clone(), s.coord_seat.clone(), Kind::Ready, body);
+        n.repo = Some("alpha".into());
+        n.issue = if *from == w1 { 980 } else { 7 };
+        n.head = Some(HEAD.into());
+        n
+    };
+    let gh = FakeGh::default();
+
+    let first = b.send(&ready(&w1, "Ready to review")).await.unwrap().seq;
+    crate::routing::round(&gh, &s, &b, &infos).await.unwrap();
+    let review = b
+        .read_notes(std::slice::from_ref(&r1), first, 10, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(review.len(), 1);
+    assert_eq!(review[0].note.kind, Kind::Review);
+
+    // The reviewer closes with a Ready, as r5 did on #640 and #637.
+    let done = b
+        .send(&ready(&r1, "Reviewer checks complete; receipt sent"))
+        .await
+        .unwrap()
+        .seq;
+    crate::routing::round(&gh, &s, &b, &infos).await.unwrap();
+    let to_controller = b
+        .read_notes(
+            std::slice::from_ref(&s.controller),
+            done,
+            10,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert!(to_controller.is_empty(), "{to_controller:?}");
+    let to_seats = b
+        .read_notes(&[r1, w1], done, 10, Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(to_seats.is_empty(), "{to_seats:?}");
+    assert!(b.routing_last(done).await.unwrap().is_none());
+}

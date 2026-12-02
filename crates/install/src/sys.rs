@@ -96,6 +96,10 @@ impl Cmd {
         self.output_limit = limit;
         self
     }
+    #[cfg(test)]
+    pub(crate) fn output_limit(&self) -> u64 {
+        self.output_limit
+    }
     pub fn timeout(mut self, t: Duration) -> Self {
         self.timeout = Some(t);
         self
@@ -148,6 +152,8 @@ pub struct Output {
     pub code: Option<i32>,
     pub timed_out: bool,
     pub stdout: String,
+    /// Stdout was not UTF-8; `stdout` is its lossy representation.
+    pub stdout_invalid: bool,
     pub stderr: String,
 }
 
@@ -157,6 +163,7 @@ impl Output {
             code: Some(0),
             timed_out: false,
             stdout: stdout.into(),
+            stdout_invalid: false,
             stderr: String::new(),
         }
     }
@@ -165,6 +172,7 @@ impl Output {
             code: Some(code),
             timed_out: false,
             stdout: String::new(),
+            stdout_invalid: false,
             stderr: stderr.into(),
         }
     }
@@ -215,6 +223,21 @@ pub trait System {
         String::from_utf8(self.read(p)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
     fn exists(&self, p: &Path) -> bool;
+    /// The names in directory `p`, sorted; a missing directory has none.
+    fn list_dir(&self, p: &Path) -> io::Result<Vec<String>> {
+        let entries = match std::fs::read_dir(p) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            entries => entries?,
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            if let Ok(name) = entry?.file_name().into_string() {
+                names.push(name);
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
     /// Permission bits (`0o777` mask).
     fn mode(&self, p: &Path) -> io::Result<u32>;
     /// Find an executable on the environment's `PATH`.
@@ -421,6 +444,9 @@ impl System for DryRun<'_> {
     }
     fn exists(&self, p: &Path) -> bool {
         self.inner.exists(p)
+    }
+    fn list_dir(&self, p: &Path) -> io::Result<Vec<String>> {
+        self.inner.list_dir(p)
     }
     fn mode(&self, p: &Path) -> io::Result<u32> {
         self.inner.mode(p)
@@ -753,13 +779,18 @@ fn exec(cmd: &Cmd) -> io::Result<Output> {
         Duration::from_millis(200)
     };
     let take = |rx: mpsc::Receiver<Vec<u8>>| {
-        String::from_utf8_lossy(&rx.recv_timeout(grace).unwrap_or_default()).into_owned()
+        let bytes = rx.recv_timeout(grace).unwrap_or_default();
+        let invalid = std::str::from_utf8(&bytes).is_err();
+        (String::from_utf8_lossy(&bytes).into_owned(), invalid)
     };
+    let (stdout, stdout_invalid) = take(out_rx);
+    let (stderr, _) = take(err_rx);
     Ok(Output {
         code: status.and_then(|s| s.code()),
         timed_out: status.is_none(),
-        stdout: take(out_rx),
-        stderr: take(err_rx),
+        stdout,
+        stdout_invalid,
+        stderr,
     })
 }
 
