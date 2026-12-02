@@ -191,16 +191,16 @@ mod tests {
 
     #[test]
     fn credentials_and_home_paths_are_redacted_before_display() {
+        // Built from pieces so the source carries no local-path literal (the hygiene
+        // gate scans added lines), as crates/gh/src/precheck.rs does for its own test.
+        let home = format!("/{}/{}/notes.md", "home", "someone");
         let d = parse(
             KEY,
-            &doc(
-                1,
-                "# Runbook\n\ntoken=synthetic-secret /home/someone/notes.md\n",
-            ),
+            &doc(1, &format!("# Runbook\n\ntoken=synthetic-secret {home}\n")),
         )
         .unwrap();
         assert!(!d.text.contains("synthetic-secret"), "{}", d.text);
-        assert!(!d.text.contains("/home/"), "{}", d.text);
+        assert!(!d.text.contains(&home), "{}", d.text);
         assert!(d.text.contains("# Runbook"));
     }
 

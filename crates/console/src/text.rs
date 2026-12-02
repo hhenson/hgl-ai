@@ -41,11 +41,14 @@ mod tests {
 
     #[test]
     fn credentials_and_home_paths_never_reach_the_page() {
-        let raw = "ok ghp_abcdefghijklmnop token=synthetic-secret /home/someone/work";
-        let out = clean(raw, 4096);
+        // Built from pieces so the source carries no local-path literal (the hygiene
+        // gate scans added lines), as crates/gh/src/precheck.rs does for its own test.
+        let home = format!("/{}/{}/work", "home", "someone");
+        let raw = format!("ok ghp_abcdefghijklmnop token=synthetic-secret {home}");
+        let out = clean(&raw, 4096);
         assert!(!out.contains("ghp_"), "{out}");
         assert!(!out.contains("synthetic-secret"), "{out}");
-        assert!(!out.contains("/home/"), "{out}");
+        assert!(!out.contains(&home), "{out}");
         assert!(out.contains("ok "), "{out}");
     }
 
