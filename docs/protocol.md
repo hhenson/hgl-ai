@@ -213,10 +213,12 @@ the most recent 10,000 records; `hgl-ai route show ID` searches retained records
 Both support `--json`. Source bodies, titles and branches are not copied into
 events. The existing controller digest remains unchanged.
 
-For repositories with an automatic `[github.review_pools.<repo>]` on the sender and
-the coordinator, `note send --to controller` routes `ready` and structured review
-receipts through the coordinator. The coordinator validates against the current PR
-round and forwards exceptions with the original sender, kind and head. It sends the
+The coordinator routes Readys addressed to its seat or the controller for repositories
+with an automatic `[github.review_pools.<repo>]` on the coordinator. When a sender
+lacks the local pool, its Ready reaches the controller directly. The coordinator
+reports that delivery once, naming the sender's host when known, and routes the Ready.
+Senders with the pool redirect Readys and structured review receipts to the
+coordinator. The coordinator validates against the current PR round and forwards exceptions with the original sender, kind and head. It sends the
 controller a digest of routine routes and clean landing candidates after each round.
 A Ready can return to the prior reviewer after a clean receipt and a matching
 Ready comment from a configured GitHub author when its first-parent chain reaches
