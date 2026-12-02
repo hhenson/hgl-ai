@@ -6,18 +6,9 @@ import type { ReactNode } from "react";
 import { getDecisions, getQuestions, getReports } from "./api";
 import { Link } from "./navigation";
 import { Stamp } from "./OwnerTime";
-import { realStamp } from "./parse";
 import { OwnerMarkdown } from "./StatusReports";
 import { ThreadList } from "./ThreadList";
 import { PageHeader } from "./ui";
-
-function splitDecision(line: string): { at: string; text: string } {
-  const space = line.indexOf(" ");
-  if (space > 0 && realStamp(line.slice(0, space))) {
-    return { at: line.slice(0, space), text: line.slice(space + 1) };
-  }
-  return { at: "", text: line };
-}
 
 function Stat({ href, label, value, detail }: {
   href: string;
@@ -37,13 +28,16 @@ function Stat({ href, label, value, detail }: {
 export function Overview() {
   const questions = useQuery({ queryKey: ["questions"], queryFn: getQuestions, refetchInterval: 30_000 });
   const reports = useQuery({ queryKey: ["reports"], queryFn: getReports, refetchInterval: 60_000 });
-  const decisions = useQuery({ queryKey: ["decisions"], queryFn: getDecisions, refetchInterval: 60_000 });
+  const decisions = useQuery({
+    queryKey: ["decisions"],
+    queryFn: () => getDecisions({ limit: 3 }),
+    refetchInterval: 60_000,
+  });
 
   const open = questions.data?.open ?? [];
   const byPriority = (p: string) => open.filter((t) => (t.priority ?? "").toLowerCase() === p).length;
   const latest = reports.data?.[0];
-  // The API returns the tail of the log oldest first: show its newest lines newest first.
-  const recent = (decisions.data ?? []).slice(-3).reverse();
+  const recent = decisions.data?.entries ?? [];
 
   return (
     <>
@@ -64,9 +58,9 @@ export function Overview() {
           detail={latest ? `from ${latest.sender}` : "Status reports"}
         />
         <Stat
-          href="/status#decisions"
+          href="/decisions"
           label="Recent decisions"
-          value={decisions.isError ? "–" : decisions.data ? String(decisions.data.length) : "…"}
+          value={decisions.isError ? "–" : decisions.data ? String(decisions.data.total) : "…"}
           detail="Newest first"
         />
       </div>
@@ -101,17 +95,18 @@ export function Overview() {
         <section className="card card-wide" aria-labelledby="overview-decisions">
           <div className="card-heading">
             <h2 id="overview-decisions">Recent decisions</h2>
-            <Link href="/status#decisions">Open the log</Link>
+            <Link href="/decisions">Open the log</Link>
           </div>
           {decisions.isError ? <p role="alert">Could not read the recent decisions.</p> : null}
           {!decisions.data && !decisions.isError ? <p className="empty">Loading decisions…</p> : null}
           {decisions.data && !recent.length ? <p className="empty">No decision recorded yet.</p> : null}
           {recent.length ? (
             <ul className="decision-lines">
-              {recent.map((line, index) => {
-                const { at, text } = splitDecision(line);
-                return <li key={index}>{at ? <><Stamp at={at} /> </> : null}{text}</li>;
-              })}
+              {recent.map((entry) => (
+                <li key={entry.ordinal}>
+                  {entry.at ? <><Stamp at={entry.at} /> </> : null}{entry.author ? <strong>{entry.author}: </strong> : null}{entry.body}
+                </li>
+              ))}
             </ul>
           ) : null}
         </section>
