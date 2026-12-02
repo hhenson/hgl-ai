@@ -47,6 +47,8 @@ pub struct PlainGet<'a> {
     /// The caller's `Accept` header: a diff and the JSON of one path are different answers.
     pub accept: Option<&'a str>,
     pub include: bool,
+    /// Whether the caller named `--hostname github.com`; otherwise the process's ambient host.
+    pub explicit_host: bool,
     /// Whose answer: a fingerprint of the credential the run uses. An answer is read back
     /// only under the credential that got it.
     pub scope: u64,
@@ -61,12 +63,29 @@ impl PlainGet<'_> {
     }
 }
 
-/// An in-memory fingerprint of a credential, never printed or kept elsewhere.
-pub fn scope_of(token: &str) -> u64 {
+/// Whose answers a run's are, or `None` when none may be kept: a fingerprint of the token
+/// (never printed or kept elsewhere) for a run that has its own token and reaches github.com.
+/// A run with no token of its own can be a different login each time; one that `gh` sends to
+/// another host (`GH_HOST`) is another origin's answer.
+pub fn scope_of(
+    token: Option<&str>,
+    explicit_host: bool,
+    ambient_host: Option<&str>,
+) -> Option<u64> {
     use std::hash::{Hash as _, Hasher as _};
+    let host = if explicit_host {
+        "github.com"
+    } else {
+        ambient_host
+            .filter(|h| !h.is_empty())
+            .unwrap_or("github.com")
+    };
+    if !host.eq_ignore_ascii_case("github.com") {
+        return None;
+    }
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    token.hash(&mut h);
-    h.finish()
+    token?.hash(&mut h);
+    Some(h.finish())
 }
 
 /// The shapes `exec::get`, `get_pages` and `read_bounded` make; anything else is `None`.
@@ -78,13 +97,14 @@ pub fn plain_get(args: &[String]) -> Option<PlainGet<'_>> {
     let mut include = false;
     let mut path = None;
     let mut accept = None;
+    let mut explicit_host = false;
     while let Some(a) = it.next() {
         match a {
             "--include" => include = true,
             "--method" if it.next()? != "GET" => return None,
             "--method" => {}
             "--hostname" if it.next()? != "github.com" => return None,
-            "--hostname" => {}
+            "--hostname" => explicit_host = true,
             "-H" | "--header" if accept.is_none() => {
                 let h = it.next()?;
                 let value = h
@@ -112,6 +132,7 @@ pub fn plain_get(args: &[String]) -> Option<PlainGet<'_>> {
         path,
         accept,
         include,
+        explicit_host,
         scope: 0,
     })
 }
@@ -138,10 +159,6 @@ pub enum Settled {
     Fresh(Output),
     /// Any other answer, shaped as the caller would have had it unconditionally.
     Other(Output),
-    /// A `304` that cannot be answered from what was held when the request was made (nothing
-    /// was held, or the headers it carries say the page links elsewhere now): read again
-    /// without a validator.
-    Stale,
 }
 
 /// What was held for a request when it was made. A `304` is an answer about this validator,
@@ -188,15 +205,10 @@ impl Etags {
         };
         match status {
             Some(304) => {
+                // A `304` answers a validator this request sent, so something was held.
                 let Some(held) = held else {
-                    return Settled::Stale;
+                    return Settled::Other(shape(&ran.stdout, false, ran.stderr));
                 };
-                // A page that links elsewhere than it did is not the page held.
-                let new_link = headers.and_then(link_of);
-                if new_link.is_some() && new_link != split_included(&held.text).0.and_then(link_of)
-                {
-                    return Settled::Stale;
-                }
                 if let Ok(mut s) = self.0.lock() {
                     s.touch(&key);
                 }
@@ -266,15 +278,6 @@ fn status_of(headers: &str) -> Option<u16> {
     rest.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// The `Link` header's value, if any.
-fn link_of(headers: &str) -> Option<String> {
-    headers
-        .lines()
-        .filter_map(|l| l.split_once(':'))
-        .find(|(k, _)| k.trim().eq_ignore_ascii_case("link"))
-        .map(|(_, v)| v.trim().to_string())
-}
-
 /// The `ETag` header value, as sent.
 fn etag_of(headers: &str) -> Option<String> {
     headers
@@ -301,6 +304,7 @@ mod tests {
             accept: None,
             include: false,
             scope: 0,
+            explicit_host: false,
         }
     }
 
@@ -400,12 +404,14 @@ mod tests {
             accept: None,
             include: false,
             scope: 0,
+            explicit_host: false,
         };
         let with = PlainGet {
             path: "p",
             accept: None,
             include: true,
             scope: 0,
+            explicit_host: false,
         };
         assert_eq!(
             step(&cache, &plain, out(true, FRESH)),
@@ -432,6 +438,7 @@ mod tests {
             accept: None,
             include: false,
             scope: 0,
+            explicit_host: false,
         };
         step(&cache, &get, out(true, FRESH));
         let next = "HTTP/2.0 200 OK\nEtag: W/\"v2\"\n\n[1,2]";
@@ -450,6 +457,7 @@ mod tests {
             accept: None,
             include: false,
             scope: 0,
+            explicit_host: false,
         };
         let failed = Output {
             ok: false,
@@ -465,11 +473,11 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(etag(&cache, &held("p")), None);
-        // A `304` with nothing held is read again, never an empty answer.
-        assert_eq!(
-            step(&cache, &get, out(false, "HTTP/2.0 304 Not Modified\n\n")),
-            Settled::Stale
-        );
+        // A `304` with nothing held is a failed read, never an empty answer.
+        match step(&cache, &get, out(false, "HTTP/2.0 304 Not Modified\n\n")) {
+            Settled::Other(o) => assert!(!o.ok),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// A `gh` that serves versioned resources with ETags as GitHub does: a request that names
@@ -571,7 +579,7 @@ printf '{{"v":%s}}' "$ver"
             (25, 6)
         );
 
-        // A paginated read and a bounded read use the same cache, each page apart.
+        // Reads that follow pages are never revalidated (two requests each); a body-only bounded read shares the cache.
         let list = exec::get_list(&gh, "repos/o/r/issues/9/comments")
             .await
             .unwrap();
@@ -591,12 +599,12 @@ printf '{{"v":%s}}' "$ver"
             .await
             .unwrap();
         assert_eq!(paged.trim(), r#"{"v":1}"#);
-        assert_eq!(count(dir.path(), "costly"), 7);
+        assert_eq!(count(dir.path(), "costly"), 9);
 
         // A clone shares what is held.
         let clone = gh.clone();
         exec::get(&clone, "repos/o/r/pulls/1").await.unwrap();
-        assert_eq!(count(dir.path(), "costly"), 7);
+        assert_eq!(count(dir.path(), "costly"), 9);
 
         // Another credential never sees what the first was told, though the cache is shared.
         let other = crate::exec::GhCli {
@@ -606,7 +614,7 @@ printf '{{"v":%s}}' "$ver"
         for _ in 0..2 {
             exec::get(&other, "repos/o/r/pulls/1").await.unwrap();
         }
-        assert_eq!(count(dir.path(), "costly"), 8);
+        assert_eq!(count(dir.path(), "costly"), 10);
         // A runner with no credential of its own may be a different login each run: no reuse.
         let operator = crate::exec::GhCli {
             token: None,
@@ -616,7 +624,7 @@ printf '{{"v":%s}}' "$ver"
         for _ in 0..2 {
             exec::get(&operator, "repos/o/r/pulls/1").await.unwrap();
         }
-        assert_eq!(count(dir.path(), "costly"), 10);
+        assert_eq!(count(dir.path(), "costly"), 12);
 
         // A refusal is the error it was before, not a cached or headed answer.
         let refused = gh
@@ -648,35 +656,28 @@ printf '{{"v":%s}}' "$ver"
             cache.settle(&get, asked_with_a.as_ref(), not_modified.clone()),
             Settled::NotModified(out(true, "A"))
         );
-        // With nothing held when asked (evicted, or never) a 304 is read again, not failed.
-        assert_eq!(cache.settle(&get, None, not_modified), Settled::Stale);
+        // With nothing held when asked, a 304 is a failure, not the answer stored since.
+        match cache.settle(&get, None, not_modified) {
+            Settled::Other(o) => assert!(!o.ok),
+            other => panic!("{other:?}"),
+        }
     }
 
-    /// A page whose links changed under an unchanged validator is not the page held (P1).
+    /// Whose answers are kept: this token, on github.com (review of #757, round 2, P2).
     #[test]
-    fn a_not_modified_that_links_elsewhere_is_read_again() {
-        let cache = Etags::default();
-        let get = PlainGet {
-            include: true,
-            ..held("p")
-        };
-        step(
-            &cache,
-            &get,
-            out(true, "HTTP/2.0 200 OK\nEtag: \"A\"\n\n[1]"),
-        );
-        let asked = cache.held(&get);
-        let moved = out(
-            false,
-            "HTTP/2.0 304 Not Modified\nLink: <https://api.github.com/p2>; rel=\"next\"\n\n",
-        );
-        assert_eq!(cache.settle(&get, asked.as_ref(), moved), Settled::Stale);
-        // No `Link` on the 304 says nothing against the page held.
-        let bare = out(false, "HTTP/2.0 304 Not Modified\n\n");
-        assert!(matches!(
-            cache.settle(&get, asked.as_ref(), bare),
-            Settled::NotModified(_)
-        ));
+    fn answers_are_kept_per_token_and_only_for_github() {
+        let on = |token, explicit, host| scope_of(token, explicit, host);
+        let mine = on(Some("t"), false, None);
+        assert!(mine.is_some());
+        assert_eq!(mine, on(Some("t"), true, None));
+        assert_eq!(mine, on(Some("t"), false, Some("github.com")));
+        assert_ne!(mine, on(Some("u"), false, None));
+        // An ambient other host is another origin: nothing is kept for it, and what an explicit
+        // github.com request keeps is never read by it.
+        assert_eq!(on(Some("t"), false, Some("ghe.example")), None);
+        assert_eq!(on(Some("t"), true, Some("ghe.example")), mine);
+        // No token of its own: whatever login `gh` finds.
+        assert_eq!(on(None, true, None), None);
     }
 
     /// Refusals read as they did before, whatever their bytes; every attempted run is one
@@ -709,17 +710,30 @@ printf '{{"v":%s}}' "$ver"
             let _ = gh.read_bounded(path, true, 1024).await;
         }
 
-        // A 304 that now links to a next page is read again in full, not replayed.
+        // A read that follows pages is never revalidated: a 304 does not say whether the pages
+        // it links changed (a list that shrank to one page would be replayed with a dead
+        // cursor). Each is a full request and exactly one `gh` run.
         let comments = "repos/o/r/issues/5/comments";
-        crate::exec::get_pages(&gh, comments).await.unwrap();
-        std::fs::write(dir.path().join("link.repos_o_r_issues_5_comments"), "").unwrap();
-        let before = count(dir.path(), "costly");
-        crate::exec::get_pages(&gh, comments).await.unwrap();
-        assert_eq!(count(dir.path(), "costly"), before + 1);
+        let (seen, costly) = (count(dir.path(), "seen"), count(dir.path(), "costly"));
+        for _ in 0..3 {
+            crate::exec::get_pages(&gh, comments).await.unwrap();
+            gh.read_bounded(comments, true, 1 << 10).await.unwrap();
+        }
+        assert_eq!(count(dir.path(), "seen") - seen, 6);
+        assert_eq!(count(dir.path(), "costly") - costly, 6);
         assert_eq!(
             total("GET repos/:o/:r/issues/:n/comments", Outcome::NotModified),
-            1
+            0
         );
+
+        // A read is exactly one `gh` run, so the check a landing guard makes before a call is
+        // made before every run: even a 304 that carries a `Link` is answered, not retried.
+        std::fs::write(dir.path().join("link.repos_o_r_pulls_42"), "").unwrap();
+        let seen = count(dir.path(), "seen");
+        for _ in 0..3 {
+            crate::exec::get(&gh, "repos/o/r/pulls/42").await.unwrap();
+        }
+        assert_eq!(count(dir.path(), "seen") - seen, 3);
 
         let no_content = gh.read_bounded("repos/o/r/pages", false, 1 << 10).await;
         assert_eq!(no_content.unwrap(), "");

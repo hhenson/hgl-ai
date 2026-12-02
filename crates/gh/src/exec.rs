@@ -361,12 +361,20 @@ const HEADER_ALLOWANCE: usize = 16 * 1024;
 use crate::meter;
 
 impl GhCli {
-    /// `args` as a conditional read under this runner's credential. Not one without a token
-    /// of its own: an operator login can differ between runs, so what one run was told is
-    /// not known to hold for the next.
+    /// `args` as a conditional read under this runner's credential and origin, if it is one.
+    ///
+    /// Only a read of the body alone: a caller that asks for the headers is following pages,
+    /// and a `304` does not say whether the pages it links changed. Nor one without a token
+    /// of its own or that `gh` sends to another host (see [`conditional::scope_of`]).
+    ///
+    /// Every such read is one `gh` run: a `304` is answered from what was held when the
+    /// request was made and a refusal is the caller's to handle, so a landing guard's check
+    /// before the call (`guard::Checked`) is the check before every run.
     fn conditional_get<'a>(&self, args: &'a [String]) -> Option<conditional::PlainGet<'a>> {
-        let mut get = conditional::plain_get(args)?;
-        get.scope = conditional::scope_of(self.token.as_deref()?);
+        let mut get = conditional::plain_get(args).filter(|g| !g.include)?;
+        let ambient = std::env::var("GH_HOST").ok();
+        get.scope =
+            conditional::scope_of(self.token.as_deref(), get.explicit_host, ambient.as_deref())?;
         Some(get)
     }
 
@@ -387,9 +395,8 @@ impl GhCli {
         ran
     }
 
-    /// A plain GET revalidated with the `ETag` held for it. Each run is counted once; a
-    /// `304` that cannot be answered from what was held (see [`conditional::Settled::Stale`])
-    /// is followed by an unconditional read. `limit` bounds the bytes of each run.
+    /// A plain GET revalidated with the `ETag` held for it: one `gh` run, counted once.
+    /// `limit` bounds its bytes.
     async fn conditional(
         &self,
         args: &[String],
@@ -406,23 +413,6 @@ impl GhCli {
             Settled::Other(o) => {
                 let outcome = outcome_of(&o);
                 (o, outcome)
-            }
-            Settled::Stale => {
-                // The `304` cost nothing; the read it could not answer is a second run.
-                meter::record(args, meter::Outcome::NotModified);
-                let sent = conditional::request_args(args, None);
-                let ran = self.attempt(sent, args, limit).await?;
-                match self.etags.settle(&get, None, ran) {
-                    Settled::Fresh(o) => (o, meter::Outcome::Ok),
-                    Settled::Other(o) => {
-                        let outcome = outcome_of(&o);
-                        (o, outcome)
-                    }
-                    Settled::NotModified(_) | Settled::Stale => {
-                        meter::record(args, meter::Outcome::Failed);
-                        return Err(crate::invalid("unexpected GitHub response"));
-                    }
-                }
             }
         };
         meter::record(args, outcome);
