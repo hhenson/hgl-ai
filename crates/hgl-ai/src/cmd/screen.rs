@@ -28,6 +28,9 @@ enum Cmd {
         /// Read entries strictly after this HGL_NOTES sequence.
         #[arg(long, default_value_t = 0)]
         since: u64,
+        /// Count headless controller launches by waking note kind (including tick).
+        #[arg(long)]
+        turns: bool,
     },
 }
 
@@ -38,13 +41,42 @@ enum RuleCmd {
     /// Retire a rule, keeping its record and history.
     Retire { id: String },
     /// List the rules by ID, including expired and retired rules.
-    List,
+    List {
+        /// Show this controller configuration's deterministic delivery rules.
+        #[arg(long)]
+        delivery: bool,
+    },
     /// Show a rule by ID.
-    Show { id: String },
+    Show {
+        id: String,
+        #[arg(long)]
+        delivery: bool,
+    },
 }
 
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let cfg = ctx.load_config()?;
+    match &args.cmd {
+        Cmd::Rule {
+            cmd: RuleCmd::List { delivery: true },
+        } => {
+            print_json(ctx, &cfg.controller)?;
+            return Ok(EXIT_OK);
+        }
+        Cmd::Rule {
+            cmd: RuleCmd::Show { id, delivery: true },
+        } => {
+            let rule = cfg
+                .controller
+                .defer
+                .iter()
+                .find(|rule| &rule.id == id)
+                .with_context(|| format!("no delivery rule {id}"))?;
+            print_json(ctx, rule)?;
+            return Ok(EXIT_OK);
+        }
+        _ => {}
+    }
     let cred = read_credential(&cfg.token_file()?)?;
     ensure!(
         matches!(&cred, Some(Credential::Nkey { role, .. }) if role.as_deref().is_none_or(|r| r == "screen-rules")),
@@ -63,7 +95,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 let rule = retire(&bus, &id).await?;
                 print_json(ctx, &rule)?;
             }
-            RuleCmd::List => {
+            RuleCmd::List { .. } => {
                 let rules = bus.screen_rules().await?;
                 if ctx.json {
                     print_json(ctx, &rules)?;
@@ -85,7 +117,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     }
                 }
             }
-            RuleCmd::Show { id } => {
+            RuleCmd::Show { id, .. } => {
                 let entry = bus
                     .screen_rule_get(&id)
                     .await?
@@ -93,7 +125,13 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 print_json(ctx, &entry.rule)?;
             }
         },
-        Cmd::Log { since } => {
+        Cmd::Log { since, turns: true } => {
+            print_json(ctx, &bus.screen_turn_counts(since).await?)?;
+        }
+        Cmd::Log {
+            since,
+            turns: false,
+        } => {
             let log = bus.screen_log(since).await?;
             if ctx.json {
                 print_json(ctx, &log)?;

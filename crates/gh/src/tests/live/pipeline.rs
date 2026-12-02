@@ -37,6 +37,7 @@ fn info(number: u64, head: &str, ready: bool) -> PrInfo {
             detail: Default::default(),
         },
         branch: format!("codex/q{number}-x"),
+        cross_repository: false,
         base: "main".into(),
         note: ready.then_some(NoteState::Ready),
         ready_families: Vec::new(),

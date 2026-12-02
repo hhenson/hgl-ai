@@ -128,12 +128,14 @@ pub async fn graphql_reset<G: Gh>(gh: &G) -> Option<DateTime<Utc>> {
 }
 
 fn alert_note(s: &Settings, a: &Alert) -> Note {
-    let mut n = Note::new(
-        s.coord_seat.clone(),
-        s.controller.clone(),
-        Kind::Note,
-        a.body(),
-    );
+    let mut body = a.body();
+    if let Some(task) = a.task {
+        body.push_str(&format!(
+            "https://github.com/{}/{}/issues/{task}\n",
+            s.owner, a.repo
+        ));
+    }
+    let mut n = Note::new(s.coord_seat.clone(), s.controller.clone(), Kind::Note, body);
     n.repo = Some(a.repo.clone());
     n.issue = a.number;
     n.head = Some(a.head.clone()).filter(|h| hgl_ai_proto::check_head(h).is_ok());
@@ -193,8 +195,19 @@ async fn publish(
         .await?
         .map_or_else(Default::default, |e| (e.value, e.revision));
     let prev = Table::parse(&previous_table).rows;
-    let queue = alerts::stage(b, s, pending, &table::alerts(&prev, infos), revision).await?;
+    let trees = b.trees().await?;
+    let queue = alerts::stage(
+        b,
+        s,
+        pending,
+        &table::alerts(&prev, infos, &trees),
+        revision,
+    )
+    .await?;
     let mut rendered = t.render();
+    for (repo, issue, pr) in table::task_prs(&trees, infos) {
+        rendered.push_str(&format!("# taskpr\t{repo}\t{issue}\t{pr}\n"));
+    }
     for (index, repo) in s
         .repos
         .iter()
@@ -578,7 +591,7 @@ where
                 match bus {
                     None => {
                         let _ = out.write_all(t.render().as_bytes());
-                        for a in table::alerts(&prev, &infos) {
+                        for a in table::alerts(&prev, &infos, &[]) {
                             let _ = write!(out, "would alert {}: {}", s.controller, a.body());
                         }
                         let _ = out.flush();
@@ -994,6 +1007,7 @@ mod tests {
         let a = Alert {
             repo: "alpha".into(),
             number: 11,
+            task: Some(7),
             head: "1".repeat(40),
             note: crate::bot::NoteState::Ready,
             finding: true,
@@ -1009,7 +1023,11 @@ mod tests {
         assert_eq!((n.repo.as_deref(), n.issue), (Some("alpha"), 11));
         assert!(
             n.body
-                .starts_with("[coord] Alert: alpha#11 at 11111111 (ready)")
+                .starts_with("[coord] Alert: alpha#7 → PR #11 at 11111111 (ready)")
+        );
+        assert!(
+            n.body
+                .contains(&format!("https://github.com/{}/alpha/issues/7", s.owner))
         );
     }
 }

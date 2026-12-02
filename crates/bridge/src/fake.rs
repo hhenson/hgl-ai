@@ -37,6 +37,9 @@ struct Inner {
     queues: Mutex<HashMap<Seat, VecDeque<Queued>>>,
     notify: Notify,
     sent: Mutex<Vec<Note>>,
+    routes: Mutex<HashMap<u64, hgl_ai_proto::routing::RoutingEvent>>,
+    decisions: Mutex<Vec<hgl_ai_proto::screen::ScreenLog>>,
+    controller_turns: Mutex<Vec<(Kind, u64)>>,
     quota_refusals: Mutex<Vec<QuotaRefusal>>,
     provider_turns: Mutex<Vec<ProviderTurnUsage>>,
     usage: Mutex<Vec<UsageRecord>>,
@@ -89,6 +92,20 @@ fn g<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl FakeBus {
+    pub fn queued(&self, seat: &str) -> usize {
+        g(&self.0.queues)
+            .get(&Seat::new(seat).unwrap())
+            .map_or(0, VecDeque::len)
+    }
+    pub fn set_route(&self, event: hgl_ai_proto::routing::RoutingEvent) {
+        g(&self.0.routes).insert(event.trigger, event);
+    }
+    pub fn delivery_decisions(&self) -> Vec<hgl_ai_proto::screen::ScreenLog> {
+        g(&self.0.decisions).clone()
+    }
+    pub fn controller_turns(&self) -> Vec<(Kind, u64)> {
+        g(&self.0.controller_turns).clone()
+    }
     pub fn set_precheck_rules(&self, value: String, revision: u64) {
         *g(&self.0.precheck_rules) = Some((value, revision));
     }
@@ -398,6 +415,17 @@ impl BusApi for FakeBus {
             bus: self.clone(),
             seat: seat.clone(),
         })
+    }
+    async fn routing_last(&self, seq: u64) -> Result<Option<hgl_ai_proto::routing::RoutingEvent>> {
+        Ok(g(&self.0.routes).get(&seq).cloned())
+    }
+    async fn screen_delivery(&self, log: &hgl_ai_proto::screen::ScreenLog) -> Result<()> {
+        g(&self.0.decisions).push(log.clone());
+        Ok(())
+    }
+    async fn screen_turn(&self, trigger: Kind, seq: u64) -> Result<()> {
+        g(&self.0.controller_turns).push((trigger, seq));
+        Ok(())
     }
     async fn send(&self, note: &Note) -> Result<()> {
         note.validate().map_err(BusError::Proto)?;
