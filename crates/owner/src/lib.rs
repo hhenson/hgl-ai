@@ -246,9 +246,14 @@ pub async fn periodic_status(
 /// alone, so another field it cannot decode does not hide the heading; `None` when not even
 /// the body can be read.
 fn periodic_match(payload: &[u8], interval: &str) -> Option<bool> {
-    let v: serde_json::Value = serde_json::from_slice(payload).ok()?;
-    let body = v.get("body")?.as_str()?;
-    Some(hgl_ai_proto::runbook::is_periodic_for(body, interval))
+    /// Exactly one string `body`: a duplicate field is an error (a generic JSON value keeps
+    /// only the last one, which can hide the heading), other fields are ignored.
+    #[derive(serde::Deserialize)]
+    struct Body {
+        body: String,
+    }
+    let b: Body = serde_json::from_slice(payload).ok()?;
+    Some(hgl_ai_proto::runbook::is_periodic_for(&b.body, interval))
 }
 
 /// The lookup's answer: a readable match; a confirmed absence only when every report in
@@ -297,6 +302,15 @@ mod periodic_tests {
         // An undecodable report in the window, the match unknown: a failed read too.
         assert_eq!(periodic_match(b"not json", I), None);
         assert_eq!(periodic_match(br#"{"v":1}"#, I), None);
+        // r6: duplicate body fields, the heading first and an ordinary body last (or the
+        // reverse), or a body that is not a string: unreadable, so a failed read.
+        let dup = format!(
+            r###"{{"v":1,"sender":"controller","at":"20261202T030500Z","body":"Periodic status for {I}","body":"## Landed"}}"###
+        );
+        assert_eq!(periodic_match(dup.as_bytes(), I), None);
+        let rev = format!(r###"{{"body":"## Landed","body":"Periodic status for {I}"}}"###);
+        assert_eq!(periodic_match(rev.as_bytes(), I), None);
+        assert_eq!(periodic_match(br#"{"body":7}"#, I), None);
         assert!(periodic_result(None, Some(5), I).is_err());
         // A readable match is found, and only a fully read window is an absence.
         let good = report(&heading, serde_json::Value::Null);

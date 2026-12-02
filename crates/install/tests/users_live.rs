@@ -560,6 +560,25 @@ async fn a_periodic_report_is_found_after_10001_landing_reports() {
             .await
             .is_err()
     );
+    // r6: duplicate body fields, the heading first and an ordinary body last, are not a
+    // readable report (a generic JSON read keeps only the last); a failed read again.
+    let other = hgl_ai_proto::utc_stamp(start + chrono::Duration::hours(6));
+    let dup = format!(
+        "{{\"v\":1,\"sender\":\"controller\",\"at\":\"{}\",\"body\":\"{}\",\"body\":\"landed\"}}",
+        hgl_ai_proto::utc_now_stamp(),
+        hgl_ai_proto::runbook::periodic_heading(&other)
+    );
+    admin
+        .publish(subject.clone(), dup.into_bytes().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    assert!(
+        hgl_ai_owner::periodic_status(&bus, start, &other)
+            .await
+            .is_err()
+    );
 }
 
 fn seat(s: &str) -> Seat {
