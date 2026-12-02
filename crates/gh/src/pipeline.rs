@@ -205,40 +205,50 @@ pub(crate) struct Build {
     job: Option<String>,
 }
 
-/// One `# car` line.
+/// One `# car` line, and one row of the train's [`View`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Entry {
-    repo: String,
-    pr: u64,
+pub struct Entry {
+    pub(crate) repo: String,
+    pub(crate) pr: u64,
     /// Place in the order the pull requests will land, from 1, per repository.
-    position: usize,
+    pub(crate) position: usize,
     /// Whether this PR is already in the train.
-    car: bool,
+    pub(crate) car: bool,
     /// Position in the preferred order for admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    preference: Option<usize>,
-    head: String,
+    pub(crate) preference: Option<usize>,
+    pub(crate) head: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    base: Option<String>,
+    pub(crate) base: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    tier: Option<u8>,
+    pub(crate) tier: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    author: Option<String>,
-    state: String,
+    pub(crate) author: Option<String>,
+    pub(crate) state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    why: Option<String>,
+    pub(crate) why: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    receipt: Option<String>,
+    pub(crate) receipt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    bot: Option<String>,
+    pub(crate) bot: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    builds: Vec<Build>,
+    pub(crate) builds: Vec<Build>,
     /// When it came to this state at this head.
-    since: String,
+    pub(crate) since: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    ready: Option<String>,
+    pub(crate) ready: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    gate: Option<String>,
+    pub(crate) gate: Option<String>,
+}
+
+/// What a train pass last showed of its repository, published with the train state
+/// (hgl-ai#735) so the console renders a step as soon as the pass makes it, without
+/// waiting for the coordinator's next snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct View {
+    /// The repository's rows in landing order: its cars first, then pull requests
+    /// waiting to enter and those that left.
+    pub rows: Vec<Entry>,
 }
 
 /// The `# car` lines of a table, by repository and number.
@@ -858,6 +868,36 @@ pub(crate) async fn lines(
         }
     }
     Ok(out)
+}
+
+/// The train's own console view of `repo`: the same rows as the `# car` lines, made from
+/// `infos` and the hub's state. `before` is the view the last pass published, whose
+/// rows keep their `since`; no GitHub call is made. A caller holds the landing lock.
+pub(crate) async fn repo_view(
+    bus: &Bus,
+    s: &Settings,
+    repo: &str,
+    infos: &[PrInfo],
+    main: Option<String>,
+    labels: BTreeMap<u64, Vec<String>>,
+    before: Option<&View>,
+) -> Result<View> {
+    let round = Round {
+        s,
+        infos,
+        trees: bus.trees().await?,
+        receipts: crate::gate::all_receipts(bus, s).await?,
+        before: before.map_or_else(BTreeMap::new, |view| {
+            view.rows
+                .iter()
+                .map(|e| ((e.repo.clone(), e.pr), e.clone()))
+                .collect()
+        }),
+        now: utc_now_stamp(),
+    };
+    Ok(View {
+        rows: repo_entries(bus, &round, repo, &Read { main, labels }).await?,
+    })
 }
 
 #[cfg(test)]

@@ -96,8 +96,9 @@ fn read_in(
                 .is_ok_and(|p| !p.as_os_str().is_empty())
     }) {
         step.to_string()
-    } else if crate::exec::fetch::is_fetch_log(step) {
-        // The dependency fetch's logs, which its error names (hgl-ai#611).
+    } else if crate::exec::fetch::is_fetch_log(step) || crate::exec::toolchain::is_log(step) {
+        // The dependency fetch's logs, which its error names (hgl-ai#611), and the
+        // pinned toolchain install's (hgl-ai#703).
         step.to_string()
     } else {
         return Err("file is not named by the build summary".into());
@@ -357,6 +358,12 @@ mod tests {
             "fetch-npm-0.log.bak",
             "fetch-other.log",
             "secret",
+            "rustup-list.log",
+            "rustup-components.log",
+            "rustup-targets.log",
+            "rustup-install.log",
+            "rustup-other.log",
+            "rustup-install.log.bak",
         ] {
             std::fs::write(dir.path().join(name), name).unwrap();
         }
@@ -366,6 +373,10 @@ mod tests {
             "fetch-npm-0-offline.log",
             "fetch-cargo.log",
             "fetch-prepare.log",
+            "rustup-list.log",
+            "rustup-components.log",
+            "rustup-targets.log",
+            "rustup-install.log",
         ] {
             assert_eq!(
                 read(dir.path(), &s, Some(name), None).unwrap(),
@@ -376,6 +387,9 @@ mod tests {
             "fetch-npm-0.log.bak",
             "fetch-other.log",
             "secret",
+            "rustup-other.log",
+            "rustup-install.log.bak",
+            "../rustup-install.log",
             "../fetch-cargo.log",
             "x/fetch-cargo.log",
         ] {

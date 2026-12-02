@@ -14,13 +14,21 @@ use crate::{Result, Settings, invalid, redacted_gh_error, state};
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Recommendation {
     pub seat: Option<Seat>,
-    pub reason: &'static str,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_by: Vec<Seat>,
     pub candidates: Vec<Candidate>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Candidate {
     pub seat: Seat,
+    /// The live record's family and model, for preferences by model (hgl-ai#721); absent
+    /// when the seat has no single live implementor record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family: Option<hgl_ai_proto::Family>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub excluded_by: Option<Exclusion>,
 }
 
@@ -160,8 +168,11 @@ fn pick(
                     }
                 }
             };
+            let live = candidate.record.ok();
             Candidate {
                 seat: candidate.seat.clone(),
+                family: live.map(|r| r.family),
+                model: live.map(|r| r.model.clone()),
                 excluded_by,
             }
         })
@@ -194,8 +205,107 @@ fn pick(
     };
     Recommendation {
         seat: record.map(|record| record.seat.clone()),
-        reason,
+        reason: reason.to_string(),
+        held_by: Vec::new(),
         candidates,
+    }
+}
+
+/// Seats holding a live implementor tree or active implementor turn for `repo#issue`.
+///
+/// Trees whose seat has a newer end in `ended` (`HGL_ENDED`) are ignored as leftovers
+/// awaiting cleanup, so a genuine reassignment after `closed` or `landed` proceeds.
+pub fn holding_seats(
+    trees: &[TreeRecord],
+    hosts: &[HostRecord],
+    repo: &str,
+    issue: u64,
+    ended: &BTreeMap<Seat, u64>,
+) -> Vec<Seat> {
+    let handoff = |t: &TreeRecord| t.handoff_seq.max(t.seq);
+    let live: Vec<&TreeRecord> = trees
+        .iter()
+        .filter(|t| {
+            t.task.repo.eq_ignore_ascii_case(repo)
+                && !t.review
+                && t.task.issue == issue
+                && ended
+                    .get(&t.seat)
+                    .is_none_or(|&end| handoff(t).is_some_and(|seq| seq > end))
+        })
+        .collect();
+    let newest = live.iter().filter_map(|t| handoff(t)).max();
+    let mut seats: BTreeSet<Seat> = live
+        .into_iter()
+        .filter(|t| handoff(t) == newest)
+        .map(|t| t.seat.clone())
+        .collect();
+    for seat in hosts.iter().flat_map(|h| &h.seats) {
+        if seat.turn.as_ref().is_some_and(|turn| {
+            !turn.review
+                && turn
+                    .task
+                    .as_ref()
+                    .is_some_and(|t| t.repo.eq_ignore_ascii_case(repo) && t.issue == issue)
+                && ended
+                    .get(&seat.seat)
+                    .is_none_or(|&end| turn.through.is_none_or(|seq| seq > end))
+        }) {
+            seats.insert(seat.seat.clone());
+        }
+    }
+    seats.into_iter().collect()
+}
+
+/// Live seats holding `repo#issue` on the hub, checking `HGL_ENDED` for each matching tree.
+pub async fn live_holders(
+    bus: &hgl_ai_bus::Bus,
+    trees: &[TreeRecord],
+    hosts: &[HostRecord],
+    repo: &str,
+    issue: u64,
+) -> Result<Vec<Seat>> {
+    let mut candidates = BTreeMap::<Seat, TaskKey>::new();
+    for tree in trees
+        .iter()
+        .filter(|t| t.task.repo.eq_ignore_ascii_case(repo) && !t.review && t.task.issue == issue)
+    {
+        candidates
+            .entry(tree.seat.clone())
+            .or_insert_with(|| tree.task.clone());
+    }
+    for seat in hosts.iter().flat_map(|h| &h.seats) {
+        if let Some(task) = seat
+            .turn
+            .as_ref()
+            .filter(|turn| !turn.review)
+            .and_then(|turn| turn.task.as_ref())
+            .filter(|t| t.repo.eq_ignore_ascii_case(repo) && t.issue == issue)
+        {
+            candidates
+                .entry(seat.seat.clone())
+                .or_insert_with(|| task.clone());
+        }
+    }
+    let mut ended = BTreeMap::new();
+    for (seat, task) in candidates {
+        if let Some(rec) = bus.ended_get(&seat, &task).await? {
+            ended.insert(seat, rec.seq);
+        }
+    }
+    Ok(holding_seats(trees, hosts, repo, issue, &ended))
+}
+
+fn refuse_held(repo: &str, issue: u64, held_by: Vec<Seat>) -> Recommendation {
+    let names: Vec<&str> = held_by.iter().map(Seat::as_str).collect();
+    Recommendation {
+        seat: None,
+        reason: format!(
+            "task {repo}#{issue} is already held by {}",
+            names.join(", ")
+        ),
+        held_by,
+        candidates: Vec::new(),
     }
 }
 
@@ -332,6 +442,11 @@ pub async fn recommend(
         return Err(invalid("expected an open issue"));
     }
     let labels = item.labels.into_iter().map(|l| l.name).collect::<Vec<_>>();
+    let (hosts, trees) = tokio::try_join!(bus.hosts(), bus.trees())?;
+    let held_by = live_holders(bus, &trees, &hosts, repo, issue).await?;
+    if !held_by.is_empty() {
+        return Ok(refuse_held(repo, issue, held_by));
+    }
     if settings
         .work_labels(repo)
         .queue_class(labels.iter().map(String::as_str))
@@ -339,11 +454,11 @@ pub async fn recommend(
     {
         return Ok(Recommendation {
             seat: None,
-            reason: "issue is not claimable",
+            reason: "issue is not claimable".into(),
+            held_by: Vec::new(),
             candidates: Vec::new(),
         });
     }
-    let (hosts, trees) = tokio::try_join!(bus.hosts(), bus.trees())?;
     let pool = &cfg.github.implementor_pool;
     let availability = inspect(pool, &hosts, &trees);
     let waiting = waiting_on_review(gh, settings, pool, &availability).await?;
@@ -590,7 +705,7 @@ mod tests {
                 "reason": "no eligible free seat",
                 "candidates": [
                     {"seat":"frontier", "excluded_by":"in_turn"},
-                    {"seat":"balanced", "excluded_by":"task_limit"},
+                    {"seat":"balanced", "family":"gpt", "model":"gpt-6.2-sol", "excluded_by":"task_limit"},
                     {"seat":"excluded", "excluded_by":"configured_exclusion"},
                     {"seat":"reviewer", "excluded_by":"wrong_role"},
                     {"seat":"offline", "excluded_by":"no_live_record"},
@@ -711,5 +826,96 @@ mod tests {
             selected(&cfg, &hosts, &[]).seat.unwrap().as_str(),
             "balanced"
         );
+    }
+
+    /// A model-only fleet preference (hgl-ai#721) needs each eligible seat's model.
+    #[test]
+    fn eligible_candidates_carry_their_live_family_and_model() {
+        let (cfg, mut hosts) = fixtures();
+        hosts[0].seats[1].model = "gpt-6.1-terra".into();
+        let json = serde_json::to_value(selected(&cfg, &hosts, &[])).unwrap();
+        let candidates = json["candidates"].as_array().unwrap();
+        let by_seat = |s: &str| candidates.iter().find(|c| c["seat"] == s).unwrap();
+        assert_eq!(by_seat("frontier")["model"], "gpt-6.2-astra");
+        assert_eq!(by_seat("balanced")["model"], "gpt-6.1-terra");
+        assert_eq!(by_seat("balanced")["family"], "gpt");
+        assert!(by_seat("balanced")["excluded_by"].is_null());
+        assert!(
+            by_seat("reviewer").get("model").is_none(),
+            "wrong role: no model"
+        );
+    }
+
+    #[test]
+    fn live_tree_or_active_turn_refuses_assignment_and_names_holding_seat() {
+        let (_cfg, mut hosts) = fixtures();
+        let mut held = tree(467);
+        held.seat = Seat::new("w1").unwrap();
+        held.seq = Some(10);
+        let mut review = held.clone();
+        review.seat = Seat::new("reviewer").unwrap();
+        review.review = true;
+
+        // Review trees alone do not hold an issue for implementation.
+        assert!(holding_seats(&[review.clone()], &hosts, "demo", 467, &BTreeMap::new()).is_empty());
+
+        // Live implementor tree refuses and names the holding seat (case-insensitive repo).
+        let seats = holding_seats(
+            &[held.clone(), review.clone()],
+            &hosts,
+            "DEMO",
+            467,
+            &BTreeMap::new(),
+        );
+        assert_eq!(seats, vec![Seat::new("w1").unwrap()]);
+        let refused = refuse_held("demo", 467, seats);
+        assert_eq!(refused.seat, None);
+        assert!(refused.reason.contains("w1"), "{}", refused.reason);
+        assert_eq!(
+            serde_json::to_value(&refused).unwrap(),
+            json!({
+                "seat": null,
+                "reason": "task demo#467 is already held by w1",
+                "held_by": ["w1"],
+                "candidates": []
+            })
+        );
+
+        // A moved task identifies its newest holding seat, not the previous seat.
+        let mut moved = held.clone();
+        moved.seat = Seat::new("w2").unwrap();
+        moved.handoff_seq = Some(20);
+        assert_eq!(
+            holding_seats(
+                &[held.clone(), moved],
+                &hosts,
+                "demo",
+                467,
+                &BTreeMap::new()
+            ),
+            vec![Seat::new("w2").unwrap()]
+        );
+
+        // An ended remnant tree does not block a genuine later reassignment.
+        let ended = BTreeMap::from([(Seat::new("w1").unwrap(), 15)]);
+        assert!(holding_seats(&[held], &hosts, "demo", 467, &ended).is_empty());
+
+        // An active non-review turn on a host also identifies the holding seat.
+        hosts[0].seats[0].turn = Some(
+            serde_json::from_value(json!({
+                "through": 25,
+                "task": {"repo": "demo", "issue": 467},
+                "review": false,
+                "started_at": "now"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            holding_seats(&[], &hosts, "demo", 467, &BTreeMap::new()),
+            vec![Seat::new("frontier").unwrap()]
+        );
+        // A dying turn older than a recorded end does not block reassignment.
+        let ended_turn = BTreeMap::from([(Seat::new("frontier").unwrap(), 30)]);
+        assert!(holding_seats(&[], &hosts, "demo", 467, &ended_turn).is_empty());
     }
 }

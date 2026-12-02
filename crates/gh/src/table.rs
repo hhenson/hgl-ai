@@ -365,6 +365,9 @@ pub struct PrInfo {
     pub row: Row,
     /// Route to the controller if risk-high is present or the label page is incomplete.
     pub risk_high: bool,
+    /// The pull request's labels, when the read asked for them (the coordinator's batch
+    /// and the train's); empty otherwise.
+    pub labels: Vec<String>,
     pub branch: String,
     /// Whether the head branch belongs to a fork rather than this repository.
     pub cross_repository: bool,
@@ -499,6 +502,7 @@ pub(crate) fn train_query() -> String {
       pageInfo {{ hasNextPage endCursor }}
       nodes {{
         number isDraft headRefOid headRefName baseRefName url
+        labels(first: 100) {{ nodes {{ name }} pageInfo {{ hasNextPage }} }}
         commits(last: 1) {{ nodes {{ commit {{ {TRAIN_MERGE_FIELDS} }} }} }}
         early: comments(first: {EARLY}) {{ totalCount nodes {{ databaseId author {{ login }} body createdAt updatedAt }} }}
         late: comments(last: {LATE}) {{ nodes {{ databaseId author {{ login }} body createdAt updatedAt }} }}
@@ -686,16 +690,19 @@ fn pr_info(
         .collect();
     ready_families.sort();
     ready_families.dedup();
+    let labels: Vec<String> = nodes(p, &["labels"])
+        .iter()
+        .filter_map(|label| label["name"].as_str().map(String::from))
+        .collect();
     Some(PrInfo {
         risk_high: p
             .pointer("/labels/pageInfo/hasNextPage")
             .and_then(Value::as_bool)
             == Some(true)
-            || nodes(p, &["labels"]).iter().any(|label| {
-                label["name"]
-                    .as_str()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("risk-high"))
-            }),
+            || labels
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case("risk-high")),
+        labels,
         row: Row {
             repo: repo.to_string(),
             number,

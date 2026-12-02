@@ -318,12 +318,14 @@ heartbeat, no running turn and fewer than `max_active` active tasks (default 2).
 Each distinct task with a current implementor tree counts once. A task with a
 standing Ready at the head of its open PR doesn't count unless `count_in_review`
 is enabled. `--json` lists every pool seat in order, with `excluded_by` naming its
-first exclusion rule or `null` if eligible. With tier preference enabled, routine
+first exclusion rule or `null` if eligible, and the live record's `family` and
+`model` when it has one (for the controller's `[[fleet.prefer]]` rows). With tier preference enabled, routine
 issues prefer a balanced model and complex, tier-3 or risk-high issues prefer
 frontier. Pool order decides ties and provides the fallback. Model
 tiers are matched to `[models]` by family and active model slug, or to the pool's
-explicit `balanced_models` and `frontier_models` slug lists. The command reads
-live seats and registered trees, but reserves nothing: recheck availability before
+explicit `balanced_models` and `frontier_models` slug lists. The command reads live seats and registered trees, refuses an issue with a live
+implementor tree or active implementor turn (naming the holding seat; `hgl-ai note send
+--kind assign` applies the same check), and reserves nothing: recheck availability before
 sending the assignment. An empty pool chooses none.
 
 When ROLE-11 requires a receipt, its reviewer is never of the author's family.

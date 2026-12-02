@@ -279,6 +279,7 @@ mod tests {
             class_seq,
             seq: handoff_seq,
             handoff_seq,
+            assign_done_seq: None,
         };
         let w1 = rec("w1", Some(Simple), Some(3), Some(3));
         let w2 = rec("w2", Some(Complex), Some(7), Some(7));
@@ -1032,6 +1033,12 @@ impl<B: BusApi> Bridge<B> {
         } else {
             None
         };
+        // The hub's versioned runbook and fleet policy, or the built-in fallback (OWN-7).
+        let runbook = if seat.cfg.role == Role::Controller {
+            Some(prompt::load_controller_runbook(&self.bus, &name, &self.cfg).await)
+        } else {
+            None
+        };
         let text = prompt::build(
             &prompt::Context {
                 deferred: &tick_items,
@@ -1048,6 +1055,8 @@ impl<B: BusApi> Bridge<B> {
                 hold: job.hold.as_deref(),
                 mode: job.mode.as_deref(),
                 author_checklist: author_checklist.as_deref(),
+                controller_runbook: runbook.as_ref().map(|r| r.text.as_str()),
+                status_post_secs: runbook.as_ref().and_then(|r| r.status_post_secs),
             },
             &items,
         );
@@ -1081,6 +1090,13 @@ impl<B: BusApi> Bridge<B> {
             ("HGL_AI_ROLE", seat.cfg.role.as_str().into()),
         ];
         spec.env.extend(env.into_iter().map(|(k, v)| (k.into(), v)));
+        if let Some(revision) = runbook.as_ref().map(|r| r.revision) {
+            // The revision this turn runs under, for its turn record (hgl-ai#728).
+            spec.env.push((
+                "HGL_AI_RUNBOOK_REVISION".into(),
+                revision.to_string().into(),
+            ));
+        }
         let mem_gb = seat.cfg.memcap_gb.unwrap_or(self.cfg.limits.memcap_gb);
         let stem = format!("{}-{}", hgl_ai_proto::utc_now_stamp(), session_key);
         let (out_log, err_log) = open_logs(&dir.join("log"), &stem, self.opts.keep_logs);

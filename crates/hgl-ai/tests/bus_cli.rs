@@ -689,6 +689,71 @@ fn an_interactive_wait_holds_the_seat_lease() {
     rt.block_on(lease.release()).unwrap();
 }
 
+/// Store one raw status record, as any writer of the owner stream could.
+#[cfg(feature = "integration-tests")]
+async fn store_status(hub: &Hub, payload: &[u8]) {
+    let c = async_nats::ConnectOptions::with_token(hub.token())
+        .connect(hub.url.as_str())
+        .await
+        .unwrap();
+    async_nats::jetstream::new(c)
+        .publish(
+            hgl_ai_owner::event::status_subject(),
+            payload.to_vec().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+}
+
+/// hgl-ai#721 (r6): `status list --periodic` as the binary, each case on a hub of its own
+/// so no earlier record decides it. A stored array alone is a failed read (non-zero, empty
+/// stdout), never `absent:`; metadata an ordinary read skips (`1e400`, 130 nested arrays)
+/// leaves a report readable, matching or not. Integration tier (hgl-ai#305): three
+/// `nats-server`s, which the recipe step `periodic-lookup-integration` declares, so a
+/// missing broker fails rather than passes.
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn periodic_lookup_outcomes_as_the_binary() {
+    let interval = hgl_ai_proto::utc_stamp(chrono::Utc::now() - chrono::Duration::seconds(30));
+    let heading = hgl_ai_proto::runbook::periodic_heading(&interval);
+    let lookup = |hub: &Hub| hub.run(&["status", "list", "--periodic", &interval]);
+    let report = |body: &str, extra: &str| {
+        format!(
+            r#"{{"v":1,"sender":"controller","at":"{}","x":{extra},"body":"{body}"}}"#,
+            hgl_ai_proto::utc_now_stamp()
+        )
+    };
+
+    // The array, alone, after a confirmed absence on the same empty stream.
+    let Some(hub) = Hub::start("periodic-array") else {
+        panic!("the integration tier needs nats-server on PATH");
+    };
+    ok(&hub.run(&["init"]));
+    assert!(ok(&lookup(&hub)).starts_with("absent: "));
+    store_status(&hub, br#"["landed"]"#).await;
+    let o = lookup(&hub);
+    assert_ne!(o.status.code(), Some(0), "stderr: {}", err(&o));
+    assert_eq!(out(&o), "", "stderr: {}", err(&o));
+
+    // Heavy ignored metadata: still a readable report.
+    let deep = format!("{}{}", "[".repeat(130), "]".repeat(130));
+    for (tag, extra) in [
+        ("periodic-big", "1e400".to_string()),
+        ("periodic-deep", deep),
+    ] {
+        let Some(hub) = Hub::start(tag) else {
+            panic!("the integration tier needs nats-server on PATH");
+        };
+        ok(&hub.run(&["init"]));
+        store_status(&hub, report("landed", &extra).as_bytes()).await;
+        assert!(ok(&lookup(&hub)).starts_with("absent: "), "{tag}");
+        store_status(&hub, report(&heading, &extra).as_bytes()).await;
+        assert!(ok(&lookup(&hub)).starts_with("found: "), "{tag}");
+    }
+}
+
 #[test]
 fn state_commands() {
     let Some(hub) = Hub::start("state") else {
@@ -1775,4 +1840,144 @@ async fn coordinator_heartbeats_with_a_separate_main_node_client_config() {
     coord.wait().unwrap();
     let policy = result.expect("coordinator advertised its main-node policy");
     assert!(policy.main_node && policy.portable);
+}
+
+#[tokio::test]
+async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end() {
+    use hgl_ai_gh::exec::{Gh, Output};
+    use hgl_ai_proto::{Family, HostRecord, Role, Runtime, Seat, SeatRecord, TaskKey, TreeRecord};
+
+    struct OpenIssue;
+    impl Gh for OpenIssue {
+        async fn exec(&self, _args: Vec<String>, _: Option<Vec<u8>>) -> hgl_ai_gh::Result<Output> {
+            Ok(Output {
+                ok: true,
+                stdout: serde_json::json!({
+                    "state": "open",
+                    "labels": [{"name": "ready"}]
+                })
+                .to_string(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let Some(hub) = Hub::start("assign-held") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.github.owner = "owner".into();
+    cfg.github.repos = vec!["demo".into()];
+    cfg.github.implementor_pool.seats = vec![Seat::new("w1").unwrap(), Seat::new("w2").unwrap()];
+    cfg.save(&hub.config).unwrap();
+
+    let bus = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
+    bus.host_put(&HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
+        host: "build-1".into(),
+        bridge: None,
+        seats: vec![
+            SeatRecord {
+                profile: None,
+                seat: Seat::new("w1").unwrap(),
+                role: Role::Implementor,
+                runtime: Runtime::Codex,
+                family: Family::Gpt,
+                model: "gpt-6.2-sol".into(),
+                effort: None,
+                turn: None,
+            },
+            SeatRecord {
+                profile: None,
+                seat: Seat::new("w2").unwrap(),
+                role: Role::Implementor,
+                runtime: Runtime::Codex,
+                family: Family::Gpt,
+                model: "gpt-6.2-sol".into(),
+                effort: None,
+                turn: None,
+            },
+        ],
+        memcap_gb: 32,
+        work_root_free_gb: 500,
+        min_free_gb: None,
+        free_measured: true,
+        updated_at: hgl_ai_proto::utc_now_stamp(),
+        accounts_capable: true,
+    })
+    .await
+    .unwrap();
+
+    let task = TaskKey {
+        repo: "demo".into(),
+        issue: 467,
+    };
+    bus.tree_put(&TreeRecord {
+        host: "build-1".into(),
+        seat: Seat::new("w1").unwrap(),
+        task: task.clone(),
+        review: false,
+        path: "work/w1/demo-467".into(),
+        branch: Some("codex/q467-fix".into()),
+        created_at: hgl_ai_proto::utc_now_stamp(),
+        size_bytes: 0,
+        families: vec![Family::Gpt],
+        class: None,
+        class_seq: None,
+        seq: Some(10),
+        handoff_seq: Some(10),
+        assign_done_seq: Some(10),
+    })
+    .await
+    .unwrap();
+
+    // `gh pick-worker` refuses a task with a live tree and names the holding seat.
+    let settings = hgl_ai_gh::Settings::from_config(&cfg).unwrap();
+    let rec = hgl_ai_gh::routing::worker::recommend(&OpenIssue, &bus, &cfg, &settings, "demo", 467)
+        .await
+        .unwrap();
+    assert_eq!(rec.seat, None);
+    assert_eq!(rec.held_by, vec![Seat::new("w1").unwrap()]);
+    assert!(rec.reason.contains("w1"), "{}", rec.reason);
+
+    // `note send --kind assign` also refuses and names the holding seat.
+    let send_assign = |to: &str| {
+        hub.run(&[
+            "note",
+            "send",
+            "--from",
+            "controller",
+            "--to",
+            to,
+            "--kind",
+            "assign",
+            "--repo",
+            "demo",
+            "--issue",
+            "467",
+            "--body",
+            "[codex] Assign: demo#467",
+        ])
+    };
+    let refused = send_assign("w2");
+    assert!(!refused.status.success());
+    let stderr = err(&refused);
+    assert!(
+        stderr.contains("already held by w1"),
+        "expected holding seat in error: {stderr}"
+    );
+
+    // Once HGL_ENDED records a newer end for w1 (even if a stale tree remains), both
+    // `gh pick-worker` and `note send --kind assign` allow a genuine reassignment.
+    bus.ended_put(&Seat::new("w1").unwrap(), &task, 15)
+        .await
+        .unwrap();
+    let rec = hgl_ai_gh::routing::worker::recommend(&OpenIssue, &bus, &cfg, &settings, "demo", 467)
+        .await
+        .unwrap();
+    assert!(rec.seat.is_some(), "expected free seat after end: {rec:?}");
+    assert!(rec.held_by.is_empty());
+    ok(&send_assign("w2"));
 }

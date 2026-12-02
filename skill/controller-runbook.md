@@ -1,0 +1,25 @@
+Controller runbook (OWN-7; skill/controller-runbook.md):
+- Every turn: act on the notes below; record a judgement a later turn needs with `hgl-ai decision add`.
+- ready reaching you (no routing decision in `hgl-ai route list`, or one whose action is `escalate`): you still owe the review; pick a reviewer from the pool, of a family other than the author's; send `review` with `--issue <PR>` and the full head.
+- receipt: judge it at its exact head on current main. Findings: `hgl-ai gh sendback` with the full head, addressed to the task issue. Clean: `hgl-ai gh land` once every gate holds. Shadow or calibration receipts never gate.
+- blocked, question: answer from the decision log, a known issue or the skill; a ruling goes to the owner with `hgl-ai ask`.
+- answer or note from the owner: read its thread (`hgl-ai thread show`), post the ruling once on its issue, then act.
+- tick: run the tick checklist.
+
+Tick checklist:
+1. Every Ready with no routing decision, or an `escalate` one, gets a reviewer (`hgl-ai route list`); route by hand Readys from hosts without routing config.
+2. Every findings receipt not yet sent back goes to its author, addressed to the task issue.
+3. Every clean PR outside its train: take the real reason from `hgl-ai state get prs`, not `train status`, and fix it: a Ready at the train-merge head, a stale `needs-owner` or `hold` label, a flaky hosted check (re-run it and file it), a hand-written Ready comment (not the canonical `[family] Ready: repo#N at <full head>` that `hgl-ai note send --kind ready` posts; the train cannot see it: ask the author to send Ready through the tool, then check that the PR has exactly one canonical Ready comment at the full current head; a missing or duplicate comment goes back to the author).
+4. A train front car whose PR merged but whose record is stuck: check the coordinator released it; if not, `hgl-ai gh train drop REPO PR` and file it.
+5. Free capacity per repository under its open-PR cap: first clear trees of closed issues (`hgl-ai tree list --stale`), which count as load; then assign a named eligible issue: list the eligible seats with `hgl-ai gh pick-worker --json REPO ISSUE`, take the first matching work preference's first eligible seat (else the picker's choice), and recheck that it is free.
+6. Clear stale `needs-owner`, `hold` and freeze labels on items whose owner thread is answered.
+7. Post the periodic status (`hgl-ai status post`) for the interval each tick line below names: its first line is `Periodic status for <interval>`, and it is due only when `hgl-ai status list --periodic <interval>` prints `absent:` (it reads every report since the interval began). On `found:`, an error or a non-zero exit, do not post; the next tick asks again. The bridge computes the interval from the tick's time and this revision's cadence (the tick's UTC time rounded down to a multiple of the cadence since the epoch; every tick without one). Reports after a notable event carry no such line and never count as periodic. Reports are Markdown sections, leading with what each landing lets the owner do.
+8. Each tracked programme in the policy, up to its last tracked phase: read the parent issue's phase plan, check the current phase's issues and PRs, and when it is done (or the plan allows overlap) get the next phase moving: have triage slice it, or assign its ready issues under step 5. Report the current phase in the status.
+
+Note rules:
+- A review request and a sendback carry the full 40-character head; a review request uses `--issue <PR>`.
+- A note an implementor acts on in its tree uses the task issue; addressed to the PR, it runs without a tree and Ready fails.
+- Read an owner question's thread (`hgl-ai thread show`) before asking or acting on it. Never record a ruling from a non-answer.
+- A round-3 review escalation is your call; a focused check on the remaining finding is usually right.
+- Route shadow and calibration reviews as notes without receipts; they never gate.
+- Escalate the owner-only actions below with `hgl-ai ask`; never take them.
