@@ -11,6 +11,28 @@ use crate::tasks::inbox_watch::check_at;
 
 const THRESHOLD: Duration = Duration::from_secs(20 * 60);
 
+/// The next `n` deliveries of `inbox`, in sequence order. Each pull waits for its
+/// note: on a loaded hub a fresh publish can reach a new inbox after a no-wait pull.
+async fn take(inbox: &mut hgl_ai_bus::Inbox, n: usize) -> Vec<hgl_ai_bus::Delivery> {
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    let mut ds = Vec::new();
+    while ds.len() < n {
+        assert!(
+            std::time::Instant::now() < end,
+            "only {} of {n} deliveries arrived",
+            ds.len()
+        );
+        ds.extend(
+            inbox
+                .fetch(n - ds.len(), Duration::from_millis(500))
+                .await
+                .unwrap(),
+        );
+    }
+    ds.sort_by_key(|d| d.seq);
+    ds
+}
+
 fn minutes(m: i64) -> chrono::Duration {
     chrono::Duration::minutes(m)
 }
@@ -77,7 +99,7 @@ async fn a_held_delivery_waits_for_its_tick_but_a_decision_behind_it_alerts() {
         .await
         .unwrap()
         .seq;
-    let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    let ds = take(&mut inbox, 2).await;
     assert_eq!(
         ds.iter().map(|d| d.seq).collect::<Vec<_>>(),
         [held, handled]
@@ -106,7 +128,7 @@ async fn a_held_delivery_waits_for_its_tick_but_a_decision_behind_it_alerts() {
         .await
         .unwrap()
         .seq;
-    let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    let ds = take(&mut inbox, 1).await;
     assert_eq!(ds.iter().map(|d| d.seq).collect::<Vec<_>>(), [decision]);
     // The bridge lists the delivered decision as owed.
     let owing = InboxHeld {
@@ -165,7 +187,7 @@ async fn a_stopped_controller_is_overdue_on_its_tick_and_the_tick_clears_the_hol
     };
     let mut inbox = bus.inbox(controller).await.unwrap();
     let held = bus.send(&routine(controller)).await.unwrap().seq;
-    let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    let ds = take(&mut inbox, 1).await;
     assert_eq!(ds.len(), 1);
     bus.inbox_held_put(controller, &holding([held]))
         .await
@@ -201,8 +223,7 @@ async fn a_stopped_controller_is_overdue_on_its_tick_and_the_tick_clears_the_hol
     // A restarted bridge takes the tick: the record moves the hold to settling under
     // the tick's time, then the held delivery and the tick are acked.
     let mut inbox = bus.inbox(controller).await.unwrap();
-    let mut ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
-    ds.sort_by_key(|d| d.seq);
+    let ds = take(&mut inbox, 2).await;
     assert_eq!(ds.iter().map(|d| d.seq).collect::<Vec<_>>(), [held, tick]);
     let settling = InboxHeld {
         settling: [(held, ds[1].published_at)].into(),
@@ -247,7 +268,7 @@ async fn an_empty_delivered_interval_with_a_stale_hold_dates_the_queued_decision
     let controller = &s.controller;
     let mut inbox = bus.inbox(controller).await.unwrap();
     let done = bus.send(&routine(controller)).await.unwrap().seq;
-    let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    let ds = take(&mut inbox, 1).await;
     ds[0].ack().await.unwrap();
     bus.inbox_held_put(controller, &holding([done]))
         .await
@@ -281,7 +302,7 @@ async fn a_settling_batch_is_dated_from_its_tick() {
     };
     let mut inbox = bus.inbox(controller).await.unwrap();
     let held = bus.send(&routine(controller)).await.unwrap().seq;
-    let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    let ds = take(&mut inbox, 1).await;
     let t0 = ds[0].published_at;
     // Its tick came 22 minutes after it; the batch is being acknowledged.
     let settling = InboxHeld {
@@ -310,7 +331,7 @@ async fn a_partial_listing_dates_from_the_newest_note() {
         bus.send(&decision(controller, body)).await.unwrap();
     }
     let fresh = bus.send(&decision(controller, "fresh")).await.unwrap().seq;
-    let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    let ds = take(&mut inbox, 4).await;
     assert_eq!(ds.len(), 4);
     for d in &ds[1..3] {
         d.ack().await.unwrap();
@@ -350,7 +371,7 @@ async fn owed_evidence_keeps_an_unread_decision_dated() {
                 .seq,
         );
     }
-    let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    let ds = take(&mut inbox, 6).await;
     assert_eq!(ds.len(), 6);
     for d in &ds[2..] {
         d.ack().await.unwrap();
@@ -432,7 +453,7 @@ async fn a_partial_listing_keeps_restart_dates() {
             .await
             .unwrap();
     }
-    let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    let ds = take(&mut inbox, 4).await;
     assert_eq!(ds.len(), 4);
     for d in &ds[1..] {
         d.ack().await.unwrap();
@@ -469,7 +490,7 @@ async fn a_record_that_keeps_changing_fails_the_check() {
         .unwrap()
         .seq;
     let held = bus.send(&routine(controller)).await.unwrap().seq;
-    let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    let ds = take(&mut inbox, 2).await;
     assert_eq!(ds.len(), 2);
     bus.inbox_held_put(controller, &holding([held]))
         .await
@@ -532,7 +553,7 @@ async fn a_hold_deleted_during_the_read_is_not_taken_for_an_absent_record() {
     let controller = &s.controller;
     let mut inbox = bus.inbox(controller).await.unwrap();
     let held = bus.send(&routine(controller)).await.unwrap().seq;
-    let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    let ds = take(&mut inbox, 1).await;
     assert_eq!(ds.len(), 1);
     let calls = std::sync::atomic::AtomicUsize::new(0);
     let writer = Bus::connect_url(&h.url, None).await.unwrap();
@@ -584,7 +605,7 @@ async fn owed_evidence_keeps_the_restart_date() {
     let controller = &s.controller;
     let mut inbox = bus.inbox(controller).await.unwrap();
     let adopted = bus.send(&routine(controller)).await.unwrap().seq;
-    let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    let ds = take(&mut inbox, 1).await;
     let t0 = ds[0].published_at;
     let restart = t0 + minutes(30);
     let rec = InboxHeld {
@@ -624,7 +645,7 @@ async fn owed_evidence_survives_a_listing_out_of_time() {
             .await
             .unwrap();
     }
-    let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    let ds = take(&mut inbox, 4).await;
     for d in &ds[1..] {
         d.ack().await.unwrap();
     }
@@ -667,7 +688,7 @@ async fn a_slow_hub_still_reports_found_evidence_within_the_budget() {
                 .seq,
         );
     }
-    let ds = inbox.fetch(100, Duration::ZERO).await.unwrap();
+    let ds = take(&mut inbox, 65).await;
     assert_eq!(ds.len(), 65);
     let first = *owed.first().unwrap();
     let rec = InboxHeld {
@@ -713,7 +734,7 @@ async fn no_lookup_outlives_the_budget() {
                 .seq,
         );
     }
-    let ds = inbox.fetch(100, Duration::ZERO).await.unwrap();
+    let ds = take(&mut inbox, 65).await;
     assert_eq!(ds.len(), 65);
     let first = *owed.first().unwrap();
     let rec = InboxHeld {
@@ -749,7 +770,7 @@ async fn pending_work_left_undated_by_the_deadline_is_unavailable_not_clear() {
     let controller = &s.controller;
     let mut inbox = bus.inbox(controller).await.unwrap();
     bus.send(&decision(controller, "unread")).await.unwrap();
-    let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    let ds = take(&mut inbox, 1).await;
     assert_eq!(ds.len(), 1);
     let read = bus
         .oldest_waiting_note_between(
