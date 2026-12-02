@@ -562,6 +562,75 @@ async fn a_record_full_of_settling_dates_keeps_them_on_adoption() {
     stop(tx, j).await;
 }
 
+/// r6 receipt 15704: when a task's end stops a turn that then fails, the notes sent
+/// before the end are acked through the record. The next record retires the adopted
+/// note's restart date.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_turn_stopped_by_its_end_retires_the_adopted_date() {
+    use hgl_ai_bus::InboxHeld;
+
+    let mut h = harness();
+    headless_controller(&mut h);
+    // The turn fails on its own once the trigger appears.
+    let fail = h.calls.join("fail");
+    h.script(
+        "codex",
+        &format!(
+            "while [ ! -e '{}' ]; do sleep 0.05; done\nexit 9",
+            fail.display()
+        ),
+    );
+    let assign = h
+        .bus
+        .push("claude", note(Kind::Assign, "claude", 7, "work"));
+    h.bus.set_held_record(
+        "claude",
+        InboxHeld {
+            held: [assign].into(),
+            ..Default::default()
+        },
+    );
+    let (tx, j) = h.start(&["claude"]);
+    eventually("the adopted note's turn runs", || {
+        h.calls("codex").len() == 1
+    })
+    .await;
+    assert!(
+        h.bus
+            .held_record("claude")
+            .is_some_and(|rec| rec.settling.contains_key(&assign)),
+        "adopted with its restart date"
+    );
+    // The end is held in its lookup while the turn fails, so the bridge finds a failed
+    // turn when it acts on the end.
+    h.bus.delay_ended_reads(Duration::from_secs(1));
+    let closed = h
+        .bus
+        .push("claude", note(Kind::Closed, "claude", 7, "closed"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    std::fs::write(&fail, "").unwrap();
+    eventually("the stopped turn's note is acked", || {
+        h.bus.events(assign) == [Ev::Ack]
+    })
+    .await;
+    eventually("the end is handled", || {
+        h.bus.events(closed).last() == Some(&Ev::Ack)
+    })
+    .await;
+    let records = h.bus.held_records("claude");
+    let after = records
+        .iter()
+        .position(|(_, acked)| acked.contains(&assign))
+        .expect("a record after the ack");
+    for (rec, _) in &records[after..] {
+        assert!(
+            !rec.settling.contains_key(&assign),
+            "the date is retired: {rec:?}"
+        );
+    }
+    stop(tx, j).await;
+}
+
 /// On live JetStream the held delivery stays unacknowledged and recorded, across a bridge
 /// restart, until a tick turn succeeds. That acknowledges it and clears the record and
 /// the pending state.

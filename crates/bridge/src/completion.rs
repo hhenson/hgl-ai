@@ -294,14 +294,17 @@ impl<B: BusApi> Bridge<B> {
             && !matches!(out.outcome, Outcome::Clean | Outcome::Stopped)
         {
             let mut keep = Vec::new();
+            let mut moot = Vec::new();
             for d in ds {
                 if d.seq() < e {
-                    let _ = d.ack().await;
                     lock(&seat.failures).clear(d.seq());
+                    moot.push((d, Release::Ack));
                 } else {
                     keep.push(d);
                 }
             }
+            // Acked once the watchdog record drops them, retiring their adopted dates.
+            self.release(seat, st, moot).await;
             if keep.is_empty() {
                 return;
             }
