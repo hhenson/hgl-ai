@@ -173,7 +173,7 @@ async fn hgl_ai_landing_activates_another_repositorys_recipe_and_reports_its_rev
             &config_file('c', "previous recipe"),
         );
 
-    let landed = land::merge_once(&gh, &s, &b, "hgl-ai", 7, HEAD, &Default::default())
+    let landed = land::land(&gh, &s, &b, "hgl-ai", 7, HEAD, &Default::default())
         .await
         .unwrap();
     let recipe = b.build_get("recipe.alpha").await.unwrap().unwrap();
