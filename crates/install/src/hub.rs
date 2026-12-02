@@ -669,11 +669,7 @@ impl Hub for BusHub {
     async fn active_recipes(&self, cfg: &Config) -> Result<Vec<ActiveRecipe>, String> {
         let bus = Bus::connect(cfg).await.map_err(|e| e.to_string())?;
         let mut recipes = Vec::new();
-        for key in bus
-            .build_keys("recipe.")
-            .await
-            .map_err(|e| e.to_string())?
-        {
+        for key in bus.build_keys("recipe.").await.map_err(|e| e.to_string())? {
             let Some(entry) = bus.build_get(&key).await.map_err(|e| e.to_string())? else {
                 continue;
             };

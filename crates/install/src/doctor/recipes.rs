@@ -45,10 +45,7 @@ pub(super) async fn checks(
         }
         let name = format!("recipe {}", recipe.repo);
         let path = format!("recipes/{}.toml", recipe.repo);
-        let endpoint = format!(
-            "repos/{}/hgl-ai/contents/{path}?ref=main",
-            cfg.github.owner
-        );
+        let endpoint = format!("repos/{}/hgl-ai/contents/{path}?ref=main", cfg.github.owner);
         let mut cmd = Cmd::unattended(gh.display().to_string())
             .args([
                 "api",
@@ -81,13 +78,16 @@ pub(super) async fn checks(
                 ),
                 format!("import {path} from hgl-ai main as admin"),
             ),
-            Ok(out)
-                if out.stderr.contains("HTTP 404") || out.stdout.contains("HTTP 404") =>
-            {
+            Ok(out) if out.stderr.contains("HTTP 404") || out.stdout.contains("HTTP 404") => {
                 Check::fail(
                     name,
-                    format!("active recipe revision {} has no {path} on hgl-ai main", recipe.revision),
-                    format!("restore {path} on hgl-ai main or remove the stale active recipe as admin"),
+                    format!(
+                        "active recipe revision {} has no {path} on hgl-ai main",
+                        recipe.revision
+                    ),
+                    format!(
+                        "restore {path} on hgl-ai main or remove the stale active recipe as admin"
+                    ),
                 )
             }
             Ok(out) => Check::warn(
@@ -111,12 +111,12 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use crate::hub::fake::FakeHub;
-    use crate::hub::ActiveRecipe;
-    use crate::sys::Output;
-    use crate::sys::fake::Fake;
     use crate::Os;
     use crate::doctor::Level;
+    use crate::hub::ActiveRecipe;
+    use crate::hub::fake::FakeHub;
+    use crate::sys::Output;
+    use crate::sys::fake::Fake;
 
     fn active(repo: &str, content: &str, revision: u64) -> ActiveRecipe {
         ActiveRecipe {
@@ -140,7 +140,16 @@ mod tests {
             ..FakeHub::up()
         };
         f.on(|cmd| {
-            assert_eq!(cmd.args[..5], ["api", "--hostname", "github.com", "-H", "Accept: application/vnd.github.raw+json"]);
+            assert_eq!(
+                cmd.args[..5],
+                [
+                    "api",
+                    "--hostname",
+                    "github.com",
+                    "-H",
+                    "Accept: application/vnd.github.raw+json"
+                ]
+            );
             let endpoint = cmd.args.last().unwrap();
             if endpoint.contains("/alpha.toml?") {
                 Output::success("repo = 'alpha'\n")
@@ -162,7 +171,11 @@ mod tests {
         for (_, cmd) in f.cmds.borrow().iter() {
             assert_eq!(cmd.args[0], "api");
             assert!(cmd.args[5].starts_with("repos/hhenson/hgl-ai/contents/recipes/"));
-            assert!(cmd.env.iter().any(|(key, value)| key == "GH_TOKEN" && value == "token"));
+            assert!(
+                cmd.env
+                    .iter()
+                    .any(|(key, value)| key == "GH_TOKEN" && value == "token")
+            );
             assert_eq!(cmd.timeout, Some(PROBE));
         }
     }
@@ -198,7 +211,14 @@ mod tests {
             active_recipes: vec![active("../alpha", "active", 1)],
             ..FakeHub::up()
         };
-        let checks = checks(&f, &hub, &Config::new("test"), Path::new("/usr/bin/gh"), None).await;
+        let checks = checks(
+            &f,
+            &hub,
+            &Config::new("test"),
+            Path::new("/usr/bin/gh"),
+            None,
+        )
+        .await;
         assert_eq!(checks[0].level, Level::Fail);
         assert!(f.cmds.borrow().is_empty());
     }
