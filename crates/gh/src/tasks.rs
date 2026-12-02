@@ -260,9 +260,14 @@ pub mod inbox_watch {
                 return Ok(revision);
             };
             let body = match check.result {
-                InboxCheckResult::Overdue(note) => format!(
+                InboxCheckResult::Overdue(note) if note.known => format!(
                     "Controller inbox overdue ({controller}). Oldest unread note #{} was queued at {}.",
                     note.seq,
+                    utc_stamp(note.published_at)
+                ),
+                // Only the age is known: name no note that may have been handled.
+                InboxCheckResult::Overdue(note) => format!(
+                    "Controller inbox overdue ({controller}). A note has been unread since at least {}.",
                     utc_stamp(note.published_at)
                 ),
                 InboxCheckResult::Clear => {

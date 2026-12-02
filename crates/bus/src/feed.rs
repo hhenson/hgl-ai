@@ -276,6 +276,7 @@ impl Bus {
                     oldest = Some(InboxNote {
                         seq: m.sequence,
                         published_at: raw_time(&m),
+                        known: true,
                     });
                     break;
                 }

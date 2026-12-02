@@ -150,12 +150,14 @@ impl Bus {
                         && since.is_none_or(|start| m.time >= start)
                     {
                         let published_at = raw_time(&m);
+                        let since = rec
+                            .settling
+                            .get(&m.sequence)
+                            .map_or(published_at, |at| published_at.max(*at));
                         listed.push(InboxNote {
                             seq: m.sequence,
-                            published_at: rec
-                                .settling
-                                .get(&m.sequence)
-                                .map_or(published_at, |at| published_at.max(*at)),
+                            published_at: since,
+                            known: since == published_at,
                         });
                     }
                     seq = m.sequence + 1;
@@ -202,6 +204,7 @@ impl Bus {
                 newest = Some(InboxNote {
                     seq: m.sequence,
                     published_at: raw_time(&m),
+                    known: false,
                 });
             }
         }
@@ -216,8 +219,16 @@ fn owed_bound(mut listed: Vec<InboxNote>, owed: usize) -> Option<InboxNote> {
     if owed == 0 {
         return None;
     }
+    // Only when every candidate is owed is the chosen one known to be unread.
+    let exact = listed.len() == owed;
     listed.sort_by_key(|n| std::cmp::Reverse((n.published_at, n.seq)));
-    listed.get(owed - 1).or_else(|| listed.last()).copied()
+    listed
+        .get(owed - 1)
+        .or_else(|| listed.last())
+        .map(|n| InboxNote {
+            known: n.known && exact,
+            ..*n
+        })
 }
 
 #[cfg(test)]
@@ -228,6 +239,14 @@ mod tests {
         InboxNote {
             seq,
             published_at: DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::minutes(minute),
+            known: true,
+        }
+    }
+
+    fn bound(seq: u64, minute: i64) -> InboxNote {
+        InboxNote {
+            known: false,
+            ..n(seq, minute)
         }
     }
 
@@ -235,15 +254,20 @@ mod tests {
     fn the_bound_takes_the_latest_dates_that_could_be_owed() {
         let listed = vec![n(11, 11), n(12, 12), n(50, 50)];
         assert_eq!(owed_bound(listed.clone(), 0), None, "all held");
-        assert_eq!(owed_bound(listed.clone(), 1), Some(n(50, 50)));
-        assert_eq!(owed_bound(listed.clone(), 2), Some(n(12, 12)));
-        assert_eq!(owed_bound(listed.clone(), 3), Some(n(11, 11)));
-        assert_eq!(owed_bound(listed, 9), Some(n(11, 11)));
+        assert_eq!(owed_bound(listed.clone(), 1), Some(bound(50, 50)));
+        assert_eq!(owed_bound(listed.clone(), 2), Some(bound(12, 12)));
+        assert_eq!(
+            owed_bound(listed.clone(), 3),
+            Some(n(11, 11)),
+            "every candidate owed: known unread"
+        );
+        assert_eq!(owed_bound(listed, 9), Some(bound(11, 11)));
         assert_eq!(owed_bound(vec![], 1), None);
         // A settling note carries its tick's later date, out of sequence order.
-        let settling = vec![n(3, 90), n(11, 11), n(50, 50)];
-        assert_eq!(owed_bound(settling.clone(), 1), Some(n(3, 90)));
-        assert_eq!(owed_bound(settling, 2), Some(n(50, 50)));
+        let settling = vec![bound(3, 90), n(11, 11), n(50, 50)];
+        assert_eq!(owed_bound(settling.clone(), 1), Some(bound(3, 90)));
+        assert_eq!(owed_bound(settling.clone(), 2), Some(bound(50, 50)));
+        assert_eq!(owed_bound(settling, 3), Some(n(11, 11)));
     }
 
     #[test]

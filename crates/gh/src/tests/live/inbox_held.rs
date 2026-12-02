@@ -86,6 +86,13 @@ async fn a_held_delivery_waits_for_its_tick_but_a_decision_behind_it_alerts() {
         .await
         .unwrap();
     ds[1].ack().await.unwrap();
+    // The bridge records an ack made above its held delivery.
+    let rec = InboxHeld {
+        held: [held].into(),
+        acked: [handled].into(),
+        ..Default::default()
+    };
+    bus.inbox_held_put(controller, &rec).await.unwrap();
     let t0 = ds[0].published_at;
     check(t0 + minutes(25)).await;
     assert_eq!(
@@ -312,7 +319,9 @@ async fn a_partial_listing_dates_from_the_newest_note() {
             .oldest_waiting_note_listing(controller, max_listed)
             .await
             .unwrap();
-        assert_eq!(bound.map(|n| n.seq), Some(fresh), "listing {max_listed}");
+        let bound = bound.unwrap();
+        assert_eq!(bound.seq, fresh, "listing {max_listed}");
+        assert!(!bound.known, "acknowledged notes were listed");
     }
 }
 
@@ -342,6 +351,22 @@ async fn recorded_acks_keep_an_unread_decision_dated() {
         .unwrap();
     let bound = bus.oldest_waiting_note(controller).await.unwrap().unwrap();
     assert_eq!(bound.seq, later[1], "unrecorded acks leave only a bound");
+    assert!(!bound.known);
+    check_at(&bus, controller, &s.coord_seat, THRESHOLD, &move || {
+        t1 + minutes(21)
+    })
+    .await
+    .unwrap();
+    let reports = owner_reports(&bus).await;
+    assert_eq!(reports.len(), 1);
+    assert!(
+        reports[0]
+            .body
+            .contains("A note has been unread since at least")
+            && !reports[0].body.contains('#'),
+        "a bound names no note: {}",
+        reports[0].body
+    );
     let rec = InboxHeld {
         held: [held].into(),
         acked: later.iter().copied().collect(),
@@ -355,6 +380,6 @@ async fn recorded_acks_keep_an_unread_decision_dated() {
     .unwrap();
     assert!(matches!(
         last_check(&bus, controller).await.result,
-        InboxCheckResult::Overdue(note) if note.seq == unread
+        InboxCheckResult::Overdue(note) if note.seq == unread && note.known
     ));
 }

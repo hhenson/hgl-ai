@@ -543,7 +543,8 @@ JetStream reports how many deliveries are unacknowledged, but not which. The
 watchdog subtracts held deliveries from that count and dates the rest from the
 latest unheld, unacknowledged notes that could account for it. If the listing is
 cut short, it dates from the newest note. An overdue alert may come late, but
-never early. A stopped controller leaves its next tick unread, and that tick
+never early. It names a note only when that note is known to be unread;
+otherwise it reports only how long a note has waited. A stopped controller leaves its next tick unread, and that tick
 raises the alert.
 The host credential writes delivery evidence under `HGL_SCREEN/intake.>`.
 `screen log` shows delivery and shadow decisions for the same sequence.

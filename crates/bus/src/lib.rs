@@ -206,6 +206,18 @@ pub struct StreamNote {
 pub struct InboxNote {
     pub seq: u64,
     pub published_at: chrono::DateTime<chrono::Utc>,
+    /// Whether this note is known to be unread, as of `published_at`. Otherwise it only
+    /// bounds the wait: some unread note has waited at least since `published_at`.
+    #[serde(default = "known", skip_serializing_if = "is_known")]
+    pub known: bool,
+}
+
+fn known() -> bool {
+    true
+}
+
+fn is_known(known: &bool) -> bool {
+    *known
 }
 
 /// Latest observation recorded by the coordinator's controller inbox watchdog.
