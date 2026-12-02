@@ -57,9 +57,11 @@ pub const HUB_API_PREFIX: &str = "JS.HUB.API";
 /// sees another client's replies on `_INBOX.>`. The page uses the same (`web/src/hub.ts`).
 pub const VIEWER_INBOX: &str = "_INBOX_VIEWER";
 
+pub const DISPATCH_IDLE_STATE_KEY: &str = "dispatch.idle";
+
 /// The `HGL_STATE` keys the console's page reads (`web/src/tables.ts`, `STATE_KEYS`);
 /// the `viewer` user may read no other.
-pub const VIEWER_STATE_KEYS: [&str; 7] = [
+pub const VIEWER_STATE_KEYS: [&str; 8] = [
     "prs",
     "backlog",
     "landed.log",
@@ -67,6 +69,7 @@ pub const VIEWER_STATE_KEYS: [&str; 7] = [
     "mode",
     "hold",
     "power",
+    DISPATCH_IDLE_STATE_KEY,
 ];
 
 /// The Slack adapter's delivery state and thread mappings.
