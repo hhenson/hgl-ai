@@ -716,7 +716,24 @@ mod tests {
             let var = format!("{account}_PUBLISH = {{ allow = ");
             let line = conf.lines().find(|l| l.starts_with(&var)).unwrap();
             let locals: Vec<String> = list.iter().map(|x| x.1.clone()).collect();
-            assert_eq!(line, format!("{var}{} }}", conf_list(&locals)));
+            // ... less the narrowed keys its rows do not let it write (hgl-ai#736).
+            let deny = publish_deny(role);
+            let want = if deny.is_empty() {
+                format!("{var}{} }}", conf_list(&locals))
+            } else {
+                format!(
+                    "{var}{}, deny = {} }}",
+                    conf_list(&locals),
+                    conf_list(&deny)
+                )
+            };
+            assert_eq!(line, want);
+            // Only the coordinator's account may publish the author ledgers.
+            assert_eq!(
+                deny.iter().any(|d| d.ends_with("authors.>")),
+                role != Role::Coord,
+                "{account}"
+            );
         }
         // The admin alone in `HUB`, every other user in its role's account, on its own
         // inbox (hgl-ai#111).
