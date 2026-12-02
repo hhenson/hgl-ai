@@ -220,7 +220,9 @@ async fn publish(
             && prs["nodes"].as_array().is_some_and(|nodes| {
                 let rows = infos.iter().filter(|i| &i.row.repo == repo);
                 rows.clone().count() == nodes.len()
-                    && rows.filter(|i| !i.row.draft).all(|i| i.ready_at.is_none())
+                    && rows
+                        .filter(|i| !i.row.draft)
+                        .all(|i| i.ready_at.is_none() && i.train_merge.is_none())
             })
         {
             rendered.push_str(&format!("# train-idle\t{repo}\n"));

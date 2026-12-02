@@ -213,10 +213,12 @@ the most recent 10,000 records; `hgl-ai route show ID` searches retained records
 Both support `--json`. Source bodies, titles and branches are not copied into
 events. The existing controller digest remains unchanged.
 
-For repositories with an automatic `[github.review_pools.<repo>]` on the sender and
-the coordinator, `note send --to controller` routes `ready` and structured review
-receipts through the coordinator. The coordinator validates against the current PR
-round and forwards exceptions with the original sender, kind and head. It sends the
+The coordinator routes Readys addressed to its seat or the controller for repositories
+with an automatic `[github.review_pools.<repo>]` on the coordinator. When a sender
+lacks the local pool, its Ready reaches the controller directly. The coordinator
+reports that delivery once, naming the sender's host when known, and routes the Ready.
+Senders with the pool redirect Readys and structured review receipts to the
+coordinator. The coordinator validates against the current PR round and forwards exceptions with the original sender, kind and head. It sends the
 controller a digest of routine routes and clean landing candidates after each round.
 A Ready can return to the prior reviewer after a clean receipt and a matching
 Ready comment from a configured GitHub author when its first-parent chain reaches
@@ -626,7 +628,9 @@ task ledger before routing filters or cursor advancement, without a head or PR l
 round fills every live tree's task ledger, binds PRs only from PR-addressed stamps or trees
 on their branches, and adds trusted Ready-comment families without binding tasks. Manual
 routing (the coordinator is the controller's seat or a reserved address) records the same
-and routes nothing. A comment declares a family only in a whole field: `family gpt`, `GPT
+and routes nothing. From the inbox, an implementor can retry Ready for an open PR
+without a task tree. This uses the existing authorship ledger and Ready comment.
+A comment declares a family only in a whole field: `family gpt`, `GPT
 family`, or a family beside its `<family>-` model; a model alone declares none, and an
 invalid declared value records nothing from the comment. The gate
 requires the PR ledger's own task line, then reads PR and task ledger families plus live
