@@ -196,23 +196,9 @@ mod tests {
         assert!(!actual[0].line().contains("secret-in-diagnostic"));
         assert!(!actual[0].line().contains('\x1b'));
 
-        let empty = checks(
-            &f,
-            &FakeHub::up(),
-            &cfg,
-            Path::new("/usr/bin/gh"),
-            None,
-        )
-        .await;
+        let empty = checks(&f, &FakeHub::up(), &cfg, Path::new("/usr/bin/gh"), None).await;
         assert_eq!(empty, [Check::ok("recipes on main", "no active recipes")]);
-        let down = checks(
-            &f,
-            &FakeHub::down(),
-            &cfg,
-            Path::new("/usr/bin/gh"),
-            None,
-        )
-        .await;
+        let down = checks(&f, &FakeHub::down(), &cfg, Path::new("/usr/bin/gh"), None).await;
         assert_eq!(down[0].name, "recipes on main");
         assert_eq!(down[0].level, Level::Warn);
     }
