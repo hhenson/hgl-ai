@@ -14,6 +14,7 @@ import { ConversationList } from "./OwnerPages";
 import { OwnerTimeZone, Stamp } from "./OwnerTime";
 import { relative } from "./parse";
 import { TABS, type TabNote } from "./tables";
+import { PageHeader } from "./ui";
 
 const LABEL: Record<Connection, string> = {
   connecting: "Connecting to the hub…",
@@ -84,12 +85,13 @@ export default function Telemetry({ store, session, sessionValid }: { store: Sto
 
   return (
     <>
+      <PageHeader title="Telemetry" subtitle="Live fleet data from the hub." />
       <p className="meta flex items-center gap-2" role="status" aria-live="polite">
         <span className={`inline-block size-2.5 rounded-full ${live ? "bg-ok" : meta.connection === "failed" || meta.connection === "disconnected" || viewer.error ? "bg-warn" : "bg-pending"}`} aria-hidden="true" />
         {status}
       </p>
       <Tabs.Root value={tab} onValueChange={select} activationMode="manual">
-        <Tabs.List aria-label="Telemetry" className="tabs sticky top-0 z-10 mt-2 flex gap-1 overflow-x-auto border-b border-line bg-bg">
+        <Tabs.List aria-label="Telemetry" className="tabs mt-2 flex gap-1 overflow-x-auto border-b border-line bg-bg">
           {TABS.map((t) => (
             <Tabs.Trigger key={t.id} value={t.id} id={`tab-${t.id}`} className="tab">
               {t.label}

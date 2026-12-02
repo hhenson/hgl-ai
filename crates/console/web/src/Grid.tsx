@@ -9,6 +9,7 @@ import type { Row } from "./diff";
 import { age, relative, stampMs, utcStamp, when } from "./parse";
 import type { Store } from "./store";
 import type { Column, TableDef } from "./tables";
+import { useTheme } from "./theme";
 
 import {
   CellStyleModule,
@@ -122,6 +123,7 @@ export function columnDefs(def: TableDef, rows: Row[], timezone: string): ColDef
 const TICK_MS = 30_000;
 
 export function Grid({ def, store, timezone }: { def: TableDef; store: Store; timezone: string }) {
+  const { theme } = useTheme();
   const api = useRef<GridApi<Row> | null>(null);
   const sized = useRef(false);
   const [picked, setPicked] = useState<string | null>(null);
@@ -165,7 +167,7 @@ export function Grid({ def, store, timezone }: { def: TableDef; store: Store; ti
       {def.explain ? <Key def={def} /> : null}
       <AgGridReact<Row>
         theme="legacy"
-        className="ag-theme-quartz-auto-dark tgrid"
+        className={`${theme === "dark" ? "ag-theme-quartz-dark" : "ag-theme-quartz"} tgrid`}
         columnDefs={cols}
         defaultColDef={{ sortable: true, resizable: true, flex: 1 }}
         getRowId={(p) => p.data.id}
