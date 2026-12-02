@@ -43,31 +43,47 @@ pub(crate) struct Pin {
 /// `rust-toolchain.toml`, as rustup reads them.
 pub(crate) fn read_pin(src: &Path) -> Result<Option<Pin>, String> {
     for name in ["rust-toolchain", "rust-toolchain.toml"] {
-        let path = src.join(name);
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
+        // One open, no link followed and no wait for a writer: the descriptor is what is
+        // checked and read, so a checkout that changes meanwhile cannot block the
+        // builder or make it read past the limit.
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(src.join(name))
+        };
+        let file = match file {
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(format!("{name} is not a regular file"));
+            }
             Err(e) => return Err(format!("{name}: {e}")),
         };
-        if !meta.is_file() {
+        if !file
+            .metadata()
+            .map_err(|e| format!("{name}: {e}"))?
+            .is_file()
+        {
             return Err(format!("{name} is not a regular file"));
         }
-        if meta.len() > PIN_BYTES {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(&file, PIN_BYTES + 1), &mut bytes)
+            .map_err(|e| format!("{name}: {e}"))?;
+        if bytes.len() as u64 > PIN_BYTES {
             return Err(format!("{name} is larger than {PIN_BYTES} bytes"));
         }
-        let text = std::fs::read(&path)
-            .map_err(|e| format!("{name}: {e}"))
-            .and_then(|b| String::from_utf8(b).map_err(|_| format!("{name} is not UTF-8")))?;
+        let text = String::from_utf8(bytes).map_err(|_| format!("{name} is not UTF-8"))?;
         return parse_pin(name, &text);
     }
     Ok(None)
 }
 
 fn parse_pin(name: &str, text: &str) -> Result<Option<Pin>, String> {
-    let (channel, components, targets) = if name == "rust-toolchain"
-        && !text.trim_start().starts_with('[')
-    {
-        // The legacy form: the channel alone.
+    // rustup's rule: a `rust-toolchain` of one line is the channel alone; anything else
+    // (comments, several lines) is TOML.
+    let (channel, components, targets) = if name == "rust-toolchain" && text.lines().count() == 1 {
         (text.trim().to_owned(), Vec::new(), Vec::new())
     } else {
         let doc: toml::Table = toml::from_str(text).map_err(|_| format!("{name} is not TOML"))?;
@@ -119,10 +135,22 @@ fn names(file: &str, table: &toml::Table, key: &str) -> Result<Vec<String>, Stri
         .ok_or_else(|| format!("{file}: {key} is not a list of at most {MAX_NAMES}"))?;
     list.iter()
         .map(|v| match v.as_str() {
+            Some(s) if name_ok(s) && key == "components" => Ok(canonical(s).to_owned()),
             Some(s) if name_ok(s) => Ok(s.to_owned()),
             _ => Err(format!("{file}: {key} has a name of an unsupported form")),
         })
         .collect()
+}
+
+/// rustup's name for a component: it accepts `rustfmt-preview`, `clippy-preview` and
+/// `miri-preview`, and lists them as `rustfmt`, `clippy` and `miri`.
+fn canonical(component: &str) -> &str {
+    match component {
+        "rustfmt-preview" => "rustfmt",
+        "clippy-preview" => "clippy",
+        "miri-preview" => "miri",
+        other => other,
+    }
 }
 
 /// `stable`, `beta`, `nightly`, `beta-` or `nightly-` and a date, or a release.
@@ -175,10 +203,34 @@ pub(crate) enum Provisioned {
     Installed,
 }
 
+/// The labels of rustup's invocations, so the names of their logs (`rustup-LABEL.log`).
+const LABELS: [&str; 4] = ["list", "components", "targets", "install"];
+
+/// Whether `name` is the name of one of an install's logs in a build's log directory
+/// (`build log` reads them: the error of a failed install names one).
+pub(crate) fn is_log(name: &str) -> bool {
+    name.strip_prefix("rustup-")
+        .and_then(|s| s.strip_suffix(".log"))
+        .is_some_and(|label| LABELS.contains(&label))
+}
+
+/// Why the pin could not be provisioned, and the invocation whose log says more.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Failure {
+    pub msg: String,
+    pub label: Option<&'static str>,
+}
+
+impl From<String> for Failure {
+    fn from(msg: String) -> Failure {
+        Failure { msg, label: None }
+    }
+}
+
 /// Install the pin unless it is installed. `rustup` runs one invocation: a label for
 /// its log, and its arguments.
-pub(crate) fn provision(pin: &Pin, rustup: &mut Rustup) -> Result<Provisioned, String> {
-    if present(pin, rustup)? {
+pub(crate) fn provision(pin: &Pin, rustup: &mut Rustup) -> Result<Provisioned, Failure> {
+    if present(pin, rustup)?.is_none() {
         return Ok(Provisioned::Warm);
     }
     let mut args: Vec<String> = ["toolchain", "install", &pin.channel]
@@ -192,24 +244,31 @@ pub(crate) fn provision(pin: &Pin, rustup: &mut Rustup) -> Result<Provisioned, S
         }
     }
     if !rustup("install", &args)?.ok {
-        return Err(format!(
-            "rustup could not install the pinned toolchain {}",
-            pin.channel
-        ));
+        return Err(Failure {
+            msg: format!(
+                "rustup could not install the pinned toolchain {}",
+                pin.channel
+            ),
+            label: Some("install"),
+        });
     }
-    if !present(pin, rustup)? {
-        return Err(format!(
-            "the pinned toolchain {} is incomplete after its install",
-            pin.channel
-        ));
+    if let Some(label) = present(pin, rustup)? {
+        return Err(Failure {
+            msg: format!(
+                "the pinned toolchain {} is incomplete after its install",
+                pin.channel
+            ),
+            label: Some(label),
+        });
     }
     Ok(Provisioned::Installed)
 }
 
-/// Whether the toolchain and every component and target the pin needs are installed.
+/// The first check the installed toolchain fails, as its invocation's label, or `None`
+/// when the toolchain and every component and target the pin needs are installed.
 /// The listing of an uninstalled toolchain's components is never asked: rustup would
 /// sync it.
-fn present(pin: &Pin, rustup: &mut Rustup) -> Result<bool, String> {
+fn present(pin: &Pin, rustup: &mut Rustup) -> Result<Option<&'static str>, String> {
     let args = |words: &[&str]| -> Vec<String> {
         words
             .iter()
@@ -219,7 +278,7 @@ fn present(pin: &Pin, rustup: &mut Rustup) -> Result<bool, String> {
     };
     let list = rustup("list", &["toolchain".to_owned(), "list".to_owned()])?;
     if !list.ok || !toolchain_listed(&list.text, &pin.channel) {
-        return Ok(false);
+        return Ok(Some("list"));
     }
     let components = rustup("components", &args(&["component", "list", "--installed"]))?;
     if !components.ok
@@ -228,17 +287,18 @@ fn present(pin: &Pin, rustup: &mut Rustup) -> Result<bool, String> {
             .iter()
             .all(|c| component_listed(&components.text, c))
     {
-        return Ok(false);
+        return Ok(Some("components"));
     }
     if pin.targets.is_empty() {
-        return Ok(true);
+        return Ok(None);
     }
     let targets = rustup("targets", &args(&["target", "list", "--installed"]))?;
-    Ok(targets.ok
+    let all = targets.ok
         && pin
             .targets
             .iter()
-            .all(|t| targets.text.lines().any(|l| l.trim() == t)))
+            .all(|t| targets.text.lines().any(|l| l.trim() == t));
+    Ok((!all).then_some("targets"))
 }
 
 /// Whether `rustup toolchain list` names `channel`, alone or with a host triple (which
@@ -255,12 +315,21 @@ fn toolchain_listed(list: &str, channel: &str) -> bool {
         })
 }
 
-/// Whether the installed components include `name`, as `name-<host triple>` or alone.
+/// Whether the installed components (`rustup component list --installed`) include
+/// `name`, canonical, as listed alone (`rust-src`) or with the host triple, which is
+/// the suffix of the listed `rustc`. Whole names only: `rust` is neither `rust-src`
+/// nor `rust-std-<host>`.
 fn component_listed(installed: &str, name: &str) -> bool {
+    let host = installed
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("rustc-"));
     installed.lines().map(str::trim).any(|l| {
         l == name
-            || l.strip_prefix(name)
-                .is_some_and(|r| r.starts_with('-') && r.matches('-').count() >= 3)
+            || host.is_some_and(|h| {
+                l.strip_prefix(name)
+                    .and_then(|r| r.strip_prefix('-'))
+                    .is_some_and(|r| r == h)
+            })
     })
 }
 
@@ -336,7 +405,10 @@ pub(crate) fn ensure(e: &Ensure<'_>, cancel: &Cancel) -> Result<(), String> {
         }
         Ok(Ran { ok, text })
     };
-    let how = provision(&pin, &mut run).map_err(|e| format!("{e} (log: rustup-*.log)"))?;
+    let how = provision(&pin, &mut run).map_err(|f| match f.label {
+        Some(label) => format!("{} (log: rustup-{label}.log)", f.msg),
+        None => f.msg,
+    })?;
     tracing::info!(channel = %pin.channel, ?how, "the pinned Rust toolchain");
     Ok(())
 }
@@ -435,6 +507,56 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(toml.channel, "beta");
+        // rustup's rule: more than one line is TOML, so a leading comment is one.
+        let commented = legacy("# pinned\n[toolchain]\nchannel = \"1.100.0\"\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(commented.channel, "1.100.0");
+        assert!(legacy("# pinned\n1.100.0\n").is_err());
+        // The `.toml` file is always TOML, one line or not.
+        assert!(parse_pin("rust-toolchain.toml", "1.100.0\n").is_err());
+    }
+
+    #[test]
+    fn a_component_is_its_whole_canonical_name() {
+        let p = pin("[toolchain]\nchannel = \"stable\"\ncomponents = [\"rustfmt-preview\", \"clippy-preview\", \"miri-preview\"]\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.components, ["clippy", "miri", "rustfmt"]);
+        let installed = "cargo-aarch64-apple-darwin\nrustc-aarch64-apple-darwin\nrust-std-aarch64-apple-darwin\nrustfmt-aarch64-apple-darwin\nrust-src\n";
+        assert!(component_listed(installed, "rustfmt"));
+        assert!(component_listed(installed, "rust-src"));
+        assert!(component_listed(installed, "rust-std"));
+        assert!(!component_listed(installed, "rust"), "rust-std is not rust");
+        assert!(!component_listed(installed, "rust-s"));
+        assert!(!component_listed(installed, "clippy"));
+        // The suffix must be the host's: another triple's component is another one.
+        assert!(!component_listed(
+            "rustc-aarch64-apple-darwin\nrustfmt-x86_64-unknown-linux-gnu\n",
+            "rustfmt"
+        ));
+        // With no `rustc` listed the host is unknown, and only bare names match.
+        assert!(!component_listed(
+            "rustfmt-aarch64-apple-darwin\n",
+            "rustfmt"
+        ));
+    }
+
+    #[test]
+    fn the_install_logs_are_four_fixed_names() {
+        for name in ["list", "components", "targets", "install"] {
+            assert!(is_log(&format!("rustup-{name}.log")), "{name}");
+        }
+        for name in [
+            "rustup-other.log",
+            "rustup-install.log.bak",
+            "rustup-.log",
+            "rustup-*.log",
+            "../rustup-install.log",
+            "fetch-cargo.log",
+        ] {
+            assert!(!is_log(name), "{name}");
+        }
     }
 
     #[test]
@@ -468,6 +590,24 @@ mod tests {
         )
         .unwrap();
         assert!(read_pin(big.path()).is_err());
+        // Exactly the limit is read.
+        let edge = tempfile::tempdir().unwrap();
+        let mut text = b"# ".to_vec();
+        text.resize(PIN_BYTES as usize - 1, b'x');
+        text.push(b'\n');
+        std::fs::write(edge.path().join("rust-toolchain.toml"), &text).unwrap();
+        assert_eq!(read_pin(edge.path()), Ok(None));
+        // A pipe is not a regular file, and opening it does not wait for a writer.
+        let fifo = tempfile::tempdir().unwrap();
+        let name =
+            std::ffi::CString::new(fifo.path().join("rust-toolchain").to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(
+            read_pin(fifo.path())
+                .unwrap_err()
+                .contains("not a regular file")
+        );
     }
 
     #[test]
@@ -482,8 +622,7 @@ mod tests {
         );
         assert!(!toolchain_listed(list, "1.98"));
         assert!(!toolchain_listed(list, "1.100.0"));
-        let comps =
-            "cargo-aarch64-apple-darwin\nclippy-aarch64-apple-darwin\nrust-src\nrustfmt-preview\n";
+        let comps = "cargo-aarch64-apple-darwin\nrustc-aarch64-apple-darwin\nclippy-aarch64-apple-darwin\nrust-src\nrustfmt-preview\n";
         assert!(component_listed(comps, "clippy"));
         assert!(component_listed(comps, "rust-src"));
         assert!(
@@ -506,7 +645,7 @@ mod tests {
         fn warm() -> Fake {
             Fake {
                 toolchains: "1.100.0-aarch64-apple-darwin\n".into(),
-                components: "clippy-aarch64-apple-darwin\nrustfmt-aarch64-apple-darwin\n".into(),
+                components: "rustc-aarch64-apple-darwin\nclippy-aarch64-apple-darwin\nrustfmt-aarch64-apple-darwin\n".into(),
                 targets: String::new(),
                 installs: true,
                 calls: Vec::new(),
@@ -528,7 +667,7 @@ mod tests {
                 "install" if self.installs => {
                     self.toolchains = "1.100.0-aarch64-apple-darwin\n".into();
                     self.components =
-                        "clippy-aarch64-apple-darwin\nrustfmt-aarch64-apple-darwin\n".into();
+                        "rustc-aarch64-apple-darwin\nclippy-aarch64-apple-darwin\nrustfmt-aarch64-apple-darwin\n".into();
                     self.targets = args
                         .windows(2)
                         .filter(|w| w[0] == "-t")
@@ -594,7 +733,7 @@ mod tests {
     #[test]
     fn an_installed_toolchain_missing_a_component_or_target_is_completed() {
         let mut fake = Fake::warm();
-        fake.components = "clippy-aarch64-apple-darwin\n".into();
+        fake.components = "rustc-aarch64-apple-darwin\nclippy-aarch64-apple-darwin\n".into();
         assert_eq!(
             provision(&the_pin(), &mut |l, a| fake.run(l, a)),
             Ok(Provisioned::Installed)
@@ -623,8 +762,9 @@ mod tests {
         fake.installs = false;
         let err = provision(&the_pin(), &mut |l, a| fake.run(l, a)).unwrap_err();
         assert!(
-            err.contains("could not install the pinned toolchain 1.100.0"),
-            "{err}"
+            err.msg
+                .contains("could not install the pinned toolchain 1.100.0"),
+            "{err:?}"
         );
         // An install that reports success but leaves the pin absent.
         let mut empty = |label: &str, _: &[String]| -> Result<Ran, String> {
@@ -634,7 +774,8 @@ mod tests {
             })
         };
         let err = provision(&the_pin(), &mut empty).unwrap_err();
-        assert!(err.contains("incomplete"), "{err}");
+        assert!(err.msg.contains("incomplete"), "{err:?}");
+        assert_eq!(err.label, Some("list"));
     }
 }
 
@@ -651,8 +792,8 @@ mod live {
 echo "$PWD|$HOME|$RUSTUP_AUTO_INSTALL|$*" >> "$RUSTUP_HOME/calls"
 case "$1 $2" in
 "toolchain list") cat "$RUSTUP_HOME/list" 2>/dev/null; exit 0;;
-"toolchain install") echo "$3-aarch64-apple-darwin" > "$RUSTUP_HOME/list"
-  printf 'clippy-aarch64-apple-darwin\nrustfmt-aarch64-apple-darwin\n' > "$RUSTUP_HOME/comps"; exit 0;;
+"toolchain install") [ -e "$RUSTUP_HOME/fail" ] && { echo "install refused" >&2; exit 1; }; echo "$3-aarch64-apple-darwin" > "$RUSTUP_HOME/list"
+  printf 'rustc-aarch64-apple-darwin\nclippy-aarch64-apple-darwin\nrustfmt-aarch64-apple-darwin\n' > "$RUSTUP_HOME/comps"; exit 0;;
 "component list") cat "$RUSTUP_HOME/comps"; exit 0;;
 esac
 exit 1
@@ -746,6 +887,20 @@ exit 1
                 .count(),
             1
         );
+    }
+
+    /// A refused install stops the build and names the log of that invocation, which
+    /// holds rustup's own words and which `build log` reads.
+    #[test]
+    fn a_refused_install_names_its_own_log() {
+        let b = Builder::new();
+        b.pin("[toolchain]\nchannel = \"1.100.0\"\n");
+        fs::write(b.dir.path().join("rustup/fail"), "").unwrap();
+        let err = b.ensure().unwrap_err();
+        assert!(err.ends_with("(log: rustup-install.log)"), "{err}");
+        assert!(is_log("rustup-install.log"));
+        let log = fs::read_to_string(b.dir.path().join("logs/rustup-install.log")).unwrap();
+        assert!(log.contains("install refused"), "{log}");
     }
 
     /// A pin the builder will not name to rustup stops the build, named, and rustup is

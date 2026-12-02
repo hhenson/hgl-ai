@@ -88,7 +88,7 @@ needs = ["tool:cargo"]
 [[step]]
 name = "fetch-integration"
 # Real cargo fetch and npm ci: the dependency fetch runs no project code (hgl-ai#555).
-run = "cargo test -p hgl-ai-build --locked --features integration-tests --lib exec::fetch:: exec::toolchain::"
+run = "cargo test -p hgl-ai-build --locked --features integration-tests --lib -- exec::fetch:: exec::toolchain::"
 platforms = ["linux", "macos"]
 paths = ["crates/build/src/exec/**", "crates/seatbelt/**", "crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 memcap_gb = 32
