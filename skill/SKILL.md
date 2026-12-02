@@ -202,7 +202,8 @@ The same JSON fields apply in every runtime.
 | Agy | `gemini` | `gemini-4-neon` |
 | Kimi | `kimi` | `kimi-code/k3.1-pro` |
 
-Send one receipt to your configured controller seat, substituting the real PR details.
+Send one receipt to your configured controller seat. Use the pull request number
+from the review turn header for both JSON `pr` and `--issue`.
 
 ```sh
 hgl-ai note send --to controller --kind receipt --repo hgl-ai --issue 365 \

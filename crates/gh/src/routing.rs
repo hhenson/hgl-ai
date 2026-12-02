@@ -26,10 +26,32 @@ const MAX_OUTSTANDING_PRS: usize = 2;
 const MAX_MERGE_ONLY_COMMITS: usize = 64;
 
 /// Validate outgoing review receipts and route review traffic for automatic repos.
-pub fn redirect(g: &Github, note: &mut Note) -> Result<()> {
+pub fn redirect(g: &Github, note: &mut Note, review_task: Option<&TaskKey>) -> Result<()> {
     let to_controller = note.recipient.as_str() == g.controller;
     let receipt = if note.kind == Kind::Receipt {
-        state::validate_receipt(&g.owner, note)?
+        let receipt = state::validate_receipt(&g.owner, note)?;
+        if let Some(task) = review_task {
+            let (repo, pr) = if let Some(r) = &receipt {
+                (Some(r.repo.as_str()), r.pr)
+            } else {
+                // Batch receipts name the draft PR in the envelope.
+                (note.repo.as_deref(), note.issue)
+            };
+            if !repo.is_some_and(|r| {
+                state::receipt_repo(&g.owner, r).is_ok_and(|r| r.eq_ignore_ascii_case(&task.repo))
+            }) {
+                return Err(invalid(
+                    "receipt repository must match the current review task",
+                ));
+            }
+            if pr != task.issue {
+                return Err(invalid(format!(
+                    "receipt names #{pr}, but the current review task is for PR #{}. Use the assigned pull request number.",
+                    task.issue
+                )));
+            }
+        }
+        receipt
     } else {
         None
     };
@@ -2334,6 +2356,47 @@ mod tests {
     use hgl_ai_proto::ReviewReceipt;
 
     #[test]
+    fn assigned_review_rejects_an_issue_number_even_when_the_envelope_agrees() {
+        let g = Github::default();
+        let task = TaskKey {
+            repo: "alpha".into(),
+            issue: 650,
+        };
+        let mut receipt = state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
+        let mut note = Note::new(
+            receipt.reviewer.clone(),
+            Seat::new(&g.controller).unwrap(),
+            Kind::Receipt,
+            "",
+        );
+        note.repo = Some(task.repo.clone());
+        note.head = Some(receipt.head.clone());
+        receipt.pr = 647;
+        note.body = serde_json::to_string(&receipt).unwrap();
+        for issue in [647, 0] {
+            note.issue = issue;
+            let error = redirect(&g, &mut note, Some(&task)).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("receipt names #647, but the current review task is for PR #650")
+            );
+        }
+        note.issue = 650;
+        let error = redirect(&g, &mut note, Some(&task)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("receipt JSON pr #647 does not match --issue #650")
+        );
+        receipt.pr = 650;
+        note.body = serde_json::to_string(&receipt).unwrap();
+        note.issue = 0;
+        redirect(&g, &mut note, Some(&task)).unwrap();
+        assert_eq!(note.issue, 650);
+    }
+
+    #[test]
     fn redirect_leaves_manual_work_with_the_controller() {
         let controller = Seat::new("controller").unwrap();
         let mut g = Github::default();
@@ -2355,7 +2418,7 @@ mod tests {
             n
         };
         let mut ready = make(Kind::Ready, "hgl-compiler", "Ready");
-        redirect(&g, &mut ready).unwrap();
+        redirect(&g, &mut ready, None).unwrap();
         assert_eq!(ready.recipient.as_str(), g.coord_seat);
 
         for mut n in [
@@ -2366,7 +2429,7 @@ mod tests {
             make(Kind::Question, "hgl-compiler", "Question"),
         ] {
             let original = n.clone();
-            redirect(&g, &mut n).unwrap();
+            redirect(&g, &mut n, None).unwrap();
             assert_eq!(n, original);
         }
     }
@@ -2411,7 +2474,7 @@ mod tests {
             note.head = Some(head.clone());
             note.repo = repo;
             note.issue = issue;
-            redirect(&g, &mut note).unwrap();
+            redirect(&g, &mut note, None).unwrap();
             assert_eq!(note.recipient.as_str(), g.coord_seat);
             assert_eq!(
                 state::routed_receipt(&g.owner, &note),
@@ -2426,7 +2489,7 @@ mod tests {
         let available = hgl_ai_bus::MAX_NOTE_BYTES - serde_json::to_vec(&ready).unwrap().len();
         ready.body.push_str(&"x".repeat(available));
         check_note(&ready).unwrap();
-        assert!(redirect(&g, &mut ready).is_err());
+        assert!(redirect(&g, &mut ready, None).is_err());
         assert_eq!(ready.recipient.as_str(), "controller");
     }
 
@@ -2463,7 +2526,7 @@ mod tests {
             ("alpha", Some(qualified.as_str())),
         ] {
             let mut note = make(body, "Claude", envelope);
-            redirect(&g, &mut note).unwrap();
+            redirect(&g, &mut note, None).unwrap();
             assert_eq!(note.recipient.as_str(), g.coord_seat);
             assert_eq!(note.repo.as_deref(), Some("alpha"));
             assert_eq!(
@@ -2488,7 +2551,7 @@ mod tests {
         ] {
             let mut note = make(repo, family, envelope);
             let original = note.clone();
-            let error = redirect(&g, &mut note).unwrap_err().to_string();
+            let error = redirect(&g, &mut note, None).unwrap_err().to_string();
             assert!(error.contains(expected));
             assert!(!error.contains("secret"));
             assert_eq!(note, original);

@@ -332,6 +332,12 @@ fn bind_receipt(
     task_optional: bool,
     mut receipt: ReviewReceipt,
 ) -> Result<ReviewReceipt> {
+    if note.issue != 0 && note.issue != receipt.pr {
+        return Err(invalid(format!(
+            "receipt JSON pr #{} does not match --issue #{}. Use the pull request number for both.",
+            receipt.pr, note.issue
+        )));
+    }
     receipt.repo = receipt_repo(owner, &receipt.repo)?.to_owned();
     let repo = note
         .repo

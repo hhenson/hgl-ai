@@ -541,8 +541,9 @@ standing Ready while it is retained.
   `verdict` is `clean` or `findings`. `family` is the model's vendor family
   (for example `claude`, `gpt`, `gemini`, `kimi`), which the controller checks
   against the author's. `hgl-ai note send --kind receipt` requires this JSON or
-  the batch form below. The coordinator alerts the sender and controller when
-  it encounters an invalid review receipt in either inbox.
+  the batch form below. In a review checkout, the CLI checks the PR number
+  against the assigned review task. The coordinator alerts the sender and
+  controller when it encounters an invalid review receipt in either inbox.
   The merge gate reads receipts from the controller's and coordinator's notes in `HGL_NOTES`
   (14 days): `receipt` notes whose body holds this JSON (alone, or inside text or
   a fenced block) for the pull request, whose `reviewer` is the seat that sent

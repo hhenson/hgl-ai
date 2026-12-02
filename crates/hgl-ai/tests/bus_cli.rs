@@ -317,11 +317,16 @@ fn note_send_requires_proto19_review_receipts() {
     let body = include_str!("../../gh/tests/fixtures/receipt.json");
     let mut review: serde_json::Value = serde_json::from_str(body).unwrap();
     let head = review["head"].as_str().unwrap().to_owned();
+    let task_dir = hub.dir.0.join("review-task");
     let send = |to: &str, issue: &str, head: &str, body: &str| {
-        hub.run(&[
+        hub.cmd(&[
             "note", "send", "--from", "r1", "--to", to, "--kind", "receipt", "--repo", "alpha",
             "--issue", issue, "--head", head, "--body", body,
         ])
+        .env("HGL_AI_TASK_DIR", &task_dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
     };
     for bad in [
         "[kimi] Receipt: alpha#7 clean".to_owned(),
@@ -364,6 +369,29 @@ fn note_send_requires_proto19_review_receipts() {
     let result = send("controller", "7", &tip, &batch.to_string());
     assert_eq!(result.status.code(), Some(1));
     assert!(err(&result).contains("batch review receipt has invalid or mismatched"));
+
+    std::fs::create_dir(&task_dir).unwrap();
+    std::fs::write(
+        task_dir.join("task.json"),
+        serde_json::json!({
+            "seat": "r1", "repo": "alpha", "issue": 650, "review": true, "head": head,
+            "base": "origin/main", "start": head, "created_at": "x"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut review: serde_json::Value = serde_json::from_str(body).unwrap();
+    review["pr"] = 647.into();
+    let result = send("controller", "647", &head, &review.to_string());
+    assert_eq!(result.status.code(), Some(1));
+    assert!(
+        err(&result).contains("receipt names #647, but the current review task is for PR #650")
+    );
+    review["pr"] = 650.into();
+    assert_eq!(
+        ok(&send("controller", "650", &head, &review.to_string())),
+        "seq 4\n"
+    );
 }
 
 #[test]
