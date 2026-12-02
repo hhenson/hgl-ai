@@ -403,6 +403,184 @@ async fn author_ledger_writes_require_the_coord() {
     }
 }
 
+/// hgl-ai#721: only the lander publishes the controller's runbook and its history; every
+/// other role that writes `HGL_STATE` is refused both keys, in both layouts. (The
+/// accounts write sweep cannot see this: a seat's own `HGL_STATE.>` covers the keys.)
+#[tokio::test]
+async fn controller_runbook_writes_require_the_lander() {
+    for accounts in [false, true] {
+        let Some(hub) = Hub::start_layout(accounts, &[], |_, conf| conf) else {
+            return;
+        };
+        let admin = hub.bus("hub-admin").await;
+        admin.provision().await.unwrap();
+        let lander = hub.bus("hub-lander").await;
+        let current = hgl_ai_proto::runbook::KEY;
+        let archive = hgl_ai_proto::runbook::revision_key(1);
+        lander.state_put(current, "lander").await.unwrap();
+        lander.state_create(&archive, "lander").await.unwrap();
+        let mut others = vec!["build-1", "hub-coord", "lab1-builder"];
+        if accounts {
+            others.push("console");
+        }
+        for who in others {
+            let b = hub.bus(who).await;
+            let (_, rev) = b.state_last(current).await.unwrap();
+            let wrote = [
+                b.state_put(current, who).await.is_ok(),
+                b.state_replace(current, who, rev).await.is_ok(),
+                b.state_put(&archive, who).await.is_ok(),
+                b.state_create(&hgl_ai_proto::runbook::revision_key(2), who)
+                    .await
+                    .is_ok(),
+            ];
+            assert_eq!(wrote, [false; 4], "accounts {accounts}: {who}");
+            // It still reads them, as every controller turn's bridge must.
+            assert_eq!(
+                b.state_get(current).await.unwrap().unwrap().value,
+                "lander",
+                "accounts {accounts}: {who}"
+            );
+        }
+        assert_eq!(
+            admin.state_get(&archive).await.unwrap().unwrap().value,
+            "lander"
+        );
+        assert!(
+            admin
+                .state_get(&hgl_ai_proto::runbook::revision_key(2))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+/// hgl-ai#721 (r6): after 20, and after 10,001, landing reports in one interval, the periodic report is
+/// out of `status list`'s default page, but tick step 7's lookup still finds it, so the
+/// next tick does not post a duplicate.
+#[tokio::test]
+async fn a_periodic_report_is_found_after_10001_landing_reports() {
+    let Some(hub) = Hub::start_layout(false, &[], |_, conf| conf) else {
+        return;
+    };
+    hub.bus("hub-admin").await.provision().await.unwrap();
+    let bus = hub.bus("build-1").await;
+    let start = chrono::Utc::now() - chrono::Duration::seconds(30);
+    let interval = hgl_ai_proto::utc_stamp(start);
+    let heading = hgl_ai_proto::runbook::periodic_heading(&interval);
+    let controller = seat("controller");
+    assert!(
+        hgl_ai_owner::periodic_status(&bus, start, &interval)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    hgl_ai_owner::status_post(&bus, &controller, &format!("{heading}\n## Landed\nnothing"))
+        .await
+        .unwrap();
+    // 10,001 landing reports after it, published pipelined as stored reports (status_post
+    // serializes each on the subject, which would take most of a minute).
+    let admin = hub.admin_js().await;
+    let subject = hgl_ai_owner::event::status_subject();
+    for batch in (0..10_001).collect::<Vec<u32>>().chunks(1_000) {
+        let mut acks = Vec::new();
+        for i in batch {
+            let report = hgl_ai_owner::Status {
+                v: 1,
+                sender: controller.clone(),
+                at: hgl_ai_proto::utc_now_stamp(),
+                body: format!("## Landed\nhgl-ai#{i}"),
+                review_checkpoint: None,
+            };
+            acks.push(
+                admin
+                    .publish(subject.clone(), serde_json::to_vec(&report).unwrap().into())
+                    .await
+                    .unwrap(),
+            );
+        }
+        for a in acks {
+            a.await.unwrap();
+        }
+    }
+    let page = hgl_ai_owner::statuses(&bus, start - chrono::Duration::hours(1), 20)
+        .await
+        .unwrap();
+    assert_eq!(page.len(), 20);
+    assert!(
+        !page
+            .iter()
+            .any(|(_, s)| hgl_ai_proto::runbook::is_periodic_for(&s.body, &interval)),
+        "the default page no longer shows it"
+    );
+    let found = hgl_ai_owner::periodic_status(&bus, start, &interval)
+        .await
+        .unwrap()
+        .expect("the periodic report");
+    assert!(found.1.body.starts_with(&heading));
+    // The previous lookup kept only the newest 10,000 reports and missed it here.
+    let newest = hgl_ai_owner::statuses(&bus, start - chrono::Duration::hours(1), 10_000)
+        .await
+        .unwrap();
+    assert!(
+        !newest
+            .iter()
+            .any(|(_, s)| hgl_ai_proto::runbook::is_periodic_for(&s.body, &interval))
+    );
+    // A role that cannot read the reports gets an error, never an absence (r6).
+    assert!(
+        hgl_ai_owner::periodic_status(&hub.bus("screen").await, start, &interval)
+            .await
+            .is_err()
+    );
+    // Another interval's report is not this one's.
+    let later = hgl_ai_proto::utc_stamp(start + chrono::Duration::hours(3));
+    assert!(
+        hgl_ai_owner::periodic_status(&bus, start, &later)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // r6: that interval's exact heading in a report another field of which does not decode
+    // is a failed read, not an absence that would authorize a duplicate.
+    let bad = serde_json::json!({
+        "v": 1, "sender": "controller", "at": hgl_ai_proto::utc_now_stamp(),
+        "body": hgl_ai_proto::runbook::periodic_heading(&later),
+        "review_checkpoint": {"not": "a checkpoint"},
+    });
+    admin
+        .publish(subject.clone(), serde_json::to_vec(&bad).unwrap().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    assert!(
+        hgl_ai_owner::periodic_status(&bus, start, &later)
+            .await
+            .is_err()
+    );
+    // r6: duplicate body fields, the heading first and an ordinary body last, are not a
+    // readable report (a generic JSON read keeps only the last); a failed read again.
+    let other = hgl_ai_proto::utc_stamp(start + chrono::Duration::hours(6));
+    let dup = format!(
+        "{{\"v\":1,\"sender\":\"controller\",\"at\":\"{}\",\"body\":\"{}\",\"body\":\"landed\"}}",
+        hgl_ai_proto::utc_now_stamp(),
+        hgl_ai_proto::runbook::periodic_heading(&other)
+    );
+    admin
+        .publish(subject.clone(), dup.into_bytes().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    assert!(
+        hgl_ai_owner::periodic_status(&bus, start, &other)
+            .await
+            .is_err()
+    );
+}
+
 fn seat(s: &str) -> Seat {
     Seat::new(s).unwrap()
 }
@@ -657,7 +835,15 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
     for bucket in buckets {
         {
             let store = js.get_key_value(&bucket).await.unwrap();
-            for k in ["seed.a", "seed.b", "links.a.b", "d.a.b.c", "authors.seed"] {
+            for k in [
+                "seed.a",
+                "seed.b",
+                "links.a.b",
+                "d.a.b.c",
+                "authors.seed",
+                "controller.runbook",
+                "controller.runbook.r1",
+            ] {
                 store.put(k, "seed".into()).await.unwrap();
             }
         }

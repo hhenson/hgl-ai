@@ -274,6 +274,17 @@ nats_version = "2.15.3"
 auth = "users"                         # a hub user per client; "token": older single token
 units = "system"                       # the server user's: system units; default "user"
 
+[fleet]                                # headless controller policy (docs/owner.md §5)
+status_post_every = "3h"               # default: every tick
+[fleet.open_prs]
+hgl-compiler = 6                       # a repository not listed has no cap
+[[fleet.track]]                        # tick step 8: a phased programme (docs/owner.md §5)
+issue = "hgl-ai#728"
+through = 6
+[[fleet.prefer]]                       # first matching row wins; see examples/hgl-fleet.toml
+class = "simple"
+models = ["gpt-6.1-terra"]
+
 [console]                              # hub host only (docs/owner.md)
 listen = "127.0.0.1:8443"              # loopback or tailnet address, never 0.0.0.0
 url = "https://hub.example.ts.net"     # the stable name passkeys are bound to

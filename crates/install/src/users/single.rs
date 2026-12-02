@@ -206,6 +206,14 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             if role != Role::Coord {
                 deny.push(format!("$KV.{KV_STATE}.authors.>"));
             }
+            // Only the lander publishes the controller's runbook (hgl-ai#721).
+            if role != Role::Lander {
+                let k = hgl_ai_proto::runbook::KEY;
+                deny.extend([
+                    format!("$KV.{KV_STATE}.{k}"),
+                    format!("$KV.{KV_STATE}.{k}.>"),
+                ]);
+            }
             deny.extend(
                 [
                     "$JS.API.STREAM.CREATE.>",

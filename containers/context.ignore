@@ -9,5 +9,6 @@
 !packaging/**
 !skill/
 !skill/SKILL.md
+!skill/controller-runbook.md
 **/node_modules
 **/target
