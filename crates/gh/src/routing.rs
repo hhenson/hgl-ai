@@ -1980,7 +1980,7 @@ async fn execute<G: Gh>(
                             let rule = "receipt-carried-forward";
                             record_note(bus, lease, s, item, *pr, &note, rule).await?;
                             let line = carried_forward_line(n, *pr, to);
-                            return deliver(bus, lease, item.seq, Some(line), note).await;
+                            return deliver(bus, lease, item, Some(line), note).await;
                         }
                         Carried::Unconfirmed => {}
                     }
@@ -2264,9 +2264,12 @@ async fn carried_receipt<G: Gh>(
     if repo != crate::gate::RECEIPT_CARRY_REPO || !s.gate_rules(repo).receipt {
         return Ok(Carried::No);
     }
-    let trees = bus.trees().await?;
-    let issue = state::pr_task(&trees, repo, branch, pr);
-    let authors = state::author_families(&trees, repo, issue);
+    // The gate's own author set; without one the gate cannot check a receipt either.
+    let authors = match crate::authors::authors(bus, repo, pr, branch, None).await {
+        Ok(authors) => authors,
+        Err(Error::Invalid(_)) => return Ok(Carried::Unconfirmed),
+        Err(error) => return Err(error),
+    };
     let mut ahead = None;
     if s.train_allowed(repo) {
         let cars = crate::train::read(bus, repo).await?.train.cars;
@@ -2285,6 +2288,7 @@ async fn carried_receipt<G: Gh>(
         .chain(ahead.as_deref())
         .collect();
     let carries = crate::gate::review_carries_to(
+        gh,
         s,
         bus,
         repo,
@@ -2301,12 +2305,18 @@ async fn carried_receipt<G: Gh>(
         Ok(true) => {}
     }
     let sender = &item.note.sender;
+    let trees = bus.trees().await?;
+    // A stack delta review counts only once its base is on `main`: the controller decides.
     let independent = receipt.verdict == Verdict::Clean
+        && receipt.review_base.is_none()
         && state::reviewer_family_matches(&bus.hosts().await?, &receipt) == Some(true)
         && !authors.is_empty()
         && !authors.contains(&receipt.family)
         && !trees.iter().any(|t| {
-            !t.review && t.task.repo == repo && t.task.issue == issue && &t.seat == sender
+            !t.review
+                && t.task.repo == repo
+                && t.branch.as_deref() == Some(branch)
+                && &t.seat == sender
         });
     Ok(if independent {
         Carried::Candidate

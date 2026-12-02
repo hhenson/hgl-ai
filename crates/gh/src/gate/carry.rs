@@ -305,7 +305,7 @@ mod tests {
             from_remote(
                 repo.0.path().to_str().unwrap(),
                 &repo.git(&["rev-parse", "HEAD"]),
-                &main,
+                &[&main],
                 &BTreeMap::from([(signed.as_str(), Verdict::Clean)]),
                 None,
                 Policy::Signoff,

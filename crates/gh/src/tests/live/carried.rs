@@ -8,8 +8,8 @@ const REPO: &str = "hgl-ai";
 async fn coordinator_keeps_receipts_that_carry_across_a_train_merge() {
     use hgl_ai_config::ReviewPool;
     use hgl_ai_proto::{
-        Family, HostRecord, ReviewReceipt, Role, Runtime, SeatRecord, TaskKey, TreeRecord, Verdict,
-        utc_now_stamp,
+        Family, HostRecord, ReceiptKind, ReviewReceipt, Role, Runtime, SeatRecord, TaskKey,
+        TreeRecord, Verdict, utc_now_stamp,
     };
 
     let Some(h) = hub() else { return };
@@ -48,6 +48,7 @@ async fn coordinator_keeps_receipts_that_carry_across_a_train_merge() {
         "changed",
         "followed",
         "ahead-car",
+        "stacked",
         "between",
         "replayed",
         "unread",
@@ -105,7 +106,12 @@ async fn coordinator_keeps_receipts_that_carry_across_a_train_merge() {
     s.gates.entry(REPO.into()).or_default().train = true;
     b.host_put(&HostRecord {
         host: "test".into(),
+        policy: Default::default(),
+        power: Default::default(),
+        min_free_gb: None,
+        free_measured: false,
         seats: vec![SeatRecord {
+            profile: None,
             seat: r1.clone(),
             role: Role::Reviewer,
             runtime: Runtime::Agy,
@@ -174,8 +180,10 @@ async fn coordinator_keeps_receipts_that_carry_across_a_train_merge() {
                 &serde_json::json!({"object": {"sha": main}}).to_string(),
             )
     };
-    let receipt = |head: &str, verdict| {
+    let receipt_based = |head: &str, verdict, review_base: Option<String>| {
         let body = serde_json::to_string(&ReviewReceipt {
+            kind: ReceiptKind::Review,
+            review_base,
             repo: REPO.into(),
             pr: 7,
             head: head.into(),
@@ -196,6 +204,7 @@ async fn coordinator_keeps_receipts_that_carry_across_a_train_merge() {
         n.head = Some(head.into());
         n
     };
+    let receipt = |head: &str, verdict| receipt_based(head, verdict, None);
     let everyone = [r1.clone(), w1.clone(), s.controller.clone()];
     let after = async |from| {
         b.read_notes(&everyone, from, 20, Duration::ZERO)
@@ -276,14 +285,6 @@ async fn coordinator_keeps_receipts_that_carry_across_a_train_merge() {
     let (_, notes) = route("between", Verdict::Clean).await;
     // `after` also returns nothing sent before `seq`.
     only_digest(&notes, dropped("between"));
-
-    // The reviewer's family worked on the task: not a candidate.
-    b.tree_put(&tree(vec![Family::Gpt, Family::Claude]))
-        .await
-        .unwrap();
-    let (_, notes) = route("authored", Verdict::Clean).await;
-    forwarded(&notes, "authored");
-    b.tree_put(&tree(vec![Family::Gpt])).await.unwrap();
 
     // A failed read leaves the receipt in the outbox; the replay routes it once.
     // The first matching entry answers, so the failure goes ahead of `main`'s answer.
@@ -406,4 +407,25 @@ async fn coordinator_keeps_receipts_that_carry_across_a_train_merge() {
         .unwrap();
     forwarded(&after(seq).await, "pushed");
     assert_eq!(posts(&gh, "comments"), 0);
+
+    // A stack delta review counts only once its base is on `main`: the controller decides.
+    let delta = receipt_based(&olds["stacked"], Verdict::Clean, Some(front.clone()));
+    let seq = b.send(&delta).await.unwrap().seq;
+    crate::routing::round(
+        &github(&heads["stacked"]),
+        &s,
+        &b,
+        &batch(&heads["stacked"]),
+    )
+    .await
+    .unwrap();
+    forwarded(&after(seq).await, "stacked");
+
+    // The reviewer's family worked on the task: not a candidate. The ledger only grows,
+    // so this goes last.
+    b.tree_put(&tree(vec![Family::Gpt, Family::Claude]))
+        .await
+        .unwrap();
+    let (_, notes) = route("authored", Verdict::Clean).await;
+    forwarded(&notes, "authored");
 }
