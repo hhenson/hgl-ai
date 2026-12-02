@@ -87,8 +87,10 @@ async fn a_headless_controller_turn_per_trigger_carries_runbook_and_policy() {
         let c = &calls[i];
         assert_eq!(c.cwd, h.work().join("claude/_inbox").display().to_string());
         assert_eq!(c.env["HGL_AI_ROLE"], "controller");
+        assert_eq!(c.env["HGL_AI_RUNBOOK_REVISION"], "0", "no hub runbook yet");
         for needle in [
             "You are the headless controller (OWN-7)",
+            "Runbook revision 0: the bridge's built-in fallback",
             "never run `hgl-ai note wait`",
             &format!("Triggers in this turn: {trigger}.\n"),
             line,
@@ -109,5 +111,34 @@ async fn a_headless_controller_turn_per_trigger_carries_runbook_and_policy() {
         }
         assert!(!c.stdin.contains("PC-10 Restart:"), "no author checklist");
     }
+
+    // A published runbook: the next turn runs under it and records its revision.
+    let doc = hgl_ai_proto::runbook::Runbook {
+        v: 1,
+        revision: 4,
+        author: "controller".into(),
+        date: "20261202T140000Z".into(),
+        source: "demo@0123abcd docs/controller-runbook.md".into(),
+        reason: "test".into(),
+        text: "HUB RUNBOOK: tick step 8 tracks demo#9.\n".into(),
+    };
+    h.bus.set_state(hgl_ai_proto::runbook::KEY, &doc.to_json());
+    let tick = Note::new(
+        Seat::console(),
+        seat("claude"),
+        Kind::Tick,
+        "[console] Tick",
+    );
+    let id = h.bus.push("claude", tick);
+    eventually("served", || h.bus.events(id) == [Ev::Ack]).await;
+    let c = &h.calls("codex")[4];
+    assert_eq!(c.env["HGL_AI_RUNBOOK_REVISION"], "4");
+    assert!(
+        c.stdin.contains("Runbook revision 4 from hub state"),
+        "{}",
+        c.stdin
+    );
+    assert!(c.stdin.contains("HUB RUNBOOK: tick step 8 tracks demo#9."));
+    assert!(!c.stdin.contains("built-in fallback"));
     stop(tx, j).await;
 }

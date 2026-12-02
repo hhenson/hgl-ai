@@ -34,182 +34,77 @@ pub struct Context<'a> {
     pub mode: Option<&'a str>,
     /// The rendered active rules for this implementor turn, or the fallback on absence.
     pub author_checklist: Option<&'a str>,
-    /// The rendered fleet policy for a headless controller turn ([`fleet_policy`]).
-    pub fleet_policy: Option<&'a str>,
+    /// The runbook and fleet policy of a headless controller turn
+    /// ([`load_controller_runbook`]).
+    pub controller_runbook: Option<&'a str>,
 }
 
-/// What a headless controller turn does, per trigger and per tick (OWN-7). It mirrors the
-/// skill's Controller section; the policy values come from [`fleet_policy`].
-const CONTROLLER_RUNBOOK: &str = "\
-Controller runbook (OWN-7; the skill's Controller section):\n\
-- Every turn: act on the notes below; record a judgement a later turn needs with `hgl-ai decision add`.\n\
-- ready reaching you (no routing decision in `hgl-ai route list`, or one whose action is `escalate`): you still owe the review; pick a reviewer from the pool, of a family other than the author's; send `review` with `--issue <PR>` and the full head.\n\
-- receipt: judge it at its exact head on current main. Findings: `hgl-ai gh sendback` with the full head, addressed to the task issue. Clean: `hgl-ai gh land` once every gate holds. Shadow or calibration receipts never gate.\n\
-- blocked, question: answer from the decision log, a known issue or the skill; a ruling goes to the owner with `hgl-ai ask`.\n\
-- answer or note from the owner: read its thread (`hgl-ai thread show`), post the ruling once on its issue, then act.\n\
-- tick: run the tick checklist.\n\
-Tick checklist:\n\
-1. Every Ready with no routing decision, or an `escalate` one, gets a reviewer (`hgl-ai route list`); route by hand Readys from hosts without routing config.\n\
-2. Every findings receipt not yet sent back goes to its author, addressed to the task issue.\n\
-3. Every clean PR outside its train: take the real reason from `hgl-ai state get prs`, not `train status`, and fix it: a Ready at the train-merge head, a stale `needs-owner` or `hold` label, a flaky hosted check (re-run it and file it), a hand-written Ready comment (not the canonical `[family] Ready: repo#N at <full head>` that `hgl-ai note send --kind ready` posts; the train cannot see it: ask the author to send Ready through the tool).\n\
-4. A train front car whose PR merged but whose record is stuck: check the coordinator released it; if not, `hgl-ai gh train drop REPO PR` and file it.\n\
-5. Free capacity per repository under its open-PR cap: first clear trees of closed issues (`hgl-ai tree list --stale`), which count as load; then assign a named eligible issue: list the eligible seats with `hgl-ai gh pick-worker --json REPO ISSUE`, take the first matching work preference's first eligible seat (else the picker's choice), and recheck that it is free.\n\
-6. Clear stale `needs-owner`, `hold` and freeze labels on items whose owner thread is answered.\n\
-7. Post the periodic status (`hgl-ai status post`) when the policy's status interval has passed since the last (`hgl-ai status list`): Markdown sections, leading with what each landing lets the owner do.\n\
-Note rules:\n\
-- A review request and a sendback carry the full 40-character head; a review request uses `--issue <PR>`.\n\
-- A note an implementor acts on in its tree uses the task issue; addressed to the PR, it runs without a tree and Ready fails.\n\
-- Read an owner question's thread (`hgl-ai thread show`) before asking or acting on it. Never record a ruling from a non-answer.\n\
-- A round-3 review escalation is your call; a focused check on the remaining finding is usually right.\n\
-- Route shadow and calibration reviews as notes without receipts; they never gate.\n\
-- Escalate the owner-only actions below with `hgl-ai ask`; never take them.\n";
+/// The built-in runbook, the fallback when the hub holds no readable `controller.runbook`
+/// (OWN-7). `hgl-ai runbook publish` publishes the same source with the fleet policy.
+pub const BUILTIN_RUNBOOK: &str = include_str!("../../../docs/controller-runbook.md");
 
-/// Upper bound of the rendered fleet policy.
-pub const MAX_POLICY: usize = 8 << 10;
+pub use hgl_ai_config::fleet::{MAX_POLICY, render as fleet_policy};
 
-/// The fleet policy a headless controller reads (OWN-7): `[fleet]`, the pools and gates of
-/// `[github]` and the tick cadence of `[console]`. Owner-only actions and family rules are
-/// whole; the rest is cut to [`MAX_POLICY`], work preferences last.
-pub fn fleet_policy(cfg: &hgl_ai_config::Config) -> String {
-    let text = |t: &str| single_line(t.trim(), hgl_ai_config::fleet::MAX_TEXT);
-    let seats = |v: &[Seat]| {
-        v.iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
+/// The runbook text of a controller turn and the revision it runs under: the hub's
+/// `controller.runbook` (one versioned document, OWN-7), or revision 0, the built-in
+/// runbook with this host's fleet policy, when the hub has none or it is unreadable.
+pub fn controller_runbook(
+    hub: Option<&hgl_ai_proto::runbook::Runbook>,
+    cfg: &hgl_ai_config::Config,
+) -> (String, u64) {
+    match hub {
+        Some(r) => (
+            format!(
+                "Runbook revision {} from hub state `{}` (by {}, {}; {}):\n{}\n",
+                r.revision,
+                hgl_ai_proto::runbook::KEY,
+                single_line(&r.author, 128),
+                r.date,
+                single_line(&r.source, 256),
+                r.text.trim_end()
+            ),
+            r.revision,
+        ),
+        None => (
+            format!(
+                "Runbook revision 0: the bridge's built-in fallback (no readable hub `{}`); \
+                 say so in your status.\n{}{}",
+                hgl_ai_proto::runbook::KEY,
+                BUILTIN_RUNBOOK,
+                fleet_policy(cfg)
+            ),
+            0,
+        ),
+    }
+}
+
+/// Read the hub's runbook for a controller turn; a missing, unreadable or invalid one
+/// falls back to the built-in runbook (revision 0) with a warning.
+pub(super) async fn load_controller_runbook(
+    bus: &impl BusApi,
+    seat: &Seat,
+    cfg: &hgl_ai_config::Config,
+) -> (String, u64) {
+    let hub = match bus.state_get(hgl_ai_proto::runbook::KEY).await {
+        Ok(Some(v)) => match hgl_ai_proto::runbook::Runbook::parse(&v) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                tracing::warn!(%seat, error = %single_line(&e, 256), "invalid hub runbook; using the built-in runbook");
+                None
+            }
+        },
+        Ok(None) => {
+            tracing::warn!(%seat, "no hub runbook; using the built-in runbook");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(%seat, "could not read the hub runbook; using the built-in runbook");
+            None
+        }
     };
-    let f = &cfg.fleet;
-    // The owner-only actions and family rules come first and are never cut: `[fleet]`
-    // validation bounds them well under MAX_POLICY.
-    let mut head = String::from("Fleet policy (this host's configuration):\n");
-    head.push_str("- Owner-only (escalate; never do):");
-    for a in &f.owner_only {
-        let _ = write!(head, " {};", text(a));
-    }
-    head.pop();
-    head.push_str(
-        ".\n- Family rules: a merge needs a clean receipt from a family other than the author's (ROLE-11)",
-    );
-    let names = |pick: &dyn Fn(&hgl_ai_config::RepoGate) -> bool| {
-        cfg.github
-            .gate
-            .iter()
-            .filter(|(_, g)| pick(g))
-            .map(|(r, _)| text(r))
-            .collect::<Vec<_>>()
-    };
-    let bar = names(&|g| g.owner_bar);
-    if !bar.is_empty() {
-        let _ = write!(
-            head,
-            "; owner bar, also excluding the signing architect's family: {}",
-            bar.join(", ")
-        );
-    }
-    let open = names(&|g| !g.review_receipt);
-    if !open.is_empty() {
-        let _ = write!(head, "; no receipt required: {}", open.join(", "));
-    }
-    if !cfg.github.spec_repos.is_empty() {
-        let spec: Vec<_> = cfg.github.spec_repos.iter().map(|r| text(r)).collect();
-        let _ = write!(head, "; routed by hand: {}", spec.join(", "));
-    }
-    head.push_str(".\n");
-    let mut s = String::new();
-    let tick = cfg.console.as_ref().map_or_else(
-        || "the console's `status_every`".to_string(),
-        |c| format!("every {} (`[console] status_every`)", text(&c.status_every)),
-    );
-    let post = f.status_post_every.as_deref().map_or_else(
-        || "at every tick".to_string(),
-        |p| format!("every {}", text(p)),
-    );
-    let _ = writeln!(s, "- Ticks: {tick}; status post {post}.");
-    if f.open_prs.is_empty() {
-        s.push_str("- Open-PR caps: none configured.\n");
-    } else {
-        let caps: Vec<_> = f
-            .open_prs
-            .iter()
-            .map(|(r, n)| format!("{} {n}", text(r)))
-            .collect();
-        let _ = writeln!(
-            s,
-            "- Open-PR caps: {}; other repositories uncapped.",
-            caps.join(", ")
-        );
-    }
-    let pool = &cfg.github.implementor_pool;
-    if pool.seats.is_empty() {
-        s.push_str("- Worker pool: none; `pick-worker` names no seat.\n");
-    } else {
-        let _ = write!(
-            s,
-            "- Worker pool: {}; free below {} active tasks",
-            seats(&pool.seats),
-            pool.max_active
-        );
-        if !pool.exclude.is_empty() {
-            let _ = write!(s, "; excluded {}", seats(&pool.exclude));
-        }
-        s.push_str(".\n");
-    }
-    if cfg.github.review_pools.is_empty() {
-        s.push_str("- Reviewer pools: none; route every review by hand.\n");
-    } else {
-        s.push_str("- Reviewer pools:\n");
-        for (repo, p) in &cfg.github.review_pools {
-            let mut parts = Vec::new();
-            for (name, v) in [
-                ("tier1", &p.tier1),
-                ("tier2", &p.tier2),
-                ("tier3", &p.tier3),
-            ] {
-                if let Some(v) = v {
-                    parts.push(format!("{name} {}", seats(v)));
-                }
-            }
-            if !p.seats.is_empty() {
-                parts.push(format!("fallback {}", seats(&p.seats)));
-            }
-            if p.manual {
-                parts.push("manual".into());
-            }
-            let _ = writeln!(s, "  - {}: {}", text(repo), parts.join("; "));
-        }
-    }
-    // Preferences last: only their tail can be cut.
-    if f.prefer.is_empty() {
-        s.push_str("- Work preferences: none; use the worker pool order.\n");
-    } else {
-        s.push_str("- Work preferences (first matching row):\n");
-        for p in &f.prefer {
-            let mut when = Vec::new();
-            when.push(p.class.map_or("any class".into(), |c| format!("class {c}")));
-            if let Some(w) = &p.work {
-                when.push(format!("work {}", text(w)));
-            }
-            if let Some(h) = &p.hours {
-                when.push(format!("{} {}", text(h), cfg.owner.timezone.name()));
-            }
-            let _ = write!(s, "  - {}:", when.join(", "));
-            if !p.seats.is_empty() {
-                let _ = write!(s, " seats {};", seats(&p.seats));
-            }
-            if !p.models.is_empty() {
-                let models: Vec<_> = p.models.iter().map(|m| text(m)).collect();
-                let _ = write!(s, " models {};", models.join(", "));
-            }
-            s.pop();
-            if let Some(n) = &p.note {
-                let _ = write!(s, " ({})", text(n));
-            }
-            s.push('\n');
-        }
-    }
-    let room = MAX_POLICY.saturating_sub(head.len());
-    head.push_str(&truncate(&s, room));
-    head
+    let (text, revision) = controller_runbook(hub.as_ref(), cfg);
+    tracing::info!(%seat, revision, "controller turn runbook");
+    (text, revision)
 }
 
 /// The distinct note kinds of a batch, in order: the runbook lines this turn follows.
@@ -373,9 +268,8 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
                  `hgl-ai thread list --open` and `hgl-ai state get main` (OWN-8).\n",
             );
             let _ = writeln!(s, "Triggers in this turn: {}.", triggers(notes));
-            s.push_str(CONTROLLER_RUNBOOK);
-            if let Some(policy) = c.fleet_policy {
-                s.push_str(policy);
+            if let Some(runbook) = c.controller_runbook {
+                s.push_str(runbook);
             }
         }
         Role::Implementor => {
@@ -561,7 +455,7 @@ mod tests {
             hold: None,
             mode: None,
             author_checklist: None,
-            fleet_policy: None,
+            controller_runbook: None,
         }
     }
 
@@ -776,6 +670,10 @@ seats = ["w2"]
 models = ["m-light"]
 hours = "22:00-06:00"
 note = "off-peak metered"
+[[track]]
+issue = "demo#9"
+through = 6
+note = "console phases"
 "#,
         )
         .unwrap();
@@ -797,6 +695,7 @@ note = "off-peak metered"
             "no receipt required: notes",
             "routed by hand: spec",
             "- Owner-only (escalate; never do): release tags; ",
+            "- Tracked programmes (tick step 8): demo#9 through phase 6 (console phases).",
         ] {
             assert!(p.contains(needle), "missing {needle:?} in\n{p}");
         }
@@ -852,14 +751,54 @@ note = "off-peak metered"
         assert!(p.len() <= MAX_POLICY + 100, "{}", p.len());
     }
 
+    #[tokio::test]
+    async fn a_controller_turn_runs_under_the_hub_runbook_revision_or_the_builtin() {
+        let bus = crate::fake::FakeBus::default();
+        let s = seat("controller");
+        let cfg = policy_config();
+        let doc = hgl_ai_proto::runbook::Runbook {
+            v: 1,
+            revision: 7,
+            author: "controller".into(),
+            date: "20261202T140000Z".into(),
+            source: "hgl-ai@0123abcd docs/controller-runbook.md".into(),
+            reason: "phase tracking".into(),
+            text: "HUB RUNBOOK TEXT\n- tick: hub checklist\n".into(),
+        };
+        // Missing, invalid, then valid; a hub outage falls back too.
+        let (text, rev) = load_controller_runbook(&bus, &s, &cfg).await;
+        assert_eq!(rev, 0);
+        assert!(text.starts_with("Runbook revision 0: the bridge's built-in fallback"));
+        assert!(text.contains("Controller runbook (OWN-7") && text.contains("Fleet policy"));
+        bus.set_state(hgl_ai_proto::runbook::KEY, "{\"v\":1}");
+        assert_eq!(load_controller_runbook(&bus, &s, &cfg).await.1, 0);
+        bus.set_state(hgl_ai_proto::runbook::KEY, &doc.to_json());
+        let (text, rev) = load_controller_runbook(&bus, &s, &cfg).await;
+        assert_eq!(rev, 7);
+        assert!(
+            text.starts_with(
+                "Runbook revision 7 from hub state `controller.runbook` (by controller, \
+                 20261202T140000Z; hgl-ai@0123abcd docs/controller-runbook.md):\nHUB RUNBOOK TEXT"
+            ),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Controller runbook (OWN-7"),
+            "one document, not two"
+        );
+        bus.set_state_down(true);
+        assert_eq!(load_controller_runbook(&bus, &s, &cfg).await.1, 0);
+    }
+
     #[test]
     fn a_controller_turn_names_its_triggers_and_carries_runbook_and_policy() {
         let s = seat("claude");
         let cfg = policy_config();
-        let policy = fleet_policy(&cfg);
+        let (policy, revision) = controller_runbook(None, &cfg);
+        assert_eq!(revision, 0);
         let mut c = ctx(None, &s);
         c.role = Role::Controller;
-        c.fleet_policy = Some(&policy);
+        c.controller_runbook = Some(&policy);
         let ready = Note::new(seat("w1"), seat("claude"), Kind::Ready, "[codex] Ready");
         let receipt = Note::new(seat("r1"), seat("claude"), Kind::Receipt, "{}");
         let tick = Note::new(
@@ -895,7 +834,7 @@ note = "off-peak metered"
             assert!(p.contains(needle), "missing {needle:?} in\n{p}");
         }
         let mut w = ctx(None, &s);
-        w.fleet_policy = Some(&policy);
+        w.controller_runbook = Some(&policy);
         let p = build(&w, &[(1, 1, &tick)]);
         assert!(!p.contains("Controller runbook") && !p.contains("Fleet policy"));
     }

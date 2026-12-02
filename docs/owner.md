@@ -287,58 +287,51 @@ repository per day.
   (`role = "controller"`, `headless = true`; without it the controller is
   interactive, PROTO-6). Its turns start on notes,
   on owner answers and messages, and on the status schedule (a `tick` note from the
-  console). The bridge puts the runbook below and the fleet policy in each turn's
-  prompt, with the turn's triggers.
+  console). Each turn's prompt names its triggers and carries the runbook and fleet
+  policy it runs under, with that document's revision.
   - Ticks fall on multiples of `status_every` since the epoch, so a restarted console
     resends the same tick and the hub drops it.
 
 ### Headless controller runbook
 
-Each turn reads `decision tail`, `thread list --open` and `state get main` first.
+The runbook's one source is [controller-runbook.md](controller-runbook.md): what a
+turn does for each trigger, the tick checklist (routing, sendbacks, trains, stuck
+cars, capacity, stale labels, status, tracked programmes) and the note rules.
 
-| Trigger | Action |
-| --- | --- |
-| `ready` (no routing decision, or an `escalate` one) | Pick a reviewer from the pool, of another family; `review` with `--issue <PR>` and the full head. |
-| `receipt` | Judge it at its head on current `main`. Findings: `gh sendback` at the full head, to the task issue. Clean: `gh land` once every gate holds. |
-| `blocked`, `question` | Answer from the decision log, a known issue or the skill; a ruling goes to the owner (`hgl-ai ask`). |
-| owner `answer`, `note` | `thread show`, post the ruling once on its issue, then act. |
-| `tick` | The tick checklist. |
+**Hub document.** The runbook and the fleet policy run as one versioned document in
+`HGL_STATE`, which the console's Runbook page shows (hgl-ai#728). `controller.runbook`
+holds the current revision as JSON: `v`, `revision`, `author`, `date`, `source`,
+`reason`, `text` (the runbook, then the rendered fleet policy; at most 32 KiB).
+`controller.runbook.r<N>` keeps each revision unchanged.
 
-**Tick checklist.**
-1. Route every Ready with no routing decision or an `escalate` one (`route list`). Route by hand Readys
-   from hosts without routing config.
-2. Send every unsent findings receipt to its author, addressed to the task issue.
-3. For a clean PR outside its train, take the reason from `state get prs`, not
-   `train status`. Fix a Ready at the train-merge head, a stale `needs-owner` or
-   `hold` label, a flaky hosted check (re-run and file it), or a hand-written Ready
-   comment: the train sees only the canonical `[family] Ready: repo#N at <full head>`
-   that `note send --kind ready` posts, so ask the author to resend through the tool.
-4. A front car whose PR merged but whose record is stuck: check the coordinator
-   released it; otherwise `gh train drop` and file it.
-5. For each repository below its open-PR cap: clear trees of closed issues
-   (`tree list --stale`), then assign a named eligible issue. Take the eligible seats
-   from `gh pick-worker --json` and the first seat of the first matching
-   `[[fleet.prefer]]` row; else the picker's choice.
-6. Clear stale `needs-owner`, `hold` and freeze labels whose owner thread is answered.
-7. Post the periodic status once `status_post_every` has passed since the last
-   (`status list`; every tick when unset): Markdown sections, leading with what each
-   landing lets the owner do.
+```
+hgl-ai runbook publish --file docs/controller-runbook.md \
+    --source "hgl-ai@<merged sha> docs/controller-runbook.md" --reason R [--dry-run]
+hgl-ai runbook show [--revision N]
+hgl-ai runbook log
+```
 
-**Note rules.** A review request and a sendback carry the full head; a review request
-uses `--issue <PR>`. A note an implementor acts on in its tree uses the task issue.
-Read a question's thread before asking or acting on it; never record a ruling from a
-non-answer. A round-3 escalation is the controller's call, usually a focused check on
-the remaining finding. Shadow and calibration reviews are notes without receipts and
-never gate.
+`publish` renders this host's `[fleet]` policy after the file, compare-and-sets
+`controller.runbook` on its revision (exit 3 when another publish won), then copies
+the winner to its history key; a publish that stopped before the copy is repaired by
+the next `publish`. Unchanged text publishes nothing. Edits go through pull requests
+on the source; publish from the merged commit, from the controller's host.
+
+Each headless controller turn reads `controller.runbook`. The prompt states
+`Runbook revision N` and the turn's environment carries `HGL_AI_RUNBOOK_REVISION=N`
+for its turn record (hgl-ai#728). With no readable document the bridge uses the
+built-in source with the local fleet policy as revision 0, and warns.
 
 **Owner-only.** The controller escalates `[fleet] owner_only` and never does it.
 Default: specification and language rulings, release tags, force-merges of
 owner-authored PRs (prepare the exact command), installs and credentials, budget and
 mode changes, and deploys that need host sudo (the operator session's).
 
-**Fleet policy.** `[fleet]` holds what has no other home; the prompt also renders
+**Fleet policy.** `[fleet]` holds what has no other home; the policy also renders
 `[github.implementor_pool]`, `[github.review_pools]`, the gates' family rules and
-`[console] status_every`. The HGL values are in `examples/hgl-fleet.toml`.
+`[console] status_every`. Owner-only actions and family rules come first and are never
+cut; the policy's tail (work preferences last) is cut at 8 KiB. The HGL values are in
+`examples/hgl-fleet.toml`.
 
 ```toml
 [fleet]
@@ -346,6 +339,9 @@ status_post_every = "3h"      # default: every tick
 owner_only = ["..."]          # default: the list above
 [fleet.open_prs]
 repo-a = 4                    # a repository not listed has no cap
+[[fleet.track]]               # tick step 8: a phased programme
+issue = "repo-a#12"           # its parent issue, with the phase plan
+through = 6                   # optional: last phase tracked
 [[fleet.prefer]]              # first matching row wins
 class = "simple"              # optional: simple, standard, complex
 work = "docs"                 # optional: triage's kind of work
@@ -355,9 +351,11 @@ models = ["model-a"]
 note = "metered: off-peak"    # optional
 ```
 
-**Cutover.** Add the seat with `headless = true`; the operator session stops
-consuming the controller inbox; the operator reviews `decisions.log` for the first
-day and corrects by note; measure against hgl-ai#189.
+**Cutover.** Publish the runbook; add the seat with `headless = true`; the operator
+session stops consuming the controller inbox; the operator reviews `decisions.log`
+for the first day and corrects by note; measure against hgl-ai#189. Interim, until the
+document is published: an `AGENTS.md` in the controller seat's inbox directory.
+
 - **OWN-8 — Memory.** The controller keeps a decision log: every owner ruling and
   every controller judgement that a later turn needs, appended to `HGL_STATE`
   `decisions.log` (newest kept, the full text mirrored to the owning issues). Each

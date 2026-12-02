@@ -278,6 +278,9 @@ units = "system"                       # the server user's: system units; defaul
 status_post_every = "3h"               # default: every tick
 [fleet.open_prs]
 hgl-compiler = 6                       # a repository not listed has no cap
+[[fleet.track]]                        # tick step 8: a phased programme (docs/owner.md §5)
+issue = "hgl-ai#728"
+through = 6
 [[fleet.prefer]]                       # first matching row wins; see examples/hgl-fleet.toml
 class = "simple"
 models = ["gpt-6.1-terra"]
