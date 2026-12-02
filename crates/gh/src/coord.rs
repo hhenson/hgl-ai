@@ -18,6 +18,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::{Kind, Note, utc_now_stamp};
 use serde_json::Value;
+use tracing::Instrument;
 
 use crate::backlog::{self, BACKLOG_EVERY};
 use crate::exec::{self, Gh};
@@ -642,7 +643,12 @@ where
                         .as_deref()
                         .is_some_and(|h| table::hold_active(h, Utc::now()))
                 {
-                    match routing::round_with(gh, s, b, &infos, judgement).await {
+                    match Box::pin(routing::round_with(gh, s, b, &infos, judgement))
+                        .instrument(
+                            tracing::info_span!(target: "hgl_ai_gh::budget", "review_routing"),
+                        )
+                        .await
+                    {
                         Err(Error::RateLimited(m)) => {
                             hold = Some(
                                 on_rate_limit(gh, s, bus, last_rate.as_ref(), &m, Utc::now(), out)

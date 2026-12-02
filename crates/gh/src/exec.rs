@@ -769,7 +769,7 @@ pub async fn graphql<G: Gh>(
     vars: &[(&str, String)],
     paginate: bool,
 ) -> Result<Vec<Value>> {
-    graphql_pages(gh, query, vars, paginate, None).await
+    Box::pin(graphql_pages(gh, query, vars, paginate, None)).await
 }
 
 pub(crate) async fn graphql_pages<G: Gh>(

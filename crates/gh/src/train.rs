@@ -9,6 +9,7 @@ pub use front::{Front, land_front};
 
 use hgl_ai_bus::Bus;
 use serde::{Deserialize, Serialize};
+use tracing::Instrument;
 
 use crate::{Error, Result, gate::GateFailure, lock::LandLock};
 
@@ -3695,6 +3696,7 @@ pub async fn step<G: crate::exec::Gh>(
     let mut pass = Box::pin(step_pass(
         gh, settings, bus, repo, url, dry_run, builds, false,
     ))
+    .instrument(tracing::info_span!(target: "hgl_ai_gh::budget", "train_step", repo))
     .await?;
     if dry_run {
         let gate = GateAdapter {
@@ -3721,6 +3723,7 @@ pub async fn step_coordinator<G: crate::exec::Gh>(
 ) -> Result<Pass> {
     // Keep the full train pass off the coordinator worker's stack.
     Box::pin(step_pass(gh, settings, bus, repo, url, false, builds, true))
+        .instrument(tracing::info_span!(target: "hgl_ai_gh::budget", "train_step", repo))
         .await
         .map_err(|error| match error {
             Error::Command { .. }
@@ -3747,12 +3750,6 @@ fn observed_idle(table: &str, repo: &str, now: chrono::DateTime<chrono::Utc>) ->
 }
 
 #[allow(clippy::too_many_arguments)]
-#[tracing::instrument(
-    target = "hgl_ai_gh::budget",
-    name = "train_step",
-    skip_all,
-    fields(repo)
-)]
 async fn step_pass<G: crate::exec::Gh>(
     gh: &G,
     settings: &crate::Settings,
@@ -4372,12 +4369,6 @@ pub async fn drop_car<G: crate::exec::Gh>(
 }
 
 /// Read each car's gate at its recorded head. The gate refuses an intervening push.
-#[tracing::instrument(
-    target = "hgl_ai_gh::budget",
-    name = "train_status",
-    skip_all,
-    fields(repo)
-)]
 pub async fn status<G: crate::exec::Gh>(
     gh: &G,
     settings: &crate::Settings,
