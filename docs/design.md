@@ -677,8 +677,9 @@ The four failures of 2026-12-02 and what answers each:
 | `hgl.notes.timer.<seat>` (in `HGL_NOTES`) | `timer` only | sender `timer` (reserved, PROTO-7); kind `note` or `tick`; `timer: {id, gen, seq, owner}`; `not_after`. `all` and a role are one note per seat here; there is no broadcast subject |
 | `HGL_TIMERS/def.<user>.<name>` | `timer` only | the accepted registration (with any note body or `data`), its `gen` and the request's signer |
 | `HGL_TIMERS/st.<user>.<name>` | `timer` only | state (TIMER-9), with the owner and a one-line schedule; no body, `data` or `detail` |
-| `HGL_TIMER_RESULTS/res.<user>.<name>` | that user | the registrant's durable result of a `call`: `{gen, seq, state: started\|done, status, exit, ms, detail}`; `detail` is one bounded, redacted line |
-| `HGL_TIMER_RESULTS/res.<user>.=c` | `timer` only | the closure the generator writes before it settles an unstarted fire (TIMER-10); never purged |
+| `HGL_TIMER_RESULTS/res.<user>.<name>.o` | that user (the owner's half; `res` in the text) | the registrant's durable result of a `call`: `{gen, seq, state: started\|done, status, exit, ms, detail}`; `detail` is one bounded, redacted line |
+| `HGL_TIMER_RESULTS/res.<user>.<name>.g` | `timer` only (the generator's half; the *slot*) | the fire the generator has issued for that timer: `{gen, seq, state: issued\|closed\|retired}` (TIMER-10) |
+| `HGL_TIMERS/gone.<user>.<name>` | `timer` only | a removed timer whose `res` is still to be purged by its owner (TIMER-22) |
 | `HGL_TIMERS/win.<user>.<name>` | `timer` only | a window's level (TIMER-8) |
 | `HGL_TIMERS/req.<requester>.<request id>` | `timer` only | a request's result (accepted, the `seq` a `fire` got, or refused with its reason); removed after 1 h |
 | `HGL_TIMERS/act.<user>` | `timer` only, from the service's signed request | the actions a service accepts in a `call` registered for it (TIMER-16) |
@@ -713,7 +714,7 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     host's shared `seat` user, `viewer`, `slack`,
     `screen`, `screen-rules`, `precheck` and `precheck-rules` get nothing here, so
     `precheck-rules` still holds no other write (docs/protocol.md §10);
-  - read and write `res.U.>` in `HGL_TIMER_RESULTS`, pull and acknowledge on `timer-U` alone
+  - read `res.U.>` and write only `res.U.*.o` in `HGL_TIMER_RESULTS`, pull and acknowledge on `timer-U` alone
     (`CONSUMER.MSG.NEXT.HGL_TIMER.timer-U`, `$JS.ACK.HGL_TIMER.timer-U.>`), only for a
     `call` registrant; no consumer create, update or delete on `HGL_TIMER` for anyone
     but the admin;
@@ -729,17 +730,16 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     - publish `hgl.timer.fire.>` and `hgl.notes.timer.>`; pull and acknowledge on
       `req-intake`; `STREAM.INFO.HGL_TIMER` and `CONSUMER.INFO.HGL_TIMER.*` for
       TIMER-20's readiness;
-    - read, list and write `HGL_TIMERS`; read and list `HGL_TIMER_RESULTS`. While a
-      call runs it reads that one `res` key every 2 s. It purges a `res` there by
-      TIMER-22, which is a write on that key's subject; it makes no consumer on
-      either bucket;
+    - read, list and write `HGL_TIMERS`; read and list `HGL_TIMER_RESULTS`, and
+      write there only `res.*.*.g`. While a call runs it reads that timer's `res`
+      every 2 s; it makes no consumer on either bucket;
     - `HGL_LOCKS`: `STREAM.INFO.KV_HGL_LOCKS`, which `Bus::lock_acquire` reads to
       identify the bucket before its first write; read and write `timer.generator`
       (contention and a refresh's recovery read the key itself); read `seat.*`. Read
       and list `HGL_HOSTS`;
-    - it creates no stream and no consumer. The purge grant lets it write a result's
-      subject; that adds nothing to what it decides already, since `st` is its own
-      record of every result.
+    - it creates no stream and no consumer.
+  - The two halves of a timer's result have disjoint writers: no registrant can
+    write a `.g` key and the generator cannot write a `.o` key, a purge included.
 
   The generator checks again what the hub enforced: a request's signer is the
   requester `U` whose subject carried it, and a `res` is read only at its owner's key. It reads the hub user registry again whenever
@@ -912,50 +912,58 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
 - **TIMER-10 — One action per fire, decided on disk** (*proposed*).
   - **Generator, a `call`.** (1) a fenced `st` write (TIMER-18): `phase: firing`, the
     new `seq`, `due`, `fired_at` (the instant of this write) and `deadline`
-    (`fired_at` plus `max_run`); a republish changes neither; (2) publish; (3) `st`: `running`, and `next` for `every`, `cron`
+    (`fired_at` plus `max_run`); a republish changes neither; then the slot `res.g`
+    as `issued` for that `gen` and `seq`, left alone if it already says so; (2) publish; (3) `st`: `running`, and `next` for `every`, `cron`
     and `at`; (4) on the result, `st`: `idle` with `last`, and `next` for `after`.
   - **Generator, a `note`.** (1) the same write, with the recipients; (2) publish to
     each; (3) when the hub has acknowledged every publish, `st`: `idle`, `last` as
     `published`, and `next` (for `after`, from that moment). A note is never
     `running` and has no `max_run`: the hub's acknowledgement releases the schedule,
     and what a seat does with the note is outside the timer (TIMER-21).
-  - **Registrant.** It pulls a fire, verifies the generator's signature, and reads its
-    own `res` and the timer's `st`. A `res` at this `gen` and `seq` that is `done`, or
-    at a higher one: acknowledge, do nothing. The same when `st` does not hold this
-    fire as the one in flight: its `gen` and `seq` are not `st`'s, or `st` is not
-    `firing` or `running`, or the timer is gone. So a completed fire is refused by
-    `res` while `res` is there, and by `st` once the generator has recorded it, which
-    is the only time `res` may go (TIMER-22): a fire redelivered because its
-    acknowledgement was lost repeats nothing in either order of cleanup. A fire past its `not_after` that it has not started,
-    a late first delivery included: acknowledge, do nothing; it starts no new work
-    past the expiry. Otherwise it claims the fire by writing `res` `started`
-    (**admission**, below), acts, writes `res` `done` with the outcome, then acknowledges. A fire for a `seq` it is
-    running now is not started again: it is kept in progress until that run ends. A
-    `started` it finds at this `seq` with no run of its own alive is a cut-off run,
-    and it acts again: a `call` is at least once,
-    so a registrant's action must be safe to repeat (a train pass is, under the landing
-    lock).
-  - **Admission and closure are ordered by the hub.** Reading `st` and then writing
-    `res` are two steps, and a registrant can be paused between them while the
-    generator cancels the timer, times the fire out or lets it expire, and removes
-    its records. So neither side decides by what it read:
-    - **The claim.** The registrant reads the last sequence under its own results,
-      `res.<user>.>`, then `st`, then writes `started` with
-      `Nats-Expected-Last-Subject-Sequence` at that sequence over that filter. An
-      action is admitted when the hub accepts this write, and at no other moment.
-      Refused (anything was written under the filter since, its own result for
-      another timer included), it reads again and decides again.
-    - **The closure.** Before the generator settles a fire that has no `started`
-      (a cancel, a removal, a `timeout`, an expiry), it writes `res.<user>.=c`, a key
-      under the same filter that no timer name can take, and never purges it. Then
-      it reads the fire's `res`. `started` there was admitted first: the fire is
-      running, and the cancel or removal waits for its result or its `deadline`.
-      Otherwise nothing was admitted and nothing can be: every claim read before the
-      closure is refused by the hub, and every claim read after it sees an `st` that
-      no longer holds the fire.
-    - The closure key always remains, so the filter's last sequence never returns to
-      an earlier value when a purge marker expires; a claim held across any pause
-      stays refused.
+  - **Registrant.** It pulls a fire, verifies the generator's signature, and reads the
+    timer's two result keys: the slot `res.g` and its own `res` (`res.o`). It does
+    nothing but acknowledge when:
+    - the slot is not `issued` for this fire's `gen` and `seq` (closed, retired, a
+      later fire, or absent);
+    - its `res` is `done` at this `gen` and `seq`;
+    - the fire is past its `not_after` and not started, a late first delivery
+      included: it starts no new work past the expiry.
+
+    Otherwise it claims the fire by writing `res` `started` (**admission**, below),
+    acts, writes `res` `done` with the outcome, then acknowledges. A fire for a `seq`
+    it is running now is not started again: it is kept in progress until that run
+    ends. A `started` it finds at this `seq` with no run of its own alive is a
+    cut-off run, and it acts again without a new claim: a `call` is at least once, so
+    a registrant's action must be safe to repeat (a train pass is, under the landing
+    lock). A completed fire is refused by `res` while it is there and by the slot
+    once the generator has moved it on, which is the only time `res` may go
+    (TIMER-22): a fire redelivered because its acknowledgement was lost repeats
+    nothing in either order of cleanup.
+  - **Admission and settlement are one decision, made by the hub.** A registrant can
+    be paused between reading and writing while the generator cancels the timer,
+    times the fire out or lets it expire. So both sides read the timer's two keys,
+    decide, and write with `Nats-Expected-Last-Subject-Sequence` over the pair,
+    `res.<user>.<name>.*`, at the newest sequence they read there. The hub accepts
+    the first write and refuses the other, which reads again and decides again from
+    what is now there.
+    - **Admission.** The registrant's `started` write, when the slot it read was
+      `issued` for this fire. An action is admitted when the hub accepts that write,
+      and at no other moment.
+    - **Settlement of an unstarted fire** (a cancel, a removal, a `timeout`, an
+      expiry). The generator writes the slot as `closed`. Accepted: nothing was
+      admitted and nothing can be, since every claim read before it is refused and
+      every claim read after it sees `closed`, also on a retry while `st` still says
+      `firing`. Refused: the registrant wrote first, and the generator reads `res`
+      for this fire. `done`: it records that result; a completed call is never
+      classed as unstarted. `started`: the call is running; a `timeout` is recorded
+      at the `deadline` as before, and a cancel or removal takes effect at its
+      result or its `deadline`.
+    - **No earlier value returns.** A stale claim could only pass if the pair's
+      newest sequence went back to the one it read. The slot is never purged while
+      `res` exists, and `res` is purged only after the slot is `retired`
+      (TIMER-22), so after a settlement the pair always holds a message newer than
+      any claim read before it, until both keys are gone; and a claim is never at
+      sequence zero.
   - **Recovery** runs at a generator start, a new lease and a new stream creation
     time (TIMER-20), for each timer in `firing` or `running`:
     1. `res` is `done` at this `gen` and `seq`: record it; `idle`. A result is on disk
@@ -1016,25 +1024,28 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
 - **TIMER-22 — A result is kept until the generator has recorded it** (*proposed*).
   Nothing in `HGL_TIMER_RESULTS` expires by age: a one-shot that succeeded while the
   generator was down for longer than any age limit would be read as `missed`.
-  - **`res`** is one key per timer, replaced by its registrant at the next fire, so
-    the bucket holds at most one record per `call` timer.
-  - **Only the generator removes one**, and only when it no longer decides anything:
-    the timer is gone (no `def`), or it is `finished` and `st` holds that `gen` and
-    `seq` with a terminal status. By then `st` refuses that fire (TIMER-10), so a
-    redelivery before or after the removal repeats nothing. The generator can list
-    the bucket, so it finds every such record itself, at start and each hour; no
-    writer keeps an index and none has to discover its own leftovers.
-  - **Order.** The fenced `st` write that records the result comes first, then the
-    removal. A stop between them leaves a record the next pass removes. A registrant
-    paused between reading `st` and claiming cannot write a `res` for a fire the
-    generator has closed (TIMER-10, admission): the hub refuses the claim.
+  - **Two keys per `call` timer**, the slot and `res`, each replaced at the next fire,
+    so the bucket does not grow with fires.
+  - **Each side removes only its own key**, in a fixed order, and only when the pair
+    no longer decides anything:
+    1. the generator writes the slot as `retired` when the timer is removed, or is
+       `finished` with that `gen` and `seq` recorded in `st` (the fenced `st` write
+       comes first). For a removed timer it leaves `gone.<user>.<name>` in
+       `HGL_TIMERS`, which every user can list;
+    2. the owner purges its `res`, conditional on the pair's newest sequence being
+       that `retired` write, so a name registered again in between is untouched. It
+       finds what to purge from the `st` of its own finished timers and from its
+       `gone` keys, at start and each hour: no index, and no listing of the results
+       bucket;
+    3. the generator, seeing no `res`, purges the slot and deletes `gone`.
+  - A stop between any two steps leaves a state the next pass of that side
+    continues. A registrant gone for good leaves a `retired` slot and a `res` that
+    `doctor` on the hub lists; an admin removes them.
   - **Removal frees the storage.** A compare-and-delete leaves a marker and the key's
     history in the stream for ever (the reviewer's fixture: 32 keys deleted, 32
-    subjects and 96 messages left). So removal is a purge of that one subject,
-    conditional on the revision the generator read, whose marker carries a TTL of
-    1 h. A registrant's write in between moves the revision and the purge is
-    refused; the generator reads again. The exact headers are fixed by the live test
-    below; this design has not run them.
+    subjects and 96 messages left). So each removal is a purge of that one subject
+    at the sequence read, whose marker carries a TTL of 1 h. The exact headers are
+    fixed by the live test below; this design has not run them.
 - **TIMER-12 — Missed fires** (*proposed*). Per timer, `misfire`: `once` (default: on
   return, one fire for the newest missed slot when it is within `grace`, at most
   10 min, else none) or `skip`. Never one per missed slot. A one-shot late beyond its
@@ -1257,19 +1268,27 @@ time:
 - listing: `timer list` from a role account returns every `st` key, with the
   `StreamInfo` grant and without a watch;
 - TIMER-22, on scripted time: a one-shot that succeeds while the generator is down
-  for eight days is recorded `ok`, not `missed`; a `res` is removed only after `st`
-  holds its terminal status; a stop between the record and the removal leaves a
-  `res` that the next pass removes (PC-10);
+  for eight days is recorded `ok`, not `missed`; a `res` is removed only after the
+  slot is `retired`; a stop after each of the three removal steps is continued by
+  the next pass (PC-10);
 - a registrant writes `done`, stops before its acknowledgement, the generator records
   it and the fire is redelivered: one action, with `res` removed before the
   redelivery and with it removed after;
-- the paused reader, on file-backed JetStream in the live tier too: a registrant reads
-  `st` as `firing` and pauses; the timer is cancelled and its records removed (and,
-  in other cases, the fire times out or expires); the registrant resumes: its claim
-  is refused, it writes no `res` and runs no action. The same with the pause held
-  past the purge marker's expiry, and with another of its timers writing a result
-  meanwhile. The other order: the claim is accepted before the closure, the action
-  runs once, and the cancel takes effect at its result;
+- admission and settlement, each case on file-backed JetStream in the live tier too,
+  counting actions:
+  - the paused reader: a registrant reads the slot as `issued` and pauses; the fire
+    is cancelled (and, in other cases, times out or expires) and the timer removed;
+    it resumes: its claim is refused, it writes no `res` and runs no action;
+  - the retry: the same registrant reads again after the settlement while `st` still
+    says `firing`: it sees `closed` and does nothing;
+  - the pause held past the purge markers' expiry, and past the removal of both
+    keys: still refused;
+  - the other order: the claim is accepted first; the settlement write is refused,
+    the action runs once and the cancel takes effect at its result;
+  - completion before the settlement read: the registrant writes `done` just before
+    a cancel; the generator records `ok`, not unstarted;
+  - a late `done` of an older fire written after the next fire was issued: the next
+    fire is still claimed and run once;
 - a late scheduled fire through a generator restart: issued at 110 for a slot due at
   100, it is still `running` at 405 and `timeout` at 410;
 - a `--for` registration: the result is under the requester and its retry finds it;
@@ -1301,10 +1320,14 @@ Live NATS JetStream (the path-gated integration tier):
   acknowledge), requests, `res` and `def`; a client cannot create a consumer on
   `HGL_TIMER`; a call-capable user named `requests` has its own `timer-requests`
   beside `req-intake`, each with its own filter;
-- TIMER-22 on role accounts, file-backed: after 32 finished timers' results are
-  recorded and purged and the markers expire, the stream holds no subject or message
-  of theirs, while one unrecorded `res` and its value survive; a purge at a stale
-  revision is refused; a registrant cannot list the bucket or read another's `res`;
+- TIMER-22 on role accounts, file-backed: after 32 finished timers are retired, their
+  `res` purged by the owner and their slots by the generator, and the markers
+  expire, the stream holds no subject or message of theirs, while one unrecorded
+  `res` and its value survive; a purge at a stale sequence is refused; a name
+  registered again between `retired` and the owner's purge keeps its new records;
+- disjoint writers with the real credentials: a registrant's write and purge of a
+  `.g` key are refused, the generator's write and purge of a `.o` key are refused,
+  and a registrant cannot list the results bucket or read another's `res`;
 - the lease with the timer credential on role accounts: acquired at start, contended
   by a second generator, and acquired again after it is lost;
 - a user added and one rotated while the unit runs: both can register without a
