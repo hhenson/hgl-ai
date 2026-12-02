@@ -33,6 +33,7 @@ fn bridge_notice(note: &Note) -> bool {
             "disk critical, ",
             "mode is drain;",
             "work_root has ",
+            "work_root uses ",
         ]
         .iter()
         .any(|prefix| body.starts_with(prefix))
@@ -81,32 +82,26 @@ impl<B: BusApi> Bridge<B> {
             _ => None,
         };
 
-        let mut role = None;
-        for rule in self
-            .cfg
-            .controller
+        let mut rules = cfg
             .defer
             .iter()
-            .filter(|r| r.kind == note.kind && r.source == source)
-        {
-            if let Some(expected) = rule.role {
-                if role.is_none() {
-                    role = Some(match self.cfg.seat(note.sender.as_str()) {
-                        Some(seat) => seat.role,
-                        None => super::advertised_role(
-                            &self.bus.hosts().await.ok()?,
-                            &note.sender,
-                            None,
-                        )?,
-                    });
-                }
-                if role != Some(expected) {
-                    continue;
-                }
+            .filter(|r| r.kind == note.kind && r.source == source);
+        let role = if rules.clone().any(|r| r.role.is_some()) {
+            match self.cfg.seat(note.sender.as_str()) {
+                Some(seat) => Some(seat.role),
+                None => self
+                    .bus
+                    .hosts()
+                    .await
+                    .ok()
+                    .and_then(|hosts| super::advertised_role(&hosts, &note.sender, None)),
             }
-            return Some(&rule.id);
-        }
-        None
+        } else {
+            None
+        };
+        rules
+            .find(|r| r.role.is_none() || r.role == role)
+            .map(|r| r.id.as_str())
     }
 
     pub(crate) async fn defer_delivery(&self, d: &B::Delivery) -> bool {

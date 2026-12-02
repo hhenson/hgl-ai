@@ -32,7 +32,15 @@ async fn restart_keeps_deferred_originals_for_the_tick_and_counts_actual_wakes()
     let triage = h
         .bus
         .push("claude", message(Kind::Done, "w1", "build watch completed"));
-    let mut waiting = vec![digest, triage];
+    let disk = h.bus.push(
+        "claude",
+        message(
+            Kind::Note,
+            "bridge-host",
+            "[bridge] bridge-host: work_root uses 2 GB, 100 GB free (min 20); 2 trees.",
+        ),
+    );
+    let mut waiting = vec![digest, triage, disk];
     for (kind, action) in [(Kind::Ready, "review"), (Kind::Receipt, "candidate")] {
         let seq = h.bus.push("claude", message(kind, "r1", "already routed"));
         h.bus.set_route(RoutingEvent {
@@ -125,6 +133,11 @@ async fn restart_keeps_deferred_originals_for_the_tick_and_counts_actual_wakes()
         ),
         (Kind::Blocked, "w1", "blocked"),
         (Kind::Question, "w1", "question"),
+        (
+            Kind::Note,
+            "bridge-host",
+            "[bridge] Dead letter: task failed",
+        ),
         (Kind::Answer, "w1", "answer"),
         (Kind::Note, "owner", "owner instruction"),
         (Kind::Done, "operator", "operator instruction"),
