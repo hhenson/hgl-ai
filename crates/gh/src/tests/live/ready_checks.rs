@@ -1410,17 +1410,31 @@ async fn no_review_alert_survives_a_cursor_advance_and_a_controller_handoff() {
         review.head = Some(head.clone());
         f.bus.send(&review).await.unwrap();
     }
-    let seq = f.ready("test already consumed").await;
-    let mut forwarded = Note::new(
+    f.ready("test already consumed").await;
+    let mut original = Note::new(
         Seat::new("w1").unwrap(),
-        f.settings.controller.clone(),
+        f.settings.coord_seat.clone(),
         Kind::Ready,
-        "[coord] Escalated to controller: alpha#11",
+        "Ready for review",
     );
-    forwarded.repo = Some("alpha".into());
-    forwarded.issue = 11;
-    forwarded.head = Some(other.clone());
-    f.bus.send(&forwarded).await.unwrap();
+    original.repo = Some("alpha".into());
+    original.issue = 11;
+    original.head = Some(other.clone());
+    let seq = f.bus.send(&original).await.unwrap().seq;
+    let mut forwarded = original.clone();
+    forwarded.recipient = f.settings.controller.clone();
+    forwarded.body = "[coord] Escalated to controller: alpha#11".into();
+    f.bus
+        .send_routed(
+            &hgl_ai_bus::StreamNote {
+                seq,
+                note: original,
+            },
+            &forwarded,
+            &crate::routing::routed_id(seq),
+        )
+        .await
+        .unwrap();
     f.bus
         .state_put(
             "coord.routing",
