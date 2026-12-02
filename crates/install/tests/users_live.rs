@@ -338,12 +338,14 @@ async fn active_configuration_writes_require_the_lander_or_admin() {
 /// layouts. In the accounts layout a seat's, builder's or lander's bucket-wide
 /// `HGL_STATE.>` import covers the keys, so the account's own deny is what refuses them.
 /// (The accounts write sweep cannot see this: it subtracts every pattern a role's rows
-/// cover.)
+/// cover.) Integration tier (hgl-ai#305): it needs `nats-server`, which the recipe step
+/// `author-ledger-integration` declares, so a missing broker is not a pass.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn author_ledger_writes_require_the_coord() {
     for accounts in [false, true] {
         let Some(hub) = Hub::start_layout(accounts, &[], |_, conf| conf) else {
-            return;
+            panic!("the integration tier needs nats-server on PATH");
         };
         let admin = hub.bus("hub-admin").await;
         admin.provision().await.unwrap();

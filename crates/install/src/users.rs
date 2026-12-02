@@ -1051,6 +1051,65 @@ mod tests {
         with_viewer.issue("viewer", Role::Viewer, false).unwrap();
         assert!(audit(&text, &with_viewer).unwrap().problems.is_empty());
 
+        // An upgrade (hgl-ai#736): a file rendered before the narrowed keys were denied
+        // lets each role that does not write one publish it through a bucket-wide import.
+        // Every user of such a role is found, for every key of the shared list.
+        let strip = |text: &str, only: Option<&str>| -> String {
+            text.lines()
+                .map(|l| match l.split_once(", deny = ") {
+                    Some((head, _))
+                        if only.is_none_or(|a| l.starts_with(&format!("{a}_PUBLISH"))) =>
+                    {
+                        format!("{head} }}")
+                    }
+                    _ => l.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n"
+        };
+        let old = audit(&strip(&text, None), &reg).unwrap();
+        let mut want: Vec<String> = Vec::new();
+        for u in reg.users.iter().filter(|u| u.role != Role::Admin) {
+            for s in publish_deny(u.role) {
+                want.push(format!(
+                    "{} user {} may publish {s}: its publish permissions lack the deny",
+                    u.role.account(),
+                    u.name
+                ));
+            }
+        }
+        want.sort();
+        let mut got = old.problems.clone();
+        got.sort();
+        assert_eq!(got, want);
+        for key in WRITE_NARROWED {
+            assert!(
+                want.iter()
+                    .any(|p| p.contains(&format!("$KV.HGL_STATE.{key}"))),
+                "{key}"
+            );
+        }
+        // The coordinator writes the ledgers: its account never has the deny, and one
+        // account without it is one account found.
+        assert!(!want.iter().any(|p| p.starts_with("COORD ")));
+        let seat_only = audit(&strip(&text, Some("SEAT")), &reg).unwrap();
+        assert!(!seat_only.problems.is_empty());
+        assert!(
+            seat_only
+                .problems
+                .iter()
+                .all(|p| p.starts_with("SEAT user "))
+        );
+        // A deny that names something else is no deny.
+        let wrong = text.replacen(
+            &format!(", deny = [\"{}\"", publish_deny(Role::Seat)[0]),
+            ", deny = [\"x\"",
+            1,
+        );
+        assert_ne!(wrong, text);
+        assert!(!audit(&wrong, &reg).unwrap().problems.is_empty());
+
         let (service, roles) = exports()
             .into_iter()
             .find(|(service, _)| service.subject == "$KV.HGL_BUILD.run.>")

@@ -63,7 +63,32 @@ pub fn audit(text: &str, reg: &Registry) -> std::result::Result<Audit, String> {
                 continue;
             };
             match by_key.get(nkey) {
-                Some(user) => placed.entry(&user.nkey).or_default().push(name),
+                Some(user) => {
+                    placed.entry(&user.nkey).or_default().push(name);
+                    // Effective publish permissions: the narrowed keys its role's rows do
+                    // not write must be denied, or an import covers them (hgl-ai#736). A
+                    // file rendered before the deny existed has none.
+                    if let Some(role) = ACCOUNT_ROLES.iter().find(|r| r.account() == name.as_str())
+                    {
+                        let denied: Vec<&str> = u
+                            .get("permissions")
+                            .and_then(|p| p.get("publish"))
+                            .and_then(|p| p.get("deny"))
+                            .map(Value::items)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter_map(Value::as_str)
+                            .collect();
+                        for subject in publish_deny(*role) {
+                            if !denied.contains(&subject.as_str()) {
+                                problems.push(format!(
+                                    "{name} user {} may publish {subject}: its publish permissions lack the deny",
+                                    user.name
+                                ));
+                            }
+                        }
+                    }
+                }
                 None => problems.push(format!(
                     "{name} has a user the registry lacks ({})",
                     fingerprint(nkey)
