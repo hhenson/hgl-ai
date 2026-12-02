@@ -63,6 +63,7 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
 }
 
 async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow::Result<i32> {
+    let _config = super::client::relabel::guard_client(ctx)?;
     if a.require_seatbelt {
         hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::Seat)?;
     }
