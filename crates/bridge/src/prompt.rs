@@ -179,6 +179,9 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
              then ends; never run `hgl-ai note wait`. Start from `hgl-ai decision tail`, \
              `hgl-ai thread list --open` and `hgl-ai state get main` (OWN-8).\n",
         ),
+        Role::Triage => s.push_str(
+            "Read the repository’s work labels with `hgl-ai gh labels show REPO`. Write the names it reports. Assign claimable or priority issues only. The PR-ready label belongs on a pull request at its Ready head.\n",
+        ),
         Role::Implementor => {
             s.push_str(
                 "Run local builds in the foreground, never background them in the shell; wait for and report their summaries before ending the turn. When resolving merge conflicts, \

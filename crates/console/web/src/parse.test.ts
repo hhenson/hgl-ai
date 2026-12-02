@@ -37,7 +37,7 @@ describe("parsers", () => {
     expect(b.priority).toEqual(["beta", "alpha"]);
     expect([...b.open]).toEqual([["alpha", 9]]);
     expect(b.queue).toEqual([
-      { repo: "alpha", number: 105, class: "codex-priority", created: "20260103T080000Z", title: "Priority work" },
+      { repo: "alpha", number: 105, class: "priority", created: "20260103T080000Z", title: "Priority work" },
     ]);
   });
 

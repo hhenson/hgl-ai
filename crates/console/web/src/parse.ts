@@ -228,7 +228,8 @@ export function parseBacklog(text: string): Backlog {
     } else if (!line.startsWith("#") && line.trim()) {
       const f = line.split("\t");
       if (f.length >= 5 && /^\d+$/.test(f[1])) {
-        b.queue.push({ repo: f[0], number: +f[1], class: f[2], created: f[3], title: f.slice(4).join(" ") });
+        const queueClass = f[2] === "codex-priority" ? "priority" : f[2] === "codex" ? "ready" : f[2];
+        b.queue.push({ repo: f[0], number: +f[1], class: queueClass, created: f[3], title: f.slice(4).join(" ") });
       }
     }
   }

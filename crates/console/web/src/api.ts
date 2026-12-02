@@ -15,6 +15,7 @@ export interface Session {
   github_owner?: string;
   /** `[github] repos`: the page shows a landing only of one of these. */
   github_repos?: string[];
+  work_labels?: Record<string, Partial<Record<"ready" | "priority" | "blocked" | "claimed" | "pr-ready", string>>>;
 }
 
 export class SessionExpired extends Error {}
