@@ -116,8 +116,10 @@ findings, and a `done` note.
   `main`. If the proposed base is still the head of a car ahead, let the cars ahead land
   and retry against current `main`. Verify exit 0 and each platform's `pass` for the
   required commits and recipe revision (BUILD-15). A car removed because its build
-  did not run can re-enter with its standing Ready when the gate clears. A failed
-  build or review block requires a newer Ready. The train considers open Ready
+  did not run or a failed hosted check can re-enter with its standing Ready when
+  the gate clears. A failed build or review block requires a newer Ready.
+  The train also accepts a Ready at the author's head through verified train merges.
+  The train considers open Ready
   PRs in Ready order, with `train.order.<repo>` overriding priority. Edits to `gh train order`
   also sort admitted cars behind the last active build, build verdict (including a reusable
   pass), merge request or landing. A failed verdict stays at its base for the train to process.
