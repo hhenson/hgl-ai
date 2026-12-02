@@ -159,12 +159,25 @@ impl Local {
             cargo: find_on_path("cargo"),
             npm: find_on_path("npm"),
         };
+        // The checkout's pinned toolchain, installed here, unconfined and as the builder
+        // user, so that no step's profile needs to write the rustup home (hgl-ai#703).
+        let rustup_home = hgl_ai_seatbelt::fetch_env::rustup_home(&home);
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let ensure = super::toolchain::Ensure {
+            src: &src,
+            cargo: tools.cargo.as_deref(),
+            home: &home,
+            rustup_home: rustup_home.as_deref(),
+            path: &path,
+            root: &layout.root,
+            log_dir,
+        };
+        super::toolchain::ensure(&ensure, cancel)?;
         // Resolved once, outside the profile, from a directory with no toolchain file
         // (hgl-ai#611), where a Cargo fetch is planned; a rustup proxy without a default
         // stops here, named. Every fetch launch grants this one rustup home and its
         // children name it (hgl-ai#617).
         let cargo_fetch = std::fs::symlink_metadata(src.join("Cargo.lock")).is_ok();
-        let rustup_home = hgl_ai_seatbelt::fetch_env::rustup_home(&home);
         let rust = match tools.cargo.as_ref().filter(|_| cargo_fetch) {
             Some(cargo) => hgl_ai_seatbelt::fetch_env::resolve_rust(
                 &home,
