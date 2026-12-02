@@ -822,8 +822,8 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     `put` that installed B is not told `stale` because the timer is now B. Another
     request id that targets A is `stale`. A marker is never replaced or deleted
     before its answer exists: at start, before it takes anything from `req-intake`,
-    the generator writes the `req` result for every marker in a `def` or a
-    `removing` `st` that has none; and every `put` or removal does the same for the
+    the generator writes the `req` result for every marker in a `def`, or in an `st`
+    that is `cancelling` or `removing`, that has none; and every `put` or removal does the same for the
     marker it is about to replace. Only for a marker younger than the hour a result
     is kept (the marker carries the time of its change): an answer purged by
     TIMER-22 is not written again, at a restart or before a replacement.
@@ -1107,8 +1107,12 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
       its `done` or its `deadline`. The same for an outstanding `prev`: a cancel is
       accepted, `st` is marked `cancelling`, nothing further fires, and TIMER-4's
       removal starts only after the claimed fire and `prev` each have their entry
-      (a result, or `timeout` at `report_by`). Removal never deletes an `st` that
-      still owes an outcome;
+      (a result, or `timeout` at `report_by`). The `cancelling` write carries the
+      cancel's marker, `{requester, request id, answer, time}`, as any change does
+      (TIMER-4), and the `removing` write takes it over unchanged; so a restart
+      between the two, with no retry from the client, still writes the result
+      under the right requester. Removal never deletes an `st` that still owes an
+      outcome;
     - an unclaimed fire past `not_after`: `expired` (`missed` for a one-shot);
     - **an `after` timer is armed again by every terminal outcome** of its scheduled
       fire, in the same write: `ok`, `fail`, `timeout`, `expired`, and for a note
@@ -1528,7 +1532,10 @@ Unit, on scripted time:
   before the generator stopped still permits a decision inside its window;
 - `prev` and removal: claim A1, edit to B, cancel B before A1's `done`: `st` is
   `cancelling` and is removed only after A1 has its entry, by `done` in one order
-  and by `report_by` in the other; a delivery-only `put` while `prev` is
+  and by `report_by` in the other. With the cancel sent by R under `--for`, a
+  restart after the `cancelling` write and before `removing`, with no client
+  retry: the result is written at `req.R.<id>`; with a second requester S having
+  used the same id for another command, each has its own result; a delivery-only `put` while `prev` is
   outstanding is `busy`;
 - the first late `done` after a `timeout` write is `recorded-late` and stores the
   result; its repeat is `recorded-late` from the entry; neither is `recorded`;
