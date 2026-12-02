@@ -812,8 +812,9 @@ duplicate pushes.
     (TIMER-16), extended by `land`, `merge-if-clean`, `batch open|drop`, `pins sync`,
     `release watch`, `bump` and `tap release` with their existing arguments, and by
     the train's two edits as typed values: `train drop` (repository, pull request) and
-    `train order` (repository and one `OrderEdit`: set, add or remove, with its pull
-    requests). Each runs under the landing lock as now. `train status` and `train
+    `train order` (repository and one `OrderEdit` as the code has it: `Set` of a
+    list of pull requests, `Move` of one pull request before another, or `Remove` of
+    one; there is no add). Each runs under the landing lock as now. `train status` and `train
     order` without an edit are reads of hub state and ask nothing. A timer's fire and
     a request name the same actions and reach the same code; neither names a command.
   - **Result.** `op.<user>.<id>` in `HGL_TRAIN_OPS`, written by the runner alone, read
@@ -846,11 +847,17 @@ duplicate pushes.
   of either finds its own marker.
 
   A re-run has no comment to mark, so its intent is stored first. Before the call the
-  gateway writes, per invocation, the workflow run and the attempt number GitHub shows
-  for it. On recovery it reads the run again: a higher attempt means GitHub took the
-  request, and the result is `done`; the same attempt, not in progress, means it did
-  not, and the call is made once more. That covers a stop before the call, a stop
-  after GitHub accepted it, and a lost response. Accepted re-runs are counted per
+  gateway writes, per invocation, the workflow run and each job it means to run again:
+  the job's name, its job id and the attempt that job last ran in. A run's attempt
+  number alone proves nothing: a re-run of another job of the same run raises it too.
+  On recovery the gateway reads the jobs of the run's newest attempt and judges each
+  intended job by itself: a new job id for that name, run in an attempt above the
+  stored one, means GitHub took the request for it; the stored job id still the
+  newest means it did not, and the call is made once more for the jobs without
+  evidence. The result is `done` when every intended job has its evidence. That
+  covers a stop before the call, a stop after GitHub accepted it, a lost response,
+  and another job's re-run in between. `work rerun` without a check stores every
+  failed job as intended. Accepted re-runs are counted per
   head and check: two commands are two re-runs, a redelivery adds none, and a third
   command is refused. An
   operation at a head is refused when the pull request's head differs (PC-1). The
@@ -969,13 +976,19 @@ new instructions suffice. ACCESS-22 says what it does not show.
     itself when the last one has switched, not before and not at the first.
   - **The switch** is one `client install` step per group, in this order: it checks
     that nothing of the group's bridge still needs a host credential (steps 3 and 7
-    are live there); removes the login's `gh` sign-in, any Git credential helper entry
-    for GitHub and `token_file`, and the token variables from the bridge service's
-    environment; stops the group's interactive sessions (ACCESS-21); sets `deny` for
-    the group's roles; runs the probe (ACCESS-17) in a turn launch of each role. A
-    failed probe leaves the group in `observe` with the credential gone, and says what
-    was found. Turning back before step 11 is placing the credential again and
-    setting `observe`.
+    are live there); stops the group's interactive sessions (ACCESS-21); revokes the
+    group's access to each credential it consumes; takes the group off that
+    credential's list of consumers; removes a credential only when its list is then
+    empty; sets `deny` for the group's roles; runs the probe (ACCESS-17) in a turn
+    launch of each role. Revoking is dropping the profile's grants where a profile
+    confines the group, and for an unconfined login removing what is the login's own
+    (its `gh` sign-in, its Git credential helper entry for GitHub, the token
+    variables of its bridge service) and its permission to read a `token_file`
+    others still use. A credential another group still consumes stays in place and
+    keeps working for that group. A failed probe leaves the group in `observe`
+    without its access, and says what was found. Turning back before step 11 is
+    granting the access again, placing a removed credential again, and setting
+    `observe`.
   - Under decision A (b) or (c) a token stays on the host for the bridge. An
     unconfined login then cannot pass the probe and stays in `observe` until
     hgl-ai#479 isolates it; only an isolated group reaches `deny`.
@@ -1046,6 +1059,13 @@ new instructions suffice. ACCESS-22 says what it does not show.
     running, or at a window's close, is the alert `GitHub calls outside the
     services`, to the controller and the owner's feed, once per incident. A new reset
     time starts new keys; a window is judged against its own counters only.
+  - **Baseline.** A principal is watched from the switch of the last group that
+    consumed one of its credentials. That switch, after the group's sessions and
+    turns have stopped, stores GitHub's `used` and the sum of the services' counters
+    for each resource of the principal. In the window the switch falls in, the
+    excess is what both grew by since the baseline; whatever agents used earlier in
+    that window is not counted. Later windows start from zero. Before the baseline
+    the ledger measures and raises no alert.
   - It needs no host privilege and catches any path that uses a fleet principal, a
     copied token included. It does not name the seat (the shim does), does not see Git
     transport, and does not cover the owner's own sign-in. While agents still share a
@@ -1076,7 +1096,7 @@ new instructions suffice. ACCESS-22 says what it does not show.
   root, and the macOS seat profile needs the proxy for it. Step 10's 3 days are judged
   by the shim count alone: during them the group's agents still share a principal
   with the services, so the ledger cannot speak. The ledger's alert begins for a
-  principal when its last group has switched. The zero count is therefore evidence
+  principal at the baseline its last group's switch stores (ACCESS-18). The zero count is therefore evidence
   that agents follow the new instructions, not proof that none reads GitHub.
 
 ### 11.8 Shared with the timer service (§10)
@@ -1125,20 +1145,21 @@ live NATS JetStream; real `gh` and Seatbelt runs sit in the path-gated integrati
 | ACCESS-8 | below the reserve the pass stretches, `--fresh` is refused, a Ready is still made and a comment is deferred |
 | ACCESS-9 | author class for owner, fleet, bot and other logins; a secret in a mirrored body is masked in output (PC-4) |
 | ACCESS-11 | of two users of one role neither reads or writes the other's request or result (live); a seat the registry does not give the signer is refused; a role claimed in the request is ignored (PC-12); one id with other content is refused |
-| ACCESS-12 | stop after each GitHub call and restart: one comment, one review, one issue (PC-10); two requests with one id race to one result (PC-11); a head that moved is refused (PC-1); a free comment starting `Ready:` is refused; two deliberate re-runs of one failed check at one head are two re-runs, each redelivered makes no third, and a third command is refused; Ready twice at one head by two commands is one comment and one note; two reviewers assigned one head, and one reviewer assigned twice at different mains: each publishes its own review and receipt, and a replay of either adds nothing; a re-run stopped before the call is made once, stopped after GitHub took it is `done` without a second call, and with the response lost is reconciled by the attempt number |
+| ACCESS-12 | stop after each GitHub call and restart: one comment, one review, one issue (PC-10); two requests with one id race to one result (PC-11); a head that moved is refused (PC-1); a free comment starting `Ready:` is refused; two deliberate re-runs of one failed check at one head are two re-runs, each redelivered makes no third, and a third command is refused; Ready twice at one head by two commands is one comment and one note; two reviewers assigned one head, and one reviewer assigned twice at different mains: each publishes its own review and receipt, and a replay of either adds nothing; a re-run stopped before the call is made once, stopped after GitHub took it is `done` without a second call, and with the response lost is reconciled by the attempt number; with job A's re-run intended and not yet sent, a re-run of job B of the same run raises the run's attempt: recovery still sends A's once, and does not send it when A itself has a new job in a later attempt |
 | ACCESS-13 | the table as data: every operation against every role, allowed and refused; `risk-high` added by a worker, removed by none; `thread post` text equals the thread record; an architect assigned a design, with `deny` on, goes from the bridge's checkout through `work checkpoint`, `describe` and `ready` to an open pull request, and an architect without the assignment is refused the same verbs |
 | ACCESS-14 | each of the four states, by bundle and by direct push: a new branch created; a retry after the push succeeded and before the result was stored is `done` with nothing pushed; an existing branch at `old` advanced; an unrelated tip, and an existing branch for `none`, refused with the three commits. Also a foreign branch, a forced history and a hygiene hit refused |
 | ACCESS-19 | with a matching `HGL_TREES` record written by the requester: a request for a task assigned to another seat, for a superseded generation, and for another branch of its own task are each refused; an `assign` with a bad signature makes no record; a ROLE-15 move replaces the record and the old seat is refused (live for the grants: a seat user cannot write `task.` or `rev.`); the coordinator's signed merge handoff (a sendback with a branch and no class, to a delegate): the delegate can push that branch and the former seat cannot, though it still holds its tree and gets the handoff `note`; a sendback to the record's own seat changes nothing |
-| ACCESS-20 | live: the controller's own user asks for `pins sync` and reads the runner's `started` and `done`; a host's shared seat user cannot publish the request, and a request it forges under another subject is refused by the signer check; the gateway's user cannot pull `train-requests`; a redelivered `land` after the merge finishes the remaining steps once; `train drop` and each `train order` edit asked through the channel change `train.order.<repo>` and the cars as the direct commands do, under the landing lock, and a malformed edit is refused before the lock |
-| ACCESS-16 | `AgentEnv::Seat(rt).allows("GH_TOKEN")` is false for every runtime in `deny` and the Linux filter runs (today's test asserts the opposite); the profile has no GitHub grant; `git push` in a tree fails without a prompt. A host with a reviewer and an implementor on one login: `deny` for the reviewer alone is refused by the configuration check; with the old sign-in still present the switch's probe fails and no seat starts in `deny`; after the switch step both roles' first launches pass the probe and run. macOS, three seats whose profiles share one sign-in: after the first switches, its probe cannot read the credential and the other two still work; the credential is removed only when the third has switched |
+| ACCESS-20 | live: the controller's own user asks for `pins sync` and reads the runner's `started` and `done`; a host's shared seat user cannot publish the request, and a request it forges under another subject is refused by the signer check; the gateway's user cannot pull `train-requests`; a redelivered `land` after the merge finishes the remaining steps once; `train drop` and each `train order` edit (`Set`, `Move` before another, `Remove`) asked through the channel change `train.order.<repo>` and the cars as the direct commands do, under the landing lock, and a malformed edit is refused before the lock |
+| ACCESS-16 | `AgentEnv::Seat(rt).allows("GH_TOKEN")` is false for every runtime in `deny` and the Linux filter runs (today's test asserts the opposite); the profile has no GitHub grant; `git push` in a tree fails without a prompt. A host with a reviewer and an implementor on one login: `deny` for the reviewer alone is refused by the configuration check; with the old sign-in still present the switch's probe fails and no seat starts in `deny`; after the switch step both roles' first launches pass the probe and run. macOS, three seats whose profiles share one sign-in: after the first switches, its probe cannot read the credential and the other two still work; the credential is removed only when the third has switched; two Linux logins reading one `token_file`: the first login's switch removes its permission and its own sign-in, the file stays and the second login's bridge still works, and the file goes at the second switch |
 | ACCESS-21 | an interactive controller started with a synthetic `GH_TOKEN` and a sign-in directory in the parent environment and in the tmux server's: in `deny` the launch holds neither, and with a readable token file `agent start` refuses; a session of an older policy is refused by `attach`, `note wait` and an asking verb, and fails `doctor`; a process with `HGL_AI_SEAT` and no policy record is refused |
 | ACCESS-17 | the probe finds a planted variable, sign-in, credential helper and token file, and the bridge then refuses the seat; the shim records in `observe` and refuses in `deny`, with one alert |
-| ACCESS-18 | scripted charges and reported use: two tokens of one login reconcile as one principal with no alert; a query charged several points counts its points; a reset starts new keys and the old window is judged alone; an excess in two rounds alerts once, in one round does not; a counter key is writable by its own service user only (live); an excess of exactly 20 units does not alert and 21 does; while a principal is shared with a group not yet switched no alert is raised, and it begins when the last group switches |
+| ACCESS-18 | scripted charges and reported use: two tokens of one login reconcile as one principal with no alert; a query charged several points counts its points; a reset starts new keys and the old window is judged alone; an excess in two rounds alerts once, in one round does not; a counter key is writable by its own service user only (live); an excess of exactly 20 units does not alert and 21 does; while a principal is shared with a group not yet switched no alert is raised, and it begins when the last group switches; a principal with 500 units of agent use earlier in the switch's window: no alert at the baseline, none for service use after it, and one for 21 unexplained units after it |
 | ACCESS-22 | none: it states limits. Step 10's criterion is checked by the shim count's test |
 | Step 9 | a lint over `skill/SKILL.md` and the bridge prompt: no `gh api`, `gh pr`, `gh issue`, `git push` for a role once its step 9 has landed |
 
-Not verified: that every review-thread change moves an item's `updated` time (the full
-pass covers a miss); whether GitHub's reported use counts a 304 (documented as not);
+Not verified: that a job not run again keeps its job id and attempt in a run's newer
+attempt (ACCESS-12's evidence rests on it); that every review-thread change moves an
+item's `updated` time (the full pass covers a miss); whether GitHub's reported use counts a 304 (documented as not);
 GitHub's limit on created content, taken from its documentation; bundle sizes in
 practice; that the owner bot worker and the console need no change. Nothing was run:
 this is a design, read against the code at 5abf5cae.
