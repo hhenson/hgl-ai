@@ -542,7 +542,11 @@ standing Ready while it is retained.
   with the screened head and main and the dispute decisions.
 
   `verdict` is `clean` or `findings`. `family` is the model's vendor family
-  (`claude`, `gpt`, `gemini`); the controller checks it against the author's.
+  (for example `claude`, `gpt`, `gemini`, `kimi`), which the controller checks
+  against the author's. `hgl-ai note send --kind receipt` requires this JSON or
+  the batch form below. In a review checkout, the CLI checks the PR number
+  against the assigned review task. The coordinator alerts the sender and
+  controller when it encounters an invalid review receipt in either inbox.
   The merge gate reads receipts from the controller's and coordinator's notes in `HGL_NOTES`
   (14 days): `receipt` notes whose body holds this JSON (alone, or inside text or
   a fenced block) for the pull request, whose `reviewer` is the seat that sent
@@ -552,8 +556,8 @@ standing Ready while it is retained.
   Architect sign-off uses the same JSON with `"kind":"signoff"` and
   `"verdict":"clean"`. `gh signoff` posts one comment at the full head before
   sending the receipt to the controller. The gate checks the sender against the
-  registered architect role and family and excludes seats with an author tree
-  for the PR. Sign-off applies to the recorded head and can carry through
+  registered architect role and family, including when the architect authored
+  the PR. Sign-off applies to the recorded head and can carry through
   verified, conflict-free ROLE-11 merges that leave the PR's own diff unchanged.
   An explicit GitHub approval from the owner at the current head also satisfies the gate.
   Independent review still applies when `review_receipt` is enabled.
@@ -597,12 +601,12 @@ standing Ready while it is retained.
 | Key | Writer | Content |
 | --- | --- | --- |
 | `main` | controller | `updated <UTC>`, then `<repo> main <sha>` lines and the wrapper's pins. Rewritten after each merge. |
-| `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). With a train, then `# pipeline <UTC>` and `# car <JSON>` lines (below). At most every 5 min; stale after 15 min. |
+| `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). With a train, then `# pipeline <UTC>` and `# car <JSON>` lines (below). A complete scan may add `# train-idle<TAB>REPO` to defer empty train discovery for five minutes. Stale after 15 min. |
 | `authors.<repo>.<number>` | coordinator under its routing lock | Append-only authorship for a pull request or issue number: sorted `task ISSUE` and `family FAMILY` lines (optionally first-writer seat and model after the family). CAS union only; no head, narrowing, replacement or deletion. |
 | `coord.gate.<repo>` | acting train passes | JSON array, at most 64: the gate's last result per pull request (head, base, word, retry, approved, building, one-line reason and line, redacted and bounded). Written under the landing lock; the `# car` lines are made from it. |
 | `coord.routing` | coordinator service | Note cursor, pending review route and controller digest. The coordinator saves progress under `lock.coord.routing`. |
 | `landed.log` | controller | `<UTC> <repo> #<pr> <merge sha>` per merge, followed by a tab and the review record JSON. Readers also accept older four-field rows. |
-| `hold` | coordinator, controller | Present while the GitHub API allowance is spent; value is the reset time. Defer every call that can wait. |
+| `hold` | coordinator, controller | The coordinator alerts the controller and holds until reset at 20% of the GraphQL limit or the configured point floor, whichever is higher. Defer every call that can wait. |
 | `mode` | controller | `normal` (default) or `drain`: finish in-flight work, take nothing new. |
 | `backlog` | coordinator service | Open issues by label, the claimable queue, and `# unassigned REPO NUMBER` for open `codex` issues without a GitHub assignee (docs/owner.md §3). Every 15 min. |
 | `dispatch.idle` | coordinator service | JSON observation time and idle start per seat, with delivery flags for the controller and owner alerts. |

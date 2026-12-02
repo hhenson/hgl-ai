@@ -52,7 +52,7 @@ fn batch(head: &str, comment_head: &str, author: &str, at: &str) -> FakeGh {
             r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}"#,
         )
         .on("/events?per_page=100", "[]")
-        .on("query($owner: String!", &snapshot.to_string())
+        .on("query CoordinatorScan(", &snapshot.to_string())
 }
 
 fn comparison(gh: FakeGh, head: &str, file: &str) -> FakeGh {
