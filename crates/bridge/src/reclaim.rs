@@ -603,12 +603,23 @@ mod tests {
 
     /// Review 6123735075 (P1, probe 1): a task directory, or its seat directory, that is a
     /// symlink out of `work_root` is refused in both modes; nothing is created or removed
-    /// out there.
+    /// out there. The root is reached through a symlinked ancestor, as `/var` is on macOS,
+    /// and the candidates are spelled as production lists them, from `layout.root()` (#689).
     #[test]
     fn a_symlinked_task_or_seat_directory_is_refused() {
         let d = tempfile::tempdir().unwrap();
-        let root = d.path().join("work");
-        let l = Layout::new(root.display().to_string()).unwrap();
+        // `<given>/link -> <given>/real`; `<work_root>` is `<given>/link/work`.
+        let real = d.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, d.path().join("link")).unwrap();
+        let given = d.path().join("link/work");
+        let l = Layout::new(given.display().to_string()).unwrap();
+        let root = l.root();
+        assert_eq!(
+            root,
+            real.canonicalize().unwrap().join("work").as_path(),
+            "the symlinked ancestor is resolved"
+        );
         // `<work_root>/w1/demo-1 -> <outside>/w1/demo-1`.
         let outside = outside_tree(d.path(), "w1");
         std::fs::remove_file(outside.join(TURN_LOCK)).unwrap();
@@ -624,25 +635,29 @@ mod tests {
         for mode in [Reclaim::DryRun, Reclaim::On] {
             let r = reclaim(&l, &trees, 0, mode, SystemTime::now());
             assert_eq!(r.removed().len(), 0, "{}", r.render());
-            assert!(
-                r.render()
-                    .contains("skip w1/demo-1 a symlink or not a directory\n"),
-                "{}",
+            let reason = "a symlink or not a directory";
+            assert_eq!(
+                r.lines,
+                [
+                    Line::Skip {
+                        path: "w1/demo-1".into(),
+                        reason: reason.into()
+                    },
+                    Line::Skip {
+                        path: "w2/demo-1".into(),
+                        reason: reason.into()
+                    },
+                ],
+                "{mode:?}: {}",
                 r.render()
             );
+            untouched(&outside);
+            untouched(&outside_seat);
             assert!(
-                r.render()
-                    .contains("skip w2/demo-1 a symlink or not a directory\n"),
-                "{}",
-                r.render()
+                !outside.join(TURN_LOCK).exists(),
+                "no lock created out there"
             );
         }
-        untouched(&outside);
-        untouched(&outside_seat);
-        assert!(
-            !outside.join(TURN_LOCK).exists(),
-            "no lock created out there"
-        );
     }
 
     /// Review 6123735075 (P1, probe 2): a `turn.lock` that is a symlink is neither followed
