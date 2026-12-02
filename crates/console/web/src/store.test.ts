@@ -248,6 +248,80 @@ describe("Store", () => {
     expect(seen.hosts[1]).toEqual({ add: [], update: [], remove: [expect.objectContaining({ id: "a" })] });
   });
 
+  it("shows a train's published step without a snapshot refresh, marked with each source's age", () => {
+    const { s } = store();
+    s.setContext({ githubOwner: "o", githubRepos: ["alpha"] });
+    const head = "a".repeat(40);
+    const row = (state: string) => ({
+      repo: "alpha", pr: 7, position: 1, car: true, head, state, since: "20261128T095800Z",
+      builds: [{ platform: "linux", state: "building", builder: "lin1", job: "b-7" }],
+    });
+    const train = (rows: object[]) => JSON.stringify({
+      cars: [{ pr: 7, head }], pending: null, left: [], view: { rows },
+    });
+    // The coordinator's row for the same pull request, five minutes older: it carries
+    // the tier and author the train's read does not.
+    s.put("HGL_STATE", "prs",
+      "# pipeline 20261128T095500Z\n# car\t" +
+      JSON.stringify({ repo: "alpha", pr: 7, position: 1, car: true, head, state: "would merge", since: "20261128T095000Z", tier: 2, author: "w1 (gpt)" }) + "\n");
+    s.put("HGL_STATE", "train.alpha", train([row("building")]), NOW - 60_000);
+    s.flush();
+    expect(s.rows("scheduled")).toMatchObject([{
+      pr: "alpha #7", state: "building", tier: 2, author: "w1 (gpt)",
+      source: "train, read 1m ago + coordinator, read 5m ago",
+    }]);
+    // The train publishes a new step; nothing else changes.
+    s.put("HGL_STATE", "train.alpha", train([row("would merge")]));
+    s.flush();
+    expect(s.rows("scheduled")[0]).toMatchObject({ state: "would merge", source: expect.stringContaining("train") });
+    // A row only the coordinator has keeps its age.
+    s.put("HGL_STATE", "prs",
+      "# pipeline 20261128T095500Z\n# car\t" +
+      JSON.stringify({ repo: "alpha", pr: 8, position: 2, car: false, head, state: "not entered", since: "20261128T095000Z" }) + "\n");
+    s.flush();
+    expect(s.rows("admission")).toMatchObject([{ pr: "alpha #8", source: "coordinator, read 5m ago" }]);
+  });
+
+  it("removes a train's car as soon as landed.log names it", () => {
+    const { s } = store();
+    s.setContext({ githubOwner: "o", githubRepos: ["alpha"] });
+    const head = "a".repeat(40);
+    s.put("HGL_STATE", "train.alpha", JSON.stringify({
+      cars: [{ pr: 7, head }], pending: null, left: [],
+      view: { rows: [{ repo: "alpha", pr: 7, position: 1, car: true, head, state: "would merge", since: "20261128T095800Z" }] },
+    }));
+    s.flush();
+    expect(s.rows("scheduled").map((r) => r.pr)).toEqual(["alpha #7"]);
+    // The train's next pass has not run: the key still lists the car, but the log line
+    // lands it now.
+    s.put("HGL_STATE", "landed.log", "20261128T095900Z alpha #7 0123abcd\n");
+    s.flush();
+    expect(s.rows("scheduled")).toEqual([]);
+    expect(s.rows("landings").map((r) => [r.pr, r.merge])).toEqual([["alpha #7", "0123abcd"]]);
+  });
+
+  it("resynchronises the train keys after their watch restarts", () => {
+    const { s } = store();
+    const head = "a".repeat(40);
+    const train = (pr: number) => JSON.stringify({
+      cars: [{ pr, head }], pending: null, left: [],
+      view: { rows: [{ repo: "alpha", pr, position: 1, car: true, head, state: "would merge", since: "20261128T095800Z" }] },
+    });
+    s.put("HGL_STATE", "train.alpha", train(7));
+    s.put("HGL_STATE", "train.beta", train(8));
+    s.setContext({ githubRepos: ["alpha", "beta"] });
+    s.flush();
+    expect(s.rows("scheduled").map((r) => r.repo).sort()).toEqual(["alpha", "beta"]);
+    // The watch starts again and delivers only beta: alpha's train went.
+    const trainBeta = s.rows("scheduled").find((r) => r.repo === "beta");
+    expect(trainBeta).toBeDefined();
+    s.resync({ bucket: "HGL_STATE", key: "train.*" });
+    s.put("HGL_STATE", "train.beta", train(8));
+    s.synced({ bucket: "HGL_STATE", key: "train.*" });
+    s.flush();
+    expect(s.rows("scheduled").map((r) => r.repo)).toEqual(["beta"]);
+  });
+
   it("resynchronises one key of HGL_STATE without touching the others", () => {
     const { s } = store();
     s.put("HGL_STATE", "mode", "drain");

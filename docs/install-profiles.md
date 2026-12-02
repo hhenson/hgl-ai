@@ -453,7 +453,7 @@ hgl-ai server user ...`).
 | `screen-rules` | reads and writes `HGL_SCREEN/rule.>` and `HGL_STATE/decisions.log`; lists and reads `HGL_SCREEN/log.>` and `intake.>` |
 | `precheck-rules` | reads and writes `HGL_PRECHECK/rules` only |
 | `precheck` | lists and reads `HGL_PRECHECK_REQUESTS` and creates claims and replies in `HGL_PRECHECK_RUNS` |
-| `viewer` | nothing by subject (replies are not enforced until hgl-ai#141): reads and watches `HGL_HOSTS`, `HGL_METRICS`, `HGL_BUILD`, `HGL_USAGE`, and of `HGL_STATE` only `prs`, `backlog`, `landed.log`, `tasks`, `mode`, `hold`, `dispatch.idle` (the console's page, docs/owner.md §3); consumers only in the filtered create form; subscribes to `_INBOX_VIEWER.>` only; no other stream or bucket, no consumer delete (docs/design.md §9) |
+| `viewer` | nothing by subject (replies are not enforced until hgl-ai#141): reads and watches `HGL_HOSTS`, `HGL_METRICS`, `HGL_BUILD`, `HGL_USAGE`, and of `HGL_STATE` only `prs`, `backlog`, `landed.log`, `tasks`, `mode`, `hold`, `power`, `dispatch.idle` and the one-token `train.*` (each repository's train state; the console's page, docs/owner.md §3); consumers only in the filtered create form; subscribes to `_INBOX_VIEWER.>` only; no other stream or bucket, no consumer delete (docs/design.md §9) |
 | `admin` | everything (`hgl-ai init`, `server install`, `build recipe import`) |
 
 The console keeps session state in `HGL_CONSOLE`. The Slack adapter reads its own
@@ -659,6 +659,18 @@ the fetch cache's root. Inside the profile the proxy cannot read a fallback
 settings file under `/opt/homebrew/etc` (Homebrew's wrapper names one), so it
 would find no default. A proxy with no rustup home or no default stops the
 build at planning, naming it.
+
+Before the fetch, where `cargo` is a rustup proxy and the checkout has a
+`rust-toolchain(.toml)`, the builder installs the pinned toolchain itself,
+outside every profile (hgl-ai#703): steps cannot write the rustup home, so a
+pin that is not installed would fail the first step. It reads the file, not
+rustup, and names to rustup only a channel (`stable`, `beta`, `nightly[-date]`
+or a release), components and targets of a bounded form; any other name, or a
+`path`, stops the build, named. A warm toolchain with `rustfmt`, `clippy` and
+the listed components is only looked at. Otherwise it runs
+`rustup toolchain install CHANNEL --profile minimal --no-self-update -c ...`,
+one install at a time per builder (a lock in the fetch cache root). Logs:
+`rustup-*.log` beside the fetch logs. Linux builders have the pins in their image.
 
 The builder never writes `cargo/` or `npm/`. Steps read `cargo/` and `npm/`
 read-only. The steps' own Cargo home, `~/.cache/hgl-ai/seatbelt-builder/cargo`,

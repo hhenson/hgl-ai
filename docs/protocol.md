@@ -611,6 +611,7 @@ standing Ready while it is retained.
 | `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). `# taskpr REPO ISSUE PR` associates a task with the same-repository open PR on its implementor tree's current branch. With a train, then `# pipeline <UTC>` and `# car <JSON>` lines (below). A complete scan may add `# train-idle<TAB>REPO` to defer empty train discovery for five minutes. Stale after 15 min. |
 | `authors.<repo>.<number>` | coordinator under its routing lock | Append-only authorship for a pull request or issue number: sorted `task ISSUE` and `family FAMILY` lines (optionally first-writer seat and model after the family). CAS union only; no head, narrowing, replacement or deletion. |
 | `coord.gate.<repo>` | acting train passes | JSON array, at most 64: the gate's last result per pull request (head, base, word, retry, approved, building, one-line reason and line, redacted and bounded). Written under the landing lock; the `# car` lines are made from it. |
+| `train.<repo>` | acting train passes | JSON `{"cars","pending","left","view"}`: the durable train (cars in landing order, the pending merge/reset/sendback operation, departures with their reason) and `view.rows`, the console's rows as the last pass published them (the same JSON as a `# car` line). Rewritten under the landing lock on every state it shows: an admission, a merge request, a leave, or a computed step (waiting for build, would merge). `train.order.<repo>` is the separate preferred order beside it. |
 | `coord.routing` | coordinator service | Note cursor, pending review route and controller digest. The coordinator saves progress under `lock.coord.routing`. |
 | `landed.log` | controller | `<UTC> <repo> #<pr> <merge sha>` per merge, followed by a tab and the review record JSON. Readers also accept older four-field rows. |
 | `hold` | coordinator, controller | The coordinator alerts the controller and holds until reset at 20% of the GraphQL limit or the configured point floor, whichever is higher. Defer every call that can wait. |
@@ -647,7 +648,8 @@ empty author set or malformed ledger blocks; neither merge nor close deletes led
 
 Builders write verdicts to both buckets until cutover. Gate readers prefer a final `HGL_VERDICTS` verdict, then a final legacy verdict; otherwise they use the newest matching non-final copy by the hub's write time. Only builder users may write either copy.
 
-`# car <JSON>` is one pull request scheduled to land, for the console's page: per
+`# car <JSON>` is one pull request scheduled to land, for the console's page; the same
+rows are in `train.<repo>`'s `view` (hgl-ai#735): per
 repository with a train, the cars in order, then open PRs in preferred and Ready order,
 then open departures waiting for a Ready. Fields: `repo`, `pr`, `position`, `car`,
 `preference` (optional rank in the admission preference list),

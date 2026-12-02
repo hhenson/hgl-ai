@@ -464,8 +464,10 @@ granted what the page's own watches need and no more (`users::permissions`):
 - Its inbox prefix is `_INBOX_VIEWER`, the only subjects it may subscribe to: it never
   sees another client's replies on `_INBOX.>` (the console's reads of sessions and
   threads). Every other user's is `_INBOX.<public key>`, likewise its own (hgl-ai#111).
-- Of `HGL_STATE`, only `prs`, `backlog`, `landed.log`, `tasks`, `mode` and `hold`, by
-  subject: direct gets `DIRECT.GET.<stream>.<subject>`, never the forms whose body names
+- Of `HGL_STATE`, only `prs`, `backlog`, `landed.log`, `tasks`, `mode`, `hold`, `power`,
+  `dispatch.idle` and the one-token `train.*` (each repository's `train.<repo>`, never
+  the `train.order.<repo>` beside it), by subject: direct gets
+  `DIRECT.GET.<stream>.<subject>`, never the forms whose body names
   the key (`DIRECT.GET.<stream>`, `STREAM.MSG.GET`). No `verdict.*`, `decisions.log` or
   `coord.alerts`. The page watches each key on its own.
 - Consumers only in the filtered create form,
