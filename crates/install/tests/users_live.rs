@@ -334,6 +334,59 @@ async fn active_configuration_writes_require_the_lander_or_admin() {
     }
 }
 
+/// hgl-ai#721: only the lander publishes the controller's runbook and its history; every
+/// other role that writes `HGL_STATE` is refused both keys, in both layouts. (The
+/// accounts write sweep cannot see this: a seat's own `HGL_STATE.>` covers the keys.)
+#[tokio::test]
+async fn controller_runbook_writes_require_the_lander() {
+    for accounts in [false, true] {
+        let Some(hub) = Hub::start_layout(accounts, &[], |_, conf| conf) else {
+            return;
+        };
+        let admin = hub.bus("hub-admin").await;
+        admin.provision().await.unwrap();
+        let lander = hub.bus("hub-lander").await;
+        let current = hgl_ai_proto::runbook::KEY;
+        let archive = hgl_ai_proto::runbook::revision_key(1);
+        lander.state_put(current, "lander").await.unwrap();
+        lander.state_create(&archive, "lander").await.unwrap();
+        let mut others = vec!["build-1", "hub-coord", "lab1-builder"];
+        if accounts {
+            others.push("console");
+        }
+        for who in others {
+            let b = hub.bus(who).await;
+            let (_, rev) = b.state_last(current).await.unwrap();
+            let wrote = [
+                b.state_put(current, who).await.is_ok(),
+                b.state_replace(current, who, rev).await.is_ok(),
+                b.state_put(&archive, who).await.is_ok(),
+                b.state_create(&hgl_ai_proto::runbook::revision_key(2), who)
+                    .await
+                    .is_ok(),
+            ];
+            assert_eq!(wrote, [false; 4], "accounts {accounts}: {who}");
+            // It still reads them, as every controller turn's bridge must.
+            assert_eq!(
+                b.state_get(current).await.unwrap().unwrap().value,
+                "lander",
+                "accounts {accounts}: {who}"
+            );
+        }
+        assert_eq!(
+            admin.state_get(&archive).await.unwrap().unwrap().value,
+            "lander"
+        );
+        assert!(
+            admin
+                .state_get(&hgl_ai_proto::runbook::revision_key(2))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
 fn seat(s: &str) -> Seat {
     Seat::new(s).unwrap()
 }

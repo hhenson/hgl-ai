@@ -312,7 +312,8 @@ hgl-ai runbook log
 ```
 
 Only the lander's hub user writes `controller.runbook` and `controller.runbook.>`;
-every other role reads them (both hub layouts). `publish` refuses an empty source,
+every other role reads them. The single layout denies the keys to other roles; the
+accounts layout adds a publish deny (`accounts::WRITE_NARROWED`) because imports only add. `publish` refuses an empty source,
 then renders this host's `[fleet]` policy after it. It numbers the next revision after
 both the current key and the newest archive, refuses a current key that differs from its
 archive or trails the history, compare-and-sets `controller.runbook` on its revision

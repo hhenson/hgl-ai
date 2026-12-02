@@ -6,6 +6,8 @@ use hgl_ai_proto::{
 
 use hgl_ai_proto::runbook::KEY as RUNBOOK_KEY;
 
+// `RUNBOOK_KEY` rows are listed in `accounts::WRITE_NARROWED`, which the accounts layout denies.
+
 use super::{Access, Row, Target, all, keys, kv, row};
 
 pub(super) fn rows() -> Vec<Row> {
