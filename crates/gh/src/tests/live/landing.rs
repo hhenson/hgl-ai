@@ -173,7 +173,17 @@ async fn hgl_ai_landing_activates_another_repositorys_recipe_and_reports_its_rev
             &config_file('c', "previous recipe"),
         );
 
-    let landed = land::land(&gh, &s, &b, "hgl-ai", 7, HEAD, &Default::default())
+    let opts = land::LandOpts::default();
+    b.state_put("test.fault.config-imported", "stop")
+        .await
+        .unwrap();
+    let stopped = land::land(&gh, &s, &b, "hgl-ai", 7, HEAD, &opts)
+        .await
+        .unwrap();
+    assert_eq!(stopped.outcome.kind(), crate::gate::Kind::Partial);
+    b.state_del("test.fault.config-imported").await.unwrap();
+
+    let landed = land::land(&gh, &s, &b, "hgl-ai", 7, HEAD, &opts)
         .await
         .unwrap();
     let recipe = b.build_get("recipe.alpha").await.unwrap().unwrap();
