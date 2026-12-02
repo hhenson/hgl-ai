@@ -854,20 +854,29 @@ impl Facts<'_> {
                 }
         });
         match (same.next(), same.next()) {
-            (Some(p), None) if p.pr.row.head != head => Action::Superseded {
-                pr: p.number(),
-                branch: receipt.is_none().then(|| p.pr.branch.clone()),
-                request: receipt.as_ref().and_then(|r| {
-                    let key = TaskKey {
-                        repo: key.repo.clone(),
-                        issue: p.number(),
-                    };
-                    let past = self.history.pulls.get(&key)?;
-                    past.requested
-                        .get(&(r.head.clone(), n.sender.clone()))
-                        .copied()
-                }),
-            },
+            (Some(p), None)
+                if p.pr.row.head != head
+                    && !(n.kind == Kind::Ready
+                        && p.pr
+                            .train_merge
+                            .as_ref()
+                            .is_some_and(|merge| merge.own == head)) =>
+            {
+                Action::Superseded {
+                    pr: p.number(),
+                    branch: receipt.is_none().then(|| p.pr.branch.clone()),
+                    request: receipt.as_ref().and_then(|r| {
+                        let key = TaskKey {
+                            repo: key.repo.clone(),
+                            issue: p.number(),
+                        };
+                        let past = self.history.pulls.get(&key)?;
+                        past.requested
+                            .get(&(r.head.clone(), n.sender.clone()))
+                            .copied()
+                    }),
+                }
+            }
             _ => self.forward(),
         }
     }

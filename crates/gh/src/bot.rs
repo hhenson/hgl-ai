@@ -384,6 +384,16 @@ pub fn ready_mark(comments: &[Comment], head: &str) -> ReadyMark {
 /// ends): `comments` are only those after it, and a note in the run may have cleared Ready,
 /// so the mark starts cleared at `gap`. A `Ready` among `comments` marks it again.
 pub fn ready_mark_across(comments: &[Comment], head: &str, gap: Option<&str>) -> ReadyMark {
+    ready_mark_for_train(comments, head, None, gap)
+}
+
+/// A proven train merge allows the author's own head as another Ready source.
+pub(crate) fn ready_mark_for_train(
+    comments: &[Comment],
+    head: &str,
+    own: Option<&str>,
+    gap: Option<&str>,
+) -> ReadyMark {
     let mut notes: Vec<(&str, NoteState, Option<&str>)> = comments
         .iter()
         .filter_map(|c| {
@@ -402,7 +412,8 @@ pub fn ready_mark_across(comments: &[Comment], head: &str, gap: Option<&str>) ->
         cleared: gap.map(String::from),
     };
     for (at, st, declared) in notes {
-        let at_head = declared.is_some_and(|d| names_head(d, head));
+        let at_head = declared
+            .is_some_and(|d| names_head(d, head) || own.is_some_and(|own| names_head(d, own)));
         let keeps = match st {
             NoteState::Ready if at_head && declared.is_some_and(|d| d.len() >= READY_HEAD_MIN) => {
                 mark.at = Some(at.to_string());

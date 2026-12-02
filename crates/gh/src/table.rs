@@ -374,9 +374,79 @@ pub struct PrInfo {
     pub ready_cleared: Option<String>,
     /// A Ready in the observed window whose later approvals name its source or the built head.
     pub(crate) carried_ready_at: Option<String>,
+    pub(crate) train_merge: Option<TrainMerge>,
+    /// Ready order on a verified train merge, allowing the author's own head.
+    pub(crate) train_ready_at: Option<String>,
     pub(crate) comment_gap: bool,
     pub url: String,
     pub review_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrainMerge {
+    pub own: String,
+    pub parent: String,
+}
+
+const TRAIN_MERGE_FIELDS: &str = "oid messageHeadline author { user { login } }
+    signature { isValid wasSignedByGitHub } parents(first: 1) { totalCount nodes { oid } }";
+
+impl TrainMerge {
+    fn from_commit(commit: &Value, pr: u64, head: &str, authors: &[String]) -> Option<Self> {
+        if commit["oid"].as_str()? != head
+            || commit.pointer("/parents/totalCount")?.as_u64()? != 2
+            || !commit.pointer("/signature/isValid")?.as_bool()?
+            || !commit.pointer("/signature/wasSignedByGitHub")?.as_bool()?
+            || !crate::bot::is_note_author(commit.pointer("/author/user/login")?.as_str()?, authors)
+        {
+            return None;
+        }
+        let own = commit["messageHeadline"]
+            .as_str()?
+            .strip_prefix(&format!("Train merge for #{pr} (own "))?
+            .strip_suffix(')')?;
+        let parent = commit.pointer("/parents/nodes/0/oid")?.as_str()?;
+        hgl_ai_proto::check_head(own).ok()?;
+        hgl_ai_proto::check_head(parent).ok()?;
+        Some(Self {
+            own: own.into(),
+            parent: parent.into(),
+        })
+    }
+
+    pub(crate) async fn read(
+        gh: &impl crate::exec::Gh,
+        settings: &crate::Settings,
+        repo: &str,
+        pr: u64,
+        head: &str,
+    ) -> Result<Option<Self>> {
+        let query = format!(
+            "query TrainMergeParent($owner: String!, $name: String!, $oid: GitObjectID!) {{
+              repository(owner: $owner, name: $name) {{
+                object(oid: $oid) {{ ... on Commit {{ {TRAIN_MERGE_FIELDS} }} }}
+              }}
+            }}"
+        );
+        let pages = crate::exec::graphql(
+            gh,
+            &query,
+            &[
+                ("owner", settings.owner.clone()),
+                ("name", repo.into()),
+                ("oid", head.into()),
+            ],
+            false,
+        )
+        .await
+        .map_err(crate::redacted_gh_error(
+            "checking the train merge's first parent",
+        ))?;
+        Ok(pages
+            .first()
+            .and_then(|page| page.pointer("/data/repository/object"))
+            .and_then(|commit| Self::from_commit(commit, pr, head, &settings.note_authors)))
+    }
 }
 
 /// The coordinator's query: one request for every repository (aliases `r0`, `r1`, ...).
@@ -404,7 +474,7 @@ fragment R on Repository {{
       early: comments(first: {EARLY}) {{ totalCount nodes {{ databaseId author {{ login }} body createdAt updatedAt }} }}
       late: comments(last: {LATE}) {{ nodes {{ databaseId author {{ login }} body createdAt updatedAt }} }}
       reviews(last: 30) {{ nodes {{ author {{ login }} commit {{ oid }} state url }} }}
-      commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ state contexts(first: 0) {{
+      commits(last: 1) {{ nodes {{ commit {{ {TRAIN_MERGE_FIELDS} statusCheckRollup {{ state contexts(first: 0) {{
         checkRunCount checkRunCountsByState {{ state count }}
         statusContextCount statusContextCountsByState {{ state count }}
       }} }} }} }} }}
@@ -424,6 +494,7 @@ pub(crate) fn train_query() -> String {
       pageInfo {{ hasNextPage endCursor }}
       nodes {{
         number isDraft headRefOid headRefName baseRefName url
+        commits(last: 1) {{ nodes {{ commit {{ {TRAIN_MERGE_FIELDS} }} }} }}
         early: comments(first: {EARLY}) {{ totalCount nodes {{ databaseId author {{ login }} body createdAt updatedAt }} }}
         late: comments(last: {LATE}) {{ nodes {{ databaseId author {{ login }} body createdAt updatedAt }} }}
       }}
@@ -576,11 +647,18 @@ fn pr_info(
     let notes = by_note_authors(read_notes, note_authors);
     let carried_ready_at = crate::bot::carried_ready_at(&notes, &head).map(str::to_owned);
     let mark = ready_mark_across(&notes, &head, gap.as_deref());
-    let rollup = nodes(p, &["commits"])
+    let commit = nodes(p, &["commits"])
         .first()
         .and_then(|c| c.get("commit"))
-        .filter(|c| c.get("oid").and_then(Value::as_str) == Some(head.as_str()))
-        .and_then(|c| c.get("statusCheckRollup"));
+        .filter(|c| c.get("oid").and_then(Value::as_str) == Some(head.as_str()));
+    let train_merge = commit.and_then(|c| TrainMerge::from_commit(c, number, &head, note_authors));
+    let train_ready_at = train_merge
+        .as_ref()
+        .filter(|m| m.parent == m.own)
+        .and_then(|m| {
+            crate::bot::ready_mark_for_train(&notes, &head, Some(&m.own), gap.as_deref()).at
+        });
+    let rollup = commit.and_then(|c| c.get("statusCheckRollup"));
     let state = rollup.and_then(|r| r.get("state")).and_then(Value::as_str);
     let mut ready_families: Vec<Family> = comments
         .iter()
@@ -649,6 +727,8 @@ fn pr_info(
         ready_at: mark.at,
         ready_cleared: mark.cleared,
         carried_ready_at,
+        train_merge,
+        train_ready_at,
         comment_gap: gap.is_some(),
         url: p
             .get("url")
