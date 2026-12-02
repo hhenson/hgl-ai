@@ -65,6 +65,12 @@ pub trait Hub {
     fn hosts(&self, cfg: &Config) -> impl Future<Output = Result<Vec<HostRecord>, String>>;
     /// Doctor (`hub version`): the version the hub's server reports.
     fn server_version(&self, cfg: &Config) -> impl Future<Output = Result<String, String>>;
+    /// Doctor (`train runner`): who holds `repo`'s landing lock now.
+    fn train_holder(
+        &self,
+        cfg: &Config,
+        repo: &str,
+    ) -> impl Future<Output = Result<Option<String>, String>>;
 }
 
 /// A consumer on the telemetry streams that lives on without its page: durable, or with an
@@ -512,6 +518,14 @@ impl Hub for BusHub {
         Ok(())
     }
 
+    async fn train_holder(&self, cfg: &Config, repo: &str) -> Result<Option<String>, String> {
+        let bus = Bus::connect(cfg).await.map_err(|e| e.to_string())?;
+        bus.lock_snapshot(&hgl_ai_proto::land_lock_key(repo))
+            .await
+            .map(|lease| lease.map(|l| l.holder().to_string()))
+            .map_err(|e| e.to_string())
+    }
+
     async fn slack_startup(&self, cfg: &Config) -> Result<Option<String>, String> {
         let bus = Bus::connect(cfg).await.map_err(|e| e.to_string())?;
         bus.state_get(hgl_ai_proto::SLACK_STARTUP_KEY)
@@ -665,6 +679,8 @@ pub(crate) mod fake {
         pub hosts: Vec<HostRecord>,
         /// What [`Hub::server_version`] answers when reachable.
         pub version: String,
+        /// What [`Hub::train_holder`] answers when reachable.
+        pub train_holder: Option<String>,
     }
 
     impl FakeHub {
@@ -684,6 +700,7 @@ pub(crate) mod fake {
                 })),
                 hosts: Vec::new(),
                 version: "2.15.3".into(),
+                train_holder: None,
             }
         }
         pub fn down() -> Self {
@@ -716,6 +733,14 @@ pub(crate) mod fake {
             _credential: hgl_ai_bus::Credential,
         ) -> Result<(), BusError> {
             self.answer("credential", cfg)
+        }
+        /// Not in `calls`, as `server_version`.
+        async fn train_holder(&self, cfg: &Config, _repo: &str) -> Result<Option<String>, String> {
+            if self.reachable {
+                Ok(self.train_holder.clone())
+            } else {
+                Err(format!("unreachable at {}", cfg.hub.url))
+            }
         }
         /// Not in `calls`: the other checks' order is what those record.
         async fn server_version(&self, cfg: &Config) -> Result<String, String> {

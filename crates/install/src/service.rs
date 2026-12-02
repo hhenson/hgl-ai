@@ -399,8 +399,17 @@ pub fn unit_path(env: &Env, s: Service) -> PathBuf {
 
 const BRIDGE_RELOAD: &str = "ExecReload=/bin/kill -HUP $MAINPID\n";
 
+/// One quoted `Environment=` line.
+pub(crate) fn systemd_env(k: &str, v: &str) -> String {
+    let v = v
+        .replace('%', "%%")
+        .replace('\\', r"\\")
+        .replace('"', "\\\"");
+    format!("Environment=\"{k}={v}\"\n")
+}
+
 /// Quote one `ExecStart` word for systemd.
-fn systemd_word(s: &str) -> String {
+pub(crate) fn systemd_word(s: &str) -> String {
     let s = s.replace('%', "%%");
     if s.chars()
         .any(|c| c.is_whitespace() || "\"'\\;$".contains(c))
@@ -440,11 +449,7 @@ pub fn render_systemd(spec: &Spec) -> String {
         s.push_str(BRIDGE_RELOAD);
     }
     for (k, v) in &spec.env {
-        let v = v
-            .replace('%', "%%")
-            .replace('\\', r"\\")
-            .replace('"', "\\\"");
-        s.push_str(&format!("Environment=\"{k}={v}\"\n"));
+        s.push_str(&systemd_env(k, v));
     }
     s.push_str("Restart=on-failure\nRestartSec=10\n");
     match &spec.log {
@@ -599,6 +604,19 @@ impl Drop for BridgeInstallGuard {
         // A child forked by a parallel thread may still have the descriptor.
         let _ = self.0.unlock();
     }
+}
+
+/// Hold `path` exclusively until the guard drops; fails at once when another holds it.
+pub(crate) fn lock_file(path: &Path) -> Result<BridgeInstallGuard> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(io_at(path))?;
+    file.try_lock().map_err(|e| io_at(path)(e.into()))?;
+    Ok(BridgeInstallGuard(file))
 }
 
 pub(crate) fn prepare_bridge_install(sys: &dyn System) -> Result<Option<BridgeInstallGuard>> {

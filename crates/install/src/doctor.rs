@@ -99,6 +99,7 @@ pub use macos::record_bridge_sign_in;
 pub use podman::podman_checks;
 mod separation;
 mod single_user;
+mod train;
 
 pub use codex::*;
 use console::*;
@@ -973,6 +974,9 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             su.as_ref(),
             client_user.is_none(),
         ));
+        if !server_side && client_user.is_none() {
+            out.extend(train::train_checks(sys, hub, c).await);
+        }
         // Lingering keeps the client's user services up: none here on the server side,
         // nor for an installer whose client is another user.
         if !server_side

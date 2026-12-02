@@ -64,6 +64,7 @@ hgl-ai server user add NAME --role ROLE [--nkey PUBKEY] [--rotate]
 hgl-ai server user list|remove NAME
 hgl-ai client install --hub URL --token-file FILE --host LABEL [--work-root DIR] [--no-builder]
 hgl-ai client uninstall
+hgl-ai client train install|uninstall     the landing train's user timers (Linux)
 hgl-ai init                               provision stream and buckets (idempotent)
 hgl-ai doctor                             check config, hub, CLIs, skills, services, disk
 

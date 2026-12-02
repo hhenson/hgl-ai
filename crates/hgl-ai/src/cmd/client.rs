@@ -3,6 +3,7 @@
 use hgl_ai_install::{
     BusHub, DryRun, Os, System, client,
     service::{self, Service},
+    train,
 };
 
 use super::server::{lift, real_system};
@@ -29,12 +30,44 @@ enum Sub {
         #[arg(long)]
         check_credential: bool,
     },
+    /// The landing train's user timers, one per repository with a train (Linux). Run as the
+    /// account that may call the landing helper.
+    Train {
+        #[command(subcommand)]
+        cmd: TrainTimers,
+    },
     /// Remove the bridge service and the skills; keep config.toml and the token unless --purge.
     Uninstall {
         /// Remove the attended macOS client, keeping the user's personal CLI state.
         #[arg(long)]
         single_user: bool,
         /// Also remove config.toml and the token copy.
+        #[arg(long)]
+        purge: bool,
+        /// Print what would change; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum TrainTimers {
+    /// Write hgl-ai-train@.service and .timer and enable the timers.
+    Install {
+        /// The fleet bot's GitHub token, mode 0600; written to train-gh.env beside
+        /// config.toml. Not needed with [github] token_file, or to keep an earlier one.
+        #[arg(long, value_name = "FILE")]
+        token_file: Option<String>,
+        /// Enable lingering (`loginctl enable-linger`) so the timers run without a login.
+        #[arg(long)]
+        linger: bool,
+        /// Print what would change; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Disable and remove the timers; keep train-gh.env unless --purge.
+    Uninstall {
+        /// Also remove train-gh.env.
         #[arg(long)]
         purge: bool,
         /// Print what would change; change nothing.
@@ -100,6 +133,18 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let dry = DryRun::new(&real);
     let pick = |d: bool| -> &dyn System { if d { &dry } else { &real } };
     let (a, daemon, check_credential) = match args.cmd {
+        Sub::Train { cmd } => {
+            match cmd {
+                TrainTimers::Install {
+                    token_file,
+                    linger,
+                    dry_run,
+                } => train::install(pick(dry_run), &train::Opts { token_file, linger }),
+                TrainTimers::Uninstall { purge, dry_run } => train::uninstall(pick(dry_run), purge),
+            }
+            .map_err(lift)?;
+            return Ok(EXIT_OK);
+        }
         Sub::Uninstall {
             purge,
             dry_run,
