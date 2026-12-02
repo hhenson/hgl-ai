@@ -177,6 +177,20 @@ pub struct RepoGate {
     /// Repositories in `github.spec_repos` require `owner_bar = true` to opt in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub train: bool,
+    /// How many minutes the front waits for a merge-only Ready before yielding.
+    #[serde(
+        default = "default_train_wait_minutes",
+        skip_serializing_if = "is_default_train_wait_minutes"
+    )]
+    pub train_wait_minutes: u32,
+}
+
+fn default_train_wait_minutes() -> u32 {
+    20
+}
+
+fn is_default_train_wait_minutes(value: &u32) -> bool {
+    *value == default_train_wait_minutes()
 }
 
 fn yes() -> bool {
@@ -224,6 +238,7 @@ impl Default for RepoGate {
             coordinator_lands: false,
             auto_land_block_labels: default_auto_land_block_labels(),
             train: false,
+            train_wait_minutes: default_train_wait_minutes(),
         }
     }
 }
@@ -483,6 +498,11 @@ pub fn validate_gates(
     gates: &BTreeMap<String, RepoGate>,
     spec_repos: &[String],
 ) -> Result<(), String> {
+    if let Some((repo, _)) = gates.iter().find(|(_, gate)| gate.train_wait_minutes == 0) {
+        return Err(format!(
+            "github.gate.{repo}.train_wait_minutes must be positive"
+        ));
+    }
     match gates.iter().find(|(repo, gate)| {
         (gate.coordinator_lands || gate.train)
             && !gate.owner_bar
@@ -525,6 +545,18 @@ pub fn validate_pins(pins: &[Pin]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn train_wait_minutes_defaults_and_must_be_positive() {
+        let mut gate: RepoGate = toml::from_str("train = true").unwrap();
+        assert_eq!(gate.train_wait_minutes, 20);
+        gate = toml::from_str("train_wait_minutes = 5").unwrap();
+        assert_eq!(gate.train_wait_minutes, 5);
+        let mut gates = BTreeMap::from([("alpha".into(), gate)]);
+        assert!(validate_gates(&gates, &[]).is_ok());
+        gates.get_mut("alpha").unwrap().train_wait_minutes = 0;
+        assert!(validate_gates(&gates, &[]).is_err());
+    }
 
     #[test]
     fn implementor_pool_load_settings_default_and_round_trip() {
