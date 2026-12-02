@@ -555,6 +555,7 @@ mod reuse;
 
 mod class;
 mod clean;
+mod controller;
 mod disk;
 mod ends;
 mod failover;

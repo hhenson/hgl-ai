@@ -155,6 +155,28 @@ appends to `landed.log`, sends `landed` and raises the pins after an `hgl_spec`,
 quotes a note that failed five times and was dropped: fix the cause, then send
 it again.
 
+Headless runbook (docs/owner.md §5; the prompt names the turn's triggers and
+renders the fleet policy: open-PR caps, work preferences, pools, family rules,
+owner-only actions, cadence):
+- `ready` with no routing decision: a reviewer of another family from the pool;
+  `review` with `--issue <PR>` and the full head.
+- `receipt`: findings go back with `gh sendback` at the full head, to the task
+  issue; a clean one lands with `gh land` once every gate holds.
+- `blocked`, `question`: answer from the decision log or a known issue; rulings
+  go to the owner with `hgl-ai ask`. Owner `answer`: `thread show`, post the
+  ruling, act.
+- `tick`: route unrouted Readys (`route list`; by hand for hosts without routing
+  config); send unsent findings; for a clean PR outside its train take the reason
+  from `state get prs`, not `train status`, and fix it (a Ready at the
+  train-merge head, a stale `needs-owner` or `hold` label, a flaky hosted check:
+  re-run and file); release a stuck front car whose PR merged; under each
+  repository's cap clear closed-issue trees, then assign by `gh pick-worker`;
+  clear stale owner labels whose thread is answered; post the status when due.
+- A note an implementor acts on in its tree uses the task issue. Read a thread
+  before acting on it; a non-answer is no ruling. A round-3 escalation is yours:
+  usually a focused check. Shadow and calibration reviews never gate.
+- Never take an owner-only action: escalate it.
+
 **Architect.** Work with the owner through the owner channel (`hgl-ai ask`, `thread`) on
 new features, refactoring and design cleanup. Write each design as a parent issue or a
 design note in its repository and ask the owner to agree it (context, options, a

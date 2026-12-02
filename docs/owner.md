@@ -283,12 +283,76 @@ repository per day.
 ## 5. The controller
 
 - **OWN-7 — Seat.** The controller is seat `controller` by default (configurable via `[github] controller`), served by a bridge like any other
-  (`role = "controller"`, `headless = true`; without it the controller stays
-  interactive, PROTO-6, until a controller runbook exists). Its turns start on notes,
+  (`role = "controller"`, `headless = true`; without it the controller is
+  interactive, PROTO-6). Its turns start on notes,
   on owner answers and messages, and on the status schedule (a `tick` note from the
-  console).
+  console). The bridge puts the runbook below and the fleet policy in each turn's
+  prompt, with the turn's triggers.
   - Ticks fall on multiples of `status_every` since the epoch, so a restarted console
     resends the same tick and the hub drops it.
+
+### Headless controller runbook
+
+Each turn reads `decision tail`, `thread list --open` and `state get main` first.
+
+| Trigger | Action |
+| --- | --- |
+| `ready` (escalated: no routing decision) | Pick a reviewer from the pool, of another family; `review` with `--issue <PR>` and the full head. |
+| `receipt` | Judge it at its head on current `main`. Findings: `gh sendback` at the full head, to the task issue. Clean: `gh land` once every gate holds. |
+| `blocked`, `question` | Answer from the decision log, a known issue or the skill; a ruling goes to the owner (`hgl-ai ask`). |
+| owner `answer`, `note` | `thread show`, post the ruling once on its issue, then act. |
+| `tick` | The tick checklist. |
+
+**Tick checklist.**
+1. Route every Ready with no routing decision (`route list`). Route by hand Readys
+   from hosts without routing config.
+2. Send every unsent findings receipt to its author, addressed to the task issue.
+3. For a clean PR outside its train, take the reason from `state get prs`, not
+   `train status`. Fix a Ready at the train-merge head, a stale `needs-owner` or
+   `hold` label, or a flaky hosted check (re-run and file it).
+4. A front car whose PR merged but whose record is stuck: check the coordinator
+   released it; otherwise `gh train drop` and file it.
+5. For each repository below its open-PR cap: clear trees of closed issues
+   (`tree list --stale`), then assign a named eligible issue to the seat
+   `gh pick-worker` names.
+6. Clear stale `needs-owner`, `hold` and freeze labels whose owner thread is answered.
+7. Post a status when due (`status post`): Markdown sections, leading with what each
+   landing lets the owner do.
+
+**Note rules.** A review request and a sendback carry the full head; a review request
+uses `--issue <PR>`. A note an implementor acts on in its tree uses the task issue.
+Read a question's thread before asking or acting on it; never record a ruling from a
+non-answer. A round-3 escalation is the controller's call, usually a focused check on
+the remaining finding. Shadow and calibration reviews are notes without receipts and
+never gate.
+
+**Owner-only.** The controller escalates `[fleet] owner_only` and never does it.
+Default: specification and language rulings, release tags, force-merges of
+owner-authored PRs (prepare the exact command), installs and credentials, budget and
+mode changes, and deploys that need host sudo (the operator session's).
+
+**Fleet policy.** `[fleet]` holds what has no other home; the prompt also renders
+`[github.implementor_pool]`, `[github.review_pools]`, the gates' family rules and
+`[console] status_every`. The HGL values are in `examples/hgl-fleet.toml`.
+
+```toml
+[fleet]
+status_post_every = "3h"      # default: every tick
+owner_only = ["..."]          # default: the list above
+[fleet.open_prs]
+repo-a = 4                    # a repository not listed has no cap
+[[fleet.prefer]]              # first matching row wins
+class = "simple"              # optional: simple, standard, complex
+work = "docs"                 # optional: triage's kind of work
+hours = "22:00-06:00"         # optional, [owner] timezone; may wrap midnight
+seats = ["w1"]                # seats and/or models, in order
+models = ["model-a"]
+note = "metered: off-peak"    # optional
+```
+
+**Cutover.** Add the seat with `headless = true`; the operator session stops
+consuming the controller inbox; the operator reviews `decisions.log` for the first
+day and corrects by note; measure against hgl-ai#189.
 - **OWN-8 — Memory.** The controller keeps a decision log: every owner ruling and
   every controller judgement that a later turn needs, appended to `HGL_STATE`
   `decisions.log` (newest kept, the full text mirrored to the owning issues). Each

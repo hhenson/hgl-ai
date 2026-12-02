@@ -34,6 +34,191 @@ pub struct Context<'a> {
     pub mode: Option<&'a str>,
     /// The rendered active rules for this implementor turn, or the fallback on absence.
     pub author_checklist: Option<&'a str>,
+    /// The rendered fleet policy for a headless controller turn ([`fleet_policy`]).
+    pub fleet_policy: Option<&'a str>,
+}
+
+/// What a headless controller turn does, per trigger and per tick (OWN-7). It mirrors the
+/// skill's Controller section; the policy values come from [`fleet_policy`].
+const CONTROLLER_RUNBOOK: &str = "\
+Controller runbook (OWN-7; the skill's Controller section):\n\
+- Every turn: act on the notes below; record a judgement a later turn needs with `hgl-ai decision add`.\n\
+- ready (escalated, no routing decision in `hgl-ai route list`): pick a reviewer from the pool, of a family other than the author's; send `review` with `--issue <PR>` and the full head.\n\
+- receipt: judge it at its exact head on current main. Findings: `hgl-ai gh sendback` with the full head, addressed to the task issue. Clean: `hgl-ai gh land` once every gate holds. Shadow or calibration receipts never gate.\n\
+- blocked, question: answer from the decision log, a known issue or the skill; a ruling goes to the owner with `hgl-ai ask`.\n\
+- answer or note from the owner: read its thread (`hgl-ai thread show`), post the ruling once on its issue, then act.\n\
+- tick: run the tick checklist.\n\
+Tick checklist:\n\
+1. Every Ready with no routing decision gets a reviewer (`hgl-ai route list`); route by hand Readys from hosts without routing config.\n\
+2. Every findings receipt not yet sent back goes to its author, addressed to the task issue.\n\
+3. Every clean PR outside its train: take the real reason from `hgl-ai state get prs`, not `train status`, and fix it: a Ready at the train-merge head, a stale `needs-owner` or `hold` label, a flaky hosted check (re-run it and file it).\n\
+4. A train front car whose PR merged but whose record is stuck: check the coordinator released it; if not, `hgl-ai gh train drop REPO PR` and file it.\n\
+5. Free capacity per repository under its open-PR cap: first clear trees of closed issues (`hgl-ai tree list --stale`), which count as load; then assign a named eligible issue to the seat `hgl-ai gh pick-worker` names, rechecking that it is free.\n\
+6. Clear stale `needs-owner`, `hold` and freeze labels on items whose owner thread is answered.\n\
+7. Post a status (`hgl-ai status post`) when due (`hgl-ai status list` shows the last): Markdown sections, leading with what each landing lets the owner do.\n\
+Note rules:\n\
+- A review request and a sendback carry the full 40-character head; a review request uses `--issue <PR>`.\n\
+- A note an implementor acts on in its tree uses the task issue; addressed to the PR, it runs without a tree and Ready fails.\n\
+- Read an owner question's thread (`hgl-ai thread show`) before asking or acting on it. Never record a ruling from a non-answer.\n\
+- A round-3 review escalation is your call; a focused check on the remaining finding is usually right.\n\
+- Route shadow and calibration reviews as notes without receipts; they never gate.\n\
+- Escalate the owner-only actions below with `hgl-ai ask`; never take them.\n";
+
+/// Upper bound of the rendered fleet policy.
+pub const MAX_POLICY: usize = 8 << 10;
+
+/// The fleet policy a headless controller reads (OWN-7): `[fleet]`, the pools and gates of
+/// `[github]` and the tick cadence of `[console]`. Bounded by [`MAX_POLICY`].
+pub fn fleet_policy(cfg: &hgl_ai_config::Config) -> String {
+    let text = |t: &str| single_line(t.trim(), hgl_ai_config::fleet::MAX_TEXT);
+    let seats = |v: &[Seat]| {
+        v.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let f = &cfg.fleet;
+    let mut s = String::from("Fleet policy (this host's configuration):\n");
+    let tick = cfg.console.as_ref().map_or_else(
+        || "the console's `status_every`".to_string(),
+        |c| format!("every {} (`[console] status_every`)", text(&c.status_every)),
+    );
+    let post = f.status_post_every.as_deref().map_or_else(
+        || "at every tick".to_string(),
+        |p| format!("every {}", text(p)),
+    );
+    let _ = writeln!(s, "- Ticks: {tick}; status post {post}.");
+    if f.open_prs.is_empty() {
+        s.push_str("- Open-PR caps: none configured.\n");
+    } else {
+        let caps: Vec<_> = f
+            .open_prs
+            .iter()
+            .map(|(r, n)| format!("{} {n}", text(r)))
+            .collect();
+        let _ = writeln!(
+            s,
+            "- Open-PR caps: {}; other repositories uncapped.",
+            caps.join(", ")
+        );
+    }
+    if f.prefer.is_empty() {
+        s.push_str("- Work preferences: none; use the worker pool.\n");
+    } else {
+        s.push_str("- Work preferences (first matching row):\n");
+        for p in &f.prefer {
+            let mut when = Vec::new();
+            when.push(p.class.map_or("any class".into(), |c| format!("class {c}")));
+            if let Some(w) = &p.work {
+                when.push(format!("work {}", text(w)));
+            }
+            if let Some(h) = &p.hours {
+                when.push(format!("{} {}", text(h), cfg.owner.timezone.name()));
+            }
+            let _ = write!(s, "  - {}:", when.join(", "));
+            if !p.seats.is_empty() {
+                let _ = write!(s, " seats {};", seats(&p.seats));
+            }
+            if !p.models.is_empty() {
+                let models: Vec<_> = p.models.iter().map(|m| text(m)).collect();
+                let _ = write!(s, " models {};", models.join(", "));
+            }
+            s.pop();
+            if let Some(n) = &p.note {
+                let _ = write!(s, " ({})", text(n));
+            }
+            s.push('\n');
+        }
+    }
+    let pool = &cfg.github.implementor_pool;
+    if pool.seats.is_empty() {
+        s.push_str("- Worker pool: none; `pick-worker` names no seat.\n");
+    } else {
+        let _ = write!(
+            s,
+            "- Worker pool: {}; free below {} active tasks",
+            seats(&pool.seats),
+            pool.max_active
+        );
+        if !pool.exclude.is_empty() {
+            let _ = write!(s, "; excluded {}", seats(&pool.exclude));
+        }
+        s.push_str(".\n");
+    }
+    if cfg.github.review_pools.is_empty() {
+        s.push_str("- Reviewer pools: none; route every review by hand.\n");
+    } else {
+        s.push_str("- Reviewer pools:\n");
+        for (repo, p) in &cfg.github.review_pools {
+            let mut parts = Vec::new();
+            for (name, v) in [
+                ("tier1", &p.tier1),
+                ("tier2", &p.tier2),
+                ("tier3", &p.tier3),
+            ] {
+                if let Some(v) = v {
+                    parts.push(format!("{name} {}", seats(v)));
+                }
+            }
+            if !p.seats.is_empty() {
+                parts.push(format!("fallback {}", seats(&p.seats)));
+            }
+            if p.manual {
+                parts.push("manual".into());
+            }
+            let _ = writeln!(s, "  - {}: {}", text(repo), parts.join("; "));
+        }
+    }
+    s.push_str(
+        "- Family rules: a merge needs a clean receipt from a family other than the author's (ROLE-11)",
+    );
+    let names = |pick: &dyn Fn(&hgl_ai_config::RepoGate) -> bool| {
+        cfg.github
+            .gate
+            .iter()
+            .filter(|(_, g)| pick(g))
+            .map(|(r, _)| text(r))
+            .collect::<Vec<_>>()
+    };
+    let bar = names(&|g| g.owner_bar);
+    if !bar.is_empty() {
+        let _ = write!(
+            s,
+            "; owner bar, also excluding the signing architect's family: {}",
+            bar.join(", ")
+        );
+    }
+    let open = names(&|g| !g.review_receipt);
+    if !open.is_empty() {
+        let _ = write!(s, "; no receipt required: {}", open.join(", "));
+    }
+    if !cfg.github.spec_repos.is_empty() {
+        let spec: Vec<_> = cfg.github.spec_repos.iter().map(|r| text(r)).collect();
+        let _ = write!(s, "; routed by hand: {}", spec.join(", "));
+    }
+    s.push_str(".\n- Owner-only (escalate; never do):");
+    for a in &f.owner_only {
+        let _ = write!(s, " {};", text(a));
+    }
+    s.pop();
+    s.push_str(".\n");
+    truncate(&s, MAX_POLICY)
+}
+
+/// The distinct note kinds of a batch, in order: the runbook lines this turn follows.
+fn triggers(notes: &[Item]) -> String {
+    let mut kinds: Vec<String> = Vec::new();
+    for (_, _, n) in notes {
+        let k = if n.sender.is_owner() {
+            format!("{} from the owner", n.kind)
+        } else {
+            n.kind.to_string()
+        };
+        if !kinds.contains(&k) {
+            kinds.push(k);
+        }
+    }
+    kinds.join(", ")
 }
 
 const CHECKLIST_INTRO: &str =
@@ -174,11 +359,18 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
         let _ = writeln!(s, "The controller is seat `{c}`.");
     }
     match c.role {
-        Role::Controller => s.push_str(
-            "You are the headless controller (OWN-7): this turn handles the notes below, \
-             then ends; never run `hgl-ai note wait`. Start from `hgl-ai decision tail`, \
-             `hgl-ai thread list --open` and `hgl-ai state get main` (OWN-8).\n",
-        ),
+        Role::Controller => {
+            s.push_str(
+                "You are the headless controller (OWN-7): this turn handles the notes below, \
+                 then ends; never run `hgl-ai note wait`. Start from `hgl-ai decision tail`, \
+                 `hgl-ai thread list --open` and `hgl-ai state get main` (OWN-8).\n",
+            );
+            let _ = writeln!(s, "Triggers in this turn: {}.", triggers(notes));
+            s.push_str(CONTROLLER_RUNBOOK);
+            if let Some(policy) = c.fleet_policy {
+                s.push_str(policy);
+            }
+        }
         Role::Implementor => {
             s.push_str(
                 "Run local builds in the foreground, never background them in the shell; wait for and report their summaries before ending the turn. When resolving merge conflicts, \
@@ -362,6 +554,7 @@ mod tests {
             hold: None,
             mode: None,
             author_checklist: None,
+            fleet_policy: None,
         }
     }
 
@@ -547,6 +740,123 @@ mod tests {
             "{p}"
         );
         assert!(!build(&ctx(None, &s), &[(1, 1, &n)]).contains("headless controller"));
+    }
+
+    fn policy_config() -> hgl_ai_config::Config {
+        let mut c = hgl_ai_config::Config::new("hub");
+        c.owner = toml::from_str("timezone = \"Asia/Dubai\"").unwrap();
+        c.console = Some(hgl_ai_config::Console {
+            status_every: "1h".into(),
+            ..Default::default()
+        });
+        c.github.spec_repos = vec!["spec".into()];
+        c.github.implementor_pool =
+            toml::from_str("seats = [\"w1\", \"w2\"]\nexclude = [\"w3\"]").unwrap();
+        c.github.review_pools =
+            toml::from_str("[demo]\ntier1 = [\"r1\"]\nseats = [\"r2\"]").unwrap();
+        c.github.gate =
+            toml::from_str("[demo]\n[spec]\nowner_bar = true\n[notes]\nreview_receipt = false")
+                .unwrap();
+        c.fleet = toml::from_str(
+            r#"status_post_every = "3h"
+owner_only = ["release tags", "password=hunter2hunter2hunter2 \u001b"]
+[open_prs]
+demo = 4
+[[prefer]]
+class = "simple"
+work = "docs"
+seats = ["w2"]
+models = ["m-light"]
+hours = "22:00-06:00"
+note = "off-peak metered"
+"#,
+        )
+        .unwrap();
+        c
+    }
+
+    #[test]
+    fn the_fleet_policy_renders_every_source_bounded_and_redacted() {
+        let mut cfg = policy_config();
+        let p = fleet_policy(&cfg);
+        for needle in [
+            "- Ticks: every 1h (`[console] status_every`); status post every 3h.",
+            "- Open-PR caps: demo 4; other repositories uncapped.",
+            "  - class simple, work docs, 22:00-06:00 Asia/Dubai: seats w2; models m-light (off-peak metered)",
+            "- Worker pool: w1, w2; free below 2 active tasks; excluded w3.",
+            "  - demo: tier1 r1; fallback r2",
+            "family other than the author's (ROLE-11)",
+            "owner bar, also excluding the signing architect's family: spec",
+            "no receipt required: notes",
+            "routed by hand: spec",
+            "- Owner-only (escalate; never do): release tags; ",
+        ] {
+            assert!(p.contains(needle), "missing {needle:?} in\n{p}");
+        }
+        assert!(!p.contains("hunter2") && !p.contains('\u{1b}'), "{p}");
+        cfg.console = None;
+        cfg.fleet = Default::default();
+        cfg.github.review_pools.clear();
+        cfg.github.implementor_pool = Default::default();
+        let p = fleet_policy(&cfg);
+        for needle in [
+            "the console's `status_every`; status post at every tick",
+            "Open-PR caps: none configured",
+            "Work preferences: none",
+            "Worker pool: none",
+            "Reviewer pools: none; route every review by hand",
+            "specification and language rulings",
+            "force-merges of owner-authored pull requests (prepare the exact command)",
+        ] {
+            assert!(p.contains(needle), "missing {needle:?} in\n{p}");
+        }
+        cfg.github.spec_repos = vec!["s".repeat(4 * MAX_POLICY)];
+        assert!(fleet_policy(&cfg).len() <= MAX_POLICY + 100);
+    }
+
+    #[test]
+    fn a_controller_turn_names_its_triggers_and_carries_runbook_and_policy() {
+        let s = seat("claude");
+        let cfg = policy_config();
+        let policy = fleet_policy(&cfg);
+        let mut c = ctx(None, &s);
+        c.role = Role::Controller;
+        c.fleet_policy = Some(&policy);
+        let ready = Note::new(seat("w1"), seat("claude"), Kind::Ready, "[codex] Ready");
+        let receipt = Note::new(seat("r1"), seat("claude"), Kind::Receipt, "{}");
+        let tick = Note::new(
+            seat("console"),
+            seat("claude"),
+            Kind::Tick,
+            "[console] Tick",
+        );
+        let answer = Note::new(Seat::owner(), seat("claude"), Kind::Answer, "a");
+        let p = build(
+            &c,
+            &[
+                (1, 1, &ready),
+                (2, 1, &receipt),
+                (3, 1, &ready),
+                (4, 1, &tick),
+                (5, 1, &answer),
+            ],
+        );
+        for needle in [
+            "Triggers in this turn: ready, receipt, tick, answer from the owner.\n",
+            "Controller runbook (OWN-7",
+            "Tick checklist:",
+            "`hgl-ai gh pick-worker` names",
+            "not `train status`",
+            "Never record a ruling from a non-answer",
+            "Fleet policy (this host's configuration):",
+            "Open-PR caps: demo 4",
+        ] {
+            assert!(p.contains(needle), "missing {needle:?} in\n{p}");
+        }
+        let mut w = ctx(None, &s);
+        w.fleet_policy = Some(&policy);
+        let p = build(&w, &[(1, 1, &tick)]);
+        assert!(!p.contains("Controller runbook") && !p.contains("Fleet policy"));
     }
 
     #[test]

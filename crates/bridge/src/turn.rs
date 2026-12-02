@@ -1030,6 +1030,8 @@ impl<B: BusApi> Bridge<B> {
         } else {
             None
         };
+        let fleet_policy =
+            (seat.cfg.role == Role::Controller).then(|| prompt::fleet_policy(&self.cfg));
         let text = prompt::build(
             &prompt::Context {
                 host: &self.cfg.host,
@@ -1045,6 +1047,7 @@ impl<B: BusApi> Bridge<B> {
                 hold: job.hold.as_deref(),
                 mode: job.mode.as_deref(),
                 author_checklist: author_checklist.as_deref(),
+                fleet_policy: fleet_policy.as_deref(),
             },
             &items,
         );
