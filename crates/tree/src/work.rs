@@ -22,6 +22,10 @@ use crate::{Result, TaskFile, TreeError, Trees};
 
 /// The work record beside `task.json`.
 pub const WORK_FILE: &str = "work.json";
+/// The index a recovery builds from a commit's tree before installing it.
+const READ_INDEX: &str = "hgl-ai-work.read.index";
+/// The ref that keeps an owed or journaled commit reachable, per local branch.
+pub const OWED_REF: &str = "refs/hgl-ai/owed";
 /// The copy of the index a step stages and checks in, in the checkout's git directory.
 const STAGED_INDEX: &str = "hgl-ai-work.index";
 /// The lock every commit and push of the tree is made under.
@@ -456,6 +460,22 @@ impl Trees {
         let _lock = WorkLock::take(dir, LOCK_WAIT)?;
         let mut rec = read_work(dir)?;
         let out = self.step_locked(dir, file, text, rules, until, &mut rec);
+        // A test stop is a kill: nothing after it runs.
+        #[cfg(test)]
+        if matches!(&out, Err(TreeError::Invalid(m)) if m.starts_with("stopped ")) {
+            return out;
+        }
+        // The owed or journaled commit stays reachable until paid; the ref goes after.
+        if let Some(local) = file.local().filter(|_| !file.review) {
+            let owed = rec
+                .committing
+                .as_ref()
+                .map(|j| j.commit.as_str())
+                .or(rec.pending.as_deref());
+            if let Err(e) = self.keep(&dir.join("src"), local, owed) {
+                tracing::warn!("keeping the owed commit reachable: {e}");
+            }
+        }
         match &out {
             Ok(Ok(_)) => {
                 rec.held = None;
@@ -564,7 +584,8 @@ impl Trees {
             Some(j) => {
                 let c = &j.commit;
                 // Journaled before the branch moves (PC-10): a step stopped from here on
-                // finds it.
+                // finds it, and the ref keeps it reachable until it is paid.
+                self.keep(&src, local, Some(c))?;
                 rec.committing = Some(j.clone());
                 write_work(dir, rec)?;
                 #[cfg(test)]
@@ -664,6 +685,7 @@ impl Trees {
             self.finish_commit(src, git_dir, j, None)?;
         } else if head == j.parent
             && merge_heads(git_dir)?.is_none_or(|m| m == j.merged)
+            && !self.has_unmerged(src)?
             && self.tree_holds(src, git_dir, j)?
         {
             let moved = self.git.output(
@@ -682,12 +704,20 @@ impl Trees {
                 self.finish_commit(src, git_dir, j, None)?;
             }
         }
-        if rec
-            .pending
-            .as_ref()
-            .is_none_or(|p| self.holds(src, &j.commit, p).unwrap_or(false))
-        {
+        // A lookup that fails keeps the journal: the step fails, and the next one retries.
+        let replaces = match &rec.pending {
+            None => true,
+            Some(p) => self.holds(src, &j.commit, p)?,
+        };
+        if replaces {
             rec.pending = Some(j.commit.clone());
+        } else {
+            // It lacks what is owed: both stay, and the step refuses the history.
+            return Err(TreeError::Invalid(format!(
+                "the journaled commit {} lacks the owed {}",
+                j.commit,
+                rec.pending.as_deref().unwrap_or_default()
+            )));
         }
         rec.committing = None;
         write_work(dir, rec)
@@ -744,7 +774,8 @@ impl Trees {
 
     /// After the branch moved to `j`: its own merge state goes, and its own index (the one
     /// it was made from, unchanged since) becomes the commit's: `staged`, the copy it was
-    /// made from, or else the commit's tree. A merge or index of anyone else's is left.
+    /// made from, or else the commit's tree. Unmerged entries in the index are a merge of
+    /// someone else's, even one naming the same heads: then nothing is touched.
     fn finish_commit(
         &self,
         src: &Path,
@@ -752,25 +783,31 @@ impl Trees {
         j: &Journal,
         staged: Option<&Path>,
     ) -> Result<()> {
+        if self.has_unmerged(src)? {
+            if let Some(s) = staged {
+                let _ = std::fs::remove_file(s);
+            }
+            return Ok(());
+        }
         if !j.merged.is_empty() && merge_heads(git_dir)?.as_ref() == Some(&j.merged) {
             self.git.run(src, args(&["merge", "--quit"]))?;
         }
-        let index = git_dir.join("index");
-        let ours = file_hash(&index)? == j.index;
-        match staged {
-            Some(s) if ours => std::fs::rename(s, &index).map_err(|e| TreeError::io(&index, e)),
-            Some(s) => {
-                let _ = std::fs::remove_file(s);
-                Ok(())
+        let new = match staged {
+            Some(s) => s.to_path_buf(),
+            None => {
+                let tmp = git_dir.join(READ_INDEX);
+                let _ = std::fs::remove_file(&tmp);
+                self.git.run_env(
+                    src,
+                    args(&["read-tree", &j.commit]),
+                    &[("GIT_INDEX_FILE", tmp.as_os_str())],
+                )?;
+                tmp
             }
-            None if ours => {
-                crate::clear_stale_index_lock(src);
-                self.git
-                    .run(src, args(&["read-tree", &j.commit]))
-                    .map(|_| ())
-            }
-            None => Ok(()),
-        }
+        };
+        let installed = install_index(src, git_dir, &new, j.index.as_deref());
+        let _ = std::fs::remove_file(&new);
+        installed.map(|_| ())
     }
 
     /// The copy of the index a step stages in, made anew; a lock on it no running process
@@ -867,11 +904,44 @@ impl Trees {
     }
 
     /// Whether `head` holds `commit` (is it or descends from it).
+    /// A lookup that fails is an error, never "not held": what is owed is kept.
     fn holds(&self, src: &Path, head: &str, commit: &str) -> Result<bool> {
-        Ok(head == commit
-            || self
-                .git
-                .check(src, ["merge-base", "--is-ancestor", commit, head])?)
+        if head == commit {
+            return Ok(true);
+        }
+        let out = self
+            .git
+            .output(src, ["merge-base", "--is-ancestor", commit, head])?;
+        match out.code {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            code => Err(TreeError::Git {
+                args: "merge-base --is-ancestor".into(),
+                code,
+                stderr: single_line(out.stderr.trim(), 300),
+            }),
+        }
+    }
+
+    /// Keep the owed commit reachable (`refs/hgl-ai/owed/<local>`), or drop the ref when
+    /// nothing is owed.
+    fn keep(&self, src: &Path, local: &str, commit: Option<&str>) -> Result<()> {
+        let r = format!("{OWED_REF}/{local}");
+        match commit {
+            Some(c) => self.git.run(src, args(&["update-ref", &r, c])).map(|_| ()),
+            None => {
+                let _ = self.git.output(src, args(&["update-ref", "-d", &r]))?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether the tree's own index has unmerged entries.
+    fn has_unmerged(&self, src: &Path) -> Result<bool> {
+        let out = self
+            .git
+            .run_bytes_env(src, args(&["ls-files", "-u", "-z"]), &[])?;
+        Ok(!out.is_empty())
     }
 
     /// Each path's `conflict-marker-size` attribute (default 7), by exact path bytes.
@@ -930,7 +1000,9 @@ impl Trees {
             if rules.files.iter().any(|r| r.is_match(&name)) {
                 hygiene.push(&name);
             }
+            // A file's bytes; a gitlink's directory is no file.
             if let Ok(m) = std::fs::symlink_metadata(src.join(os_path(&p)))
+                && !m.is_dir()
                 && m.len() > rules.max_file_bytes
             {
                 size.push(&format!("{name} ({} bytes)", m.len()));
@@ -963,6 +1035,7 @@ impl Trees {
                 "--no-renames",
                 "--no-color",
                 "--no-ext-diff",
+                "--submodule=short",
                 "--no-prefix",
                 base,
                 "--",
@@ -1052,8 +1125,7 @@ impl Trees {
         head: &str,
         rec: &mut WorkRecord,
     ) -> Result<std::result::Result<bool, Refused>> {
-        let is_ancestor =
-            |a: &str, b: &str| self.git.check(src, ["merge-base", "--is-ancestor", a, b]);
+        let is_ancestor = |a: &str, b: &str| self.holds(src, b, a);
         let remote = self.origin_head(file, branch)?;
         if let Some(r) = &remote {
             if self.holds(src, r, head)? {
@@ -1161,6 +1233,41 @@ impl Trees {
             record: read_work(dir)?,
         })
     }
+}
+
+/// Install `new` as the index under git's own `index.lock`, only while the index is still
+/// the one `expected` hashes: the lock is taken first (exclusively, as git does), then the
+/// index compared, then `new` renamed onto the lock and the lock onto the index. A lock
+/// held by anyone else, or an index changed since, leaves it. `Ok(true)`: installed.
+fn install_index(src: &Path, git_dir: &Path, new: &Path, expected: Option<&str>) -> Result<bool> {
+    let index = git_dir.join("index");
+    let lock = git_dir.join("index.lock");
+    crate::clear_stale_index_lock(src);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW);
+    }
+    let held = match o.open(&lock) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => return Err(TreeError::io(&lock, e)),
+    };
+    let done = (|| -> Result<bool> {
+        if file_hash(&index)?.as_deref() != expected {
+            return Ok(false);
+        }
+        std::fs::rename(new, &lock).map_err(|e| TreeError::io(&lock, e))?;
+        std::fs::rename(&lock, &index).map_err(|e| TreeError::io(&index, e))?;
+        Ok(true)
+    })();
+    drop(held);
+    if !matches!(done, Ok(true)) {
+        let _ = std::fs::remove_file(&lock);
+    }
+    done
 }
 
 /// The commits `MERGE_HEAD` names; `None` with no merge in progress.

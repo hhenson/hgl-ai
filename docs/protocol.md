@@ -483,13 +483,19 @@ standing Ready while it is retained.
      branch moves to it by compare-and-set on the head read (`update-ref --create-reflog`;
      a branch moved meanwhile refuses it), then the copy replaces the index. A refusal, or
      a step stopped before the branch moved, leaves the tree's index as it was. The next
-     step finishes a journaled commit first, and owes it in every case. On the branch: its
-     own merge (`MERGE_HEAD` naming exactly its merge heads, journaled) is ended, and its
-     own index (unchanged since, by SHA-256, journaled) becomes the commit's; a merge or
+     step finishes a journaled commit first, and owes it in every case; an ancestry lookup
+     that fails fails the step and keeps the journal and the debt. `refs/hgl-ai/owed/<local>`
+     keeps the journaled or owed commit reachable until origin holds it. Unmerged entries
+     in the index are someone else's merge, even one naming the same heads: then neither
+     the branch, the merge nor the index is touched. Otherwise, on the branch: its own merge
+     (`MERGE_HEAD` naming exactly its merge heads, journaled) is ended, and its own index
+     (unchanged since, by SHA-256, journaled) becomes the commit's, compared and replaced
+     under git's `index.lock` taken exclusively (held by anyone else: left); a merge or
      index of anyone else's is left. At its parent, with no merge but its own in progress
      and every path it changed as it left them in the tree, the exact commit is applied by
      compare-and-set. Otherwise the branch is left, and a HEAD lacking the commit is refused.
-     No reflog is read. The patch's file sections pair with `--name-status -z` entries (a
+     No reflog is read. The patch is read with `--submodule=short`, and a gitlink's
+     directory has no size. Its file sections pair with `--name-status -z` entries (a
      typechange is two sections of one path); counts that differ fail the step. The commit made, or with none the head read, is the exact commit recorded and
      pushed; HEAD is not read again. Refused, with
      the files or lines named (bounded, escaped): an empty message; unmerged paths;
