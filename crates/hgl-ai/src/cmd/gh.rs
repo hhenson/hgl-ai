@@ -30,6 +30,11 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Cmd {
+    /// Inspect or migrate the repository's configured work labels.
+    Labels {
+        #[command(subcommand)]
+        cmd: LabelsCmd,
+    },
     /// Recommend an available implementor for an open issue (does not reserve or assign).
     PickWorker {
         #[arg(value_parser = crate::cmd::repo_arg)]
@@ -122,6 +127,26 @@ enum Cmd {
     Sendback(VerdictArgs),
     /// Record the architect's design sign-off at an exact head.
     Signoff(SignoffArgs),
+}
+
+#[derive(clap::Subcommand)]
+enum LabelsCmd {
+    /// Show the work label names to write in this repository.
+    Show {
+        #[arg(value_parser = crate::cmd::repo_arg)]
+        repo: String,
+        #[arg(long = "dry-run")]
+        _dry_run: bool,
+    },
+    /// Preview in-place GitHub label renames. Pass --apply to perform them.
+    Migrate {
+        #[arg(value_parser = crate::cmd::repo_arg)]
+        repo: String,
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -818,6 +843,26 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     }
     let cfg = ctx.load_config()?;
     let s = Settings::from_config(&cfg)?;
+    if let Cmd::Labels {
+        cmd: LabelsCmd::Show { repo, .. },
+    } = args.cmd.as_ref()
+    {
+        anyhow::ensure!(s.repos.contains(repo), "expected a configured repository");
+        let labels = s.work_labels(repo);
+        let names =
+            hgl_ai_config::WorkLabel::ALL.map(|kind| (kind.default_name(), labels.name(kind)));
+        if ctx.json {
+            println!(
+                "{}",
+                serde_json::to_string(&std::collections::BTreeMap::from(names))?
+            );
+        } else {
+            for (kind, name) in names {
+                println!("{kind}\t{name}");
+            }
+        }
+        return Ok(EXIT_OK);
+    }
     if let Cmd::CheckTrainLocal { repo } = args.cmd.as_ref() {
         return Ok(if s.train_allowed(repo) {
             EXIT_OK
@@ -846,6 +891,27 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         _ => gh_client(&cfg, GhLaunch::Operator).await?,
     };
     match *args.cmd {
+        Cmd::Labels {
+            cmd: LabelsCmd::Show { .. },
+        } => unreachable!("handled before GitHub authentication"),
+        Cmd::Labels {
+            cmd: LabelsCmd::Migrate { repo, apply, .. },
+        } => {
+            let plan = hgl_ai_gh::labels::migrate(&gh, &s, &repo, apply)
+                .await
+                .map_err(lift)?;
+            if ctx.json {
+                println!("{}", serde_json::to_string(&plan)?);
+            } else if plan.is_empty() {
+                println!("No legacy labels to rename.");
+            } else {
+                let action = if apply { "renamed" } else { "would rename" };
+                for rename in plan {
+                    println!("{action} {} -> {}", rename.from, rename.to);
+                }
+            }
+            Ok(EXIT_OK)
+        }
         Cmd::PickWorker { repo, issue, .. } => {
             let bus = Bus::connect(&cfg).await?;
             let result =

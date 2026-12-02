@@ -61,6 +61,8 @@ pub struct SessionOut {
     pub github_owner: String,
     /// `[github] repos`: the page shows a landing only of one of these.
     pub github_repos: Vec<String>,
+    /// Configured names for the work classes in the backlog snapshot.
+    pub work_labels: std::collections::BTreeMap<String, hgl_ai_config::WorkLabels>,
     /// `[owner] timezone`: IANA zone for display.
     pub timezone: &'static str,
 }
@@ -98,6 +100,7 @@ pub async fn session_info(
         hosts_ttl_secs: hgl_ai_bus::HOSTS_TTL.as_secs(),
         github_owner: app.cfg.github.owner.clone(),
         github_repos: app.cfg.github.repos.clone(),
+        work_labels: app.cfg.github.work_labels.clone(),
         timezone: app.cfg.owner.timezone.name(),
     }))
 }

@@ -6,16 +6,30 @@ Roles and gates are in `docs/roles.md`; notes and worktrees in `docs/protocol.md
 
 ## 1. Issues and labels
 
+The names below are defaults. See the effective names with `hgl-ai gh labels show REPO`.
+Override individual names in the installation configuration, for example:
+
+```toml
+[github.work_labels.demo]
+ready = "up next"
+pr-ready = "ready for review"
+```
+
+For one release, readers also recognize `codex`, `codex-priority`, `codex-claimed`,
+`codex-blocked` and `codex-ready`. Write only the configured names. Preview the in-place
+renames with `hgl-ai gh labels migrate REPO --dry-run`, then run with `--apply` to
+preserve label history. If both names exist, resolve the collision before applying.
+
 - **WORK-1 — Readiness** (one per open issue, set by triage):
-  - `codex`: claimable now.
+  - `ready`: claimable now.
   - `needs-owner`: waits on a decision only the owner makes; the comment names it.
-  - `codex-blocked`: waits on another issue, repository or condition; the comment names it.
-  - `codex-claimed`: a seat holds it. `codex-ready`: its pull request is Ready at a head, awaiting the controller.
-  - `codex-priority`: taken before other `codex` issues.
+  - `blocked`: waits on another issue, repository or condition; the comment names it.
+  - `claimed`: a seat holds it. `pr-ready`: its pull request is Ready at a head, awaiting the controller.
+  - `priority`: taken before other `ready` issues.
 - **WORK-2 — Kind** (one per open issue): `wrong-acceptance`, `wrong-rejection`,
   `wrong-behaviour`, `target-gap`, `diagnostic`, `performance`, `enhancement`,
   `documentation`, `tooling`, `meta`; at most one root cause `arch-F1`..`arch-F5`.
-- **WORK-3 — Order.** Triage assigns with an `assign` note: `codex-priority` first, then
+- **WORK-3 — Order.** Triage assigns with an `assign` note: `priority` first, then
   the repositories of `[github] queue_priority` in its order, then oldest first. `After #N` waits until #N is closed; `Start when …` waits for that.
 - **WORK-4 — Who wrote it.** Agent comments start with their runtime tag (`[codex]`,
   `[claude]`, `[agy]`) and, for a seat, its name (`[codex] (w2)`). An untagged comment
@@ -25,7 +39,7 @@ Roles and gates are in `docs/roles.md`; notes and worktrees in `docs/protocol.md
 ## 2. A task
 
 1. The bridge makes the worktree (`docs/protocol.md` §5). Comment `[…] Claimed (w2).`
-   and add `codex-claimed`. Read every comment of the issue first.
+   and add `claimed`. Read every comment of the issue first.
 2. Read the `AGENTS.md` of every repository the task touches; they bind. The
    specification and Core are the authority: language behaviour is never decided in code
    or in a case.
@@ -49,7 +63,7 @@ Roles and gates are in `docs/roles.md`; notes and worktrees in `docs/protocol.md
 7. Address open P0 and P1 bot threads at the current head or along its receipt-carry chain.
    Fix defects in the change or link a follow-up issue and resolve the thread.
 8. Take it out of draft, comment `[…] Ready:` with the links, the exact head and the
-   check counts, add `codex-ready`, and send a `ready` note with the head. Do not merge.
+   check counts, add `pr-ready`, and send a `ready` note with the head. Do not merge.
    A `sendback` makes the task yours again; answer it with new commits.
 
 A task with no pull request (a review, an investigation) ends with `[…] Done:`, its
@@ -134,7 +148,7 @@ findings, and a `done` note.
 
 A question the pinned specification, Core or the issue does not settle; a check failing
 for a reason outside the task; a refused action. Stop that task: comment `[…] Blocked:`
-with the question or the output (quote the rule's text), add `codex-blocked`, send a
+with the question or the output (quote the rule's text), add `blocked`, send a
 `blocked` note, take the next task. Never work around a refusal. Never settle a language
 question yourself.
 

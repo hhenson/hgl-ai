@@ -74,13 +74,28 @@ export interface PrRow {
   total: number | null;
 }
 
+export interface TaskPr {
+  repo: string;
+  issue: number;
+  pr: number;
+}
+
 /** `HGL_STATE/prs`: `# read`, `# cost`, then `REPO NUMBER HEAD open|draft BOT THREADS CHECKS UPDATED`,
- *  each followed by `# pr REPO NUMBER PASSED TOTAL` (later fields skipped). */
-export function parsePrs(text: string): { read: string; rows: PrRow[] } {
+ *  each followed by `# pr REPO NUMBER PASSED TOTAL` (later fields skipped). `# taskpr` lines
+ *  associate an issue with the same-repository open PR on its task's current branch. */
+export function parsePrs(text: string): { read: string; rows: PrRow[]; taskPrs: TaskPr[] } {
   let read = "";
   const rows: PrRow[] = [];
+  const taskPrs: TaskPr[] = [];
   for (const line of text.split("\n")) {
     if (line.startsWith("# read ")) read = line.slice(7).trim();
+    if (line.startsWith("# taskpr\t")) {
+      const f = line.slice(9).split("\t");
+      if (f.length === 3 && /^[A-Za-z0-9_.-]+$/.test(f[0]) && /^[1-9]\d*$/.test(f[1]) && /^[1-9]\d*$/.test(f[2])) {
+        taskPrs.push({ repo: f[0], issue: +f[1], pr: +f[2] });
+      }
+      continue;
+    }
     if (line.startsWith("# pr\t")) {
       const f = line.slice(5).split("\t");
       const r = f.length >= 4 ? [...rows].reverse().find((x) => x.repo === f[0] && String(x.number) === f[1]) : undefined;
@@ -104,7 +119,7 @@ export function parsePrs(text: string): { read: string; rows: PrRow[] } {
       total: null,
     });
   }
-  return { read, rows };
+  return { read, rows, taskPrs };
 }
 
 export interface PipelineBuild {
@@ -213,7 +228,8 @@ export function parseBacklog(text: string): Backlog {
     } else if (!line.startsWith("#") && line.trim()) {
       const f = line.split("\t");
       if (f.length >= 5 && /^\d+$/.test(f[1])) {
-        b.queue.push({ repo: f[0], number: +f[1], class: f[2], created: f[3], title: f.slice(4).join(" ") });
+        const queueClass = f[2] === "codex-priority" ? "priority" : f[2] === "codex" ? "ready" : f[2];
+        b.queue.push({ repo: f[0], number: +f[1], class: queueClass, created: f[3], title: f.slice(4).join(" ") });
       }
     }
   }

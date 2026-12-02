@@ -146,6 +146,7 @@ mod tests {
                 detail: Default::default(),
             },
             branch: format!("codex/q{number}-x"),
+            cross_repository: false,
             base: "main".into(),
             note,
             ready_families: Vec::new(),
