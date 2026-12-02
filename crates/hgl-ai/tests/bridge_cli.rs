@@ -18,6 +18,10 @@ mod handover;
 #[path = "bridge_cli/precheck.rs"]
 mod precheck;
 
+#[cfg(feature = "integration-tests")]
+#[path = "bridge_cli/relabel.rs"]
+mod relabel;
+
 /// A scratch directory under cargo's target tmp dir, removed on drop.
 struct Scratch(PathBuf);
 

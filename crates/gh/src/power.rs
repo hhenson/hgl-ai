@@ -5,6 +5,7 @@ use crate::{Error, Result, Settings, invalid};
 use hgl_ai_build::{driver, request, store};
 use hgl_ai_bus::{
     Bus,
+    main_node::COORDINATOR_REPORTER,
     power::{ActiveBuild, DisplacedTree, PowerEntry, ServiceRecord},
 };
 use hgl_ai_proto::{
@@ -19,7 +20,7 @@ pub async fn run(bus: &Bus, settings: &Settings, hub: Option<(&str, bool)>) {
                 .main_event(
                     host,
                     portable,
-                    "coordinator",
+                    COORDINATOR_REPORTER,
                     hgl_ai_bus::power::PowerEvent::Heartbeat,
                     chrono::Utc::now().timestamp(),
                 )

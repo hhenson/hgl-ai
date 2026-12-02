@@ -125,6 +125,7 @@ async fn list(ctx: &Ctx, a: ListArgs) -> anyhow::Result<i32> {
 }
 
 async fn remove(ctx: &Ctx, a: RemoveArgs) -> anyhow::Result<i32> {
+    let _config = super::client::relabel::guard_client(ctx)?;
     let cfg = ctx.load_config()?;
     let trees = Arc::new(Trees::new(&cfg, Git::default())?);
     let task = TaskKey {
