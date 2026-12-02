@@ -950,10 +950,14 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
   state, and each review round found another ordering between the two writers
   (admission against cancellation, cleanup against redelivery, a retry after a
   closure). With one writer those orderings do not exist.
-  - **What the timer guarantees.** (a) A fire comes only from a registered timer at
-    its current generation. (b) An action starts only after the generator admitted
-    that fire to the registrant. (c) Every fire ends in one recorded outcome, and
-    only the generator moves the schedule.
+  - **What the timer guarantees**, and what stands behind each:
+
+    | Guarantee | Authority | Record | Fence |
+    | --- | --- | --- | --- |
+    | A fire comes only from a registered timer at its current generation | the generator, on a request signed by a hub user that TIMER-16 allows | `def` and its `gen` | the lease `timer.generator` and the epoch over `HGL_TIMERS` (TIMER-18); per-user grants (TIMER-19) |
+    | An action starts only after that fire was admitted to its registrant | the generator, on a `claim` signed by the owner under the lease `timer.reg.<user>` | `claimed_at` in `st` | the same epoch; `start_within` on the registrant |
+    | Every fire ends in one recorded outcome, and only the generator moves the schedule | the generator | `st`: `last`, `recent`, `next` | the same epoch; one event handled at a time |
+    | A repeated or overlapping action changes nothing it should not | the action | the action's own | the action's resource: its lock, with the fencing token (below) |
   - **What it does not, and cannot.** At most once, and one at a time. An admitted
     action may run again (a cut-off run), may overlap an earlier run (a registrant
     handed over while its child still works; a supervisor paused with a live child
@@ -1325,8 +1329,18 @@ by the receiver, as now (a train pass defers under `hold`), not by the generator
 
 ### 10.9 Tests
 
-*Proposed.* The PC rules cited are `trial` in `HGL_PRECHECK` today. Unit, on scripted
-time:
+*Proposed.* The PC rules cited are `trial` in `HGL_PRECHECK` today.
+
+The order of events in TIMER-10 is not left to prose. Slice 1 of the implementation
+is the fire's state machine as a pure function in `proto` (state and event in, state
+and effects out; no I/O, scripted time), with a test that runs every order of its
+events up to a bound: `claim`, `done`, the `deadline`, `report_by`, cancel, a schedule
+edit, removal, a generator stop after each write, a lease takeover, a registrant
+stop, a redelivery and a repeat of each request. It checks the guarantees above on
+every path. The cases below, which came from review, are its seeds and must each
+appear by name.
+
+Unit, on scripted time:
 - schedule arithmetic: epoch multiples, cron with zone changes, `after`, windows at
   UTC weekday, weekend and excepted-date boundaries (hgl-ai#545's cases);
 - TIMER-6 as a property: every accepted registration has a `next`;
