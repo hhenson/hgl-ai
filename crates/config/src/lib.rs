@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod builder;
 pub mod console;
+pub mod fleet;
 pub mod github;
 mod work_labels;
 pub use work_labels::{WorkLabel, WorkLabels};
@@ -21,6 +22,7 @@ pub use console::{
     AppleOAuth, Console, GithubOAuth, GoogleOAuth, Identity, Ids, LinkedEntry, Member, Notify,
     Person, SmtpTls, Unresolved, User,
 };
+pub use fleet::{Fleet, Preference};
 pub use github::{ImplementorPool, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap};
 pub use owner::{Owner, OwnerTimeZone};
 
@@ -123,6 +125,9 @@ pub struct Config {
     pub server: Option<Server>,
     #[serde(default, skip_serializing_if = "Owner::is_default")]
     pub owner: Owner,
+    /// Fleet policy for a headless controller (OWN-7).
+    #[serde(default, skip_serializing_if = "Fleet::is_default")]
+    pub fleet: Fleet,
     /// The owner's console (hub host only; docs/owner.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub console: Option<Console>,
@@ -911,6 +916,7 @@ impl Config {
             screen: None,
             server: None,
             owner: Owner::default(),
+            fleet: Fleet::default(),
             console: None,
             slack: None,
             server_user: None,
@@ -1020,6 +1026,8 @@ impl Config {
                 _ => return Err(ConfigError::Invalid("profile requires exactly one valid env_file or config_dir and a matching family".into())),
             }
         }
+        self.fleet.validate().map_err(ConfigError::Invalid)?;
+        fleet::check_head(self).map_err(ConfigError::Invalid)?;
         let mut seen = std::collections::BTreeSet::new();
         for s in &self.seats {
             if s.name.is_reserved() {

@@ -52,6 +52,8 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             "intake.>" => ("intake.seed", "other"),
                             "decisions.log" => ("decisions.log", "seed.a"),
                             "authors.>" => ("authors.seed", "seed.a"),
+                            "controller.runbook" => ("controller.runbook", "seed.a"),
+                            "controller.runbook.>" => ("controller.runbook.r1", "seed.a"),
                             _ => ("links.a.b", "d.a.b.c"),
                         };
                         let value = if keys == "decisions.log" {
@@ -60,7 +62,8 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             "seed"
                         };
                         assert_eq!(get(key).await.as_deref(), Some(value), "{what}");
-                        if keys == "authors.>" {
+                        // Rows that narrow a bucket the role reads whole: no private key.
+                        if keys == "authors.>" || keys.starts_with("controller.runbook") {
                             continue;
                         }
                         if bucket != hgl_ai_proto::KV_PRECHECK || role == Role::PrecheckRules {
@@ -292,6 +295,14 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
             .await
             .unwrap()
             .map(|entry| entry.revision);
+        let runbook_before = admin
+            .get_key_value(hgl_ai_proto::KV_STATE)
+            .await
+            .unwrap()
+            .entry("controller.runbook")
+            .await
+            .unwrap()
+            .map(|entry| entry.revision);
         let rules_before = admin
             .get_key_value(hgl_ai_proto::KV_PRECHECK)
             .await
@@ -419,6 +430,16 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
                     after.revision, rules_before.revision,
                     "{who} ({role}) wrote {s}"
                 );
+            } else if s == "$KV.HGL_STATE.controller.runbook" {
+                let after = admin
+                    .get_key_value(hgl_ai_proto::KV_STATE)
+                    .await
+                    .unwrap()
+                    .entry("controller.runbook")
+                    .await
+                    .unwrap()
+                    .map(|entry| entry.revision);
+                assert_eq!(after, runbook_before, "{who} ({role}) wrote {s}");
             } else if s == "$KV.HGL_STATE.decisions.log" {
                 let after = admin
                     .get_key_value(hgl_ai_proto::KV_STATE)
