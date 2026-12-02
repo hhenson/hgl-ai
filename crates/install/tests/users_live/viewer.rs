@@ -264,6 +264,69 @@ async fn the_viewer_reads_the_telemetry_and_nothing_else() {
     );
 }
 
+/// hgl-ai#735: the page watches each repository's train state with the one-token
+/// `train.*` filter, and no train key is writable by its user. The order key beside it
+/// (`train.order.<repo>`) is not the page's: it is not matched by `train.*`.
+#[tokio::test]
+async fn the_viewer_watches_train_keys_and_cannot_write_them() {
+    let Some(hub) = Hub::start() else { return };
+    let admin = hub.bus("hub-admin").await;
+    admin.provision().await.unwrap();
+    let seat = hub.bus("build-1").await;
+    let head = "a".repeat(40);
+    let state = format!(
+        r#"{{"cars":[{{"pr":7,"own":"{head}","ready_at":"20261202T000000Z","head":"{head}"}}],"pending":null,"left":[]}}"#
+    );
+    seat.state_put("train.alpha", &state).await.unwrap();
+    seat.state_put("train.order.alpha", "7").await.unwrap();
+    let v = hub.bus("viewer").await;
+    let raw = hub.viewer().await;
+
+    // The filtered create form the page's watch uses: one filter, `train.*`.
+    let deliver = format!("{}.probe.train", hgl_ai_proto::VIEWER_INBOX);
+    let (answer, got) = consume(
+        &raw,
+        "$JS.API.CONSUMER.CREATE.KV_HGL_STATE.train.$KV.HGL_STATE.train.*",
+        consumer_body(
+            "KV_HGL_STATE",
+            Some("train"),
+            None,
+            &deliver,
+            Some("$KV.HGL_STATE.train.*"),
+            &[],
+        ),
+    )
+    .await;
+    let answer = answer.expect("the API answers");
+    assert!(!answer.contains("\"error\""), "{answer}");
+    assert_eq!(got, vec![state.clone()], "the train's value arrives");
+    // Its key by subject is readable too: the watch needs only the consumer.
+    assert_eq!(
+        v.state_get("train.alpha").await.unwrap().unwrap().value,
+        state
+    );
+    // Still read-only: no train key, and none of the order beside it.
+    denied(v.state_put("train.alpha", "{}").await);
+    denied(v.state_put("train.order.alpha", "8").await);
+    // A consumer on the order key is not the page's either: the one-token filter does
+    // not reach it.
+    let (answer, got) = consume(
+        &raw,
+        "$JS.API.CONSUMER.CREATE.KV_HGL_STATE.order.$KV.HGL_STATE.train.order.alpha",
+        consumer_body(
+            "KV_HGL_STATE",
+            Some("order"),
+            None,
+            &format!("{}.probe.order", hgl_ai_proto::VIEWER_INBOX),
+            Some("$KV.HGL_STATE.train.order.alpha"),
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(answer, None, "the order key is not the page's");
+    assert_eq!(got, Vec::<String>::new());
+}
+
 /// The viewer subscribes to its own inbox prefix only: not to `_INBOX.>`, where every
 /// other client's replies go (the console's reads of its sessions, threads, notes).
 #[tokio::test]

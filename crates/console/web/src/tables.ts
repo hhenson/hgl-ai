@@ -4,14 +4,15 @@
 
 import type { Session } from "./api";
 import type { Row } from "./diff";
-import { age, parseBacklog, parseLanded, parsePipeline, parsePrs, parseTrees, type PipelineBuild, type Scheduled, span, stage, stampMs } from "./parse";
+import { age, parseBacklog, parseLanded, parsePipeline, parsePrs, parseTrain, parseTrees, relative, type PipelineBuild, type Scheduled, span, stage, stampMs } from "./parse";
 
 /** Not `HGL_TREES`: its records hold paths; the trees come in `HGL_STATE/tasks`. */
 export const BUCKETS = ["HGL_HOSTS", "HGL_STATE", "HGL_METRICS", "HGL_BUILD", "HGL_USAGE"] as const;
 export type Bucket = (typeof BUCKETS)[number];
 /** The `HGL_STATE` keys the page reads, each watched on its own: the hub's `viewer` user
- *  may read no other (`VIEWER_STATE_KEYS` in crates/proto). */
-export const STATE_KEYS = ["prs", "backlog", "landed.log", "tasks", "mode", "hold", "power", "dispatch.idle"] as const;
+ *  may read no other (`VIEWER_STATE_KEYS` in crates/proto). `train.*` is one token: a
+ *  repository's train state, which its passes publish as each step changes. */
+export const STATE_KEYS = ["prs", "backlog", "landed.log", "tasks", "mode", "hold", "power", "dispatch.idle", "train.*"] as const;
 /** What one watch covers: a whole bucket, or one key of it. */
 export interface Source {
   bucket: Bucket;
@@ -175,6 +176,8 @@ const pipelineColumns = [
   c("since", "In state since", "stamp"), c("ready", "Ready since", "stamp"),
 ];
 const pipelinePr = c("pr", "Task", "text", { href: "pr_url", secondary: { field: "task_pr", href: "task_pr_url" } });
+/** Where a Landings row is from, and how old the coordinator's part is. */
+const sourceColumn = c("source", "Source", "text", { tip: "The train writes each step as its pass makes it; fields it does not carry come from the coordinator's reading, whose age is shown here" });
 export const SCHEDULED: TableDef = {
   id: "scheduled", caption: "Admitted train cars", empty: "No admitted cars.",
   sort: ["repo", "asc"], sortNext: ["position", "asc"],
@@ -182,7 +185,7 @@ export const SCHEDULED: TableDef = {
     c("repo", "Repository"), c("position", "Position", "rank"), pipelinePr,
     c("rides", "Proposed main", "long"),
     c("eta", "Estimated landing", "text", { tip: "Based on typical successful build times for this repository and platform, including cars ahead. Excludes dispatch and merge delays." }),
-    ...pipelineColumns,
+    ...pipelineColumns, sourceColumn,
   ],
   detail: [c("head", "Head", "code"), c("base", "Built on", "code"), c("jobs", "Build jobs", "code"), c("gate", "Gate line", "code")],
 };
@@ -192,7 +195,7 @@ export const ADMISSION: TableDef = {
   sort: ["repo", "asc"], sortNext: ["position", "asc"],
   columns: [
     c("repo", "Repository"), c("position", "Queue position", "rank"), pipelinePr,
-    c("preference", "Admission preference", "num"), ...pipelineColumns,
+    c("preference", "Admission preference", "num"), ...pipelineColumns, sourceColumn,
   ],
   detail: SCHEDULED.detail,
 };
@@ -366,6 +369,9 @@ export interface Context {
   /** `[github] repos` (from the console's API): a landing of another is no row; none are
    *  shown while these are not known. */
   githubRepos?: readonly string[];
+  /** When each train key was written, on this page's clock (the hub's, skewed): how old
+   *  the train's own view is. */
+  trainAt?: Map<string, number>;
 }
 
 /** Runs and landings shown; burndown days per repository. */
@@ -413,6 +419,35 @@ function liveBuild(b: PipelineBuild, p: Scheduled, runs: Map<string, string>, sl
 
 function waitingForBuild(state: string): boolean {
   return state === "waiting for build" || state === "building ahead";
+}
+
+/**
+ * Fill the fields a train's row does not carry (tier, author, the receipt at the head,
+ * the review bot, the gate line) from the coordinator's row for the same pull request.
+ * The caller marks the row with the snapshot's age; the train's own fields never change.
+ */
+function fillFromSnapshot(row: Scheduled, snap: Scheduled | undefined): { row: Scheduled; borrowed: boolean } {
+  if (!snap) return { row, borrowed: false };
+  let borrowed = false;
+  const take = <T,>(mine: T | null | undefined, theirs: T | null | undefined): T | null => {
+    if ((mine === null || mine === undefined) && theirs !== null && theirs !== undefined) {
+      borrowed = true;
+      return theirs;
+    }
+    return mine ?? null;
+  };
+  const filled: Scheduled = {
+    ...row,
+    preference: take(row.preference, snap.preference),
+    base: take(row.base, snap.base),
+    tier: take(row.tier, snap.tier),
+    author: take(row.author, snap.author),
+    receipt: take(row.receipt, snap.receipt),
+    bot: take(row.bot, snap.bot),
+    ready: take(row.ready, snap.ready),
+    gate: take(row.gate, snap.gate),
+  };
+  return { row: filled, borrowed };
 }
 
 function currentStep(p: Scheduled, builds: PipelineBuild[]): string {
@@ -684,54 +719,9 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     }
   }
 
-  out.scheduled = [];
-  out.admission = [];
-  const trains = new Map<string, { ahead: number[]; remaining: number | null }>();
-  const pipeline = parsePipeline(state("prs")).rows;
-  const typical = pipeline.some((p) => p.car && p.builds.length) ? typicalDurations(raw.HGL_BUILD) : new Map<string, number>();
-  for (const p of pipeline) {
-    const builds = p.builds.map((b) => liveBuild(b, p, raw.HGL_BUILD, sleepingBuilders));
-    const shown = builds.map((b) => `${b.platform}: ${b.state}${b.builder && b.state !== "pass" ? ` on ${b.builder}` : ""}`);
-    const issue = prTask.get(`${p.repo}#${p.pr}`);
-    const train = trains.get(p.repo) ?? { ahead: [], remaining: 0 };
-    const row = {
-      id: `${p.repo}#${p.pr}`,
-      repo: p.repo,
-      position: p.position,
-      pr: `${p.repo} #${issue ?? p.pr}`,
-      pr_url: issue === undefined ? gh.pull(p.repo, p.pr) : gh.issue(p.repo, issue),
-      task_pr: issue === undefined ? null : `PR #${p.pr}`,
-      task_pr_url: issue === undefined ? null : gh.pull(p.repo, p.pr),
-      tier: p.tier,
-      author: p.author,
-      state: currentStep(p, builds),
-      why: waitingForBuild(p.state) && builds.some((b, i) => b.state !== p.builds[i].state) ? null : p.why,
-      receipt: p.receipt ?? "none at this head",
-      builds: shown.join("; ") || null,
-      bot: p.bot === null ? null : BOT[p.bot] ?? p.bot,
-      since: p.since,
-      ready: p.ready,
-      head: p.head,
-      base: p.base,
-      jobs: builds.flatMap((b) => (b.job ? [`${b.platform} ${b.job}`] : [])).join(", ") || null,
-      gate: p.gate,
-    };
-    if (p.car) {
-      const complete = train.ahead.length === p.position - 1;
-      const own = buildRemaining(p, builds, typical, raw.HGL_BUILD, ctx.now);
-      train.remaining = complete && own !== null && train.remaining !== null ? Math.max(own, train.remaining) : null;
-      const rides = complete ? ["main", ...train.ahead.map((pr) => `#${pr}`)].join(" + ") : "Unknown";
-      const eta = train.remaining === null ? "Unknown" : train.remaining === 0 ? "Builds complete" : `~${span(Math.ceil(train.remaining / 60000))}`;
-      out.scheduled.push({ ...row, rides, eta });
-      train.ahead.push(p.pr);
-      trains.set(p.repo, train);
-    } else {
-      out.admission.push({ ...row, position: p.position - train.ahead.length, preference: p.preference });
-    }
-  }
-
   const seen = new Map<string, number>();
   const landed = parseLanded(state("landed.log"), ctx.githubRepos ?? []);
+  const landedPr = new Set(landed.map((l) => `${l.repo}#${Number(l.pr.slice(1))}`));
   out.landings = landed
     .slice(0, LANDINGS_MAX)
     .map((l, i) => {
@@ -750,6 +740,125 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
         line: l.line,
       };
     });
+
+  out.scheduled = [];
+  out.admission = [];
+  const pipeline = parsePipeline(state("prs"));
+  const snapshotRows = pipeline.rows;
+  const snapshotAt = stampMs(pipeline.read);
+  const snapshotBy = new Map(snapshotRows.map((r) => [`${r.repo}#${r.pr}`, r]));
+  const snapAge = snapshotAt === null ? null : relative(snapshotAt, ctx.now);
+  const snapSource = snapAge === null ? "coordinator, never read" : `coordinator, read ${snapAge}`;
+  /** Each repository's rows in landing order: the train's published view where it has
+   *  one (its cars, then the pull requests waiting to enter), else the coordinator's
+   *  snapshot. A car `landed.log` now names is gone at once, whichever published it. */
+  const groups = new Map<string, Scheduled[]>();
+  const covered = new Set<string>();
+  for (const key of sortedKeys(raw.HGL_STATE)) {
+    if (!key.startsWith("train.")) continue;
+    const repo = key.slice(6);
+    // `train.*` is one token: `train.order.<repo>` is another key, never this one.
+    if (!repo || repo.includes(".") || !/^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(repo)) continue;
+    covered.add(repo);
+    const doc = parseTrain(repo, raw.HGL_STATE.get(key)!);
+    const trainAt = ctx.trainAt?.get(key);
+    const trainAge = trainAt === undefined ? null : relative(trainAt, ctx.now);
+    const trainSource = trainAge === null ? "train" : `train, read ${trainAge}`;
+    const rows: Scheduled[] = [];
+    let position = 0;
+    if (doc?.view && doc.view.length) {
+      for (const row of doc.view) {
+        if (landedPr.has(`${repo}#${row.pr}`)) continue;
+        const filled = fillFromSnapshot({ ...row, position: ++position }, snapshotBy.get(`${repo}#${row.pr}`));
+        rows.push({ ...filled.row, source: filled.borrowed ? `${trainSource} + ${snapSource}` : trainSource });
+      }
+      const known = new Set(rows.map((r) => r.pr));
+      // A car the train left since its view: its own departure, published with the state.
+      for (const left of doc.left) {
+        if (landedPr.has(`${repo}#${left.pr}`) || known.has(left.pr)) continue;
+        known.add(left.pr);
+        const snap = snapshotBy.get(`${repo}#${left.pr}`);
+        rows.push({
+          repo, pr: left.pr, position: ++position, car: false,
+          preference: snap?.preference ?? null,
+          head: snap?.head ?? "",
+          base: snap?.base ?? null, tier: snap?.tier ?? null, author: snap?.author ?? null,
+          state: "waiting for Ready",
+          why: `left the train (${left.why}); needs a newer Ready`,
+          receipt: snap?.receipt ?? null, bot: snap?.bot ?? null, builds: [], since: left.at,
+          ready: snap?.ready ?? null, gate: snap?.gate ?? null,
+          source: snap ? `${trainSource} + ${snapSource}` : trainSource,
+        });
+      }
+      // A pull request the coordinator readied after the pass: shown from the snapshot,
+      // marked with its age.
+      for (const snap of snapshotRows) {
+        if (snap.repo !== repo || snap.car || landedPr.has(`${repo}#${snap.pr}`) || known.has(snap.pr)) continue;
+        known.add(snap.pr);
+        rows.push({ ...snap, position: ++position, source: snapSource });
+      }
+    } else {
+      // No pass published a view yet: the coordinator's rows for this repository.
+      for (const snap of snapshotRows) {
+        if (snap.repo !== repo || landedPr.has(`${repo}#${snap.pr}`)) continue;
+        rows.push({ ...snap, source: snapSource });
+      }
+    }
+    if (rows.length) groups.set(repo, rows);
+    else groups.set(repo, []);
+  }
+  for (const snap of snapshotRows) {
+    if (covered.has(snap.repo) || landedPr.has(`${snap.repo}#${snap.pr}`)) continue;
+    const rows = groups.get(snap.repo) ?? [];
+    rows.push({ ...snap, source: snapSource });
+    groups.set(snap.repo, rows);
+  }
+
+  const trains = new Map<string, { ahead: number[]; remaining: number | null }>();
+  const typical = [...groups.values()].flat().some((p) => p.car && p.builds.length) ? typicalDurations(raw.HGL_BUILD) : new Map<string, number>();
+  for (const rows of groups.values()) {
+    for (const p of rows) {
+      const builds = p.builds.map((b) => liveBuild(b, p, raw.HGL_BUILD, sleepingBuilders));
+      const shown = builds.map((b) => `${b.platform}: ${b.state}${b.builder && b.state !== "pass" ? ` on ${b.builder}` : ""}`);
+      const issue = prTask.get(`${p.repo}#${p.pr}`);
+      const train = trains.get(p.repo) ?? { ahead: [], remaining: 0 };
+      const row = {
+        id: `${p.repo}#${p.pr}`,
+        repo: p.repo,
+        position: p.position,
+        pr: `${p.repo} #${issue ?? p.pr}`,
+        pr_url: issue === undefined ? gh.pull(p.repo, p.pr) : gh.issue(p.repo, issue),
+        task_pr: issue === undefined ? null : `PR #${p.pr}`,
+        task_pr_url: issue === undefined ? null : gh.pull(p.repo, p.pr),
+        tier: p.tier,
+        author: p.author,
+        state: currentStep(p, builds),
+        why: waitingForBuild(p.state) && builds.some((b, i) => b.state !== p.builds[i].state) ? null : p.why,
+        receipt: p.receipt ?? "none at this head",
+        builds: shown.join("; ") || null,
+        bot: p.bot === null ? null : BOT[p.bot] ?? p.bot,
+        since: p.since,
+        ready: p.ready,
+        head: p.head,
+        base: p.base,
+        jobs: builds.flatMap((b) => (b.job ? [`${b.platform} ${b.job}`] : [])).join(", ") || null,
+        gate: p.gate,
+        source: p.source ?? snapSource,
+      };
+      if (p.car) {
+        const complete = train.ahead.length === p.position - 1;
+        const own = buildRemaining(p, builds, typical, raw.HGL_BUILD, ctx.now);
+        train.remaining = complete && own !== null && train.remaining !== null ? Math.max(own, train.remaining) : null;
+        const rides = complete ? ["main", ...train.ahead.map((pr) => `#${pr}`)].join(" + ") : "Unknown";
+        const eta = train.remaining === null ? "Unknown" : train.remaining === 0 ? "Builds complete" : `~${span(Math.ceil(train.remaining / 60000))}`;
+        out.scheduled.push({ ...row, rides, eta });
+        train.ahead.push(p.pr);
+        trains.set(p.repo, train);
+      } else {
+        out.admission.push({ ...row, position: p.position - train.ahead.length, preference: p.preference });
+      }
+    }
+  }
 
   const q = (p: string) => (ctx.openQuestions ? String(ctx.openQuestions[p] ?? 0) : "?");
   out.fleet = [
@@ -848,7 +957,7 @@ export function notes(raw: Raw, now: number): Record<string, TabNote> {
   const pipeline = stampMs(parsePipeline(raw.HGL_STATE.get("prs") ?? "").read);
   return {
     landings: {
-      prefix: "Scheduled to land, as the coordinator last saw it. ",
+      prefix: "Live from each train, as its passes publish the rows; the coordinator's reading fills fields a train does not carry. ",
       readAt: pipeline,
       suffix: pipeline !== null && now - pipeline > PRS_STALE_MS ? " Stale: the coordinator reads every 5 minutes." : "",
     },

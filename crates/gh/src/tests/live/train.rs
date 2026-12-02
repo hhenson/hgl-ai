@@ -1386,6 +1386,21 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
     assert!(planned[0].starts_with("#8:") && planned[1].starts_with("#9:"));
     assert!(jobs().await.is_empty());
     pass(&r.b).await;
+    // The pass publishes the console's view with the state (hgl-ai#735).
+    let published = train::read(&r.b, "demo")
+        .await
+        .unwrap()
+        .train
+        .view
+        .expect("a published view");
+    assert!(
+        published
+            .rows
+            .iter()
+            .any(|row| row.car && row.pr == 7 && !row.state.is_empty()),
+        "{:?}",
+        published.rows
+    );
     let first = jobs().await;
     assert_eq!(first.iter().map(|j| j.issue).collect::<Vec<_>>(), [7, 8, 9]);
     let restarted = bus(&r.h).await;
@@ -5610,6 +5625,7 @@ async fn author_merge_keeps_position_only_after_new_ready() {
     let gh = FakeGh::default().on("pulls/2", &pr);
     let mut info = PrInfo {
         risk_high: false,
+        labels: Vec::new(),
         row: Row {
             repo: "alpha".into(),
             number: 2,
