@@ -146,46 +146,53 @@ async fn landing_imports_merged_configuration_once_across_restart() {
 
 #[tokio::test]
 async fn hgl_ai_landing_activates_another_repositorys_recipe_and_reports_its_revision() {
-    let Some(h) = hub() else { return };
-    let b = bus(&h).await;
-    let mut s = settings();
-    s.repos = vec!["hgl-ai".into(), "alpha".into(), "beta".into()];
-    s.pins.clear();
-    let parent = "a".repeat(40);
-    let gh = FakeGh::default()
-        .on("issues/7/comments", "[]")
-        .on("pulls/7", &fixture("pr-merged.json"))
-        .on(
-            "git/ref/heads/main",
-            &serde_json::json!({"object":{"sha":MERGE}}).to_string(),
-        )
-        .on(
-            &format!("git/commits/{MERGE}"),
-            &serde_json::json!({"parents": [{"sha": parent}]}).to_string(),
-        )
-        .on(
-            &format!("contents/recipes/alpha.toml?ref={MERGE}"),
-            &config_file('b', LAND_RECIPE),
-        )
-        .on(
-            &format!("contents/recipes/alpha.toml?ref={parent}"),
-            &config_file('c', "previous recipe"),
-        );
-    let opts = land::LandOpts {
-        notify: false,
-        comment: false,
-        ..Default::default()
-    };
+    for configured in [true, false] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let previous = b.build_put("recipe.alpha", b"previous").await.unwrap();
+        let mut s = settings();
+        s.repos = vec!["hgl-ai".into(), "beta".into()];
+        if configured {
+            s.repos.insert(1, "alpha".into());
+        }
+        s.pins.clear();
+        let parent = "a".repeat(40);
+        let gh = FakeGh::default()
+            .on("issues/7/comments", "[]")
+            .on("pulls/7", &fixture("pr-merged.json"))
+            .on(
+                "git/ref/heads/main",
+                &serde_json::json!({"object":{"sha":MERGE}}).to_string(),
+            )
+            .on(
+                &format!("git/commits/{MERGE}"),
+                &serde_json::json!({"parents": [{"sha": parent}]}).to_string(),
+            )
+            .on(
+                &format!("contents/recipes/alpha.toml?ref={MERGE}"),
+                &config_file('b', LAND_RECIPE),
+            )
+            .on(
+                &format!("contents/recipes/alpha.toml?ref={parent}"),
+                &config_file('c', "previous recipe"),
+            );
+        let opts = land::LandOpts {
+            notify: false,
+            comment: false,
+            ..Default::default()
+        };
 
-    let landed = land::land(&gh, &s, &b, "hgl-ai", 7, HEAD, &opts)
-        .await
-        .unwrap();
-    let recipe = b.build_get("recipe.alpha").await.unwrap().unwrap();
-    assert_eq!(recipe.value, LAND_RECIPE.as_bytes());
-    let line = format!("Imported recipe.alpha revision {}.", recipe.revision);
-    assert!(landed.after.contains(&line), "{:?}", landed.after);
-    assert!(b.build_get("recipe.hgl-ai").await.unwrap().is_none());
-    assert!(b.build_get("recipe.beta").await.unwrap().is_none());
+        let landed = land::land(&gh, &s, &b, "hgl-ai", 7, HEAD, &opts)
+            .await
+            .unwrap();
+        let recipe = b.build_get("recipe.alpha").await.unwrap().unwrap();
+        assert_eq!(recipe.value, LAND_RECIPE.as_bytes(), "configured={configured}");
+        assert!(recipe.revision > previous);
+        let line = format!("Imported recipe.alpha revision {}.", recipe.revision);
+        assert!(landed.after.contains(&line), "{:?}", landed.after);
+        assert!(b.build_get("recipe.hgl-ai").await.unwrap().is_none());
+        assert!(b.build_get("recipe.beta").await.unwrap().is_none());
+    }
 }
 
 #[tokio::test]

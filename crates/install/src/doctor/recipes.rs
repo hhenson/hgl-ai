@@ -7,6 +7,52 @@ use super::{Check, PROBE};
 use crate::hub::Hub;
 use crate::sys::{Cmd, System};
 
+// Active recipes are at most MAX_VALUE_BYTES. One extra byte makes truncation a mismatch.
+const READ_LIMIT: u64 = MAX_VALUE_BYTES as u64 + 1;
+
+enum SourceRead {
+    Match,
+    Different,
+    Missing,
+    Unreadable,
+}
+
+fn read_source(
+    sys: &dyn System,
+    cfg: &Config,
+    gh: &Path,
+    token: Option<&str>,
+    source: &str,
+    path: &str,
+    active: &[u8],
+) -> SourceRead {
+    let endpoint = format!("repos/{}/{source}/contents/{path}?ref=main", cfg.github.owner);
+    let mut cmd = Cmd::unattended(gh.display().to_string())
+        .args([
+            "api",
+            "--hostname",
+            "github.com",
+            "-H",
+            "Accept: application/vnd.github.raw+json",
+            &endpoint,
+        ])
+        .env("GH_DEBUG", "")
+        .env("GH_PROMPT_DISABLED", "1")
+        .timeout(PROBE)
+        .bounded_output(READ_LIMIT);
+    if let Some(token) = token {
+        cmd = cmd.env("GH_TOKEN", token);
+    }
+    match sys.query(&cmd) {
+        Ok(out) if out.ok() && out.stdout.as_bytes() == active => SourceRead::Match,
+        Ok(out) if out.ok() => SourceRead::Different,
+        Ok(out) if out.stderr.contains("HTTP 404") || out.stdout.contains("HTTP 404") => {
+            SourceRead::Missing
+        }
+        Ok(_) | Err(_) => SourceRead::Unreadable,
+    }
+}
+
 pub(super) async fn checks(
     sys: &dyn System,
     hub: &impl Hub,
@@ -45,63 +91,73 @@ pub(super) async fn checks(
         }
         let name = format!("recipe {}", recipe.repo);
         let path = format!("recipes/{}.toml", recipe.repo);
-        let endpoint = format!("repos/{}/hgl-ai/contents/{path}?ref=main", cfg.github.owner);
-        let mut cmd = Cmd::unattended(gh.display().to_string())
-            .args([
-                "api",
-                "--hostname",
-                "github.com",
-                "-H",
-                "Accept: application/vnd.github.raw+json",
-                &endpoint,
-            ])
-            .env("GH_DEBUG", "")
-            .env("GH_PROMPT_DISABLED", "1")
-            .timeout(PROBE)
-            .bounded_output(MAX_VALUE_BYTES as u64);
-        if let Some(token) = token {
-            cmd = cmd.env("GH_TOKEN", token);
+        let mut sources = vec!["hgl-ai"];
+        if recipe.repo != "hgl-ai" {
+            sources.push(&recipe.repo);
         }
-        let check = match sys.query(&cmd) {
-            Ok(out) if out.ok() && out.stdout.as_bytes() == recipe.content => Check::ok(
-                name,
-                format!(
-                    "recipe.{} revision {} matches hgl-ai main",
-                    recipe.repo, recipe.revision
-                ),
-            ),
-            Ok(out) if out.ok() => Check::fail(
-                name,
-                format!(
-                    "recipe.{} revision {} differs from {path} on hgl-ai main",
-                    recipe.repo, recipe.revision
-                ),
-                format!("import {path} from hgl-ai main as admin"),
-            ),
-            Ok(out) if out.stderr.contains("HTTP 404") || out.stdout.contains("HTTP 404") => {
-                Check::fail(
-                    name,
-                    format!(
-                        "active recipe revision {} has no {path} on hgl-ai main",
-                        recipe.revision
-                    ),
-                    format!(
-                        "restore {path} on hgl-ai main or remove the stale active recipe as admin"
-                    ),
-                )
+        let shown_sources = sources.join(" or ");
+        let mut different = Vec::new();
+        let mut unreadable = Vec::new();
+        let mut matched = false;
+        for source in sources {
+            match read_source(
+                sys,
+                cfg,
+                gh,
+                token,
+                source,
+                &path,
+                &recipe.content,
+            ) {
+                SourceRead::Match => {
+                    checks.push(Check::ok(
+                        name.clone(),
+                        format!(
+                            "recipe.{} revision {} matches {source} main",
+                            recipe.repo, recipe.revision
+                        ),
+                    ));
+                    matched = true;
+                    break;
+                }
+                SourceRead::Different => different.push(source),
+                SourceRead::Missing => {}
+                SourceRead::Unreadable => unreadable.push(source),
             }
-            Ok(out) => Check::warn(
+        }
+        if matched {
+            continue;
+        }
+        checks.push(if !unreadable.is_empty() {
+            Check::warn(
                 name,
-                format!("cannot read {path} on hgl-ai main ({})", out.status_text()),
-                "check GitHub access to hgl-ai and rerun doctor",
-            ),
-            Err(_) => Check::warn(
+                format!(
+                    "cannot read {path} on {} main",
+                    unreadable.join(" or ")
+                ),
+                "check GitHub access to the recipe sources and rerun doctor",
+            )
+        } else if !different.is_empty() {
+            Check::fail(
                 name,
-                format!("cannot run gh to read {path} on hgl-ai main"),
-                "check GitHub access to hgl-ai and rerun doctor",
-            ),
-        };
-        checks.push(check);
+                format!(
+                    "recipe.{} revision {} differs from {path} on {} main",
+                    recipe.repo,
+                    recipe.revision,
+                    different.join(" or ")
+                ),
+                format!("import the reviewed {path} from {shown_sources} main as admin"),
+            )
+        } else {
+            Check::fail(
+                name,
+                format!(
+                    "active recipe revision {} has no {path} on {shown_sources} main",
+                    recipe.revision
+                ),
+                format!("restore {path} on hgl-ai or the owning repository's main"),
+            )
+        });
     }
     checks
 }
@@ -127,7 +183,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compares_every_active_recipe_with_hgl_ai_main() {
+    async fn compares_every_active_recipe_with_its_sources() {
         let dir = tempdir().unwrap();
         let f = Fake::new(dir.path(), Os::Linux);
         let cfg = Config::new("test");
@@ -170,7 +226,7 @@ mod tests {
         assert!(checks[2].detail.contains("has no recipes/gamma.toml"));
         for (_, cmd) in f.cmds.borrow().iter() {
             assert_eq!(cmd.args[0], "api");
-            assert!(cmd.args[5].starts_with("repos/hhenson/hgl-ai/contents/recipes/"));
+            assert!(cmd.args[5].starts_with("repos/hhenson/"));
             assert!(
                 cmd.env
                     .iter()
@@ -178,6 +234,69 @@ mod tests {
             );
             assert_eq!(cmd.timeout, Some(PROBE));
         }
+    }
+
+    #[tokio::test]
+    async fn owning_repository_main_is_an_authoritative_recipe_source() {
+        let dir = tempdir().unwrap();
+        let f = Fake::new(dir.path(), Os::Linux);
+        let cfg = Config::new("test");
+        let hub = FakeHub {
+            active_recipes: vec![active("alpha", "repo = 'alpha'\n", 7)],
+            ..FakeHub::up()
+        };
+        f.on(|cmd| {
+            let endpoint = cmd.args.last().unwrap();
+            if endpoint.starts_with("repos/hhenson/hgl-ai/") {
+                Output::failure(1, "gh: Not Found (HTTP 404)")
+            } else if endpoint.starts_with("repos/hhenson/alpha/") {
+                Output::success("repo = 'alpha'\n")
+            } else {
+                panic!("unexpected endpoint {endpoint}")
+            }
+        });
+
+        let checks = checks(&f, &hub, &cfg, Path::new("/usr/bin/gh"), None).await;
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].level, Level::Ok);
+        assert!(checks[0].detail.contains("matches alpha main"));
+        assert_eq!(f.cmds.borrow().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn one_byte_over_the_active_limit_is_not_a_truncated_match() {
+        let dir = tempdir().unwrap();
+        let f = Fake::new(dir.path(), Os::Linux);
+        let hub = FakeHub {
+            active_recipes: vec![ActiveRecipe {
+                repo: "alpha".into(),
+                content: vec![b'x'; MAX_VALUE_BYTES],
+                revision: 9,
+            }],
+            ..FakeHub::up()
+        };
+        f.on(|cmd| {
+            let mut content = "x".repeat(MAX_VALUE_BYTES + 1);
+            content.truncate(cmd.output_limit() as usize);
+            Output::success(content)
+        });
+
+        let checks = checks(
+            &f,
+            &hub,
+            &Config::new("test"),
+            Path::new("/usr/bin/gh"),
+            None,
+        )
+        .await;
+        assert_eq!(checks[0].level, Level::Fail);
+        assert!(checks[0].detail.contains("revision 9 differs"));
+        assert!(
+            f.cmds
+                .borrow()
+                .iter()
+                .all(|(_, cmd)| cmd.output_limit() == READ_LIMIT)
+        );
     }
 
     #[tokio::test]
