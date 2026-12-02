@@ -588,7 +588,15 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
     for bucket in buckets {
         {
             let store = js.get_key_value(&bucket).await.unwrap();
-            for k in ["seed.a", "seed.b", "links.a.b", "d.a.b.c", "authors.seed"] {
+            for k in [
+                "seed.a",
+                "seed.b",
+                "links.a.b",
+                "d.a.b.c",
+                "authors.seed",
+                "controller.runbook",
+                "controller.runbook.r1",
+            ] {
                 store.put(k, "seed".into()).await.unwrap();
             }
         }
