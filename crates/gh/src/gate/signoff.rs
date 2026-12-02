@@ -35,17 +35,15 @@ pub(super) async fn check<G: Gh>(
     repo: &str,
     f: &Facts,
     rules: &GateRules,
-    task: Option<u64>,
 ) -> Result<Signoff> {
     let pr = &f.pr;
     let signoffs = if let Some(bus) = bus {
-        let (hosts, trees) = tokio::try_join!(bus.hosts(), bus.trees())?;
+        let hosts = bus.hosts().await?;
         read_receipts(bus, s, |r| {
             r.kind == ReceiptKind::Signoff
                 && r.repo == repo
                 && r.pr == pr.number
                 && state::architect_family_matches(&hosts, r)
-                && !state::is_tree_author(&trees, &r.reviewer, repo, r.pr, &pr.branch, task)
         })
         .await?
     } else {

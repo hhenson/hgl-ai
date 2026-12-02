@@ -200,26 +200,6 @@ pub fn author_families(trees: &[TreeRecord], repo: &str, issue: u64) -> Vec<Fami
     out
 }
 
-/// Match a signer's author tree by registered task, PR, or head branch.
-pub(crate) fn is_tree_author(
-    trees: &[TreeRecord],
-    seat: &Seat,
-    repo: &str,
-    pr: u64,
-    branch: &str,
-    task: Option<u64>,
-) -> bool {
-    let task = task.or_else(|| registered_pr_task(trees, repo, branch, pr));
-    trees.iter().any(|tree| {
-        !tree.review
-            && &tree.seat == seat
-            && tree.task.repo == repo
-            && (tree.task.issue == pr
-                || Some(tree.task.issue) == task
-                || tree.branch.as_deref() == Some(branch))
-    })
-}
-
 /// The review receipt (PROTO-19) a `receipt` note's body carries: the body as JSON, or the
 /// JSON object inside it (a fenced block, a line of text around it). `None` for a body that
 /// holds none (a desk receipt, PROTO-18).

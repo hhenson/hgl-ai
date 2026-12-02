@@ -1475,7 +1475,7 @@ pub(crate) async fn has_carried_receipt<G: Gh>(
         ..Facts::default()
     };
     if rules.owner_bar {
-        let signoff = signoff::check(gh, s, Some(bus), repo, &facts, &rules, None).await?;
+        let signoff = signoff::check(gh, s, Some(bus), repo, &facts, &rules).await?;
         if matches!(
             signoff,
             signoff::Signoff::Missing | signoff::Signoff::Unverified(_)
@@ -2016,7 +2016,7 @@ async fn fill<G: Gh>(
             });
         }
         Need::Signoff => {
-            f.signoff = Some(Box::pin(signoff::check(gh, s, bus, repo, f, rules, closes)).await?);
+            f.signoff = Some(Box::pin(signoff::check(gh, s, bus, repo, f, rules)).await?);
         }
         Need::OwnerQuestion => {
             f.owner_question = Some(
