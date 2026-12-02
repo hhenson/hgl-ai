@@ -684,7 +684,7 @@ The four failures of 2026-12-02 and what answers each:
 | --- | --- | --- |
 | `hgl.timer.req.<requester>` | that user, of a role TIMER-16 lists | a signed request with a request id and the owner it is for: `put`, `cancel`, `fire`, `pause`, `resume`, and a registrant's `claim` and `done` for a fire (TIMER-10) |
 | `hgl.timer.fire.<user>` | `timer` only | a signed fire: `name`, `gen`, `seq`, `due`, `not_after`, the registrant's opaque `data` (at most 1 KiB) |
-| `hgl.notes.timer.<seat>` (in `HGL_NOTES`) | `timer` only | sender `timer` (reserved, PROTO-7); kind `note` or `tick`; `timer: {id, gen, seq, owner}`; `not_after`. `all` and a role are one note per seat here; there is no broadcast subject |
+| `hgl.notes.timer.<seat>` (in `HGL_NOTES`) | `timer` only | sender `timer` (reserved, PROTO-7); kind `note` or `tick`, or `build` to the registering builder's own inbox; `timer: {id, gen, seq, owner}`; `not_after`. `all` and a role are one note per seat here; there is no broadcast subject |
 | `HGL_TIMERS/def.<user>.<name>` | `timer` only | the accepted registration (with any note body or `data`), its `gen` and the request's signer |
 | `HGL_TIMERS/st.<user>.<name>` | `timer` only | state (TIMER-9), with the owner, a one-line schedule and each result's bounded, redacted `detail` line; no body or `data` |
 | `HGL_TIMERS/win.<user>.<name>` | `timer` only | a window's level (TIMER-8) |
@@ -814,14 +814,17 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     also valid only for 30 min from its signing time, inside the hour a result is
     kept: a repeat after the purge is refused as expired, never decided afresh.
   - **A command's own answer survives the change it made.** The write that carries
-    out a command records its request id and answer beside the change: in `def`
-    for a `put` (`last_request`), in the `removing` `st` for a cancel. A repeat of
+    out a command records `{requester, request id, answer}` beside the change: in
+    `def` for a `put` (`last_request`), in the `removing` `st` for a cancel. The
+    requester is part of it: a result key is under the requester, who under `--for`
+    is not the owner, and two requesters may use one id. A repeat of
     that request id is answered from there before any generation check, so the
     `put` that installed B is not told `stale` because the timer is now B. Another
-    request id that targets A is `stale`. A marker is never replaced before its
-    answer exists: reconciliation at start, and every `put` or removal before it
-    changes a timer, first writes the `req` result for the marker it finds without
-    one.
+    request id that targets A is `stale`. A marker is never replaced or deleted
+    before its answer exists: at start, before it takes anything from `req-intake`,
+    the generator writes the `req` result for every marker in a `def` or a
+    `removing` `st` that has none; and every `put` or removal does the same for the
+    marker it is about to replace.
   - **Removal is one recoverable sequence**, for a cancel and for a finished one-shot
     after its 24 h: (1) a fenced `st` write `removing` at that `gen`, with the
     cancel's request id; (2) for a window, `win` is rewritten at that `gen` with
@@ -829,8 +832,9 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     is deleted, only at that `gen`; (4) the cancel's `req` result is written; (5)
     `win` and then `st` are deleted, only at that `gen` and while `removing`. `win`
     carries its `gen`, and a new registration of the name writes its own. A restart continues from whichever is left: a `def` whose `st` is
-    `removing` is never armed again by the reconciliation above, and an `st` or `win`
-    without a `def` is deleted. A `put` for the same name during a removal is taken after the
+    `removing` is never armed again by the reconciliation above. A `removing` `st`
+    without a `def` first gets its cancel's `req` result written (step 4) and only
+    then is deleted with its `win`; so a stop between steps 3 and 4 loses no answer. A `put` for the same name during a removal is taken after the
     removal ends and gets a new `gen`. `timer list` does not show `removing`.
   - **A request can be lost; the client bounds its wait.** Requests are in the memory
     stream. A client waits 10 s for its result, sends the same request id again up to
@@ -848,7 +852,7 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
   | Owner (the console, signed in) | any timer, for any component; `pause` without limit, `resume`, `cancel` | a note to the controller at a date ("revisit hgl-ai#545 on Monday 09:00"); a status schedule by time of day; pausing a train for a maintenance hour |
   | Controller seat | any timer, for any component; `fire` any; `pause` up to 24 h | a check on a blocked seat in 30 min; a follow-up on a release watch; a repository's train period; a train fired now; a note to triage each weekday morning |
   | Triage seat | `note` to itself | re-assess the ready queue every 4 h; look again at an issue awaiting its reporter in 2 d |
-  | Builder service, and a build agent's seat when one exists | `call` or `note` to itself | a nightly full build of `main` per repository; a cache prune each week; a toolchain probe each day |
+  | Builder service, and a build agent's seat when one exists | a `build` job to its own inbox (`builder-<label>`), with a job id made from the fire so a repeat is the same job; no `call` until hgl-ai#766 | a nightly full build of `main` per repository. A cache prune or a toolchain probe by timer waits on hgl-ai#766 |
   | Console service | `note` of kind `tick` or `note` to the controller | the status tick (`status_every`) |
   | Coordinator service | `call` to itself; windows | the provider peak window (hgl-ai#545); the pre-check harvest period |
   | Train runner, lander | `call` to itself | a train step per repository |
@@ -948,7 +952,8 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
   *proposed*). On disk: registrations and state, each fire's admission and
   result in it (`HGL_TIMERS`). In memory (`HGL_TIMER`): fires and requests; a hub restart
   drops them, and nothing is decided by what the stream remembers. `st` holds `{gen,
-  owner, schedule, armed, next, phase, seq, due, fired_at, deadline, claimed_at, to,
+  owner, schedule, armed, next, phase, seq, due, fired_at, deadline, report_by,
+  claimed_at, admits, prev, to,
   request, queued, last: {seq, due, fired_at, done_at, status, exit, ms, detail, late}, fails, misses, paused_until, recent[16]}`;
   `schedule` is one line (`after 3m`).
   `status` is
@@ -984,8 +989,8 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
 
       | Action | What its resource enforces | What it does not |
       | --- | --- | --- |
-      | train step | the landing records and the merge: writes fenced by the landing epoch (docs/protocol.md §8), so a superseded step cannot record or request a merge | `train.<repo>` is written by a per-key revision check after the lock is confirmed, so a former holder can commit one stale train-state update (the reviewer's fixture; it exists with today's user timers; hgl-ai#765). The train cutover (§10.8 step 1) waits on that issue |
-      | builder's build of `main` | one build per inputs: a create-only dispatch intent; one serving process: the builder lease | a second dispatch for other inputs |
+      | train step | every landing is one at a time under the landing lock and gated at the exact head, whoever starts it. The helper takes the lock itself, so a late or repeated helper run (a paused child of a superseded runner included) is an ordinary gated landing, as a `gh land` by hand is | no order between steps, and no rejection of a superseded one: the timer's token does not cross into the helper, which takes only repository, PR, head and main and stays unchanged (§10.6). `train.<repo>` is written by a per-key revision check after the lock is confirmed, so a former holder can commit one stale train-state update (both reviewers' fixtures; it exists with today's user timers; hgl-ai#765). The train cutover (§10.8 step 1) waits on that issue |
+      | builder's work | nothing that rejects a superseded process: `builder.<label>` is a serving lease, run records are unconditional puts, and a supervisor that lost the lease cannot stop its child (hgl-ai#766) | so no builder action is offered as a `call` until hgl-ai#766. A builder's scheduled build is a `build` job delivered to its own inbox (TIMER-16), handled as any job is |
       | coordinator's window edge | none needed: the level is read again at each decision | — |
       | coordinator's harvest period | the cursor moves by compare-and-set under its lease | — |
     - **One timer per protected action.** Where an action's entry says `exclusive`
@@ -998,7 +1003,8 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
       greater. With one timer per protected action, tokens at a resource are
       comparable. An action whose resource stores the newest token and checks it in
       the same write as each change refuses a superseded run. No action does that
-      today; hgl-ai#765 is where the train's would go. Until an action's entry says
+      today, and the token reaches neither the landing helper nor a builder's
+      storage; hgl-ai#765 and hgl-ai#766 are where that would change. Until an action's entry says
       so, the token is carried and recorded, and promises nothing.
   - **Generator, a `call`.** (1) a fenced `st` write (TIMER-18): `phase: firing`, the
     new `seq`, `due`, `fired_at` (the instant of this write) and `deadline`
@@ -1026,8 +1032,9 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     fire stays for its successor. No answer: it keeps the fire in progress and claims again; it never
     acts without an answer. A fire for a `seq` it is running now is kept in progress
     until that run ends.
-  - **Admission** is the generator's fenced `st` write `claimed_at`, made before it
-    answers, and nothing else. It admits a `claim` only when all of these hold, by
+  - **Admission** is the generator's fenced `st` write of `claimed_at` and the count
+    `admits` (the token's `n`), made before it answers, and nothing else. Both are
+    in `st`, so a restart continues the count and never issues a token twice. It admits a `claim` only when all of these hold, by
     its own clock:
     - the request is signed by the timer's owner and names the token of the lease
       `timer.reg.<owner>` as it is now, and `gen` and `seq` are the fire `st` holds;
@@ -1078,19 +1085,23 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
   - **`done` is decided by the fire it names, not by the request.** Its answers are
     all terminal for the registrant, which then acknowledges the fire:
     - the fire is the claimed one in flight: recorded, as above: `recorded`;
-    - `st` already holds a result for that `gen` and `seq` (the generator stopped
+    - `recent` already holds an entry for that `gen` and `seq` (the generator stopped
       after the write and before its answer, or the request was repeated): the same
-      `recorded`, rebuilt from `st`; nothing is settled or re-armed twice;
+      answer again, rebuilt from the entry: `recorded`; `recorded-late` when its
+      `late` flag is set; `recorded-superseded` when its status is `superseded`.
+      Nothing is settled or re-armed twice. This lookup comes before any check of
+      the current generation;
     - the fire was settled `timeout` and is still in `recent`: that entry takes the
-      result and a `late` flag: `recorded-late`. The schedule is not moved: a fire
-      issued since stands. A repeat finds the flag and is answered `recorded-late`
-      again;
-    - the fire is of the generation before a schedule edit and was running when the
-      edit came: `st` keeps it as `prev: {gen, seq}` until its result or its
-      `report_by`. Its `done` is recorded in `recent` as `superseded` with the
-      result: `recorded-superseded`. There is one `prev`: while it is outstanding a
-      further schedule-changing `put` is refused as `busy`, to be sent again, so no
-      edit displaces a fire whose result is still owed;
+      result and the `late` flag: `recorded-late`. The schedule is not moved: a fire
+      issued since stands;
+    - the fire is `prev`: a schedule edit came while it was in flight. At the edit
+      an unclaimed fire is settled at once, as a `superseded` entry; a claimed one
+      is kept in `st` as `prev: {gen, seq, report_by}`. Its `done` writes a
+      `superseded` entry with the result: `recorded-superseded`. Its `report_by`
+      passing writes a `superseded` entry with `timeout`. Either way the fire has
+      its one recorded outcome and `prev` is cleared. There is one `prev`: while it
+      is outstanding a further schedule-changing `put` is refused as `busy`, to be
+      sent again, so no edit displaces a fire whose result is still owed;
     - anything else: the fire left `recent`, the timer is `removing` or gone, or the
       name was removed and registered again (its `gen` is neither the current one
       nor `prev`): `stale`. Nothing is recorded but a count on the timer, if it
@@ -1104,7 +1115,8 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     start days after its `max_run`. What an outage extends is only how long a
     result is awaited: `report_by` is the `deadline`, or 150 s after the generator
     became ready when the `deadline` fell while it was not, set once in the first
-    fenced write. A live registrant repeats `done` at most 60 s apart, so one that
+    fenced write and kept in `st`: a second restart inside that window finds it and
+    does not extend it again. A live registrant repeats `done` at most 60 s apart, so one that
     is connected is heard at least twice before `report_by`. Then:
     1. claimed, before the `deadline`: it stays `running`, and the fire is published
        again whenever the stream has lost it, up to the `deadline`, not only within
@@ -1447,14 +1459,27 @@ Unit, on scripted time:
   for an `exclusive` action and argument is refused. With a supervisor paused and
   its child still working, the successor is admitted with a greater token; for a
   scripted action that checks the token in its write, the child's later write is
-  refused; for the train step, the child's landing-record write is refused and its
-  `train.<repo>` update is not (the gap of hgl-ai#765, asserted as it is until that
-  issue closes);
+  refused; for the train step, a paused helper of the superseded runner resumes, takes
+  the landing lock itself and lands only what the gate passes at the exact head,
+  and a stale `train.<repo>` update is possible (the gap of hgl-ai#765, asserted
+  as it is until that issue closes);
 - the decision boundary: a registrant suspended after its start decision and before
   launching its child launches it on resume after the deadline; the fire reads
   `timeout`, and a late `done` is `recorded-late`;
 - two edits while a call runs: the second schedule-changing `put` is `busy` until the
-  first fire's result or its `report_by`, then accepted;
+  first fire's result or its `report_by`, then accepted; a `prev` that reaches its
+  `report_by` leaves a `superseded` `timeout` entry; an unclaimed fire at an edit
+  is a `superseded` entry at once; a `done` repeated after the `superseded` write,
+  with the generator stopped before its answer, is `recorded-superseded`;
+- a restart between two admissions of one fire: the second token's `n` is greater
+  than the first; two restarts inside the reporting window leave `report_by` where
+  the first put it;
+- a cancel with `--for` stopped between steps 3 and 4: at restart the result is
+  written under the requester before `st` goes, and the retry is answered; two
+  requesters using one request id get their own answers;
+- a builder's nightly build: delivered as a `build` job to its own inbox with the
+  fire's job id; a republished fire gives the same job id; a `call` for a builder
+  action is refused;
 - a `put` X installs B and the generator stops before X's answer; after restart a
   `put` Y edits B to C: X's result exists before Y's change, and X repeated is
   answered accepted;
