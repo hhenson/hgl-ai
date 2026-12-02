@@ -140,7 +140,7 @@ pub fn role_services(role: Role) -> Vec<Service> {
 /// a role whose row does not write such a key has it denied on its publish permission
 /// (a deny wins over its bucket-wide allow): the per-PR author ledgers, which only the
 /// coordinator writes (hgl-ai#736).
-pub const WRITE_NARROWED: [&str; 1] = ["authors.>"];
+pub const WRITE_NARROWED: &[&str] = &["authors.>"];
 
 /// The local subjects `role`'s users may not publish although an import allows them:
 /// each [`WRITE_NARROWED`] key of `HGL_STATE` that its row does not let the role write.
