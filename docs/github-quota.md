@@ -82,6 +82,6 @@ rest is other callers (20+ seats' turns, the bridges, triage). Which, only the m
 - A verdict memo for a Ready candidate that fails the gate each round (train `admit`).
 - Replace `pulls/N` and `git/ref/heads/main` polls with the round's GraphQL batch.
 - A persistent cache across short commands.
-- Revalidate paged reads (comments, labels, reviews, files, events), the larger share of the
+- Revalidate paged reads (comments, labels, reviews, files, events), a share of the
   pre-check and tier reads: needs a retry that goes back through the `Gh` trait, so a guard
   checks it, when a `304` omits or changes the page links.
