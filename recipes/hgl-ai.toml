@@ -88,7 +88,7 @@ needs = ["tool:cargo"]
 [[step]]
 name = "fetch-integration"
 # Real cargo fetch and npm ci: the dependency fetch runs no project code (hgl-ai#555).
-run = "cargo test -p hgl-ai-build --locked --features integration-tests --lib exec::fetch::"
+run = "cargo test -p hgl-ai-build --locked --features integration-tests --lib -- exec::fetch:: exec::toolchain::"
 platforms = ["linux", "macos"]
 paths = ["crates/build/src/exec/**", "crates/seatbelt/**", "crates/cap/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 memcap_gb = 32
@@ -220,6 +220,26 @@ name = "bridge-kimi-integration"
 run = "cargo test -p hgl-ai-bridge --locked --features integration-tests tests::kimi"
 platforms = ["linux", "macos"]
 paths = ["crates/bridge/**", "crates/usage/**", "crates/config/**", "crates/proto/**", "crates/seatbelt/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "periodic-lookup-integration"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test bus_cli periodic_lookup_outcomes_as_the_binary -- --exact"
+platforms = ["linux", "macos"]
+paths = ["crates/owner/**", "crates/hgl-ai/src/cmd/owner.rs", "crates/hgl-ai/tests/bus_cli.rs", "crates/proto/src/runbook.rs", "crates/bus/src/feed.rs", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "bridge-controller-integration"
+run = "cargo test -p hgl-ai-bridge --locked --features integration-tests tests::controller"
+platforms = ["linux", "macos"]
+paths = ["crates/bridge/src/prompt.rs", "crates/bridge/src/turn.rs", "crates/bridge/src/tests/controller.rs", "crates/config/**", "crates/proto/src/runbook.rs", "skill/controller-runbook.md", "Cargo.lock", "recipes/hgl-ai.toml"]
 memcap_gb = 32
 time = "10m"
 parser = "lines"

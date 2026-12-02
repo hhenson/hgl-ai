@@ -10,7 +10,8 @@ GitHub stays the record (PROTO-1).
 ## 1. Interactions
 
 - **OWN-1 — Status.** The controller posts a status report on a schedule
-  (`[console] status_every`, 2 h) and after a notable event (a landing, a
+  (`[fleet] status_post_every` when set, else every `[console] status_every` tick,
+  2 h; tick step 7 of the runbook revision decides) and after a notable event (a landing, a
   release, a blocked seat, a gate failing twice). A report is terse Markdown: what
   landed, what is in flight, what is blocked, what changed in the backlog. Reports
   are kept; the console shows the newest first.
@@ -305,12 +306,89 @@ repository per day.
 ## 5. The controller
 
 - **OWN-7 — Seat.** The controller is seat `controller` by default (configurable via `[github] controller`), served by a bridge like any other
-  (`role = "controller"`, `headless = true`; without it the controller stays
-  interactive, PROTO-6, until a controller runbook exists). Its turns start on notes,
+  (`role = "controller"`, `headless = true`; without it the controller is
+  interactive, PROTO-6). Its turns start on notes,
   on owner answers and messages, and on the status schedule (a `tick` note from the
-  console).
+  console). Each turn's prompt names its triggers and carries the runbook and fleet
+  policy it runs under, with that document's revision.
   - Ticks fall on multiples of `status_every` since the epoch, so a restarted console
     resends the same tick and the hub drops it.
+
+### Headless controller runbook
+
+The runbook's one source is [skill/controller-runbook.md](../skill/controller-runbook.md): what a
+turn does for each trigger, the tick checklist (routing, sendbacks, trains, stuck
+cars, capacity, stale labels, status, tracked programmes) and the note rules.
+
+**Hub document.** The runbook and the fleet policy run as one versioned document in
+`HGL_STATE`, which the console's Runbook page shows (hgl-ai#728). `controller.runbook`
+holds the current revision as JSON: `v`, `revision`, `author`, `date`, `source`,
+`reason`, `text` (the runbook, then the rendered fleet policy; at most 32 KiB), and
+optional `status_post_secs` (the periodic status cadence).
+`controller.runbook.r<N>` keeps each revision unchanged.
+
+```
+HGL_AI_HUB_CREDENTIAL=<lander credential> hgl-ai runbook publish --file skill/controller-runbook.md \
+    --source "hgl-ai@<merged sha> skill/controller-runbook.md" --reason R [--dry-run]
+hgl-ai runbook show [--revision N]
+hgl-ai runbook log
+```
+
+Only the lander's hub user writes `controller.runbook` and `controller.runbook.>`;
+every other role reads them. The single layout denies the keys to other roles; the
+accounts layout adds a publish deny (`accounts::WRITE_NARROWED`) because imports only add. `publish` refuses an empty source,
+then renders this host's `[fleet]` policy after it. It numbers the next revision after
+both the current key and the newest archive, refuses a current key that differs from its
+archive or trails the history, compare-and-sets `controller.runbook` on its revision
+(exit 3 when another publish won), then archives create-only (an existing archive must
+match). A real publish, an unchanged one included, archives a current revision the last
+publish did not; `--dry-run` writes nothing. Edits go through pull requests on the
+source; publish from the merged commit.
+
+Each headless controller turn reads `controller.runbook` and uses it only when its
+archive `controller.runbook.r<N>` holds the same document. The prompt states
+`Runbook revision N` and the turn's environment carries `HGL_AI_RUNBOOK_REVISION=N`
+for its turn record (hgl-ai#728). With no readable document the bridge uses the
+built-in source with the local fleet policy as revision 0, and warns. The status cadence
+is the published policy's: the console's tick orders no post. For each tick the bridge
+names its periodic interval (the tick's UTC time rounded down to a multiple of the cadence
+since the epoch; the tick itself without one), and the periodic report for it starts
+`Periodic status for <interval>`, so a landing report never counts as periodic.
+
+**Owner-only.** The controller escalates `[fleet] owner_only` and never does it.
+Default: specification and language rulings, release tags, force-merges of
+owner-authored PRs (prepare the exact command), installs and credentials, budget and
+mode changes, and deploys that need host sudo (the operator session's).
+
+**Fleet policy.** `[fleet]` holds what has no other home; the policy also renders
+`[github.implementor_pool]`, `[github.review_pools]`, the gates' family rules and
+`[console] status_every`. Owner-only actions and family rules come first and are never
+cut; the policy's tail (work preferences last) is cut at 8 KiB. The HGL values are in
+`examples/hgl-fleet.toml`.
+
+```toml
+[fleet]
+status_post_every = "3h"      # default: every tick
+owner_only = ["..."]          # default: the list above
+[fleet.open_prs]
+repo-a = 4                    # a repository not listed has no cap
+[[fleet.track]]               # tick step 8: a phased programme
+issue = "repo-a#12"           # its parent issue, with the phase plan
+through = 6                   # optional: last phase tracked
+[[fleet.prefer]]              # first matching row wins
+class = "simple"              # optional: simple, standard, complex
+work = "docs"                 # optional: triage's kind of work
+hours = "22:00-06:00"         # optional, [owner] timezone; may wrap midnight
+seats = ["w1"]                # seats and/or models, in order
+models = ["model-a"]
+note = "metered: off-peak"    # optional
+```
+
+**Cutover.** Publish the runbook; add the seat with `headless = true`; the operator
+session stops consuming the controller inbox; the operator reviews `decisions.log`
+for the first day and corrects by note; measure against hgl-ai#189. Interim, until the
+document is published: an `AGENTS.md` in the controller seat's inbox directory.
+
 - **OWN-8 — Memory.** The controller keeps a decision log: every owner ruling and
   every controller judgement that a later turn needs, appended to `HGL_STATE`
   `decisions.log` (newest kept, the full text mirrored to the owning issues). Each
