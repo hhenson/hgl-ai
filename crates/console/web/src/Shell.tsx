@@ -42,6 +42,9 @@ function isActive(href: string, path: string): boolean {
   return path === href || path.startsWith(`${href}/`);
 }
 
+/** The breakpoint at which the drawer becomes the fixed sidebar (index.css). */
+export const DESKTOP_QUERY = "(min-width: 1024px)";
+
 function ThemeSelect() {
   const { preference, setPreference } = useTheme();
   return (
@@ -76,6 +79,19 @@ export function Shell({ path, user, csrf, openCount, children }: {
   useEffect(() => {
     setOpen(false);
   }, [path]);
+
+  // Widening past the breakpoint removes the drawer's close controls: close it so
+  // the scroll lock is released rather than leaving an unreachable open drawer.
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const desktop = window.matchMedia(DESKTOP_QUERY);
+    const onChange = () => {
+      if (desktop.matches) setOpen(false);
+    };
+    onChange();
+    desktop.addEventListener?.("change", onChange);
+    return () => desktop.removeEventListener?.("change", onChange);
+  }, []);
 
   useEffect(() => {
     if (!open) return;

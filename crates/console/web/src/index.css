@@ -3,7 +3,7 @@
 @source ".";
 
 /* Design tokens. Dark is a selected palette, not an inversion; the markup carries
-   data-theme="light|dark" (set before first paint by public/assets/theme.js). */
+   data-theme="light|dark" (set before first paint by public/assets/theme-v1.js). */
 :root {
   color-scheme: light;
   --surface-0: #f9f9f9;
@@ -390,6 +390,12 @@
     display: block; position: fixed; inset: var(--topbar-h) 0 0 0; z-index: 35;
     border: 0; background: rgb(0 0 0 / .45);
   }
+}
+
+/* The drawer only exists below this width; if a resize leaves the body lock on
+   (or its close event was missed), desktop scrolling is never held. */
+@media (min-width: 1024px) {
+  body.drawer-open { overflow: auto; }
 }
 
 @media (max-width: 800px) {

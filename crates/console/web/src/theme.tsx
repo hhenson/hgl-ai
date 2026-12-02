@@ -1,5 +1,5 @@
 // The console's theme: System follows the OS, Light and Dark are explicit choices.
-// The chosen preference is kept in localStorage; `public/assets/theme.js` applies it
+// The chosen preference is kept in localStorage; `public/assets/theme-v1.js` applies it
 // before first paint, and this module keeps it current (docs/owner.md §3).
 
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
