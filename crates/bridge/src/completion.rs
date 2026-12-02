@@ -292,35 +292,16 @@ impl<B: BusApi> Bridge<B> {
                 seat.exhausted_told.store(false, Ordering::Relaxed);
                 // Complete the batch before acknowledging the tick. A crash or a
                 // lost ack leaves the remaining originals and their tick replayable.
-                // Drop them from the watchdog's held record first: a crash in between
-                // can only make the watchdog count a held delivery as owed.
-                if !r.tick_seqs.is_empty() {
-                    let rest = st
-                        .tick_batch
-                        .keys()
-                        .filter(|s| !r.tick_seqs.contains(s))
-                        .copied()
-                        .collect();
-                    self.record_held(seat.name(), &rest).await;
-                }
-                let mut complete = true;
-                for seq in r.tick_seqs {
-                    if st.tick_batch[&seq].ack().await.is_ok() {
-                        st.tick_batch.remove(&seq);
-                    } else {
-                        complete = false;
-                    }
-                }
-                if !complete {
-                    let held = st.tick_batch.keys().copied().collect();
-                    self.record_held(seat.name(), &held).await;
-                }
+                let complete = self.settle_tick_batch(seat, st, &r.tick_seqs, &ds).await;
                 for d in &ds {
                     if !complete && d.note().kind == Kind::Tick {
                         let _ = d.nak(self.opts.nak_delay).await;
-                    } else {
-                        let _ = d.ack().await;
+                    } else if d.ack().await.is_ok() {
+                        st.watch_acked(d.seq());
                     }
+                }
+                if seat.cfg.headless {
+                    self.sync_watch_record(seat.name(), st).await;
                 }
                 let mut f = lock(&seat.failures);
                 seqs.iter().for_each(|s| f.clear(*s));
@@ -330,11 +311,16 @@ impl<B: BusApi> Bridge<B> {
                 // later ones are newer intent and run again.
                 for d in ds {
                     if end.is_none_or(|e| d.seq() < e) {
-                        let _ = d.ack().await;
+                        if d.ack().await.is_ok() {
+                            st.watch_acked(d.seq());
+                        }
                         lock(&seat.failures).clear(d.seq());
                     } else {
                         let _ = d.nak(self.opts.nak_delay).await;
                     }
+                }
+                if seat.cfg.headless {
+                    self.sync_watch_record(seat.name(), st).await;
                 }
             }
             Outcome::Quota(msg) => {

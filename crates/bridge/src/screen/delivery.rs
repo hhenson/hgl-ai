@@ -1,6 +1,4 @@
 //! First-stage rules run on the controller's original delivery.
-use std::collections::BTreeSet;
-
 use hgl_ai_config::screen::Source;
 use hgl_ai_proto::{
     Kind, Note, Seat,
@@ -8,7 +6,7 @@ use hgl_ai_proto::{
     screen::{ScreenAction, ScreenLog, ScreenMode},
 };
 
-use crate::{Bridge, BusApi, DeliveryApi};
+use crate::{Bridge, BusApi, DeliveryApi, SeatState};
 
 fn automatically_routed(event: &RoutingEvent, coord: &str, controller: &str) -> bool {
     event.by == coord
@@ -106,29 +104,9 @@ impl<B: BusApi> Bridge<B> {
             .map(|r| r.id.as_str())
     }
 
-    /// Whether to hold `d` for the next tick beside `held`. A held delivery is first
-    /// recorded for the inbox watchdog (hgl-ai#731); without that record it wakes the
-    /// controller, so the watchdog never mistakes an owed note for a held one.
-    pub(crate) async fn defer_delivery(
-        &self,
-        seat: &Seat,
-        held: &BTreeSet<u64>,
-        d: &B::Delivery,
-    ) -> bool {
-        let mut rule = self.defer_rule(d).await;
-        if rule.is_some() {
-            let mut with = held.clone();
-            with.insert(d.seq());
-            if let Err(e) = self.bus.inbox_held(seat, &with).await {
-                tracing::warn!(
-                    seq = d.seq(),
-                    "could not record a delivery held for the tick; waking the controller: {e}"
-                );
-                rule = None;
-            }
-        }
-        let log = ScreenLog {
-            seq: d.seq(),
+    fn intake_log(seq: u64, rule: Option<&str>) -> ScreenLog {
+        ScreenLog {
+            seq,
             action: if rule.is_some() {
                 ScreenAction::Defer
             } else {
@@ -138,25 +116,46 @@ impl<B: BusApi> Bridge<B> {
             mode: ScreenMode::Act,
             model: "none".into(),
             reply: String::new(),
-        };
-        if let Err(e) = self.bus.screen_delivery(&log).await {
+        }
+    }
+
+    /// Whether to hold `d` for the next tick. The audit comes first; then the delivery
+    /// is recorded as held for the inbox watchdog (hgl-ai#731). Without either it wakes
+    /// the controller, so the record never lists a note a turn will acknowledge.
+    pub(crate) async fn defer_delivery(
+        &self,
+        seat: &Seat,
+        st: &mut SeatState<B::Delivery>,
+        d: &B::Delivery,
+    ) -> bool {
+        let seq = d.seq();
+        let rule = self.defer_rule(d).await;
+        if let Err(e) = self.bus.screen_delivery(&Self::intake_log(seq, rule)).await {
             tracing::warn!(
-                seq = d.seq(),
+                seq,
                 "could not audit controller intake; waking the controller: {e}"
             );
-            if rule.is_some() {
-                self.record_held(seat, held).await;
+            return false;
+        }
+        if rule.is_none() {
+            return false;
+        }
+        let mut rec = st.watch_record();
+        rec.held.insert(seq);
+        rec.settling.remove(&seq);
+        rec.acked.remove(&seq);
+        if let Err(e) = self.put_watch_record(seat, st, rec).await {
+            tracing::warn!(
+                seq,
+                "could not record a delivery held for the tick; waking the controller: {e}"
+            );
+            if let Err(e) = self.bus.screen_delivery(&Self::intake_log(seq, None)).await {
+                tracing::warn!(seq, "could not correct the intake audit to forward: {e}");
             }
             return false;
         }
-        rule.is_some()
-    }
-
-    /// Record `held` as the deliveries kept for the tick. A failure leaves extra
-    /// sequences in the record until the next write; they are logged, not retried.
-    pub(crate) async fn record_held(&self, seat: &Seat, held: &BTreeSet<u64>) {
-        if let Err(e) = self.bus.inbox_held(seat, held).await {
-            tracing::warn!(%seat, ?held, "could not record the deliveries held for the tick: {e}");
-        }
+        st.watch.settling.remove(&seq);
+        st.watch.acked.remove(&seq);
+        true
     }
 }

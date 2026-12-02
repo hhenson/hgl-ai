@@ -441,6 +441,8 @@ struct SeatState<D> {
     pending: Vec<Arc<D>>,
     /// Originals retained on the durable consumer until their tick turn succeeds.
     tick_batch: std::collections::BTreeMap<u64, Arc<D>>,
+    /// The inbox watchdog's record beside `tick_batch` (hgl-ai#731).
+    watch: inbox_record::WatchRecord,
     running: Option<Running<D>>,
     /// Targets not started before the time: a turn lock held elsewhere, a tree that could
     /// not be prepared.
@@ -456,6 +458,7 @@ impl<D> SeatState<D> {
         SeatState {
             pending: Vec::new(),
             tick_batch: Default::default(),
+            watch: Default::default(),
             running: None,
             busy: HashMap::new(),
             deferred: Vec::new(),
@@ -483,6 +486,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 mod completion;
 mod dispatch;
+mod inbox_record;
 mod seat_lease;
 
 impl<B: BusApi> Bridge<B> {
@@ -830,6 +834,9 @@ impl<B: BusApi> Bridge<B> {
         let mut fetch_done = false;
         let mut fetch_deadline = None;
         let mut st: SeatState<B::Delivery> = SeatState::new();
+        if seat.cfg.headless {
+            self.adopt_watch_record(seat.name(), &mut st).await;
+        }
         let mut stopping = false;
         let mut forced = false;
         let mut caught_up = false;

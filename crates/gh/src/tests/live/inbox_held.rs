@@ -2,11 +2,9 @@
 //! Deliveries and acknowledgements run on live JetStream; the clock is scripted, so
 //! the default thresholds apply: a 20-minute inbox limit before a 30-minute tick.
 
-use std::collections::BTreeSet;
-
 use super::*;
 use chrono::{DateTime, Utc};
-use hgl_ai_bus::{InboxCheck, InboxCheckResult, inbox_check_key, inbox_held_key};
+use hgl_ai_bus::{InboxCheck, InboxCheckResult, InboxHeld, inbox_check_key, inbox_held_key};
 use hgl_ai_owner::{self as owner};
 
 use crate::tasks::inbox_watch::check_at;
@@ -15,6 +13,13 @@ const THRESHOLD: Duration = Duration::from_secs(20 * 60);
 
 fn minutes(m: i64) -> chrono::Duration {
     chrono::Duration::minutes(m)
+}
+
+fn holding<const N: usize>(held: [u64; N]) -> InboxHeld {
+    InboxHeld {
+        held: held.into(),
+        ..Default::default()
+    }
 }
 
 async fn owner_reports(bus: &Bus) -> Vec<owner::Status> {
@@ -77,7 +82,7 @@ async fn a_held_delivery_waits_for_its_tick_but_a_decision_behind_it_alerts() {
         ds.iter().map(|d| d.seq).collect::<Vec<_>>(),
         [held, handled]
     );
-    bus.inbox_held_put(controller, &BTreeSet::from([held]))
+    bus.inbox_held_put(controller, &holding([held]))
         .await
         .unwrap();
     ds[1].ack().await.unwrap();
@@ -151,7 +156,7 @@ async fn a_stopped_controller_is_overdue_on_its_tick_and_the_tick_clears_the_hol
     let held = bus.send(&routine(controller)).await.unwrap().seq;
     let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
     assert_eq!(ds.len(), 1);
-    bus.inbox_held_put(controller, &BTreeSet::from([held]))
+    bus.inbox_held_put(controller, &holding([held]))
         .await
         .unwrap();
 
@@ -182,18 +187,23 @@ async fn a_stopped_controller_is_overdue_on_its_tick_and_the_tick_clears_the_hol
     ));
     assert_eq!(owner_reports(&bus).await.len(), 1);
 
-    // A restarted bridge takes the tick: it drops the hold from its record, then acks
-    // the held delivery and the tick.
+    // A restarted bridge takes the tick: the record moves the hold to settling under
+    // the tick's time, then the held delivery and the tick are acked.
     let mut inbox = bus.inbox(controller).await.unwrap();
     let mut ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
     ds.sort_by_key(|d| d.seq);
     assert_eq!(ds.iter().map(|d| d.seq).collect::<Vec<_>>(), [held, tick]);
-    bus.inbox_held_put(controller, &BTreeSet::new())
-        .await
-        .unwrap();
+    let settling = InboxHeld {
+        settling: [(held, ds[1].published_at)].into(),
+        ..Default::default()
+    };
+    bus.inbox_held_put(controller, &settling).await.unwrap();
     for d in &ds {
         d.ack().await.unwrap();
     }
+    bus.inbox_held_put(controller, &InboxHeld::default())
+        .await
+        .unwrap();
     assert!(
         bus.state_get(&inbox_held_key(controller))
             .await
@@ -201,12 +211,7 @@ async fn a_stopped_controller_is_overdue_on_its_tick_and_the_tick_clears_the_hol
             .is_none(),
         "an empty hold deletes its record"
     );
-    assert_eq!(
-        bus.oldest_waiting_note(controller, &BTreeSet::new())
-            .await
-            .unwrap(),
-        None
-    );
+    assert_eq!(bus.oldest_waiting_note(controller).await.unwrap(), None);
     check(after + minutes(22)).await;
     assert_eq!(
         last_check(&bus, controller).await.result,
@@ -215,4 +220,141 @@ async fn a_stopped_controller_is_overdue_on_its_tick_and_the_tick_clears_the_hol
     let reports = owner_reports(&bus).await;
     assert_eq!(reports.len(), 2);
     assert!(reports[1].body.starts_with("Controller inbox clear"));
+}
+
+fn decision(to: &Seat, body: &str) -> Note {
+    Note::new(Seat::new("w2").unwrap(), to.clone(), Kind::Question, body)
+}
+
+/// r6 P1: every delivery acknowledged (floor == delivered), a stale held entry, and a
+/// decision not yet delivered.
+#[tokio::test]
+async fn an_empty_delivered_interval_with_a_stale_hold_dates_the_queued_decision() {
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    let s = settings();
+    let controller = &s.controller;
+    let mut inbox = bus.inbox(controller).await.unwrap();
+    let done = bus.send(&routine(controller)).await.unwrap().seq;
+    let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    ds[0].ack().await.unwrap();
+    bus.inbox_held_put(controller, &holding([done]))
+        .await
+        .unwrap();
+    let queued = bus.send(&decision(controller, "queued")).await.unwrap().seq;
+    let after = Utc::now();
+    check_at(&bus, controller, &s.coord_seat, THRESHOLD, &move || {
+        after + minutes(21)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        last_check(&bus, controller).await.result,
+        InboxCheckResult::Overdue(note) if note.seq == queued
+    ));
+}
+
+/// r6 P2: a tick's batch settling under its tick is owed from the tick's time, and still
+/// alerts if its ack never comes.
+#[tokio::test]
+async fn a_settling_batch_is_dated_from_its_tick() {
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    let s = settings();
+    let controller = &s.controller;
+    let check = async |at: DateTime<Utc>| {
+        check_at(&bus, controller, &s.coord_seat, THRESHOLD, &move || at)
+            .await
+            .unwrap();
+        last_check(&bus, controller).await.result
+    };
+    let mut inbox = bus.inbox(controller).await.unwrap();
+    let held = bus.send(&routine(controller)).await.unwrap().seq;
+    let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    let t0 = ds[0].published_at;
+    // Its tick came 22 minutes after it; the batch is being acknowledged.
+    let settling = InboxHeld {
+        settling: [(held, t0 + minutes(22))].into(),
+        ..Default::default()
+    };
+    bus.inbox_held_put(controller, &settling).await.unwrap();
+    assert_eq!(check(t0 + minutes(25)).await, InboxCheckResult::Clear);
+    assert!(matches!(
+        check(t0 + minutes(43)).await,
+        InboxCheckResult::Overdue(note) if note.seq == held
+    ));
+}
+
+/// r6 P2: a listing cut short dates from the newest note, never from an older,
+/// acknowledged one.
+#[tokio::test]
+async fn a_partial_listing_dates_from_the_newest_note() {
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    let s = settings();
+    let controller = &s.controller;
+    let mut inbox = bus.inbox(controller).await.unwrap();
+    let held = bus.send(&routine(controller)).await.unwrap().seq;
+    for body in ["first", "second"] {
+        bus.send(&decision(controller, body)).await.unwrap();
+    }
+    let fresh = bus.send(&decision(controller, "fresh")).await.unwrap().seq;
+    let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    assert_eq!(ds.len(), 4);
+    for d in &ds[1..3] {
+        d.ack().await.unwrap();
+    }
+    bus.inbox_held_put(controller, &holding([held]))
+        .await
+        .unwrap();
+    for max_listed in [1, 2, hgl_ai_bus::MAX_LISTED] {
+        let bound = bus
+            .oldest_waiting_note_listing(controller, max_listed)
+            .await
+            .unwrap();
+        assert_eq!(bound.map(|n| n.seq), Some(fresh), "listing {max_listed}");
+    }
+}
+
+/// r6 P2: acknowledgements the bridge records keep later handled notes from standing in
+/// for an unread decision.
+#[tokio::test]
+async fn recorded_acks_keep_an_unread_decision_dated() {
+    let Some(h) = hub() else { return };
+    let bus = bus(&h).await;
+    let s = settings();
+    let controller = &s.controller;
+    let mut inbox = bus.inbox(controller).await.unwrap();
+    let held = bus.send(&routine(controller)).await.unwrap().seq;
+    let unread = bus.send(&decision(controller, "unread")).await.unwrap().seq;
+    let mut later = Vec::new();
+    for body in ["later 1", "later 2"] {
+        later.push(bus.send(&decision(controller, body)).await.unwrap().seq);
+    }
+    let ds = inbox.fetch(10, Duration::ZERO).await.unwrap();
+    assert_eq!(ds.len(), 4);
+    for d in &ds[2..] {
+        d.ack().await.unwrap();
+    }
+    let t1 = ds[1].published_at;
+    bus.inbox_held_put(controller, &holding([held]))
+        .await
+        .unwrap();
+    let bound = bus.oldest_waiting_note(controller).await.unwrap().unwrap();
+    assert_eq!(bound.seq, later[1], "unrecorded acks leave only a bound");
+    let rec = InboxHeld {
+        held: [held].into(),
+        acked: later.iter().copied().collect(),
+        ..Default::default()
+    };
+    bus.inbox_held_put(controller, &rec).await.unwrap();
+    check_at(&bus, controller, &s.coord_seat, THRESHOLD, &move || {
+        t1 + minutes(21)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        last_check(&bus, controller).await.result,
+        InboxCheckResult::Overdue(note) if note.seq == unread
+    ));
 }

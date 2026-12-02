@@ -376,11 +376,9 @@ pub mod inbox_watch {
         let revision = watch.finish_report(bus, &key, controller, revision).await?;
         // Deliveries the controller's bridge holds for its tick are not owed yet
         // (hgl-ai#731); a stopped controller still leaves its next tick unread.
-        let read = tokio::time::timeout(Duration::from_secs(20), async {
-            let held = bus.inbox_held(controller).await?;
-            bus.oldest_waiting_note(controller, &held).await
-        })
-        .await;
+        let read =
+            tokio::time::timeout(Duration::from_secs(20), bus.oldest_waiting_note(controller))
+                .await;
         let checked_at = clock();
         let result = match read {
             Ok(Ok(Some(note)))

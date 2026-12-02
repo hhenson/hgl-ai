@@ -127,11 +127,7 @@ impl<B: BusApi> Bridge<B> {
                 return;
             }
             self.end_task(seat, d, st, control).await;
-        } else if seat.cfg.headless
-            && self
-                .defer_delivery(seat.name(), &st.tick_batch.keys().copied().collect(), &d)
-                .await
-        {
+        } else if seat.cfg.headless && self.defer_delivery(seat.name(), st, &d).await {
             st.tick_batch.insert(seq, d);
         } else {
             st.pending.push(d);

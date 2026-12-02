@@ -21,8 +21,8 @@ use crate::disk::DiskProbe;
 /// JetStream's `max_deliver` of an inbox (docs/protocol.md §3): unlimited.
 const MAX_DELIVER: u64 = u64::MAX;
 
-/// A held set the bridge recorded, and every sequence acked by then.
-pub type HeldRecord = (BTreeSet<u64>, BTreeSet<u64>);
+/// A watchdog record the bridge wrote, and every sequence acked by then.
+pub type HeldRecord = (hgl_ai_bus::InboxHeld, BTreeSet<u64>);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ev {
@@ -45,6 +45,7 @@ struct Inner {
     controller_turns: Mutex<Vec<(Kind, u64)>>,
     /// Each held set recorded per seat, with the sequences acked by then.
     held: Mutex<HashMap<Seat, Vec<HeldRecord>>>,
+    held_now: Mutex<HashMap<Seat, hgl_ai_bus::InboxHeld>>,
     held_failures: Mutex<usize>,
     quota_refusals: Mutex<Vec<QuotaRefusal>>,
     provider_turns: Mutex<Vec<ProviderTurnUsage>>,
@@ -118,6 +119,10 @@ impl FakeBus {
             .get(&Seat::new(seat).unwrap())
             .cloned()
             .unwrap_or_default()
+    }
+    /// Seed the watchdog record a previous bridge left for `seat`.
+    pub fn set_held_record(&self, seat: &str, rec: hgl_ai_bus::InboxHeld) {
+        g(&self.0.held_now).insert(Seat::new(seat).unwrap(), rec);
     }
     /// Fail the next `n` held-set records.
     pub fn fail_held_records(&self, n: usize) {
@@ -444,7 +449,7 @@ impl BusApi for FakeBus {
         g(&self.0.controller_turns).push((trigger, seq));
         Ok(())
     }
-    async fn inbox_held(&self, seat: &Seat, held: &BTreeSet<u64>) -> Result<()> {
+    async fn inbox_held(&self, seat: &Seat, rec: &hgl_ai_bus::InboxHeld) -> Result<()> {
         let mut failures = g(&self.0.held_failures);
         if *failures > 0 {
             *failures -= 1;
@@ -459,8 +464,12 @@ impl BusApi for FakeBus {
         g(&self.0.held)
             .entry(seat.clone())
             .or_default()
-            .push((held.clone(), acked));
+            .push((rec.clone(), acked));
+        g(&self.0.held_now).insert(seat.clone(), rec.clone());
         Ok(())
+    }
+    async fn inbox_held_get(&self, seat: &Seat) -> Result<hgl_ai_bus::InboxHeld> {
+        Ok(g(&self.0.held_now).get(seat).cloned().unwrap_or_default())
     }
     async fn send(&self, note: &Note) -> Result<()> {
         note.validate().map_err(BusError::Proto)?;
