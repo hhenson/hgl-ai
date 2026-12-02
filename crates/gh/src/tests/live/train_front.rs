@@ -362,7 +362,12 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
         land_front(&plan, &s, &owner, &target).await,
         Err(Error::Locked(_))
     ));
-    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    // Fresh, as a competing pass would read it: the pass above published the console
+    // view with the state, advancing the revision its handoff was fenced at.
+    let mut competing = train::read(&b, "alpha").await.unwrap();
+    train::write(&b, "alpha", &lock, &mut competing)
+        .await
+        .unwrap();
     lock.release().await;
     let untouched = FakeGh::default();
     assert_eq!(

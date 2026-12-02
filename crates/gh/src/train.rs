@@ -26,6 +26,10 @@ pub struct Train {
     pub cars: Vec<Car>,
     pub pending: Option<Pending>,
     pub left: Vec<Left>,
+    /// What the last pass showed, for the console (hgl-ai#735): written with the state
+    /// so each step appears at once. Absent on a train no pass has published for yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<crate::pipeline::View>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -553,6 +557,166 @@ pub async fn read(bus: &Bus, repo: &str) -> Result<Snapshot> {
     })
 }
 
+/// The step the durable state alone shows for `car`, if it has one: a pending operation,
+/// a merge-only request or a rebuild needs no gate read. The same words as
+/// [`crate::pipeline`]'s `judge`, so a write never regresses a row's step.
+fn durable_step(pending: Option<&Pending>, car: &Car) -> Option<(&'static str, String)> {
+    if let Some(p) = pending
+        && p.pr == car.pr
+    {
+        return Some(match p.op {
+            Operation::Merge => (
+                "merging",
+                "merging the car ahead or main into the branch".into(),
+            ),
+            Operation::Sendback => ("merge-only requested", "asking the author".into()),
+            Operation::Review => (
+                "waiting for review",
+                "asking for a merge-only review".into(),
+            ),
+            Operation::Reset => ("rebuilding", "resetting the branch".into()),
+            _ => ("blocked", "leaving the train".into()),
+        });
+    }
+    if let Some(ahead) = &car.asked {
+        return Some((
+            "waiting for author",
+            format!("from the author: merge {} only", crate::short(ahead)),
+        ));
+    }
+    if car.rebuild {
+        return Some(("rebuilding", "to be rebuilt on its new base".into()));
+    }
+    None
+}
+
+/// One car of a view being synchronised: its number, head and the step, if any, the
+/// durable state alone shows.
+type ShownCar = (u64, String, Option<(&'static str, String)>);
+
+/// Keep a published view true to the durable state a write just made: a new car shows
+/// `admitted`, a pending merge `merging`, a departed car's row goes. Rows the last full
+/// pass computed for other steps, and for pull requests waiting to enter, stay; the
+/// next full pass replaces them. No view yet (a train no pass has published for): none.
+fn sync_view(train: &mut Train, repo: &str, now: &str) {
+    let Some(view) = train.view.as_mut() else {
+        return;
+    };
+    let order: Vec<u64> = train.cars.iter().map(|car| car.pr).collect();
+    let steps: Vec<ShownCar> = train
+        .cars
+        .iter()
+        .map(|car| {
+            (
+                car.pr,
+                car.head.clone(),
+                durable_step(train.pending.as_ref(), car),
+            )
+        })
+        .collect();
+    // A car row for a car the train no longer holds goes; a car with no row gets one.
+    view.rows.retain(|row| !row.car || order.contains(&row.pr));
+    for (pr, head, step) in steps {
+        let Some(row) = view.rows.iter_mut().find(|row| row.car && row.pr == pr) else {
+            let (state, why) = match step {
+                Some((state, why)) => (state.into(), Some(why)),
+                None => ("admitted".into(), None),
+            };
+            view.rows.push(crate::pipeline::Entry {
+                repo: repo.into(),
+                pr,
+                position: 0,
+                car: true,
+                preference: None,
+                head,
+                base: None,
+                tier: None,
+                author: None,
+                state,
+                why,
+                receipt: None,
+                bot: None,
+                builds: Vec::new(),
+                since: now.into(),
+                ready: None,
+                gate: None,
+            });
+            continue;
+        };
+        if row.head != head {
+            row.head = head;
+            row.state = "entered".into();
+            row.why = Some("the head moved since the train read it".into());
+            row.since = now.into();
+        }
+        if let Some((state, why)) = step
+            && row.state != state
+        {
+            row.state = state.into();
+            row.why = Some(why);
+            row.since = now.into();
+        }
+    }
+    // Cars first, in train order, then the waiting rows; positions renumbered so the
+    // page's proposed-main chain counts the same rows the train does.
+    let mut rows = std::mem::take(&mut view.rows);
+    let mut cars: Vec<crate::pipeline::Entry> = Vec::with_capacity(order.len());
+    for pr in &order {
+        if let Some(i) = rows.iter().position(|row| row.car && row.pr == *pr) {
+            cars.push(rows.remove(i));
+        }
+    }
+    for (i, row) in cars.iter_mut().enumerate() {
+        row.position = i + 1;
+    }
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.position = cars.len() + i + 1;
+    }
+    cars.extend(rows);
+    view.rows = cars;
+}
+
+/// Publish the pass's console view of `repo` with the train state (hgl-ai#735). The
+/// caller holds the landing lock. The caller treats an error as a warning: a display
+/// write must not fail or undo a landing step.
+async fn publish_view<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    snapshot: &mut Snapshot,
+    infos: &[crate::table::PrInfo],
+) -> Result<()> {
+    // The proposed main of the first car: one REST read. Without it every car's base
+    // would be unknown and its step wrong, so keep the last view instead.
+    let main = crate::gate::main_head(gh, settings, repo).await?;
+    // The labels the pass read: its rows show the tier and a hold label without the
+    // coordinator's snapshot.
+    let labels = infos
+        .iter()
+        .filter(|info| info.row.repo == repo)
+        .map(|info| (info.row.number, info.labels.clone()))
+        .collect();
+    let view = crate::pipeline::repo_view(
+        bus,
+        settings,
+        repo,
+        infos,
+        Some(main),
+        labels,
+        snapshot.train.view.as_ref(),
+    )
+    .await?;
+    let before = snapshot.train.view.clone();
+    snapshot.train.view = Some(view);
+    sync_view(&mut snapshot.train, repo, &hgl_ai_proto::utc_now_stamp());
+    if snapshot.train.view == before {
+        return Ok(());
+    }
+    write(bus, repo, lock, snapshot).await
+}
+
 /// Write only while the repository's landing lock is held and still current.
 pub async fn write(bus: &Bus, repo: &str, lock: &LandLock, snapshot: &mut Snapshot) -> Result<()> {
     let expected = hgl_ai_proto::land_lock_key(repo);
@@ -560,6 +724,7 @@ pub async fn write(bus: &Bus, repo: &str, lock: &LandLock, snapshot: &mut Snapsh
         return Err(Error::Invalid("wrong landing lock for train".into()));
     }
     lock.confirm("train state write").await?;
+    sync_view(&mut snapshot.train, repo, &hgl_ai_proto::utc_now_stamp());
     let value = serde_json::to_string(&snapshot.train)
         .map_err(|_| Error::Invalid("cannot encode train state".into()))?;
     snapshot.revision = bus
@@ -4295,6 +4460,13 @@ async fn step_pass<G: crate::exec::Gh>(
             false,
         )
         .await?;
+        // The console's copy of the rows, computed by this pass: a step it only saw
+        // (building, would merge) shows without waiting for the coordinator's round.
+        if let Err(error) =
+            publish_view(gh, settings, bus, repo, &lock, &mut snapshot, &infos).await
+        {
+            tracing::warn!("train {repo}: the console view was not published: {error}");
+        }
         // A front waiting on the landing helper must not starve admission.
         // The handoff still fences the exact train revision after appending cars.
         if let Some(front) = &mut pass.front {
@@ -4912,10 +5084,102 @@ mod tests {
                     refused: false,
                 }),
                 left: vec![],
+                view: None,
             };
             let encoded = serde_json::to_string(&train).unwrap();
             assert_eq!(serde_json::from_str::<Train>(&encoded).unwrap(), train);
         }
+    }
+
+    #[test]
+    fn a_written_view_follows_the_durable_state() {
+        use crate::pipeline::{Entry, View};
+        let head = "a".repeat(40);
+        let car = |pr: u64| Car {
+            pr,
+            own: head.clone(),
+            ready_at: "2026-12-02T00:00:00Z".into(),
+            head: head.clone(),
+            ahead: None,
+            merge: None,
+            asked: None,
+            asked_at: None,
+            review_asked: None,
+            rebuild: false,
+            unproven: false,
+            tool_merges: vec![],
+        };
+        let row = |pr: u64, position: usize, car: bool, state: &str| Entry {
+            repo: "alpha".into(),
+            pr,
+            position,
+            car,
+            preference: None,
+            head: head.clone(),
+            base: None,
+            tier: None,
+            author: None,
+            state: state.into(),
+            why: None,
+            receipt: None,
+            bot: None,
+            builds: vec![],
+            since: "20261202T000000Z".into(),
+            ready: None,
+            gate: None,
+        };
+        let mut train = Train {
+            cars: vec![car(7), car(8)],
+            view: Some(View {
+                rows: vec![
+                    row(7, 1, true, "would merge"),
+                    row(8, 2, true, "waiting for build"),
+                    row(9, 3, false, "not entered"),
+                ],
+            }),
+            ..Default::default()
+        };
+        // A pending merge shows at once, at the moment the state is written.
+        train.pending = Some(Pending {
+            op: Operation::Merge,
+            pr: 7,
+            from: head.clone(),
+            to: head.clone(),
+            notes: vec![],
+            result: None,
+            tree: None,
+            at: None,
+            refused: false,
+        });
+        sync_view(&mut train, "alpha", "20261202T000001Z");
+        let view = train.view.clone().unwrap();
+        assert_eq!(
+            (view.rows[0].state.as_str(), view.rows[0].since.as_str()),
+            ("merging", "20261202T000001Z")
+        );
+        assert_eq!(view.rows[1].state, "waiting for build", "another car's row");
+        assert_eq!(view.rows[2].state, "not entered", "a waiting row stays");
+        // A car that leaves loses its car row; a new one is admitted; the waiting row
+        // and the computed states of the cars that stay are kept for the next pass.
+        train.pending = None;
+        train.cars.remove(1);
+        train.cars.push(car(10));
+        sync_view(&mut train, "alpha", "20261202T000002Z");
+        let view = train.view.unwrap();
+        let cars: Vec<(u64, usize, String)> = view
+            .rows
+            .iter()
+            .filter(|row| row.car)
+            .map(|row| (row.pr, row.position, row.state.clone()))
+            .collect();
+        assert_eq!(
+            cars,
+            [
+                (7, 1, "merging".to_string()),
+                (10, 2, "admitted".to_string())
+            ]
+        );
+        assert!(view.rows.iter().any(|row| !row.car && row.pr == 9));
     }
 
     #[test]

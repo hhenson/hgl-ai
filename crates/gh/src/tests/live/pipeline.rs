@@ -25,6 +25,7 @@ fn pipeline_settings() -> Settings {
 fn info(number: u64, head: &str, ready: bool) -> PrInfo {
     PrInfo {
         risk_high: false,
+        labels: Vec::new(),
         row: Row {
             repo: "alpha".into(),
             number,
