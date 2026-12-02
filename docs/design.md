@@ -829,25 +829,53 @@ duplicate pushes.
   with the asking seat's key (ACCESS-20), which is also what makes a controller's
   `sendback` count as a transfer (ACCESS-19).
   - **The gateway returns the note's fields.** The result of such an operation
-    carries what the gateway resolved: recipient seat, repository, the task's number
-    from its own record (`tp.`, ACCESS-19), head, branch, class, and the id of the
-    comment it made. The endpoint builds the note from these and from the agent's
-    body, and from nothing it worked out itself. For `gh sendback --to` that is how
-    the delegate's note names the right task and the exact branch.
+    carries what the gateway resolved: recipient seat, repository, the envelope's
+    `issue`, head, branch, class, the id of the comment it made, and the note's
+    canonical id (below). The endpoint builds the note from these and from the
+    agent's body, and from nothing it worked out itself.
+  - **The envelope's `issue` depends on the kind**, as readers bind it today:
+
+    | Kind | `issue` is | Why |
+    | --- | --- | --- |
+    | `ready`, `receipt` | the pull request's number | a receipt's JSON `pr` must equal it (`bind_receipt`, crates/gh/src/state.rs) |
+    | `sendback`, transferring or not; `approved` | the task's number, from `tp.` | the recipient's bridge makes or finds its tree by it (ACCESS-19) |
+    | `blocked`, `done` | the task's number | the task has no pull request, or the note is about the task |
+
+    For this design's own task the two differ: a receipt for pull request 758
+    carries 758, and a sendback moving task 755 carries 755.
+  - **One canonical note per identity.** The note belongs to the operation's
+    identity (ACCESS-12: a Ready is pull request and head), not to the command that
+    asked. With the first GitHub result the gateway writes `nid.<identity>` in
+    `HGL_GH_OPS`: the canonical note id, derived from the identity, the note's
+    state (`owed`, `sent`) and the one invocation that holds the right to publish
+    it. Every invocation of that identity is given the same id; it is the note's
+    `Nats-Msg-Id` and travels in the note. A second Ready command at the same head
+    is told the note is another's to publish and waits for `sent`. The right is
+    one compare-and-set, so of two callers that both saw `owed` one holds it; it
+    passes to the next asker when the holder has not published in 2 min.
   - **The endpoint finishes it.** The endpoint keeps the invocation durably through
-    three marks: asked, GitHub step done (the result read), note published. The
-    note's message id is derived from the invocation id, so publishing again is
-    the same note (PROTO-9). After a restart of the bridge or keeper, and after a
-    turn that ended between the comment and the note, the endpoint reads the result
-    again and publishes; it needs no agent for that. A keeper that is not running
-    publishes when the session is next started.
-  - **An owed note is seen.** The result is stored with `note: owed`. The gateway
-    reads the notes stream (ACCESS-19); when the note with that message id arrives
-    it marks the result `note: sent`, and for a transferring sendback moves the
-    task record then. A result still owed after 5 min is an `al.` alert to the
-    controller, naming the operation and the asker. Until the note arrives the
-    delegate has no assignment and the former seat keeps the branch: the GitHub
-    comment alone transfers nothing.
+    four marks: asked, GitHub step done (the result read), publishing (written
+    before the publish), published. After a restart of the bridge or keeper, and
+    after a turn that ended in between, it goes on from its mark with no agent; a
+    keeper that is not running goes on when the session is next started.
+  - **Publishing is reconciled, not repeated.** The stream's own deduplication
+    lasts a day (PROTO-9) and a keeper may be away longer, so the message id
+    alone does not make a second publish safe. An endpoint that finds the mark
+    `publishing`, and any invocation that takes over the right, first asks the
+    gateway whether the note is in the stream. The gateway answers only when its
+    notes consumer has passed the stream's last sequence as it stood when asked,
+    so a consumer that is behind delays the answer and never makes it wrong.
+    Seen: the endpoint marks `published` and sends nothing. Not seen: it publishes.
+    A copy that arrives all the same changes nothing, because receivers act once
+    per canonical id: the gateway moves a task record on the first arrival and
+    takes its generation from that one, and the recipient's bridge keeps the ids
+    it has delivered in the task record and drops a repeat.
+  - **An owed note is seen.** While `nid.` says `owed` the result says so. When the
+    note arrives in the stream the gateway marks it `sent`, and for a transferring
+    sendback moves the task record then. A note still owed after 5 min is an `al.`
+    alert to the controller, naming the operation and the asker. Until the note
+    arrives the delegate has no assignment and the former seat keeps the branch:
+    the GitHub comment alone transfers nothing.
 - **ACCESS-19 — Task authority is the gateway's record** (*proposed*). A seat's hub
   user may write all of `HGL_TREES` (crates/install/src/users/access_state.rs), so a
   tree record proves nothing, and neither does a lease. The gateway keeps its own:
@@ -1117,7 +1145,7 @@ duplicate pushes.
   | --- | --- |
   | A host's seat user `U` (bridge and turn) | publish `hgl.gh.req.U` and `hgl.gh.read.U`; write `b.U.>` in `HGL_GH_BUNDLES`; direct get of `op.U.>` in `HGL_GH_OPS`; in `HGL_GH`, direct get of the public prefixes and of `rr.U.>`. Nothing in `HGL_TRAIN_REQ` or `HGL_TRAIN_OPS` |
   | A `timer-seat` or `gh-seat` user | the same for its own name, and nothing a bridge needs (no heartbeat, lease or inbox); the controller's also publishes `hgl.train.req.<user>` and gets `op.<user>.>` in `HGL_TRAIN_OPS`. Each may also publish its own seat's notes on the note subjects an ordinary seat user may publish on, so that the seat's notes carry its own key (ACCESS-20); it pulls no inbox |
-  | `gateway` | pull and acknowledge on the provisioned `gh-requests` of `HGL_GH_REQ`; read and write `HGL_GH_OPS` (`op.`, `task.`, `tb.`, `tp.`, `rev.`, `rerun.`, `al.`, `hb`, its own `n.`), with stream info of `KV_HGL_GH_OPS`, which the compare-and-set writes of the KV store need; it finds every record by a computed key and lists none; read and delete in `HGL_GH_BUNDLES`; pull and acknowledge on a provisioned consumer of `HGL_NOTES` for ACCESS-19; in `HGL_GH`, direct get of the public prefixes and of `rr.<gateway>.>`; publish `hgl.gh.read.<gateway>`. For its lease, what `lock_acquire` and the refresh use (crates/bus/src/leases.rs): stream info of `KV_HGL_LOCKS` (the stream's identity is read before and after the create), and read, create, update and delete of the one key `gh.gateway`. No other key of `HGL_LOCKS`, and no reservation: `check_reservation` (crates/bus/src/power.rs) reads the power records only for `seat.` and `builder.` names. Also: the account information request every `Bus::open` makes (crates/bus/src/lib.rs); direct get in `HGL_STATE` of `hold` and of `batch.>`. It publishes no note and no alert: its heartbeat is `hb` and its alerts are `al.<id>` records in `HGL_GH_OPS`, which the coordinator reads and sends through its own alert queue (`coord.alerts`), to the controller and the owner's feed |
+  | `gateway` | pull and acknowledge on the provisioned `gh-requests` of `HGL_GH_REQ`; read and write `HGL_GH_OPS` (`op.`, `task.`, `tb.`, `tp.`, `rev.`, `nid.`, `rerun.`, `al.`, `hb`, its own `n.`), with stream info of `KV_HGL_GH_OPS`, which the compare-and-set writes of the KV store need; it finds every record by a computed key and lists none; read and delete in `HGL_GH_BUNDLES`; pull and acknowledge on a provisioned consumer of `HGL_NOTES` for ACCESS-19, with stream info of `HGL_NOTES` and information on that one consumer, to know when it has caught up (ACCESS-26); in `HGL_GH`, direct get of the public prefixes and of `rr.<gateway>.>`; publish `hgl.gh.read.<gateway>`. For its lease, what `lock_acquire` and the refresh use (crates/bus/src/leases.rs): stream info of `KV_HGL_LOCKS` (the stream's identity is read before and after the create), and read, create, update and delete of the one key `gh.gateway`. No other key of `HGL_LOCKS`, and no reservation: `check_reservation` (crates/bus/src/power.rs) reads the power records only for `seat.` and `builder.` names. Also: the account information request every `Bus::open` makes (crates/bus/src/lib.rs); direct get in `HGL_STATE` of `hold` and of `batch.>`. It publishes no note and no alert: its heartbeat is `hb` and its alerts are `al.<id>` records in `HGL_GH_OPS`, which the coordinator reads and sends through its own alert queue (`coord.alerts`), to the controller and the owner's feed |
   | `coord` | pull and acknowledge on the provisioned `gh-reads` of `HGL_GH_REQ`; read and write all of `HGL_GH`; write its own `n.` and direct get of every `n.`, of `tp.>`, `al.>` and `hb` in `HGL_GH_OPS`; publish `hgl.gh.req.<coord>` for the tier label |
   | The train runner's user | pull and acknowledge on the provisioned `train-requests` of `HGL_TRAIN_REQ`; read and write `HGL_TRAIN_OPS`, with stream info of `KV_HGL_TRAIN_OPS`; write its own `n.` in `HGL_GH_OPS`; in `HGL_GH`, direct get of the public prefixes; the account information request; from step 8, write of `batch.>` and `train.>` in `HGL_STATE`, with the lander's user |
   | `console` | publish `hgl.train.req.<console>` for the owner's train actions; read every `op.` of both buckets through its own API (hgl-ai#148) |
@@ -1548,7 +1576,7 @@ live NATS JetStream; real `gh` and Seatbelt runs sit in the path-gated integrati
 | ACCESS-8 | below the reserve the pass stretches, `--fresh` is refused, a Ready is still made and a comment is deferred; the throttle below the reserve does not write `HGL_STATE/hold`, and `gh land` still runs and spends from the reserve while the mirror is throttled; with `hold` set by its own writers the gateway defers the same operations |
 | ACCESS-9 | author class for owner, fleet, bot and other logins; a secret in a mirrored body is masked in output (PC-4) |
 | ACCESS-11 | of two users of one role neither reads or writes the other's request or result (live); a seat the registry does not give the signer is refused; a role claimed in the request is ignored (PC-12); one id with other content is refused; paired, live, with both credentials of one controller bridge: `approve`, a label and a comment asked for the controller are taken when signed by the controller's `timer-seat` user and refused when signed by the bridge's ordinary `seat` user, though its `seats` list the controller; a worker's Ready is taken from the ordinary user and refused from the privileged one; a `gh-seat` user asking for another seat is refused; an `assign` signed with the host's ordinary key, on a bridge that serves the controller and workers, makes no task record, and the same note signed by the controller's own user does |
-| ACCESS-26 | `gh sendback --to` with the scripted executor: the result carries the delegate, the task's number from `tp.` (not the pull request's), the branch and the comment id, and the published note equals them; stopped after the comment and before the note, with the controller's turn ended, the endpoint publishes once on restart and a second restart publishes nothing new; the delegate's bridge makes its tree and its first push is admitted only after the note is in the stream, and the former seat's push is admitted until then; an owed note raises one alert after 5 min; the gateway's user cannot publish a note (live) |
+| ACCESS-26 | `gh sendback --to` with the scripted executor: the result carries the delegate, the task's number from `tp.` (not the pull request's), the branch and the comment id, and the published note equals them; stopped after the comment and before the note, with the controller's turn ended, the endpoint publishes once on restart and a second restart publishes nothing new; the delegate's bridge makes its tree and its first push is admitted only after the note is in the stream, and the former seat's push is admitted until then; an owed note raises one alert after 5 min; the gateway's user cannot publish a note (live); with task 755 and pull request 758: a Ready and a receipt carry 758 and the receipt binds, a transferring sendback and an approval carry 755; the keeper publishes and stops before its mark, comes back after more than the day of PROTO-9 with the gateway's consumer behind: the answer waits for the consumer, says seen, and nothing is published; in the same case with a copy forced into the stream there is still one handoff and one generation, and the delegate's bridge delivers one note; two Ready commands at one head that both read `owed`: one holds the right and publishes, the other publishes nothing and ends on `sent`, and both were given the same note id with their first result; a holder that never publishes loses the right after 2 min |
 | ACCESS-12 | stop after each GitHub call and restart: one comment, one review, one issue (PC-10); two requests with one id race to one result (PC-11); a head that moved is refused (PC-1); a free comment starting `Ready:` is refused; two deliberate re-runs of one failed check at one head are two re-runs, each redelivered makes no third, and a third command is refused; Ready twice at one head by two commands is one comment and one note; two reviewers assigned one head, and one reviewer assigned twice at different mains: each publishes its own review and receipt, and a replay of either adds nothing; re-run recovery by stored state, with a counter on the scripted executor's calls: stopped in `intended`, one call is made; stopped in `sending` before the call and stopped after the call with its response lost both end `indeterminate` with no further call; stopped in `accepted`, no call is made and the result is `done` while the old attempt is still the newest, while a newer attempt shows only an unrelated carried job, and while the job runs; a refused call is `refused` and a new command may call; job B's re-run in between changes none of these; the intended job started exactly at its attempt's start, with `accepted` stored, is `done`, and in `sending` is `indeterminate` with the "no new execution seen" line; `indeterminate` counts one toward the limit; a head with failed Actions jobs in two workflow runs: stopped with the first run `accepted` or `sending` and the second `intended`, recovery calls the second once and the first never, and the result lists both and is `done`, `indeterminate` or `refused` by the rule; two commands arriving together at count 1 admit one; a named commit status and another application's check are refused before any record and count nothing; with one of a job's two slots used, two commands arriving together: one takes the second slot and the other is refused while the first is still `intended`, and again while it is `sending`; the slot is kept when the first ends `accepted` or `indeterminate` and given back when it ends `refused`, after which a new command is admitted; a named check re-runs that job alone, its failed siblings in the run are not run and keep their slots; `work rerun` at a head with no failed Actions job is refused and counts nothing |
 | ACCESS-13 | the table as data: every operation against every role, allowed and refused; `risk-high` added by a worker, removed by none; `thread post` text equals the thread record; an architect assigned a design, with `deny` on, goes from the bridge's checkout through `work checkpoint`, `describe` and `ready` to an open pull request, and an architect without the assignment is refused the same verbs; `work reply` and `work rerun` from a seat holding two trees act on the turn's task, stamped by the bridge, and a request for them that names no generation is refused; a batch receipt posts findings on two members at their own heads and replies on a member's thread, and a finding naming a pull request outside the `rev.` record, or a member whose head is not an ancestor of the signed tip, is refused |
 | ACCESS-14 | each of the four states, by bundle and by direct push: a new branch created; a retry after the push succeeded and before the result was stored is `done` with nothing pushed; an existing branch at `old` advanced; an unrelated tip, and an existing branch for `none`, refused with the three commits. Also a foreign branch, a forced history and a hygiene hit refused; `git bundle create` with a ref as the positive end makes a bundle of one head, and the gateway refuses a bundle with another ref, two heads, or a head that is not `new`; for a new branch the gateway fetches the task record's base ref, `main` or the parent task's branch, before it unbundles; a chunk missing, a wrong size and a wrong SHA-256 are refused; a bundle over 64 MiB is refused (live for the transfer: the chunks written by a seat user arrive at the gateway through the role accounts); a restart after the chunks were read and before the push finds the imported ref and pushes once without reading the chunks again; a replay after the push succeeded is `done` though the chunks are gone; chunks are still there after a gateway restart and are deleted only at `done` or `refused`; a new branch whose `new` does not descend from the task record's base, and a base that is on neither `main` nor the stacked task's branch, are refused; a stacked task's first push imported into a fresh gateway clone, with the parent branch pushed and unmerged: the parent ref is fetched, the base is found on it and the push is made; with the parent not pushed it is refused, naming it; a base commit not reachable from its recorded ref is refused |
