@@ -136,6 +136,29 @@ async fn restart_keeps_deferred_originals_for_the_tick_and_counts_actual_wakes()
         .await;
         turns.push((kind, seq));
     }
+    let unknown = 1000;
+    h.bus.redeliver(
+        "claude",
+        unknown,
+        message(Kind::Unknown, "r1", "future decision"),
+    );
+    eventually("an unknown delivery wakes", || {
+        h.bus.events(unknown) == [Ev::Ack]
+    })
+    .await;
+    turns.push((Kind::Unknown, unknown));
+    let next = h
+        .bus
+        .push("claude", message(Kind::Tick, "console", "next tick"));
+    eventually("another tick", || h.bus.events(next) == [Ev::Ack]).await;
+    assert!(
+        !h.calls("codex")
+            .last()
+            .unwrap()
+            .stdin
+            .contains("digest content")
+    );
+    turns.push((Kind::Tick, next));
     assert_eq!(h.bus.controller_turns(), turns);
     stop(tx, j).await;
 }

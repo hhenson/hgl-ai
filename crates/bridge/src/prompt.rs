@@ -231,10 +231,17 @@ pub fn build_with_tick_batch(c: &Context, notes: &[Item], deferred: &[Item]) -> 
     }
     let header_budget = if c.pushed_pr_head.is_some() { 360 } else { 200 };
     let count = notes.len() + deferred.len();
-    let budget = MAX_PROMPT.saturating_sub(s.len() + header_budget * count + 128) / count.max(1);
+    let deferred_heading = "\nDeferred until this tick. These notes report work already handled or informational updates.\n";
+    let heading_bytes = if deferred.is_empty() {
+        0
+    } else {
+        deferred_heading.len()
+    };
+    let budget =
+        MAX_PROMPT.saturating_sub(s.len() + header_budget * count + heading_bytes) / count.max(1);
     for (i, (seq, delivered, n)) in notes.iter().chain(deferred).enumerate() {
         if i == notes.len() {
-            s.push_str("\nDeferred until this tick. These notes report work already handled or informational updates.\n");
+            s.push_str(deferred_heading);
         }
         let _ = write!(
             s,

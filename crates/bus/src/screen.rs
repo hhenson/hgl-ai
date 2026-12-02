@@ -269,7 +269,7 @@ impl Bus {
     }
 
     pub async fn screen_delivery(&self, entry: &ScreenLog) -> Result<()> {
-        entry.validate()?;
+        entry.validate_delivery()?;
         self.intake_put(&format!("intake.delivery.{}", entry.seq), entry)
             .await
     }
@@ -308,7 +308,11 @@ impl Bus {
                 let key = format!("{prefix}{seq}");
                 if let Some(m) = kv.get(&key).await?.filter(is_put) {
                     let entry: ScreenLog = decode(&key, &m)?;
-                    entry.validate()?;
+                    if prefix == "intake.delivery." {
+                        entry.validate_delivery()?;
+                    } else {
+                        entry.validate()?;
+                    }
                     if entry.seq != seq {
                         return Err(nats(&key, "record sequence differs from key"));
                     }

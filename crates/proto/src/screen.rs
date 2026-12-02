@@ -94,6 +94,18 @@ pub struct ScreenLog {
 }
 
 impl ScreenLog {
+    /// Only these records can come from the deterministic delivery stage.
+    pub fn validate_delivery(&self) -> Result<(), ProtoError> {
+        self.validate()?;
+        if self.mode != ScreenMode::Act
+            || self.model != "none"
+            || !matches!(self.action, ScreenAction::Defer | ScreenAction::Forward)
+        {
+            return Err(invalid("invalid controller delivery decision"));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), ProtoError> {
         if self.seq == 0 || self.model.trim().is_empty() || self.model.contains(['\n', '\r']) {
             return Err(invalid(

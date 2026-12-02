@@ -1,7 +1,7 @@
 //! First-stage rules run on the controller's original delivery.
 use hgl_ai_config::controller::Source;
 use hgl_ai_proto::{
-    Note, Seat,
+    Kind, Note, Seat,
     routing::RoutingEvent,
     screen::{ScreenAction, ScreenLog, ScreenMode},
 };
@@ -57,31 +57,30 @@ impl<B: BusApi> Bridge<B> {
             return None;
         }
         let source = match note.kind {
-            hgl_ai_proto::Kind::Ready | hgl_ai_proto::Kind::Receipt => {
+            Kind::Ready | Kind::Receipt => {
                 let event = self.bus.routing_last(d.seq()).await.ok()??;
-                automatically_routed(
+                if !automatically_routed(
                     &event,
                     &self.cfg.github.coord_seat,
                     &self.cfg.github.controller,
-                )
-                .then_some(Source::Routed)?
+                ) {
+                    return None;
+                }
+                Some(Source::Routed)
             }
             _ if coord && note.body.starts_with("[coord] Review routing\n") => {
-                Source::CoordinatorDigest
+                Some(Source::CoordinatorDigest)
             }
             _ if note.sender.is_screen() && note.body.starts_with("[screen] Shadow digest\n") => {
-                Source::ScreenDigest
+                Some(Source::ScreenDigest)
             }
-            _ if bridge_notice(note) => Source::BridgeNotice,
+            _ if bridge_notice(note) => Some(Source::BridgeNotice),
             _ if coord || note.sender.is_reserved() || note.body.starts_with("[bridge]") => {
                 return None;
             }
-            _ => return self.match_delivery_rule(note, None).await,
+            _ => None,
         };
-        self.match_delivery_rule(note, Some(source)).await
-    }
 
-    async fn match_delivery_rule(&self, note: &Note, source: Option<Source>) -> Option<&str> {
         let mut role = None;
         for rule in self
             .cfg
