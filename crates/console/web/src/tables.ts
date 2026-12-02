@@ -41,6 +41,8 @@ export interface Column {
   tip?: string;
   /** The row field holding the link the cell goes to. */
   href?: string;
+  /** A second linked label shown after an arrow, for a task's pull request. */
+  secondary?: { field: string; href: string };
 }
 
 export interface TableDef {
@@ -80,7 +82,7 @@ export const HOSTS: TableDef = {
   empty: "No live host.",
   columns: [
     c("seat", "Seat"), c("power", "Power"),
-    c("doing", "Doing now", "long", { href: "doing_url", tip: "Idle, or the task of the turn the seat runs now" }),
+    c("doing", "Doing now", "long", { href: "doing_url", secondary: { field: "doing_pr", href: "doing_pr_url" }, tip: "Idle, or the task of the turn the seat runs now, with its open PR" }),
     c("since", "Turn started", "stamp"),
     c("role", "Role"), c("host", "Host"), c("bridge", "Bridge PID", "num"), c("handover", "Handover"),
     c("runtime", "Runtime"), c("model", "Model"), c("effort", "Effort"),
@@ -94,7 +96,7 @@ export const TASKS: TableDef = {
   explain: true,
   sort: ["last_at", "desc"],
   columns: [
-    c("task", "Issue", "text", { href: "task_url" }),
+    c("task", "Task", "text", { href: "task_url", secondary: { field: "task_pr", href: "task_pr_url" } }),
     c("seat", "Seat"),
     c("work", "Work", "text", { tip: "Implementing the issue, or reviewing its pull request" }),
     c("stage", "Stage", "text", { tip: "From this seat's last note about the task: assigned, in progress, ready, in review, sent back, approved, blocked, done" }),
@@ -172,7 +174,7 @@ const pipelineColumns = [
   c("bot", "Review bot", "text", { tip: "Advisory: only its open P0 and P1 threads block, until resolved" }),
   c("since", "In state since", "stamp"), c("ready", "Ready since", "stamp"),
 ];
-const pipelinePr = c("pr", "Pull request", "text", { href: "pr_url" });
+const pipelinePr = c("pr", "Task", "text", { href: "pr_url", secondary: { field: "task_pr", href: "task_pr_url" } });
 export const SCHEDULED: TableDef = {
   id: "scheduled", caption: "Admitted train cars", empty: "No admitted cars.",
   sort: ["repo", "asc"], sortNext: ["position", "asc"],
@@ -471,6 +473,9 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   const state = (k: string) => raw.HGL_STATE.get(k) ?? "";
 
   const gh = github(ctx.githubOwner);
+  const prs = parsePrs(state("prs"));
+  const taskPr = new Map(prs.taskPrs.map((p) => [`${p.repo}#${p.issue}`, p.pr]));
+  const prTask = new Map(prs.taskPrs.map((p) => [`${p.repo}#${p.pr}`, p.issue]));
   /** Running turns by `host/seat`. */
   const turns = new Map<string, Json>();
   const seatRows = new Map<string, { revision?: number; written: number; row: Row; turn: Json }>();
@@ -540,9 +545,14 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       const t = s.turn as Json;
       let doing = "idle";
       let url: string | null = null;
+      let pr: number | undefined;
       if (t?.task) {
-        doing = `${t.task.repo} #${t.task.issue}${t.review ? " (review)" : ""}`;
-        url = gh.issue(t.task.repo, t.task.issue);
+        const key = `${t.task.repo}#${t.task.issue}`;
+        const reviewIssue = t.review ? prTask.get(key) : undefined;
+        const issue = t.review ? (reviewIssue ?? t.task.issue) : t.task.issue;
+        doing = `${t.task.repo} #${issue}${t.review ? " (review)" : ""}`;
+        url = gh.issue(t.task.repo, issue);
+        pr = t.review ? (reviewIssue === undefined ? undefined : t.task.issue) : taskPr.get(key);
       } else if (t) {
         doing = "inbox: notes outside a task";
       }
@@ -552,6 +562,8 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
         seat: s.seat,
         doing: t && power !== "awake" ? `paused: ${doing}` : doing,
         doing_url: url,
+        doing_pr: pr === undefined ? null : `PR #${pr}`,
+        doing_pr_url: pr === undefined ? null : gh.pull(t.task.repo, pr),
         since: t ? opt(t.started_at) : null,
         role: s.role,
         runtime: s.profile ? `${s.runtime}@${s.profile}` : s.runtime,
@@ -568,7 +580,11 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   out.tasks = [];
   let stale = 0;
   for (const t of parseTrees(state("tasks"))) {
-    const task = `${t.repo} #${t.issue}`;
+    const key = `${t.repo}#${t.issue}`;
+    const reviewIssue = t.review ? prTask.get(key) : undefined;
+    const issue = t.review ? (reviewIssue ?? t.issue) : t.issue;
+    const task = `${t.repo} #${issue}`;
+    const pr = t.review ? (reviewIssue === undefined ? undefined : t.issue) : taskPr.get(key);
     const l = t.last;
     const created = stampMs(t.created);
     const old = created !== null && ctx.now - created > ctx.staleAfterMs;
@@ -578,7 +594,9 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     out.tasks.push({
       id: t.id,
       task,
-      task_url: gh.issue(t.repo, t.issue),
+      task_url: gh.issue(t.repo, issue),
+      task_pr: pr === undefined ? null : `PR #${pr}`,
+      task_pr_url: pr === undefined ? null : gh.pull(t.repo, pr),
       seat: t.seat,
       work: t.review ? "review" : "implement",
       stage: stage(l, !!t.review),
@@ -592,7 +610,6 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     });
   }
 
-  const prs = parsePrs(state("prs"));
   out.train = state("prs").split("\n").flatMap((line) => {
     const parts = line.split("\t");
     if (parts.length !== 5 || parts[0] !== "# train" || !/^[A-Za-z0-9_.-]+$/.test(parts[1]) || !/^[1-9]\d*$/.test(parts[2]) || !/^[1-9]\d*$/.test(parts[3]) || !["ready", "waiting-review", "conflict", "author-working"].includes(parts[4])) return [];
@@ -675,13 +692,16 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   for (const p of pipeline) {
     const builds = p.builds.map((b) => liveBuild(b, p, raw.HGL_BUILD, sleepingBuilders));
     const shown = builds.map((b) => `${b.platform}: ${b.state}${b.builder && b.state !== "pass" ? ` on ${b.builder}` : ""}`);
+    const issue = prTask.get(`${p.repo}#${p.pr}`);
     const train = trains.get(p.repo) ?? { ahead: [], remaining: 0 };
     const row = {
       id: `${p.repo}#${p.pr}`,
       repo: p.repo,
       position: p.position,
-      pr: `${p.repo} #${p.pr}`,
-      pr_url: gh.pull(p.repo, p.pr),
+      pr: `${p.repo} #${issue ?? p.pr}`,
+      pr_url: issue === undefined ? gh.pull(p.repo, p.pr) : gh.issue(p.repo, issue),
+      task_pr: issue === undefined ? null : `PR #${p.pr}`,
+      task_pr_url: issue === undefined ? null : gh.pull(p.repo, p.pr),
       tier: p.tier,
       author: p.author,
       state: currentStep(p, builds),
