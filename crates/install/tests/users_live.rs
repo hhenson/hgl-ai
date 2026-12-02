@@ -387,11 +387,11 @@ async fn controller_runbook_writes_require_the_lander() {
     }
 }
 
-/// hgl-ai#721 (r6): after 20 landing reports in the same interval, the periodic report is
+/// hgl-ai#721 (r6): after 20, and after 10,001, landing reports in one interval, the periodic report is
 /// out of `status list`'s default page, but tick step 7's lookup still finds it, so the
 /// next tick does not post a duplicate.
 #[tokio::test]
-async fn a_periodic_report_is_found_after_twenty_landing_reports() {
+async fn a_periodic_report_is_found_after_10001_landing_reports() {
     let Some(hub) = Hub::start_layout(false, &[], |_, conf| conf) else {
         return;
     };
@@ -410,10 +410,30 @@ async fn a_periodic_report_is_found_after_twenty_landing_reports() {
     hgl_ai_owner::status_post(&bus, &controller, &format!("{heading}\n## Landed\nnothing"))
         .await
         .unwrap();
-    for i in 0..20 {
-        hgl_ai_owner::status_post(&bus, &controller, &format!("## Landed\nhgl-ai#{i}"))
-            .await
-            .unwrap();
+    // 10,001 landing reports after it, published pipelined as stored reports (status_post
+    // serializes each on the subject, which would take most of a minute).
+    let admin = hub.admin_js().await;
+    let subject = hgl_ai_owner::event::status_subject();
+    for batch in (0..10_001).collect::<Vec<u32>>().chunks(1_000) {
+        let mut acks = Vec::new();
+        for i in batch {
+            let report = hgl_ai_owner::Status {
+                v: 1,
+                sender: controller.clone(),
+                at: hgl_ai_proto::utc_now_stamp(),
+                body: format!("## Landed\nhgl-ai#{i}"),
+                review_checkpoint: None,
+            };
+            acks.push(
+                admin
+                    .publish(subject.clone(), serde_json::to_vec(&report).unwrap().into())
+                    .await
+                    .unwrap(),
+            );
+        }
+        for a in acks {
+            a.await.unwrap();
+        }
     }
     let page = hgl_ai_owner::statuses(&bus, start - chrono::Duration::hours(1), 20)
         .await
@@ -430,6 +450,21 @@ async fn a_periodic_report_is_found_after_twenty_landing_reports() {
         .unwrap()
         .expect("the periodic report");
     assert!(found.1.body.starts_with(&heading));
+    // The previous lookup kept only the newest 10,000 reports and missed it here.
+    let newest = hgl_ai_owner::statuses(&bus, start - chrono::Duration::hours(1), 10_000)
+        .await
+        .unwrap();
+    assert!(
+        !newest
+            .iter()
+            .any(|(_, s)| hgl_ai_proto::runbook::is_periodic_for(&s.body, &interval))
+    );
+    // A role that cannot read the reports gets an error, never an absence (r6).
+    assert!(
+        hgl_ai_owner::periodic_status(&hub.bus("screen").await, start, &interval)
+            .await
+            .is_err()
+    );
     // Another interval's report is not this one's.
     let later = hgl_ai_proto::utc_stamp(start + chrono::Duration::hours(3));
     assert!(

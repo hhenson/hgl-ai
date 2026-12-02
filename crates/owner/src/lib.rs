@@ -207,22 +207,27 @@ pub async fn statuses(
     Ok(out)
 }
 
-/// Most reports read to find a periodic report: every report of one interval, not a page.
-pub const PERIODIC_SCAN: usize = 10_000;
-
 /// The periodic report for `interval` (tick step 7), if one was posted: every report since
-/// `start` (the interval's beginning, less a minute for clock skew) is read, so landing
-/// reports in the same interval cannot push it out of view as a recent page would.
+/// `start` (the interval's beginning, less a minute for clock skew) is matched as it is read,
+/// so no number of later reports can push it out of reach. A failed read is an error, never
+/// an absence.
 pub async fn periodic_status(
     bus: &Bus,
     start: chrono::DateTime<chrono::Utc>,
     interval: &str,
 ) -> Result<Option<(u64, Status)>> {
     let since = start - chrono::Duration::minutes(1);
-    Ok(statuses(bus, since, PERIODIC_SCAN)
-        .await?
-        .into_iter()
-        .find(|(_, s)| hgl_ai_proto::runbook::is_periodic_for(&s.body, interval)))
+    let hit = bus
+        .history_find(STREAM_OWNER, &event::status_subject(), since, |m| {
+            serde_json::from_slice::<Status>(&m.payload)
+                .is_ok_and(|s| hgl_ai_proto::runbook::is_periodic_for(&s.body, interval))
+        })
+        .await?;
+    Ok(hit.and_then(|m| {
+        serde_json::from_slice::<Status>(&m.payload)
+            .ok()
+            .map(|s| (m.seq, s))
+    }))
 }
 
 /// Every thread, newest first.
