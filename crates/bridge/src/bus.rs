@@ -20,6 +20,19 @@ pub trait BusApi: Registry + Send + Sync + 'static {
     fn seat_lease_stop(&self, _seat: &Seat, _finished: bool) {}
 
     fn inbox(&self, seat: &Seat) -> impl Future<Output = Result<Self::Inbox>> + Send;
+    fn routing_last(
+        &self,
+        seq: u64,
+    ) -> impl Future<Output = Result<Option<hgl_ai_proto::routing::RoutingEvent>>> + Send;
+    fn screen_delivery(
+        &self,
+        log: &hgl_ai_proto::screen::ScreenLog,
+    ) -> impl Future<Output = Result<()>> + Send;
+    fn screen_turn(
+        &self,
+        trigger: hgl_ai_proto::Kind,
+        seq: u64,
+    ) -> impl Future<Output = Result<()>> + Send;
     fn send(&self, note: &Note) -> impl Future<Output = Result<()>> + Send;
     fn state_get(&self, key: &str) -> impl Future<Output = Result<Option<String>>> + Send;
     fn precheck_rules_get(&self) -> impl Future<Output = Result<Option<(String, u64)>>> + Send;
@@ -110,6 +123,7 @@ pub trait LeaseApi: Send + Sync + 'static {
 
 pub trait InboxApi: Send + 'static {
     type Delivery: DeliveryApi;
+    fn allow_unknown_kinds(&mut self) {}
     /// Pre-existing unacknowledged deliveries still awaiting redelivery.
     fn startup_pending(&self) -> usize {
         0
@@ -142,6 +156,15 @@ impl BusApi for hgl_ai_bus::Bus {
 
     async fn inbox(&self, seat: &Seat) -> Result<Self::Inbox> {
         hgl_ai_bus::Bus::inbox(self, seat).await
+    }
+    async fn routing_last(&self, seq: u64) -> Result<Option<hgl_ai_proto::routing::RoutingEvent>> {
+        self.routing_last(seq).await
+    }
+    async fn screen_delivery(&self, log: &hgl_ai_proto::screen::ScreenLog) -> Result<()> {
+        self.screen_delivery(log).await
+    }
+    async fn screen_turn(&self, trigger: hgl_ai_proto::Kind, seq: u64) -> Result<()> {
+        self.screen_turn(trigger, seq).await
     }
     async fn send(&self, note: &Note) -> Result<()> {
         hgl_ai_bus::Bus::send(self, note).await.map(|_| ())
@@ -256,6 +279,9 @@ impl LeaseApi for hgl_ai_bus::Lease {
 }
 
 impl InboxApi for hgl_ai_bus::Inbox {
+    fn allow_unknown_kinds(&mut self) {
+        self.allow_unknown_kinds();
+    }
     type Delivery = hgl_ai_bus::Delivery;
     fn startup_pending(&self) -> usize {
         hgl_ai_bus::Inbox::startup_pending(self)

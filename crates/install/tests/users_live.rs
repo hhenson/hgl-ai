@@ -599,6 +599,7 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
     let screen = js.get_key_value(KV_SCREEN).await.unwrap();
     screen.put("rule.seed", "seed".into()).await.unwrap();
     screen.put("log.seed", "seed".into()).await.unwrap();
+    screen.put("intake.seed", "seed".into()).await.unwrap();
     for s in [
         "hgl.notes.seed",
         "hgl.notes.screen",
