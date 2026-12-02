@@ -507,6 +507,7 @@ enum Action {
     /// A `ready` at the head of a draft pull request: the author is told, and the note
     /// is planned again each round until the pull request leaves draft.
     Draft {
+        repo: String,
         pr: u64,
     },
     AlreadyRouted,
@@ -675,7 +676,7 @@ impl Facts<'_> {
         });
         let Some(pull) = matching.next() else {
             if let Some(pr) = self.draft(n, &key, head) {
-                return Ok(Action::Draft { pr });
+                return Ok(Action::Draft { repo: key.repo, pr });
             }
             return Ok(self.superseded(n, &key, head));
         };
@@ -1033,7 +1034,7 @@ impl Pending {
                 label(*pr),
                 item.note.sender
             )),
-            Action::Draft { pr } => Some(format!(
+            Action::Draft { pr, .. } => Some(format!(
                 "{} → parked: draft, routed once marked ready",
                 label(*pr)
             )),
@@ -1093,9 +1094,14 @@ struct Checkpoint {
     /// Source sequence to PR number. Bodies stay in HGL_NOTES.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     waiting: BTreeMap<u64, u64>,
-    /// Source sequence to PR number of a `ready` parked while its PR is a draft.
+    /// Source sequence to repository and PR number of a `ready` parked while its PR is
+    /// a draft.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    drafts: BTreeMap<u64, u64>,
+    drafts: BTreeMap<u64, (String, u64)>,
+    /// The parked source whose outcome the next digest reports. The parking round's
+    /// digest already used `after`'s ID, so this one needs its own (hgl-ai#688).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    undraft_digest: Option<u64>,
     // The previous checkpoint format kept a tentative plan. Recover any message
     // it already published before processing the original input again.
     #[serde(rename = "pending", skip_serializing_if = "Option::is_none")]
@@ -1118,12 +1124,12 @@ impl Checkpoint {
     fn finish(&mut self, seq: u64, line: Option<String>) {
         if let Some(Pending {
             seq: parked,
-            action: Action::Draft { pr },
+            action: Action::Draft { repo, pr },
             ..
         }) = &self.outbox
             && *parked == seq
         {
-            self.drafts.insert(seq, *pr);
+            self.drafts.insert(seq, (repo.clone(), *pr));
         }
         // A parked draft Ready finishes after later notes.
         self.after = self.after.max(seq);
@@ -1148,10 +1154,11 @@ impl Checkpoint {
         retry: bool,
     ) -> Result<()> {
         if !self.digest.is_empty() {
-            let id = self.checked_digest.map_or_else(
-                || format!("coord-routing-digest-{}", self.after),
-                |seq| format!("coord-routing-digest-checked-{seq}"),
-            );
+            let id = match (self.checked_digest, self.undraft_digest) {
+                (Some(seq), _) => format!("coord-routing-digest-checked-{seq}"),
+                (None, Some(seq)) => format!("coord-routing-digest-undraft-{seq}"),
+                (None, None) => format!("coord-routing-digest-{}", self.after),
+            };
             if !retry
                 || bus
                     .retained_note(Some(&settings.controller), self.after + 1, &id)
@@ -1178,6 +1185,7 @@ impl Checkpoint {
             }
             self.digest.clear();
             self.checked_digest = None;
+            self.undraft_digest = None;
             self.save(bus, lease, revision).await?;
         }
         Ok(())
@@ -1438,7 +1446,11 @@ async fn run<G: Gh>(
             .await?;
         let Some(item) = notes.into_iter().find(|item| item.seq == seq) else {
             tracing::warn!(seq, "parked draft Ready is no longer retained");
-            c.drafts.remove(&seq);
+            let (repo, pr) = c.drafts.remove(&seq).expect("listed parked Ready");
+            c.undraft_digest = Some(seq);
+            c.add_line(Some(format!(
+                "{repo}#{pr} → parked Ready at note {seq} expired before the PR left draft; route it by hand"
+            )));
             c.save(bus, lease, &mut revision).await?;
             continue;
         };
@@ -1450,6 +1462,7 @@ async fn run<G: Gh>(
             continue;
         }
         c.drafts.remove(&seq);
+        c.undraft_digest = Some(seq);
         let route = Route {
             gh,
             settings,
@@ -2142,7 +2155,7 @@ async fn execute<G: Gh>(
             .await?;
             return Ok((line, None));
         }
-        Action::Draft { pr } => {
+        Action::Draft { pr, .. } => {
             // Its own message ID: the later review takes this input's routed ID.
             let id = format!("coord-draft-{}", item.seq);
             if bus
