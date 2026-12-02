@@ -3196,6 +3196,7 @@ mod tests {
                 class_seq: None,
                 seq: Some(1),
                 handoff_seq: Some(1),
+                assign_done_seq: None,
             })
             .collect();
         Facts {

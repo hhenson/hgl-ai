@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hgl_ai_config::{Config, ImplementorPool};
-use hgl_ai_proto::{HostRecord, Role, Seat, SeatRecord, TaskKey, Tier, TreeRecord};
+use hgl_ai_config::{Config, ImplementorPool, TierModels};
+use hgl_ai_proto::{Family, HostRecord, Role, Seat, SeatRecord, TaskKey, Tier, TreeRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -14,7 +14,9 @@ use crate::{Result, Settings, invalid, redacted_gh_error, state};
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Recommendation {
     pub seat: Option<Seat>,
-    pub reason: &'static str,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_by: Vec<Seat>,
     pub candidates: Vec<Candidate>,
 }
 
@@ -129,9 +131,9 @@ fn pick(
     labels: &[String],
     availability: &[Availability<'_>],
     waiting: &Waiting<'_>,
-    cfg: &Config,
+    pool: &ImplementorPool,
+    models: &BTreeMap<Family, TierModels>,
 ) -> Recommendation {
-    let pool = &cfg.github.implementor_pool;
     let complex = labels.iter().any(|l| {
         l.eq_ignore_ascii_case("complex")
             || l.eq_ignore_ascii_case("tier-3")
@@ -183,8 +185,7 @@ fn pick(
                 Tier::Fast => return false,
             };
             aliases.contains(&record.model)
-                || cfg
-                    .models
+                || models
                     .get(&record.family)
                     .is_some_and(|models| models.get(tier) == record.model)
         })
@@ -204,8 +205,107 @@ fn pick(
     };
     Recommendation {
         seat: record.map(|record| record.seat.clone()),
-        reason,
+        reason: reason.to_string(),
+        held_by: Vec::new(),
         candidates,
+    }
+}
+
+/// Seats holding a live implementor tree or active implementor turn for `repo#issue`.
+///
+/// Trees whose seat has a newer end in `ended` (`HGL_ENDED`) are ignored as leftovers
+/// awaiting cleanup, so a genuine reassignment after `closed` or `landed` proceeds.
+pub fn holding_seats(
+    trees: &[TreeRecord],
+    hosts: &[HostRecord],
+    repo: &str,
+    issue: u64,
+    ended: &BTreeMap<Seat, u64>,
+) -> Vec<Seat> {
+    let handoff = |t: &TreeRecord| t.handoff_seq.max(t.seq);
+    let live: Vec<&TreeRecord> = trees
+        .iter()
+        .filter(|t| {
+            t.task.repo.eq_ignore_ascii_case(repo)
+                && !t.review
+                && t.task.issue == issue
+                && ended
+                    .get(&t.seat)
+                    .is_none_or(|&end| handoff(t).is_some_and(|seq| seq > end))
+        })
+        .collect();
+    let newest = live.iter().filter_map(|t| handoff(t)).max();
+    let mut seats: BTreeSet<Seat> = live
+        .into_iter()
+        .filter(|t| handoff(t) == newest)
+        .map(|t| t.seat.clone())
+        .collect();
+    for seat in hosts.iter().flat_map(|h| &h.seats) {
+        if seat.turn.as_ref().is_some_and(|turn| {
+            !turn.review
+                && turn
+                    .task
+                    .as_ref()
+                    .is_some_and(|t| t.repo.eq_ignore_ascii_case(repo) && t.issue == issue)
+                && ended
+                    .get(&seat.seat)
+                    .is_none_or(|&end| turn.through.is_none_or(|seq| seq > end))
+        }) {
+            seats.insert(seat.seat.clone());
+        }
+    }
+    seats.into_iter().collect()
+}
+
+/// Live seats holding `repo#issue` on the hub, checking `HGL_ENDED` for each matching tree.
+pub async fn live_holders(
+    bus: &hgl_ai_bus::Bus,
+    trees: &[TreeRecord],
+    hosts: &[HostRecord],
+    repo: &str,
+    issue: u64,
+) -> Result<Vec<Seat>> {
+    let mut candidates = BTreeMap::<Seat, TaskKey>::new();
+    for tree in trees
+        .iter()
+        .filter(|t| t.task.repo.eq_ignore_ascii_case(repo) && !t.review && t.task.issue == issue)
+    {
+        candidates
+            .entry(tree.seat.clone())
+            .or_insert_with(|| tree.task.clone());
+    }
+    for seat in hosts.iter().flat_map(|h| &h.seats) {
+        if let Some(task) = seat
+            .turn
+            .as_ref()
+            .filter(|turn| !turn.review)
+            .and_then(|turn| turn.task.as_ref())
+            .filter(|t| t.repo.eq_ignore_ascii_case(repo) && t.issue == issue)
+        {
+            candidates
+                .entry(seat.seat.clone())
+                .or_insert_with(|| task.clone());
+        }
+    }
+    let mut ended = BTreeMap::new();
+    for (seat, task) in candidates {
+        if let Some(rec) = bus.ended_get(&seat, &task).await? {
+            ended.insert(seat, rec.seq);
+        }
+    }
+    Ok(holding_seats(trees, hosts, repo, issue, &ended))
+}
+
+fn refuse_held(repo: &str, issue: u64, held_by: Vec<Seat>) -> Recommendation {
+    let names: Vec<&str> = held_by.iter().map(Seat::as_str).collect();
+    Recommendation {
+        seat: None,
+        reason: format!(
+            "task {repo}#{issue} is already held by {}",
+            names.join(", ")
+        ),
+        held_by,
+        candidates: Vec::new(),
     }
 }
 
@@ -342,6 +442,11 @@ pub async fn recommend(
         return Err(invalid("expected an open issue"));
     }
     let labels = item.labels.into_iter().map(|l| l.name).collect::<Vec<_>>();
+    let (hosts, trees) = tokio::try_join!(bus.hosts(), bus.trees())?;
+    let held_by = live_holders(bus, &trees, &hosts, repo, issue).await?;
+    if !held_by.is_empty() {
+        return Ok(refuse_held(repo, issue, held_by));
+    }
     if settings
         .work_labels(repo)
         .queue_class(labels.iter().map(String::as_str))
@@ -349,15 +454,105 @@ pub async fn recommend(
     {
         return Ok(Recommendation {
             seat: None,
-            reason: "issue is not claimable",
+            reason: "issue is not claimable".into(),
+            held_by: Vec::new(),
             candidates: Vec::new(),
         });
     }
-    let (hosts, trees) = tokio::try_join!(bus.hosts(), bus.trees())?;
     let pool = &cfg.github.implementor_pool;
     let availability = inspect(pool, &hosts, &trees);
     let waiting = waiting_on_review(gh, settings, pool, &availability).await?;
-    Ok(pick(&labels, &availability, &waiting, cfg))
+    Ok(pick(&labels, &availability, &waiting, pool, &cfg.models))
+}
+
+/// A conflict is follow-up work for an already claimed task. Use the same pool
+/// and availability rules as the queue picker without requiring claimable labels.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn merge_worker(
+    gh: &impl Gh,
+    bus: &hgl_ai_bus::Bus,
+    settings: &Settings,
+    trees: &[TreeRecord],
+    task: &TaskKey,
+    author: &Seat,
+    pr: &crate::gate::Pr,
+    original_head: &str,
+    main: &str,
+) -> Result<Option<Seat>> {
+    let pool = &settings.implementor_pool;
+    if pool.seats.is_empty() {
+        return Ok(None);
+    }
+    let hosts = bus.hosts().await?;
+    let mut active = hosts
+        .iter()
+        .filter(|host| host.power.awake())
+        .flat_map(|host| &host.seats)
+        .filter(|record| &record.seat == author);
+    if !active.next().is_some_and(|record| {
+        record.role == Role::Implementor
+            && record
+                .turn
+                .as_ref()
+                .and_then(|turn| turn.task.as_ref())
+                .is_some_and(|other| other != task)
+    }) || active.next().is_some()
+    {
+        return Ok(None);
+    }
+    let mut availability = inspect(pool, &hosts, trees);
+    availability.retain(|candidate| candidate.seat != author && candidate.record.is_ok());
+    if availability.is_empty() {
+        return Ok(None);
+    }
+    if settings.gate_rules(&task.repo).receipt {
+        let authors = crate::gate::carry_authors(
+            gh,
+            settings,
+            bus,
+            &task.repo,
+            pr.number,
+            &pr.branch,
+            Some(pr.clone()),
+            main,
+        )
+        .await?;
+        if !authors.signed {
+            return Ok(None);
+        }
+        let receipts =
+            crate::gate::receipts_on_main(gh, settings, bus, &task.repo, pr.number).await?;
+        let reviewers: BTreeSet<_> = receipts
+            .iter()
+            .filter(|r| {
+                r.receipt.head == original_head
+                    && crate::gate::independent_clean(r, &authors.families)
+                    && state::reviewer_family_matches(&hosts, &r.receipt) == Some(true)
+                    && super::independent(
+                        &hosts,
+                        trees,
+                        &task.repo,
+                        task.issue,
+                        &r.receipt.reviewer,
+                        &authors.families,
+                    )
+            })
+            .map(|r| r.receipt.family)
+            .collect();
+        availability.retain(|candidate| {
+            candidate
+                .record
+                .is_ok_and(|record| reviewers.iter().any(|family| *family != record.family))
+        });
+    }
+    let waiting = waiting_on_review(gh, settings, pool, &availability).await?;
+    let labels = match state::current_implementor(trees, &task.repo, task.issue)
+        .and_then(|tree| tree.class)
+    {
+        Some(hgl_ai_proto::TaskClass::Complex) => vec!["complex".to_owned()],
+        _ => Vec::new(),
+    };
+    Ok(pick(&labels, &availability, &waiting, pool, &settings.models).seat)
 }
 
 #[cfg(test)]
@@ -390,7 +585,8 @@ mod tests {
             &labels.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
             &inspect(&cfg.github.implementor_pool, hosts, &[]),
             &Waiting::new(),
-            cfg,
+            &cfg.github.implementor_pool,
+            &cfg.models,
         )
     }
 
@@ -472,7 +668,8 @@ mod tests {
                 &[],
                 &inspect(&cfg.github.implementor_pool, &hosts, trees),
                 &Waiting::new(),
-                cfg,
+                &cfg.github.implementor_pool,
+                &cfg.models,
             )
         };
         assert_eq!(recommend(&cfg, &trees).seat.unwrap().as_str(), "balanced");
@@ -498,7 +695,8 @@ mod tests {
             &[],
             &inspect(&cfg.github.implementor_pool, &hosts, &trees),
             &Waiting::new(),
-            &cfg,
+            &cfg.github.implementor_pool,
+            &cfg.models,
         );
         assert_eq!(
             serde_json::to_value(result).unwrap(),
@@ -589,7 +787,7 @@ mod tests {
             let waiting = waiting_on_review(&gh, &settings, pool, &candidates)
                 .await
                 .unwrap();
-            let result = pick(&[], &candidates, &waiting, &cfg);
+            let result = pick(&[], &candidates, &waiting, pool, &cfg.models);
             assert_eq!(result.seat.unwrap().as_str(), expected);
             assert_eq!(gh.calls().len(), calls);
         }
@@ -646,5 +844,78 @@ mod tests {
             by_seat("reviewer").get("model").is_none(),
             "wrong role: no model"
         );
+    }
+
+    #[test]
+    fn live_tree_or_active_turn_refuses_assignment_and_names_holding_seat() {
+        let (_cfg, mut hosts) = fixtures();
+        let mut held = tree(467);
+        held.seat = Seat::new("w1").unwrap();
+        held.seq = Some(10);
+        let mut review = held.clone();
+        review.seat = Seat::new("reviewer").unwrap();
+        review.review = true;
+
+        // Review trees alone do not hold an issue for implementation.
+        assert!(holding_seats(&[review.clone()], &hosts, "demo", 467, &BTreeMap::new()).is_empty());
+
+        // Live implementor tree refuses and names the holding seat (case-insensitive repo).
+        let seats = holding_seats(
+            &[held.clone(), review.clone()],
+            &hosts,
+            "DEMO",
+            467,
+            &BTreeMap::new(),
+        );
+        assert_eq!(seats, vec![Seat::new("w1").unwrap()]);
+        let refused = refuse_held("demo", 467, seats);
+        assert_eq!(refused.seat, None);
+        assert!(refused.reason.contains("w1"), "{}", refused.reason);
+        assert_eq!(
+            serde_json::to_value(&refused).unwrap(),
+            json!({
+                "seat": null,
+                "reason": "task demo#467 is already held by w1",
+                "held_by": ["w1"],
+                "candidates": []
+            })
+        );
+
+        // A moved task identifies its newest holding seat, not the previous seat.
+        let mut moved = held.clone();
+        moved.seat = Seat::new("w2").unwrap();
+        moved.handoff_seq = Some(20);
+        assert_eq!(
+            holding_seats(
+                &[held.clone(), moved],
+                &hosts,
+                "demo",
+                467,
+                &BTreeMap::new()
+            ),
+            vec![Seat::new("w2").unwrap()]
+        );
+
+        // An ended remnant tree does not block a genuine later reassignment.
+        let ended = BTreeMap::from([(Seat::new("w1").unwrap(), 15)]);
+        assert!(holding_seats(&[held], &hosts, "demo", 467, &ended).is_empty());
+
+        // An active non-review turn on a host also identifies the holding seat.
+        hosts[0].seats[0].turn = Some(
+            serde_json::from_value(json!({
+                "through": 25,
+                "task": {"repo": "demo", "issue": 467},
+                "review": false,
+                "started_at": "now"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            holding_seats(&[], &hosts, "demo", 467, &BTreeMap::new()),
+            vec![Seat::new("frontier").unwrap()]
+        );
+        // A dying turn older than a recorded end does not block reassignment.
+        let ended_turn = BTreeMap::from([(Seat::new("frontier").unwrap(), 30)]);
+        assert!(holding_seats(&[], &hosts, "demo", 467, &ended_turn).is_empty());
     }
 }

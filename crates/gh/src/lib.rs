@@ -209,6 +209,8 @@ pub struct Settings {
     hygiene_files: Vec<Regex>,
     hygiene_lines: Vec<Regex>,
     gates: BTreeMap<String, RepoGate>,
+    implementor_pool: hgl_ai_config::ImplementorPool,
+    models: BTreeMap<hgl_ai_proto::Family, hgl_ai_config::TierModels>,
     pub pins: Vec<Pin>,
     pub pin_title: String,
     pub pin_branch: String,
@@ -308,6 +310,8 @@ impl Settings {
             hygiene_files: regexes("github.hygiene_files", &g.hygiene_files)?,
             hygiene_lines: regexes("github.hygiene_lines", &g.hygiene_lines)?,
             gates: g.gate.clone(),
+            implementor_pool: g.implementor_pool.clone(),
+            models: cfg.models.clone(),
             pins: g.pins.clone(),
             pin_title: g.pin_title.clone(),
             pin_branch: g.pin_branch.clone(),
@@ -375,6 +379,13 @@ impl Settings {
     /// Whether the train is allowed to operate on this configured repository.
     pub fn train_allowed(&self, repo: &str) -> bool {
         self.repos.iter().any(|r| r == repo) && self.gates.get(repo).is_some_and(|g| g.train)
+    }
+
+    fn train_wait_minutes(&self, repo: &str) -> u32 {
+        self.gates.get(repo).map_or_else(
+            || RepoGate::default().train_wait_minutes,
+            |gate| gate.train_wait_minutes,
+        )
     }
 
     /// `owner/name`
