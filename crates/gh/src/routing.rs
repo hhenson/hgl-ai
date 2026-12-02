@@ -2253,7 +2253,7 @@ async fn execute<G: Gh>(
                     "[coord] Parked: {repo}#{pr} at {} is a draft. Your Ready routes for review once the PR is marked ready.",
                     short(head)
                 );
-                let notice = routed_note(&n.sender, n, Kind::Note, n.issue, body);
+                let notice = routed_note(&s.coord_seat, &n.sender, n, Kind::Note, n.issue, body);
                 lease.confirm("reporting a draft Ready").await?;
                 bus.send_with_id(&notice, &id).await?;
             }
