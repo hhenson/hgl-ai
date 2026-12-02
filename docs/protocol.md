@@ -549,8 +549,8 @@ standing Ready while it is retained.
   Architect sign-off uses the same JSON with `"kind":"signoff"` and
   `"verdict":"clean"`. `gh signoff` posts one comment at the full head before
   sending the receipt to the controller. The gate checks the sender against the
-  registered architect role and family and excludes seats with an author tree
-  for the PR. Sign-off applies to the recorded head and can carry through
+  registered architect role and family, including when the architect authored
+  the PR. Sign-off applies to the recorded head and can carry through
   verified, conflict-free ROLE-11 merges that leave the PR's own diff unchanged.
   An explicit GitHub approval from the owner at the current head also satisfies the gate.
   Independent review still applies when `review_receipt` is enabled.
