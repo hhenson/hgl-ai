@@ -167,9 +167,9 @@ async fn f2_a_fenced_mark_after_the_merge_names_the_lost_lock() {
     );
 }
 
-/// f3, f4: the discharge marks or retires only a valid Merged record of the controller's
-/// with every step done: an unreadable one (no head) and an unfinished coordinator's are
-/// left as they are; one marked before a crash is retired.
+/// f3, f4: the discharge marks or retires only a valid Merged record with every step done,
+/// any lander's (hgl-ai#715): an unreadable one (no head) and an unfinished coordinator's
+/// are left as they are; one marked before a crash is retired.
 #[tokio::test]
 async fn f3_f4_the_discharge_keeps_protected_records_and_retires_a_marked_one() {
     let Some(h) = hub() else { return };
