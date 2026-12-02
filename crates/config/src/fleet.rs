@@ -187,6 +187,11 @@ impl Fleet {
                 ));
             }
         }
+        if self.owner_only.iter().map(|a| a.len() + 2).sum::<usize>() > MAX_OWNER_ONLY {
+            return Err(format!(
+                "fleet.owner_only: at most {MAX_OWNER_ONLY} bytes in all"
+            ));
+        }
         if let Some(a) = self.owner_only.iter().find(|a| !text_ok(a)) {
             return Err(format!(
                 "fleet.owner_only: {a:?}: one line of at most {MAX_TEXT} bytes"
@@ -216,9 +221,19 @@ pub fn render(cfg: &crate::Config) -> String {
             .join(", ")
     };
     let f = &cfg.fleet;
-    // The owner-only actions and family rules come first and are never cut: `[fleet]`
-    // validation bounds them well under MAX_POLICY.
+    // The cadence, owner-only actions and family rules come first and are never cut. Their
+    // size is bounded on its own: owner_only by validation (MAX_OWNER_ONLY), each list of
+    // repositories by MAX_LIST, so the head stays under MAX_HEAD whatever the gate map holds.
     let mut head = String::from("Fleet policy (this host's configuration):\n");
+    let tick = cfg.console.as_ref().map_or_else(
+        || "the console's `status_every`".to_string(),
+        |c| format!("every {} (`[console] status_every`)", text(&c.status_every)),
+    );
+    let post = f.status_post_every.as_deref().map_or_else(
+        || "at every tick".to_string(),
+        |p| format!("every {} (the tick note says when one is due)", text(p)),
+    );
+    let _ = writeln!(head, "- Ticks: {tick}; status post {post}.");
     head.push_str("- Owner-only (escalate; never do):");
     for a in &f.owner_only {
         let _ = write!(head, " {};", text(a));
@@ -228,40 +243,32 @@ pub fn render(cfg: &crate::Config) -> String {
         ".\n- Family rules: a merge needs a clean receipt from a family other than the author's (ROLE-11)",
     );
     let names = |pick: &dyn Fn(&crate::RepoGate) -> bool| {
-        cfg.github
-            .gate
-            .iter()
-            .filter(|(_, g)| pick(g))
-            .map(|(r, _)| text(r))
-            .collect::<Vec<_>>()
+        capped(
+            cfg.github
+                .gate
+                .iter()
+                .filter(|(_, g)| pick(g))
+                .map(|(r, _)| text(r)),
+        )
     };
     let bar = names(&|g| g.owner_bar);
     if !bar.is_empty() {
         let _ = write!(
             head,
-            "; owner bar, also excluding the signing architect's family: {}",
-            bar.join(", ")
+            "; owner bar, also excluding the signing architect's family: {bar}"
         );
     }
     let open = names(&|g| !g.review_receipt);
     if !open.is_empty() {
-        let _ = write!(head, "; no receipt required: {}", open.join(", "));
+        let _ = write!(head, "; no receipt required: {open}");
     }
     if !cfg.github.spec_repos.is_empty() {
-        let spec: Vec<_> = cfg.github.spec_repos.iter().map(|r| text(r)).collect();
-        let _ = write!(head, "; routed by hand: {}", spec.join(", "));
+        let spec = capped(cfg.github.spec_repos.iter().map(|r| text(r)));
+        let _ = write!(head, "; routed by hand: {spec}");
     }
     head.push_str(".\n");
+    debug_assert!(head.len() <= MAX_HEAD, "{}", head.len());
     let mut s = String::new();
-    let tick = cfg.console.as_ref().map_or_else(
-        || "the console's `status_every`".to_string(),
-        |c| format!("every {} (`[console] status_every`)", text(&c.status_every)),
-    );
-    let post = f.status_post_every.as_deref().map_or_else(
-        || "at every tick".to_string(),
-        |p| format!("every {}", text(p)),
-    );
-    let _ = writeln!(s, "- Ticks: {tick}; status post {post}.");
     if f.open_prs.is_empty() {
         s.push_str("- Open-PR caps: none configured.\n");
     } else {
@@ -364,6 +371,30 @@ pub fn render(cfg: &crate::Config) -> String {
     head
 }
 
+/// Longest rendered list of repositories in the protected head; the rest are counted.
+pub const MAX_LIST: usize = 1 << 10;
+/// Longest total of the owner-only actions.
+pub const MAX_OWNER_ONLY: usize = 2 << 10;
+/// Bound of the protected head: cadence, owner-only actions and three repository lists.
+pub const MAX_HEAD: usize = 512 + MAX_OWNER_ONLY + 64 + 3 * (MAX_LIST + 128);
+const _: () = assert!(MAX_HEAD < MAX_POLICY);
+
+/// `items` joined with ", " up to [`MAX_LIST`] bytes; the rest as "and N more".
+fn capped(items: impl Iterator<Item = String>) -> String {
+    let all: Vec<String> = items.collect();
+    let mut out = String::new();
+    for (i, item) in all.iter().enumerate() {
+        let sep = if out.is_empty() { "" } else { ", " };
+        if out.len() + sep.len() + item.len() > MAX_LIST {
+            let _ = write!(out, "{sep}and {} more", all.len() - i);
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(item);
+    }
+    out
+}
+
 /// `body` cut to at most `max` bytes on a character boundary, marked when cut.
 fn truncate(body: &str, max: usize) -> String {
     if body.len() <= max {
@@ -413,6 +444,48 @@ mod tests {
         assert_eq!(back.fleet, c.fleet);
     }
 
+    /// r6: 120 specification repositories overflowed 8 KiB and lost the cadence.
+    #[test]
+    fn a_large_gate_map_keeps_the_whole_protected_head_within_the_bound() {
+        let mut c = parse("[console]\nlisten = \"127.0.0.1:8443\"\nurl = \"https://c.example\"\nstatus_every = \"1h\"\n[fleet]\nstatus_post_every = \"3h\"\n").unwrap();
+        let long = |i: usize| format!("spec-{i:03}-{}", "r".repeat(40));
+        c.github.spec_repos = (0..120).map(long).collect();
+        for i in 0..120 {
+            let mut g = c.github.gate.values().next().cloned().unwrap();
+            g.owner_bar = true;
+            g.review_receipt = i % 2 == 0;
+            c.github.gate.insert(long(i), g);
+        }
+        // The most owner-only text validation allows.
+        c.fleet.owner_only = (0..MAX_ROWS)
+            .map(|i| format!("{i:02} {}", "a".repeat(MAX_OWNER_ONLY / MAX_ROWS - 6)))
+            .collect();
+        c.validate().unwrap();
+        c.fleet.prefer = vec![
+            Preference {
+                work: Some("w".repeat(150)),
+                note: Some("n".repeat(150)),
+                seats: vec![Seat::new("w1").unwrap()],
+                ..Default::default()
+            };
+            MAX_ROWS
+        ];
+        let p = render(&c);
+        assert!(p.len() <= MAX_POLICY + 100, "{}", p.len());
+        let head_end = p.find("- Open-PR caps").unwrap();
+        assert!(head_end <= MAX_HEAD, "{head_end}");
+        for needle in [
+            "- Ticks: every 1h (`[console] status_every`); status post every 3h",
+            &format!("{:02} aaa", MAX_ROWS - 1),
+            "routed by hand: spec-000-",
+            "more; no receipt required",
+            "more.\n",
+            "[... truncated by the bridge",
+        ] {
+            assert!(p.contains(needle), "missing {needle:?} in\n{p}");
+        }
+    }
+
     #[test]
     fn the_hgl_fleet_example_is_valid() {
         let c = parse(include_str!("../../../examples/hgl-fleet.toml")).unwrap();
@@ -433,6 +506,10 @@ mod tests {
             "[[fleet.prefer]]\nseats = [\"w1\"]\nhours = \"06:00-06:00\"\n",
             "[[fleet.prefer]]\nseats = [\"w1\"]\nnote = \"a\\nb\"\n",
             "[fleet]\nowner_only = [\"\"]\n",
+            &format!(
+                "[fleet]\nowner_only = [{}]\n",
+                vec![format!("\"{}\"", "a".repeat(150)); 14].join(", ")
+            ),
             "[fleet]\nstatus_post_every = \"0s\"\n",
             "[fleet]\nunknown = 1\n",
             "[[fleet.track]]\nissue = \"demo\"\n",

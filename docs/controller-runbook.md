@@ -9,11 +9,11 @@ Controller runbook (OWN-7; docs/controller-runbook.md):
 Tick checklist:
 1. Every Ready with no routing decision, or an `escalate` one, gets a reviewer (`hgl-ai route list`); route by hand Readys from hosts without routing config.
 2. Every findings receipt not yet sent back goes to its author, addressed to the task issue.
-3. Every clean PR outside its train: take the real reason from `hgl-ai state get prs`, not `train status`, and fix it: a Ready at the train-merge head, a stale `needs-owner` or `hold` label, a flaky hosted check (re-run it and file it), a hand-written Ready comment (not the canonical `[family] Ready: repo#N at <full head>` that `hgl-ai note send --kind ready` posts; the train cannot see it: ask the author to send Ready through the tool).
+3. Every clean PR outside its train: take the real reason from `hgl-ai state get prs`, not `train status`, and fix it: a Ready at the train-merge head, a stale `needs-owner` or `hold` label, a flaky hosted check (re-run it and file it), a hand-written Ready comment (not the canonical `[family] Ready: repo#N at <full head>` that `hgl-ai note send --kind ready` posts; the train cannot see it: ask the author to send Ready through the tool, then check that the PR has exactly one canonical Ready comment at the full current head; a missing or duplicate comment goes back to the author).
 4. A train front car whose PR merged but whose record is stuck: check the coordinator released it; if not, `hgl-ai gh train drop REPO PR` and file it.
 5. Free capacity per repository under its open-PR cap: first clear trees of closed issues (`hgl-ai tree list --stale`), which count as load; then assign a named eligible issue: list the eligible seats with `hgl-ai gh pick-worker --json REPO ISSUE`, take the first matching work preference's first eligible seat (else the picker's choice), and recheck that it is free.
 6. Clear stale `needs-owner`, `hold` and freeze labels on items whose owner thread is answered.
-7. Post the periodic status (`hgl-ai status post`) when the policy's status interval has passed since the last (`hgl-ai status list`): Markdown sections, leading with what each landing lets the owner do.
+7. Post the periodic status (`hgl-ai status post`) when the tick note says a status report is due (`[fleet] status_post_every`; every tick when unset), and after a notable event: Markdown sections, leading with what each landing lets the owner do.
 8. Each tracked programme in the policy, up to its last tracked phase: read the parent issue's phase plan, check the current phase's issues and PRs, and when it is done (or the plan allows overlap) get the next phase moving: have triage slice it, or assign its ready issues under step 5. Report the current phase in the status.
 
 Note rules:

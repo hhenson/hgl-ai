@@ -314,7 +314,8 @@ heartbeat, no running turn and fewer than `max_active` active tasks (default 2).
 Each distinct task with a current implementor tree counts once. A task with a
 standing Ready at the head of its open PR doesn't count unless `count_in_review`
 is enabled. `--json` lists every pool seat in order, with `excluded_by` naming its
-first exclusion rule or `null` if eligible. With tier preference enabled, routine
+first exclusion rule or `null` if eligible, and the live record's `family` and
+`model` when it has one (for the controller's `[[fleet.prefer]]` rows). With tier preference enabled, routine
 issues prefer a balanced model and complex, tier-3 or risk-high issues prefer
 frontier. Pool order decides ties and provides the fallback. Model
 tiers are matched to `[models]` by family and active model slug, or to the pool's

@@ -11,7 +11,7 @@ GitHub stays the record (PROTO-1).
 
 - **OWN-1 — Status.** The controller posts a status report on a schedule
   (`[fleet] status_post_every` when set, else every `[console] status_every` tick,
-  2 h) and after a notable event (a landing, a
+  2 h; the tick note says whether a post is due) and after a notable event (a landing, a
   release, a blocked seat, a gate failing twice). A report is terse Markdown: what
   landed, what is in flight, what is blocked, what changed in the backlog. Reports
   are kept; the console shows the newest first.

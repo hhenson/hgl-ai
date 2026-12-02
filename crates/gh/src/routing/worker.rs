@@ -21,6 +21,12 @@ pub struct Recommendation {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Candidate {
     pub seat: Seat,
+    /// The live record's family and model, for preferences by model (hgl-ai#721); absent
+    /// when the seat has no single live implementor record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family: Option<hgl_ai_proto::Family>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub excluded_by: Option<Exclusion>,
 }
 
@@ -160,8 +166,11 @@ fn pick(
                     }
                 }
             };
+            let live = candidate.record.ok();
             Candidate {
                 seat: candidate.seat.clone(),
+                family: live.map(|r| r.family),
+                model: live.map(|r| r.model.clone()),
                 excluded_by,
             }
         })
@@ -487,7 +496,7 @@ mod tests {
                 "reason": "no eligible free seat",
                 "candidates": [
                     {"seat":"frontier", "excluded_by":"in_turn"},
-                    {"seat":"balanced", "excluded_by":"task_limit"},
+                    {"seat":"balanced", "family":"gpt", "model":"gpt-6.2-sol", "excluded_by":"task_limit"},
                     {"seat":"excluded", "excluded_by":"configured_exclusion"},
                     {"seat":"reviewer", "excluded_by":"wrong_role"},
                     {"seat":"offline", "excluded_by":"no_live_record"},
@@ -607,6 +616,24 @@ mod tests {
         assert_eq!(
             selected(&cfg, &hosts, &[]).seat.unwrap().as_str(),
             "balanced"
+        );
+    }
+
+    /// A model-only fleet preference (hgl-ai#721) needs each eligible seat's model.
+    #[test]
+    fn eligible_candidates_carry_their_live_family_and_model() {
+        let (cfg, mut hosts) = fixtures();
+        hosts[0].seats[1].model = "gpt-6.1-terra".into();
+        let json = serde_json::to_value(selected(&cfg, &hosts, &[])).unwrap();
+        let candidates = json["candidates"].as_array().unwrap();
+        let by_seat = |s: &str| candidates.iter().find(|c| c["seat"] == s).unwrap();
+        assert_eq!(by_seat("frontier")["model"], "gpt-6.2-astra");
+        assert_eq!(by_seat("balanced")["model"], "gpt-6.1-terra");
+        assert_eq!(by_seat("balanced")["family"], "gpt");
+        assert!(by_seat("balanced")["excluded_by"].is_null());
+        assert!(
+            by_seat("reviewer").get("model").is_none(),
+            "wrong role: no model"
         );
     }
 }

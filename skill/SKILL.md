@@ -144,8 +144,8 @@ Use the JSON body below for `receipt`.
 Headless (`headless = true`, OWN-7): the bridge starts a turn for each batch of
 notes; never run `note wait`. Each turn starts from `hgl-ai decision tail`,
 `hgl-ai thread list --open` and `hgl-ai state get main`, never a previous
-turn's transcript. On a `tick` (once `[fleet] status_post_every` has passed
-since the last, when set), and after a landing, a release, a blocked seat
+turn's transcript. On a `tick` whose note says a status report is due
+(`[fleet] status_post_every`; every tick when unset), and after a landing, a release, a blocked seat
 or a gate failing twice, post a terse status report: landed, in flight,
 blocked, backlog changes. Judge each receipt at its exact head on the
 current `main`. A merge needs a clean receipt from a family other than the

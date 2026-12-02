@@ -685,7 +685,7 @@ note = "console phases"
         let mut cfg = policy_config();
         let p = fleet_policy(&cfg);
         for needle in [
-            "- Ticks: every 1h (`[console] status_every`); status post every 3h.",
+            "- Ticks: every 1h (`[console] status_every`); status post every 3h (the tick note says when one is due).",
             "- Open-PR caps: demo 4; other repositories uncapped.",
             "  - class simple, work docs, 22:00-06:00 Asia/Dubai: seats w2; models m-light (off-peak metered)",
             "- Worker pool: w1, w2; free below 2 active tasks; excluded w3.",
@@ -825,7 +825,8 @@ note = "console phases"
             "take the first matching work preference's first eligible seat",
             "or one whose action is `escalate`",
             "a hand-written Ready comment",
-            "when the policy's status interval has passed",
+            "when the tick note says a status report is due",
+            "exactly one canonical Ready comment at the full current head",
             "not `train status`",
             "Never record a ruling from a non-answer",
             "Fleet policy (this host's configuration):",
