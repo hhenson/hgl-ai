@@ -91,8 +91,13 @@ fn highest_tier(labels: &[Label]) -> Option<u8> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LandingTier {
     Labeled(u8),
+    /// A tier-1 release bump authenticated by the hub's exact PR record.
+    RecordedBump,
     Missing(u8),
-    TooLow { label: u8, minimum: u8 },
+    TooLow {
+        label: u8,
+        minimum: u8,
+    },
     Moved,
 }
 
@@ -207,6 +212,29 @@ struct LinkedIssue {
     repository: Repository,
 }
 
+pub(crate) async fn closing_issue_pages<G: exec::Gh>(
+    gh: &G,
+    s: &Settings,
+    repo: &str,
+    number: u64,
+) -> Result<Vec<Value>> {
+    let args = [("owner", s.owner.clone()), ("name", repo.to_string())];
+    let query = CLOSING_ISSUES.replace("PR_NUMBER", &number.to_string());
+    exec::graphql(gh, &query, &args, true).await
+}
+
+pub(crate) fn linked_issues(nodes: &Value) -> Result<Vec<(String, u64)>> {
+    Ok(decode::<Vec<LinkedIssue>>("linked issues", nodes)?
+        .into_iter()
+        .map(|issue| {
+            (
+                issue.repository.full_name.to_ascii_lowercase(),
+                issue.number,
+            )
+        })
+        .collect())
+}
+
 #[derive(Deserialize)]
 struct Issue {
     number: u64,
@@ -302,21 +330,13 @@ async fn issue_labels<G: exec::Gh>(
     use_branch_task: bool,
     complete_labels: bool,
 ) -> Result<(bool, bool)> {
-    let args = [("owner", s.owner.clone()), ("name", repo.to_string())];
-    let query = CLOSING_ISSUES.replace("PR_NUMBER", &number.to_string());
-    let pages = exec::graphql(gh, &query, &args, true).await?;
+    let pages = closing_issue_pages(gh, s, repo, number).await?;
     let mut linked = BTreeSet::new();
     for page in pages {
         let issues = page
             .pointer("/data/repository/pullRequest/closingIssuesReferences/nodes")
-            .cloned()
-            .unwrap_or(Value::Null);
-        for issue in decode::<Vec<LinkedIssue>>("linked issues", &issues)? {
-            linked.insert((
-                issue.repository.full_name.to_ascii_lowercase(),
-                issue.number,
-            ));
-        }
+            .unwrap_or(&Value::Null);
+        linked.extend(linked_issues(issues)?);
     }
     let full = pr.base.repo.full_name.to_ascii_lowercase();
     let same_repo = pr
@@ -538,6 +558,27 @@ async fn assess<G: exec::Gh>(
     }
     let risk_high = issue_risk || risk_high(gh, &s.owner, &full, number, &current.labels).await?;
     let (tier, paths) = classify(repo, &s.gate_rules(repo), &files, risk_high, bug);
+    let bump_branch = current.head.branch.starts_with("release-bump/");
+    let tier = if tier < 3
+        && bump_branch
+        && current.base.branch == "main"
+        && current.base.repo.full_name.eq_ignore_ascii_case(&full)
+        && current
+            .head
+            .repo
+            .as_ref()
+            .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&full))
+        && raw["user"]["login"]
+            .as_str()
+            .is_some_and(|u| crate::bump::allowed_bump_author(u, s))
+        && crate::bump::version_only(gh, &full, repo, base, head, &current.head.branch).await?
+    {
+        1
+    } else if bump_branch {
+        tier.max(2)
+    } else {
+        tier
+    };
     let assessment = Assessment {
         head: head.to_string(),
         tier,
@@ -734,7 +775,21 @@ pub(crate) async fn for_landing<G: exec::Gh>(
         return Ok(LandingTier::Moved);
     }
     let minimum = assessment.tier;
-    Ok(match highest_tier(&current.labels) {
+    let label = highest_tier(&current.labels);
+    if label == Some(1)
+        && minimum == 1
+        && latest.branch.starts_with("release-bump/")
+        && let Some(bus) = bus
+    {
+        let full = s.full(repo);
+        if latest.head_is_on(&full)
+            && current.base.repo.full_name.eq_ignore_ascii_case(&full)
+            && crate::bump::recorded_landing(bus, repo, &latest, main).await?
+        {
+            return Ok(LandingTier::RecordedBump);
+        }
+    }
+    Ok(match label {
         Some(label) if label >= minimum => LandingTier::Labeled(label),
         Some(label) => LandingTier::TooLow { label, minimum },
         None => LandingTier::Missing(minimum),
@@ -1127,6 +1182,37 @@ mod tests {
                 .to_string()
                 .contains("moved")
         );
+    }
+
+    #[tokio::test]
+    async fn release_tier_one_requires_an_allowed_non_owner_author() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let s = settings();
+        let contents = |text: &str| {
+            json!({"type": "file", "encoding": "base64", "content": STANDARD.encode(text)})
+                .to_string()
+        };
+        let tree = |sha: &str| {
+            json!({"truncated":false, "tree":[{"path":"VERSION","type":"blob","mode":"100644","sha":sha}]}).to_string()
+        };
+        let config = "[[release]]\n[release.version]\nscheme='semver'\ntag='v{version}'\nsources=[{kind='file',path='VERSION'}]\n[release.trigger]\nkind='tag'\ntimeout='1m'";
+        for (author, tier) in [("Octo", 1), ("hhenson", 2), ("unlisted", 2)] {
+            let mut pull = pr(HEAD, 1, &[]);
+            pull["user"] = json!({"login":author});
+            pull["head"]["ref"] = json!(format!("release-bump/hgl-ai/1.2.4/{BASE}"));
+            let gh = fake(&[])
+                .on(PR_PATH, &pull.to_string())
+                .on("contents/release.toml", &contents(config))
+                .on(&format!("git/trees/{BASE}"), &tree(BASE))
+                .on(&format!("git/trees/{HEAD}"), &tree(HEAD))
+                .on(&format!("contents/VERSION?ref={BASE}"), &contents("1.2.3"))
+                .on(&format!("contents/VERSION?ref={HEAD}"), &contents("1.2.4"));
+            assert_eq!(
+                evaluate(&gh, &s, "hgl-ai", 7, HEAD).await.unwrap().tier,
+                tier,
+                "{author}"
+            );
+        }
     }
 
     #[tokio::test]

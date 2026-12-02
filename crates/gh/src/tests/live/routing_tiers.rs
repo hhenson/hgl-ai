@@ -17,6 +17,7 @@ fn scripted(s: &crate::Settings, head: &str, path: &str) -> FakeGh {
     }
     FakeGh::default()
         .on("git/ref/heads/main", &json!({"object": {"sha": MAIN}}).to_string())
+        .on("pulls/7/reviews", "[]")
         .on("pulls/7", &pr.to_string())
         .on(&format!("compare/{MAIN}...{head}?per_page=1"), &json!({"files": [{"filename": path, "status": "modified", "additions": 1, "deletions": 0}]}).to_string())
         .on("closingIssuesReferences", &json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}).to_string())
@@ -56,10 +57,13 @@ async fn setup(b: &Bus) -> (crate::Settings, Seat, Seat, Seat) {
         },
     );
     b.host_put(&HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "test".into(),
         seats: [r1.clone(), r2.clone()]
             .into_iter()
             .map(|seat| SeatRecord {
+                profile: None,
                 seat,
                 role: Role::Reviewer,
                 runtime: Runtime::Agy,
@@ -71,6 +75,8 @@ async fn setup(b: &Bus) -> (crate::Settings, Seat, Seat, Seat) {
             .collect(),
         memcap_gb: 64,
         work_root_free_gb: 200,
+        min_free_gb: None,
+        free_measured: false,
         updated_at: utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
@@ -300,4 +306,108 @@ async fn tier_read_rate_limit_retries_and_other_errors_forward() {
     assert_eq!(forwarded.len(), 1);
     assert_eq!(forwarded[0].note.recipient, s.controller);
     assert!(notes.iter().all(|n| !n.note.body.contains("secret-token")));
+}
+
+#[tokio::test]
+async fn restricted_controller_recovers_precheck_forward_after_reviewer_goes_offline() {
+    use hgl_ai_bus::parse_credential;
+    use hgl_ai_config::{Config, SingleUser};
+    use hgl_ai_install::{
+        nats::Auth,
+        users::{Registry, Role as HubRole},
+    };
+
+    let mut users = Registry::default();
+    let admin = users.issue("admin", HubRole::Admin, false).unwrap();
+    let coordinator = users.issue("coord", HubRole::Coord, false).unwrap();
+    let worker = users.issue("w1", HubRole::Seat, false).unwrap();
+    let controller = users.issue("controller", HubRole::Seat, false).unwrap();
+    let Some(hub) = hub_with_auth(&Auth::Accounts(&users)) else {
+        return;
+    };
+    let connect = async |cred: &str| {
+        Bus::connect_with(&hub.url, parse_credential(cred).unwrap())
+            .await
+            .unwrap()
+    };
+    let admin = connect(&admin).await;
+    admin.provision().await.unwrap();
+    let (mut s, author, _, _) = setup(&admin).await;
+    s.note_authors = vec!["fleet".into()];
+    admin
+        .precheck_rules_set(r#"{"reason":"test","rules":[]}"#, 0)
+        .await
+        .unwrap();
+
+    let coord = connect(&coordinator).await;
+    let worker = connect(&worker).await;
+    let mut cfg = Config::new("client");
+    cfg.hub.url.clone_from(&hub.url);
+    cfg.github.repos.clone_from(&s.repos);
+    cfg.github.note_authors.clone_from(&s.note_authors);
+    cfg.github.coord_seat = s.coord_seat.to_string();
+    cfg.github.controller = s.controller.to_string();
+    cfg.single_user = Some(SingleUser {
+        fleet_bot: "fleet".into(),
+        seat_keys: [
+            (author.clone(), users.get("w1").unwrap().nkey.clone()),
+            (
+                s.coord_seat.clone(),
+                users.get("coord").unwrap().nkey.clone(),
+            ),
+        ]
+        .into(),
+        ..Default::default()
+    });
+    cfg.validate().unwrap();
+    let reader = Bus::connect_configured(&cfg, parse_credential(&controller).unwrap())
+        .await
+        .unwrap();
+    let mut inbox = reader.inbox(&s.controller).await.unwrap();
+    let mut input = ready(&s, &author, HEAD);
+    input.body = format!("[codex] (w1) Ready: alpha#7 at {HEAD}\nunit tests passed\n");
+    let seq = worker.send(&input).await.unwrap().seq;
+    let comments = json!([{"id":1,"created_at":"2026-01-01T00:00:01Z","user":{"login":"fleet"},"body":input.body}]);
+    let gh =
+        scripted(&s, HEAD, "src/lib.rs").on("issues/7/comments?per_page", &comments.to_string());
+    let prs = infos(&s, HEAD);
+    // Restart between enqueuing the precheck and draining it, after the
+    // reviewer who was available at enqueue time goes offline.
+    let checkpoint =
+        json!({"after": seq, "digest": [], "waiting": {seq.to_string(): 7}}).to_string();
+    coord.state_put("coord.routing", &checkpoint).await.unwrap();
+    assert!(
+        reader
+            .peek(&s.controller, 5, Duration::ZERO)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut host = admin.hosts().await.unwrap().pop().unwrap();
+    host.seats.clear();
+    admin.host_put(&host).await.unwrap();
+    crate::routing::round(&gh, &s, &coord, &prs).await.unwrap();
+    let id = crate::routing::routed_id(seq);
+    let routed = reader
+        .retained_note(Some(&s.controller), seq + 1, &id)
+        .await
+        .unwrap()
+        .expect("restricted controller accepts the retained pre-check forward");
+    assert_eq!(routed.note.sender, author);
+    assert_eq!(routed.note.kind, Kind::Ready);
+    assert!(routed.note.body.ends_with(&input.body));
+    coord.state_put("coord.routing", &checkpoint).await.unwrap();
+    crate::routing::round(&gh, &s, &coord, &prs).await.unwrap();
+    let deliveries = inbox.fetch(10, Duration::from_secs(2)).await.unwrap();
+    let forwards: Vec<_> = deliveries
+        .iter()
+        .filter(|d| d.note.kind == Kind::Ready)
+        .collect();
+    assert_eq!(forwards.len(), 1);
+    assert_eq!(forwards[0].seq, routed.seq);
+    assert_eq!(forwards[0].note, routed.note);
+    for d in deliveries {
+        d.ack().await.unwrap();
+    }
 }

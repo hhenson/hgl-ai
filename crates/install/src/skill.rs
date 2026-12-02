@@ -14,13 +14,16 @@ pub const SKILL: &str = include_str!("../../../skill/SKILL.md");
 
 /// The skill's directory for one CLI.
 pub fn skill_dir(env: &Env, rt: Runtime) -> PathBuf {
-    let base = match rt {
+    env.home.join(skill_base(rt)).join("hgl-ai")
+}
+
+pub(crate) fn skill_base(rt: Runtime) -> &'static str {
+    match rt {
         Runtime::Claude => ".claude/skills",
         Runtime::Codex => ".codex/skills",
         Runtime::Agy => ".gemini/config/skills",
         Runtime::Kimi => ".kimi-code/skills",
-    };
-    env.home.join(base).join("hgl-ai")
+    }
 }
 
 pub fn skill_path(env: &Env, rt: Runtime) -> PathBuf {

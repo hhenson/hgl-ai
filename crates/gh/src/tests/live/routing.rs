@@ -82,6 +82,8 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         },
     );
     let h = HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "test".into(),
         seats: [
             (&r1, Family::Claude),
@@ -90,6 +92,7 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         ]
         .into_iter()
         .map(|(reviewer, family)| SeatRecord {
+            profile: None,
             seat: reviewer.clone(),
             role: Role::Reviewer,
             runtime: Runtime::Agy,
@@ -101,6 +104,8 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
         .collect(),
         memcap_gb: 64,
         work_root_free_gb: 200,
+        min_free_gb: None,
+        free_measured: false,
         updated_at: utc_now_stamp(),
         bridge: None,
         accounts_capable: false,
@@ -168,10 +173,12 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
     };
     let receipt = |head: &str, verdict| {
         let body = serde_json::to_string(&ReviewReceipt {
+            kind: hgl_ai_proto::ReceiptKind::Review,
             repo: "alpha".into(),
             pr: 7,
             head: head.into(),
             main: "a".repeat(40),
+            review_base: None,
             reviewer: r2.clone(),
             family: Family::Gemini,
             model: "gemini-test".into(),
@@ -567,8 +574,11 @@ async fn routing_replans_unsent_reviews_on_recovery() {
         },
     );
     b.host_put(&HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "test".into(),
         seats: vec![SeatRecord {
+            profile: None,
             seat: reviewer.clone(),
             role: Role::Reviewer,
             runtime: Runtime::Agy,
@@ -579,6 +589,8 @@ async fn routing_replans_unsent_reviews_on_recovery() {
         }],
         memcap_gb: 64,
         work_root_free_gb: 200,
+        min_free_gb: None,
+        free_measured: false,
         updated_at: utc_now_stamp(),
         bridge: None,
         accounts_capable: false,

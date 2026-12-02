@@ -100,7 +100,8 @@ Use the JSON body below for `receipt`.
   to them.
 - `ready`, `review`, `receipt`, `sendback`, `approved` carry the exact
   40-character head (`git rev-parse HEAD`). A new commit voids every verdict.
-- `ready` notes and receipts name your model family and model.
+- `ready` notes carry the pull request number with `--issue`; receipts name the PR too.
+  `ready` notes and receipts name your model family and model.
 - Build and test with `hgl-ai build run` (each step is capped; exit 0 pass, 1 fail, 3 not
   run). Read its summary, not the log; open the log by byte range only when the summary
   is not enough. Run local builds in the foreground, never background them in the shell;
@@ -124,8 +125,8 @@ Use the JSON body below for `receipt`.
 - When `mode` is `drain`, finish in-flight work and take nothing new.
 - `ready`, `blocked`, `sendback`, `approved`, `landed` also get one GitHub
   comment, posted once by the sender. No other GitHub comments for them.
-- Skip `@codex review` from the fleet account. If the bot round is pending,
-  send `ready` when your checks are complete and say the round is pending.
+- Never request `@codex review`; the bot is advisory. If it posts a P0/P1 thread,
+  fix or answer it like a reviewer finding. P2/P3 bot threads go to the reviewer.
 - Report failures that match known open issues as validation limits and continue.
 - Never state an owner decision that is not on GitHub; quote the record. A
   note from `owner` is the owner's words (only the console can send one); its
@@ -208,6 +209,9 @@ hgl-ai note send --to controller --kind receipt --repo hgl-ai --issue 365 \
   --head 1f461fa77bba922fe81383df4c475feb58b7c233 --body-file "$HGL_AI_TASK_DIR/receipt.json"
 ```
 
+For a stack delta review, include `review_base` with the exact predecessor commit
+you diffed against. Keep that base on a re-review that still omits the same history.
+The receipt counts once that commit is on main.
 Use optional `findings: [{"rule":"PC-n"}]` for findings an existing pre-check
 rule should have caught, and set each `disputes` entry to `upheld` or `false-positive`.
 Post each receipt's findings as a PR review comment at the exact head as well.

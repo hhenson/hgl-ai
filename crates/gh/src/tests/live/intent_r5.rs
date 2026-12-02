@@ -1142,8 +1142,14 @@ async fn r2_a_later_failure_keeps_an_earlier_unanswered_request() {
     let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &k)
         .await
         .unwrap();
+    assert_eq!(
+        l.outcome.kind(),
+        G::Blocked,
+        "{}; calls: {:?}",
+        l.outcome.line,
+        gh.calls()
+    );
     assert_polled_once(&gh);
-    assert_eq!(l.outcome.kind(), G::Blocked, "{}", l.outcome.line);
     let rec = record(&b).await.expect("kept");
     assert_eq!(
         (rec.sent, rec.uuid.as_deref(), rec.by),

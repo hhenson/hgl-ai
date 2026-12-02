@@ -203,8 +203,8 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
     }
     s.push_str(
         "The `hgl-ai` skill describes the commands. Reply with `hgl-ai note send`.\n\
-         Skip `@codex review` from the fleet account. If the bot round is pending, \
-         send `ready` when your checks are complete and say the round is pending.\n\
+         Never request `@codex review`; the bot is advisory. If it posts a P0/P1 thread, \
+         fix or answer it like a reviewer finding. P2/P3 bot threads go to the reviewer.\n\
          Report failures that match known open issues as validation limits and continue.\n\
          Do not remove worktrees; the bridge does that. Keep all scratch inside $HGL_AI_TASK_DIR \
          (TMPDIR and CARGO_TARGET_DIR point there), never /tmp.\n",
@@ -486,8 +486,8 @@ mod tests {
             "PC-12 Foreign sender:",
             "PC-4 Secrets:",
             "PC-22 Proof:",
-            "Skip `@codex review` from the fleet account",
-            "send `ready` when your checks are complete and say the round is pending",
+            "Never request `@codex review`; the bot is advisory",
+            "fix or answer it like a reviewer finding. P2/P3 bot threads go to the reviewer",
             "Report failures that match known open issues as validation limits",
             "Do not remove worktrees",
             "$HGL_AI_TASK_DIR",
@@ -565,7 +565,7 @@ mod tests {
         assert!(p.contains("does NOT merge onto main (conflicts: src/x.rs)"));
         assert!(p.contains("PR review comment at the exact head and send the receipt note"));
         assert!(p.contains("check the findings and the diff since the last reviewed head"));
-        assert!(p.contains("Skip `@codex review` from the fleet account"));
+        assert!(p.contains("Never request `@codex review`; the bot is advisory"));
         assert!(!p.contains("Run local builds in the foreground"));
         assert!(!p.contains("PC-10 Restart:"));
         for &runtime in Runtime::ALL {

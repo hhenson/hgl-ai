@@ -265,3 +265,134 @@ kind = "jetbrains-marketplace"
         })
     );
 }
+
+#[test]
+fn version_edits_preserve_every_other_byte() {
+    let config = Config::parse("hgl-ai", CONFIG).unwrap();
+    let r = sources(config.select("hgl-ai", None).unwrap());
+    let manifest = "[workspace.package]\nversion = '2.3.4' # 2.3.4\n[other]\nversion = '2.3.4'\n";
+    assert_eq!(
+        r.version.sources[0]
+            .rewrite(manifest, "2.3.4", "2.4.0")
+            .unwrap(),
+        manifest.replacen("'2.3.4'", "'2.4.0'", 1)
+    );
+    let lock: Source =
+        toml::from_str("kind='cargo-lock'\npath='Cargo.lock'\npackages=['tool']").unwrap();
+    let packages = "[[package]]\nname='tool'\nversion='2.3.4'\n[[package]]\nname='tool'\nversion='2.3.4'\nsource='registry+other'\n";
+    assert_eq!(
+        lock.rewrite(packages, "2.3.4", "2.4.0").unwrap(),
+        packages.replacen("version='2.3.4'", "version='2.4.0'", 1)
+    );
+    assert!(lock.rewrite(packages, "1.2.3", "2.4.0").is_err());
+}
+
+#[tokio::test]
+async fn tier_one_requires_only_the_exact_version_edits_and_file_modes() {
+    let config = "[[release]]\n[release.version]\nscheme='semver'\ntag='v{version}'\nsources=[{kind='file',path='VERSION'}]\n[release.trigger]\nkind='tag'\ntimeout='1m'";
+    let branch = format!("release-bump/tool/1.2.4/{MAIN}");
+    for (new_mode, new_content, extra, allowed) in [
+        ("100644", "1.2.4\n", false, true),
+        ("100755", "1.2.4\n", false, false),
+        ("100644", "1.2.4\nrun()\n", false, false),
+        ("100644", "1.2.4\n", true, false),
+    ] {
+        let tree = |mode: &str, sha: &str, extra: bool| {
+            json!({"truncated":false,"tree":[
+                {"path":"VERSION","type":"blob","mode":mode,"sha":sha},
+                {"path":"other","type":"blob","mode":"100644","sha":if extra {NEW_MAIN} else {MAIN}}
+            ]})
+            .to_string()
+        };
+        let gh = FakeGh::default()
+            .on("contents/release.toml", &file(config))
+            .on(&format!("git/trees/{MAIN}"), &tree("100644", MAIN, false))
+            .on(
+                &format!("git/trees/{NEW_MAIN}"),
+                &tree(new_mode, NEW_MAIN, extra),
+            )
+            .on(&format!("contents/VERSION?ref={MAIN}"), &file("1.2.3\n"))
+            .on(
+                &format!("contents/VERSION?ref={NEW_MAIN}"),
+                &file(new_content),
+            );
+        assert_eq!(
+            version_only(&gh, "org/tool", "tool", MAIN, NEW_MAIN, &branch)
+                .await
+                .unwrap(),
+            allowed
+        );
+        assert!(
+            !version_only(&gh, "org/tool", "tool", NEW_MAIN, MAIN, &branch)
+                .await
+                .unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn execution_rejects_foreign_login_and_pull_identity_without_echoing_diagnostics() {
+    let secret = "ghp_abcdefghijklmnopqrstuvwxyz";
+    let gh = FakeGh::default().on("user", &json!({"login":secret}).to_string());
+    let error = execute::owner(&gh, &settings())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!error.contains(secret));
+    let mut pr = json!({"user":{"login":"hhenson"},"head":{"ref":"release-bump/test","sha":MAIN,"repo":{"full_name":"hhenson/test"}},"base":{"ref":"main","repo":{"full_name":"hhenson/test"}}});
+    for (pointer, tamper) in [
+        ("/user/login", secret),
+        ("/head/sha", NEW_MAIN),
+        ("/head/repo/full_name", "else/test"),
+        ("/base/ref", "bad\nbranch"),
+    ] {
+        let old = pr.pointer(pointer).unwrap().clone();
+        *pr.pointer_mut(pointer).unwrap() = json!(tamper);
+        let err = execute::check_pull(&pr, "hhenson/test", "release-bump/test", MAIN, "hhenson")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains(tamper));
+        *pr.pointer_mut(pointer).unwrap() = old;
+    }
+}
+
+#[tokio::test]
+async fn release_reads_and_writes_preserve_guard_and_hub_failures() {
+    use crate::{Error, exec::Output, guard::Guard};
+    struct Stopped(fn() -> Error);
+    impl Gh for Stopped {
+        async fn exec(&self, _: Vec<String>, _: Option<Vec<u8>>) -> Result<Output> {
+            Err(self.0())
+        }
+    }
+    let errors: [fn() -> Error; 3] = [
+        || Error::Held {
+            until: "later".into(),
+            before: "release".into(),
+        },
+        || Error::LeaseLost("release lease lost".into()),
+        || {
+            hgl_ai_bus::BusError::Unreachable {
+                url: "hub".into(),
+                reason: "offline".into(),
+            }
+            .into()
+        },
+    ];
+    for make_error in errors {
+        let gh = Stopped(make_error);
+        let guard = Guard::new(None, None);
+        let expected = std::mem::discriminant(&make_error());
+        for error in [
+            get::<_, serde_json::Value>(&gh, "user", 1024)
+                .await
+                .unwrap_err(),
+            execute::lookup(&gh, "ref").await.unwrap_err(),
+            execute::write(&gh, guard, "POST", "ref", json!({}), "write")
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(std::mem::discriminant(&error), expected);
+        }
+    }
+}

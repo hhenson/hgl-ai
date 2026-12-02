@@ -1,0 +1,11 @@
+#!/bin/sh
+if [ -e "$HGL_TEST_FAIL_ARG" ]; then
+    want=$(cat "$HGL_TEST_FAIL_ARG")
+    for a in "$@"; do
+        if [ "$a" = "$want" ]; then
+            echo 'fatal: injected' >&2
+            exit 128
+        fi
+    done
+fi
+exec git "$@"

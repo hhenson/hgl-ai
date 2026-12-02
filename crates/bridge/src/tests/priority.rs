@@ -419,8 +419,8 @@ async fn live_control_close_bounds_delivery_processing_and_returns_held_notes() 
         sync_rx,
         stopped,
         inbox,
-        8,
-        Duration::ZERO,
+        (8, Duration::ZERO),
+        watch::channel(true).1,
     ));
     let (control, state) = watch::channel(RunState::Serving);
     let serving = bridge
@@ -488,8 +488,8 @@ async fn live_wakeup_does_not_cancel_a_fetch_holding_a_closed_note() {
         sync_rx,
         stopped,
         inbox,
-        8,
-        Duration::from_secs(30),
+        (8, Duration::from_secs(30)),
+        watch::channel(true).1,
     ));
     let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
@@ -560,8 +560,8 @@ async fn live_fetch_returns_held_delivery_when_receiver_disappears() {
         sync_rx,
         stopped,
         inbox,
-        8,
-        Duration::from_secs(30),
+        (8, Duration::from_secs(30)),
+        watch::channel(true).1,
     ));
     let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
@@ -616,8 +616,8 @@ async fn live_shutdown_waits_for_inflight_fetch_and_hands_back_its_delivery() {
         sync_rx,
         stopped,
         inbox,
-        8,
-        Duration::from_secs(30),
+        (8, Duration::from_secs(30)),
+        watch::channel(true).1,
     ));
     let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
