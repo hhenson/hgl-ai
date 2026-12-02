@@ -231,6 +231,7 @@ async fn recent_reports(
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/", get(spa))
+        .route("/status", get(spa))
         .route("/questions", get(spa))
         .route("/conversations", get(spa))
         .route("/t/{id}", get(spa))
