@@ -399,7 +399,7 @@ fn query(scans: &[Scan<'_>]) -> String {
             }
         );
     }
-    format!("query Intake({vars}) {{\n  rateLimit {{ cost remaining resetAt }}\n{fields}}}")
+    format!("query Intake({vars}) {{\n  rateLimit {{ cost remaining resetAt limit }}\n{fields}}}")
 }
 
 pub(crate) struct Reading {
@@ -423,6 +423,7 @@ pub(crate) async fn read<G: Gh>(gh: &G, s: &Settings, from: DateTime<Utc>) -> Re
         })
         .collect();
     let mut items = BTreeMap::new();
+    let mut cost = 0;
     loop {
         let q = query(&scans);
         let mut vars = vec![("owner".to_string(), s.owner.clone())];
@@ -433,9 +434,11 @@ pub(crate) async fn read<G: Gh>(gh: &G, s: &Settings, from: DateTime<Utc>) -> Re
             }
         }
         let vars: Vec<_> = vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-        let pages = exec::graphql(gh, &q, &vars, false).await?;
+        let pages = exec::graphql_pages(gh, &q, &vars, false, Some(s.hold_below)).await?;
         let data = &pages[0]["data"];
-        let rate = table::parse_rate(data)?;
+        let mut rate = table::parse_rate(data)?;
+        cost += rate.cost;
+        rate.cost = cost;
         let mut next = Vec::new();
         for (i, mut scan) in scans.into_iter().enumerate() {
             let response = |msg: String| Error::Response {
@@ -464,7 +467,7 @@ pub(crate) async fn read<G: Gh>(gh: &G, s: &Settings, from: DateTime<Utc>) -> Re
                 next.push(scan);
             }
         }
-        if next.is_empty() || rate.remaining <= s.hold_below {
+        if next.is_empty() || rate.low(s.hold_below) {
             return Ok(Reading {
                 rate,
                 items: next.is_empty().then(|| items.into_values().collect()),

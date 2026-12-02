@@ -107,7 +107,7 @@ impl<R: Runner> Coordinator<R> {
                 Ok(JudgementResult::Finished(_)) => (),
                 Ok(JudgementResult::Pending) => continue,
                 Err(RateLimited) => {
-                    hgl_ai_gh::coord::hold_shadow_on_rate_limit(gh, bus).await;
+                    hgl_ai_gh::coord::hold_shadow_on_rate_limit(gh, s, bus).await;
                     return Ok(());
                 }
             }

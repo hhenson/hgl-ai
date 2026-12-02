@@ -225,9 +225,23 @@ pub(crate) fn ready_family(body: &str) -> ReadyFamily {
 /// GraphQL's own `rateLimit` (the REST figure for GraphQL is not reliable).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RateLimit {
+    pub limit: u64,
     pub cost: u64,
     pub remaining: u64,
     pub reset_at: String,
+}
+
+impl RateLimit {
+    pub(crate) fn before_next_page(&self, floor: u64) -> Result<()> {
+        if self.low(floor) {
+            return Err(Error::GraphqlReserve(self.clone()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn low(&self, floor: u64) -> bool {
+        self.remaining <= floor.max(self.limit / 5)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -247,6 +261,9 @@ impl Table {
                 "# cost {} remaining {} resetAt {}\n",
                 r.cost, r.remaining, r.reset_at
             ));
+            if r.limit != 5000 {
+                s.push_str(&format!("# limit {}\n", r.limit));
+            }
         }
         if let Some((conflicts, checked)) = self.conflicts {
             s.push_str(&format!("# conflicts {conflicts} checked {checked}\n"));
@@ -301,10 +318,15 @@ impl Table {
                     && let (Ok(cost), Ok(remaining)) = (cost.parse(), rem.parse())
                 {
                     t.rate = Some(RateLimit {
+                        limit: 5000,
                         cost,
                         remaining,
                         reset_at: reset.to_string(),
                     });
+                }
+            } else if let Some(limit) = line.strip_prefix("# limit ") {
+                if let (Some(rate), Ok(limit)) = (t.rate.as_mut(), limit.parse()) {
+                    rate.limit = limit;
                 }
             } else if let [repo, num, head, kind, bot, unres, checks, updated] =
                 line.split('\t').collect::<Vec<_>>()[..]
@@ -371,7 +393,7 @@ pub fn batch_query(n_repos: usize) -> String {
         .map(|i| format!("  r{i}: repository(owner: $owner, name: $r{i}) {{ ...R }}\n"))
         .collect();
     format!(
-        "query($owner: String!{vars}, $endCursor: String) {{
+        "query CoordinatorScan($owner: String!{vars}, $endCursor: String) {{
   rateLimit {{ cost remaining resetAt limit }}
 {repos}}}
 fragment R on Repository {{
@@ -391,6 +413,25 @@ fragment R on Repository {{
         checkRunCount checkRunCountsByState {{ state count }}
         statusContextCount statusContextCountsByState {{ state count }}
       }} }} }} }} }}
+    }}
+  }}
+}}"
+    )
+}
+
+/// Train discovery needs only the selected repository's heads and authenticated note windows.
+pub(crate) fn train_query() -> String {
+    format!(
+        "query TrainReady($owner: String!, $r0: String!, $endCursor: String) {{
+  rateLimit {{ cost remaining resetAt limit }}
+  r0: repository(owner: $owner, name: $r0) {{
+    pullRequests(states: OPEN, first: 50, after: $endCursor, orderBy: {{field: CREATED_AT, direction: ASC}}) {{
+      pageInfo {{ hasNextPage endCursor }}
+      nodes {{
+        number isDraft headRefOid headRefName baseRefName url
+        early: comments(first: {EARLY}) {{ totalCount nodes {{ databaseId author {{ login }} body createdAt updatedAt }} }}
+        late: comments(last: {LATE}) {{ nodes {{ databaseId author {{ login }} body createdAt updatedAt }} }}
+      }}
     }}
   }}
 }}"
@@ -452,6 +493,7 @@ pub fn parse_batch(
 pub fn parse_rate(data: &Value) -> Result<RateLimit> {
     let rl = data.get("rateLimit").ok_or_else(|| resp("no rateLimit"))?;
     Ok(RateLimit {
+        limit: rl["limit"].as_u64().unwrap_or(5000),
         cost: rl.get("cost").and_then(Value::as_u64).unwrap_or(0),
         remaining: rl
             .get("remaining")
@@ -692,7 +734,7 @@ pub fn hold_after(
     current: Option<&str>,
     now: DateTime<Utc>,
 ) -> HoldChange {
-    if rate.remaining <= below && !rate.reset_at.is_empty() {
+    if rate.low(below) && !rate.reset_at.is_empty() {
         if current.map(str::trim) == Some(rate.reset_at.as_str()) {
             HoldChange::Keep
         } else {
@@ -1318,6 +1360,7 @@ mod tests {
         assert_eq!(
             rate,
             RateLimit {
+                limit: 5000,
                 cost: 13,
                 remaining: 4945,
                 reset_at: "2026-01-05T12:55:49Z".into()
@@ -1415,6 +1458,7 @@ mod tests {
         );
         assert!(!hold_active("", now));
         let low = RateLimit {
+            limit: 5000,
             cost: 13,
             remaining: 40,
             reset_at: "2026-01-05T12:55:49Z".into(),
@@ -1436,6 +1480,14 @@ mod tests {
             HoldChange::Clear
         );
         assert_eq!(hold_after(&ok, 100, None, now), HoldChange::Keep);
+        let scaled = |remaining| RateLimit {
+            limit: 12000,
+            remaining,
+            ..ok.clone()
+        };
+        assert!(scaled(2400).low(100));
+        assert!(!scaled(2401).low(100));
+        assert!(scaled(2500).low(2500));
         assert_eq!(
             hold_on_limit(Some(at("2026-01-05T12:30:00Z")), Some(&low), now),
             "2026-01-05T12:30:00Z"

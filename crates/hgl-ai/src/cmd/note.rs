@@ -8,7 +8,7 @@ use anyhow::{Context as _, bail};
 use hgl_ai_bridge::holder;
 use hgl_ai_bridge::lock::{self, FileLock};
 use hgl_ai_bus::{Bus, BusError, Delivery, Lease, MAX_NOTE_BYTES, StreamNote};
-use hgl_ai_proto::{Kind, Note, NotePriority, Seat, TaskClass, seat_lock_key};
+use hgl_ai_proto::{Kind, Note, NotePriority, Seat, TaskClass, TaskKey, seat_lock_key};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
@@ -153,6 +153,24 @@ fn stamp_ready(note: &mut Note, task_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn receipt_review_task(sender: &Seat, task_dir: &Path) -> anyhow::Result<Option<TaskKey>> {
+    let task = match hgl_ai_tree::read_task(task_dir) {
+        Err(hgl_ai_tree::TreeError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(None);
+        }
+        result => result.context("reading review task.json for receipt")?,
+    };
+    if !task.review {
+        return Ok(None);
+    }
+    if &task.seat != sender {
+        bail!("receipt sender must match the reviewer assigned to this task");
+    }
+    Ok(Some(task.task()))
+}
+
 async fn send(ctx: &Ctx, a: SendArgs) -> anyhow::Result<i32> {
     let body = match (a.body, a.body_file) {
         (Some(b), _) => b,
@@ -194,7 +212,14 @@ async fn send(ctx: &Ctx, a: SendArgs) -> anyhow::Result<i32> {
     }
     note.validate()?;
     let cfg = ctx.load_config()?;
-    hgl_ai_gh::routing::redirect(&cfg.github, &mut note)?;
+    let review_task = if note.kind == Kind::Receipt
+        && let Some(dir) = std::env::var_os("HGL_AI_TASK_DIR").filter(|dir| !dir.is_empty())
+    {
+        receipt_review_task(&note.sender, Path::new(&dir))?
+    } else {
+        None
+    };
+    hgl_ai_gh::routing::redirect(&cfg.github, &mut note, review_task.as_ref())?;
     if note.priority == NotePriority::High && note.sender == note.recipient {
         bail!("high priority cannot be sent to yourself");
     }
