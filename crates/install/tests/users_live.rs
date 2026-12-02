@@ -579,6 +579,20 @@ async fn a_periodic_report_is_found_after_10001_landing_reports() {
             .await
             .is_err()
     );
+    // r6: a stored top-level array (`["landed"]`) is no report either: a failed read, not
+    // the absence that would authorize a post.
+    let third = hgl_ai_proto::utc_stamp(start + chrono::Duration::hours(9));
+    admin
+        .publish(subject.clone(), br#"["landed"]"#.to_vec().into())
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    assert!(
+        hgl_ai_owner::periodic_status(&bus, start, &third)
+            .await
+            .is_err()
+    );
 }
 
 fn seat(s: &str) -> Seat {

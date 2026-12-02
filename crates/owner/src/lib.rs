@@ -252,6 +252,11 @@ fn periodic_match(payload: &[u8], interval: &str) -> Option<bool> {
     struct Body {
         body: String,
     }
+    // An object only: serde would also read a sequence (`["…"]`) positionally as `Body`.
+    let v: serde_json::Value = serde_json::from_slice(payload).ok()?;
+    if !v.is_object() {
+        return None;
+    }
     let b: Body = serde_json::from_slice(payload).ok()?;
     Some(hgl_ai_proto::runbook::is_periodic_for(&b.body, interval))
 }
@@ -311,6 +316,11 @@ mod periodic_tests {
         let rev = format!(r###"{{"body":"## Landed","body":"Periodic status for {I}"}}"###);
         assert_eq!(periodic_match(rev.as_bytes(), I), None);
         assert_eq!(periodic_match(br#"{"body":7}"#, I), None);
+        // r6: a top-level array was read positionally as a body; only an object is a report.
+        assert_eq!(periodic_match(br#"["landed"]"#, I), None);
+        let heading_array = format!(r#"["Periodic status for {I}"]"#);
+        assert_eq!(periodic_match(heading_array.as_bytes(), I), None);
+        assert_eq!(periodic_match(br#""landed""#, I), None);
         assert!(periodic_result(None, Some(5), I).is_err());
         // A readable match is found, and only a fully read window is an absence.
         let good = report(&heading, serde_json::Value::Null);
