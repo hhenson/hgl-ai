@@ -293,8 +293,9 @@ pub async fn sync<G: Gh>(
 /// wrapper's `main` pins `repo` at the record's merge or a descendant), then retired when
 /// the stored record says it may go. A record marked before a crash is retired (r5's
 /// finding 4 on #257). Nothing is done (no lock taken) when none owes them. Only a valid
-/// Merged record of the controller's with every step done, whose merge `landed.log` does
-/// not contradict, is marked or retired (rows 16 to 18; r5's finding 3).
+/// Merged record with every step done, whose merge `landed.log` does not contradict, is
+/// marked or retired (rows 16 to 18; r5's finding 3). Any lander's record may be: a train
+/// landing is the coordinator's, and it owes the same pins (hgl-ai#715).
 pub(crate) async fn discharge<G: Gh>(
     gh: &G,
     s: &Settings,
@@ -373,11 +374,11 @@ pub(crate) async fn discharge<G: Gh>(
     r
 }
 
-/// A record [`discharge`] may mark or retire: a valid Merged record (row 17), the
-/// controller's (row 16: `gh pins sync` and `gh land` are its commands), owing the pins, every
-/// other step done.
+/// A record [`discharge`] may mark or retire: a valid Merged record (row 17), any lander's
+/// (a train landing records the coordinator's and owes the same pins; hgl-ai#715), owing
+/// the pins, every other step done.
 fn dischargeable(p: &Progress) -> bool {
-    p.pins && p.by == Lander::Controller && crate::intent::finished_but_pins(p)
+    p.pins && crate::intent::finished_but_pins(p)
 }
 
 /// Whether the wrapper's `main` pins `repo` at `merge` or a descendant: every pin whose

@@ -809,8 +809,9 @@ locks and pins. `gh land --no-pins` and `gh merge-if-clean` on a pin source
 keep the record and report "pins owed", which is not a failure. `gh pins sync`, once the pins are
 current or landed, takes each such repository's lock in turn (each once), marks `PINS` on
 the evidence and retires the record; `gh land` does the same through it. It marks or
-retires only the controller's valid Merged records with every step done whose merge
-`landed.log` does not contradict; one marked before a crash is retired. The evidence is
+retires only a valid Merged record with every step done whose merge `landed.log` does not
+contradict, whatever its lander (a train landing records the coordinator's); one marked
+before a crash is retired. The evidence is
 read at one commit of the wrapper's `main`, and every commit must be a full id. A failure
 stops the sync at once. The pin branch moves only by fast-forward; one that does not is
 refused, not overwritten. A retry reuses the branch only if its tip has the exact `main` commit
