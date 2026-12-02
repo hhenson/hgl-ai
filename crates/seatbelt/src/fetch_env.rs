@@ -153,6 +153,11 @@ pub fn is_rustup_proxy(cargo: &Path, rustup: &Path) -> bool {
     }
 }
 
+/// The `rustup` on `path` that `cargo` is the proxy of, if `cargo` is a rustup proxy.
+pub fn rustup_proxy(cargo: &Path, path: &OsStr) -> Option<PathBuf> {
+    find_on_path(path, "rustup").filter(|r| is_rustup_proxy(cargo, r))
+}
+
 /// The device and inode of what `path` runs: links resolved, then a wrapper script's
 /// one `exec` target followed, four levels at most.
 fn executable_identity(path: &Path) -> Option<(u64, u64)> {
@@ -254,7 +259,7 @@ pub fn resolve_rust(
     neutral: &Path,
     limit: Duration,
 ) -> Result<Rust, ResolveError> {
-    let Some(rustup) = find_on_path(path, "rustup").filter(|r| is_rustup_proxy(cargo, r)) else {
+    let Some(rustup) = rustup_proxy(cargo, path) else {
         return Ok(Rust {
             rustup_home,
             toolchain: None,
