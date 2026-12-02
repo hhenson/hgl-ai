@@ -1,8 +1,10 @@
 import { lazy, Suspense, useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { getSession, SessionExpired } from "./api";
+import { Decisions } from "./Decisions";
 import { Conversations, Questions, Status, ThreadPage } from "./OwnerPages";
 import { Overview } from "./Overview";
+import { Runbook } from "./Runbook";
 import { OwnerDrafts } from "./OwnerDrafts";
 import { OwnerTimeZone } from "./OwnerTime";
 import { Link, usePage } from "./navigation";
@@ -50,6 +52,12 @@ export function App({ store }: { store: Store }) {
         break;
       case "/conversations":
         content = <Conversations search={search} csrf={signedIn.csrf} />;
+        break;
+      case "/decisions":
+        content = <Decisions search={search} session={signedIn} />;
+        break;
+      case "/runbook":
+        content = <Runbook />;
         break;
       default:
         content = path.startsWith("/t/")
