@@ -76,9 +76,11 @@ findings, and a `done` note.
   The gate checks configured labels and open questions in `HGL_THREADS` under the landing lock.
   The owner bar applies to the specification and Core. The standard library uses
   the independent review receipt.
-  On hgl-ai a clean reviewer receipt carries through merges of `main` with no
-  conflict outside documentation files once the checks pass at the new head
-  (ROLE-10, ROLE-11). A conflict resolved outside `docs/**` and `*.md` gets a
+  On hgl-ai a clean reviewer receipt carries through merges of `main` that change no
+  file the pull request changed and have no conflict outside documentation files once
+  the checks pass at the new head
+  (ROLE-10, ROLE-11). A conflict resolved outside `docs/**` and `*.md`, or main's change
+  to a file the pull request changed, gets a
   review of the resolution if a clean receipt covers the work before the merge.
   Otherwise the whole change needs review.
   On hgl-ai approved pull requests land as a train (HPH 2026-11-29). The first one is
