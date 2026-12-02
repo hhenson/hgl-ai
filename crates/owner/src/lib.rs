@@ -17,7 +17,8 @@ use hgl_ai_bus::{Bus, BusError, MAX_NOTE_BYTES, StreamMsg};
 use hgl_ai_proto::{STREAM_OWNER, Seat, utc_now_stamp};
 
 pub use event::{
-    Ask, Body, EVENT_VERSION, Effects, Event, Origin, Refused, ReviewCheckpoint, Status, fold,
+    Ask, Body, DiskAlert, EVENT_VERSION, Effects, Event, Origin, Refused, ReviewCheckpoint, Status,
+    disk_alert, fold,
 };
 pub use model::{
     Answer, Choice, Message, Priority, QOption, Thread, ThreadKind, ThreadState, check_id, new_id,

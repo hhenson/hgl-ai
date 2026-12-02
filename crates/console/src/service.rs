@@ -19,6 +19,11 @@ const RESTORE_WAIT: Duration = Duration::from_secs(10);
 pub const FOLD_RETRY: Duration = Duration::from_secs(2);
 /// Between attempts to reach the hub.
 const RECONNECT: Duration = Duration::from_secs(10);
+/// The first wait before reading `disk.notices` again; it doubles up to the max.
+const DISK_RESTORE_MIN: Duration = Duration::from_secs(2);
+const DISK_RESTORE_MAX: Duration = Duration::from_secs(60);
+/// After this many consecutive read failures, alert that disk restoration is stuck.
+const DISK_RESTORE_ALERT: u32 = 3;
 /// `p2` questions are batched into one notification this often (OWN-9).
 pub const P2_BATCH: Duration = Duration::from_secs(3600);
 /// How long TLS material is kept before it is read again (renewed certificates).
@@ -61,6 +66,148 @@ pub fn on_new_question(app: &App, t: &Thread) -> Option<Notification> {
             None
         }
         _ => None,
+    }
+}
+
+/// What to tell the owner about a status report: the coordinator's `low` and `critical`
+/// disk reports (hgl-ai#538) go to the notification channels (`#hgl-alerts`) at once.
+pub fn on_status(app: &App, payload: &[u8]) -> Option<Notification> {
+    let level = owner::disk_alert(payload)?;
+    let s: owner::Status = serde_json::from_slice(payload).ok()?;
+    if s.sender.as_str() != app.cfg.github.coord_seat {
+        return None;
+    }
+    let priority = match level {
+        owner::DiskAlert::Critical => NPriority::Urgent,
+        owner::DiskAlert::Low => NPriority::High,
+        owner::DiskAlert::Clear => return None,
+    };
+    // The title stops at the first sentence: bounded, one line.
+    let first = s.body.split(". ").next().unwrap_or_default();
+    let title: String = first
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect();
+    Some(Notification {
+        title,
+        priority,
+        link: format!("{}/", app.auth.origin()),
+    })
+}
+
+/// Notify the owner of a status report that calls for it ([`on_status`]), rule 12 of
+/// PROTO-26: the report is recorded as handled and unsent with `put` (the hub's
+/// `HGL_CONSOLE`), awaited, before the attempt, and the caller acknowledges the status only
+/// once this returns `Ok`; a failed write is the caller's to retry (the status is handed
+/// back). A redelivered status is not sent again; one no channel took is kept for
+/// [`disk_retry`].
+pub async fn tell_status<S: DiskStore>(
+    app: &App,
+    seq: u64,
+    payload: &[u8],
+    store: &S,
+) -> Result<(), String> {
+    let Some(n) = on_status(app, payload) else {
+        return Ok(());
+    };
+    // One writer of the record at a time (PC-11): snapshot, write and memory together.
+    let write = app.disk_write.lock().await;
+    let next = {
+        let d = app.disk.lock().expect("disk");
+        if seq <= d.through {
+            return Ok(());
+        }
+        let mut next = d.clone();
+        next.through = seq;
+        next.unsent.push((
+            seq,
+            n.title.clone(),
+            matches!(n.priority, NPriority::Urgent),
+        ));
+        next
+    };
+    store.put(&next).await?;
+    *app.disk.lock().expect("disk") = next;
+    drop(write);
+    send_disk(app, seq, n, store).await;
+    Ok(())
+}
+
+/// Send the disk notification of status `seq` if it is still unsent and no other attempt
+/// holds it (one sender per sequence, rule 12); taken, it leaves the unsent list, written
+/// with `put` under the record's write lock.
+async fn send_disk<S: DiskStore>(app: &App, seq: u64, n: Notification, store: &S) -> bool {
+    {
+        // Claimed only while still unsent: a notice another attempt delivered since a
+        // retry listed it is not sent again.
+        let mut sending = app.disk_sending.lock().expect("sending");
+        let unsent = app
+            .disk
+            .lock()
+            .expect("disk")
+            .unsent
+            .iter()
+            .any(|(s, _, _)| *s == seq);
+        if !unsent || !sending.insert(seq) {
+            return false;
+        }
+    }
+    let sent = notify(app, n).await;
+    if sent {
+        let _write = app.disk_write.lock().await;
+        let left = {
+            let mut d = app.disk.lock().expect("disk");
+            d.unsent.retain(|(s, _, _)| *s != seq);
+            d.clone()
+        };
+        // Kept unsent on the hub if this write fails: a restart may send it once more.
+        if let Err(e) = store.put(&left).await {
+            tracing::warn!("recording a delivered disk notification: {e}");
+        }
+    }
+    app.disk_sending.lock().expect("sending").remove(&seq);
+    sent
+}
+
+/// Send the kept disk notifications again; returns how many are still undelivered.
+pub async fn disk_retry<S: DiskStore>(app: &App, store: &S) -> usize {
+    let kept = app.disk.lock().expect("disk").unsent.clone();
+    for (seq, title, urgent) in kept {
+        let n = Notification {
+            title,
+            priority: if urgent {
+                NPriority::Urgent
+            } else {
+                NPriority::High
+            },
+            link: format!("{}/", app.auth.origin()),
+        };
+        send_disk(app, seq, n, store).await;
+    }
+    app.disk.lock().expect("disk").unsent.len()
+}
+
+/// Where the disk notifications are kept (rule 12): the hub's `HGL_CONSOLE`, awaited.
+pub trait DiskStore: Sync {
+    fn get(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Option<crate::DiskNotices>, String>> + Send;
+    fn put(
+        &self,
+        d: &crate::DiskNotices,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send;
+}
+
+impl DiskStore for Bus {
+    async fn get(&self) -> Result<Option<crate::DiskNotices>, String> {
+        self.console_get(DISK_KEY).await.map_err(|e| e.to_string())
+    }
+
+    async fn put(&self, d: &crate::DiskNotices) -> Result<(), String> {
+        self.console_put(DISK_KEY, d)
+            .await
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -151,11 +298,13 @@ async fn p1_loop(app: Arc<App>, bus: Arc<Bus>) {
     let mut wait = P1_RETRY_MIN;
     loop {
         tokio::time::sleep(wait).await;
-        if app.unsent_p1.lock().expect("unsent").is_empty() {
+        if app.unsent_p1.lock().expect("unsent").is_empty()
+            && app.disk.lock().expect("disk").unsent.is_empty()
+        {
             wait = P1_RETRY_MIN;
             continue;
         }
-        let left = p1_retry(&app, Some(&bus)).await;
+        let left = p1_retry(&app, Some(&bus)).await + disk_retry(&app, bus.as_ref()).await;
         wait = p1_backoff(wait, left);
     }
 }
@@ -251,7 +400,22 @@ pub async fn fold_batch(
                 }
                 m.ack().await?;
             }
-            Ok(Applied::Status) => m.ack().await?,
+            Ok(Applied::Status) => {
+                // Its notification state on the hub before the ack (rule 12): a write that
+                // fails hands the status back, and nothing after it folds until it goes.
+                if let Err(e) = tell_status(app, m.seq, &m.payload, bus).await {
+                    tracing::warn!(
+                        seq = m.seq,
+                        "recording a disk notification failed, retrying: {e}"
+                    );
+                    m.nak(FOLD_RETRY).await?;
+                    for rest in &msgs[i + 1..] {
+                        rest.nak(Duration::ZERO).await?;
+                    }
+                    return Ok(i);
+                }
+                m.ack().await?;
+            }
             Ok(Applied::Skipped(why)) => {
                 tracing::warn!(seq = m.seq, subject = %m.subject, "not folded: {why}");
                 m.ack().await?;
@@ -354,6 +518,8 @@ fn status_channel(app: &App) -> Option<(&str, &str)> {
 const P2_KEY: &str = "p2.pending";
 /// The key of the undelivered `p1` notifications in `HGL_CONSOLE`.
 const P1_KEY: &str = "p1.unsent";
+/// The key of the disk notifications handled and undelivered in `HGL_CONSOLE`.
+const DISK_KEY: &str = "disk.notices";
 
 // One write per key at a time; newer snapshots supersede failed writes. Independent
 // keys can progress while another key is being retried.
@@ -432,6 +598,65 @@ fn persist_key(p: &crate::auth::Persist) -> &str {
         Persist::Put(k, _) | Persist::Del(k) => k,
         Persist::P2(_) => P2_KEY,
         Persist::P1(_) => P1_KEY,
+    }
+}
+
+/// Restore `disk.notices` before the owner feed starts. A missing record is a successful
+/// empty restore; a failed read is retried so a new status cannot hide a kept notice.
+async fn restore_disk<S: DiskStore>(app: &App, store: &S) {
+    restore_disk_with(app, store, |n| notify(app, n)).await;
+}
+
+async fn restore_disk_with<S, F, Fut>(app: &App, store: &S, send_alert: F)
+where
+    S: DiskStore,
+    F: Fn(Notification) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let mut wait = DISK_RESTORE_MIN;
+    let mut failures = 0;
+    let mut alert_sent = false;
+    loop {
+        match store.get().await {
+            Ok(v) => {
+                if let Some(v) = v {
+                    let mut d = app.disk.lock().expect("disk");
+                    d.through = d.through.max(v.through);
+                    for x in v.unsent {
+                        if !d.unsent.contains(&x) {
+                            d.unsent.push(x);
+                        }
+                    }
+                }
+                if failures > 0 {
+                    tracing::info!(failures, "disk notifications restored after retrying");
+                }
+                return;
+            }
+            Err(e) => {
+                failures += 1;
+                tracing::warn!(
+                    failures,
+                    "reading the disk notifications failed: {e}; retrying in {wait:?}"
+                );
+                if failures >= DISK_RESTORE_ALERT && !alert_sent {
+                    if failures == DISK_RESTORE_ALERT {
+                        tracing::error!("disk notification restoration is still failing");
+                    }
+                    alert_sent = send_alert(Notification {
+                        title: format!(
+                            "Console disk restoration failed {failures} reads; \
+                                 new disk statuses are held while retrying"
+                        ),
+                        priority: NPriority::Urgent,
+                        link: format!("{}/", app.auth.origin()),
+                    })
+                    .await;
+                }
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(DISK_RESTORE_MAX);
+            }
+        }
     }
 }
 
@@ -523,7 +748,12 @@ pub async fn start_background(app: Arc<App>) {
     if !app.restored.swap(true, std::sync::atomic::Ordering::SeqCst) {
         restore(&app, &bus).await;
     }
-    tokio::spawn(fold_loop(app.clone(), bus.clone()));
+    let fold_app = app.clone();
+    let fold_bus = bus.clone();
+    tokio::spawn(async move {
+        restore_disk(&fold_app, fold_bus.as_ref()).await;
+        fold_loop(fold_app, fold_bus).await;
+    });
     tokio::spawn(tick_loop(app.clone(), bus.clone()));
     tokio::spawn(batch_loop(app.clone(), bus.clone()));
     tokio::spawn(p1_loop(app, bus));
@@ -550,8 +780,8 @@ pub async fn run(cfg: hgl_ai_config::Config) -> Result<(), Error> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let app = Arc::new(App::new(cfg)?);
     let addr = app.console.listen_addr().map_err(Error::Config)?;
-    // Sign-ins kept on the hub come back before the first request, when the hub answers
-    // soon; else the background takes them back once it does.
+    // Take back sign-ins before the first request when the hub answers soon. Disk notices
+    // stay out of this startup path: their retry gates only the background owner feed.
     if let Ok(Ok(b)) = tokio::time::timeout(RESTORE_WAIT, Bus::connect(&app.cfg)).await {
         let b = Arc::new(b);
         app.set_hub(b.clone());
@@ -1242,6 +1472,306 @@ pub(crate) mod tests {
         on_new_question(&up, &q("q-00000003", Priority::P2));
         assert!(p2_round(&up, None).await);
         assert!(p2_batch(&up).is_none());
+    }
+
+    #[test]
+    fn disk_reports_from_the_coordinator_notify() {
+        let d = tempfile::tempdir().unwrap();
+        let a = app(d.path());
+        let coord = Seat::new(a.cfg.github.coord_seat.clone()).unwrap();
+        let report = |sender: &Seat, level: &str, body: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "v": 1, "sender": sender, "at": "20261130T120000Z", "body": body,
+                "disk_alert": level,
+            }))
+            .unwrap()
+        };
+        let n = on_status(
+            &a,
+            &report(&coord, "critical", "Disk critical on hub: 150 GB free under work_root, below min_free_gb 200; more. Largest trees: x."),
+        )
+        .unwrap();
+        assert_eq!(
+            n.title,
+            "Disk critical on hub: 150 GB free under work_root, below min_free_gb 200; more"
+        );
+        assert!(matches!(n.priority, NPriority::Urgent));
+        assert_eq!(n.link, "https://console.example.com/");
+        let n = on_status(&a, &report(&coord, "low", "Disk low\u{1b} on hub")).unwrap();
+        assert!(matches!(n.priority, NPriority::High));
+        assert!(!n.title.contains('\u{1b}'));
+        assert!(on_status(&a, &report(&coord, "clear", "Disk clear on hub")).is_none());
+        // Only the coordinator's reports, and only marked ones.
+        assert!(on_status(&a, &report(&a.controller, "critical", "Disk critical")).is_none());
+        let plain = serde_json::to_vec(&serde_json::json!({
+            "v": 1, "sender": coord, "at": "20261130T120000Z", "body": "Disk critical",
+        }))
+        .unwrap();
+        assert!(on_status(&a, &plain).is_none());
+    }
+
+    /// The hub's `HGL_CONSOLE` for the disk notifications: the last value written, and
+    /// injected read and write failures.
+    #[derive(Default)]
+    struct MemStore {
+        last: std::sync::Mutex<Option<crate::DiskNotices>>,
+        down: std::sync::atomic::AtomicBool,
+        reads: std::sync::atomic::AtomicUsize,
+        read_failures: std::sync::atomic::AtomicUsize,
+    }
+
+    impl DiskStore for MemStore {
+        async fn get(&self) -> Result<Option<crate::DiskNotices>, String> {
+            let read = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if read < self.read_failures.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("hub read failed".into());
+            }
+            Ok(self.last.lock().unwrap().clone())
+        }
+
+        async fn put(&self, d: &crate::DiskNotices) -> Result<(), String> {
+            if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("hub write failed".into());
+            }
+            *self.last.lock().unwrap() = Some(d.clone());
+            Ok(())
+        }
+    }
+
+    fn channel_down_app(d: &std::path::Path) -> App {
+        let mut cfg = hgl_ai_config::Config::new("hub");
+        cfg.paths.data_dir = d.display().to_string();
+        cfg.console = Some(hgl_ai_config::Console {
+            url: "https://console.example.com".into(),
+            notify: vec![hgl_ai_config::Notify::Ntfy {
+                url: "http://127.0.0.1:1/nobody".into(),
+                token_file: None,
+            }],
+            ..hgl_ai_config::Console::default()
+        });
+        App::new(cfg).unwrap()
+    }
+
+    fn disk_report(app: &App, level: &str) -> Vec<u8> {
+        let coord = Seat::new(app.cfg.github.coord_seat.clone()).unwrap();
+        serde_json::to_vec(&serde_json::json!({
+            "v": 1, "sender": coord, "at": "20261130T120000Z",
+            "body": "Disk critical on hub: 150 GB free. More.", "disk_alert": level,
+        }))
+        .unwrap()
+    }
+
+    /// Rule 12: a disk notification no channel took is kept on the hub before the status
+    /// is acknowledged, and retried; a redelivered status is not handled twice.
+    #[tokio::test]
+    async fn disk_notifications_are_kept_until_delivered_and_sent_once() {
+        let d = tempfile::tempdir().unwrap();
+        let down = channel_down_app(d.path());
+        let store = MemStore::default();
+        let report = disk_report(&down, "critical");
+        tell_status(&down, 7, &report, &store).await.unwrap();
+        let kept = store.last.lock().unwrap().clone().unwrap();
+        assert_eq!(kept.through, 7);
+        assert_eq!(
+            kept.unsent,
+            [(7, "Disk critical on hub: 150 GB free".to_string(), true)]
+        );
+        assert_eq!(*down.disk.lock().unwrap(), kept);
+        // Redelivered: handled already, not tried or kept again.
+        tell_status(&down, 7, &report, &store).await.unwrap();
+        assert_eq!(*down.disk.lock().unwrap(), kept);
+        assert_eq!(disk_retry(&down, &store).await, 1, "still down");
+        // A channel takes it (the test app has none, which takes everything).
+        let up = app(d.path());
+        *up.disk.lock().unwrap() = kept;
+        assert_eq!(disk_retry(&up, &store).await, 0);
+        assert!(
+            store
+                .last
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .unsent
+                .is_empty()
+        );
+        tell_status(&up, 8, &report, &store).await.unwrap();
+        let after = up.disk.lock().unwrap().clone();
+        assert_eq!((after.through, after.unsent.len()), (8, 0));
+    }
+
+    /// Review 6123144403 (rule 12): the hub write failing, the status is not handled: the
+    /// caller hands it back, and its redelivery is handled then.
+    #[tokio::test]
+    async fn a_failed_hub_write_leaves_the_status_unhandled() {
+        let d = tempfile::tempdir().unwrap();
+        let a = channel_down_app(d.path());
+        let store = MemStore::default();
+        store.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let report = disk_report(&a, "low");
+        assert!(tell_status(&a, 9, &report, &store).await.is_err());
+        assert_eq!(*a.disk.lock().unwrap(), crate::DiskNotices::default());
+        // The redelivery, the hub back.
+        store.down.store(false, std::sync::atomic::Ordering::SeqCst);
+        tell_status(&a, 9, &report, &store).await.unwrap();
+        assert_eq!(a.disk.lock().unwrap().through, 9);
+        assert_eq!(store.last.lock().unwrap().as_ref().unwrap().unsent.len(), 1);
+    }
+
+    /// hgl-ai#586: a transient read failure does not complete restoration with an empty
+    /// queue. Retries use paused time, then a new status advances the restored record.
+    #[tokio::test(start_paused = true)]
+    async fn disk_restoration_retries_injected_read_failures() {
+        let d = tempfile::tempdir().unwrap();
+        let up = app(d.path());
+        let store = MemStore::default();
+        let kept = crate::DiskNotices {
+            through: 7,
+            unsent: vec![(7, "Disk low on hub".into(), false)],
+        };
+        *store.last.lock().unwrap() = Some(kept.clone());
+        store
+            .read_failures
+            .store(3, std::sync::atomic::Ordering::SeqCst);
+
+        restore_disk(&up, &store).await;
+
+        assert_eq!(store.reads.load(std::sync::atomic::Ordering::SeqCst), 4);
+        assert_eq!(*up.disk.lock().unwrap(), kept);
+        tell_status(&up, 8, &disk_report(&up, "critical"), &store)
+            .await
+            .unwrap();
+        let after = up.disk.lock().unwrap().clone();
+        assert_eq!(after.through, 8);
+        assert_eq!(after.unsent, kept.unsent);
+        assert_eq!(disk_retry(&up, &store).await, 0);
+    }
+
+    /// A refused restoration alert stays pending while the read outage lasts, then stops
+    /// after the first delivery instead of being repeated on every read failure. Delivery
+    /// is injected so the paused clock never races a real HTTP server.
+    #[tokio::test(start_paused = true)]
+    async fn disk_restoration_alert_retries_until_delivered_once() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let a = app(dir.path());
+        let store = MemStore::default();
+        store.read_failures.store(5, Ordering::SeqCst);
+        let alerts: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let sent = alerts.clone();
+
+        restore_disk_with(&a, &store, move |n| {
+            let sent = sent.clone();
+            async move {
+                let mut sent = sent.lock().unwrap();
+                sent.push(n.title);
+                sent.len() > 1
+            }
+        })
+        .await;
+
+        assert_eq!(store.reads.load(Ordering::SeqCst), 6);
+        let alerts = alerts.lock().unwrap();
+        assert_eq!(alerts.len(), 2, "refused, then one delivery");
+        assert!(alerts[0].contains("failed 3 reads"));
+        assert!(alerts[1].contains("failed 4 reads"));
+    }
+
+    /// Review 6123144403 (rule 12): while one attempt holds a sequence, the retry leaves it
+    /// alone: one request per status at a time.
+    #[tokio::test]
+    async fn one_sender_holds_each_status() {
+        let d = tempfile::tempdir().unwrap();
+        let up = app(d.path());
+        let store = MemStore::default();
+        *up.disk.lock().unwrap() = crate::DiskNotices {
+            through: 5,
+            unsent: vec![(5, "Disk low on hub".into(), false)],
+        };
+        // The first attempt is still in its request.
+        up.disk_sending.lock().unwrap().insert(5);
+        assert_eq!(disk_retry(&up, &store).await, 1, "not sent a second time");
+        assert!(store.last.lock().unwrap().is_none());
+        up.disk_sending.lock().unwrap().remove(&5);
+        assert_eq!(disk_retry(&up, &store).await, 0);
+    }
+
+    /// Review 6123558518 (P2): a notice another attempt delivered after a retry listed it is
+    /// not sent again: the claim needs it still unsent.
+    #[tokio::test]
+    async fn a_delivered_notice_is_not_claimed_again() {
+        let d = tempfile::tempdir().unwrap();
+        let up = app(d.path());
+        let store = MemStore::default();
+        *up.disk.lock().unwrap() = crate::DiskNotices {
+            through: 6,
+            unsent: vec![],
+        };
+        let n = Notification {
+            title: "Disk low on hub".into(),
+            priority: NPriority::High,
+            link: String::new(),
+        };
+        assert!(!send_disk(&up, 6, n, &store).await);
+        assert!(store.last.lock().unwrap().is_none(), "nothing written");
+    }
+
+    /// A store whose first write waits until released: the write of a retry held while a
+    /// new status is handled.
+    #[derive(Default)]
+    struct GateStore {
+        last: std::sync::Mutex<Option<crate::DiskNotices>>,
+        hold: std::sync::atomic::AtomicBool,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl DiskStore for GateStore {
+        async fn get(&self) -> Result<Option<crate::DiskNotices>, String> {
+            Ok(self.last.lock().unwrap().clone())
+        }
+
+        async fn put(&self, d: &crate::DiskNotices) -> Result<(), String> {
+            if self.hold.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            *self.last.lock().unwrap() = Some(d.clone());
+            Ok(())
+        }
+    }
+
+    /// Review 6123558518 (P1, PC-11): a retry's write of its delivered notice, held while a
+    /// new status is recorded, must not land over that status: one writer of the record at
+    /// a time, so the hub ends with the new status handled.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_write_never_overwrites_a_newer_status() {
+        let d = tempfile::tempdir().unwrap();
+        let up = app(d.path());
+        let store = GateStore::default();
+        *up.disk.lock().unwrap() = crate::DiskNotices {
+            through: 7,
+            unsent: vec![(7, "Disk low on hub".into(), false)],
+        };
+        store.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+        let report = disk_report(&up, "critical");
+        let retry = disk_retry(&up, &store);
+        let status = async {
+            store.entered.notified().await;
+            // The new status, handled while the retry's write is held, then the release.
+            let told = tell_status(&up, 8, &report, &store);
+            let release = async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                store.release.notify_one();
+            };
+            let (told, ()) = tokio::join!(told, release);
+            told.unwrap();
+        };
+        tokio::join!(retry, status);
+        let last = store.last.lock().unwrap().clone().unwrap();
+        assert_eq!(last.through, 8, "{last:?}");
+        assert!(last.unsent.is_empty(), "both delivered: {last:?}");
+        assert_eq!(*up.disk.lock().unwrap(), last);
     }
 
     #[test]

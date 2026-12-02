@@ -159,6 +159,7 @@ async fn usage_history_never_repeats_an_observation(layout: Layout) {
     js.update_stream(&cfg).await.unwrap();
     let rec = usage("host-1", "20261127T100000Z");
     let refusal = QuotaRefusal {
+        profile: None,
         runtime: rec.runtime,
         account: rec.account.clone(),
         host: "host-1".into(),

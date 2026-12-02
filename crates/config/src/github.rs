@@ -117,6 +117,15 @@ pub struct RepoGate {
     /// from a model family other than the author's (docs/roles.md ROLE-11). Default `true`.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub review_receipt: bool,
+    /// Require architect sign-off and no open owner question. Defaults to `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_bar: bool,
+    /// Labels that mark an open owner question for this repository.
+    #[serde(
+        default = "default_owner_question_labels",
+        skip_serializing_if = "is_default_owner_question_labels"
+    )]
+    pub owner_question_labels: Vec<String>,
     /// Path prefixes added to `github.global_paths` for this repository.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub global_paths: Vec<String>,
@@ -155,8 +164,7 @@ pub struct RepoGate {
     pub relax_optional: Vec<String>,
     /// The coordinator lands this repository's pull requests itself once every gate passes,
     /// in Ready order (docs/work.md WORK-6). Default `false`: the controller lands them.
-    /// Refused for every specification repository: [`OWNER_MERGED`] and
-    /// `github.spec_repos` ([`owner_merged`]).
+    /// Repositories in `github.spec_repos` require `owner_bar = true` to opt in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub coordinator_lands: bool,
     /// Labels that prevent the coordinator from landing a pull request.
@@ -166,23 +174,9 @@ pub struct RepoGate {
     )]
     pub auto_land_block_labels: Vec<String>,
     /// Enable the landing train for this repository; the coordinator integration is separate.
+    /// Repositories in `github.spec_repos` require `owner_bar = true` to opt in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub train: bool,
-}
-
-/// The built-in specification repositories, whose pull requests the owner merges:
-/// `coordinator_lands` is refused for them, and for every one in `github.spec_repos`,
-/// whatever the configuration says. Compared case-insensitively ([`owner_merged`]).
-pub const OWNER_MERGED: &[&str] = &["hgl_spec", "hgl_core"];
-
-/// Whether the owner merges `repo`: a specification repository, built in ([`OWNER_MERGED`])
-/// or listed in `spec_repos` (`github.spec_repos`), in any letter case.
-pub fn owner_merged(repo: &str, spec_repos: &[String]) -> bool {
-    OWNER_MERGED
-        .iter()
-        .copied()
-        .chain(spec_repos.iter().map(String::as_str))
-        .any(|r| r.eq_ignore_ascii_case(repo))
 }
 
 fn yes() -> bool {
@@ -191,6 +185,14 @@ fn yes() -> bool {
 
 fn is_yes(v: &bool) -> bool {
     *v
+}
+
+fn default_owner_question_labels() -> Vec<String> {
+    vec!["needs-owner".into()]
+}
+
+fn is_default_owner_question_labels(labels: &[String]) -> bool {
+    labels == ["needs-owner"]
 }
 
 fn default_auto_land_block_labels() -> Vec<String> {
@@ -207,6 +209,8 @@ impl Default for RepoGate {
     fn default() -> Self {
         RepoGate {
             review_receipt: true,
+            owner_bar: false,
+            owner_question_labels: default_owner_question_labels(),
             global_paths: Vec::new(),
             tier3_paths: None,
             tier3_new_exceptions: Vec::new(),
@@ -444,6 +448,12 @@ fn default_gates() -> BTreeMap<String, RepoGate> {
             "hgl-project".to_string(),
             checks(&["docs/readthedocs.org:hgl-project"]),
         ),
+        ("hgl_spec".to_string(), RepoGate::default()),
+        ("hgl_core".to_string(), RepoGate::default()),
+        ("hgl_std".to_string(), RepoGate::default()),
+        // Judge the hosted runs on the head while hgraph's builders are being provisioned.
+        ("hgraph".to_string(), RepoGate::default()),
+        ("hgl-runtime".to_string(), RepoGate::default()),
         ("homebrew-hgraph".to_string(), checks(&["linux-formula"])),
     ])
 }
@@ -468,25 +478,20 @@ fn default_pins() -> Vec<Pin> {
     ]
 }
 
-/// Refuse train and coordinator landing for repositories the owner merges.
+/// Require the owner bar before enabling coordinator or train landing for a spec repo.
 pub fn validate_gates(
     gates: &BTreeMap<String, RepoGate>,
     spec_repos: &[String],
 ) -> Result<(), String> {
-    if let Some((repo, _)) = gates
-        .iter()
-        .find(|(r, g)| g.train && owner_merged(r, spec_repos))
-    {
-        return Err(format!(
-            "github.gate.{repo}: train is refused for owner-merged or spec repository {repo}"
-        ));
-    }
-    match gates
-        .iter()
-        .find(|(r, g)| g.coordinator_lands && owner_merged(r, spec_repos))
-    {
-        Some((r, _)) => Err(format!(
-            "github.gate.{r}: coordinator_lands is refused; the owner merges {r}"
+    match gates.iter().find(|(repo, gate)| {
+        (gate.coordinator_lands || gate.train)
+            && !gate.owner_bar
+            && spec_repos
+                .iter()
+                .any(|spec| spec.eq_ignore_ascii_case(repo))
+    }) {
+        Some((repo, _)) => Err(format!(
+            "github.gate.{repo}: coordinator_lands and train require owner_bar = true for specification repositories"
         )),
         None => Ok(()),
     }
@@ -579,7 +584,13 @@ tier3 = []"#,
         assert!(all["hgl-ai"].train);
         assert_eq!(of("hgl-project"), ["docs/readthedocs.org:hgl-project"]);
         assert_eq!(of("homebrew-hgraph"), ["linux-formula"]);
-        assert!(of("hgl_spec").is_empty() && of("hgl_core").is_empty());
+        for repo in ["hgl_spec", "hgl_core", "hgl_std", "hgl-runtime", "hgraph"] {
+            let rules = &all[repo];
+            assert!(rules.review_receipt, "{repo}");
+            assert!(rules.checks.is_empty(), "{repo}");
+            assert!(rules.verdicts.is_empty(), "{repo}");
+            assert_eq!(rules.hosted, HostedChecks::Required, "{repo}");
+        }
         let compiler = of("hgl-compiler");
         assert_eq!(
             compiler,
@@ -637,6 +648,29 @@ tier3 = []"#,
     }
 
     #[test]
+    fn owner_bar_and_question_labels_round_trip() {
+        let default = RepoGate::default();
+        assert!(!default.owner_bar);
+        assert_eq!(default.owner_question_labels, ["needs-owner"]);
+        assert_eq!(toml::from_str::<RepoGate>("").unwrap(), default);
+        assert_eq!(toml::to_string(&default).unwrap(), "");
+
+        for (input, labels) in [
+            ("owner_bar = true\n", vec!["needs-owner"]),
+            (
+                "owner_bar = true\nowner_question_labels = [\"owner-decision\", \"ask-owner\"]\n",
+                vec!["owner-decision", "ask-owner"],
+            ),
+            ("owner_bar = true\nowner_question_labels = []\n", vec![]),
+        ] {
+            let gate: RepoGate = toml::from_str(input).unwrap();
+            assert!(gate.owner_bar);
+            assert_eq!(gate.owner_question_labels, labels);
+            assert_eq!(toml::to_string(&gate).unwrap(), input);
+        }
+    }
+
+    #[test]
     fn automatic_landing_block_labels_have_configurable_defaults() {
         let default: RepoGate = toml::from_str("").unwrap();
         assert_eq!(
@@ -666,34 +700,10 @@ tier3 = []"#,
         // No built-in entry opts in: only explicit configuration does.
         let all = gates();
         assert!(all.values().all(|g| !g.coordinator_lands), "{all:?}");
-        let spec = vec!["another-spec".to_string()];
-        validate_gates(&all, &spec).unwrap();
-        for r in OWNER_MERGED
-            .iter()
-            .map(|r| r.to_string())
-            .chain(["HGL_SPEC".into(), "Hgl_Core".into()])
-            .chain(["another-spec".into(), "Another-Spec".into()])
-        {
-            let mut g = all.clone();
-            g.insert(
-                r.to_string(),
-                toml::from_str("coordinator_lands = true").unwrap(),
-            );
-            let e = validate_gates(&g, &spec).unwrap_err();
-            assert!(e.contains(&format!("github.gate.{r}")), "{e}");
-            g.insert(r.to_string(), RepoGate::default());
-            validate_gates(&g, &spec).unwrap();
-        }
-        // Not a specification repository without `spec_repos` naming it.
-        let mut g = all.clone();
-        g.insert(
-            "another-spec".into(),
-            toml::from_str("coordinator_lands = true").unwrap(),
-        );
-        validate_gates(&g, &[]).unwrap();
     }
+
     #[test]
-    fn train_is_opt_in_and_forbidden_for_owner_merged_repositories() {
+    fn train_is_opt_in_per_repository() {
         assert!(!RepoGate::default().train);
         let g: RepoGate = toml::from_str("train = true").unwrap();
         assert!(g.train);
@@ -703,14 +713,27 @@ tier3 = []"#,
                 .iter()
                 .all(|(repo, gate)| gate.train == (repo == "hgl-ai"))
         );
-        for repo in ["hgl_spec", "HGL_CORE"] {
-            let mut entries = gates();
-            entries.insert(repo.into(), g.clone());
-            assert!(validate_gates(&entries, &[]).is_err());
+    }
+
+    #[test]
+    fn spec_repo_landing_options_require_owner_bar() {
+        let spec_repos = ["another-spec".into()];
+        validate_gates(&gates(), &spec_repos).unwrap();
+        for (coordinator_lands, train) in [(true, false), (false, true), (true, true)] {
+            let mut entries = BTreeMap::from([(
+                "another-spec".into(),
+                RepoGate {
+                    coordinator_lands,
+                    train,
+                    ..RepoGate::default()
+                },
+            )]);
+            validate_gates(&entries, &[]).unwrap();
+            let error = validate_gates(&entries, &spec_repos).unwrap_err();
+            assert!(error.contains("github.gate.another-spec"), "{error}");
+            assert!(error.contains("owner_bar = true"), "{error}");
+            entries.get_mut("another-spec").unwrap().owner_bar = true;
+            validate_gates(&entries, &spec_repos).unwrap();
         }
-        let mut entries = gates();
-        entries.insert("hgl-ai".into(), g);
-        assert!(validate_gates(&entries, &[]).is_ok());
-        assert!(validate_gates(&entries, &["HGL-AI".into()]).is_err());
     }
 }

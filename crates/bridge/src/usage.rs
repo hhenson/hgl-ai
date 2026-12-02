@@ -15,6 +15,7 @@ use crate::{Bridge, BusApi, down, lock};
 
 pub(crate) struct RefusedTurn {
     pub seat: Seat,
+    pub profile: Option<String>,
     pub family: Family,
     pub model: String,
     pub at: String,
@@ -119,6 +120,7 @@ impl<B: BusApi> Bridge<B> {
     pub(crate) fn start_usage(
         self: &Arc<Self>,
         runtimes: impl IntoIterator<Item = Runtime>,
+        native_claude: bool,
         collectors: &mut JoinSet<()>,
         shutdown: watch::Receiver<bool>,
     ) -> (Arc<UsageQueues>, RefusalTasks) {
@@ -133,13 +135,15 @@ impl<B: BusApi> Bridge<B> {
                 let requests = collection.clone();
                 let bridge = self.clone();
                 let mut shutdown = shutdown.clone();
-                collectors.spawn(async move {
-                    tokio::select! {
-                        biased;
-                        _ = down(&mut shutdown) => {}
-                        _ = bridge.collect_loop(runtime, &requests) => {}
-                    }
-                });
+                if runtime != Runtime::Claude || native_claude {
+                    collectors.spawn(async move {
+                        tokio::select! {
+                            biased;
+                            _ = down(&mut shutdown) => {}
+                            _ = bridge.collect_loop(runtime, &requests) => {}
+                        }
+                    });
+                }
                 let (tx, rx) = mpsc::unbounded_channel();
                 refusals.spawn(self.clone().refusal_loop(
                     runtime,
@@ -163,6 +167,43 @@ impl<B: BusApi> Bridge<B> {
                 tasks: refusals,
             },
         )
+    }
+
+    pub(crate) fn start_login_usage(
+        self: &Arc<Self>,
+        names: BTreeSet<String>,
+        collectors: &mut JoinSet<()>,
+        shutdown: watch::Receiver<bool>,
+    ) {
+        for name in names {
+            if self
+                .cfg
+                .profile
+                .get(&name)
+                .is_none_or(|p| p.config_dir.is_none())
+            {
+                continue;
+            }
+            let bridge = self.clone();
+            let mut shutdown = shutdown.clone();
+            collectors.spawn(async move {
+                let mut interval = tokio::time::interval(bridge.opts.usage_every.max(bridge.opts.usage_min_every));
+                interval.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = down(&mut shutdown) => break,
+                        _ = interval.tick() => {
+                            let Ok(path) = crate::seatbelt::checked_login_dir(&bridge.cfg, &name) else { continue; };
+                            let source = bridge.opts.usage_sources.claude_login(&path);
+                            if let Ok(mut record) = collect_runtime(&source, Runtime::Claude, &bridge.cfg.host).await {
+                                record.profile = Some(name.clone());
+                                if let Err(e) = bridge.bus.usage_put(record).await { tracing::warn!("publishing login usage: {e}"); }
+                            }
+                        }
+                    }
+                }
+            });
+        }
     }
 
     async fn collect_loop(&self, runtime: Runtime, requests: &CollectionRequests) {
@@ -210,13 +251,36 @@ impl<B: BusApi> Bridge<B> {
             };
             let Some(turn) = turn else { return };
             let source = &self.opts.usage_sources;
+            let login_source = match &turn.profile {
+                Some(name) => match crate::seatbelt::checked_login_dir(&self.cfg, name) {
+                    Ok(dir) => Some(source.claude_login(&dir)),
+                    Err(e) => {
+                        tracing::warn!(%runtime, seat = %turn.seat, "refusal login unavailable: {e}");
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            let source = login_source.as_ref().unwrap_or(source);
             let account = if runtime == Runtime::Claude {
                 let login = claude_account(source).await;
                 let account = login
                     .as_ref()
                     .map(|login| login.account.clone())
                     .map_err(Clone::clone);
-                collection.request(CollectRequest::Claude(login));
+                if turn.profile.is_none() {
+                    collection.request(CollectRequest::Claude(login));
+                } else if let Ok(login) = login {
+                    match collect_claude(source, &self.cfg.host, login).await {
+                        Ok(mut record) => {
+                            record.profile = turn.profile.clone();
+                            if let Err(e) = self.bus.usage_put(record).await {
+                                tracing::warn!("publishing login usage: {e}");
+                            }
+                        }
+                        Err(e) => tracing::debug!("collecting login usage: {e}"),
+                    }
+                }
                 account
             } else {
                 fingerprint(source, runtime).await
@@ -232,6 +296,7 @@ impl<B: BusApi> Bridge<B> {
 
     async fn publish_refusal(&self, runtime: Runtime, turn: RefusedTurn, account: String) {
         let event = QuotaRefusal {
+            profile: turn.profile.clone(),
             runtime,
             account,
             host: self.cfg.host.clone(),

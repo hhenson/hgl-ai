@@ -196,3 +196,239 @@ async fn replacement_review_waits_for_disk_before_removing_old_tree() {
     assert!(!marker.exists());
     stop(tx, j).await;
 }
+
+/// Every entry under `p`, and `p`, last modified `age` ago (symlinks not followed).
+fn age_tree(p: &std::path::Path, age: Duration) {
+    let t = std::time::SystemTime::now() - age;
+    let mut stack = vec![p.to_path_buf()];
+    let mut all = vec![p.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let m = std::fs::symlink_metadata(e.path()).unwrap();
+            if m.is_symlink() {
+                continue;
+            }
+            if m.is_dir() {
+                stack.push(e.path());
+            }
+            all.push(e.path());
+        }
+    }
+    for e in all.iter().rev() {
+        let f = if e.is_dir() {
+            std::fs::File::open(e)
+        } else {
+            std::fs::File::options().write(true).open(e)
+        };
+        if let Ok(f) = f {
+            let _ = f.set_modified(t);
+        }
+    }
+}
+
+/// hgl-ai#538 (PROTO-27): the daily report lists an idle task tree's build output over the
+/// budget as `would remove`, removes nothing, and lists a directory without task.json as
+/// unowned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_daily_report_lists_idle_build_output_and_removes_nothing() {
+    let mut h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 1, "[claude] Assign: demo#1 One"),
+    );
+    eventually("the tree made", || h.bus.events(a) == [Ev::Ack]).await;
+    stop(tx, j).await;
+    let tree = h.work().join("w1/demo-1");
+    std::fs::create_dir_all(tree.join("build/target")).unwrap();
+    std::fs::write(tree.join("build/target/blob"), vec![0u8; 5000]).unwrap();
+    let orphan = h.work().join("w1/demo-2");
+    std::fs::create_dir_all(orphan.join("build")).unwrap();
+    std::fs::write(orphan.join("build/blob"), vec![0u8; 5000]).unwrap();
+    for p in [&tree, &orphan] {
+        age_tree(p, Duration::from_secs(3 * 86_400 + 3600));
+    }
+    h.cfg.limits.target_budget_gb = 0;
+    h.bridge(&h.cfg, h.bus.clone()).report(None).await;
+    let r = h
+        .bus
+        .sent_containing("Reclaim of build output over 0 GB (dry run):");
+    assert_eq!(r.len(), 1);
+    let body = &r[0].body;
+    assert!(
+        body.contains("would remove demo#1 w1/demo-1/build 5000 idle 3d, over the budget\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("skip w1/demo-2 unowned: no readable task.json\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("totals: would remove 1 directories, 5000 bytes; 1 skipped\n"),
+        "{body}"
+    );
+    assert!(tree.join("build/target/blob").exists() && orphan.join("build/blob").exists());
+    // Off: no pass.
+    h.cfg.limits.reclaim = hgl_ai_config::Reclaim::Off;
+    h.bridge(&h.cfg, h.bus.clone()).report(None).await;
+    assert_eq!(
+        h.bus
+            .sent_containing("Reclaim of build output over 0 GB")
+            .len(),
+        1
+    );
+}
+
+/// Beat until `f` holds: the alert is measured and sent off the beat.
+async fn beat_until<B: crate::BusApi>(bridge: &Arc<Bridge<B>>, what: &str, f: impl Fn() -> bool) {
+    // Counted in beats, each one's pass finished: no clock (review on #566, seq 8435).
+    for _ in 0..20 {
+        if f() {
+            return;
+        }
+        beat(bridge).await;
+    }
+    assert!(f(), "not after 20 beats: {what}");
+}
+
+/// One beat, its alert pass (measure, record, send, mark) finished when this returns.
+async fn beat<B: crate::BusApi>(bridge: &Arc<Bridge<B>>) {
+    if let Some(pass) = bridge.disk_watch() {
+        pass.await.unwrap();
+    }
+}
+
+/// Beat `n` times, each pass finished before the next.
+async fn beats<B: crate::BusApi>(bridge: &Arc<Bridge<B>>, n: usize) {
+    for _ in 0..n {
+        beat(bridge).await;
+    }
+}
+
+/// hgl-ai#538: the controller hears of each threshold, with the largest directories;
+/// below `min_free_gb` again every `disk_alert_every`; then that it cleared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn low_disk_alerts_the_controller_at_each_threshold() {
+    let mut h = harness();
+    h.opts.disk_alert_every = Duration::from_secs(3600);
+    std::fs::create_dir_all(h.work().join("calibration")).unwrap();
+    std::fs::write(h.work().join("calibration/out"), vec![0u8; 5000]).unwrap();
+    let bridge = h.bridge(&h.cfg, h.bus.clone());
+    let alerts = |what: &str| h.bus.sent_containing(&format!("build-1: disk {what}"));
+    beats(&bridge, 2).await;
+    assert!(
+        h.bus.sent_containing("build-1: disk").is_empty(),
+        "room: nothing"
+    );
+    h.disk.0.store(399 * crate::disk::GB, Ordering::SeqCst);
+    beat_until(&bridge, "low", || alerts("low").len() == 1).await;
+    let low = &alerts("low")[0];
+    assert_eq!(low.recipient, h.cfg.controller().unwrap());
+    assert!(
+        low.body.starts_with("[bridge] build-1: disk low, 399 GB free under work_root, under twice min_free_gb 200. Largest under work_root: calibration 5 kB"),
+        "{}",
+        low.body
+    );
+    beats(&bridge, 3).await;
+    h.disk.0.store(150 * crate::disk::GB, Ordering::SeqCst);
+    beat_until(&bridge, "critical", || alerts("critical").len() == 1).await;
+    assert!(
+        alerts("critical")[0]
+            .body
+            .contains("under min_free_gb 200: no new tree until it clears")
+    );
+    beats(&bridge, 3).await;
+    assert_eq!((alerts("low").len(), alerts("critical").len()), (1, 1));
+    // Better, still low: a change, told (rule 11).
+    h.disk.0.store(250 * crate::disk::GB, Ordering::SeqCst);
+    beat_until(&bridge, "eased", || alerts("low").len() == 2).await;
+    h.disk.0.store(1000 * crate::disk::GB, Ordering::SeqCst);
+    beat_until(&bridge, "clear", || alerts("clear").len() == 1).await;
+    beats(&bridge, 3).await;
+    assert_eq!(alerts("clear").len(), 1);
+
+    // Repeated while critical, at the configured interval.
+    h.opts.disk_alert_every = Duration::ZERO;
+    let bridge = h.bridge(&h.cfg, h.bus.clone());
+    h.disk.0.store(crate::disk::GB, Ordering::SeqCst);
+    beat_until(&bridge, "again", || alerts("critical").len() == 3).await;
+}
+
+/// Review 6122762587: a failed send keeps the alert pending and sends it at a later beat;
+/// a restart neither loses nor repeats it (a resend is the same message).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disk_alert_survives_a_failed_send_and_a_restart() {
+    let h = harness();
+    let alerts = || h.bus.sent_containing("build-1: disk critical");
+    h.disk.0.store(150 * crate::disk::GB, Ordering::SeqCst);
+    h.bus.fail_sends(Kind::Note, 2);
+    let bridge = h.bridge(&h.cfg, h.bus.clone());
+    beats(&bridge, 1).await;
+    assert!(alerts().is_empty(), "the hub did not take it");
+    let state = h.root.join("data/bridge/disk-alert.json");
+    assert!(
+        std::fs::read_to_string(&state)
+            .unwrap()
+            .contains("disk critical"),
+        "recorded"
+    );
+    beat_until(&bridge, "sent once the hub answers", || alerts().len() == 1).await;
+    let first = alerts()[0].clone();
+    // A new bridge within the hour: delivered already, nothing again.
+    let restarted = h.bridge(&h.cfg, h.bus.clone());
+    beats(&restarted, 3).await;
+    assert_eq!(alerts().len(), 1);
+    // A stop after the send, before it was marked: the restart sends the same message.
+    let mut st: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+    st["pending"] = serde_json::json!({"level": "critical", "note": first});
+    std::fs::write(&state, st.to_string()).unwrap();
+    // Other data now (review on #566, seq 8671): a note made again from it, even in the same
+    // second, differs from the one recorded; only a replay of the record matches.
+    h.disk.0.store(149 * crate::disk::GB, Ordering::SeqCst);
+    let restarted = h.bridge(&h.cfg, h.bus.clone());
+    beat_until(&restarted, "resent", || alerts().len() == 2).await;
+    beats(&restarted, 3).await;
+    let sent = alerts();
+    assert_eq!(sent.len(), 2, "only the pending one");
+    assert_eq!(sent[1].body, first.body, "the recorded note, replayed");
+    assert!(sent[1].body.contains("150 GB free"), "{}", sent[1].body);
+    assert_eq!(sent[1].msg_id(), sent[0].msg_id(), "the hub drops the copy");
+}
+
+/// Review 6122762587: no reading of free space is no alert, not a critical one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unread_disk_is_not_an_alert() {
+    let h = harness();
+    h.disk.0.store(u64::MAX, Ordering::SeqCst);
+    let bridge = h.bridge(&h.cfg, h.bus.clone());
+    beats(&bridge, 3).await;
+    assert!(h.bus.sent_containing("build-1: disk").is_empty());
+}
+
+/// Review 6123144403 (rule 12): the hub took the alert but its record could not be written;
+/// the write is tried again at later beats, at the same level, so a restart within the
+/// interval sends nothing again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_alert_record_write_is_retried() {
+    let h = harness();
+    let alerts = || h.bus.sent_containing("build-1: disk critical");
+    let state = h.root.join("data/bridge/disk-alert.json");
+    // The record's place taken: every write fails.
+    std::fs::create_dir_all(state.join("blocker")).unwrap();
+    h.disk.0.store(150 * crate::disk::GB, Ordering::SeqCst);
+    let bridge = h.bridge(&h.cfg, h.bus.clone());
+    beat_until(&bridge, "sent though unrecorded", || alerts().len() == 1).await;
+    beats(&bridge, 2).await;
+    assert_eq!(alerts().len(), 1, "delivered, held in memory");
+    // Storage back: a later beat at the same level writes it.
+    std::fs::remove_dir_all(&state).unwrap();
+    beat_until(&bridge, "written", || state.is_file()).await;
+    let st: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+    assert_eq!(st["delivered"], serde_json::json!("critical"), "{st}");
+    let restarted = h.bridge(&h.cfg, h.bus.clone());
+    beats(&restarted, 3).await;
+    assert_eq!(alerts().len(), 1, "no second alert within the interval");
+}

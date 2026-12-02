@@ -46,8 +46,11 @@ async fn hosts_and_trees_round_trip(layout: Layout) {
     let bus = hub.ready().await;
     assert!(bus.hosts().await.unwrap().is_empty());
     let host = HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "build-1".into(),
         seats: vec![SeatRecord {
+            profile: None,
             seat: seat("w3"),
             role: Role::Implementor,
             runtime: Runtime::Codex,
@@ -58,11 +61,15 @@ async fn hosts_and_trees_round_trip(layout: Layout) {
         }],
         memcap_gb: 64,
         work_root_free_gb: 812,
+        min_free_gb: None,
+        free_measured: false,
         updated_at: "20261127T083000Z".into(),
         bridge: None,
         accounts_capable: true,
     };
     let other = HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "build-0".into(),
         seats: vec![],
         bridge: None,
@@ -293,8 +300,11 @@ async fn bridge_host_names_the_serving_host(layout: Layout) {
     let bus = hub.ready().await;
     assert_eq!(bus.bridge_host(&seat("w3")).await.unwrap(), None);
     let host = HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "build-1".into(),
         seats: vec![SeatRecord {
+            profile: None,
             seat: seat("w3"),
             role: Role::Implementor,
             runtime: Runtime::Codex,
@@ -305,6 +315,8 @@ async fn bridge_host_names_the_serving_host(layout: Layout) {
         }],
         memcap_gb: 64,
         work_root_free_gb: 812,
+        min_free_gb: None,
+        free_measured: false,
         updated_at: "20261127T083000Z".into(),
         bridge: None,
         accounts_capable: false,
@@ -428,10 +440,14 @@ async fn coordination_reads_use_granted_subjects(layout: Layout) {
     let start = std::fs::read(&log).unwrap().len();
 
     let host = HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
         host: "host-a".into(),
         seats: vec![],
         memcap_gb: 32,
         work_root_free_gb: 100,
+        min_free_gb: None,
+        free_measured: false,
         updated_at: "20261129T040000Z".into(),
         bridge: None,
         accounts_capable: true,

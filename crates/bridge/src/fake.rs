@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use hgl_ai_bus::{BusError, Result};
 use hgl_ai_proto::{
-    HostRecord, Kind, Note, QuotaRefusal, Seat, TaskKey, TreeRecord, UsageRecord, ended_key,
+    HostRecord, Kind, Note, ProviderTurnUsage, QuotaRefusal, Seat, TaskKey, TreeRecord,
+    UsageRecord, ended_key,
 };
 use hgl_ai_tree::Registry;
 use tokio::sync::Notify;
@@ -37,6 +38,7 @@ struct Inner {
     notify: Notify,
     sent: Mutex<Vec<Note>>,
     quota_refusals: Mutex<Vec<QuotaRefusal>>,
+    provider_turns: Mutex<Vec<ProviderTurnUsage>>,
     usage: Mutex<Vec<UsageRecord>>,
     state: Mutex<HashMap<String, String>>,
     precheck_rules: Mutex<Option<(String, u64)>>,
@@ -44,6 +46,7 @@ struct Inner {
     deleted_hosts: Mutex<Vec<String>>,
     trees: Mutex<BTreeMap<String, TreeRecord>>,
     tree_put_down: AtomicBool,
+    state_down: AtomicBool,
     /// While set, each `tree_merge` waits for a permit ([`FakeBus::hold_tree_merges`]).
     merge_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     /// `tree_merge` calls waiting at the gate.
@@ -62,6 +65,7 @@ struct Inner {
     /// Make the `HGL_ENDED` reads, or writes, fail.
     ended_reads_down: AtomicBool,
     ended_writes_down: AtomicBool,
+    ended_put_attempts: AtomicU64,
     ended_read_delay: Mutex<Duration>,
     /// The next inbox fetch panics.
     inbox_broken: AtomicBool,
@@ -178,6 +182,11 @@ impl FakeBus {
         g(&self.0.sent).clone()
     }
 
+    #[cfg(feature = "integration-tests")]
+    pub fn provider_turns(&self) -> Vec<ProviderTurnUsage> {
+        g(&self.0.provider_turns).clone()
+    }
+
     pub fn quota_refusals(&self) -> Vec<QuotaRefusal> {
         g(&self.0.quota_refusals).clone()
     }
@@ -203,6 +212,11 @@ impl FakeBus {
 
     pub fn set_tree_put_down(&self, down: bool) {
         self.0.tree_put_down.store(down, Ordering::SeqCst);
+    }
+
+    /// Every `state_get` fails while `down`.
+    pub fn set_state_down(&self, down: bool) {
+        self.0.state_down.store(down, Ordering::SeqCst);
     }
 
     pub fn trees(&self) -> BTreeMap<String, TreeRecord> {
@@ -263,6 +277,10 @@ impl FakeBus {
     pub fn ended_down(&self, reads: bool, writes: bool) {
         self.0.ended_reads_down.store(reads, Ordering::SeqCst);
         self.0.ended_writes_down.store(writes, Ordering::SeqCst);
+    }
+
+    pub fn ended_put_attempts(&self) -> u64 {
+        self.0.ended_put_attempts.load(Ordering::SeqCst)
     }
 
     pub fn delay_ended_reads(&self, delay: Duration) {
@@ -342,6 +360,16 @@ impl Registry for FakeBus {
         g(&self.0.trees).remove(key);
         Ok(())
     }
+    async fn tree_del_of(&self, rec: &TreeRecord) -> Result<()> {
+        let mut trees = g(&self.0.trees);
+        if trees
+            .get(&rec.key())
+            .is_some_and(|h| (&h.created_at, h.seq) == (&rec.created_at, rec.seq))
+        {
+            trees.remove(&rec.key());
+        }
+        Ok(())
+    }
     async fn trees(&self) -> Result<Vec<TreeRecord>> {
         Ok(g(&self.0.trees).values().cloned().collect())
     }
@@ -387,6 +415,9 @@ impl BusApi for FakeBus {
         Ok(())
     }
     async fn state_get(&self, key: &str) -> Result<Option<String>> {
+        if self.0.state_down.load(Ordering::SeqCst) {
+            return Err(no_responders());
+        }
         Ok(g(&self.0.state).get(key).cloned())
     }
     async fn precheck_rules_get(&self) -> Result<Option<(String, u64)>> {
@@ -395,6 +426,28 @@ impl BusApi for FakeBus {
     async fn host_put(&self, rec: &HostRecord) -> Result<()> {
         g(&self.0.hosts).push(rec.clone());
         Ok(())
+    }
+    async fn power_event(
+        &self,
+        _: &str,
+        _: hgl_ai_bus::power::Presence,
+        _: hgl_ai_bus::power::PowerEvent,
+    ) -> Result<hgl_ai_proto::Power> {
+        unreachable!("legacy host")
+    }
+    async fn power_salvage(
+        &self,
+        _: &str,
+        _: &str,
+        _: &Seat,
+    ) -> Result<Vec<(String, hgl_ai_bus::power::DisplacedTree)>> {
+        Ok(vec![])
+    }
+    async fn power_salvaged(&self, _: &str, _: &hgl_ai_bus::power::DisplacedTree) -> Result<()> {
+        Ok(())
+    }
+    async fn power_exit(&self, _: &str) -> Result<()> {
+        unreachable!("legacy host")
     }
     async fn host_del(&self, host: &str) -> Result<()> {
         g(&self.0.deleted_hosts).push(host.to_string());
@@ -437,6 +490,10 @@ impl BusApi for FakeBus {
         g(&self.0.usage).push(rec);
         Ok(())
     }
+    async fn provider_turn(&self, event: &ProviderTurnUsage, _turn_id: &str) -> Result<()> {
+        g(&self.0.provider_turns).push(event.clone());
+        Ok(())
+    }
     async fn quota_refusal(&self, event: &QuotaRefusal, _: &str) -> Result<()> {
         g(&self.0.quota_refusals).push(event.clone());
         Ok(())
@@ -456,6 +513,7 @@ impl BusApi for FakeBus {
         Ok(g(&self.0.ended).get(&ended_key(seat, task)).copied())
     }
     async fn ended_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<()> {
+        self.0.ended_put_attempts.fetch_add(1, Ordering::SeqCst);
         self.ended_up(&self.0.ended_writes_down)?;
         let mut e = g(&self.0.ended);
         let v = e.entry(ended_key(seat, task)).or_insert(seq);
@@ -499,6 +557,9 @@ impl FakeLease {
 }
 
 impl LeaseApi for FakeLease {
+    fn claim(&self) -> hgl_ai_bus::power::Claim {
+        unreachable!("legacy host")
+    }
     async fn refresh(&mut self) -> Result<()> {
         loop {
             // Wait without the leases' guard (it is not held across an await), then check
@@ -622,10 +683,14 @@ impl DeliveryApi for FakeDelivery {
 }
 
 /// A disk with a settable amount of free space.
+/// Free space as set; `u64::MAX` is a failed reading.
 pub struct FixedDisk(pub AtomicU64);
 
 impl DiskProbe for FixedDisk {
     fn free_bytes(&self, _: &Path) -> std::io::Result<u64> {
-        Ok(self.0.load(Ordering::SeqCst))
+        match self.0.load(Ordering::SeqCst) {
+            u64::MAX => Err(std::io::Error::other("no reading")),
+            b => Ok(b),
+        }
     }
 }

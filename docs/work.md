@@ -69,8 +69,13 @@ findings, and a `done` note.
   `Approved` naming another head cleared it; failing such a comment, of the latest `ready`
   note at that exact head after any clearing comment. Where
   `[github.gate.<repo>] coordinator_lands` opts in (explicit configuration only), the
-  coordinator takes them as landing candidates in this order; it is never on for `hgl_spec`,
-  `hgl_core` or a repository in `github.spec_repos`.
+  coordinator takes them as landing candidates in this order. Repositories in
+  `github.spec_repos` require `owner_bar = true` to opt into coordinator landing or the train.
+  An owner-bar PR needs architect sign-off or the owner's approval at its head.
+  The PR and its associated issues must have no open owner questions (PROTO-19).
+  The gate checks configured labels and open questions in `HGL_THREADS` under the landing lock.
+  The owner bar applies to the specification and Core. The standard library uses
+  the independent review receipt.
   On hgl-ai a clean reviewer receipt carries through merges of `main` with no
   conflict outside documentation files once the checks pass at the new head
   (ROLE-10, ROLE-11). A conflict resolved outside `docs/**` and `*.md` gets a
@@ -82,6 +87,9 @@ findings, and a `done` note.
   into the base branch. Write `Stacked on #N; lands after it` in the PR body and
   review only the delta over the car ahead (HPH, 2026-11-30, "Since you intend to
   merge 329 next you may as well start the stack onto 327", hgl-ai#342).
+  In every repository the gate blocks a PR that would land commits from another
+  open PR. The train skips the dependent until its predecessor is ahead. A stack
+  delta receipt counts once its exact `review_base` is reachable from `main`.
   The author seat pushes every merge into its PR branch using the fleet bot account
   (gated_main requires approval of the last push; hgl-ai#323).
   A code conflict goes to the author. The controller may prepare the resolution
@@ -93,8 +101,14 @@ findings, and a `done` note.
   After fixing the builder, run `hgl-ai build gate REPO PR --wait`. It targets current
   `main`. If the proposed base is still the head of a car ahead, let the cars ahead land
   and retry against current `main`. Verify exit 0 and each platform's `pass` for the
-  required commits and recipe revision (BUILD-15). A removed car needs a newer Ready
-  before `hgl-ai gh train REPO` can admit it again. If it left with a built or
+  required commits and recipe revision (BUILD-15). A car removed because its build
+  did not run can re-enter with its standing Ready when the gate clears. A failed
+  build or review block requires a newer Ready. The train considers open Ready
+  PRs in Ready order, with `train.order.<repo>` overriding priority. Edits to `gh train order`
+  also sort admitted cars behind the last active build, build verdict (including a reusable
+  pass), merge request or landing. A failed verdict stays at its base for the train to process.
+  Unlisted cars keep their relative order. A changed base goes through the gate again,
+  with existing train merges subject to the usual reset checks. If a car left with a built or
   uncertain merge, its head must not contain an unlanded predecessor;
   `gh train status` shows the recorded barriers and who to contact if blocked.
   A pull request that fails leaves the train, and the ones behind it are rebuilt: only the

@@ -74,9 +74,13 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   see `HGL_SDK_NAME`); `tool:NAME` by a command on `PATH`; `step:NAME` by that earlier step
   passing. A missing SDK or tool is *not run*, not a failure.
 - Steps see `HGL_AI_BUILD_ID`, `HGL_AI_SRC`, `HGL_AI_BUILD_DIR` (CMake trees go there),
-  `CARGO_TARGET_DIR` and `TMPDIR` inside the build workspace. Local task runs set
-  `CARGO_BUILD_BUILD_DIR` inside the task, and cached builder jobs set it to their cache
-  slot. Values in `env` expand `$VAR` from these variables.
+  `CARGO_TARGET_DIR` and `TMPDIR`. The runner sets both `CARGO_TARGET_DIR` and
+  `CARGO_BUILD_BUILD_DIR` per checkout path and Git tree. Dirty and unidentified
+  local checkouts start cold. Local Cargo outputs live under `--build-dir`
+  (by default the task build directory). Values in `env` expand `$VAR` from these variables.
+- The hgl-ai workspace test step logs libtest case names. When Cargo reuses a test
+  executable it compares one reused harness's test list with a cold build, and fails
+  on a difference.
 - `artifacts` are copied to `<log dir>/artifacts/<step>/`; `junit` and `catch2` read the
   `.xml` ones (else the log). `lines` takes `patterns = { error = [...], warning = [...] }`
   with named groups `file`, `line`, `col`, `code`, `message`.
@@ -162,7 +166,8 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   - Cargo 1.91+ reuses intermediates in `cargo-cache/<platform>/` under the executor's
     work directory. A cache slot belongs to one repository and one job at a time.
     It uses a stable checkout path under `jobs/`, with a fresh checkout and fresh final
-    outputs for every job. Only passing jobs that finish cleanup leave reusable slots.
+    outputs for every job. Its intermediates are partitioned by checkout path and prepared
+    Git tree, including the base merge. Only passing jobs that finish cleanup leave reusable slots.
     Set `cargo_cache_gib` in `[builder]` or `[[builder.remote]]` (default 32, zero to
     disable). The builder evicts the least recently used idle slots to that limit.
     Active jobs can temporarily exceed it.
@@ -196,8 +201,10 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     `HGL_STATE` (`docs/protocol.md` §8): the key of exactly what it judges, the head, the `main` commit and the recipe revision.
     It writes `running` once checked out, bounded by `until` (its steps' time limits and
     15 minutes). Then it writes `pass`, `fail` (the failing step) or `not-run` (why), with
-    the build id, its label and `r<rev>`, before the final `run.<id>`. On `pass` and
-    `fail`, `tree=<40 hex>` follows the recipe revision when the builder recorded it. The gate and
+    the build id, its label and `r<rev>@<delivery>` before the final `run.<id>`.
+    The delivery is the build request’s JetStream sequence. After a handoff, the gate and
+    builder check it before accepting a verdict or skipping a build. On `pass` and `fail`, `tree=<40 hex>` follows the recipe and
+    delivery when the builder recorded the prepared checkout’s root tree. The gate and
     `build gate` prefer a final verdict in the new bucket, then a final legacy verdict.
     Otherwise they use the newest matching non-final copy by the hub's write time.
     Provision the new bucket and updated hub permissions before deploying these readers
@@ -208,10 +215,21 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
     verdict the gate reads. Build ids order nothing; they only need to be unique.
   - A recipe update needs new verdicts: the gate reads the current revision's key, so a
     pass under an older recipe no longer counts.
+  - The same tree keeps its verdict (hgl-ai#600). With the exact key empty, the gate,
+    `build gate` and PC-2 merge the head onto the base they act on (`git merge-tree`
+    on the exact commits). They take this pull request's `pass` for that verdict name
+    under the current recipe whose `tree=` matches, before asking a build. The value
+    must sit in its own key; a `fail` of that tree refuses reuse. A car built on its
+    proposed main so survives the landings ahead of it; a changed tree builds again.
   - Gate clients share a dispatch intent in `HGL_STATE/gate.build.<digest>` for the
     repository, head, main, current recipe revision and platform. Concurrent requests
     attach to one build ID. Recovery resumes an interrupted dispatch with that ID.
-    Train requests use proposed main and check for conflicts under the landing lock.
+    Under the landing lock, the train fills free builder slots with approved followers,
+    stopping at a conflict. Each job uses main plus all preceding cars. For a clean
+    merge that exists only in the projection, the job carries its ordered source commits
+    in `train_base`. A builder advertising `projected_bases` recreates those merges
+    and verifies the requested base SHA before checkout. The console shows queued
+    and running follower jobs as **building ahead**.
     Landing and train dry runs report the missing builds without taking that lock.
   - The gate replaces abandoned builds, including a running job whose builder has
     missed two minutes of heartbeats. A macOS builder using the builder-step profile
