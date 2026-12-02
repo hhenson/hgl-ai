@@ -330,10 +330,10 @@ flowchart LR
 | Step | Who | What you see |
 | --- | --- | --- |
 | Issue | You or an agent | A GitHub issue. |
-| Triage | Triage seat | Labels. `codex`: ready to take. `needs-owner`: waiting for you. `codex-blocked`: waiting for something else. `codex-priority`: goes first. |
-| Assignment | Triage or controller | A task class (simple, standard, complex) picks the seat. `codex-claimed` on the issue. |
+| Triage | Triage seat | Default labels (see `hgl-ai gh labels show REPO`). `ready`: ready to take. `needs-owner`: waiting for you. `blocked`: waiting for something else. `priority`: goes first. |
+| Assignment | Triage or controller | A task class (simple, standard, complex) picks the seat. `claimed` on the issue. |
 | Implementation | Implementor | A `codex/` branch and a pull request. |
-| Ready | Implementor | A `Ready` comment with the exact commit, and `codex-ready`. |
+| Ready | Implementor | A `Ready` comment with the exact commit, and `pr-ready`. |
 | Review | Review bot, then a reviewer | A `tier-N` label and review comments. Findings come back as `Sent back`. |
 | Landing | Controller and the gate | The merge and a `Landed` comment. Wrapper pins are updated where needed. The task's directory is removed. |
 | Deploy | Controller | For `hgl-ai` itself only. See below. |

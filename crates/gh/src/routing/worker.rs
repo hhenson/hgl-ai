@@ -342,6 +342,17 @@ pub async fn recommend(
         return Err(invalid("expected an open issue"));
     }
     let labels = item.labels.into_iter().map(|l| l.name).collect::<Vec<_>>();
+    if settings
+        .work_labels(repo)
+        .queue_class(labels.iter().map(String::as_str))
+        .is_none()
+    {
+        return Ok(Recommendation {
+            seat: None,
+            reason: "issue is not claimable",
+            candidates: Vec::new(),
+        });
+    }
     let (hosts, trees) = tokio::try_join!(bus.hosts(), bus.trees())?;
     let pool = &cfg.github.implementor_pool;
     let availability = inspect(pool, &hosts, &trees);

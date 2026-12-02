@@ -11,6 +11,8 @@ pub mod builder;
 pub mod console;
 pub mod fleet;
 pub mod github;
+mod work_labels;
+pub use work_labels::{WorkLabel, WorkLabels};
 mod owner;
 pub mod provider;
 pub mod slack;
@@ -384,9 +386,12 @@ pub struct Github {
     )]
     pub coord_interval: String,
     /// Repositories whose claimable issues the backlog's queue puts first, in this order
-    /// (within `codex-priority`, then within `codex`); the rest follow.
+    /// (within priority, then within ready); the rest follow.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queue_priority: Vec<String>,
+    /// Work label name overrides by repository.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub work_labels: BTreeMap<String, WorkLabels>,
     /// Explicit allowlist and preferences for the read-only worker picker.
     #[serde(default, skip_serializing_if = "ImplementorPool::is_default")]
     pub implementor_pool: ImplementorPool,
@@ -482,6 +487,15 @@ impl Github {
                 }
             }
         }
+        for (repo, labels) in &self.work_labels {
+            check("work_labels", repo)?;
+            if !self.repos.contains(repo) {
+                return Err(format!("github.work_labels.{repo}: unknown repository"));
+            }
+            labels
+                .validate()
+                .map_err(|e| format!("github.work_labels.{repo}: {e}"))?;
+        }
         for repo in self.review_pools.keys() {
             check("review_pools", repo)?;
         }
@@ -545,6 +559,7 @@ impl Default for Github {
             coord_seat: github::coord_seat(),
             coord_interval: github::coord_interval(),
             queue_priority: Vec::new(),
+            work_labels: BTreeMap::new(),
             implementor_pool: ImplementorPool::default(),
             hold_below: github::hold_below(),
             spec_repos: Vec::new(),
