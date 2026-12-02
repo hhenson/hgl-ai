@@ -475,6 +475,14 @@ pub fn is_auth_text(t: &str) -> bool {
     t.contains("http 401") || t.contains("bad credentials") || t.contains("gh auth login")
 }
 
+/// Whether `gh auth status`'s own text refuses the credentials or names no sign-in. Its
+/// "gh auth login" line is only a remediation hint: gh <= 2.39 appends it to a
+/// quota-caused bad-token verdict too, so it must not skip the quota probe.
+fn is_status_sign_in_failure(t: &str) -> bool {
+    let t = t.to_ascii_lowercase();
+    t.contains("http 401") || t.contains("bad credentials") || t.contains("not logged into")
+}
+
 /// The REST core allowance as the free `rate_limit` endpoint reports it.
 #[derive(Debug, Clone, Copy)]
 struct RestCore {
@@ -545,9 +553,10 @@ pub async fn check_auth<G: Gh>(gh: &G) -> Result<()> {
         let core = rest_core(gh).await;
         return Err(rest_quota_error(core.as_ref().ok()));
     }
-    // The output itself names a missing or refused sign-in: no quota question to ask.
-    let lower = diagnostics.to_ascii_lowercase();
-    if is_auth_text(&lower) || lower.contains("not logged into") {
+    // The output itself refuses the credentials or names no sign-in: no quota question to
+    // ask. A lone "gh auth login" hint does not: gh <= 2.39 appends it to a quota-caused
+    // bad-token verdict too, so the probe below must still classify that.
+    if is_status_sign_in_failure(&diagnostics) {
         return Err(not_signed_in());
     }
     // Otherwise ask the free quota endpoint which failure it was: a spent REST quota is
@@ -1335,6 +1344,14 @@ mod tests {
             "To get started with GitHub CLI, please run:  gh auth login"
         ));
         assert!(!is_auth_text("HTTP 404: Not Found"));
+        // The login hint is not a sign-in failure: gh <= 2.39 appends it to a quota's.
+        assert!(!is_status_sign_in_failure(
+            "To re-authenticate, run: gh auth login -h github.com"
+        ));
+        assert!(is_status_sign_in_failure("gh: Bad credentials (HTTP 401)"));
+        assert!(is_status_sign_in_failure(
+            "You are not logged into any GitHub hosts."
+        ));
         let cmd = |m: &str| Error::Command {
             args: "api x".into(),
             msg: m.into(),
@@ -1427,6 +1444,25 @@ mod tests {
             "{e}"
         );
         assert!(!e.to_string().contains("not signed in"), "{e}");
+        // gh <= 2.39 appends the "gh auth login" remedy to a quota-caused bad-token
+        // verdict for a hosts.yml sign-in; the hint must not skip the probe (r13).
+        let hinted = fake::FakeGh::default()
+            .fail(
+                "auth status",
+                "github.com\n  X Failed to log in to github.com account fleet (/home/fleet/.config/gh/hosts.yml)\n  - The token in /home/fleet/.config/gh/hosts.yml is invalid.\n  - To re-authenticate, run: gh auth login -h github.com\n",
+            )
+            .on("api rate_limit", &quota);
+        let e = check_auth(&hinted).await.unwrap_err();
+        assert!(
+            matches!(&e, Error::RateLimited(m) if m == "the REST quota is exhausted; resets at 2026-12-02T18:09:49Z"),
+            "{e}"
+        );
+        assert_eq!(
+            hinted.calls().len(),
+            2,
+            "the quota probe ran: {:?}",
+            hinted.calls()
+        );
         // A gh release that prints the rate limit: keep the diagnosis even if the free
         // endpoint cannot be read.
         let named = fake::FakeGh::default().fail(
@@ -1436,11 +1472,11 @@ mod tests {
         let e = check_auth(&named).await.unwrap_err();
         assert!(matches!(&e, Error::RateLimited(_)), "{e}");
         assert!(!e.to_string().contains("not signed in"), "{e}");
-        // A genuinely refused token: the free endpoint refuses it too.
+        // The same hint on a genuinely refused token: the free endpoint answers 401.
         let signed_out = fake::FakeGh::default()
             .fail(
                 "auth status",
-                "github.com\n  X Failed to log in to github.com using token (GH_TOKEN)\n  - The token in GH_TOKEN is invalid.\n",
+                "github.com\n  X Failed to log in to github.com account fleet (/home/fleet/.config/gh/hosts.yml)\n  - The token in /home/fleet/.config/gh/hosts.yml is invalid.\n  - To re-authenticate, run: gh auth login -h github.com\n",
             )
             .fail("api rate_limit", "gh: Bad credentials (HTTP 401)");
         assert!(
