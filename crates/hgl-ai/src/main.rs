@@ -101,6 +101,8 @@ enum Command {
     Screen(cmd::screen::Args),
     /// Inspect coordinator routing decisions.
     Route(cmd::route::Args),
+    /// The controller's versioned runbook and fleet policy in hub state.
+    Runbook(cmd::runbook::Args),
     /// The owner's web console.
     Console(cmd::console::Args),
     /// The Slack Socket Mode adapter for owner questions.
@@ -146,15 +148,38 @@ async fn run(cli: Cli, notify_socket: Option<std::ffi::OsString>) {
         .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("HGL_AI_LOG").unwrap_or_else(|_| {
-                tracing_subscriber::EnvFilter::new("warn,hgl_ai_gh::budget=info")
+                tracing_subscriber::EnvFilter::new(
+                    "warn,hgl_ai_gh::budget=info,hgl_ai_gh::meter=info",
+                )
             }),
         )
         .init();
+    hgl_ai_gh::meter::set_caller(&meter_caller());
+    if matches!(&cli.command, Command::Bridge(_)) {
+        // The bridge runs for days: report its GitHub use as it goes (hgl-ai#753).
+        tokio::spawn(async {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(600));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                hgl_ai_gh::meter::log_report(12);
+            }
+        });
+    }
     let ctx = cmd::Ctx {
         config_path: cli.config,
         json: cli.json,
     };
     let res = dispatch(&ctx, cli.command, notify_socket).await;
+    // A short command reports its GitHub calls only when asked to.
+    if std::env::var_os("HGL_AI_GH_METER").is_some() {
+        for l in hgl_ai_gh::meter::take_report() {
+            eprintln!(
+                "gh-meter {} | {} | {} | {} | {}",
+                l.caller, l.stage, l.call, l.outcome, l.count
+            );
+        }
+    }
     let code = match res {
         Ok(code) => code,
         Err(e) => {
@@ -163,6 +188,35 @@ async fn run(cli: Cli, notify_socket: Option<std::ffi::OsString>) {
         }
     };
     std::process::exit(code);
+}
+
+/// What this process is, for the GitHub call counts (hgl-ai#753): the seat's role and the
+/// command words (`implementor gh land`). Only names of commands and roles are used, never
+/// an argument's value.
+fn meter_caller() -> String {
+    use clap::CommandFactory as _;
+    const ROLES: [&str; 5] = [
+        "controller",
+        "implementor",
+        "reviewer",
+        "triage",
+        "architect",
+    ];
+    let role = std::env::var("HGL_AI_ROLE")
+        .ok()
+        .and_then(|r| ROLES.into_iter().find(|k| *k == r))
+        .unwrap_or("-");
+    let mut words = vec![role.to_string()];
+    // The parsed subcommand chain: an option's value that spells a command is not one, and
+    // an argument that is not UTF-8 is no matter (`args_os`).
+    if let Ok(matches) = Cli::command().try_get_matches_from(std::env::args_os()) {
+        let mut node = &matches;
+        while let Some((name, sub)) = node.subcommand() {
+            words.push(name.to_string());
+            node = sub;
+        }
+    }
+    words.join(" ")
 }
 
 // Box each command before polling it. A single async match would carry
@@ -265,6 +319,7 @@ fn dispatch(
         Command::Decision(a) => Box::pin(cmd::owner::decision(ctx, a)),
         Command::Screen(a) => Box::pin(cmd::screen::run(ctx, a)),
         Command::Route(a) => Box::pin(cmd::route::run(ctx, a)),
+        Command::Runbook(a) => Box::pin(cmd::runbook::run(ctx, a)),
         Command::Console(a) => Box::pin(cmd::console::run(ctx, a)),
         Command::Slack(a) => Box::pin(cmd::slack::run(ctx, a)),
         Command::Usage(a) => Box::pin(cmd::usage::run(ctx, a)),
@@ -285,6 +340,23 @@ mod tests {
         let group = cli.find_subcommand_mut(group).unwrap();
         let command = group.find_subcommand_mut(command).unwrap();
         command.render_long_help().to_string()
+    }
+
+    /// r6 on hgl-ai#726: the help still promised exit 1 for an absence.
+    #[test]
+    fn status_list_help_documents_the_periodic_outcomes() {
+        let h = help("status", "list")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for needle in [
+            "`found: …` or, a confirmed absence, `absent: …`; both exit 0",
+            "exits non-zero and prints neither",
+            "post only on `absent:`",
+        ] {
+            assert!(h.contains(needle), "missing {needle:?} in {h}");
+        }
+        assert!(!h.contains("exit status 1 when there is none"), "{h}");
     }
 
     #[test]

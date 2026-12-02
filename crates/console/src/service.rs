@@ -37,15 +37,15 @@ pub fn next_tick(now: DateTime<Utc>, every: Duration) -> DateTime<Utc> {
     Utc.timestamp_opt(t, 0).single().unwrap_or(now)
 }
 
-/// The `tick` note for the controller at `at` (OWN-7).
+/// The `tick` note for the controller at `at` (OWN-7). It orders no status post: the
+/// controller decides that in tick step 7 from the cadence of the runbook revision it runs
+/// under, which the console's own configuration may not match (hgl-ai#721).
 pub fn tick_note(controller: &Seat, at: DateTime<Utc>) -> Note {
-    let mut n = Note::new(
-        Seat::console(),
-        controller.clone(),
-        Kind::Tick,
-        "[console] Tick: a status report is due (OWN-1). Post it with `hgl-ai status post`; \
-         read `hgl-ai decision tail` and `hgl-ai thread list --open` first (OWN-8).",
-    );
+    let body = "[console] Tick: run the tick checklist (OWN-7). Step 7 decides whether a \
+                periodic status report is due, from your runbook's status cadence and \
+                `hgl-ai status list` (OWN-1). Read `hgl-ai decision tail` and \
+                `hgl-ai thread list --open` first (OWN-8).";
+    let mut n = Note::new(Seat::console(), controller.clone(), Kind::Tick, body);
     n.created_at = hgl_ai_proto::utc_stamp(at);
     n
 }
@@ -1818,6 +1818,21 @@ pub(crate) mod tests {
             tick_note(&Seat::new("claude").unwrap(), t).msg_id()
         );
         n.validate().unwrap();
+    }
+
+    /// r6: the console's local cadence may differ from the published runbook's, so no
+    /// tick orders a post; step 7 decides from the revision the controller runs under.
+    #[test]
+    fn no_tick_orders_a_status_post() {
+        let c = Seat::new("claude").unwrap();
+        for h in 0..7 {
+            let at = Utc.with_ymd_and_hms(2026, 12, 2, h, 0, 0).unwrap();
+            let n = tick_note(&c, at);
+            n.validate().unwrap();
+            assert!(n.body.contains("run the tick checklist"), "{}", n.body);
+            assert!(n.body.contains("Step 7 decides"), "{}", n.body);
+            assert!(!n.body.contains("is due (OWN-1)") && !n.body.contains("Post it"));
+        }
     }
 
     #[tokio::test]

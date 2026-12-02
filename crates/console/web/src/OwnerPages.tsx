@@ -1,11 +1,10 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  getConversations, getDecisions, getQuestions, getThread, postOwner, SessionExpired, type ThreadDetail,
+  getConversations, getQuestions, getThread, postOwner, SessionExpired, type ThreadDetail,
 } from "./api";
 import { useOwnerDraft } from "./OwnerDrafts";
 import { Link, navigate } from "./navigation";
-import { realStamp } from "./parse";
 import { Stamp } from "./OwnerTime";
 import { OwnerMarkdown, StatusReports } from "./StatusReports";
 import { ThreadList, threadPath } from "./ThreadList";
@@ -14,45 +13,16 @@ import { KindBadge, PageHeader, PriorityBadge, StateBadge } from "./ui";
 const refresh = 15_000;
 
 export function Status() {
-  const decisions = useQuery({ queryKey: ["decisions"], queryFn: getDecisions, refetchInterval: 60_000 });
-  const [expanded, setExpanded] = useState(
-    () => typeof window !== "undefined" && window.location.hash === "#decisions",
-  );
-  useEffect(() => {
-    if (decisions.data && typeof window !== "undefined" && window.location.hash === "#decisions") {
-      setExpanded(true);
-      document.getElementById("decisions")?.scrollIntoView();
-    }
-  }, [decisions.data]);
-  const lines = (decisions.data ?? []).slice().reverse();
   return (
     <>
-      <PageHeader title="Status" subtitle="Reports from the controller and coordinator, newest first." />
+      <PageHeader
+        title="Status"
+        subtitle="Reports from the controller and coordinator, newest first."
+        actions={<Link className="btn-quiet" href="/decisions">Controller log</Link>}
+      />
       <section className="card" aria-label="Status reports">
         <StatusReports />
       </section>
-      {decisions.isError && <p role="alert">Could not read the recent decisions.</p>}
-      {!!decisions.data?.length && (
-        <section className="card decisions-card" id="decisions">
-          <details open={expanded} onToggle={(event) => setExpanded(event.currentTarget.open)}>
-            <summary>
-              <span className="summary-title">Recent decisions</span>
-              <span className="meta">newest {decisions.data.length}</span>
-            </summary>
-            <ul className="decision-lines">
-              {lines.map((line, index) => {
-                const space = line.indexOf(" ");
-                const at = line.slice(0, space);
-                return (
-                  <li key={index}>
-                    {space > 0 && realStamp(at) ? <><Stamp at={at} /> {line.slice(space + 1)}</> : line}
-                  </li>
-                );
-              })}
-            </ul>
-          </details>
-        </section>
-      )}
     </>
   );
 }

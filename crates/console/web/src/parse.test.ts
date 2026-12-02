@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { age, parseBacklog, parseLanded, realStamp, parsePrs, parseTasks, parseTrees, relative, span, stage, when } from "./parse";
+import { age, ownerClock, ownerDay, parseBacklog, parseLanded, realStamp, parsePrs, parseTasks, parseTrees, relative, span, stampMs, stage, when } from "./parse";
 import { runOut, severity, windowMinutes } from "./tables";
 
 describe("parsers", () => {
@@ -156,5 +156,15 @@ describe("parsers", () => {
     expect(severity(10, "ok")).toBe("ok");
     expect(runOut(5, now + 299 * 60_000, "5h", now, now).level).toBe("unknown");
     expect(runOut(5, null, "5h", now, now).level).toBe("unknown");
+  });
+});
+
+describe("owner time labels", () => {
+  it("shows the clock and the day in the owner's zone", () => {
+    const at = stampMs("20261130T210000Z")!;
+    expect(ownerClock(at, "Asia/Dubai")).toBe("01:00");
+    expect(ownerDay(at, "Asia/Dubai")).toBe("1 Dec 2026");
+    expect(ownerClock(at, "UTC")).toBe("21:00");
+    expect(ownerDay(at, "Mars/Olympus")).toBe("30 Nov 2026");
   });
 });

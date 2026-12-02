@@ -8,6 +8,7 @@
 pub(crate) mod fetch;
 pub mod local;
 pub mod ssh;
+pub(crate) mod toolchain;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

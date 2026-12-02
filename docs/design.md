@@ -274,6 +274,17 @@ nats_version = "2.15.3"
 auth = "users"                         # a hub user per client; "token": older single token
 units = "system"                       # the server user's: system units; default "user"
 
+[fleet]                                # headless controller policy (docs/owner.md §5)
+status_post_every = "3h"               # default: every tick
+[fleet.open_prs]
+hgl-compiler = 6                       # a repository not listed has no cap
+[[fleet.track]]                        # tick step 8: a phased programme (docs/owner.md §5)
+issue = "hgl-ai#728"
+through = 6
+[[fleet.prefer]]                       # first matching row wins; see examples/hgl-fleet.toml
+class = "simple"
+models = ["gpt-6.1-terra"]
+
 [console]                              # hub host only (docs/owner.md)
 listen = "127.0.0.1:8443"              # loopback or tailnet address, never 0.0.0.0
 url = "https://hub.example.ts.net"     # the stable name passkeys are bound to
@@ -464,8 +475,10 @@ granted what the page's own watches need and no more (`users::permissions`):
 - Its inbox prefix is `_INBOX_VIEWER`, the only subjects it may subscribe to: it never
   sees another client's replies on `_INBOX.>` (the console's reads of sessions and
   threads). Every other user's is `_INBOX.<public key>`, likewise its own (hgl-ai#111).
-- Of `HGL_STATE`, only `prs`, `backlog`, `landed.log`, `tasks`, `mode` and `hold`, by
-  subject: direct gets `DIRECT.GET.<stream>.<subject>`, never the forms whose body names
+- Of `HGL_STATE`, only `prs`, `backlog`, `landed.log`, `tasks`, `mode`, `hold`, `power`,
+  `dispatch.idle` and the one-token `train.*` (each repository's `train.<repo>`, never
+  the `train.order.<repo>` beside it), by subject: direct gets
+  `DIRECT.GET.<stream>.<subject>`, never the forms whose body names
   the key (`DIRECT.GET.<stream>`, `STREAM.MSG.GET`). No `verdict.*`, `decisions.log` or
   `coord.alerts`. The page watches each key on its own.
 - Consumers only in the filtered create form,

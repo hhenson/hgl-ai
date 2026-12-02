@@ -3,25 +3,61 @@
 
 const timeFormats = new Map<string, Intl.DateTimeFormat>();
 
-/** Render an instant in the owner’s zone with a numeric offset. */
-export function ownerTime(at: number, timezone: string): string {
-  let format = timeFormats.get(timezone);
+/** A cached formatter and the zone it actually used: an unknown zone falls back to UTC. */
+function formatter(
+  cache: Map<string, Intl.DateTimeFormat>,
+  timezone: string,
+  options: Intl.DateTimeFormatOptions,
+): { format: Intl.DateTimeFormat; zone: string } {
+  let format = cache.get(timezone);
   if (!format) {
     try {
-      format = new Intl.DateTimeFormat("en-GB", {
-        timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
-        hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "longOffset",
-      });
+      format = new Intl.DateTimeFormat("en-GB", { timeZone: timezone, ...options });
     } catch (e) {
       // An older browser may lack a name in the server's IANA database.
-      if (e instanceof RangeError && timezone !== "UTC") return ownerTime(at, "UTC");
+      if (e instanceof RangeError && timezone !== "UTC") return formatter(cache, "UTC", options);
       throw e;
     }
-    timeFormats.set(timezone, format);
+    cache.set(timezone, format);
   }
-  const parts = Object.fromEntries(format.formatToParts(at).map(({ type, value }) => [type, value]));
-  const offset = timezone === "UTC" ? "UTC" : parts.timeZoneName.replace(/^GMT/, "") || "+00:00";
+  return { format, zone: timezone };
+}
+
+function partsOf(format: Intl.DateTimeFormat, at: number): Record<string, string> {
+  return Object.fromEntries(format.formatToParts(at).map(({ type, value }) => [type, value]));
+}
+
+/** Render an instant in the owner’s zone with a numeric offset. */
+export function ownerTime(at: number, timezone: string): string {
+  const { format, zone } = formatter(timeFormats, timezone, {
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "longOffset",
+  });
+  const parts = partsOf(format, at);
+  const offset = zone === "UTC" ? "UTC" : parts.timeZoneName.replace(/^GMT/, "") || "+00:00";
   return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute} ${offset}`;
+}
+
+const clockFormats = new Map<string, Intl.DateTimeFormat>();
+
+/** `14:05` in the owner’s zone. */
+export function ownerClock(at: number, timezone: string): string {
+  const { format } = formatter(clockFormats, timezone, {
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  });
+  const parts = partsOf(format, at);
+  return `${parts.hour}:${parts.minute}`;
+}
+
+const dayFormats = new Map<string, Intl.DateTimeFormat>();
+
+/** `2 Dec 2026` in the owner’s zone, for a day separator. */
+export function ownerDay(at: number, timezone: string): string {
+  const { format } = formatter(dayFormats, timezone, {
+    day: "numeric", month: "short", year: "numeric",
+  });
+  const parts = partsOf(format, at);
+  return `${parts.day} ${parts.month} ${parts.year}`;
 }
 
 /** Render a compact UTC stamp, leaving legacy text as written. */
@@ -149,10 +185,31 @@ export interface Scheduled {
   since: string;
   ready: string | null;
   gate: string | null;
+  /** Where the row is from and how old it is: the train's view, the coordinator's
+   *  reading, or both. Set where the tables are derived, not by the parsers. */
+  source?: string;
 }
 
 const text = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
 const count = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) > 0;
+
+/** One row of a `# car` line or of a train's published view. `repo` is the key's
+ *  repository, never the value's, so a row can only ever belong to the train it came
+ *  from. A row that is not whole is skipped. */
+function carRow(v: unknown, repo: string): Scheduled | null {
+  const r = v as Record<string, unknown> | null;
+  const head = text(r?.head), state = text(r?.state), since = text(r?.since);
+  if (!r || !count(r.pr) || !count(r.position) || !head || !state || !since) return null;
+  const builds = (Array.isArray(r.builds) ? (r.builds as Record<string, unknown>[]) : []).flatMap((b) => {
+    const platform = text(b?.platform), at = text(b?.state);
+    return platform && at ? [{ platform, state: at, builder: text(b.builder), job: text(b.job) }] : [];
+  });
+  return {
+    repo, pr: r.pr, position: r.position, car: r.car === true, preference: count(r.preference) ? r.preference : null, head, state, since, builds,
+    base: text(r.base), tier: count(r.tier) ? r.tier : null, author: text(r.author), why: text(r.why),
+    receipt: text(r.receipt), bot: text(r.bot), ready: text(r.ready), gate: text(r.gate),
+  };
+}
 
 /** `# pipeline <UTC>` and the `# car <JSON>` lines after it (the coordinator), in the
  *  order the pull requests will land. A line that does not parse is skipped. */
@@ -168,19 +225,53 @@ export function parsePipeline(table: string): { read: string; rows: Scheduled[] 
     } catch {
       continue;
     }
-    const repo = text(v?.repo), head = text(v?.head), state = text(v?.state), since = text(v?.since);
-    if (!repo || !/^[A-Za-z0-9_.-]+$/.test(repo) || !count(v.pr) || !count(v.position) || !head || !state || !since) continue;
-    const builds = (Array.isArray(v.builds) ? (v.builds as Record<string, unknown>[]) : []).flatMap((b) => {
-      const platform = text(b?.platform), at = text(b?.state);
-      return platform && at ? [{ platform, state: at, builder: text(b.builder), job: text(b.job) }] : [];
-    });
-    rows.push({
-      repo, pr: v.pr, position: v.position, car: v.car === true, preference: count(v.preference) ? v.preference : null, head, state, since, builds,
-      base: text(v.base), tier: count(v.tier) ? v.tier : null, author: text(v.author), why: text(v.why),
-      receipt: text(v.receipt), bot: text(v.bot), ready: text(v.ready), gate: text(v.gate),
-    });
+    const repo = text(v?.repo);
+    if (!repo || !/^[A-Za-z0-9_.-]+$/.test(repo)) continue;
+    const row = carRow(v, repo);
+    if (row) rows.push(row);
   }
   return { read, rows };
+}
+
+/** One car of `HGL_STATE/train.<repo>`; only what the page needs when no view came. */
+/** One departure of the train, rendered in the admission table. */
+export interface TrainLeft {
+  pr: number;
+  why: string;
+  at: string;
+}
+
+/** What the page reads of `HGL_STATE/train.<repo>` (crates/gh/src/train.rs): the rows
+ *  its last pass published (the same shape as a `# car` row), and its departures. */
+export interface TrainDoc {
+  left: TrainLeft[];
+  /** The rows of the last published pass; absent until one has published. */
+  view: Scheduled[] | null;
+}
+
+/** A train key's value; null when it is not a train the page can show. */
+export function parseTrain(repo: string, value: string): TrainDoc | null {
+  if (!/^[A-Za-z0-9_.-]+$/.test(repo) || repo.startsWith(".")) return null;
+  let v: Record<string, unknown>;
+  try {
+    v = JSON.parse(value);
+  } catch {
+    return null;
+  }
+  if (!v || typeof v !== "object") return null;
+  const left: TrainLeft[] = (Array.isArray(v.left) ? v.left : []).flatMap((l) => {
+    const r = l as Record<string, unknown> | null;
+    if (!r || !count(r.pr) || !text(r.at)) return [];
+    return [{ pr: r.pr, why: text(r.why) ?? "left the train", at: text(r.at)! }];
+  });
+  const view = (v.view as Record<string, unknown> | null)?.rows;
+  const rows = Array.isArray(view)
+    ? (view as unknown[]).flatMap((row) => {
+        const r = carRow(row, repo);
+        return r ? [r] : [];
+      })
+    : null;
+  return { left, view: rows };
 }
 
 export interface QueueRow {

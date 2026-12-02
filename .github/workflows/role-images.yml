@@ -15,6 +15,7 @@ on:
       - Cargo.lock
       - crates/**
       - skill/SKILL.md
+      - skill/controller-runbook.md
       - packaging/**
   workflow_dispatch:
 
