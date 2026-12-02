@@ -87,20 +87,34 @@ function Row({ entry, session }: { entry: DecisionEntry; session: Session | unde
   );
 }
 
-function Grouped({ entries, session }: { entries: DecisionEntry[]; session: Session | undefined }) {
-  const timezone = useContext(OwnerTimeZone);
-  const groups: { label: string; entries: DecisionEntry[] }[] = [];
+export interface DecisionGroup {
+  /** The first entry's stable ordinal: a label can repeat non-consecutively. */
+  key: number;
+  label: string;
+  entries: DecisionEntry[];
+}
+
+/** Consecutive entries grouped by their owner-time day. A label may repeat when an
+ *  undated line sits between dated ones or a stamp goes backwards, so a group is keyed
+ *  by its first entry, never by the label. */
+export function decisionGroups(entries: DecisionEntry[], timezone: string): DecisionGroup[] {
+  const groups: DecisionGroup[] = [];
   for (const entry of entries) {
     const ms = entry.at ? stampMs(entry.at) : null;
     const label = ms === null ? "Undated" : ownerDay(ms, timezone);
     const last = groups[groups.length - 1];
     if (last?.label === label) last.entries.push(entry);
-    else groups.push({ label, entries: [entry] });
+    else groups.push({ key: entry.ordinal, label, entries: [entry] });
   }
+  return groups;
+}
+
+function Grouped({ entries, session }: { entries: DecisionEntry[]; session: Session | undefined }) {
+  const timezone = useContext(OwnerTimeZone);
   return (
     <>
-      {groups.map((group) => (
-        <section key={group.label} className="decision-group" aria-label={group.label}>
+      {decisionGroups(entries, timezone).map((group) => (
+        <section key={group.key} className="decision-group" aria-label={group.label}>
           <h2 className="decision-day">{group.label}</h2>
           <ol className="decision-list">
             {group.entries.map((entry) => <Row key={entry.ordinal} entry={entry} session={session} />)}

@@ -3,40 +3,21 @@
 //! `controller.runbook.r<N>` keeps every revision unchanged, the history behind the
 //! Runbook page and its diffs.
 //!
-//! The writer is the lander's `hgl-ai runbook publish`; this is a tolerant reader of the
-//! agreed document (`v`, `revision`, `author`, `date`, `source`, `reason`, `text`, and an
-//! optional `status_post_secs`). It validates before showing and applies the console's
-//! redaction and bounds to every field.
+//! The writer is the lander's `hgl-ai runbook publish`; its contract lives in
+//! [`hgl_ai_proto::runbook`]. This reader reuses that key scheme, limits and
+//! validation, and parses through a local struct that ignores unknown fields: the page
+//! must keep working when a later writer adds one, while the writer still refuses it.
 
 use serde::{Deserialize, Serialize};
 
 use crate::text::{clean, clean_doc};
+use hgl_ai_proto::runbook::Runbook;
+pub use hgl_ai_proto::runbook::{KEY, MAX_FIELD, key_revision, revision_key};
 
-/// The key of the current revision.
-pub const KEY: &str = "controller.runbook";
-/// The longest document text the writer accepts: it goes whole into every controller
-/// prompt.
-pub const MAX_TEXT: usize = 32 << 10;
-/// The longest author, source and reason.
-const MAX_FIELD: usize = 512;
 /// A displayed document's bound, after redaction.
 pub const DISPLAY_TEXT_MAX: usize = 64 << 10;
 /// Revisions the page lists, newest first.
 pub const MAX_HISTORY: usize = 100;
-
-/// The key of revision `n`'s history entry.
-pub fn revision_key(n: u64) -> String {
-    format!("{KEY}.r{n}")
-}
-
-/// The revision a history key names, if it is one.
-pub fn key_revision(key: &str) -> Option<u64> {
-    let n = key.strip_prefix(KEY)?.strip_prefix(".r")?;
-    (!n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| n.parse().ok())
-        .flatten()
-        .filter(|&n| n > 0)
-}
 
 /// What the page shows of one revision.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -94,59 +75,32 @@ struct Stored {
     status_post_secs: Option<u64>,
 }
 
-/// Parse and validate a stored value for `key`. Unknown fields are tolerated (a reader
-/// must survive a writer that adds one); everything shown is redacted and bounded.
+/// Parse and validate a stored value for `key` with the writer's own validation.
+/// Unknown fields are tolerated (a reader must survive a writer that adds one);
+/// everything shown is redacted and bounded.
 pub fn parse(key: &str, value: &str) -> Result<Detail, String> {
-    let s: Stored = serde_json::from_str(value).map_err(|e| format!("not a runbook: {e}"))?;
-    if s.v != 1 {
-        return Err(format!("unknown version {}", s.v));
-    }
-    if s.revision == 0 {
-        return Err("revision starts at 1".into());
-    }
-    if hgl_ai_proto::check_stamp(&s.date).is_err() {
-        return Err(format!("revision {}: date is not a UTC stamp", s.revision));
-    }
-    for (name, field) in [
-        ("author", &s.author),
-        ("source", &s.source),
-        ("reason", &s.reason),
-    ] {
-        if field.trim().is_empty() || field.len() > MAX_FIELD {
-            return Err(format!(
-                "revision {}: {name} must be 1 to {MAX_FIELD} bytes",
-                s.revision
-            ));
-        }
-    }
-    if s.status_post_secs == Some(0) {
-        return Err(format!("revision {}: status_post_secs is 0", s.revision));
-    }
-    if s.text.trim().is_empty() || s.text.len() > MAX_TEXT {
-        return Err(format!(
-            "revision {}: text must be 1 to {MAX_TEXT} bytes",
-            s.revision
-        ));
-    }
-    if s.text
-        .chars()
-        .any(|c| c.is_control() && c != '\n' && c != '\t')
-    {
-        return Err(format!(
-            "revision {}: text has control characters",
-            s.revision
-        ));
-    }
-    let text = clean_doc(&s.text, DISPLAY_TEXT_MAX);
+    let s: Stored = serde_json::from_str(value).map_err(|e| format!("runbook: {e}"))?;
+    let doc = Runbook {
+        v: s.v,
+        revision: s.revision,
+        author: s.author,
+        date: s.date,
+        source: s.source,
+        reason: s.reason,
+        text: s.text,
+        status_post_secs: s.status_post_secs,
+    };
+    doc.validate()?;
+    let text = clean_doc(&doc.text, DISPLAY_TEXT_MAX);
     Ok(Detail {
         key: key.to_string(),
-        revision: s.revision,
-        author: clean(&s.author, MAX_FIELD),
-        date: clean(&s.date, MAX_FIELD),
-        source: clean(&s.source, MAX_FIELD),
-        reason: clean(&s.reason, MAX_FIELD),
-        status_post_secs: s.status_post_secs,
-        truncated: s.text.len() > DISPLAY_TEXT_MAX,
+        revision: doc.revision,
+        author: clean(&doc.author, MAX_FIELD),
+        date: clean(&doc.date, MAX_FIELD),
+        source: clean(&doc.source, MAX_FIELD),
+        reason: clean(&doc.reason, MAX_FIELD),
+        status_post_secs: doc.status_post_secs,
+        truncated: doc.text.len() > DISPLAY_TEXT_MAX,
         text,
     })
 }
@@ -154,6 +108,7 @@ pub fn parse(key: &str, value: &str) -> Result<Detail, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hgl_ai_proto::runbook::MAX_TEXT;
 
     fn doc(revision: u64, text: &str) -> String {
         serde_json::json!({
@@ -218,28 +173,58 @@ mod tests {
             v
         };
         let cases: [(serde_json::Value, &str); 8] = [
-            (base(2), "unknown version"),
-            (with("revision", 0.into()), "revision starts at 1"),
-            (with("date", "2026-12-02".into()), "date is not a UTC stamp"),
-            (with("author", "".into()), "author must be 1 to"),
-            (with("status_post_secs", 0.into()), "status_post_secs is 0"),
-            (with("text", "".into()), "text must be 1 to"),
-            (with("text", "bell \u{7}".into()), "control characters"),
+            (base(2), "runbook: unknown version"),
+            (with("revision", 0.into()), "runbook: revision starts at 1"),
+            (
+                with("date", "2026-12-02".into()),
+                "runbook: date is not a UTC stamp",
+            ),
+            (
+                with("author", "".into()),
+                "runbook: author must be one line of 1 to",
+            ),
+            (
+                with("status_post_secs", 0.into()),
+                "runbook: status_post_secs must be positive",
+            ),
+            (with("text", "".into()), "runbook: text must be 1 to"),
+            (
+                with("text", "bell \u{7}".into()),
+                "runbook: text has control characters",
+            ),
             (
                 with("text", "x".repeat(MAX_TEXT + 1).into()),
-                "text must be 1 to",
+                "runbook: text must be 1 to",
             ),
         ];
         for (value, want) in cases {
             let err = parse(KEY, &value.to_string()).unwrap_err();
             assert!(err.contains(want), "{err} != {want}");
             assert!(!err.contains("\u{7}"), "the character leaked: {err:?}");
+            // The reader refuses exactly what the writer's own contract refuses.
+            assert!(
+                Runbook::parse(&value.to_string()).is_err(),
+                "{value} was read as valid"
+            );
         }
         assert!(parse(KEY, "{").is_err());
-        // A future writer's extra field does not break the reader.
+    }
+
+    /// The console reader keeps its tolerance for unknown fields even though the shared
+    /// writer contract denies them: a later writer's extra field must not blank the page.
+    #[test]
+    fn the_reader_tolerates_an_unknown_field_the_writer_refuses() {
         let mut v: serde_json::Value = serde_json::from_str(&doc(1, "x")).unwrap();
         v["extra"] = true.into();
-        assert!(parse(KEY, &v.to_string()).is_ok());
+        let json = v.to_string();
+        assert!(
+            Runbook::parse(&json).is_err(),
+            "the writer's contract denies an unknown field"
+        );
+        assert!(
+            parse(KEY, &json).is_ok(),
+            "the reader must survive a later writer's field"
+        );
     }
 
     #[test]

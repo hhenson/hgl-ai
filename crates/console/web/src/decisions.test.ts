@@ -2,8 +2,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
-import type { DecisionPage, Session } from "./api";
-import { Decisions } from "./Decisions";
+import type { DecisionEntry, DecisionPage, Session } from "./api";
+import { decisionGroups, Decisions } from "./Decisions";
 import { OwnerTimeZone } from "./OwnerTime";
 
 const session: Session = {
@@ -77,4 +77,29 @@ it("passes the URL's filters to the source tabs and the pager", () => {
 it("says so when no decision matches", () => {
   const html = render("?source=other", { total: 0, page: 0, pages: 0, limit: 50, entries: [] });
   expect(html).toContain("No decision matches these filters.");
+});
+
+it("keys separated groups with the same day label apart", () => {
+  const entries: DecisionEntry[] = [
+    { ordinal: 6, at: "20261202T100000Z", source: "owner", body: "a" },
+    { ordinal: 5, at: "20261201T100000Z", source: "other", body: "b" },
+    // A stamp inversion puts 2 Dec after 1 Dec: the label repeats, separated.
+    { ordinal: 4, at: "20261202T090000Z", source: "controller", body: "c" },
+    // So does an undated line between two dated ones.
+    { ordinal: 3, source: "other", body: "undated" },
+    { ordinal: 2, at: "20261202T080000Z", source: "owner", body: "d" },
+  ];
+  const groups = decisionGroups(entries, "UTC");
+  expect(groups.map((g) => g.label)).toEqual([
+    "2 Dec 2026", "1 Dec 2026", "2 Dec 2026", "Undated", "2 Dec 2026",
+  ]);
+  // The first entry's ordinal keys each group, so the repeated labels stay distinct.
+  expect(groups.map((g) => g.key)).toEqual([6, 5, 4, 3, 2]);
+  expect(new Set(groups.map((g) => g.key)).size).toBe(groups.length);
+
+  // Consecutive entries of the same day still share one group.
+  const same = decisionGroups([entries[0], { ...entries[0], ordinal: 7 }], "UTC");
+  expect(same).toHaveLength(1);
+  expect(same[0]).toMatchObject({ key: 6, label: "2 Dec 2026" });
+  expect(same[0].entries).toHaveLength(2);
 });
