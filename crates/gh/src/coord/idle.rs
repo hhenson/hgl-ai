@@ -56,7 +56,9 @@ impl Snapshot {
         }
         let idle: BTreeSet<_> = hosts
             .iter()
-            .filter(|host| host.bridge.as_ref().is_none_or(|bridge| !bridge.upgrading))
+            .filter(|host| {
+                host.power.awake() && host.bridge.as_ref().is_none_or(|bridge| !bridge.upgrading)
+            })
             .flat_map(|host| &host.seats)
             .filter(|seat| {
                 seat.role == Role::Implementor
@@ -205,7 +207,7 @@ async fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hgl_ai_proto::{Family, Runtime, SeatRecord, SeatTurn, TaskKey};
+    use hgl_ai_proto::{Family, Power, Runtime, SeatRecord, SeatTurn, TaskKey};
 
     #[cfg(feature = "integration-tests")]
     use crate::live_tests::{bus, hub};
@@ -216,6 +218,7 @@ mod tests {
 
     fn seat(name: &str, role: Role) -> SeatRecord {
         SeatRecord {
+            profile: None,
             seat: Seat::new(name).unwrap(),
             role,
             runtime: Runtime::Codex,
@@ -228,6 +231,8 @@ mod tests {
 
     fn host(now: DateTime<Utc>) -> HostRecord {
         HostRecord {
+            policy: Default::default(),
+            power: Power::Awake,
             host: "test".into(),
             bridge: None,
             seats: vec![
@@ -237,6 +242,8 @@ mod tests {
             ],
             memcap_gb: 16,
             work_root_free_gb: 50,
+            min_free_gb: None,
+            free_measured: false,
             updated_at: utc_stamp(now),
             accounts_capable: false,
         }
@@ -264,7 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_current_task_or_missing_heartbeat_ends_idleness() {
+    fn a_turn_current_task_sleep_or_missing_heartbeat_ends_idleness() {
         let start = parse_stamp("20260401T080000Z").unwrap();
         let mut host = host(start);
         let mut snapshot = Snapshot::default();
@@ -278,6 +285,7 @@ mod tests {
         let w1 = host.seats[0].seat.clone();
         assert_eq!(snapshot.seats.keys().collect::<Vec<_>>(), [&w1]);
         host.seats[0].turn = Some(SeatTurn {
+            through: None,
             task: None,
             review: false,
             started_at: utc_stamp(start),
@@ -293,11 +301,21 @@ mod tests {
         snapshot.observe(
             start + TimeDelta::minutes(10),
             max_gap,
-            &[host],
+            &[host.clone()],
             &[tree("w2", 2)],
         );
         assert_eq!(snapshot.seats[&w1].since, "20260401T081000Z");
-        snapshot.observe(start + TimeDelta::minutes(15), max_gap, &[], &[]);
+        let asleep = start + TimeDelta::minutes(15);
+        host.power = Power::Sleeping {
+            since: asleep.timestamp(),
+            grace_until: (asleep + TimeDelta::hours(1)).timestamp(),
+        };
+        snapshot.observe(asleep, max_gap, &[host.clone()], &[]);
+        assert!(snapshot.seats.is_empty());
+        host.power = Power::Awake;
+        snapshot.observe(start + TimeDelta::minutes(20), max_gap, &[host], &[]);
+        assert_eq!(snapshot.seats[&w1].since, "20260401T082000Z");
+        snapshot.observe(start + TimeDelta::minutes(25), max_gap, &[], &[]);
         assert!(snapshot.seats.is_empty());
     }
 
