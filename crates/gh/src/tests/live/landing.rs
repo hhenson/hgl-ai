@@ -186,7 +186,11 @@ async fn hgl_ai_landing_activates_another_repositorys_recipe_and_reports_its_rev
             .await
             .unwrap();
         let recipe = b.build_get("recipe.alpha").await.unwrap().unwrap();
-        assert_eq!(recipe.value, LAND_RECIPE.as_bytes(), "configured={configured}");
+        assert_eq!(
+            recipe.value,
+            LAND_RECIPE.as_bytes(),
+            "configured={configured}"
+        );
         assert!(recipe.revision > previous);
         let line = format!("Imported recipe.alpha revision {}.", recipe.revision);
         assert!(landed.after.contains(&line), "{:?}", landed.after);

@@ -26,7 +26,10 @@ fn read_source(
     path: &str,
     active: &[u8],
 ) -> SourceRead {
-    let endpoint = format!("repos/{}/{source}/contents/{path}?ref=main", cfg.github.owner);
+    let endpoint = format!(
+        "repos/{}/{source}/contents/{path}?ref=main",
+        cfg.github.owner
+    );
     let mut cmd = Cmd::unattended(gh.display().to_string())
         .args([
             "api",
@@ -100,15 +103,7 @@ pub(super) async fn checks(
         let mut unreadable = Vec::new();
         let mut matched = false;
         for source in sources {
-            match read_source(
-                sys,
-                cfg,
-                gh,
-                token,
-                source,
-                &path,
-                &recipe.content,
-            ) {
+            match read_source(sys, cfg, gh, token, source, &path, &recipe.content) {
                 SourceRead::Match => {
                     checks.push(Check::ok(
                         name.clone(),
@@ -131,10 +126,7 @@ pub(super) async fn checks(
         checks.push(if !unreadable.is_empty() {
             Check::warn(
                 name,
-                format!(
-                    "cannot read {path} on {} main",
-                    unreadable.join(" or ")
-                ),
+                format!("cannot read {path} on {} main", unreadable.join(" or ")),
                 "check GitHub access to the recipe sources and rerun doctor",
             )
         } else if !different.is_empty() {
