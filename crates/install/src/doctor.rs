@@ -747,6 +747,14 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             }
         });
     }
+    if !no_client {
+        let used: Vec<Runtime> = Runtime::ALL
+            .iter()
+            .copied()
+            .filter(|&rt| seat_uses(cfg.as_ref(), rt))
+            .collect();
+        out.extend(bridge_service_checks(sys, &used));
+    }
 
     if !no_client && let Some(cfg) = &cfg {
         // Match the bridge: ignore unresolvable hints from unrelated profiles.
@@ -3353,6 +3361,67 @@ mod tests {
             detail.contains("Bridge PID 12 upgrading, 1 turns left serves w1"),
             "{detail}"
         );
+    }
+
+    /// hgl-ai#713: the slots' drop-ins must agree, and a seat's CLI must be on the PATH
+    /// the selected unit gives the bridge, whatever the caller's own PATH finds.
+    #[test]
+    fn bridge_service_checks_compare_slots_and_the_service_path() {
+        let d = tempfile::tempdir().unwrap();
+        let mut f = Fake::new(d.path(), crate::Os::Linux);
+        f.env.path_var = "/opt/claude/bin:/usr/bin".into();
+        f.tool_at("claude", Path::new("/opt/claude/bin"));
+        f.tool_at("codex", Path::new("/usr/bin"));
+        let used = [Runtime::Claude, Runtime::Codex];
+        let unit = service::unit_path(&f.env, Service::Bridge);
+        let next = unit.with_file_name("hgl-ai-bridge-next.service");
+        let slot = unit.with_file_name("hgl-ai-bridge.slot");
+        let base = "[Service]\nEnvironment=\"PATH=/usr/bin\"\n";
+        let toolchain = b"[Service]\nEnvironment=PATH=/opt/claude/bin:/usr/bin\n";
+        f.write(&unit, base.as_bytes(), 0o644).unwrap();
+        f.write(&slot, b"a\n", 0o600).unwrap();
+        f.write(
+            &unit.with_file_name("hgl-ai-bridge.service.d/toolchain.conf"),
+            toolchain,
+            0o644,
+        )
+        .unwrap();
+        let at = |cs: &[Check], name: &str| {
+            let c = check(cs, name).unwrap_or_else(|| panic!("{name}: {cs:?}"));
+            (c.level, c.detail.clone())
+        };
+        // One unit: nothing to compare yet; the drop-in's PATH has both CLIs.
+        let cs = bridge_service_checks(&f, &used);
+        assert!(check(&cs, "bridge slots").is_none());
+        assert_eq!(at(&cs, "bridge PATH").0, Level::Ok);
+
+        // The standby unit lacks the drop-in: a warning naming the variable.
+        f.write(&next, base.as_bytes(), 0o644).unwrap();
+        let cs = bridge_service_checks(&f, &used);
+        let (level, detail) = at(&cs, "bridge slots");
+        assert_eq!(level, Level::Warn);
+        assert!(detail.contains("set PATH differently"), "{detail}");
+        assert_eq!(at(&cs, "bridge PATH").0, Level::Ok);
+
+        // After a handover onto it, the bridge's PATH lacks claude, though the
+        // caller's PATH has it.
+        f.write(&slot, b"b\n", 0o600).unwrap();
+        let cs = bridge_service_checks(&f, &used);
+        let (level, detail) = at(&cs, "bridge PATH");
+        assert_eq!(level, Level::Warn);
+        assert!(detail.contains(": claude;"), "{detail}");
+        assert!(!detail.contains("codex"), "{detail}");
+
+        // With the drop-in on both, both checks pass.
+        f.write(
+            &next.with_file_name("hgl-ai-bridge-next.service.d/toolchain.conf"),
+            toolchain,
+            0o644,
+        )
+        .unwrap();
+        let cs = bridge_service_checks(&f, &used);
+        assert_eq!(at(&cs, "bridge slots").0, Level::Ok);
+        assert_eq!(at(&cs, "bridge PATH").0, Level::Ok);
     }
 
     /// On the hub's host: `hub accounts` reads `nats.conf` against the registry, and

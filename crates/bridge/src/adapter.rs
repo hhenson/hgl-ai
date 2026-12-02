@@ -153,6 +153,12 @@ fn command_with_env(
     }
 }
 
+/// The `PATH` a turn's runtime is looked up on: the service's, with Cargo's `bin`.
+pub(crate) fn turn_path() -> Option<OsString> {
+    let var = |key: &str| std::env::var_os(key);
+    cargo_path(var("PATH"), var("CARGO_HOME"), var("HOME")).or_else(|| var("PATH"))
+}
+
 // Supply Cargo before the runtime starts so tool shells can inherit it without
 // relying on a login profile. Keep the service's tool search order.
 fn cargo_path(

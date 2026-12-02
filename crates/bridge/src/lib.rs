@@ -555,6 +555,8 @@ impl<B: BusApi> Bridge<B> {
             ));
         }
         tracing::info!(host = %self.cfg.host, seats = ?seats.iter().map(|s| s.name.to_string()).collect::<Vec<_>>(), "bridge starting");
+        // Before any seat takes a note: a turn that cannot start drops its notes.
+        self.check_runtimes(&seats).await;
         if self.opts.cap_method.unwrap_or_else(CapMethod::detect) == CapMethod::Scope {
             // Turn slices a bridge of this host left when it died.
             let gone = tokio::task::spawn_blocking(hgl_ai_cap::remove_stale_turn_slices)
@@ -664,6 +666,44 @@ impl<B: BusApi> Bridge<B> {
         }
         tracing::info!("bridge stopped");
         Ok(())
+    }
+
+    /// Tell the controller, once per seat at startup, which of its runtimes cannot start
+    /// here: their turns would drop notes (hgl-ai#713, a handover onto a unit whose `PATH`
+    /// lacks the CLI).
+    async fn check_runtimes(&self, seats: &[SeatConfig]) {
+        for s in seats {
+            let mut seen = std::collections::BTreeSet::new();
+            let missing: Vec<String> = s
+                .runtimes()
+                .filter(|rt| seen.insert(*rt))
+                .filter_map(|rt| {
+                    let program = self
+                        .opts
+                        .bins
+                        .get(&rt)
+                        .cloned()
+                        .unwrap_or_else(|| PathBuf::from(rt.as_str()));
+                    proc::missing_runtime(&program).map(|why| format!("{rt} ({why})"))
+                })
+                .collect();
+            if missing.is_empty() {
+                continue;
+            }
+            tracing::warn!(seat = %s.name, ?missing, "seat runtimes cannot start");
+            let body = format!(
+                "[bridge] {}/{}: at startup, cannot start {}. Turns on {} drop their notes. Put the CLI on the bridge service's PATH (`hgl-ai doctor` checks it) and restart the bridge.",
+                self.cfg.host,
+                s.name,
+                missing.join(", "),
+                if missing.len() == seen.len() {
+                    "every runtime of this seat"
+                } else {
+                    "these runtimes"
+                },
+            );
+            self.tell(&s.name, Kind::Note, None, body).await;
+        }
     }
 
     /// Serve the seat while this bridge holds it (its seat lock and lease, [`Self::take_seat`]);

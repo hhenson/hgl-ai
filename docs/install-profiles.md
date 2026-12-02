@@ -884,6 +884,14 @@ bridge PID for each seat and how many turns the outgoing bridge is waiting for.
 Doctor also reports the selected service unit. If an install is attempted during
 handover, retry it after the outgoing bridge exits.
 
+Operator drop-ins (`<unit>.d/*.conf`, such as a `toolchain.conf` that extends `PATH`)
+are copied from the running unit to the incoming one at each handover, replacing
+those of the same name; `90-hgl-ai-retirement.conf` is not copied. Drop-ins only the
+incoming unit has are kept and named. `doctor` warns (`bridge slots`) while the two
+units' drop-ins set different environments, and (`bridge PATH`) when a seat's CLI is
+not on the `PATH` the selected unit gives the bridge. At startup the bridge tells the
+controller which seat runtimes it cannot start, before a turn drops a note for them.
+
 For bridges managed outside these systemd units, start the replacement with the
 same configuration and seats under a separate supervisor job and send SIGHUP to
 the old bridge PID. Use separate jobs on macOS too. `bridge run` waits up to
