@@ -653,6 +653,7 @@ The four failures of 2026-12-02 and what answers each:
 | `HGL_TIMERS/st.<user>.<name>` | `timer` only | state (TIMER-9); no payload, so the `viewer` may watch it |
 | `HGL_TIMERS/win.<user>.<name>` | `timer` only | a window's level (TIMER-8) |
 | `HGL_TIMERS/rej.<request id>` | `timer` only | a refused request and its reason; removed after 1 h |
+| `HGL_TIMERS/act.<user>` | `timer` only, from the service's signed request | the actions a service accepts in a `call` registered for it (TIMER-16) |
 
 `<user>` is the registrant's hub user; `<name>` matches `^[a-z0-9][a-z0-9_=-]{0,63}$`
 (a repository name encoded as routing events encode it). The command line takes
@@ -665,19 +666,41 @@ fire is pulled by a consumer filtered to the registrant's own subject, an answer
 
 - **TIMER-4 — Requests are signed and checked by the generator** (*proposed*). The NKey
   signature of the note header (docs/protocol.md §1), over the request. The generator
-  verifies it against the hub user registry, applies the table below, then writes `def`
+  verifies it against the hub user registry, applies TIMER-16, then writes `def`
   and `st` in that order. A `put` with an unchanged body is a no-op; a changed one
   replaces the schedule and keeps the state. Services register from their own
   configuration at start and cancel what they no longer configure, so `status_every`
   stays in `[console]` and the train list stays `[github.gate.<repo>] train`.
 
-  | Registrant | May register | Limits |
+- **TIMER-16 — Who may request a timer** (*agreed*, thread `q-15f82015`; the examples
+  and limits are *proposed*). HPH, 2026-12-02: "workers, reviewers definitely don't get
+  to request scheduled tasks ... The controller can request timers to be setup for any
+  component it deems fit as can the owner." The list starts here and grows as a need is
+  shown; a role not listed is refused.
+
+  | Requester | May register | Examples expected |
   | --- | --- | --- |
-  | `console` | `note` of kind `tick` or `note` to the controller | — |
-  | `coord`, `builder`, `lander`, a service's `seat` user | `call` to itself; windows | period at least 10 s |
-  | a seat host (agents, bridges) | `note` of kind `note` to a seat (*open*, thread Q3) | 16 live per user, period at least 5 min, expiry required and at most 7 d, body at most 4 KiB |
-  | `[timer] operators` (default: the console, the controller's hub user) | `fire` any timer; `pause` up to 24 h | — |
-  | `admin`, the console for a signed-in owner | `pause` without limit, `resume`, `cancel` | — |
+  | Owner (the console, signed in) | any timer, for any component; `pause` without limit, `resume`, `cancel` | a note to the controller at a date ("revisit hgl-ai#545 on Monday 09:00"); a status schedule by time of day; pausing a train for a maintenance hour |
+  | Controller seat | any timer, for any component; `fire` any; `pause` up to 24 h | a check on a blocked seat in 30 min; a follow-up on a release watch; a repository's train period; a train fired now; a note to triage each weekday morning |
+  | Triage seat | `note` to itself | re-assess the ready queue every 4 h; look again at an issue awaiting its reporter in 2 d |
+  | Builder service, and a build agent's seat when one exists | `call` or `note` to itself | a nightly full build of `main` per repository; a cache prune each week; a toolchain probe each day |
+  | Console service | `note` of kind `tick` or `note` to the controller | the status tick (`status_every`) |
+  | Coordinator service | `call` to itself; windows | the provider peak window (hgl-ai#545); the pre-check harvest period |
+  | Train runner, lander | `call` to itself | a train step per repository |
+  | Implementor, reviewer, architect, screen | nothing | ask the controller, who may register one for them |
+
+  Limits for a seat's timers: 16 live per seat, a period of at least 5 min, a body of at
+  most 4 KiB; a service's period is at least 10 s.
+  - **For another component.** The owner and the controller name the registrant with
+    `--for`. A `note` goes to any seat or role. A `call` goes to a service only for an
+    action that service lists in `HGL_TIMERS/act.<user>` (the train runner: `step
+    <repo>`; a builder: `build-main <repo>`), so TIMER-2 holds: no command is named.
+  - **Telling seats apart.** A hub user is a host, not a seat. A seat's request names
+    its seat; the generator takes it only when the signer's host holds that seat's
+    lease (`HGL_LOCKS/seat.<seat>`) and `HGL_HOSTS` gives the seat a listed role. Seats
+    of one host share its key, so this stops another host, not another seat of the
+    controller's host; the same holds for notes today. A controller on a host of its
+    own closes it.
 
 - **TIMER-5 — Schedule forms** (*proposed*).
   - `every DUR`: fixed rate on multiples since the epoch, with an optional offset
@@ -745,7 +768,7 @@ fire is pulled by a consumer filtered to the registrant's own subject, an answer
 
 ### 10.6 Security
 
-- **TIMER-13 — Who may do what** (*proposed*) is TIMER-4's table, enforced in the
+- **TIMER-13 — Who may do what** (*proposed*) is TIMER-16's table, enforced in the
   generator, and the subject table, enforced by the hub. Isolation between roles needs
   the role-account layout (hgl-ai#141), as for the pre-check store. Until then a forged
   fire must be harmless: receivers verify the generator's signature against a
@@ -800,7 +823,7 @@ fire is pulled by a consumer filtered to the registrant's own subject, an answer
   ```
   hgl-ai timer run                          the generator (its hub service runs this)
   hgl-ai timer add NAME (--every D | --after D | --cron E [--tz Z] | --at T | --in D)
-                  [--to SEAT|role:ROLE] [--body-file F] [--not-after D] [--misfire once|skip] [--expires D]
+                  [--for USER [--action A]] [--to SEAT|role:ROLE] [--body-file F] [--not-after D] [--misfire once|skip] [--expires D]
   hgl-ai timer list [--mine] | show ID | cancel ID | fire ID | pause ID --until T | resume ID
   hgl-ai timer window list | show ID
   hgl-ai train run                          the train runner (its service runs this)
@@ -851,8 +874,10 @@ by the receiver, as now (a train pass defers under `hold`), not by the generator
 - a stop between each pair of TIMER-10's writes, then a restart: one fire per slot
   (PC-10);
 - two generators on one timer: one fire (PC-11);
-- unsigned, wrongly signed and over-limit requests, and each row of TIMER-4's table,
-  refused; a fire or `done` from another key ignored (PC-12);
+- unsigned, wrongly signed and over-limit requests refused; each row of TIMER-16's
+  table, with an implementor's and a reviewer's request refused, a seat named by a host
+  that does not hold its lease refused, and a `--for` call outside the service's listed
+  actions refused; a fire or `done` from another key ignored (PC-12);
 - bodies and `detail` bounded and redacted (PC-4);
 - misfire rules: `once`, `skip`, a late one-shot;
 - the bridge: an expired timer note takes no turn; several fires of one timer give one;
