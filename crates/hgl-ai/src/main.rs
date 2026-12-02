@@ -146,15 +146,38 @@ async fn run(cli: Cli, notify_socket: Option<std::ffi::OsString>) {
         .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("HGL_AI_LOG").unwrap_or_else(|_| {
-                tracing_subscriber::EnvFilter::new("warn,hgl_ai_gh::budget=info")
+                tracing_subscriber::EnvFilter::new(
+                    "warn,hgl_ai_gh::budget=info,hgl_ai_gh::meter=info",
+                )
             }),
         )
         .init();
+    hgl_ai_gh::meter::set_caller(&meter_caller());
+    if matches!(&cli.command, Command::Bridge(_)) {
+        // The bridge runs for days: report its GitHub use as it goes (hgl-ai#753).
+        tokio::spawn(async {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(600));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                hgl_ai_gh::meter::log_report(12);
+            }
+        });
+    }
     let ctx = cmd::Ctx {
         config_path: cli.config,
         json: cli.json,
     };
     let res = dispatch(&ctx, cli.command, notify_socket).await;
+    // A short command reports its GitHub calls only when asked to.
+    if std::env::var_os("HGL_AI_GH_METER").is_some() {
+        for l in hgl_ai_gh::meter::take_report() {
+            eprintln!(
+                "gh-meter {} | {} | {} | {} | {}",
+                l.caller, l.stage, l.call, l.outcome, l.count
+            );
+        }
+    }
     let code = match res {
         Ok(code) => code,
         Err(e) => {
@@ -163,6 +186,34 @@ async fn run(cli: Cli, notify_socket: Option<std::ffi::OsString>) {
         }
     };
     std::process::exit(code);
+}
+
+/// What this process is, for the GitHub call counts (hgl-ai#753): the seat's role and the
+/// command words (`implementor gh land`). Only names of commands and roles are used, never
+/// an argument's value.
+fn meter_caller() -> String {
+    use clap::CommandFactory as _;
+    const ROLES: [&str; 5] = [
+        "controller",
+        "implementor",
+        "reviewer",
+        "triage",
+        "architect",
+    ];
+    let role = std::env::var("HGL_AI_ROLE")
+        .ok()
+        .and_then(|r| ROLES.into_iter().find(|k| *k == r))
+        .unwrap_or("-");
+    let mut node = Cli::command();
+    let mut words = vec![role.to_string()];
+    for arg in std::env::args().skip(1) {
+        let Some(sub) = node.find_subcommand(&arg).cloned() else {
+            continue;
+        };
+        words.push(sub.get_name().to_string());
+        node = sub;
+    }
+    words.join(" ")
 }
 
 // Box each command before polling it. A single async match would carry

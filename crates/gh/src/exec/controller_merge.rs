@@ -272,10 +272,10 @@ case "$*" in
   "api --method GET --hostname github.com --include -- repos/o/r/pulls/7/reviews?per_page=100")
     test "$GH_TOKEN" = bot-example
     echo '[]' ;;
-  "api --method GET --hostname github.com -- repos/o/r/pulls/7")
+  "api --include --method GET --hostname github.com -- repos/o/r/pulls/7")
     test "$GH_TOKEN" = bot-example
     echo '{"number":7,"state":"open","draft":false,"base":{"ref":"main","sha":"2222222222222222222222222222222222222222"},"head":{"sha":"1111111111111111111111111111111111111111"}}' ;;
-  "api --method GET --hostname github.com -- repos/o/r/git/ref/heads/main")
+  "api --include --method GET --hostname github.com -- repos/o/r/git/ref/heads/main")
     test "$GH_TOKEN" = bot-example
     echo '{"object":{"sha":"2222222222222222222222222222222222222222"}}' ;;
   "api -X POST repos/o/r/pulls/7/reviews --input - --hostname github.com")
@@ -290,7 +290,7 @@ case "$*" in
     body=$(cat)
     case "$body" in *'"sha":"1111111111111111111111111111111111111111"'*) ;; *) exit 1 ;; esac
     echo '{"status":"pending","details":{"uuid":"u-1"}}' ;;
-  "api repos/o/r/pulls/7/merge-async/u-1")
+  "api --include repos/o/r/pulls/7/merge-async/u-1")
     test "$GH_TOKEN" = bot-example
     echo '{"status":"merged"}' ;;
   *)

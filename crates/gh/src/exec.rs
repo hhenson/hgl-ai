@@ -10,11 +10,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{Error, Result};
 
+mod conditional;
+pub use conditional::Etags;
 mod controller_merge;
 pub use controller_merge::{LandingWrite, MergeRequest};
 
 /// What one `gh` run returned.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Output {
     pub ok: bool,
     pub stdout: String,
@@ -204,6 +206,8 @@ pub struct GhCli {
     pub token: Option<String>,
     /// Path only. The controller credential is never cached on the runner.
     pub merge_token_file: Option<String>,
+    /// Answers kept for conditional reads (hgl-ai#753), shared by clones of this runner.
+    pub etags: std::sync::Arc<conditional::Etags>,
 }
 
 impl Default for GhCli {
@@ -214,6 +218,7 @@ impl Default for GhCli {
             timeout: Duration::from_secs(90),
             token: None,
             merge_token_file: None,
+            etags: Default::default(),
         }
     }
 }
@@ -254,6 +259,8 @@ impl GhCli {
             return Err(Error::Auth(format!("{} is empty", path.display())));
         }
         self.token = Some(t.to_string());
+        // An answer is the credential's own; a new credential starts without any.
+        self.etags = Default::default();
         Ok(self)
     }
 }
@@ -287,9 +294,70 @@ impl Gh for GhCli {
         include_headers: bool,
         max: usize,
     ) -> Result<String> {
+        let args = read_args(path, include_headers);
+        let get = conditional::plain_get(&args).expect("a bounded read is a plain GET");
+        let etag = self.etags.etag(&get);
+        let sent = conditional::request_args(&args, etag.as_deref());
+        // The headers a conditional run asks for are not the caller's bytes.
+        let out = self.run_bounded(&sent, max + HEADER_ALLOWANCE).await?;
+        let (settled, outcome) = match self.etags.settle(&get, out) {
+            conditional::Settled::NotModified(o) => (o, meter::Outcome::NotModified),
+            conditional::Settled::Fresh(o) => (o, meter::Outcome::Ok),
+            conditional::Settled::Other(o) => (o, meter::Outcome::Failed),
+        };
+        meter::record(&args, outcome);
+        if !settled.ok {
+            return Err(bounded_read_error(
+                settled.stderr.as_bytes(),
+                settled.stdout.as_bytes(),
+            ));
+        }
+        if settled.stdout.len() > max {
+            return Err(Error::ResponseTooLarge);
+        }
+        Ok(settled.stdout)
+    }
+
+    async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
+        let Some(get) = conditional::plain_get(&args).filter(|_| stdin.is_none()) else {
+            let out = self.run(args.clone(), stdin).await;
+            let outcome = match &out {
+                Ok(o) if o.ok => meter::Outcome::Ok,
+                _ => meter::Outcome::Failed,
+            };
+            meter::record(&args, outcome);
+            return out;
+        };
+        let etag = self.etags.etag(&get);
+        let sent = conditional::request_args(&args, etag.as_deref());
+        let ran = match self.run(sent, None).await {
+            Ok(ran) => ran,
+            Err(e) => {
+                meter::record(&args, meter::Outcome::Failed);
+                return Err(e);
+            }
+        };
+        let (out, outcome) = match self.etags.settle(&get, ran) {
+            conditional::Settled::NotModified(o) => (o, meter::Outcome::NotModified),
+            conditional::Settled::Fresh(o) => (o, meter::Outcome::Ok),
+            conditional::Settled::Other(o) => (o, meter::Outcome::Failed),
+        };
+        meter::record(&args, outcome);
+        Ok(out)
+    }
+}
+
+/// What the headers of a conditional read may add to a bounded read's bytes.
+const HEADER_ALLOWANCE: usize = 16 * 1024;
+
+use crate::meter;
+
+impl GhCli {
+    /// One bounded run of `gh`: at most `limit` bytes of output.
+    async fn run_bounded(&self, args: &[String], limit: usize) -> Result<Output> {
         let failed = || crate::invalid("could not read bounded GitHub response");
         let mut cmd = self.command()?;
-        cmd.args(read_args(path, include_headers))
+        cmd.args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env("GH_PROMPT_DISABLED", "1")
@@ -302,23 +370,26 @@ impl Gh for GhCli {
             let mut bytes = Vec::new();
             let mut stderr = Vec::new();
             tokio::try_join!(
-                async { stdout.take(max as u64 + 1).read_to_end(&mut bytes).await },
+                async { stdout.take(limit as u64 + 1).read_to_end(&mut bytes).await },
                 async { diagnostics.take(4096).read_to_end(&mut stderr).await }
             )
             .map_err(|_| failed())?;
-            if bytes.len() > max {
+            if bytes.len() > limit {
                 return Err(Error::ResponseTooLarge);
             }
-            if !child.wait().await.map_err(|_| failed())?.success() {
-                return Err(bounded_read_error(&stderr, &bytes));
-            }
-            String::from_utf8(bytes).map_err(|_| failed())
+            let ok = child.wait().await.map_err(|_| failed())?.success();
+            Ok(Output {
+                ok,
+                stdout: String::from_utf8(bytes).map_err(|_| failed())?,
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            })
         })
         .await
         .map_err(|_| failed())?
     }
 
-    async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
+    /// One `gh` run, unconditionally.
+    async fn run(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
         let shown = args.join(" ");
         let mut cmd = self.command()?;
         if matches!(self.launch, GhLaunch::Release)
