@@ -126,15 +126,7 @@ pub(super) fn lock(sys: &dyn System) -> Result<Option<BridgeInstallGuard>> {
         .with_file_name("hgl-ai-bridge.install.lock");
     sys.mkdir(path.parent().expect("unit directory"))
         .map_err(io_at(&path))?;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .map_err(io_at(&path))?;
-    file.try_lock().map_err(|e| io_at(&path)(e.into()))?;
-    Ok(Some(BridgeInstallGuard(file)))
+    lock_file(&path).map(Some)
 }
 
 fn command(sys: &dyn System, args: &[&str]) -> Result<()> {
