@@ -197,7 +197,7 @@ lander PAT and `[github] repos` in `landing.toml`. For the specification and
 Core, deploy the owner-bar gate to the controller, coordinator and lander.
 Add the repositories to `[github] repos` on the controller and coordinator as
 well. Merge these settings into all three configurations before starting the
-train timers.
+[train timers](#landing-train-timer).
 
 ```toml
 [github]
@@ -234,7 +234,7 @@ owner approval, and every associated owner question must be cleared.
 
 Before the first helper landing, install `gated_main` with code-owner and
 last-push approval and no required hosted checks, disable `merge_by_admin`,
-and enable `hgl-ai-train@<repo>.timer`. The owner can install `gated_main`
+and install the [train timers](#landing-train-timer). The owner can install `gated_main`
 with the following script. Apply the same payload to each repository and
 enable merge commits in its GitHub settings.
 
@@ -315,11 +315,13 @@ hgl-ai client train install --token-file <bot-token-file> --linger
 
 It writes `~/.config/systemd/user/hgl-ai-train@.service` and
 `hgl-ai-train@.timer` (replacing hand-made ones) and enables
-`hgl-ai-train@<repo>.timer` for each such repository. Each runs
+`hgl-ai-train@<repo>.timer` for each repository in `[github] repos` with
+`train = true` in its gate table. Timers enabled by hand for those repositories
+are kept as they are; one for a repository without `train = true` is disabled. Each runs
 `hgl-ai gh train <repo>` 3 minutes after the last step ended. `--dry-run`
 previews; rerun after changing the repositories or moving a program. Change a
-unit with `systemctl --user edit`, which a reinstall keeps. Delegated landing
-accepts only `hgl-ai` (above).
+unit with `systemctl --user edit`, which a reinstall keeps. The lander's
+configuration enables the same trains (above).
 
 **Identity.** The train's merges, pushes and comments must be the **fleet
 bot's**: the owner approves, and `gated_main` refuses the last pusher's

@@ -341,14 +341,86 @@ fn needs_a_train_and_systemd() {
 }
 
 #[test]
-fn owner_merged_repositories_get_no_timer() {
+fn the_gate_tables_choose_the_repositories() {
     let mut cfg = Config::new("hub");
-    cfg.github.repos = vec!["hgl_spec".into(), "docs-spec".into(), "alpha".into()];
-    cfg.github.spec_repos = vec!["docs-spec".into()];
-    for repo in cfg.github.repos.clone() {
-        cfg.github.gate.entry(repo).or_default().train = true;
+    cfg.github.repos = vec![
+        "hgl_spec".into(),
+        "alpha".into(),
+        "off".into(),
+        "gone".into(),
+    ];
+    cfg.github.spec_repos = vec!["hgl_spec".into()];
+    for (repo, train) in [("hgl_spec", true), ("alpha", true), ("off", false)] {
+        let gate = cfg.github.gate.entry(repo.into()).or_default();
+        gate.train = train;
+        gate.owner_bar = repo == "hgl_spec";
     }
-    assert_eq!(timer_repos(&cfg).0, ["alpha"]);
+    // A listed specification repository with its owner bar gets a timer; an unlisted
+    // repository or one with `train` unset does not.
+    cfg.github.gate.entry("unlisted".into()).or_default().train = true;
+    cfg.validate().unwrap();
+    assert_eq!(timer_repos(&cfg).0, ["hgl_spec", "alpha"]);
+}
+
+/// The owner enabled these by hand: an install changes none of them, twice over.
+#[test]
+fn it_is_idempotent_with_hand_enabled_timers() {
+    const OWNERS: [&str; 8] = [
+        "hgl-ai",
+        "hgraph",
+        "hgl_spec",
+        "hgl_core",
+        "hgl_std",
+        "hgl-compiler",
+        "hgl-runtime",
+        "hgl-project",
+    ];
+    let d = tempfile::tempdir().unwrap();
+    let f = fixture(d.path(), |c| {
+        c.github.repos = OWNERS.map(String::from).to_vec();
+        c.github.spec_repos = vec!["hgl_spec".into(), "hgl_core".into()];
+        for repo in OWNERS {
+            let gate = c.github.gate.entry(repo.into()).or_default();
+            gate.train = true;
+            gate.owner_bar = repo.starts_with("hgl_");
+        }
+    });
+    let loaded: String = OWNERS
+        .iter()
+        .map(|r| format!("hgl-ai-train@{r}.timer loaded active waiting x\n"))
+        .collect();
+    signed_in_as(&f, "fleet-bot", &loaded);
+    let mut want = vec!["systemctl --user daemon-reload".to_string()];
+    for repo in OWNERS {
+        want.push(format!("systemctl --user enable hgl-ai-train@{repo}.timer"));
+        want.push(format!(
+            "systemctl --user restart hgl-ai-train@{repo}.timer"
+        ));
+    }
+    for _ in 0..2 {
+        f.cmds.borrow_mut().clear();
+        install(&f, &with_token()).unwrap();
+        assert_eq!(f.runs(), want);
+        assert!(
+            f.runs().iter().all(|l| !l.contains("disable")),
+            "{:?}",
+            f.runs()
+        );
+    }
+    // One of them loses its `train = true`: only that timer goes.
+    let mut cfg = load_config(&f, &f.env).unwrap().unwrap();
+    cfg.github.gate.get_mut("hgraph").unwrap().train = false;
+    crate::save_config(&f, &f.env, &cfg).unwrap();
+    f.cmds.borrow_mut().clear();
+    install(&f, &Opts::default()).unwrap();
+    let runs = f.runs();
+    assert!(runs.contains(&"systemctl --user disable --now hgl-ai-train@hgraph.timer".into()));
+    assert_eq!(runs.iter().filter(|l| l.contains("disable")).count(), 1);
+    assert!(
+        !runs
+            .iter()
+            .any(|l| l.contains("enable hgl-ai-train@hgraph"))
+    );
 }
 
 #[test]

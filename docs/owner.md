@@ -315,7 +315,7 @@ repository per day.
 3. Before the first helper landing, add `CODEOWNERS`, require code-owner and
    last-push approval in `gated_main`, leave hosted checks out of its required
    checks, and disable `merge_by_admin`. List the repository in `landing.toml`
-   and enable `hgl-ai-train@<repo>.timer`.
+   and install the train timers (`hgl-ai client train install`, install-profiles.md, Landing train timer).
 4. After manually landing a train car with `hgl-ai gh land`, run
    `hgl-ai gh train drop <repo> <pr>` so the train advances.
 5. For `hgl_spec` and `hgl_core`, set `owner_bar = true` and keep independent
