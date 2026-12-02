@@ -150,6 +150,24 @@ async fn send(
     write: LandingWrite,
     token: &str,
 ) -> Result<Output> {
+    let out = send_inner(gh, request, write, token).await;
+    // The controller's own credential has its own allowance: counted, never skipped.
+    crate::meter::record(
+        &request.args(write),
+        match &out {
+            Ok(o) if o.ok => crate::meter::Outcome::Ok,
+            _ => crate::meter::Outcome::Failed,
+        },
+    );
+    out
+}
+
+async fn send_inner(
+    gh: &GhCli,
+    request: &MergeRequest,
+    write: LandingWrite,
+    token: &str,
+) -> Result<Output> {
     let failed = || crate::invalid("could not complete the controller merge request");
     let mut child = tokio::process::Command::from(
         hgl_ai_usage::unattended::command(&gh.program).map_err(|_| failed())?,
@@ -272,10 +290,10 @@ case "$*" in
   "api --method GET --hostname github.com --include -- repos/o/r/pulls/7/reviews?per_page=100")
     test "$GH_TOKEN" = bot-example
     echo '[]' ;;
-  "api --method GET --hostname github.com -- repos/o/r/pulls/7")
+  "api --include --method GET --hostname github.com -- repos/o/r/pulls/7")
     test "$GH_TOKEN" = bot-example
     echo '{"number":7,"state":"open","draft":false,"base":{"ref":"main","sha":"2222222222222222222222222222222222222222"},"head":{"sha":"1111111111111111111111111111111111111111"}}' ;;
-  "api --method GET --hostname github.com -- repos/o/r/git/ref/heads/main")
+  "api --include --method GET --hostname github.com -- repos/o/r/git/ref/heads/main")
     test "$GH_TOKEN" = bot-example
     echo '{"object":{"sha":"2222222222222222222222222222222222222222"}}' ;;
   "api -X POST repos/o/r/pulls/7/reviews --input - --hostname github.com")
@@ -290,7 +308,7 @@ case "$*" in
     body=$(cat)
     case "$body" in *'"sha":"1111111111111111111111111111111111111111"'*) ;; *) exit 1 ;; esac
     echo '{"status":"pending","details":{"uuid":"u-1"}}' ;;
-  "api repos/o/r/pulls/7/merge-async/u-1")
+  "api --hostname github.com --include repos/o/r/pulls/7/merge-async/u-1")
     test "$GH_TOKEN" = bot-example
     echo '{"status":"merged"}' ;;
   *)
@@ -330,6 +348,9 @@ esac
             "merge needs the merge token (see docs/install-profiles.md#auto-land-owner-setup)"
         ));
         assert!(exec::get(&gh, "user").await.is_ok());
+        // The controller's own transport is counted too (review of #757, P2).
+        let call = "PUT repos/:o/:r/pulls/:n/merge-async";
+        assert!(crate::meter::total(call, crate::meter::Outcome::Ok) >= 1);
     }
 
     #[tokio::test]

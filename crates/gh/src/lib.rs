@@ -42,6 +42,7 @@ pub mod land;
 pub mod landing;
 pub mod lock;
 pub mod merge;
+pub mod meter;
 pub mod pins;
 mod pipeline;
 pub mod power;
