@@ -1449,7 +1449,7 @@ mod tests {
         let hinted = fake::FakeGh::default()
             .fail(
                 "auth status",
-                "github.com\n  X Failed to log in to github.com account fleet (/home/fleet/.config/gh/hosts.yml)\n  - The token in /home/fleet/.config/gh/hosts.yml is invalid.\n  - To re-authenticate, run: gh auth login -h github.com\n",
+                "github.com\n  X Failed to log in to github.com account fleet (config/gh/hosts.yml)\n  - The token in config/gh/hosts.yml is invalid.\n  - To re-authenticate, run: gh auth login -h github.com\n",
             )
             .on("api rate_limit", &quota);
         let e = check_auth(&hinted).await.unwrap_err();
@@ -1476,7 +1476,7 @@ mod tests {
         let signed_out = fake::FakeGh::default()
             .fail(
                 "auth status",
-                "github.com\n  X Failed to log in to github.com account fleet (/home/fleet/.config/gh/hosts.yml)\n  - The token in /home/fleet/.config/gh/hosts.yml is invalid.\n  - To re-authenticate, run: gh auth login -h github.com\n",
+                "github.com\n  X Failed to log in to github.com account fleet (config/gh/hosts.yml)\n  - The token in config/gh/hosts.yml is invalid.\n  - To re-authenticate, run: gh auth login -h github.com\n",
             )
             .fail("api rate_limit", "gh: Bad credentials (HTTP 401)");
         assert!(
