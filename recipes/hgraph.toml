@@ -13,6 +13,8 @@
 # have the network, so CMake's FetchContent dependencies download at configure.
 # GCC 14 (CI's) is used when installed, else the default compiler.
 # Not run here: CI's Kafka broker, h2spec and S3 (Docker) conformance.
+# ASan runs without leak detection, as hgraph's debugging guide does
+# (leaks: hgraph#1915, hgraph#1950).
 #
 # macOS and Windows keep the earlier steps (slices of #636 to follow):
 #   [builder.sdk]
@@ -157,6 +159,9 @@ needs = ["step:asan-configure"]
 name = "asan-test"
 run = '. "$HGL_AI_BUILD_DIR/hgraph-deps.env" && ctest --test-dir "$HGL_AI_BUILD_DIR/hgraph-asan" --output-on-failure --parallel 8'
 platforms = ["linux"]
+# hgraph's ASan workflow (docs/source/developer_guide/debugging.rst): leaks are
+# a separate, dedicated run.
+env = { ASAN_OPTIONS = "detect_leaks=0:halt_on_error=1:abort_on_error=1" }
 address_limit = false
 memcap_gb = 64
 time = "60m"
