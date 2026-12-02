@@ -621,9 +621,11 @@ The four failures of 2026-12-02 and what answers each:
   a wide role.
   - **The process is held to that authority.** The server user also owns the
     coordinator's GitHub token and an admin hub credential, so the role alone does not
-    bound the process. The unit gets only its own credential (`LoadCredential`) and
-    the registry's public keys, with the server user's configuration directory
-    inaccessible (`InaccessiblePaths`), `NoNewPrivileges` and a read-only system; on
+    bound the process. The unit gets only its own credential (`LoadCredential`), the
+    registry's public entries and its own settings file `timer.toml`, each bound
+    read-only; the rest of the server user's configuration directory (the GitHub
+    token, the hub user credentials, the console's secrets) is inaccessible
+    (`InaccessiblePaths`), with `NoNewPrivileges` and a read-only system; on
     macOS a Seatbelt profile with the same denials. It keeps no local state. `doctor`
     checks the unit's restrictions.
   - **NATS message schedules are not the clock.** They work here: the reviewers'
@@ -665,19 +667,22 @@ The four failures of 2026-12-02 and what answers each:
 
 | Subject or key | Writer | Content |
 | --- | --- | --- |
-| `hgl.timer.req.<user>` | that user, of a role TIMER-16 lists | a signed request with a request id: `put`, `cancel`, `fire`, `pause`, `resume` |
+| `hgl.timer.req.<requester>` | that user, of a role TIMER-16 lists | a signed request with a request id and the owner it is for: `put`, `cancel`, `fire`, `pause`, `resume` |
 | `hgl.timer.fire.<user>` | `timer` only | a signed fire: `name`, `gen`, `seq`, `due`, `not_after`, the registrant's opaque `data` (at most 1 KiB) |
 | `hgl.notes.timer.<seat>` (in `HGL_NOTES`) | `timer` only | sender `timer` (reserved, PROTO-7); kind `note` or `tick`; `timer: {id, gen, seq, owner}`; `not_after`. `all` and a role are one note per seat here; there is no broadcast subject |
 | `HGL_TIMERS/def.<user>.<name>` | `timer` only | the accepted registration (with any note body or `data`), its `gen` and the request's signer |
 | `HGL_TIMERS/st.<user>.<name>` | `timer` only | state (TIMER-9), with the owner and a one-line schedule; no body, `data` or `detail` |
 | `HGL_TIMER_RESULTS/res.<user>.<name>` | that user | the registrant's durable result of a `call`: `{gen, seq, state: started\|done, status, exit, ms, detail}`; `detail` is one bounded, redacted line |
-| `HGL_TIMER_RESULTS/dlv.<seat>.<user>.<name>` | the bridge serving `<seat>` | a note's delivery, signed: `{gen, fires: {<seq>: status}}` for the newest four fires (TIMER-21) |
+| `HGL_TIMER_RESULTS/dlv.<bridge user>.<seat>.<user>.<name>` | that bridge's user, serving `<seat>` | a note's delivery, signed: `{gen, fires: {<seq>: status}}` for the newest four fires (TIMER-21) |
 | `HGL_TIMERS/win.<user>.<name>` | `timer` only | a window's level (TIMER-8) |
-| `HGL_TIMERS/req.<user>.<request id>` | `timer` only | a request's result (accepted, the `seq` a `fire` got, or refused with its reason); removed after 1 h |
+| `HGL_TIMERS/req.<requester>.<request id>` | `timer` only | a request's result (accepted, the `seq` a `fire` got, or refused with its reason); removed after 1 h |
 | `HGL_TIMERS/act.<user>` | `timer` only, from the service's signed request | the actions a service accepts in a `call` registered for it (TIMER-16) |
 | `HGL_TIMERS/hb` | `timer` only | the generator's heartbeat, every 30 s: instance, lease, `ready`, the stream's creation time, counts of timers, armed, overdue. Not in `HGL_HOSTS`: `Bus::hosts` and the console's Hosts table read every record there but `builder.*` as a bridge's |
 
-`<user>` is the registrant's hub user; `<name>` is one token matching
+Two users are kept apart. The **requester** signs and publishes a request and reads
+its result. The **owner**, `<user>` in every other row, is whose timer it is: its
+`def`, `st`, `res` and fire subject. They are the same unless the owner or the
+controller asks `--for` a service (TIMER-16). `<name>` is one token matching
 `^[a-z0-9][a-z0-9_=-]{0,63}$`. A train's is `train-<repo>`, the repository lowercased
 with each dot as `=2e`, as routing events encode it (`train-hgl-ai`). A repository
 name may be 100 characters and each dot costs three, so when that form is over 64
@@ -698,23 +703,36 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
   (`Target::ProvisionedFeed`), as the screen's inbox is. Today's renderer gives every
   user of a role one shared publish list (`accounts.rs`), and a client-chosen filter
   proves nothing. So the renderer writes these rows per user `U`:
-  - publish `hgl.timer.req.U`, only for a user of a role in TIMER-16's table (`seat`,
-    `coord`, `builder`, `lander`, the train runner's, `console`). `viewer`, `slack`,
+  - publish `hgl.timer.req.U`, only for a user of a role in TIMER-16's table
+    (`timer-seat`, `coord`, `builder`, `lander`, the train runner's, `console`). A
+    host's shared `seat` user, `viewer`, `slack`,
     `screen`, `screen-rules`, `precheck` and `precheck-rules` get nothing here, so
     `precheck-rules` still holds no other write (docs/protocol.md §10);
   - read and write `res.U.>` in `HGL_TIMER_RESULTS`, pull and acknowledge on `timer-U` alone
     (`CONSUMER.MSG.NEXT.HGL_TIMER.timer-U`, `$JS.ACK.HGL_TIMER.timer-U.>`), only for a
     `call` registrant; no consumer create, update or delete on `HGL_TIMER` for anyone
     but the admin;
-  - read `def.U.>` and `req.U.>`; read `st`, `win`, `act` and `hb`. The console and
-    the controller's seat key (TIMER-16) also read every `def` and `res`;
-  - a bridge's user writes `dlv.<seat>.>` in `HGL_TIMER_RESULTS` (TIMER-21);
-  - `timer`: publish `hgl.timer.fire.>` and `hgl.notes.timer.>`, pull and acknowledge
-    on `timer-requests`, write `HGL_TIMERS`, and read `HGL_TIMER_RESULTS`. It writes
-    no result and creates no stream and no consumer.
+  - read `def.U.>` and `req.U.>`; read `st`, `win`, `act` and `hb`, and list the
+    bucket's keys. Listing needs `Target::StreamInfo("KV_HGL_TIMERS")`, as the screen's
+    grants have: `Target::Keys` gives only direct gets, and a direct get over a
+    wildcard returns one message (r1's probe). `timer list`, the coordinator's check
+    and the console read by a listing and then a get per key; nothing in this design
+    needs a wildcard watch, which a role account cannot make. The console's user and
+    the controller's own user (TIMER-16) also read every `def` and `res`; a shared
+    host user never does;
+  - a bridge's user writes `dlv.U.>` in `HGL_TIMER_RESULTS` (TIMER-21);
+  - `timer`:
+    - publish `hgl.timer.fire.>` and `hgl.notes.timer.>`; pull and acknowledge on
+      `timer-requests`; `STREAM.INFO.HGL_TIMER` and `CONSUMER.INFO.HGL_TIMER.*` for
+      TIMER-20's readiness;
+    - read, list and write `HGL_TIMERS`; read and list `HGL_TIMER_RESULTS`. While a
+      call runs it reads that one `res` key every 2 s, and a note's `dlv` keys by
+      name; it makes no consumer on either bucket;
+    - `HGL_LOCKS`: write `timer.generator`, read `seat.*`; read and list `HGL_HOSTS`;
+    - it writes no result and creates no stream and no consumer.
 
-  The generator checks again what the hub enforced: a request's signer is `U`, and a
-  `res` is read only at its owner's key. It reads the hub user registry again whenever
+  The generator checks again what the hub enforced: a request's signer is the
+  requester `U` whose subject carried it, and a `res` is read only at its owner's key. It reads the hub user registry again whenever
   the file changes, since `server user add` and `--rotate` reload the hub without
   restarting its services. Test: of two users of one role, neither can pull or
   acknowledge the other's consumer, publish its requests, write its `res` or read its
@@ -794,38 +812,47 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
   themselves.
 
   ```toml
-  [timer]                                # hub host only; read by `hgl-ai timer run`
-  # grace = "10m"                        # the most a missed fire may be late (TIMER-12)
-  # seat_limit = 16                      # live timers per seat
-
-  [timer.seat_keys]                      # seat = its public NKey; required for a seat's requests
-  controller = "U..."
-  triage = "U..."
+  # timer.toml, beside config.toml on the hub host; all optional; read by `hgl-ai timer run`
+  [timer]
+  grace = "10m"                          # the most a missed fire may be late (TIMER-12)
+  seat_limit = 16                        # live timers per seat
   ```
-  - **For another component.** The owner and the controller name the registrant with
-    `--for`. A `note` goes to any seat or role. A `call` goes to a service only for an
+  - **For another component.** The owner and the controller name the timer's owner
+    with `--for USER`; they stay the requester, publish on their own request subject
+    and read their own result. Without `--for` the requester is the owner. A `note`
+    goes to any seat or role and is owned by its requester. A `call` goes to a service only for an
     action that service lists in `HGL_TIMERS/act.<user>` (the train runner: `step
     <repo>`; a builder: `build-main <repo>`), so TIMER-2 holds: no command is named.
   - **Telling seats apart.** A hub user is a host, not a seat. A seat's request names
     its seat; the generator takes it only when the signer's host holds that seat's
     lease (`HGL_LOCKS/seat.<seat>`) and `HGL_HOSTS` gives the seat a listed role. Seats
     of one host share its key, so this stops another host, not another seat of the
-    controller's host; the same holds for notes today. So a seat's timer request is
-    taken only when all of these hold; otherwise it is refused, with the reason:
-    1. it is signed with a key of the seat's own, listed in `[timer.seat_keys]` (seat
-       to public NKey) on the generator; the host key alone is never enough;
-    2. it comes through a hub user whose registry entry names that seat in
-       `timer_seats` (`server user add --timer-seat SEAT`): the admin's statement
-       that this host keeps the seat's key from its other seats, by a seat account
-       of its own or a Seatbelt profile that alone may read it (TIMER-17);
-    3. that host holds the seat's lease.
+    controller's host; the same holds for notes today. So a seat that may request
+    timers is a hub user of its own, as `screen-rules` is for the controller's rule
+    writes: `hgl-ai server user add controller-timer --role timer-seat --seat
+    controller --host <label>`, used through `HGL_AI_HUB_CREDENTIAL` by that seat's
+    `hgl-ai timer` commands. The hub authenticates the connection as that user, the
+    request is signed with the same key, and TIMER-19's grants and the signer check
+    name one user: there is no second key in a configuration file. The role
+    `timer-seat` may publish its own requests and read what TIMER-19 gives a
+    requester, nothing else; the controller's also reads every `def` and `res`. The
+    host's shared user gets none of this. A request from a `timer-seat` user is taken
+    only when its registry entry's host holds that seat's lease; otherwise it is
+    refused, with the reason.
+  - **Signer to host.** Neither a host record nor a lease records a key, so the
+    registry does: an entry gains `host`, the label of the host that uses it (the
+    user's name by default, as `server user add build-1` already has it), and a
+    `timer-seat` entry its `seat`. The generator maps a signer to its registry entry,
+    then to `HGL_HOSTS`' record and the lease holder of that label. The same mapping
+    accepts a bridge's `dlv`: written under the bridge's own user, and taken only
+    when that user's host holds the recipient seat's lease.
   - **A shared login gets no seat authority.** Processes of one login without a
     sandbox can read each other's files and memory, so no key and no local service can
-    tell its seats apart there. Such a host is not given `timer_seats`: `client
-    install` refuses to place a seat key in a login that also runs an implementor or
-    reviewer seat without that separation, and `doctor` there fails, not warns, on a
-    seat key another seat can read or on a `timer_seats` entry without the
-    separation. The controller on such a host requests nothing itself; its timers are
+    tell its seats apart there. Such a host gets no `timer-seat` credential: the
+    credential belongs where the seat has an account of its own or a Seatbelt
+    profile that alone may read it (TIMER-17). `client install` refuses to place one
+    in a login that also runs an implementor or reviewer seat without that
+    separation, and `doctor` there fails, not warns, on one another seat can read. The controller on such a host requests nothing itself; its timers are
     registered at the console, which signs the owner in. This keeps the owner's rule
     on every supported layout: a worker or reviewer cannot request a timer.
 
@@ -931,10 +958,10 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     `first`, doubling to its period.
 - **TIMER-21 — A note's outcome is its delivery** (*proposed*). `published` says only
   that the hub took the note. The bridge serving the recipient then writes
-  `dlv.<seat>.<user>.<name>`, under that fire's `gen` and `seq`: `delivered` (a turn, or `note wait`, took
+  `dlv.<bridge user>.<seat>.<user>.<name>`, under that fire's `gen` and `seq`: `delivered` (a turn, or `note wait`, took
   it), `turn-ok` or `turn-failed`, `expired` (past `not_after`, no turn), `coalesced`
   (a newer fire of the timer was delivered in its place) or `deferred` (held for the
-  tick, hgl-ai#727). The generator takes a `dlv` only when its signer's host holds the
+  tick, hgl-ai#727). The generator takes a `dlv` only when its writer's host (TIMER-16) holds the
   seat's lease. It files each status under the fire it names: the entry of `recent`
   (and `last`, when it is the same fire) with that `gen` and `seq`, per recipient for
   `all` and a role. Feedback for fire N that arrives after N+1 has fired updates N's
@@ -1034,8 +1061,8 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
      launcher refuses to start a seat when the check fails, as for the existing
      single-user profile check.
   4. **A requesting seat has its own key.** The controller's and triage's timer requests
-     are signed with a per-seat key that only that seat's profile may read
-     (`[timer.seat_keys]`, TIMER-16); a worker or reviewer on the same Mac cannot sign
+     use a `timer-seat` hub credential that only that seat's profile may read
+     (TIMER-16); a worker or reviewer on the same Mac cannot sign
      as the controller. The hub runs role accounts, which single-user clients already
      require.
   5. **Fires stay harmless.** With no train runner there, a fire on this host starts
@@ -1151,9 +1178,16 @@ time:
   call runs;
 - the train name at 58, 59 and 100 characters and with dots: at most 64 characters,
   distinct, the same from registration, `doctor` and the cutover;
-- a seat request with a valid seat key through a hub user without `timer_seats` for
-  that seat is refused; `client install` refuses a seat key in a login shared with an
-  implementor seat; `doctor` fails there;
+- a request for the controller's authority from a host's shared user is refused; one
+  from a `timer-seat` user whose host does not hold the seat's lease is refused;
+  `client install` refuses a `timer-seat` credential in a login shared with an
+  implementor seat, and `doctor` fails there; a `dlv` under another bridge's user, or
+  from a host without the seat's lease, is ignored;
+- `--for`: the requester reads its own result, the owner's `def` and fire subject
+  carry the timer, and a requester other than the console or the controller is
+  refused;
+- listing: `timer list` from a role account returns every `st` key, with the
+  `StreamInfo` grant and without a watch;
 - `note wait` and `note peek` apply the same expiry, newest-fire rule and banner as the
   bridge; a timer note under the routed-note signing domain is refused;
 - a note to `all` or a role from triage or a builder refused; the registry read again
@@ -1166,8 +1200,7 @@ time:
   ignored (PC-12);
 - bodies and `detail` bounded and redacted (PC-4);
 - misfire rules: `once`, `skip`, a late one-shot;
-- TIMER-17: `train run` refuses a single-user install; a request for the controller
-  signed with the host key where a seat key is configured is refused; the profile check
+- TIMER-17: `train run` refuses a single-user install; the profile check
   lists each denial (the denials themselves run in the macOS integration tier);
 - the bridge: an expired timer note takes no turn; several fires of one timer give one;
   a `tick` from `timer` releases the deferred batch;
