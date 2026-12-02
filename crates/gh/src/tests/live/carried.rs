@@ -58,6 +58,7 @@ async fn scenarios() {
         "parked",
         "delta",
         "signer",
+        "intervening",
         "landed",
         "changed",
         "followed",
@@ -591,10 +592,42 @@ async fn scenarios() {
         .unwrap();
         only_digest(&after(seq).await, candidate("landed"));
 
-        // Under an owner bar the architect who signed off is an author, as for the train: a
-        // reviewer of that family is the controller's, not a candidate (r6, P2).
         let mut barred = s.clone();
         barred.gates.entry(REPO.into()).or_default().owner_bar = true;
+
+        // The owner approved a later head than the one a receipt is classified at: that
+        // approval says nothing about this merge, so the controller gets the receipt (r6).
+        ask("intervening").await;
+        let at = |head: &str| {
+            fixture("pr-open.json")
+                .replace(HEAD, head)
+                .replace("codex/980-format-patterns", "codex/q980-fix")
+        };
+        let later = heads["pushed"].clone();
+        let approval = serde_json::json!([{
+            "user": {"login": s.owner}, "state": "APPROVED", "commit_id": later
+        }]);
+        let gh = FakeGh::default()
+            .on("pulls/7/reviews?", &approval.to_string())
+            .once("pulls/7", &at(&heads["intervening"]))
+            .on("pulls/7", &at(&later))
+            .on(
+                "git/ref/heads/main",
+                &serde_json::json!({"object": {"sha": main}}).to_string(),
+            )
+            .on("compare/", r#"{"status": "diverged"}"#);
+        let seq = b
+            .send(&receipt(&olds["intervening"], Verdict::Clean))
+            .await
+            .unwrap()
+            .seq;
+        crate::routing::round(&gh, &barred, &b, &batch(&heads["intervening"]))
+            .await
+            .unwrap();
+        forwarded(&after(seq).await, "intervening");
+
+        // Under an owner bar the architect who signed off is an author, as for the train: a
+        // reviewer of that family is the controller's, not a candidate (r6, P2).
         let signoff = ReviewReceipt {
             kind: ReceiptKind::Signoff,
             review_base: None,

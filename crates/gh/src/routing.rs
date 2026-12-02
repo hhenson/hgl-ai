@@ -1976,14 +1976,15 @@ async fn execute<G: Gh>(
             match posting {
                 // The push answers the findings: the receipt is superseded, as below.
                 // A merge that carries answers nothing: the controller gets them.
-                Posting::Moved(to) => {
+                Posting::Moved(current) => {
                     // Its own future: `execute` is already one of the largest in routing.
                     let moved = Moved {
                         pr: *pr,
                         branch,
-                        head: &to,
+                        head: &current.head,
                         requested: true,
                         draft: false,
+                        snapshot: &current,
                     };
                     match Box::pin(findings_after_push(gh, s, bus, lease, item, &moved)).await? {
                         Pushed::Dropped(digest) => return Ok((Some(digest), None)),
@@ -2284,6 +2285,7 @@ async fn execute_superseded<G: Gh>(
                 head: to,
                 requested: request.is_some_and(|first| first < item.seq),
                 draft: current.draft,
+                snapshot: &current,
             };
             match carried_receipt(gh, s, bus, item, &moved).await? {
                 Carried::No => {
@@ -2387,6 +2389,9 @@ struct Moved<'a> {
     requested: bool,
     /// GitHub says the pull request is a draft: parked, not a landing candidate.
     draft: bool,
+    /// The pull request as read for this classification: everything bound to a head below,
+    /// the owner's approval included, is read at `head` from this, never from a later read.
+    snapshot: &'a crate::gate::Pr,
 }
 
 /// ROLE-11 carry from the receipt's head to `head`. A train car also counts the car ahead
@@ -2404,6 +2409,7 @@ async fn carried_receipt<G: Gh>(
         head,
         requested,
         draft,
+        snapshot,
     } = *moved;
     let Some(receipt) = state::routed_receipt(&s.owner, &item.note) else {
         return Ok(Carried::No);
@@ -2432,7 +2438,18 @@ async fn carried_receipt<G: Gh>(
     // The families the train counts as authors, the signing architect's among them under an
     // owner bar; without an author set the gate cannot check a receipt either.
     let base = ahead.as_deref().unwrap_or(&main);
-    let carry = match crate::gate::carry_authors(gh, s, bus, repo, pr, branch, None, base).await {
+    let carry = match crate::gate::carry_authors(
+        gh,
+        s,
+        bus,
+        repo,
+        pr,
+        branch,
+        Some(snapshot.clone()),
+        base,
+    )
+    .await
+    {
         Ok(carry) => carry,
         Err(Error::Invalid(_)) => return Ok(Carried::Unconfirmed),
         Err(error) => return Err(error),
@@ -2509,7 +2526,7 @@ enum Posting {
     Posted,
     /// GitHub has the same open pull request at this other head and no comment was
     /// posted.
-    Moved(String),
+    Moved(Box<crate::gate::Pr>),
     Refused,
 }
 
@@ -2577,7 +2594,7 @@ async fn comment<G: Gh>(
     let current = crate::gate::fetch_pr(gh, s, repo, pr).await?;
     // A comment already posted at this head stays with the controller.
     if !already_posted && moved_on(&current, head, Some(branch)) {
-        return Ok(Posting::Moved(current.head));
+        return Ok(Posting::Moved(Box::new(current)));
     }
     if current.head != head
         || current.branch != branch
