@@ -180,6 +180,14 @@ async fn hgl_ai_landing_activates_another_repositorys_recipe_and_reports_its_rev
     assert_eq!(recipe.value, LAND_RECIPE.as_bytes());
     let line = format!("Imported recipe.alpha revision {}.", recipe.revision);
     assert!(landed.after.contains(&line), "{:?}", landed.after);
+    assert!(
+        landed
+            .after
+            .iter()
+            .any(|after| after.starts_with("sent landed")),
+        "{:?}",
+        landed.after
+    );
     let reader = bus(&h).await;
     let (notes, _) = reader.read_note_history_page(1, 100).await.unwrap();
     assert!(
