@@ -55,7 +55,7 @@ export default function Telemetry({ store, session, sessionValid }: { store: Sto
     const d = session;
     store.setContext({
       openQuestions: d?.open_questions ?? null,
-      ...(d ? { staleAfterMs: d.stale_after_secs * 1000, hostsTtlMs: d.hosts_ttl_secs * 1000, githubOwner: d.github_owner, githubRepos: d.github_repos ?? [] } : {}),
+      ...(d ? { staleAfterMs: d.stale_after_secs * 1000, hostsTtlMs: d.hosts_ttl_secs * 1000, githubOwner: d.github_owner, githubRepos: d.github_repos ?? [], workLabels: d.work_labels } : {}),
     });
   }, [store, session]);
   useEffect(() => {

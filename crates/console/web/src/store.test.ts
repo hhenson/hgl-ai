@@ -20,7 +20,7 @@ const tree = (seat: string, issue: number, review = false, last = "-\t-\t-\t-") 
 describe("Store", () => {
   it("shows idle implementors and unassigned issues from coordinator snapshots", () => {
     const { s } = store();
-    s.setContext({ githubOwner: "o" });
+    s.setContext({ githubOwner: "o", workLabels: { alpha: { ready: "Up next" } } });
     s.put("HGL_STATE", "backlog", "# unassigned alpha 12\n# unassigned bad/repo 13\nalpha\t14\tcodex\t20261128T080000Z\tClaimable\n");
     s.put("HGL_STATE", "dispatch.idle", JSON.stringify({
       seats: { w2: { since: "20261128T090000Z" }, "bad/seat": { since: "20261128T080000Z" }, w3: { since: 42 } },
@@ -29,7 +29,7 @@ describe("Store", () => {
     expect(s.rows("unassigned")).toEqual([
       { id: "alpha#12", issue: "alpha #12", issue_url: "https://github.com/o/alpha/issues/12" },
     ]);
-    expect(s.rows("queue").map((row) => row.id)).toEqual(["alpha#14"]);
+    expect(s.rows("queue")).toMatchObject([{ id: "alpha#14", class: "Up next" }]);
     expect(s.rows("idle_implementors")).toEqual([{ id: "w2", seat: "w2", since: "20261128T090000Z" }]);
     s.put("HGL_STATE", "dispatch.idle", '{"seats":{}}');
     s.flush();
@@ -278,7 +278,7 @@ describe("Store", () => {
       merge: "0123abcd", merge_url: "https://github.com/o/alpha/commit/0123abcd",
     });
     expect(s.rows("queue")[0]).toMatchObject({ issue: "alpha #9", issue_url: "https://github.com/o/alpha/issues/9", class: "ready", title: "Nine" });
-    expect(s.getMeta().notes.queue.prefix).toContain("within each, beta first, then the other repositories; then oldest first");
+    expect(s.getMeta().notes.queue.prefix).toContain("Within each class, beta comes first, followed by the other repositories. Ties go to the oldest issue.");
     expect(s.openByRepo().size).toBe(0);
     expect(s.githubOwner()).toBe("o");
   });
