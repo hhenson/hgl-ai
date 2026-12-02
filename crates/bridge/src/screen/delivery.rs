@@ -1,4 +1,6 @@
 //! First-stage rules run on the controller's original delivery.
+use std::collections::BTreeSet;
+
 use hgl_ai_config::screen::Source;
 use hgl_ai_proto::{
     Kind, Note, Seat,
@@ -104,8 +106,27 @@ impl<B: BusApi> Bridge<B> {
             .map(|r| r.id.as_str())
     }
 
-    pub(crate) async fn defer_delivery(&self, d: &B::Delivery) -> bool {
-        let rule = self.defer_rule(d).await;
+    /// Whether to hold `d` for the next tick beside `held`. A held delivery is first
+    /// recorded for the inbox watchdog (hgl-ai#731); without that record it wakes the
+    /// controller, so the watchdog never mistakes an owed note for a held one.
+    pub(crate) async fn defer_delivery(
+        &self,
+        seat: &Seat,
+        held: &BTreeSet<u64>,
+        d: &B::Delivery,
+    ) -> bool {
+        let mut rule = self.defer_rule(d).await;
+        if rule.is_some() {
+            let mut with = held.clone();
+            with.insert(d.seq());
+            if let Err(e) = self.bus.inbox_held(seat, &with).await {
+                tracing::warn!(
+                    seq = d.seq(),
+                    "could not record a delivery held for the tick; waking the controller: {e}"
+                );
+                rule = None;
+            }
+        }
         let log = ScreenLog {
             seq: d.seq(),
             action: if rule.is_some() {
@@ -123,8 +144,19 @@ impl<B: BusApi> Bridge<B> {
                 seq = d.seq(),
                 "could not audit controller intake; waking the controller: {e}"
             );
+            if rule.is_some() {
+                self.record_held(seat, held).await;
+            }
             return false;
         }
         rule.is_some()
+    }
+
+    /// Record `held` as the deliveries kept for the tick. A failure leaves extra
+    /// sequences in the record until the next write; they are logged, not retried.
+    pub(crate) async fn record_held(&self, seat: &Seat, held: &BTreeSet<u64>) {
+        if let Err(e) = self.bus.inbox_held(seat, held).await {
+            tracing::warn!(%seat, ?held, "could not record the deliveries held for the tick: {e}");
+        }
     }
 }

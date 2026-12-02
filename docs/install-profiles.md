@@ -531,7 +531,13 @@ defer = [{ id = "routed-ready", kind = "ready", source = "routed" }]
 
 The bridge holds deferred originals on the durable inbox until a successful
 console tick turn. Restarting or moving the seat replays outstanding deliveries.
-The inbox watchdog measures unacknowledged time, including time awaiting a tick.
+The bridge records the held sequences in `HGL_STATE/inbox.held.<seat>` before
+holding them, and removes them before the tick's acks. If it cannot record a
+note, the note wakes the controller. The inbox watchdog does not count held
+deliveries. JetStream reports how many deliveries are unacknowledged, but not
+which. The watchdog therefore dates the remaining count from the newest
+delivered notes, so an overdue alert may come late but never early. A stopped
+controller leaves its next tick unread, and that tick raises the alert.
 The host credential writes delivery evidence under `HGL_SCREEN/intake.>`.
 `screen log` shows delivery and shadow decisions for the same sequence.
 `screen log --turns [--since SEQ]` counts controller runs by trigger. A coalesced

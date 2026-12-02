@@ -340,7 +340,18 @@ pub mod inbox_watch {
         sender: &Seat,
         threshold: Duration,
     ) -> crate::Result<()> {
-        match check_inbox(bus, controller, sender, threshold).await {
+        check_at(bus, controller, sender, threshold, &Utc::now).await
+    }
+
+    /// [`check`] with `clock` for the time of the sample, so tests script the thresholds.
+    pub async fn check_at(
+        bus: &Bus,
+        controller: &Seat,
+        sender: &Seat,
+        threshold: Duration,
+        clock: &(dyn Fn() -> DateTime<Utc> + Send + Sync),
+    ) -> crate::Result<()> {
+        match check_inbox(bus, controller, sender, threshold, clock).await {
             Err(crate::Error::Bus(BusError::Conflict { .. })) => Ok(()),
             other => other,
         }
@@ -351,6 +362,7 @@ pub mod inbox_watch {
         controller: &Seat,
         sender: &Seat,
         threshold: Duration,
+        clock: &(dyn Fn() -> DateTime<Utc> + Send + Sync),
     ) -> crate::Result<()> {
         let key = inbox_check_key(controller);
         let (mut watch, revision) = match bus.state_get(&key).await? {
@@ -362,9 +374,14 @@ pub mod inbox_watch {
             None => (InboxWatch::default(), 0),
         };
         let revision = watch.finish_report(bus, &key, controller, revision).await?;
-        let read =
-            tokio::time::timeout(Duration::from_secs(20), bus.oldest_inbox_note(controller)).await;
-        let checked_at = Utc::now();
+        // Deliveries the controller's bridge holds for its tick are not owed yet
+        // (hgl-ai#731); a stopped controller still leaves its next tick unread.
+        let read = tokio::time::timeout(Duration::from_secs(20), async {
+            let held = bus.inbox_held(controller).await?;
+            bus.oldest_waiting_note(controller, &held).await
+        })
+        .await;
+        let checked_at = clock();
         let result = match read {
             Ok(Ok(Some(note)))
                 if (checked_at - note.published_at)

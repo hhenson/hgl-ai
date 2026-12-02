@@ -33,6 +33,12 @@ pub trait BusApi: Registry + Send + Sync + 'static {
         trigger: hgl_ai_proto::Kind,
         seq: u64,
     ) -> impl Future<Output = Result<()>> + Send;
+    /// Record the deliveries `seat` holds unacknowledged for its next tick.
+    fn inbox_held(
+        &self,
+        seat: &Seat,
+        held: &std::collections::BTreeSet<u64>,
+    ) -> impl Future<Output = Result<()>> + Send;
     fn send(&self, note: &Note) -> impl Future<Output = Result<()>> + Send;
     fn state_get(&self, key: &str) -> impl Future<Output = Result<Option<String>>> + Send;
     fn precheck_rules_get(&self) -> impl Future<Output = Result<Option<(String, u64)>>> + Send;
@@ -165,6 +171,9 @@ impl BusApi for hgl_ai_bus::Bus {
     }
     async fn screen_turn(&self, trigger: hgl_ai_proto::Kind, seq: u64) -> Result<()> {
         self.screen_turn(trigger, seq).await
+    }
+    async fn inbox_held(&self, seat: &Seat, held: &std::collections::BTreeSet<u64>) -> Result<()> {
+        self.inbox_held_put(seat, held).await
     }
     async fn send(&self, note: &Note) -> Result<()> {
         hgl_ai_bus::Bus::send(self, note).await.map(|_| ())

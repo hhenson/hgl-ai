@@ -313,15 +313,15 @@ impl crate::InboxApi for GatedInbox {
     }
 }
 
-struct LiveHub {
+pub(super) struct LiveHub {
     child: std::process::Child,
     _dir: tempfile::TempDir,
-    url: String,
-    token: String,
+    pub(super) url: String,
+    pub(super) token: String,
 }
 
 impl LiveHub {
-    fn start() -> Option<Self> {
+    pub(super) fn start() -> Option<Self> {
         let Some(bin) = std::env::split_paths(&std::env::var_os("PATH")?)
             .map(|p| p.join("nats-server"))
             .find(|p| p.is_file())

@@ -1,7 +1,7 @@
 //! An in-memory bus for the loop tests: per-seat queues, redelivery after `nak`, leases,
 //! and a record of every ack, nak and in-progress.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,6 +20,9 @@ use crate::disk::DiskProbe;
 
 /// JetStream's `max_deliver` of an inbox (docs/protocol.md §3): unlimited.
 const MAX_DELIVER: u64 = u64::MAX;
+
+/// A held set the bridge recorded, and every sequence acked by then.
+pub type HeldRecord = (BTreeSet<u64>, BTreeSet<u64>);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ev {
@@ -40,6 +43,9 @@ struct Inner {
     routes: Mutex<HashMap<u64, hgl_ai_proto::routing::RoutingEvent>>,
     decisions: Mutex<Vec<hgl_ai_proto::screen::ScreenLog>>,
     controller_turns: Mutex<Vec<(Kind, u64)>>,
+    /// Each held set recorded per seat, with the sequences acked by then.
+    held: Mutex<HashMap<Seat, Vec<HeldRecord>>>,
+    held_failures: Mutex<usize>,
     quota_refusals: Mutex<Vec<QuotaRefusal>>,
     provider_turns: Mutex<Vec<ProviderTurnUsage>>,
     usage: Mutex<Vec<UsageRecord>>,
@@ -105,6 +111,17 @@ impl FakeBus {
     }
     pub fn controller_turns(&self) -> Vec<(Kind, u64)> {
         g(&self.0.controller_turns).clone()
+    }
+    /// Every held set recorded for `seat`, oldest first, with the sequences acked then.
+    pub fn held_records(&self, seat: &str) -> Vec<HeldRecord> {
+        g(&self.0.held)
+            .get(&Seat::new(seat).unwrap())
+            .cloned()
+            .unwrap_or_default()
+    }
+    /// Fail the next `n` held-set records.
+    pub fn fail_held_records(&self, n: usize) {
+        *g(&self.0.held_failures) = n;
     }
     pub fn set_precheck_rules(&self, value: String, revision: u64) {
         *g(&self.0.precheck_rules) = Some((value, revision));
@@ -425,6 +442,24 @@ impl BusApi for FakeBus {
     }
     async fn screen_turn(&self, trigger: Kind, seq: u64) -> Result<()> {
         g(&self.0.controller_turns).push((trigger, seq));
+        Ok(())
+    }
+    async fn inbox_held(&self, seat: &Seat, held: &BTreeSet<u64>) -> Result<()> {
+        let mut failures = g(&self.0.held_failures);
+        if *failures > 0 {
+            *failures -= 1;
+            return Err(BusError::Nats("held record refused".into()));
+        }
+        drop(failures);
+        let acked = g(&self.0.events)
+            .iter()
+            .filter(|(_, e)| *e == Ev::Ack)
+            .map(|(s, _)| *s)
+            .collect();
+        g(&self.0.held)
+            .entry(seat.clone())
+            .or_default()
+            .push((held.clone(), acked));
         Ok(())
     }
     async fn send(&self, note: &Note) -> Result<()> {

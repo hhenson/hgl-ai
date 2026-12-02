@@ -292,6 +292,17 @@ impl<B: BusApi> Bridge<B> {
                 seat.exhausted_told.store(false, Ordering::Relaxed);
                 // Complete the batch before acknowledging the tick. A crash or a
                 // lost ack leaves the remaining originals and their tick replayable.
+                // Drop them from the watchdog's held record first: a crash in between
+                // can only make the watchdog count a held delivery as owed.
+                if !r.tick_seqs.is_empty() {
+                    let rest = st
+                        .tick_batch
+                        .keys()
+                        .filter(|s| !r.tick_seqs.contains(s))
+                        .copied()
+                        .collect();
+                    self.record_held(seat.name(), &rest).await;
+                }
                 let mut complete = true;
                 for seq in r.tick_seqs {
                     if st.tick_batch[&seq].ack().await.is_ok() {
@@ -299,6 +310,10 @@ impl<B: BusApi> Bridge<B> {
                     } else {
                         complete = false;
                     }
+                }
+                if !complete {
+                    let held = st.tick_batch.keys().copied().collect();
+                    self.record_held(seat.name(), &held).await;
                 }
                 for d in &ds {
                     if !complete && d.note().kind == Kind::Tick {

@@ -10,9 +10,8 @@ fn message(kind: Kind, sender: &str, body: &str) -> Note {
     n
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn restart_keeps_deferred_originals_for_the_tick_and_counts_actual_wakes() {
-    let mut h = harness();
+/// The harness with `claude` as a headless controller and `w1` as triage.
+fn headless_controller(h: &mut H) {
     let mut controller = h.cfg.seats[0].clone();
     controller.name = seat("claude");
     controller.role = Role::Controller;
@@ -20,6 +19,150 @@ async fn restart_keeps_deferred_originals_for_the_tick_and_counts_actual_wakes()
     h.cfg.seats.push(controller);
     h.cfg.seats[0].role = Role::Triage;
     h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+}
+
+fn disk_notice() -> Note {
+    message(
+        Kind::Note,
+        "bridge-host",
+        "[bridge] bridge-host: work_root uses 2 GB, 100 GB free (min 20); 2 trees.",
+    )
+}
+
+/// The inbox watchdog's record of held deliveries (hgl-ai#731) follows the tick batch: a
+/// delivery is recorded before it is held, and leaves the record before its ack. Without
+/// a record it wakes the controller instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_record_leads_the_tick_batch_and_its_failure_wakes_the_controller() {
+    use std::collections::BTreeSet;
+
+    let mut h = harness();
+    headless_controller(&mut h);
+    h.bus.fail_held_records(1);
+    let woken = h.bus.push("claude", disk_notice());
+    let (tx, j) = h.start(&["claude"]);
+    eventually("an unrecorded hold wakes the controller", || {
+        h.bus.events(woken) == [Ev::Ack]
+    })
+    .await;
+    let decisions = h.bus.delivery_decisions();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].action, ScreenAction::Forward);
+    assert_eq!(decisions[0].rule, None);
+    assert!(h.bus.held_records("claude").is_empty());
+
+    let held = h.bus.push("claude", disk_notice());
+    eventually("held for the tick", || h.bus.progressed(held)).await;
+    assert!(h.bus.events(held).is_empty());
+    let tick = h
+        .bus
+        .push("claude", message(Kind::Tick, "console", "tick checklist"));
+    eventually("tick settled", || h.bus.events(tick) == [Ev::Ack]).await;
+    assert_eq!(h.bus.events(held), [Ev::Ack]);
+    let records = h.bus.held_records("claude");
+    assert_eq!(
+        records,
+        [
+            (BTreeSet::from([held]), BTreeSet::from([woken])),
+            (BTreeSet::new(), BTreeSet::from([woken])),
+        ],
+        "recorded while unacked, and cleared before the ack"
+    );
+    stop(tx, j).await;
+}
+
+/// On live JetStream, the held delivery stays unacknowledged and recorded until the tick
+/// turn succeeds, which acknowledges it and clears both the record and the pending state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_tick_acks_the_held_delivery_and_clears_its_pending_state() {
+    use std::collections::BTreeSet;
+
+    let Some(hub) = super::priority::LiveHub::start() else {
+        return;
+    };
+    let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
+        .await
+        .unwrap();
+    bus.provision().await.unwrap();
+    let mut h = harness();
+    headless_controller(&mut h);
+    let controller = seat("claude");
+    let bridge = h.bridge(&h.cfg, bus);
+    let bus = bridge.bus();
+    let (tx, rx) = watch::channel(RunState::Serving);
+    let run = tokio::spawn({
+        let bridge = bridge.clone();
+        let only = [controller.clone()];
+        async move { bridge.run(&only, rx).await }
+    });
+    async fn until<F: std::future::Future<Output = bool>>(what: &str, f: impl Fn() -> F) {
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while !f().await {
+            assert!(
+                std::time::Instant::now() < end,
+                "timed out waiting for: {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    let held = bus.send(&disk_notice()).await.unwrap().seq;
+    until("the delivery is recorded as held", || async {
+        bus.inbox_held(&controller).await.unwrap().contains(&held)
+    })
+    .await;
+    // The bridge's own startup notice may be held beside it.
+    let recorded = bus.inbox_held(&controller).await.unwrap();
+    let unacked = bus.oldest_inbox_note(&controller).await.unwrap();
+    assert_eq!(
+        unacked.map(|n| n.seq),
+        recorded.first().copied(),
+        "held unacknowledged"
+    );
+    assert_eq!(
+        bus.oldest_waiting_note(&controller, &recorded)
+            .await
+            .unwrap(),
+        None,
+        "nothing is owed while the delivery waits for its tick"
+    );
+    assert!(h.calls("codex").is_empty());
+
+    let tick = bus
+        .send(&message(Kind::Tick, "console", "tick checklist"))
+        .await
+        .unwrap()
+        .seq;
+    until("the tick acknowledges every delivery", || async {
+        bus.oldest_inbox_note(&controller).await.unwrap().is_none()
+    })
+    .await;
+    assert_eq!(
+        bus.inbox_held(&controller).await.unwrap(),
+        BTreeSet::new(),
+        "the record is cleared"
+    );
+    assert!(
+        bus.state_get(&hgl_ai_bus::inbox_held_key(&controller))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let calls = h.calls("codex");
+    assert_eq!(calls.len(), 1, "only the tick woke the controller");
+    let (_, deferred) = calls[0]
+        .stdin
+        .split_once("Deferred until this tick.")
+        .unwrap();
+    assert!(deferred.contains(&format!("(seq {held},")));
+    assert!(calls[0].stdin.contains(&format!("(seq {tick},")));
+    stop(tx, run).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_keeps_deferred_originals_for_the_tick_and_counts_actual_wakes() {
+    let mut h = harness();
+    headless_controller(&mut h);
 
     let digest = h.bus.push(
         "claude",
