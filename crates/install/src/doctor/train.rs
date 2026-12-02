@@ -329,8 +329,8 @@ mod tests {
 
     #[test]
     fn a_hand_made_unit_loads_the_env_file() {
-        let home = Path::new("/home/u");
-        let file = Path::new("/home/u/.config/hgl-ai/train-gh.env");
+        let home = Path::new("/fixture/u");
+        let file = Path::new("/fixture/u/.config/hgl-ai/train-gh.env");
         assert!(loads(
             "[Service]\nEnvironmentFile=%h/.config/hgl-ai/train-gh.env\n",
             home,

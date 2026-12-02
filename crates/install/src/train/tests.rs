@@ -68,8 +68,8 @@ fn service_and_timer_golden() {
         render_service(
             Path::new("/usr/local/bin/hgl-ai"),
             "/usr/local/bin:/usr/bin:/bin",
-            Path::new("/home/u/.config/hgl-ai/config.toml"),
-            Some(Path::new("/home/u/.config/hgl-ai/train-gh.env")),
+            Path::new("/fixture/u/.config/hgl-ai/config.toml"),
+            Some(Path::new("/fixture/u/.config/hgl-ai/train-gh.env")),
         )
         .unwrap(),
         r#"# Written by hgl-ai; reinstalling rewrites it. Change it with `systemctl --user edit`.
@@ -80,8 +80,8 @@ After=network-online.target
 [Service]
 Type=oneshot
 Environment="PATH=/usr/local/bin:/usr/bin:/bin"
-Environment="HGL_AI_CONFIG=/home/u/.config/hgl-ai/config.toml"
-EnvironmentFile=/home/u/.config/hgl-ai/train-gh.env
+Environment="HGL_AI_CONFIG=/fixture/u/.config/hgl-ai/config.toml"
+EnvironmentFile=/fixture/u/.config/hgl-ai/train-gh.env
 Environment="GIT_CONFIG_COUNT=2"
 Environment="GIT_CONFIG_KEY_0=credential.helper"
 Environment="GIT_CONFIG_VALUE_0="
