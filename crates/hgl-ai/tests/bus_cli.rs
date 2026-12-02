@@ -1633,6 +1633,9 @@ case "$*" in
     auth*) exit 0 ;;
     *git/ref/heads/main) : > main-read; exec /bin/cat main ;;
     *pulls/7) if [ -f main-read ]; then exec /bin/cat moved; else exec /bin/cat pr; fi ;;
+    *ReviewThreads*) echo '{"data":{"rateLimit":{"cost":1,"remaining":4999,"resetAt":"2100-01-01T00:00:00Z"},"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}' ;;
+    *ClosingIssues*) echo '{"data":{"rateLimit":{"cost":1,"remaining":4999,"resetAt":"2100-01-01T00:00:00Z"},"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}' ;;
+    *compare/*) echo '{"ahead_by":0,"files":[{"filename":"docs/help.md","status":"modified","additions":1,"deletions":0}]}' ;;
     *) exit 1 ;;
 esac
 "#,
