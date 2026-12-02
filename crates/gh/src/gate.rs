@@ -1219,20 +1219,38 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                 false,
             );
         }
-        let pending: Vec<(&str, Option<&str>)> = v
-            .iter()
-            .filter_map(|(n, r)| match r {
-                VerdictState::Building(d) => Some((n.as_str(), Some(d.as_str()))),
-                VerdictState::Missing(d) => Some((n.as_str(), d.as_deref())),
-                _ => None,
-            })
-            .collect();
-        if !pending.is_empty() || v.len() < rules.verdicts.len() {
-            let names: Vec<&str> = pending.iter().map(|p| p.0).collect();
-            let details: Vec<String> = pending
-                .iter()
-                .filter_map(|(n, d)| d.map(|d| format!("{n}: {d}")))
-                .collect();
+        let mut names: Vec<&str> = Vec::new();
+        let mut details: Vec<String> = Vec::new();
+        for required in &rules.verdicts {
+            if names.contains(&required.as_str()) {
+                continue;
+            }
+            let mut passed = false;
+            let mut open = false;
+            for (name, state) in v {
+                if name != required {
+                    continue;
+                }
+                match state {
+                    VerdictState::Pass(_) => passed = true,
+                    VerdictState::Building(d) => {
+                        open = true;
+                        details.push(format!("{required}: {d}"));
+                    }
+                    VerdictState::Missing(d) => {
+                        open = true;
+                        if let Some(d) = d {
+                            details.push(format!("{required}: {d}"));
+                        }
+                    }
+                    VerdictState::Fail(_) | VerdictState::NotRun(_) => {}
+                }
+            }
+            if !passed || open {
+                names.push(required.as_str());
+            }
+        }
+        if !names.is_empty() {
             let details = if details.is_empty() {
                 String::new()
             } else {
@@ -1471,24 +1489,16 @@ pub(crate) async fn has_carried_receipt<G: Gh>(
     if pr.head != head {
         return Ok(false);
     }
-    let mut authors = crate::authors::authors(bus, repo, number, &pr.branch, None).await?;
-    let mut facts = Facts {
-        pr,
-        main: Some(ahead.to_owned()),
+    let branch = pr.branch.clone();
+    let carry = carry_authors(gh, s, bus, repo, number, &branch, Some(pr), ahead).await?;
+    if !carry.signed {
+        return Ok(false);
+    }
+    let facts = Facts {
+        authors: Some(Ok(carry.families)),
+        receipts: Some(Ok(receipts_on_main(gh, s, bus, repo, number).await?)),
         ..Facts::default()
     };
-    if rules.owner_bar {
-        let signoff = signoff::check(gh, s, Some(bus), repo, &facts, &rules).await?;
-        if matches!(
-            signoff,
-            signoff::Signoff::Missing | signoff::Signoff::Unverified(_)
-        ) {
-            return Ok(false);
-        }
-        signoff.add_families(&mut authors);
-    }
-    facts.authors = Some(Ok(authors));
-    facts.receipts = Some(Ok(receipts_on_main(gh, s, bus, repo, number).await?));
     let verdicts = carry_verdicts(&facts);
     if verdicts.get(head) == Some(&Verdict::Findings) {
         return Ok(false);
@@ -1496,7 +1506,109 @@ pub(crate) async fn has_carried_receipt<G: Gh>(
     Ok(carry::from_remote(
         &s.receipt_carry_url,
         head,
-        ahead,
+        &[ahead],
+        &verdicts,
+        gh.git_read_token(),
+        carry::Policy::Review,
+    )
+    .await
+    .map_err(Error::Invalid)?
+    .is_some())
+}
+
+/// The families ROLE-11 counts as authors for a carried receipt, as the train reads them: the
+/// gate's author set and, when the repository has an owner bar, the architect who signed off.
+pub(crate) struct CarryAuthors {
+    pub(crate) families: Vec<Family>,
+    /// False when the owner bar's sign-off is missing or unverified: the train counts no
+    /// carried receipt then.
+    pub(crate) signed: bool,
+}
+
+/// `pr` is the pull request as read now, when the caller has it; only the owner bar reads it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn carry_authors<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    branch: &str,
+    pr: Option<Pr>,
+    main: &str,
+) -> Result<CarryAuthors> {
+    let rules = s.gate_rules(repo);
+    let mut families = crate::authors::authors(bus, repo, number, branch, None).await?;
+    if !rules.owner_bar {
+        return Ok(CarryAuthors {
+            families,
+            signed: true,
+        });
+    }
+    let pr = match pr {
+        Some(pr) => pr,
+        None => fetch_pr(gh, s, repo, number).await?,
+    };
+    let facts = Facts {
+        pr,
+        main: Some(main.to_owned()),
+        ..Facts::default()
+    };
+    let signoff = signoff::check(gh, s, Some(bus), repo, &facts, &rules).await?;
+    let signed = !matches!(
+        signoff,
+        signoff::Signoff::Missing | signoff::Signoff::Unverified(_)
+    );
+    if signed {
+        signoff.add_families(&mut families);
+    }
+    Ok(CarryAuthors { families, signed })
+}
+
+/// Whether a stack delta review's omitted base is on `main`: it counts only then.
+pub(crate) async fn review_base_on_main(
+    gh: &impl Gh,
+    s: &Settings,
+    repo: &str,
+    main: &str,
+    base: &str,
+) -> Result<bool> {
+    stack::on_main(gh, &s.full(repo), main, base).await
+}
+
+/// Whether a review of `from` still reaches `head`: each first-parent step back to `from`
+/// is a merge that carries (ROLE-11) of a commit reachable from one of `bases`, and no
+/// commit after `from` has findings. It does not judge the receipt at `from`, the
+/// sign-off or the checks; the landing gate stays authoritative.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn review_carries_to<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    authors: Vec<Family>,
+    from: &str,
+    head: &str,
+    bases: &[&str],
+) -> Result<bool> {
+    let facts = Facts {
+        authors: Some(Ok(authors)),
+        // A clean delta review whose base is off `main` clears no findings, as for the gate.
+        receipts: Some(Ok(receipts_on_main(gh, s, bus, repo, number).await?)),
+        ..Facts::default()
+    };
+    let mut verdicts = carry_verdicts(&facts);
+    if verdicts.get(head) == Some(&Verdict::Findings) {
+        return Ok(false);
+    }
+    // Walk past clean commits between the two; stop at findings, and succeed at `from`.
+    verdicts.retain(|_, verdict| *verdict == Verdict::Findings);
+    verdicts.insert(from, Verdict::Clean);
+    Ok(carry::from_remote(
+        &s.receipt_carry_url,
+        head,
+        bases,
         &verdicts,
         gh.git_read_token(),
         carry::Policy::Review,
@@ -2064,7 +2176,7 @@ async fn fill<G: Gh>(
                 carry::from_remote(
                     &s.receipt_carry_url,
                     &head,
-                    main,
+                    &[main],
                     &carry_verdicts(f),
                     gh.git_read_token(),
                     carry::Policy::Review,
@@ -3854,6 +3966,135 @@ mod tests {
         f.verdicts = Some(vec![verdict("macos", false)]);
         assert_eq!(outcome(&f, &r, &Opts::default()).kind, Kind::Blocked);
         f.verdicts = Some(vec![verdict("macos", true)]);
+        assert!(matches!(
+            decide(&f, REPO, HEAD, &r, &Opts::default()),
+            Step::Merge(line) if line.contains("local-build-pass-on-main")
+        ));
+    }
+
+    #[test]
+    fn local_verdicts_are_checked_by_name() {
+        let mut r = settings().gate_rules("hgl-ai");
+        r.verdicts = vec!["linux".into()];
+        let mut f = allowed();
+        // Equal count with the wrong name waits and names the missing required verdict.
+        f.verdicts = Some(vec![verdict("macos", true)]);
+        let o = outcome(&f, &r, &Opts::default());
+        assert_eq!(
+            (o.kind, o.retry, o.waiting_for_verdict),
+            (Kind::Wait, true, true)
+        );
+        assert!(
+            o.line.contains("no-local-build-verdict (linux) WAIT"),
+            "{}",
+            o.line
+        );
+
+        // Equal count with a duplicated name waits and names the uncovered required verdict.
+        r.verdicts = vec!["linux".into(), "mac".into()];
+        f.verdicts = Some(vec![verdict("linux", true), verdict("linux", true)]);
+        let o = outcome(&f, &r, &Opts::default());
+        assert_eq!(
+            (o.kind, o.retry, o.waiting_for_verdict),
+            (Kind::Wait, true, true)
+        );
+        assert!(
+            o.line.contains("no-local-build-verdict (mac) WAIT"),
+            "{}",
+            o.line
+        );
+
+        // Missing entries with no VerdictState::Missing row still list all uncovered names,
+        // alongside any pending details on present entries.
+        r.verdicts = vec!["linux".into(), "mac".into(), "windows".into()];
+        f.verdicts = Some(vec![
+            verdict("linux", true),
+            (
+                "mac".into(),
+                VerdictState::Building("asked 20261202-130000-abcdef of mac1".into()),
+            ),
+        ]);
+        let o = outcome(&f, &r, &Opts::default());
+        assert_eq!(
+            (o.kind, o.retry, o.waiting_for_verdict),
+            (Kind::Wait, true, true)
+        );
+        assert!(
+            o.line.contains(
+                "no-local-build-verdict (mac,windows) [mac: asked 20261202-130000-abcdef of mac1] WAIT"
+            ),
+            "{}",
+            o.line
+        );
+
+        // A duplicate required name with a non-passing entry still waits instead of passing.
+        r.verdicts = vec!["linux".into()];
+        f.verdicts = Some(vec![
+            verdict("linux", true),
+            (
+                "linux".into(),
+                VerdictState::Missing(Some("for main 0b0b0b0b".into())),
+            ),
+        ]);
+        let o = outcome(&f, &r, &Opts::default());
+        assert_eq!(
+            (o.kind, o.retry, o.waiting_for_verdict),
+            (Kind::Wait, true, true)
+        );
+        assert!(
+            o.line
+                .contains("no-local-build-verdict (linux) [linux: for main 0b0b0b0b] WAIT"),
+            "{}",
+            o.line
+        );
+
+        // A failing required verdict stays blocked even when another required name is missing
+        // or the failing name also has a passing entry.
+        r.verdicts = vec!["linux".into(), "mac".into()];
+        for verdicts in [
+            vec![verdict("linux", false), verdict("mac", true)],
+            vec![verdict("linux", false)],
+            vec![
+                verdict("linux", true),
+                verdict("linux", false),
+                verdict("mac", true),
+            ],
+        ] {
+            f.verdicts = Some(verdicts);
+            let o = outcome(&f, &r, &Opts::default());
+            assert_eq!((o.kind, o.retry), (Kind::Blocked, false), "{}", o.line);
+            assert!(o.line.contains("local build failed"), "{}", o.line);
+            let train = outcome(
+                &f,
+                &r,
+                &Opts {
+                    train: true,
+                    ..Opts::default()
+                },
+            );
+            assert_eq!(
+                (train.kind, train.failure),
+                (Kind::Blocked, GateFailure::BuildFailed),
+                "{}",
+                train.line
+            );
+        }
+
+        // Empty verdicts list names every missing configured verdict.
+        f.verdicts = Some(vec![]);
+        let o = outcome(&f, &r, &Opts::default());
+        assert_eq!(
+            (o.kind, o.retry, o.waiting_for_verdict),
+            (Kind::Wait, true, true)
+        );
+        assert!(
+            o.line.contains("no-local-build-verdict (linux,mac) WAIT"),
+            "{}",
+            o.line
+        );
+
+        // Passing verdicts for every required name satisfy the gate regardless of order.
+        f.verdicts = Some(vec![verdict("mac", true), verdict("linux", true)]);
         assert!(matches!(
             decide(&f, REPO, HEAD, &r, &Opts::default()),
             Step::Merge(line) if line.contains("local-build-pass-on-main")

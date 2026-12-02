@@ -11,6 +11,10 @@ pub(super) fn rows() -> Vec<Row> {
     // Columns: seat, coord, builder, console, slack, screen, screen-rules, precheck-rules, precheck.
     vec![
         row(
+            keys(KV_SCREEN, "intake.>"),
+            [W, W, W, No, No, No, R, No, No],
+        ),
+        row(
             keys(KV_SCREEN, SCREEN_RULE_KEYS),
             [No, No, No, No, No, R, RW, No, No],
         ),

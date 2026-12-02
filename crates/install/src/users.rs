@@ -747,7 +747,7 @@ mod tests {
             let var = format!("{account}_PUBLISH = {{ allow = ");
             let line = conf.lines().find(|l| l.starts_with(&var)).unwrap();
             let locals: Vec<String> = list.iter().map(|x| x.1.clone()).collect();
-            // ... less the narrowed keys its rows do not let it write (hgl-ai#721).
+            // ... less the narrowed keys its rows do not let it write (hgl-ai#736, #721).
             let deny = publish_deny(role);
             let want = if deny.is_empty() {
                 format!("{var}{} }}", conf_list(&locals))
@@ -759,6 +759,12 @@ mod tests {
                 )
             };
             assert_eq!(line, want);
+            // Only the coordinator's account may publish the author ledgers.
+            assert_eq!(
+                deny.iter().any(|d| d.ends_with("authors.>")),
+                role != Role::Coord,
+                "{account}"
+            );
             let writes_runbook = role == Role::Lander;
             assert_eq!(
                 deny.iter().any(|d| d.ends_with("controller.runbook")),
@@ -812,6 +818,7 @@ mod tests {
                 "$KV.HGL_ENDED.>",
                 "$KV.HGL_HOSTS.>",
                 "$KV.HGL_LOCKS.>",
+                "$KV.HGL_SCREEN.intake.>",
                 "$KV.HGL_STATE.>",
                 "$KV.HGL_TREES.>",
                 "$KV.HGL_USAGE.>",
@@ -842,11 +849,11 @@ mod tests {
         coord.insert(4, "$KV.HGL_METRICS.>".into());
         coord.insert(5, "$KV.HGL_PRECHECK.counter.>".into());
         coord.insert(6, "$KV.HGL_PRECHECK_REQUESTS.precheck.request.*.*".into());
-        coord.insert(8, "$KV.HGL_STATE.authors.>".into());
+        coord.insert(9, "$KV.HGL_STATE.authors.>".into());
         coord.insert(coord.len() - 1, "hgl.routing.event.>".into());
         assert_eq!(writes(Role::Coord), coord);
         let mut builder = writes(Role::Seat);
-        builder.insert(7, "$KV.HGL_VERDICTS.>".into());
+        builder.insert(8, "$KV.HGL_VERDICTS.>".into());
         assert_eq!(writes(Role::Builder), builder);
         assert_eq!(
             writes(Role::Console),
@@ -884,6 +891,7 @@ mod tests {
                 .map(|s| s.subject.as_str())
                 .collect::<Vec<_>>(),
             [
+                "$JS.API.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.intake.>",
                 "$JS.API.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.log.>",
                 "$JS.API.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.rule.>",
                 "$JS.API.DIRECT.GET.KV_HGL_STATE.$KV.HGL_STATE.decisions.log",
@@ -1088,6 +1096,125 @@ mod tests {
         let mut with_viewer = reg.clone();
         with_viewer.issue("viewer", Role::Viewer, false).unwrap();
         assert!(audit(&text, &with_viewer).unwrap().problems.is_empty());
+
+        // An upgrade (hgl-ai#736): a file rendered before the narrowed keys were denied
+        // lets each role that does not write one publish it through a bucket-wide import.
+        // Every user of such a role is found, for every key of the shared list.
+        let strip = |text: &str, only: Option<&str>| -> String {
+            text.lines()
+                .map(|l| match l.split_once(", deny = ") {
+                    Some((head, _))
+                        if only.is_none_or(|a| l.starts_with(&format!("{a}_PUBLISH"))) =>
+                    {
+                        format!("{head} }}")
+                    }
+                    _ => l.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n"
+        };
+        let old = audit(&strip(&text, None), &reg).unwrap();
+        let mut want: Vec<String> = Vec::new();
+        for u in reg.users.iter().filter(|u| u.role != Role::Admin) {
+            for s in publish_deny(u.role) {
+                want.push(format!(
+                    "{} user {} may publish {s}: its publish permissions lack the deny",
+                    u.role.account(),
+                    u.name
+                ));
+            }
+        }
+        want.sort();
+        let mut got = old.problems.clone();
+        got.sort();
+        assert_eq!(got, want);
+        for key in WRITE_NARROWED {
+            assert!(
+                want.iter()
+                    .any(|p| p.contains(&format!("$KV.HGL_STATE.{key}"))),
+                "{key}"
+            );
+        }
+        // The coordinator writes the ledgers and the lander the runbook: neither account
+        // has the deny for its own keys, and one account without it is one account found.
+        assert!(
+            !want
+                .iter()
+                .any(|p| p.starts_with("COORD ") && p.contains("authors.>"))
+        );
+        assert!(
+            !want
+                .iter()
+                .any(|p| p.starts_with("LANDER ") && p.contains("controller.runbook"))
+        );
+        let seat_only = audit(&strip(&text, Some("SEAT")), &reg).unwrap();
+        assert!(!seat_only.problems.is_empty());
+        assert!(
+            seat_only
+                .problems
+                .iter()
+                .all(|p| p.starts_with("SEAT user "))
+        );
+        // A deny that names something else is no deny.
+        let wrong = text.replacen(
+            &format!(", deny = [\"{}\"", publish_deny(Role::Seat)[0]),
+            ", deny = [\"x\"",
+            1,
+        );
+        assert_ne!(wrong, text);
+        assert!(!audit(&wrong, &reg).unwrap().problems.is_empty());
+        // A broader deny that covers the whole required pattern is not a missing one; a
+        // narrower or overlapping one is (r5 on hgl-ai#738).
+        let one_seat_deny = |deny: &str| {
+            let text = text.replacen(
+                &format!(", deny = [\"{}\"", publish_deny(Role::Seat)[0]),
+                &format!(", deny = [\"{deny}\""),
+                1,
+            );
+            audit(&text, &reg)
+                .unwrap()
+                .problems
+                .into_iter()
+                .filter(|p| p.starts_with("SEAT user "))
+                .collect::<Vec<_>>()
+        };
+        for broad in [
+            "JS.HUB.API.$KV.HGL_STATE.>",
+            "JS.HUB.API.$KV.*.>",
+            "JS.HUB.API.>",
+            ">",
+        ] {
+            assert_eq!(one_seat_deny(broad), Vec::<String>::new(), "{broad}");
+        }
+        for narrow in [
+            "JS.HUB.API.$KV.HGL_STATE.authors.*",
+            "JS.HUB.API.$KV.HGL_STATE.authors.alpha.>",
+            "JS.HUB.API.$KV.HGL_STATE.*",
+            "JS.HUB.API.$KV.HGL_BUILD.>",
+        ] {
+            assert!(!one_seat_deny(narrow).is_empty(), "{narrow}");
+        }
+        // The comparison itself: a pattern covers a required one when everything the
+        // required one matches is matched.
+        for (pattern, required, covered) in [
+            ("a.>", "a.b.>", true),
+            ("a.>", "a.>", true),
+            ("a.*.>", "a.b.>", true),
+            ("a.b.>", "a.>", false),
+            ("a.*", "a.>", false),
+            ("a.*", "a.b", true),
+            ("a.b", "a.*", false),
+            ("a.b.>", "a.b", false),
+            (">", "a", true),
+            ("a.b", "a.b.c", false),
+        ] {
+            assert_eq!(
+                subject_covered(pattern, required),
+                covered,
+                "{pattern} {required}"
+            );
+        }
 
         let (service, roles) = exports()
             .into_iter()

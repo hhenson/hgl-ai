@@ -107,6 +107,17 @@ parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
 
 [[step]]
+name = "author-ledger-integration"
+# Live nats-server, both layouts: only the coordinator writes `authors.>` (hgl-ai#736).
+run = "cargo test -p hgl-ai-install --locked --features integration-tests --test users_live author_ledger_writes_require_the_coord -- --exact"
+platforms = ["linux", "macos"]
+paths = ["crates/install/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
 name = "build-handoff-integration"
 run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli handoff::"
 platforms = ["linux", "macos"]
@@ -192,6 +203,16 @@ paths = ["crates/seatbelt/**", "crates/bridge/src/seatbelt.rs", "crates/build/sr
 memcap_gb = 4
 time = "10m"
 parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
+name = "controller-delivery-integration"
+run = "cargo test --locked -p hgl-ai-bridge --features integration-tests --lib tests::controller_delivery::"
+platforms = ["linux", "macos"]
+paths = ["crates/bridge/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "Cargo.*", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "10m"
+parser = "cargo"
 needs = ["tool:cargo"]
 
 [[step]]

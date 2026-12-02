@@ -177,11 +177,17 @@ on unix a file open to group or others is refused.
 
 ## 3. Telemetry
 
-The signed-in SPA serves status at `/`, questions at `/questions`, conversations at
-`/conversations` and individual threads at `/t/<id>`. It reads reports, decisions and
-threads through the console's JSON API. Starting a conversation, answering, messaging
-and closing send JSON with the session's CSRF token. The console publishes the event
-under the signed-in owner's identity.
+The signed-in SPA serves an overview at `/`, status reports at `/status`, questions at
+`/questions`, conversations at `/conversations` and individual threads at `/t/<id>`. It
+reads reports, decisions and threads through the console's JSON API. Starting a
+conversation, answering, messaging and closing send JSON with the session's CSRF token.
+The console publishes the event under the signed-in owner's identity.
+
+Every page shares one shell: a sidebar with the owner sections and the operations
+sections, a breadcrumb bar, and the signed-in user's account. The theme follows the OS
+until the owner chooses System, Light or Dark; the choice is kept in the browser, and a
+small same-origin script applies it before first paint. On a narrow screen the sidebar
+is a drawer; wide telemetry tables scroll sideways.
 
 The telemetry page (`/telemetry`, React, TypeScript and AG Grid) reads the hub itself:
 it watches the telemetry buckets over the hub's WebSocket
@@ -190,8 +196,10 @@ listener, at `<console url>/nats` on the console's own origin, as the hub user
 shows), `HGL_METRICS`, `HGL_BUILD` and `HGL_USAGE`, and nothing else (not `HGL_TREES`:
 its records hold paths), and sees no other client's replies. The page shows no titles
 but one exception: an issue or pull request is `repo #N` and a link to it on GitHub
-(`[github] owner`, from `GET /api/session`), save on the Queue tab, which still shows the
-titles `backlog` stores, those of private repositories included, as before this page
+(`[github] owner`, from `GET /api/session`). A task with an open PR shows
+`repo #ISSUE → PR #N`, with the issue and PR linked separately; without one it shows only the
+issue. The Queue tab still shows the titles `backlog` stores, those of private
+repositories included, as before this page
 (titles of public repositories only follow in hgl-ai#173). The header names
 the user by handle only. Its subject permissions are read-only, but replies are not enforced until hgl-ai#141 (docs/install-profiles.md, Hub users;
 docs/design.md §9). The console hands its credential to a signed-in page
@@ -200,12 +208,12 @@ is the URL fragment (`/telemetry#prs`):
 
 | Tab | Shows | Source |
 | --- | --- | --- |
-| Hosts and seats | live hosts: seat, what it does now (idle, or the task of its running turn), role, runtime, model, memory cap, free disk | `HGL_HOSTS`, `HGL_STATE/tasks` |
-| Tasks | issue, seat, implement or review, stage (assigned, in progress, ready, in review, sent back, approved, blocked, done), whether a turn runs now, the seat's last note and when, tree age, stale | `HGL_STATE/tasks`, `HGL_HOSTS` |
+| Hosts and seats | live hosts: seat, what it does now (idle, or the task of its running turn), with its open PR beside the issue when one exists, role, runtime, model, memory cap, free disk | `HGL_HOSTS`, `HGL_STATE/tasks`, `HGL_STATE/prs` |
+| Tasks | issue and its open PR, seat, implement or review, stage (assigned, in progress, ready, in review, sent back, approved, blocked, done), whether a turn runs now, the seat's last note and when, tree age, stale | `HGL_STATE/tasks`, `HGL_HOSTS`, `HGL_STATE/prs` |
 | Pull requests | number, draft, review bot, unresolved threads, checks passed of all; when read | `HGL_STATE/prs` |
 | Queue | ordered claimable issues, open ready-labelled issues without a GitHub assignee, and idle implementor seats | `HGL_STATE/backlog`, `HGL_STATE/dispatch.idle` |
 | Backlog | open issues per repository and label as bars; open, opened, closed and net per day (burndown, 14 days) | `HGL_STATE/backlog`, `HGL_METRICS` |
-| Landings | Admitted cars in train order with their proposed main, current step and estimated landing from typical platform build times. A separate queue shows admission preferences, Ready candidates and departures. Both show tier, author seat and family, state and why in one line (waiting for review or build, merge-only requested, would merge, merging, blocked, held, not entered), receipt at the head, local builds per platform, advisory review bot, time in state and since Ready; no titles (hgl-ai#173). Below, Landed: the newest 50 well-formed lines of `[github] repos`; the merge commit on a row's detail | `HGL_STATE/prs`, `HGL_BUILD/run.*`, `HGL_STATE/landed.log` |
+| Landings | Admitted cars in train order with their proposed main, current step and estimated landing from typical platform build times. A separate queue shows admission preferences, Ready candidates and departures. Both show the issue beside its PR when the task association is known, tier, author seat and family, state and why in one line (waiting for review or build, merge-only requested, would merge, merging, blocked, held, not entered), receipt at the head, local builds per platform, advisory review bot, time in state and since Ready; no titles (hgl-ai#173). Below, Landed: the newest 50 well-formed lines of `[github] repos`; the merge commit on a row's detail | `HGL_STATE/prs`, `HGL_BUILD/run.*`, `HGL_STATE/landed.log` |
 | Conversations | Recent conversation threads, including Slack design threads, with links to reply | Authenticated `GET /api/conversations?kind=conversation` |
 | Status reports | Recent reports with formatted Markdown | Authenticated `GET /api/reports` |
 | Fleet | `mode`, `hold`, stale trees, open questions by priority | `HGL_STATE`, `GET /api/session` |

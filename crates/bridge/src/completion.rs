@@ -192,6 +192,21 @@ impl<B: BusApi> Bridge<B> {
             }
         };
         let (binding_idx, _) = seat.current();
+        let tick = group
+            .iter()
+            .filter(|d| {
+                seat.cfg.headless
+                    && d.note().kind == Kind::Tick
+                    && d.note().sender == Seat::console()
+            })
+            .map(|d| d.seq())
+            .max();
+        let tick_notes: Vec<_> = tick
+            .into_iter()
+            .flat_map(|seq| st.tick_batch.range(..seq))
+            .map(|(_, d)| (d.seq(), d.delivered(), d.note().clone()))
+            .collect();
+        let tick_seqs = tick_notes.iter().map(|(seq, _, _)| *seq).collect();
         let notes = group
             .iter()
             .map(|d| (d.seq(), d.delivered(), d.note().clone()))
@@ -203,6 +218,7 @@ impl<B: BusApi> Bridge<B> {
             target: target.clone(),
             create,
             notes,
+            tick_notes,
             hold,
             mode,
             binding_idx,
@@ -213,6 +229,7 @@ impl<B: BusApi> Bridge<B> {
         drop(lost);
         drop(state);
         Some(Running {
+            tick_seqs,
             target,
             start,
             deliveries: Arc::new(Mutex::new(group)),
@@ -273,8 +290,22 @@ impl<B: BusApi> Bridge<B> {
         match out.outcome {
             Outcome::Clean => {
                 seat.exhausted_told.store(false, Ordering::Relaxed);
+                // Complete the batch before acknowledging the tick. A crash or a
+                // lost ack leaves the remaining originals and their tick replayable.
+                let mut complete = true;
+                for seq in r.tick_seqs {
+                    if st.tick_batch[&seq].ack().await.is_ok() {
+                        st.tick_batch.remove(&seq);
+                    } else {
+                        complete = false;
+                    }
+                }
                 for d in &ds {
-                    let _ = d.ack().await;
+                    if !complete && d.note().kind == Kind::Tick {
+                        let _ = d.nak(self.opts.nak_delay).await;
+                    } else {
+                        let _ = d.ack().await;
+                    }
                 }
                 let mut f = lock(&seat.failures);
                 seqs.iter().for_each(|s| f.clear(*s));

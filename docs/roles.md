@@ -147,7 +147,10 @@ In practice:
   `main`, or the head of the train car ahead once that car has landed (HPH
   2026-11-29, hgl-ai#231; CI still runs at the new head); an empty
   remerge-diff, or one that touches only the conflicting documentation files (HPH
-  2026-11-28, hgl-ai#215). Any other merge edit needs review. A conflict resolved in any other file (code, tests,
+  2026-11-28, hgl-ai#215). A merge carries only if main's changes since the merge base
+  touch no file the pull request changed, documentation excepted: a conflict-free merge
+  can still change what a reviewed edit means (hgl-ai#606), and such a merge needs a
+  merge-only review. Any other merge edit needs review. A conflict resolved in any other file (code, tests,
   `Cargo.lock`, configuration) needs a receipt for that merge covering the resolution
   only, and only when a clean receipt already covers the work before the merge; an
   intervening non-merge commit needs a fresh receipt. A findings receipt at any merge

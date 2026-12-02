@@ -6,12 +6,13 @@
 //! # cost <n> remaining <n> resetAt <ISO>
 //! REPO<TAB>NUMBER<TAB>HEAD<TAB>draft|open<TAB>BOT<TAB>UNRESOLVED<TAB>CHECKS<TAB>UPDATED
 //! # pr<TAB>REPO<TAB>NUMBER<TAB>PASSED<TAB>TOTAL
+//! # taskpr<TAB>REPO<TAB>ISSUE<TAB>PR
 //! ```
 //!
 //! UPDATED is the UTC time of the reading, in the compact form of a note's `created_at`.
 //! The `# pr` line after a row gives its checks passed and in all, for the console's page;
 //! a row without a rollup has none. A reader of the rows alone skips it, and a reader of it
-//! skips fields after TOTAL.
+//! skips fields after TOTAL. A `# taskpr` line names the same-repository open PR on a task's current branch.
 //! Also here: `hold` from the GraphQL allowance, and the alerts a round raises.
 
 use std::collections::{BTreeMap, HashSet};
@@ -25,7 +26,9 @@ use serde_json::Value;
 use crate::bot::{
     BotState, BotView, Comment, NoteState, Review, by_note_authors, note_state, ready_mark_across,
 };
-use crate::{Error, Result, short};
+use hgl_ai_proto::TreeRecord;
+
+use crate::{Error, Result, short, state};
 
 /// `CHECKS` of a row: the head commit's status check rollup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -363,6 +366,8 @@ pub struct PrInfo {
     /// Route to the controller if risk-high is present or the label page is incomplete.
     pub risk_high: bool,
     pub branch: String,
+    /// Whether the head branch belongs to a fork rather than this repository.
+    pub cross_repository: bool,
     pub base: String,
     pub note: Option<NoteState>,
     /// Families from every trusted Ready in either comment window, at any head.
@@ -468,7 +473,7 @@ fragment R on Repository {{
     totalCount
     pageInfo {{ hasNextPage endCursor }}
     nodes {{
-      number isDraft headRefOid headRefName baseRefName updatedAt url
+      number isDraft headRefOid headRefName isCrossRepository baseRefName updatedAt url
       labels(first: 100) {{ nodes {{ name }} pageInfo {{ hasNextPage }} }}
       reviewThreads(first: 100) {{ totalCount nodes {{ isResolved }} }}
       early: comments(first: {EARLY}) {{ totalCount nodes {{ databaseId author {{ login }} body createdAt updatedAt }} }}
@@ -717,6 +722,10 @@ fn pr_info(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .into(),
+        cross_repository: p
+            .get("isCrossRepository")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         base: p
             .get("baseRefName")
             .and_then(Value::as_str)
@@ -835,11 +844,27 @@ pub fn hold_on_limit(
     t.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
+/// The same-repository open pull request on each task's current implementor branch.
+pub fn task_prs(trees: &[TreeRecord], now: &[PrInfo]) -> Vec<(String, u64, u64)> {
+    let mut out: Vec<_> = now
+        .iter()
+        .filter(|i| !i.cross_repository)
+        .filter_map(|i| {
+            let issue = state::branch_task(trees, &i.row.repo, &i.branch)?;
+            Some((i.row.repo.clone(), issue, i.row.number))
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// A change on a `ready` or `approved` pull request the controller must hear about now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alert {
     pub repo: String,
     pub number: u64,
+    pub task: Option<u64>,
     pub head: String,
     pub note: NoteState,
     pub finding: bool,
@@ -859,10 +884,12 @@ impl Alert {
             NoteState::Ready => "ready",
             _ => "approved",
         };
+        let target = self.task.map_or_else(
+            || format!("{}#{}", self.repo, self.number),
+            |task| format!("{}#{} → PR #{}", self.repo, task, self.number),
+        );
         format!(
-            "[coord] Alert: {}#{} at {} ({state}) has {what} at this head.\n{}\n",
-            self.repo,
-            self.number,
+            "[coord] Alert: {target} at {} ({state}) has {what} at this head.\n{}\n",
             short(&self.head),
             self.url
         )
@@ -872,10 +899,14 @@ impl Alert {
 /// Alerts for pull requests whose latest note is `ready` or `approved` and that gained a bot
 /// finding or a failing check since the previous table (a new head counts as a change).
 /// A pull request the previous table did not have raises nothing.
-pub fn alerts(prev: &[Row], now: &[PrInfo]) -> Vec<Alert> {
+pub fn alerts(prev: &[Row], now: &[PrInfo], trees: &[TreeRecord]) -> Vec<Alert> {
     let before: BTreeMap<(&str, u64), &Row> = prev
         .iter()
         .map(|r| ((r.repo.as_str(), r.number), r))
+        .collect();
+    let tasks: BTreeMap<(String, u64), u64> = task_prs(trees, now)
+        .into_iter()
+        .map(|(repo, issue, pr)| ((repo, pr), issue))
         .collect();
     let mut out = Vec::new();
     for i in now {
@@ -895,6 +926,7 @@ pub fn alerts(prev: &[Row], now: &[PrInfo]) -> Vec<Alert> {
             out.push(Alert {
                 repo: i.row.repo.clone(),
                 number: i.row.number,
+                task: tasks.get(&(i.row.repo.clone(), i.row.number)).copied(),
                 head: i.row.head.clone(),
                 note,
                 finding,
@@ -1575,10 +1607,32 @@ mod tests {
     }
 
     #[test]
+    fn task_prs_match_the_tree_branch_and_name_the_issue_in_alerts() {
+        let (infos, _, _) = batch();
+        let branch = &infos.iter().find(|i| i.row.number == 11).unwrap().branch;
+        let tree: TreeRecord = serde_json::from_value(serde_json::json!({
+            "host": "lab1", "seat": "w1", "task": {"repo": "alpha", "issue": 552},
+            "branch": branch, "path": "/w", "created_at": "20261201T000000Z"
+        }))
+        .unwrap();
+        let trees = [tree];
+        assert_eq!(task_prs(&trees, &infos), [("alpha".into(), 552, 11)]);
+        let prev = Table::parse(&fixture("coord-prev.prs")).rows;
+        let a = alerts(&prev, &infos, &trees);
+        assert_eq!(a[0].task, Some(552));
+        assert!(a[0].body().starts_with("[coord] Alert: alpha#552 → PR #11"));
+        let fork = alpha11_shaped(None, &[], |pr| {
+            pr["isCrossRepository"] = true.into();
+        });
+        assert!(fork.cross_repository);
+        assert!(task_prs(&trees, &[fork]).is_empty());
+    }
+
+    #[test]
     fn alert_diffing() {
         let (infos, _, _) = batch();
         let prev = Table::parse(&fixture("coord-prev.prs")).rows;
-        let a = alerts(&prev, &infos);
+        let a = alerts(&prev, &infos, &[]);
         // 11: ready, bot clean before, findings now. 12: approved, checks pass before, fail now.
         // 13: findings but no note. 14: draft, not in the previous table.
         let got: Vec<(u64, bool, bool)> =
@@ -1592,10 +1646,10 @@ mod tests {
         assert!(a[1].body().contains("(approved) has a failing check"));
         // The same state again raises nothing.
         let same: Vec<Row> = infos.iter().map(|i| i.row.clone()).collect();
-        assert!(alerts(&same, &infos).is_empty());
+        assert!(alerts(&same, &infos, &[]).is_empty());
         // A new head with the same failing state does.
         let mut moved = same.clone();
         moved.iter_mut().find(|r| r.number == 12).unwrap().head = "f".repeat(40);
-        assert_eq!(alerts(&moved, &infos).len(), 1);
+        assert_eq!(alerts(&moved, &infos, &[]).len(), 1);
     }
 }

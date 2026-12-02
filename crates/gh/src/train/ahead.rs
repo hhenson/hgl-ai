@@ -116,9 +116,9 @@ async fn project_bases(
     let mut project =
         history::Projection::fetch(gate.url, main, &heads, gate.gh.git_read_token()).await?;
     let mut bases = vec![main.to_owned()];
-    for (i, car) in cars.iter().take(cars.len().saturating_sub(1)).enumerate() {
+    for car in cars.iter().take(cars.len().saturating_sub(1)) {
         if matches!(
-            project.advance(&car.head, i == 0).await?,
+            project.advance(&car.head).await?,
             history::Prediction::Conflict(_)
         ) {
             break;
@@ -262,7 +262,7 @@ pub(super) async fn schedule(gate: &GateAdapter<'_, impl Gh>) -> Result<Vec<Stri
             }
         }
         if matches!(
-            project.advance(head, index == 0).await?,
+            project.advance(head).await?,
             history::Prediction::Conflict(_)
         ) {
             break;

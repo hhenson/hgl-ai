@@ -9,7 +9,26 @@ import react from "@vitejs/plugin-react";
 import type { Plugin } from "vite";
 import { defineConfig } from "vitest/config";
 
+const BASE = "/app/";
 const EXT: Record<string, string> = { "image/svg+xml": "svg", "font/woff2": "woff2", "font/woff": "woff", "image/png": "png" };
+
+/** The pre-paint theme script is a classic same-origin file, not part of the module graph:
+ *  it must run before the deferred app module paints. Inject it after Vite has scanned the
+ *  shell, so the build does not try to bundle it as a module. */
+function themeBoot(): Plugin {
+  return {
+    name: "theme-boot",
+    transformIndexHtml: {
+      order: "post",
+      handler(html) {
+        return {
+          html,
+          tags: [{ tag: "script", attrs: { src: `${BASE}assets/theme-v1.js` }, injectTo: "head" }],
+        };
+      },
+    },
+  };
+}
 
 /** Each `url(data:...)` in the built CSS becomes a file beside it. */
 function noDataUrls(): Plugin {
@@ -35,8 +54,8 @@ function noDataUrls(): Plugin {
 }
 
 export default defineConfig({
-  base: "/app/",
-  plugins: [react(), tailwindcss(), noDataUrls()],
+  base: BASE,
+  plugins: [react(), tailwindcss(), noDataUrls(), themeBoot()],
   build: {
     outDir: "dist",
     emptyOutDir: true,

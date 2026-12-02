@@ -571,3 +571,6 @@ mod priority;
 
 #[cfg(feature = "integration-tests")]
 mod provider;
+
+#[cfg(feature = "integration-tests")]
+mod controller_delivery;
