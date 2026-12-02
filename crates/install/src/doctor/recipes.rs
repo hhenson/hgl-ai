@@ -190,15 +190,29 @@ mod tests {
             ..FakeHub::up()
         };
         f.on(|_| Output::failure(1, "secret-in-diagnostic\n\x1b[31m"));
-        let checks = checks(&f, &hub, &cfg, Path::new("/usr/bin/gh"), None).await;
-        assert_eq!(checks[0].level, Level::Warn);
-        assert!(checks[0].detail.contains("cannot read"));
-        assert!(!checks[0].line().contains("secret-in-diagnostic"));
-        assert!(!checks[0].line().contains('\x1b'));
+        let actual = checks(&f, &hub, &cfg, Path::new("/usr/bin/gh"), None).await;
+        assert_eq!(actual[0].level, Level::Warn);
+        assert!(actual[0].detail.contains("cannot read"));
+        assert!(!actual[0].line().contains("secret-in-diagnostic"));
+        assert!(!actual[0].line().contains('\x1b'));
 
-        let empty = checks(&f, &FakeHub::up(), &cfg, Path::new("/usr/bin/gh"), None).await;
+        let empty = checks(
+            &f,
+            &FakeHub::up(),
+            &cfg,
+            Path::new("/usr/bin/gh"),
+            None,
+        )
+        .await;
         assert_eq!(empty, [Check::ok("recipes on main", "no active recipes")]);
-        let down = checks(&f, &FakeHub::down(), &cfg, Path::new("/usr/bin/gh"), None).await;
+        let down = checks(
+            &f,
+            &FakeHub::down(),
+            &cfg,
+            Path::new("/usr/bin/gh"),
+            None,
+        )
+        .await;
         assert_eq!(down[0].name, "recipes on main");
         assert_eq!(down[0].level, Level::Warn);
     }
