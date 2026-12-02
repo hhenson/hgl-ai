@@ -327,6 +327,7 @@ pub use leases::LockSnapshot;
 pub mod main_node;
 mod note_auth;
 mod notes;
+pub mod relabel;
 use note_auth::Intake;
 pub mod power;
 mod precheck;

@@ -809,8 +809,9 @@ locks and pins. `gh land --no-pins` and `gh merge-if-clean` on a pin source
 keep the record and report "pins owed", which is not a failure. `gh pins sync`, once the pins are
 current or landed, takes each such repository's lock in turn (each once), marks `PINS` on
 the evidence and retires the record; `gh land` does the same through it. It marks or
-retires only the controller's valid Merged records with every step done whose merge
-`landed.log` does not contradict; one marked before a crash is retired. The evidence is
+retires only a valid Merged record with every step done whose merge `landed.log` does not
+contradict, whatever its lander (a train landing records the coordinator's); one marked
+before a crash is retired. The evidence is
 read at one commit of the wrapper's `main`, and every commit must be a full id. A failure
 stops the sync at once. The pin branch moves only by fast-forward; one that does not is
 refused, not overwritten. A retry reuses the branch only if its tip has the exact `main` commit
@@ -1038,7 +1039,10 @@ A sendback reserves its slot before posting a marked PR comment. A retry
 recognizes the allowed author's marker and the retained note's message ID.
 If replanning a current parked Ready produces neither a review nor a more
 specific handoff, the coordinator escalates it with `no automatic review route`
-instead of leaving it waiting without a disposition.
+instead of leaving it waiting without a disposition. A `ready` from a seat that
+holds a review request on the PR, and is not its implementor, is review-done:
+dropped with no escalation or re-route (hgl-ai#695). Reviewers still send
+receipts.
 
 A pre-check sendback carries `sendback_class: "precheck"`. It goes to the current
 author and carries no task difficulty. Review sendbacks omit this field and
@@ -1049,3 +1053,10 @@ remaining after the second sendback accompany the review request.
 
 `precheck.shadow.<sequence>` queues a judgement snapshot for the coordinator's
 shadow worker. The worker removes the matching revision after evaluation.
+
+Profile seats advertise an optional profile name with their runtime, family,
+and model. Login usage and refusal records carry the optional profile. Endpoint
+turn usage events carry the provider, family, model, and
+reported input and output token counts on the usage stream. Provider family
+names follow `[a-z][a-z0-9-]{0,22}`; older hosts must be upgraded before a new
+family appears in records.

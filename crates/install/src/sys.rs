@@ -223,6 +223,21 @@ pub trait System {
         String::from_utf8(self.read(p)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
     fn exists(&self, p: &Path) -> bool;
+    /// The names in directory `p`, sorted; a missing directory has none.
+    fn list_dir(&self, p: &Path) -> io::Result<Vec<String>> {
+        let entries = match std::fs::read_dir(p) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            entries => entries?,
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            if let Ok(name) = entry?.file_name().into_string() {
+                names.push(name);
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
     /// Permission bits (`0o777` mask).
     fn mode(&self, p: &Path) -> io::Result<u32>;
     /// Find an executable on the environment's `PATH`.
@@ -429,6 +444,9 @@ impl System for DryRun<'_> {
     }
     fn exists(&self, p: &Path) -> bool {
         self.inner.exists(p)
+    }
+    fn list_dir(&self, p: &Path) -> io::Result<Vec<String>> {
+        self.inner.list_dir(p)
     }
     fn mode(&self, p: &Path) -> io::Result<u32> {
         self.inner.mode(p)

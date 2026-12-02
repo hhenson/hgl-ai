@@ -220,9 +220,13 @@ fn host_line(h: &HostRecord) -> String {
                 .as_ref()
                 .map(|e| format!(" effort {e}"))
                 .unwrap_or_default();
+            let runtime = s
+                .profile
+                .as_ref()
+                .map_or_else(|| s.runtime.to_string(), |p| format!("{}@{p}", s.runtime));
             format!(
                 "{} {}/{}/{}{effort}{turn}",
-                s.seat, s.role, s.runtime, s.model
+                s.seat, s.role, runtime, s.model
             )
         })
         .collect();
