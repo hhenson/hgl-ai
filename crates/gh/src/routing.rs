@@ -1239,6 +1239,57 @@ fn stop_round(error: &Error) -> bool {
     )
 }
 
+/// Coordinator forwards retain the author's identity. Their message ID marks
+/// them as outputs even if their source has already expired.
+fn direct_ready(s: &Settings, note: &Note, id: Option<&str>) -> bool {
+    note.recipient == s.controller
+        && note.kind == Kind::Ready
+        && note.repo.as_deref().is_some_and(|repo| automatic(s, repo))
+        && forwarded_from(id).is_none()
+}
+
+async fn report_direct_ready(
+    bus: &Bus,
+    settings: &Settings,
+    hosts: &[HostRecord],
+    lease: &LandLock,
+    item: &StreamNote,
+) -> Result<()> {
+    let id = format!("coord-direct-ready-{}", item.seq);
+    if bus
+        .retained_note(Some(&settings.controller), item.seq + 1, &id)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let n = &item.note;
+    let host = hosts
+        .iter()
+        .find(|host| host.seats.iter().any(|seat| seat.seat == n.sender))
+        .filter(|host| Seat::new(host.host.as_str()).is_ok())
+        .map_or("unknown", |host| host.host.as_str());
+    let mut alert = Note::new(
+        settings.coord_seat.clone(),
+        settings.controller.clone(),
+        Kind::Note,
+        format!(
+            "[coord] Direct Ready: {}#{} from {} (host {host}) reached {} at sequence {}. The coordinator is routing it.",
+            n.repo.as_deref().unwrap_or_default(),
+            n.issue,
+            n.sender,
+            n.recipient,
+            item.seq
+        ),
+    );
+    alert.repo.clone_from(&n.repo);
+    alert.issue = n.issue;
+    alert.head.clone_from(&n.head);
+    lease.confirm("reporting direct Ready").await?;
+    bus.send_with_id(&alert, &id).await?;
+    Ok(())
+}
+
 async fn run<G: Gh>(
     gh: &G,
     settings: &Settings,
@@ -1343,19 +1394,11 @@ async fn run<G: Gh>(
     let (notes, last) = if room == 0 {
         (Vec::new(), None)
     } else {
-        bus.read_page(&inbox, c.after + 1, ROUND_NOTES.min(room))
+        bus.read_page_with_ids(&inbox, c.after + 1, ROUND_NOTES.min(room))
             .await?
     };
-    let mut facts = if settings.review_pools.is_empty()
-        || !notes
-            .iter()
-            .any(|item| item.note.recipient == settings.coord_seat)
-    {
-        None
-    } else {
-        Some(Facts::load(bus, settings, infos).await?)
-    };
-    for item in notes {
+    let mut facts = None;
+    for (item, id) in notes {
         let n = &item.note;
         let direct = n.recipient == settings.controller;
         if !direct {
@@ -1371,12 +1414,19 @@ async fn run<G: Gh>(
                 to: n.sender.clone(),
                 diagnostic: error.to_string(),
             }
-        } else if direct {
+        } else if direct && !direct_ready(settings, n, id.as_deref()) {
             continue;
-        } else if let Some(facts) = &facts {
-            facts.plan(gh, n).await?
-        } else {
+        } else if settings.review_pools.is_empty() {
             Action::forward(&settings.controller)
+        } else {
+            let facts = match &facts {
+                Some(facts) => facts,
+                None => facts.insert(Facts::load(bus, settings, infos).await?),
+            };
+            if direct {
+                report_direct_ready(bus, settings, &facts.hosts, lease, &item).await?;
+            }
+            facts.plan(gh, n).await?
         };
         if let Some(pr) = screen_review(bus, &action).await? {
             c.waiting.insert(item.seq, pr);
@@ -1446,7 +1496,7 @@ async fn screen_review(bus: &Bus, action: &Action) -> Result<Option<u64>> {
     Ok(bus.precheck_rules_get().await?.map(|_| *pr))
 }
 
-fn review_note(action: &Action, n: &Note, url: &str) -> Note {
+fn review_note(coord: &Seat, action: &Action, n: &Note, url: &str) -> Note {
     let Action::Review {
         pr,
         to,
@@ -1473,7 +1523,7 @@ fn review_note(action: &Action, n: &Note, url: &str) -> Note {
         short(head),
         n.sender,
     );
-    routed_note(to, n, Kind::Review, *pr, body)
+    routed_note(coord, to, n, Kind::Review, *pr, body)
 }
 
 pub(crate) async fn add_bot_threads(
@@ -1821,7 +1871,7 @@ where
             "[coord] Review: {repo}#{pr} at {head}\n\nReview only the merge of {merge_base} and its resolution since {prior}.\nCurrent main {main}.\n"
         );
         body.push_str(details);
-        let mut review = routed_note(to, note, Kind::Review, *pr, body);
+        let mut review = routed_note(&settings.coord_seat, to, note, Kind::Review, *pr, body);
         add_bot_threads(gh, settings, &mut review).await?;
         deliver_note(review, pending.line.clone()).await
     }.await;
@@ -1879,7 +1929,7 @@ async fn execute<G: Gh>(
             note
         }
         action @ Action::Review { url, .. } => {
-            let mut note = review_note(action, n, url);
+            let mut note = review_note(&s.coord_seat, action, n, url);
             add_bot_threads(gh, s, &mut note).await?;
             note
         }
@@ -1893,7 +1943,7 @@ async fn execute<G: Gh>(
                 pending,
                 "",
                 infos,
-                |note, line| async move { deliver(bus, lease, item, line, note).await },
+                |note, line| async move { deliver(bus, &s.coord_seat, lease, item, line, note).await },
             ))
             .await;
         }
@@ -1921,19 +1971,19 @@ async fn execute<G: Gh>(
             {
                 let note = forward(fallback, item);
                 record_note(bus, lease, s, item, *pr, &note, "receipt-forward").await?;
-                return deliver(bus, lease, item, None, note).await;
+                return deliver(bus, &s.coord_seat, lease, item, None, note).await;
             }
             let trees = bus.trees().await?;
             let issue = state::pr_task(&trees, repo, branch, *pr);
             let Some(owner) = state::current_implementor(&trees, repo, issue) else {
                 let note = forward(fallback, item);
                 record_note(bus, lease, s, item, *pr, &note, "receipt-forward").await?;
-                return deliver(bus, lease, item, None, note).await;
+                return deliver(bus, &s.coord_seat, lease, item, None, note).await;
             };
             let Some(receipt) = state::routed_receipt(&s.owner, n) else {
                 let note = forward(fallback, item);
                 record_note(bus, lease, s, item, *pr, &note, "receipt-forward").await?;
-                return deliver(bus, lease, item, None, note).await;
+                return deliver(bus, &s.coord_seat, lease, item, None, note).await;
             };
             let findings = format!(
                 "Review findings from {} ({} {}).\n\n{}\n\nLimitations: {}",
@@ -1951,7 +2001,14 @@ async fn execute<G: Gh>(
                 *pr,
                 head,
             );
-            let mut sendback = routed_note(&owner.seat, n, Kind::Sendback, owner.task.issue, body);
+            let mut sendback = routed_note(
+                &s.coord_seat,
+                &owner.seat,
+                n,
+                Kind::Sendback,
+                owner.task.issue,
+                body,
+            );
             sendback.repo = Some(repo.to_owned());
             sendback.branch = Some(branch.to_string());
             let posting = if check_note(&sendback).is_ok() {
@@ -2022,7 +2079,15 @@ async fn execute<G: Gh>(
             }
             let note = forward_ready(&s.controller, item, None);
             record_note(bus, lease, s, item, *pr, &note, "superseded-forward").await?;
-            return deliver(bus, lease, item, pending.delivered_line(&note), note).await;
+            return deliver(
+                bus,
+                &s.coord_seat,
+                lease,
+                item,
+                pending.delivered_line(&note),
+                note,
+            )
+            .await;
         }
         Action::Candidate { pr } => {
             events::record(
@@ -2062,7 +2127,7 @@ async fn execute<G: Gh>(
     } else {
         record_note(bus, lease, s, item, pr, &note, rule).await?;
     }
-    deliver(bus, lease, item, line, note).await
+    deliver(bus, &s.coord_seat, lease, item, line, note).await
 }
 
 async fn record_handoff(
@@ -2204,6 +2269,7 @@ fn forward_ready(to: &Seat, item: &StreamNote, handoff: Option<&ReadyHandoff>) -
 
 async fn deliver(
     bus: &Bus,
+    coord: &Seat,
     lease: &LandLock,
     item: &StreamNote,
     line: Option<String>,
@@ -2211,7 +2277,9 @@ async fn deliver(
 ) -> Result<(Option<String>, Option<StreamNote>)> {
     lease.confirm("routing").await?;
     let seq = item.seq;
-    let sent = bus.send_routed(item, &note, &routed_id(seq)).await?;
+    let sent = bus
+        .send_routed_by(coord, item, &note, &routed_id(seq))
+        .await?;
     if !sent.duplicate
         && let Some((repo, head)) = ready_identity(&note)
     {
@@ -2291,8 +2359,15 @@ fn forward(to: &Seat, item: &StreamNote) -> Note {
     note
 }
 
-fn routed_note(to: &Seat, source: &Note, kind: Kind, issue: u64, body: String) -> Note {
-    let mut note = Note::new(source.recipient.clone(), to.clone(), kind, body);
+fn routed_note(
+    coord: &Seat,
+    to: &Seat,
+    source: &Note,
+    kind: Kind,
+    issue: u64,
+    body: String,
+) -> Note {
+    let mut note = Note::new(coord.clone(), to.clone(), kind, body);
     note.created_at.clone_from(&source.created_at);
     note.repo.clone_from(&source.repo);
     note.head.clone_from(&source.head);
@@ -2411,6 +2486,26 @@ mod tests {
         note.issue = 0;
         redirect(&g, &mut note, Some(&task)).unwrap();
         assert_eq!(note.issue, 650);
+    }
+
+    #[test]
+    fn direct_intake_uses_the_hub_pool_and_skips_forwarded_readys() {
+        let mut s = crate::testutil::settings();
+        let mut n = ready(7, &"a".repeat(40));
+        n.recipient = s.controller.clone();
+        redirect(&Github::default(), &mut n, None).unwrap();
+        assert!(!direct_ready(&s, &n, None));
+        s.review_pools.insert(
+            "alpha".into(),
+            ReviewPool {
+                seats: vec![Seat::new("r1").unwrap()],
+                ..Default::default()
+            },
+        );
+        assert!(direct_ready(&s, &n, Some(&n.msg_id())));
+        assert!(!direct_ready(&s, &n, Some(&routed_id(1))));
+        n.kind = Kind::Receipt;
+        assert!(!direct_ready(&s, &n, None));
     }
 
     #[test]

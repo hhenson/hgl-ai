@@ -20,6 +20,18 @@ impl Bus {
         note: &Note,
         msg_id: &str,
     ) -> Result<SendReceipt> {
+        self.send_routed_by(&source.note.recipient, source, note, msg_id)
+            .await
+    }
+
+    /// Sign as the routing coordinator even when the input was addressed to the controller.
+    pub async fn send_routed_by(
+        &self,
+        coordinator: &Seat,
+        source: &StreamNote,
+        note: &Note,
+        msg_id: &str,
+    ) -> Result<SendReceipt> {
         use hgl_ai_proto::Kind;
         if self.note_signer.is_none()
             || !matches!(note.kind, Kind::Ready | Kind::Receipt)
@@ -47,10 +59,7 @@ impl Bus {
             note,
             msg_id,
             None,
-            Some((
-                &source.note.recipient,
-                signer.as_deref().unwrap_or("unverified"),
-            )),
+            Some((coordinator, signer.as_deref().unwrap_or("unverified"))),
         )
         .await
     }
@@ -146,6 +155,18 @@ impl Bus {
     ) -> Result<(Vec<StreamNote>, Option<u64>)> {
         let subjects = seats.iter().map(Seat::subject).collect();
         self.read(subjects, from, max, Duration::ZERO, None, None)
+            .await
+    }
+
+    /// A page for the specified recipients, retaining message IDs to identify routed outputs.
+    pub async fn read_page_with_ids(
+        &self,
+        seats: &[Seat],
+        from: u64,
+        max: usize,
+    ) -> Result<(Vec<(StreamNote, Option<String>)>, Option<u64>)> {
+        let subjects = seats.iter().map(Seat::subject).collect();
+        self.read_ids(subjects, from, max, Duration::ZERO, None, None)
             .await
     }
 
