@@ -327,7 +327,9 @@ repository per day.
 5. For `hgl_spec` and `hgl_core`, set `owner_bar = true` and keep independent
    review. Route review to Astra high, falling back to Carbon high. Require
    architect sign-off or exact-head owner approval and clear every associated
-   owner question. `hgl_std` keeps the independent review gate.
+   owner question. The architect can sign off on their own PR. Independent review
+   excludes every author family and the family of the architect who signs off.
+   `hgl_std` keeps the independent review gate.
 
 ## 6. Commands
 

@@ -187,8 +187,7 @@ async fn remove(ctx: &Ctx, a: RemoveArgs) -> anyhow::Result<i32> {
     Ok(EXIT_OK)
 }
 
-/// Closed-ness from GitHub through `gh`: `gh issue view` for an implementor's issue,
-/// `gh pr view` for a reviewed pull request. `None` when `gh` cannot tell.
+/// Closed state from the REST issue or pull request. `None` when GitHub cannot tell.
 pub struct GhClosed {
     owner: String,
     gh: Option<GhCli>,
@@ -207,24 +206,17 @@ impl GhClosed {
 
 impl IsClosed for GhClosed {
     fn is_closed(&self, repo: &str, number: u64, pull_request: bool) -> Option<bool> {
-        let what = if pull_request { "pr" } else { "issue" };
-        let args = [
-            what,
-            "view",
-            &number.to_string(),
-            "--repo",
-            &format!("{}/{repo}", self.owner),
-            "--json",
-            "state",
-        ]
-        .map(str::to_owned)
-        .to_vec();
-        let out = self.rt.block_on(self.gh.as_ref()?.exec(args, None)).ok()?;
-        if !out.ok {
-            return None;
+        let resource = if pull_request { "pulls" } else { "issues" };
+        let path = format!("repos/{}/{repo}/{resource}/{number}", self.owner);
+        let v = self
+            .rt
+            .block_on(hgl_ai_gh::exec::get(self.gh.as_ref()?, &path))
+            .ok()?;
+        match v["state"].as_str()? {
+            "open" => Some(false),
+            "closed" => Some(true),
+            _ => None,
         }
-        let v: serde_json::Value = serde_json::from_str(&out.stdout).ok()?;
-        Some(v.get("state")?.as_str()? != "OPEN")
     }
 }
 

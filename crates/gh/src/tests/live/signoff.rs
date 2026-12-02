@@ -154,7 +154,8 @@ async fn send_receipt(
 }
 
 #[tokio::test]
-async fn command_refuses_foreign_stale_and_handed_off_author_seats_before_commenting() {
+async fn command_accepts_a_handed_off_architect_author_and_refuses_non_architects_and_stale_heads()
+{
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     let s = owner_bar();
@@ -177,18 +178,18 @@ async fn command_refuses_foreign_stale_and_handed_off_author_seats_before_commen
         .await
     };
     let architect = Seat::new("architect").unwrap();
-    assert!(sign(&Seat::new("r2").unwrap(), HEAD).await.is_err());
-    assert!(matches!(
-        sign(&architect, STALE).await.unwrap(),
-        VerdictOutcome::Refused(_)
-    ));
     register_pr_author(&b, "alpha").await;
     let mut author = b.trees().await.unwrap().pop().unwrap();
+    author.seat = Seat::new("r2").unwrap();
+    author.families = vec![Family::Claude];
+    b.tree_put(&author).await.unwrap();
     author.seat = architect.clone();
     author.branch = Some("codex/old-branch".into());
     b.tree_put(&author).await.unwrap();
+
+    assert!(sign(&Seat::new("r2").unwrap(), HEAD).await.is_err());
     assert!(matches!(
-        sign(&architect, HEAD).await.unwrap(),
+        sign(&architect, STALE).await.unwrap(),
         VerdictOutcome::Refused(_)
     ));
     assert!(
@@ -197,7 +198,6 @@ async fn command_refuses_foreign_stale_and_handed_off_author_seats_before_commen
             .all(|call| !call.contains("issues/7/comments"))
     );
 
-    b.tree_del(&author.key()).await.unwrap();
     assert!(matches!(
         sign(&architect, HEAD).await.unwrap(),
         VerdictOutcome::Sent(_)
@@ -223,7 +223,7 @@ async fn command_refuses_foreign_stale_and_handed_off_author_seats_before_commen
 }
 
 #[tokio::test]
-async fn owner_bar_excludes_spoofs_and_prior_heads_and_uses_the_architect_family() {
+async fn owner_bar_accepts_an_architect_author_and_requires_review_outside_every_author_family() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
     let s = owner_bar();
@@ -236,22 +236,62 @@ async fn owner_bar_excludes_spoofs_and_prior_heads_and_uses_the_architect_family
     send("r2", "architect", HEAD, ReceiptKind::Signoff).await;
     send("r2", "r2", HEAD, ReceiptKind::Signoff).await;
     send("architect", "architect", STALE, ReceiptKind::Signoff).await;
-    send("r2", "r2", HEAD, ReceiptKind::Review).await;
+    send_receipt(
+        &s,
+        &b,
+        "architect",
+        "architect",
+        HEAD,
+        ReceiptKind::Signoff,
+        Family::Gpt,
+    )
+    .await;
     assert!(run().await.line.contains("needs architect sign-off"));
 
     register_pr_author(&b, "alpha").await;
-    let successor = b.trees().await.unwrap().pop().unwrap();
-    let mut author = successor.clone();
+    let mut author = b.trees().await.unwrap().pop().unwrap();
     author.seat = Seat::new("architect").unwrap();
     author.branch = None;
+    author.families = vec![Family::Claude];
     b.tree_put(&author).await.unwrap();
-    send("architect", "architect", HEAD, ReceiptKind::Signoff).await;
-    assert!(run().await.line.contains("needs architect sign-off"));
-    b.tree_del(&author.key()).await.unwrap();
-    b.tree_del(&successor.key()).await.unwrap();
     bind_pr_task(&b, "alpha").await;
-    let line = run().await.line;
-    assert!(line.contains("authors' family (claude)"), "{line}");
+
+    send("architect", "architect", HEAD, ReceiptKind::Signoff).await;
+    let result = run().await;
+    assert_eq!(result.kind(), gate::Kind::Blocked, "{}", result.line);
+    assert!(
+        result.line.contains("no clean review receipt"),
+        "{}",
+        result.line
+    );
+
+    send("r2", "r2", HEAD, ReceiptKind::Review).await;
+    send_receipt(&s, &b, "r3", "r3", HEAD, ReceiptKind::Review, Family::Gpt).await;
+    let result = run().await;
+    assert_eq!(result.kind(), gate::Kind::Blocked, "{}", result.line);
+    assert!(
+        result.line.contains("authors' family (claude,gpt)"),
+        "{}",
+        result.line
+    );
+
+    send_receipt(
+        &s,
+        &b,
+        "r4",
+        "r4",
+        HEAD,
+        ReceiptKind::Review,
+        Family::Gemini,
+    )
+    .await;
+    let result = run().await;
+    assert_eq!(result.kind(), gate::Kind::WouldMerge, "{}", result.line);
+    assert!(
+        result.line.contains("architect sign-off"),
+        "{}",
+        result.line
+    );
 }
 
 #[tokio::test]

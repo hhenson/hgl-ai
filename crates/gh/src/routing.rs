@@ -25,23 +25,41 @@ const HISTORY_PAGE: usize = 512;
 const MAX_OUTSTANDING_PRS: usize = 2;
 const MAX_MERGE_ONLY_COMMITS: usize = 64;
 
-/// Keep the ordinary sender command usable on both routed and controller-managed repos.
-pub fn redirect(g: &Github, note: &mut Note) -> Result<()> {
+/// Validate outgoing review receipts and route review traffic for automatic repos.
+pub fn redirect(g: &Github, note: &mut Note, review_task: Option<&TaskKey>) -> Result<()> {
     let to_controller = note.recipient.as_str() == g.controller;
+    let receipt = if note.kind == Kind::Receipt {
+        let receipt = state::validate_receipt(&g.owner, note)?;
+        if let Some(task) = review_task {
+            let (repo, pr) = if let Some(r) = &receipt {
+                (Some(r.repo.as_str()), r.pr)
+            } else {
+                // Batch receipts name the draft PR in the envelope.
+                (note.repo.as_deref(), note.issue)
+            };
+            if !repo.is_some_and(|r| {
+                state::receipt_repo(&g.owner, r).is_ok_and(|r| r.eq_ignore_ascii_case(&task.repo))
+            }) {
+                return Err(invalid(
+                    "receipt repository must match the current review task",
+                ));
+            }
+            if pr != task.issue {
+                return Err(invalid(format!(
+                    "receipt names #{pr}, but the current review task is for PR #{}. Use the assigned pull request number.",
+                    task.issue
+                )));
+            }
+        }
+        receipt
+    } else {
+        None
+    };
     if !to_controller && note.recipient.as_str() != g.coord_seat {
         return Ok(());
     }
-    state::check_receipt_format(&g.owner, note)?;
     let mut routed = note.clone();
-    if routed.kind == Kind::Receipt {
-        let Some(receipt) = state::bound_receipt(&g.owner, &routed, true) else {
-            if state::parse_receipt(&routed.body).is_some() {
-                return Err(invalid(
-                    "review receipt has invalid or mismatched task, reviewer, head, main or model",
-                ));
-            }
-            return Ok(());
-        };
+    if let Some(receipt) = receipt {
         if receipt.kind == hgl_ai_proto::ReceiptKind::Signoff {
             if !to_controller {
                 return Err(invalid("sign-off receipts go to the controller"));
@@ -1220,7 +1238,7 @@ async fn run<G: Gh>(
         (Checkpoint::default(), 0)
     };
     c.flush(bus, settings, lease, &mut revision, true).await?;
-    let inbox = std::slice::from_ref(&settings.coord_seat);
+    let inbox = [settings.coord_seat.clone(), settings.controller.clone()];
     if let Some((seq, action)) = c.legacy.take() {
         let id = routed_id(seq);
         if let Some(sent) = bus.retained_note(None, seq + 1, &id).await? {
@@ -1256,7 +1274,7 @@ async fn run<G: Gh>(
         let line = if let Some(sent) = sent {
             pending.delivered_line(&sent.note)
         } else {
-            let (notes, _) = bus.read_page(inbox, seq, 1).await?;
+            let (notes, _) = bus.read_page(&inbox, seq, 1).await?;
             match notes.first().filter(|item| item.seq == seq) {
                 Some(item) => {
                     if matches!(pending.action, Action::Review { .. }) {
@@ -1308,30 +1326,38 @@ async fn run<G: Gh>(
     let (notes, last) = if room == 0 {
         (Vec::new(), None)
     } else {
-        bus.read_page(inbox, c.after + 1, ROUND_NOTES.min(room))
+        bus.read_page(&inbox, c.after + 1, ROUND_NOTES.min(room))
             .await?
     };
-    let mut facts = if notes.is_empty() || settings.review_pools.is_empty() {
+    let mut facts = if settings.review_pools.is_empty()
+        || !notes
+            .iter()
+            .any(|item| item.note.recipient == settings.coord_seat)
+    {
         None
     } else {
         Some(Facts::load(bus, settings, infos).await?)
     };
     for item in notes {
-        lease.confirm("recording Ready authorship").await?;
-        crate::authors::record_ready(bus, &item.note).await?;
-        #[cfg(test)]
-        if bus.state_get("test.fault.ready-authors").await?.is_some() {
-            return Err(invalid("stopped after recording Ready authorship"));
+        let n = &item.note;
+        let direct = n.recipient == settings.controller;
+        if !direct {
+            lease.confirm("recording Ready authorship").await?;
+            crate::authors::record_ready(bus, n).await?;
+            #[cfg(test)]
+            if bus.state_get("test.fault.ready-authors").await?.is_some() {
+                return Err(invalid("stopped after recording Ready authorship"));
+            }
         }
-        let action = if !item.note.sender.is_reserved()
-            && let Err(error) = state::check_receipt_format(&settings.owner, &item.note)
-        {
+        let action = if let Err(error) = check_incoming_receipt(settings, n) {
             Action::RejectReceipt {
-                to: item.note.sender.clone(),
+                to: n.sender.clone(),
                 diagnostic: error.to_string(),
             }
+        } else if direct {
+            continue;
         } else if let Some(facts) = &facts {
-            facts.plan(gh, &item.note).await?
+            facts.plan(gh, n).await?
         } else {
             Action::forward(&settings.controller)
         };
@@ -1362,13 +1388,15 @@ async fn run<G: Gh>(
         c.finish(item.seq, line);
         c.save(bus, lease, &mut revision).await?;
     }
+    // Keep the digest ID tied to its routed input when the page ends with
+    // controller inbox traffic. A replay can read the earlier digest itself.
+    c.flush(bus, settings, lease, &mut revision, false).await?;
     if let Some(last) = last
         && c.after != last
     {
         c.after = last;
         c.save(bus, lease, &mut revision).await?;
     }
-    c.flush(bus, settings, lease, &mut revision, false).await?;
     checks::drain(
         gh,
         settings,
@@ -1380,6 +1408,17 @@ async fn run<G: Gh>(
         &mut revision,
     )
     .await
+}
+
+fn check_incoming_receipt(settings: &Settings, note: &Note) -> Result<()> {
+    if note.kind != Kind::Receipt
+        || note.sender.is_reserved()
+        || note.sender.as_str().starts_with("builder-")
+        || (note.sender.as_str() == "desk" && note.body.starts_with("[desk] Sets: "))
+    {
+        return Ok(());
+    }
+    state::validate_receipt(&settings.owner, note).map(|_| ())
 }
 
 /// Park a routed Ready when a pre-check rule list is installed.
@@ -1795,15 +1834,33 @@ async fn execute<G: Gh>(
     let mut line = pending.line.clone();
     let note = match &pending.action {
         Action::Forward { to, ready } => forward_ready(to, item, ready.as_ref()),
-        Action::RejectReceipt { to, diagnostic } => Note::new(
-            s.coord_seat.clone(),
-            to.clone(),
-            Kind::Note,
-            format!(
-                "[coord] Review receipt rejected at note sequence {}. {diagnostic}",
-                item.seq
-            ),
-        ),
+        Action::RejectReceipt { to, diagnostic } => {
+            let note = Note::new(
+                s.coord_seat.clone(),
+                to.clone(),
+                Kind::Note,
+                format!(
+                    "[coord] Review receipt from {} rejected at note sequence {}. {diagnostic}",
+                    n.sender, item.seq
+                ),
+            );
+            if to != &s.controller {
+                let id = format!("coord-receipt-alert-{}", item.seq);
+                if bus
+                    .retained_note(Some(&s.controller), item.seq + 1, &id)
+                    .await?
+                    .is_none()
+                {
+                    let mut alert = note.clone();
+                    alert.recipient = s.controller.clone();
+                    lease
+                        .confirm("alerting the controller about a rejected receipt")
+                        .await?;
+                    bus.send_with_id(&alert, &id).await?;
+                }
+            }
+            note
+        }
         action @ Action::Review { url, .. } => {
             let mut note = review_note(action, n, url);
             add_bot_threads(gh, s, &mut note).await?;
@@ -2299,7 +2356,48 @@ mod tests {
     use hgl_ai_proto::ReviewReceipt;
 
     #[test]
-    fn redirect_leaves_manual_work_and_desk_receipts_with_the_controller() {
+    fn assigned_review_rejects_an_issue_number_even_when_the_envelope_agrees() {
+        let g = Github::default();
+        let task = TaskKey {
+            repo: "alpha".into(),
+            issue: 650,
+        };
+        let mut receipt = state::parse_receipt(&crate::testutil::fixture("receipt.json")).unwrap();
+        let mut note = Note::new(
+            receipt.reviewer.clone(),
+            Seat::new(&g.controller).unwrap(),
+            Kind::Receipt,
+            "",
+        );
+        note.repo = Some(task.repo.clone());
+        note.head = Some(receipt.head.clone());
+        receipt.pr = 647;
+        note.body = serde_json::to_string(&receipt).unwrap();
+        for issue in [647, 0] {
+            note.issue = issue;
+            let error = redirect(&g, &mut note, Some(&task)).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("receipt names #647, but the current review task is for PR #650")
+            );
+        }
+        note.issue = 650;
+        let error = redirect(&g, &mut note, Some(&task)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("receipt JSON pr #647 does not match --issue #650")
+        );
+        receipt.pr = 650;
+        note.body = serde_json::to_string(&receipt).unwrap();
+        note.issue = 0;
+        redirect(&g, &mut note, Some(&task)).unwrap();
+        assert_eq!(note.issue, 650);
+    }
+
+    #[test]
+    fn redirect_leaves_manual_work_with_the_controller() {
         let controller = Seat::new("controller").unwrap();
         let mut g = Github::default();
         let pool = ReviewPool {
@@ -2320,7 +2418,7 @@ mod tests {
             n
         };
         let mut ready = make(Kind::Ready, "hgl-compiler", "Ready");
-        redirect(&g, &mut ready).unwrap();
+        redirect(&g, &mut ready, None).unwrap();
         assert_eq!(ready.recipient.as_str(), g.coord_seat);
 
         for mut n in [
@@ -2329,10 +2427,9 @@ mod tests {
             make(Kind::Ready, "custom-spec", "Custom spec ready"),
             make(Kind::Blocked, "hgl-compiler", "Blocked"),
             make(Kind::Question, "hgl-compiler", "Question"),
-            make(Kind::Receipt, "hgl-compiler", "Desk receipt"),
         ] {
             let original = n.clone();
-            redirect(&g, &mut n).unwrap();
+            redirect(&g, &mut n, None).unwrap();
             assert_eq!(n, original);
         }
     }
@@ -2377,7 +2474,7 @@ mod tests {
             note.head = Some(head.clone());
             note.repo = repo;
             note.issue = issue;
-            redirect(&g, &mut note).unwrap();
+            redirect(&g, &mut note, None).unwrap();
             assert_eq!(note.recipient.as_str(), g.coord_seat);
             assert_eq!(
                 state::routed_receipt(&g.owner, &note),
@@ -2392,7 +2489,7 @@ mod tests {
         let available = hgl_ai_bus::MAX_NOTE_BYTES - serde_json::to_vec(&ready).unwrap().len();
         ready.body.push_str(&"x".repeat(available));
         check_note(&ready).unwrap();
-        assert!(redirect(&g, &mut ready).is_err());
+        assert!(redirect(&g, &mut ready, None).is_err());
         assert_eq!(ready.recipient.as_str(), "controller");
     }
 
@@ -2429,7 +2526,7 @@ mod tests {
             ("alpha", Some(qualified.as_str())),
         ] {
             let mut note = make(body, "Claude", envelope);
-            redirect(&g, &mut note).unwrap();
+            redirect(&g, &mut note, None).unwrap();
             assert_eq!(note.recipient.as_str(), g.coord_seat);
             assert_eq!(note.repo.as_deref(), Some("alpha"));
             assert_eq!(
@@ -2454,7 +2551,7 @@ mod tests {
         ] {
             let mut note = make(repo, family, envelope);
             let original = note.clone();
-            let error = redirect(&g, &mut note).unwrap_err().to_string();
+            let error = redirect(&g, &mut note, None).unwrap_err().to_string();
             assert!(error.contains(expected));
             assert!(!error.contains("secret"));
             assert_eq!(note, original);

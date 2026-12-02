@@ -463,10 +463,13 @@ async fn coordinator_routes_first_findings_and_keeps_escalation_with_controller(
             .read_notes(&[r2.clone(), s.controller.clone()], seq, 10, Duration::ZERO)
             .await
             .unwrap();
-        assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].note.recipient, r2);
-        assert!(notes[0].note.body.contains(diagnostic));
-        assert!(!notes[0].note.body.contains("secret"));
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].note.recipient, s.controller);
+        assert_eq!(notes[1].note.recipient, r2);
+        for note in notes {
+            assert!(note.note.body.contains(diagnostic));
+            assert!(!note.note.body.contains("secret"));
+        }
     }
 
     // The accepted comment is still present, but the PR has moved or closed since
