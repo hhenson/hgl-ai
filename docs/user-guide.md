@@ -350,18 +350,22 @@ Rules: [landing gates](owner.md#landing-gates).
 
 - **One train per repository**, no admin merges ([ROLE-2](roles.md#1-team)).
   The console Landings tab shows each train's real order.
-- **Our builders decide.** Today: `hgl-ai` macOS and Linux, `hgl-compiler`
-  Linux and macOS; Windows for `hgraph` only. Hosted CI is advisory; a failure
-  on `main` is fixed forward ([ROLE-20](roles.md#2-gates)).
+- **Our builders decide** where a repository names builder verdicts; hosted CI
+  is then advisory, and a failure on `main` is fixed forward
+  ([ROLE-20](roles.md#2-gates)). Settings as of 2026-12-02: `hgl-ai` macOS and
+  Linux, `hgl-compiler` Linux and macOS. `hgraph` has no builder verdicts and
+  is gated by its hosted checks; Windows builds run for `hgraph` only.
 - **Specification owner bar** (`hgl_spec`, `hgl_core`): the architect's sign-off
   or your exact-head approval, an independent review (Astra high, else Carbon
   high), and no open owner question on the pull request or a linked issue.
   `hgl_std` needs only the independent review. Agents open these pull requests
   from the bot account.
 - **Your own pull requests** cannot get the lander's approval; you merge them.
-- **Your caps.** Open pull requests: `hgl-ai` 6, `hgraph` 2 to 3,
-  `hgl-compiler` 2. `hgraph` order: build effort, then changes that affect the
-  compiler. The controller keeps them; no code enforces them yet (#522, #660).
+- **Your caps** (2026-12-02). Open pull requests: `hgl-ai` 6, drafts included,
+  landing-machinery fixes exempt; `hgraph` 2 (3 during model trials);
+  `hgl-compiler` 2 feature pull requests, gate-machinery fixes exempt. `hgraph`
+  order: build effort, then changes that affect the compiler, then the rest.
+  The controller keeps them; no code enforces them yet (#522, #660).
 
 ### Deploy
 
