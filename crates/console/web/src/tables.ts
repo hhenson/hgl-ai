@@ -532,9 +532,12 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       let url: string | null = null;
       let pr: number | undefined;
       if (t?.task) {
-        doing = `${t.task.repo} #${t.task.issue}${t.review ? " (review)" : ""}`;
-        url = gh.issue(t.task.repo, t.task.issue);
-        pr = taskPr.get(`${t.task.repo}#${t.task.issue}`);
+        const key = `${t.task.repo}#${t.task.issue}`;
+        const reviewIssue = t.review ? prTask.get(key) : undefined;
+        const issue = t.review ? (reviewIssue ?? t.task.issue) : t.task.issue;
+        doing = `${t.task.repo} #${issue}${t.review ? " (review)" : ""}`;
+        url = gh.issue(t.task.repo, issue);
+        pr = t.review ? (reviewIssue === undefined ? undefined : t.task.issue) : taskPr.get(key);
       } else if (t) {
         doing = "inbox: notes outside a task";
       }
@@ -562,8 +565,11 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   out.tasks = [];
   let stale = 0;
   for (const t of parseTrees(state("tasks"))) {
-    const task = `${t.repo} #${t.issue}`;
-    const pr = taskPr.get(`${t.repo}#${t.issue}`);
+    const key = `${t.repo}#${t.issue}`;
+    const reviewIssue = t.review ? prTask.get(key) : undefined;
+    const issue = t.review ? (reviewIssue ?? t.issue) : t.issue;
+    const task = `${t.repo} #${issue}`;
+    const pr = t.review ? (reviewIssue === undefined ? undefined : t.issue) : taskPr.get(key);
     const l = t.last;
     const created = stampMs(t.created);
     const old = created !== null && ctx.now - created > ctx.staleAfterMs;
@@ -573,7 +579,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     out.tasks.push({
       id: t.id,
       task,
-      task_url: gh.issue(t.repo, t.issue),
+      task_url: gh.issue(t.repo, issue),
       task_pr: pr === undefined ? null : `PR #${pr}`,
       task_pr_url: pr === undefined ? null : gh.pull(t.repo, pr),
       seat: t.seat,

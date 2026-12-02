@@ -32,6 +32,28 @@ describe("Store", () => {
     expect(html).toContain("→");
   });
 
+  it("links a review seat and tree through its implementor task", () => {
+    const { s } = store();
+    s.put("HGL_HOSTS", "lab1", JSON.stringify({
+      host: "lab1", memcap_gb: 64, work_root_free_gb: 500, updated_at: "x",
+      seats: [{ seat: "r1", role: "reviewer", runtime: "codex", family: "gpt", model: "g", turn: {
+        task: { repo: "alpha", issue: 12 }, review: true, started_at: "20261128T095900Z",
+      } }],
+    }));
+    s.put("HGL_STATE", "tasks", tree("r1", 12, true));
+    s.put("HGL_STATE", "prs", "# taskpr\talpha\t7\t12\n");
+    s.setContext({ githubOwner: "o" });
+    s.flush();
+    expect(s.rows("hosts")[0]).toMatchObject({
+      doing: "alpha #7 (review)", doing_url: "https://github.com/o/alpha/issues/7",
+      doing_pr: "PR #12", doing_pr_url: "https://github.com/o/alpha/pull/12",
+    });
+    expect(s.rows("tasks")[0]).toMatchObject({
+      task: "alpha #7", task_url: "https://github.com/o/alpha/issues/7",
+      task_pr: "PR #12", task_pr_url: "https://github.com/o/alpha/pull/12",
+    });
+  });
+
   it("shows the preferred train order and rejects malformed rows", () => {
     const { s } = store();
     s.put("HGL_STATE", "prs", "# train\talpha\t7\t1\tready\n# train\talpha\t9\t2\tauthor-working\n# train\tbad/repo\t1\t3\tready\n");
@@ -68,6 +90,9 @@ describe("Store", () => {
     expect(s.rows("scheduled")[0]).toMatchObject({
       pr_url: "https://github.com/o/alpha/issues/552", task_pr: "PR #9", task_pr_url: "https://github.com/o/alpha/pull/9",
     });
+    const taskFilter = columnDefs(SCHEDULED, [], "UTC").find((c) => c.field === "pr")!.filterValueGetter;
+    if (typeof taskFilter !== "function") throw new Error("task column has no filter text");
+    expect(taskFilter({ data: s.rows("scheduled")[0] } as never)).toBe("alpha #552 → PR #9");
     expect(s.rows("prs")).toEqual([]);
     expect(s.getMeta().notes.landings.readAt).toBe(Date.UTC(2026, 10, 28, 9, 56));
 

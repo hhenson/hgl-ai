@@ -117,6 +117,14 @@ export function columnDefs(def: TableDef, rows: Row[], timezone: string): ColDef
       col.filterValueGetter = (p) => (p.data?.[c.field] == null ? "" : when(String(p.data[c.field]), timezone));
       col.comparator = (a, b, na, nb) => byStamp(a, b, na?.data, nb?.data);
     }
+    if (c.secondary) {
+      const secondary = c.secondary;
+      col.filterValueGetter = (p) => {
+        const value = p.data?.[c.field];
+        const other = p.data?.[secondary.field];
+        return `${value == null ? "" : shown(c, value)}${other == null || other === "" ? "" : ` → ${String(other)}`}`;
+      };
+    }
     if (c.kind === "long") col.tooltipField = c.field;
     if (c.href) Object.assign(col, { cellRenderer: Link, cellRendererParams: { href: c.href, secondary: c.secondary } });
     if (c.kind === "code") col.cellClass = "font-mono text-[0.9em]";

@@ -12,7 +12,7 @@
 //! UPDATED is the UTC time of the reading, in the compact form of a note's `created_at`.
 //! The `# pr` line after a row gives its checks passed and in all, for the console's page;
 //! a row without a rollup has none. A reader of the rows alone skips it, and a reader of it
-//! skips fields after TOTAL. A `# taskpr` line names the open PR on a task's current branch.
+//! skips fields after TOTAL. A `# taskpr` line names the same-repository open PR on a task's current branch.
 //! Also here: `hold` from the GraphQL allowance, and the alerts a round raises.
 
 use std::collections::{BTreeMap, HashSet};
@@ -344,6 +344,8 @@ pub struct PrInfo {
     /// Route to the controller if risk-high is present or the label page is incomplete.
     pub risk_high: bool,
     pub branch: String,
+    /// Whether the head branch belongs to a fork rather than this repository.
+    pub cross_repository: bool,
     pub base: String,
     pub note: Option<NoteState>,
     /// Families from every trusted Ready in either comment window, at any head.
@@ -379,7 +381,7 @@ fragment R on Repository {{
     totalCount
     pageInfo {{ hasNextPage endCursor }}
     nodes {{
-      number isDraft headRefOid headRefName baseRefName updatedAt url
+      number isDraft headRefOid headRefName isCrossRepository baseRefName updatedAt url
       labels(first: 100) {{ nodes {{ name }} pageInfo {{ hasNextPage }} }}
       reviewThreads(first: 100) {{ totalCount nodes {{ isResolved }} }}
       early: comments(first: {EARLY}) {{ totalCount nodes {{ databaseId author {{ login }} body createdAt updatedAt }} }}
@@ -600,6 +602,10 @@ fn pr_info(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .into(),
+        cross_repository: p
+            .get("isCrossRepository")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         base: p
             .get("baseRefName")
             .and_then(Value::as_str)
@@ -716,10 +722,11 @@ pub fn hold_on_limit(
     t.format("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
-/// The open pull request on each task's current implementor branch.
+/// The same-repository open pull request on each task's current implementor branch.
 pub fn task_prs(trees: &[TreeRecord], now: &[PrInfo]) -> Vec<(String, u64, u64)> {
     let mut out: Vec<_> = now
         .iter()
+        .filter(|i| !i.cross_repository)
         .filter_map(|i| {
             let issue = state::branch_task(trees, &i.row.repo, &i.branch)?;
             Some((i.row.repo.clone(), issue, i.row.number))
@@ -1482,6 +1489,11 @@ mod tests {
         let a = alerts(&prev, &infos, &trees);
         assert_eq!(a[0].task, Some(552));
         assert!(a[0].body().starts_with("[coord] Alert: alpha#552 → PR #11"));
+        let fork = alpha11_shaped(None, &[], |pr| {
+            pr["isCrossRepository"] = true.into();
+        });
+        assert!(fork.cross_repository);
+        assert!(task_prs(&trees, &[fork]).is_empty());
     }
 
     #[test]

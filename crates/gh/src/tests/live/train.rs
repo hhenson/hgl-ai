@@ -5161,6 +5161,7 @@ async fn author_merge_keeps_position_only_after_new_ready() {
             detail: Default::default(),
         },
         branch: "car".into(),
+        cross_repository: false,
         base: "main".into(),
         note: Some(NoteState::Ready),
         ready_families: Vec::new(),

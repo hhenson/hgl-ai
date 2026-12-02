@@ -82,7 +82,7 @@ export interface TaskPr {
 
 /** `HGL_STATE/prs`: `# read`, `# cost`, then `REPO NUMBER HEAD open|draft BOT THREADS CHECKS UPDATED`,
  *  each followed by `# pr REPO NUMBER PASSED TOTAL` (later fields skipped). `# taskpr` lines
- *  associate an issue with the open PR on its task's current branch. */
+ *  associate an issue with the same-repository open PR on its task's current branch. */
 export function parsePrs(text: string): { read: string; rows: PrRow[]; taskPrs: TaskPr[] } {
   let read = "";
   const rows: PrRow[] = [];
