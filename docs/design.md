@@ -684,7 +684,7 @@ The four failures of 2026-12-02 and what answers each:
 | --- | --- | --- |
 | `hgl.timer.req.<requester>` | that user, of a role TIMER-16 lists | a signed request with a request id and the owner it is for: `put`, `cancel`, `fire`, `pause`, `resume`, and a registrant's `claim` and `done` for a fire (TIMER-10) |
 | `hgl.timer.fire.<user>` | `timer` only | a signed fire: `name`, `gen`, `seq`, `due`, `not_after`, the registrant's opaque `data` (at most 1 KiB) |
-| `hgl.notes.timer.<seat>` (in `HGL_NOTES`) | `timer` only | sender `timer` (reserved, PROTO-7); kind `note` or `tick`, or `build` to the registering builder's own inbox; `timer: {id, gen, seq, owner}`; `not_after`. `all` and a role are one note per seat here; there is no broadcast subject |
+| `hgl.notes.timer.<seat>` (in `HGL_NOTES`) | `timer` only | sender `timer` (reserved, PROTO-7); kind `note` or `tick`; `timer: {id, gen, seq, owner}`; `not_after`. `all` and a role are one note per seat here; there is no broadcast subject |
 | `HGL_TIMERS/def.<user>.<name>` | `timer` only | the accepted registration (with any note body or `data`), its `gen` and the request's signer |
 | `HGL_TIMERS/st.<user>.<name>` | `timer` only | state (TIMER-9), with the owner, a one-line schedule and each result's bounded, redacted `detail` line; no body or `data` |
 | `HGL_TIMERS/win.<user>.<name>` | `timer` only | a window's level (TIMER-8) |
@@ -741,8 +741,7 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     - `HGL_LOCKS`: `STREAM.INFO.KV_HGL_LOCKS`, which `Bus::lock_acquire` reads to
       identify the bucket before its first write; read and write `timer.generator`
       (contention and a refresh's recovery read the key itself); read `seat.*` and
-      `timer.reg.*` (TIMER-10). Read and list `HGL_HOSTS`; read `HGL_STATE/main`
-      (TIMER-16, a scheduled build's commit);
+      `timer.reg.*` (TIMER-10). Read and list `HGL_HOSTS`;
     - it creates no stream and no consumer.
   - **No one but the generator writes a timer record.** A registrant has no write on
     any bucket of the timer service: it publishes requests and nothing else. So no
@@ -855,7 +854,7 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
   | Owner (the console, signed in) | any timer, for any component; `pause` without limit, `resume`, `cancel` | a note to the controller at a date ("revisit hgl-ai#545 on Monday 09:00"); a status schedule by time of day; pausing a train for a maintenance hour |
   | Controller seat | any timer, for any component; `fire` any; `pause` up to 24 h | a check on a blocked seat in 30 min; a follow-up on a release watch; a repository's train period; a train fired now; a note to triage each weekday morning |
   | Triage seat | `note` to itself | re-assess the ready queue every 4 h; look again at an issue awaiting its reporter in 2 d |
-  | Builder service, and a build agent's seat when one exists | a `build` job to its own inbox (`builder-<label>`), with a job id made from the fire so a repeat is the same job, and the commit resolved once per fire (below); no `call` until hgl-ai#766 | a nightly full build of `main` per repository. A cache prune or a toolchain probe by timer waits on hgl-ai#766 |
+  | Builder service, and a build agent's seat when one exists | allowed by the owner's ruling; nothing is offered in this design. Neither a `call` nor a job delivery: both wait on hgl-ai#766 and a builder-side design | a nightly full build of `main` per repository; a cache prune each week; a toolchain probe each day |
   | Console service | `note` of kind `tick` or `note` to the controller | the status tick (`status_every`) |
   | Coordinator service | `call` to itself; windows | the provider peak window (hgl-ai#545); the pre-check harvest period |
   | Train runner, lander | `call` to itself | a train step per repository |
@@ -877,17 +876,17 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     and read their own result. Without `--for` the requester is the owner. A `note`
     goes to any seat or role and is owned by its requester. A `call` goes to a service only for an
     action that service lists in `HGL_TIMERS/act.<user>` (the train runner: `step
-    <repo>`), so TIMER-2 holds: no command is named. A builder lists none until
-    hgl-ai#766.
-  - **A scheduled build names its commit once per fire.** A build job needs a full
-    commit id in its `head` and its envelope; a registration cannot carry one (it
-    would build that commit for ever) nor the word `main`. The registration names
-    the repository; the generator, in the fenced `firing` write, reads that
-    repository's line in `HGL_STATE/main` and records the commit in `st` for that
-    fire (`input`). Every publication of that fire, a republish included, carries
-    that commit and the same job id, whatever `main` has become. No line for the
-    repository, or an unreadable `main`: the fire ends `fail` with that reason and
-    nothing is published.
+    <repo>`), so TIMER-2 holds: no command is named.
+  - **Why builders wait.** A builder's own storage rejects nothing from a process
+    that lost its lease (hgl-ai#766), so a `call` is out. Delivering a `build` job
+    by timer instead was tried in an earlier revision and needs a builder-side
+    design of its own, as review showed: a job needs a full commit id resolved and
+    pinned per fire; a job id in the builder's format; fields a timer job may not
+    set; proof that the inbox is the registering builder's, on local and proxy
+    lanes; and the builder's inbox loop, which does not pass through the bridge,
+    would have to verify the timer's signature, drop an expired job and take only
+    the newest fire. None of that is a timer rule. It is recorded on hgl-ai#766 and
+    comes back as its own change; the requester row stays, as the owner ruled.
   - **Telling seats apart.** A hub user is a host, not a seat. A seat's request names
     its seat; the generator takes it only when the signer's host holds that seat's
     lease (`HGL_LOCKS/seat.<seat>`) and `HGL_HOSTS` gives the seat a listed role. Seats
@@ -905,13 +904,16 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     only when its registry entry's host holds that seat's lease; otherwise it is
     refused, with the reason.
   - **A seat no bridge serves** (*proposed*, with hgl-ai#755 and its open thread
-    `q-28dea0f6`). For a request signed by a `timer-seat` user for an interactive
-    seat without a serving bridge, the generator reads the seat's role from the
-    admin-set `seat_role` on the signer's hub registry entry and verifies that the
-    signer's host holds the seat's live lease. So a cold session, with no
-    `HGL_HOSTS` heartbeat yet, can register a timer; and the registry is the stronger
-    source, since a seat's user can write `HGL_HOSTS`. The bridge-served rule above
-    is unchanged.
+    `q-28dea0f6`). An interactive seat is not served by a bridge, and its session
+    holds no seat lease: `agent start` takes none, and `note wait` gives its lease
+    up before it returns the note. So for a request signed by a `timer-seat` user
+    whose registry entry has an admin-set `seat_role`, the generator takes the
+    seat's role from that entry (the stronger source: a seat's user can write
+    `HGL_HOSTS`) and does not ask for a held lease. It refuses only when another
+    host holds `seat.<seat>` or advertises the seat in `HGL_HOSTS`; an unheld lease,
+    or one held by the signer's own host, is accepted. The authority is then the
+    `timer-seat` credential itself, which TIMER-16 already keeps to that seat, and
+    the registry binding. A bridge-served seat keeps the lease rule above.
   - **Signer to host.** Neither a host record nor a lease records a key, so the
     registry does: an entry gains `host`, the label of the host that uses it (the
     user's name by default, as `server user add build-1` already has it), and a
@@ -1005,7 +1007,7 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
       | Action | What its resource enforces | What it does not |
       | --- | --- | --- |
       | train step | every landing is one at a time under the landing lock and gated at the exact head, whoever starts it. The helper takes the lock itself, so a late or repeated helper run (a paused child of a superseded runner included) is an ordinary gated landing, as a `gh land` by hand is | no order between steps, and no rejection of a superseded one: the timer's token does not cross into the helper, which takes only repository, PR, head and main and stays unchanged (§10.6). `train.<repo>` is written by a per-key revision check after the lock is confirmed, so a former holder can commit one stale train-state update (both reviewers' fixtures; it exists with today's user timers; hgl-ai#765). The train cutover (§10.8 step 1) waits on that issue |
-      | builder's work | nothing that rejects a superseded process: `builder.<label>` is a serving lease, run records are unconditional puts, and a supervisor that lost the lease cannot stop its child (hgl-ai#766) | so no builder action is offered as a `call` until hgl-ai#766. A builder's scheduled build is a `build` job delivered to its own inbox (TIMER-16), handled as any job is |
+      | builder's work | nothing that rejects a superseded process: `builder.<label>` is a serving lease, run records are unconditional puts, and a supervisor that lost the lease cannot stop its child (hgl-ai#766) | so no builder timer is offered, as a `call` or as a delivered job, until hgl-ai#766 (TIMER-16) |
       | coordinator's window edge | none needed: the level is read again at each decision | — |
       | coordinator's harvest period | the cursor moves by compare-and-set under its lease | — |
     - **One timer per protected action.** Where an action's entry says `exclusive`
@@ -1025,7 +1027,8 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     new `seq`, `due`, `fired_at` (the instant of this write) and `deadline`
     (`fired_at` plus `max_run`); a republish changes neither. The same write moves the
     schedule on: `next` to the following slot for `every` and `cron`, and no `next`
-    for an `at` (a one-shot in flight has none and ends `finished`); a manual fire
+    for an `at` (a one-shot in flight has none and ends `finished`) and for a
+    scheduled `after` fire (its `next` comes with its outcome, below); a manual fire
     leaves `next` alone. So a stop after the publish cannot leave the slot to fire
     again; (2) publish; (3) `st`: `running`; (4) on the result, `st`: `idle` with
     `last`, and `next` for `after`.
@@ -1106,7 +1109,11 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
       removal starts only after the claimed fire and `prev` each have their entry
       (a result, or `timeout` at `report_by`). Removal never deletes an `st` that
       still owes an outcome;
-    - an unclaimed fire past `not_after`: `expired` (`missed` for a one-shot).
+    - an unclaimed fire past `not_after`: `expired` (`missed` for a one-shot);
+    - **an `after` timer is armed again by every terminal outcome** of its scheduled
+      fire, in the same write: `ok`, `fail`, `timeout`, `expired`, and for a note
+      `published`, `no-target` and `unconfirmed`. None leaves it `idle` without a
+      `next`.
   - **`done` is decided by the fire it names, not by the request.** Its answers are
     all terminal for the registrant, which then acknowledges the fire:
     - the fire is the claimed one in flight: recorded, as above: `recorded`;
@@ -1505,17 +1512,17 @@ Unit, on scripted time:
   `report_by` leaves a `superseded` `timeout` entry; an unclaimed fire at an edit
   is a `superseded` entry at once; a `done` repeated after the `superseded` write,
   with the generator stopped before its answer, is `recorded-superseded`;
+- a `timer-seat` request with `seat_role` and no serving bridge: accepted with the
+  lease unheld and with it held by the signer's host; refused when another host
+  holds the lease or advertises the seat;
 - a restart between two admissions of one fire: the second token's `n` is greater
   than the first; two restarts inside the reporting window leave `report_by` where
   the first put it;
 - a cancel with `--for` stopped between steps 3 and 4: at restart the result is
   written under the requester before `st` goes, and the retry is answered; two
   requesters using one request id get their own answers;
-- a builder's nightly build: delivered as a `build` job to its own inbox with the
-  fire's job id and the commit read from `HGL_STATE/main` at the `firing` write;
-  `main` advances between two publications of one fire: both carry the first
-  commit and one job id; the next fire carries the new one; no line for the
-  repository gives `fail` and no job; a `call` for a builder action is refused;
+- a builder's request, for a `call` or for a note of kind `build`, is refused with
+  the reason (hgl-ai#766);
 - an admitted call with no dispatch before its deadline (decide at 11, suspend,
   dispatch at 41, deadline 20): `timeout`, then `recorded-late`; an answer delivered
   before the generator stopped still permits a decision inside its window;
@@ -1612,6 +1619,10 @@ Live NATS JetStream (the path-gated integration tier):
   sequence is refused;
 - the fence after expiry: with those markers expired and nothing written since, the
   generator's next fenced write is accepted, and a former holder's is refused;
+- an `after` timer has no `next` while its scheduled fire is in flight and no
+  `overdue` alert for a long run; each terminal outcome arms it again: `expired`
+  with the registrant down past `not_after`, a note's `unconfirmed` and
+  `no-target`, `timeout`, `fail` and `ok`;
 - a stop between the publish and the `running` write, for an `every` timer and for
   an `at`: after recovery and the result, the slot does not fire again and the
   one-shot is `finished`; a manual fire leaves `next` where it was;
