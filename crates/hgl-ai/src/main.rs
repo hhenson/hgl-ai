@@ -204,14 +204,15 @@ fn meter_caller() -> String {
         .ok()
         .and_then(|r| ROLES.into_iter().find(|k| *k == r))
         .unwrap_or("-");
-    let mut node = Cli::command();
     let mut words = vec![role.to_string()];
-    for arg in std::env::args().skip(1) {
-        let Some(sub) = node.find_subcommand(&arg).cloned() else {
-            continue;
-        };
-        words.push(sub.get_name().to_string());
-        node = sub;
+    // The parsed subcommand chain: an option's value that spells a command is not one, and
+    // an argument that is not UTF-8 is no matter (`args_os`).
+    if let Ok(matches) = Cli::command().try_get_matches_from(std::env::args_os()) {
+        let mut node = &matches;
+        while let Some((name, sub)) = node.subcommand() {
+            words.push(name.to_string());
+            node = sub;
+        }
     }
     words.join(" ")
 }

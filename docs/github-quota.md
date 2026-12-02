@@ -33,9 +33,16 @@ wrapper or from the seat's shell history, and add it to the table.
 `GhCli` keeps the last good answer and `ETag` of each plain GET (`exec::get`, `get_list`,
 `get_pages`, `get_raw`, `read_bounded`; keyed by path and `Accept`) and sends
 `If-None-Match`. A `304` returns the held answer. Every answer is GitHub's current one, so a
-decision made on it is as fresh as on an unconditional read (PC-1). In memory only, per runner and
-credential; at most 1,024 answers, 1 MiB each, 24 MiB in all, least recently used out. A
-long-running process (the coordinator, the bridge) gains; a short command starts empty.
+decision made on it is as fresh as on an unconditional read (PC-1). In memory only; at most
+1,024 answers, 1 MiB each, 24 MiB in all, least recently used out. A long-running process
+(the coordinator, the bridge) gains; a short command starts empty.
+
+- A `304` answers the validator its own request carried (a snapshot taken when it was made),
+  never what a concurrent read stored since.
+- A `304` that carries a `Link` the held page lacks, or with nothing held, is followed by an
+  unconditional read.
+- Answers are keyed by a fingerprint of the runner's token. A runner without a token of its
+  own (an operator login) is never conditional: its login can differ between runs.
 
 The bridge's pull-request lookups are now plain GETs with percent-encoded values, so they
 revalidate too.

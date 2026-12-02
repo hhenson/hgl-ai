@@ -295,17 +295,25 @@ impl Gh for GhCli {
         max: usize,
     ) -> Result<String> {
         let args = read_args(path, include_headers);
-        let get = conditional::plain_get(&args).expect("a bounded read is a plain GET");
-        let etag = self.etags.etag(&get);
-        let sent = conditional::request_args(&args, etag.as_deref());
         // The headers a conditional run asks for are not the caller's bytes.
-        let out = self.run_bounded(&sent, max + HEADER_ALLOWANCE).await?;
-        let (settled, outcome) = match self.etags.settle(&get, out) {
-            conditional::Settled::NotModified(o) => (o, meter::Outcome::NotModified),
-            conditional::Settled::Fresh(o) => (o, meter::Outcome::Ok),
-            conditional::Settled::Other(o) => (o, meter::Outcome::Failed),
+        let settled = match self.conditional_get(&args) {
+            Some(get) => {
+                self.conditional(&args, get, Some(max + HEADER_ALLOWANCE))
+                    .await?
+            }
+            // Not a plain GET (an empty or multi-line path, GraphQL) or no fixed credential.
+            None => {
+                let out = match self.run_bounded(&args, max).await {
+                    Ok(out) => out,
+                    Err(e) => {
+                        meter::record(&args, meter::Outcome::Failed);
+                        return Err(e);
+                    }
+                };
+                meter::record(&args, outcome_of(&out));
+                out
+            }
         };
-        meter::record(&args, outcome);
         if !settled.ok {
             return Err(bounded_read_error(
                 settled.stderr.as_bytes(),
@@ -319,31 +327,31 @@ impl Gh for GhCli {
     }
 
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
-        let Some(get) = conditional::plain_get(&args).filter(|_| stdin.is_none()) else {
+        let get = if stdin.is_none() {
+            self.conditional_get(&args)
+        } else {
+            None
+        };
+        let Some(get) = get else {
             let out = self.run(args.clone(), stdin).await;
-            let outcome = match &out {
-                Ok(o) if o.ok => meter::Outcome::Ok,
-                _ => meter::Outcome::Failed,
-            };
-            meter::record(&args, outcome);
+            meter::record(
+                &args,
+                match &out {
+                    Ok(o) => outcome_of(o),
+                    Err(_) => meter::Outcome::Failed,
+                },
+            );
             return out;
         };
-        let etag = self.etags.etag(&get);
-        let sent = conditional::request_args(&args, etag.as_deref());
-        let ran = match self.run(sent, None).await {
-            Ok(ran) => ran,
-            Err(e) => {
-                meter::record(&args, meter::Outcome::Failed);
-                return Err(e);
-            }
-        };
-        let (out, outcome) = match self.etags.settle(&get, ran) {
-            conditional::Settled::NotModified(o) => (o, meter::Outcome::NotModified),
-            conditional::Settled::Fresh(o) => (o, meter::Outcome::Ok),
-            conditional::Settled::Other(o) => (o, meter::Outcome::Failed),
-        };
-        meter::record(&args, outcome);
-        Ok(out)
+        self.conditional(&args, get, None).await
+    }
+}
+
+fn outcome_of(out: &Output) -> meter::Outcome {
+    if out.ok {
+        meter::Outcome::Ok
+    } else {
+        meter::Outcome::Failed
     }
 }
 
@@ -353,6 +361,74 @@ const HEADER_ALLOWANCE: usize = 16 * 1024;
 use crate::meter;
 
 impl GhCli {
+    /// `args` as a conditional read under this runner's credential. Not one without a token
+    /// of its own: an operator login can differ between runs, so what one run was told is
+    /// not known to hold for the next.
+    fn conditional_get<'a>(&self, args: &'a [String]) -> Option<conditional::PlainGet<'a>> {
+        let mut get = conditional::plain_get(args)?;
+        get.scope = conditional::scope_of(self.token.as_deref()?);
+        Some(get)
+    }
+
+    /// One run for [`Self::conditional`], counted as `args` when it fails to run.
+    async fn attempt(
+        &self,
+        sent: Vec<String>,
+        args: &[String],
+        limit: Option<usize>,
+    ) -> Result<Output> {
+        let ran = match limit {
+            Some(limit) => self.run_bounded(&sent, limit).await,
+            None => self.run(sent, None).await,
+        };
+        if ran.is_err() {
+            meter::record(args, meter::Outcome::Failed);
+        }
+        ran
+    }
+
+    /// A plain GET revalidated with the `ETag` held for it. Each run is counted once; a
+    /// `304` that cannot be answered from what was held (see [`conditional::Settled::Stale`])
+    /// is followed by an unconditional read. `limit` bounds the bytes of each run.
+    async fn conditional(
+        &self,
+        args: &[String],
+        get: conditional::PlainGet<'_>,
+        limit: Option<usize>,
+    ) -> Result<Output> {
+        use conditional::Settled;
+        let held = self.etags.held(&get);
+        let sent = conditional::request_args(args, held.as_ref().map(conditional::Held::etag));
+        let ran = self.attempt(sent, args, limit).await?;
+        let (out, outcome) = match self.etags.settle(&get, held.as_ref(), ran) {
+            Settled::NotModified(o) => (o, meter::Outcome::NotModified),
+            Settled::Fresh(o) => (o, meter::Outcome::Ok),
+            Settled::Other(o) => {
+                let outcome = outcome_of(&o);
+                (o, outcome)
+            }
+            Settled::Stale => {
+                // The `304` cost nothing; the read it could not answer is a second run.
+                meter::record(args, meter::Outcome::NotModified);
+                let sent = conditional::request_args(args, None);
+                let ran = self.attempt(sent, args, limit).await?;
+                match self.etags.settle(&get, None, ran) {
+                    Settled::Fresh(o) => (o, meter::Outcome::Ok),
+                    Settled::Other(o) => {
+                        let outcome = outcome_of(&o);
+                        (o, outcome)
+                    }
+                    Settled::NotModified(_) | Settled::Stale => {
+                        meter::record(args, meter::Outcome::Failed);
+                        return Err(crate::invalid("unexpected GitHub response"));
+                    }
+                }
+            }
+        };
+        meter::record(args, outcome);
+        Ok(out)
+    }
+
     /// One bounded run of `gh`: at most `limit` bytes of output.
     async fn run_bounded(&self, args: &[String], limit: usize) -> Result<Output> {
         let failed = || crate::invalid("could not read bounded GitHub response");
@@ -378,9 +454,13 @@ impl GhCli {
                 return Err(Error::ResponseTooLarge);
             }
             let ok = child.wait().await.map_err(|_| failed())?.success();
+            // A refusal's body is classified whatever its bytes; an answer must be text.
+            if ok && std::str::from_utf8(&bytes).is_err() {
+                return Err(failed());
+            }
             Ok(Output {
                 ok,
-                stdout: String::from_utf8(bytes).map_err(|_| failed())?,
+                stdout: String::from_utf8_lossy(&bytes).into_owned(),
                 stderr: String::from_utf8_lossy(&stderr).into_owned(),
             })
         })

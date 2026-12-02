@@ -101,6 +101,17 @@ pub fn record(args: &[String], outcome: Outcome) {
     *c.total.entry(key).or_default() += 1;
 }
 
+/// What this process has counted in all for `call` with `outcome`.
+#[cfg(test)]
+pub(crate) fn total(call: &str, outcome: Outcome) -> u64 {
+    let c = counts().lock().unwrap();
+    c.total
+        .iter()
+        .filter(|(k, _)| k.call == call && k.outcome == outcome)
+        .map(|(_, n)| n)
+        .sum()
+}
+
 /// The counts since the last report, largest first.
 pub fn take_report() -> Vec<Line> {
     let Ok(mut c) = counts().lock() else {
@@ -298,7 +309,8 @@ pub fn endpoint(path: &str) -> String {
         .trim_start_matches('/');
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let mut out: Vec<String> = Vec::new();
-    for (i, seg) in path.split('/').filter(|s| !s.is_empty()).enumerate() {
+    let mut segments = path.split('/').filter(|s| !s.is_empty());
+    for (i, seg) in segments.by_ref().take(MAX_SEGMENTS).enumerate() {
         let after_repos = out.first().is_some_and(|f| f == "repos");
         out.push(match (i, after_repos) {
             (1, true) => ":o".into(),
@@ -309,11 +321,15 @@ pub fn endpoint(path: &str) -> String {
             _ => ":x".into(),
         });
     }
+    if segments.next().is_some() {
+        out.push("…".into());
+    }
+    // A name outside the list is one `*`, however many there are.
     let mut names: Vec<&str> = query
         .split('&')
         .filter_map(|p| p.split('=').next())
-        .filter(|n| !n.is_empty() && n.len() <= 20)
-        .filter(|n| n.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+        .filter(|n| !n.is_empty())
+        .map(|n| if QUERY_KEYS.contains(&n) { n } else { "*" })
         .collect();
     names.sort_unstable();
     names.dedup();
@@ -322,8 +338,40 @@ pub fn endpoint(path: &str) -> String {
         text.push('?');
         text.push_str(&names.join("&"));
     }
-    text
+    // The bounds above keep it far below this; the cap is the last word.
+    text.chars().take(MAX_LABEL).collect()
 }
+
+/// Most path segments of an endpoint kept, and most characters of a label.
+const MAX_SEGMENTS: usize = 8;
+const MAX_LABEL: usize = 120;
+
+/// The query parameters whose names a key may carry.
+const QUERY_KEYS: &[&str] = &[
+    "per_page",
+    "page",
+    "state",
+    "head",
+    "base",
+    "sort",
+    "direction",
+    "since",
+    "event",
+    "ref",
+    "sha",
+    "path",
+    "branch",
+    "status",
+    "name",
+    "labels",
+    "creator",
+    "assignee",
+    "milestone",
+    "q",
+    "order",
+    "filter",
+    "per",
+];
 
 #[cfg(test)]
 mod tests {
@@ -352,6 +400,24 @@ mod tests {
             endpoint("repos/acme/widgets/pulls?head=acme:secret&state=open"),
             "repos/:o/:r/pulls?head&state"
         );
+    }
+
+    /// A deep path with an unlisted query name is one short key (review of #757, P2).
+    #[test]
+    fn a_label_is_bounded_and_its_query_names_listed() {
+        let deep = format!(
+            "repos/o/r/{}?privatefixture=1&per_page=1&other=2",
+            "x/".repeat(1000)
+        );
+        let e = endpoint(&deep);
+        assert!(e.chars().count() <= MAX_LABEL, "{e}");
+        assert!(!e.contains("privatefixture") && !e.contains("other"), "{e}");
+        assert_eq!(
+            endpoint("repos/o/r/pulls?privatefixture=1&per_page=1"),
+            "repos/:o/:r/pulls?*&per_page"
+        );
+        let long: String = "a".repeat(5000);
+        assert!(label(&args(&["api", "-X", "PUT", &long])).chars().count() <= MAX_LABEL + 8);
     }
 
     #[test]

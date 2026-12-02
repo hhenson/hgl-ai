@@ -47,15 +47,26 @@ pub struct PlainGet<'a> {
     /// The caller's `Accept` header: a diff and the JSON of one path are different answers.
     pub accept: Option<&'a str>,
     pub include: bool,
+    /// Whose answer: a fingerprint of the credential the run uses. An answer is read back
+    /// only under the credential that got it.
+    pub scope: u64,
 }
 
 impl PlainGet<'_> {
     fn key(&self) -> String {
         match self.accept {
-            Some(a) => format!("{}\n{a}", self.path),
-            None => self.path.to_string(),
+            Some(a) => format!("{:x}\n{}\n{a}", self.scope, self.path),
+            None => format!("{:x}\n{}", self.scope, self.path),
         }
     }
+}
+
+/// An in-memory fingerprint of a credential, never printed or kept elsewhere.
+pub fn scope_of(token: &str) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    token.hash(&mut h);
+    h.finish()
 }
 
 /// The shapes `exec::get`, `get_pages` and `read_bounded` make; anything else is `None`.
@@ -101,6 +112,7 @@ pub fn plain_get(args: &[String]) -> Option<PlainGet<'_>> {
         path,
         accept,
         include,
+        scope: 0,
     })
 }
 
@@ -126,18 +138,39 @@ pub enum Settled {
     Fresh(Output),
     /// Any other answer, shaped as the caller would have had it unconditionally.
     Other(Output),
+    /// A `304` that cannot be answered from what was held when the request was made (nothing
+    /// was held, or the headers it carries say the page links elsewhere now): read again
+    /// without a validator.
+    Stale,
+}
+
+/// What was held for a request when it was made. A `304` is an answer about this validator,
+/// whatever a concurrent read stores meanwhile.
+#[derive(Debug, Clone)]
+pub struct Held {
+    etag: String,
+    text: String,
+}
+
+impl Held {
+    pub fn etag(&self) -> &str {
+        &self.etag
+    }
 }
 
 impl Etags {
-    /// The `ETag` held for `path`.
-    pub fn etag(&self, get: &PlainGet<'_>) -> Option<String> {
+    /// A snapshot of the answer held for `get`.
+    pub fn held(&self, get: &PlainGet<'_>) -> Option<Held> {
         let s = self.0.lock().ok()?;
-        s.by_path.get(&get.key()).map(|e| e.etag.clone())
+        s.by_path.get(&get.key()).map(|e| Held {
+            etag: e.etag.clone(),
+            text: e.text.clone(),
+        })
     }
 
-    /// Read the answer of a run made with [`request_args`] (`ran`) for `get`, and keep it
-    /// when it is a new `200` with an `ETag`.
-    pub fn settle(&self, get: &PlainGet<'_>, ran: Output) -> Settled {
+    /// Read the answer of a run made with [`request_args`] (`ran`) for `get`, sent with the
+    /// validator of `held`, and keep it when it is a new `200` with an `ETag`.
+    pub fn settle(&self, get: &PlainGet<'_>, held: Option<&Held>, ran: Output) -> Settled {
         let key = get.key();
         let (headers, body) = split_included(&ran.stdout);
         let status = headers.and_then(status_of);
@@ -155,15 +188,19 @@ impl Etags {
         };
         match status {
             Some(304) => {
-                let held = self.0.lock().ok().and_then(|mut s| {
-                    s.touch(&key);
-                    s.by_path.get(&key).map(|e| e.text.clone())
-                });
-                match held {
-                    Some(text) => Settled::NotModified(shape(&text, true, String::new())),
-                    // Not asked for, or evicted meanwhile: a failed read, retried by the caller.
-                    None => Settled::Other(shape(&ran.stdout, false, ran.stderr)),
+                let Some(held) = held else {
+                    return Settled::Stale;
+                };
+                // A page that links elsewhere than it did is not the page held.
+                let new_link = headers.and_then(link_of);
+                if new_link.is_some() && new_link != split_included(&held.text).0.and_then(link_of)
+                {
+                    return Settled::Stale;
                 }
+                if let Ok(mut s) = self.0.lock() {
+                    s.touch(&key);
+                }
+                Settled::NotModified(shape(&held.text, true, String::new()))
             }
             Some(200) if ran.ok => {
                 if let Some(etag) = headers.and_then(etag_of)
@@ -229,6 +266,15 @@ fn status_of(headers: &str) -> Option<u16> {
     rest.split_whitespace().nth(1)?.parse().ok()
 }
 
+/// The `Link` header's value, if any.
+fn link_of(headers: &str) -> Option<String> {
+    headers
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case("link"))
+        .map(|(_, v)| v.trim().to_string())
+}
+
 /// The `ETag` header value, as sent.
 fn etag_of(headers: &str) -> Option<String> {
     headers
@@ -254,7 +300,18 @@ mod tests {
             path,
             accept: None,
             include: false,
+            scope: 0,
         }
+    }
+
+    /// One request after another: what was held when it was made is what it is judged by.
+    fn step(cache: &Etags, get: &PlainGet<'_>, ran: Output) -> Settled {
+        let held = cache.held(get);
+        cache.settle(get, held.as_ref(), ran)
+    }
+
+    fn etag(cache: &Etags, get: &PlainGet<'_>) -> Option<String> {
+        cache.held(get).map(|h| h.etag().to_string())
     }
 
     fn out(ok: bool, stdout: &str) -> Output {
@@ -342,25 +399,27 @@ mod tests {
             path: "p",
             accept: None,
             include: false,
+            scope: 0,
         };
         let with = PlainGet {
             path: "p",
             accept: None,
             include: true,
+            scope: 0,
         };
         assert_eq!(
-            cache.settle(&plain, out(true, FRESH)),
+            step(&cache, &plain, out(true, FRESH)),
             Settled::Fresh(out(true, "[1]"))
         );
-        assert_eq!(cache.etag(&held("p")).as_deref(), Some("W/\"v1\""));
+        assert_eq!(etag(&cache, &held("p")).as_deref(), Some("W/\"v1\""));
         let not_modified = out(false, "HTTP/2.0 304 Not Modified\nEtag: W/\"v1\"\n\n");
         assert_eq!(
-            cache.settle(&plain, not_modified.clone()),
+            step(&cache, &plain, not_modified.clone()),
             Settled::NotModified(out(true, "[1]"))
         );
         // The same answer keeps its `Link` header for a caller that follows pages.
         assert_eq!(
-            cache.settle(&with, not_modified),
+            step(&cache, &with, not_modified),
             Settled::NotModified(out(true, FRESH))
         );
     }
@@ -372,14 +431,15 @@ mod tests {
             path: "p",
             accept: None,
             include: false,
+            scope: 0,
         };
-        cache.settle(&get, out(true, FRESH));
+        step(&cache, &get, out(true, FRESH));
         let next = "HTTP/2.0 200 OK\nEtag: W/\"v2\"\n\n[1,2]";
         assert_eq!(
-            cache.settle(&get, out(true, next)),
+            step(&cache, &get, out(true, next)),
             Settled::Fresh(out(true, "[1,2]"))
         );
-        assert_eq!(cache.etag(&held("p")).as_deref(), Some("W/\"v2\""));
+        assert_eq!(etag(&cache, &held("p")).as_deref(), Some("W/\"v2\""));
     }
 
     #[test]
@@ -389,13 +449,14 @@ mod tests {
             path: "p",
             accept: None,
             include: false,
+            scope: 0,
         };
         let failed = Output {
             ok: false,
             stdout: "HTTP/2.0 403 Forbidden\nX-Ratelimit-Remaining: 0\n\n{\"message\":\"API rate limit exceeded\"}".into(),
             stderr: "gh: API rate limit exceeded (HTTP 403)".into(),
         };
-        match cache.settle(&get, failed) {
+        match step(&cache, &get, failed) {
             Settled::Other(o) => {
                 assert!(!o.ok);
                 assert_eq!(o.stdout, "{\"message\":\"API rate limit exceeded\"}");
@@ -403,12 +464,12 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(cache.etag(&held("p")), None);
-        // A `304` with nothing held is a failed read, never an empty answer.
-        match cache.settle(&get, out(false, "HTTP/2.0 304 Not Modified\n\n")) {
-            Settled::Other(o) => assert!(!o.ok),
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(etag(&cache, &held("p")), None);
+        // A `304` with nothing held is read again, never an empty answer.
+        assert_eq!(
+            step(&cache, &get, out(false, "HTTP/2.0 304 Not Modified\n\n")),
+            Settled::Stale
+        );
     }
 
     /// A `gh` that serves versioned resources with ETags as GitHub does: a request that names
@@ -419,11 +480,12 @@ mod tests {
         let d = dir.display();
         let script = format!(
             r#"#!/bin/sh
-inm=""; path=""
+inm=""; path=""; inc=0
 while [ $# -gt 0 ]; do
   case "$1" in
     -H) inm="${{2#If-None-Match: }}"; shift ;;
-    api|--include|--method|GET|--hostname|github.com|--) ;;
+    --include) inc=1 ;;
+    api|--method|GET|--hostname|github.com|--) ;;
     *) path="$1" ;;
   esac
   shift
@@ -431,12 +493,22 @@ done
 key=$(printf %s "$path" | tr '/?=&:' '_____')
 ver=$(cat "{d}/ver.$key" 2>/dev/null || echo 1)
 echo "$path" >> "{d}/seen"
-case "$path" in */secret) printf 'HTTP/2.0 403 Forbidden\n\n{{"message":"API rate limit exceeded"}}'; echo 'gh: API rate limit exceeded (HTTP 403)' >&2; exit 1 ;; esac
+case "$path" in
+  */secret) printf 'HTTP/2.0 403 Forbidden\n\n{{"message":"API rate limit exceeded"}}'; echo 'gh: API rate limit exceeded (HTTP 403)' >&2; exit 1 ;;
+  */binary403) printf 'HTTP/2.0 403 Forbidden\n\n\377\376'; echo 'gh: API rate limit exceeded (HTTP 403)' >&2; exit 1 ;;
+  */binary404) printf 'HTTP/2.0 404 Not Found\n\n\377\376'; echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
+  */pages) printf 'HTTP/2.0 204 No Content\n\n'; exit 0 ;;
+  */artifacts) printf 'HTTP/2.0 200 OK\n\n'; head -c 20000 /dev/zero | tr '\0' x; exit 0 ;;
+esac
 if [ "$inm" = "W/\"$ver\"" ]; then
+  if [ -f "{d}/link.$key" ]; then
+    printf 'HTTP/2.0 304 Not Modified\nLink: <https://api.github.com/x?page=2>; rel="next"\n\n'; echo 'gh: HTTP 304' >&2; exit 1
+  fi
   printf 'HTTP/2.0 304 Not Modified\nEtag: W/"%s"\n\n' "$ver"; echo 'gh: HTTP 304' >&2; exit 1
 fi
 echo "$path" >> "{d}/costly"
-printf 'HTTP/2.0 200 OK\nEtag: W/"%s"\n\n{{"v":%s}}' "$ver" "$ver"
+[ "$inc" = 1 ] && printf 'HTTP/2.0 200 OK\nEtag: W/"%s"\n\n' "$ver"
+printf '{{"v":%s}}' "$ver"
 "#
         );
         let draft = dir.join("draft");
@@ -526,6 +598,26 @@ printf 'HTTP/2.0 200 OK\nEtag: W/"%s"\n\n{{"v":%s}}' "$ver" "$ver"
         exec::get(&clone, "repos/o/r/pulls/1").await.unwrap();
         assert_eq!(count(dir.path(), "costly"), 7);
 
+        // Another credential never sees what the first was told, though the cache is shared.
+        let other = crate::exec::GhCli {
+            token: Some("other-example".into()),
+            ..gh.clone()
+        };
+        for _ in 0..2 {
+            exec::get(&other, "repos/o/r/pulls/1").await.unwrap();
+        }
+        assert_eq!(count(dir.path(), "costly"), 8);
+        // A runner with no credential of its own may be a different login each run: no reuse.
+        let operator = crate::exec::GhCli {
+            token: None,
+            launch: crate::exec::GhLaunch::Operator,
+            ..gh.clone()
+        };
+        for _ in 0..2 {
+            exec::get(&operator, "repos/o/r/pulls/1").await.unwrap();
+        }
+        assert_eq!(count(dir.path(), "costly"), 10);
+
         // A refusal is the error it was before, not a cached or headed answer.
         let refused = gh
             .read_bounded("repos/o/r/secret", false, 1 << 10)
@@ -542,6 +634,105 @@ printf 'HTTP/2.0 200 OK\nEtag: W/"%s"\n\n{{"v":%s}}' "$ver" "$ver"
         );
     }
 
+    /// A `304` answers the validator its request carried, not what a concurrent read stored
+    /// since (review of #757, P1).
+    #[test]
+    fn a_not_modified_is_judged_by_what_was_held_when_it_was_asked() {
+        let cache = Etags::default();
+        let get = held("p");
+        step(&cache, &get, out(true, "HTTP/2.0 200 OK\nEtag: \"A\"\n\nA"));
+        let asked_with_a = cache.held(&get);
+        step(&cache, &get, out(true, "HTTP/2.0 200 OK\nEtag: \"B\"\n\nB"));
+        let not_modified = out(false, "HTTP/2.0 304 Not Modified\n\n");
+        assert_eq!(
+            cache.settle(&get, asked_with_a.as_ref(), not_modified.clone()),
+            Settled::NotModified(out(true, "A"))
+        );
+        // With nothing held when asked (evicted, or never) a 304 is read again, not failed.
+        assert_eq!(cache.settle(&get, None, not_modified), Settled::Stale);
+    }
+
+    /// A page whose links changed under an unchanged validator is not the page held (P1).
+    #[test]
+    fn a_not_modified_that_links_elsewhere_is_read_again() {
+        let cache = Etags::default();
+        let get = PlainGet {
+            include: true,
+            ..held("p")
+        };
+        step(
+            &cache,
+            &get,
+            out(true, "HTTP/2.0 200 OK\nEtag: \"A\"\n\n[1]"),
+        );
+        let asked = cache.held(&get);
+        let moved = out(
+            false,
+            "HTTP/2.0 304 Not Modified\nLink: <https://api.github.com/p2>; rel=\"next\"\n\n",
+        );
+        assert_eq!(cache.settle(&get, asked.as_ref(), moved), Settled::Stale);
+        // No `Link` on the 304 says nothing against the page held.
+        let bare = out(false, "HTTP/2.0 304 Not Modified\n\n");
+        assert!(matches!(
+            cache.settle(&get, asked.as_ref(), bare),
+            Settled::NotModified(_)
+        ));
+    }
+
+    /// Refusals read as they did before, whatever their bytes; every attempted run is one
+    /// count, a `204` is a success, and no path makes the runner panic (review of #757, P2).
+    #[tokio::test]
+    async fn failures_are_classified_and_counted_once() {
+        use crate::exec::Gh as _;
+        use crate::meter::{Outcome, total};
+        let dir = tempfile::tempdir().unwrap();
+        let gh = served(dir.path());
+        let refused = gh
+            .read_bounded("repos/o/r/binary403", false, 1 << 10)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, crate::Error::RateLimited(_)),
+            "{refused:?}"
+        );
+        let missing = gh
+            .read_bounded("repos/o/r/binary404", false, 1 << 10)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(missing, crate::Error::BoundedReadNotFound),
+            "{missing:?}"
+        );
+
+        for path in ["graphql", "", "a\nb"] {
+            let _ = gh.read_bounded(path, false, 1024).await;
+            let _ = gh.read_bounded(path, true, 1024).await;
+        }
+
+        // A 304 that now links to a next page is read again in full, not replayed.
+        let comments = "repos/o/r/issues/5/comments";
+        crate::exec::get_pages(&gh, comments).await.unwrap();
+        std::fs::write(dir.path().join("link.repos_o_r_issues_5_comments"), "").unwrap();
+        let before = count(dir.path(), "costly");
+        crate::exec::get_pages(&gh, comments).await.unwrap();
+        assert_eq!(count(dir.path(), "costly"), before + 1);
+        assert_eq!(
+            total("GET repos/:o/:r/issues/:n/comments", Outcome::NotModified),
+            1
+        );
+
+        let no_content = gh.read_bounded("repos/o/r/pages", false, 1 << 10).await;
+        assert_eq!(no_content.unwrap(), "");
+        let big = gh
+            .read_bounded("repos/o/r/artifacts", false, 1 << 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(big, crate::Error::ResponseTooLarge), "{big:?}");
+        assert_eq!(total("GET repos/:o/:r/pages", Outcome::Ok), 1);
+        assert_eq!(total("GET repos/:o/:r/pages", Outcome::Failed), 0);
+        assert_eq!(total("GET repos/:o/:r/artifacts", Outcome::Failed), 1);
+    }
+
     /// A diff and the JSON of one path are two answers with two validators.
     #[test]
     fn an_accept_header_is_part_of_the_key() {
@@ -556,12 +747,13 @@ printf 'HTTP/2.0 200 OK\nEtag: W/"%s"\n\n{{"v":%s}}' "$ver" "$ver"
         let json = args(&["api", "repos/o/r/pulls/1"]);
         let plain = plain_get(&json).unwrap();
         let cache = Etags::default();
-        cache.settle(
+        step(
+            &cache,
             &get,
             out(true, "HTTP/2.0 200 OK\nEtag: \"d\"\n\ndiff --git"),
         );
-        assert_eq!(cache.etag(&get).as_deref(), Some("\"d\""));
-        assert_eq!(cache.etag(&plain), None);
+        assert_eq!(etag(&cache, &get).as_deref(), Some("\"d\""));
+        assert_eq!(etag(&cache, &plain), None);
         // Only an `Accept` header qualifies; any other header of the caller's does not.
         let other = args(&["api", "repos/o/r/pulls/1", "-H", "X-Other: 1"]);
         assert_eq!(plain_get(&other), None);
@@ -576,19 +768,15 @@ printf 'HTTP/2.0 200 OK\nEtag: W/"%s"\n\n{{"v":%s}}' "$ver" "$ver"
         for i in 0..(MAX_ENTRIES + 10) {
             let path: &'static str = Box::leak(format!("p{i}").into_boxed_str());
             let text = format!("HTTP/2.0 200 OK\nEtag: \"e{i}\"\n\n[]");
-            cache.settle(&get(path), out(true, &text));
+            step(&cache, &get(path), out(true, &text));
         }
-        assert_eq!(cache.etag(&held("p0")), None);
-        assert!(
-            cache
-                .etag(&held(&format!("p{}", MAX_ENTRIES + 9)))
-                .is_some()
-        );
+        assert_eq!(etag(&cache, &held("p0")), None);
+        assert!(etag(&cache, &held(&format!("p{}", MAX_ENTRIES + 9))).is_some());
         let big = format!(
             "HTTP/2.0 200 OK\nEtag: \"big\"\n\n{}",
             "x".repeat(MAX_ENTRY)
         );
-        cache.settle(&get("big"), out(true, &big));
-        assert_eq!(cache.etag(&held("big")), None);
+        step(&cache, &get("big"), out(true, &big));
+        assert_eq!(etag(&cache, &held("big")), None);
     }
 }
