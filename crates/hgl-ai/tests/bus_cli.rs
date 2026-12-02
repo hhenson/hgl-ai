@@ -1776,3 +1776,143 @@ async fn coordinator_heartbeats_with_a_separate_main_node_client_config() {
     let policy = result.expect("coordinator advertised its main-node policy");
     assert!(policy.main_node && policy.portable);
 }
+
+#[tokio::test]
+async fn assign_and_pick_worker_refuse_held_task_naming_seat_and_allow_after_end() {
+    use hgl_ai_gh::exec::{Gh, Output};
+    use hgl_ai_proto::{Family, HostRecord, Role, Runtime, Seat, SeatRecord, TaskKey, TreeRecord};
+
+    struct OpenIssue;
+    impl Gh for OpenIssue {
+        async fn exec(&self, _args: Vec<String>, _: Option<Vec<u8>>) -> hgl_ai_gh::Result<Output> {
+            Ok(Output {
+                ok: true,
+                stdout: serde_json::json!({
+                    "state": "open",
+                    "labels": [{"name": "ready"}]
+                })
+                .to_string(),
+                ..Default::default()
+            })
+        }
+    }
+
+    let Some(hub) = Hub::start("assign-held") else {
+        return;
+    };
+    ok(&hub.run(&["init"]));
+    let mut cfg = hgl_ai_config::Config::load(&hub.config).unwrap();
+    cfg.github.owner = "owner".into();
+    cfg.github.repos = vec!["demo".into()];
+    cfg.github.implementor_pool.seats = vec![Seat::new("w1").unwrap(), Seat::new("w2").unwrap()];
+    cfg.save(&hub.config).unwrap();
+
+    let bus = Bus::connect_url(&hub.url, Some(hub.token())).await.unwrap();
+    bus.host_put(&HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
+        host: "build-1".into(),
+        bridge: None,
+        seats: vec![
+            SeatRecord {
+                profile: None,
+                seat: Seat::new("w1").unwrap(),
+                role: Role::Implementor,
+                runtime: Runtime::Codex,
+                family: Family::Gpt,
+                model: "gpt-6.2-sol".into(),
+                effort: None,
+                turn: None,
+            },
+            SeatRecord {
+                profile: None,
+                seat: Seat::new("w2").unwrap(),
+                role: Role::Implementor,
+                runtime: Runtime::Codex,
+                family: Family::Gpt,
+                model: "gpt-6.2-sol".into(),
+                effort: None,
+                turn: None,
+            },
+        ],
+        memcap_gb: 32,
+        work_root_free_gb: 500,
+        min_free_gb: None,
+        free_measured: true,
+        updated_at: hgl_ai_proto::utc_now_stamp(),
+        accounts_capable: true,
+    })
+    .await
+    .unwrap();
+
+    let task = TaskKey {
+        repo: "demo".into(),
+        issue: 467,
+    };
+    bus.tree_put(&TreeRecord {
+        host: "build-1".into(),
+        seat: Seat::new("w1").unwrap(),
+        task: task.clone(),
+        review: false,
+        path: "work/w1/demo-467".into(),
+        branch: Some("codex/q467-fix".into()),
+        created_at: hgl_ai_proto::utc_now_stamp(),
+        size_bytes: 0,
+        families: vec![Family::Gpt],
+        class: None,
+        class_seq: None,
+        seq: Some(10),
+        handoff_seq: Some(10),
+        assign_done_seq: Some(10),
+    })
+    .await
+    .unwrap();
+
+    // `gh pick-worker` refuses a task with a live tree and names the holding seat.
+    let settings = hgl_ai_gh::Settings::from_config(&cfg).unwrap();
+    let rec = hgl_ai_gh::routing::worker::recommend(&OpenIssue, &bus, &cfg, &settings, "demo", 467)
+        .await
+        .unwrap();
+    assert_eq!(rec.seat, None);
+    assert_eq!(rec.held_by, vec![Seat::new("w1").unwrap()]);
+    assert!(rec.reason.contains("w1"), "{}", rec.reason);
+
+    // `note send --kind assign` also refuses and names the holding seat.
+    let send_assign = |to: &str| {
+        hub.run(&[
+            "note",
+            "send",
+            "--from",
+            "controller",
+            "--to",
+            to,
+            "--kind",
+            "assign",
+            "--repo",
+            "demo",
+            "--issue",
+            "467",
+            "--body",
+            "[codex] Assign: demo#467",
+        ])
+    };
+    let refused = send_assign("w2");
+    assert!(!refused.status.success());
+    let stderr = err(&refused);
+    assert!(
+        stderr.contains("already held by w1"),
+        "expected holding seat in error: {stderr}"
+    );
+
+    // Once HGL_ENDED records a newer end for w1 (even if a stale tree remains), both
+    // `gh pick-worker` and `note send --kind assign` allow a genuine reassignment.
+    bus.ended_put(&Seat::new("w1").unwrap(), &task, 15)
+        .await
+        .unwrap();
+    let rec = hgl_ai_gh::routing::worker::recommend(&OpenIssue, &bus, &cfg, &settings, "demo", 467)
+        .await
+        .unwrap();
+    assert!(rec.seat.is_some(), "expected free seat after end: {rec:?}");
+    assert!(rec.held_by.is_empty());
+    ok(&send_assign("w2"));
+}
