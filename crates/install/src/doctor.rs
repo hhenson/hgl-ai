@@ -97,6 +97,8 @@ mod macos;
 mod podman;
 pub use macos::record_bridge_sign_in;
 pub use podman::podman_checks;
+mod recipes;
+use recipes::checks as recipe_checks;
 mod separation;
 mod single_user;
 mod train;
@@ -1141,6 +1143,9 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     };
     let authenticated = check.level == Level::Ok;
     out.push(check);
+    if authenticated && let Some(cfg) = &cfg {
+        out.extend(recipe_checks(sys, hub, cfg, &gh, gh_token.as_deref()).await);
+    }
     if authenticated
         && let (Some(cfg), Some(token)) = (&cfg, gh_token)
         && cfg

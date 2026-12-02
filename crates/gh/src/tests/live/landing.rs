@@ -145,6 +145,56 @@ async fn landing_imports_merged_configuration_once_across_restart() {
 }
 
 #[tokio::test]
+async fn hgl_ai_landing_activates_another_repositorys_recipe_and_reports_its_revision() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    register_pr_author(&b, "hgl-ai").await;
+    let mut s = settings();
+    s.repos = vec!["hgl-ai".into(), "alpha".into(), "beta".into()];
+    s.pins.clear();
+    let parent = "a".repeat(40);
+    let gh = FakeGh::default()
+        .on("issues/7/comments", "[]")
+        .on("pulls/7", &fixture("pr-merged.json"))
+        .on(
+            "git/ref/heads/main",
+            &serde_json::json!({"object":{"sha":MERGE}}).to_string(),
+        )
+        .on(
+            &format!("git/commits/{MERGE}"),
+            &serde_json::json!({"parents": [{"sha": parent}]}).to_string(),
+        )
+        .on(
+            &format!("contents/recipes/alpha.toml?ref={MERGE}"),
+            &config_file('b', LAND_RECIPE),
+        )
+        .on(
+            &format!("contents/recipes/alpha.toml?ref={parent}"),
+            &config_file('c', "previous recipe"),
+        );
+
+    let landed = land::merge_once(&gh, &s, &b, "hgl-ai", 7, HEAD, &Default::default())
+        .await
+        .unwrap();
+    let recipe = b.build_get("recipe.alpha").await.unwrap().unwrap();
+    assert_eq!(recipe.value, LAND_RECIPE.as_bytes());
+    let line = format!("Imported recipe.alpha revision {}.", recipe.revision);
+    assert!(landed.after.contains(&line), "{:?}", landed.after);
+    let notes = b
+        .read_notes(&[Seat::broadcast()], 1, 100, Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(
+        notes
+            .iter()
+            .filter(|note| note.note.kind == Kind::Landed)
+            .any(|note| note.note.body.contains(&line))
+    );
+    assert!(b.build_get("recipe.hgl-ai").await.unwrap().is_none());
+    assert!(b.build_get("recipe.beta").await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn landing_leaves_unchanged_or_superseded_configuration_alone() {
     for unchanged in [true, false] {
         let Some(h) = hub() else { return };

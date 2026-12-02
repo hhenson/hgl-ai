@@ -14,6 +14,14 @@ use hgl_ai_proto::{
 
 use crate::users::Role;
 
+/// An active build recipe stored on the hub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveRecipe {
+    pub repo: String,
+    pub content: Vec<u8>,
+    pub revision: u64,
+}
+
 pub trait Hub {
     /// Connect with the host configuration (client install).
     fn check(&self, cfg: &Config) -> impl Future<Output = Result<(), BusError>>;
@@ -63,6 +71,11 @@ pub trait Hub {
     }
     /// Doctor, on the hub's host (`hub clients`): the live hosts' records.
     fn hosts(&self, cfg: &Config) -> impl Future<Output = Result<Vec<HostRecord>, String>>;
+    /// Doctor: every active recipe in the build bucket.
+    fn active_recipes(
+        &self,
+        cfg: &Config,
+    ) -> impl Future<Output = Result<Vec<ActiveRecipe>, String>>;
     /// Doctor (`hub version`): the version the hub's server reports.
     fn server_version(&self, cfg: &Config) -> impl Future<Output = Result<String, String>>;
     /// Doctor (`train runner`): who holds `repo`'s landing lock now.
@@ -652,6 +665,26 @@ impl Hub for BusHub {
         let bus = Bus::connect(cfg).await.map_err(|e| e.to_string())?;
         bus.hosts().await.map_err(|e| e.to_string())
     }
+
+    async fn active_recipes(&self, cfg: &Config) -> Result<Vec<ActiveRecipe>, String> {
+        let bus = Bus::connect(cfg).await.map_err(|e| e.to_string())?;
+        let mut recipes = Vec::new();
+        for key in bus
+            .build_keys("recipe.")
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            let Some(entry) = bus.build_get(&key).await.map_err(|e| e.to_string())? else {
+                continue;
+            };
+            recipes.push(ActiveRecipe {
+                repo: key["recipe.".len()..].to_string(),
+                content: entry.value,
+                revision: entry.revision,
+            });
+        }
+        Ok(recipes)
+    }
 }
 
 #[cfg(test)]
@@ -677,6 +710,8 @@ pub(crate) mod fake {
         pub boundary: Result<Option<Boundary>, String>,
         /// What [`Hub::hosts`] answers when reachable.
         pub hosts: Vec<HostRecord>,
+        /// What [`Hub::active_recipes`] answers when reachable.
+        pub active_recipes: Vec<ActiveRecipe>,
         /// What [`Hub::server_version`] answers when reachable.
         pub version: String,
         /// What [`Hub::train_holder`] answers when reachable.
@@ -699,6 +734,7 @@ pub(crate) mod fake {
                     wrote: Vec::new(),
                 })),
                 hosts: Vec::new(),
+                active_recipes: Vec::new(),
                 version: "2.15.3".into(),
                 train_holder: None,
             }
@@ -794,6 +830,11 @@ pub(crate) mod fake {
         async fn hosts(&self, cfg: &Config) -> Result<Vec<HostRecord>, String> {
             self.answer("hosts", cfg)
                 .map(|()| self.hosts.clone())
+                .map_err(|e| e.to_string())
+        }
+        async fn active_recipes(&self, cfg: &Config) -> Result<Vec<ActiveRecipe>, String> {
+            self.answer("active_recipes", cfg)
+                .map(|()| self.active_recipes.clone())
                 .map_err(|e| e.to_string())
         }
     }
