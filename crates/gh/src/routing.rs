@@ -1969,6 +1969,7 @@ async fn execute<G: Gh>(
                 // The push answers the findings: the receipt is superseded, as below.
                 // A merge that carries answers nothing: the controller gets them.
                 Posting::Moved(to) => {
+                    // Its own future: `execute` is already one of the largest in routing.
                     let moved = Moved {
                         pr: *pr,
                         branch,
@@ -1976,29 +1977,13 @@ async fn execute<G: Gh>(
                         requested: true,
                         draft: false,
                     };
-                    match carried_receipt(gh, s, bus, item, &moved).await? {
-                        Carried::No => {
-                            events::record(
-                                bus,
-                                lease,
-                                s,
-                                item,
-                                repo,
-                                *pr,
-                                "receipt-superseded",
-                                "superseded",
-                                None,
-                                "head changed",
-                            )
-                            .await?;
-                            return Ok((Some(superseded_line(n, *pr, &to)), None));
-                        }
-                        Carried::Unconfirmed => line = None,
-                        Carried::Candidate | Carried::Controller => {
-                            line = Some(carried_forward_line(n, *pr, &to));
+                    match Box::pin(findings_after_push(gh, s, bus, lease, item, &moved)).await? {
+                        Pushed::Dropped(digest) => return Ok((Some(digest), None)),
+                        Pushed::Forward(digest) => {
+                            line = digest;
+                            forward(fallback, item)
                         }
                     }
-                    forward(fallback, item)
                 }
                 Posting::Posted => {
                     let trees = bus.trees().await?;
@@ -2024,69 +2009,17 @@ async fn execute<G: Gh>(
             branch,
             request,
         } => {
-            // The batch may predate the note, the pull request may have closed for a
-            // replacement on its branch, or the pool may have gone since the plan (a
-            // replayed outbox): drop the note only if GitHub has the same open pull
-            // request at another head and the repository still routes automatically. A
-            // receipt whose review carries to that head is not superseded (hgl-ai#606).
-            if automatic(s, repo) {
-                let current = crate::gate::fetch_pr(gh, s, repo, *pr).await?;
-                if moved_on(&current, head, branch.as_deref()) {
-                    let to = &current.head;
-                    let moved = Moved {
-                        pr: *pr,
-                        branch: &current.branch,
-                        head: to,
-                        requested: request.is_some_and(|first| first < item.seq),
-                        draft: current.draft,
-                    };
-                    match carried_receipt(gh, s, bus, item, &moved).await? {
-                        Carried::No => {
-                            events::record(
-                                bus,
-                                lease,
-                                s,
-                                item,
-                                repo,
-                                *pr,
-                                "superseded",
-                                "superseded",
-                                None,
-                                "head changed",
-                            )
-                            .await?;
-                            return Ok((Some(superseded_line(n, *pr, to)), None));
-                        }
-                        Carried::Candidate => {
-                            events::record(
-                                bus,
-                                lease,
-                                s,
-                                item,
-                                repo,
-                                *pr,
-                                "receipt-carried",
-                                "candidate",
-                                None,
-                                "clean receipt carried across a merge",
-                            )
-                            .await?;
-                            return Ok((Some(carried_candidate_line(n, *pr, to)), None));
-                        }
-                        Carried::Controller => {
-                            let note = forward(&s.controller, item);
-                            let rule = "receipt-carried-forward";
-                            record_note(bus, lease, s, item, *pr, &note, rule).await?;
-                            let line = carried_forward_line(n, *pr, to);
-                            return deliver(bus, lease, item, Some(line), note).await;
-                        }
-                        Carried::Unconfirmed => {}
-                    }
-                }
-            }
-            let note = forward_ready(&s.controller, item, None);
-            record_note(bus, lease, s, item, *pr, &note, "superseded-forward").await?;
-            return deliver(bus, lease, item, pending.delivered_line(&note), note).await;
+            // Its own future: `execute` is already one of the largest in routing.
+            return Box::pin(execute_superseded(
+                gh,
+                s,
+                bus,
+                lease,
+                item,
+                pending,
+                (*pr, branch.as_deref(), *request),
+            ))
+            .await;
         }
         Action::Candidate { pr } => {
             events::record(
@@ -2309,6 +2242,98 @@ fn superseded_line(n: &Note, pr: u64, current: &str) -> String {
         n.sender,
         short(current)
     )
+}
+
+/// A note at a head the pull request has left. The batch may predate the note, the pull
+/// request may have closed for a replacement on its branch, or the pool may have gone since
+/// the plan (a replayed outbox): drop the note only if GitHub has the same open pull request
+/// at another head and the repository still routes automatically. A receipt whose review
+/// carries to that head is not superseded (hgl-ai#606).
+async fn execute_superseded<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    lease: &LandLock,
+    item: &StreamNote,
+    pending: &Pending,
+    (pr, branch, request): (u64, Option<&str>, Option<u64>),
+) -> Result<(Option<String>, Option<StreamNote>)> {
+    let n = &item.note;
+    let raw = n.repo.as_deref().unwrap_or("");
+    let repo = if n.kind == Kind::Receipt {
+        state::receipt_repo(&s.owner, raw).unwrap_or_default()
+    } else {
+        raw
+    };
+    let head = n.head.as_deref().unwrap_or("");
+    if automatic(s, repo) {
+        let current = crate::gate::fetch_pr(gh, s, repo, pr).await?;
+        if moved_on(&current, head, branch) {
+            let to = &current.head;
+            let moved = Moved {
+                pr,
+                branch: &current.branch,
+                head: to,
+                requested: request.is_some_and(|first| first < item.seq),
+                draft: current.draft,
+            };
+            match carried_receipt(gh, s, bus, item, &moved).await? {
+                Carried::No => {
+                    let rule = ("superseded", "superseded", "head changed");
+                    let (rule, action, why) = rule;
+                    events::record(bus, lease, s, item, repo, pr, rule, action, None, why).await?;
+                    return Ok((Some(superseded_line(n, pr, to)), None));
+                }
+                Carried::Candidate => {
+                    let why = "clean receipt carried across a merge";
+                    let (rule, action) = ("receipt-carried", "candidate");
+                    events::record(bus, lease, s, item, repo, pr, rule, action, None, why).await?;
+                    return Ok((Some(carried_candidate_line(n, pr, to)), None));
+                }
+                Carried::Controller => {
+                    let note = forward(&s.controller, item);
+                    record_note(bus, lease, s, item, pr, &note, "receipt-carried-forward").await?;
+                    let line = carried_forward_line(n, pr, to);
+                    return deliver(bus, lease, item, Some(line), note).await;
+                }
+                Carried::Unconfirmed => {}
+            }
+        }
+    }
+    let note = forward_ready(&s.controller, item, None);
+    record_note(bus, lease, s, item, pr, &note, "superseded-forward").await?;
+    deliver(bus, lease, item, pending.delivered_line(&note), note).await
+}
+
+/// What became of findings whose sendback comment found a push.
+enum Pushed {
+    /// The push answered them: dropped, with this digest line.
+    Dropped(String),
+    /// The merge carries them: they go to the controller, with this digest line if any.
+    Forward(Option<String>),
+}
+
+async fn findings_after_push<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    lease: &LandLock,
+    item: &StreamNote,
+    moved: &Moved<'_>,
+) -> Result<Pushed> {
+    let n = &item.note;
+    let repo = state::receipt_repo(&s.owner, n.repo.as_deref().unwrap_or("")).unwrap_or_default();
+    Ok(match carried_receipt(gh, s, bus, item, moved).await? {
+        Carried::No => {
+            let (rule, action, why) = ("receipt-superseded", "superseded", "head changed");
+            events::record(bus, lease, s, item, repo, moved.pr, rule, action, None, why).await?;
+            Pushed::Dropped(superseded_line(n, moved.pr, moved.head))
+        }
+        Carried::Unconfirmed => Pushed::Forward(None),
+        Carried::Candidate | Carried::Controller => {
+            Pushed::Forward(Some(carried_forward_line(n, moved.pr, moved.head)))
+        }
+    })
 }
 
 fn carried_candidate_line(n: &Note, pr: u64, current: &str) -> String {
