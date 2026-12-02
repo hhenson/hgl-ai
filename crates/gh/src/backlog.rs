@@ -525,7 +525,7 @@ pub async fn read<G: Gh>(gh: &G, s: &Settings, now: DateTime<Utc>) -> Result<Rea
     let q = batch_query(s.repos.len(), s.screen_intake);
     let vars = variables(s, now);
     let vars: Vec<(&str, String)> = vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-    let pages = exec::graphql(gh, &q, &vars, false).await?;
+    let pages = exec::graphql_pages(gh, &q, &vars, false, Some(s.hold_below)).await?;
     let mut r = parse_batch(&pages[0], &s.repos, now)?;
     // A class with more than a page: the rest, page by page, from after the first.
     let mut later = Vec::new();

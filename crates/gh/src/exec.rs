@@ -801,7 +801,7 @@ pub(crate) async fn graphql_pages<G: Gh>(
             vars.retain(|(k, _)| *k != "endCursor");
             vars.push(("endCursor", c.clone()));
         }
-        let pages = graphql_page(gh, query, &vars).await?;
+        let pages = graphql_page(gh, query, &vars, reserve).await?;
         let next = pages.last().and_then(page_info);
         if paginate
             && matches!(next, Some((true, _)))
@@ -838,8 +838,24 @@ pub(crate) async fn graphql_pages<G: Gh>(
     }
 }
 
+fn numeric_header(headers: Option<&str>, name: &str) -> Option<u64> {
+    headers?
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))?
+        .1
+        .trim()
+        .parse()
+        .ok()
+}
+
 /// One GraphQL request ([`graphql`]).
-async fn graphql_page<G: Gh>(gh: &G, query: &str, vars: &[(&str, String)]) -> Result<Vec<Value>> {
+async fn graphql_page<G: Gh>(
+    gh: &G,
+    query: &str,
+    vars: &[(&str, String)],
+    reserve: Option<u64>,
+) -> Result<Vec<Value>> {
     let mut args = s(&["api", "graphql", "--include"]);
     args.push("-f".into());
     args.push(format!("query={query}"));
@@ -855,19 +871,11 @@ async fn graphql_page<G: Gh>(gh: &G, query: &str, vars: &[(&str, String)]) -> Re
             .pointer_mut("/data/rateLimit")
             .filter(|v| v.is_object())
         {
-            for (name, value) in headers
-                .unwrap_or("")
-                .lines()
-                .filter_map(|l| l.split_once(':'))
-            {
-                let key = if name.eq_ignore_ascii_case("x-ratelimit-limit") {
-                    "limit"
-                } else if name.eq_ignore_ascii_case("x-ratelimit-remaining") {
-                    "remaining"
-                } else {
-                    continue;
-                };
-                if let Ok(n) = value.trim().parse::<u64>() {
+            for (name, key) in [
+                ("x-ratelimit-limit", "limit"),
+                ("x-ratelimit-remaining", "remaining"),
+            ] {
+                if let Some(n) = numeric_header(headers, name) {
                     rate[key] = n.into();
                 }
             }
@@ -886,10 +894,26 @@ async fn graphql_page<G: Gh>(gh: &G, query: &str, vars: &[(&str, String)]) -> Re
         }
     }
     let errors: Vec<&Value> = pages.iter().filter_map(|p| p.get("errors")).collect();
-    let rate_limited = errors
-        .iter()
-        .any(|e| e.to_string().contains("RATE_LIMITED"));
+    let rate_limited = errors.iter().any(|e| {
+        is_rate_limit_text(&e.to_string()) || e.to_string().contains("graphql_rate_limit")
+    });
     if rate_limited || (!out.ok && is_rate_limit_text(&out.stderr)) {
+        // A refused request can have no data at all. Use this token's reset header;
+        // a separate rate_limit read can report a different allowance.
+        if reserve.is_some()
+            && numeric_header(headers, "x-ratelimit-remaining") == Some(0)
+            && let Some(reset) = numeric_header(headers, "x-ratelimit-reset")
+                .and_then(|n| i64::try_from(n).ok())
+                .and_then(|n| chrono::DateTime::from_timestamp(n, 0))
+            && let Some(limit) = numeric_header(headers, "x-ratelimit-limit")
+        {
+            return Err(Error::GraphqlReserve(crate::table::RateLimit {
+                limit,
+                cost: 0,
+                remaining: 0,
+                reset_at: reset.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            }));
+        }
         return Err(Error::RateLimited(first_lines(&format!(
             "{}\n{}",
             out.stderr, body
@@ -1285,6 +1309,12 @@ mod tests {
         let rate = crate::table::parse_rate(&pages[0]["data"]).unwrap();
         assert_eq!((rate.cost, rate.remaining, rate.limit), (3, 1200, 6000));
         assert!(rate.low(100));
+        let exhausted = fake::FakeGh::default().on("--include",
+            "HTTP/2 200 OK\nx-ratelimit-limit: 5000\nx-ratelimit-remaining: 0\nx-ratelimit-reset: 4102444800\n\n{\"errors\":[{\"type\":\"RATE_LIMIT\",\"code\":\"graphql_rate_limit\"}]}");
+        assert!(
+            matches!(graphql_pages(&exhausted, "query Budget{viewer{login}}", &[], false, Some(100)).await,
+            Err(Error::GraphqlReserve(rate)) if rate.reset_at == "2100-01-01T00:00:00Z")
+        );
         let signed_out = fake::FakeGh::default().fail(
             "auth status",
             "fixture-secret: To log in, run: gh auth login",

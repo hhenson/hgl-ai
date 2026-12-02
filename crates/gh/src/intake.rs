@@ -434,7 +434,7 @@ pub(crate) async fn read<G: Gh>(gh: &G, s: &Settings, from: DateTime<Utc>) -> Re
             }
         }
         let vars: Vec<_> = vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-        let pages = exec::graphql(gh, &q, &vars, false).await?;
+        let pages = exec::graphql_pages(gh, &q, &vars, false, Some(s.hold_below)).await?;
         let data = &pages[0]["data"];
         let mut rate = table::parse_rate(data)?;
         cost += rate.cost;

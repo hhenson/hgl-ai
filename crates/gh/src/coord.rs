@@ -56,7 +56,7 @@ async fn read_batch(gh: &impl Gh, s: &Settings) -> Result<Value> {
         vars.push((format!("r{i}"), r.clone()));
     }
     let vars: Vec<(&str, String)> = vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-    let mut pages = exec::graphql(gh, &q, &vars, false).await?;
+    let mut pages = exec::graphql_pages(gh, &q, &vars, false, Some(s.hold_below)).await?;
     let mut batch = pages.remove(0);
     let mut cost = table::parse_rate(&batch["data"])?.cost;
     for (i, repo) in s.repos.iter().enumerate() {
@@ -408,6 +408,10 @@ async fn intake_round<G: Gh>(
     };
     let reading = match intake::read(gh, s, from).await {
         Ok(reading) => reading,
+        Err(Error::GraphqlReserve(rate)) => {
+            *hold = Some(hold_incomplete(bus, s, &rate, out).await?);
+            return Ok(false);
+        }
         Err(Error::RateLimited(m)) => {
             *hold = Some(on_rate_limit(gh, s, bus, last_rate.as_ref(), &m, now, out).await);
             return Err(Error::RateLimited(m));

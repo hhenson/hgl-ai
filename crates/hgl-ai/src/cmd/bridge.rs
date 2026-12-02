@@ -260,7 +260,7 @@ pub(super) async fn shutdown_signal() {
 /// How long a new task tree waits for its issue's title before the note's line names it.
 const TITLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// An issue's title through `gh issue view` on [`GhCli`]: bounded by [`TITLE_TIMEOUT`],
+/// An issue's title from GitHub REST on [`GhCli`]: bounded by [`TITLE_TIMEOUT`],
 /// no prompt, and `[github] token_file` as every other `gh` call. Called on a blocking
 /// thread of the bridge's runtime.
 pub struct GhTitle {
