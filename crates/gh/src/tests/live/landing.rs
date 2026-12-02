@@ -191,10 +191,7 @@ async fn hgl_ai_landing_activates_another_repositorys_recipe_and_reports_its_rev
             .filter(|note| note.note.kind == Kind::Landed)
             .any(|note| note.note.body.contains(&line)),
         "{:?}",
-        notes
-            .iter()
-            .map(|note| &note.note.body)
-            .collect::<Vec<_>>()
+        notes.iter().map(|note| &note.note.body).collect::<Vec<_>>()
     );
     assert!(b.build_get("recipe.hgl-ai").await.unwrap().is_none());
     assert!(b.build_get("recipe.beta").await.unwrap().is_none());
