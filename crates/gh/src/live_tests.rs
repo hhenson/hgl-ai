@@ -735,6 +735,8 @@ mod authors;
 mod bot;
 #[path = "tests/live/buildwatch.rs"]
 mod buildwatch;
+#[path = "tests/live/carried.rs"]
+mod carried;
 #[path = "tests/live/disk.rs"]
 mod disk;
 #[path = "tests/live/gate.rs"]
