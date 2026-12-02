@@ -156,6 +156,12 @@ pub(crate) async fn readmission_block(
         if let Some(original) = &departure.restore_head {
             legacy.push(original.clone());
         }
+        if let Some(request) = &departure.yielded
+            && request.base != main
+        {
+            // Work on a still-live request may have merged its base after the car left.
+            barriers.push(request.base.clone());
+        }
         let Some(contaminated) = departure.contaminated_head.as_deref() else {
             if !departure.contaminated_ahead.is_empty() {
                 return Err(Error::Invalid("missing stored train head".into()));
