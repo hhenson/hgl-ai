@@ -768,7 +768,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
     const label = json(raw.HGL_USAGE.get(`label.${u.account}`) ?? "")?.label;
     const base = {
       login: typeof label === "string" && label ? label : u.runtime || "Unlabelled subscription",
-      runtime: u.runtime,
+      runtime: u.profile ? `${u.runtime}@${u.profile}` : u.runtime,
       host: u.host,
       plan: opt(u.plan),
       observed: opt(u.observed_at),

@@ -749,6 +749,21 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     }
 
     if !no_client && let Some(cfg) = &cfg {
+        // Match the bridge: ignore unresolvable hints from unrelated profiles.
+        let profile_dirs: Vec<_> = cfg
+            .profile
+            .iter()
+            .filter_map(|(name, profile)| {
+                let path = if let Some(dir) = &profile.config_dir {
+                    hgl_ai_config::provider::canonical_or_missing(&env.expand(dir)).ok()?
+                } else {
+                    hgl_ai_config::provider::state_path_hint(
+                        &env.expand(profile.env_file.as_deref()?),
+                    )?
+                };
+                Some((name, path))
+            })
+            .collect();
         let mut seen = std::collections::BTreeSet::new();
         for binding in cfg
             .seats
@@ -775,7 +790,17 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                         Check::fail(&name, "invalid profile binding", "fix the profile binding")
                     }
                     (Ok(values), Ok(resolved)) => {
-                        if provider_probe(&values, &resolved.model).await {
+                        let selected = std::path::Path::new(values.config_dir());
+                        if profile_dirs.iter().any(|(other, dir)| {
+                            *other != profile_name
+                                && (dir.starts_with(selected) || selected.starts_with(dir))
+                        }) {
+                            Check::fail(
+                                &name,
+                                "profile directories must be separate",
+                                "fix the profile directory",
+                            )
+                        } else if provider_probe(&values, &resolved.model).await {
                             Check::ok(&name, "private env file and one-token probe passed")
                         } else {
                             Check::fail(
@@ -788,11 +813,9 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 }
             } else if let Some(dir) = &profile.config_dir {
                 let path = env.expand(dir);
-                let others = cfg
-                    .profile
+                let others = profile_dirs
                     .iter()
-                    .filter(|(n, _)| *n != profile_name)
-                    .filter_map(|(_, p)| p.config_dir.as_ref().map(|d| env.expand(d)))
+                    .filter_map(|(n, path)| (*n != profile_name).then_some(path.clone()))
                     .collect::<Vec<_>>();
                 let credentials =
                     hgl_ai_usage::auth::ProbeCredentials::new(None, |_| None).claude_login(&path);
@@ -1844,6 +1867,80 @@ mod tests {
         assert_eq!(c.level, Level::Fail);
         assert!(c.fix.as_deref().unwrap().contains("claude auth login"));
         assert!(c.fix.as_deref().unwrap().contains("claude auth status"));
+    }
+
+    #[tokio::test]
+    async fn profile_doctor_matches_bridge_directory_isolation() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let mut f = healthy(d.path());
+        let dir = d.path().join("private");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = d.path().join("provider.env");
+        std::fs::write(&file, format!("ANTHROPIC_BASE_URL=http://127.0.0.1:1\nANTHROPIC_AUTH_TOKEN=fake-token-123456789\nCLAUDE_CONFIG_DIR={}\n", dir.display())).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.profile.insert(
+            "endpoint".into(),
+            hgl_ai_config::Profile {
+                runtime: Runtime::Claude,
+                family: Some("vendor".parse().unwrap()),
+                env_file: Some(file.display().to_string()),
+                config_dir: None,
+            },
+        );
+        cfg.profile.insert(
+            "login".into(),
+            hgl_ai_config::Profile {
+                runtime: Runtime::Claude,
+                family: None,
+                env_file: None,
+                config_dir: Some(dir.display().to_string()),
+            },
+        );
+        let endpoint = hgl_ai_config::Binding {
+            runtime: Runtime::Claude,
+            profile: Some("endpoint".into()),
+            family: None,
+            tier: None,
+            model: Some("demo".into()),
+            effort: None,
+        };
+        let login = hgl_ai_config::Binding {
+            profile: Some("login".into()),
+            tier: Some(hgl_ai_proto::Tier::Frontier),
+            model: None,
+            ..endpoint.clone()
+        };
+        cfg.seats[0].binding = endpoint;
+        cfg.seats[0].fallback = vec![login];
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let checks = run(&f, &FakeHub::up()).await;
+        for name in ["profile endpoint", "profile login"] {
+            let c = checks.iter().find(|c| c.name == name).unwrap();
+            assert_eq!(c.level, Level::Fail);
+            assert!(c.detail.contains("separate"), "{c:?}");
+        }
+        cfg.profile.remove("endpoint");
+        cfg.profile.insert(
+            "bad".into(),
+            hgl_ai_config::Profile {
+                runtime: Runtime::Claude,
+                family: None,
+                env_file: None,
+                config_dir: Some("relative".into()),
+            },
+        );
+        cfg.seats[0].binding = cfg.seats[0].fallback.remove(0);
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let checks = run(&f, &FakeHub::up()).await;
+        let c = checks.iter().find(|c| c.name == "profile login").unwrap();
+        assert_eq!(c.detail, "not signed in");
+        f.env.os = crate::Os::MacOs;
+        let checks = run(&f, &FakeHub::up()).await;
+        let c = checks.iter().find(|c| c.name == "profile login").unwrap();
+        assert_eq!(c.detail, "Claude login profiles require Linux");
     }
 
     /// codex 0.172.0 for the two probes: `exec resume` with no prompt, and `sandbox`.

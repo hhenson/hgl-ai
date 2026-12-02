@@ -549,7 +549,7 @@ The provider env file must be a regular file owned by the bridge user, mode
 `0600`, outside the writable task and clone grants. It supplies
 `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` (or `ANTHROPIC_API_KEY`) and a
 separate `CLAUDE_CONFIG_DIR`. Only `ANTHROPIC_*`, `CLAUDE_*`, and
-`API_TIMEOUT_MS` entries are accepted. Values are loaded per turn. The provider
+`API_TIMEOUT_MS` entries are accepted; `CLAUDE_CODE_OAUTH_TOKEN` is rejected. Values are loaded per turn. The provider
 family is used for independent-review checks. Use the same family name for
 profiles of the same vendor. Profile sessions use `claude@<profile>` so they
 cannot resume a native Claude session.
