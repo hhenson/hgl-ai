@@ -335,10 +335,7 @@ async fn assign_then_sendback_resumes_then_landed_cleans_up() {
     );
 
     std::fs::write(dir.join("src/wip.txt"), "unsaved work\n").unwrap();
-    let l = h.bus.push(
-        "w1",
-        note(Kind::Landed, "w1", 980, "[claude] Landed: demo#980"),
-    );
+    let l = h.bus.push("w1", landed_for(&h, "w1", 980, false));
     eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
     assert!(!dir.exists());
     assert!(h.bus.trees().is_empty());
@@ -416,9 +413,10 @@ async fn review_runs_in_a_detached_merge_and_landed_removes_it() {
     assert!(!c.args.contains(&"--resume".to_string()));
     assert!(h.bus.trees().contains_key("build-1.r1.demo-5-review"));
 
-    let l = h
-        .bus
-        .push("r1", note(Kind::Landed, "r1", 5, "[claude] Landed: demo#5"));
+    let mut landed = landed_for(&h, "r1", 5, true);
+    landed.pr = Some(5);
+    landed.head = Some("a".repeat(40)); // The PR advanced after this review.
+    let l = h.bus.push("r1", landed);
     eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
     assert!(!dir.exists());
     let done = h.bus.sent_containing("Cleanup: demo#5 on build-1/r1");
@@ -428,7 +426,7 @@ async fn review_runs_in_a_detached_merge_and_landed_removes_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn landed_drops_the_queued_notes_of_its_task() {
+async fn closed_drops_the_queued_notes_of_its_task() {
     let h = harness();
     let gate = h.calls.join("go");
     h.script(
@@ -455,7 +453,7 @@ async fn landed_drops_the_queued_notes_of_its_task() {
     );
     let l = h.bus.push(
         "w1",
-        note(Kind::Landed, "w1", 12, "[claude] Landed: demo#12"),
+        note(Kind::Closed, "w1", 12, "[claude] Closed: demo#12"),
     );
     eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
     assert_eq!(h.bus.events(a), [Ev::Ack], "the queued assign is acked");
@@ -598,7 +596,7 @@ async fn turn_does_not_adopt_other_task_or_unrelated_pushed_branches() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn adopts_pushed_open_task_pr_after_registered_pr_merged() {
+async fn adopts_open_task_pr_even_when_old_branch_is_not_merged() {
     struct Proof {
         merged: bool,
         head: Option<String>,
@@ -610,8 +608,16 @@ async fn adopts_pushed_open_task_pr_after_registered_pr_merged() {
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             Ok(self.merged)
         }
+        fn task_branch_head(
+            &self,
+            _: &str,
+            _: u64,
+            branch: &str,
+        ) -> Result<Option<String>, String> {
+            self.open_branch_head("", branch)
+        }
         fn open_branch_head(&self, _: &str, branch: &str) -> Result<Option<String>, String> {
-            Ok((branch == "codex/q231-land-train-front")
+            Ok((branch == "claude/spec-place-assignment")
                 .then(|| self.head.clone())
                 .flatten())
         }
@@ -624,12 +630,12 @@ async fn adopts_pushed_open_task_pr_after_registered_pr_merged() {
     stop(tx, j).await;
     let dir = h.work().join("w1/demo-231");
     let src = dir.join("src");
-    let branch = "codex/q231-land-train-front";
+    let branch = "claude/spec-place-assignment";
     h.git.run(&src, ["checkout", "-b", branch]).unwrap();
     let head = commit(&h.git, &src, "work", "work", "work");
     h.git.run(&src, ["push", "origin", branch]).unwrap();
     h.title = Arc::new(Proof {
-        merged: true,
+        merged: false,
         head: Some(head),
     });
     let (tx, j) = h.start(&["w1"]);
@@ -647,7 +653,7 @@ async fn adopts_pushed_open_task_pr_after_registered_pr_merged() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn refuses_adoption_without_both_merged_and_open_prs() {
+async fn refuses_adoption_without_task_pr_proof() {
     struct Proof {
         merged: bool,
         open: bool,
@@ -751,7 +757,7 @@ async fn adoption_lookup_errors_and_hold_keep_tree_blocked() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn old_branch_with_an_open_pr_blocks_adoption_before_and_after_turn() {
+async fn unproven_task_branch_blocks_adoption_before_and_after_turn() {
     struct Proof {
         old: String,
         head: String,
@@ -838,6 +844,14 @@ async fn turn_end_adoption_publishes_measured_size() {
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             Ok(true)
         }
+        fn task_branch_head(
+            &self,
+            _: &str,
+            _: u64,
+            branch: &str,
+        ) -> Result<Option<String>, String> {
+            self.open_branch_head("", branch)
+        }
         fn open_branch_head(&self, _: &str, branch: &str) -> Result<Option<String>, String> {
             Ok((branch == "codex/q231-new").then(|| self.head.clone()))
         }
@@ -883,6 +897,14 @@ async fn stale_open_pr_head_is_refused_before_and_after_turn() {
         }
         fn branch_merged(&self, _: &str, _: &str) -> Result<bool, String> {
             Ok(true)
+        }
+        fn task_branch_head(
+            &self,
+            _: &str,
+            _: u64,
+            branch: &str,
+        ) -> Result<Option<String>, String> {
+            self.open_branch_head("", branch)
         }
         fn open_branch_head(&self, _: &str, branch: &str) -> Result<Option<String>, String> {
             Ok((branch == "codex/q231-new").then(|| self.observed.clone()))
@@ -955,4 +977,40 @@ async fn stale_open_pr_head_is_refused_before_and_after_turn() {
         assert_eq!(h.bus.trees()["build-1.w1.demo-231"].branch, before.branch);
         stop(tx, j).await;
     }
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn assignment_keyed_to_pr_uses_its_head_branch() {
+    struct Pr {
+        head: String,
+    }
+    impl crate::IssueTitle for Pr {
+        fn issue_title(&self, _: &str, _: u64) -> Result<String, String> {
+            Ok("fallback".into())
+        }
+        fn task_pr(&self, _: &str, issue: u64) -> Result<Option<(String, String)>, String> {
+            Ok((issue == 50).then(|| ("claude/spec-place-assignment".into(), self.head.clone())))
+        }
+    }
+    let mut h = harness();
+    h.git
+        .run(&h.seed, ["checkout", "-b", "claude/spec-place-assignment"])
+        .unwrap();
+    let head = commit(&h.git, &h.seed, "change", "change", "change");
+    h.git
+        .run(&h.seed, ["push", "origin", "claude/spec-place-assignment"])
+        .unwrap();
+    h.title = Arc::new(Pr { head: head.clone() });
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let n = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 50, "[codex] Assign: demo#50"),
+    );
+    eventually("PR assignment acked", || h.bus.events(n) == [Ev::Ack]).await;
+    let f = hgl_ai_tree::read_task(&h.work().join("w1/demo-50")).unwrap();
+    assert_eq!(f.branch.as_deref(), Some("claude/spec-place-assignment"));
+    assert_eq!(f.start, head);
+    stop(tx, j).await;
 }

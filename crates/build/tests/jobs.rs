@@ -83,6 +83,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 /// A hub, an origin with two commits, and a running local builder `lab1`.
 struct Rig {
+    lane: Arc<service::Lane>,
     _nats: Nats,
     _tmp: tempfile::TempDir,
     _socket_tmp: tempfile::TempDir,
@@ -108,6 +109,7 @@ type Before = Box<
 
 #[derive(Default)]
 struct Opts {
+    can_sleep: bool,
     locks_max_age: Option<Duration>,
     proxy: bool,
     remote: bool,
@@ -214,6 +216,7 @@ impl Rig {
         store::recipe_put(&bus, recipe, None).await.unwrap();
         let (socket_tmp, socket_path) = short::tempdir();
         let mut cfg = hgl_ai_config::Config::new("lab1");
+        cfg.power.can_sleep = o.can_sleep;
         cfg.paths.work_root = root.join("work").display().to_string();
         cfg.paths.data_dir = root.join("data").display().to_string();
         cfg.builder.toolchains = vec!["git".into()];
@@ -261,8 +264,10 @@ impl Rig {
             }),
         };
         let (stop, rx) = tokio::sync::watch::channel(false);
+        let lane = lanes[0].clone();
         let svc = tokio::spawn(service::serve(svc_bus, lanes, settings.clone(), rx));
         Some(Rig {
+            lane,
             cut,
             cfg,
             settings,
@@ -279,6 +284,7 @@ impl Rig {
 
     fn job(&self, id: &str, head: &str) -> BuildJob {
         BuildJob {
+            train_base: Vec::new(),
             v: BUILD_VERSION,
             id: id.into(),
             repo: "demo".into(),
@@ -369,7 +375,7 @@ impl Rig {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cargo_cache_reuses_dependencies_and_isolates_parallel_heads() {
+async fn cargo_cache_reuses_the_same_tree_and_isolates_parallel_heads() {
     let cargo_version = Command::new("cargo").arg("--version").output().unwrap();
     assert!(cargo_version.status.success());
     let version = String::from_utf8(cargo_version.stdout).unwrap();
@@ -438,6 +444,7 @@ async fn cargo_cache_reuses_dependencies_and_isolates_parallel_heads() {
     let mut heads = Vec::new();
     for name in ["base", "first", "second"] {
         std::fs::write(seed.join("f.txt"), name).unwrap();
+        std::fs::write(seed.join("src/lib.rs"), format!("#[test] fn {name}() {{}}")).unwrap();
         git(&seed, &["add", "."]);
         git(&seed, &["commit", "-qm", name]);
         heads.push(git(&seed, &["rev-parse", "HEAD"]));
@@ -458,7 +465,8 @@ run = 'test ! -e "$CARGO_TARGET_DIR/debug/probe" && CARGO_HOME="$TMPDIR/cargo-ho
 memcap_gb = 4
 [[step]]
 name = "test"
-run = 'test "$("$CARGO_TARGET_DIR/debug/probe")" = "head=$(cat f.txt)"'
+run = 'test "$("$CARGO_TARGET_DIR/debug/probe")" = "head=$(cat f.txt)" && CARGO_HOME="$TMPDIR/cargo-home" cargo test --offline --lib'
+parser = "cargo"
 time = "30s"
 "#,
         sync.local_addr().unwrap()
@@ -469,6 +477,14 @@ time = "30s"
     r.send(&base).await;
     let receipt = r.receipt(&base.id).await;
     assert_eq!(receipt.status, BuildStatus::Pass, "{receipt:?}");
+
+    let logs = r.root.join("work/builder/logs/lab1");
+    let repeat = submit(&heads[0]);
+    r.send(&repeat).await;
+    let receipt = r.receipt(&repeat.id).await;
+    assert_eq!(receipt.status, BuildStatus::Pass, "{receipt:?}");
+    let log = std::fs::read_to_string(logs.join(&repeat.id).join("compile.log")).unwrap();
+    assert!(log.contains("Fresh cache-dep"));
 
     let first = submit(&heads[1]);
     let second = submit(&heads[2]);
@@ -482,19 +498,22 @@ time = "30s"
         b.write_all(&[1]).await.unwrap();
     });
     // Receipts carry portable summaries. The fixture owns the builder's local logs.
-    let logs = r.root.join("work/builder/logs/lab1");
-    let mut warm = 0;
-    for job in [first, second] {
+    for (job, name) in [(first, "first"), (second, "second")] {
         let receipt = r.receipt(&job.id).await;
         assert_eq!(receipt.status, BuildStatus::Pass, "{receipt:?}");
         let log = std::fs::read_to_string(logs.join(&job.id).join("compile.log")).unwrap();
-        warm += usize::from(log.contains("Fresh cache-dep"));
+        assert!(
+            !log.contains("Fresh cache-dep"),
+            "reused another tree's intermediates"
+        );
+        let log = std::fs::read_to_string(logs.join(&job.id).join("test.log")).unwrap();
+        assert!(log.contains(&format!("test {name} ... ok")), "{log}");
+        assert_eq!(receipt.tests.passed, 1);
     }
     tokio::time::timeout(Duration::from_secs(30), barrier)
         .await
         .expect("both heads must reach the barrier")
         .unwrap();
-    assert_eq!(warm, 1, "one build reused the base build's dependency");
     let jobs = r.root.join("work/builder/jobs");
     assert_eq!(std::fs::read_dir(jobs).unwrap().count(), 0);
     r.stop().await;
@@ -679,11 +698,12 @@ async fn a_gate_build_writes_its_own_platforms_verdict() {
     assert_eq!(
         v.clone().unwrap(),
         format!(
-            "{} {} pass {} lab1 r{} tree={tree}",
+            "{} {} pass {} lab1 r{}@{} tree={tree}",
             r.heads[1],
             r.heads[0],
             ok.id,
-            s.recipe_rev.unwrap()
+            s.recipe_rev.unwrap(),
+            r.last_seq("builder-lab1").await.unwrap()
         )
     );
     let keys = r.bus.state_keys("verdict.demo.7.").await.unwrap();
@@ -1597,5 +1617,102 @@ async fn restart_abandons_owned_runs_and_skips_cancelled_deliveries() {
             Some(expected)
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn short_sleep_finishes_each_build_step_once_under_the_original_lease() {
+    use hgl_ai_bus::power::PowerEvent;
+    let Some(r) = Rig::start_with(Opts {
+        can_sleep: true,
+        ..Default::default()
+    })
+    .await
+    else {
+        return;
+    };
+    // A confined step writes only inside its job: keep the trace and the release
+    // signal in the job's build directory, which the job removes when it ends.
+    let recipe = r#"repo = "demo"
+[[step]]
+name = "first"
+run = 'echo first >> "$HGL_AI_BUILD_DIR/trace"; while [ ! -e "$HGL_AI_BUILD_DIR/release" ]; do sleep 0.05; done; echo finished >> "$HGL_AI_BUILD_DIR/trace"'
+memcap_gb = 1
+time = "2m"
+[[step]]
+name = "second"
+run = '''
+test "$(cat "$HGL_AI_BUILD_DIR/trace")" = "$(printf 'first\nfinished')" || exit 1
+echo second >> "$HGL_AI_BUILD_DIR/trace"
+'''
+memcap_gb = 1
+time = "2m"
+"#;
+    store::recipe_put(&r.bus, recipe, None).await.unwrap();
+    let j = r.job("20261127-140000-aaaabc", &r.heads[0]);
+    r.send(&j).await;
+    let jobs = r.root.join("work/builder/jobs");
+    let build = || {
+        std::fs::read_dir(&jobs)
+            .ok()?
+            .flatten()
+            .next()
+            .map(|e| e.path().join("build"))
+    };
+    let trace = || {
+        build()
+            .and_then(|b| std::fs::read_to_string(b.join("trace")).ok())
+            .unwrap_or_default()
+    };
+    let wait = async |word: &str| {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !trace().contains(word) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    wait("first").await;
+    let lease = r.bus.lock_get("builder.lab1").await.unwrap().unwrap();
+    assert!(
+        !r.lane
+            .power_event(&r.bus, PowerEvent::Sleep)
+            .await
+            .unwrap()
+            .awake()
+    );
+    std::fs::write(build().unwrap().join("release"), "").unwrap();
+    wait("finished").await;
+    assert!(
+        r.bus
+            .lock_take_over("builder.lab1", "other", &lease.holder)
+            .await
+            .is_err()
+    );
+    assert_eq!(trace(), "first\nfinished\n");
+    assert!(
+        r.lane
+            .power_event(&r.bus, PowerEvent::Wake)
+            .await
+            .unwrap()
+            .awake()
+    );
+    // Both steps ran, in order, and passed; `second` passes only if it runs
+    // once, after one full run of `first`.
+    let receipt = r.receipt(&j.id).await;
+    assert_eq!(receipt.status, BuildStatus::Pass);
+    let steps: Vec<_> = receipt
+        .steps
+        .iter()
+        .map(|s| (s.name.as_str(), s.status))
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            ("first", hgl_ai_proto::build::StepStatus::Pass),
+            ("second", hgl_ai_proto::build::StepStatus::Pass)
+        ]
+    );
+    assert_eq!(r.bus.lock_get("builder.lab1").await.unwrap(), Some(lease));
     r.stop().await;
 }

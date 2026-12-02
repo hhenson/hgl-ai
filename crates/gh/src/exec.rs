@@ -23,6 +23,18 @@ pub struct Output {
 
 /// Runs `gh` with arguments and optional standard input.
 pub trait Gh: Sync {
+    /// Publish a create-only tag using the same authenticated owner as the API calls.
+    fn push_release_tag(
+        &self,
+        _full: &str,
+        _tag: &str,
+        _commit: &str,
+        _main: &str,
+        _guard: crate::guard::Guard<'_>,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async { Err(crate::invalid("this runner cannot publish release tags")) }
+    }
+
     fn git_read_token(&self) -> Option<&str> {
         None
     }
@@ -48,6 +60,7 @@ pub trait Gh: Sync {
     }
 
     /// Read a GitHub API endpoint, limiting the bytes captured and omitting diagnostics.
+    /// A missing first page reports a missing resource. A missing continuation fails the read.
     fn read_bounded(
         &self,
         path: &str,
@@ -61,8 +74,16 @@ pub trait Gh: Sync {
             let mut text = String::new();
             let mut remaining = max;
             let mut next = path.to_owned();
-            for _ in 0..MAX_PAGES {
-                let page = self.read_bounded_page(&next, true, remaining).await?;
+            for page_index in 0..MAX_PAGES {
+                let page = self
+                    .read_bounded_page(&next, true, remaining)
+                    .await
+                    .map_err(|error| match error {
+                        Error::BoundedReadNotFound if page_index > 0 => {
+                            crate::invalid("missing continuation of bounded GitHub response")
+                        }
+                        error => error,
+                    })?;
                 remaining = remaining
                     .checked_sub(page.len())
                     .ok_or(Error::ResponseTooLarge)?;
@@ -147,6 +168,8 @@ fn read_args(path: &str, include_headers: bool) -> Vec<String> {
 #[derive(Debug, Clone, Copy)]
 pub enum GhLaunch {
     Operator,
+    /// Release operations address the same host as their authenticated identity checks.
+    Release,
     Unattended,
 }
 
@@ -157,7 +180,7 @@ impl GhLaunch {
         has_probe_credential: impl FnOnce() -> bool,
     ) -> Result<std::process::Command> {
         match self {
-            Self::Operator => {
+            Self::Operator | Self::Release => {
                 let mut cmd = std::process::Command::new(program);
                 cmd.stdin(Stdio::null());
                 Ok(cmd)
@@ -236,6 +259,17 @@ impl GhCli {
 }
 
 impl Gh for GhCli {
+    async fn push_release_tag(
+        &self,
+        full: &str,
+        tag: &str,
+        commit: &str,
+        main: &str,
+        guard: crate::guard::Guard<'_>,
+    ) -> Result<()> {
+        crate::bump::push_owner_tag(self, full, tag, commit, main, guard).await
+    }
+
     async fn landing_write(&self, request: &MergeRequest, write: LandingWrite) -> Result<Output> {
         controller_merge::submit(self, request, write).await
     }
@@ -287,8 +321,16 @@ impl Gh for GhCli {
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
         let shown = args.join(" ");
         let mut cmd = self.command()?;
-        cmd.args(&args)
-            .stdout(Stdio::piped())
+        if matches!(self.launch, GhLaunch::Release)
+            && args.first().is_some_and(|a| a == "api")
+            && !args.iter().any(|a| a == "--hostname")
+        {
+            cmd.args(["api", "--hostname", "github.com"])
+                .args(&args[1..]);
+        } else {
+            cmd.args(&args);
+        }
+        cmd.stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env("GH_PROMPT_DISABLED", "1")
             .env("NO_COLOR", "1")
@@ -950,6 +992,17 @@ pub(crate) mod fake {
                         rules.remove(i);
                     }
                     Ok(out)
+                }
+                // Most gate fixtures have only the target PR.
+                None if joined
+                    .starts_with("api --method GET --hostname github.com --include -- ")
+                    && joined.ends_with("/pulls?state=open&per_page=100") =>
+                {
+                    Ok(Output {
+                        ok: true,
+                        stdout: "[]".into(),
+                        stderr: String::new(),
+                    })
                 }
                 // Most landing scripts have no repository configuration files.
                 None if args.iter().any(|a| {

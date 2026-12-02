@@ -83,6 +83,7 @@ impl Cancel {
 /// What to check out.
 #[derive(Debug, Clone)]
 pub struct Checkout {
+    pub train_base: Vec<String>,
     pub id: String,
     pub repo: String,
     pub url: String,
@@ -136,25 +137,8 @@ pub struct StepSpec {
 /// Writable Cargo paths come from the task or the builder's cache lease.
 #[derive(Debug, Clone)]
 pub enum CargoPaths {
-    Task { home: PathBuf, build: PathBuf },
+    Task { home: PathBuf },
     BuilderLease(PathBuf),
-}
-
-impl CargoPaths {
-    pub(crate) fn environment(&self) -> Vec<(String, String)> {
-        match self {
-            Self::Task { home, build } => vec![
-                ("CARGO_HOME".into(), home.display().to_string()),
-                (
-                    "CARGO_BUILD_BUILD_DIR".into(),
-                    build.join("intermediates").display().to_string(),
-                ),
-            ],
-            Self::BuilderLease(slot) => {
-                vec![("CARGO_BUILD_BUILD_DIR".into(), slot.display().to_string())]
-            }
-        }
-    }
 }
 
 /// How a step ended.
@@ -302,6 +286,51 @@ pub fn job_dir(root: &str, id: &str) -> String {
     format!("{root}/jobs/{id}")
 }
 
+/// Reconstruct the coordinator's clean merges using only commits from origin.
+fn project_base(
+    h: &dyn HostOps,
+    clone: &str,
+    parts: &[String],
+    expected: &str,
+) -> Result<String, Prep> {
+    let mut ahead = parts[0].clone();
+    for head in &parts[1..] {
+        let merged = h.git(
+            clone,
+            &[
+                &format!("--attr-source={head}"),
+                "merge-tree",
+                "--write-tree",
+                "--no-messages",
+                head,
+                &ahead,
+            ],
+        )?;
+        let tree = merged.stdout.trim();
+        if !merged.ok || hgl_ai_proto::check_head(tree).is_err() {
+            return Err(Prep::NotRun(
+                "could not reproduce projected train merge".into(),
+            ));
+        }
+        let commit = h.git(
+            clone,
+            &hgl_ai_proto::build::train_commit_args(tree, head, &ahead),
+        )?;
+        ahead = commit.stdout.trim().to_string();
+        if !commit.ok || hgl_ai_proto::check_head(&ahead).is_err() {
+            return Err(Prep::NotRun(
+                "could not reproduce projected train commit".into(),
+            ));
+        }
+    }
+    if ahead != expected {
+        return Err(Prep::NotRun(
+            "projected train base differs from request".into(),
+        ));
+    }
+    Ok(ahead)
+}
+
 /// Check out `c` under `root`: a bare clone per repository (`clones/<repo>`, fetched),
 /// and `jobs/<id>/src` a detached worktree at `head`, or at `base` with `head` merged.
 pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Workspace, Prep> {
@@ -368,6 +397,15 @@ pub(crate) fn checkout(h: &dyn HostOps, root: &str, c: &Checkout) -> Result<Work
     }
     let start = match &c.base {
         None => c.head.clone(),
+        Some(b) if !c.train_base.is_empty() => {
+            // A predecessor branch can move between dispatch and checkout.
+            for sha in &c.train_base {
+                if !has(sha)? {
+                    h.git(&clone, &["fetch", "--quiet", "origin", sha])?;
+                }
+            }
+            project_base(h, &clone, &c.train_base, b)?
+        }
         Some(b) => {
             let remote = format!("refs/remotes/origin/{b}");
             let o = h.git(

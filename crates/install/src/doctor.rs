@@ -98,6 +98,7 @@ mod podman;
 pub use macos::record_bridge_sign_in;
 pub use podman::podman_checks;
 mod separation;
+mod single_user;
 mod train;
 
 pub use codex::*;
@@ -110,6 +111,28 @@ use separation::*;
 pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     let env = sys.env();
     let mut out = Vec::new();
+    if env.os == crate::Os::MacOs && crate::client::single_user::present(sys) {
+        return match crate::client::single_user::installed_config(sys) {
+            Ok(c) => single_user::checks(sys, hub, &c).await,
+            Err(_) => vec![Check::fail(
+                "config",
+                "private stack configuration missing or invalid",
+                "complete the single-user client install",
+            )],
+        };
+    }
+    let config = crate::load_config(sys, env);
+    match &config {
+        Ok(Some(c)) if c.single_user.is_some() => return single_user::checks(sys, hub, c).await,
+        Err(_) if env.os == crate::Os::MacOs => {
+            return vec![Check::fail(
+                "config",
+                "invalid macOS configuration",
+                "check the configuration before probing CLI logins",
+            )];
+        }
+        _ => {}
+    }
     if env.os == crate::Os::Linux && sys.exists(&podman::podman_unit(sys)) {
         out.extend(podman_checks(sys));
     }
@@ -120,7 +143,7 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         .then(|| service::system_account(sys, Service::Bridge))
         .flatten()
         .map(|(user, _)| user);
-    let cfg = match crate::load_config(sys, env) {
+    let cfg = match config {
         Ok(Some(c)) => {
             out.push(Check::ok(
                 "config",
@@ -132,8 +155,22 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 ),
             ));
             out.push(Check::ok("owner timezone", c.owner.timezone.name()));
+            if c.node_policy().main_node && c.power.portable {
+                out.push(Check::warn(
+                    "main node power",
+                    c.node_policy().label(),
+                    "keep the main node awake",
+                ));
+            }
             if let Ok(text) = sys.read_to_string(&env.config_path) {
                 out.push(github_defaults_check(&text, &c));
+            }
+            if c.github.landing_via_sudo {
+                for repo in &c.github.repos {
+                    if c.github.gate.get(repo).is_some_and(|gate| gate.train) {
+                        out.push(landing_train_check(sys, repo));
+                    }
+                }
             }
             Some(c)
         }
@@ -440,6 +477,22 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         }
         if reached {
             live_hosts = hub.hosts(&health_cfg).await;
+            if let Ok(hosts) = &live_hosts {
+                for host in hosts
+                    .iter()
+                    .filter(|h| h.policy.main_node && h.policy.can_sleep)
+                {
+                    out.push(Check::fail(
+                        "main node power",
+                        format!(
+                            "{}: {}",
+                            hgl_ai_proto::redact::single_line(&host.host, 32),
+                            host.policy.label()
+                        ),
+                        "disable power.can_sleep in this host's client configuration",
+                    ));
+                }
+            }
         }
         if hub_host {
             let rerender = "render nats.conf from the registry again (`hgl-ai server \
@@ -1101,6 +1154,38 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     out
 }
 
+// The lander's private config is readable by the installed helper.
+fn landing_train_check(sys: &dyn System, repo: &str) -> Check {
+    let name = format!("landing train {repo}");
+    let cmd = Cmd::new("/usr/bin/sudo")
+        .args([
+            "-n",
+            "-u",
+            "hgl-lander",
+            "--",
+            crate::LANDING_HELPER,
+            "--check-train",
+            repo,
+        ])
+        .timeout(PROBE)
+        .bounded_output(1024);
+    match sys.query(&cmd) {
+        Ok(out) if out.ok() => Check::ok(name, "enabled in the landing configuration"),
+        Ok(out) if out.code == Some(3) => Check::fail(
+            name,
+            "repository is not enabled for train landing",
+            format!(
+                "in landing.toml, list {repo} in github.repos and set train = true in [github.gate.\"{repo}\"]"
+            ),
+        ),
+        _ => Check::fail(
+            name,
+            "could not check the landing configuration",
+            "verify the installed landing helper, binary, configuration and sudo access",
+        ),
+    }
+}
+
 // Inspect presence, not values: an explicitly configured empty map disables defaults.
 fn github_defaults_check(text: &str, cfg: &Config) -> Check {
     let parsed = text.parse::<toml::Value>().ok();
@@ -1358,6 +1443,53 @@ mod tests {
             Check::fail("gh", "not on PATH", "install gh").line(),
             "FAIL gh: not on PATH; fix: install gh"
         );
+    }
+
+    #[tokio::test]
+    async fn doctor_checks_only_delegated_train_repositories() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = healthy(dir.path());
+        let mut cfg = Config::load(&f.env.config_path).unwrap();
+        cfg.github.repos = vec!["alpha".into(), "beta".into()];
+        cfg.github.gate.entry("alpha".into()).or_default().train = true;
+        let hub = FakeHub::up();
+        for (sudo, code, expected) in [
+            (false, 0, None),
+            (true, 0, Some(Level::Ok)),
+            (true, 3, Some(Level::Fail)),
+            (true, 1, Some(Level::Fail)),
+        ] {
+            cfg.github.landing_via_sudo = sudo;
+            crate::save_config(&f, &f.env, &cfg).unwrap();
+            f.on(move |cmd| {
+                if cmd.args.iter().any(|arg| arg == "--check-train") {
+                    assert!(sudo);
+                    assert_eq!(cmd.program, "/usr/bin/sudo");
+                    assert_eq!(
+                        cmd.args,
+                        [
+                            "-n",
+                            "-u",
+                            "hgl-lander",
+                            "--",
+                            crate::LANDING_HELPER,
+                            "--check-train",
+                            "alpha"
+                        ]
+                    );
+                    return Output::failure(code, "private marker");
+                }
+                Output::success("")
+            });
+            let checks = run(&f, &hub).await;
+            let train = check(&checks, "landing train alpha");
+            assert_eq!(train.map(|c| c.level), expected);
+            if let Some(train) = train {
+                assert!(!train.line().contains("private marker"));
+                assert_eq!(train.line().contains("train = true"), code == 3);
+            }
+            assert!(check(&checks, "landing train beta").is_none());
+        }
     }
 
     #[tokio::test]
@@ -2867,10 +2999,14 @@ mod tests {
 
     fn host(name: &str, accounts_capable: bool) -> hgl_ai_proto::HostRecord {
         hgl_ai_proto::HostRecord {
+            policy: Default::default(),
+            power: Default::default(),
             host: name.into(),
             seats: Vec::new(),
             memcap_gb: 0,
             work_root_free_gb: 0,
+            min_free_gb: None,
+            free_measured: false,
             updated_at: "20261128T000000Z".into(),
             bridge: None,
             accounts_capable,
@@ -2895,6 +3031,7 @@ mod tests {
             upgrading: true,
         });
         old.seats.push(hgl_ai_proto::SeatRecord {
+            profile: None,
             seat: hgl_ai_proto::Seat::new("w1").unwrap(),
             role: hgl_ai_proto::Role::Implementor,
             runtime: hgl_ai_proto::Runtime::Codex,
@@ -2902,6 +3039,7 @@ mod tests {
             model: String::new(),
             effort: None,
             turn: Some(hgl_ai_proto::SeatTurn {
+                through: None,
                 task: None,
                 review: false,
                 started_at: String::new(),

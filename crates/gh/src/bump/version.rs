@@ -101,7 +101,7 @@ impl VersionConfig {
     }
 }
 
-fn calendar(version: &str) -> Option<(i32, u32, u64)> {
+pub(super) fn calendar(version: &str) -> Option<(i32, u32, u64)> {
     let (year, tail) = version.split_once('.')?;
     let (month, count) = tail.split_once('.')?;
     let positive_decimal =
@@ -140,7 +140,7 @@ fn next_calendar<'a>(
     Ok(format!("{}.{}.{next}", month.0, month.1))
 }
 
-fn stable(version: &str) -> Option<Version> {
+pub(super) fn stable(version: &str) -> Option<Version> {
     let version = Version::parse(version).ok()?;
     (version.pre.is_empty() && version.build.is_empty()).then_some(version)
 }

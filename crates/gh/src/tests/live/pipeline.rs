@@ -39,8 +39,11 @@ fn info(number: u64, head: &str, ready: bool) -> PrInfo {
         branch: format!("codex/q{number}-x"),
         base: "main".into(),
         note: ready.then_some(NoteState::Ready),
+        ready_families: Vec::new(),
         ready_at: ready.then(|| "2026-12-01T00:00:00Z".into()),
         ready_cleared: None,
+        carried_ready_at: None,
+        comment_gap: false,
         url: String::new(),
         review_url: None,
     }
@@ -138,11 +141,11 @@ async fn scene(b: &Bus, s: &Settings) {
     let lock = LandLock::acquire(b, "alpha", "test", Duration::ZERO)
         .await
         .unwrap();
-    pipeline::record(b, "alpha", &lock, 7, MAIN, &outcome, "codex/q7-x")
+    pipeline::record(b, "alpha", &lock, 7, MAIN, &outcome, "codex/q7-x", None)
         .await
         .unwrap();
     assert!(
-        pipeline::record(b, "beta", &lock, 7, MAIN, &outcome, "")
+        pipeline::record(b, "beta", &lock, 7, MAIN, &outcome, "", None)
             .await
             .is_err(),
         "a gate result is written only under its repository's lock"
@@ -215,6 +218,235 @@ async fn the_pipeline_lists_cars_then_waiting_pull_requests_and_survives_a_resta
     assert!(second.iter().all(|c| c["since"] == "20260101T000000Z"));
 }
 
+/// The preferred first car cannot displace a build. The CLI and the next
+/// coordinator snapshot must agree on the suffix that actually moved.
+#[cfg(feature = "integration-tests")]
+#[tokio::test]
+async fn order_edits_move_waiting_cars_in_status_and_the_published_pipeline() {
+    use crate::train::{self, OrderEdit};
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    git(path, &["init", "-q", "-b", "main"]);
+    git(path, &["commit", "-qm", "main", "--allow-empty"]);
+    let main = git(path, &["rev-parse", "HEAD"]);
+    let mut s = pipeline_settings();
+    s.clone_url = path.to_str().unwrap().into();
+    scene(&b, &s).await;
+    let mut train = train::read(&b, "alpha").await.unwrap().train;
+    let template = train.cars[0].clone();
+    train.cars = [614, 670, 645, 674]
+        .into_iter()
+        .map(|pr| {
+            let branch = format!("car-{pr}");
+            git(path, &["switch", "-qc", &branch, &main]);
+            git(path, &["commit", "-qm", &branch, "--allow-empty"]);
+            let head = git(path, &["rev-parse", "HEAD"]);
+            Car {
+                pr,
+                own: head.clone(),
+                head,
+                ..template.clone()
+            }
+        })
+        .collect();
+    // The last car already incorporates a predecessor. Its slot stays fourth,
+    // but its proposed main changes and its train merge must be rebuilt.
+    train.cars[3].ahead = Some(train.cars[2].head.clone());
+    train.cars[3].merge = Some(MergeKind::Tool);
+    b.state_put("train.alpha", &serde_json::to_string(&train).unwrap())
+        .await
+        .unwrap();
+    let gh = FakeGh::default().on(
+        "git/ref/heads/main",
+        &json!({"object":{"sha":main}}).to_string(),
+    );
+    let rev = hgl_ai_build::store::recipe_get(&b, "alpha", None)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let key =
+        hgl_ai_proto::build::verdict_key("alpha", 614, "linux", &train.cars[0].head, &main, rev);
+    let builder = serde_json::from_value(json!({"label":"linux-1","inbox":"builder-linux-1",
+        "platform":"linux","executor":"local","reachable":true,"state":"active","slots":1,
+        "busy":1,"updated_at":hgl_ai_proto::utc_now_stamp()}))
+    .unwrap();
+    b.builder_put(&builder).await.unwrap();
+    let pair = format!("{} {}", train.cars[0].head, main);
+    b.verdict_put(
+        &key,
+        &format!("{pair} running 20261201-081500-aaaaaa linux-1 r{rev} until=20991231T000000Z"),
+    )
+    .await
+    .unwrap();
+
+    let check = async |expected: [u64; 4]| {
+        // Isolate the CLI's position report from GitHub gate calls.
+        b.state_put("hold", "20990101T000000Z held").await.unwrap();
+        let lines = train::status(&FakeGh::default(), &s, &b, "alpha")
+            .await
+            .unwrap();
+        let mut read = batch(0);
+        read["data"]["r0"]["main"]["target"]["oid"] = json!(main);
+        publish(&b, &s, &[], &read).await;
+        let rows = cars(&table(&b).await);
+        b.state_del("hold").await.unwrap();
+        let lines: Vec<_> = lines
+            .into_iter()
+            .filter(|line| line.starts_with('#'))
+            .collect();
+        assert_eq!(rows.len(), expected.len());
+        assert_eq!(lines.len(), expected.len());
+        let mut base = "main".to_string();
+        for (i, pr) in expected.into_iter().enumerate() {
+            assert_eq!(rows[i]["pr"], pr);
+            assert_eq!(rows[i]["position"], i + 1);
+            assert!(rows[i]["car"].as_bool().unwrap());
+            assert!(
+                lines[i].starts_with(&format!("#{pr} (position {}, on {base})", i + 1)),
+                "{lines:?}"
+            );
+            base.push_str(&format!(" + #{pr}"));
+        }
+        lines
+    };
+    train::edit_order(
+        &gh,
+        &s,
+        &b,
+        "alpha",
+        OrderEdit::Set(vec![645, 614, 670, 674]),
+    )
+    .await
+    .unwrap();
+    check([614, 645, 670, 674]).await;
+    let rows = cars(&table(&b).await);
+    assert_eq!(rows[0]["state"], "waiting for build");
+    assert_eq!(rows[0]["builds"][0]["state"], "building");
+    assert_eq!(rows[3]["state"], "rebuilding");
+    let after = train::read(&b, "alpha").await.unwrap().train;
+    assert_eq!(after.cars[0], train.cars[0]);
+    assert!(after.cars[3].rebuild);
+
+    // Neither operand needs to be in the preference list to move an admitted car.
+    train::edit_order(&gh, &s, &b, "alpha", OrderEdit::Set(vec![]))
+        .await
+        .unwrap();
+    train::edit_order(
+        &gh,
+        &s,
+        &b,
+        "alpha",
+        OrderEdit::Move {
+            pr: 674,
+            before: 645,
+        },
+    )
+    .await
+    .unwrap();
+    let lines = check([614, 674, 645, 670]).await;
+    let rows = cars(&table(&b).await);
+    assert_eq!(rows[1]["state"], "rebuilding");
+    for i in [2, 3] {
+        assert!(lines[i].contains("waiting for car ahead"));
+        assert_eq!(rows[i]["state"], "waiting for car ahead");
+        assert!(rows[i]["base"].is_null());
+    }
+
+    // Pass, Fail and NotRun all belong to the existing stack until the gate acts.
+    for verdict in ["pass", "fail", "not-run"] {
+        b.verdict_put(
+            &key,
+            &format!("{pair} {verdict} 20261201-081500-aaaaaa linux-1 r{rev}"),
+        )
+        .await
+        .unwrap();
+        train::edit_order(&gh, &s, &b, "alpha", OrderEdit::Set(vec![674, 614]))
+            .await
+            .unwrap();
+        check([614, 674, 645, 670]).await;
+    }
+    b.verdict_del(&key).await.unwrap();
+    // A pending branch merge pins its ancestry independently of build verdicts.
+    let mut pending = train::read(&b, "alpha").await.unwrap().train;
+    pending.pending = Some(
+        serde_json::from_value(json!({
+            "op":"merge", "pr":674, "from":pending.cars[1].head, "to":pending.cars[0].head
+        }))
+        .unwrap(),
+    );
+    b.state_put("train.alpha", &serde_json::to_string(&pending).unwrap())
+        .await
+        .unwrap();
+    train::edit_order(&gh, &s, &b, "alpha", OrderEdit::Set(vec![670, 674, 614]))
+        .await
+        .unwrap();
+    check([614, 674, 670, 645]).await;
+    let mut settled = train::read(&b, "alpha").await.unwrap().train;
+    settled.pending = None;
+    b.state_put("train.alpha", &serde_json::to_string(&settled).unwrap())
+        .await
+        .unwrap();
+    // A front landing holds its slot until its durable progress is retired.
+    b.state_put("landing.alpha.614", "{}").await.unwrap();
+    train::edit_order(&gh, &s, &b, "alpha", OrderEdit::Set(vec![670, 614]))
+        .await
+        .unwrap();
+    check([614, 670, 674, 645]).await;
+    b.state_del("landing.alpha.614").await.unwrap();
+    train::edit_order(&gh, &s, &b, "alpha", OrderEdit::Set(vec![670, 614]))
+        .await
+        .unwrap();
+    check([670, 614, 674, 645]).await;
+    train::edit_order(&gh, &s, &b, "alpha", OrderEdit::Remove(670))
+        .await
+        .unwrap();
+    check([614, 670, 674, 645]).await;
+}
+
+#[tokio::test]
+async fn unlisted_departures_await_ready_with_the_reason_after_the_ready_queue() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = pipeline_settings();
+    scene(&b, &s).await;
+    let mut train = crate::train::read(&b, "alpha").await.unwrap().train;
+    train.left.push(
+        serde_json::from_value(
+            json!({"pr":10, "why":"local build failed", "at":"20261201T010000Z"}),
+        )
+        .unwrap(),
+    );
+    b.state_put("train.alpha", &serde_json::to_string(&train).unwrap())
+        .await
+        .unwrap();
+    let mut infos = infos(HEAD);
+    infos.extend([
+        info(10, HEAD, true),
+        info(11, HEAD, true),
+        info(12, HEAD, true),
+    ]);
+    infos.last_mut().unwrap().ready_at = Some("20261130T220000Z".into());
+    publish(&b, &s, &infos, &batch(8)).await;
+    let shown = cars(&table(&b).await);
+    assert_eq!(
+        shown
+            .iter()
+            .map(|row| row["pr"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [7, 8, 9, 12, 11, 10]
+    );
+    assert_eq!(shown[5]["state"], "waiting for Ready");
+    assert!(
+        shown[5]["why"]
+            .as_str()
+            .unwrap()
+            .contains("local build failed")
+    );
+}
+
 #[tokio::test]
 async fn a_push_or_a_moved_main_voids_the_gate_result_receipt_and_verdict() {
     let Some(h) = hub() else { return };
@@ -285,8 +517,8 @@ async fn gate_results_written_at_once_are_never_lost_silently() {
     for round in 0..20u64 {
         let (a, c) = (round * 2 + 1, round * 2 + 2);
         let (first, second) = tokio::join!(
-            pipeline::record(&b, "alpha", &lock, a, MAIN, &outcome, ""),
-            pipeline::record(&b, "alpha", &lock, c, MAIN, &outcome, ""),
+            pipeline::record(&b, "alpha", &lock, a, MAIN, &outcome, "", None),
+            pipeline::record(&b, "alpha", &lock, c, MAIN, &outcome, "", None),
         );
         assert!(first.is_ok() || second.is_ok(), "{first:?} {second:?}");
         let kept = b
@@ -370,7 +602,7 @@ async fn the_coordinator_writes_the_pipeline_with_its_table_before_the_train_pas
         .unwrap();
     let pr = infos
         .iter()
-        .find(|i| i.row.repo == "alpha")
+        .find(|i| i.row.repo == "alpha" && i.ready_at.is_none() && !i.row.draft)
         .unwrap()
         .row
         .number;
@@ -394,20 +626,26 @@ async fn the_coordinator_writes_the_pipeline_with_its_table_before_the_train_pas
     coord::run_with_hook(&gh, &s, Some(&b), &opts, &mut Vec::new(), &(), || async {
         let shown = table(&b).await;
         during.lock().unwrap().push(shown);
-        // The pass lands the pull request: nothing rewrites the table from the old read.
+        // Removing the override in the pass leaves the already published table intact.
         b.state_put("train.order.alpha", " ").await.unwrap();
     })
     .await
     .unwrap();
     let during = during.into_inner().unwrap().remove(0);
-    assert_eq!(cars(&during).len(), 1, "{during}");
+    assert_eq!(cars(&during).len(), 2, "{during}");
     assert_eq!(cars(&during)[0]["pr"], pr);
     assert_eq!(table(&b).await, during);
     // The next round's table has what the pass left.
     coord::run(&gh, &s, Some(&b), &opts, &mut Vec::new())
         .await
         .unwrap();
-    assert!(cars(&table(&b).await).is_empty());
+    assert_eq!(
+        cars(&table(&b).await)
+            .iter()
+            .map(|c| c["pr"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [11]
+    );
 }
 
 /// The state `observe` gives one verdict, after the hub is given an intent, a value and a
@@ -422,6 +660,8 @@ async fn a_build_reads_as_the_gate_would_take_it() {
     let b = bus(&h).await;
     let rev = 1;
     let builder = BuilderRecord {
+        projected_bases: true,
+        power: Default::default(),
         label: "linux-1".into(),
         inbox: builder_inbox("linux-1").unwrap(),
         platform: Platform::Linux,
@@ -469,6 +709,7 @@ async fn a_build_reads_as_the_gate_would_take_it() {
         }
         if let Some(status) = run {
             let job = BuildJob {
+                train_base: Vec::new(),
                 v: hgl_ai_proto::build::BUILD_VERSION,
                 id: id.clone(),
                 repo: "alpha".into(),

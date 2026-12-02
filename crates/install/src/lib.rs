@@ -27,6 +27,8 @@ pub use env::{Env, Os};
 pub use hub::{BusHub, Hub};
 pub use sys::{Cmd, DryRun, Output, RealSystem, System};
 
+pub const LANDING_HELPER: &str = "/usr/local/libexec/hgl-approve-and-merge";
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("{path}: {source}")]

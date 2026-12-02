@@ -145,6 +145,14 @@ impl<B: BusApi> Bridge<B> {
         let mode = self.bus.state_get("mode").await.ok().flatten();
         // The signal writer and this dispatch commit share the watch lock. A
         // handover during the lookups above leaves the entire group queued.
+        if self.cfg.power.can_sleep
+            && !self
+                .power_event(hgl_ai_bus::power::PowerEvent::Heartbeat)
+                .await
+                .is_ok_and(|p| p.awake())
+        {
+            return None;
+        }
         let state = control.borrow();
         let lost = seat.lost.borrow();
         if *state != RunState::Serving || *lost {
@@ -420,6 +428,16 @@ impl<B: BusApi> Bridge<B> {
     /// PROTO-17: move the seat to its next binding after a quota refusal on `used`, skipping
     /// one whose family would break ROLE-11 for the refused turn's task. Whether it moved
     /// (or another refusal moved it already).
+    fn login_source(&self, binding: &hgl_ai_config::Binding) -> Option<hgl_ai_usage::Sources> {
+        let source = &self.opts.usage_sources;
+        match binding.profile.as_ref() {
+            None => Some(source.clone()),
+            Some(name) => crate::seatbelt::checked_login_dir(&self.cfg, name)
+                .ok()
+                .map(|dir| source.claude_login(&dir)),
+        }
+    }
+
     async fn failover(
         &self,
         seat: &Arc<SeatRt>,
@@ -433,6 +451,24 @@ impl<B: BusApi> Bridge<B> {
             .resolve(&seat.binding_at(used))
             .ok()
             .map(|r| r.family);
+        let current_binding = seat.binding_at(used);
+        let current_source = self.login_source(&current_binding);
+        let compare_accounts = current_binding.runtime == Runtime::Claude
+            && (current_binding.profile.is_some()
+                || seat
+                    .cfg
+                    .fallback
+                    .iter()
+                    .skip(used)
+                    .any(|b| b.runtime == Runtime::Claude && b.profile.is_some()));
+        let current_account =
+            if let Some(source) = current_source.as_ref().filter(|_| compare_accounts) {
+                hgl_ai_usage::fingerprint(source, current_binding.runtime)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
         let mut skipped = Vec::new();
         let mut to = None;
         for i in used + 1..=seat.cfg.fallback.len() {
@@ -444,6 +480,45 @@ impl<B: BusApi> Bridge<B> {
                     continue;
                 }
             };
+            if b.runtime == Runtime::Claude
+                && current_binding.runtime == Runtime::Claude
+                && current_binding.profile.as_ref().is_some_and(|name| {
+                    self.cfg
+                        .profile
+                        .get(name)
+                        .is_some_and(|p| p.config_dir.is_some())
+                })
+                && current_source.is_none()
+                && self.login_source(&b).is_some()
+            {
+                skipped.push(format!("{} (refused login unavailable)", self.describe(&b)));
+                continue;
+            }
+            if b.profile.as_ref().is_some_and(|name| {
+                self.cfg
+                    .profile
+                    .get(name)
+                    .is_some_and(|p| p.config_dir.is_some())
+            }) && self.login_source(&b).is_none()
+            {
+                skipped.push(format!("{} (invalid login directory)", self.describe(&b)));
+                continue;
+            }
+            if b.runtime == Runtime::Claude
+                && b.runtime == current_binding.runtime
+                && (b.profile.is_some() || current_binding.profile.is_some())
+                && current_source.is_some()
+                && let Some(source) = self.login_source(&b)
+            {
+                let other = hgl_ai_usage::fingerprint(&source, b.runtime).await.ok();
+                if current_account.is_none() || other.is_none() || other == current_account {
+                    skipped.push(format!(
+                        "{} (same or unresolved account)",
+                        self.describe(&b)
+                    ));
+                    continue;
+                }
+            }
             match self.role9_block(seat, target, cur, family).await {
                 None => {
                     to = Some(i);

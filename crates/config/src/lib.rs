@@ -11,6 +11,7 @@ pub mod builder;
 pub mod console;
 pub mod github;
 mod owner;
+pub mod provider;
 pub mod slack;
 pub use builder::{Builder, Remote};
 pub use console::{
@@ -48,24 +49,66 @@ pub type Result<T> = std::result::Result<T, ConfigError>;
 /// Overrides `hub.token_file` for one process: a service that has a hub user of its own.
 pub const CREDENTIAL_ENV: &str = "HGL_AI_HUB_CREDENTIAL";
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Power {
+    pub can_sleep: bool,
+    /// Hardware can sleep (a laptop), even when fleet policy forbids it.
+    pub portable: bool,
+    /// Also set on clients sharing a hub host with a separate server user.
+    pub main_node: bool,
+    pub sleep_grace: String,
+}
+
+impl Default for Power {
+    fn default() -> Self {
+        Self {
+            can_sleep: false,
+            portable: false,
+            main_node: false,
+            sleep_grace: "45m".into(),
+        }
+    }
+}
+
+impl Power {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+    pub fn grace(&self) -> Result<Duration> {
+        parse_duration(&self.sleep_grace)
+            .filter(|d| !d.is_zero() && i64::try_from(d.as_secs()).is_ok())
+            .ok_or_else(|| {
+                ConfigError::Invalid("power.sleep_grace must be a positive duration".into())
+            })
+    }
+}
+
 /// The whole file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// A label for this host; never a network name or address.
     pub host: String,
+    /// Opt in to the attended macOS client and its restricted note intake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_user: Option<SingleUser>,
     #[serde(default)]
     pub hub: Hub,
     #[serde(default)]
     pub paths: Paths,
     #[serde(default)]
     pub limits: Limits,
+    #[serde(default, skip_serializing_if = "Power::is_default")]
+    pub power: Power,
     #[serde(default)]
     pub github: Github,
     #[serde(default, skip_serializing_if = "Precheck::is_default")]
     pub precheck: Precheck,
     #[serde(default = "default_models")]
     pub models: BTreeMap<Family, TierModels>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profile: BTreeMap<String, Profile>,
     #[serde(default, rename = "seat")]
     pub seats: Vec<SeatConfig>,
     /// Tool-free controller screen, served by `bridge run --seat screen`.
@@ -87,6 +130,40 @@ pub struct Config {
     pub server_user: Option<ServerUser>,
     #[serde(default, skip_serializing_if = "Builder::is_default")]
     pub builder: Builder,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SingleUser {
+    /// Expected GitHub identity for the isolated bot token.
+    pub fleet_bot: String,
+    /// Fleet sender name to its public user NKey. `screen` uses the screen-role key.
+    pub seat_keys: BTreeMap<Seat, String>,
+    pub sleep_capable: bool,
+}
+
+impl SingleUser {
+    /// Keys for signed intake, including the screen's dedicated publisher.
+    pub fn signing_keys(&self) -> Result<BTreeMap<Seat, nkeys::KeyPair>> {
+        let invalid = || {
+            ConfigError::Invalid(
+                "expected a permitted sender and its public user NKey in single_user.seat_keys"
+                    .into(),
+            )
+        };
+        let mut keys = BTreeMap::new();
+        for (sender, public) in &self.seat_keys {
+            if sender.is_owner() || sender.is_broadcast() {
+                return Err(invalid());
+            }
+            let key = nkeys::KeyPair::from_public_key(public).map_err(|_| invalid())?;
+            if key.key_pair_type() != nkeys::KeyPairType::User {
+                return Err(invalid());
+            }
+            keys.insert(sender.clone(), key);
+        }
+        Ok(keys)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,10 +282,39 @@ pub struct Limits {
     /// its primary again (PROTO-17).
     #[serde(default = "default_failover_cooldown")]
     pub failover_cooldown: String,
+    /// How often a low or critical disk alert repeats while it holds (hgl-ai#538, PROTO-26).
+    #[serde(default = "default_disk_alert_every")]
+    pub disk_alert_every: String,
+    /// The daily reclaim pass of task trees' build output (hgl-ai#538, PROTO-27): `dry-run`
+    /// lists what it would remove, `off` skips it. `on` is not accepted yet: the pass runs
+    /// dry first.
+    #[serde(default)]
+    pub reclaim: Reclaim,
+    /// Decimal GB a task tree's idle `build` directory may use before the pass selects it.
+    #[serde(default = "default_target_budget_gb")]
+    pub target_budget_gb: u64,
 }
 
 pub fn default_failover_cooldown() -> String {
     "1h".into()
+}
+
+pub fn default_disk_alert_every() -> String {
+    "1h".into()
+}
+
+pub fn default_target_budget_gb() -> u64 {
+    50
+}
+
+/// `[limits] reclaim`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Reclaim {
+    #[default]
+    DryRun,
+    On,
+    Off,
 }
 
 impl Default for Limits {
@@ -219,6 +325,9 @@ impl Default for Limits {
             stale_after: "3d".into(),
             turn_timeout: "2h".into(),
             failover_cooldown: default_failover_cooldown(),
+            disk_alert_every: default_disk_alert_every(),
+            reclaim: Reclaim::default(),
+            target_budget_gb: default_target_budget_gb(),
         }
     }
 }
@@ -282,7 +391,7 @@ pub struct Github {
         skip_serializing_if = "github::is_hold_below"
     )]
     pub hold_below: u64,
-    /// Additional specification repositories handled by the controller.
+    /// Specification repositories whose review notes are handled by the controller.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spec_repos: Vec<String>,
     /// Reviewer seats by repository. An absent or manual pool leaves routing to the controller.
@@ -498,11 +607,26 @@ pub fn default_models() -> BTreeMap<Family, TierModels> {
     ])
 }
 
+/// Named model provider used by a seat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub runtime: Runtime,
+    #[serde(default)]
+    pub family: Option<Family>,
+    #[serde(default)]
+    pub env_file: Option<String>,
+    #[serde(default)]
+    pub config_dir: Option<String>,
+}
+
 /// A runtime and model choice: either a pinned `model` or a `family` + `tier`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
     pub runtime: Runtime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family: Option<Family>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -550,6 +674,7 @@ pub struct Screen {
 fn screen_bindings() -> Vec<Binding> {
     vec![
         Binding {
+            profile: None,
             runtime: Runtime::Codex,
             family: None,
             tier: None,
@@ -557,6 +682,7 @@ fn screen_bindings() -> Vec<Binding> {
             effort: Some("low".into()),
         },
         Binding {
+            profile: None,
             runtime: Runtime::Claude,
             family: None,
             tier: Some(Tier::Fast),
@@ -621,6 +747,7 @@ impl Default for Server {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
     pub runtime: Runtime,
+    pub profile: Option<String>,
     pub family: Family,
     pub model: String,
     pub effort: Option<String>,
@@ -752,12 +879,15 @@ impl Config {
     pub fn new(host: impl Into<String>) -> Self {
         Config {
             host: host.into(),
+            single_user: None,
             hub: Hub::default(),
             paths: Paths::default(),
             limits: Limits::default(),
+            power: Power::default(),
             github: Github::default(),
             precheck: Precheck::default(),
             models: default_models(),
+            profile: BTreeMap::new(),
             seats: Vec::new(),
             screen: None,
             server: None,
@@ -811,7 +941,30 @@ impl Config {
         std::fs::rename(&tmp, path).map_err(w)
     }
 
+    /// A host that hosts the hub, a server user or the controller, or is configured
+    /// as a main node (`power.main_node`).
+    pub fn main_node(&self) -> bool {
+        self.power.main_node
+            || self.server.is_some()
+            || self.server_user.is_some()
+            || self.seats.iter().any(|s| s.role == Role::Controller)
+    }
+
+    pub fn node_policy(&self) -> hgl_ai_proto::NodePolicy {
+        hgl_ai_proto::NodePolicy {
+            main_node: self.main_node(),
+            can_sleep: self.power.can_sleep,
+            portable: self.power.portable,
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
+        self.power.grace()?;
+        if self.node_policy().main_node && self.power.can_sleep {
+            return Err(ConfigError::Invalid(
+                "main node cannot declare power.can_sleep".into(),
+            ));
+        }
         let label_ok = !self.host.is_empty()
             && self.host.len() <= 32
             && self
@@ -834,6 +987,18 @@ impl Config {
                 "host label `{}` is reserved by the protocol",
                 self.host
             )));
+        }
+        for (name, profile) in &self.profile {
+            if name.parse::<Family>().is_err() || profile.runtime != Runtime::Claude {
+                return Err(ConfigError::Invalid(
+                    "invalid profile name or runtime".into(),
+                ));
+            }
+            match (&profile.env_file, &profile.config_dir) {
+                (Some(path), None) if !path.trim().is_empty() && profile.family.is_some() => {},
+                (None, Some(path)) if !path.trim().is_empty() && profile.family.is_none_or(|f| f == Family::Claude) => {},
+                _ => return Err(ConfigError::Invalid("profile requires exactly one valid env_file or config_dir and a matching family".into())),
+            }
         }
         let mut seen = std::collections::BTreeSet::new();
         for s in &self.seats {
@@ -866,6 +1031,58 @@ impl Config {
                     .map_err(|e| ConfigError::Invalid(format!("seat {}: {e}", s.name)))?;
             }
         }
+        if let Some(policy) = &self.single_user {
+            if policy.sleep_capable && self.main_node() {
+                return Err(ConfigError::Invalid(
+                    "a hub or controller Mac must stay awake".into(),
+                ));
+            }
+            let bot = &policy.fleet_bot;
+            if bot.is_empty()
+                || bot.len() > 39
+                || !bot.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                || bot.eq_ignore_ascii_case(&self.github.owner)
+                || !self
+                    .github
+                    .note_authors
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case(bot))
+            {
+                return Err(ConfigError::Invalid(
+                    "configure a separate fleet bot in github.note_authors".into(),
+                ));
+            }
+            if self.github.repos.is_empty()
+                || self.github.repos.iter().any(|r| {
+                    r == "."
+                        || r == ".."
+                        || r.is_empty()
+                        || r.len() > 100
+                        || !r
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                })
+            {
+                return Err(ConfigError::Invalid(
+                    "configure a list of bare fleet repository names".into(),
+                ));
+            }
+            policy.signing_keys()?;
+            for b in self
+                .seats
+                .iter()
+                .flat_map(|s| std::iter::once(&s.binding).chain(&s.fallback))
+                .chain(self.screen.iter().flat_map(|s| &s.bindings))
+            {
+                if b.runtime == Runtime::Agy
+                    && self.resolve(b).map_err(ConfigError::Invalid)?.family != Family::Gemini
+                {
+                    return Err(ConfigError::Invalid(
+                        "single-user agy requires Gemini".into(),
+                    ));
+                }
+            }
+        }
         let mut precheck = std::collections::BTreeSet::new();
         for (name, binding) in &self.precheck.bindings {
             if name.is_reserved() || seen.contains(name) {
@@ -873,9 +1090,23 @@ impl Config {
                     "precheck.bindings: {name} is a reserved name or a configured seat"
                 )));
             }
+            if binding.profile.is_some() {
+                return Err(ConfigError::Invalid(
+                    "providers are only supported for seats".into(),
+                ));
+            }
             self.resolve(binding).map_err(ConfigError::Invalid)?;
         }
         for name in &self.precheck.models {
+            if self
+                .seats
+                .iter()
+                .any(|s| &s.name == name && s.binding.profile.is_some())
+            {
+                return Err(ConfigError::Invalid(
+                    "provider seats cannot be used for precheck".into(),
+                ));
+            }
             if !(seen.contains(name) || self.precheck.bindings.contains_key(name))
                 || !precheck.insert(name)
             {
@@ -912,6 +1143,11 @@ impl Config {
                 ));
             }
             for binding in &screen.bindings {
+                if binding.profile.is_some() {
+                    return Err(ConfigError::Invalid(
+                        "providers are only supported for seats".into(),
+                    ));
+                }
                 self.resolve(binding).map_err(ConfigError::Invalid)?;
             }
         }
@@ -921,6 +1157,13 @@ impl Config {
         github::validate_pins(&self.github.pins).map_err(ConfigError::Invalid)?;
         github::validate_gates(&self.github.gate, &self.github.spec_repos)
             .map_err(ConfigError::Invalid)?;
+        // The reclaim pass runs dry first (hgl-ai#538): `on` is a later change.
+        if self.limits.reclaim == Reclaim::On {
+            return Err(ConfigError::Invalid(
+                "limits.reclaim: \"on\" is not accepted yet; \"dry-run\" or \"off\" (hgl-ai#538)"
+                    .into(),
+            ));
+        }
         if !parse_duration(&self.github.controller_inbox_overdue).is_some_and(|d| !d.is_zero()) {
             return Err(ConfigError::Invalid(
                 "github.controller_inbox_overdue: expected a positive duration".into(),
@@ -937,6 +1180,7 @@ impl Config {
             &self.limits.stale_after,
             &self.limits.turn_timeout,
             &self.limits.failover_cooldown,
+            &self.limits.disk_alert_every,
             &self.precheck.bot_wait,
             &self.github.coord_interval,
             &self.github.release.timeout,
@@ -948,7 +1192,29 @@ impl Config {
 
     /// Resolve a binding to one model (docs/design.md §3).
     pub fn resolve(&self, b: &Binding) -> std::result::Result<Resolved, String> {
-        let (family, model) = match (&b.model, b.family, b.tier) {
+        let provider = match &b.profile {
+            Some(name) => {
+                if name.parse::<Family>().is_err() {
+                    return Err("invalid provider name".into());
+                }
+                let p = self
+                    .profile
+                    .get(name)
+                    .ok_or_else(|| "unknown provider".to_string())?;
+                if p.runtime != Runtime::Claude || b.runtime != p.runtime {
+                    return Err("provider requires its configured Claude runtime".into());
+                }
+                if b.family
+                    .is_some_and(|f| f != p.family.unwrap_or(Family::Claude))
+                {
+                    return Err("binding family differs from provider".into());
+                }
+                Some(p)
+            }
+            None => None,
+        };
+        let requested_family = provider.and_then(|p| p.family).or(b.family);
+        let (family, model) = match (&b.model, requested_family, b.tier) {
             (Some(m), f, None) => (
                 f.or_else(|| self.family_of(m))
                     .unwrap_or(native_family(b.runtime)),
@@ -965,7 +1231,7 @@ impl Config {
             (Some(_), _, Some(_)) => return Err("give `model` or `tier`, not both".into()),
             (None, _, None) => return Err("give `model` or `tier`".into()),
         };
-        if !runtime_supports(b.runtime, family) {
+        if provider.is_none_or(|p| p.env_file.is_none()) && !runtime_supports(b.runtime, family) {
             return Err(format!("runtime {} cannot run a {family} model", b.runtime));
         }
         if b.runtime == Runtime::Kimi && b.effort.as_deref().is_some_and(|e| !EFFORTS.contains(&e))
@@ -974,6 +1240,7 @@ impl Config {
         }
         Ok(Resolved {
             runtime: b.runtime,
+            profile: b.profile.clone(),
             family,
             model,
             effort: b.effort.clone(),
@@ -1090,6 +1357,9 @@ impl Config {
     pub fn turn_timeout(&self) -> Duration {
         parse_duration(&self.limits.turn_timeout).expect("validated")
     }
+    pub fn disk_alert_every(&self) -> Duration {
+        parse_duration(&self.limits.disk_alert_every).expect("validated")
+    }
     pub fn failover_cooldown(&self) -> Duration {
         parse_duration(&self.limits.failover_cooldown).expect("validated")
     }
@@ -1155,6 +1425,51 @@ model = "claude-opus-5-5-high"
 "#;
 
     #[test]
+    fn provider_binding_uses_profile_family() {
+        let cfg: Config = toml::from_str(
+            r#"
+host = "test"
+[profile.deepseek]
+runtime = "claude"
+family = "deepseek"
+env_file = "~/provider.env"
+[[seat]]
+name = "w1"
+role = "implementor"
+runtime = "claude"
+profile = "deepseek"
+model = "deepseek-flash[1m]"
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        let binding = &cfg.seats[0].binding;
+        let resolved = cfg.resolve(binding).unwrap();
+        assert_eq!(resolved.family.as_str(), "deepseek");
+        assert_eq!(resolved.profile.as_deref(), Some("deepseek"));
+        let mut mismatched = binding.clone();
+        mismatched.family = Some(Family::Claude);
+        assert!(cfg.resolve(&mismatched).is_err());
+        mismatched.profile = Some("unknown".into());
+        assert!(cfg.resolve(&mismatched).is_err());
+    }
+
+    #[test]
+    fn unused_profiles_are_validated() {
+        for profile in [
+            "runtime = \"claude\"",
+            "runtime = \"claude\"\nconfig_dir = \"/state\"\nfamily = \"gpt\"",
+            "runtime = \"claude\"\nconfig_dir = \"/state\"\nenv_file = \"/env\"",
+            "runtime = \"codex\"\nconfig_dir = \"/state\"",
+        ] {
+            let cfg: Config =
+                toml::from_str(&format!("host = \"test\"\n[profile.example]\n{profile}\n"))
+                    .unwrap();
+            assert!(cfg.validate().is_err());
+        }
+    }
+
+    #[test]
     fn parse_and_resolve() {
         let c: Config = toml::from_str(SAMPLE).unwrap();
         c.validate().unwrap();
@@ -1179,6 +1494,7 @@ model = "claude-opus-5-5-high"
     fn rejects_bad_bindings() {
         let mut c = Config::new("h");
         let b = |runtime, family, tier: Option<Tier>, model: Option<&str>| Binding {
+            profile: None,
             runtime,
             family,
             tier,
@@ -1217,6 +1533,34 @@ model = "claude-opus-5-5-high"
         let mut bad = Config::new("h");
         bad.limits.failover_cooldown = "soon".into();
         assert!(bad.validate().is_err());
+    }
+
+    /// hgl-ai#538: the reclaim pass is a dry run by default, and `on` is not accepted yet.
+    #[test]
+    fn reclaim_runs_dry_first() {
+        let c = Config::new("h");
+        assert_eq!(c.limits.reclaim, Reclaim::DryRun);
+        assert_eq!(c.limits.target_budget_gb, 50);
+        let t = "host = \"h\"\n[limits]\nmemcap_gb = 8\nmin_free_gb = 10\nstale_after = \"3d\"\nturn_timeout = \"2h\"\nreclaim = \"off\"\n";
+        let c: Config = toml::from_str(t).unwrap();
+        assert_eq!(c.limits.reclaim, Reclaim::Off);
+        let mut on = Config::new("h");
+        on.limits.reclaim = Reclaim::On;
+        let e = on.validate().unwrap_err().to_string();
+        assert!(e.contains("limits.reclaim"), "{e}");
+    }
+
+    #[test]
+    fn power_grace_and_main_node_configuration() {
+        let mut c = Config::new("worker");
+        assert_eq!(c.power.grace().unwrap(), Duration::from_secs(45 * 60));
+        c.power.can_sleep = true;
+        c.validate().unwrap();
+        c.server = Some(Server::default());
+        assert!(c.validate().unwrap_err().to_string().contains("main node"));
+        c.server = None;
+        c.power.sleep_grace = "0s".into();
+        assert!(c.validate().is_err());
     }
 
     #[test]
@@ -1449,7 +1793,7 @@ anchor = "x"
     }
 
     #[test]
-    fn hgl_example_preserves_compiled_github_defaults() {
+    fn hgl_example_preserves_fleet_defaults_and_enables_spec_owner_bar() {
         let text = format!(
             "host = \"example\"\n{}",
             include_str!("../../../examples/hgl-github.toml")
@@ -1462,6 +1806,9 @@ anchor = "x"
         };
         expected.gate.get_mut("hgl-ai").unwrap().tier3_paths =
             Some(github::default_tier3_paths("hgl-ai"));
+        for spec in &expected.spec_repos {
+            expected.gate.get_mut(spec).unwrap().owner_bar = true;
+        }
         assert_eq!(cfg.github, expected);
         let saved = toml::to_string(&cfg).unwrap();
         let reloaded: Config = toml::from_str(&saved).unwrap();

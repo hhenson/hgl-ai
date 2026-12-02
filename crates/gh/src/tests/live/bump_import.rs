@@ -63,3 +63,6 @@ async fn release_storage_refuses_one_of_two_writes_at_the_same_revision() {
     assert_eq!(stored.value, value.as_bytes());
     assert_eq!(first.build_history(KEY).await.unwrap().len(), 2);
 }
+
+#[path = "bump_execute.rs"]
+mod execution;

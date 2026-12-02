@@ -147,6 +147,9 @@ min_free_gb = 200                      # decimal GB free under work_root; no new
 stale_after = "3d"
 turn_timeout = "2h"
 failover_cooldown = "1h"               # back to the primary binding after a failover
+disk_alert_every = "1h"                # a low or critical disk alert repeats this often (PROTO-26)
+reclaim = "dry-run"                    # the daily reclaim pass of build output (PROTO-27): dry-run or off
+target_budget_gb = 50                  # decimal GB an idle task tree's build dir may use
 
 [github]
 owner = "hhenson"
@@ -169,8 +172,8 @@ queue_priority = ["hgl-compiler"]      # optional: these repositories first in t
 # balanced_models = ["gpt-6.1-terra"] # optional extra active model slugs
 # frontier_models = []                 # optional extra active model slugs
 
-# hgl_spec and hgl_core always go to the controller. List additional spec repos here.
-# spec_repos = ["another-spec"]
+# Specification repositories send review notes to the controller.
+spec_repos = ["hgl_spec", "hgl_core"]
 
 [github.review_pools.hgl-compiler]      # set this pool on the coordinator and sending hosts
 seats = ["r1", "r2"]                    # fallback for omitted tiers
@@ -184,6 +187,7 @@ seats = ["r1", "r2"]                    # fallback for omitted tiers
 review_receipt = true                  # default: a clean receipt from another family (ROLE-11)
 verdicts = ["linux", "mac", "windows"] # local build verdicts the merge needs (a platform; `mac` is macOS)
 hosted = "required"                   # default: enforce hosted checks (ROLE-20)
+# train = true                        # opt in per repository, including specs
 checks = ["lint", "test (ubuntu-latest)", "cpp (plain, runtime and core)", "cpp (plain, sdk)",
           "cpp (sanitize, runtime and core)", "cpp (sanitize, sdk)"]   # required (ROLE-20)
 relax_required = ["lint", "test (ubuntu-latest)", "cpp (plain, runtime and core)", "cpp (plain, sdk)",
@@ -198,16 +202,34 @@ relax_required = ["lint", "test (ubuntu-latest)", "web"]
 verdicts = ["macos"]
 hosted = "advisory"                   # built-in hgl-ai setting, after all local verdicts pass
 train = true
-# coordinator_lands = true             # explicit opt-in, default false in every repository;
-                                       # refused for hgl_spec, hgl_core and spec_repos (owner merges)
+# coordinator_lands = true             # explicit opt-in, default false in every repository
+# Repositories in spec_repos need owner_bar = true for coordinator_lands or train.
 # tier3_paths defaults to the built-in hgl-ai prefix list. Set it to replace that list.
 # tier3_new_exceptions = ["crates/gh/tests/example.rs"]  # clear an exact new path
 
 [github.gate.hgl-project]
 checks = ["docs/readthedocs.org:hgl-project"]   # a commit status
 
+[github.gate.hgl_spec]
+owner_bar = true                      # architect sign-off and no open owner question
+# owner_question_labels = ["needs-owner"]  # default
+review_receipt = true                 # also hgl_core and hgl_std; no named checks or verdicts
+
+[github.gate.hgl_core]
+owner_bar = true
+review_receipt = true
+
+[github.gate.hgl_std]
+review_receipt = true
+
+[github.gate.hgraph]
+hosted = "required"                   # require hosted checks on the head while builders are unavailable
+
+[github.gate.hgl-runtime]
+review_receipt = true
+
 [github.gate.homebrew-hgraph]
-checks = ["linux-formula"]                      # hgl_spec, hgl_core: none
+checks = ["linux-formula"]
 
 [models.claude]
 frontier = "claude-opus-5-5"
@@ -418,17 +440,21 @@ versions agree, and calculates a candidate from the current version and
 remote tags. Semver supports `--part major|minor|patch` (default `patch`).
 See the [workspace, lockfile and TOML key configuration](../release.toml).
 
-Fetch tags with `git fetch --tags origin`, then run
-`python3 ci/next-release-version.py` to get the next `YEAR.MONTH.COUNT` version
-for the current UTC month. Set the workspace version in `Cargo.toml` and run
-`cargo update --workspace` to refresh `Cargo.lock`. Update the `hgl_ai` pin in
-`containers/versions.toml` in the same PR.
+Execution takes a per-repository hub lease and records the version, base,
+configuration revision, PR head and publication progress under
+`HGL_BUILD/bump.<repo>`. The authenticated fleet account pushes the branch and opens
+the version PR. The owner requests bot review and the lander supplies the
+code-owner approval. The ordinary landing gate checks the exact version edits
+and file modes against main before granting tier 1. A verified landing and
+the owner's authenticated GitHub login authorise a create-only tag push.
 
-After the release PR merges, the owner tags the merged commit with its exact
-workspace version, such as `2026.11.1`.
-GitHub Actions builds the three targets, attaches their archives and SHA-256
-checksums, and opens a PR on `hhenson/homebrew-hgraph` for `Formula/hgl-ai.rb`.
-Manual dispatch verifies the packages and formula as a dry run.
+For tag-triggered releases, the monitor checks each named workflow on the tag
+and merge SHA. The GitHub release target verifies uploaded asset and sidecar
+digests. A workflow-created tap PR must contain the exact rendered formula
+from the tagged repository's `packaging/<formula>.rb.tmpl`. The default tap
+branch is `<branch_prefix><formula>-<version>`. A target can override
+`template` and `branch` (with one `{version}` placeholder). Status publication
+uses a stream checkpoint so retries report each release once.
 
 ## 9. The console's page
 
