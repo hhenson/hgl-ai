@@ -157,7 +157,7 @@ quotes a note that failed five times and was dropped: fix the cause, then send
 it again.
 
 Headless runbook: one versioned document in hub state, `controller.runbook`
-(the runbook from docs/controller-runbook.md plus the fleet policy; docs/owner.md
+(the runbook from skill/controller-runbook.md plus the fleet policy; docs/owner.md
 §5). Each turn's prompt carries it as `Runbook revision N` with the turn's
 triggers; follow it, not a copy. Revision 0 means the bridge used its built-in
 copy: say so in the status. `hgl-ai runbook show|log` reads it; after a merged

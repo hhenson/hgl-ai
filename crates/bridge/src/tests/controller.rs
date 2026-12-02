@@ -118,7 +118,7 @@ async fn a_headless_controller_turn_per_trigger_carries_runbook_and_policy() {
         revision: 4,
         author: "controller".into(),
         date: "20261202T140000Z".into(),
-        source: "demo@0123abcd docs/controller-runbook.md".into(),
+        source: "demo@0123abcd skill/controller-runbook.md".into(),
         reason: "test".into(),
         text: "HUB RUNBOOK: tick step 8 tracks demo#9.\n".into(),
     };

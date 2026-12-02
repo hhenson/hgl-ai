@@ -21,10 +21,10 @@ pub struct Args {
 enum Cmd {
     /// Publish FILE with this host's rendered fleet policy as the next revision.
     Publish {
-        /// The runbook source, e.g. docs/controller-runbook.md at a merged commit.
+        /// The runbook source, e.g. skill/controller-runbook.md at a merged commit.
         #[arg(long)]
         file: PathBuf,
-        /// Where the text came from, e.g. `hgl-ai@<sha> docs/controller-runbook.md`.
+        /// Where the text came from, e.g. `hgl-ai@<sha> skill/controller-runbook.md`.
         #[arg(long)]
         source: String,
         #[arg(long)]

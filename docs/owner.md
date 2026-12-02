@@ -294,7 +294,7 @@ repository per day.
 
 ### Headless controller runbook
 
-The runbook's one source is [controller-runbook.md](controller-runbook.md): what a
+The runbook's one source is [skill/controller-runbook.md](../skill/controller-runbook.md): what a
 turn does for each trigger, the tick checklist (routing, sendbacks, trains, stuck
 cars, capacity, stale labels, status, tracked programmes) and the note rules.
 
@@ -305,8 +305,8 @@ holds the current revision as JSON: `v`, `revision`, `author`, `date`, `source`,
 `controller.runbook.r<N>` keeps each revision unchanged.
 
 ```
-hgl-ai runbook publish --file docs/controller-runbook.md \
-    --source "hgl-ai@<merged sha> docs/controller-runbook.md" --reason R [--dry-run]
+hgl-ai runbook publish --file skill/controller-runbook.md \
+    --source "hgl-ai@<merged sha> skill/controller-runbook.md" --reason R [--dry-run]
 hgl-ai runbook show [--revision N]
 hgl-ai runbook log
 ```

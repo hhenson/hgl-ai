@@ -41,7 +41,7 @@ pub struct Context<'a> {
 
 /// The built-in runbook, the fallback when the hub holds no readable `controller.runbook`
 /// (OWN-7). `hgl-ai runbook publish` publishes the same source with the fleet policy.
-pub const BUILTIN_RUNBOOK: &str = include_str!("../../../docs/controller-runbook.md");
+pub const BUILTIN_RUNBOOK: &str = include_str!("../../../skill/controller-runbook.md");
 
 pub use hgl_ai_config::fleet::{MAX_POLICY, render as fleet_policy};
 
@@ -761,7 +761,7 @@ note = "console phases"
             revision: 7,
             author: "controller".into(),
             date: "20261202T140000Z".into(),
-            source: "hgl-ai@0123abcd docs/controller-runbook.md".into(),
+            source: "hgl-ai@0123abcd skill/controller-runbook.md".into(),
             reason: "phase tracking".into(),
             text: "HUB RUNBOOK TEXT\n- tick: hub checklist\n".into(),
         };
@@ -778,7 +778,7 @@ note = "console phases"
         assert!(
             text.starts_with(
                 "Runbook revision 7 from hub state `controller.runbook` (by controller, \
-                 20261202T140000Z; hgl-ai@0123abcd docs/controller-runbook.md):\nHUB RUNBOOK TEXT"
+                 20261202T140000Z; hgl-ai@0123abcd skill/controller-runbook.md):\nHUB RUNBOOK TEXT"
             ),
             "{text}"
         );

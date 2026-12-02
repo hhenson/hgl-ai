@@ -35,7 +35,7 @@ pub struct Runbook {
     pub author: String,
     /// UTC stamp of the publish (`YYYYMMDDTHHMMSSZ`).
     pub date: String,
-    /// Where the text came from, e.g. `hgl-ai@<sha> docs/controller-runbook.md`.
+    /// Where the text came from, e.g. `hgl-ai@<sha> skill/controller-runbook.md`.
     pub source: String,
     pub reason: String,
     /// The runbook and the fleet policy, Markdown.
@@ -100,7 +100,7 @@ mod tests {
             revision: 3,
             author: "controller".into(),
             date: "20261202T140000Z".into(),
-            source: "hgl-ai@0123abcd docs/controller-runbook.md".into(),
+            source: "hgl-ai@0123abcd skill/controller-runbook.md".into(),
             reason: "add phase tracking".into(),
             text: "# Runbook\n\n- tick: …\n".into(),
         }

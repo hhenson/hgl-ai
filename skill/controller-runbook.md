@@ -1,4 +1,4 @@
-Controller runbook (OWN-7; docs/controller-runbook.md):
+Controller runbook (OWN-7; skill/controller-runbook.md):
 - Every turn: act on the notes below; record a judgement a later turn needs with `hgl-ai decision add`.
 - ready reaching you (no routing decision in `hgl-ai route list`, or one whose action is `escalate`): you still owe the review; pick a reviewer from the pool, of a family other than the author's; send `review` with `--issue <PR>` and the full head.
 - receipt: judge it at its exact head on current main. Findings: `hgl-ai gh sendback` with the full head, addressed to the task issue. Clean: `hgl-ai gh land` once every gate holds. Shadow or calibration receipts never gate.
