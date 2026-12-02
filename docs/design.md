@@ -846,29 +846,35 @@ duplicate pushes.
   Two reviewers assigned one head each publish their own review and receipt; a replay
   of either finds its own marker.
 
-  A re-run has no comment to mark, so its intent is stored first. Before the call the
-  gateway writes, per invocation, the workflow run and each job it means to run again:
-  the job's name, the run's attempt number, and the time. Neither the run's attempt
-  nor a job's id and attempt proves a job ran again: a re-run of another job raises
-  the run's attempt, and the jobs it carries over get new ids and the new attempt
-  though they finished before it began (r6, Actions run 46960835203). The evidence is
-  fresh execution. On recovery the gateway reads the newer attempts, each with its
-  start time and its jobs, and judges each intended job by itself:
+  A re-run has no comment to mark, so the gateway's own record decides whether it may
+  call, and what GitHub shows never does. Neither a run's attempt nor a job's id and
+  attempt proves a job ran again: a re-run of another job raises the run's attempt,
+  and the jobs it carries over get new ids and the new attempt though they finished
+  before it began (r6, Actions run 46960835203). Per invocation and intended job (the
+  job's name, the run, the run's attempt, the time) the record moves one way through
+  three states, each written and confirmed before the next step:
 
-  | The intended job, in an attempt above the stored one | Outcome |
-  | --- | --- |
-  | no newer attempt exists | not taken: the call is made once more |
-  | present only as carried over: it completed before its attempt started | not taken: the call is made once more |
-  | queued or running, or started at or after its attempt's start, and the gateway holds GitHub's acceptance of its own call | `done` |
-  | the same, without that acceptance (the response was lost, or the stop came first) | `indeterminate`: the job ran again, and this request may not be the cause |
-  | times missing or equal, the attempt or run no longer readable | `indeterminate` |
+  | Stored state | Written | On recovery | Outcome |
+  | --- | --- | --- | --- |
+  | `intended` | first, before anything is sent | known unsent: the gateway writes `sending` and makes the call. The only state from which a call is made | as the call ends |
+  | `sending` | immediately before the call | the call may have reached GitHub and its answer is lost, or the stop came between the write and the call; the two cannot be told apart. No call is made | `indeterminate` |
+  | `accepted` | when GitHub's acceptance of this call is stored | no call is made, whatever GitHub shows: the old attempt still the newest, only an unrelated carried job in a newer one, or the job running | `done` |
 
-  `indeterminate` is a result of its own, with the run's link: nothing is sent again,
-  the command says so, and it counts as one re-run toward the limit, so the limit is
-  never passed by a guess. The agent reads the job's state from the mirror. That
-  covers a stop before the call, a stop after GitHub accepted it, a lost response,
-  and another job's re-run in between. `work rerun` without a check stores every
-  failed job as intended. Accepted re-runs are counted per
+  A call GitHub refuses moves `sending` to `refused` with its reason; that is known
+  not taken, and a new command may ask again. What GitHub shows only words the one
+  line of an `indeterminate` result: "ran again; this request may not be the cause"
+  when the intended job is queued, running, or started strictly after the start of
+  an attempt above the stored one; otherwise "no new execution seen; the request may
+  not have been taken". A start equal to the attempt's start, a missing time and an
+  unreadable run are all the second wording. No reading of GitHub changes the
+  outcome, so no case has two.
+
+  `indeterminate` is a result of its own, with the run's link: nothing is sent again
+  for that invocation, the command says so, and it counts as one re-run toward the
+  limit, so the limit is never passed by a guess. The agent reads the job's state
+  from the mirror and may ask again with a new command while the limit allows.
+  `work rerun` without a check stores every failed job as intended; one call covers
+  them, and they move together. Accepted re-runs are counted per
   head and check: two commands are two re-runs, a redelivery adds none, and a third
   command is refused. An
   operation at a head is refused when the pull request's head differs (PC-1). The
@@ -1166,7 +1172,7 @@ live NATS JetStream; real `gh` and Seatbelt runs sit in the path-gated integrati
 | ACCESS-8 | below the reserve the pass stretches, `--fresh` is refused, a Ready is still made and a comment is deferred |
 | ACCESS-9 | author class for owner, fleet, bot and other logins; a secret in a mirrored body is masked in output (PC-4) |
 | ACCESS-11 | of two users of one role neither reads or writes the other's request or result (live); a seat the registry does not give the signer is refused; a role claimed in the request is ignored (PC-12); one id with other content is refused |
-| ACCESS-12 | stop after each GitHub call and restart: one comment, one review, one issue (PC-10); two requests with one id race to one result (PC-11); a head that moved is refused (PC-1); a free comment starting `Ready:` is refused; two deliberate re-runs of one failed check at one head are two re-runs, each redelivered makes no third, and a third command is refused; Ready twice at one head by two commands is one comment and one note; two reviewers assigned one head, and one reviewer assigned twice at different mains: each publishes its own review and receipt, and a replay of either adds nothing; a re-run stopped before the call is made once, stopped after the gateway stored GitHub's acceptance is `done` without a second call, and with the response lost is judged by fresh execution; with job A's re-run intended and not yet sent, a re-run of job B of the same run raises the run's attempt: recovery still sends A's once, and does not send it when A itself ran afresh in a later attempt; a newer attempt where the intended job is only carried over, with a new id and the new attempt but completed before the attempt began, is not taken as evidence and the call is made; fresh execution with the gateway's own acceptance is `done`; fresh execution without it, and unusable times, are `indeterminate`, send nothing and count one |
+| ACCESS-12 | stop after each GitHub call and restart: one comment, one review, one issue (PC-10); two requests with one id race to one result (PC-11); a head that moved is refused (PC-1); a free comment starting `Ready:` is refused; two deliberate re-runs of one failed check at one head are two re-runs, each redelivered makes no third, and a third command is refused; Ready twice at one head by two commands is one comment and one note; two reviewers assigned one head, and one reviewer assigned twice at different mains: each publishes its own review and receipt, and a replay of either adds nothing; re-run recovery by stored state, with a counter on the scripted executor's calls: stopped in `intended`, one call is made; stopped in `sending` before the call and stopped after the call with its response lost both end `indeterminate` with no further call; stopped in `accepted`, no call is made and the result is `done` while the old attempt is still the newest, while a newer attempt shows only an unrelated carried job, and while the job runs; a refused call is `refused` and a new command may call; job B's re-run in between changes none of these; the intended job started exactly at its attempt's start, with `accepted` stored, is `done`, and in `sending` is `indeterminate` with the "no new execution seen" line; `indeterminate` counts one toward the limit |
 | ACCESS-13 | the table as data: every operation against every role, allowed and refused; `risk-high` added by a worker, removed by none; `thread post` text equals the thread record; an architect assigned a design, with `deny` on, goes from the bridge's checkout through `work checkpoint`, `describe` and `ready` to an open pull request, and an architect without the assignment is refused the same verbs |
 | ACCESS-14 | each of the four states, by bundle and by direct push: a new branch created; a retry after the push succeeded and before the result was stored is `done` with nothing pushed; an existing branch at `old` advanced; an unrelated tip, and an existing branch for `none`, refused with the three commits. Also a foreign branch, a forced history and a hygiene hit refused |
 | ACCESS-19 | with a matching `HGL_TREES` record written by the requester: a request for a task assigned to another seat, for a superseded generation, and for another branch of its own task are each refused; an `assign` with a bad signature makes no record; a ROLE-15 move replaces the record and the old seat is refused (live for the grants: a seat user cannot write `task.` or `rev.`); the coordinator's signed merge handoff (a sendback with a branch and no class, to a delegate): the delegate can push that branch and the former seat cannot, though it still holds its tree and gets the handoff `note`; a sendback to the record's own seat changes nothing |
@@ -1178,9 +1184,8 @@ live NATS JetStream; real `gh` and Seatbelt runs sit in the path-gated integrati
 | ACCESS-22 | none: it states limits. Step 10's criterion is checked by the shim count's test |
 | Step 9 | a lint over `skill/SKILL.md` and the bridge prompt: no `gh api`, `gh pr`, `gh issue`, `git push` for a role once its step 9 has landed |
 
-Not verified: that a carried-over job always shows a completion time before its
-attempt's start, beyond the one run r6 read (ACCESS-12 answers `indeterminate` where
-the times do not decide); that every review-thread change moves an
+Not verified: how GitHub shows a carried-over job beyond the one run r6 read (it now
+only words an `indeterminate` line, ACCESS-12); that every review-thread change moves an
 item's `updated` time (the full pass covers a miss); whether GitHub's reported use counts a 304 (documented as not);
 GitHub's limit on created content, taken from its documentation; bundle sizes in
 practice; that the owner bot worker and the console need no change. Nothing was run:
