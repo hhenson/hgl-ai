@@ -198,15 +198,6 @@ export function parsePipeline(table: string): { read: string; rows: Scheduled[] 
 }
 
 /** One car of `HGL_STATE/train.<repo>`; only what the page needs when no view came. */
-export interface TrainCar {
-  pr: number;
-  head: string;
-  ready_at: string | null;
-  asked: string | null;
-  rebuild: boolean;
-  merge: string | null;
-}
-
 /** One departure of the train, rendered in the admission table. */
 export interface TrainLeft {
   pr: number;
@@ -214,17 +205,13 @@ export interface TrainLeft {
   at: string;
 }
 
-/** `HGL_STATE/train.<repo>` (crates/gh/src/train.rs): the durable train, and `view`,
- *  the rows its last pass published (the same shape as a `# car` row). */
+/** What the page reads of `HGL_STATE/train.<repo>` (crates/gh/src/train.rs): the rows
+ *  its last pass published (the same shape as a `# car` row), and its departures. */
 export interface TrainDoc {
-  cars: TrainCar[];
-  pending: { op: string; pr: number } | null;
   left: TrainLeft[];
   /** The rows of the last published pass; absent until one has published. */
   view: Scheduled[] | null;
 }
-
-const op = (v: unknown): string | null => (typeof v === "string" && /^[a-z]+$/.test(v) ? v : null);
 
 /** A train key's value; null when it is not a train the page can show. */
 export function parseTrain(repo: string, value: string): TrainDoc | null {
@@ -236,18 +223,6 @@ export function parseTrain(repo: string, value: string): TrainDoc | null {
     return null;
   }
   if (!v || typeof v !== "object") return null;
-  const cars: TrainCar[] = (Array.isArray(v.cars) ? v.cars : []).flatMap((c) => {
-    const r = c as Record<string, unknown> | null;
-    if (!r || !count(r.pr) || !text(r.head)) return [];
-    return [{
-      pr: r.pr, head: text(r.head)!, ready_at: text(r.ready_at), asked: text(r.asked),
-      rebuild: r.rebuild === true, merge: op(r.merge),
-    }];
-  });
-  const pending = (() => {
-    const p = v.pending as Record<string, unknown> | null;
-    return p && count(p.pr) && op(p.op) ? { op: op(p.op)!, pr: p.pr } : null;
-  })();
   const left: TrainLeft[] = (Array.isArray(v.left) ? v.left : []).flatMap((l) => {
     const r = l as Record<string, unknown> | null;
     if (!r || !count(r.pr) || !text(r.at)) return [];
@@ -260,7 +235,7 @@ export function parseTrain(repo: string, value: string): TrainDoc | null {
         return r ? [r] : [];
       })
     : null;
-  return { cars, pending, left, view: rows };
+  return { left, view: rows };
 }
 
 export interface QueueRow {
