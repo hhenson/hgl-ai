@@ -25,6 +25,20 @@ function sourceId(s: Source): string {
   return s.key === undefined ? s.bucket : `${s.bucket}/${s.key}`;
 }
 
+/** Whether a watch's key pattern covers `key`: NATS tokens, `*` one token and `>` the
+ *  rest. No key (`undefined`) covers the whole bucket. */
+export function covers(pattern: string | undefined, key: string): boolean {
+  if (pattern === undefined) return true;
+  const p = pattern.split(".");
+  const k = key.split(".");
+  for (let i = 0; i < p.length; i++) {
+    if (p[i] === ">") return k.length > i;
+    if (i >= k.length) return false;
+    if (p[i] !== "*" && p[i] !== k[i]) return false;
+  }
+  return p.length === k.length;
+}
+
 export class Store {
   private raw: Raw = emptyRaw();
   private rows_: Record<string, Row[]> = Object.fromEntries(TABLES.map((t) => [t.id, []]));
@@ -37,6 +51,8 @@ export class Store {
   /** When each `HGL_HOSTS` key was written, on the hub's clock. */
   private hostsWritten = new Map<string, number>();
   private hostsRevisions = new Map<string, number>();
+  /** When each `HGL_STATE` key was written, on the hub's clock. */
+  private stateWritten = new Map<string, number>();
   /** This page's clock minus the hub's, as live writes show it (the smallest gap seen). */
   private skew: number | null = null;
   meta: Meta = { connection: "connecting", detail: "", updated: null, notes: {}, counts: {} };
@@ -67,8 +83,14 @@ export class Store {
         else this.hostsWritten.set(key, written);
       }
     }
-    this.syncing.get(bucket)?.seen.add(key);
-    this.syncing.get(sourceId({ bucket, key }))?.seen.add(key);
+    if (bucket === "HGL_STATE") {
+      if (value === null || written === undefined) this.stateWritten.delete(key);
+      else this.stateWritten.set(key, written);
+    }
+    // Any watch covering the key catches up: an exact key, or `train.*` for a train.
+    for (const s of this.syncing.values()) {
+      if (s.source.bucket === bucket && covers(s.source.key, key)) s.seen.add(key);
+    }
     this.meta = { ...this.meta, updated: this.now() };
     this.schedule();
   }
@@ -84,7 +106,7 @@ export class Store {
     if (!s) return;
     this.syncing.delete(id);
     const raw = this.raw[source.bucket];
-    const covered = source.key === undefined ? [...raw.keys()] : raw.has(source.key) ? [source.key] : [];
+    const covered = [...raw.keys()].filter((k) => covers(source.key, k));
     for (const k of covered) {
       if (s.seen.has(k)) continue;
       raw.delete(k);
@@ -92,6 +114,7 @@ export class Store {
         this.hostsWritten.delete(k);
         this.hostsRevisions.delete(k);
       }
+      if (source.bucket === "HGL_STATE") this.stateWritten.delete(k);
     }
     this.schedule();
   }
@@ -113,7 +136,8 @@ export class Store {
     const now = this.now();
     const skew = this.skew ?? 0;
     const hostsAt = new Map([...this.hostsWritten].map(([k, t]) => [k, t + skew]));
-    const next = derive(this.raw, { ...this.ctx, now, hostsAt, hostsRevisions: this.hostsRevisions });
+    const trainAt = new Map([...this.stateWritten].filter(([k]) => k.startsWith("train.")).map(([k, t]) => [k, t + skew]));
+    const next = derive(this.raw, { ...this.ctx, now, hostsAt, hostsRevisions: this.hostsRevisions, trainAt });
     for (const t of TABLES) {
       const tx = diffRows(this.rows_[t.id], next[t.id]);
       this.rows_[t.id] = next[t.id];

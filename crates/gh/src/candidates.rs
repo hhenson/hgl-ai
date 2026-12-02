@@ -134,6 +134,7 @@ mod tests {
     fn pr(repo: &str, number: u64, note: Option<NoteState>, ready_at: Option<&str>) -> PrInfo {
         PrInfo {
             risk_high: false,
+            labels: Vec::new(),
             row: Row {
                 repo: repo.into(),
                 number,
