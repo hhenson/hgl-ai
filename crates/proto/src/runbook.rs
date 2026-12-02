@@ -46,6 +46,18 @@ pub struct Runbook {
     pub status_post_secs: Option<u64>,
 }
 
+/// The first line of the periodic status report for `interval` (tick step 7).
+pub fn periodic_heading(interval: &str) -> String {
+    format!("Periodic status for {interval}")
+}
+
+/// Whether a status report `body` is the periodic report for `interval`: its first line.
+pub fn is_periodic_for(body: &str, interval: &str) -> bool {
+    body.lines()
+        .next()
+        .is_some_and(|l| l.trim() == periodic_heading(interval))
+}
+
 /// The periodic status interval a tick at `at` serves: `at` rounded down to a multiple
 /// of `cadence` seconds since the epoch, or `at` itself without a cadence (tick step 7).
 pub fn periodic_interval(at: chrono::DateTime<chrono::Utc>, cadence: Option<u64>) -> String {
@@ -172,6 +184,25 @@ mod tests {
             Runbook::parse(&v.to_string()).unwrap().status_post_secs,
             None
         );
+    }
+
+    #[test]
+    fn only_the_first_line_marks_a_periodic_report() {
+        let i = "20261202T030000Z";
+        assert!(is_periodic_for(
+            "Periodic status for 20261202T030000Z\n## Landed",
+            i
+        ));
+        assert!(is_periodic_for(
+            "  Periodic status for 20261202T030000Z  ",
+            i
+        ));
+        assert!(!is_periodic_for(
+            "## Landed\nPeriodic status for 20261202T030000Z",
+            i
+        ));
+        assert!(!is_periodic_for("Periodic status for 20261202T000000Z", i));
+        assert!(!is_periodic_for("", i));
     }
 
     #[test]

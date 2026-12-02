@@ -117,9 +117,10 @@ fn tick_lines(notes: &[Item], cadence: Option<u64>) -> String {
         let interval = hgl_ai_proto::runbook::periodic_interval(at, cadence);
         let _ = writeln!(
             s,
-            "Tick {}: its periodic status interval is {interval}. Unless `hgl-ai status list` \
-             already has a report whose first line is `Periodic status for {interval}`, post \
-             one with that first line. Other reports (a landing, a blocked seat) do not count.",
+            "Tick {}: its periodic status interval is {interval}. Run \
+             `hgl-ai status list --periodic {interval}`: when it exits 1 (none yet), post the \
+             periodic report with the first line `Periodic status for {interval}`. Other \
+             reports (a landing, a blocked seat) never count, however many there are.",
             n.created_at
         );
     }
@@ -890,7 +891,8 @@ note = "console phases"
             "Tick 20261202T020000Z: its periodic status interval is 20261202T000000Z.",
             "Tick 20261202T030000Z: its periodic status interval is 20261202T030000Z.",
             "`Periodic status for 20261202T030000Z`",
-            "Other reports (a landing, a blocked seat) do not count.",
+            "`hgl-ai status list --periodic 20261202T030000Z`: when it exits 1",
+            "Other reports (a landing, a blocked seat) never count",
         ] {
             assert!(p.contains(needle), "missing {needle:?} in\n{p}");
         }

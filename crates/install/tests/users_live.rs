@@ -387,6 +387,59 @@ async fn controller_runbook_writes_require_the_lander() {
     }
 }
 
+/// hgl-ai#721 (r6): after 20 landing reports in the same interval, the periodic report is
+/// out of `status list`'s default page, but tick step 7's lookup still finds it, so the
+/// next tick does not post a duplicate.
+#[tokio::test]
+async fn a_periodic_report_is_found_after_twenty_landing_reports() {
+    let Some(hub) = Hub::start_layout(false, &[], |_, conf| conf) else {
+        return;
+    };
+    hub.bus("hub-admin").await.provision().await.unwrap();
+    let bus = hub.bus("build-1").await;
+    let start = chrono::Utc::now() - chrono::Duration::seconds(30);
+    let interval = hgl_ai_proto::utc_stamp(start);
+    let heading = hgl_ai_proto::runbook::periodic_heading(&interval);
+    let controller = seat("controller");
+    assert!(
+        hgl_ai_owner::periodic_status(&bus, start, &interval)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    hgl_ai_owner::status_post(&bus, &controller, &format!("{heading}\n## Landed\nnothing"))
+        .await
+        .unwrap();
+    for i in 0..20 {
+        hgl_ai_owner::status_post(&bus, &controller, &format!("## Landed\nhgl-ai#{i}"))
+            .await
+            .unwrap();
+    }
+    let page = hgl_ai_owner::statuses(&bus, start - chrono::Duration::hours(1), 20)
+        .await
+        .unwrap();
+    assert_eq!(page.len(), 20);
+    assert!(
+        !page
+            .iter()
+            .any(|(_, s)| hgl_ai_proto::runbook::is_periodic_for(&s.body, &interval)),
+        "the default page no longer shows it"
+    );
+    let found = hgl_ai_owner::periodic_status(&bus, start, &interval)
+        .await
+        .unwrap()
+        .expect("the periodic report");
+    assert!(found.1.body.starts_with(&heading));
+    // Another interval's report is not this one's.
+    let later = hgl_ai_proto::utc_stamp(start + chrono::Duration::hours(3));
+    assert!(
+        hgl_ai_owner::periodic_status(&bus, start, &later)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 fn seat(s: &str) -> Seat {
     Seat::new(s).unwrap()
 }

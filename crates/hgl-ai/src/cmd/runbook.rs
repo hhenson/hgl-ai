@@ -65,15 +65,29 @@ struct Hub {
 /// The plan for publishing `body` (the runbook source) with `policy`. Refuses an empty
 /// source and a hub whose current key and history disagree; with the current key gone,
 /// numbering resumes after the newest archived revision so no revision is reused.
-fn plan(
-    hub: &Hub,
-    body: &str,
-    policy: &str,
-    author: &str,
-    source: &str,
-    reason: &str,
+/// What a publish asks for.
+struct Request<'a> {
+    body: &'a str,
+    policy: &'a str,
+    author: &'a str,
+    source: &'a str,
+    reason: &'a str,
     date: String,
-) -> Result<Plan, String> {
+    /// The periodic status cadence in seconds (`[fleet] status_post_every`).
+    cadence: Option<u64>,
+}
+
+fn plan(hub: &Hub, r: &Request<'_>) -> Result<Plan, String> {
+    let Request {
+        body,
+        policy,
+        author,
+        source,
+        reason,
+        cadence,
+        ..
+    } = *r;
+    let date = r.date.clone();
     if body.trim().is_empty() {
         return Err("the runbook source is empty".into());
     }
@@ -106,7 +120,9 @@ fn plan(
                 ));
             }
             let repair = hub.current_archive.is_none();
-            if c.text == text {
+            // The structured cadence is part of what is published: a document without it
+            // (or with another) is not unchanged, or the bridge keeps the wrong cadence.
+            if c.text == text && c.status_post_secs == cadence {
                 return Ok(Plan::Unchanged {
                     revision: c.revision,
                     repair,
@@ -124,7 +140,7 @@ fn plan(
         source: source.trim().to_string(),
         reason: reason.trim().to_string(),
         text,
-        status_post_secs: None,
+        status_post_secs: cadence,
     };
     doc.validate()?;
     Ok(Plan::Publish { doc, repair })
@@ -194,12 +210,14 @@ fn print_doc(ctx: &Ctx, d: &Runbook) {
         println!("{}", d.to_json());
     } else {
         println!(
-            "revision {} by {} at {} ({})\nreason: {}\n\n{}",
+            "revision {} by {} at {} ({})\nreason: {}\nstatus cadence: {}\n\n{}",
             d.revision,
             single_line(&d.author, 128),
             d.date,
             single_line(&d.source, 256),
             single_line(&d.reason, 512),
+            d.status_post_secs
+                .map_or_else(|| "every tick".to_string(), |s| format!("{s} s")),
             d.text.trim_end()
         );
     }
@@ -221,14 +239,23 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             let policy = hgl_ai_config::fleet::render(&cfg);
             let bus = Bus::connect(&cfg).await?;
             let (hub, rev) = hub_state(&bus).await?;
+            let cadence = cfg
+                .fleet
+                .status_post_every
+                .as_deref()
+                .and_then(hgl_ai_config::parse_duration)
+                .map(|d| d.as_secs());
             let plan = plan(
                 &hub,
-                &body,
-                &policy,
-                &author,
-                &source,
-                &reason,
-                hgl_ai_proto::utc_now_stamp(),
+                &Request {
+                    body: &body,
+                    policy: &policy,
+                    author: &author,
+                    source: &source,
+                    reason: &reason,
+                    date: hgl_ai_proto::utc_now_stamp(),
+                    cadence,
+                },
             )
             .map_err(|e| anyhow::anyhow!(e))?;
             // A dry run writes nothing, not even a repair.
@@ -245,21 +272,13 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             if *repair && let Some(c) = &hub.current {
                 archive(&bus, c).await?;
             }
-            let mut doc = match plan {
+            let doc = match plan {
                 Plan::Unchanged { revision, .. } => {
                     println!("unchanged: revision {revision} already has this text");
                     return Ok(EXIT_OK);
                 }
                 Plan::Publish { doc, .. } => doc,
             };
-            // The cadence the bridge turns into each tick's periodic interval; the policy
-            // text names it too, so a changed cadence is a new revision.
-            doc.status_post_secs = cfg
-                .fleet
-                .status_post_every
-                .as_deref()
-                .and_then(hgl_ai_config::parse_duration)
-                .map(|d| d.as_secs());
             bus.state_replace(KEY, &doc.to_json(), rev)
                 .await
                 .map_err(|e| match e {
@@ -341,8 +360,20 @@ mod tests {
         }
     }
 
+    fn req<'a>(body: &'a str, author: &'a str, source: &'a str, reason: &'a str) -> Request<'a> {
+        Request {
+            body,
+            policy: "POLICY",
+            author,
+            source,
+            reason,
+            date: NOW.into(),
+            cadence: None,
+        }
+    }
+
     fn publish(hub: &Hub, body: &str) -> Result<Plan, String> {
-        plan(hub, body, "POLICY", "controller", "src", "why", NOW.into())
+        plan(hub, &req(body, "controller", "src", "why"))
     }
 
     fn doc_of(p: Plan) -> Runbook {
@@ -369,8 +400,8 @@ mod tests {
         assert_eq!(second.revision, 2);
         let big = "x".repeat(runbook::MAX_TEXT + 1);
         assert!(publish(&h, &big).is_err());
-        assert!(plan(&h, "t", "P", "", "s", "r", NOW.into()).is_err());
-        assert!(plan(&h, "t", "P", "a", "s", "two\nlines", NOW.into()).is_err());
+        assert!(plan(&h, &req("t", "", "s", "r")).is_err());
+        assert!(plan(&h, &req("t", "a", "s", "two\nlines")).is_err());
     }
 
     /// r6: a whitespace-only source published, the policy making the text non-empty.
@@ -396,16 +427,7 @@ mod tests {
         let missing_archive = hub(Some(&one), None, 0);
         for (author, source, reason) in [("a", "s", ""), ("", "s", "r"), ("a", " ", "r")] {
             assert!(
-                plan(
-                    &missing_archive,
-                    "a",
-                    "POLICY",
-                    author,
-                    source,
-                    reason,
-                    NOW.into()
-                )
-                .is_err(),
+                plan(&missing_archive, &req("a", author, source, reason)).is_err(),
                 "{author:?} {source:?} {reason:?}"
             );
         }
@@ -416,6 +438,40 @@ mod tests {
                 revision: 1,
                 repair: true
             }
+        );
+    }
+
+    /// r6: the dry run omitted the cadence publish stored, and a legacy document without
+    /// the field returned unchanged, leaving the bridge on every-tick reports.
+    #[test]
+    fn the_cadence_is_planned_and_compared_like_the_text() {
+        let three = Some(3 * 3600);
+        let with = |h: &Hub, cadence| {
+            plan(
+                h,
+                &Request {
+                    cadence,
+                    ..req("a", "controller", "src", "why")
+                },
+            )
+        };
+        // The plan (what a dry run prints and a publish stores) carries the cadence.
+        let first = doc_of(with(&hub(None, None, 0), three).unwrap());
+        assert_eq!(first.status_post_secs, three);
+        // Same text and cadence: unchanged.
+        let h = hub(Some(&first), Some(&first), 1);
+        assert!(matches!(with(&h, three).unwrap(), Plan::Unchanged { .. }));
+        // A legacy document without the field (or another cadence): a new revision.
+        let mut legacy = first.clone();
+        legacy.status_post_secs = None;
+        let h = hub(Some(&legacy), Some(&legacy), 1);
+        let next = doc_of(with(&h, three).unwrap());
+        assert_eq!((next.revision, next.status_post_secs), (2, three));
+        assert!(matches!(with(&h, None).unwrap(), Plan::Unchanged { .. }));
+        let h = hub(Some(&first), Some(&first), 1);
+        assert_eq!(
+            doc_of(with(&h, Some(3600)).unwrap()).status_post_secs,
+            Some(3600)
         );
     }
 

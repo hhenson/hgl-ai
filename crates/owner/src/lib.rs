@@ -207,6 +207,24 @@ pub async fn statuses(
     Ok(out)
 }
 
+/// Most reports read to find a periodic report: every report of one interval, not a page.
+pub const PERIODIC_SCAN: usize = 10_000;
+
+/// The periodic report for `interval` (tick step 7), if one was posted: every report since
+/// `start` (the interval's beginning, less a minute for clock skew) is read, so landing
+/// reports in the same interval cannot push it out of view as a recent page would.
+pub async fn periodic_status(
+    bus: &Bus,
+    start: chrono::DateTime<chrono::Utc>,
+    interval: &str,
+) -> Result<Option<(u64, Status)>> {
+    let since = start - chrono::Duration::minutes(1);
+    Ok(statuses(bus, since, PERIODIC_SCAN)
+        .await?
+        .into_iter()
+        .find(|(_, s)| hgl_ai_proto::runbook::is_periodic_for(&s.body, interval)))
+}
+
 /// Every thread, newest first.
 pub async fn list(bus: &Bus) -> Result<Vec<Thread>> {
     let mut v: Vec<Thread> = bus.threads().await?;

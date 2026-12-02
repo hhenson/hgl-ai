@@ -243,6 +243,10 @@ enum StatusCmd {
         days: i64,
         #[arg(long, default_value_t = 20)]
         max: usize,
+        /// Only the periodic report for this interval (`YYYYMMDDTHHMMSSZ`, tick step 7),
+        /// read from every report since it began; exit status 1 when there is none.
+        #[arg(long, value_name = "INTERVAL", conflicts_with_all = ["days", "max"])]
+        periodic: Option<String>,
     },
 }
 
@@ -297,7 +301,32 @@ pub async fn status(ctx: &Ctx, a: StatusArgs) -> anyhow::Result<i32> {
             };
             println!("seq {seq}");
         }
-        StatusCmd::List { days, max } => {
+        StatusCmd::List {
+            periodic: Some(interval),
+            ..
+        } => {
+            let start = hgl_ai_proto::parse_stamp(&interval)
+                .ok_or_else(|| anyhow::anyhow!("--periodic: use a UTC stamp, YYYYMMDDTHHMMSSZ"))?;
+            let cfg = ctx.load_config()?;
+            let bus = Bus::connect(&cfg).await?;
+            let Some((seq, s)) = owner::periodic_status(&bus, start, &interval).await? else {
+                if !ctx.json {
+                    println!("no periodic status for {interval}");
+                }
+                return Ok(EXIT_FAIL);
+            };
+            if ctx.json {
+                println!("{}", serde_json::json!({"seq": seq, "status": s}));
+            } else {
+                println!(
+                    "--- {} from {} (seq {seq}) ---\n{}",
+                    cfg.owner.timezone.stamp(&s.at),
+                    s.sender,
+                    s.body.trim_end()
+                );
+            }
+        }
+        StatusCmd::List { days, max, .. } => {
             let cfg = ctx.load_config()?;
             let bus = Bus::connect(&cfg).await?;
             let since = chrono::Utc::now() - chrono::Duration::days(days.max(1));
