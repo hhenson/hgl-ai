@@ -177,8 +177,10 @@ for one review by an independent reviewer. More: [gates](roles.md#2-gates).
 Building and testing are done by a tool, not judged by a model.
 
 - A **recipe** lists a repository's build and test steps. It is stored on the
-  hub. Only the hub's admin imports it, since every builder runs it, including
-  a review-only import (#686). On landing, the lander activates only the
+  hub. Only the hub's admin imports it, since every builder runs it. A
+  review-only import also needs the admin (#686); it only publishes a revision,
+  which a build then runs with `--recipe-rev` ([recipes](build.md#1-recipes)).
+  On landing, the lander activates only the
   landing repository's own recipe; an admin imports any other (#702).
 - `hgl-ai build run` runs the steps under limits and returns a short summary.
   Agents read the summary, not the logs.
@@ -195,31 +197,36 @@ the repository:
 - results against the current `main`;
 - a mergeable pull request, required checks passed and none failed;
 - review threads resolved and the review required by the tier;
-- the local build verdicts the repository names. Our own builders decide; hosted
-  CI is advisory where verdicts are required, and a failure on `main` is fixed
-  forward ([ROLE-20](roles.md#2-gates); an alert for it is planned, #672). For
-  `hgl-ai`, docs, Markdown and workflow-only changes skip the local verdicts and
-  still need the hosted checks ([BUILD-15](build.md)). The train applies this
+- the local build verdicts the repository names. Hosted checks are required
+  too unless the repository also sets `hosted = "advisory"`; then our builders
+  decide, and a failure on `main` is fixed forward
+  ([ROLE-20](roles.md#2-gates); an alert for it is planned, #672). A change
+  whose paths skip every local verdict, such as a docs-only `hgl-ai` change,
+  is judged by the hosted checks ([BUILD-15](build.md)). The train applies this
   rule to each car;
 - for `hgl_spec` and `hgl_core`, the **owner bar**: the architect's sign-off or
   the owner's exact-head approval, an independent review that excludes the
-  authors' and the signer's families, and no open owner question on the pull
-  request or a linked issue ([landing gates](owner.md#landing-gates)). The owner's own pull request
-  cannot get the lander's approval, so the owner merges it.
+  authors' and the signer's families, and no open owner question or
+  owner-question label on the pull request or its task issues
+  ([landing gates](owner.md#landing-gates)).
+
+A pull request the owner authored or last pushed cannot get the required
+approval; an agent opens and pushes it from the bot account
+([ROLE-2](roles.md#1-team)).
 
 Landings happen one at a time per repository under a hub lock. Each step is
 recorded, so an interrupted landing can be finished by running it again. There
 are no admin merges ([ROLE-2](roles.md#1-team)).
 
 A **landing train** (`hgl-ai gh train`) stacks approved pull requests in Ready
-order and lands the front one through `gh land`. Every repository has its own:
+order, unless `gh train order` sets another, and lands the front one through `gh land`. Every repository has its own:
 `hgl-ai`, `hgraph`, `hgl_spec`, `hgl_core`, `hgl_std`, `hgl-compiler`,
 `hgl-runtime` and `hgl-project`. While the front car waits, builders fill free
 slots with the cars behind it, each on the `main` it will land on, and the
 console shows them as building ahead (#677). The Landings tab shows the real
-order (#678). A timer per repository runs the passes
-([setup](install-profiles.md#landing-train-timer)). Having the coordinator run
-the train and land on its own is planned (#231, #123). A merge queue that builds
+order (#678). One runner per repository runs the passes: a timer, or the
+coordinator where `coordinator_lands` opts in
+([setup](install-profiles.md#landing-train-timer)). A merge queue that builds
 batches on every platform is proposed, with no issue yet
 ([build.md §3](build.md#3-the-merge-queue)).
 

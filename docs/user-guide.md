@@ -184,10 +184,11 @@ Run it as the server user with the admin hub credential
 - When a pull request changes a recipe, the lander activates only the landing
   repository's own. A recipe for another repository, kept in `recipes/` here, is
   imported by an admin after it lands (#702).
-- `build recipe import --review`, which runs a proposed recipe on a builder
-  before it lands, also needs the admin credential. A seat asks the controller.
-  Letting the controller and seats do it for their own pull request is
-  proposed (#686).
+- `build recipe import --review` publishes a proposed recipe as a revision
+  without running it; `hgl-ai build run REPO --recipe-rev REV --steps STEP`
+  then tests it. The import also needs the admin credential, so a seat asks the
+  controller. Letting the controller and seats do it for their own pull request
+  is proposed (#686).
 
 ### 6. Check
 
@@ -221,9 +222,10 @@ Phone push (ntfy), Slack webhook or email for urgent questions. See
 Lets the controller merge through a locked-down helper that holds your merge
 token. Agents never see the token. Follow
 [auto-land setup](install-profiles.md#auto-land-owner-setup). Without it, you
-approve and merge in GitHub. Each repository's landing train needs a
-[train timer](install-profiles.md#landing-train-timer) to run without an
-operator. Before the first helper landing, set the repository's rules as in
+approve and merge in GitHub. Each repository's landing train needs one
+runner to run without an operator: a
+[train timer](install-profiles.md#landing-train-timer), or the coordinator
+where `coordinator_lands` opts in, never both. Before the first helper landing, set the repository's rules as in
 [landing gates](owner.md#landing-gates).
 
 ## Daily use
@@ -349,18 +351,22 @@ Mechanics: [builders and the gate](how-it-works.md#builders-and-the-gate).
 Rules: [landing gates](owner.md#landing-gates).
 
 - **One train per repository**, no admin merges ([ROLE-2](roles.md#1-team)).
-  The console Landings tab shows each train's real order.
-- **Our builders decide** where a repository names builder verdicts; hosted CI
-  is then advisory, and a failure on `main` is fixed forward
-  ([ROLE-20](roles.md#2-gates)). Settings as of 2026-12-02: `hgl-ai` macOS and
+  Cars go in Ready order unless `gh train order` sets another; the console
+  Landings tab shows each train's real order.
+- **Our builders decide** where a repository names builder verdicts and sets
+  hosted checks advisory; a failure on `main` is fixed forward. A change that
+  skips every builder verdict, such as docs only, is judged by the hosted
+  checks ([ROLE-20](roles.md#2-gates)). Settings as of 2026-12-02: `hgl-ai` macOS and
   Linux, `hgl-compiler` Linux and macOS. `hgraph` has no builder verdicts and
   is gated by its hosted checks; Windows builds run for `hgraph` only.
 - **Specification owner bar** (`hgl_spec`, `hgl_core`): the architect's sign-off
   or your exact-head approval, an independent review (Astra high, else Carbon
-  high), and no open owner question on the pull request or a linked issue.
-  `hgl_std` needs only the independent review. Agents open these pull requests
-  from the bot account.
-- **Your own pull requests** cannot get the lander's approval; you merge them.
+  high), and no open owner question or owner-question label (such as
+  `needs-owner`) on the pull request or its task issues. `hgl_std` needs only
+  the independent review.
+- **Not your own pull requests.** One you authored or last pushed cannot get
+  the required approval, and nothing bypasses it. Have an agent open and push
+  it from the bot account ([ROLE-2](roles.md#1-team)).
 - **Your caps** (2026-12-02). Open pull requests: `hgl-ai` 6, drafts included,
   landing-machinery fixes exempt; `hgraph` 2 (3 during model trials);
   `hgl-compiler` 2 feature pull requests, gate-machinery fixes exempt. `hgraph`
