@@ -180,7 +180,8 @@ async fn hgl_ai_landing_activates_another_repositorys_recipe_and_reports_its_rev
     assert_eq!(recipe.value, LAND_RECIPE.as_bytes());
     let line = format!("Imported recipe.alpha revision {}.", recipe.revision);
     assert!(landed.after.contains(&line), "{:?}", landed.after);
-    let notes = b
+    let reader = bus(&h).await;
+    let notes = reader
         .read_notes(&[Seat::broadcast()], 1, 100, Duration::ZERO)
         .await
         .unwrap();
@@ -188,7 +189,12 @@ async fn hgl_ai_landing_activates_another_repositorys_recipe_and_reports_its_rev
         notes
             .iter()
             .filter(|note| note.note.kind == Kind::Landed)
-            .any(|note| note.note.body.contains(&line))
+            .any(|note| note.note.body.contains(&line)),
+        "{:?}",
+        notes
+            .iter()
+            .map(|note| &note.note.body)
+            .collect::<Vec<_>>()
     );
     assert!(b.build_get("recipe.hgl-ai").await.unwrap().is_none());
     assert!(b.build_get("recipe.beta").await.unwrap().is_none());
