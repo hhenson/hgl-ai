@@ -555,6 +555,7 @@ mod reuse;
 
 mod class;
 mod clean;
+#[cfg(feature = "integration-tests")]
 mod controller;
 mod disk;
 mod ends;

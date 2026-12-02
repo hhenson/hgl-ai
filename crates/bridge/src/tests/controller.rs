@@ -66,7 +66,7 @@ async fn a_headless_controller_turn_per_trigger_carries_runbook_and_policy() {
         "[console] Tick (front car demo#7 merged, record stuck)",
     );
     let cases = [
-        (ready, "ready", "ready (escalated, no routing decision"),
+        (ready, "ready", "ready reaching you (no routing decision"),
         (
             receipt,
             "receipt",

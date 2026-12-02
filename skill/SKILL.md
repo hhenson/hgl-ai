@@ -144,7 +144,8 @@ Use the JSON body below for `receipt`.
 Headless (`headless = true`, OWN-7): the bridge starts a turn for each batch of
 notes; never run `note wait`. Each turn starts from `hgl-ai decision tail`,
 `hgl-ai thread list --open` and `hgl-ai state get main`, never a previous
-turn's transcript. On a `tick`, and after a landing, a release, a blocked seat
+turn's transcript. On a `tick` (once `[fleet] status_post_every` has passed
+since the last, when set), and after a landing, a release, a blocked seat
 or a gate failing twice, post a terse status report: landed, in flight,
 blocked, backlog changes. Judge each receipt at its exact head on the
 current `main`. A merge needs a clean receipt from a family other than the
@@ -158,7 +159,7 @@ it again.
 Headless runbook (docs/owner.md §5; the prompt names the turn's triggers and
 renders the fleet policy: open-PR caps, work preferences, pools, family rules,
 owner-only actions, cadence):
-- `ready` with no routing decision: a reviewer of another family from the pool;
+- `ready` with no routing decision, or an `escalate` one: a reviewer of another family from the pool;
   `review` with `--issue <PR>` and the full head.
 - `receipt`: findings go back with `gh sendback` at the full head, to the task
   issue; a clean one lands with `gh land` once every gate holds.
@@ -169,8 +170,10 @@ owner-only actions, cadence):
   config); send unsent findings; for a clean PR outside its train take the reason
   from `state get prs`, not `train status`, and fix it (a Ready at the
   train-merge head, a stale `needs-owner` or `hold` label, a flaky hosted check:
-  re-run and file); release a stuck front car whose PR merged; under each
-  repository's cap clear closed-issue trees, then assign by `gh pick-worker`;
+  re-run and file; a hand-written Ready comment: ask the author to resend through
+  `note send --kind ready`); release a stuck front car whose PR merged; under each
+  repository's cap clear closed-issue trees, then assign the first eligible seat
+  (`gh pick-worker --json`) of the first matching fleet preference;
   clear stale owner labels whose thread is answered; post the status when due.
 - A note an implementor acts on in its tree uses the task issue. Read a thread
   before acting on it; a non-answer is no ruling. A round-3 escalation is yours:

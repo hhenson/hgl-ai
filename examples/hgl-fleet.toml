@@ -1,7 +1,9 @@
 # HGL fleet policy for the headless controller (OWN-7, hgl-ai#721). Merge into the
 # controller host's configuration. Pools, gates and the worker allowlist stay under
 # [github] (examples/hgl-github.toml); the tick cadence is [console] status_every.
-# Caps and the off-peak row are starting values; the owner sets them.
+# The caps are starting values; the owner sets them.
+# Off-peak review preference (DeepSeek reviewers plus Kimi outside the weekday UTC
+# peaks) is a review-pool schedule, not a work preference: see hgl-ai#545.
 [fleet]
 status_post_every = "3h"
 
@@ -12,12 +14,6 @@ hgl_spec = 2
 hgl_core = 2
 
 # docs/roles.md §3, first and second choices; the first matching row wins.
-[[fleet.prefer]]
-class = "simple"
-hours = "22:00-06:00"
-models = ["kimi-code/k3"]
-note = "metered provider: off-peak only"
-
 [[fleet.prefer]]
 class = "simple"
 models = ["gpt-6.1-terra", "gemini-4-hydrogen", "claude-sonnet-5-5"]

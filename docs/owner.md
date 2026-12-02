@@ -10,7 +10,8 @@ GitHub stays the record (PROTO-1).
 ## 1. Interactions
 
 - **OWN-1 — Status.** The controller posts a status report on a schedule
-  (`[console] status_every`, 2 h) and after a notable event (a landing, a
+  (`[fleet] status_post_every` when set, else every `[console] status_every` tick,
+  2 h) and after a notable event (a landing, a
   release, a blocked seat, a gate failing twice). A report is terse Markdown: what
   landed, what is in flight, what is blocked, what changed in the backlog. Reports
   are kept; the console shows the newest first.
@@ -297,26 +298,30 @@ Each turn reads `decision tail`, `thread list --open` and `state get main` first
 
 | Trigger | Action |
 | --- | --- |
-| `ready` (escalated: no routing decision) | Pick a reviewer from the pool, of another family; `review` with `--issue <PR>` and the full head. |
+| `ready` (no routing decision, or an `escalate` one) | Pick a reviewer from the pool, of another family; `review` with `--issue <PR>` and the full head. |
 | `receipt` | Judge it at its head on current `main`. Findings: `gh sendback` at the full head, to the task issue. Clean: `gh land` once every gate holds. |
 | `blocked`, `question` | Answer from the decision log, a known issue or the skill; a ruling goes to the owner (`hgl-ai ask`). |
 | owner `answer`, `note` | `thread show`, post the ruling once on its issue, then act. |
 | `tick` | The tick checklist. |
 
 **Tick checklist.**
-1. Route every Ready with no routing decision (`route list`). Route by hand Readys
+1. Route every Ready with no routing decision or an `escalate` one (`route list`). Route by hand Readys
    from hosts without routing config.
 2. Send every unsent findings receipt to its author, addressed to the task issue.
 3. For a clean PR outside its train, take the reason from `state get prs`, not
    `train status`. Fix a Ready at the train-merge head, a stale `needs-owner` or
-   `hold` label, or a flaky hosted check (re-run and file it).
+   `hold` label, a flaky hosted check (re-run and file it), or a hand-written Ready
+   comment: the train sees only the canonical `[family] Ready: repo#N at <full head>`
+   that `note send --kind ready` posts, so ask the author to resend through the tool.
 4. A front car whose PR merged but whose record is stuck: check the coordinator
    released it; otherwise `gh train drop` and file it.
 5. For each repository below its open-PR cap: clear trees of closed issues
-   (`tree list --stale`), then assign a named eligible issue to the seat
-   `gh pick-worker` names.
+   (`tree list --stale`), then assign a named eligible issue. Take the eligible seats
+   from `gh pick-worker --json` and the first seat of the first matching
+   `[[fleet.prefer]]` row; else the picker's choice.
 6. Clear stale `needs-owner`, `hold` and freeze labels whose owner thread is answered.
-7. Post a status when due (`status post`): Markdown sections, leading with what each
+7. Post the periodic status once `status_post_every` has passed since the last
+   (`status list`; every tick when unset): Markdown sections, leading with what each
    landing lets the owner do.
 
 **Note rules.** A review request and a sendback carry the full head; a review request

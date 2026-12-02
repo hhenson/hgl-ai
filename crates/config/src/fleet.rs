@@ -189,7 +189,7 @@ mod tests {
     fn the_hgl_fleet_example_is_valid() {
         let c = parse(include_str!("../../../examples/hgl-fleet.toml")).unwrap();
         assert_eq!(c.fleet.open_prs["hgl-ai"], 4);
-        assert_eq!(c.fleet.prefer[0].hours.as_deref(), Some("22:00-06:00"));
+        assert_eq!(c.fleet.prefer[0].class, Some(TaskClass::Simple));
         assert_eq!(c.fleet.owner_only, default_owner_only());
     }
 
