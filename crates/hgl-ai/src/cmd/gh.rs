@@ -720,15 +720,18 @@ fn audit_gh(cmd: &Cmd) -> Option<GhAudit> {
         Cmd::Pins {
             cmd: PinsCmd::Sync { dry_run: false, .. },
         } => a("pins", "", 0, None),
-        Cmd::Bump(_) => a("release", "", 0, None),
-        Cmd::Release {
-            cmd: ReleaseCmd::Import(_),
-        } => a("release", "", 0, None),
+        // Bump and release import are dispatched before `run_github`; their audit happens
+        // where they run (see `run`).
         Cmd::Tap {
-            cmd: TapCmd::Release { .. },
-        } => a("tap", "", 0, None),
+            cmd: TapCmd::Release { dry_run, .. },
+        } if !*dry_run => a("tap", "", 0, None),
         _ => None,
     }
+}
+
+/// Whether a dispatched mutating command wrote and so earns its turn-record action.
+fn recorded(result: &anyhow::Result<i32>, dry_run: bool) -> bool {
+    !dry_run && result.as_ref().is_ok_and(|code| *code == EXIT_OK)
 }
 
 fn batch_error(e: hgl_ai_gh::Error) -> anyhow::Error {
@@ -762,10 +765,35 @@ pub fn run(
         cmd @ (Cmd::Land(_) | Cmd::MergeIfClean(_) | Cmd::ApproveAndMerge { .. }) => {
             Box::pin(run_landing(ctx, cmd))
         }
-        Cmd::Bump(args) => Box::pin(bump::run(ctx, args)),
+        // Bump and import do not pass through `run_github`: record their write here.
+        Cmd::Bump(args) => {
+            let dry_run = args.dry_run;
+            let repo = args
+                .release
+                .as_deref()
+                .and_then(|selector| selector.split(':').next())
+                .map(String::from);
+            Box::pin(async move {
+                let result = Box::pin(bump::run(ctx, args)).await;
+                if recorded(&result, dry_run) {
+                    super::audit::github("release", repo.as_deref().unwrap_or(""), 0, None);
+                }
+                result
+            })
+        }
         Cmd::Release {
             cmd: ReleaseCmd::Import(args),
-        } => Box::pin(bump::import(ctx, args)),
+        } => {
+            let dry_run = args.dry_run;
+            let repo = args.repo.split(':').next().unwrap_or("").to_string();
+            Box::pin(async move {
+                let result = Box::pin(bump::import(ctx, args)).await;
+                if recorded(&result, dry_run) {
+                    super::audit::github("release", &repo, 0, None);
+                }
+                result
+            })
+        }
         _ => Box::pin(run_github(ctx, args)),
     }
 }
@@ -885,7 +913,7 @@ async fn run_landing(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<i32> {
         },
         _ => unreachable!("landing command"),
     };
-    if result.as_ref().is_ok_and(|code| *code == EXIT_OK)
+    if recorded(&result, false)
         && let Some(a) = audit
     {
         super::audit::github(a.op, &a.repo, a.issue, a.head.as_deref());
@@ -896,7 +924,7 @@ async fn run_landing(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<i32> {
 async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let audit = audit_gh(&args.cmd);
     let result = Box::pin(run_github_inner(ctx, args)).await;
-    if result.as_ref().is_ok_and(|code| *code == EXIT_OK)
+    if recorded(&result, false)
         && let Some(a) = audit
     {
         super::audit::github(a.op, &a.repo, a.issue, a.head.as_deref());
@@ -1816,6 +1844,40 @@ mod tests {
             not_ready_line(&l, true),
             l.outcome.line,
             "--json has `after`"
+        );
+    }
+
+    /// hgl-ai#728 r13: a dry run writes nothing, so it earns no turn-record action.
+    #[test]
+    fn only_a_dispatched_write_is_recorded() {
+        assert!(recorded(&Ok(EXIT_OK), false));
+        assert!(!recorded(&Ok(EXIT_OK), true), "a dry run");
+        assert!(!recorded(&Ok(4), false), "a failed gate");
+        assert!(!recorded(&Err(anyhow::anyhow!("failed")), false));
+        let tap = |dry_run| Cmd::Tap {
+            cmd: TapCmd::Release {
+                version: "1.0.0".into(),
+                pr: None,
+                sha: None,
+                skip_review_wait: false,
+                trailer: None,
+                dry_run,
+            },
+        };
+        assert!(audit_gh(&tap(true)).is_none(), "tap release --dry-run");
+        assert_eq!(audit_gh(&tap(false)).map(|a| a.op), Some("tap"));
+        // Bump and import are dispatched before `run_github`; their audit is there, so
+        // this second one must not record them again.
+        assert!(audit_gh(&Cmd::Bump(bump::Args::for_test(false))).is_none());
+        assert!(
+            audit_gh(&Cmd::Release {
+                cmd: ReleaseCmd::Import(bump::ImportArgs {
+                    repo: "alpha".into(),
+                    file: "release.toml".into(),
+                    dry_run: false,
+                }),
+            })
+            .is_none()
         );
     }
 }

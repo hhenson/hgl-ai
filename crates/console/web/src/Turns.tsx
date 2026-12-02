@@ -216,7 +216,8 @@ export function Turns({ search, session }: { search: string; session?: Session }
         ) : null}
         {data && data.truncated ? (
           <p role="status" className="banner">
-            Only the newest {data.limit} records were read; narrow the window or filters.
+            Only the newest {data.scan_limit} records in this window were scanned; older
+            matches may be missing. Narrow the window.
           </p>
         ) : null}
         {data && data.total > data.limit ? (

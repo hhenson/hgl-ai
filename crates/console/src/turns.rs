@@ -25,7 +25,8 @@ use crate::threads::{reader, unavailable};
 type AppState = State<Arc<App>>;
 type ApiResult = Result<Json<Value>, ApiError>;
 
-/// Records read per request; the stream keeps 14 days, so this bounds one page's scan.
+/// Records scanned per request; the stream keeps 14 days, so this bounds one page's scan.
+/// One more is read so the API can tell that the window held more than this.
 const READ_MAX: usize = 1000;
 /// Detail lookups reach the whole retention window, plus a day of clock skew.
 const DETAIL_DAYS: i64 = 15;
@@ -137,6 +138,17 @@ fn task_text(r: &TurnRecord) -> String {
     }
 }
 
+/// Keep the newest [`READ_MAX`] records of the scan and say whether the scan had to drop
+/// any: `truncated` is about the window's records, never the filtered result, so a filter
+/// that leaves fewer matches cannot hide an omitted older record.
+fn scanned(mut msgs: Vec<hgl_ai_bus::StreamMsg>) -> (Vec<hgl_ai_bus::StreamMsg>, bool) {
+    if msgs.len() <= READ_MAX {
+        return (msgs, false);
+    }
+    msgs.drain(..msgs.len() - READ_MAX);
+    (msgs, true)
+}
+
 /// Parse, verify and serve-time redact one stored record.
 fn read(payload: &[u8], subject: &str, now: &str) -> Option<TurnRecord> {
     let mut record: TurnRecord = serde_json::from_slice(payload).ok()?;
@@ -153,10 +165,17 @@ pub async fn list(State(app): AppState, h: HeaderMap, Query(f): Query<TurnSearch
     let bus = reader(&app, &h)?;
     let window = window(&f.window)?;
     let since = Utc::now() - window;
+    // One more than the scan cap tells whether the window held more than the cap.
     let msgs = bus
-        .history(STREAM_TURNS, &format!("{TURNS_PREFIX}.>"), since, READ_MAX)
+        .history(
+            STREAM_TURNS,
+            &format!("{TURNS_PREFIX}.>"),
+            since,
+            READ_MAX + 1,
+        )
         .await
         .map_err(|_| unavailable())?;
+    let (msgs, truncated) = scanned(msgs);
     let now = hgl_ai_proto::utc_now_stamp();
     let filter = Filter::new(&f);
     let mut entries: Vec<TurnRecord> = msgs
@@ -184,7 +203,8 @@ pub async fn list(State(app): AppState, h: HeaderMap, Query(f): Query<TurnSearch
         "pages": total.div_ceil(limit),
         "limit": limit,
         "window": label(&window),
-        "truncated": total == READ_MAX,
+        "truncated": truncated,
+        "scan_limit": READ_MAX,
         "entries": rows,
     })))
 }
@@ -336,5 +356,30 @@ mod tests {
             "20261202T143100Z-build-1-architect-1-1"
         ));
         assert!(!hgl_ai_proto::turns::check_id("../../x"));
+    }
+
+    #[test]
+    fn truncation_is_about_the_scan_not_the_filtered_result() {
+        let msg = |seq| {
+            hgl_ai_bus::StreamMsg::detached(
+                seq,
+                "hgl.turns.record.20261202T143100Z-build-1-architect-1-1",
+                Vec::new(),
+            )
+        };
+        // Exactly the scan cap: nothing was omitted, so no truncation.
+        let (kept, truncated) = scanned((0..READ_MAX as u64).map(msg).collect());
+        assert!(!truncated);
+        assert_eq!(kept.len(), READ_MAX);
+        // One more than the cap: the oldest was omitted, whatever a filter later keeps.
+        let (kept, truncated) = scanned((0..READ_MAX as u64 + 1).map(msg).collect());
+        assert!(truncated);
+        assert_eq!(kept.len(), READ_MAX);
+        assert_eq!(kept[0].seq, 1, "the newest READ_MAX are kept");
+        assert_eq!(kept[READ_MAX - 1].seq, READ_MAX as u64);
+        // Fewer than the cap: never truncated.
+        let (kept, truncated) = scanned(vec![msg(1), msg(2)]);
+        assert!(!truncated);
+        assert_eq!(kept.len(), 2);
     }
 }

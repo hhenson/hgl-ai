@@ -182,7 +182,10 @@ export interface TurnPage {
   pages: number;
   limit: number;
   window: string;
+  /** The window held more records than the server scanned (`scan_limit`). */
   truncated: boolean;
+  /** The most records one request scans; older ones may be omitted. */
+  scan_limit: number;
   entries: TurnRecord[];
 }
 

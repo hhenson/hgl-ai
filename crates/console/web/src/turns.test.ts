@@ -43,7 +43,7 @@ const record: TurnRecord = {
 };
 
 const page: TurnPage = {
-  total: 120, page: 0, pages: 3, limit: 50, window: "24h", truncated: false,
+  total: 120, page: 0, pages: 3, limit: 50, window: "24h", truncated: false, scan_limit: 1000,
   entries: [record, { ...record, id: "20261202T140000Z-build-1-controller-4242-6", outcome: "failed", error: "exit 1", summary: undefined }],
 };
 
@@ -108,6 +108,13 @@ it("keeps the window and filters in the URL", () => {
 it("says so when no turn matches", () => {
   const html = renderTurns("?seat=nobody", { ...page, total: 0, pages: 0, entries: [] });
   expect(html).toContain("No turn matches these filters.");
+});
+
+it("reports the scan limit only when the window held more records", () => {
+  expect(renderTurns("", page)).not.toContain("were scanned");
+  const html = renderTurns("", { ...page, truncated: true, scan_limit: 1000 });
+  expect(html).toContain("newest 1000 records in this window were scanned");
+  expect(html).toContain("older matches may be missing");
 });
 
 it("shows one turn's trigger, actions, summary and runbook revision", () => {
