@@ -246,7 +246,10 @@ pub async fn periodic_status(
 /// alone, so another field it cannot decode does not hide the heading; `None` when not even
 /// the body can be read.
 fn periodic_match(payload: &[u8], interval: &str) -> Option<bool> {
-    let b: PeriodicBody = serde_json::from_slice(payload).ok()?;
+    // Valid UTF-8 throughout first: a skipped field is not otherwise checked, and a record
+    // that is not text is no readable report.
+    let text = std::str::from_utf8(payload).ok()?;
+    let b: PeriodicBody = serde_json::from_str(text).ok()?;
     Some(hgl_ai_proto::runbook::is_periodic_for(&b.0, interval))
 }
 
@@ -361,6 +364,16 @@ mod periodic_tests {
                 "{extra:.20}"
             );
         }
+        // r6: an invalid byte in an ignored string makes the record unreadable, matching
+        // or not, so absence is never confirmed past it.
+        let mut bad = br#"{"body":"landed","x":""}"#.to_vec();
+        bad.insert(bad.len() - 2, 0xff);
+        assert!(std::str::from_utf8(&bad).is_err());
+        assert_eq!(periodic_match(&bad, I), None);
+        let mut bad_heading =
+            format!(r#"{{"body":"Periodic status for {I}","x":""}}"#).into_bytes();
+        bad_heading.insert(bad_heading.len() - 2, 0xff);
+        assert_eq!(periodic_match(&bad_heading, I), None);
         assert_eq!(periodic_match(br#"["landed"]"#, I), None);
         let heading_array = format!(r#"["Periodic status for {I}"]"#);
         assert_eq!(periodic_match(heading_array.as_bytes(), I), None);

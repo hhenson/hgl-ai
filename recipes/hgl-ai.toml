@@ -226,6 +226,16 @@ parser = "lines"
 needs = ["tool:cargo"]
 
 [[step]]
+name = "periodic-lookup-integration"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test bus_cli periodic_lookup_outcomes_as_the_binary -- --exact"
+platforms = ["linux", "macos"]
+paths = ["crates/owner/**", "crates/hgl-ai/src/cmd/owner.rs", "crates/hgl-ai/tests/bus_cli.rs", "crates/proto/src/runbook.rs", "crates/bus/src/feed.rs", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
 name = "bridge-controller-integration"
 run = "cargo test -p hgl-ai-bridge --locked --features integration-tests tests::controller"
 platforms = ["linux", "macos"]

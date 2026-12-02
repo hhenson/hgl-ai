@@ -690,6 +690,7 @@ fn an_interactive_wait_holds_the_seat_lease() {
 }
 
 /// Store one raw status record, as any writer of the owner stream could.
+#[cfg(feature = "integration-tests")]
 async fn store_status(hub: &Hub, payload: &[u8]) {
     let c = async_nats::ConnectOptions::with_token(hub.token())
         .connect(hub.url.as_str())
@@ -709,7 +710,10 @@ async fn store_status(hub: &Hub, payload: &[u8]) {
 /// hgl-ai#721 (r6): `status list --periodic` as the binary, each case on a hub of its own
 /// so no earlier record decides it. A stored array alone is a failed read (non-zero, empty
 /// stdout), never `absent:`; metadata an ordinary read skips (`1e400`, 130 nested arrays)
-/// leaves a report readable, matching or not.
+/// leaves a report readable, matching or not. Integration tier (hgl-ai#305): three
+/// `nats-server`s, which the recipe step `periodic-lookup-integration` declares, so a
+/// missing broker fails rather than passes.
+#[cfg(feature = "integration-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn periodic_lookup_outcomes_as_the_binary() {
     let interval = hgl_ai_proto::utc_stamp(chrono::Utc::now() - chrono::Duration::seconds(30));
@@ -724,7 +728,7 @@ async fn periodic_lookup_outcomes_as_the_binary() {
 
     // The array, alone, after a confirmed absence on the same empty stream.
     let Some(hub) = Hub::start("periodic-array") else {
-        return;
+        panic!("the integration tier needs nats-server on PATH");
     };
     ok(&hub.run(&["init"]));
     assert!(ok(&lookup(&hub)).starts_with("absent: "));
@@ -740,7 +744,7 @@ async fn periodic_lookup_outcomes_as_the_binary() {
         ("periodic-deep", deep),
     ] {
         let Some(hub) = Hub::start(tag) else {
-            return;
+            panic!("the integration tier needs nats-server on PATH");
         };
         ok(&hub.run(&["init"]));
         store_status(&hub, report("landed", &extra).as_bytes()).await;
