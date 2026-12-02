@@ -700,16 +700,24 @@ async fn train_build_request_recovers_each_interrupted_dispatch() {
 
 #[tokio::test]
 async fn train_removes_car_with_stored_not_run_after_restart() {
-    train_rechecks_transient_departure(false).await;
+    train_rechecks_transient_departure(crate::gate::GateFailure::BuildNotRun).await;
 }
 
 #[tokio::test]
 async fn train_readmits_after_threads_resolve_at_the_same_ready_head() {
-    train_rechecks_transient_departure(true).await;
+    train_rechecks_transient_departure(crate::gate::GateFailure::Unresolved).await;
 }
 
-async fn train_rechecks_transient_departure(unresolved: bool) {
+#[tokio::test]
+async fn train_readmits_after_hosted_checks_pass_at_the_same_ready_head() {
+    train_rechecks_transient_departure(crate::gate::GateFailure::ChecksFailed).await;
+}
+
+async fn train_rechecks_transient_departure(failure: crate::gate::GateFailure) {
+    use crate::gate::GateFailure;
     use serde_json::{Value, json};
+    let unresolved = failure == GateFailure::Unresolved;
+    let checks = failure == GateFailure::ChecksFailed;
 
     let Some(r) = GateRig::start(false).await else {
         return;
@@ -719,7 +727,9 @@ async fn train_rechecks_transient_departure(unresolved: bool) {
     s.repos = vec!["demo".into()];
     let rules = s.gates.get_mut("demo").unwrap();
     rules.train = true;
-    rules.verdicts = vec![r.name.into()];
+    if !checks {
+        rules.verdicts = vec![r.name.into()];
+    }
     let lock = LandLock::acquire(&r.b, "demo", "first pass", Duration::ZERO)
         .await
         .unwrap();
@@ -741,7 +751,7 @@ async fn train_rechecks_transient_departure(unresolved: bool) {
         });
     }
     train::write(&r.b, "demo", &lock, &mut snap).await.unwrap();
-    if !unresolved {
+    if failure == GateFailure::BuildNotRun {
         r.b.verdict_put(
             &r.key(&r.head, &r.m1).await,
             &format!(
@@ -775,12 +785,17 @@ async fn train_rechecks_transient_departure(unresolved: bool) {
         "late":{"nodes":[{"author":{"login":"octo"}, "body":format!("[codex] Ready: demo#7 at {}", r.head), "createdAt":"2026-11-29T00:00:00Z"}]}});
     let batch =
         json!({"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{"nodes":[node]}}}});
-    let github = |resolved| {
+    let github = |recovered: bool| {
+        let conclusion = if checks && !recovered {
+            "failure"
+        } else {
+            "success"
+        };
         FakeGh::default()
         .on(
             "pullRequest(number: 7)",
             &json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[
-                {"isResolved":resolved,"comments":{"nodes":[{"author":{"login":"reviewer","__typename":"User"}}]}}
+                {"isResolved":!unresolved || recovered,"comments":{"nodes":[{"author":{"login":"reviewer","__typename":"User"}}]}}
             ]}}}}}).to_string(),
         )
                 .on(
@@ -797,14 +812,14 @@ async fn train_rechecks_transient_departure(unresolved: bool) {
             &json!({"object":{"sha":r.m1}}).to_string(),
         )
         .on("compare/", r#"{"ahead_by":0}"#)
-        .on("/check-runs?", r#"{"check_runs":[]}"#)
+        .on("/check-runs?", &json!({"check_runs":[{"id":1,"name":"hosted","status":"completed","conclusion":conclusion}]}).to_string())
         .on("/status?", r#"{"statuses":[]}"#)
         .once("issues/7/comments?", &reviewed)
         .on("issues/7/comments?", &json!(posted).to_string())
         .on("issues/8/comments?", &reviewed)
         .on("-X POST", "{}")
     };
-    let gh = auto_land_fixture(github(!unresolved), &s.full("demo"), &r.m1);
+    let gh = auto_land_fixture(github(false), &s.full("demo"), &r.m1);
     let origin = r.seed.parent().unwrap().join("origin.git");
     let other = bus(&r.h).await;
     let lines = train::step(
@@ -835,14 +850,7 @@ async fn train_rechecks_transient_departure(unresolved: bool) {
     let calls = gh.calls();
     assert_eq!(calls.iter().filter(|c| c.contains("-X POST")).count(), 1);
     assert!(!calls.iter().any(|c| c.contains("untrusted build error")));
-    assert_eq!(
-        resumed.left[0].why,
-        if unresolved {
-            "unresolved review threads"
-        } else {
-            "local build did not run"
-        }
-    );
+    assert_eq!(resumed.left[0].why, failure.reason());
     assert!(resumed.left[0].infrastructure.is_some());
     let url = origin.to_str().unwrap();
     if unresolved {
@@ -5167,6 +5175,8 @@ async fn author_merge_keeps_position_only_after_new_ready() {
         ready_at: None,
         ready_cleared: None,
         carried_ready_at: None,
+        train_merge: None,
+        train_ready_at: None,
         comment_gap: false,
         url: String::new(),
         review_url: None,

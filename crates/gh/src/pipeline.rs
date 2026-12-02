@@ -696,7 +696,7 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
         let ready = ready_at.is_some();
         let departure = train.left.iter().rev().find(|l| l.pr == pr);
         let left = departure
-            .filter(|l| l.needs_ready(ready_at))
+            .filter(|l| l.needs_ready(&head, ready_at))
             .map(|l| clean(&l.why, 80));
         // The gate asks no build of a change in skipped paths only.
         let builds = match &base {
