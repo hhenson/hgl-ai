@@ -68,7 +68,26 @@ async fn shadow_intake_and_digest_use_scoped_grants_on_both_layouts() {
             model: "none".into(),
         };
         screen.screen_log_put(&log).await.unwrap();
-        assert_eq!(screen.screen_log_get(seq).await.unwrap(), Some(log));
+        assert_eq!(screen.screen_log_get(seq).await.unwrap(), Some(log.clone()));
+        let delivery = hgl_ai_proto::screen::ScreenLog {
+            action: hgl_ai_proto::screen::ScreenAction::Defer,
+            mode: hgl_ai_proto::screen::ScreenMode::Act,
+            rule: Some("routing-digest".into()),
+            ..log.clone()
+        };
+        seat_bus.screen_delivery(&delivery).await.unwrap();
+        seat_bus.screen_turn(Kind::Tick, seq).await.unwrap();
+        seat_bus.screen_turn(Kind::Note, seq + 1).await.unwrap();
+        let reader = hub.bus("screen-rules").await;
+        assert_eq!(reader.screen_log(0).await.unwrap(), [delivery, log]);
+        assert_eq!(
+            reader.screen_turn_counts(0).await.unwrap(),
+            [("tick".into(), 1), ("note".into(), 1)].into()
+        );
+        assert_eq!(
+            reader.screen_turn_counts(seq).await.unwrap(),
+            [("note".into(), 1)].into()
+        );
         let digest = Note::new(Seat::screen(), controller, Kind::Note, format!("seq {seq}"));
         assert!(matches!(
             seat_bus.send(&digest).await,

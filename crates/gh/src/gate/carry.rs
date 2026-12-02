@@ -15,15 +15,19 @@ pub(super) enum Policy {
     Signoff,
 }
 
+/// A merged commit counts when it is reachable from one of `bases`: `main`, and for a
+/// receipt waiting on a train, the car ahead.
 pub(super) async fn from_remote(
     url: &str,
     head: &str,
-    main: &str,
+    bases: &[&str],
     verdicts: &BTreeMap<&str, Verdict>,
     token: Option<&str>,
     policy: Policy,
 ) -> Proof<Option<Vec<String>>> {
-    let scratch = fetch_commits(url, &[head, main], token)
+    let mut wanted = vec![head];
+    wanted.extend_from_slice(bases);
+    let scratch = fetch_commits(url, &wanted, token)
         .await
         .map_err(|e| e.to_string())?;
     let git = scratch.path();
@@ -31,8 +35,10 @@ pub(super) async fn from_remote(
     // ROLE-11 (HPH 2026-11-29, hgl-ai#231): a merge carries when what it merged is
     // reachable from `main`: a commit of `main`, or the head of a train car ahead once that
     // car has landed (the second parent of `main`'s merge of it).
-    let main_history = success(git, &["rev-list", main]).await?;
-    let main_history: BTreeSet<_> = main_history.lines().collect();
+    let mut rev_list = vec!["rev-list"];
+    rev_list.extend_from_slice(bases);
+    let base_history = success(git, &rev_list).await?;
+    let base_history: BTreeSet<_> = base_history.lines().collect();
     let mut commit = head.to_string();
     let mut ancestors = Vec::new();
     loop {
@@ -45,7 +51,7 @@ pub(super) async fn from_remote(
         let [tree, parent, merged] = fields.as_slice() else {
             return Ok(None);
         };
-        if !main_history.contains(merged) {
+        if !base_history.contains(merged) {
             return Ok(None);
         }
         // Inspect both the conflict paths and the difference from Git's automatic tree.
@@ -97,6 +103,11 @@ pub(super) async fn from_remote(
             if conflicts.is_empty() || !terminated {
                 return Err("git merge-tree gave invalid conflict paths".into());
             }
+        }
+        // A conflict-free merge does not mean a reviewed edit still behaves as reviewed: main
+        // may change what it means from another line of the same file (hgl-ai#606).
+        if policy == Policy::Review && !disjoint_changes(git, parent, merged).await? {
+            return Ok(None);
         }
         if policy == Policy::Review && auto_tree != *tree {
             let diff = output(
@@ -151,6 +162,42 @@ async fn same_changes(git: &Path, parent: &str, merged: &str, tree: &str) -> Pro
         ]
     };
     Ok(output(git, &changes(base, parent)).await? == output(git, &changes(merged, tree)).await?)
+}
+
+/// Whether main's changes since the merge base touch no file the pull request changed.
+/// Documentation may overlap: its conflict resolutions carry by ruling (hgl-ai#215). With no
+/// single merge base nothing is shown, so nothing carries.
+async fn disjoint_changes(git: &Path, parent: &str, merged: &str) -> Proof<bool> {
+    let bases = success(git, &["merge-base", "--all", parent, merged]).await?;
+    let [base] = bases.split_whitespace().collect::<Vec<_>>()[..] else {
+        return Ok(false);
+    };
+    let mine = changed_paths(git, base, parent).await?;
+    let theirs = changed_paths(git, base, merged).await?;
+    Ok(mine.intersection(&theirs).all(|path| documentation(path)))
+}
+
+async fn changed_paths(git: &Path, base: &str, to: &str) -> Proof<BTreeSet<Vec<u8>>> {
+    let paths = output(
+        git,
+        &[
+            "diff-tree",
+            "-r",
+            "--no-renames",
+            "--name-only",
+            "--no-commit-id",
+            "-z",
+            base,
+            to,
+            "--",
+        ],
+    )
+    .await?;
+    Ok(paths
+        .split(|&b| b == 0)
+        .filter(|p| !p.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect())
 }
 
 fn documentation(path: &[u8]) -> bool {
@@ -232,7 +279,7 @@ mod tests {
             from_remote(
                 self.0.path().to_str().unwrap(),
                 &self.git(&["rev-parse", "HEAD"]),
-                &self.git(&["rev-parse", "main"]),
+                &[&self.git(&["rev-parse", "main"])],
                 &candidates
                     .iter()
                     .map(|&head| (head, Verdict::Clean))
@@ -299,7 +346,7 @@ mod tests {
             from_remote(
                 repo.0.path().to_str().unwrap(),
                 &repo.git(&["rev-parse", "HEAD"]),
-                &main,
+                &[&main],
                 &BTreeMap::from([(signed.as_str(), Verdict::Clean)]),
                 None,
                 Policy::Signoff,
@@ -485,16 +532,48 @@ mod tests {
         assert_eq!(repo.carry(&[&reviewed]).await, None);
     }
 
+    /// hgl-ai#606 (r6): Git merges these without a conflict, yet main's change of the unit
+    /// on another line changes what the reviewed line means.
+    #[tokio::test]
+    async fn a_clean_merge_into_a_file_the_pr_changed_does_not_carry() {
+        let lines = |first: &str, last: &str| format!("{first}\nb\nc\nd\ne\nf\n{last}\n");
+        let repo = History::new();
+        repo.advance_main("delay.rs", &lines("delay = 0ms", "unit = ms"));
+        repo.git(&["merge", "--ff-only", "main"]);
+        let reviewed = repo.commit("delay.rs", &lines("delay = 2ms", "unit = ms"));
+        repo.advance_main("delay.rs", &lines("delay = 0ms", "unit = s"));
+        repo.git(&["merge", "--no-ff", "--no-edit", "main"]);
+        // No conflict: the reviewed 2 ms became 2 s.
+        assert_eq!(
+            repo.git(&["show", "HEAD:delay.rs"]),
+            lines("delay = 2ms", "unit = s").trim_end()
+        );
+        assert_eq!(repo.carry(&[&reviewed]).await, None);
+
+        // A version bump in files the pull request did not change is the control.
+        let repo = History::new();
+        let reviewed = repo.commit("delay.rs", &lines("delay = 2ms", "unit = ms"));
+        repo.advance_main("Cargo.toml", "version = 2\n");
+        repo.git(&["merge", "--no-ff", "--no-edit", "main"]);
+        assert_eq!(
+            repo.carry(&[&reviewed]).await.as_deref(),
+            Some(reviewed.as_str())
+        );
+    }
+
     #[tokio::test]
     async fn each_merge_uses_its_first_parents_tracked_attributes() {
         let repo = History::new();
-        repo.advance_main(".gitattributes", "common merge=union\n");
+        repo.advance_main("guide.md", "base\n");
         repo.git(&["merge", "--ff-only", "main"]);
-        let reviewed = repo.commit("common", "pr version\n");
-        repo.advance_main("common", "main version\n");
+        repo.advance_main(".gitattributes", "guide.md merge=union\n");
+        repo.git(&["merge", "--ff-only", "main"]);
+        // Documentation may overlap main's changes and still carry; code may not.
+        let reviewed = repo.commit("guide.md", "pr version\n");
+        repo.advance_main("guide.md", "main version\n");
         // This update merges cleanly with the first parent's union driver. It changes the
         // attributes for later merges to use the text driver.
-        repo.advance_main(".gitattributes", "common merge=text\n");
+        repo.advance_main(".gitattributes", "guide.md merge=text\n");
         repo.git(&["merge", "--no-ff", "--no-edit", "main"]);
         repo.advance_main("main", "further advance");
         repo.git(&["merge", "--no-ff", "--no-edit", "main"]);

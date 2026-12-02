@@ -78,7 +78,7 @@ pub(super) async fn check<G: Gh>(
     let chain = carry::from_remote(
         &s.clone_url_for(repo),
         &pr.head,
-        main,
+        &[main],
         &verdicts,
         gh.git_read_token(),
         carry::Policy::Signoff,

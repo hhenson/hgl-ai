@@ -804,6 +804,7 @@ pub struct Inbox {
     consumer: jetstream::consumer::PullConsumer,
     client: async_nats::Client,
     startup: startup::Startup,
+    allow_unknown: bool,
 }
 
 fn shadow_start(config: &jetstream::consumer::Config) -> Option<u64> {
@@ -811,6 +812,10 @@ fn shadow_start(config: &jetstream::consumer::Config) -> Option<u64> {
 }
 
 impl Inbox {
+    pub fn allow_unknown_kinds(&mut self) {
+        self.allow_unknown = true;
+    }
+
     /// Turn one message into a delivery, skipping old broadcasts and terminating malformed notes.
     async fn accept(&self, msg: jetstream::Message) -> Result<Option<Delivery>> {
         let info = msg
@@ -833,7 +838,8 @@ impl Inbox {
             return Ok(None);
         }
         let delivered = u64::try_from(info.delivered).unwrap_or(0);
-        match self.intake.parse(
+        match self.intake.parse_delivery(
+            self.allow_unknown,
             msg.subject.as_str(),
             &msg.payload,
             msg.headers.as_ref(),
@@ -957,14 +963,35 @@ fn encode_note(note: &Note) -> Result<Vec<u8>> {
 /// with sender `owner` is accepted only from `hgl.notes.owner.<recipient>`, and a note
 /// there only with sender `owner` (OWN-5).
 fn parse_note(subject: &str, payload: &[u8]) -> std::result::Result<Note, String> {
+    parse_delivery_note(subject, payload, false)
+}
+
+fn parse_delivery_note(
+    subject: &str,
+    payload: &[u8],
+    allow_unknown: bool,
+) -> std::result::Result<Note, String> {
     if payload.len() > MAX_NOTE_BYTES {
         return Err(format!(
             "{} bytes, over the {MAX_NOTE_BYTES} byte limit",
             payload.len()
         ));
     }
-    let note: Note = serde_json::from_slice(payload).map_err(|e| format!("not a note: {e}"))?;
-    note.validate().map_err(|e| e.to_string())?;
+    let mut note: Note = serde_json::from_slice(payload).map_err(|e| format!("not a note: {e}"))?;
+    note.validate_delivery(allow_unknown)
+        .map_err(|e| e.to_string())?;
+    if note.kind == hgl_ai_proto::Kind::Unknown {
+        #[derive(serde::Deserialize)]
+        struct WireKind {
+            kind: String,
+        }
+        let wire: WireKind = serde_json::from_slice(payload).map_err(|e| e.to_string())?;
+        note.body = format!(
+            "Unrecognized note kind {}.\n{}",
+            hgl_ai_proto::redact::single_line(&wire.kind, 80),
+            note.body
+        );
+    }
     if subject != note.subject() {
         if note.sender.is_screen() || subject == note.recipient.screen_subject() {
             return Err(format!(
