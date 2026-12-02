@@ -475,6 +475,55 @@ pub fn is_auth_text(t: &str) -> bool {
     t.contains("http 401") || t.contains("bad credentials") || t.contains("gh auth login")
 }
 
+/// Whether `gh auth status`'s own text refuses the credentials or names no sign-in. Its
+/// "gh auth login" line is only a remediation hint: gh <= 2.39 appends it to a
+/// quota-caused bad-token verdict too, so it must not skip the quota probe.
+fn is_status_sign_in_failure(t: &str) -> bool {
+    let t = t.to_ascii_lowercase();
+    t.contains("http 401") || t.contains("bad credentials") || t.contains("not logged into")
+}
+
+/// The REST core allowance as the free `rate_limit` endpoint reports it.
+#[derive(Debug, Clone, Copy)]
+struct RestCore {
+    remaining: u64,
+    reset: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Ask the free `rate_limit` endpoint for the REST core allowance. It answers even when
+/// the allowance is spent, so it tells a quota failure from a refused token.
+async fn rest_core<G: Gh>(gh: &G) -> Result<RestCore> {
+    let v: Value = get(gh, "rate_limit").await?;
+    let core = v
+        .pointer("/resources/core")
+        .filter(|c| c.is_object())
+        .ok_or_else(|| crate::invalid("the rate_limit response has no REST core allowance"))?;
+    let remaining = core
+        .get("remaining")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| crate::invalid("the rate_limit response has no core remaining"))?;
+    let reset = core
+        .get("reset")
+        .and_then(Value::as_i64)
+        .and_then(|epoch| chrono::DateTime::from_timestamp(epoch, 0));
+    Ok(RestCore { remaining, reset })
+}
+
+/// The error for a `gh auth status` failure that a rate limit caused: keep the rate-limit
+/// diagnosis, and name the reset GitHub gave when the REST core allowance is the one spent.
+fn rest_quota_error(core: Option<&RestCore>) -> Error {
+    let Some(core) = core.filter(|c| c.remaining == 0) else {
+        return Error::RateLimited("the sign-in check was rate limited".into());
+    };
+    match core.reset {
+        Some(t) => Error::RateLimited(format!(
+            "the REST quota is exhausted; resets at {}",
+            t.format("%Y-%m-%dT%H:%M:%SZ")
+        )),
+        None => Error::RateLimited("the REST quota is exhausted".into()),
+    }
+}
+
 /// Fail clearly unless `gh` runs and is signed in to github.com.
 pub async fn check_auth<G: Gh>(gh: &G) -> Result<()> {
     let args = s(&["auth", "status", "--hostname", "github.com"]);
@@ -489,10 +538,35 @@ pub async fn check_auth<G: Gh>(gh: &G) -> Result<()> {
     if out.ok {
         return Ok(());
     }
-    Err(Error::Auth(
-        "`gh` is not signed in to github.com for this user; run `gh auth login` or set GH_TOKEN"
-            .into(),
-    ))
+    let not_signed_in = || {
+        Error::Auth(
+            "`gh` is not signed in to github.com for this user; run `gh auth login` or set GH_TOKEN"
+                .into(),
+        )
+    };
+    let diagnostics = format!("{}\n{}", out.stderr, out.stdout);
+    // `gh auth status` proves the token with a REST request. A spent REST quota makes
+    // GitHub refuse that request, and gh then reports a bad token without the rate-limit
+    // text (older releases) or with it (later ones). Preserve a rate limit it names and
+    // add the reset time from the free quota endpoint.
+    if is_rate_limit_text(&diagnostics) {
+        let core = rest_core(gh).await;
+        return Err(rest_quota_error(core.as_ref().ok()));
+    }
+    // The output itself refuses the credentials or names no sign-in: no quota question to
+    // ask. A lone "gh auth login" hint does not: gh <= 2.39 appends it to a quota-caused
+    // bad-token verdict too, so the probe below must still classify that.
+    if is_status_sign_in_failure(&diagnostics) {
+        return Err(not_signed_in());
+    }
+    // Otherwise ask the free quota endpoint which failure it was: a spent REST quota is
+    // the common way a valid token's check fails with no sign-in wording in the output.
+    let core = rest_core(gh).await;
+    match &core {
+        Ok(core) if core.remaining == 0 => Err(rest_quota_error(Some(core))),
+        Err(Error::RateLimited(_)) => Err(rest_quota_error(None)),
+        _ => Err(not_signed_in()),
+    }
 }
 
 /// Run and return standard output, failing on a non-zero exit.
@@ -1270,6 +1344,14 @@ mod tests {
             "To get started with GitHub CLI, please run:  gh auth login"
         ));
         assert!(!is_auth_text("HTTP 404: Not Found"));
+        // The login hint is not a sign-in failure: gh <= 2.39 appends it to a quota's.
+        assert!(!is_status_sign_in_failure(
+            "To re-authenticate, run: gh auth login -h github.com"
+        ));
+        assert!(is_status_sign_in_failure("gh: Bad credentials (HTTP 401)"));
+        assert!(is_status_sign_in_failure(
+            "You are not logged into any GitHub hosts."
+        ));
         let cmd = |m: &str| Error::Command {
             args: "api x".into(),
             msg: m.into(),
@@ -1334,5 +1416,95 @@ mod tests {
                 .is_err()
         );
         assert!(get(&ro, "repos/o/r").await.is_ok());
+    }
+
+    /// `gh auth status` reflects a spent REST quota as a bad token. The free quota endpoint
+    /// keeps the rate-limit diagnosis and its reset; a refused token stays a sign-in
+    /// failure (hgl-ai#741).
+    #[tokio::test]
+    async fn check_auth_keeps_a_rest_quota_failure_apart_from_a_sign_in_failure() {
+        let quota = serde_json::json!({
+            "resources": {
+                "core": {"limit": 5000, "used": 5000, "remaining": 0, "reset": 1796234989i64},
+                "graphql": {"limit": 5000, "used": 205, "remaining": 4795, "reset": 1796234989i64}
+            }
+        })
+        .to_string();
+        // The quota is spent: gh names a bad token, the free endpoint says which failure
+        // it is and carries the reset GitHub gave.
+        let limited = fake::FakeGh::default()
+            .fail(
+                "auth status",
+                "github.com\n  X Failed to log in to github.com using token (GH_TOKEN)\n  - The token in GH_TOKEN is invalid.\n",
+            )
+            .on("api rate_limit", &quota);
+        let e = check_auth(&limited).await.unwrap_err();
+        assert!(
+            matches!(&e, Error::RateLimited(m) if m == "the REST quota is exhausted; resets at 2026-12-02T18:09:49Z"),
+            "{e}"
+        );
+        assert!(!e.to_string().contains("not signed in"), "{e}");
+        // gh <= 2.39 appends the "gh auth login" remedy to a quota-caused bad-token
+        // verdict for a hosts.yml sign-in; the hint must not skip the probe (r13).
+        let hinted = fake::FakeGh::default()
+            .fail(
+                "auth status",
+                "github.com\n  X Failed to log in to github.com account fleet (config/gh/hosts.yml)\n  - The token in config/gh/hosts.yml is invalid.\n  - To re-authenticate, run: gh auth login -h github.com\n",
+            )
+            .on("api rate_limit", &quota);
+        let e = check_auth(&hinted).await.unwrap_err();
+        assert!(
+            matches!(&e, Error::RateLimited(m) if m == "the REST quota is exhausted; resets at 2026-12-02T18:09:49Z"),
+            "{e}"
+        );
+        assert_eq!(
+            hinted.calls().len(),
+            2,
+            "the quota probe ran: {:?}",
+            hinted.calls()
+        );
+        // A gh release that prints the rate limit: keep the diagnosis even if the free
+        // endpoint cannot be read.
+        let named = fake::FakeGh::default().fail(
+            "auth status",
+            "github.com\n  X Failed to log in to github.com using token (GH_TOKEN)\n  - Error: HTTP 403: API rate limit exceeded (https://api.github.com/)\n",
+        );
+        let e = check_auth(&named).await.unwrap_err();
+        assert!(matches!(&e, Error::RateLimited(_)), "{e}");
+        assert!(!e.to_string().contains("not signed in"), "{e}");
+        // The same hint on a genuinely refused token: the free endpoint answers 401.
+        let signed_out = fake::FakeGh::default()
+            .fail(
+                "auth status",
+                "github.com\n  X Failed to log in to github.com account fleet (config/gh/hosts.yml)\n  - The token in config/gh/hosts.yml is invalid.\n  - To re-authenticate, run: gh auth login -h github.com\n",
+            )
+            .fail("api rate_limit", "gh: Bad credentials (HTTP 401)");
+        assert!(
+            matches!(check_auth(&signed_out).await, Err(Error::Auth(m)) if m.contains("not signed in")),
+        );
+        // An allowance still left means the status failure is not a quota failure.
+        let allowed = fake::FakeGh::default()
+            .fail("auth status", "fixture-secret: the token check failed")
+            .on(
+                "api rate_limit",
+                r#"{"resources":{"core":{"remaining":4000,"reset":1796234989}}}"#,
+            );
+        assert!(
+            matches!(check_auth(&allowed).await, Err(Error::Auth(m)) if m.contains("not signed in") && !m.contains("fixture-secret")),
+        );
+        // Output that itself says no sign-in needs no quota question.
+        let no_hosts = fake::FakeGh::default().fail(
+            "auth status",
+            "You are not logged into any GitHub hosts. To log in, run: gh auth login",
+        );
+        assert!(
+            matches!(check_auth(&no_hosts).await, Err(Error::Auth(m)) if m.contains("not signed in")),
+        );
+        assert_eq!(no_hosts.calls().len(), 1);
+        assert!(
+            check_auth(&fake::FakeGh::default().on("auth status", ""))
+                .await
+                .is_ok()
+        );
     }
 }
