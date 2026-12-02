@@ -96,6 +96,10 @@ impl Cmd {
         self.output_limit = limit;
         self
     }
+    #[cfg(test)]
+    pub(crate) fn output_limit(&self) -> u64 {
+        self.output_limit
+    }
     pub fn timeout(mut self, t: Duration) -> Self {
         self.timeout = Some(t);
         self
@@ -148,6 +152,8 @@ pub struct Output {
     pub code: Option<i32>,
     pub timed_out: bool,
     pub stdout: String,
+    /// Stdout was not UTF-8; `stdout` is its lossy representation.
+    pub stdout_invalid: bool,
     pub stderr: String,
 }
 
@@ -157,6 +163,7 @@ impl Output {
             code: Some(0),
             timed_out: false,
             stdout: stdout.into(),
+            stdout_invalid: false,
             stderr: String::new(),
         }
     }
@@ -165,6 +172,7 @@ impl Output {
             code: Some(code),
             timed_out: false,
             stdout: String::new(),
+            stdout_invalid: false,
             stderr: stderr.into(),
         }
     }
@@ -771,13 +779,18 @@ fn exec(cmd: &Cmd) -> io::Result<Output> {
         Duration::from_millis(200)
     };
     let take = |rx: mpsc::Receiver<Vec<u8>>| {
-        String::from_utf8_lossy(&rx.recv_timeout(grace).unwrap_or_default()).into_owned()
+        let bytes = rx.recv_timeout(grace).unwrap_or_default();
+        let invalid = std::str::from_utf8(&bytes).is_err();
+        (String::from_utf8_lossy(&bytes).into_owned(), invalid)
     };
+    let (stdout, stdout_invalid) = take(out_rx);
+    let (stderr, _) = take(err_rx);
     Ok(Output {
         code: status.and_then(|s| s.code()),
         timed_out: status.is_none(),
-        stdout: take(out_rx),
-        stderr: take(err_rx),
+        stdout,
+        stdout_invalid,
+        stderr,
     })
 }
 
