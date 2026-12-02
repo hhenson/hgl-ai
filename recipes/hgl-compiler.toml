@@ -3,7 +3,8 @@
 #   [builder.sdk]
 #   hgraph = "~/sdk/hgraph"            # scripts/provision-hgraph-sdk.sh TAG DIR
 #   hgraph-deps = "~/sdk/hgraph-deps"  # fmt, spdlog, simdjson, CMake, Ninja
-# The dependency prefix supplies its TLS bundle at ssl/cacert.pem.
+# A conda CMake can still name its original TLS bundle after relocation.
+# Use the configured prefix's bundle when present, else CMake's default.
 # Steps see them as HGL_SDK_HGRAPH and HGL_SDK_HGRAPH_DEPS. Submodules (the
 # pinned hgl_spec and hgl_core) are checked out with the head.
 repo = "hgl-compiler"
@@ -41,7 +42,15 @@ parser = "cargo"
 
 [[step]]
 name = "runtime-plain"
-run = 'export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && cmake -S runtime/cpp -B "$HGL_AI_BUILD_DIR/cpp-plain" -G Ninja -DCMAKE_TLS_CAINFO="$HGL_SDK_HGRAPH_DEPS/ssl/cacert.pem" -DCMAKE_BUILD_TYPE=Debug && cmake --build "$HGL_AI_BUILD_DIR/cpp-plain"'
+run = '''
+set -e
+export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
+ca="$HGL_SDK_HGRAPH_DEPS/ssl/cacert.pem"
+[ -r "$ca" ] || ca=
+build="$HGL_AI_BUILD_DIR/cpp-plain"
+cmake -S runtime/cpp -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_TLS_CAINFO="$ca"
+cmake --build "$build"
+'''
 platforms = ["linux"]
 env = { CXX = "g++-15", HGL_HGRAPH_SDK = "$HGL_SDK_HGRAPH", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
 memcap_gb = 64
@@ -61,7 +70,15 @@ needs = ["step:runtime-plain", "sdk:hgraph-deps"]
 
 [[step]]
 name = "runtime-sanitize"
-run = 'export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH" && cmake -S runtime/cpp -B "$HGL_AI_BUILD_DIR/cpp-sanitize" -G Ninja -DCMAKE_TLS_CAINFO="$HGL_SDK_HGRAPH_DEPS/ssl/cacert.pem" -DCMAKE_BUILD_TYPE=Debug -DHGLRT_SANITIZE=ON && cmake --build "$HGL_AI_BUILD_DIR/cpp-sanitize"'
+run = '''
+set -e
+export PATH="$HGL_SDK_HGRAPH_DEPS/bin:$PATH"
+ca="$HGL_SDK_HGRAPH_DEPS/ssl/cacert.pem"
+[ -r "$ca" ] || ca=
+build="$HGL_AI_BUILD_DIR/cpp-sanitize"
+cmake -S runtime/cpp -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_TLS_CAINFO="$ca" -DHGLRT_SANITIZE=ON
+cmake --build "$build"
+'''
 platforms = ["linux"]
 address_limit = false
 env = { CXX = "g++-15", HGL_HGRAPH_SDK = "$HGL_SDK_HGRAPH", HGL_HGRAPH_DEPS = "$HGL_SDK_HGRAPH_DEPS", LD_LIBRARY_PATH = "$HGL_SDK_HGRAPH_DEPS/lib" }
