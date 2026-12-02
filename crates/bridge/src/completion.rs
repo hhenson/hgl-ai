@@ -406,8 +406,6 @@ impl<B: BusApi> Bridge<B> {
                 for d in &ds {
                     lock(&seat.failures).clear(d.seq());
                 }
-                self.release(seat, st, ds.iter().map(|d| (d.clone(), Release::Term)))
-                    .await;
                 let notes: Vec<String> = ds
                     .iter()
                     .map(|d| format!("seq {} {} from {}", d.seq(), d.note().kind, d.note().sender))
@@ -419,8 +417,18 @@ impl<B: BusApi> Bridge<B> {
                     r.target,
                     notes.join("; ")
                 );
-                self.tell(seat.name(), Kind::Note, r.target.task(), body)
-                    .await;
+                // Said once the notes are terminated, so the notice matches what happened.
+                let tell = Arc::new(crate::inbox_record::Tell {
+                    task: r.target.task().cloned(),
+                    body,
+                });
+                self.release(
+                    seat,
+                    st,
+                    ds.iter()
+                        .map(|d| (d.clone(), Release::TermThenTell(tell.clone()))),
+                )
+                .await;
             }
             Outcome::Failed(msg) => self.failed(seat, st, &ds, &msg).await,
             Outcome::Shutdown => nak_all(&ds, self.opts.nak_delay).await,

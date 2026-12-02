@@ -540,17 +540,19 @@ console tick turn. Restarting or moving the seat replays outstanding deliveries.
 For the inbox watchdog, the bridge keeps a record in `HGL_STATE/inbox.held.<seat>`.
 It lists held deliveries and owed ones (queued, deferred or running). The bridge
 acks or terminates a delivery only after a confirmed write has dropped it from
-the record. Until then the delivery waits where no turn can start it, and the
-record lists it as handled, so a restarted bridge carries out that ack or
-termination without running the note again. A dead letter is reported once its
-note is terminated. Before a tick's acks, the record moves the batch to settling,
+the record. Until then the delivery waits where no turn can start it; a stop before the
+ack replays it after the restart. The record only dates watchdog alerts and
+never decides what happens to a delivery. A dead letter, or the notice for notes
+that cannot start, is sent once the notes are terminated. Before a tick's acks, the record moves the batch to settling,
 which is owed from the tick's publish time. If that write fails, nothing is acked
 and the tick returns. An ack whose confirmation is lost stays settling. A later
 handle of a note whose ack was confirmed is not held again while handles fetched
 before the ack can still arrive. A write that fails may still have committed, so
 the next write repeats it in full. A restarted bridge writes and removes nothing
 until it has read the previous record. It then treats the previous holds as
-settling until they are redelivered. Settling sequences are stored as gaps under
+settling, and keeps each adopted entry until its own delivery is handled, held
+again or six hours pass. The record lists at most the 1,024 oldest owed
+deliveries. Settling sequences are stored as gaps under
 one timestamp, so a restarted bridge can always rewrite a full record. The bridge
 stops holding notes when the record nears the KV value limit.
 

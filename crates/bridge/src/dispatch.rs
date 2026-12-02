@@ -94,18 +94,6 @@ impl<B: BusApi> Bridge<B> {
         // record is adopted first, so the removal is not undone by adopting it later.
         if seat.cfg.headless {
             let removed = match self.adopt_watch_record(seat.name(), st).await {
-                Ok(()) if st.watch.adopted_released.contains_key(&seq) => {
-                    // The previous bridge handled it: release it without running it.
-                    let how = match st.watch.adopted_released.remove(&seq) {
-                        Some(hgl_ai_bus::Released::Ack) => crate::inbox_record::Release::Ack,
-                        _ => crate::inbox_record::Release::DeadLetter {
-                            failures: self.opts.max_failures,
-                            why: "it failed before the bridge restarted".into(),
-                        },
-                    };
-                    self.release(seat, st, [(d, how)]).await;
-                    return;
-                }
                 Ok(()) => {
                     st.watch.adopted_owed.remove(&seq);
                     !st.watch_lists(seq) || self.release_watch(seat, st).await

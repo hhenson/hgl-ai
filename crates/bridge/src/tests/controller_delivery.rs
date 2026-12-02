@@ -56,7 +56,6 @@ async fn watchdog_record_survives_lost_replies_and_never_lists_acked_work() {
             held: [900].into(),
             settling: [(901, tick_date)].into(),
             owed: [902].into(),
-            ..Default::default()
         },
     );
     h.bus.fail_held_reads(1);
@@ -132,8 +131,14 @@ async fn watchdog_record_survives_lost_replies_and_never_lists_acked_work() {
         [Ev::Ack, Ev::Ack],
         "one lost, one confirmed"
     );
-    eventually("the record empties", || {
-        h.bus.held_record("claude") == Some(InboxHeld::default())
+    // Only the previous bridge's entries remain, waiting for their own deliveries; the
+    // one adopted with an expired date is gone.
+    eventually("the record holds only adopted entries", || {
+        h.bus.held_record("claude").is_some_and(|rec| {
+            rec.held.is_empty()
+                && rec.owed.iter().eq([902].iter())
+                && rec.settling.keys().eq([900].iter())
+        })
     })
     .await;
 
@@ -292,13 +297,11 @@ async fn duplicates_of_acked_notes_are_not_held_again() {
     stop(tx, j).await;
 }
 
-/// r6 6158102452: a dead letter is reported once the note is terminated, not before;
-/// a terminal decision the previous bridge recorded is carried out on redelivery
-/// without running the note again.
+/// r6 6158102452 and 6159253333: a dead letter is reported once the note is
+/// terminated, not before. A stop before termination replays the note: it runs again
+/// after the restart and is reported once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn dead_letters_report_after_termination_and_survive_a_restart() {
-    use hgl_ai_bus::{InboxHeld, Released};
-
+async fn dead_letters_report_after_termination_and_replay_after_a_stop() {
     let mut h = harness();
     headless_controller(&mut h);
     h.opts.max_failures = 1;
@@ -318,50 +321,65 @@ async fn dead_letters_report_after_termination_and_survive_a_restart() {
         "not terminated before the record"
     );
     assert_eq!(dead_letters(&h), 0, "not reported before termination");
-    h.bus.fail_removal(failing, 0);
-    eventually("terminated", || h.bus.events(failing) == [Ev::Term]).await;
-    eventually("reported once", || dead_letters(&h) == 1).await;
-    stop(tx, j).await;
 
-    // A restarted bridge finds a terminal decision it did not make.
-    let decided = h.bus.push(
-        "claude",
-        message(Kind::Note, "coord", "[coord] Alert: decided before"),
-    );
-    h.bus.set_held_record(
-        "claude",
-        InboxHeld {
-            released: [(decided, Released::Term)].into(),
-            ..Default::default()
-        },
-    );
+    // Stopped before termination: the note is handed back and replays.
+    stop(tx, j).await;
+    h.bus.fail_removal(failing, 0);
     let (tx, j) = h.start(&["claude"]);
-    eventually("terminated without running", || {
-        h.bus.events(decided) == [Ev::Term]
+    eventually("terminated after it runs again", || {
+        h.bus.events(failing).last() == Some(&Ev::Term)
     })
     .await;
-    eventually("reported once", || dead_letters(&h) == 2).await;
-    assert_eq!(h.calls("codex").len(), 1, "the decided note did not run");
+    assert_eq!(h.calls("codex").len(), 2, "replayed after the restart");
+    eventually("reported once", || dead_letters(&h) == 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(dead_letters(&h), 1);
     stop(tx, j).await;
 }
 
-/// r6 6158102452: settling one tick's batch keeps the restart date of a former hold
-/// that is pending on another path.
+/// r6 6159253333: the notice for notes that cannot start is sent once they are
+/// terminated, matching what happened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn settling_a_batch_keeps_other_restart_dates() {
+async fn a_cannot_start_notice_follows_termination() {
+    let mut h = harness();
+    headless_controller(&mut h);
+    h.opts
+        .bins
+        .insert(Runtime::Codex, h.bin.join("missing-codex"));
+    let dropped = |h: &H| h.bus.sent_containing("cannot start a turn in").len();
+    let note = h.bus.push(
+        "claude",
+        message(Kind::Note, "coord", "[coord] Alert: cannot start"),
+    );
+    h.bus.fail_removal(note, usize::MAX);
+    let (tx, j) = h.start(&["claude"]);
+    eventually("the note is listed as owed", || {
+        h.bus
+            .held_record("claude")
+            .is_some_and(|rec| rec.owed.contains(&note))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(
+        h.bus.events(note).is_empty(),
+        "not terminated before the record"
+    );
+    assert_eq!(dropped(&h), 0, "no notice before termination");
+    h.bus.fail_removal(note, 0);
+    eventually("terminated", || h.bus.events(note) == [Ev::Term]).await;
+    eventually("told once", || dropped(&h) == 1).await;
+    stop(tx, j).await;
+}
+
+/// r6 6158102452 and 6159253333: an adopted restart date is retired with its own
+/// delivery. A tick that settles first leaves it, and it lasts until the delayed
+/// redelivery is handled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adopted_restart_dates_retire_with_their_own_delivery() {
     use hgl_ai_bus::InboxHeld;
 
     let mut h = harness();
     headless_controller(&mut h);
-    let gate = h.calls.join("go");
-    h.script(
-        "codex",
-        &format!(
-            "while [ ! -e '{}' ]; do sleep 0.05; done\ncat '{}'",
-            gate.display(),
-            fixture("codex-ok.jsonl")
-        ),
-    );
     let former = 500;
     h.bus.set_held_record(
         "claude",
@@ -379,34 +397,77 @@ async fn settling_a_batch_keeps_other_restart_dates() {
     })
     .await;
     let restart = h.bus.held_records("claude")[0].0.settling[&former];
+    // An unrelated tick settles before the former hold comes back.
     let held = h.bus.push("claude", disk_notice());
     eventually("held", || h.bus.progressed(held)).await;
     let tick = h
         .bus
         .push("claude", message(Kind::Tick, "console", "tick checklist"));
-    eventually("the tick runs", || h.calls("codex").len() == 1).await;
-    // The former hold comes back as a decision and waits behind the tick's turn.
+    eventually("the tick settles", || {
+        h.bus.events(tick) == [Ev::Ack] && h.bus.events(held) == [Ev::Ack]
+    })
+    .await;
+    eventually("the restart date stands", || {
+        h.bus
+            .held_record("claude")
+            .is_some_and(|rec| rec.settling.get(&former) == Some(&restart))
+    })
+    .await;
+    // The former hold returns as a decision, runs, and only then is its date retired.
     h.bus.redeliver(
         "claude",
         former,
         message(Kind::Note, "coord", "[coord] Alert: forwarded now"),
     );
-    eventually("it waits", || h.bus.progressed(former)).await;
-    std::fs::write(&gate, "").unwrap();
-    eventually("the tick settles and the former hold runs", || {
-        h.bus.events(tick) == [Ev::Ack] && h.bus.events(former) == [Ev::Ack]
+    eventually("handled", || h.bus.events(former) == [Ev::Ack]).await;
+    for (rec, acked) in h.bus.held_records("claude") {
+        if acked.contains(&held) && !acked.contains(&former) {
+            assert_eq!(rec.settling.get(&former), Some(&restart), "{rec:?}");
+        }
+    }
+    eventually("retired after its ack", || {
+        h.bus
+            .held_record("claude")
+            .is_some_and(|rec| !rec.settling.contains_key(&former))
     })
     .await;
-    let between: Vec<_> = h
-        .bus
-        .held_records("claude")
-        .into_iter()
-        .filter(|(_, acked)| acked.contains(&held) && !acked.contains(&former))
-        .collect();
-    assert!(!between.is_empty());
-    for (rec, _) in between {
-        assert_eq!(rec.settling.get(&former), Some(&restart), "{rec:?}");
-    }
+    stop(tx, j).await;
+}
+
+/// r6 6159253333: a legal record near the KV limit, mostly owed sequences, keeps its
+/// hold's restart date on adoption. The record lists only the oldest owed deliveries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_near_limit_mixed_record_keeps_its_restart_date() {
+    use hgl_ai_bus::InboxHeld;
+
+    let mut h = harness();
+    headless_controller(&mut h);
+    let hold = 1_000_000_000u64;
+    let previous = InboxHeld {
+        held: [hold].into(),
+        owed: (1..=95_321u64).map(|i| hold + i * 3).collect(),
+        ..Default::default()
+    };
+    let size = serde_json::to_string(&previous).unwrap().len();
+    assert!(
+        size > hgl_ai_bus::MAX_VALUE_BYTES - 16_384 && size <= hgl_ai_bus::MAX_VALUE_BYTES,
+        "{size}"
+    );
+    h.bus.set_held_record("claude", previous);
+    let (tx, j) = h.start(&["claude"]);
+    eventually("adopted", || !h.bus.held_records("claude").is_empty()).await;
+    let adopted = h.bus.held_records("claude")[0].0.clone();
+    assert!(
+        adopted.settling.contains_key(&hold),
+        "the restart date stands"
+    );
+    assert!(adopted.owed.len() <= 1024, "{}", adopted.owed.len());
+    assert_eq!(
+        adopted.owed.first(),
+        Some(&(hold + 3)),
+        "the oldest owed are kept"
+    );
+    assert!(serde_json::to_string(&adopted).unwrap().len() < hgl_ai_bus::MAX_VALUE_BYTES);
     stop(tx, j).await;
 }
 
@@ -510,6 +571,56 @@ async fn live_tick_acks_the_held_delivery_and_clears_its_pending_state() {
         .unwrap();
     assert!(deferred.contains(&format!("(seq {held},")));
     assert!(calls[0].stdin.contains(&format!("(seq {tick},")));
+    stop(tx, run).await;
+}
+
+/// r6 6159253333: a release decision in a record written by the previous revision is
+/// ignored. The note it names runs as any other (live JetStream).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_an_old_release_marker_does_not_suppress_the_note() {
+    let Some(hub) = super::priority::LiveHub::start() else {
+        return;
+    };
+    let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
+        .await
+        .unwrap();
+    bus.provision().await.unwrap();
+    let mut h = harness();
+    headless_controller(&mut h);
+    let controller = seat("claude");
+    let decision = bus
+        .send(&message(Kind::Note, "coord", "[coord] Alert: must run"))
+        .await
+        .unwrap()
+        .seq;
+    let old = format!(r#"{{"released":{{"{decision}":"term"}},"owed":[{decision}]}}"#);
+    bus.state_put(&hgl_ai_bus::inbox_held_key(&controller), &old)
+        .await
+        .unwrap();
+    let bridge = h.bridge(&h.cfg, bus);
+    let bus = bridge.bus();
+    let (tx, rx) = watch::channel(RunState::Serving);
+    let run = tokio::spawn({
+        let bridge = bridge.clone();
+        let only = [controller.clone()];
+        async move { bridge.run(&only, rx).await }
+    });
+    eventually("the note runs", || {
+        h.calls("codex")
+            .iter()
+            .any(|c| c.stdin.contains("[coord] Alert: must run"))
+    })
+    .await;
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while bus
+        .oldest_inbox_note(&controller)
+        .await
+        .unwrap()
+        .is_some_and(|n| n.seq <= decision)
+    {
+        assert!(std::time::Instant::now() < end, "the note was never acked");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     stop(tx, run).await;
 }
 

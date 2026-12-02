@@ -50,26 +50,11 @@ pub struct InboxHeld {
     /// Delivered and not yet acknowledged, not held: each one is owed a turn.
     #[serde(default)]
     pub owed: BTreeSet<u64>,
-    /// Handled: to be acknowledged or terminated, also after a restart, without running
-    /// again. Not owed; the watchdog treats them as any unlisted delivery.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub released: BTreeMap<u64, Released>,
-}
-
-/// What a handled delivery is waiting to receive.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Released {
-    Ack,
-    Term,
 }
 
 impl InboxHeld {
     pub fn is_empty(&self) -> bool {
-        self.held.is_empty()
-            && self.settling.is_empty()
-            && self.owed.is_empty()
-            && self.released.is_empty()
+        self.held.is_empty() && self.settling.is_empty() && self.owed.is_empty()
     }
 }
 
@@ -245,15 +230,21 @@ impl Bus {
             'subjects: for (subject, since) in &subjects {
                 let mut seq = floor + 1;
                 while seq <= delivered {
-                    if listed.len() >= max_listed || std::time::Instant::now() >= deadline {
+                    if listed.len() >= max_listed {
                         complete = false;
                         break 'subjects;
                     }
-                    lookup().await;
-                    let Some(m) = self
-                        .stream_raw(STREAM_NOTES, &stream, seq, Some(subject))
-                        .await?
-                    else {
+                    let read = within(deadline, async {
+                        lookup().await;
+                        self.stream_raw(STREAM_NOTES, &stream, seq, Some(subject))
+                            .await
+                    })
+                    .await?;
+                    let Some(read) = read else {
+                        complete = false;
+                        break 'subjects;
+                    };
+                    let Some(m) = read else {
                         break;
                     };
                     if m.sequence > delivered {
@@ -285,8 +276,10 @@ impl Bus {
                     .range(floor + 1..=delivered)
                     .map(|(_, at)| *at)
                     .max();
-                self.newest_inbox_note(&stream, &subjects, &lookup)
+                // Out of time, no bound stands: what was found alone answers.
+                self.newest_inbox_note(&stream, &subjects, deadline, &lookup)
                     .await?
+                    .flatten()
                     .map(|n| InboxNote {
                         published_at: latest_settling
                             .map_or(n.published_at, |at| at.max(n.published_at)),
@@ -328,11 +321,15 @@ impl Bus {
         let mut oldest: Option<InboxNote> = None;
         for seq in listed.into_iter().take(MAX_EVIDENCE) {
             // Each entry is known unread: past the deadline, the oldest found stands.
-            if oldest.is_some() && std::time::Instant::now() >= deadline {
+            let read = within(deadline, async {
+                lookup().await;
+                self.stream_raw(STREAM_NOTES, stream, seq, None).await
+            })
+            .await?;
+            let Some(read) = read else {
                 break;
-            }
-            lookup().await;
-            let Some(m) = self.stream_raw(STREAM_NOTES, stream, seq, None).await? else {
+            };
+            let Some(m) = read else {
                 continue;
             };
             let on_inbox = subjects.iter().any(|(subject, since)| {
@@ -360,18 +357,20 @@ impl Bus {
         Ok(oldest)
     }
 
-    /// The newest note on any of `subjects`, delivered or not.
+    /// The newest note on any of `subjects`, delivered or not; `None` if the deadline
+    /// passed before every subject was read.
     async fn newest_inbox_note(
         &self,
         stream: &async_nats::jetstream::stream::Stream<()>,
         subjects: &[(String, Option<time::OffsetDateTime>)],
+        deadline: std::time::Instant,
         lookup: &impl AsyncFn(),
-    ) -> Result<Option<InboxNote>> {
+    ) -> Result<Option<Option<InboxNote>>> {
         let mut newest: Option<InboxNote> = None;
         for (subject, _) in subjects {
-            lookup().await;
-            let m = self
-                .guarded(
+            let read = within(deadline, async {
+                lookup().await;
+                self.guarded(
                     &self.api_subject(&format!("STREAM.MSG.GET.{STREAM_NOTES}")),
                     async {
                         match stream.get_last_raw_message_by_subject(subject).await {
@@ -383,7 +382,12 @@ impl Bus {
                         }
                     },
                 )
-                .await?;
+                .await
+            })
+            .await?;
+            let Some(m) = read else {
+                return Ok(None);
+            };
             if let Some(m) = m
                 && newest.is_none_or(|n| m.sequence > n.seq)
             {
@@ -394,7 +398,22 @@ impl Bus {
                 });
             }
         }
-        Ok(newest)
+        Ok(Some(newest))
+    }
+}
+
+/// `read` if it finishes before `deadline`; `None` once the deadline has passed.
+async fn within<T>(
+    deadline: std::time::Instant,
+    read: impl std::future::Future<Output = Result<T>>,
+) -> Result<Option<T>> {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    if left.is_zero() {
+        return Ok(None);
+    }
+    match tokio::time::timeout(left, read).await {
+        Ok(read) => read.map(Some),
+        Err(_) => Ok(None),
     }
 }
 
@@ -466,10 +485,20 @@ mod tests {
             held: [4].into(),
             settling: [(3, at), (9, at), (1_000_000, DateTime::<Utc>::UNIX_EPOCH)].into(),
             owed: [5].into(),
-            released: [(6, Released::Ack), (7, Released::Term)].into(),
         };
         let text = serde_json::to_string(&rec).unwrap();
         assert_eq!(serde_json::from_str::<InboxHeld>(&text).unwrap(), rec);
+        // A record from the previous revision may carry release decisions: they are
+        // dropped on read, so nothing acts on them (hgl-ai#740, r6 6159253333).
+        let old = r#"{"owed":[5],"released":{"5":"ack","6":"term"}}"#;
+        let read: InboxHeld = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            read,
+            InboxHeld {
+                owed: [5].into(),
+                ..Default::default()
+            }
+        );
         assert_eq!(
             serde_json::from_str::<InboxHeld>("{}").unwrap(),
             InboxHeld::default()

@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use hgl_ai_bus::{InboxHeld, Released};
+use hgl_ai_bus::InboxHeld;
 use hgl_ai_proto::{Kind, Seat};
 
 use crate::{Bridge, BusApi, DeliveryApi, SeatRt, SeatState, lock};
@@ -31,22 +31,30 @@ const RECORD_HEADROOM: usize = 4096;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Release {
     Ack,
-    Term,
     /// Terminate, then report the dead letter: `failures` and `why`.
     DeadLetter {
         failures: u32,
         why: String,
     },
+    /// Terminate, then send the notice once every delivery sharing it is terminated.
+    TermThenTell(Arc<Tell>),
 }
 
-impl Release {
-    fn wire(&self) -> Released {
-        match self {
-            Release::Ack => Released::Ack,
-            Release::Term | Release::DeadLetter { .. } => Released::Term,
-        }
-    }
+/// A notice to the controller that follows termination.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Tell {
+    pub task: Option<hgl_ai_proto::TaskKey>,
+    pub body: String,
 }
+
+/// Owed deliveries the record lists, oldest first. The watchdog reads at most 64 as
+/// evidence; the cap keeps room in the record for a restart's adoption however large the
+/// backlog grows.
+const MAX_OWED_RECORDED: usize = 1024;
+
+/// How long an adopted restart date waits for its delivery to come back. A delivery
+/// still pending after this is overdue from either date.
+const ADOPTED_RETENTION: chrono::TimeDelta = chrono::TimeDelta::hours(6);
 
 /// The bridge's side of the record, beside the seat loop's own state.
 #[derive(Default)]
@@ -55,7 +63,9 @@ pub(crate) struct WatchRecord {
     /// ack is unconfirmed), or deliveries the previous bridge held.
     pub settling: BTreeMap<u64, DateTime<Utc>>,
     /// Deliveries the previous bridge listed as owed, until they reach this one.
-    pub adopted_owed: BTreeSet<u64>,
+    /// Deliveries the previous bridge listed as owed, with the time this bridge adopted
+    /// them, until they reach this one or [`ADOPTED_RETENTION`] passes.
+    pub adopted_owed: BTreeMap<u64, DateTime<Utc>>,
     /// Whether the previous bridge's record has been read and adopted.
     adopted: bool,
     /// Sequences whose ack the hub confirmed, with the deliveries received by then,
@@ -63,8 +73,7 @@ pub(crate) struct WatchRecord {
     acked: std::collections::VecDeque<(u64, u64)>,
     /// Deliveries taken from the inbox so far.
     received: u64,
-    /// Handled deliveries the previous bridge had yet to release.
-    pub adopted_released: BTreeMap<u64, Released>,
+
     /// The record last confirmed written; `None` when unknown.
     written: Option<InboxHeld>,
 }
@@ -116,21 +125,16 @@ impl<D: DeliveryApi> SeatState<D> {
             .map(|d| d.seq())
             .chain(self.deferred.iter().map(|(d, _)| d.seq()))
             .chain(running)
-            .chain(self.watch.adopted_owed.iter().copied())
+            .chain(self.watch.adopted_owed.keys().copied())
             .filter(|s| !self.tick_batch.contains_key(s))
+            .collect::<BTreeSet<u64>>()
+            .into_iter()
+            .take(MAX_OWED_RECORDED)
             .collect();
-        let mut released: BTreeMap<u64, Released> = self
-            .watch
-            .adopted_released
-            .iter()
-            .map(|(s, r)| (*s, *r))
-            .collect();
-        released.extend(self.releasing.iter().map(|(d, how)| (d.seq(), how.wire())));
         InboxHeld {
             held,
             settling: self.watch.settling.clone(),
             owed,
-            released,
         }
     }
 
@@ -143,6 +147,25 @@ impl<D: DeliveryApi> SeatState<D> {
                 .running
                 .as_ref()
                 .is_some_and(|r| lock(&r.deliveries).iter().any(|d| d.seq() == seq))
+    }
+
+    /// Retire entries adopted from the previous bridge one delivery at a time: each goes
+    /// when its delivery is acked, held again or reaches this bridge, and the rest only
+    /// after [`ADOPTED_RETENTION`]. Settling entries of this bridge's deliveries stay
+    /// while those are in the loop (an unconfirmed ack, or a former hold now owed).
+    pub(crate) fn retire_adopted(&mut self) {
+        let expired = Utc::now() - ADOPTED_RETENTION;
+        let keep: BTreeSet<u64> = self
+            .watch
+            .settling
+            .iter()
+            .filter(|(s, at)| {
+                self.tick_batch.contains_key(s) || self.has_delivery(**s) || **at > expired
+            })
+            .map(|(s, _)| *s)
+            .collect();
+        self.watch.settling.retain(|s, _| keep.contains(s));
+        self.watch.adopted_owed.retain(|_, at| *at > expired);
     }
 
     /// Whether the record could take one more hold and still be rewritten by a restarted
@@ -182,8 +205,9 @@ impl<B: BusApi> Bridge<B> {
         for seq in previous.held {
             st.watch.settling.entry(seq).or_insert(now);
         }
-        st.watch.adopted_owed.extend(previous.owed);
-        st.watch.adopted_released.extend(previous.released);
+        for seq in previous.owed {
+            st.watch.adopted_owed.entry(seq).or_insert(now);
+        }
         st.watch.adopted = true;
         Ok(())
     }
@@ -298,11 +322,20 @@ impl<B: BusApi> Bridge<B> {
         if seat.cfg.headless && self.sync_watch_tries(seat.name(), st, tries).await.is_err() {
             return;
         }
+        // A notice goes once all its deliveries are terminated; a failure leaves them to
+        // be redelivered and replayed, and the notice unsent.
+        let mut tells: Vec<(Arc<Tell>, bool)> = Vec::new();
         for (d, how) in std::mem::take(&mut st.releasing) {
             let done = match how {
                 Release::Ack => d.ack().await,
-                Release::Term | Release::DeadLetter { .. } => d.term().await,
+                Release::DeadLetter { .. } | Release::TermThenTell(_) => d.term().await,
             };
+            if let Release::TermThenTell(tell) = &how {
+                match tells.iter_mut().find(|(t, _)| Arc::ptr_eq(t, tell)) {
+                    Some((_, ok)) => *ok &= done.is_ok(),
+                    None => tells.push((tell.clone(), done.is_ok())),
+                }
+            }
             if done.is_err() {
                 continue;
             }
@@ -312,6 +345,17 @@ impl<B: BusApi> Bridge<B> {
             // Reported once the note can no longer run again.
             if let Release::DeadLetter { failures, why } = &how {
                 self.dead_letter(seat, &d, *failures, why).await;
+            }
+        }
+        for (tell, ok) in tells {
+            if ok {
+                self.tell(
+                    seat.name(),
+                    hgl_ai_proto::Kind::Note,
+                    tell.task.as_ref(),
+                    tell.body.clone(),
+                )
+                .await;
             }
         }
     }
@@ -360,20 +404,7 @@ impl<B: BusApi> Bridge<B> {
                 complete = false;
             }
         }
-        // What the previous bridge held or owed has reached this one by now: held
-        // again, or owed as any other note. Unconfirmed acks stay settling.
-        // Retire only what settled. A former hold forwarded to a turn keeps its restart
-        // date while it is pending.
-        let keep: BTreeSet<u64> = st
-            .watch
-            .settling
-            .keys()
-            .copied()
-            .filter(|s| st.tick_batch.contains_key(s) || st.has_delivery(*s))
-            .collect();
-        st.watch.settling.retain(|s, _| keep.contains(s));
-        st.watch.adopted_owed.clear();
-        st.watch.adopted_released.clear();
+        st.retire_adopted();
         complete
     }
 }
