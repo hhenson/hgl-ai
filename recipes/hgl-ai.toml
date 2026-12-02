@@ -195,6 +195,16 @@ parser = "lines"
 needs = ["tool:cargo"]
 
 [[step]]
+name = "controller-delivery-integration"
+run = "cargo test --locked -p hgl-ai-bridge --features integration-tests --lib tests::controller_delivery::"
+platforms = ["linux", "macos"]
+paths = ["crates/bridge/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "Cargo.*", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "10m"
+parser = "cargo"
+needs = ["tool:cargo"]
+
+[[step]]
 name = "bridge-kimi-integration"
 run = "cargo test -p hgl-ai-bridge --locked --features integration-tests tests::kimi"
 platforms = ["linux", "macos"]

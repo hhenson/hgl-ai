@@ -13,6 +13,7 @@ pub enum ScreenAction {
     Close,
     Answer,
     Forward,
+    Defer,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +94,18 @@ pub struct ScreenLog {
 }
 
 impl ScreenLog {
+    /// Only these records can come from the deterministic delivery stage.
+    pub fn validate_delivery(&self) -> Result<(), ProtoError> {
+        self.validate()?;
+        if self.mode != ScreenMode::Act
+            || self.model != "none"
+            || !matches!(self.action, ScreenAction::Defer | ScreenAction::Forward)
+        {
+            return Err(invalid("invalid controller delivery decision"));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), ProtoError> {
         if self.seq == 0 || self.model.trim().is_empty() || self.model.contains(['\n', '\r']) {
             return Err(invalid(
@@ -103,6 +116,13 @@ impl ScreenLog {
             check_rule_id(id)?;
         }
         match (self.action, &self.rule) {
+            (ScreenAction::Defer, Some(_))
+                if self.mode == ScreenMode::Act
+                    && self.model == "none"
+                    && self.reply.is_empty() =>
+            {
+                Ok(())
+            }
             (ScreenAction::Close, Some(_)) | (ScreenAction::Forward, None)
                 if self.reply.is_empty() =>
             {

@@ -439,6 +439,8 @@ struct SeatState<D> {
     /// Notes waiting for a turn: queued behind another target, held by a gate, a quota
     /// refusal or a failed preparation (kept alive with `in_progress`, PROTO-8).
     pending: Vec<Arc<D>>,
+    /// Originals retained on the durable consumer until their tick turn succeeds.
+    tick_batch: std::collections::BTreeMap<u64, Arc<D>>,
     running: Option<Running<D>>,
     /// Targets not started before the time: a turn lock held elsewhere, a tree that could
     /// not be prepared.
@@ -453,6 +455,7 @@ impl<D> SeatState<D> {
     fn new() -> Self {
         SeatState {
             pending: Vec::new(),
+            tick_batch: Default::default(),
             running: None,
             busy: HashMap::new(),
             deferred: Vec::new(),
@@ -463,6 +466,7 @@ impl<D> SeatState<D> {
 
 /// A turn in flight in a seat loop.
 struct Running<D> {
+    tick_seqs: Vec<u64>,
     target: Target,
     /// The stream sequence of the note that made the tree the turn runs in (`task.json`
     /// `seq`, or this turn's creating note); `None` when unknown.
@@ -983,7 +987,8 @@ impl<B: BusApi> Bridge<B> {
         let held = st
             .pending
             .drain(..)
-            .chain(st.deferred.drain(..).map(|(d, _)| d));
+            .chain(st.deferred.drain(..).map(|(d, _)| d))
+            .chain(st.tick_batch.into_values());
         let nak_delay = if matches!(*control.borrow(), RunState::Handover(_)) {
             Duration::ZERO
         } else {

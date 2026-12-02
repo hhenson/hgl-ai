@@ -10,7 +10,7 @@ impl<B: BusApi> Bridge<B> {
         mut stopped: watch::Receiver<bool>,
     ) {
         let pause = Duration::from_secs(5);
-        let inbox = loop {
+        let mut inbox = loop {
             if *stopped.borrow() {
                 return;
             }
@@ -27,6 +27,9 @@ impl<B: BusApi> Bridge<B> {
                 _ = down(&mut stopped) => return,
             }
         };
+        if self.cfg.seat(seat.as_str()).is_some_and(|s| s.headless) {
+            inbox.allow_unknown_kinds();
+        }
         fetch_inbox(
             seat,
             tx,
@@ -53,6 +56,10 @@ impl<B: BusApi> Bridge<B> {
         let seq = d.seq();
         // A redelivery of a note already held: keep the newest handle, run it once.
         if let Some(p) = st.pending.iter_mut().find(|p| p.seq() == seq) {
+            *p = d;
+            return;
+        }
+        if let Some(p) = st.tick_batch.get_mut(&seq) {
             *p = d;
             return;
         }
@@ -120,6 +127,8 @@ impl<B: BusApi> Bridge<B> {
                 return;
             }
             self.end_task(seat, d, st, control).await;
+        } else if seat.cfg.headless && self.defer_delivery(&d).await {
+            st.tick_batch.insert(seq, d);
         } else {
             st.pending.push(d);
         }

@@ -13,6 +13,7 @@ string_enum!(
     Approved => "approved", Landed => "landed", Closed => "closed", Done => "done", Note => "note",
     Build => "build",
     Tick => "tick",
+    Unknown => "unknown",
 });
 
 impl Kind {

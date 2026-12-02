@@ -7,7 +7,7 @@ use hgl_ai_config::Config;
 use hgl_ai_proto::{Kind, Note, Seat};
 use nkeys::KeyPair;
 
-use super::{BusError, Result, parse_note};
+use super::{BusError, Result};
 
 pub(super) const SIGNATURE: &str = "Hgl-Note-Signature";
 pub(super) const SIGNER: &str = "Hgl-Note-Signer";
@@ -119,11 +119,23 @@ impl Intake {
         headers: Option<&HeaderMap>,
         published: i64,
     ) -> std::result::Result<Note, String> {
+        self.parse_delivery(false, subject, payload, headers, published)
+    }
+
+    pub(super) fn parse_delivery(
+        &self,
+        allow_unknown: bool,
+        subject: &str,
+        payload: &[u8],
+        headers: Option<&HeaderMap>,
+        published: i64,
+    ) -> std::result::Result<Note, String> {
+        let parsed = super::parse_delivery_note(subject, payload, allow_unknown);
         let Some(restricted) = &self.0 else {
-            return parse_note(subject, payload);
+            return parsed;
         };
         let refused = "note refused by single-user intake";
-        let note = parse_note(subject, payload).map_err(|_| refused)?;
+        let note = parsed.map_err(|_| refused)?;
         if note.repo.as_ref().is_some_and(|repo| {
             !restricted
                 .repos
@@ -234,5 +246,44 @@ mod tests {
         assert!(parse(&note, None).is_ok());
         note.repo = Some("foreign/sample".into());
         assert!(parse(&note, None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod future_kinds {
+    use super::*;
+    #[test]
+    fn headless_intake_preserves_unknown_kind_and_checks_the_signed_envelope() {
+        let key = KeyPair::new_user();
+        let sender = Seat::new("worker").unwrap();
+        let mut cfg = Config::new("test");
+        cfg.single_user = Some(hgl_ai_config::SingleUser {
+            seat_keys: [(sender.clone(), key.public_key())].into(),
+            ..Default::default()
+        });
+        let intake = Intake::new(&cfg).unwrap();
+        let note = Note::new(
+            sender,
+            cfg.controller().unwrap(),
+            Kind::Note,
+            "action required",
+        );
+        let mut value = serde_json::to_value(&note).unwrap();
+        value["kind"] = "future-kind".into();
+        let payload = serde_json::to_vec(&value).unwrap();
+        let mut headers = HeaderMap::new();
+        let id = "future-event";
+        headers.insert(async_nats::header::NATS_MESSAGE_ID, id);
+        headers.insert(SIGNATURE, sign(&key, id, 123, &payload, None).unwrap());
+        let parse = |allow, subject: &str, headers| {
+            intake.parse_delivery(allow, subject, &payload, headers, 123)
+        };
+        let parsed = parse(true, &note.subject(), Some(&headers)).unwrap();
+        assert_eq!(parsed.kind, Kind::Unknown);
+        assert!(parsed.body.contains("future-kind"));
+        assert!(parsed.body.contains("action required"));
+        assert!(parse(false, &note.subject(), Some(&headers)).is_err());
+        assert!(parse(true, &note.subject(), None).is_err());
+        assert!(parse(true, &note.recipient.owner_subject(), Some(&headers)).is_err());
     }
 }

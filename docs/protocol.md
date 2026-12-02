@@ -234,8 +234,13 @@ stream sequence if the body will not fit. The digest records the same handoff.
 A `ready` or receipt at a head the pull request has left is dropped with one digest
 line, once GitHub has the same pull request open into `main` (on the branch the `ready`
 was matched through) at another head and the repository still routes automatically. A
-findings receipt whose sendback check finds such a push is dropped the same way. A
-`ready` at a new head while a review is out at the previously reviewed head retargets
+findings receipt whose sendback check finds such a push is dropped the same way.
+Neither drop applies on `hgl-ai` to a receipt whose review carries to the current head
+(ROLE-11, counting the train car ahead as merged): a clean independent one is a landing
+candidate, which the gate counts once the merged commits are on `main`; any other goes
+to the controller, as does one whose proof cannot run (hgl-ai#606). Under an owner bar the
+signing architect's family counts as an author, and a stack delta review counts once its
+base is on `main`, as for the train. A `ready` at a new head while a review is out at the previously reviewed head retargets
 that review, to the same reviewer when ROLE-11 and the pool allow. A request is out
 until its reviewer sends a receipt at its head after it; a forwarded receipt counts at the
 original's place, which its `Nats-Msg-Id` `coord-routing-<seq>` names even after the original
@@ -600,7 +605,7 @@ standing Ready while it is retained.
 | Key | Writer | Content |
 | --- | --- | --- |
 | `main` | controller | `updated <UTC>`, then `<repo> main <sha>` lines and the wrapper's pins. Rewritten after each merge. |
-| `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). With a train, then `# pipeline <UTC>` and `# car <JSON>` lines (below). A complete scan may add `# train-idle<TAB>REPO` to defer empty train discovery for five minutes. Stale after 15 min. |
+| `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). `# taskpr REPO ISSUE PR` associates a task with the same-repository open PR on its implementor tree's current branch. With a train, then `# pipeline <UTC>` and `# car <JSON>` lines (below). A complete scan may add `# train-idle<TAB>REPO` to defer empty train discovery for five minutes. Stale after 15 min. |
 | `authors.<repo>.<number>` | coordinator under its routing lock | Append-only authorship for a pull request or issue number: sorted `task ISSUE` and `family FAMILY` lines (optionally first-writer seat and model after the family). CAS union only; no head, narrowing, replacement or deletion. |
 | `coord.gate.<repo>` | acting train passes | JSON array, at most 64: the gate's last result per pull request (head, base, word, retry, approved, building, one-line reason and line, redacted and bounded). Written under the landing lock; the `# car` lines are made from it. |
 | `coord.routing` | coordinator service | Note cursor, pending review route and controller digest. The coordinator saves progress under `lock.coord.routing`. |
@@ -662,7 +667,7 @@ and proposed main.
 
 `BOT` is `clean`, `findings`, `running`, `requested`, `none` or `limit`. `requested` means an owner-authored bot request marker for this head was seen; `none` is pending a request. The coordinator samples early and late comments, so the request command also checks all comments before posting. `CHECKS` is
 `pass`, `fail`, `pending` or `none`. A `#` line a reader does not know is skipped,
-so the `# pr` and `# tree` lines are invisible to older readers.
+so the `# pr`, `# taskpr` and `# tree` lines are invisible to older readers.
 
 Intake scans open issues and PRs across `[github].repos` every 15 minutes under
 `hold`. The first scan looks back 15 minutes. Later scans resume from the saved

@@ -764,6 +764,7 @@ mod tests {
                 "$KV.HGL_ENDED.>",
                 "$KV.HGL_HOSTS.>",
                 "$KV.HGL_LOCKS.>",
+                "$KV.HGL_SCREEN.intake.>",
                 "$KV.HGL_STATE.>",
                 "$KV.HGL_TREES.>",
                 "$KV.HGL_USAGE.>",
@@ -785,11 +786,11 @@ mod tests {
         coord.insert(4, "$KV.HGL_METRICS.>".into());
         coord.insert(5, "$KV.HGL_PRECHECK.counter.>".into());
         coord.insert(6, "$KV.HGL_PRECHECK_REQUESTS.precheck.request.*.*".into());
-        coord.insert(8, "$KV.HGL_STATE.authors.>".into());
+        coord.insert(9, "$KV.HGL_STATE.authors.>".into());
         coord.insert(coord.len() - 1, "hgl.routing.event.>".into());
         assert_eq!(writes(Role::Coord), coord);
         let mut builder = writes(Role::Seat);
-        builder.insert(7, "$KV.HGL_VERDICTS.>".into());
+        builder.insert(8, "$KV.HGL_VERDICTS.>".into());
         assert_eq!(writes(Role::Builder), builder);
         assert_eq!(
             writes(Role::Console),
@@ -827,6 +828,7 @@ mod tests {
                 .map(|s| s.subject.as_str())
                 .collect::<Vec<_>>(),
             [
+                "$JS.API.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.intake.>",
                 "$JS.API.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.log.>",
                 "$JS.API.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.rule.>",
                 "$JS.API.DIRECT.GET.KV_HGL_STATE.$KV.HGL_STATE.decisions.log",

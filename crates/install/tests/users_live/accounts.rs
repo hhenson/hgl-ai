@@ -49,6 +49,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             "counter.>" => ("counter.seed", "rules"),
                             "rule.>" => ("rule.seed", "other"),
                             "log.>" => ("log.seed", "other"),
+                            "intake.>" => ("intake.seed", "other"),
                             "decisions.log" => ("decisions.log", "seed.a"),
                             "authors.>" => ("authors.seed", "seed.a"),
                             _ => ("links.a.b", "d.a.b.c"),
