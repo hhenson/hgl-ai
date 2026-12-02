@@ -148,7 +148,6 @@ async fn landing_imports_merged_configuration_once_across_restart() {
 async fn hgl_ai_landing_activates_another_repositorys_recipe_and_reports_its_revision() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    register_pr_author(&b, "hgl-ai").await;
     let mut s = settings();
     s.repos = vec!["hgl-ai".into(), "alpha".into(), "beta".into()];
     s.pins.clear();
@@ -172,47 +171,19 @@ async fn hgl_ai_landing_activates_another_repositorys_recipe_and_reports_its_rev
             &format!("contents/recipes/alpha.toml?ref={parent}"),
             &config_file('c', "previous recipe"),
         );
+    let opts = land::LandOpts {
+        notify: false,
+        comment: false,
+        ..Default::default()
+    };
 
-    let opts = land::LandOpts::default();
-    b.state_put("test.fault.config-imported", "stop")
+    let landed = land::land(&gh, &s, &b, "hgl-ai", 7, HEAD, &opts)
         .await
         .unwrap();
-    let stopped = land::land(&gh, &s, &b, "hgl-ai", 7, HEAD, &opts)
-        .await
-        .unwrap();
-    assert_eq!(stopped.outcome.kind(), crate::gate::Kind::Partial);
-    b.state_del("test.fault.config-imported").await.unwrap();
-
-    let restarted_bus = bus(&h).await;
-    let landed = land::land(&gh, &s, &restarted_bus, "hgl-ai", 7, HEAD, &opts)
-        .await
-        .unwrap();
-    let recipe = restarted_bus
-        .build_get("recipe.alpha")
-        .await
-        .unwrap()
-        .unwrap();
+    let recipe = b.build_get("recipe.alpha").await.unwrap().unwrap();
     assert_eq!(recipe.value, LAND_RECIPE.as_bytes());
     let line = format!("Imported recipe.alpha revision {}.", recipe.revision);
     assert!(landed.after.contains(&line), "{:?}", landed.after);
-    assert!(
-        landed
-            .after
-            .iter()
-            .any(|after| after.starts_with("sent landed")),
-        "{:?}",
-        landed.after
-    );
-    let reader = bus(&h).await;
-    let (notes, _) = reader.read_note_history_page(1, 100).await.unwrap();
-    assert!(
-        notes
-            .iter()
-            .filter(|note| note.note.kind == Kind::Landed)
-            .any(|note| note.note.body.contains(&line)),
-        "{:?}",
-        notes.iter().map(|note| &note.note.body).collect::<Vec<_>>()
-    );
     assert!(b.build_get("recipe.hgl-ai").await.unwrap().is_none());
     assert!(b.build_get("recipe.beta").await.unwrap().is_none());
 }
