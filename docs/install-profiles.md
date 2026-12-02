@@ -154,6 +154,12 @@ hosted = "advisory"
 train = true
 ```
 
+Set `train_wait_minutes` in the same table to change the 20-minute limit
+for a front car waiting on a merge-only Ready. With coordinator landing,
+an idle seat from `github.implementor_pool` can handle a new front-car conflict
+if the author is running another task. A timed-out car yields its place until
+a fresh Ready passes readmission.
+
 Where configured, require the repository's builder verdicts at the PR head on
 current `main`. Keep hosted checks running on PRs and `main`. Triage a failure
 on `main` and fix forward. Revert only if the change is fundamentally wrong.
