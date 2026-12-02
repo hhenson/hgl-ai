@@ -85,6 +85,8 @@ enum Command {
     Hosts,
     /// List and remove task worktrees.
     Tree(cmd::tree::Args),
+    /// Commit and push the running turn's tree, or show its state (`[bridge] work`).
+    Work(cmd::work::Args),
     /// Run a command tree under a memory and time cap.
     Cap(cmd::cap::Args),
     /// GitHub services and gates.
@@ -257,6 +259,7 @@ fn dispatch(
         Command::State(a) => Box::pin(cmd::state::run(ctx, a)),
         Command::Hosts => Box::pin(cmd::state::hosts(ctx)),
         Command::Tree(a) => Box::pin(cmd::tree::run(ctx, a)),
+        Command::Work(a) => Box::pin(cmd::work::run(ctx, a)),
         Command::Cap(a) => Box::pin(cmd::cap::run(ctx, a)),
         Command::Gh(a) => cmd::gh::run(ctx, a),
         Command::Ask(a) => Box::pin(cmd::owner::ask(ctx, *a)),

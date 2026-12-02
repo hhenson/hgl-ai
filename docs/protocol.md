@@ -367,8 +367,8 @@ standing Ready while it is retained.
   itself until it ends. It removes a tree only when all of these hold, in this order:
   1. The locked directory is the tree's own path and its `task.json` the listed one (seat,
      task, `seq`, `created_at`). Beside `src`, only the bridge's own entries, each of its
-     type: files `task.json`, `turn.lock`; directories `tmp/`, `build/`, `log/`,
-     `prompts/`, `build-logs/`.
+     type: files `task.json`, `turn.lock`, `work.json`, `work.lock` (PROTO-28); directories
+     `tmp/`, `build/`, `log/`, `prompts/`, `build-logs/`.
   2. No merge, rebase, cherry-pick, revert or bisect in progress; `start` a full commit id.
      An implementor tree's `HEAD` differs from `task.json`'s `start` (the task made
      commits); a review tree's is `start` (the commit it was made at).
@@ -457,6 +457,38 @@ standing Ready while it is retained.
   4. The dry run uses the same selection and lock and removes nothing. The report lists
      one `would remove <task> <path> <bytes> <reason>` per path, one `skip <path>
      <reason>` per refusal, then the totals; paths are relative to `work_root`.
+- **PROTO-28 — The bridge commits and pushes the task branch (hgl-ai#497, #498).**
+  `[bridge] work`: `agent` (the default: the agent commits and pushes, as before),
+  `assist` or `bridge`. In `assist` and `bridge`, for an implementor tree:
+  1. At turn start the bridge writes the turn's seat, family and model to `work.json`.
+     A prompt opens with what the last step held, if anything.
+  2. `hgl-ai work checkpoint --message-file F`, run in the turn, commits every change in
+     `src/` (`git add --all`; ignore rules apply) with the agent's message and pushes.
+     `hgl-ai work status` prints the branch, HEAD, origin's head, an operation in
+     progress, the changed files, a push owed and what was held.
+  3. When the agent exits, ended by itself, the time limit or the memory cap, with every
+     process of the turn gone, the bridge commits what is left under the turn lock. The
+     subject is `wip: <repo>#<issue> turn end (<seat>)`. A clean tree gets no commit. A
+     turn stopped by an ending note or a shutdown gets no step.
+  4. Every step takes `work.lock`, then reads the head. A commit carries the trailers
+     `Hgl-Ai-Seat`, `Hgl-Ai-Model` and `Hgl-Ai-Task`; lines of the agent's message that
+     look like them are dropped. It uses the host's git identity (the fleet bot) and runs
+     no hook.
+  5. Refused, with the files or lines named (bounded, escaped), and with the index put
+     back: an empty message; unmerged paths; conflict markers in a merge's resolution; a
+     file or added line `[github] hygiene_files`/`hygiene_lines` matches; a file over
+     `[bridge] max_file_bytes` (default 5 MB). HEAD detached or on another branch, or a
+     rebase, cherry-pick, revert or bisect in progress, is blocked. At turn end the tree
+     stays as it is, and `work.json` `held` records why for the next prompt.
+  6. A commit the agent made on the tree's branch is adopted and pushed. A push is
+     `git push origin <head>:refs/heads/<branch>`, never forced, made only when origin's
+     branch lacks HEAD. It is written as owed (`pending`) before it is made and cleared once
+     origin has it. A step stopped between the two finds origin holding the commit and
+     pushes nothing again; one stopped before the push pushes once. A branch pushed by the
+     turn itself is not pushed again.
+  7. Origin's branch with commits HEAD lacks refuses the push: the commit stays local and
+     `held` names both commits. HEAD lacking a commit it pushed (rewritten history) is
+     blocked. Each step's outcome replaces `held`.
 
 ## 6. Seats and failover
 

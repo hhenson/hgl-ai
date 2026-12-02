@@ -1,0 +1,879 @@
+//! The bridge's commits and pushes of an implementor tree (docs/protocol.md PROTO-28,
+//! hgl-ai#498): `hgl-ai work checkpoint`, the turn-end commit, `hgl-ai work status`.
+//!
+//! Every step runs under the tree's work lock (`<task_dir>/work.lock`), taken by the turn's
+//! own processes or, at turn end, by the bridge while it still holds the turn lock, and
+//! reads the head before it acts. A push is written down as owed (`work.json` `pending`)
+//! before it is made and cleared once origin has the commit; a step interrupted between the
+//! two finds origin holding the commit and pushes nothing again (PC-10). Pushes are
+//! fast-forward only, never forced. Commits use the host's git identity (the fleet bot),
+//! with the turn's seat, model and task as trailers; hooks do not run.
+
+use std::ffi::OsStr;
+use std::fmt;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use hgl_ai_proto::redact::single_line;
+use serde::{Deserialize, Serialize};
+
+use crate::{Result, TaskFile, TreeError, Trees};
+
+/// The work record beside `task.json`.
+pub const WORK_FILE: &str = "work.json";
+/// The lock every commit and push of the tree is made under.
+pub const WORK_LOCK: &str = "work.lock";
+/// The trailers a bridge commit carries. Lines of the agent's message that look like them
+/// are dropped: only the bridge stamps them.
+pub const TRAILERS: [&str; 3] = ["Hgl-Ai-Seat", "Hgl-Ai-Model", "Hgl-Ai-Task"];
+/// How long a step waits for another holder of the work lock.
+pub const LOCK_WAIT: Duration = Duration::from_secs(300);
+/// The largest commit message taken, in bytes.
+pub const MAX_MESSAGE: usize = 64 * 1024;
+/// How many files or lines a refusal names; the rest are counted.
+const MAX_NAMED: usize = 10;
+/// The longest label of one named file or line, in bytes.
+const MAX_LABEL: usize = 200;
+/// Git settings for every write: no repository hook or file monitor runs in the bridge.
+const SAFE: [&str; 6] = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.quotePath=false",
+];
+
+/// `work.json`: what the bridge knows about the tree's commits and pushes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkRecord {
+    /// The running or last turn's seat and model, written by the bridge at turn start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<Stamp>,
+    /// The commit origin's branch was last seen at, after a push or a check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed: Option<String>,
+    /// A commit whose push is owed: written before the push, cleared once origin has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<String>,
+    /// Why the last step left the tree as it was or kept its commit local; the next prompt
+    /// opens with it. Bounded and escaped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
+    /// When `held` was set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_at: Option<String>,
+}
+
+/// Who a commit is for: the turn's seat and model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stamp {
+    pub seat: String,
+    pub family: String,
+    pub model: String,
+}
+
+/// What a commit must not take (`[github] hygiene_*`, `[bridge] max_file_bytes`).
+#[derive(Debug, Clone)]
+pub struct Rules {
+    pub files: Vec<regex::Regex>,
+    pub lines: Vec<regex::Regex>,
+    pub max_file_bytes: u64,
+}
+
+impl Rules {
+    pub fn new(cfg: &hgl_ai_config::Config) -> Result<Rules> {
+        let compile = |pats: &[String]| -> Result<Vec<regex::Regex>> {
+            pats.iter()
+                .map(|p| {
+                    regex::Regex::new(p)
+                        .map_err(|e| TreeError::Invalid(format!("hygiene pattern {p:?}: {e}")))
+                })
+                .collect()
+        };
+        Ok(Rules {
+            files: compile(&cfg.github.hygiene_files)?,
+            lines: compile(&cfg.github.hygiene_lines)?,
+            max_file_bytes: cfg.bridge.max_file_bytes,
+        })
+    }
+}
+
+/// Why a step made no commit or kept it local. Named files and lines are bounded, escaped
+/// and redacted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// The message is empty, or too long.
+    Message(String),
+    /// HEAD is off the tree's branch, an operation is in progress, or the branch no longer
+    /// holds what origin has (rewritten history).
+    Blocked(String),
+    /// Unmerged paths, or conflict markers in a merge's resolution.
+    Conflict(Named),
+    /// Files or added lines `[github] hygiene_*` match.
+    Hygiene(Named),
+    /// Files over `[bridge] max_file_bytes`.
+    Size(Named),
+    /// Origin refused the push; the commit stays local.
+    Push {
+        local: String,
+        remote: Option<String>,
+        why: String,
+    },
+}
+
+/// A bounded list of labels and the count left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Named {
+    pub items: Vec<String>,
+    pub omitted: usize,
+}
+
+impl Named {
+    fn push(&mut self, label: &str) {
+        if self.items.len() < MAX_NAMED {
+            self.items.push(single_line(label, MAX_LABEL));
+        } else {
+            self.omitted += 1;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.omitted == 0
+    }
+}
+
+impl fmt::Display for Named {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.items.join(", "))?;
+        if self.omitted > 0 {
+            write!(f, ", and {} more", self.omitted)?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Refused::Message(why) => write!(f, "no commit: {why}"),
+            Refused::Blocked(why) => write!(f, "no commit: {why}"),
+            Refused::Conflict(n) => write!(f, "no commit: unresolved conflict: {n}"),
+            Refused::Hygiene(n) => write!(
+                f,
+                "no commit: hygiene ([github] hygiene_files, hygiene_lines): {n}"
+            ),
+            Refused::Size(n) => write!(f, "no commit: over [bridge] max_file_bytes: {n}"),
+            Refused::Push { local, remote, why } => write!(
+                f,
+                "push refused, the commit stays local: local {local}, origin {}: {why}",
+                remote.as_deref().unwrap_or("(no branch)")
+            ),
+        }
+    }
+}
+
+/// What a step did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Done {
+    /// The commit it made, if any.
+    pub commit: Option<String>,
+    /// HEAD after the step: origin's branch has it.
+    pub head: String,
+    /// Whether it pushed (`false`: origin already had `head`).
+    pub pushed: bool,
+}
+
+/// `hgl-ai work status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    /// The branch on origin.
+    pub branch: String,
+    /// The local branch the tree should be on.
+    pub local: String,
+    /// The branch checked out; `None` when HEAD is detached.
+    pub on: Option<String>,
+    pub head: String,
+    /// Origin's branch: `Ok(None)` when it is not there yet, `Err` when it cannot be read.
+    pub pushed: std::result::Result<Option<String>, String>,
+    /// An operation in progress (`merge`, `rebase`, ...).
+    pub operation: Option<&'static str>,
+    /// `git status --porcelain` lines, bounded and escaped.
+    pub changed: Named,
+    pub record: WorkRecord,
+}
+
+/// What a turn-end or checkpoint step stops at (tests stop it between the commit and the
+/// push, as a bridge killed there would).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Until {
+    Push,
+    #[cfg(test)]
+    Commit,
+}
+
+pub fn read_work(dir: &Path) -> Result<WorkRecord> {
+    let p = dir.join(WORK_FILE);
+    match crate::read_regular(&p) {
+        Ok(s) => serde_json::from_str(&s).map_err(|source| TreeError::Json { path: p, source }),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(WorkRecord::default()),
+        Err(e) => Err(TreeError::io(&p, e)),
+    }
+}
+
+/// Write the record through a fresh temporary file and a rename.
+pub fn write_work(dir: &Path, rec: &WorkRecord) -> Result<()> {
+    let p = dir.join(WORK_FILE);
+    // In the tree's scratch when it has one: a file left by a step stopped here is no
+    // entry that keeps the tree from a clean removal (PROTO-25).
+    let scratch = Some(dir.join("tmp"))
+        .filter(|t| std::fs::symlink_metadata(t).is_ok_and(|m| m.is_dir()))
+        .unwrap_or(dir.to_path_buf());
+    let tmp = scratch.join(format!(".{WORK_FILE}.{}.tmp", std::process::id()));
+    let text = serde_json::to_string_pretty(rec).map_err(|source| TreeError::Json {
+        path: p.clone(),
+        source,
+    })?;
+    let _ = std::fs::remove_file(&tmp);
+    write_new(&tmp, text.as_bytes())?;
+    std::fs::rename(&tmp, &p).map_err(|e| TreeError::io(&p, e))
+}
+
+fn write_new(p: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = o.open(p).map_err(|e| TreeError::io(p, e))?;
+    f.write_all(bytes).map_err(|e| TreeError::io(p, e))?;
+    f.sync_all().map_err(|e| TreeError::io(p, e))
+}
+
+/// The work lock, held until dropped.
+pub struct WorkLock(std::fs::File);
+
+impl WorkLock {
+    /// Take `<dir>/work.lock`, waiting up to `wait` for another holder. Never follows a
+    /// symlink at its path.
+    pub fn take(dir: &Path, wait: Duration) -> Result<WorkLock> {
+        let p = dir.join(WORK_LOCK);
+        let mut o = std::fs::OpenOptions::new();
+        o.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = o.open(&p).map_err(|e| TreeError::io(&p, e))?;
+        let until = Instant::now() + wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(WorkLock(file)),
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(TreeError::Invalid(format!(
+                        "the work lock is held by another step after {}s",
+                        wait.as_secs()
+                    )));
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(TreeError::io(&p, e)),
+            }
+        }
+    }
+}
+
+impl Drop for WorkLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// The commit message: the agent's text without trailer look-alikes, then the stamp.
+fn message(text: &str, stamp: &Stamp, file: &TaskFile) -> std::result::Result<String, Refused> {
+    if text.len() > MAX_MESSAGE {
+        return Err(Refused::Message(format!(
+            "the message is over {MAX_MESSAGE} bytes"
+        )));
+    }
+    let own = |l: &str| {
+        let l = l.trim_start().to_ascii_lowercase();
+        TRAILERS
+            .iter()
+            .any(|t| l.starts_with(&format!("{}:", t.to_ascii_lowercase())))
+    };
+    let body: Vec<&str> = text.lines().filter(|l| !own(l)).collect();
+    let body = body.join("\n");
+    let body = body.trim();
+    if body.is_empty() {
+        return Err(Refused::Message("the message is empty".into()));
+    }
+    Ok(format!(
+        "{body}\n\n{}: {}\n{}: {}/{}\n{}: {}#{}\n",
+        TRAILERS[0],
+        stamp.seat,
+        TRAILERS[1],
+        stamp.family,
+        stamp.model,
+        TRAILERS[2],
+        file.repo,
+        file.issue
+    ))
+}
+
+/// The turn-end subject when the agent gave none.
+pub fn wip_message(file: &TaskFile, seat: &str) -> String {
+    format!("wip: {}#{} turn end ({seat})", file.repo, file.issue)
+}
+
+/// Added lines of a `-U0` diff: (path, line in the new file, text).
+fn added_lines(diff: &str) -> Vec<(String, u64, &str)> {
+    let mut out = Vec::new();
+    let mut path = String::new();
+    let (mut old_left, mut new_left, mut line) = (0u64, 0u64, 0u64);
+    for l in diff.lines() {
+        if old_left > 0 || new_left > 0 {
+            if let Some(t) = l.strip_prefix('+') {
+                out.push((path.clone(), line, t));
+                line += 1;
+                new_left = new_left.saturating_sub(1);
+            } else if l.starts_with('-') {
+                old_left = old_left.saturating_sub(1);
+            } else if l.starts_with(' ') {
+                line += 1;
+                old_left = old_left.saturating_sub(1);
+                new_left = new_left.saturating_sub(1);
+            }
+            continue;
+        }
+        if let Some(p) = l.strip_prefix("+++ ") {
+            path = p.to_string();
+        } else if let Some(h) = l.strip_prefix("@@ ") {
+            // `@@ -a[,b] +c[,d] @@`
+            let mut parts = h.split(' ');
+            let count = |s: Option<&str>, sign: char| -> (u64, u64) {
+                let s = s.and_then(|s| s.strip_prefix(sign)).unwrap_or("0");
+                let (start, n) = s.split_once(',').unwrap_or((s, "1"));
+                (start.parse().unwrap_or(0), n.parse().unwrap_or(0))
+            };
+            let (_, o) = count(parts.next(), '-');
+            let (start, n) = count(parts.next(), '+');
+            (old_left, new_left, line) = (o, n, start);
+        }
+    }
+    out
+}
+
+impl Trees {
+    /// Record the turn's stamp before the agent starts (assist and bridge modes), and return
+    /// the record: its `held` opens the prompt.
+    pub fn work_begin(&self, dir: &Path, stamp: Stamp) -> Result<WorkRecord> {
+        let _lock = WorkLock::take(dir, LOCK_WAIT)?;
+        let mut rec = read_work(dir)?;
+        if rec.stamp.as_ref() != Some(&stamp) {
+            rec.stamp = Some(stamp);
+            write_work(dir, &rec)?;
+        }
+        Ok(rec)
+    }
+
+    /// `hgl-ai work checkpoint`: commit every change with `text` as the message and push.
+    pub fn work_checkpoint(
+        &self,
+        dir: &Path,
+        file: &TaskFile,
+        text: &str,
+        rules: &Rules,
+    ) -> Result<std::result::Result<Done, Refused>> {
+        self.work_step(dir, file, Some(text), rules, Until::Push)
+    }
+
+    /// The turn end: commit what the turn left (`wip:` subject), adopt the agent's own
+    /// commits, push. A refusal leaves the tree as it is and is recorded for the next prompt.
+    pub fn work_turn_end(
+        &self,
+        dir: &Path,
+        file: &TaskFile,
+        rules: &Rules,
+    ) -> Result<std::result::Result<Done, Refused>> {
+        self.work_step(dir, file, None, rules, Until::Push)
+    }
+
+    pub(crate) fn work_step(
+        &self,
+        dir: &Path,
+        file: &TaskFile,
+        text: Option<&str>,
+        rules: &Rules,
+        until: Until,
+    ) -> Result<std::result::Result<Done, Refused>> {
+        let _lock = WorkLock::take(dir, LOCK_WAIT)?;
+        let mut rec = read_work(dir)?;
+        let out = self.step_locked(dir, file, text, rules, until, &mut rec);
+        match &out {
+            Ok(Ok(_)) => {
+                rec.held = None;
+                rec.held_at = None;
+            }
+            Ok(Err(why)) => {
+                rec.held = Some(single_line(&why.to_string(), 2048));
+                rec.held_at = Some(hgl_ai_proto::utc_now_stamp());
+            }
+            Err(e) => {
+                rec.held = Some(single_line(&format!("commit or push failed: {e}"), 2048));
+                rec.held_at = Some(hgl_ai_proto::utc_now_stamp());
+            }
+        }
+        write_work(dir, &rec)?;
+        out
+    }
+
+    fn step_locked(
+        &self,
+        dir: &Path,
+        file: &TaskFile,
+        text: Option<&str>,
+        rules: &Rules,
+        until: Until,
+        rec: &mut WorkRecord,
+    ) -> Result<std::result::Result<Done, Refused>> {
+        let (Some(branch), false) = (file.branch.as_deref(), file.review) else {
+            return Err(TreeError::Invalid("not an implementor tree".into()));
+        };
+        let Some(stamp) = rec.stamp.clone() else {
+            return Ok(Err(Refused::Blocked(
+                "no turn stamp in work.json: the bridge does not commit in this tree ([bridge] work = \"agent\")".into(),
+            )));
+        };
+        let local = file.local().unwrap_or(branch);
+        let src = dir.join("src");
+        let Some(git_dir) = self.git.checkout_git_dir(&src)? else {
+            return Err(TreeError::Invalid("the tree has no checkout".into()));
+        };
+        crate::clear_stale_index_lock(&src);
+        if let Some(why) = self.off_branch(&src, local)? {
+            return Ok(Err(Refused::Blocked(why)));
+        }
+        let merging = git_dir.join("MERGE_HEAD").is_file();
+        if let Some(op) = operation(&git_dir).filter(|op| *op != "merge") {
+            return Ok(Err(Refused::Blocked(format!("a {op} is in progress"))));
+        }
+        let mut unmerged = Named::default();
+        let out =
+            self.git
+                .run_bytes_env(&src, ["diff", "--name-only", "--diff-filter=U", "-z"], &[])?;
+        for p in crate::nul_paths(&out).filter(|p| !p.is_empty()) {
+            unmerged.push(&String::from_utf8_lossy(p));
+        }
+        if !unmerged.is_empty() {
+            return Ok(Err(Refused::Conflict(unmerged)));
+        }
+        let msg = match message(
+            text.map_or_else(|| wip_message(file, &stamp.seat), str::to_string)
+                .as_str(),
+            &stamp,
+            file,
+        ) {
+            Ok(m) => m,
+            Err(r) => return Ok(Err(r)),
+        };
+        let before = self.rev(&src, "HEAD")?;
+        let commit = match self.commit_all(&src, &git_dir, merging, &msg, rules)? {
+            Ok(c) => c,
+            Err(r) => return Ok(Err(r)),
+        };
+        let head = self.rev(&src, "HEAD")?;
+        if let Some(c) = &commit {
+            // Check-then-act: the commit sits on the head read before it.
+            let parent = self.rev(&src, format!("{c}^1"))?;
+            if parent != before {
+                return Err(TreeError::Invalid(format!(
+                    "HEAD moved during the commit: {before} then {parent}"
+                )));
+            }
+        }
+        if until != Until::Push {
+            rec.pending = Some(head.clone());
+            write_work(dir, rec)?;
+            return Ok(Ok(Done {
+                commit,
+                head,
+                pushed: false,
+            }));
+        }
+        match self.push_owed(dir, &src, file, branch, &head, rec)? {
+            Ok(pushed) => Ok(Ok(Done {
+                commit,
+                head,
+                pushed,
+            })),
+            Err(r) => Ok(Err(r)),
+        }
+    }
+
+    /// Why HEAD is not on the tree's own branch, if it is not.
+    fn off_branch(&self, src: &Path, local: &str) -> Result<Option<String>> {
+        let on = self.git.output(src, ["symbolic-ref", "--quiet", "HEAD"])?;
+        let label = |b: &str| single_line(b, MAX_LABEL);
+        Ok(match on.stdout.trim().strip_prefix("refs/heads/") {
+            Some(b) if b == local => None,
+            Some(b) => Some(format!(
+                "HEAD is on branch {}, not the tree's own {}",
+                label(b),
+                label(local)
+            )),
+            None => Some(format!(
+                "HEAD is detached, not on the tree's own branch {}",
+                label(local)
+            )),
+        })
+    }
+
+    /// Stage every change, check it, commit. `Ok(None)`: nothing to commit. A refusal puts
+    /// the index back as it was.
+    fn commit_all(
+        &self,
+        src: &Path,
+        git_dir: &Path,
+        merging: bool,
+        msg: &str,
+        rules: &Rules,
+    ) -> Result<std::result::Result<Option<String>, Refused>> {
+        let index = git_dir.join("index");
+        let backup = git_dir.join("hgl-ai-work.index");
+        let _ = std::fs::remove_file(&backup);
+        let had_index = index.is_file();
+        if had_index {
+            std::fs::copy(&index, &backup).map_err(|e| TreeError::io(&backup, e))?;
+        }
+        let restore = || {
+            if had_index {
+                let _ = std::fs::rename(&backup, &index);
+            }
+        };
+        let checked = (|| -> Result<std::result::Result<bool, Refused>> {
+            self.git.run(src, args(&["add", "--all"]))?;
+            let changed = !self
+                .git
+                .check(src, ["diff", "--cached", "--quiet", "HEAD", "--"])?;
+            if !changed && !merging {
+                return Ok(Ok(false));
+            }
+            if let Err(r) = self.check_staged(src, merging, rules)? {
+                return Ok(Err(r));
+            }
+            Ok(Ok(true))
+        })();
+        match checked {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => {
+                let _ = std::fs::remove_file(&backup);
+                return Ok(Ok(None));
+            }
+            Ok(Err(r)) => {
+                restore();
+                return Ok(Err(r));
+            }
+            Err(e) => {
+                restore();
+                return Err(e);
+            }
+        }
+        let msg_file = git_dir.join("HGL_AI_WORK_MSG");
+        let _ = std::fs::remove_file(&msg_file);
+        write_new(&msg_file, msg.as_bytes())?;
+        let mut a = args(&[
+            "commit",
+            "--quiet",
+            "--no-verify",
+            "--cleanup=verbatim",
+            "-F",
+        ]);
+        a.push(msg_file.display().to_string());
+        let made = self.git.output(src, &a);
+        let _ = std::fs::remove_file(&msg_file);
+        let made = made?;
+        if !made.ok {
+            restore();
+            return Err(TreeError::Git {
+                args: "commit".into(),
+                code: made.code,
+                stderr: single_line(made.stderr.trim(), 512),
+            });
+        }
+        let _ = std::fs::remove_file(&backup);
+        Ok(Ok(Some(self.rev(src, "HEAD")?)))
+    }
+
+    /// The staged change against HEAD: hygiene files and lines, sizes, conflict markers.
+    fn check_staged(
+        &self,
+        src: &Path,
+        merging: bool,
+        rules: &Rules,
+    ) -> Result<std::result::Result<(), Refused>> {
+        let names = self.git.run_bytes_env(
+            src,
+            args(&[
+                "diff",
+                "--cached",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                "--diff-filter=AMT",
+                "HEAD",
+                "--",
+            ]),
+            &[],
+        )?;
+        let (mut hygiene, mut size) = (Named::default(), Named::default());
+        for p in crate::nul_paths(&names).filter(|p| !p.is_empty()) {
+            let name = String::from_utf8_lossy(p);
+            if rules.files.iter().any(|r| r.is_match(&name)) {
+                hygiene.push(&name);
+            }
+            #[cfg(unix)]
+            let at = src.join(<OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(p));
+            #[cfg(not(unix))]
+            let at = src.join(name.as_ref());
+            if let Ok(m) = std::fs::symlink_metadata(&at)
+                && m.len() > rules.max_file_bytes
+            {
+                size.push(&format!("{name} ({} bytes)", m.len()));
+            }
+        }
+        let diff = self.git.run(
+            src,
+            args(&[
+                "diff",
+                "--cached",
+                "-U0",
+                "--no-renames",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-prefix",
+                "HEAD",
+                "--",
+            ]),
+        )?;
+        let mut markers = Named::default();
+        for (path, line, text) in added_lines(&diff) {
+            if rules.lines.iter().any(|r| r.is_match(text)) {
+                hygiene.push(&format!("{path}:{line}"));
+            }
+            if merging
+                && (text.starts_with("<<<<<<< ")
+                    || text.starts_with(">>>>>>> ")
+                    || text == "<<<<<<<"
+                    || text == ">>>>>>>")
+            {
+                markers.push(&format!("{path}:{line}"));
+            }
+        }
+        Ok(if !markers.is_empty() {
+            Err(Refused::Conflict(markers))
+        } else if !hygiene.is_empty() {
+            Err(Refused::Hygiene(hygiene))
+        } else if !size.is_empty() {
+            Err(Refused::Size(size))
+        } else {
+            Ok(())
+        })
+    }
+
+    /// Origin's branch head, fetched into its tracking ref; `None` when origin has no such
+    /// branch. Exact name only. Without the clone lock, which a turn's sandbox cannot
+    /// write: the fetch names one ref, and git locks it.
+    fn origin_head(&self, file: &TaskFile, branch: &str) -> Result<Option<String>> {
+        let clone = self.layout.clone_dir(&file.repo)?;
+        let heads = format!("refs/heads/{branch}");
+        let listed = self
+            .git
+            .run_bytes_env(&clone, ["ls-remote", "origin", &heads], &[])?;
+        let found = listed
+            .split(|&b| b == b'\n')
+            .filter_map(|line| {
+                let mut it = line.splitn(2, |&b| b == b'\t');
+                Some((it.next()?, it.next()?))
+            })
+            .find(|(_, name)| *name == heads.as_bytes())
+            .map(|(sha, _)| String::from_utf8_lossy(sha).trim().to_string());
+        let Some(sha) = found else {
+            return Ok(None);
+        };
+        hgl_ai_proto::check_head(&sha)
+            .map_err(|_| TreeError::Invalid("origin listed an invalid head".into()))?;
+        self.git.run(
+            &clone,
+            [
+                "fetch",
+                "--quiet",
+                "origin",
+                &format!("+{heads}:refs/remotes/origin/{branch}"),
+            ],
+        )?;
+        Ok(Some(sha))
+    }
+
+    /// Push `head` unless origin has it. Fast-forward only. `Ok(true)`: pushed now.
+    fn push_owed(
+        &self,
+        dir: &Path,
+        src: &Path,
+        file: &TaskFile,
+        branch: &str,
+        head: &str,
+        rec: &mut WorkRecord,
+    ) -> Result<std::result::Result<bool, Refused>> {
+        let is_ancestor =
+            |a: &str, b: &str| self.git.check(src, ["merge-base", "--is-ancestor", a, b]);
+        let remote = self.origin_head(file, branch)?;
+        if let Some(r) = &remote {
+            if r == head || is_ancestor(head, r)? {
+                // Origin has it: pushed by an earlier step or by the agent itself.
+                rec.pushed = Some(r.clone());
+                rec.pending = None;
+                write_work(dir, rec)?;
+                return Ok(Ok(false));
+            }
+            if !is_ancestor(r, head)? {
+                let ours =
+                    rec.pushed.as_deref() == Some(r.as_str()) || is_ancestor(r, &file.start)?;
+                return Ok(Err(if ours {
+                    Refused::Blocked(format!(
+                        "history rewritten: HEAD {head} does not contain {r}, which origin's branch has"
+                    ))
+                } else {
+                    Refused::Push {
+                        local: head.to_string(),
+                        remote: Some(r.clone()),
+                        why: "origin's branch has commits this one lacks".into(),
+                    }
+                }));
+            }
+        }
+        // Owed before it is made: a step stopped from here finds the record (PC-10).
+        rec.pending = Some(head.to_string());
+        write_work(dir, rec)?;
+        let mut a = args(&["push", "--porcelain", "--no-verify", "origin"]);
+        a.push(format!("{head}:refs/heads/{branch}"));
+        let out = self.git.output(src, &a)?;
+        if out.ok {
+            rec.pushed = Some(head.to_string());
+            rec.pending = None;
+            write_work(dir, rec)?;
+            return Ok(Ok(true));
+        }
+        let now = self.origin_head(file, branch).ok().flatten();
+        if now.as_deref() == Some(head) {
+            rec.pushed = Some(head.to_string());
+            rec.pending = None;
+            write_work(dir, rec)?;
+            return Ok(Ok(true));
+        }
+        let why = out
+            .stdout
+            .lines()
+            .find(|l| l.starts_with('!'))
+            .or_else(|| out.stderr.lines().find(|l| !l.trim().is_empty()))
+            .unwrap_or("no message");
+        Ok(Err(Refused::Push {
+            local: head.to_string(),
+            remote: now,
+            why: single_line(why.trim(), 300),
+        }))
+    }
+
+    /// `hgl-ai work status`.
+    pub fn work_status(&self, dir: &Path, file: &TaskFile) -> Result<Status> {
+        let (Some(branch), false) = (file.branch.as_deref(), file.review) else {
+            return Err(TreeError::Invalid("not an implementor tree".into()));
+        };
+        let local = file.local().unwrap_or(branch).to_string();
+        let src = dir.join("src");
+        let Some(git_dir) = self.git.checkout_git_dir(&src)? else {
+            return Err(TreeError::Invalid("the tree has no checkout".into()));
+        };
+        let on = self.git.output(&src, ["symbolic-ref", "--quiet", "HEAD"])?;
+        let on = on
+            .stdout
+            .trim()
+            .strip_prefix("refs/heads/")
+            .map(|b| single_line(b, MAX_LABEL));
+        let head = self.rev(&src, "HEAD")?;
+        let pushed = self
+            .origin_head(file, branch)
+            .map_err(|e| single_line(&e.to_string(), 300));
+        let status = self.git.run_bytes_env(
+            &src,
+            args(&[
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--no-renames",
+            ]),
+            &[],
+        )?;
+        let mut changed = Named::default();
+        for e in crate::nul_paths(&status).filter(|p| !p.is_empty()) {
+            changed.push(&String::from_utf8_lossy(e));
+        }
+        Ok(Status {
+            branch: single_line(branch, MAX_LABEL),
+            local: single_line(&local, MAX_LABEL),
+            on,
+            head,
+            pushed,
+            operation: operation(&git_dir),
+            changed,
+            record: read_work(dir)?,
+        })
+    }
+}
+
+/// `git` arguments with the write-safety settings first.
+fn args(rest: &[&str]) -> Vec<String> {
+    SAFE.iter().chain(rest).map(|s| s.to_string()).collect()
+}
+
+/// The operation in progress in a checkout's git directory.
+pub(crate) fn operation(git_dir: &Path) -> Option<&'static str> {
+    [
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+        ("BISECT_LOG", "bisect"),
+    ]
+    .into_iter()
+    .find(|(f, _)| std::fs::symlink_metadata(git_dir.join(f)).is_ok())
+    .map(|(_, op)| op)
+}
+
+/// The task directory of the running turn: `HGL_AI_TASK_DIR`, which must hold a tree.
+pub fn task_dir_from_env() -> Result<PathBuf> {
+    let d = std::env::var_os("HGL_AI_TASK_DIR")
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            TreeError::Invalid("HGL_AI_TASK_DIR is not set: run inside a task turn".into())
+        })?;
+    if !d.join(crate::TASK_FILE).is_file() {
+        return Err(TreeError::Invalid(format!(
+            "{} holds no task tree",
+            single_line(&d.display().to_string(), 300)
+        )));
+    }
+    Ok(d)
+}
+
+#[cfg(test)]
+mod tests;

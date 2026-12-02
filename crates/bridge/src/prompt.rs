@@ -36,6 +36,15 @@ pub struct Context<'a> {
     pub mode: Option<&'a str>,
     /// The rendered active rules for this implementor turn, or the fallback on absence.
     pub author_checklist: Option<&'a str>,
+    /// An implementor tree whose branch the bridge commits and pushes (`[bridge] work`).
+    pub work: Option<Work<'a>>,
+}
+
+/// The bridge's commit steps in this tree (docs/protocol.md PROTO-28).
+#[derive(Debug, Clone, Copy)]
+pub struct Work<'a> {
+    /// Why the last step left the tree as it was or kept its commit local (`work.json`).
+    pub held: Option<&'a str>,
 }
 
 const CHECKLIST_INTRO: &str =
@@ -168,6 +177,23 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
         }
         None => {
             let _ = writeln!(s, "No task: this turn runs in the seat's inbox directory.");
+        }
+    }
+    if let Some(w) = c.work {
+        s.push_str(
+            "The bridge commits and pushes this branch: what the turn leaves is committed \
+             (`wip:` subject) and pushed when it ends. `hgl-ai work checkpoint --message-file F` \
+             commits every change now with your message and pushes; `hgl-ai work status` shows \
+             the branch, the heads and the changed files. Commits and pushes you make yourself \
+             are kept.\n",
+        );
+        if let Some(held) = w.held {
+            let _ = writeln!(
+                s,
+                "The bridge's last commit step left this tree as it was: {}. Fix that in the files; \
+                 the next checkpoint or turn end commits.",
+                single_line(held, 2048)
+            );
         }
     }
     if let Some(class) = c.class {
@@ -380,7 +406,31 @@ mod tests {
             hold: None,
             mode: None,
             author_checklist: None,
+            work: None,
         }
+    }
+
+    /// hgl-ai#498: a tree the bridge commits in says so, and opens with what was held.
+    #[test]
+    fn the_bridges_commit_steps_and_what_they_held_are_said() {
+        let (s, t) = (seat("w1"), task(false));
+        let mut c = ctx(Some(&t), &s);
+        assert!(!build(&c, &[]).contains("work checkpoint"));
+        c.work = Some(Work { held: None });
+        let p = build(&c, &[]);
+        assert!(
+            p.contains("`hgl-ai work checkpoint --message-file F`"),
+            "{p}"
+        );
+        assert!(!p.contains("left this tree as it was"));
+        c.work = Some(Work {
+            held: Some("no commit: hygiene: x.orig\n\u{1b}[31m"),
+        });
+        let p = build(&c, &[]);
+        assert!(
+            p.contains("left this tree as it was: no commit: hygiene: x.orig\\n\\u{1b}[31m. Fix"),
+            "{p}"
+        );
     }
 
     #[test]

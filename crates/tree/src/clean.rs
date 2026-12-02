@@ -90,10 +90,12 @@ struct Cleaning {
 /// The task directory's own entries beside `src`, the bridge's, disposable with the tree,
 /// with whether each is a directory (else a regular file). Anything else, or one of
 /// another type (a symlink or a FIFO included), keeps the tree.
-pub const BRIDGE_ENTRIES: [(&str, bool); 9] = [
+pub const BRIDGE_ENTRIES: [(&str, bool); 11] = [
     ("src", true),
     (TASK_FILE, false),
     ("turn.lock", false),
+    (crate::work::WORK_FILE, false),
+    (crate::work::WORK_LOCK, false),
     ("tmp", true),
     ("build", true),
     ("log", true),

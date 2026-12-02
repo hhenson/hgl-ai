@@ -151,6 +151,10 @@ disk_alert_every = "1h"                # a low or critical disk alert repeats th
 reclaim = "dry-run"                    # the daily reclaim pass of build output (PROTO-27): dry-run or off
 target_budget_gb = 50                  # decimal GB an idle task tree's build dir may use
 
+# [bridge]
+# work = "agent"                       # who commits and pushes a task branch (PROTO-28): agent, assist, bridge
+# max_file_bytes = 5000000             # a bridge commit refuses a bigger file
+
 [github]
 owner = "hhenson"
 # token_file = "~/.config/hgl-ai/github.token"   # coordinator token, mode 0600

@@ -10,6 +10,7 @@ pub mod git;
 pub mod layout;
 pub mod slug;
 pub mod stale;
+pub mod work;
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;

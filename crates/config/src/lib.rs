@@ -135,6 +135,55 @@ pub struct Config {
     pub server_user: Option<ServerUser>,
     #[serde(default, skip_serializing_if = "Builder::is_default")]
     pub builder: Builder,
+    #[serde(default, skip_serializing_if = "Bridge::is_default")]
+    pub bridge: Bridge,
+}
+
+/// `[bridge]`: who commits and pushes an implementor's task branch (docs/protocol.md
+/// PROTO-28, hgl-ai#497).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Bridge {
+    pub work: WorkMode,
+    /// The largest file a bridge commit takes, in bytes; a bigger one refuses the commit.
+    pub max_file_bytes: u64,
+}
+
+impl Default for Bridge {
+    fn default() -> Self {
+        Bridge {
+            work: WorkMode::default(),
+            max_file_bytes: 5_000_000,
+        }
+    }
+}
+
+impl Bridge {
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// `[bridge] work`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkMode {
+    /// The agent commits and pushes (the skill's steps); the bridge does neither.
+    #[default]
+    Agent,
+    /// The bridge commits what a turn leaves and pushes it; what the agent did itself is
+    /// adopted, so turns on the old skill keep working.
+    Assist,
+    /// As `assist`, and an agent-made commit is adopted with a warning. The prompt and the
+    /// skill that say so come in a later slice of hgl-ai#497.
+    Bridge,
+}
+
+impl WorkMode {
+    /// Whether the bridge commits and pushes.
+    pub fn bridge_commits(self) -> bool {
+        !matches!(self, WorkMode::Agent)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -915,6 +964,7 @@ impl Config {
             slack: None,
             server_user: None,
             builder: Builder::default(),
+            bridge: Bridge::default(),
         }
     }
 
