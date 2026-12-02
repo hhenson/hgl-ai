@@ -233,6 +233,10 @@ pub struct TreeRecord {
     /// seat, which verdicts go to (PROTO-21). A reused tree takes the later handoff.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_seq: Option<u64>,
+    /// The stream sequence of the newest `assign` whose turn completed cleanly in this tree
+    /// (hgl-ai#467): a redelivery of that assignment after a lost ack starts no second turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assign_done_seq: Option<u64>,
 }
 
 impl TreeRecord {
@@ -264,6 +268,7 @@ impl TreeRecord {
             }
         }
         self.handoff_seq = self.handoff_seq.max(held.handoff_seq);
+        self.assign_done_seq = self.assign_done_seq.max(held.assign_done_seq);
         match (held.class_seq, self.class_seq) {
             // No note sequence to order them: keep the held class, if it has one.
             (None, None) => self.class = held.class.or(self.class),

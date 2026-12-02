@@ -180,6 +180,7 @@ async fn scenarios() {
         class_seq: None,
         seq: Some(1),
         handoff_seq: Some(1),
+        assign_done_seq: None,
     };
     b.tree_put(&tree(vec![Family::Gpt])).await.unwrap();
 

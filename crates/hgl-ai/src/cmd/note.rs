@@ -258,6 +258,24 @@ async fn send(ctx: &Ctx, a: SendArgs) -> anyhow::Result<i32> {
         if hgl_ai_proto::HostRecord::sleeping_seat(&hosts, &note.recipient) {
             bail!("seat {} is asleep; select an awake host", note.recipient);
         }
+        if note.kind == Kind::Assign
+            && let Some(task) = note.task()
+        {
+            let trees = bus.trees().await?;
+            let held_by = hgl_ai_gh::routing::worker::live_holders(
+                &bus, &trees, &hosts, &task.repo, task.issue,
+            )
+            .await?;
+            if !held_by.is_empty() {
+                let names: Vec<&str> = held_by.iter().map(Seat::as_str).collect();
+                bail!(
+                    "task {}#{} is already held by {} (live worktree registered); send `closed` first or use `hgl-ai gh sendback --to` to move it",
+                    task.repo,
+                    task.issue,
+                    names.join(", ")
+                );
+            }
+        }
     }
     if note.priority == NotePriority::High {
         let controller = cfg.controller()?;
