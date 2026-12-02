@@ -108,8 +108,10 @@ findings, and a `done` note.
   delta receipt counts once its exact `review_base` is reachable from `main`.
   The author seat pushes every merge into its PR branch using the fleet bot account
   (gated_main requires approval of the last push; hgl-ai#323).
-  A code conflict goes to the author. The controller may prepare the resolution
-  if its family differs from the original reviewer's (ROLE-11).
+  A code conflict goes to the author. For a new front-car conflict with a busy
+  author, the coordinator can hand off the merge to an idle implementor and
+  tell the author to stand down. The controller may prepare the resolution if
+  its family differs from the original reviewer's (ROLE-11).
   They land in that order, so `main` only gains a pull request that
   contains every one ahead of it. A car's merge of the car ahead with no conflict carries
   its receipt once the car ahead's head is reachable from `main` (ROLE-11, HPH 2026-11-29).
@@ -137,6 +139,9 @@ findings, and a `done` note.
   threads and the receipt (`approved`). With `[github.gate.<repo>] train = true`,
   `hgl-ai gh train REPO --dry-run` previews a pass. A live pass can land one built
   front through `gh land`. Run the train again after WAIT or PARTIAL to resume it.
+  A stalled merge-only request can yield the front after the configured wait.
+  A fresh Ready and the readmission checks restore its place. `gh train status`
+  shows the assignee and elapsed wait.
   In `hosted = "advisory"` mode, a train can request local builds while hosted
   checks are failing. The front still needs every configured verdict for its head
   on current `main` before it can land (ROLE-20).
