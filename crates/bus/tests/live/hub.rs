@@ -97,7 +97,7 @@ async fn connect_with_config_reads_the_token_file(layout: Layout) {
     };
     let dir = tempfile::tempdir().unwrap();
     let token_file = dir.path().join("hub.token");
-    std::fs::write(&token_file, &hub.credentials[&HubRole::Seat]).unwrap();
+    std::fs::write(&token_file, &hub.credentials[HubRole::Seat.as_str()]).unwrap();
     let mut cfg = hgl_ai_config::Config::new("test-host");
     cfg.hub.url = hub.url.clone();
     cfg.hub.token_file = token_file.display().to_string();

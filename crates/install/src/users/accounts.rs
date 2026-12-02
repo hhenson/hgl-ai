@@ -157,7 +157,8 @@ pub fn exports() -> BTreeMap<Service, Vec<Role>> {
 /// Each user publishes only on what its account imports, and subscribes to its own inbox
 /// only (hgl-ai#111). Viewer users are not rendered: their account is hgl-ai#148.
 pub fn render_accounts(reg: &Registry) -> String {
-    let used: std::collections::BTreeSet<Role> = reg.users.iter().map(|u| u.role).collect();
+    let used: std::collections::BTreeSet<&str> =
+        reg.users.iter().map(|u| u.role.as_str()).collect();
     let user_line = |u: &User, perms: Option<&str>| match perms {
         Some(v) => format!(
             "      {{ nkey: \"{}\", permissions: {{ publish: ${v}, subscribe: {{ allow: {} }} }} }}  # {} ({})\n",
@@ -172,7 +173,7 @@ pub fn render_accounts(reg: &Registry) -> String {
         ),
     };
     let mut s = String::new();
-    for role in ACCOUNT_ROLES.iter().filter(|r| used.contains(r)) {
+    for role in ACCOUNT_ROLES.iter().filter(|r| used.contains(r.as_str())) {
         let local: Vec<String> = role_services(*role)
             .iter()
             .map(|x| local_subject(&x.subject))

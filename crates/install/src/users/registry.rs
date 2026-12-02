@@ -1,7 +1,24 @@
 use super::*;
 
-/// What a hub user may do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+/// What a hub user may do. Authority is a partial order, not declaration order.
+///
+/// ```compile_fail
+/// use hgl_ai_install::users::Role;
+/// let _ = Role::Seat < Role::Console;
+/// ```
+/// ```compile_fail
+/// use hgl_ai_install::users::Role;
+/// let _ = Role::Builder >= Role::Coord;
+/// ```
+/// ```compile_fail
+/// use hgl_ai_install::users::Role;
+/// let _ = Role::Seat.max(Role::Console);
+/// ```
+/// ```compile_fail
+/// use hgl_ai_install::users::Role;
+/// let _ = Role::Builder.min(Role::Coord);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     /// A client host: its bridge, agents and command line. Notes to seats, agent traffic

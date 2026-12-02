@@ -321,9 +321,13 @@ pub fn permissions(role: Role) -> Option<Permissions> {
 /// role (`SEAT_PUBLISH`), and per user that and its own inbox to subscribe to.
 pub fn render_authorization(reg: &Registry) -> String {
     let mut s = String::from("authorization {\n");
-    let used: std::collections::BTreeSet<Role> = reg.users.iter().map(|u| u.role).collect();
+    let used: std::collections::BTreeSet<&str> =
+        reg.users.iter().map(|u| u.role.as_str()).collect();
     let mut vars = BTreeMap::new();
-    for role in used {
+    for role in Role::ALL {
+        if !used.contains(role.as_str()) {
+            continue;
+        }
         let Some(p) = permissions(role) else { continue };
         let var = format!("{}_PUBLISH", role.account());
         let mut publish = format!("allow = {}", conf_list(&p.publish_allow));
@@ -331,11 +335,11 @@ pub fn render_authorization(reg: &Registry) -> String {
             publish.push_str(&format!(", deny = {}", conf_list(&p.publish_deny)));
         }
         s.push_str(&format!("  {var} = {{ {publish} }}\n"));
-        vars.insert(role, var);
+        vars.insert(role.as_str(), var);
     }
     s.push_str("  users = [\n");
     for u in &reg.users {
-        match vars.get(&u.role) {
+        match vars.get(u.role.as_str()) {
             Some(v) => s.push_str(&format!(
                 "    {{ nkey: \"{}\", permissions: {{ publish: ${v}, subscribe: {{ allow: {} }} }} }}  # {} ({})\n",
                 u.nkey,

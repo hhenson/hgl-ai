@@ -21,7 +21,7 @@ struct Hub {
     child: Child,
     dir: tempfile::TempDir,
     url: String,
-    credentials: BTreeMap<HubRole, String>,
+    credentials: BTreeMap<&'static str, String>,
 }
 
 #[derive(Clone, Copy)]
@@ -60,7 +60,7 @@ impl Hub {
                 Layout::Token => token.clone(),
                 _ => registry.issue(user, role, false).unwrap(),
             };
-            (role, credential)
+            (role.as_str(), credential)
         })
         .collect();
         let auth = match layout {
@@ -157,9 +157,12 @@ impl Hub {
     }
 
     async fn connect_at(&self, url: &str, role: HubRole) -> Bus {
-        Bus::connect_with(url, parse_credential(&self.credentials[&role]).unwrap())
-            .await
-            .expect("connect")
+        Bus::connect_with(
+            url,
+            parse_credential(&self.credentials[role.as_str()]).unwrap(),
+        )
+        .await
+        .expect("connect")
     }
 
     async fn ready(&self) -> Bus {
@@ -176,7 +179,7 @@ impl Hub {
     }
 
     async fn admin_client(&self) -> async_nats::Client {
-        let cred = parse_credential(&self.credentials[&HubRole::Admin])
+        let cred = parse_credential(&self.credentials[HubRole::Admin.as_str()])
             .unwrap()
             .unwrap();
         let opts = match &cred {
