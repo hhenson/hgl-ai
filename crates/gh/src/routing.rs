@@ -147,6 +147,9 @@ struct PullHistory {
     delta_bases: BTreeMap<u64, String>,
     prior_clean: Option<(Seat, String, Option<String>)>,
     merge_reviews: BTreeSet<String>,
+    /// Every review request seen, by head and reviewer, for heads the pull request has
+    /// since left: a receipt that carries to a new head must answer one of them.
+    requested: BTreeSet<(String, Seat)>,
     sent_back: bool,
 }
 
@@ -269,6 +272,9 @@ impl History {
                 }) {
                     history.merge_reviews.insert(head.clone());
                 }
+                history
+                    .requested
+                    .insert((head.clone(), n.recipient.clone()));
                 history
                     .reviews
                     .insert((head, n.recipient.clone()), item.seq);
@@ -475,6 +481,10 @@ enum Action {
         /// request open on it.
         #[serde(default)]
         branch: Option<String>,
+        /// A receipt answers a review request at its head. Without the record (an older
+        /// outbox) a receipt that carries goes to the controller.
+        #[serde(default)]
+        requested: bool,
     },
     Sendback {
         pr: u64,
@@ -818,6 +828,15 @@ impl Facts<'_> {
             (Some(p), None) if p.pr.row.head != head => Action::Superseded {
                 pr: p.number(),
                 branch: receipt.is_none().then(|| p.pr.branch.clone()),
+                requested: receipt.as_ref().is_some_and(|r| {
+                    let key = TaskKey {
+                        repo: key.repo.clone(),
+                        issue: p.number(),
+                    };
+                    self.history.pulls.get(&key).is_some_and(|past| {
+                        past.requested.contains(&(r.head.clone(), n.sender.clone()))
+                    })
+                }),
             },
             _ => self.forward(),
         }
@@ -1889,7 +1908,14 @@ async fn execute<G: Gh>(
                 // The push answers the findings: the receipt is superseded, as below.
                 // A merge that carries answers nothing: the controller gets them.
                 Posting::Moved(to) => {
-                    match carried_receipt(gh, s, bus, item, *pr, branch, &to).await? {
+                    let moved = Moved {
+                        pr: *pr,
+                        branch,
+                        head: &to,
+                        requested: true,
+                        draft: false,
+                    };
+                    match carried_receipt(gh, s, bus, item, &moved).await? {
                         Carried::No => {
                             events::record(
                                 bus,
@@ -1932,7 +1958,11 @@ async fn execute<G: Gh>(
                 }
             }
         }
-        Action::Superseded { pr, branch } => {
+        Action::Superseded {
+            pr,
+            branch,
+            requested,
+        } => {
             // The batch may predate the note, the pull request may have closed for a
             // replacement on its branch, or the pool may have gone since the plan (a
             // replayed outbox): drop the note only if GitHub has the same open pull
@@ -1942,7 +1972,14 @@ async fn execute<G: Gh>(
                 let current = crate::gate::fetch_pr(gh, s, repo, *pr).await?;
                 if moved_on(&current, head, branch.as_deref()) {
                     let to = &current.head;
-                    match carried_receipt(gh, s, bus, item, *pr, &current.branch, to).await? {
+                    let moved = Moved {
+                        pr: *pr,
+                        branch: &current.branch,
+                        head: to,
+                        requested: *requested,
+                        draft: current.draft,
+                    };
+                    match carried_receipt(gh, s, bus, item, &moved).await? {
                         Carried::No => {
                             events::record(
                                 bus,
@@ -2246,6 +2283,18 @@ enum Carried {
     Unconfirmed,
 }
 
+/// The pull request at the head it has moved to.
+#[derive(Clone, Copy)]
+struct Moved<'a> {
+    pr: u64,
+    branch: &'a str,
+    head: &'a str,
+    /// The receipt answers a review request at its own head.
+    requested: bool,
+    /// GitHub says the pull request is a draft: parked, not a landing candidate.
+    draft: bool,
+}
+
 /// ROLE-11 carry from the receipt's head to `head`. A train car also counts the car ahead
 /// as merged: its receipt carries once that car lands, so it must not be dropped before.
 async fn carried_receipt<G: Gh>(
@@ -2253,10 +2302,15 @@ async fn carried_receipt<G: Gh>(
     s: &Settings,
     bus: &Bus,
     item: &StreamNote,
-    pr: u64,
-    branch: &str,
-    head: &str,
+    moved: &Moved<'_>,
 ) -> Result<Carried> {
+    let Moved {
+        pr,
+        branch,
+        head,
+        requested,
+        draft,
+    } = *moved;
     let Some(receipt) = state::routed_receipt(&s.owner, &item.note) else {
         return Ok(Carried::No);
     };
@@ -2307,7 +2361,11 @@ async fn carried_receipt<G: Gh>(
     let sender = &item.note.sender;
     let trees = bus.trees().await?;
     // A stack delta review counts only once its base is on `main`: the controller decides.
+    // Like a receipt at the exact head, one nobody asked for, or for a parked pull
+    // request, is the controller's.
     let independent = receipt.verdict == Verdict::Clean
+        && requested
+        && !draft
         && receipt.review_base.is_none()
         && state::reviewer_family_matches(&bus.hosts().await?, &receipt) == Some(true)
         && !authors.is_empty()
@@ -3307,7 +3365,7 @@ mod tests {
         for issue in [980, 7] {
             assert!(matches!(
                 f.plan(&gh, &ready(issue, &old)).await.unwrap(),
-                Action::Superseded { pr: 7, branch: Some(b) } if b == "codex/q980-fix"
+                Action::Superseded { pr: 7, branch: Some(b), .. } if b == "codex/q980-fix"
             ));
         }
     }

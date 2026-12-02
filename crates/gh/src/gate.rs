@@ -1521,7 +1521,8 @@ pub(crate) async fn review_carries_to<G: Gh>(
 ) -> Result<bool> {
     let facts = Facts {
         authors: Some(Ok(authors)),
-        receipts: Some(Ok(receipts(bus, s, repo, number).await?)),
+        // A clean delta review whose base is off `main` clears no findings, as for the gate.
+        receipts: Some(Ok(receipts_on_main(gh, s, bus, repo, number).await?)),
         ..Facts::default()
     };
     let mut verdicts = carry_verdicts(&facts);

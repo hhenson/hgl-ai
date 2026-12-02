@@ -45,6 +45,9 @@ async fn coordinator_keeps_receipts_that_carry_across_a_train_merge() {
         "clean",
         "findings",
         "authored",
+        "unasked",
+        "parked",
+        "delta",
         "changed",
         "followed",
         "ahead-car",
@@ -66,7 +69,7 @@ async fn coordinator_keeps_receipts_that_carry_across_a_train_merge() {
         .filter(|&&name| {
             !matches!(
                 name,
-                "conflict" | "ahead-car" | "changed" | "followed" | "between"
+                "conflict" | "ahead-car" | "changed" | "followed" | "between" | "delta"
             )
         })
         .map(|&name| (name, merge(name, "main", &[])))
@@ -88,6 +91,11 @@ async fn coordinator_keeps_receipts_that_carry_across_a_train_merge() {
     git(path, &["switch", "--quiet", "main"]);
     write("later.rs", "later");
     heads.insert("between", merge("between", "main", &[]));
+    // The same two merges, for findings that a delta review of an unlanded base must not clear.
+    let delta_middle = merge("delta", "main", &[]);
+    git(path, &["switch", "--quiet", "main"]);
+    write("later-still.rs", "later still");
+    heads.insert("delta", merge("delta", "main", &[]));
     // `main` changes the line the pull request changed: the merge needs a resolution.
     git(path, &["switch", "--quiet", "main"]);
     let main = write("code.rs", "main's version");
@@ -148,9 +156,9 @@ async fn coordinator_keeps_receipts_that_carry_across_a_train_merge() {
     };
     b.tree_put(&tree(vec![Family::Gpt])).await.unwrap();
 
-    let batch = |head: &str| {
+    let batch_with = |head: &str, draft: bool| {
         let pulls = serde_json::json!({"pullRequests": {"nodes": [
-            {"number": 7, "headRefOid": head, "headRefName": "codex/q980-fix", "baseRefName": "main"}
+            {"number": 7, "headRefOid": head, "headRefName": "codex/q980-fix", "baseRefName": "main", "isDraft": draft}
         ]}});
         let response = serde_json::json!({"data": {
             "rateLimit": {"cost": 1, "remaining": 1000, "resetAt": "2100-01-01T00:00:00Z"},
@@ -167,19 +175,27 @@ async fn coordinator_keeps_receipts_that_carry_across_a_train_merge() {
         .unwrap()
         .0
     };
-    let github = |head: &str| {
+    let batch = |head: &str| batch_with(head, false);
+    let github_with = |head: &str, draft: bool| {
         FakeGh::default()
             .on(
                 "pulls/7",
                 &fixture("pr-open.json")
                     .replace(HEAD, head)
+                    .replace("\"draft\": false", &format!("\"draft\": {draft}"))
                     .replace("codex/980-format-patterns", "codex/q980-fix"),
             )
             .on(
                 "git/ref/heads/main",
                 &serde_json::json!({"object": {"sha": main}}).to_string(),
             )
+            // A delta review's base is off `main` in every scenario here.
+            .on(
+                "compare/",
+                &serde_json::json!({"status": "diverged"}).to_string(),
+            )
     };
+    let github = |head: &str| github_with(head, false);
     let receipt_based = |head: &str, verdict, review_base: Option<String>| {
         let body = serde_json::to_string(&ReviewReceipt {
             kind: ReceiptKind::Review,
@@ -211,8 +227,22 @@ async fn coordinator_keeps_receipts_that_carry_across_a_train_merge() {
             .await
             .unwrap()
     };
+    // The coordinator's review request at `name`'s reviewed head, which a receipt answers.
+    let ask = async |name: &str| {
+        let mut request = Note::new(
+            s.controller.clone(),
+            r1.clone(),
+            Kind::Review,
+            "Review before the train merge",
+        );
+        request.repo = Some(REPO.into());
+        request.issue = 7;
+        request.head = Some(olds[name].clone());
+        b.send(&request).await.unwrap();
+    };
     // Send the receipt for `name`'s reviewed head and route it once GitHub has its new one.
     let route = async |name: &str, verdict| {
+        ask(name).await;
         let seq = b.send(&receipt(&olds[name], verdict)).await.unwrap().seq;
         crate::routing::round(&github(&heads[name]), &s, &b, &batch(&heads[name]))
             .await
@@ -296,6 +326,7 @@ async fn coordinator_keeps_receipts_that_carry_across_a_train_merge() {
                 .replace(HEAD, &heads["replayed"])
                 .replace("codex/980-format-patterns", "codex/q980-fix"),
         );
+    ask("replayed").await;
     let seq = b
         .send(&receipt(&olds["replayed"], Verdict::Clean))
         .await
@@ -411,15 +442,77 @@ async fn coordinator_keeps_receipts_that_carry_across_a_train_merge() {
     // A stack delta review counts only once its base is on `main`: the controller decides.
     let delta = receipt_based(&olds["stacked"], Verdict::Clean, Some(front.clone()));
     let seq = b.send(&delta).await.unwrap().seq;
+    // With a delta receipt on the pull request the proof reads `main`'s ancestry from GitHub.
+    let gh = github(&heads["stacked"]);
+    crate::routing::round(&gh, &s, &b, &batch(&heads["stacked"]))
+        .await
+        .unwrap();
+    forwarded(&after(seq).await, "stacked");
+
+    // A receipt nobody asked for goes to the controller, as at the exact head.
+    let seq = b
+        .send(&receipt(&olds["unasked"], Verdict::Clean))
+        .await
+        .unwrap()
+        .seq;
     crate::routing::round(
-        &github(&heads["stacked"]),
+        &github(&heads["unasked"]),
         &s,
         &b,
-        &batch(&heads["stacked"]),
+        &batch(&heads["unasked"]),
     )
     .await
     .unwrap();
-    forwarded(&after(seq).await, "stacked");
+    forwarded(&after(seq).await, "unasked");
+    assert_eq!(
+        b.routing_last(seq).await.unwrap().unwrap().rule,
+        "receipt-carried-forward"
+    );
+
+    // A parked (draft) pull request is no landing candidate: the controller keeps the receipt.
+    ask("parked").await;
+    let seq = b
+        .send(&receipt(&olds["parked"], Verdict::Clean))
+        .await
+        .unwrap()
+        .seq;
+    crate::routing::round(
+        &github_with(&heads["parked"], true),
+        &s,
+        &b,
+        &batch_with(&heads["parked"], true),
+    )
+    .await
+    .unwrap();
+    forwarded(&after(seq).await, "parked");
+    assert_eq!(
+        b.routing_last(seq).await.unwrap().unwrap().rule,
+        "receipt-carried-forward"
+    );
+
+    // A clean delta review whose base is off `main` clears no findings, as for the gate:
+    // the coordinator and the gate agree the receipt does not reach the new head.
+    ask("delta").await;
+    for mut note in [
+        receipt(&delta_middle, Verdict::Findings),
+        receipt_based(&delta_middle, Verdict::Clean, Some(front.clone())),
+    ] {
+        note.recipient = s.controller.clone();
+        b.send(&note).await.unwrap();
+    }
+    let gh = github(&heads["delta"]);
+    let seq = b
+        .send(&receipt(&olds["delta"], Verdict::Clean))
+        .await
+        .unwrap()
+        .seq;
+    crate::routing::round(&gh, &s, &b, &batch(&heads["delta"]))
+        .await
+        .unwrap();
+    only_digest(&after(seq).await, dropped("delta"));
+    let carried =
+        crate::gate::has_carried_receipt(&gh, &s, &b, REPO, 7, &heads["delta"], &main).await;
+    assert!(!carried.unwrap());
 
     // The reviewer's family worked on the task: not a candidate. The ledger only grows,
     // so this goes last.
