@@ -3,25 +3,61 @@
 
 const timeFormats = new Map<string, Intl.DateTimeFormat>();
 
-/** Render an instant in the owner’s zone with a numeric offset. */
-export function ownerTime(at: number, timezone: string): string {
-  let format = timeFormats.get(timezone);
+/** A cached formatter and the zone it actually used: an unknown zone falls back to UTC. */
+function formatter(
+  cache: Map<string, Intl.DateTimeFormat>,
+  timezone: string,
+  options: Intl.DateTimeFormatOptions,
+): { format: Intl.DateTimeFormat; zone: string } {
+  let format = cache.get(timezone);
   if (!format) {
     try {
-      format = new Intl.DateTimeFormat("en-GB", {
-        timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
-        hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "longOffset",
-      });
+      format = new Intl.DateTimeFormat("en-GB", { timeZone: timezone, ...options });
     } catch (e) {
       // An older browser may lack a name in the server's IANA database.
-      if (e instanceof RangeError && timezone !== "UTC") return ownerTime(at, "UTC");
+      if (e instanceof RangeError && timezone !== "UTC") return formatter(cache, "UTC", options);
       throw e;
     }
-    timeFormats.set(timezone, format);
+    cache.set(timezone, format);
   }
-  const parts = Object.fromEntries(format.formatToParts(at).map(({ type, value }) => [type, value]));
-  const offset = timezone === "UTC" ? "UTC" : parts.timeZoneName.replace(/^GMT/, "") || "+00:00";
+  return { format, zone: timezone };
+}
+
+function partsOf(format: Intl.DateTimeFormat, at: number): Record<string, string> {
+  return Object.fromEntries(format.formatToParts(at).map(({ type, value }) => [type, value]));
+}
+
+/** Render an instant in the owner’s zone with a numeric offset. */
+export function ownerTime(at: number, timezone: string): string {
+  const { format, zone } = formatter(timeFormats, timezone, {
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "longOffset",
+  });
+  const parts = partsOf(format, at);
+  const offset = zone === "UTC" ? "UTC" : parts.timeZoneName.replace(/^GMT/, "") || "+00:00";
   return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute} ${offset}`;
+}
+
+const clockFormats = new Map<string, Intl.DateTimeFormat>();
+
+/** `14:05` in the owner’s zone. */
+export function ownerClock(at: number, timezone: string): string {
+  const { format } = formatter(clockFormats, timezone, {
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  });
+  const parts = partsOf(format, at);
+  return `${parts.hour}:${parts.minute}`;
+}
+
+const dayFormats = new Map<string, Intl.DateTimeFormat>();
+
+/** `2 Dec 2026` in the owner’s zone, for a day separator. */
+export function ownerDay(at: number, timezone: string): string {
+  const { format } = formatter(dayFormats, timezone, {
+    day: "numeric", month: "short", year: "numeric",
+  });
+  const parts = partsOf(format, at);
+  return `${parts.day} ${parts.month} ${parts.year}`;
 }
 
 /** Render a compact UTC stamp, leaving legacy text as written. */

@@ -313,8 +313,119 @@ async fn ask_answer_converse_and_refuse_forgery() {
     assert_eq!(reports[0]["seq"], report_seq.to_string());
     assert_eq!(reports[0]["sender"], "claude");
     assert_eq!(reports[0]["body"], "**Landed** hgl-compiler#980.");
-    let decisions: Vec<String> = b.get("/api/decisions").await.json().await.unwrap();
-    assert!(decisions.iter().any(|line| line.contains(&id)));
+    // The controller log parses existing lines: the owner's answer names its thread and
+    // handle, and a judgement belongs to the configured controller seat.
+    owner::decision_append(&seat_bus, "20261202T140000Z claude: a judgement of claude")
+        .await
+        .unwrap();
+    owner::decision_append(&seat_bus, "20261202T140100Z doc2: another seat")
+        .await
+        .unwrap();
+    let decisions: Value = b.get("/api/decisions").await.json().await.unwrap();
+    let entries = decisions["entries"].as_array().unwrap();
+    assert!(
+        entries.iter().any(|e| e["source"] == "owner"
+            && e["thread"] == id
+            && e["author"] == "This Dude"
+            && e["issue"] == "hgl-compiler#980"),
+        "{decisions}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["source"] == "controller" && e["body"] == "a judgement of claude"),
+        "{decisions}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["source"] == "other" && e["body"] == "another seat"),
+        "{decisions}"
+    );
+    let owner_only: Value = b
+        .get("/api/decisions?source=owner")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        owner_only["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["source"] == "owner"),
+        "{owner_only}"
+    );
+    assert_eq!(b.get("/api/decisions?source=nobody").await.status(), 400);
+    let one: Value = b
+        .get("/api/decisions?limit=1&page=0")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(one["limit"], 1);
+    assert_eq!(one["pages"], one["total"], "{one}");
+    assert_eq!(one["entries"].as_array().unwrap().len(), 1, "{one}");
+    assert!(one["entries"][0]["ordinal"].is_number(), "{one}");
+
+    // The Runbook page's API reads the current document and its history as the console's
+    // hub user, redacted and in revision order.
+    let doc = |revision: u64, text: &str| {
+        json!({
+            "v": 1, "revision": revision, "author": "controller",
+            "date": "20261202T140000Z", "source": "hgl-ai@abc skill/controller-runbook.md",
+            "reason": "a reason", "text": text, "status_post_secs": 10_800,
+        })
+        .to_string()
+    };
+    admin
+        .state_put(
+            "controller.runbook.r1",
+            &doc(1, "# Runbook\n\ntoken=synthetic-secret\n"),
+        )
+        .await
+        .unwrap();
+    admin
+        .state_put(
+            "controller.runbook.r2",
+            &doc(2, "# Runbook 2\n\ntoken=synthetic-secret\n"),
+        )
+        .await
+        .unwrap();
+    admin
+        .state_put(
+            "controller.runbook",
+            &doc(2, "# Runbook 2\n\ntoken=synthetic-secret\n"),
+        )
+        .await
+        .unwrap();
+    let runbook: Value = b.get("/api/runbook").await.json().await.unwrap();
+    assert_eq!(runbook["current"]["revision"], 2, "{runbook}");
+    assert_eq!(runbook["current"]["status_post_secs"], 10_800);
+    assert!(
+        !runbook.to_string().contains("synthetic-secret"),
+        "a credential reached the page: {runbook}"
+    );
+    assert_eq!(runbook["history"][0]["revision"], 2, "{runbook}");
+    assert_eq!(runbook["history"][1]["revision"], 1, "{runbook}");
+    assert!(
+        runbook["history"][0].get("text").is_none(),
+        "history carries metadata only"
+    );
+    let first: Value = b.get("/api/runbook/1").await.json().await.unwrap();
+    assert_eq!(first["key"], "controller.runbook.r1");
+    assert!(
+        first["text"].as_str().unwrap().contains("[redacted]"),
+        "{first}"
+    );
+    for missing in [
+        "/api/runbook/0",
+        "/api/runbook/9",
+        "/api/runbook/01",
+        "/api/runbook/x",
+    ] {
+        assert_eq!(b.get(missing).await.status(), 404, "{missing}");
+    }
 
     // The page's API counts open questions by priority, read as the console's user.
     let mut snap = serde_json::Value::Null;

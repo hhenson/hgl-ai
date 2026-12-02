@@ -76,7 +76,59 @@ export const getQuestions = () => request<{ open: ThreadSummary[]; done: ThreadS
 export const getConversations = (filters: string) =>
   request<{ count: number; threads: ThreadSummary[] }>(`/api/conversations?${filters}`);
 export const getThread = (id: string) => request<ThreadDetail>(`/api/threads/${encodeURIComponent(id)}`);
-export const getDecisions = () => request<string[]>("/api/decisions");
+
+export interface DecisionEntry {
+  ordinal: number;
+  at?: string;
+  source: "owner" | "controller" | "other";
+  author?: string;
+  user?: string;
+  thread?: string;
+  issue?: string;
+  body: string;
+}
+
+export interface DecisionPage {
+  total: number;
+  page: number;
+  pages: number;
+  limit: number;
+  entries: DecisionEntry[];
+}
+
+/** The controller log's tail, newest first: filters and paging are the server's. */
+export function getDecisions(query: Record<string, string | number> = {}) {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== "" && value !== undefined) params.set(key, String(value));
+  }
+  const q = params.toString();
+  return request<DecisionPage>(`/api/decisions${q ? `?${q}` : ""}`);
+}
+
+export interface RunbookMeta {
+  key: string;
+  revision: number;
+  author: string;
+  date: string;
+  source: string;
+  reason: string;
+  status_post_secs?: number;
+}
+
+export interface RunbookDoc extends RunbookMeta {
+  text: string;
+  truncated: boolean;
+}
+
+export interface RunbookPage {
+  current: RunbookDoc | null;
+  history: RunbookMeta[];
+  error?: string | null;
+}
+
+export const getRunbook = () => request<RunbookPage>("/api/runbook");
+export const getRunbookRevision = (revision: number) => request<RunbookDoc>(`/api/runbook/${revision}`);
 
 export function postOwner(path: string, csrf: string, fields: Record<string, string>) {
   return request<{ id: string; filed: boolean }>(path, {
