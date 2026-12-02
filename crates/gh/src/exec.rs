@@ -365,16 +365,15 @@ impl GhCli {
     ///
     /// Only a read of the body alone: a caller that asks for the headers is following pages,
     /// and a `304` does not say whether the pages it links changed. Nor one without a token
-    /// of its own or that `gh` sends to another host (see [`conditional::scope_of`]).
+    /// of its own (see [`conditional::scope_of`]). It is sent to github.com whatever the
+    /// environment says ([`conditional::request_args`]).
     ///
     /// Every such read is one `gh` run: a `304` is answered from what was held when the
     /// request was made and a refusal is the caller's to handle, so a landing guard's check
     /// before the call (`guard::Checked`) is the check before every run.
     fn conditional_get<'a>(&self, args: &'a [String]) -> Option<conditional::PlainGet<'a>> {
         let mut get = conditional::plain_get(args).filter(|g| !g.include)?;
-        let ambient = std::env::var("GH_HOST").ok();
-        get.scope =
-            conditional::scope_of(self.token.as_deref(), get.explicit_host, ambient.as_deref())?;
+        get.scope = conditional::scope_of(self.token.as_deref())?;
         Some(get)
     }
 

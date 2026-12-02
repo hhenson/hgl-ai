@@ -782,7 +782,13 @@ mod tests {
         let args = std::fs::read_to_string(d.path().join("args")).unwrap();
         assert_eq!(
             args.lines().collect::<Vec<_>>(),
-            ["api", "--include", "repos/o/hgl-ai/issues/27"]
+            [
+                "api",
+                "--hostname",
+                "github.com",
+                "--include",
+                "repos/o/hgl-ai/issues/27"
+            ]
         );
         let env = std::fs::read_to_string(d.path().join("env")).unwrap();
         assert_eq!(env.trim(), "prompt=1 token=t0k");

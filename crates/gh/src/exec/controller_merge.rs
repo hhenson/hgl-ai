@@ -308,7 +308,7 @@ case "$*" in
     body=$(cat)
     case "$body" in *'"sha":"1111111111111111111111111111111111111111"'*) ;; *) exit 1 ;; esac
     echo '{"status":"pending","details":{"uuid":"u-1"}}' ;;
-  "api --include repos/o/r/pulls/7/merge-async/u-1")
+  "api --hostname github.com --include repos/o/r/pulls/7/merge-async/u-1")
     test "$GH_TOKEN" = bot-example
     echo '{"status":"merged"}' ;;
   *)

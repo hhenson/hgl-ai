@@ -47,8 +47,6 @@ pub struct PlainGet<'a> {
     /// The caller's `Accept` header: a diff and the JSON of one path are different answers.
     pub accept: Option<&'a str>,
     pub include: bool,
-    /// Whether the caller named `--hostname github.com`; otherwise the process's ambient host.
-    pub explicit_host: bool,
     /// Whose answer: a fingerprint of the credential the run uses. An answer is read back
     /// only under the credential that got it.
     pub scope: u64,
@@ -64,25 +62,11 @@ impl PlainGet<'_> {
 }
 
 /// Whose answers a run's are, or `None` when none may be kept: a fingerprint of the token
-/// (never printed or kept elsewhere) for a run that has its own token and reaches github.com.
-/// A run with no token of its own can be a different login each time; one that `gh` sends to
-/// another host (`GH_HOST`) is another origin's answer.
-pub fn scope_of(
-    token: Option<&str>,
-    explicit_host: bool,
-    ambient_host: Option<&str>,
-) -> Option<u64> {
+/// (never printed or kept elsewhere) for a run that has its own token. A run with no token of
+/// its own can be a different login each time. Every conditional run is sent to github.com
+/// ([`request_args`]), so the origin is the same for every answer kept.
+pub fn scope_of(token: Option<&str>) -> Option<u64> {
     use std::hash::{Hash as _, Hasher as _};
-    let host = if explicit_host {
-        "github.com"
-    } else {
-        ambient_host
-            .filter(|h| !h.is_empty())
-            .unwrap_or("github.com")
-    };
-    if !host.eq_ignore_ascii_case("github.com") {
-        return None;
-    }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     token?.hash(&mut h);
     Some(h.finish())
@@ -97,14 +81,13 @@ pub fn plain_get(args: &[String]) -> Option<PlainGet<'_>> {
     let mut include = false;
     let mut path = None;
     let mut accept = None;
-    let mut explicit_host = false;
     while let Some(a) = it.next() {
         match a {
             "--include" => include = true,
             "--method" if it.next()? != "GET" => return None,
             "--method" => {}
             "--hostname" if it.next()? != "github.com" => return None,
-            "--hostname" => explicit_host = true,
+            "--hostname" => {}
             "-H" | "--header" if accept.is_none() => {
                 let h = it.next()?;
                 let value = h
@@ -132,14 +115,18 @@ pub fn plain_get(args: &[String]) -> Option<PlainGet<'_>> {
         path,
         accept,
         include,
-        explicit_host,
         scope: 0,
     })
 }
 
-/// `args` with the headers requested and, when `etag` is known, its `If-None-Match`.
+/// `args` with the headers requested and, when `etag` is known, its `If-None-Match`, sent to
+/// github.com whatever `GH_HOST` or the sign-ins in `hosts.yml` would pick: a relative path
+/// and a pinned one are then the same origin, which is the origin a held answer is from.
 pub fn request_args(args: &[String], etag: Option<&str>) -> Vec<String> {
     let mut out = vec!["api".to_string()];
+    if !args.iter().any(|a| a == "--hostname") {
+        out.extend(["--hostname".into(), "github.com".into()]);
+    }
     if let Some(etag) = etag {
         out.extend(["-H".into(), format!("If-None-Match: {etag}")]);
     }
@@ -304,7 +291,6 @@ mod tests {
             accept: None,
             include: false,
             scope: 0,
-            explicit_host: false,
         }
     }
 
@@ -381,6 +367,8 @@ mod tests {
             request_args(&args(&["api", "repos/o/r/x"]), Some("W/\"a\"")),
             args(&[
                 "api",
+                "--hostname",
+                "github.com",
                 "-H",
                 "If-None-Match: W/\"a\"",
                 "--include",
@@ -389,7 +377,13 @@ mod tests {
         );
         assert_eq!(
             request_args(&args(&["api", "--include", "repos/o/r/x"]), None),
-            args(&["api", "--include", "repos/o/r/x"])
+            args(&[
+                "api",
+                "--hostname",
+                "github.com",
+                "--include",
+                "repos/o/r/x"
+            ])
         );
     }
 
@@ -404,14 +398,12 @@ mod tests {
             accept: None,
             include: false,
             scope: 0,
-            explicit_host: false,
         };
         let with = PlainGet {
             path: "p",
             accept: None,
             include: true,
             scope: 0,
-            explicit_host: false,
         };
         assert_eq!(
             step(&cache, &plain, out(true, FRESH)),
@@ -438,7 +430,6 @@ mod tests {
             accept: None,
             include: false,
             scope: 0,
-            explicit_host: false,
         };
         step(&cache, &get, out(true, FRESH));
         let next = "HTTP/2.0 200 OK\nEtag: W/\"v2\"\n\n[1,2]";
@@ -457,7 +448,6 @@ mod tests {
             accept: None,
             include: false,
             scope: 0,
-            explicit_host: false,
         };
         let failed = Output {
             ok: false,
@@ -488,6 +478,7 @@ mod tests {
         let d = dir.display();
         let script = format!(
             r#"#!/bin/sh
+echo "$*" >> "{d}/argv"
 inm=""; path=""; inc=0
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -601,6 +592,21 @@ printf '{{"v":%s}}' "$ver"
         assert_eq!(paged.trim(), r#"{"v":1}"#);
         assert_eq!(count(dir.path(), "costly"), 9);
 
+        // Every conditional request names github.com itself: an ambient `GH_HOST` or an
+        // enterprise sign-in cannot move it, so this test does not depend on the environment.
+        let argv = std::fs::read_to_string(dir.path().join("argv")).unwrap();
+        let conditional: Vec<_> = argv
+            .lines()
+            .filter(|l| l.contains("If-None-Match"))
+            .collect();
+        assert!(conditional.len() >= 15, "{argv}");
+        assert!(
+            conditional
+                .iter()
+                .all(|l| l.contains("--hostname github.com")),
+            "{argv}"
+        );
+
         // A clone shares what is held.
         let clone = gh.clone();
         exec::get(&clone, "repos/o/r/pulls/1").await.unwrap();
@@ -663,21 +669,45 @@ printf '{{"v":%s}}' "$ver"
         }
     }
 
-    /// Whose answers are kept: this token, on github.com (review of #757, round 2, P2).
+    /// Whose answers are kept: this token's, and none without one (round 3 of the review).
     #[test]
-    fn answers_are_kept_per_token_and_only_for_github() {
-        let on = |token, explicit, host| scope_of(token, explicit, host);
-        let mine = on(Some("t"), false, None);
+    fn answers_are_kept_per_token() {
+        let mine = scope_of(Some("t"));
         assert!(mine.is_some());
-        assert_eq!(mine, on(Some("t"), true, None));
-        assert_eq!(mine, on(Some("t"), false, Some("github.com")));
-        assert_ne!(mine, on(Some("u"), false, None));
-        // An ambient other host is another origin: nothing is kept for it, and what an explicit
-        // github.com request keeps is never read by it.
-        assert_eq!(on(Some("t"), false, Some("ghe.example")), None);
-        assert_eq!(on(Some("t"), true, Some("ghe.example")), mine);
-        // No token of its own: whatever login `gh` finds.
-        assert_eq!(on(None, true, None), None);
+        assert_eq!(mine, scope_of(Some("t")));
+        assert_ne!(mine, scope_of(Some("u")));
+        assert_eq!(scope_of(None), None);
+    }
+
+    /// Relative and pinned reads are one origin: the request names github.com itself, so an
+    /// ambient `GH_HOST` or an enterprise sign-in in `hosts.yml` cannot choose another.
+    #[test]
+    fn a_conditional_request_is_pinned_to_github() {
+        assert_eq!(
+            request_args(&args(&["api", "repos/o/r/pulls/1"]), None),
+            args(&[
+                "api",
+                "--hostname",
+                "github.com",
+                "--include",
+                "repos/o/r/pulls/1"
+            ])
+        );
+        let pinned = args(&[
+            "api",
+            "--method",
+            "GET",
+            "--hostname",
+            "github.com",
+            "--",
+            "p",
+        ]);
+        let sent = request_args(&pinned, Some("W/\"a\""));
+        assert_eq!(sent.iter().filter(|a| *a == "--hostname").count(), 1);
+        assert_eq!(
+            sent[..4],
+            args(&["api", "-H", "If-None-Match: W/\"a\"", "--include"])[..]
+        );
     }
 
     /// Refusals read as they did before, whatever their bytes; every attempted run is one

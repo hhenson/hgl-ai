@@ -43,9 +43,10 @@ most 1,024 answers, 1 MiB each, 24 MiB in all, least recently used out. A long-r
 - Not conditional: a read that follows pages (`get_pages`, `get_list`, `read_bounded` with
   pages). A `304` does not say whether the pages it links changed, and the retry that would
   settle that must pass the guard again. Each page is a full request.
-- Keyed by a fingerprint of the runner's token. Not conditional: a runner without a token of
-  its own (an operator login can differ between runs) or one `gh` sends to another host
-  (`GH_HOST`); an explicit `--hostname github.com` is github.com whatever the environment says.
+- Keyed by a fingerprint of the runner's token; a runner without a token of its own (an
+  operator login can differ between runs) is not conditional. A conditional request names
+  `--hostname github.com` itself, so `GH_HOST` and the sign-ins in `hosts.yml` cannot send a
+  relative path to another origin than a pinned one.
 
 The bridge's pull-request lookups are now plain GETs with percent-encoded values, so they
 revalidate too.
