@@ -8,6 +8,7 @@ use crate::sys::{Cmd, System};
 use crate::{Result, io_at, other, run_ok};
 
 mod bridge_units;
+pub(crate) use bridge_units::slot_environments;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Service {
@@ -308,7 +309,8 @@ pub fn system_account(sys: &dyn System, s: Service) -> Option<(String, Option<Pa
 }
 
 /// The `PATH` a user service's unit or agent records (the install-time `PATH`: agent
-/// CLIs, `git`, `gh`); `None` when it is not installed or records none.
+/// CLIs, `git`, `gh`; on Linux after the unit's drop-ins); `None` when it is not installed
+/// or records none.
 pub fn recorded_path(sys: &dyn System, s: Service) -> Option<String> {
     let env = sys.env();
     let mut path = unit_path(env, s);
@@ -318,15 +320,10 @@ pub fn recorded_path(sys: &dyn System, s: Service) -> Option<String> {
     if env.os == Os::MacOs && sys.exists(&system_unit_path(env.os, s)) {
         path = system_unit_path(env.os, s);
     }
-    let text = sys.read_to_string(&path).ok()?;
     let path = match env.os {
-        Os::Linux => text.lines().find_map(|l| {
-            l.trim()
-                .strip_prefix("Environment=\"PATH=")
-                .and_then(|r| r.strip_suffix('"'))
-                .map(str::to_string)
-        }),
+        Os::Linux => systemd_environment(sys, &path, false)?.remove("PATH"),
         Os::MacOs => {
+            let text = sys.read_to_string(&path).ok()?;
             let mut lines = text.lines().map(str::trim);
             lines.find(|l| *l == "<key>PATH</key>")?;
             lines.next().and_then(|l| {
@@ -342,6 +339,107 @@ pub fn recorded_path(sys: &dyn System, s: Service) -> Option<String> {
         }
     };
     path.filter(|p| !p.is_empty())
+}
+
+/// The environment a systemd unit file gives its process: its `[Service]` section's
+/// `Environment=` lines, then its drop-ins' (`<unit>.d/*.conf`, in name order). A later
+/// assignment wins and an empty `Environment=` clears the list, as in systemd; `%h` and
+/// `%%` are expanded. `None` when the unit cannot be read. With `dropins_only`, the unit
+/// file's own lines are skipped: what its drop-ins add.
+pub(crate) fn systemd_environment(
+    sys: &dyn System,
+    unit: &Path,
+    dropins_only: bool,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let text = sys.read_to_string(unit).ok()?;
+    let mut texts = if dropins_only { vec![] } else { vec![text] };
+    let name = unit.file_name()?.to_str()?;
+    let dir = unit.with_file_name(format!("{name}.d"));
+    for f in sys.list_dir(&dir).unwrap_or_default() {
+        if f.ends_with(".conf")
+            && let Ok(text) = sys.read_to_string(&dir.join(&f))
+        {
+            texts.push(text);
+        }
+    }
+    let home = sys.env().home.display().to_string();
+    let mut env = std::collections::BTreeMap::new();
+    for text in &texts {
+        let mut service = false;
+        for line in text.lines().map(str::trim) {
+            if line.starts_with('[') {
+                service = line == "[Service]";
+                continue;
+            }
+            let Some(value) = line.strip_prefix("Environment=").filter(|_| service) else {
+                continue;
+            };
+            let words = systemd_words(value);
+            if words.is_empty() {
+                env.clear();
+            }
+            for word in words {
+                if let Some((k, v)) = word.split_once('=') {
+                    env.insert(k.to_owned(), systemd_specifiers(v, &home));
+                }
+            }
+        }
+    }
+    Some(env)
+}
+
+/// The words of a systemd assignment: split on white space outside quotes, with quotes
+/// removed and backslash escapes taken literally.
+fn systemd_words(s: &str) -> Vec<String> {
+    let (mut words, mut word, mut quote, mut any) = (Vec::new(), String::new(), None, false);
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (_, '\\') => {
+                word.extend(chars.next());
+                any = true;
+            }
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                any = true;
+            }
+            (Some(q), c) if c == q => quote = None,
+            (None, c) if c.is_whitespace() => {
+                if any {
+                    words.push(std::mem::take(&mut word));
+                    any = false;
+                }
+            }
+            (_, c) => {
+                word.push(c);
+                any = true;
+            }
+        }
+    }
+    if any {
+        words.push(word);
+    }
+    words
+}
+
+/// `%h` (the home directory) and `%%`; other specifiers are kept as written.
+fn systemd_specifiers(s: &str, home: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match (c, chars.clone().next()) {
+            ('%', Some('%')) => {
+                chars.next();
+                out.push('%');
+            }
+            ('%', Some('h')) => {
+                chars.next();
+                out.push_str(home);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// A system service's state, read without privilege.
@@ -399,8 +497,17 @@ pub fn unit_path(env: &Env, s: Service) -> PathBuf {
 
 const BRIDGE_RELOAD: &str = "ExecReload=/bin/kill -HUP $MAINPID\n";
 
+/// One quoted `Environment=` line.
+pub(crate) fn systemd_env(k: &str, v: &str) -> String {
+    let v = v
+        .replace('%', "%%")
+        .replace('\\', r"\\")
+        .replace('"', "\\\"");
+    format!("Environment=\"{k}={v}\"\n")
+}
+
 /// Quote one `ExecStart` word for systemd.
-fn systemd_word(s: &str) -> String {
+pub(crate) fn systemd_word(s: &str) -> String {
     let s = s.replace('%', "%%");
     if s.chars()
         .any(|c| c.is_whitespace() || "\"'\\;$".contains(c))
@@ -440,11 +547,7 @@ pub fn render_systemd(spec: &Spec) -> String {
         s.push_str(BRIDGE_RELOAD);
     }
     for (k, v) in &spec.env {
-        let v = v
-            .replace('%', "%%")
-            .replace('\\', r"\\")
-            .replace('"', "\\\"");
-        s.push_str(&format!("Environment=\"{k}={v}\"\n"));
+        s.push_str(&systemd_env(k, v));
     }
     s.push_str("Restart=on-failure\nRestartSec=10\n");
     match &spec.log {
@@ -599,6 +702,19 @@ impl Drop for BridgeInstallGuard {
         // A child forked by a parallel thread may still have the descriptor.
         let _ = self.0.unlock();
     }
+}
+
+/// Hold `path` exclusively until the guard drops; fails at once when another holds it.
+pub(crate) fn lock_file(path: &Path) -> Result<BridgeInstallGuard> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(io_at(path))?;
+    file.try_lock().map_err(|e| io_at(path)(e.into()))?;
+    Ok(BridgeInstallGuard(file))
 }
 
 pub(crate) fn prepare_bridge_install(sys: &dyn System) -> Result<Option<BridgeInstallGuard>> {
@@ -1269,6 +1385,60 @@ WantedBy=default.target
                 "{os:?}"
             );
         }
+    }
+
+    /// hgl-ai#713: a unit's environment as systemd gives it, drop-ins after the unit in
+    /// name order, a later assignment winning and an empty one clearing the list.
+    #[test]
+    fn a_units_environment_follows_its_dropins() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Fake::new(d.path(), Os::Linux);
+        let mut spec = Spec::hgl_ai(Service::Bridge, &f, &f.env.home.join("data"));
+        spec.env[0].1 = "/a%b:/usr/bin".into();
+        let unit = unit_path(&f.env, Service::Bridge);
+        f.write(&unit, render_systemd(&spec).as_bytes(), 0o644)
+            .unwrap();
+        let env = |only| systemd_environment(&f, &unit, only).unwrap();
+        assert_eq!(env(false)["PATH"], "/a%b:/usr/bin");
+        assert!(env(true).is_empty());
+        let dropins = unit.with_file_name("hgl-ai-bridge.service.d");
+        f.write(
+            &dropins.join("50-toolchain.conf"),
+            b"# operator\n[Unit]\nEnvironment=IGNORED=1\n[Service]\n\
+              Environment=PATH=%h/.local/bin:/usr/bin \"SDK=/opt/my sdk\" 'Q=a\\'b'\n",
+            0o644,
+        )
+        .unwrap();
+        f.write(
+            &dropins.join("10-early.conf"),
+            b"[Service]\nEnvironment=PATH=/early\n",
+            0o644,
+        )
+        .unwrap();
+        f.write(
+            &dropins.join("70-off.conf.disabled"),
+            b"[Service]\nEnvironment=X=1\n",
+            0o644,
+        )
+        .unwrap();
+        let home = f.env.home.display().to_string();
+        let all = env(false);
+        assert_eq!(all["PATH"], format!("{home}/.local/bin:/usr/bin"));
+        assert_eq!(all["SDK"], "/opt/my sdk");
+        assert_eq!(all["Q"], "a'b");
+        assert!(!all.contains_key("IGNORED") && !all.contains_key("X"));
+        assert_eq!(
+            recorded_path(&f, Service::Bridge),
+            Some(format!("{home}/.local/bin:/usr/bin"))
+        );
+        f.write(
+            &dropins.join("80-reset.conf"),
+            b"[Service]\nEnvironment=\n",
+            0o644,
+        )
+        .unwrap();
+        assert!(env(false).is_empty());
+        assert_eq!(recorded_path(&f, Service::Bridge), None);
     }
 
     /// A plain `sudo -u NAME` leaves `XDG_RUNTIME_DIR` unset: `systemctl --user` is

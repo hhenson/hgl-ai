@@ -1287,6 +1287,18 @@ impl Config {
         Ok(s)
     }
 
+    /// Repositories with a landing train: listed, with `[github.gate.<repo>] train = true`
+    /// (a specification repository also needs `owner_bar`, checked by `validate`). The same
+    /// rule as the train's own `Settings::train_allowed`.
+    pub fn train_repos(&self) -> Vec<&str> {
+        let g = &self.github;
+        g.repos
+            .iter()
+            .map(String::as_str)
+            .filter(|repo| g.gate.get(*repo).is_some_and(|gate| gate.train))
+            .collect()
+    }
+
     pub fn precheck_binding(&self, name: &Seat) -> Result<Resolved> {
         let binding = self
             .precheck

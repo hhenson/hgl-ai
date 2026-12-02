@@ -171,6 +171,19 @@ jobs:
       - run: python3 ci/test-workspace.py
         env:
           HGL_AI_OOM_TESTS: "1"
+      - name: Client relabel integration
+        if: ${{ !cancelled() }}
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          status=0
+          target/debug/hgl-ai build run hgl-ai --recipe recipes/hgl-ai.toml \
+            --steps client-relabel-integration --pr-base "$PR_BASE" \
+            --build-dir "$GITHUB_WORKSPACE" --log-dir "$RUNNER_TEMP/build-logs" || status=$?
+          if [ "$status" -ne 0 ]; then
+            find "$RUNNER_TEMP/build-logs" -name client-relabel-integration.log -exec tail -n 80 {} +
+          fi
+          exit "$status"
       - name: Path-gated CLI integration tests
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}

@@ -215,6 +215,16 @@ parser = "lines"
 needs = ["tool:cargo"]
 
 [[step]]
+name = "doctor-provider-integration"
+run = "cargo test -p hgl-ai-install --locked --features integration-tests provider_probe"
+platforms = ["linux", "macos"]
+paths = ["crates/install/**", "crates/config/**", "crates/usage/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
 name = "gh-routing-integration"
 run = "cargo test -p hgl-ai-gh --locked --features integration-tests --lib -- live_tests::routing_tiers coord::idle::tests::alerts_"
 platforms = ["linux", "macos"]
@@ -259,6 +269,16 @@ name = "precheck-worker-integration"
 run = "cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli precheck::precheck_worker_reuses_a_durable_result_after_restart -- --exact"
 platforms = ["linux", "macos"]
 paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/config/**", "crates/proto/**", "crates/bus/**", "crates/install/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
+name = "client-relabel-integration"
+run = "cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli relabel::"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/build/**", "crates/bus/**", "crates/config/**", "crates/tree/**", "crates/proto/**", "Cargo.*", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
 memcap_gb = 64
 time = "10m"
 parser = "lines"

@@ -64,6 +64,7 @@ hgl-ai server user add NAME --role ROLE [--nkey PUBKEY] [--rotate]
 hgl-ai server user list|remove NAME
 hgl-ai client install --hub URL --token-file FILE --host LABEL [--work-root DIR] [--no-builder]
 hgl-ai client uninstall
+hgl-ai client train install|uninstall     the landing train's user timers (Linux)
 hgl-ai init                               provision stream and buckets (idempotent)
 hgl-ai doctor                             check config, hub, CLIs, skills, services, disk
 
@@ -524,3 +525,51 @@ number for deletions or the new line number for additions and context.
 A rule's `applies` accepts path globs (`*` for any path, `**` across
 directories, `?` for one non-slash character) and `diff:<literal>` matches.
 The command skips incomplete or oversized input with an error.
+
+### Claude profiles
+
+A named profile binds a Claude seat to an Anthropic-compatible endpoint and a
+separate model family. For example:
+
+```toml
+[profile.example]
+runtime = "claude"
+family = "vendor-name"
+env_file = "~/.config/hgl-ai/providers/example.env"
+
+[[seat]]
+name = "w1"
+role = "implementor"
+runtime = "claude"
+profile = "example"
+model = "vendor-model"
+```
+
+The provider env file must be a regular file owned by the bridge user, mode
+`0600`, outside the writable task and clone grants. It supplies
+`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` (or `ANTHROPIC_API_KEY`) and a
+separate `CLAUDE_CONFIG_DIR`. Only `ANTHROPIC_*`, `CLAUDE_*`, and
+`API_TIMEOUT_MS` entries are accepted; `CLAUDE_CODE_OAUTH_TOKEN` is rejected. Values are loaded per turn. The provider
+family is used for independent-review checks. Use the same family name for
+profiles of the same vendor. Profile sessions use `claude@<profile>` so they
+cannot resume a native Claude session.
+
+A separate Claude login uses `config_dir` instead of `env_file` and the native
+Claude family:
+
+```toml
+[profile.claude-b]
+runtime = "claude"
+config_dir = "~/.config/hgl-ai/logins/claude-b"
+```
+
+Create the directory with mode `0700` and sign in once as the bridge user with
+`CLAUDE_CONFIG_DIR` set to that directory and native credential environment
+variables unset. `hgl-ai doctor` prints the sign-in commands when needed. Login
+profiles currently run on Linux only. Usage and quota refusals use the login's
+account fingerprint; a fallback to the same account is skipped.
+
+Upgrade all hosts before advertising a new family: older binaries reject names
+they do not know. On Linux, same-user processes can read the env file; on macOS,
+Seatbelt denies it to the turn. The runtime holds the token in its environment,
+and bridge output masking does not cover files the agent writes itself.

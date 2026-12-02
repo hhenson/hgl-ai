@@ -197,7 +197,7 @@ lander PAT and `[github] repos` in `landing.toml`. For the specification and
 Core, deploy the owner-bar gate to the controller, coordinator and lander.
 Add the repositories to `[github] repos` on the controller and coordinator as
 well. Merge these settings into all three configurations before starting the
-train timers.
+[train timers](#landing-train-timer).
 
 ```toml
 [github]
@@ -234,7 +234,7 @@ owner approval, and every associated owner question must be cleared.
 
 Before the first helper landing, install `gated_main` with code-owner and
 last-push approval and no required hosted checks, disable `merge_by_admin`,
-and enable `hgl-ai-train@<repo>.timer`. The owner can install `gated_main`
+and install the [train timers](#landing-train-timer). The owner can install `gated_main`
 with the following script. Apply the same payload to each repository and
 enable merge commits in its GitHub settings.
 
@@ -301,6 +301,62 @@ pre-Ready author builds stay with the author. The cursor is on the hub.
 
 The server user's own commands run with `sudo -u hgl-ai env HOME=/var/lib/hgl-ai
 hgl-ai ...` (`server user add`, `doctor`).
+
+### Landing train timer
+
+Linux. A systemd user timer per repository with a train, so landing runs
+without an operator. Run it as the account the sudoers rule above allows
+(`controller-login`), with `[github.gate.<repo>] train = true` in its
+configuration and `gh` and `git` on its `PATH`:
+
+```sh
+hgl-ai client train install --token-file <bot-token-file> --linger
+```
+
+It writes `~/.config/systemd/user/hgl-ai-train@.service` and
+`hgl-ai-train@.timer` (replacing hand-made ones) and enables
+`hgl-ai-train@<repo>.timer` for each repository in `[github] repos` with
+`train = true` in its gate table. Timers enabled by hand for those repositories
+are kept as they are; one for a repository without `train = true` is disabled. Each runs
+`hgl-ai gh train <repo>` 3 minutes after the last step ended. `--dry-run`
+previews; rerun after changing the repositories or moving a program. Change a
+unit with `systemctl --user edit`, which a reinstall keeps. The lander's
+configuration enables the same trains (above).
+
+**Identity.** The train's merges, pushes and comments must be the **fleet
+bot's**: the owner approves, and `gated_main` refuses the last pusher's
+approval. The install refuses a token that signs in as `[github] owner`.
+
+- With `[github] token_file`, the train uses that token.
+- Otherwise `--token-file` (mode 0600) is copied into
+  `~/.config/hgl-ai/train-gh.env` (`GH_TOKEN=...`, mode 0600), which the service
+  loads; Git pushes use it too. A rerun without the flag keeps the file; pass the
+  flag again to rotate.
+
+**One runner per repository.** No timer is installed for a repository with
+`coordinator_lands` (the coordinator advances its train). Overlapping passes
+are refused by the repository's landing lock (exit 3). Do not also run a script
+or a second host's timer.
+
+**Order** is the state key `train.order.<repo>` (`hgl-ai gh train order`). PRs
+inside an integration PR carry `hold`.
+
+| `gh train` exit | Meaning | Unit result |
+| --- | --- | --- |
+| 0 | the pass finished; its lines may show cars waiting | success |
+| 1 | a car is blocked, or the step failed | success (`doctor` warns) |
+| 3 | waiting or deferred: gate, hold or lock | success |
+| 10 | hub unreachable | failed |
+| other, timeout (25 min) | usage error or killed | failed |
+
+Logs: `journalctl --user -u hgl-ai-train@<repo>.service`. `doctor`, run as this
+account, checks that each timer is active, the last run's result and the train's
+GitHub login (not the owner; listed in `note_authors` when that is set). It
+reports a timer beside `coordinator_lands`, and another host's pass while that
+holds the lock; a second runner idle at that moment is not seen.
+
+Remove with `hgl-ai client train uninstall` (`--purge` also removes
+`train-gh.env`); `client uninstall` removes the timers too.
 
 ### Slack Q&A, design and status
 
@@ -487,6 +543,30 @@ A hub installed before hub users keeps its shared token (`[server] auth =
 4. `hgl-ai doctor` everywhere: `hub auth` is `ok`.
 
 ## Multi-host and builders: clients
+
+### Renaming a host
+
+Wait for turns and builds to finish, then stop the bridge and builder services
+for the host. Keep them stopped until every client config has been relabelled.
+Run these commands as the bridge user, or the user running both services.
+
+```sh
+hgl-ai client relabel NEW --dry-run
+hgl-ai client relabel NEW
+```
+
+Run the same commands with `--builder-only` as any separate builder user.
+Use the global `--config` option for a service with a private config path.
+Restart with the new label after both edits. If interrupted, rerun the same
+command before restarting. Allow any abandoned hub lease to expire first.
+
+The command moves the tree registrations and retires the old client heartbeats,
+including their main-node reports. Pending owner alerts are preserved.
+The worktrees stay on disk, with their task sequences and metadata intact.
+JetStream assigns new revisions to the new keys. Past build records keep
+their original labels. New disk readings use the new label, idle tracking
+uses seat names, and Landings uses repository and PR numbers. The server
+and coordinator can keep their own config and service label.
 
 ### macOS seat host and builder
 
@@ -804,6 +884,14 @@ bridge PID for each seat and how many turns the outgoing bridge is waiting for.
 Doctor also reports the selected service unit. If an install is attempted during
 handover, retry it after the outgoing bridge exits.
 
+Operator drop-ins (`<unit>.d/*.conf`, such as a `toolchain.conf` that extends `PATH`)
+are copied from the running unit to the incoming one at each handover, replacing
+those of the same name; `90-hgl-ai-retirement.conf` is not copied. Drop-ins only the
+incoming unit has are kept and named. `doctor` warns (`bridge slots`) while the two
+units' drop-ins set different environments, and (`bridge PATH`) when a seat's CLI is
+not on the `PATH` the selected unit gives the bridge. At startup the bridge tells the
+controller which seat runtimes it cannot start, before a turn drops a note for them.
+
 For bridges managed outside these systemd units, start the replacement with the
 same configuration and seats under a separate supervisor job and send SIGHUP to
 the old bridge PID. Use separate jobs on macOS too. `bridge run` waits up to
@@ -1001,3 +1089,12 @@ required for the write boundary.
    service credential for the mailbox. Run `hgl-ai doctor` as the bridge user
    to check the credential and saved CLI logins. Restart the bridge service and
    coordinator after changing their bindings.
+
+A Claude provider profile reads its private env file as the bridge user. Set its
+mode to `0600`, use a separate Claude configuration directory, and keep the env
+file outside task and clone writable roots. `hgl-ai doctor` validates the file
+and sends a one-token request to the configured provider; it does not print the
+provider response. Add a seat with `hgl-ai seat add --profile NAME` alongside
+its runtime and model or tier. For a separate Claude account use a login profile with `config_dir`; `doctor`
+checks its private directory and prints sign-in commands. Login profiles require
+Linux. See the profile examples in `docs/design.md`.

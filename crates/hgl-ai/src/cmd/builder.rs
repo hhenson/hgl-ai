@@ -113,6 +113,9 @@ where
 }
 
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
+    let _config = matches!(args.cmd, Cmd::Run { .. })
+        .then(|| super::client::relabel::guard_client(ctx))
+        .transpose()?;
     if matches!(
         args.cmd,
         Cmd::Run {

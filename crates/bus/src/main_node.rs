@@ -5,6 +5,9 @@ use crate::power::PowerEvent;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The coordinator can keep its own service label when the client is relabelled.
+pub const COORDINATOR_REPORTER: &str = "coordinator";
+
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 pub struct MainNode {
     pub host: String,
@@ -27,6 +30,13 @@ pub struct MainAlarm {
 impl MainNode {
     pub fn last_seen(&self) -> Option<i64> {
         self.reporters.values().map(|(at, _)| *at).max()
+    }
+
+    fn has_client_reporters(&self) -> bool {
+        self.reporters
+            .keys()
+            .chain(&self.sleeping)
+            .any(|id| id != COORDINATOR_REPORTER)
     }
 
     fn gap(&self, now: i64) -> bool {
@@ -171,6 +181,31 @@ impl Bus {
                 m.incident = false;
             }
             m.reporters.remove(reporter).is_some()
+        })
+        .await
+    }
+
+    pub(crate) async fn main_has_client_reporters(&self, host: &str) -> Result<bool> {
+        let Some(entry) = self.state_get(&format!("mainnode.{host}")).await? else {
+            return Ok(false);
+        };
+        Ok(decode(&entry.value, host)?.has_client_reporters())
+    }
+
+    /// Both client services are stopped. Retire their bridge and builder
+    /// incarnations while keeping the coordinator and any queued alerts.
+    pub(crate) async fn main_retire_clients(&self, host: &str) -> Result<()> {
+        self.update_main(host, |m, _| {
+            if !m.has_client_reporters() {
+                return false;
+            }
+            m.reporters.retain(|id, _| id == COORDINATOR_REPORTER);
+            let was_sleeping = !m.sleeping.is_empty();
+            m.sleeping.retain(|id| id == COORDINATOR_REPORTER);
+            if was_sleeping && m.sleeping.is_empty() {
+                m.incident = false;
+            }
+            true
         })
         .await
     }

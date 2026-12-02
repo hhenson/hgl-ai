@@ -181,6 +181,15 @@ hgl-ai build recipe import recipes/<repo>.toml
 Run it as the server user with the admin hub credential
 (`HGL_AI_HUB_CREDENTIAL`). See [recipes](build.md#1-recipes).
 
+- When a pull request changes a recipe, the lander activates only the landing
+  repository's own. A recipe for another repository, kept in `recipes/` here, is
+  imported by an admin after it lands (#702).
+- `build recipe import --review` publishes a proposed recipe as a revision
+  without running it; `hgl-ai build run REPO --recipe-rev REV --steps STEP`
+  then tests it. The import also needs the admin credential, so a seat asks the
+  controller. Letting the controller and seats do it for their own pull request
+  is proposed (#686).
+
 ### 6. Check
 
 ```sh
@@ -213,7 +222,11 @@ Phone push (ntfy), Slack webhook or email for urgent questions. See
 Lets the controller merge through a locked-down helper that holds your merge
 token. Agents never see the token. Follow
 [auto-land setup](install-profiles.md#auto-land-owner-setup). Without it, you
-approve and merge in GitHub.
+approve and merge in GitHub. Each repository's landing train needs one
+runner to run without an operator: a
+[train timer](install-profiles.md#landing-train-timer), or the coordinator
+where `coordinator_lands` opts in, never both. Before the first helper landing, set the repository's rules as in
+[landing gates](owner.md#landing-gates).
 
 ## Daily use
 
@@ -229,7 +242,10 @@ account's shell.
 | Conversations | Start a topic or reply to one. |
 | Telemetry | Watch hosts and seats, tasks, pull requests, queue, backlog, landings, builds, usage. |
 
-Telemetry is read-only. Details: [owner channel](owner.md#3-telemetry).
+Telemetry is read-only. Landings shows each train's real order: every car's
+proposed main, step and estimated landing, and the cars building ahead. A
+separate table lists waiting pull requests. Details:
+[owner channel](owner.md#3-telemetry).
 
 ### Slack
 
@@ -329,6 +345,34 @@ strictest review. Anyone may add it; only your removal clears it.
 If an agent cannot go on, you see a `Blocked` comment saying why. More:
 [how a seat works an issue](work.md).
 
+### How a change lands
+
+Mechanics: [builders and the gate](how-it-works.md#builders-and-the-gate).
+Rules: [landing gates](owner.md#landing-gates).
+
+- **One train per repository**, no admin merges ([ROLE-2](roles.md#1-team)).
+  Cars go in Ready order unless `gh train order` sets another; the console
+  Landings tab shows each train's real order.
+- **Our builders decide** where a repository names builder verdicts and sets
+  hosted checks advisory; a failure on `main` is fixed forward. A change that
+  skips every builder verdict, such as docs only, is judged by the hosted
+  checks ([ROLE-20](roles.md#2-gates)). Settings as of 2026-12-02: `hgl-ai` macOS and
+  Linux, `hgl-compiler` Linux and macOS. `hgraph` has no builder verdicts and
+  is gated by its hosted checks; Windows builds run for `hgraph` only.
+- **Specification owner bar** (`hgl_spec`, `hgl_core`): the architect's sign-off
+  or your exact-head approval, an independent review (Astra high, else Carbon
+  high), and no open owner question or owner-question label (such as
+  `needs-owner`) on the pull request or its task issues. `hgl_std` needs only
+  the independent review.
+- **Not your own pull requests.** One you authored or last pushed cannot get
+  the required approval, and nothing bypasses it. Have an agent open and push
+  it from the bot account ([ROLE-2](roles.md#1-team)).
+- **Your caps** (2026-12-02). Open pull requests: `hgl-ai` 6, drafts included,
+  landing-machinery fixes exempt; `hgraph` 2 (3 during model trials);
+  `hgl-compiler` 2 feature pull requests, gate-machinery fixes exempt. `hgraph`
+  order: build effort, then changes that affect the compiler, then the rest.
+  The controller keeps them; no code enforces them yet (#522, #660).
+
 ### Deploy
 
 A landed change to `hgl-ai` is not live yet. The controller installs the new
@@ -373,6 +417,8 @@ Never run `gh release create` by hand. If a run fails, see
 | `[bridge] Dead letter:` | A note failed five times | Fix the stated cause, then send it again. |
 | Seat switched model | Quota used up; fallback binding | `hgl-ai usage show`. It returns after the cooldown (1 h by default). |
 | Build reports `not-run` | Missing recipe, tool or SDK | Add the tool, set `[builder.sdk]`, or import the recipe. |
+| A landed recipe change has no effect | The recipe is for another repository (#702) | An admin imports it. |
+| A seat cannot import a review recipe | It needs the admin credential (#686) | Ask the controller. |
 | Landing exits 3 | A gate is not met yet, or `PARTIAL` | Read the message. Retry; for `PARTIAL`, run the same command to finish. |
 | Console refuses sign-in | You are not in `[console] users` | Add yourself, restart the console. |
 | Slack silent | Scopes, tokens or channel | Run `doctor` as the server user; see [Slack setup](install-profiles.md#slack-qa-design-and-status). |

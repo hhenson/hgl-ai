@@ -273,7 +273,7 @@ describe("Store", () => {
     s.put("HGL_HOSTS", "lab1", JSON.stringify({
       host: "lab1",
       seats: [
-        { seat: "w1", role: "implementor", runtime: "claude", family: "claude", model: "m", effort: "high", turn },
+        { seat: "w1", role: "implementor", runtime: "claude", profile: "example", family: "vendor", model: "m", effort: "high", turn },
         { seat: "w2", role: "implementor", runtime: "codex", family: "gpt", model: "g" },
         { seat: "r1", role: "reviewer", runtime: "codex", family: "gpt", model: "g", turn: { started_at: "20261128T095900Z" } },
       ],
@@ -294,6 +294,7 @@ describe("Store", () => {
     s.put("HGL_STATE", "backlog", "# read 20261128T094500Z\n# priority beta\nalpha\t9\tcodex\t20261101T000000Z\tNine\nalpha\t7\tcodex\t20261101T000000Z\tNine\n");
     s.setContext({ githubOwner: "o", githubRepos: ["alpha", "beta"] });
     s.flush();
+    expect(s.rows("hosts").find((r) => r.seat === "w1")?.runtime).toBe("claude@example");
     expect(s.rows("hosts").map((r) => [r.seat, r.doing, r.doing_url, r.since])).toEqual([
       ["w1", "alpha #7", "https://github.com/o/alpha/issues/7", "20261128T094000Z"],
       ["w2", "idle", null, null],

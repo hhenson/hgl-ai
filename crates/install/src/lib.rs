@@ -18,6 +18,7 @@ pub mod skill;
 pub mod sys;
 pub mod system;
 pub mod token;
+pub mod train;
 pub mod users;
 
 use std::path::{Path, PathBuf};

@@ -5,6 +5,7 @@ use super::*;
 const NEXT: &str = "hgl-ai-bridge-next.service";
 const FIRST: &str = "hgl-ai-bridge.service";
 const SELECTION: &str = "hgl-ai-bridge.slot";
+const RETIREMENT: &str = "90-hgl-ai-retirement.conf";
 
 #[derive(Clone, Copy)]
 pub(super) enum Slot {
@@ -31,10 +32,23 @@ impl Slot {
         unit_path(sys.env(), Service::Bridge).with_file_name(self.name())
     }
 
+    fn dropins(self, sys: &dyn System) -> PathBuf {
+        self.path(sys).with_file_name(format!("{}.d", self.name()))
+    }
+
     fn retirement_override(self, sys: &dyn System) -> PathBuf {
-        self.path(sys)
-            .with_file_name(format!("{}.d", self.name()))
-            .join("90-hgl-ai-retirement.conf")
+        self.dropins(sys).join(RETIREMENT)
+    }
+
+    /// The operator's drop-ins: every `*.conf` but the retirement override, by name.
+    fn operator_dropins(self, sys: &dyn System) -> Result<Vec<String>> {
+        let dir = self.dropins(sys);
+        Ok(sys
+            .list_dir(&dir)
+            .map_err(io_at(&dir))?
+            .into_iter()
+            .filter(|f| f.ends_with(".conf") && f != RETIREMENT)
+            .collect())
     }
 
     fn status(self, sys: &dyn System) -> Result<String> {
@@ -126,15 +140,7 @@ pub(super) fn lock(sys: &dyn System) -> Result<Option<BridgeInstallGuard>> {
         .with_file_name("hgl-ai-bridge.install.lock");
     sys.mkdir(path.parent().expect("unit directory"))
         .map_err(io_at(&path))?;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .map_err(io_at(&path))?;
-    file.try_lock().map_err(|e| io_at(&path)(e.into()))?;
-    Ok(Some(BridgeInstallGuard(file)))
+    lock_file(&path).map(Some)
 }
 
 fn command(sys: &dyn System, args: &[&str]) -> Result<()> {
@@ -203,12 +209,63 @@ fn write_unit(sys: &dyn System, spec: &Spec, slot: Slot, reload: bool) -> Result
         .map_err(io_at(&path))
 }
 
+/// Copy the operator's drop-ins of `from` (a `toolchain.conf` that extends `PATH`) onto
+/// `to`, replacing those of the same name, so a handover keeps them (hgl-ai#713). Others
+/// on `to` are kept and named; `doctor` warns while the slots' environments differ.
+fn carry_dropins(sys: &dyn System, from: Slot, to: Slot) -> Result<()> {
+    let carried = from.operator_dropins(sys)?;
+    for name in &carried {
+        let src = from.dropins(sys).join(name);
+        let dst = to.dropins(sys).join(name);
+        let data = sys.read(&src).map_err(io_at(&src))?;
+        let mode = sys.mode(&src).unwrap_or(0o644);
+        sys.write(&dst, &data, mode).map_err(io_at(&dst))?;
+    }
+    if !carried.is_empty() {
+        sys.say(&format!(
+            "carried drop-ins {} from {} to {}",
+            carried.join(", "),
+            from.name(),
+            to.name()
+        ));
+    }
+    let kept: Vec<_> = to
+        .operator_dropins(sys)?
+        .into_iter()
+        .filter(|f| !carried.contains(f))
+        .collect();
+    if !kept.is_empty() {
+        sys.say(&format!(
+            "kept drop-ins {} of {}, which {} lacks; remove them there if they are stale",
+            kept.join(", "),
+            to.name(),
+            from.name()
+        ));
+    }
+    Ok(())
+}
+
+/// The environment each slot's drop-ins set; `None` unless both units exist. Each install
+/// rewrites the standby unit itself, so the drop-ins are what a handover can lose.
+pub(crate) fn slot_environments(
+    sys: &dyn System,
+) -> Option<[(&'static str, std::collections::BTreeMap<String, String>); 2]> {
+    let env = |slot: Slot| {
+        Some((
+            slot.name(),
+            systemd_environment(sys, &slot.path(sys), true)?,
+        ))
+    };
+    Some([env(Slot::A)?, env(Slot::B)?])
+}
+
 pub(super) fn install(sys: &dyn System, spec: &Spec) -> Result<()> {
     let selection = prepare(sys)?;
     let slot = selection.slot();
     let standby = slot.other();
     disable_standby(sys, standby)?;
     if matches!(selection, Selection::Active(_)) && slot.status(sys)? == "active" {
+        carry_dropins(sys, slot, standby)?;
         write_unit(sys, spec, standby, true)?;
         command(sys, &["daemon-reload"])?;
         Selection::Starting(standby).write(sys)?;
@@ -434,6 +491,73 @@ mod tests {
                 ]
             );
         }
+    }
+
+    /// hgl-ai#713: an operator drop-in (a `toolchain.conf` extending `PATH`) on the
+    /// running unit reaches the incoming one, both ways; the retirement override and
+    /// non-`.conf` files do not, and the incoming unit's own drop-ins are kept and named.
+    #[test]
+    fn a_handover_carries_operator_dropins_to_the_incoming_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = Fake::new(dir.path(), Os::Linux);
+        Selection::Active(Slot::A).write(&sys).unwrap();
+        write_unit(&sys, &spec(), Slot::A, true).unwrap();
+        let toolchain = "[Service]\nEnvironment=\"PATH=%h/.local/bin:/usr/bin\"\n";
+        let (a, b) = (Slot::A.dropins(&sys), Slot::B.dropins(&sys));
+        sys.write(&a.join("toolchain.conf"), toolchain.as_bytes(), 0o600)
+            .unwrap();
+        sys.write(&a.join("notes.txt"), b"not a drop-in", 0o644)
+            .unwrap();
+        sys.write(&b.join("old.conf"), b"[Service]\n", 0o644)
+            .unwrap();
+        status(&sys, "active", "inactive");
+        install(&sys, &spec()).unwrap();
+        assert_eq!(
+            sys.read_to_string(&b.join("toolchain.conf")).unwrap(),
+            toolchain
+        );
+        assert_eq!(sys.mode(&b.join("toolchain.conf")).unwrap(), 0o600);
+        assert!(!b.join("notes.txt").exists());
+        assert!(
+            b.join("old.conf").exists(),
+            "never deletes an operator file"
+        );
+        assert!(!b.join(RETIREMENT).exists());
+        assert!(a.join(RETIREMENT).exists(), "the outgoing unit is retired");
+        let said = sys.said.borrow().join("\n");
+        assert!(said.contains("carried drop-ins toolchain.conf from hgl-ai-bridge.service to hgl-ai-bridge-next.service"), "{said}");
+        assert!(
+            said.contains("kept drop-ins old.conf of hgl-ai-bridge-next.service"),
+            "{said}"
+        );
+        // The recorded PATH is the drop-in's, on the newly selected unit.
+        let home = sys.env.home.display().to_string();
+        assert_eq!(
+            recorded_path(&sys, Service::Bridge).unwrap(),
+            format!("{home}/.local/bin:/usr/bin")
+        );
+
+        // Edited on B while it runs, then carried back to A, without the retirement.
+        let edited = "[Service]\nEnvironment=\"PATH=/opt/sdk/bin:/usr/bin\"\n";
+        sys.write(&b.join("toolchain.conf"), edited.as_bytes(), 0o644)
+            .unwrap();
+        status(&sys, "inactive", "active");
+        install(&sys, &spec()).unwrap();
+        assert_eq!(
+            sys.read_to_string(&a.join("toolchain.conf")).unwrap(),
+            edited
+        );
+        assert!(!a.join(RETIREMENT).exists());
+        assert_eq!(
+            recorded_path(&sys, Service::Bridge).as_deref(),
+            Some("/opt/sdk/bin:/usr/bin")
+        );
+        let [(_, ea), (_, eb)] = slot_environments(&sys).unwrap();
+        assert_eq!(ea, eb, "both slots' drop-ins agree after the round trip");
+        assert_eq!(
+            Slot::A.operator_dropins(&sys).unwrap(),
+            ["old.conf", "toolchain.conf"]
+        );
     }
 
     #[test]
