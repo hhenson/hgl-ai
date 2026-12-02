@@ -444,7 +444,7 @@ hgl-ai server user ...`).
 | `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log` |
 | `slack` | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>`, `HGL_SLACK`, and `HGL_STATE/slack.startup` |
 | `screen` | publishes `hgl.notes.screen.<seat>`; reads and writes `HGL_SCREEN/log.>`; pulls and acknowledges `inbox-screen`; reads `HGL_STATE`, `HGL_TREES`, `HGL_SCREEN/rule.>` and `HGL_PRECHECK` rules and counters |
-| `screen-rules` | reads and writes `HGL_SCREEN/rule.>` and `HGL_STATE/decisions.log`; lists and reads `HGL_SCREEN/log.>` |
+| `screen-rules` | reads and writes `HGL_SCREEN/rule.>` and `HGL_STATE/decisions.log`; lists and reads `HGL_SCREEN/log.>` and `intake.>` |
 | `precheck-rules` | reads and writes `HGL_PRECHECK/rules` only |
 | `precheck` | lists and reads `HGL_PRECHECK_REQUESTS` and creates claims and replies in `HGL_PRECHECK_RUNS` |
 | `viewer` | nothing by subject (replies are not enforced until hgl-ai#141): reads and watches `HGL_HOSTS`, `HGL_METRICS`, `HGL_BUILD`, `HGL_USAGE`, and of `HGL_STATE` only `prs`, `backlog`, `landed.log`, `tasks`, `mode`, `hold`, `dispatch.idle` (the console's page, docs/owner.md §3); consumers only in the filtered create form; subscribes to `_INBOX_VIEWER.>` only; no other stream or bucket, no consumer delete (docs/design.md §9) |
@@ -510,6 +510,32 @@ Rerun `hgl-ai server install` on an existing hub to load the updated grants.
 
 Use that key as `HGL_AI_HUB_CREDENTIAL` with `hgl-ai screen rule add FILE`,
 `rule retire ID`, `rule list`, `rule show ID` and `screen log [--since SEQ]`.
+
+A headless controller screens each original delivery locally. Inspect its
+configuration with `hgl-ai screen rule list --delivery` or
+`screen rule show ID --delivery`. The defaults defer applied automatic Ready
+and receipt routes, routing and shadow digests, bridge disk and mode notices,
+and triage completions (including build watch). Owner, operator, escalation,
+alert and unrecognized deliveries wake the seat. A missing routing decision or
+a routing lookup failure wakes it too.
+
+On the controller host, set `[controller] wake` to give additional kinds
+precedence. An explicit `defer` list replaces the defaults. For example:
+
+```toml
+[controller]
+wake = ["done"]
+operators = ["operator"]
+defer = [{ id = "routed-ready", kind = "ready", source = "routed" }]
+```
+
+The bridge holds deferred originals on the durable inbox until a successful
+console tick turn. Restarting or moving the seat replays outstanding deliveries.
+The inbox watchdog measures unacknowledged time, including time awaiting a tick.
+The host credential writes delivery evidence under `HGL_SCREEN/intake.>`.
+`screen log` shows delivery and shadow decisions for the same sequence.
+`screen log --turns [--since SEQ]` counts controller runs by trigger. A coalesced
+turn counts once under the console tick, otherwise under its oldest waking kind.
 
 Set `[github] screen_intake = "screen"` and provision the hub to subscribe the
 screen to the controller's notes. Give `[screen] credential_file` the screen

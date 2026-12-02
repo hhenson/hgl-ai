@@ -103,6 +103,7 @@ impl Bus {
             info.config.ack_wait,
         );
         Ok(Inbox {
+            allow_unknown: false,
             intake: self.intake.clone(),
             seat: seat.clone(),
             consumer,

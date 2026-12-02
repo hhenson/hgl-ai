@@ -13,6 +13,7 @@ pub enum ScreenAction {
     Close,
     Answer,
     Forward,
+    Defer,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +104,13 @@ impl ScreenLog {
             check_rule_id(id)?;
         }
         match (self.action, &self.rule) {
+            (ScreenAction::Defer, Some(_))
+                if self.mode == ScreenMode::Act
+                    && self.model == "none"
+                    && self.reply.is_empty() =>
+            {
+                Ok(())
+            }
             (ScreenAction::Close, Some(_)) | (ScreenAction::Forward, None)
                 if self.reply.is_empty() =>
             {

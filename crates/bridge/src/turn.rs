@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hgl_ai_proto::redact::single_line;
-use hgl_ai_proto::{Kind, Note, Role, Runtime, TaskClass, TaskKey, TreeRecord};
+use hgl_ai_proto::{Kind, Note, Role, Runtime, Seat, TaskClass, TaskKey, TreeRecord};
 use hgl_ai_tree::{Create, Refresh, TASK_FILE};
 use tokio::sync::watch;
 
@@ -506,6 +506,7 @@ pub struct Job {
     pub create: Option<(u64, Create)>,
     /// (seq, delivery count, note)
     pub notes: Vec<(u64, u64, Note)>,
+    pub tick_notes: Vec<(u64, u64, Note)>,
     pub hold: Option<String>,
     pub mode: Option<String>,
     pub binding_idx: usize,
@@ -1030,7 +1031,8 @@ impl<B: BusApi> Bridge<B> {
         } else {
             None
         };
-        let text = prompt::build(
+        let tick_items: Vec<_> = job.tick_notes.iter().map(|(s, d, n)| (*s, *d, n)).collect();
+        let text = prompt::build_with_tick_batch(
             &prompt::Context {
                 host: &self.cfg.host,
                 seat: &name,
@@ -1047,6 +1049,7 @@ impl<B: BusApi> Bridge<B> {
                 author_checklist: author_checklist.as_deref(),
             },
             &items,
+            &tick_items,
         );
         let program = self
             .opts
@@ -1155,6 +1158,20 @@ impl<B: BusApi> Bridge<B> {
             err_log,
         )
         .await;
+        if seat.cfg.headless && !matches!(run.ended, Ended::CannotStart(_) | Ended::SpawnFailed(_))
+        {
+            // One event per launch, even for coalesced wakes. A console tick takes
+            // precedence; otherwise the oldest waking note names the trigger.
+            if let Some((seq, _, trigger)) = job
+                .notes
+                .iter()
+                .find(|(_, _, n)| n.kind == Kind::Tick && n.sender == Seat::console())
+                .or_else(|| job.notes.first())
+                && let Err(e) = self.bus.screen_turn(trigger.kind, *seq).await
+            {
+                tracing::warn!(seq, "recording controller turn trigger: {e}");
+            }
+        }
         if run.long_lines > 0 {
             tracing::warn!(seat = %name, lines = run.long_lines, "over-long output lines were skipped");
         }

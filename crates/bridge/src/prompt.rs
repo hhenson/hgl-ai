@@ -108,6 +108,10 @@ fn author_checklist(value: &str, revision: u64, repo: Option<(&str, &str)>) -> R
 pub type Item<'a> = (u64, u64, &'a Note);
 
 pub fn build(c: &Context, notes: &[Item]) -> String {
+    build_with_tick_batch(c, notes, &[])
+}
+
+pub fn build_with_tick_batch(c: &Context, notes: &[Item], deferred: &[Item]) -> String {
     let mut s = String::new();
     let _ = writeln!(
         s,
@@ -226,14 +230,17 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
         let _ = writeln!(s, "State mode: {m}{what}.");
     }
     let header_budget = if c.pushed_pr_head.is_some() { 360 } else { 200 };
-    let budget =
-        MAX_PROMPT.saturating_sub(s.len() + header_budget * notes.len()) / notes.len().max(1);
-    for (i, (seq, delivered, n)) in notes.iter().enumerate() {
+    let count = notes.len() + deferred.len();
+    let budget = MAX_PROMPT.saturating_sub(s.len() + header_budget * count + 128) / count.max(1);
+    for (i, (seq, delivered, n)) in notes.iter().chain(deferred).enumerate() {
+        if i == notes.len() {
+            s.push_str("\nDeferred until this tick. These notes report work already handled or informational updates.\n");
+        }
         let _ = write!(
             s,
             "\n--- Note {} of {}: {} from {} to {}",
             i + 1,
-            notes.len(),
+            count,
             n.kind,
             n.sender,
             n.recipient

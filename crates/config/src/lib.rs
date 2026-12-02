@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod builder;
 pub mod console;
+pub mod controller;
 pub mod github;
 mod owner;
 pub mod provider;
@@ -111,6 +112,8 @@ pub struct Config {
     pub profile: BTreeMap<String, Profile>,
     #[serde(default, rename = "seat")]
     pub seats: Vec<SeatConfig>,
+    #[serde(default, skip_serializing_if = "controller::Controller::is_default")]
+    pub controller: controller::Controller,
     /// Tool-free controller screen, served by `bridge run --seat screen`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screen: Option<Screen>,
@@ -889,6 +892,7 @@ impl Config {
             models: default_models(),
             profile: BTreeMap::new(),
             seats: Vec::new(),
+            controller: Default::default(),
             screen: None,
             server: None,
             owner: Owner::default(),
@@ -959,6 +963,7 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.controller.validate()?;
         self.power.grace()?;
         if self.node_policy().main_node && self.power.can_sleep {
             return Err(ConfigError::Invalid(
