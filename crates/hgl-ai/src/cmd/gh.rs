@@ -1134,7 +1134,11 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     }
                 }
                 Some(TrainCmd::Status { repo }) => {
-                    let lines = hgl_ai_gh::train::status(&ReadOnly(gh), &s, &bus, &repo)
+                    use tracing::Instrument;
+                    let lines = Box::pin(hgl_ai_gh::train::status(&ReadOnly(gh), &s, &bus, &repo))
+                        .instrument(
+                            tracing::info_span!(target: "hgl_ai_gh::budget", "train_status", repo),
+                        )
                         .await
                         .map_err(train_error)?;
                     if lines.is_empty() {

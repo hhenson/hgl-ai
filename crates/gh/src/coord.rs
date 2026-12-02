@@ -18,6 +18,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::{Kind, Note, utc_now_stamp};
 use serde_json::Value;
+use tracing::Instrument;
 
 use crate::backlog::{self, BACKLOG_EVERY};
 use crate::exec::{self, Gh};
@@ -56,8 +57,9 @@ async fn read_batch(gh: &impl Gh, s: &Settings) -> Result<Value> {
         vars.push((format!("r{i}"), r.clone()));
     }
     let vars: Vec<(&str, String)> = vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-    let mut pages = exec::graphql(gh, &q, &vars, false).await?;
+    let mut pages = exec::graphql_pages(gh, &q, &vars, false, Some(s.hold_below)).await?;
     let mut batch = pages.remove(0);
+    let mut cost = table::parse_rate(&batch["data"])?.cost;
     for (i, repo) in s.repos.iter().enumerate() {
         if !s.train_allowed(repo) {
             continue;
@@ -73,6 +75,7 @@ async fn read_batch(gh: &impl Gh, s: &Settings) -> Result<Value> {
         {
             continue;
         }
+        table::parse_rate(&batch["data"])?.before_next_page(s.hold_below)?;
         let cursor = prs
             .pointer("/pageInfo/endCursor")
             .and_then(Value::as_str)
@@ -82,7 +85,9 @@ async fn read_batch(gh: &impl Gh, s: &Settings) -> Result<Value> {
             ("r0", repo.clone()),
             ("endCursor", cursor.into()),
         ];
-        let pages = exec::graphql(gh, &table::batch_query(1), &vars, true).await?;
+        let pages =
+            exec::graphql_pages(gh, &table::batch_query(1), &vars, true, Some(s.hold_below))
+                .await?;
         for page in pages {
             let next = page
                 .pointer("/data/r0/pullRequests/nodes")
@@ -95,9 +100,11 @@ async fn read_batch(gh: &impl Gh, s: &Settings) -> Result<Value> {
             nodes.extend_from_slice(next);
             batch["data"][format!("r{i}")]["pullRequests"]["pageInfo"] =
                 page["data"]["r0"]["pullRequests"]["pageInfo"].clone();
+            cost += table::parse_rate(&page["data"])?.cost;
             batch["data"]["rateLimit"] = page["data"]["rateLimit"].clone();
         }
     }
+    batch["data"]["rateLimit"]["cost"] = cost.into();
     Ok(batch)
 }
 
@@ -133,17 +140,34 @@ fn alert_note(s: &Settings, a: &Alert) -> Note {
     n
 }
 
+async fn budget_hold(b: &Bus, s: &Settings, until: &str, reason: String) -> Result<()> {
+    let entry = alerts::Entry::report(
+        s,
+        format!("[coord] GraphQL budget: {reason}. Pausing scans until {until}."),
+    );
+    let queue = alerts::stage(b, s, &mut vec![entry], &[], 0).await;
+    // Even a failing alert queue must not prevent backoff.
+    store::put_latest(b, state::KEY_HOLD, until).await?;
+    queue?.drain(b, s).await
+}
+
 /// Write what a round's allowance means for `hold`.
 async fn write_hold(
     b: &Bus,
+    s: &Settings,
     change: &HoldChange,
     rate: &RateLimit,
     hold: Option<&str>,
 ) -> Result<()> {
     match change {
         HoldChange::Set(v) => {
-            store::put_latest(b, state::KEY_HOLD, v).await?;
-            tracing::warn!("GraphQL allowance {} left: hold until {v}", rate.remaining);
+            budget_hold(
+                b,
+                s,
+                v,
+                format!("{} of {} points remain", rate.remaining, rate.limit),
+            )
+            .await?;
         }
         HoldChange::Clear => {
             if store::clear_if(b, state::KEY_HOLD, hold.unwrap_or_default()).await? {
@@ -171,7 +195,23 @@ async fn publish(
     let prev = Table::parse(&previous_table).rows;
     let queue = alerts::stage(b, s, pending, &table::alerts(&prev, infos), revision).await?;
     let mut rendered = t.render();
-    for repo in s.repos.iter().filter(|repo| s.train_allowed(repo)) {
+    for (index, repo) in s
+        .repos
+        .iter()
+        .enumerate()
+        .filter(|(_, repo)| s.train_allowed(repo))
+    {
+        // Only a complete observation may suppress the next idle train tick.
+        let prs = &batch["data"][format!("r{index}")]["pullRequests"];
+        if prs["pageInfo"]["hasNextPage"] == false
+            && prs["nodes"].as_array().is_some_and(|nodes| {
+                let rows = infos.iter().filter(|i| &i.row.repo == repo);
+                rows.clone().count() == nodes.len()
+                    && rows.filter(|i| !i.row.draft).all(|i| i.ready_at.is_none())
+            })
+        {
+            rendered.push_str(&format!("# train-idle\t{repo}\n"));
+        }
         let order = match crate::train::preferred_order(b, repo).await {
             Ok(order) => order,
             Err(Error::Invalid(_)) => {
@@ -244,6 +284,7 @@ async fn retry_alerts(bus: Option<&Bus>, s: &Settings) -> Result<()> {
 /// A refused round: `hold` until the reset time (written, or printed in a dry run).
 async fn on_rate_limit<G: Gh>(
     gh: &G,
+    s: &Settings,
     bus: Option<&Bus>,
     last_rate: Option<&RateLimit>,
     msg: &str,
@@ -254,7 +295,8 @@ async fn on_rate_limit<G: Gh>(
     tracing::warn!("rate limited ({msg}): hold until {v}");
     match bus {
         Some(b) => {
-            if let Err(e) = store::put_latest(b, state::KEY_HOLD, &v).await {
+            if let Err(e) = budget_hold(b, s, &v, "GitHub refused a rate-limited read".into()).await
+            {
                 tracing::warn!("writing {}: {e}", state::KEY_HOLD);
             }
         }
@@ -266,9 +308,10 @@ async fn on_rate_limit<G: Gh>(
 }
 
 /// Apply the same coordinator hold when its independent shadow worker is throttled.
-pub async fn hold_shadow_on_rate_limit(gh: &impl Gh, bus: &Bus) {
+pub async fn hold_shadow_on_rate_limit(gh: &impl Gh, s: &Settings, bus: &Bus) {
     on_rate_limit(
         gh,
+        s,
         Some(bus),
         None,
         "shadow judgement",
@@ -276,6 +319,23 @@ pub async fn hold_shadow_on_rate_limit(gh: &impl Gh, bus: &Bus) {
         &mut std::io::sink(),
     )
     .await;
+}
+
+/// Preserve the previous complete table when a multi-page discovery stops at the reserve.
+async fn hold_incomplete(
+    bus: Option<&Bus>,
+    s: &Settings,
+    rate: &RateLimit,
+    out: &mut impl Write,
+) -> Result<String> {
+    let until = table::hold_on_limit(None, Some(rate), Utc::now());
+    if let Some(b) = bus {
+        write_hold(b, s, &HoldChange::Set(until.clone()), rate, None).await?;
+    } else {
+        writeln!(out, "GraphQL reserve reached: would hold until {until}")
+            .map_err(crate::io_err("writing dry run"))?;
+    }
+    Ok(until)
 }
 
 /// The backlog round: read every repository's issues, then write `backlog` and the day's
@@ -291,8 +351,12 @@ async fn backlog_round<G: Gh>(
     let now = Utc::now();
     let r = match backlog::read(gh, s, now).await {
         Ok(r) => r,
+        Err(Error::GraphqlReserve(rate)) => {
+            *hold = Some(hold_incomplete(bus, s, &rate, out).await?);
+            return Ok(());
+        }
         Err(Error::RateLimited(m)) => {
-            *hold = Some(on_rate_limit(gh, bus, last_rate.as_ref(), &m, now, out).await);
+            *hold = Some(on_rate_limit(gh, s, bus, last_rate.as_ref(), &m, now, out).await);
             return Err(Error::RateLimited(m));
         }
         Err(e) => return Err(e),
@@ -308,7 +372,7 @@ async fn backlog_round<G: Gh>(
         }
         Some(b) => {
             backlog::publish(b, &r).await?;
-            write_hold(b, &change, &r.rate, hold.as_deref()).await?;
+            write_hold(b, s, &change, &r.rate, hold.as_deref()).await?;
             tracing::info!(
                 "backlog: {} claimable, {} samples, cost {}, {} left",
                 r.backlog.queue.len(),
@@ -345,15 +409,19 @@ async fn intake_round<G: Gh>(
     };
     let reading = match intake::read(gh, s, from).await {
         Ok(reading) => reading,
+        Err(Error::GraphqlReserve(rate)) => {
+            *hold = Some(hold_incomplete(bus, s, &rate, out).await?);
+            return Ok(false);
+        }
         Err(Error::RateLimited(m)) => {
-            *hold = Some(on_rate_limit(gh, bus, last_rate.as_ref(), &m, now, out).await);
+            *hold = Some(on_rate_limit(gh, s, bus, last_rate.as_ref(), &m, now, out).await);
             return Err(Error::RateLimited(m));
         }
         Err(e) => return Err(e),
     };
     let change = table::hold_after(&reading.rate, s.hold_below, hold.as_deref(), now);
     if let Some(b) = bus {
-        write_hold(b, &change, &reading.rate, hold.as_deref()).await?;
+        write_hold(b, s, &change, &reading.rate, hold.as_deref()).await?;
     }
     match change {
         HoldChange::Set(v) => *hold = Some(v),
@@ -429,6 +497,7 @@ where
             st = hgl_ai_proto::KV_STATE,
         );
     }
+    let mut conflict_cache = conflicts::Cache::default();
     let mut last_rate: Option<RateLimit> = None;
     let mut last_backlog: Option<Instant> = None;
     let mut last_intake: Option<Instant> = None;
@@ -487,7 +556,7 @@ where
                 let conflicts = if matches!(change, HoldChange::Set(_)) {
                     None
                 } else {
-                    match conflicts::survey(gh, s, &batch).await {
+                    match conflicts::survey(gh, s, &batch, &mut conflict_cache).await {
                         Ok(counts) => counts,
                         Err(error) => {
                             scan_error = Some(error);
@@ -515,7 +584,7 @@ where
                     }
                     Some(b) => {
                         let published = publish(b, s, &t, &infos, &batch, &mut pending).await;
-                        let held = write_hold(b, &change, &rate, hold.as_deref()).await;
+                        let held = write_hold(b, s, &change, &rate, hold.as_deref()).await;
                         let res = published.and(held);
                         if let Err(e) = res {
                             if o.once {
@@ -539,8 +608,9 @@ where
                     HoldChange::Keep => {}
                 }
                 if let Some(Error::RateLimited(m)) = scan_error {
-                    hold =
-                        Some(on_rate_limit(gh, bus, last_rate.as_ref(), &m, Utc::now(), out).await);
+                    hold = Some(
+                        on_rate_limit(gh, s, bus, last_rate.as_ref(), &m, Utc::now(), out).await,
+                    );
                     if o.once {
                         return Err(Error::RateLimited(m));
                     }
@@ -555,7 +625,7 @@ where
                     match tiers::round(gh, s, b, &infos).await {
                         Err(Error::RateLimited(m)) => {
                             hold = Some(
-                                on_rate_limit(gh, bus, last_rate.as_ref(), &m, Utc::now(), out)
+                                on_rate_limit(gh, s, bus, last_rate.as_ref(), &m, Utc::now(), out)
                                     .await,
                             );
                             if o.once {
@@ -573,10 +643,15 @@ where
                         .as_deref()
                         .is_some_and(|h| table::hold_active(h, Utc::now()))
                 {
-                    match routing::round_with(gh, s, b, &infos, judgement).await {
+                    match Box::pin(routing::round_with(gh, s, b, &infos, judgement))
+                        .instrument(
+                            tracing::info_span!(target: "hgl_ai_gh::budget", "review_routing"),
+                        )
+                        .await
+                    {
                         Err(Error::RateLimited(m)) => {
                             hold = Some(
-                                on_rate_limit(gh, bus, last_rate.as_ref(), &m, Utc::now(), out)
+                                on_rate_limit(gh, s, bus, last_rate.as_ref(), &m, Utc::now(), out)
                                     .await,
                             );
                             if o.once {
@@ -596,8 +671,11 @@ where
                     train().await;
                 }
             }
+            Err(Error::GraphqlReserve(rate)) => {
+                hold = Some(hold_incomplete(bus, s, &rate, out).await?);
+            }
             Err(Error::RateLimited(m)) => {
-                hold = Some(on_rate_limit(gh, bus, last_rate.as_ref(), &m, now, out).await);
+                hold = Some(on_rate_limit(gh, s, bus, last_rate.as_ref(), &m, now, out).await);
                 if o.once {
                     return Err(Error::RateLimited(m));
                 }
@@ -703,7 +781,7 @@ mod tests {
         let mut s = three();
         s.gates.entry("alpha".into()).or_default().train = true;
         let page = |number, more, cursor| {
-            json!({"data":{"rateLimit":{"remaining":1000},"r0":{
+            json!({"data":{"rateLimit":{"cost":7,"remaining":3000},"r0":{
                 "pullRequests":{"nodes":[{"number":number}], "pageInfo":{"hasNextPage":more,"endCursor":cursor}}
             }}})
         };
@@ -717,7 +795,20 @@ mod tests {
             prs["pageInfo"],
             json!({"hasNextPage":false,"endCursor":"end"})
         );
+        assert_eq!(batch["data"]["rateLimit"]["cost"], 14);
         assert_eq!(gh.calls().len(), 2);
+        let mut low = page(1, true, "second");
+        low["data"]["rateLimit"]["remaining"] = 999.into();
+        let gh = FakeGh::default().on("api graphql", &low.to_string());
+        assert!(matches!(
+            read_batch(&gh, &s).await,
+            Err(Error::GraphqlReserve(_))
+        ));
+        assert_eq!(
+            gh.calls().len(),
+            1,
+            "do not consume more pages or publish partial rows"
+        );
     }
 
     #[tokio::test]
