@@ -202,7 +202,7 @@ is the URL fragment (`/telemetry#prs`):
 | Hosts and seats | live hosts: seat, what it does now (idle, or the task of its running turn), role, runtime, model, memory cap, free disk | `HGL_HOSTS`, `HGL_STATE/tasks` |
 | Tasks | issue, seat, implement or review, stage (assigned, in progress, ready, in review, sent back, approved, blocked, done), whether a turn runs now, the seat's last note and when, tree age, stale | `HGL_STATE/tasks`, `HGL_HOSTS` |
 | Pull requests | number, draft, review bot, unresolved threads, checks passed of all; when read | `HGL_STATE/prs` |
-| Queue | ordered claimable issues, open `codex` issues without a GitHub assignee, and idle implementor seats | `HGL_STATE/backlog`, `HGL_STATE/dispatch.idle` |
+| Queue | ordered claimable issues, open ready-labelled issues without a GitHub assignee, and idle implementor seats | `HGL_STATE/backlog`, `HGL_STATE/dispatch.idle` |
 | Backlog | open issues per repository and label as bars; open, opened, closed and net per day (burndown, 14 days) | `HGL_STATE/backlog`, `HGL_METRICS` |
 | Landings | Admitted cars in train order with their proposed main, current step and estimated landing from typical platform build times. A separate queue shows admission preferences, Ready candidates and departures. Both show tier, author seat and family, state and why in one line (waiting for review or build, merge-only requested, would merge, merging, blocked, held, not entered), receipt at the head, local builds per platform, advisory review bot, time in state and since Ready; no titles (hgl-ai#173). Below, Landed: the newest 50 well-formed lines of `[github] repos`; the merge commit on a row's detail | `HGL_STATE/prs`, `HGL_BUILD/run.*`, `HGL_STATE/landed.log` |
 | Conversations | Recent conversation threads, including Slack design threads, with links to reply | Authenticated `GET /api/conversations?kind=conversation` |
@@ -224,10 +224,10 @@ label, the ordered claimable queue) every 15 min, and one `HGL_METRICS` sample p
 repository per day.
 
 - `backlog`: `# read <UTC>`, `# open <repo> <n>`, `# label <repo> <label> <n>`, then
-  rows `REPO NUMBER CLASS CREATED TITLE`: `codex-priority` issues, then `codex`, each
-  oldest first; `codex-claimed`, `codex-blocked`, `needs-owner`, `codex-ready` left out.
+  rows `REPO NUMBER CLASS CREATED TITLE` use the configured labels and emit two classes: `priority` issues, then `ready`, each
+  oldest first; `claimed`, `blocked`, `needs-owner`, `pr-ready` left out.
   Each class is its own connection, read to its last page.
-- The Queue tab shows the open `codex` issues without a GitHub assignee and
+- The Queue tab shows the open ready-labelled issues without a GitHub assignee and
   live implementor seats without a running turn or current implementation tree.
   When the latest backlog reading still shows unassigned issues, the coordinator
   alerts the controller at 30 minutes of observed seat idleness and posts an
