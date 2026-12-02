@@ -688,6 +688,134 @@ async fn routing_replans_unsent_reviews_on_recovery() {
     }
 }
 
+/// hgl-ai#688: a Ready sent while its PR is a draft is parked, its author is told once,
+/// and it is routed in the first round that sees the PR marked ready.
+#[tokio::test]
+async fn ready_on_a_draft_routes_once_the_pr_is_marked_ready() {
+    use hgl_ai_config::ReviewPool;
+    use hgl_ai_proto::{
+        Family, HostRecord, Note, Role, Runtime, SeatRecord, TaskKey, TreeRecord, utc_now_stamp,
+    };
+    use serde_json::json;
+
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.repos = vec!["alpha".into()];
+    let author = Seat::new("w1").unwrap();
+    let reviewer = Seat::new("r1").unwrap();
+    s.review_pools.insert(
+        "alpha".into(),
+        ReviewPool {
+            seats: vec![reviewer.clone()],
+            ..Default::default()
+        },
+    );
+    b.host_put(&HostRecord {
+        policy: Default::default(),
+        power: Default::default(),
+        host: "test".into(),
+        seats: vec![SeatRecord {
+            profile: None,
+            seat: reviewer.clone(),
+            role: Role::Reviewer,
+            runtime: Runtime::Agy,
+            family: Family::Claude,
+            model: "test".into(),
+            effort: None,
+            turn: None,
+        }],
+        memcap_gb: 64,
+        work_root_free_gb: 200,
+        min_free_gb: None,
+        free_measured: false,
+        updated_at: utc_now_stamp(),
+        bridge: None,
+        accounts_capable: false,
+    })
+    .await
+    .unwrap();
+    b.tree_put(&TreeRecord {
+        host: "test".into(),
+        seat: author.clone(),
+        task: TaskKey {
+            repo: "alpha".into(),
+            issue: 980,
+        },
+        review: false,
+        path: "tree".into(),
+        branch: Some("codex/q980-fix".into()),
+        created_at: utc_now_stamp(),
+        size_bytes: 0,
+        families: vec![Family::Gpt],
+        class: None,
+        class_seq: None,
+        seq: Some(1),
+        handoff_seq: Some(1),
+    })
+    .await
+    .unwrap();
+    let infos = |draft: bool| {
+        let response = json!({"data": {
+            "rateLimit": {"cost": 1, "remaining": 1000, "resetAt": "2100-01-01T00:00:00Z"},
+            "r0": {"pullRequests": {"nodes": [{"number": 7, "isDraft": draft, "headRefOid": HEAD, "headRefName": "codex/q980-fix", "baseRefName": "main"}]}}
+        }});
+        crate::table::parse_batch(
+            &response,
+            &s.repos,
+            &s.review_bot,
+            &s.note_authors,
+            &s.owner,
+            &utc_now_stamp(),
+        )
+        .unwrap()
+        .0
+    };
+    let mut ready = Note::new(author.clone(), s.coord_seat.clone(), Kind::Ready, "Ready");
+    ready.repo = Some("alpha".into());
+    ready.issue = 980;
+    ready.head = Some(HEAD.into());
+    let seq = b.send_with_id(&ready, "ready-draft").await.unwrap().seq;
+    let gh = FakeGh::default();
+    let seats = [author.clone(), reviewer.clone(), s.controller.clone()];
+    let outputs = || async {
+        b.read_notes(&seats, seq + 1, 20, Duration::ZERO)
+            .await
+            .unwrap()
+    };
+
+    let drafts = infos(true);
+    for _ in 0..2 {
+        crate::routing::round(&gh, &s, &b, &drafts).await.unwrap();
+    }
+    let notes = outputs().await;
+    let parked: Vec<_> = notes
+        .iter()
+        .filter(|n| n.note.recipient == author && n.note.body.starts_with("[coord] Parked:"))
+        .collect();
+    assert_eq!(parked.len(), 1, "{notes:?}");
+    assert!(
+        notes.iter().all(|n| n.note.kind != Kind::Review
+            && !(n.note.kind == Kind::Ready && n.note.recipient == s.controller)),
+        "{notes:?}"
+    );
+
+    crate::routing::round(&gh, &s, &b, &infos(false))
+        .await
+        .unwrap();
+    let notes = outputs().await;
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|n| n.note.kind == Kind::Review && n.note.recipient == reviewer)
+            .count(),
+        1,
+        "{notes:?}"
+    );
+    let checkpoint = b.state_get("coord.routing").await.unwrap().unwrap().value;
+    assert!(!checkpoint.contains("drafts"), "{checkpoint}");
+}
+
 #[tokio::test]
 async fn routing_recovers_retained_outputs_and_drains_a_disabled_pool() {
     use hgl_ai_proto::Note;

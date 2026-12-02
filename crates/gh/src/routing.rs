@@ -504,6 +504,11 @@ enum Action {
     Candidate {
         pr: u64,
     },
+    /// A `ready` at the head of a draft pull request: the author is told, and the note
+    /// is planned again each round until the pull request leaves draft.
+    Draft {
+        pr: u64,
+    },
     AlreadyRouted,
 }
 
@@ -669,6 +674,9 @@ impl Facts<'_> {
                 }
         });
         let Some(pull) = matching.next() else {
+            if let Some(pr) = self.draft(n, &key, head) {
+                return Ok(Action::Draft { pr });
+            }
             return Ok(self.superseded(n, &key, head));
         };
         if matching.next().is_some() {
@@ -801,6 +809,27 @@ impl Facts<'_> {
             branch: info.branch.clone(),
             existing_review: past.reviews.keys().any(|(sha, _)| sha == head),
         }))
+    }
+
+    /// A `ready` from the only implementor of exactly one draft pull request at its head:
+    /// parked until the pull request leaves draft (hgl-ai#688).
+    fn draft(&self, n: &Note, key: &TaskKey, head: &str) -> Option<u64> {
+        if n.kind != Kind::Ready {
+            return None;
+        }
+        let mut drafts = self.pulls.iter().filter(|p| {
+            p.pr.row.repo == key.repo
+                && p.pr.row.head == head
+                && p.pr.row.draft
+                && p.pr.base == "main"
+                && (p.number() == key.issue || p.issue == key.issue)
+        });
+        match (drafts.next(), drafts.next()) {
+            (Some(p), None) if p.current_seats(&self.trees) == [n.sender.clone()] => {
+                Some(p.number())
+            }
+            _ => None,
+        }
     }
 
     /// A note naming exactly one routed pull request whose head has moved on. A receipt
@@ -1004,6 +1033,10 @@ impl Pending {
                 label(*pr),
                 item.note.sender
             )),
+            Action::Draft { pr } => Some(format!(
+                "{} → parked: draft, routed once marked ready",
+                label(*pr)
+            )),
             Action::Forward { .. }
             | Action::RejectReceipt { .. }
             | Action::Sendback { .. }
@@ -1028,6 +1061,7 @@ impl Pending {
             | Action::MergeReview { .. }
             | Action::Candidate { .. }
             | Action::Superseded { .. }
+            | Action::Draft { .. }
             | Action::AlreadyRouted => None,
         }
     }
@@ -1059,6 +1093,9 @@ struct Checkpoint {
     /// Source sequence to PR number. Bodies stay in HGL_NOTES.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     waiting: BTreeMap<u64, u64>,
+    /// Source sequence to PR number of a `ready` parked while its PR is a draft.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    drafts: BTreeMap<u64, u64>,
     // The previous checkpoint format kept a tentative plan. Recover any message
     // it already published before processing the original input again.
     #[serde(rename = "pending", skip_serializing_if = "Option::is_none")]
@@ -1079,7 +1116,17 @@ impl Checkpoint {
     }
 
     fn finish(&mut self, seq: u64, line: Option<String>) {
-        self.after = seq;
+        if let Some(Pending {
+            seq: parked,
+            action: Action::Draft { pr },
+            ..
+        }) = &self.outbox
+            && *parked == seq
+        {
+            self.drafts.insert(seq, *pr);
+        }
+        // A parked draft Ready finishes after later notes.
+        self.after = self.after.max(seq);
         self.outbox = None;
         self.add_line(line);
     }
@@ -1322,7 +1369,7 @@ async fn run<G: Gh>(
     }
     // A parked Ready occupies at most 43 bytes in the checkpoint map. Leave
     // ample room for the normal outbox and digest under the hub's value limit.
-    let room = 4096usize.saturating_sub(c.waiting.len());
+    let room = 4096usize.saturating_sub(c.waiting.len() + c.drafts.len());
     let (notes, last) = if room == 0 {
         (Vec::new(), None)
     } else {
@@ -1330,9 +1377,10 @@ async fn run<G: Gh>(
             .await?
     };
     let mut facts = if settings.review_pools.is_empty()
-        || !notes
-            .iter()
-            .any(|item| item.note.recipient == settings.coord_seat)
+        || (c.drafts.is_empty()
+            && !notes
+                .iter()
+                .any(|item| item.note.recipient == settings.coord_seat))
     {
         None
     } else {
@@ -1361,32 +1409,43 @@ async fn run<G: Gh>(
         } else {
             Action::forward(&settings.controller)
         };
-        if let Some(pr) = screen_review(bus, &action).await? {
-            c.waiting.insert(item.seq, pr);
-            c.finish(item.seq, None);
-            c.save(bus, lease, &mut revision).await?;
-            continue;
-        }
-        c.outbox = Some(Pending::new(&item, action));
-        c.save(bus, lease, &mut revision).await?;
-        let (line, sent) = execute(
+        let route = Route {
             gh,
             settings,
             bus,
             lease,
             infos,
-            &item,
-            c.outbox.as_ref().unwrap(),
-        )
-        .await?;
-        if let (Some(facts), Some(sent)) = (&mut facts, sent) {
-            let id = routed_id(item.seq);
-            facts
-                .history
-                .record(sent, Some(&id), &facts.pulls, settings, &facts.hosts);
+        };
+        // Boxed: two inline copies of this future overflow a test thread's stack.
+        Box::pin(route.dispatch(&mut c, &mut revision, &mut facts, &item, action)).await?;
+    }
+    // A Ready parked on a draft is planned again with this round's pull requests.
+    for seq in c.drafts.keys().copied().collect::<Vec<_>>() {
+        let (notes, _) = bus
+            .read_page(std::slice::from_ref(&settings.coord_seat), seq, 1)
+            .await?;
+        let Some(item) = notes.into_iter().find(|item| item.seq == seq) else {
+            tracing::warn!(seq, "parked draft Ready is no longer retained");
+            c.drafts.remove(&seq);
+            c.save(bus, lease, &mut revision).await?;
+            continue;
+        };
+        let action = match &facts {
+            Some(facts) => facts.plan(gh, &item.note).await?,
+            None => Action::forward(&settings.controller),
+        };
+        if matches!(action, Action::Draft { .. }) {
+            continue;
         }
-        c.finish(item.seq, line);
-        c.save(bus, lease, &mut revision).await?;
+        c.drafts.remove(&seq);
+        let route = Route {
+            gh,
+            settings,
+            bus,
+            lease,
+            infos,
+        };
+        Box::pin(route.dispatch(&mut c, &mut revision, &mut facts, &item, action)).await?;
     }
     // Keep the digest ID tied to its routed input when the page ends with
     // controller inbox traffic. A replay can read the earlier digest itself.
@@ -1408,6 +1467,54 @@ async fn run<G: Gh>(
         &mut revision,
     )
     .await
+}
+
+struct Route<'r, G> {
+    gh: &'r G,
+    settings: &'r Settings,
+    bus: &'r Bus,
+    lease: &'r LandLock,
+    infos: &'r [PrInfo],
+}
+
+impl<G: Gh> Route<'_, G> {
+    /// Park, or record and carry out, one planned note; the checkpoint keeps the plan
+    /// across the side effect.
+    async fn dispatch(
+        &self,
+        c: &mut Checkpoint,
+        revision: &mut u64,
+        facts: &mut Option<Facts<'_>>,
+        item: &StreamNote,
+        action: Action,
+    ) -> Result<()> {
+        let (bus, lease) = (self.bus, self.lease);
+        if let Some(pr) = screen_review(bus, &action).await? {
+            c.waiting.insert(item.seq, pr);
+            c.finish(item.seq, None);
+            return c.save(bus, lease, revision).await;
+        }
+        c.outbox = Some(Pending::new(item, action));
+        c.save(bus, lease, revision).await?;
+        let (line, sent) = execute(
+            self.gh,
+            self.settings,
+            bus,
+            lease,
+            self.infos,
+            item,
+            c.outbox.as_ref().unwrap(),
+        )
+        .await?;
+        if let (Some(facts), Some(sent)) = (facts, sent) {
+            let id = routed_id(item.seq);
+            facts
+                .history
+                .record(sent, Some(&id), &facts.pulls, self.settings, &facts.hosts);
+        }
+        c.finish(item.seq, line);
+        c.save(bus, lease, revision).await
+    }
 }
 
 fn check_incoming_receipt(settings: &Settings, note: &Note) -> Result<()> {
@@ -2019,6 +2126,37 @@ async fn execute<G: Gh>(
                 "candidate",
                 None,
                 "clean receipt",
+            )
+            .await?;
+            return Ok((line, None));
+        }
+        Action::Draft { pr } => {
+            // Its own message ID: the later review takes this input's routed ID.
+            let id = format!("coord-draft-{}", item.seq);
+            if bus
+                .retained_note(Some(&n.sender), item.seq + 1, &id)
+                .await?
+                .is_none()
+            {
+                let body = format!(
+                    "[coord] Parked: {repo}#{pr} at {} is a draft. Your Ready routes for review once the PR is marked ready.",
+                    short(head)
+                );
+                let notice = routed_note(&n.sender, n, Kind::Note, n.issue, body);
+                lease.confirm("reporting a draft Ready").await?;
+                bus.send_with_id(&notice, &id).await?;
+            }
+            events::record(
+                bus,
+                lease,
+                s,
+                item,
+                repo,
+                *pr,
+                "ready-draft",
+                "park",
+                Some(n.sender.as_str()),
+                "pull request is a draft",
             )
             .await?;
             return Ok((line, None));
