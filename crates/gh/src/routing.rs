@@ -1191,7 +1191,8 @@ pub(crate) async fn round<G: Gh>(
     bus: &Bus,
     infos: &[PrInfo],
 ) -> Result<()> {
-    round_with(gh, settings, bus, infos, &()).await
+    // Boxed as the coordinator boxes it: tests await many rounds in one body.
+    Box::pin(round_with(gh, settings, bus, infos, &())).await
 }
 
 pub(crate) async fn round_with<G: Gh>(
@@ -1224,7 +1225,9 @@ pub(crate) async fn round_with<G: Gh>(
         if manual {
             Ok(())
         } else {
-            run(gh, settings, bus, infos, &lease, judgement).await
+            // Boxed: the routing pass is most of this future, and a debug build gives each
+            // inline await of it a separate stack slot in every caller's poll frame.
+            Box::pin(run(gh, settings, bus, infos, &lease, judgement)).await
         }
     }
     .await;
@@ -1235,7 +1238,16 @@ pub(crate) async fn round_with<G: Gh>(
     let result = if result.as_ref().is_err_and(stop_round) {
         result
     } else {
-        match watchdog::alert(gh, settings, bus, infos, &lease, chrono::Utc::now()).await {
+        match Box::pin(watchdog::alert(
+            gh,
+            settings,
+            bus,
+            infos,
+            &lease,
+            chrono::Utc::now(),
+        ))
+        .await
+        {
             Err(e) if stop_round(&e) => Err(e),
             alerts => result.and(alerts),
         }
