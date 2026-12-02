@@ -689,6 +689,71 @@ fn an_interactive_wait_holds_the_seat_lease() {
     rt.block_on(lease.release()).unwrap();
 }
 
+/// Store one raw status record, as any writer of the owner stream could.
+#[cfg(feature = "integration-tests")]
+async fn store_status(hub: &Hub, payload: &[u8]) {
+    let c = async_nats::ConnectOptions::with_token(hub.token())
+        .connect(hub.url.as_str())
+        .await
+        .unwrap();
+    async_nats::jetstream::new(c)
+        .publish(
+            hgl_ai_owner::event::status_subject(),
+            payload.to_vec().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+}
+
+/// hgl-ai#721 (r6): `status list --periodic` as the binary, each case on a hub of its own
+/// so no earlier record decides it. A stored array alone is a failed read (non-zero, empty
+/// stdout), never `absent:`; metadata an ordinary read skips (`1e400`, 130 nested arrays)
+/// leaves a report readable, matching or not. Integration tier (hgl-ai#305): three
+/// `nats-server`s, which the recipe step `periodic-lookup-integration` declares, so a
+/// missing broker fails rather than passes.
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn periodic_lookup_outcomes_as_the_binary() {
+    let interval = hgl_ai_proto::utc_stamp(chrono::Utc::now() - chrono::Duration::seconds(30));
+    let heading = hgl_ai_proto::runbook::periodic_heading(&interval);
+    let lookup = |hub: &Hub| hub.run(&["status", "list", "--periodic", &interval]);
+    let report = |body: &str, extra: &str| {
+        format!(
+            r#"{{"v":1,"sender":"controller","at":"{}","x":{extra},"body":"{body}"}}"#,
+            hgl_ai_proto::utc_now_stamp()
+        )
+    };
+
+    // The array, alone, after a confirmed absence on the same empty stream.
+    let Some(hub) = Hub::start("periodic-array") else {
+        panic!("the integration tier needs nats-server on PATH");
+    };
+    ok(&hub.run(&["init"]));
+    assert!(ok(&lookup(&hub)).starts_with("absent: "));
+    store_status(&hub, br#"["landed"]"#).await;
+    let o = lookup(&hub);
+    assert_ne!(o.status.code(), Some(0), "stderr: {}", err(&o));
+    assert_eq!(out(&o), "", "stderr: {}", err(&o));
+
+    // Heavy ignored metadata: still a readable report.
+    let deep = format!("{}{}", "[".repeat(130), "]".repeat(130));
+    for (tag, extra) in [
+        ("periodic-big", "1e400".to_string()),
+        ("periodic-deep", deep),
+    ] {
+        let Some(hub) = Hub::start(tag) else {
+            panic!("the integration tier needs nats-server on PATH");
+        };
+        ok(&hub.run(&["init"]));
+        store_status(&hub, report("landed", &extra).as_bytes()).await;
+        assert!(ok(&lookup(&hub)).starts_with("absent: "), "{tag}");
+        store_status(&hub, report(&heading, &extra).as_bytes()).await;
+        assert!(ok(&lookup(&hub)).starts_with("found: "), "{tag}");
+    }
+}
+
 #[test]
 fn state_commands() {
     let Some(hub) = Hub::start("state") else {
