@@ -668,7 +668,7 @@ The four failures of 2026-12-02 and what answers each:
 | Consumer | `timer-<user>`, one per `call` registrant | durable, filter the one concrete subject `hgl.timer.fire.<user>`, explicit ack, `ack_wait` 60 s; provisioned by the admin (TIMER-20), never made by a client |
 | Consumer | `req-intake`, the generator's intake (a name no `timer-<user>` can take) | durable, filter `hgl.timer.req.>`, explicit ack; provisioned by the admin; only `timer` pulls and acknowledges |
 | KV | `HGL_TIMERS` | file storage, history 5; the generator is its only writer, and every write is fenced (TIMER-18) |
-| KV | `HGL_TIMER_RESULTS` | file storage, history 5, `max_age` 7 d; registrants' results and bridges' deliveries |
+| KV | `HGL_TIMER_RESULTS` | file storage, history 5, no age limit; registrants' results and bridges' deliveries, removed only by TIMER-22 |
 
 | Subject or key | Writer | Content |
 | --- | --- | --- |
@@ -980,12 +980,29 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
   entry and leaves `last` alone; feedback for a fire older than `recent` holds is
   counted and dropped. There is one record per fire and recipient, so a report on
   fire 4 after fires 5 to 8 were reported erases nothing; the generator reads by
-  name the records of the fires still in `recent` that have no final status. The
-  bucket keeps a record 7 days, longer than any `recent` entry is acted on. A
-  restarted bridge reads its own record and moves it on by compare-and-set.
+  name the records of the fires still in `recent` that have no final status. A
+  restarted bridge reads its own record and moves it on by compare-and-set. A record
+  stays until TIMER-22 lets its writer remove it.
   Delivery is read from disk, so a generator
   restart loses none: a fire with no `dlv` stays `published`, which the console
   shows as unconfirmed, as it does for a bridge without this.
+- **TIMER-22 — Results are kept until the generator has recorded them** (*proposed*).
+  Nothing in `HGL_TIMER_RESULTS` expires by age: a one-shot that succeeded while the
+  generator was down for longer than any age limit would be read as `missed`, and a
+  weekly note would lose its delivery. A record goes only by reconciliation, and only
+  its writer removes it, by a compare-and-delete at the revision it read:
+  - **`res`** is one key per timer, replaced by the next fire, so it does not grow. Its
+    registrant removes it when the timer is gone (no `def`), or when `st` shows that
+    `gen` and `seq` recorded with a terminal status in `last` or `recent` and the
+    timer is `finished`.
+  - **`dlv`** is one key per fire and recipient. Its bridge removes it when `st` shows
+    that fire's entry carrying the same final status, when the fire has left
+    `recent` (it is no longer shown), or when the timer is gone. The bridge checks on
+    each write and in its daily report.
+  - A generator down for any length finds every unrecorded result still there, and a
+    writer down for any length leaves only records the generator has read or will
+    read. `doctor` on the hub counts records whose timer is gone and whose writer has
+    not removed them.
 - **TIMER-12 — Missed fires** (*proposed*). Per timer, `misfire`: `once` (default: on
   return, one fire for the newest missed slot when it is within `grace`, at most
   10 min, else none) or `skip`. Never one per missed slot. A one-shot late beyond its
@@ -1204,6 +1221,11 @@ time:
   refused;
 - listing: `timer list` from a role account returns every `st` key, with the
   `StreamInfo` grant and without a watch;
+- TIMER-22, on scripted time: a one-shot that succeeds while the generator is down
+  for eight days is recorded `ok`, not `missed`; a weekly note's delivery reported
+  during a nine-day outage is filed; a `dlv` is removed only after `st` carries its
+  status or the fire left `recent`; a stop between the generator's record and the
+  writer's delete leaves a record that the next pass removes (PC-10);
 - a late scheduled fire through a generator restart: issued at 110 for a slot due at
   100, it is still `running` at 405 and `timeout` at 410;
 - delivery feedback for fire 4 after fires 5 to 8 reported, and after a bridge
