@@ -262,6 +262,9 @@ pub async fn configure(
 /// unless `purge` (and always on the hub host, whose server uses them).
 pub fn uninstall(sys: &dyn System, purge: bool) -> Result<()> {
     let env = sys.env();
+    if crate::train::installed(sys) {
+        crate::train::uninstall(sys, purge)?;
+    }
     service::uninstall(sys, Service::Bridge)?;
     sys.say("service: bridge removed");
     service::uninstall(sys, Service::Builder)?;

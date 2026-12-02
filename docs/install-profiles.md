@@ -197,7 +197,7 @@ lander PAT and `[github] repos` in `landing.toml`. For the specification and
 Core, deploy the owner-bar gate to the controller, coordinator and lander.
 Add the repositories to `[github] repos` on the controller and coordinator as
 well. Merge these settings into all three configurations before starting the
-train timers.
+[train timers](#landing-train-timer).
 
 ```toml
 [github]
@@ -234,7 +234,7 @@ owner approval, and every associated owner question must be cleared.
 
 Before the first helper landing, install `gated_main` with code-owner and
 last-push approval and no required hosted checks, disable `merge_by_admin`,
-and enable `hgl-ai-train@<repo>.timer`. The owner can install `gated_main`
+and install the [train timers](#landing-train-timer). The owner can install `gated_main`
 with the following script. Apply the same payload to each repository and
 enable merge commits in its GitHub settings.
 
@@ -301,6 +301,62 @@ pre-Ready author builds stay with the author. The cursor is on the hub.
 
 The server user's own commands run with `sudo -u hgl-ai env HOME=/var/lib/hgl-ai
 hgl-ai ...` (`server user add`, `doctor`).
+
+### Landing train timer
+
+Linux. A systemd user timer per repository with a train, so landing runs
+without an operator. Run it as the account the sudoers rule above allows
+(`controller-login`), with `[github.gate.<repo>] train = true` in its
+configuration and `gh` and `git` on its `PATH`:
+
+```sh
+hgl-ai client train install --token-file <bot-token-file> --linger
+```
+
+It writes `~/.config/systemd/user/hgl-ai-train@.service` and
+`hgl-ai-train@.timer` (replacing hand-made ones) and enables
+`hgl-ai-train@<repo>.timer` for each repository in `[github] repos` with
+`train = true` in its gate table. Timers enabled by hand for those repositories
+are kept as they are; one for a repository without `train = true` is disabled. Each runs
+`hgl-ai gh train <repo>` 3 minutes after the last step ended. `--dry-run`
+previews; rerun after changing the repositories or moving a program. Change a
+unit with `systemctl --user edit`, which a reinstall keeps. The lander's
+configuration enables the same trains (above).
+
+**Identity.** The train's merges, pushes and comments must be the **fleet
+bot's**: the owner approves, and `gated_main` refuses the last pusher's
+approval. The install refuses a token that signs in as `[github] owner`.
+
+- With `[github] token_file`, the train uses that token.
+- Otherwise `--token-file` (mode 0600) is copied into
+  `~/.config/hgl-ai/train-gh.env` (`GH_TOKEN=...`, mode 0600), which the service
+  loads; Git pushes use it too. A rerun without the flag keeps the file; pass the
+  flag again to rotate.
+
+**One runner per repository.** No timer is installed for a repository with
+`coordinator_lands` (the coordinator advances its train). Overlapping passes
+are refused by the repository's landing lock (exit 3). Do not also run a script
+or a second host's timer.
+
+**Order** is the state key `train.order.<repo>` (`hgl-ai gh train order`). PRs
+inside an integration PR carry `hold`.
+
+| `gh train` exit | Meaning | Unit result |
+| --- | --- | --- |
+| 0 | the pass finished; its lines may show cars waiting | success |
+| 1 | a car is blocked, or the step failed | success (`doctor` warns) |
+| 3 | waiting or deferred: gate, hold or lock | success |
+| 10 | hub unreachable | failed |
+| other, timeout (25 min) | usage error or killed | failed |
+
+Logs: `journalctl --user -u hgl-ai-train@<repo>.service`. `doctor`, run as this
+account, checks that each timer is active, the last run's result and the train's
+GitHub login (not the owner; listed in `note_authors` when that is set). It
+reports a timer beside `coordinator_lands`, and another host's pass while that
+holds the lock; a second runner idle at that moment is not seen.
+
+Remove with `hgl-ai client train uninstall` (`--purge` also removes
+`train-gh.env`); `client uninstall` removes the timers too.
 
 ### Slack Q&A, design and status
 
@@ -391,7 +447,7 @@ hgl-ai server user ...`).
 | `screen-rules` | reads and writes `HGL_SCREEN/rule.>` and `HGL_STATE/decisions.log`; lists and reads `HGL_SCREEN/log.>` |
 | `precheck-rules` | reads and writes `HGL_PRECHECK/rules` only |
 | `precheck` | lists and reads `HGL_PRECHECK_REQUESTS` and creates claims and replies in `HGL_PRECHECK_RUNS` |
-| `viewer` | nothing by subject (replies are not enforced until hgl-ai#141): reads and watches `HGL_HOSTS`, `HGL_METRICS`, `HGL_BUILD`, `HGL_USAGE`, and of `HGL_STATE` only `prs`, `backlog`, `landed.log`, `tasks`, `mode`, `hold` (the console's page, docs/owner.md §3); consumers only in the filtered create form; subscribes to `_INBOX_VIEWER.>` only; no other stream or bucket, no consumer delete (docs/design.md §9) |
+| `viewer` | nothing by subject (replies are not enforced until hgl-ai#141): reads and watches `HGL_HOSTS`, `HGL_METRICS`, `HGL_BUILD`, `HGL_USAGE`, and of `HGL_STATE` only `prs`, `backlog`, `landed.log`, `tasks`, `mode`, `hold`, `dispatch.idle` (the console's page, docs/owner.md §3); consumers only in the filtered create form; subscribes to `_INBOX_VIEWER.>` only; no other stream or bucket, no consumer delete (docs/design.md §9) |
 | `admin` | everything (`hgl-ai init`, `server install`, `build recipe import`) |
 
 The console keeps session state in `HGL_CONSOLE`. The Slack adapter reads its own

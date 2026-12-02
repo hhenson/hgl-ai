@@ -202,7 +202,7 @@ is the URL fragment (`/telemetry#prs`):
 | Hosts and seats | live hosts: seat, what it does now (idle, or the task of its running turn), role, runtime, model, memory cap, free disk | `HGL_HOSTS`, `HGL_STATE/tasks` |
 | Tasks | issue, seat, implement or review, stage (assigned, in progress, ready, in review, sent back, approved, blocked, done), whether a turn runs now, the seat's last note and when, tree age, stale | `HGL_STATE/tasks`, `HGL_HOSTS` |
 | Pull requests | number, draft, review bot, unresolved threads, checks passed of all; when read | `HGL_STATE/prs` |
-| Queue | claimable issues in the order work is handed out (`codex-priority`, then `queue_priority`, then oldest), with the titles `backlog` stores (every repository's, private ones too, until hgl-ai#173) | `HGL_STATE/backlog` |
+| Queue | ordered claimable issues, open `codex` issues without a GitHub assignee, and idle implementor seats | `HGL_STATE/backlog`, `HGL_STATE/dispatch.idle` |
 | Backlog | open issues per repository and label as bars; open, opened, closed and net per day (burndown, 14 days) | `HGL_STATE/backlog`, `HGL_METRICS` |
 | Landings | Admitted cars in train order with their proposed main, current step and estimated landing from typical platform build times. A separate queue shows admission preferences, Ready candidates and departures. Both show tier, author seat and family, state and why in one line (waiting for review or build, merge-only requested, would merge, merging, blocked, held, not entered), receipt at the head, local builds per platform, advisory review bot, time in state and since Ready; no titles (hgl-ai#173). Below, Landed: the newest 50 well-formed lines of `[github] repos`; the merge commit on a row's detail | `HGL_STATE/prs`, `HGL_BUILD/run.*`, `HGL_STATE/landed.log` |
 | Conversations | Recent conversation threads, including Slack design threads, with links to reply | Authenticated `GET /api/conversations?kind=conversation` |
@@ -227,6 +227,12 @@ repository per day.
   rows `REPO NUMBER CLASS CREATED TITLE`: `codex-priority` issues, then `codex`, each
   oldest first; `codex-claimed`, `codex-blocked`, `needs-owner`, `codex-ready` left out.
   Each class is its own connection, read to its last page.
+- The Queue tab shows the open `codex` issues without a GitHub assignee and
+  live implementor seats without a running turn or current implementation tree.
+  When the latest backlog reading still shows unassigned issues, the coordinator
+  alerts the controller at 30 minutes of observed seat idleness and posts an
+  owner status report at 60 minutes. Alerts wait during `hold` or `drain`.
+  The console viewer needs read access to `HGL_STATE/dispatch.idle`.
 - `HGL_METRICS/<repo>.<YYYYMMDD>`: `{repo, date, open, opened, closed, labels,
   taken_at}`, rewritten each backlog round; the day's last write is its sample.
 - A tree's stage is the kind of its seat's last note about the task (sent, got, or to
@@ -315,13 +321,15 @@ repository per day.
 3. Before the first helper landing, add `CODEOWNERS`, require code-owner and
    last-push approval in `gated_main`, leave hosted checks out of its required
    checks, and disable `merge_by_admin`. List the repository in `landing.toml`
-   and enable `hgl-ai-train@<repo>.timer`.
+   and install the train timers (`hgl-ai client train install`, install-profiles.md, Landing train timer).
 4. After manually landing a train car with `hgl-ai gh land`, run
    `hgl-ai gh train drop <repo> <pr>` so the train advances.
 5. For `hgl_spec` and `hgl_core`, set `owner_bar = true` and keep independent
    review. Route review to Astra high, falling back to Carbon high. Require
    architect sign-off or exact-head owner approval and clear every associated
-   owner question. `hgl_std` keeps the independent review gate.
+   owner question. The architect can sign off on their own PR. Independent review
+   excludes every author family and the family of the architect who signs off.
+   `hgl_std` keeps the independent review gate.
 
 ## 6. Commands
 

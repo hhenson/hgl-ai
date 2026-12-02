@@ -197,7 +197,9 @@ fn decode<T: DeserializeOwned>(what: &str, value: &Value) -> Result<T> {
     })
 }
 
-const CLOSING_ISSUES: &str = "query($owner: String!, $name: String!, $endCursor: String) {
+const CLOSING_ISSUES: &str =
+    "query ClosingIssues($owner: String!, $name: String!, $endCursor: String) {
+  rateLimit { cost remaining resetAt limit }
   repository(owner: $owner, name: $name) { pullRequest(number: PR_NUMBER) {
     closingIssuesReferences(first: 100, after: $endCursor) {
       pageInfo { hasNextPage endCursor }

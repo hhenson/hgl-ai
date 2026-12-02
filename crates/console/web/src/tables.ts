@@ -10,7 +10,7 @@ export const BUCKETS = ["HGL_HOSTS", "HGL_STATE", "HGL_METRICS", "HGL_BUILD", "H
 export type Bucket = (typeof BUCKETS)[number];
 /** The `HGL_STATE` keys the page reads, each watched on its own: the hub's `viewer` user
  *  may read no other (`VIEWER_STATE_KEYS` in crates/proto). */
-export const STATE_KEYS = ["prs", "backlog", "landed.log", "tasks", "mode", "hold", "power"] as const;
+export const STATE_KEYS = ["prs", "backlog", "landed.log", "tasks", "mode", "hold", "power", "dispatch.idle"] as const;
 /** What one watch covers: a whole bucket, or one key of it. */
 export interface Source {
   bucket: Bucket;
@@ -136,6 +136,19 @@ export const QUEUE: TableDef = {
     c("opened", "Opened", "stamp"),
   ],
 };
+const UNASSIGNED: TableDef = {
+  id: "unassigned",
+  caption: "Open codex issues without a GitHub assignee",
+  empty: "No unassigned issues in the latest reading.",
+  columns: [c("issue", "Issue", "text", { href: "issue_url" })],
+};
+const IDLE_IMPLEMENTORS: TableDef = {
+  id: "idle_implementors",
+  caption: "Implementor seats without a task",
+  empty: "No idle implementors in the latest reading.",
+  sort: ["since", "asc"],
+  columns: [c("seat", "Seat"), c("since", "Idle since", "stamp")],
+};
 export const LABELS: TableDef = {
   id: "labels",
   caption: "Open issues by label and repository, as a table",
@@ -233,7 +246,7 @@ export const TABS: Tab[] = [
   { id: "hosts", label: "Hosts and seats", tables: [HOSTS] },
   { id: "tasks", label: "Tasks", tables: [TASKS], count: true },
   { id: "prs", label: "Pull requests", tables: [PRS, TRAIN], count: true },
-  { id: "queue", label: "Queue", tables: [QUEUE], count: true },
+  { id: "queue", label: "Queue", tables: [QUEUE, UNASSIGNED, IDLE_IMPLEMENTORS], count: true },
   { id: "backlog", label: "Backlog", tables: [LABELS, BURNDOWN], chart: "backlog" },
   { id: "conversations", label: "Conversations", tables: [] },
   { id: "reports", label: "Status reports", tables: [] },
@@ -613,6 +626,18 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
       opened: q.created,
       title: q.title || null,
     };
+  });
+  out.unassigned = backlog.unassigned.map(({ repo, number }) => ({
+    id: `${repo}#${number}`,
+    issue: `${repo} #${number}`,
+    issue_url: gh.issue(repo, number),
+  }));
+  const idleSeats: Record<string, { since?: unknown }> = json(state("dispatch.idle"))?.seats ?? {};
+  out.idle_implementors = Object.entries(idleSeats).flatMap(([seat, idle]) => {
+    const since = idle?.since;
+    return /^[a-z0-9][a-z0-9_-]{0,31}$/.test(seat) && typeof since === "string" && stampMs(since) !== null
+      ? [{ id: seat, seat, since }]
+      : [];
   });
   out.labels = backlog.labels.map((l) => ({ id: `${l.repo}/${l.label}`, repo: l.repo, label: l.label, open: l.open }));
 
