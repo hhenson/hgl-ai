@@ -2373,7 +2373,7 @@ async fn execute_superseded<G: Gh>(
                     let note = forward(&s.controller, item);
                     record_note(bus, lease, s, item, pr, &note, "receipt-carried-forward").await?;
                     let line = carried_forward_line(n, pr, to);
-                    return deliver(bus, lease, item, Some(line), note).await;
+                    return deliver(bus, &s.coord_seat, lease, item, Some(line), note).await;
                 }
                 Carried::Unconfirmed => {}
             }
@@ -2381,7 +2381,15 @@ async fn execute_superseded<G: Gh>(
     }
     let note = forward_ready(&s.controller, item, None);
     record_note(bus, lease, s, item, pr, &note, "superseded-forward").await?;
-    deliver(bus, lease, item, pending.delivered_line(&note), note).await
+    deliver(
+        bus,
+        &s.coord_seat,
+        lease,
+        item,
+        pending.delivered_line(&note),
+        note,
+    )
+    .await
 }
 
 /// What became of findings whose sendback comment found a push.
