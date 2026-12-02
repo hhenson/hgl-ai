@@ -2,6 +2,7 @@
 // derived from the hub's buckets. A row's `id` is the KV key where one key is one row,
 // and a stable id from the value otherwise (`alpha#12` in `prs`).
 
+import type { Session } from "./api";
 import type { Row } from "./diff";
 import { age, parseBacklog, parseLanded, parsePipeline, parsePrs, parseTrees, type PipelineBuild, type Scheduled, span, stage, stampMs } from "./parse";
 
@@ -132,13 +133,13 @@ export const QUEUE: TableDef = {
     c("pos", "Order", "rank"),
     c("issue", "Issue", "text", { href: "issue_url" }),
     c("title", "Title", "long"),
-    c("class", "Class", "text", { tip: "Priority (labelled codex-priority) or ready (labelled codex)" }),
+    c("class", "Class", "text", { tip: "Queue class from the repository’s configured work labels" }),
     c("opened", "Opened", "stamp"),
   ],
 };
 const UNASSIGNED: TableDef = {
   id: "unassigned",
-  caption: "Open codex issues without a GitHub assignee",
+  caption: "Open ready-labelled issues without a GitHub assignee",
   empty: "No unassigned issues in the latest reading.",
   columns: [c("issue", "Issue", "text", { href: "issue_url" })],
 };
@@ -359,6 +360,7 @@ export interface Context {
   hostsRevisions?: Map<string, number>;
   /** `[github] owner`, for links (from the console's API). */
   githubOwner?: string;
+  workLabels?: Session["work_labels"];
   /** `[github] repos` (from the console's API): a landing of another is no row; none are
    *  shown while these are not known. */
   githubRepos?: readonly string[];
@@ -617,12 +619,13 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
 
   const backlog = parseBacklog(state("backlog"));
   out.queue = backlog.queue.map((q, i) => {
+    const label = q.class === "priority" || q.class === "ready" ? ctx.workLabels?.[q.repo]?.[q.class] : undefined;
     return {
       id: `${q.repo}#${q.number}`,
       pos: i + 1,
       issue: `${q.repo} #${q.number}`,
       issue_url: gh.issue(q.repo, q.number),
-      class: q.class === "codex-priority" ? "priority" : q.class === "codex" ? "ready" : q.class,
+      class: label ?? q.class,
       opened: q.created,
       title: q.title || null,
     };
@@ -817,10 +820,10 @@ export function notes(raw: Raw, now: number): Record<string, TabNote> {
   const backlog = parseBacklog(raw.HGL_STATE.get("backlog") ?? "");
   const at = stampMs(prs.read);
   const stale = at !== null && now - at > PRS_STALE_MS ? " Stale: the coordinator reads every 5 minutes." : "";
-  const first = backlog.priority.length ? `, ${backlog.priority.join(", then ")} first, then the other repositories` : "";
-  const order =
-    "The order the coordinator hands work out (docs/work.md WORK-1, WORK-3): issues labelled codex-priority, " +
-    `then those labelled codex; within each${first || ", every repository alike"}; then oldest first. `;
+  const repoOrder = backlog.priority.length
+    ? `Within each class, ${backlog.priority.join(", then ")} comes first, followed by the other repositories. `
+    : "";
+  const order = `Priority issues come before other claimable issues. ${repoOrder}Ties go to the oldest issue. `;
   const backlogRead = stampMs(backlog.read);
   const pipeline = stampMs(parsePipeline(raw.HGL_STATE.get("prs") ?? "").read);
   return {

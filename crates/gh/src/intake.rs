@@ -11,7 +11,7 @@ use hgl_ai_bus::{Bus, BusError, NOTES_DUPLICATE_WINDOW};
 use hgl_ai_proto::{Kind, Note, STREAM_NOTES, Seat, TaskKey, TreeRecord, parse_stamp};
 use serde::{Deserialize, Serialize};
 
-use crate::backlog::{BACKLOG_EVERY, CLAIMABLE, NOT_CLAIMABLE, PRIORITY, clean_title};
+use crate::backlog::{BACKLOG_EVERY, clean_title};
 use crate::exec::{self, Gh};
 use crate::table::{self, RateLimit};
 use crate::{Error, Result, Settings};
@@ -88,7 +88,8 @@ impl Round {
             {
                 continue;
             }
-            if item.handled(&trees) || assigned.get(&item.task()).is_some_and(|at| *at >= event.at)
+            if item.handled(s, &trees)
+                || assigned.get(&item.task()).is_some_and(|at| *at >= event.at)
             {
                 continue;
             }
@@ -280,7 +281,7 @@ impl Item {
             .unwrap_or(&self.node.created)
     }
 
-    fn handled(&self, trees: &[TreeRecord]) -> bool {
+    fn handled(&self, s: &Settings, trees: &[TreeRecord]) -> bool {
         self.node.assignees.total_count > 0
             || self
                 .node
@@ -289,7 +290,8 @@ impl Item {
                 .is_some_and(|r| r.total_count > 0)
             || self.node.labels.nodes.iter().any(|label| {
                 let name = label.name.as_str();
-                name == CLAIMABLE || name == PRIORITY || NOT_CLAIMABLE.contains(&name)
+                s.work_labels(&self.repo).kind(name).is_some()
+                    || name.eq_ignore_ascii_case("needs-owner")
             })
             || trees.iter().any(|tree| {
                 tree.task.repo == self.repo

@@ -64,7 +64,7 @@ In practice:
   issues, folds duplicates, keeps the claimable backlog ordered, and batches
   questions for the owner into one labelled list. Gives every task its class
   (simple, standard or complex, §3), which picks the seat, and so the model, that does it. Writes no
-  code. Workers claim only what triage labelled ready.
+  code. Workers claim issues with the repository’s ready or priority label.
 - **ROLE-4 — Architect** (seat `architect`). Works with the owner, through the owner
   channel (`docs/owner.md`), to expand features and to engineer refactoring and design
   cleanup: makes the code more efficient and the design simpler. Writes the design
@@ -307,7 +307,8 @@ bridge records the class with the task and names it in the prompt (PROTO-21). A 
 to a seat for a higher class in one step, `hgl-ai gh sendback REPO PR HEAD --class C --to
 SEAT` (ROLE-15); no `assign` follows.
 
-Triage and the controller use `hgl-ai gh pick-worker REPO ISSUE` before an
+Triage and the controller use `hgl-ai gh labels show REPO` for the repository’s work
+labels and `hgl-ai gh pick-worker REPO ISSUE` before an
 implementation assignment. Configure `[github.implementor_pool]` with an allowlist,
 exclusions and optional `prefer_balanced`. A free seat has one live implementor
 heartbeat, no running turn and fewer than `max_active` active tasks (default 2).

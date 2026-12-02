@@ -877,7 +877,7 @@ mod tests {
             format!("would write HGL_METRICS/beta.{day}: open 5 opened 0 closed 3")
         );
         // The table comes first, then the backlog.
-        assert!(text.find("\tdraft\t").unwrap() < text.find("\tcodex-priority\t").unwrap());
+        assert!(text.find("\tdraft\t").unwrap() < text.find("\tpriority\t").unwrap());
     }
 
     #[tokio::test]
