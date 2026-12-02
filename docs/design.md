@@ -678,7 +678,7 @@ The four failures of 2026-12-02 and what answers each:
 | Stream | `HGL_TIMER`, subjects `hgl.timer.>` | **memory** storage, `max_age` 1 h; no rollup headers and no purge (`deny_purge`), so no publisher can remove another's messages; a wake-up only, nothing decides by it (TIMER-10) |
 | Consumer | `timer-<user>`, one per `call` registrant | durable, filter the one concrete subject `hgl.timer.fire.<user>`, explicit ack, `ack_wait` 60 s; provisioned by the admin (TIMER-20), never made by a client |
 | Consumer | `req-intake`, the generator's intake (a name no `timer-<user>` can take) | durable, filter `hgl.timer.req.>`, explicit ack; provisioned by the admin; only `timer` pulls and acknowledges |
-| KV | `HGL_TIMERS` | file storage, history 5; the generator is its only writer, and every write is fenced (TIMER-18). It is the only bucket of the timer service |
+| KV | `HGL_TIMERS` | file storage, history 5, per-message TTL allowed (for purge markers); the generator is its only writer, and every write is fenced (TIMER-18). It is the only bucket of the timer service |
 
 | Subject or key | Writer | Content |
 | --- | --- | --- |
@@ -926,7 +926,9 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
   - `window`: spans by weekday and time in a zone, with excepted dates (TIMER-8).
 - **TIMER-6 — Always armed** (*proposed*). Accepting a registration computes `next`:
   `after` first fires `first` (default 30 s) after acceptance, the others at their next
-  slot. A timer that is enabled, not paused and without `next` cannot be written; the
+  slot. A timer that is enabled, not paused and without `next` cannot be written, unless
+  it is a one-shot with its fire in flight or `finished`, or an `after` timer with
+  its fire in flight; the
   loop checks the same every pass and alerts if it finds one.
 - **TIMER-7 — A fire is `gen`, `seq` and `due`** (*proposed*). `seq` counts a timer's
   fires, scheduled and manual alike, and only rises; it is allocated in the write that
@@ -1008,12 +1010,16 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
       so, the token is carried and recorded, and promises nothing.
   - **Generator, a `call`.** (1) a fenced `st` write (TIMER-18): `phase: firing`, the
     new `seq`, `due`, `fired_at` (the instant of this write) and `deadline`
-    (`fired_at` plus `max_run`); a republish changes neither; (2) publish; (3) `st`:
-    `running`, and `next` for `every`, `cron` and `at`; (4) on the result, `st`:
-    `idle` with `last`, and `next` for `after`.
+    (`fired_at` plus `max_run`); a republish changes neither. The same write moves the
+    schedule on: `next` to the following slot for `every` and `cron`, and no `next`
+    for an `at` (a one-shot in flight has none and ends `finished`); a manual fire
+    leaves `next` alone. So a stop after the publish cannot leave the slot to fire
+    again; (2) publish; (3) `st`: `running`; (4) on the result, `st`: `idle` with
+    `last`, and `next` for `after`.
   - **Generator, a `note`.** (1) the same write, with the recipients; (2) publish to
     each; (3) when the hub has acknowledged every publish, `st`: `idle`, `last` as
-    `published`, and `next` (for `after`, from that moment). A note is never
+    `published`, and for `after` the `next` from that moment (the other forms moved
+    it in step 1). A note is never
     `running` and has no `max_run`: the hub's acknowledgement releases the schedule,
     and what a seat does with the note is outside the timer (TIMER-21).
   - **Registrant.** One process per hub user serves that user's fires, holding the
@@ -1214,8 +1220,13 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
   (`def`, `st`, `win`, `act`, `req`, `hb`), and no other party writes any timer
   record (TIMER-10). Taking the lease writes an epoch key in `HGL_TIMERS`; that
   write's sequence is the holder's token. Every write and delete there carries
-  `Nats-Expected-Last-Subject-Sequence` over all of the bucket's subjects and its
-  sequence is the next token, so a successor's epoch refuses every later write of the
+  the stream-level `Nats-Expected-Last-Sequence` for `KV_HGL_TIMERS`, and its
+  sequence is the next token. Not the per-subject form over the whole bucket: when
+  purge markers expire at the tip, the last message present under a subject filter
+  goes back to an older one and the holder's own next write is refused (r1's
+  fixture: 10071 after 32 markers expired), while the stream's last sequence never
+  goes back. The generator is the bucket's only writer, so the stream's sequence
+  is exactly its own chain, so a successor's epoch refuses every later write of the
   former holder, which then stops. The lease is bound to the bucket's identity as
   the landing lock's is. Step 1 of TIMER-10 is such a write, so a fenced-out holder
   starts no new fire. One it had already written ahead may still be published late:
@@ -1561,6 +1572,11 @@ Live NATS JetStream (the path-gated integration tier):
 - storage, file-backed: after 32 request results are purged and their markers
   expire, the stream holds no subject or message of theirs; a purge at a stale
   sequence is refused;
+- the fence after expiry: with those markers expired and nothing written since, the
+  generator's next fenced write is accepted, and a former holder's is refused;
+- a stop between the publish and the `running` write, for an `every` timer and for
+  an `at`: after recovery and the result, the slot does not fire again and the
+  one-shot is `finished`; a manual fire leaves `next` where it was;
 - the lease with the timer credential on role accounts: acquired at start, contended
   by a second generator, and acquired again after it is lost;
 - a user added and one rotated while the unit runs: both can register without a
