@@ -740,8 +740,8 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     - read, list and write `HGL_TIMERS`, and make no consumer on it;
     - `HGL_LOCKS`: `STREAM.INFO.KV_HGL_LOCKS`, which `Bus::lock_acquire` reads to
       identify the bucket before its first write; read and write `timer.generator`
-      (contention and a refresh's recovery read the key itself); read `seat.*`. Read
-      and list `HGL_HOSTS`;
+      (contention and a refresh's recovery read the key itself); read `seat.*` and
+      `timer.reg.*` (TIMER-10). Read and list `HGL_HOSTS`;
     - it creates no stream and no consumer.
   - **No one but the generator writes a timer record.** A registrant has no write on
     any bucket of the timer service: it publishes requests and nothing else. So no
@@ -806,6 +806,20 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
   - **Requests are idempotent by their id.** A retried request finds its result. A
     `fire` records its request id and the `seq` it was given in the `st` write that
     allocates it, so a lost reply never allocates a second manual fire.
+  - **A command names the generation it is for, and expires.** A `cancel`, `pause`,
+    `resume`, `fire`, and a `put` that changes a timer, carry the `gen` they target;
+    a `put` that creates one says so. The generator refuses a command whose `gen` is
+    not the timer's (`stale`), so an old `cancel` repeated after its result was
+    purged does not cancel a later registration of the name. A signed request is
+    also valid only for 30 min from its signing time, inside the hour a result is
+    kept: a repeat after the purge is refused as expired, never decided afresh.
+  - **Removal is one recoverable sequence**, for a cancel and for a finished one-shot
+    after its 24 h: (1) a fenced `st` write `removing` at that `gen`; (2) `def` is
+    deleted, only at that `gen`; (3) `st` is deleted, only while `removing` at that
+    `gen`. A restart continues from whichever is left: a `def` whose `st` is
+    `removing` is never armed again by the reconciliation above, and an `st` without
+    a `def` is deleted. A `put` for the same name during a removal is taken after the
+    removal ends and gets a new `gen`. `timer list` does not show `removing`.
   - **A request can be lost; the client bounds its wait.** Requests are in the memory
     stream. A client waits 10 s for its result, sends the same request id again up to
     three times with a backoff, then fails with exit 10. A service keeps retrying its
@@ -884,7 +898,7 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     does not fire; one that repeats fires once.
   - `at TIME` or `in DUR` (an `at` computed when accepted): once. Its `def` and `st`
     stay as `finished` for 24 h after any terminal outcome, `missed` and `timeout`
-    included, for `timer list` and `show`, then go.
+    included, for `timer list` and `show`, then are removed by TIMER-4's sequence.
   - `window`: spans by weekday and time in a zone, with excepted dates (TIMER-8).
 - **TIMER-6 — Always armed** (*proposed*). Accepting a registration computes `next`:
   `after` first fires `first` (default 30 s) after acceptance, the others at their next
@@ -937,59 +951,105 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
     `published`, and `next` (for `after`, from that moment). A note is never
     `running` and has no `max_run`: the hub's acknowledgement releases the schedule,
     and what a seat does with the note is outside the timer (TIMER-21).
-  - **Registrant.** It pulls a fire, verifies the generator's signature, and sends a
-    `claim` for that `gen` and `seq` (a request, TIMER-4, answered at its result
-    key). `admitted`: it acts, then sends `done` with the outcome and repeats it with
-    a backoff until the generator answers, then acknowledges the fire. `refused`: it
-    acknowledges and does nothing. No answer (the generator or the hub is away): it
-    keeps the fire in progress and asks again; it never acts without an answer. A
-    fire for a `seq` it is running now is kept in progress until that run ends.
+  - **Registrant.** One process per hub user serves that user's fires, holding the
+    lease `HGL_LOCKS/timer.reg.<user>` as a builder holds `builder.<label>`. A second
+    instance waits. A registrant that cannot confirm its lease for half its
+    `max_age` starts nothing more and stops its running action, or, where an action
+    cannot be stopped (the delegated landing helper), relies on that action's own
+    lock; so it has stopped before another instance can take the lease. It pulls a
+    fire, verifies the generator's signature, and sends a `claim` for that `gen` and
+    `seq`, naming its lease token. `admitted`: it may start (below), then sends `done`
+    with the outcome and repeats it, at most 60 s apart, until the generator gives a
+    terminal answer, then acknowledges the fire. `refused`: it acknowledges and does
+    nothing. No answer: it keeps the fire in progress and claims again; it never
+    acts without an answer. A fire for a `seq` it is running now is kept in progress
+    until that run ends.
   - **Admission** is the generator's fenced `st` write `claimed_at`, made before it
     answers, and nothing else. It admits a `claim` only when all of these hold, by
     its own clock:
-    - the request is signed by the timer's owner, and `gen` and `seq` are the fire
-      `st` holds;
+    - the request is signed by the timer's owner and names the token of the lease
+      `timer.reg.<owner>` as it is now, and `gen` and `seq` are the fire `st` holds;
     - `st` is `firing` or `running`: not timed out, cancelled, expired or finished;
     - `now` is before the `deadline`; and, for a first claim, within `not_after`.
+      Registration requires `not_after` to be no later than `max_run`, so an
+      unclaimed fire's expiry never falls after its deadline.
 
-    A second `claim` for the same fire while these still hold is admitted again: it
-    is a run that was cut off, and the action repeats. A `call` is therefore at least
-    once inside its `deadline`, and a registrant's action must be safe to repeat (a
-    train pass is, under the landing lock).
+    A second `claim` for a claimed fire, while these hold, is admitted again: it is
+    a run that was cut off (the same instance after a restart, or the next lease
+    holder, whose predecessor has stopped by the lease rule), and the action
+    repeats. A `call` is therefore at least once inside its `deadline`, and a
+    registrant's action must be safe to repeat (a train pass is, under the landing
+    lock).
+  - **Permission to start is short and is measured by the registrant.** An
+    `admitted` answer carries `start_within`: the lesser of 30 s and the time left
+    to the `deadline` when the generator wrote the admission. The registrant may
+    start only while less than that has passed on its own monotonic clock since it
+    *sent* that claim. The send is before the admission, so the start is before
+    the `deadline` without any shared clock. An answer first read after that, a
+    process that was paused, a new process handling a redelivery: none may start;
+    each claims again with a new request id, and the generator decides again (a
+    settled fire is refused). A claim's request id is never used by another process
+    or after its `start_within`. This bounds when a start is decided; an action that
+    has started runs to its own end, as before.
   - **Settlement** is also one fenced `st` write, and it ends admission:
-    - `done` from the owner for the claimed fire: the result is recorded;
-    - the `deadline` passes: `timeout`, claimed or not. A later `claim` is refused,
-      so a cut-off run does not start again after the timeout, also before the next
-      fire is issued. A `done` that arrives later is recorded in that fire's entry,
-      marked `late`, in place of `timeout`;
+    - `done` from the owner for the claimed fire: the result is recorded, and for
+      `after` the next fire is set from that moment;
+    - the `deadline` passes: `timeout`, claimed or not, and for `after` the next fire
+      is set. A later `claim` is refused, so a cut-off run does not start again
+      after the timeout, also before the next fire is issued;
     - a cancel or a removal: at once for a fire not yet claimed, so a registrant
       that pulled it and was paused is refused when it asks; for a claimed fire, at
       its `done` or its `deadline`;
     - an unclaimed fire past `not_after`: `expired` (`missed` for a one-shot).
+  - **`done` is decided by the fire it names, not by the request.** Its answers are
+    all terminal for the registrant, which then acknowledges the fire:
+    - the fire is the claimed one in flight: recorded, as above: `recorded`;
+    - `st` already holds a result for that `gen` and `seq` (the generator stopped
+      after the write and before its answer, or the request was repeated): the same
+      `recorded`, rebuilt from `st`; nothing is settled or re-armed twice;
+    - the fire was settled `timeout` and is still in `recent`: that entry takes the
+      result, marked `late`: `recorded-late`. The schedule is not moved: a fire
+      issued since stands;
+    - the fire is no longer in `recent`, the timer is `removing` or gone, or the
+      name now has another `gen`: `stale`. Nothing is recorded but a count on the
+      timer, if it exists.
 
     A result exists nowhere but in `st`, so there is nothing to clean up, to keep
     in step or to purge on behalf of another writer.
   - **Recovery** runs at a generator start, a new lease and a new stream creation
-    time (TIMER-20), for each `call` timer in `firing` or `running`. It first takes
-    what is waiting in `req-intake` and then waits one retry period (30 s), so a
-    `done` that a registrant has been repeating through the outage is recorded
-    before anything is judged. Then:
-    1. claimed, before the `deadline`: it stays `running`. Within `not_after` the
-       fire is also published again, so a cut-off run can claim again; a live run
-       ignores it. A slot due at 100 with `max_run` 300 and issued late at 110 runs
-       to 410, where one issued at 100 is timed out at 400;
-    2. claimed, past the `deadline`, no `done`: `timeout`;
+    time (TIMER-20), for each `call` timer in `firing` or `running`. A `deadline`
+    that fell while the generator was not ready is moved to 150 s after it became
+    ready, once, in the first fenced write. That is the bounded chance a live
+    registrant gets: it repeats `done` at most 60 s apart, so one that is connected
+    is heard at least twice in the window. Then, by the ordinary rules:
+    1. claimed, before the `deadline`: it stays `running`, and the fire is published
+       again whenever the stream has lost it, up to the `deadline`, not only within
+       `not_after`: a cut-off run can claim again for as long as a claim is
+       admissible. A live run ignores the copy. A slot due at 100 with `max_run` 300
+       and issued late at 110 runs to 410, where one issued at 100 is timed out at
+       400;
+    2. past the `deadline`, claimed or not: `timeout`. A `done` that arrives after
+       this write is `recorded-late`; one that arrived before it is `recorded`.
+       There is no third outcome and no wait beyond the moved `deadline`;
     3. unclaimed, within `not_after`: the same fire is published again. A recreated
        stream has forgotten the id (the reviewer's probe: accepted again at once);
        the claim is what makes it one admission;
     4. unclaimed, past `not_after`: `expired`: a miss for a recurring timer, which
        goes on by TIMER-12; for a one-shot the terminal outcome `missed` and an
        alert, kept as `finished` for TIMER-5's 24 h.
-  - **What this costs.** No action starts while the generator cannot answer; none
-    was issued then either. A registrant that stops after its action and before any
-    `done` was answered loses that result: the fire ends as `timeout`, which is what
-    the timer service knows. A registrant may keep an unreported result in its own
-    state to send after a restart; the design does not require it.
+  - **What this costs, and each stop point's result.**
+
+    | Stop | Result |
+    | --- | --- |
+    | Generator stops after the admission write, before its answer | the registrant claims again and is admitted; one action |
+    | Registrant stops after `admitted`, before or during the action | redelivered before the `deadline`: it claims again and the action repeats; after it: refused, `timeout` |
+    | Action ends; no `done` reaches the generator before the registrant stops | before the `deadline` a redelivery claims again and the action repeats (at least once); otherwise `timeout`. The first result is not known to the timer |
+    | Generator stops after recording `done`, before its answer | the repeated `done` is answered `recorded` from `st`; the result stands whether or not the registrant is still there |
+    | Generator away while a registrant repeats `done` | heard inside the moved `deadline`: `recorded`; after it: `recorded-late`, and for `after` the next fire was set at the `timeout` |
+
+    No action starts while the generator cannot answer; none was issued then either.
+    A registrant may keep an unreported result in its own state to send after a
+    restart; the design does not require it.
   - **Notes** are on disk in `HGL_NOTES`, whose dedup window is 24 h. The only
     evidence that may skip a publish is the hub's own: its acknowledgement of that
     message id. For a note timer found in `firing`, within `not_after` (at most 12 h,
@@ -1008,8 +1068,8 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
   - **Long steps.** No `done` by `max_run` (default 5 min; a train: the helper's
     ceiling and its cleanup, 25 min) is `timeout`: an alert, and the timer is free
     again. The scheduler never signals a step; a step ends by its own deadline. A
-    result that arrives after its `timeout` is recorded as `late` (TIMER-10). The registrant
-    also runs one action per timer: a fire that arrives while the last still runs
+    result that arrives after its `timeout` is `recorded-late` (TIMER-10). The
+    registrant, one process by its lease, also runs one action per timer: a fire that arrives while the last still runs
     waits (`in_progress` every 20 s) and then runs, or is dropped past `not_after`. So
     a step that outlives `max_run` delays the next and never overlaps it.
   - **After a failure.** After `fail` or `timeout` an `after` timer fires again after
@@ -1034,9 +1094,9 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
   come and go are request results (`req`), which the generator, their one writer,
   purges after 1 h: a purge of that one subject through its fenced chain, with a
   marker TTL of 1 h, since a plain delete leaves the key's history and a marker in
-  the stream for ever (the reviewer's fixture). A registrant repeating a request
-  after its result was purged gets a fresh decision by the same rules, so a purge
-  changes no outcome. The exact purge headers are fixed by the live test below;
+  the stream for ever (the reviewer's fixture). A purge changes no outcome: a `claim` or `done` repeated after it is decided again
+  by the fire it names (TIMER-10), and any other command repeated after it is past
+  its validity and is refused (TIMER-4). The exact purge headers are fixed by the live test below;
   this design has not run them.
 - **TIMER-12 — Missed fires** (*proposed*). Per timer, `misfire`: `once` (default: on
   return, one fire for the newest missed slot when it is within `grace`, at most
@@ -1066,9 +1126,7 @@ fire's `data`. The command line takes `<name>` alone when it is unique.
   | --- | --- |
   | Generator restart | reconciles `def` and `st` (TIMER-4), then TIMER-10's recovery and TIMER-12 |
   | Hub restart | the admin's hub-start step provisions the stream and consumers (TIMER-20, hgl-ai#749); the generator waits, verifies them, then runs TIMER-10's recovery; notes in `HGL_NOTES` are kept |
-  | Registrant stops after `claim`, before the action ends | the fire is redelivered or published again; it claims again and the action repeats, until the `deadline` |
-  | Registrant stops after the action, before a `done` is answered | `timeout` at the `deadline`; the result is not known to the timer |
-  | Generator away while a `done` is repeated | recorded on its return, before recovery judges the fire |
+  | A stop of the registrant or the generator around a `claim` or a `done` | TIMER-10's table, one result per stop |
   | Registrant down | fires wait to `not_after`, then `expired`; alert `no consumer` after three |
   | Bridge down or seat held | the note waits in the inbox; on delivery the bridge acknowledges one past `not_after` without a turn, and of several fires of one timer delivers the newest |
   | Hub host slept | as a generator restart; the `mainnode` monitor reports the sleep |
@@ -1281,12 +1339,36 @@ time:
     claim is admitted once more and one action runs;
   - a former lease holder resumes after a takeover and receives a `claim`: its `st`
     write is refused and it sends no answer;
-- outages: a registrant repeats `done` while the generator is down for eight days: on
-  its return the result is recorded before recovery judges the fire, `ok`, not
-  `timeout`; a registrant that stops before any `done` was answered leaves
-  `timeout`;
-- TIMER-22: a request result is purged after 1 h and a repeated request then gets a
-  fresh decision by the same rules;
+- permission to start: an `admitted` answer first read after `start_within`, and one
+  read after the fire timed out, start nothing and lead to a new claim, which is
+  refused once the fire is settled; a redelivery to a new process starts nothing on
+  the old answer; a claim's request id reused by another process is refused;
+- two registrant instances of one user: the second holds no lease and its claim is
+  refused while the first action runs; after the first loses its lease it stops (or
+  its action's own lock holds), and only then is the second's claim admitted;
+- recovery of a claimed fire: registrant stopped, hub restarted after `not_after` and
+  before the `deadline` with the stream empty: the fire is published again and the
+  cut-off run claims and repeats; registration refuses `not_after` later than
+  `max_run`;
+- `done` at each stop of TIMER-10's table, each with its stated result; a duplicate
+  `done` after `recorded` answers `recorded` again and sets no second next fire;
+- the generator's outage: a registrant repeats `done` through eight days; on return
+  the `deadline` is moved once to 150 s after readiness; a `done` at 29 s and one at
+  31 s are both `recorded`, one at 151 s is `recorded-late` and, for an `after`
+  timer, does not move the fire already issued; a registrant that never reports
+  leaves `timeout`;
+- a late `done` after its fire left `recent`, after the timer was removed, and after
+  the name was registered again: `stale` each time, the fire acknowledged, nothing
+  recorded on the new registration;
+- commands across name reuse: an owner cancels A, registers B under the name and
+  repeats A's signed `cancel` before and after the result was purged: B is not
+  cancelled (`stale`, then expired); a `pause` for an old `gen` likewise;
+- removal: a stop after each of its three steps, for a cancel and for a one-shot's
+  24 h, is continued at restart; a surviving `def` is not armed again; the name
+  registered again before the cleanup retries gets a new `gen` and keeps its
+  records;
+- TIMER-22: a request result is purged after 1 h; a repeated `claim` or `done` is then
+  decided by its fire, and any other repeated command is refused as expired;
 - a late scheduled fire through a generator restart: issued at 110 for a slot due at
   100, it is still `running` at 405 and `timeout` at 410;
 - a `--for` registration: the result is under the requester and its retry finds it;
