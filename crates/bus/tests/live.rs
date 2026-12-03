@@ -275,10 +275,12 @@ struct SlowAckState {
     held: Vec<(String, Duration)>,
     /// Answers held back and then passed on.
     late: usize,
-    /// Optional outbound publish gate: hold one PUB/HPUB on `subject` before forwarding
-    /// to the server, signalling `intercepted` and waiting on `release`.
+    /// Optional outbound publish gate: hold the `skip`-th (0-indexed) PUB/HPUB on
+    /// `subject` before forwarding to the server, signalling `intercepted` and waiting
+    /// on `release`.
     outbound_gate: Option<(
         String,
+        usize,
         tokio::sync::oneshot::Sender<()>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
@@ -324,9 +326,23 @@ impl SlowAck {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
+        self.hold_nth_outbound(subject, 0)
+    }
+
+    /// Pause the `skip`-th (0-indexed) outbound PUB/HPUB frame to `subject` right before
+    /// forwarding it to the hub.
+    fn hold_nth_outbound(
+        &self,
+        subject: String,
+        skip: usize,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
         let (intercepted_tx, intercepted_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        self.state.lock().unwrap().outbound_gate = Some((subject, intercepted_tx, release_rx));
+        self.state.lock().unwrap().outbound_gate =
+            Some((subject, skip, intercepted_tx, release_rx));
         (intercepted_rx, release_tx)
     }
 
@@ -357,12 +373,16 @@ impl SlowAck {
                                 s.armed = Some((subject, delay));
                             }
                         }
-                        if let Some((subject, intercepted, rel)) = s.outbound_gate.take() {
+                        if let Some((subject, skip, intercepted, rel)) = s.outbound_gate.take() {
                             if words[1] == subject {
-                                let _ = intercepted.send(());
-                                release = Some(rel);
+                                if skip == 0 {
+                                    let _ = intercepted.send(());
+                                    release = Some(rel);
+                                } else {
+                                    s.outbound_gate = Some((subject, skip - 1, intercepted, rel));
+                                }
                             } else {
-                                s.outbound_gate = Some((subject, intercepted, rel));
+                                s.outbound_gate = Some((subject, skip, intercepted, rel));
                             }
                         }
                     }

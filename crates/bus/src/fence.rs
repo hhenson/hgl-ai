@@ -9,11 +9,13 @@
 //!   parser. [`Bus::fence_check`] fails closed on older servers and on any server whose
 //!   answer to a stale fenced write is not error 10071.
 //! - **Stream-level fence** (TIMER-18 for `HGL_TIMERS`, BUILD-17 for builder buckets):
-//!   asserted with `Nats-Expected-Last-Sequence: N` and `Nats-Expected-Last-Msg-Id` over
-//!   the whole bucket stream. The stream's last sequence never moves backwards when
-//!   TTL-limited purge markers expire at the tip, and chaining incarnation-bound
-//!   `Nats-Msg-Id` values refuses stale publishes or delayed epoch installs at commit time
-//!   even if the bucket is deleted and recreated at an equal sequence number.
+//!   asserted with `Nats-Expected-Last-Sequence: N` over the whole bucket stream, paired
+//!   with a permanent incarnation anchor key (`inc.<bucket_id>`) asserted via
+//!   `Nats-Expected-Last-Subject-Sequence` + `Nats-Expected-Last-Subject-Sequence-Subject`.
+//!   The stream's last sequence never moves backwards when TTL-limited purge markers expire
+//!   at the tip, and the incarnation anchor never expires or resets across JetStream
+//!   restarts, refusing stale writes or delayed epoch installs at commit time even if the
+//!   bucket is deleted and recreated at an equal sequence number.
 
 use std::time::{Duration, Instant};
 
@@ -36,6 +38,9 @@ pub const FENCE_MIN_SERVER: (u64, u64, u64) = (2, 11, 7);
 
 /// Maximum retries when installing an epoch against concurrent bucket writes.
 const EPOCH_INSTALL_ATTEMPTS: u32 = 16;
+
+/// Maximum retries for capability probes when a concurrent write advances the stream tip.
+const FENCE_CHECK_ATTEMPTS: u32 = 4;
 
 /// The epoch record written when a lease holder takes ownership of a fenced bucket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,9 +71,19 @@ impl FenceEpoch {
     }
 }
 
-/// Deterministic, incarnation-bound `Nats-Msg-Id` for a stream-fenced publish at sequence
-/// `seq` (`expected_last_seq + 1`). Distinct across bucket incarnations (`bucket_identity`),
-/// lease generations (`generation`), and sequence positions (`seq`).
+/// Incarnation anchor key written once per stream incarnation (`inc.<bucket_id>`).
+pub(crate) fn incarnation_key(bucket_identity: i128) -> String {
+    format!("inc.{bucket_identity}")
+}
+
+/// Full stored subject of the incarnation anchor key (`$KV.<bucket>.inc.<bucket_id>`).
+pub(crate) fn incarnation_subject(bucket: &str, bucket_identity: i128) -> String {
+    format!("$KV.{bucket}.{}", incarnation_key(bucket_identity))
+}
+
+/// Unique `Nats-Msg-Id` for a stream-fenced publish at sequence `seq`
+/// (`expected_last_seq + 1`), distinct across bucket incarnations, lease generations, and
+/// sequence positions.
 pub(crate) fn stream_msg_id(bucket_identity: i128, generation: u64, seq: u64) -> String {
     format!("hgl.f.{bucket_identity}.{generation}.{seq}")
 }
@@ -76,10 +91,13 @@ pub(crate) fn stream_msg_id(bucket_identity: i128, generation: u64, seq: u64) ->
 /// How a fenced KV publish asserts the store has not moved.
 pub(crate) enum FenceCondition<'a> {
     /// Whole-bucket stream sequence (`Nats-Expected-Last-Sequence`), optionally paired with
-    /// `Nats-Expected-Last-Msg-Id` to fence the stream incarnation at commit time.
+    /// an incarnation subject-sequence assertion (`Nats-Expected-Last-Subject-Sequence` +
+    /// `Nats-Expected-Last-Subject-Sequence-Subject`) and/or a non-empty
+    /// `Nats-Expected-Last-Msg-Id`.
     Stream {
         stream: &'a str,
         token: u64,
+        incarnation: Option<(&'a str, u64)>,
         expected_last_msg_id: Option<&'a str>,
     },
     /// Subject-filter sequence (`Nats-Expected-Last-Subject-Sequence` +
@@ -96,14 +114,23 @@ pub(crate) enum KvWrite<'a> {
     Purge { marker_ttl: Option<Duration> },
 }
 
-/// Result of [`Bus::install_stream_epoch`]: committed sequence, its `Nats-Msg-Id`, bucket
-/// identity, `HGL_LOCKS` max age, and installed epoch record.
+/// Result of [`Bus::install_stream_epoch`]: committed sequence, incarnation anchor
+/// `(subject, seq)`, bucket identity, `HGL_LOCKS` max age, confirmation deadline, and
+/// installed epoch record.
 pub(crate) struct InstalledEpoch {
     pub seq: u64,
-    pub msg_id: String,
+    pub inc_subject: String,
+    pub inc_seq: u64,
     pub bucket_identity: i128,
     pub locks_max_age: Duration,
+    pub confirmed_until: Option<Instant>,
     pub epoch: FenceEpoch,
+}
+
+enum PublishFencedError {
+    WrongLastSequence,
+    WrongLastMessageId,
+    Other(BusError),
 }
 
 fn parse_server_version(text: &str) -> Option<Version> {
@@ -159,17 +186,19 @@ async fn last_revision(store: &kv::Store, url: &str, key: &str) -> Result<u64> {
     Ok(entry_at(store, url, key).await?.map_or(0, |e| e.revision))
 }
 
-/// Read the `Nats-Msg-Id` header of message `seq` in `store` (`Some("")` when present
-/// without a `Nats-Msg-Id` header; `None` when the message expired or was deleted),
-/// preserving [`BusError::Unreachable`] on timeout.
-async fn message_id_at(store: &kv::Store, url: &str, seq: u64) -> Result<Option<String>> {
+/// Read `(subject, msg_id)` of message `seq` in `store` (`msg_id` is empty if untagged;
+/// `None` when the message expired or was deleted), preserving [`BusError::Unreachable`]
+/// on timeout.
+async fn raw_tip_at(store: &kv::Store, url: &str, seq: u64) -> Result<Option<(String, String)>> {
     match store.stream.direct_get(seq).await {
-        Ok(msg) => Ok(Some(
-            msg.headers
+        Ok(msg) => {
+            let msg_id = msg
+                .headers
                 .get(header::NATS_MESSAGE_ID)
                 .map(|v| v.as_str().to_string())
-                .unwrap_or_default(),
-        )),
+                .unwrap_or_default();
+            Ok(Some((msg.subject.to_string(), msg_id)))
+        }
         Err(e) if e.kind() == DirectGetErrorKind::NotFound => Ok(None),
         Err(e) if e.kind() == DirectGetErrorKind::TimedOut => Err(BusError::Unreachable {
             url: url.to_owned(),
@@ -244,16 +273,17 @@ impl Bus {
     }
 
     /// Stream-level fenced write to `bucket`/`key`, asserting `Nats-Expected-Last-Sequence`
-    /// (and optional `Nats-Expected-Last-Msg-Id`) on `KV_<bucket>`. Requires
-    /// [`Bus::stream_fence_check`] to have passed on the server this connection is on now.
+    /// and the bucket's permanent incarnation anchor `(inc_subject, inc_seq)` on
+    /// `KV_<bucket>`. Requires [`Bus::stream_fence_check`] to have passed on the server
+    /// this connection is on now.
     pub(crate) async fn stream_fenced_write(
         &self,
         bucket: &str,
         key: &str,
         write: KvWrite<'_>,
         token: u64,
-        expected_last_msg_id: Option<&str>,
-        msg_id: Option<&str>,
+        incarnation: (&str, u64),
+        msg_id: &str,
     ) -> Result<u64> {
         let server = self.stream_fence_server()?;
         let stream = format!("KV_{bucket}");
@@ -265,9 +295,10 @@ impl Bus {
                 FenceCondition::Stream {
                     stream: &stream,
                     token,
-                    expected_last_msg_id,
+                    incarnation: Some(incarnation),
+                    expected_last_msg_id: None,
                 },
-                msg_id,
+                Some(msg_id),
             )
             .await;
         if self.client.server_info().server_id != server {
@@ -310,7 +341,7 @@ impl Bus {
     }
 
     /// Single shared implementation of a fenced KV publish (put or purge, stream-level or
-    /// subject-filter assertion), without the server-check guard.
+    /// subject-filter assertion), mapping both 10071 and 10070 to [`BusError::Fenced`].
     pub(crate) async fn publish_fenced_kv(
         &self,
         bucket: &str,
@@ -319,10 +350,38 @@ impl Bus {
         cond: FenceCondition<'_>,
         msg_id: Option<&str>,
     ) -> Result<u64> {
-        check_kv_key(key)?;
+        let (filter_desc, token) = match &cond {
+            FenceCondition::Stream { stream, token, .. } => (*stream, *token),
+            FenceCondition::Subject { filter, token } => (*filter, *token),
+        };
+        self.publish_fenced_kv_raw(bucket, key, write, cond, msg_id)
+            .await
+            .map_err(|e| match e {
+                PublishFencedError::WrongLastSequence | PublishFencedError::WrongLastMessageId => {
+                    BusError::Fenced {
+                        key: key.to_string(),
+                        filter: filter_desc.to_string(),
+                        token,
+                    }
+                }
+                PublishFencedError::Other(err) => err,
+            })
+    }
+
+    /// Low-level fenced KV publish that distinguishes JetStream 10071
+    /// (`WrongLastSequence`) from 10070 (`WrongLastMessageId`).
+    async fn publish_fenced_kv_raw(
+        &self,
+        bucket: &str,
+        key: &str,
+        write: KvWrite<'_>,
+        cond: FenceCondition<'_>,
+        msg_id: Option<&str>,
+    ) -> std::result::Result<u64, PublishFencedError> {
+        check_kv_key(key).map_err(PublishFencedError::Other)?;
         let payload = match write {
             KvWrite::Put(bytes) => {
-                check_value_size(key, bytes.len())?;
+                check_value_size(key, bytes.len()).map_err(PublishFencedError::Other)?;
                 bytes.to_vec()
             }
             KvWrite::Purge { .. } => Vec::new(),
@@ -331,23 +390,38 @@ impl Bus {
         if let Some(id) = msg_id {
             h.insert(header::NATS_MESSAGE_ID, HeaderValue::from(id));
         }
-        let (filter_desc, token) = match cond {
+        match cond {
             FenceCondition::Stream {
-                stream,
                 token,
+                incarnation,
                 expected_last_msg_id,
+                ..
             } => {
                 h.insert(
                     header::NATS_EXPECTED_LAST_SEQUENCE,
                     HeaderValue::from(token),
                 );
+                if let Some((subject, seq)) = incarnation {
+                    h.insert(
+                        header::NATS_EXPECTED_LAST_SUBJECT_SEQUENCE,
+                        HeaderValue::from(seq),
+                    );
+                    h.insert(
+                        "Nats-Expected-Last-Subject-Sequence-Subject",
+                        HeaderValue::from(subject),
+                    );
+                }
                 if let Some(last_id) = expected_last_msg_id {
+                    if last_id.is_empty() {
+                        return Err(PublishFencedError::Other(BusError::FenceUnsupported(
+                            "empty Nats-Expected-Last-Msg-Id is ignored by JetStream".into(),
+                        )));
+                    }
                     h.insert(
                         header::NATS_EXPECTED_LAST_MESSAGE_ID,
                         HeaderValue::from(last_id),
                     );
                 }
-                (stream, token)
             }
             FenceCondition::Subject { filter, token } => {
                 h.insert(
@@ -358,44 +432,73 @@ impl Bus {
                     "Nats-Expected-Last-Subject-Sequence-Subject",
                     HeaderValue::from(filter),
                 );
-                (filter, token)
             }
-        };
+        }
         if let KvWrite::Purge { marker_ttl } = write {
             h.insert("KV-Operation", HeaderValue::from("PURGE"));
             h.insert("Nats-Rollup", HeaderValue::from("sub"));
             if let Some(ttl) = marker_ttl {
-                let formatted = format_nats_ttl(ttl)?;
+                let formatted = format_nats_ttl(ttl).map_err(PublishFencedError::Other)?;
                 h.insert(header::NATS_MESSAGE_TTL, HeaderValue::from(formatted));
             }
         }
         let subject = self.kv_subject(bucket, key);
-        self.guarded(&subject, async {
-            let ack = self
-                .js
-                .publish_with_headers(subject.clone(), h, payload.into())
-                .await
-                .map_err(|e| match e.kind() {
-                    PublishErrorKind::TimedOut | PublishErrorKind::BrokenPipe => {
-                        unanswered(self, bucket, key, &e)
-                    }
-                    _ => nats(&format!("writing {bucket}/{key} (fenced)"), e),
-                })?;
-            ack.await.map(|a| a.sequence).map_err(|e| match e.kind() {
-                PublishErrorKind::WrongLastSequence | PublishErrorKind::WrongLastMessageId => {
-                    BusError::Fenced {
-                        key: key.to_string(),
-                        filter: filter_desc.to_string(),
-                        token,
-                    }
+        let res: Result<std::result::Result<u64, PublishFencedError>> = self
+            .guarded(&subject, async {
+                let ack = self
+                    .js
+                    .publish_with_headers(subject.clone(), h, payload.into())
+                    .await
+                    .map_err(|e| match e.kind() {
+                        PublishErrorKind::TimedOut | PublishErrorKind::BrokenPipe => {
+                            unanswered(self, bucket, key, &e)
+                        }
+                        _ => nats(&format!("writing {bucket}/{key} (fenced)"), e),
+                    })?;
+                match ack.await {
+                    Ok(a) => Ok(Ok(a.sequence)),
+                    Err(e) => match e.kind() {
+                        PublishErrorKind::WrongLastSequence => {
+                            Ok(Err(PublishFencedError::WrongLastSequence))
+                        }
+                        PublishErrorKind::WrongLastMessageId => {
+                            Ok(Err(PublishFencedError::WrongLastMessageId))
+                        }
+                        PublishErrorKind::TimedOut | PublishErrorKind::BrokenPipe => {
+                            Err(unanswered(self, bucket, key, &e))
+                        }
+                        _ => Err(nats(&format!("writing {bucket}/{key} (fenced)"), e)),
+                    },
                 }
-                PublishErrorKind::TimedOut | PublishErrorKind::BrokenPipe => {
-                    unanswered(self, bucket, key, &e)
-                }
-                _ => nats(&format!("writing {bucket}/{key} (fenced)"), e),
             })
-        })
-        .await
+            .await;
+        match res {
+            Ok(inner) => inner,
+            Err(e) => Err(PublishFencedError::Other(e)),
+        }
+    }
+
+    /// Purge a probe key that was unexpectedly accepted, tagging the cleanup purge with a
+    /// unique `Nats-Msg-Id` so it never leaves an untagged tip in the bucket.
+    async fn purge_accepted_probe(&self, bucket: &str, probe_key: &str, bucket_id: i128) {
+        let mut h = HeaderMap::new();
+        h.insert("KV-Operation", HeaderValue::from("PURGE"));
+        h.insert("Nats-Rollup", HeaderValue::from("sub"));
+        h.insert(
+            header::NATS_MESSAGE_ID,
+            HeaderValue::from(format!(
+                "hgl.probe.cleanup.{bucket_id}.{}",
+                crate::lease_token()
+            )),
+        );
+        let subject = self.kv_subject(bucket, probe_key);
+        if let Ok(ack) = self
+            .js
+            .publish_with_headers(subject, h, Vec::new().into())
+            .await
+        {
+            let _ = ack.await;
+        }
     }
 
     /// Whether this hub fences, checked on each server the connection is on before a
@@ -456,11 +559,17 @@ impl Bus {
         Ok(())
     }
 
-    /// Whether this hub enforces stream-level `Nats-Expected-Last-Sequence` and
-    /// `Nats-Expected-Last-Msg-Id` on `bucket`, checked once per connected server id
-    /// (re-checked after reconnecting to another server). Fails closed with
-    /// [`BusError::FenceUnsupported`] if a deliberately stale write is accepted, if
-    /// `probe_key` moved, or if the server version is below [`FENCE_MIN_SERVER`].
+    /// Whether this hub enforces:
+    /// 1. `Nats-Expected-Last-Sequence` (10071),
+    /// 2. `Nats-Expected-Last-Subject-Sequence-Subject` combined with a matching
+    ///    `Nats-Expected-Last-Sequence` (10071 with the stream tip unchanged), and
+    /// 3. `Nats-Expected-Last-Msg-Id` combined with a matching `Nats-Expected-Last-Sequence`
+    ///    (strictly 10070 `WrongLastMessageId`, retrying or failing closed on 10071).
+    ///
+    /// Checked once per connected server id (re-checked after reconnecting to another
+    /// server). Fails closed with [`BusError::FenceUnsupported`] if any probe is accepted,
+    /// races past retries, moves `probe_key`, or runs on a server below
+    /// [`FENCE_MIN_SERVER`].
     pub(crate) async fn stream_fence_check(
         &self,
         store: &kv::Store,
@@ -480,56 +589,132 @@ impl Bus {
         }
         check_server_version(&info.version)?;
         let own = last_revision(store, &self.url, probe_key).await?;
+        let (bucket_id, _) = stream_state(store, &self.url).await?;
+
         // Probe 1: stale Nats-Expected-Last-Sequence (key's own rev < stream last_seq).
         match self
-            .publish_fenced_kv(
+            .publish_fenced_kv_raw(
                 bucket,
                 probe_key,
                 KvWrite::Put(b"fence probe"),
                 FenceCondition::Stream {
                     stream: &store.stream_name,
                     token: own,
+                    incarnation: None,
                     expected_last_msg_id: None,
                 },
                 None,
             )
             .await
         {
-            Err(BusError::Fenced { .. }) => {}
+            Err(PublishFencedError::WrongLastSequence) => {}
+            Err(PublishFencedError::WrongLastMessageId) => {
+                return Err(BusError::FenceUnsupported(format!(
+                    "unexpected wrong-last-message-id during sequence probe on {bucket}/{probe_key}"
+                )));
+            }
             Ok(_) => {
-                let _ = store.purge(probe_key).await;
+                self.purge_accepted_probe(bucket, probe_key, bucket_id)
+                    .await;
                 return Err(BusError::FenceUnsupported(format!(
                     "a stale stream-fenced write to {bucket}/{probe_key} was accepted"
                 )));
             }
-            Err(e) => return Err(e),
+            Err(PublishFencedError::Other(e)) => return Err(e),
         }
-        // Probe 2: matching stream sequence with mismatched Nats-Expected-Last-Msg-Id.
-        let (_, tip) = stream_state(store, &self.url).await?;
-        let mismatch = format!("hgl.probe.mismatch.{}", crate::lease_token());
-        match self
-            .publish_fenced_kv(
-                bucket,
-                probe_key,
-                KvWrite::Put(b"fence probe"),
-                FenceCondition::Stream {
-                    stream: &store.stream_name,
-                    token: tip,
-                    expected_last_msg_id: Some(&mismatch),
-                },
-                None,
-            )
-            .await
-        {
-            Err(BusError::Fenced { .. }) => {}
-            Ok(_) => {
-                let _ = store.purge(probe_key).await;
-                return Err(BusError::FenceUnsupported(format!(
-                    "a mismatched Nats-Expected-Last-Msg-Id write to {bucket}/{probe_key} was accepted"
-                )));
+
+        // Probe 2: matching stream sequence + absent incarnation subject expecting seq 1.
+        // Verify stream tip did not move so the 10071 proves subject-sequence enforcement.
+        let mut incarnation_proved = false;
+        for _ in 0..FENCE_CHECK_ATTEMPTS {
+            let (cur_id, tip) = stream_state(store, &self.url).await?;
+            let absent_inc = format!("$KV.{bucket}.inc.probe.{}", crate::lease_token());
+            match self
+                .publish_fenced_kv_raw(
+                    bucket,
+                    probe_key,
+                    KvWrite::Put(b"fence probe"),
+                    FenceCondition::Stream {
+                        stream: &store.stream_name,
+                        token: tip,
+                        incarnation: Some((&absent_inc, 1)),
+                        expected_last_msg_id: None,
+                    },
+                    None,
+                )
+                .await
+            {
+                Err(PublishFencedError::WrongLastSequence) => {
+                    if stream_state(store, &self.url).await? == (cur_id, tip) {
+                        incarnation_proved = true;
+                        break;
+                    }
+                    // Concurrent write raced the tip; retry.
+                }
+                Err(PublishFencedError::WrongLastMessageId) => {
+                    return Err(BusError::FenceUnsupported(format!(
+                        "unexpected wrong-last-message-id during incarnation probe on {bucket}/{probe_key}"
+                    )));
+                }
+                Ok(_) => {
+                    self.purge_accepted_probe(bucket, probe_key, cur_id).await;
+                    return Err(BusError::FenceUnsupported(format!(
+                        "a mismatched incarnation-subject write to {bucket}/{probe_key} was accepted"
+                    )));
+                }
+                Err(PublishFencedError::Other(e)) => return Err(e),
             }
-            Err(e) => return Err(e),
         }
+        if !incarnation_proved {
+            return Err(BusError::FenceUnsupported(format!(
+                "{bucket} kept advancing during the incarnation fence check; try again"
+            )));
+        }
+
+        // Probe 3: matching stream sequence + mismatched Nats-Expected-Last-Msg-Id.
+        // Strictly require 10070 (WrongLastMessageId); retry or fail closed on 10071.
+        let mut msg_id_proved = false;
+        for _ in 0..FENCE_CHECK_ATTEMPTS {
+            let (cur_id, tip) = stream_state(store, &self.url).await?;
+            let mismatch = format!("hgl.probe.mismatch.{}", crate::lease_token());
+            match self
+                .publish_fenced_kv_raw(
+                    bucket,
+                    probe_key,
+                    KvWrite::Put(b"fence probe"),
+                    FenceCondition::Stream {
+                        stream: &store.stream_name,
+                        token: tip,
+                        incarnation: None,
+                        expected_last_msg_id: Some(&mismatch),
+                    },
+                    None,
+                )
+                .await
+            {
+                Err(PublishFencedError::WrongLastMessageId) => {
+                    msg_id_proved = true;
+                    break;
+                }
+                Err(PublishFencedError::WrongLastSequence) => {
+                    // Sequence raced; retry without treating 10071 as msg-id proof.
+                    continue;
+                }
+                Ok(_) => {
+                    self.purge_accepted_probe(bucket, probe_key, cur_id).await;
+                    return Err(BusError::FenceUnsupported(format!(
+                        "a mismatched Nats-Expected-Last-Msg-Id write to {bucket}/{probe_key} was accepted"
+                    )));
+                }
+                Err(PublishFencedError::Other(e)) => return Err(e),
+            }
+        }
+        if !msg_id_proved {
+            return Err(BusError::FenceUnsupported(format!(
+                "{bucket} kept advancing during the message-id fence check; try again"
+            )));
+        }
+
         let after = last_revision(store, &self.url, probe_key).await?;
         if after != own {
             return Err(BusError::FenceUnsupported(format!(
@@ -551,9 +736,13 @@ impl Bus {
 
     /// Confirm that `lease` belongs to `self`'s `HGL_LOCKS` bucket, refresh it by CAS,
     /// verify the reply arrived inside `locks_max_age`, and verify `self` still observes
-    /// `lease`'s exact record. Rejects a lease from another hub or a delayed refresh reply
-    /// that outlived the lease TTL.
-    async fn confirm_lease_on_bus(&self, lease: &mut Lease, locks_max_age: Duration) -> Result<()> {
+    /// `lease`'s exact record. Returns the confirmation deadline (`started + locks_max_age`)
+    /// when `locks_max_age > 0`, so callers can carry it through subsequent awaited reads.
+    async fn confirm_lease_on_bus(
+        &self,
+        lease: &mut Lease,
+        locks_max_age: Duration,
+    ) -> Result<Option<Instant>> {
         let name = lease.name().to_string();
         let lost = || BusError::LeaseLost { name: name.clone() };
         if self.locks_identity().await? != lease.identity()
@@ -563,7 +752,8 @@ impl Bus {
         }
         let started = Instant::now();
         lease.refresh().await?;
-        if locks_max_age > Duration::ZERO && started.elapsed() >= locks_max_age {
+        let deadline = (locks_max_age > Duration::ZERO).then(|| started + locks_max_age);
+        if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(lost());
         }
         if self.locks_identity().await? != lease.identity()
@@ -571,13 +761,16 @@ impl Bus {
         {
             return Err(lost());
         }
-        Ok(())
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(lost());
+        }
+        Ok(deadline)
     }
 
-    /// Install a stream-fenced epoch in `bucket`/`epoch_key` bound to `lease` and both
-    /// bucket identities (`HGL_LOCKS` and `bucket`), then verify the server enforces
-    /// `Nats-Expected-Last-Sequence` and `Nats-Expected-Last-Msg-Id` via
-    /// [`Bus::stream_fence_check`] and reconfirm lease ownership before returning.
+    /// Install a stream-fenced epoch in `bucket`/`epoch_key` bound to `lease`, `HGL_LOCKS`,
+    /// and `bucket`'s permanent incarnation anchor (`inc.<bucket_id>`), then verify the
+    /// server's fence capabilities via [`Bus::stream_fence_check`] and reconfirm lease
+    /// ownership through the final awaited read before returning.
     ///
     /// The epoch's `holder` is always derived from `lease.record().holder`.
     pub(crate) async fn install_stream_epoch(
@@ -605,10 +798,6 @@ impl Bus {
             });
         }
 
-        // Tracks a `(bucket_id, last_seq)` whose tip expired before a server restart
-        // (causing JetStream to reset the stream's last message id to `""`).
-        let mut allow_empty_lmi: Option<(i128, u64)> = None;
-
         for _ in 0..EPOCH_INSTALL_ATTEMPTS {
             let (bucket_id, last_seq) = stream_state(store, &self.url).await?;
             let cur_epoch = match live_entry_at(store, &self.url, epoch_key).await? {
@@ -624,25 +813,63 @@ impl Bus {
                 });
             }
 
-            // Fence the stream incarnation at commit time using `Nats-Expected-Last-Msg-Id`
-            // whenever the stream is non-empty, so a delayed epoch install cannot overwrite
-            // a successor's epoch in a recreated bucket at an equal sequence number.
-            let expected_last_msg_id = if last_seq == 0 {
-                None
-            } else {
-                match message_id_at(store, &self.url, last_seq).await? {
-                    Some(id) => Some(id),
-                    None => {
-                        if allow_empty_lmi == Some((bucket_id, last_seq)) {
-                            Some(String::new())
-                        } else if let Some(ref cur) = cur_epoch {
-                            Some(stream_msg_id(bucket_id, cur.generation, last_seq))
-                        } else {
-                            Some(String::new())
+            let inc_key = incarnation_key(bucket_id);
+            let inc_subj = incarnation_subject(bucket, bucket_id);
+            let inc_entry = live_entry_at(store, &self.url, &inc_key).await?;
+
+            // Establish the permanent incarnation anchor key `inc.<bucket_id>` before any
+            // epoch write so every subsequent epoch install and write is fenced at commit
+            // time even across expired tips, untagged tips, and JetStream restarts.
+            let Some(inc) = inc_entry else {
+                let (tip_incarnation, tip_msg_id) = if last_seq == 0 {
+                    (None, None)
+                } else {
+                    match raw_tip_at(store, &self.url, last_seq).await? {
+                        Some((tip_subject, msg_id)) if !msg_id.is_empty() => {
+                            (Some((tip_subject, last_seq)), Some(msg_id))
+                        }
+                        _ => {
+                            return Err(BusError::FenceUnsupported(format!(
+                                "{bucket} has no incarnation anchor at sequence {last_seq} and its tip has no message ID to fence at commit"
+                            )));
                         }
                     }
+                };
+                self.confirm_lease_on_bus(lease, locks_max_age).await?;
+                let inc_msg_id = format!("hgl.inc.{bucket_id}.{generation}.{}", last_seq + 1);
+                let inc_payload = bucket_id.to_string();
+                let server = self.client.server_info().server_id;
+                let created = self
+                    .publish_fenced_kv(
+                        bucket,
+                        &inc_key,
+                        KvWrite::Put(inc_payload.as_bytes()),
+                        FenceCondition::Stream {
+                            stream: &store.stream_name,
+                            token: last_seq,
+                            incarnation: tip_incarnation
+                                .as_ref()
+                                .map(|(s, seq)| (s.as_str(), *seq)),
+                            expected_last_msg_id: tip_msg_id.as_deref(),
+                        },
+                        Some(&inc_msg_id),
+                    )
+                    .await;
+                if self.client.server_info().server_id != server {
+                    return Err(unanswered(
+                        self,
+                        bucket,
+                        &inc_key,
+                        "the connection moved to another server during incarnation anchor install",
+                    ));
+                }
+                match created {
+                    Ok(_) => continue,
+                    Err(BusError::Fenced { .. }) => continue,
+                    Err(e) => return Err(e),
                 }
             };
+            let inc_seq = inc.revision;
 
             // Confirm lease ownership on `self` after reading the epoch and before publish.
             self.confirm_lease_on_bus(lease, locks_max_age).await?;
@@ -665,7 +892,8 @@ impl Bus {
                     FenceCondition::Stream {
                         stream: &store.stream_name,
                         token: last_seq,
-                        expected_last_msg_id: expected_last_msg_id.as_deref(),
+                        incarnation: Some((&inc_subj, inc_seq)),
+                        expected_last_msg_id: None,
                     },
                     Some(&msg_id),
                 )
@@ -686,33 +914,27 @@ impl Bus {
                         });
                     }
                     self.stream_fence_check(store, bucket, probe_key).await?;
-                    // Reconfirm lease ownership and stream tip before handing out a writer,
-                    // so a delayed earlier refresh cannot yield a writer for a lost lease.
-                    self.confirm_lease_on_bus(lease, locks_max_age).await?;
-                    if stream_state(store, &self.url).await? != (bucket_id, seq) {
+                    // Reconfirm lease ownership and verify the stream tip while staying
+                    // strictly inside the confirmation deadline through the final read.
+                    let confirmed_until = self.confirm_lease_on_bus(lease, locks_max_age).await?;
+                    if stream_state(store, &self.url).await? != (bucket_id, seq)
+                        || confirmed_until.is_some_and(|d| Instant::now() >= d)
+                    {
                         return Err(BusError::LeaseLost {
                             name: lease.name().to_string(),
                         });
                     }
                     return Ok(InstalledEpoch {
                         seq,
-                        msg_id,
+                        inc_subject: inc_subj,
+                        inc_seq,
                         bucket_identity: bucket_id,
                         locks_max_age,
+                        confirmed_until,
                         epoch,
                     });
                 }
-                Err(BusError::Fenced { .. }) => {
-                    if last_seq > 0
-                        && expected_last_msg_id.as_deref() != Some("")
-                        && allow_empty_lmi != Some((bucket_id, last_seq))
-                        && stream_state(store, &self.url).await? == (bucket_id, last_seq)
-                        && message_id_at(store, &self.url, last_seq).await?.is_none()
-                    {
-                        allow_empty_lmi = Some((bucket_id, last_seq));
-                    }
-                    continue;
-                }
+                Err(BusError::Fenced { .. }) => continue,
                 Err(e) => return Err(e),
             }
         }
@@ -774,7 +996,7 @@ mod tests {
     }
 
     #[test]
-    fn stream_msg_ids_distinguish_incarnation_generation_and_sequence() {
+    fn stream_msg_ids_and_incarnation_keys_are_distinct() {
         let a = stream_msg_id(100, 1, 2);
         let b = stream_msg_id(200, 1, 2);
         let c = stream_msg_id(100, 2, 2);
@@ -782,5 +1004,10 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert_ne!(a, d);
+        assert_eq!(incarnation_key(123), "inc.123");
+        assert_eq!(
+            incarnation_subject("HGL_TIMERS", 123),
+            "$KV.HGL_TIMERS.inc.123"
+        );
     }
 }

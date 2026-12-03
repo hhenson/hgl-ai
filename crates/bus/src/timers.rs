@@ -2,14 +2,15 @@
 //! TIMER-22).
 //!
 //! The timer generator is the sole writer of `HGL_TIMERS` (`def`, `st`, `win`, `req`, `act`,
-//! `hb`). Taking the `timer.generator` lease in `HGL_LOCKS` installs an epoch key in
+//! `hb`). Taking the `timer.generator` lease in `HGL_LOCKS` establishes a permanent
+//! incarnation anchor (`inc.<bucket_id>`) and writes the epoch key (`epoch`) in
 //! `HGL_TIMERS`; every subsequent write, delete, and TTL-limited `req` purge asserts both
-//! the stream-level `Nats-Expected-Last-Sequence` and `Nats-Expected-Last-Msg-Id` for
-//! `KV_HGL_TIMERS` (never the per-subject filter form, which regresses when purge markers
-//! expire at the tip). Chaining incarnation-bound `Nats-Msg-Id` values fences the bucket
-//! incarnation at commit time even if `KV_HGL_TIMERS` is recreated at an equal sequence.
-//! A refused or unanswered write clears the fence token so the holder stops and writes
-//! nothing further.
+//! the stream-level `Nats-Expected-Last-Sequence` and the incarnation anchor's subject
+//! sequence (`Nats-Expected-Last-Subject-Sequence` on `$KV.HGL_TIMERS.inc.<bucket_id>`).
+//! Unlike a whole-bucket subject filter, the stream's last sequence never moves backwards
+//! when purge markers expire at the tip, and unlike `Nats-Expected-Last-Msg-Id`, the
+//! incarnation anchor survives tip TTL expiry and JetStream restarts while refusing stale
+//! writes or delayed epoch installs at commit time in any recreated stream.
 //!
 //! Purge headers for `req.<requester>.<request_id>` (TIMER-22):
 //! - `KV-Operation: PURGE`
@@ -19,7 +20,8 @@
 //!   expires it leaves no subject, no history, and no follow-up marker, while the stream's
 //!   `last_sequence` stays at the purge's sequence)
 //! - `Nats-Expected-Last-Sequence: <token>`
-//! - `Nats-Expected-Last-Msg-Id: <last_msg_id>`
+//! - `Nats-Expected-Last-Subject-Sequence: <inc_seq>`
+//! - `Nats-Expected-Last-Subject-Sequence-Subject: $KV.HGL_TIMERS.inc.<bucket_id>`
 //! - `Nats-Msg-Id: <next_msg_id>`
 
 use std::time::{Duration, Instant};
@@ -91,7 +93,7 @@ pub struct TimerEntry {
 }
 
 fn is_internal_key(key: &str) -> bool {
-    key == TIMER_EPOCH_KEY || key == TIMER_PROBE_KEY
+    key == TIMER_EPOCH_KEY || key == TIMER_PROBE_KEY || key == "inc" || key.starts_with("inc.")
 }
 
 fn is_req_namespace(key: &str) -> bool {
@@ -149,7 +151,7 @@ impl Bus {
     }
 
     /// Read a live key from `HGL_TIMERS` by direct get (creates no consumer), preserving
-    /// [`BusError::Unreachable`] on timeout.
+    /// [`BusError::Unreachable`] on timeout (both when opening the bucket and on direct get).
     pub async fn timers_get(&self, key: &str) -> Result<Option<TimerEntry>> {
         check_kv_key(key)?;
         let store = self.timers_store().await?;
@@ -179,8 +181,8 @@ impl Bus {
 
     /// List live record keys in `HGL_TIMERS` starting with `prefix`, sorted, without
     /// creating any consumer on `KV_HGL_TIMERS` (TIMER-19: uses `STREAM.INFO` with a
-    /// subject filter and direct gets). Internal fence keys (`epoch`, `epoch.p`) are
-    /// omitted.
+    /// subject filter and direct gets). Internal fence keys (`epoch`, `epoch.p`, `inc.*`)
+    /// are omitted.
     pub async fn timers_keys(&self, prefix: &str) -> Result<Vec<String>> {
         let store = self.timers_store().await?;
         let filter = match prefix.strip_suffix('.') {
@@ -197,9 +199,10 @@ impl Bus {
     }
 
     /// Verify that the connected hub server enforces stream-level
-    /// `Nats-Expected-Last-Sequence` and `Nats-Expected-Last-Msg-Id` on `KV_HGL_TIMERS`.
-    /// Fails closed with [`BusError::FenceUnsupported`] when a deliberately stale write is
-    /// accepted or the server version is below [`crate::FENCE_MIN_SERVER`].
+    /// `Nats-Expected-Last-Sequence`, combined incarnation subject-sequence assertions,
+    /// and `Nats-Expected-Last-Msg-Id` (10070) on `KV_HGL_TIMERS`. Fails closed with
+    /// [`BusError::FenceUnsupported`] when a deliberately stale write is accepted or the
+    /// server version is below [`crate::FENCE_MIN_SERVER`].
     pub async fn timers_fence_check(&self) -> Result<()> {
         let store = self.timers_store().await?;
         self.stream_fence_check(store, KV_TIMERS, TIMER_PROBE_KEY)
@@ -211,13 +214,13 @@ impl Bus {
 /// and the `HGL_TIMERS` epoch (TIMER-18, TIMER-22).
 ///
 /// Every write, delete, and TTL-limited `req` purge asserts the stream-level
-/// `Nats-Expected-Last-Sequence` and `Nats-Expected-Last-Msg-Id` of `KV_HGL_TIMERS` and
-/// advances both on commit. Once any write is refused ([`BusError::Fenced`]), gets no
-/// answer ([`BusError::Unreachable`]), or observes a changed bucket identity or lost lease
-/// ([`BusError::LeaseLost`]), the handle stops (`is_stopped() == true`) and refuses every
-/// subsequent write without contacting the store. If a [`TimerStore::refresh`] call fails
-/// without confirming ownership (e.g., [`BusError::Unreachable`]), subsequent writes
-/// reconfirm ownership before publishing.
+/// `Nats-Expected-Last-Sequence` and the permanent incarnation anchor of `KV_HGL_TIMERS`
+/// and advances the token on commit. Once any write is refused ([`BusError::Fenced`]),
+/// gets no answer ([`BusError::Unreachable`]), or observes a changed bucket identity or
+/// lost lease ([`BusError::LeaseLost`]), the handle stops (`is_stopped() == true`) and
+/// refuses every subsequent write without contacting the store. If a confirmation expires
+/// or an earlier [`TimerStore::refresh`] was unanswered, subsequent writes reconfirm lease
+/// ownership before publishing.
 pub struct TimerStore {
     lease: Lease,
     locks_identity: i128,
@@ -225,9 +228,11 @@ pub struct TimerStore {
     locks_max_age: Duration,
     generation: u64,
     epoch: FenceEpoch,
+    inc_subject: String,
+    inc_seq: u64,
     token: Option<u64>,
-    last_msg_id: Option<String>,
     lease_confirmed: bool,
+    confirmed_until: Option<Instant>,
 }
 
 impl std::fmt::Debug for TimerStore {
@@ -325,9 +330,11 @@ impl TimerStore {
                     locks_max_age: installed.locks_max_age,
                     generation,
                     epoch: installed.epoch,
+                    inc_subject: installed.inc_subject,
+                    inc_seq: installed.inc_seq,
                     token: Some(installed.seq),
-                    last_msg_id: Some(installed.msg_id),
                     lease_confirmed: true,
+                    confirmed_until: installed.confirmed_until,
                 })
             }
             Err(e) => {
@@ -384,14 +391,18 @@ impl TimerStore {
             return Err(self.lost());
         }
         self.lease_confirmed = false;
+        self.confirmed_until = None;
         let started = Instant::now();
         match self.lease.refresh().await {
             Ok(()) => {
-                if self.locks_max_age > Duration::ZERO && started.elapsed() >= self.locks_max_age {
+                let deadline =
+                    (self.locks_max_age > Duration::ZERO).then(|| started + self.locks_max_age);
+                if deadline.is_some_and(|d| Instant::now() >= d) {
                     self.stop();
                     return Err(self.lost());
                 }
                 self.lease_confirmed = true;
+                self.confirmed_until = deadline;
                 Ok(())
             }
             Err(e @ BusError::LeaseLost { .. }) => {
@@ -446,15 +457,15 @@ impl TimerStore {
         .await
     }
 
+    fn confirmation_expired(&self) -> bool {
+        !self.lease_confirmed || self.confirmed_until.is_some_and(|d| Instant::now() >= d)
+    }
+
     async fn fenced_write(&mut self, bus: &Bus, key: &str, write: KvWrite<'_>) -> Result<u64> {
         let Some(token) = self.token else {
             return Err(self.lost());
         };
-        let Some(expected_last_msg_id) = self.last_msg_id.clone() else {
-            self.stop();
-            return Err(self.lost());
-        };
-        if !self.lease_confirmed {
+        if self.confirmation_expired() {
             self.refresh().await?;
         }
         if bus.locks_identity().await? != self.locks_identity
@@ -466,6 +477,11 @@ impl TimerStore {
         // Zero network calls on the server already checked; re-verifies after a reconnect
         // to a different server id on the same store.
         bus.timers_fence_check().await?;
+        // Re-check the confirmation deadline after the awaited reads above.
+        if self.confirmation_expired() {
+            self.refresh().await?;
+        }
+        let confirmed_until = self.confirmed_until;
         // Clear the token before publishing: a refusal or an unanswered write leaves this
         // holder stopped, so no later write can proceed with an unknown or stale token.
         self.stop();
@@ -476,8 +492,8 @@ impl TimerStore {
                 key,
                 write,
                 token,
-                Some(expected_last_msg_id.as_str()),
-                Some(next_msg_id.as_str()),
+                (&self.inc_subject, self.inc_seq),
+                &next_msg_id,
             )
             .await
         {
@@ -498,15 +514,15 @@ impl TimerStore {
             return Err(self.lost());
         }
         self.token = Some(next);
-        self.last_msg_id = Some(next_msg_id);
         self.lease_confirmed = true;
+        self.confirmed_until = confirmed_until;
         Ok(next)
     }
 
     fn stop(&mut self) {
         self.token = None;
-        self.last_msg_id = None;
         self.lease_confirmed = false;
+        self.confirmed_until = None;
     }
 
     fn lost(&self) -> BusError {
@@ -548,7 +564,9 @@ mod tests {
         ] {
             assert!(check_record_key(ok).is_ok(), "{ok}");
         }
-        for bad in ["epoch", "epoch.p", "", ".a", "a.", "a..b", "a*", "a>"] {
+        for bad in [
+            "epoch", "epoch.p", "inc", "inc.123", "", ".a", "a.", "a..b", "a*", "a>",
+        ] {
             assert!(check_record_key(bad).is_err(), "{bad}");
         }
         // Generic delete accepts non-req keys and rejects req.* keys (TIMER-22).
@@ -560,7 +578,15 @@ mod tests {
         ] {
             assert!(check_deletable_key(ok).is_ok(), "{ok}");
         }
-        for bad in ["req", "req.alice", "req.alice.r1", "epoch", "epoch.p"] {
+        for bad in [
+            "req",
+            "req.alice",
+            "req.alice.r1",
+            "epoch",
+            "epoch.p",
+            "inc",
+            "inc.123",
+        ] {
             assert!(check_deletable_key(bad).is_err(), "{bad}");
         }
         assert!(check_req_key("req.alice.r1").is_ok());

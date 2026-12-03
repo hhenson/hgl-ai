@@ -809,7 +809,16 @@ impl Bus {
                         .get_key_value(bucket)
                         .await
                         .map(Box::new)
-                        .map_err(|e| missing(&format!("bucket {bucket}"), e))
+                        .map_err(|e| {
+                            if is_unreachable_kv_open(&e) {
+                                BusError::Unreachable {
+                                    url: self.url.clone(),
+                                    reason: format!("opening bucket {bucket}: {e}"),
+                                }
+                            } else {
+                                missing(&format!("bucket {bucket}"), e)
+                            }
+                        })
                 },
             )
             .await
@@ -817,6 +826,23 @@ impl Bus {
         .await
         .map(Box::as_ref)
     }
+}
+
+/// Whether opening a KV bucket failed because the hub request timed out or had no
+/// responders (exit 10 `Unreachable`), rather than because the bucket is absent.
+fn is_unreachable_kv_open(err: &jetstream::context::KeyValueError) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(req) = e.downcast_ref::<jetstream::context::RequestError>() {
+            return matches!(
+                req.kind(),
+                jetstream::context::RequestErrorKind::TimedOut
+                    | jetstream::context::RequestErrorKind::NoResponders
+            );
+        }
+        cur = e.source();
+    }
+    false
 }
 
 /// A seat's durable inbox consumer (`inbox-<seat>`).

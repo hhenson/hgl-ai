@@ -18,14 +18,16 @@ async fn setup_timers_hub(layout: Layout, locks_max_age: Duration) -> Option<(Hu
 }
 
 /// TIMER-18: a holder that confirms its lease, stalls, and resumes after a successor
-/// installs its epoch has its `st` write refused and stops; another holder that confirms,
-/// stalls before its first `def` write, and resumes after a successor's epoch has that
-/// first `def` write refused too.
+/// installs its epoch has its `st` write refused by the store CAS and stops; another
+/// holder that confirms, stalls before its first `def` write, and resumes after a
+/// successor's epoch has that first `def` write refused by the store CAS too.
 async fn stalled_holder_is_fenced_on_st_and_first_def_and_stops(layout: Layout) {
-    let Some((hub, a)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
+    let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
         return;
     };
-    let b = hub.as_role(HubRole::Admin).await;
+    let proxy = SlowAck::start(&hub.url).await;
+    let a = hub.connect_at(&proxy.url, HubRole::Admin).await;
+    let b = hub.connect_at(&proxy.url, HubRole::Admin).await;
     let c = hub.as_role(HubRole::Admin).await;
 
     let mut store_a = TimerStore::try_acquire(&a, "gen-a").await.unwrap();
@@ -39,8 +41,22 @@ async fn stalled_holder_is_fenced_on_st_and_first_def_and_stops(layout: Layout) 
         .unwrap();
     assert!(st_rev > def_rev);
 
-    // A confirms its lease, then stalls until the lease expires.
+    // A confirms its lease, starts its `st` write inside the confirmation window, and
+    // stalls in flight while its lease expires and B installs B's epoch.
     store_a.refresh().await.unwrap();
+    let gen_a = store_a.generation();
+    let (intercepted, release) = proxy.hold_next_outbound(format!("$KV.{KV_TIMERS}.st.coord.t1"));
+    let a_write = tokio::spawn(async move {
+        let r = store_a
+            .put(&a, "st.coord.t1", br#"{"phase":"stale"}"#)
+            .await;
+        (a, store_a, r)
+    });
+    tokio::time::timeout(Duration::from_secs(10), intercepted)
+        .await
+        .expect("A sent st HPUB")
+        .unwrap();
+
     let mut store_b = None;
     within(
         15,
@@ -56,17 +72,21 @@ async fn stalled_holder_is_fenced_on_st_and_first_def_and_stops(layout: Layout) 
     )
     .await;
     let mut store_b = store_b.unwrap();
-    assert!(store_b.generation() > store_a.generation());
+    assert!(store_b.generation() > gen_a);
 
-    // A resumes and tries to write `st`: refused with Fenced, value unchanged, A stops.
-    let err = store_a
-        .put(&a, "st.coord.t1", br#"{"phase":"stale"}"#)
-        .await
-        .unwrap_err();
+    // A resumes: store refuses `st` with Fenced, value unchanged, A stops.
+    release.send(()).unwrap();
+    let (a, mut store_a, err) = a_write.await.unwrap();
+    let err = err.unwrap_err();
     assert!(matches!(err, BusError::Fenced { .. }), "{err:?}");
     assert!(store_a.is_stopped());
     assert_eq!(
-        b.timers_get("st.coord.t1").await.unwrap().unwrap().value,
+        direct
+            .timers_get("st.coord.t1")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
         br#"{"phase":"idle"}"#
     );
     // Once stopped, A refuses every further write/delete/purge/refresh without writing.
@@ -86,10 +106,28 @@ async fn stalled_holder_is_fenced_on_st_and_first_def_and_stops(layout: Layout) 
         store_a.refresh().await,
         Err(BusError::LeaseLost { .. })
     ));
-    assert_eq!(b.timers_get("def.coord.after_stop").await.unwrap(), None);
+    assert_eq!(
+        direct.timers_get("def.coord.after_stop").await.unwrap(),
+        None
+    );
 
-    // Now B confirms its lease and stalls BEFORE its first `def` write for a new timer.
+    // Now B confirms its lease, starts its first `def` write for a new timer, and stalls
+    // in flight while C takes over and installs C's epoch.
     store_b.refresh().await.unwrap();
+    let gen_b = store_b.generation();
+    let (intercepted, release) =
+        proxy.hold_next_outbound(format!("$KV.{KV_TIMERS}.def.coord.brand-new"));
+    let b_write = tokio::spawn(async move {
+        let r = store_b
+            .put(&b, "def.coord.brand-new", br#"{"gen":2}"#)
+            .await;
+        (store_b, r)
+    });
+    tokio::time::timeout(Duration::from_secs(10), intercepted)
+        .await
+        .expect("B sent def HPUB")
+        .unwrap();
+
     let mut store_c = None;
     within(
         15,
@@ -105,13 +143,12 @@ async fn stalled_holder_is_fenced_on_st_and_first_def_and_stops(layout: Layout) 
     )
     .await;
     let mut store_c = store_c.unwrap();
-    assert!(store_c.generation() > store_b.generation());
+    assert!(store_c.generation() > gen_b);
 
-    // B resumes and attempts its first `def` write: refused, nothing created, B stops.
-    let err = store_b
-        .put(&b, "def.coord.brand-new", br#"{"gen":2}"#)
-        .await
-        .unwrap_err();
+    // B resumes: store refuses its first `def` write, nothing created, B stops.
+    release.send(()).unwrap();
+    let (store_b, err) = b_write.await.unwrap();
+    let err = err.unwrap_err();
     assert!(matches!(err, BusError::Fenced { .. }), "{err:?}");
     assert!(store_b.is_stopped());
     assert_eq!(c.timers_get("def.coord.brand-new").await.unwrap(), None);
@@ -297,8 +334,8 @@ async fn writes_succeed_after_32_purge_markers_expire_at_the_tip_and_req_leaves_
         .await;
     assert_eq!(
         all_subjects.len(),
-        2,
-        "only epoch and req.alice.long-ttl remain: {all_subjects:?}"
+        3,
+        "only incarnation anchor, epoch, and req.alice.long-ttl remain: {all_subjects:?}"
     );
     // The stream's last sequence never went back after the 32 markers expired at the tip.
     let info = stream.info().await.unwrap();
@@ -319,13 +356,16 @@ async fn writes_succeed_after_32_purge_markers_expire_at_the_tip_and_req_leaves_
         br#"{"ok":true}"#
     );
 
-    // A former holder's purge at its stale sequence is still refused.
+    // A former holder's purge after its lease expired is refused and stops the holder.
     let stale_err = stale_a
         .purge_req_with_ttl(&a, "req.batch.r0", Duration::from_secs(1))
         .await
         .unwrap_err();
     assert!(
-        matches!(stale_err, BusError::Fenced { .. }),
+        matches!(
+            stale_err,
+            BusError::Fenced { .. } | BusError::LeaseLost { .. }
+        ),
         "{stale_err:?}"
     );
     assert!(stale_a.is_stopped());
@@ -493,14 +533,17 @@ async fn delayed_former_holder_cannot_install_epoch_or_hijack_recreated_buckets(
         let b = hub.as_role(HubRole::Admin).await;
         let mut store_a = TimerStore::try_acquire(&a, "gen-a").await.unwrap();
         let seq_a = store_a.put(&a, "st.u.t1", br#"{"v":1}"#).await.unwrap();
-        assert_eq!(seq_a, 2);
+        assert_eq!(seq_a, 3);
 
         let js = hub.raw().await;
         js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
         js.create_stream(bucket_config()).await.unwrap();
-        // Bring the recreated KV_HGL_TIMERS to the exact same sequence (2) so only the
-        // bucket identity check prevents A's stale write from succeeding!
+        // Bring the recreated KV_HGL_TIMERS to the exact same sequence (3) so only the
+        // bucket identity / incarnation check prevents A's stale write from succeeding!
         let kv = js.get_key_value(KV_TIMERS).await.unwrap();
+        kv.put("inc.other", b"other".as_slice().into())
+            .await
+            .unwrap();
         kv.put(TIMER_EPOCH_KEY, br#"{"holder":"other"}"#.as_slice().into())
             .await
             .unwrap();
@@ -607,7 +650,7 @@ async fn recreated_stream_rejects_in_flight_purge_and_delayed_epoch_preserving_s
             .put(&a, "req.u.r1", br#"{"owner":"a"}"#)
             .await
             .unwrap();
-        assert_eq!(seq_a, 2);
+        assert_eq!(seq_a, 3);
 
         // Hold A's purge HPUB right after A finishes its pre-publish identity checks.
         let (intercepted, release) = proxy.hold_next_outbound(format!("$KV.{KV_TIMERS}.req.u.r1"));
@@ -623,7 +666,8 @@ async fn recreated_stream_rejects_in_flight_purge_and_delayed_epoch_preserving_s
             .unwrap();
 
         // While A's purge is paused in flight: wait for A's lease to expire, recreate
-        // HGL_TIMERS, let B install its epoch at seq 1, and write B's request at seq 2.
+        // HGL_TIMERS, let B install its incarnation anchor (1) + epoch (2), and write B's
+        // request at seq 3 (equal sequence!).
         let js = hub.raw().await;
         js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
         js.create_stream(bucket_config()).await.unwrap();
@@ -646,7 +690,7 @@ async fn recreated_stream_rejects_in_flight_purge_and_delayed_epoch_preserving_s
             .put(&b, "req.u.r1", br#"{"owner":"b"}"#)
             .await
             .unwrap();
-        assert_eq!(seq_b, 2, "equal sequence in recreated stream");
+        assert_eq!(seq_b, 3, "equal sequence in recreated stream");
 
         // Release A's paused purge HPUB.
         release.send(()).unwrap();
@@ -664,24 +708,24 @@ async fn recreated_stream_rejects_in_flight_purge_and_delayed_epoch_preserving_s
             .unwrap()
             .expect("B's request must not be erased by A's stale purge");
         assert_eq!(b_entry.value, br#"{"owner":"b"}"#);
-        assert_eq!(b_entry.revision, 2);
+        assert_eq!(b_entry.revision, 3);
         let b_next = store_b
             .put(&b, "st.u.after", br#"{"ok":true}"#)
             .await
             .expect("B's next write must not be fenced");
-        assert_eq!(b_next, 3);
+        assert_eq!(b_next, 4);
         assert!(store_b.release().await.unwrap());
     }
 
-    // Part B: delayed epoch install expecting sequence 1 after B recreates HGL_TIMERS and
-    // installs its epoch at sequence 1.
+    // Part B: delayed epoch install expecting sequence 2 after B recreates HGL_TIMERS and
+    // installs its incarnation anchor (1) + epoch (2).
     {
         let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
             return;
         };
-        // Seed old stream with an epoch at seq 1 so A's epoch install expects seq 1.
+        // Seed old stream with inc (1) + epoch (2) so A's epoch install expects seq 2.
         let seed = TimerStore::try_acquire(&direct, "seed").await.unwrap();
-        assert_eq!(seed.token(), Some(1));
+        assert_eq!(seed.token(), Some(2));
         assert!(seed.release().await.unwrap());
 
         let proxy = SlowAck::start(&hub.url).await;
@@ -701,7 +745,7 @@ async fn recreated_stream_rejects_in_flight_purge_and_delayed_epoch_preserving_s
             .unwrap();
 
         // While A's epoch install is paused in flight: recreate HGL_TIMERS, wait for A's
-        // 1 s lease to expire, and let B install its epoch at sequence 1.
+        // 1 s lease to expire, and let B install its incarnation anchor (1) + epoch (2).
         let js = hub.raw().await;
         js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
         js.create_stream(bucket_config()).await.unwrap();
@@ -720,7 +764,7 @@ async fn recreated_stream_rejects_in_flight_purge_and_delayed_epoch_preserving_s
         )
         .await;
         let mut store_b = store_b.unwrap();
-        assert_eq!(store_b.token(), Some(1));
+        assert_eq!(store_b.token(), Some(2));
 
         // Release A's delayed epoch HPUB.
         release.send(()).unwrap();
@@ -733,12 +777,12 @@ async fn recreated_stream_rejects_in_flight_purge_and_delayed_epoch_preserving_s
         // B's epoch and subsequent write are completely untouched.
         let ep = direct.timers_epoch().await.unwrap().unwrap();
         assert_eq!(ep.holder, "gen-b");
-        assert_eq!(direct.timers_last_sequence().await.unwrap(), 1);
+        assert_eq!(direct.timers_last_sequence().await.unwrap(), 2);
         let b_next = store_b
             .put(&b, "st.u.after-epoch", br#"{"ok":true}"#)
             .await
             .expect("B's next write must succeed");
-        assert_eq!(b_next, 2);
+        assert_eq!(b_next, 3);
         assert!(store_b.release().await.unwrap());
     }
 }
@@ -963,6 +1007,320 @@ async fn epoch_and_probe_read_timeouts_preserve_unreachable(layout: Layout) {
     );
 }
 
+/// r5 round 2 Finding 1 (P1): delayed epoch install after (a) expired tip + JetStream
+/// restart, and (b) failed `timers_fence_check()` on an empty bucket, cannot overwrite a
+/// successor in a recreated stream at an equal sequence.
+async fn expired_restart_and_empty_probe_tips_cannot_overwrite_recreated_successor(layout: Layout) {
+    // Part A: expired purge marker at tip + JetStream restart + stream recreation.
+    {
+        let Some((mut hub, direct)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
+            return;
+        };
+        let mut seed = TimerStore::try_acquire(&direct, "seed").await.unwrap();
+        seed.put(&direct, "req.u.r1", br#"{"ok":1}"#).await.unwrap();
+        let purged_seq = seed
+            .purge_req_with_ttl(&direct, "req.u.r1", Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(purged_seq, 4);
+        assert!(seed.release().await.unwrap());
+
+        let js = hub.raw().await;
+        let kv = js.get_key_value(KV_TIMERS).await.unwrap();
+        within(15, "req.u.r1 purge marker expires", async || {
+            kv.entry("req.u.r1").await.unwrap().is_none()
+        })
+        .await;
+        hub.restart_same_port();
+
+        let proxy = SlowAck::start(&hub.url).await;
+        let a = hub.connect_at(&proxy.url, HubRole::Admin).await;
+        let b = hub.as_role(HubRole::Admin).await;
+        let direct2 = hub.as_role(HubRole::Admin).await;
+
+        let lease_a = a
+            .lock_acquire(TIMER_GENERATOR_LEASE, "gen-a")
+            .await
+            .unwrap();
+        let (intercepted, release) =
+            proxy.hold_next_outbound(format!("$KV.{KV_TIMERS}.{TIMER_EPOCH_KEY}"));
+        let a_install = tokio::spawn(async move { TimerStore::from_lease(&a, lease_a).await });
+        tokio::time::timeout(Duration::from_secs(10), intercepted)
+            .await
+            .expect("A sent epoch HPUB after expired tip + restart")
+            .unwrap();
+
+        // While A's epoch HPUB (expecting seq 4) is held: recreate HGL_TIMERS, wait for
+        // A's 1 s lease to expire, and let B bring the replacement stream to exact seq 4!
+        let js2 = hub.raw().await;
+        js2.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
+        js2.create_stream(bucket_config()).await.unwrap();
+        let mut store_b = None;
+        within(
+            15,
+            "B acquires in recreated stream",
+            async || match TimerStore::try_acquire(&b, "gen-b").await {
+                Ok(s) => {
+                    store_b = Some(s);
+                    true
+                }
+                Err(BusError::Held { .. }) => false,
+                Err(e) => panic!("{e}"),
+            },
+        )
+        .await;
+        let mut store_b = store_b.unwrap();
+        store_b.put(&b, "def.u.b", br#"{"b":1}"#).await.unwrap();
+        let seq_b = store_b.put(&b, "st.u.b", br#"{"b":2}"#).await.unwrap();
+        assert_eq!(seq_b, purged_seq, "replacement stream at equal sequence 4");
+
+        // Release A's delayed epoch HPUB: refused at commit by the incarnation anchor!
+        release.send(()).unwrap();
+        let res_a = a_install.await.unwrap();
+        assert!(
+            matches!(res_a, Err(BusError::LeaseLost { .. })),
+            "{res_a:?}"
+        );
+
+        assert_eq!(
+            direct2.timers_epoch().await.unwrap().unwrap().holder,
+            "gen-b"
+        );
+        assert_eq!(direct2.timers_last_sequence().await.unwrap(), purged_seq);
+        assert_eq!(
+            direct2.timers_get("st.u.b").await.unwrap().unwrap().value,
+            br#"{"b":2}"#
+        );
+        let next_b = store_b
+            .put(&b, "st.u.b2", br#"{"b":3}"#)
+            .await
+            .expect("B's next write must succeed");
+        assert_eq!(next_b, purged_seq + 1);
+        assert!(store_b.release().await.unwrap());
+    }
+
+    // Part B: failed public `timers_fence_check()` on empty bucket leaves a tagged cleanup
+    // purge at seq 2; holding A's incarnation-anchor install while B recreates HGL_TIMERS
+    // to seq 2 must refuse A at commit without fencing B.
+    {
+        let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
+            return;
+        };
+        assert!(matches!(
+            direct.timers_fence_check().await,
+            Err(BusError::FenceUnsupported(_))
+        ));
+        let old_id = direct.timers_identity().await.unwrap();
+        assert_eq!(direct.timers_last_sequence().await.unwrap(), 2);
+
+        let proxy = SlowAck::start(&hub.url).await;
+        let a = hub.connect_at(&proxy.url, HubRole::Admin).await;
+        let b = hub.as_role(HubRole::Admin).await;
+
+        let lease_a = a
+            .lock_acquire(TIMER_GENERATOR_LEASE, "gen-a")
+            .await
+            .unwrap();
+        let (intercepted, release) =
+            proxy.hold_next_outbound(format!("$KV.{KV_TIMERS}.inc.{old_id}"));
+        let a_install = tokio::spawn(async move { TimerStore::from_lease(&a, lease_a).await });
+        tokio::time::timeout(Duration::from_secs(10), intercepted)
+            .await
+            .expect("A sent inc anchor HPUB")
+            .unwrap();
+
+        let js = hub.raw().await;
+        js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
+        js.create_stream(bucket_config()).await.unwrap();
+        let mut store_b = None;
+        within(
+            15,
+            "B acquires in recreated stream",
+            async || match TimerStore::try_acquire(&b, "gen-b").await {
+                Ok(s) => {
+                    store_b = Some(s);
+                    true
+                }
+                Err(BusError::Held { .. }) => false,
+                Err(e) => panic!("{e}"),
+            },
+        )
+        .await;
+        let mut store_b = store_b.unwrap();
+        assert_eq!(
+            store_b.token(),
+            Some(2),
+            "replacement stream at equal seq 2"
+        );
+
+        release.send(()).unwrap();
+        let res_a = a_install.await.unwrap();
+        assert!(
+            matches!(res_a, Err(BusError::LeaseLost { .. })),
+            "{res_a:?}"
+        );
+
+        assert_eq!(
+            direct.timers_epoch().await.unwrap().unwrap().holder,
+            "gen-b"
+        );
+        assert_eq!(direct.timers_last_sequence().await.unwrap(), 2);
+        let next_b = store_b
+            .put(&b, "st.u.after-probe", br#"{"ok":true}"#)
+            .await
+            .expect("B's next write must succeed");
+        assert_eq!(next_b, 3);
+        assert!(store_b.release().await.unwrap());
+    }
+}
+
+/// r5 round 2 Finding 2 (P1): pausing the final `STREAM.INFO.KV_HGL_TIMERS` after A's
+/// post-epoch lease confirmation past `locks_max_age` while B takes `timer.generator`
+/// (without installing B's epoch) must refuse to return a writer.
+async fn expired_confirmation_during_final_stream_info_cannot_return_writer(layout: Layout) {
+    let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
+        return;
+    };
+    // Seed inc + epoch and pre-warm A's `timers_fence_check` on this server_id so
+    // `from_lease` makes a deterministic number of STREAM.INFO.KV_HGL_TIMERS calls:
+    //   skip 0: loop `stream_state`
+    //   skip 1: post-epoch `stream_identity`
+    //   skip 2: FINAL `stream_state` right after post-epoch `confirm_lease_on_bus`!
+    let seed = TimerStore::try_acquire(&direct, "seed").await.unwrap();
+    assert!(seed.release().await.unwrap());
+
+    let proxy = SlowAck::start(&hub.url).await;
+    let a = hub.connect_at(&proxy.url, HubRole::Admin).await;
+    let b = hub.as_role(HubRole::Admin).await;
+    a.timers_fence_check().await.unwrap();
+
+    let lease_a = a
+        .lock_acquire(TIMER_GENERATOR_LEASE, "gen-a")
+        .await
+        .unwrap();
+    let (intercepted, release) =
+        proxy.hold_nth_outbound(format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"), 2);
+    let a_install = tokio::spawn(async move { TimerStore::from_lease(&a, lease_a).await });
+    tokio::time::timeout(Duration::from_secs(10), intercepted)
+        .await
+        .expect("A sent final STREAM.INFO.KV_HGL_TIMERS")
+        .unwrap();
+
+    // While A's final STREAM.INFO is paused: wait for A's 1 s lease to expire and have B
+    // acquire timer.generator WITHOUT installing B's epoch.
+    let mut lease_b = None;
+    within(
+        15,
+        "B acquires timer.generator during final STREAM.INFO pause",
+        async || match b.lock_acquire(TIMER_GENERATOR_LEASE, "gen-b").await {
+            Ok(l) => {
+                lease_b = Some(l);
+                true
+            }
+            Err(BusError::Held { .. }) => false,
+            Err(e) => panic!("{e}"),
+        },
+    )
+    .await;
+    let lease_b = lease_b.unwrap();
+
+    // Release A's final STREAM.INFO: A's confirmation deadline has expired -> LeaseLost!
+    release.send(()).unwrap();
+    let res_a = a_install.await.unwrap();
+    assert!(
+        matches!(res_a, Err(BusError::LeaseLost { .. })),
+        "expired confirmation during final STREAM.INFO must fail with LeaseLost: {res_a:?}"
+    );
+    assert_eq!(
+        direct
+            .lock_get(TIMER_GENERATOR_LEASE)
+            .await
+            .unwrap()
+            .unwrap()
+            .holder,
+        "gen-b"
+    );
+
+    // B installs its epoch and writes normally.
+    let mut store_b = TimerStore::from_lease(&b, lease_b).await.unwrap();
+    store_b.put(&b, "def.u.b", br#"{"by":"b"}"#).await.unwrap();
+    assert!(store_b.release().await.unwrap());
+}
+
+/// r5 round 2 Finding 3 (P2): a sequence race (10071) on the message-id capability probe
+/// must NOT be accepted as proof of 10070 (`WrongLastMessageId`); persistent races fail
+/// closed without caching success, while a clean retry succeeds.
+async fn fence_check_requires_10070_on_msg_id_probe_and_fails_closed_on_races(layout: Layout) {
+    let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(30)).await else {
+        return;
+    };
+    let mut seed = TimerStore::try_acquire(&direct, "seed").await.unwrap();
+    let proxy = SlowAck::start(&hub.url).await;
+    let bus = hub.connect_at(&proxy.url, HubRole::Admin).await;
+
+    // Hold Probe 3's HPUB (skip 0 = Probe 1, skip 1 = Probe 2, skip 2 = Probe 3 attempt 1).
+    // Advance the stream on ALL 4 retry attempts of Probe 3 so every attempt gets 10071.
+    let mut hold = Some(proxy.hold_nth_outbound(format!("$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"), 2));
+    let check_task = tokio::spawn(async move {
+        let r = bus.timers_fence_check().await;
+        (bus, r)
+    });
+    for attempt in 0..4 {
+        let (intercepted, release) = hold.take().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), intercepted)
+            .await
+            .unwrap_or_else(|_| panic!("Probe 3 attempt {attempt} intercepted"))
+            .unwrap();
+        // Advance stream tip while Probe 3 is held so Probe 3 gets 10071 instead of 10070.
+        seed.put(
+            &direct,
+            &format!("st.race.{attempt}"),
+            format!("{{\"a\":{attempt}}}").as_bytes(),
+        )
+        .await
+        .unwrap();
+        if attempt < 3 {
+            hold = Some(proxy.hold_next_outbound(format!("$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}")));
+        }
+        release.send(()).unwrap();
+    }
+    let (bus, res) = check_task.await.unwrap();
+    assert!(
+        matches!(res, Err(BusError::FenceUnsupported(_))),
+        "four 10071 races on msg-id probe must fail closed: {res:?}"
+    );
+
+    // Failure was NOT cached: once contention stops, a subsequent check succeeds cleanly.
+    bus.timers_fence_check().await.unwrap();
+    assert!(seed.release().await.unwrap());
+}
+
+/// r5 round 2 Finding 4 (P2): delaying the initial `STREAM.INFO.KV_HGL_TIMERS` on a cold
+/// `Bus` preserves `BusError::Unreachable` (exit 10), and succeeds once the hub answers.
+async fn cold_bucket_open_timeout_preserves_unreachable(layout: Layout) {
+    let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(30)).await else {
+        return;
+    };
+    let seed = TimerStore::try_acquire(&direct, "seed").await.unwrap();
+    assert!(seed.release().await.unwrap());
+
+    let proxy = SlowAck::start(&hub.url).await;
+    let cold = hub.connect_at(&proxy.url, HubRole::Admin).await;
+    proxy.delay_next_subject(
+        format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
+        Duration::from_secs(12),
+    );
+    let err = cold.timers_get(TIMER_EPOCH_KEY).await.unwrap_err();
+    assert!(
+        matches!(err, BusError::Unreachable { .. }),
+        "cold STREAM.INFO timeout must be Unreachable: {err:?}"
+    );
+
+    // Once the hub answers, the same cold Bus opens the bucket and reads the epoch.
+    let entry = cold.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap();
+    assert!(!entry.value.is_empty());
+}
+
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
     stalled_holder_is_fenced_on_st_and_first_def_and_stops,
     writes_succeed_after_32_purge_markers_expire_at_the_tip_and_req_leaves_no_history,
@@ -975,4 +1333,8 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     from_lease_binds_destination_hub_and_derives_holder_from_lease,
     delete_rejects_req_keys_without_leaving_permanent_marker,
     epoch_and_probe_read_timeouts_preserve_unreachable,
+    expired_restart_and_empty_probe_tips_cannot_overwrite_recreated_successor,
+    expired_confirmation_during_final_stream_info_cannot_return_writer,
+    fence_check_requires_10070_on_msg_id_probe_and_fails_closed_on_races,
+    cold_bucket_open_timeout_preserves_unreachable,
 } }
