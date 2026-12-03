@@ -169,7 +169,7 @@ fn plan_retirement(
     let mut plan = Vec::new();
     for entry in listed {
         let prior = entry.value.as_str();
-        if prior.trim().is_empty() || prior == want {
+        if prior.is_empty() || prior == want {
             continue;
         }
         let path = entry.path(sys)?;
@@ -286,15 +286,44 @@ impl Listed {
     }
 }
 
-/// What `git config --global --show-origin --get-all include.path` lists, each value with the
-/// file it is in (`file:<path>`, a tab, the value; a value with no origin has none). A key that
-/// is not set is the one ordinary failure (exit 1, nothing said); any other failure, or a run
-/// that cannot happen, says nothing about what is included and stops the install.
+/// The origin and value pairs of `git config --show-origin -z --get-all`: each is the origin
+/// (`file:<path>`), a NUL, the value and a NUL, so a value is taken exactly as Git holds it,
+/// whatever it ends or contains (a newline, trailing white space). `None` when the output is not
+/// whole pairs.
+fn parse_listing(stdout: &str) -> Option<Vec<Listed>> {
+    if stdout.is_empty() {
+        return Some(Vec::new());
+    }
+    let parts: Vec<&str> = stdout.strip_suffix('\0')?.split('\0').collect();
+    if !parts.len().is_multiple_of(2) {
+        return None;
+    }
+    Some(
+        parts
+            .chunks(2)
+            .map(|pair| Listed {
+                value: pair[1].to_string(),
+                // A quoted origin (a path Git had to escape) is not read.
+                base: pair[0]
+                    .strip_prefix("file:")
+                    .filter(|p| !p.starts_with('"'))
+                    .and_then(|p| Path::new(p).parent())
+                    .map(Path::to_path_buf),
+            })
+            .collect(),
+    )
+}
+
+/// What `git config --global --show-origin -z --get-all include.path` lists, each value with the
+/// file it is in. A key that is not set is the one ordinary failure (exit 1, nothing said); any
+/// other failure, or a run that cannot happen, says nothing about what is included and stops the
+/// install.
 fn listed_includes(sys: &dyn System) -> Result<Vec<Listed>> {
     let cmd = Cmd::new("git").args([
         "config",
         "--global",
         "--show-origin",
+        "-z",
         "--get-all",
         "include.path",
     ]);
@@ -305,26 +334,8 @@ fn listed_includes(sys: &dyn System) -> Result<Vec<Listed>> {
     };
     match sys.query(&cmd) {
         Err(e) => Err(cannot(e.kind().to_string())),
-        Ok(o) if o.ok() && !o.stdout_invalid => Ok(o
-            .stdout
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| match l.split_once('\t') {
-                Some((origin, value)) => Listed {
-                    value: value.to_string(),
-                    // A quoted origin (a path Git had to escape) is not read.
-                    base: origin
-                        .strip_prefix("file:")
-                        .filter(|p| !p.starts_with('"'))
-                        .and_then(|p| Path::new(p).parent())
-                        .map(Path::to_path_buf),
-                },
-                None => Listed {
-                    value: l.trim().to_string(),
-                    base: None,
-                },
-            })
-            .collect()),
+        Ok(o) if o.ok() && !o.stdout_invalid => parse_listing(&o.stdout)
+            .ok_or_else(|| cannot("its output is not origin and value pairs".into())),
         Ok(o)
             if o.code == Some(1)
                 && !o.timed_out
@@ -635,7 +646,7 @@ file = "{d}/cred/forge.token"
         let listed = format!("{}\n", prior.display());
         sys.on(move |c| {
             if c.line().contains("--get-all") {
-                Output::success(listed.clone())
+                Output::success(z(&listed))
             } else {
                 Output::success("")
             }
@@ -684,7 +695,7 @@ file = "{d}/cred/forge.token"
         let sys2 = Fake::new(dir.path(), crate::Os::Linux);
         sys2.on(move |c| {
             if c.line().contains("--get-all") {
-                Output::success(listed.clone())
+                Output::success(z(&listed))
             } else {
                 Output::success("")
             }
@@ -782,7 +793,7 @@ file = "{d}/cred/forge.token"
         let sys = Fake::new(dir.path(), crate::Os::Linux);
         sys.on(move |c| {
             if c.line().contains("--get-all") {
-                Output::success(listed.clone())
+                Output::success(z(&listed))
             } else {
                 Output::success("")
             }
@@ -830,7 +841,7 @@ file = "{d}/cred/forge.token"
         let sys = Fake::new(dir.path(), crate::Os::Linux);
         sys.on(move |c| {
             if c.line().contains("--get-all") {
-                Output::success(listed.clone())
+                Output::success(z(&listed))
             } else {
                 Output::success("")
             }
@@ -879,7 +890,7 @@ file = "{d}/cred/forge.token"
         let sys = Fake::new(dir.path(), crate::Os::Linux);
         sys.on(move |c| {
             if c.line().contains("--get-all") {
-                Output::success(listed.clone())
+                Output::success(z(&listed))
             } else {
                 Output::success("")
             }
@@ -924,7 +935,7 @@ file = "{d}/cred/forge.token"
         let sys = Fake::new(dir.path(), crate::Os::Linux);
         sys.on(move |c| {
             if c.line().contains("--get-all") {
-                Output::success(listed.clone())
+                Output::success(z(&listed))
             } else {
                 Output::success("")
             }
@@ -964,7 +975,7 @@ file = "{d}/cred/forge.token"
             let sys = Fake::new(dir.path(), crate::Os::Linux);
             sys.on(move |c| {
                 if c.line().contains("--get-all") {
-                    Output::success(listed.clone())
+                    Output::success(z(&listed))
                 } else {
                     Output::success("")
                 }
@@ -995,7 +1006,7 @@ file = "{d}/cred/forge.token"
         let listed = format!("{}\n", dest.display());
         sys.on(move |c| {
             if c.line().contains("--get-all") {
-                Output::success(listed.clone())
+                Output::success(z(&listed))
             } else {
                 Output::success("")
             }
@@ -1111,11 +1122,24 @@ file = "{d}/cred/forge.token"
         assert!(!file.exists());
     }
 
+    /// Git's `-z --show-origin` form of `listed`, one entry per line, each `value` or
+    /// `origin<TAB>value` (an entry with no origin is from standard input).
+    fn z(listed: &str) -> String {
+        listed
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                let (origin, value) = l.split_once('\t').unwrap_or(("standard input:", l));
+                format!("{origin}\0{value}\0")
+            })
+            .collect()
+    }
+
     /// A configuration that lists `listed` (one per line) as `include.path`.
     fn lists(sys: &Fake, listed: String) {
         sys.on(move |c| {
             if c.line().contains("--get-all") {
-                Output::success(listed.clone())
+                Output::success(z(&listed))
             } else {
                 Output::success("")
             }
@@ -1378,6 +1402,76 @@ file = "{d}/cred/forge.token"
     }
 
     #[tokio::test]
+    async fn an_include_path_is_kept_exactly_through_enumeration_and_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let file = dir.path().join("cred/forge.token");
+        std::fs::create_dir_all(dir.path().join("cred")).unwrap();
+        let cfg = dir.path().join("cred/config");
+        // A relative value that ends in a newline, one that ends in a space, and one that
+        // differs from a plain name only by that: three different files.
+        let names = ["nl.git-include\n", "sp.git-include ", "nl.git-include"];
+        for n in names {
+            let text = if n == "nl.git-include" {
+                // The plain one is not ours and must survive the others being retired.
+                "[user]\n\tname = x\n".to_string()
+            } else {
+                format!(
+                    "{INCLUDE_HEADER}; holds no token.\n[credential \"https://old.example\"]\n\thelper = \"!f() {{ cat '{}'; }}; f\"\n",
+                    file.display()
+                )
+            };
+            std::fs::write(dir.path().join("cred").join(n), text).unwrap();
+        }
+        let listing: String = names
+            .iter()
+            .map(|n| format!("file:{}\0{n}\0", cfg.display()))
+            .collect();
+        let sys = Fake::new(dir.path(), crate::Os::Linux);
+        sys.on(move |c| {
+            if c.line().contains("--get-all") {
+                assert!(c.line().contains(" -z "), "{}", c.line());
+                Output::success(listing.clone())
+            } else {
+                Output::success("")
+            }
+        });
+        let http = forge_of(ForgeRole::Bridge, "", "bridge-a");
+        install_credential(&sys, &f, &http, "tok", &att("tok"))
+            .await
+            .unwrap();
+        // The two that were ours are gone; the one a trailing newline or space separates from
+        // them is still there.
+        assert!(!dir.path().join("cred/nl.git-include\n").exists());
+        assert!(!dir.path().join("cred/sp.git-include ").exists());
+        assert!(dir.path().join("cred/nl.git-include").exists());
+        // Each unset names its own value, exactly.
+        let runs = sys.queries();
+        let unset: Vec<String> = sys
+            .runs()
+            .into_iter()
+            .filter(|r| r.contains("--unset-all"))
+            .collect();
+        assert_eq!(unset.len(), 2, "{unset:?} {runs:?}");
+        assert!(
+            unset.iter().any(|r| r.ends_with("nl.git-include\n")),
+            "{unset:?}"
+        );
+        assert!(
+            unset.iter().any(|r| r.ends_with("sp.git-include ")),
+            "{unset:?}"
+        );
+        // Output that is not whole pairs is not a listing.
+        assert!(parse_listing("file:/x\0v\0file:/y\0").is_none());
+        assert!(parse_listing("file:/x\0v").is_none());
+        assert_eq!(parse_listing("").unwrap().len(), 0);
+        assert_eq!(
+            parse_listing("file:/a/config\0 v \n\0").unwrap()[0].value,
+            " v \n"
+        );
+    }
+
+    #[tokio::test]
     async fn a_relative_include_is_read_where_the_file_that_lists_it_is() {
         let dir = tempfile::tempdir().unwrap();
         let f = forge(dir.path());
@@ -1468,7 +1562,7 @@ file = "{d}/cred/forge.token"
         let listed = format!("{}\n", inc.display());
         sys.on(move |c| {
             if c.line().contains("--get-all") {
-                Output::success(listed.clone())
+                Output::success(z(&listed))
             } else {
                 Output::success("")
             }

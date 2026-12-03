@@ -1223,7 +1223,9 @@ off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
    replacement (`dir/./name`, a symbolic link, the same directory under another name such as a
    bind mount, with the same final name) is the destination and is kept; a separate hard
    link to it is the same file only until the replacement, so it is retired like any earlier
-   include. The Git value that was listed is the one unset. A section is retired for its token
+   include. The Git value that was listed is the one unset, and it is kept exactly: the listing is read
+   NUL-delimited (`git config -z --show-origin`), so a value that ends in a newline or white
+   space, or differs from another only by that, names the file it names. A section is retired for its token
    only when a `helper` value, parsed as Git parses it (quotes, escapes, comments), reads the
    token file: text in a comment or another key does not count. A listed include that is
    absent is skipped (Git skips it), and one that cannot be read or decoded stops the install
