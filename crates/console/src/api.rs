@@ -120,12 +120,31 @@ fn public_segment(value: &str) -> Option<&str> {
 fn public_links(
     config: &hgl_ai_config::Config,
 ) -> Result<std::collections::BTreeMap<String, ForgeLink>, ApiError> {
-    let resolved = config.resolve_forge_repos().map_err(|_| {
-        error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "invalid forge configuration",
-        )
-    })?;
+    let resolved = match config.resolve_forge_repos() {
+        Ok(resolved) => resolved,
+        Err(_) if config.forge.is_none() => {
+            return Ok(config
+                .github
+                .repos
+                .iter()
+                .map(|repo| {
+                    (
+                        repo.clone(),
+                        ForgeLink {
+                            owner: String::new(),
+                            web_base: String::new(),
+                        },
+                    )
+                })
+                .collect());
+        }
+        Err(_) => {
+            return Err(error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "invalid forge configuration",
+            ));
+        }
+    };
     Ok(resolved
         .into_iter()
         .map(|(repo, profile)| {
