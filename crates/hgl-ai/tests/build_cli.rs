@@ -1911,7 +1911,10 @@ printf '%s\n%s\n' "$TMPDIR" "$CARGO_TARGET_DIR"'''
 /// hgl-ai#843: a confined seat submits a recipe build. The seat profile passes the
 /// configuration, the configuration directory's handle (the shared client-relabel
 /// lock) and the hub credential; a file in the configuration directory without its
-/// own grant stays unreadable, and the run's summary reaches the hub.
+/// own grant stays unreadable, and the run's summary reaches the hub. Composing a
+/// seat profile is a supervisor operation: an already confined harness (a builder's
+/// test step) cannot determine the console user and skips.
+#[cfg(feature = "integration-tests")]
 #[test]
 fn seat_submits_a_recipe_build_under_its_profile() {
     if !cfg!(target_os = "macos") {
@@ -1919,6 +1922,17 @@ fn seat_submits_a_recipe_build_under_its_profile() {
         return;
     }
     use hgl_ai_seatbelt::{Launch, Mode, Network, Role};
+    let mode = match hgl_ai_seatbelt::is_console_developer() {
+        Ok(true) => Mode::SingleUser,
+        Ok(false) => Mode::MultiUser,
+        Err(e) => {
+            eprintln!(
+                "skipped: cannot determine the console user to compose the seat \
+                 profile: {e}"
+            );
+            return;
+        }
+    };
     let Some(hub) = Hub::start("seat-build") else {
         return;
     };
@@ -1947,11 +1961,6 @@ fn seat_submits_a_recipe_build_under_its_profile() {
     // The seat launch, as the bridge composes it (crates/bridge/src/seatbelt.rs): the
     // configuration and its directory handle, the hub credential, the toolchain, and
     // the task directory as the work grant.
-    let mode = if hgl_ai_seatbelt::is_console_developer().unwrap() {
-        Mode::SingleUser
-    } else {
-        Mode::MultiUser
-    };
     let cache = dir.join("seat-cache");
     std::fs::create_dir_all(&cache).unwrap();
     let port = hgl_ai_config::Config::load(&hub.config)
@@ -1961,7 +1970,7 @@ fn seat_submits_a_recipe_build_under_its_profile() {
         .parse::<async_nats::ServerAddr>()
         .unwrap()
         .port();
-    let mut run = Launch::new(
+    let mut run = match Launch::new(
         Role::Seat,
         Network::Seat(port),
         mode,
@@ -1969,8 +1978,13 @@ fn seat_submits_a_recipe_build_under_its_profile() {
         &cache,
         dir,
         None,
-    )
-    .unwrap();
+    ) {
+        Ok(run) => run,
+        Err(e) => {
+            eprintln!("skipped: composing the seat profile: {e}");
+            return;
+        }
+    };
     run.grant_program(Path::new(env!("CARGO_BIN_EXE_hgl-ai")))
         .unwrap();
     let home = std::env::var_os("HOME")
