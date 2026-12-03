@@ -123,11 +123,10 @@ fn resolved(sys: &dyn System, p: &Path) -> Result<PathBuf> {
     let mut cur = p;
     loop {
         if sys.exists(cur) {
-            let out = sys
-                .query(&Cmd::new("readlink").args(["-f", &cur.display().to_string()]))
+            let real = sys
+                .canonicalize(cur)
                 .map_err(|e| other(format!("cannot resolve {}: {}", cur.display(), e.kind())))?;
-            let real = PathBuf::from(out.stdout.trim());
-            if !out.ok() || !real.is_absolute() {
+            if !real.is_absolute() {
                 return Err(other(format!("cannot resolve {}", cur.display())));
             }
             return Ok(rest.iter().rev().fold(real, |acc, c| acc.join(c)));
@@ -390,10 +389,7 @@ fn current_binary(sys: &dyn System, f: &ForgeInstall) -> Option<PathBuf> {
     if !sys.exists(Path::new(&f.binary)) {
         return None;
     }
-    sys.query(&Cmd::new("readlink").args(["-f", &f.binary]))
-        .ok()
-        .map(|o| PathBuf::from(o.stdout.trim()))
-        .filter(|p| !p.as_os_str().is_empty())
+    sys.canonicalize(Path::new(&f.binary)).ok()
 }
 
 /// Keep what runs now where a rollback can find it: a binary that is not one of ours (a regular
@@ -500,6 +496,24 @@ fn wait_listening(sys: &dyn System, s: &ForgeServer) -> Result<()> {
         "the forge does not answer on {}; see `journalctl -u` for its unit",
         s.listen
     )))
+}
+
+/// One install or upgrade at a time on a host: the lock is a file in `bin_dir` (root's; the
+/// service user cannot hold it), kept until the guard drops. Two overlapping runs would each
+/// decide from what they read and the later could discard what the earlier published.
+fn installer_lock(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    s: &ForgeServer,
+) -> Result<Box<dyn std::any::Any>> {
+    let path = bin_dir(f, s).join(".install.lock");
+    sys.lock_exclusive(&path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            other("another `forge install` or `forge upgrade` is running on this host")
+        } else {
+            io_at(&path)(e)
+        }
+    })
 }
 
 /// The marker that says the running service has not been restarted onto the files on disk: it
@@ -631,17 +645,50 @@ pub fn adoption_check(sys: &dyn System, f: &ForgeInstall) -> Result<bool> {
     // forge. Whether it is there is kept apart from what it says: an unreadable file or one with
     // no `--config` is an installed unit that cannot be established, not an absent one.
     let unit_file = render::unit_path(f, s);
-    let on_disk: Option<Option<String>> = match sys.read_to_string(&unit_file) {
-        Ok(t) => Some(unit_config_path(&t)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            return Err(other(format!(
-                "cannot read the unit file {}: {}; the install will not go on without knowing what is installed",
-                unit_file.display(),
-                e.kind()
-            )));
+    let present = sys.entry_exists(&unit_file).map_err(|e| {
+        other(format!(
+            "cannot read the unit file entry {}: {}",
+            unit_file.display(),
+            e.kind()
+        ))
+    })?;
+    // An entry that is there but cannot be read (a dangling link included) is an installed unit
+    // that cannot be established, not an absent one.
+    let on_disk: Option<Option<String>> = if present {
+        match sys.read_to_string(&unit_file) {
+            Ok(t) => Some(unit_config_path(&t)),
+            Err(e) => {
+                return Err(other(format!(
+                    "cannot read the unit file {}: {}; the install will not go on without knowing what is installed",
+                    unit_file.display(),
+                    e.kind()
+                )));
+            }
         }
+    } else {
+        None
     };
+    // A file staged beside a loaded unit is a replacement the install would write over: it must
+    // say what the loaded one says, or the install stops and leaves it for its author.
+    if let (UnitState::Loaded { .. }, Some(staged)) = (&state, &on_disk) {
+        match staged {
+            Some(c) if *c == ours => {}
+            Some(c) => {
+                return Err(other(format!(
+                    "the unit file {} staged for {unit_name} runs from {c}, not {ours}; the install will not write over it. \
+                     Reload or remove it first",
+                    unit_file.display()
+                )));
+            }
+            None => {
+                return Err(other(format!(
+                    "the unit file {} staged for {unit_name} names no --config; the install will not write over it. \
+                     Reload or remove it first",
+                    unit_file.display()
+                )));
+            }
+        }
+    }
     let installed = match &state {
         UnitState::Absent => on_disk.map(|c| (c, None)),
         UnitState::Loaded { config, running } => Some((config.clone(), running.clone())),
@@ -700,20 +747,19 @@ fn verify_running(sys: &dyn System, s: &ForgeServer, unit: &str, expected: &Path
         .and_then(|o| o.stdout.trim().parse::<u32>().ok())
         .filter(|p| *p > 0)
         .ok_or_else(|| other(format!("{unit} has no running main process")))?;
-    let real = |p: &str| {
-        sys.query(&Cmd::new("readlink").args(["-f", p]))
-            .ok()
-            .map(|o| o.stdout.trim().to_string())
-            .filter(|t| !t.is_empty())
-    };
-    let running = real(&format!("/proc/{pid}/exe"));
-    let want = real(&expected.display().to_string());
+    let running = sys
+        .canonicalize(Path::new(&format!("/proc/{pid}/exe")))
+        .ok();
+    let want = sys.canonicalize(expected).ok();
     match (running, want) {
         (Some(r), Some(w)) if r == w => Ok(()),
         (r, w) => Err(other(format!(
             "{unit} runs {}, not {}",
-            r.unwrap_or_else(|| "an unreadable executable".into()),
-            w.unwrap_or_else(|| expected.display().to_string())
+            r.map_or_else(
+                || "an unreadable executable".into(),
+                |p| p.display().to_string()
+            ),
+            w.unwrap_or_else(|| expected.to_path_buf()).display()
         ))),
     }
 }
@@ -776,6 +822,9 @@ pub fn install(sys: &dyn System, f: &ForgeInstall) -> Result<Vec<String>> {
         &Cmd::new("chown").args(["root:root", &bin.display().to_string()]),
     )?;
     sys.chmod(&bin, 0o755).map_err(io_at(&bin))?;
+    // Everything that reads, decides and writes from here on (the release, the link, the unit,
+    // the owner's token) is one installer's at a time.
+    let _lock = installer_lock(sys, f, s)?;
     let release = fetch_release(sys, f, s, &f.version)?;
     let before = preserve_current(sys, f, s)?;
     let relinked = before.as_deref() != Some(resolved(sys, &release)?.as_path());
@@ -1055,6 +1104,7 @@ pub fn upgrade(sys: &dyn System, f: &ForgeInstall, to: &str) -> Result<Vec<Strin
     root_required(sys)?;
     executables_are_roots(sys, f, s)?;
     let mut out = Vec::new();
+    let _lock = installer_lock(sys, f, s)?;
     let release = fetch_release(sys, f, s, to)?;
     // The rollback target exists before the service stops, or nothing stops.
     let previous = preserve_current(sys, f, s)?;
@@ -2154,13 +2204,29 @@ unit_dir = "{d}/units"
         assert!(sys.runs().is_empty(), "{:?}", sys.runs());
     }
 
-    /// An `install` that must not block: a watchdog ends the process if it does.
+    /// An `install` that must not block: a watchdog ends the process if it does, and stops
+    /// watching the moment the install returns.
     fn install_that_must_not_hang(sys: &Fake, f: &ForgeInstall) -> Result<Vec<String>> {
-        std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_secs(60));
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct Disarm(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Disarm {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let watch = done.clone();
+        std::thread::spawn(move || {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while std::time::Instant::now() < until {
+                if watch.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
             eprintln!("install blocked on a FIFO");
             std::process::abort();
         });
+        let _disarm = Disarm(done);
         install(sys, f)
     }
 
@@ -2235,6 +2301,122 @@ unit_dir = "{d}/units"
             assert!(install(&sys, &f).is_err());
             assert!(real.join("admin.token").exists());
         }
+    }
+
+    #[test]
+    fn a_unit_staged_beside_a_loaded_one_is_not_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, _, _) = populated(dir.path());
+        let ours = format!("{}/data/custom/conf/app.ini", dir.path().display());
+        let loaded = |dir: &Path| {
+            host_opts(
+                dir,
+                b"binary",
+                sha(b"binary", "15.0.12"),
+                HostOpts {
+                    service_uid: Some(4242),
+                    unit_exec: Some(format!("/x web --config {ours}")),
+                    ..HostOpts::default()
+                },
+            )
+        };
+        let units = dir.path().join("units");
+        std::fs::create_dir_all(&units).unwrap();
+        let unit = units.join("forgejo.service");
+        // The loaded unit, the running command and the profile agree. The replacement staged
+        // on disk names another INI (or none): the install stops and leaves it alone.
+        for (staged, want) in [
+            (
+                "[Service]\nExecStart=/x web --config /etc/other.ini\n",
+                "staged for forgejo.service runs from /etc/other.ini",
+            ),
+            (
+                "[Service]\nExecStart=/x web\n",
+                "staged for forgejo.service names no --config",
+            ),
+        ] {
+            std::fs::write(&unit, staged).unwrap();
+            let sys = loaded(dir.path());
+            let e = install(&sys, &f).unwrap_err().to_string();
+            assert!(e.contains(want), "{want}: {e}");
+            assert_eq!(std::fs::read_to_string(&unit).unwrap(), staged);
+            assert!(sys.runs().is_empty(), "{:?}", sys.runs());
+        }
+        // A staged unit that agrees is the install's to replace.
+        std::fs::write(
+            &unit,
+            format!("[Service]\nExecStart=/x web --config {ours}\n"),
+        )
+        .unwrap();
+        let sys = loaded(dir.path());
+        install(&sys, &f).unwrap();
+    }
+
+    #[test]
+    fn a_dangling_staged_unit_is_an_unreadable_unit_not_an_absent_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let units = dir.path().join("units");
+        std::fs::create_dir_all(&units).unwrap();
+        std::os::unix::fs::symlink("nowhere", units.join("forgejo.service")).unwrap();
+        let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
+        let e = install(&sys, &f).unwrap_err().to_string();
+        assert!(e.contains("cannot read the unit file"), "{e}");
+        assert!(sys.runs().is_empty(), "{:?}", sys.runs());
+    }
+
+    #[test]
+    fn an_executable_whose_name_ends_in_a_space_keeps_its_name_to_the_rollback_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let real = dir.path().join("real");
+        mkdir755(&real);
+        std::fs::write(real.join("fg "), b"the owner's build").unwrap();
+        let sys = host_with(dir.path(), b"binary", sha(b"binary", "15.0.12"), Some(4242));
+        std::os::unix::fs::symlink("../real/fg ", dir.path().join("links/forgejo")).unwrap();
+        let want = std::fs::canonicalize(real.join("fg ")).unwrap();
+        assert_eq!(current_binary(&sys, &f), Some(want.clone()));
+        // The rollback copy is made from that exact file.
+        let s = f.server.as_ref().unwrap();
+        let keep = preserve_current(&sys, &f, s).unwrap().unwrap();
+        assert!(keep.ends_with("forgejo-previous"), "{keep:?}");
+        assert!(
+            sys.runs()
+                .iter()
+                .any(|r| r.contains(&format!("{} ", want.display()))
+                    && r.starts_with("install -m 0755")),
+            "{:?}",
+            sys.runs()
+        );
+    }
+
+    #[test]
+    fn two_installers_at_once_cannot_both_decide_from_the_same_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
+        // One installer is in its read-decide-publish; another that arrives is refused, and it
+        // takes over when the first has finished.
+        let held = sys
+            .lock_exclusive(&dir.path().join("bin/.install.lock"))
+            .unwrap();
+        let e = install(&sys, &f).unwrap_err().to_string();
+        assert!(e.contains("another `forge install`"), "{e}");
+        assert!(
+            !dir.path().join("data/admin.token").exists(),
+            "the refused installer touched nothing the first one owns"
+        );
+        drop(held);
+        install(&sys, &f).unwrap();
+        // An upgrade is one of them too.
+        let (f, sys) = upgradable(dir.path(), "", false, false);
+        let held = sys
+            .lock_exclusive(&dir.path().join("bin/.install.lock"))
+            .unwrap();
+        let e = upgrade(&sys, &f, "15.0.13").unwrap_err().to_string();
+        assert!(e.contains("another `forge install`"), "{e}");
+        assert!(sys.runs().iter().all(|r| !r.contains("systemctl stop")));
+        drop(held);
     }
 
     #[test]

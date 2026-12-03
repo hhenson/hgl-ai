@@ -334,6 +334,11 @@ pub trait System {
             Err(e) => Err(e),
         }
     }
+    /// `p` with every link resolved, as an OS path (no text decoding, no trimming); an error when
+    /// it does not exist.
+    fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+        std::fs::canonicalize(p)
+    }
     /// What the link at `p` says, byte for byte; `InvalidInput` when `p` is not a link.
     fn read_link(&self, p: &Path) -> io::Result<PathBuf> {
         std::fs::read_link(p)
@@ -1206,6 +1211,16 @@ pub(crate) mod fake {
         fn chmod(&self, p: &Path, mode: u32) -> io::Result<()> {
             self.guard(p);
             set_mode(p, mode)
+        }
+        fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+            let cmd = Cmd::new("readlink").args(["-f".to_string(), p.display().to_string()]);
+            let out = (self.respond.borrow())(&cmd);
+            // Only the line's own newline is dropped: a name may end in a space.
+            let text = out.stdout.strip_suffix('\n').unwrap_or(&out.stdout);
+            if !out.ok() || text.is_empty() {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
+            Ok(PathBuf::from(text))
         }
         fn create_secret_file(
             &self,
