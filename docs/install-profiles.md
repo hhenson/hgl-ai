@@ -1201,9 +1201,10 @@ file = "<home>/.config/<name>/forge.token"
    helper in an included configuration file: no token is in a Git configuration or a process
    argument. The include is keyed to the Git origin of the profile's clone URLs. A host that
    installed with an earlier version has its include beside the token under another name: once
-   the new one is in place, each other include listed beside that token is unlisted from the
-   global configuration and its file removed, when this command wrote it (its first line says
-   so); any other file is left alone. A confined turn has neither the file nor the configuration.
+   the new one is in place, each other include listed beside that token, or for the same Git
+   origin, is unlisted from the global configuration and its file removed, when this command
+   wrote it (its first line says so), so a token moved to another path leaves no second helper
+   for the URL; any other file is left alone. A confined turn has neither the file nor the configuration.
 4. **Check.** `hgl-ai doctor`. `forge upgrade --to X.Y.Z` stays on the line and goes
    forward: it keeps the running binary where a rollback finds it, dumps the data, stops the
    service, switches, restarts, and checks that the process answering is the new executable. On
