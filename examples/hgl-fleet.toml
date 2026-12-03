@@ -42,9 +42,9 @@ models = ["claude-opus-5-5", "gpt-6.2-astra"]
 
 # Reviewer choice by hand (controller runbook, hgl-ai#809); never the author's family.
 [[fleet.prefer]]
-work = "review: hgl_spec PRs"
-models = ["gpt-6.2-astra"]
-note = "high effort; land only with an architect sign-off receipt and no open owner question"
+work = "review: hgl_spec and hgl_core PRs"
+models = ["gpt-6.2-astra", "gemini-4-carbon"]
+note = "Astra high, then Carbon high (hgl-ai#641); hgl_spec also needs an architect sign-off receipt and no open owner question"
 
 [[fleet.prefer]]
 work = "review: Kimi-authored code"

@@ -629,9 +629,22 @@ mod tests {
         assert_eq!(c.fleet.prefer[0].class, Some(TaskClass::Simple));
         assert_eq!(c.fleet.owner_only, default_owner_only());
         // The runbook's reviewer choice reads the `review:` rows; the cut must keep them.
+        // Each row whole, in order, with its ordered models and note; the last row included.
         let policy = render(&c);
-        assert!(policy.contains("review: hgl_spec PRs"), "{policy}");
-        assert!(policy.contains("hgl-ai#756"), "{policy}");
+        let rows = [
+            "  - any class, work review: hgl_spec and hgl_core PRs: models gpt-6.2-astra, gemini-4-carbon (Astra high, then Carbon high (hgl-ai#641); hgl_spec also needs an architect sign-off receipt and no open owner question)\n",
+            "  - any class, work review: Kimi-authored code: models gemini-4-neon, gemini-4-carbon (Carbon only for very complicated reviews)\n",
+            "  - any class, work review: substantive work: models gpt-6.2-astra (review bot off: reviewer seats are the review; old bot threads go to hgl-ai#756)\n",
+            "  - any class, work review: routine changes and merge checks: models kimi-code/k3.1-pro (prefer DeepSeek off-peak (hgl-ai#545))\n",
+        ];
+        let mut at = 0;
+        for row in rows {
+            let i = policy[at..]
+                .find(row)
+                .unwrap_or_else(|| panic!("missing or out of order {row:?} in\n{policy}"));
+            at += i + row.len();
+        }
+        assert!(policy.ends_with(rows[3]), "{policy}");
     }
 
     #[test]
