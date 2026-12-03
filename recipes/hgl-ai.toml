@@ -398,6 +398,18 @@ parser = "lines"
 needs = ["tool:python3"]
 
 [[step]]
+name = "forge-snapshot-convert"
+# The slice 0 snapshot converter on a synthetic snapshot, read back by the dump check (hgl-ai#827).
+# It needs PyYAML; a builder without it fails the step, which is a finding and not a skip.
+run = "python3 -I -B -W error::ResourceWarning -m unittest discover -s ci -p test_forge_snapshot_to_dump.py"
+platforms = ["linux", "macos"]
+paths = ["ci/forge-snapshot-to-dump.py", "ci/test_forge_snapshot_to_dump.py", "ci/forge-dump-check.py", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "5m"
+parser = "lines"
+needs = ["tool:python3", "tool:git"]
+
+[[step]]
 name = "forge-api-spike"
 # The points of design 12.11 on a disposable local forge (hgl-ai#827): its own scratch
 # directory under TMPDIR, a loopback port, nothing outside it. One JSON line per probe is the

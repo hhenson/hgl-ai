@@ -1,0 +1,166 @@
+"""The snapshot converter on a synthetic snapshot (fixtures, not the real archive).
+
+A tiny snapshot in the shape of slice 0's (hgl-ai#824): REST listings, GraphQL records of the
+issues the listings hide, reviews by GraphQL, and a git mirror. The converter makes the dump;
+the dump check reads it back. Needs PyYAML and git: a builder without PyYAML fails this test
+rather than skipping it, so a green run always means the converter ran.
+
+    python3 -I -B -m unittest discover -s ci -p test_forge_snapshot_to_dump.py
+"""
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("check", os.path.join(HERE, "forge-dump-check.py"))
+check = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(check)
+
+GIT_ENV = {
+    "PATH": os.environ.get("PATH", ""),
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_SYSTEM": os.devnull,
+    "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@users.invalid",
+    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@users.invalid",
+}
+
+
+def git(*args, cwd=None):
+    out = subprocess.run(["git", *args], cwd=cwd, env=GIT_ENV, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    return out.stdout.strip()
+
+
+def user(login, uid):
+    return {"login": login, "id": uid}
+
+
+BULLETS = "Findings:\n- id: 5\n- note: not an entry\n\nA second paragraph.\n"
+
+
+def snapshot(root):
+    """Write a snapshot of repository `r` under root and return (dir, base sha, head sha)."""
+    work = os.path.join(root, "work")
+    os.makedirs(work)
+    git("init", "-q", "-b", "main", cwd=work)
+    with open(os.path.join(work, "a.txt"), "w") as f:
+        f.write("one\n")
+    git("add", "a.txt", cwd=work)
+    git("commit", "-q", "-m", "a", cwd=work)
+    base = git("rev-parse", "HEAD", cwd=work)
+    git("checkout", "-q", "-b", "topic", cwd=work)
+    with open(os.path.join(work, "a.txt"), "a") as f:
+        f.write("two\n")
+    git("commit", "-q", "-am", "b", cwd=work)
+    head = git("rev-parse", "HEAD", cwd=work)
+    src = os.path.join(root, "snap")
+    os.makedirs(src)
+    git("clone", "-q", "--mirror", work, os.path.join(src, "git"))
+
+    def put(name, value):
+        with open(os.path.join(src, name), "w") as f:
+            if name.endswith(".jsonl"):
+                f.write("".join(json.dumps(v) + "\n" for v in value))
+            else:
+                json.dump(value, f)
+
+    t = "2026-11-01T10:00:00Z"
+    issue = lambda n, **kw: {"number": n, "title": f"issue {n}", "body": BULLETS, "state": "closed",
+                             "locked": False, "created_at": t, "updated_at": t, "closed_at": t,
+                             "user": user("alice", 7), "labels": [{"name": "ready", "color": "00ff00"}],
+                             "milestone": None, **kw}
+    put("issues.json", [issue(1), issue(2, pull_request={"url": "x"}), issue(3, state="open", closed_at=None)])
+    put("pulls.json", [{"number": 2, "title": "a change", "body": BULLETS, "state": "closed", "created_at": t,
+                        "updated_at": t, "closed_at": t, "merged_at": t, "merge_commit_sha": head,
+                        "user": user("alice", 7), "labels": [], "milestone": None, "locked": False,
+                        "draft": False, "head": {"ref": "topic", "sha": head}, "base": {"ref": "main", "sha": base}}])
+    gql_comment = {"databaseId": 900, "author": {"login": "bob"}, "body": "hidden", "createdAt": t}
+    put("missing-issues-gql.json", [
+        {"__typename": "Issue", "number": 4, "title": "hidden", "body": "b", "state": "CLOSED", "createdAt": t,
+         "closedAt": t, "author": {"login": "bob"}, "labels": {"nodes": [{"name": "blocked"}]},
+         "comments": {"totalCount": 2, "nodes": [gql_comment, {**gql_comment, "databaseId": 10}]}},
+        {"__typename": "PullRequest", "number": 6, "title": "hidden pr", "body": "b", "state": "MERGED",
+         "createdAt": t, "closedAt": t, "mergedAt": t, "author": {"login": "bob"}, "headRefName": "topic",
+         "headRefOid": head, "baseRefName": "main", "comments": {"totalCount": 0, "nodes": []}}])
+
+    def comment(cid, n, body):
+        return {"id": cid, "issue_url": f"https://api.example/repos/o/r/issues/{n}", "user": user("alice", 7),
+                "body": body, "created_at": t, "updated_at": t}
+
+    # Comment 12 belongs to issue 9, which the snapshot does not have: an orphan.
+    put("issue-comments.json", [comment(10, 1, "one"), comment(11, 1, BULLETS), comment(12, 9, "orphan")])
+    rc = lambda cid, body: {"id": cid, "pull_request_review_id": 50, "user": user("carol", 8), "body": body,
+                            "path": "a.txt", "diff_hunk": "@@ -1 +1,2 @@\n-    gone\n- id: 4\n+two",
+                            "position": 1, "line": 2, "commit_id": head, "created_at": t, "updated_at": t}
+    put("review-comments.json", [rc(100, BULLETS), rc(101, "x: y\n  - z\n")])
+    review = lambda rid, state: {"databaseId": rid, "author": {"login": "carol"}, "state": state, "body": BULLETS,
+                                 "submittedAt": t, "commit": {"oid": head}}
+    put("reviews.jsonl", [{"number": 2, "reviews": {"totalCount": 2,
+                                                    "nodes": [review(50, "COMMENTED"), review(51, "APPROVED")]}}])
+    return src
+
+
+def check_main(argv):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = check.main(argv)
+    return code, json.loads(out.getvalue())
+
+
+class Converter(unittest.TestCase):
+    def convert(self, root):
+        src = snapshot(root)
+        out = os.path.join(root, "dump")
+        run = subprocess.run([sys.executable, os.path.join(HERE, "forge-snapshot-to-dump.py"), src, out,
+                              "owner", "r"], capture_output=True, text=True, env={**os.environ, **GIT_ENV})
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return out, json.loads(run.stdout.strip().splitlines()[-1])
+
+    def test_numbers_counts_and_the_orphan_survive_and_the_check_agrees(self):
+        with tempfile.TemporaryDirectory() as root:
+            out, summary = self.convert(root)
+            self.assertEqual((summary["issues"], summary["pulls"]), (3, 2))
+            # 10 is on #1 and listed again for hidden #4 by GraphQL: one comment, not two.
+            self.assertEqual(summary["comments"], 3)
+            self.assertEqual((summary["orphan_comments"], summary["orphan_issue_numbers"]), (1, [9]))
+            self.assertEqual((summary["reviews"], summary["review_comments"]), (2, 2))
+            exp = os.path.join(root, "expect.json")
+            with open(exp, "w") as f:
+                json.dump({"issues": 3, "pull_requests": 2, "comments": 3, "reviews": 2,
+                           "review_comments": 2, "max_number": 6, "missing_numbers": 1,
+                           "orphan_comments": 0, "_gap": "comment 12 is on issue 9, not in the snapshot"}, f)
+            code, result = check_main([out, "--expect", exp])
+            self.assertEqual(code, 0, result)
+            self.assertEqual(result["missing_numbers"], [5])
+            self.assertEqual(check.review_files(out), {"2.yml": [2, 2]})
+
+    def test_a_wrong_expectation_fails_and_the_patch_comes_from_the_mirror(self):
+        with tempfile.TemporaryDirectory() as root:
+            out, summary = self.convert(root)
+            self.assertEqual(summary["prs_without_patch"], 0)
+            with open(os.path.join(out, "patches", "2.patch")) as f:
+                self.assertIn("+two", f.read())
+            exp = os.path.join(root, "expect.json")
+            with open(exp, "w") as f:
+                json.dump({"comments": 4}, f)
+            code, result = check_main([out, "--expect", exp])
+            self.assertEqual(code, 1)
+            self.assertIn("comments: the dump has 3, expected 4", result["problems"])
+
+    def test_a_directory_that_is_not_a_snapshot_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            run = subprocess.run([sys.executable, os.path.join(HERE, "forge-snapshot-to-dump.py"), root,
+                                  os.path.join(root, "o"), "owner", "r"], capture_output=True, text=True)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("not a snapshot directory", run.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
