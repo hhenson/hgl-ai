@@ -11,8 +11,10 @@ a free loopback port, a scratch directory) and answers four questions, one JSON 
              sign-in page offer it?  (The console side is read from the source: see the doc.)
   rate       how many API writes a second, and how many fail, at 1, 4 and 16 writers.
 
-Each line has `probe`, `result` (`verified`, `failed` or `unverified`) and `evidence`. A probe
-that raises is `failed` with its error: nothing here is assumed. Scope: one scratch forge on
+Each line has `probe`, `result` and `evidence`. `verified`: the point was shown by what ran;
+`failed`: it was shown not to hold, or the probe broke (then `evidence` is its error);
+`unverified`: part of it was shown and the rest could not be (the evidence says which part).
+The last line, `summary`, repeats each probe's result. Nothing here is assumed. Scope: one scratch forge on
 this host, loopback, no TLS; it says nothing about the fleet's own forge or its disk.
 
     python3 -I ci/forge-api-spike.py DIR [--forgejo BIN] [--seconds 5] [--writers 1,4,16]
@@ -26,6 +28,7 @@ forge's web page is the only place a conversation is resolved.
 import argparse
 import base64
 import http.cookiejar
+import http.server
 import json
 import os
 import re
@@ -206,24 +209,43 @@ def probe_resolved(f):
     op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
 
     def csrf(page):
-        return re.search(r'name="_csrf"\s+value="([^"]+)"', page).group(1)
+        # The token is in a hidden form field, a meta tag, a script's config, or the cookie.
+        for pattern in (r'name="_csrf"[^>]*?value="([^"]+)"', r'value="([^"]+)"[^>]*?name="_csrf"',
+                        r'name="_csrf"[^>]*?content="([^"]+)"', r'csrfToken["\']?\s*[:=]\s*["\']([^"\']+)'):
+            m = re.search(pattern, page)
+            if m:
+                return m.group(1)
+        for cookie in jar:
+            if cookie.name in ("_csrf", "csrf_token"):
+                return urllib.parse.unquote(cookie.value).split("&")[0]
+        near = [page[max(0, i.start() - 60): i.start() + 100].replace("\n", " ")
+                for i in re.finditer("csrf", page, re.I)][:3]
+        raise RuntimeError(f"no CSRF token found; the page mentions it as {near}")
 
-    page = op.open(f"{f.url}/user/login", timeout=30).read().decode()
-    form = urllib.parse.urlencode({"_csrf": csrf(page), "user_name": ADMIN, "password": PASSWORD})
-    op.open(f"{f.url}/user/login", form.encode(), timeout=30).read()
-    pull_page = op.open(f"{f.url}/{ADMIN}/resolved/pulls/{n}/files", timeout=30).read().decode()
-    form = urllib.parse.urlencode({
-        "_csrf": csrf(pull_page), "origin": "diff", "action": "Resolve", "comment_id": c["id"]})
-    try:
-        ev["web_resolve_status"] = op.open(
-            f"{f.url}/{ADMIN}/resolved/issues/resolve_conversation", form.encode(), timeout=30).status
-    except urllib.error.HTTPError as e:
-        ev["web_resolve_status"] = e.code
-    after = must(f.api("GET", f"{base}/pulls/{n}/reviews/{rid}/comments"), 200)[0]
-    ev["resolver_after_web"] = (after.get("resolver") or {}).get("login")
+    # What the API gives is already evidence: keep it if the browser steps below fail.
     ev["settable_by_api"] = not all(s in (404, 405) for s in tries.values())
-    ok = ev["read"] and ev["resolver_after_web"] == ADMIN
-    return ("verified" if ok else "failed"), ev
+    try:
+        page = op.open(f"{f.url}/user/login", timeout=30).read().decode()
+        form = urllib.parse.urlencode({"_csrf": csrf(page), "user_name": ADMIN, "password": PASSWORD})
+        op.open(f"{f.url}/user/login", form.encode(), timeout=30).read()
+        pull_page = op.open(f"{f.url}/{ADMIN}/resolved/pulls/{n}/files", timeout=30).read().decode()
+        form = urllib.parse.urlencode({
+            "_csrf": csrf(pull_page), "origin": "diff", "action": "Resolve", "comment_id": c["id"]})
+        try:
+            ev["web_resolve_status"] = op.open(
+                f"{f.url}/{ADMIN}/resolved/issues/resolve_conversation", form.encode(), timeout=30).status
+        except urllib.error.HTTPError as e:
+            ev["web_resolve_status"] = e.code
+        after = must(f.api("GET", f"{base}/pulls/{n}/reviews/{rid}/comments"), 200)[0]
+        ev["resolver_after_web"] = (after.get("resolver") or {}).get("login")
+    except Exception as e:  # the web page is not a stable interface: say what stopped, keep the rest
+        ev["web_step_error"] = f"{type(e).__name__}: {str(e)[:300]}"
+    # Two answers in the evidence: `settable_by_api` (the setting half) and, for the reading half,
+    # whether a resolution made in the browser shows in the API. Verified means the value was read
+    # back; unverified, that the field exists but no resolution could be made to read.
+    if ev.get("resolver_after_web") == ADMIN:
+        return "verified", ev
+    return ("unverified" if ev["read"] else "failed"), ev
 
 
 def probe_counter(f):
@@ -236,42 +258,118 @@ def probe_counter(f):
     ev = {"created": nums, "deleted": nums[-1], "next_after_delete": after,
           "number_reused_after_delete": after == nums[-1]}
     # A dump with a high number, loaded by the supported command (the converter's target).
+    # The dump is the converter's shape (docs/forge-import.md): repo.yml, issue.yml and a bare
+    # mirror in git/. `restore-repo` makes the repository, so none is made first.
     dump = os.path.join(f.root, "dump")
     os.makedirs(dump)
-    open(os.path.join(dump, "issue.yml"), "w").write(
-        "- number: 500\n  poster_id: 0\n  poster_name: ghost\n  title: placeholder\n"
-        "  content: from a dump\n  state: closed\n  is_locked: false\n"
-        "  created: 2026-01-01T00:00:00Z\n  updated: 2026-01-01T00:00:00Z\n"
-        "  closed: 2026-01-01T00:00:00Z\n")
-    must(f.api("POST", "/user/repos", {"name": "restored", "auto_init": True}), 201)
+    env = {"PATH": os.environ.get("PATH", ""), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
+           "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@users.invalid",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@users.invalid"}
+    work = os.path.join(f.root, "dump-work")
+    for args, cwd in ((["init", "-q", "-b", "main", work], None),
+                      (["commit", "-q", "--allow-empty", "-m", "first"], work),
+                      (["clone", "-q", "--bare", work, os.path.join(dump, "git")], None)):
+        subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True)
+    with open(os.path.join(dump, "repo.yml"), "w") as out:
+        out.write(f"name: restored\nowner: {user}\ndescription: ''\nis_private: true\nissues: true\n"
+                  "labels: true\nmilestones: true\ncomments: true\npulls: true\nreleases: false\n"
+                  "wiki: false\nassets: false\nservice_type: 2\nwebsite: ''\n")
+    with open(os.path.join(dump, "issue.yml"), "w") as out:
+        out.write("- number: 500\n  foreignindex: 500\n  poster_id: 0\n  poster_name: ghost\n"
+                  "  poster_email: ''\n  title: placeholder\n  content: from a dump\n  ref: ''\n  milestone: ''\n"
+                  "  state: closed\n  is_locked: false\n  created: 2026-01-01T00:00:00Z\n"
+                  "  updated: 2026-01-01T00:00:00Z\n  closed: 2026-01-01T00:00:00Z\n"
+                  "  labels: []\n  reactions: []\n  assignees: []\n")
+    for name in ("label.yml", "milestone.yml", "pull_request.yml"):
+        with open(os.path.join(dump, name), "w") as out:
+            out.write("[]\n")
+    for d in ("comments", "reviews"):
+        os.makedirs(os.path.join(dump, d))
+    restore = ["restore-repo", "--repo_dir", dump, "--owner_name", user, "--repo_name", "restored",
+               "--units", "issues,labels,milestones,comments,pull_requests"]
     try:
-        f.run("admin", "restore-repo", "--repo_dir", dump, "--owner_name", user,
-              "--repo_name", "restored", "--units", "issues")
+        f.run(*restore)
         ev["restore_repo"] = "ok"
     except RuntimeError as e:
-        ev["restore_repo"] = str(e)
-    nxt = must(f.api("POST", f"/repos/{user}/restored/issues", {"title": "next"}), 201)["number"]
-    ev["next_after_restore_of_500"] = nxt
-    ev["raised_by_restore"] = nxt > 500
+        ev["restore_repo"] = str(e)[-300:]
+        try:  # name the flags this release has, so a mismatch is read from the log
+            ev["restore_repo_help"] = f.run("restore-repo", "--help")[:600]
+        except RuntimeError as h:
+            ev["restore_repo_help"] = str(h)[-200:]
+    status, body = f.api("POST", f"/repos/{user}/restored/issues", {"title": "next"})
+    ev["next_after_restore_of_500"] = body.get("number") if status == 201 else f"HTTP {status}"
+    ev["raised_by_restore"] = status == 201 and body["number"] > 500
     ok = (not ev["number_reused_after_delete"]) and ev["raised_by_restore"]
     return ("verified" if ok else "failed"), ev
 
 
 def probe_openid(f):
+    """The forge as a relying party of a provider that only answers its discovery document.
+
+    The forge fetches the discovery URL when the source is added (an unreachable one is refused:
+    seen on the first run), so a loopback stub serves one shaped as the console's would be. The
+    flow is followed to the redirect to the provider's authorize endpoint and no further: a real
+    sign-in needs a provider that issues an id_token, and the console has none.
+    """
+
+    class Stub(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            base = f"http://127.0.0.1:{self.server.server_port}"
+            if self.path == "/console/.well-known/openid-configuration":
+                body = json.dumps({
+                    "issuer": f"{base}/console", "authorization_endpoint": f"{base}/console/authorize",
+                    "token_endpoint": f"{base}/console/token", "jwks_uri": f"{base}/console/keys",
+                    "userinfo_endpoint": f"{base}/console/userinfo", "response_types_supported": ["code"],
+                    "subject_types_supported": ["public"], "id_token_signing_alg_values_supported": ["RS256"],
+                    "scopes_supported": ["openid", "email", "profile"]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+            else:
+                body = b"{}"
+                self.send_response(404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
     ev = {}
-    stub = "http://127.0.0.1:9/console"  # a discovery URL nothing answers: the source must still be accepted or refused, not crash
     try:
-        out = f.run("admin", "auth", "add-oauth", "--name", "console", "--provider", "openidConnect",
-                    "--key", "spike", "--secret", "spike",
-                    "--auto-discover-url", f"{stub}/.well-known/openid-configuration")
-        ev["add_oauth_unreachable_discovery"] = out[:120] or "accepted"
-    except RuntimeError as e:
-        ev["add_oauth_unreachable_discovery"] = str(e)[-200:]
-    ev["auth_list"] = f.run("admin", "auth", "list")[:300]
-    page = urllib.request.urlopen(f"{f.url}/user/login", timeout=30).read().decode()
-    ev["login_page_offers_source"] = "oauth2/console" in page
-    ev["note"] = ("not an end-to-end sign-in: that needs a provider that answers; the console "
-                  "has none (it is a relying party only; docs/owner.md, crates/console routes)")
+        base = f"http://127.0.0.1:{server.server_port}/console"
+        try:
+            f.run("admin", "auth", "add-oauth", "--name", "console", "--provider", "openidConnect",
+                  "--key", "spike", "--secret", "spike",
+                  "--auto-discover-url", f"{base}/.well-known/openid-configuration")
+            ev["source_added"] = True
+        except RuntimeError as e:
+            ev["source_added"] = False
+            ev["add_error"] = str(e)[-250:]
+        ev["auth_list"] = f.run("admin", "auth", "list")[:300]
+        page = urllib.request.urlopen(f"{f.url}/user/login", timeout=30).read().decode()
+        ev["login_page_offers_source"] = "oauth2/console" in page
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+
+        try:
+            urllib.request.build_opener(NoRedirect).open(f"{f.url}/user/oauth2/console", timeout=30)
+            ev["redirect_to_provider"] = "no redirect"
+        except urllib.error.HTTPError as e:
+            location = e.headers.get("Location", "")
+            ev["redirect_status"] = e.code
+            ev["redirect_to_provider"] = location.startswith(f"{base}/authorize")
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(location).query)
+            ev["redirect_params"] = sorted(query)  # names only: state, nonce, PKCE and so on
+    finally:
+        server.shutdown()
+    ev["forge_side"] = "verified" if ev.get("redirect_to_provider") is True else "not shown"
+    ev["console_side"] = ("absent: the console is a relying party only and has no discovery, authorize, "
+                          "token or key endpoint (docs/owner.md; crates/console routes)")
+    # No id_token is issued, so no sign-in is completed: the point stays unverified.
     return "unverified", ev
 
 
