@@ -179,35 +179,73 @@ def document_kind(path):
 def metadata_problem(text):
     """Why a repository metadata mapping is not usable, or None.
 
-    It must name the repository with a nonempty scalar at its top level (`name: x`, a quoted one
-    closed on its line or later), and no scalar in it may be cut off: an opened quote or flow
-    sequence that never closes, as at the end of a truncated file.
+    Reads a deliberate subset of YAML and refuses what it does not read, rather than guessing: a
+    flat mapping of `key: value` lines whose values are a quoted string (closed, possibly over
+    several lines, with at most a comment after it), a plain scalar (an inline ` # comment` is not
+    part of it), `[]`, `{}`, an empty value (null) or a block scalar (`|`, `>`) with its indented
+    lines. Any other flow collection, an anchor, alias or tag, or text after a closed quote is
+    unsupported and named. The mapping must have a `name` that is a nonempty plain or quoted scalar:
+    not null, not a comment, not a block, not a collection.
     """
-    lines = text.split("\n")
-    name = None
+    name = None  # (kind, text) of the last `name:`
     open_quote = None
-    for line in lines:
+    nested = False  # the previous key's value is empty or a block: indented lines belong to it
+    for line in text.split("\n"):
         if open_quote:
-            if quote_end(line, open_quote, 0) >= 0:
+            end = quote_end(line, open_quote, 0)
+            if end >= 0:
+                rest = line[end + 1:].strip()
+                if rest and not rest.startswith("#"):
+                    return "has text after a closing quote"
                 open_quote = None
+            continue
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if line[0] in " \t" or (nested and line.startswith("- ")):
+            if not nested:
+                return "has an indented line that belongs to no key"
             continue
         m = KEY.match(line)
         if not m:
-            continue
-        key, value = m.group(1), (m.group(2) or "").strip()
-        if value[:1] in ("'", '"'):
-            if quote_end(value, value[0], 1) < 0:
-                open_quote = value[0]
-        elif value[:1] in ("[", "{") and value not in ("[]", "{}") and value[-1:] not in ("]", "}"):
-            return f"has an unterminated value for `{key}`"
+            return f"has a line that is not `key: value`: {line[:40]!r}"
+        key, raw = m.group(1), (m.group(2) or "").strip()
+        nested = False
+        if raw[:1] in ("'", '"'):
+            end = quote_end(raw, raw[0], 1)
+            if end < 0:
+                open_quote = raw[0]
+                kind, value = "quoted", ""  # its text continues; a name cannot be judged complete here
+            else:
+                rest = raw[end + 1:].strip()
+                if rest and not rest.startswith("#"):
+                    return f"has text after a closing quote for `{key}`"
+                kind, value = "quoted", raw[1:end]
+        else:
+            cut = raw.find(" #")
+            value = (raw[:cut] if cut >= 0 else raw).strip()
+            if raw.startswith("#"):
+                value = ""
+            if value == "":
+                kind, nested = "null", True
+            elif value[0] in "|>":
+                kind, nested = "block", True
+            elif value in ("[]", "{}"):
+                kind = "empty"
+            elif value[0] in "[{":
+                return f"uses a flow collection for `{key}`, which this check does not read (write it in block form)"
+            elif value[0] in "&*!%@`":
+                return f"uses an anchor, alias, tag or directive for `{key}`, which this check does not read"
+            else:
+                kind = "plain"
         if key == "name":
-            name = value
+            name = (kind, value)
     if open_quote:
         return "ends inside a quoted value"
     if name is None:
         return "names no repository (no `name:`)"
-    if name in ("", "~", "null", "''", '""') or name[:1] in ("[", "{", "|", ">", "&", "*", "!", "%", "@", "`"):
-        return "has no usable repository name"
+    kind, value = name
+    if kind not in ("plain", "quoted") or not value.strip() or value.strip() in ("~", "null", "Null", "NULL"):
+        return "has no usable repository name (it must be a nonempty scalar)"
     return None
 
 

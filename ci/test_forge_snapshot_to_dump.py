@@ -293,6 +293,8 @@ class Converter(unittest.TestCase):
         complete one set aside in the output's private work area, a half-built staging directory."""
         work = os.path.join(root, f".{name}.fsd")
         os.makedirs(work, exist_ok=True)
+        with open(os.path.join(work, "owner"), "w") as f:
+            json.dump({"tool": "forge-snapshot-to-dump", "output": os.path.join(os.path.realpath(root), name)}, f)
         os.rename(os.path.join(root, name), os.path.join(work, "previous"))
         os.makedirs(os.path.join(work, "staging", "comments"))
         return work
@@ -318,7 +320,7 @@ class Converter(unittest.TestCase):
             os.rename(os.path.join(root, "moved-aside"), os.path.join(src, "issues.json"))
             self.interrupt_swap(root)
             self.assertEqual(self.run_converter(src, out).returncode, 0)
-            self.assertEqual(sorted(os.listdir(work)), ["lock"])
+            self.assertEqual(sorted(os.listdir(work)), ["lock", "owner"])
             code, result = check_main([out])
             self.assertEqual(code, 0, result)
 
@@ -441,6 +443,125 @@ class Converter(unittest.TestCase):
                 f.write("[]")
             run = self.run_converter(src, os.path.join(root, "dump"))
             self.assertEqual(run.returncode, 0, run.stderr)
+
+    def many_reviews(self, src, total, nodes, full=None):
+        """Pull request #2 with `nodes` reviews in its row, declaring `total`, and optionally the
+        full list (REST shape) the exporter's second pass takes for a pull request of more than 100."""
+        t = "2026-11-01T10:00:00Z"
+        row = {"number": 2, "reviews": {"totalCount": total, "nodes": [
+            {"databaseId": 1000 + i, "author": {"login": "carol"}, "state": "COMMENTED", "body": f"r{i}",
+             "submittedAt": t, "commit": {"oid": "0" * 40}} for i in range(nodes)]}}
+        with open(os.path.join(src, "reviews.jsonl"), "w") as f:
+            f.write(json.dumps(row) + "\n")
+        with open(os.path.join(src, "review-comments.json"), "w") as f:
+            f.write("[]")
+        path = os.path.join(src, "reviews-pr-2-full.json")
+        if os.path.exists(path):
+            os.remove(path)
+        if full is not None:
+            with open(path, "w") as f:
+                json.dump([{"id": 1000 + i, "user": {"login": "carol"}, "state": "COMMENTED", "body": f"r{i}",
+                            "submitted_at": t, "commit_id": "0" * 40} for i in range(full)], f)
+
+    def test_a_pull_request_with_more_reviews_than_the_bulk_page_needs_its_full_list(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            out = os.path.join(root, "dump")
+            self.many_reviews(src, 101, 100, full=101)
+            run = self.run_converter(src, out)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(json.loads(run.stdout.strip().splitlines()[-1])["reviews"], 101)
+            before = self.tree(out)
+            # The full list not taken: 100 of 101 would silently replace the 101.
+            self.many_reviews(src, 101, 100)
+            run = self.run_converter(src, out)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("#2 (100 of 101)", run.stderr)
+            self.assertEqual(self.tree(out), before)
+            # The full list cut off.
+            self.many_reviews(src, 101, 100, full=100)
+            self.assertNotEqual(self.run_converter(src, out).returncode, 0)
+            self.assertEqual(self.tree(out), before)
+            # A row with no declared total cannot be checked.
+            with open(os.path.join(src, "reviews.jsonl"), "w") as f:
+                f.write(json.dumps({"number": 2, "reviews": {"nodes": []}}) + "\n")
+            run = self.run_converter(src, out)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("no totalCount", run.stderr)
+            self.assertEqual(self.tree(out), before)
+
+    def owner_record(self, root, name="dump"):
+        return json.dumps({"tool": "forge-snapshot-to-dump", "output": os.path.join(os.path.realpath(root), name)})
+
+    def test_a_work_directory_that_is_not_this_tools_is_not_used_or_cleaned(self):
+        for setup in ("unrelated file", "staging without an owner", "owner of another output",
+                      "unmarked previous", "a link"):
+            with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as elsewhere:
+                src = snapshot(root)
+                out = os.path.join(root, "dump")
+                work = os.path.join(root, ".dump.fsd")
+                if setup == "a link":
+                    os.symlink(elsewhere, work)
+                    with open(os.path.join(elsewhere, "keep.txt"), "w") as f:
+                        f.write("k")
+                else:
+                    os.makedirs(work)
+                    if setup == "unrelated file":
+                        with open(os.path.join(work, "x.txt"), "w") as f:
+                            f.write("x")
+                    elif setup == "staging without an owner":
+                        os.makedirs(os.path.join(work, "staging"))
+                        with open(os.path.join(work, "staging", "keep.txt"), "w") as f:
+                            f.write("k")
+                    else:
+                        with open(os.path.join(work, "owner"), "w") as f:
+                            f.write(self.owner_record(root, "other" if setup == "owner of another output" else "dump"))
+                        os.makedirs(os.path.join(work, "previous" if setup == "unmarked previous" else "staging"))
+                        with open(os.path.join(work, "previous" if setup == "unmarked previous" else "staging", "keep.txt"), "w") as f:
+                            f.write("k")
+                before = self.tree(work)
+                run = self.run_converter(src, out)
+                self.assertNotEqual(run.returncode, 0, setup)
+                after = self.tree(work)
+                after.pop("lock", None)  # the tool's own lock file may have been made before the refusal
+                self.assertEqual(after, before, setup)
+                self.assertFalse(os.path.exists(out), setup)
+
+    def test_a_snapshot_kept_inside_the_work_area_is_never_cleaned_away(self):
+        with tempfile.TemporaryDirectory() as root:
+            snap_root = os.path.join(root, "x")
+            os.makedirs(snap_root)
+            src = snapshot(snap_root)
+            work = os.path.join(root, ".dump.fsd")
+            os.makedirs(os.path.join(work, "staging"))
+            with open(os.path.join(work, "owner"), "w") as f:
+                f.write(self.owner_record(root))
+            os.rename(src, os.path.join(work, "staging", "snap"))
+            moved = os.path.join(work, "staging", "snap")
+            before = self.tree(moved)
+            run = self.run_converter(moved, os.path.join(root, "dump"))
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("overlaps the snapshot", run.stderr)
+            self.assertEqual(self.tree(moved), before)
+
+    def test_a_work_area_a_killed_run_left_with_only_its_lock_is_claimed(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            os.makedirs(os.path.join(root, ".dump.fsd"))
+            with open(os.path.join(root, ".dump.fsd", "lock"), "w"):
+                pass
+            run = self.run_converter(src, os.path.join(root, "dump"))
+            self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_an_empty_output_directory_is_filled_and_leaves_no_set_aside_copy(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            out = os.path.join(root, "dump")
+            os.makedirs(out)
+            run = self.run_converter(src, out)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertTrue(os.path.isfile(os.path.join(out, "issue.yml")))
+            self.assertEqual(sorted(os.listdir(os.path.join(root, ".dump.fsd"))), ["lock", "owner"])
 
     def test_a_directory_that_is_not_a_snapshot_is_refused(self):
         with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as elsewhere:

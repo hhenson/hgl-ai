@@ -306,18 +306,28 @@ class DumpRoot(unittest.TestCase):
         self.assertTrue(any("reviews/3.yml: not a document" in p for p in out["problems"]), out)
 
     def test_truncated_or_unusable_repository_metadata_is_not_a_dump(self):
-        for text, why in (("name:\n", "no usable repository name"), ("name: [\n", "unterminated value for `name`"),
+        for text, why in (("name:\n", "no usable repository name"),
+                          ("name: # repository\n", "no usable repository name"),
+                          ("name: [\n", "flow collection for `name`"),
                           ('name: ""\n', "no usable repository name"), ("name: ~\n", "no usable repository name"),
+                          ("name: |\n  text\n", "no usable repository name"),
                           ('name: r\ndescription: "cut off\n', "ends inside a quoted value"),
-                          ("name: r\nowner: [a,\n", "unterminated value for `owner`"),
-                          ("name: |\n  text\n", "no usable repository name")):
+                          ("name: r\nowner: [a,\n", "flow collection for `owner`"),
+                          ("name: r\nmeta: [[1]\n", "flow collection for `meta`"),
+                          ('name: "x" junk\n', "text after a closing quote"),
+                          ("name: r\n  stray: 1\n", "indented line that belongs to no key"),
+                          ("name: r\n- item\n", "not `key: value`"),
+                          ("name: &a r\n", "anchor, alias, tag")):
             with dump({**GOOD, "repo.yml": text}) as d:
                 code, out = run([d])
             self.assertEqual(code, 1, text)
             self.assertTrue(any(why in p for p in out["problems"]), (text, out))
 
     def test_ordinary_repository_metadata_is_accepted(self):
-        for text in ("name: r\n", 'name: "my repo"\nowner: o\ndescription: "a, b: c"\n', "name: r\ntopics: []\n"):
+        for text in ("name: r\n", 'name: "my repo"\nowner: o\ndescription: "a, b: c"\n', "name: r\ntopics: []\n",
+                     "name: r # the repository\n", 'name: "r" # the repository\n',
+                     'name: r\ndescription: "one\n  two"\n', "name: r\ndescription: |\n  a\n  - b: c\n",
+                     "name: r\ntopics:\n- a\n- b\n"):
             with dump({**GOOD, "repo.yml": text}) as d:
                 code, out = run([d])
             self.assertEqual(code, 0, (text, out))

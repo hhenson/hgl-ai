@@ -87,6 +87,44 @@ def work_area(out):
     return os.path.join(parent, "." + base + WORK_SUFFIX)
 
 
+WORK_ENTRIES = {"lock", "owner", "staging", "previous"}
+
+
+def check_work(out):
+    """The private work area of `out` is this tool's, for this output, and clear of the snapshot.
+
+    Decided before anything in it is created, claimed, restored or removed. It must not be a link;
+    its resolved path must not be, hold or sit inside the snapshot or its mirror (so a snapshot
+    kept under `staging/` is never cleaned away); and an existing one must hold only the entries
+    this tool makes, with an `owner` record naming this output (an area a killed run left with only
+    its `lock` is claimed). Returns its path.
+    """
+    work = work_area(out)
+    if os.path.islink(work):
+        refuse(f"{work} is a link; not using it as a work area")
+    if os.path.realpath(work) != work:
+        refuse(f"{work} does not resolve to itself; not using it as a work area")
+    for name, other in (("the snapshot", os.path.realpath(SRC)), ("its mirror", os.path.realpath(os.path.join(SRC, "git")))):
+        if work == other or work.startswith(other + os.sep) or other.startswith(work + os.sep):
+            refuse(f"the work area {work} overlaps {name}; nothing was changed")
+    if os.path.lexists(work):
+        if not os.path.isdir(work):
+            refuse(f"{work} exists and is not a directory")
+        entries = set(os.listdir(work))
+        if entries - WORK_ENTRIES:
+            refuse(f"{work} holds {sorted(entries - WORK_ENTRIES)[0]!r}, which this tool does not make; not using it")
+        if entries - {"lock"}:
+            try:
+                with open(os.path.join(work, "owner")) as f:
+                    owner = json.load(f)
+                ok = owner.get("tool") == MARK_TOOL and owner.get("output") == out
+            except (OSError, ValueError, AttributeError):
+                ok = False
+            if not ok:
+                refuse(f"{work} is not this tool's work area for {OUT} (no matching owner record); not using it")
+    return work
+
+
 def lock_and_recover(out):
     """One conversion of an output at a time, and the state an interrupted one left, put right.
 
@@ -99,27 +137,38 @@ def lock_and_recover(out):
     tool (any run, even one that then refuses or fails, and before it looks at the snapshot) puts
     that dump back first. Returns the lock's descriptor, to be kept open.
     """
-    work = work_area(out)
+    work = check_work(out)  # ownership and disjointness first: nothing below runs on a doubtful area
     os.makedirs(work, mode=0o700, exist_ok=True)
     fd = os.open(os.path.join(work, "lock"), os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         refuse(f"another conversion into {OUT} is running")
+    check_work(out)  # again, now that the lock is held: what stands there is what is used
+    if not os.path.lexists(os.path.join(work, "owner")):
+        with open(os.path.join(work, "owner"), "w") as f:
+            json.dump({"tool": MARK_TOOL, "output": out}, f)
     previous, staging = os.path.join(work, "previous"), os.path.join(work, "staging")
-    if os.path.isdir(previous) and marked(previous):
-        if not os.path.lexists(out):
+    if os.path.lexists(previous):
+        if os.path.islink(previous) or not marked(previous):
+            refuse(f"{previous} is not a finished dump of this tool; not discarding it")
+        if not os.path.lexists(out) or (os.path.isdir(out) and not os.path.islink(out) and not os.listdir(out)):
+            if os.path.lexists(out):
+                os.rmdir(out)  # empty: nothing to lose
             os.rename(previous, out)
             print(f"forge-snapshot-to-dump: put back the dump at {OUT} that an interrupted run had set aside", file=sys.stderr)
         elif marked(out):
-            shutil.rmtree(previous, ignore_errors=True)  # left over after a swap that finished
+            shutil.rmtree(previous)  # left over after a swap that finished
     if os.path.lexists(staging):
-        shutil.rmtree(staging, ignore_errors=True)
+        if os.path.islink(staging):
+            os.unlink(staging)
+        else:
+            shutil.rmtree(staging, ignore_errors=True)
     return fd
 
 
 OUT_REAL = check_output()
-LOCK = lock_and_recover(OUT_REAL)
+LOCK = lock_and_recover(OUT_REAL)  # checks the work area first (ownership, disjoint from the snapshot)
 WORK = work_area(OUT_REAL)
 if not os.path.isdir(os.path.join(SRC, "git")):
     refuse(f"{SRC} has no git/ mirror: not a snapshot directory")
@@ -281,12 +330,22 @@ for rc in review_comments:
     by_review.setdefault(rc.get("pull_request_review_id"), []).append(rc)
 STATE = {"APPROVED": "APPROVED", "CHANGES_REQUESTED": "CHANGES_REQUESTED", "COMMENTED": "COMMENTED", "DISMISSED": "COMMENTED"}
 reviews = {}
+short = []  # pull requests whose reviews are fewer than their row declares
 for r in reviews_gql:
     n = r["number"]
     nodes = r["reviews"]["nodes"]
     if n in full_reviews:  # more than the bulk query's 100
         nodes = [{"databaseId": x["id"], "author": {"login": (x.get("user") or {}).get("login")}, "state": x["state"],
                   "body": x.get("body"), "submittedAt": x.get("submitted_at"), "commit": {"oid": x.get("commit_id")}} for x in full_reviews[n]]
+    # The bulk query takes the first 100 reviews of a pull request and declares the total. A row whose
+    # distinct review ids are fewer than that total lost reviews (the full list, reviews-pr-N-full.json,
+    # was not taken or is cut off): it must not replace a dump that has them.
+    declared = (r.get("reviews") or {}).get("totalCount")
+    have = len({v.get("databaseId") for v in nodes})
+    if not isinstance(declared, int):
+        short.append(f"#{n} (no totalCount)")
+    elif have < declared:
+        short.append(f"#{n} ({have} of {declared})")
     for v in nodes:
         if v.get("state") not in STATE or not v.get("submittedAt"):
             continue
@@ -305,6 +364,10 @@ for r in reviews_gql:
                                           "content": v.get("body") or "", "created_at": ts(v["submittedAt"]),
                                           "state": STATE[v["state"]], "comments": rcs})
 
+if short:
+    refuse(f"reviews.jsonl has fewer reviews than it declares for {len(short)} pull request(s): "
+           f"{', '.join(short[:8])}{', ...' if len(short) > 8 else ''}; take reviews-pr-N-full.json for them. Nothing was changed")
+
 # ---- write: into the staging directory of OUT's private work area, published only when complete
 STAGE = os.path.join(WORK, "staging")
 os.makedirs(STAGE)
@@ -318,10 +381,14 @@ def dump(path, obj):
 def publish():
     """Replace OUT by STAGE, keeping the previous dump until the replacement is in place."""
     check_output()  # again: what stands there now is what is replaced
+    check_work(OUT_REAL)
     backup = None
-    if os.path.lexists(OUT_REAL):
+    if os.path.isdir(OUT_REAL) and not os.path.islink(OUT_REAL) and not os.listdir(OUT_REAL):
+        os.rmdir(OUT_REAL)  # an empty directory holds nothing to keep
+    elif os.path.lexists(OUT_REAL):
         backup = os.path.join(WORK, "previous")
-        shutil.rmtree(backup, ignore_errors=True)  # none is expected: recovery cleared it under the lock
+        if os.path.lexists(backup):
+            refuse(f"{backup} already exists; not discarding it")  # recovery clears a finished one under the lock
         os.rename(OUT_REAL, backup)
     try:
         os.rename(STAGE, OUT_REAL)

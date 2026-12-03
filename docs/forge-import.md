@@ -32,19 +32,28 @@ snapshot without one, or with one that is not valid JSON, before touching the ou
 `missing-*` supplements and `reviews-pr-N-full.json` stay optional. The exporter writes
 `reviews.jsonl` one row per visible pull request and stops at a failed page, so the converter also
 requires a row for every pull request in `pulls.json` (an empty stream is right only when none is
-listed): an emptied or cut-off stream is an interrupted export and replaces nothing.
+listed): an emptied or cut-off stream is an interrupted export and replaces nothing. The bulk
+query takes the first 100 reviews of a pull request and declares the total, so a row whose distinct
+review ids are fewer than its `totalCount` (after `reviews-pr-N-full.json`, taken for a pull
+request of more than 100, replaces the row's list) is refused too, naming the pull request.
 
 Everything a conversion sets aside lives in one private work area named for the exact output,
 `.NAME.fsd` beside `NAME` (holding `lock`, `staging/` and `previous/`); no other path is matched,
 so a sibling output, whatever its name, is never touched, and one conversion into an output runs
-at a time. **Recovery contract:** the swap renames the old dump to `.NAME.fsd/previous` and the new
+at a time. The area is used only when it is this tool's for this output: not a link, resolved
+clear of the snapshot and its mirror in both directions, holding only `lock`, `owner`, `staging`
+and `previous`, with an `owner` record naming this output (an area a killed run left with only its
+`lock` is claimed). Otherwise, and when a `previous` there is not a finished dump, the run refuses
+before cleaning or discarding anything. **Recovery contract:** the swap renames the old dump to `.NAME.fsd/previous` and the new
 one into place; a kill between the two leaves no dump at `NAME` and the last complete one in
 `.NAME.fsd/previous`. A reader that finds no dump but a marked `.NAME.fsd/previous` is looking at
 an interrupted swap. The next run of the tool puts that dump back first, before it looks at the
 snapshot, so a run that then refuses or cannot read the mirror still leaves the dump in place.
 
-The check refuses a directory whose `repo.yml` is not a mapping with a nonempty scalar `name` and
-no cut-off value, or whose `issue.yml` or `pull_request.yml` is empty or not a list. An explicit
+The check refuses a directory whose `repo.yml` is not a flat `key: value` mapping with a nonempty
+scalar `name` (a comment, null, block or collection is not a name; an inline ` # comment` is not
+part of a value), or that uses what the check does not read (a flow collection other than `[]`
+and `{}`, an anchor, alias or tag, text after a closed quote, a quote left open), or whose `issue.yml` or `pull_request.yml` is empty or not a list. An explicit
 `[]` is an empty collection (a repository's files, a parent's comments or reviews file); a
 zero-byte file is not a document.
 
