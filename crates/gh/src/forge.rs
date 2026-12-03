@@ -492,6 +492,8 @@ pub struct CommentRecord {
 pub enum BranchPulls {
     Open,
     Merged,
+    /// Open or closed, merged or not.
+    Any,
 }
 
 /// A pull request found by its head branch.
@@ -501,6 +503,8 @@ pub struct BranchPull {
     pub head: String,
     pub branch: String,
     pub head_repo: Option<String>,
+    /// The base branch.
+    pub base: String,
     pub body: String,
 }
 

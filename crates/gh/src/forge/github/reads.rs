@@ -88,6 +88,7 @@ pub(super) async fn branch_pulls<G: Gh>(
     let state = match which {
         BranchPulls::Open => "open",
         BranchPulls::Merged => "closed",
+        BranchPulls::Any => "all",
     };
     // A plain GET with every value percent-encoded (the head ref is untrusted), so the
     // runner can revalidate it with an ETag: a retried read costs nothing.
@@ -133,6 +134,7 @@ pub(super) async fn branch_pulls<G: Gh>(
             head: head.to_owned(),
             branch: branch.to_owned(),
             head_repo: Some(head_repo.to_owned()),
+            base: pull["base"]["ref"].as_str().unwrap_or("").to_owned(),
             body: pull["body"].as_str().unwrap_or("").to_owned(),
         });
     }

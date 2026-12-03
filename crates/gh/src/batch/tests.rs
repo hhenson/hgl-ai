@@ -183,8 +183,9 @@ impl Gh for Github<'_> {
             (Some("POST"), path) if path.starts_with("issues/") && path.ends_with("/comments") => {
                 let pr = path.split('/').nth(1).unwrap().parse::<u64>().unwrap();
                 writes.posts += 1;
+                let id = writes.comments.len() + 1;
                 writes.comments.push(
-                    json!({"pr": pr, "user":{"login":self.settings.owner},"body": input()["body"]}),
+                    json!({"id": id, "pr": pr, "user":{"login":self.settings.owner},"body": input()["body"]}),
                 );
                 if fail(&mut writes, "comment-posted") {
                     return error();
@@ -202,8 +203,11 @@ impl Gh for Github<'_> {
                 if fail(&mut writes, "branch-pushed") {
                     return error();
                 }
-                if writes.draft.is_some() {
-                    json!([{"number":DRAFT}])
+                if let Some(draft) = &writes.draft {
+                    let branch = draft["head"].as_str().unwrap();
+                    json!([{"number":DRAFT, "body":"", "base":{"ref":"main"},
+                        "head":{"ref":branch, "sha":self.git.head(branch).unwrap(),
+                            "repo":{"full_name":self.settings.full(REPO)}}}])
                 } else {
                     json!([])
                 }
@@ -524,7 +528,7 @@ async fn batch_restarts_and_carries_only_with_green_ci() {
         Some(Verdict::Findings)
     );
     gh.writes.lock().unwrap().comments.push(json!({
-        "pr": 1,
+        "id": 1000, "pr": 1,
         "user": {"login":"foreign"},
         "body": format!(
             "[{}] Sent back: {REPO}#1 at {}\n\nBatch 1 (#99), reviewed at `{}`. Fix the findings on this PR and send Ready for a focused single-PR re-review.\n",
