@@ -4190,6 +4190,123 @@ esac
         serde_json::from_slice(&bus.build_get("bump.beta").await.unwrap().unwrap().value).unwrap();
     assert_eq!(after["tag_intent"], false);
     assert_eq!(after["tagged"], false);
+
+    // Stage C: Rendered tap branch components ending in `.lock` (final or intermediate) must be
+    // rejected before creating any PR or pushing a release tag on both fresh and resumed paths.
+    std::fs::write(&merged_tmpl_path, content_blob(valid_tmpl)).unwrap();
+    for bad_branch in ["release/{version}.lock", "release.lock/{version}"] {
+        let lock_release_toml = format!(
+            r#"[[release]]
+[release.version]
+scheme="semver"
+tag="v{{version}}"
+sources=[{{kind="file",path="VERSION"}}]
+[release.trigger]
+kind="tag"
+workflows=["Ship"]
+timeout="10m"
+[[release.target]]
+name="archive"
+kind="github-release"
+assets=["beta-{{version}}.zip"]
+checksums="sha256"
+[[release.target]]
+name="tap"
+kind="homebrew-tap"
+repo="tap-other"
+formula="beta"
+flow="workflow-pr"
+branch="{bad_branch}"
+"#
+        );
+        let lock_cfg = crate::release::Config::parse("beta", &lock_release_toml).unwrap();
+        let crate::release::Entry::Sources(lock_release) = lock_cfg.select("beta", None).unwrap()
+        else {
+            panic!("expected release sources");
+        };
+
+        // Resumed post-landing / pre-tag path: reject before setting tag_intent or pushing tag.
+        std::fs::write(&log_path, "").unwrap();
+        let err = crate::bump::execute(
+            &ent_owner_gh,
+            &ent_fleet_gh,
+            &s,
+            &bus,
+            crate::bump::Execution {
+                plan: crate::bump::PlanOpts {
+                    repo: "beta",
+                    release: lock_release,
+                    revision: rev,
+                    today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+                    part: None,
+                    merge: None,
+                },
+                interval: Duration::from_millis(10),
+            },
+            async |_, _| Ok(true),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)) && err.to_string().contains("invalid tap branch"),
+            "resumed pre-tag run must reject .lock tap branch {bad_branch}, got: {err}"
+        );
+        let after: Value =
+            serde_json::from_slice(&bus.build_get("bump.beta").await.unwrap().unwrap().value)
+                .unwrap();
+        assert_eq!(after["tag_intent"], false);
+        assert_eq!(after["tagged"], false);
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            !log.contains("-X POST") && !log.contains("-X PUT"),
+            "resumed .lock tap branch {bad_branch} must perform zero writes:\n{log}"
+        );
+
+        // Fresh plan path: reject before journalling, creating a PR, or pushing a tag.
+        let lock_hub = crate::live_tests::hub().unwrap();
+        let lock_bus: Bus = crate::live_tests::bus(&lock_hub).await;
+        let lock_rev = crate::release::import_config(&lock_bus, "beta", &lock_release_toml, false)
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::write(&main_sha_path, MAIN).unwrap();
+        std::fs::write(&release_json_path, content_blob(&lock_release_toml)).unwrap();
+        std::fs::write(&log_path, "").unwrap();
+        let err = crate::bump::execute(
+            &ent_owner_gh,
+            &ent_fleet_gh,
+            &s,
+            &lock_bus,
+            crate::bump::Execution {
+                plan: crate::bump::PlanOpts {
+                    repo: "beta",
+                    release: lock_release,
+                    revision: lock_rev,
+                    today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+                    part: None,
+                    merge: None,
+                },
+                interval: Duration::from_millis(10),
+            },
+            async |_, _| Ok(true),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)) && err.to_string().contains("invalid tap branch"),
+            "fresh run must reject .lock tap branch {bad_branch} before publication, got: {err}"
+        );
+        assert!(
+            lock_bus.build_get("bump.beta").await.unwrap().is_none(),
+            "fresh .lock tap branch {bad_branch} must fail before saving journal intent"
+        );
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            !log.contains("-X POST") && !log.contains("-X PUT"),
+            "fresh .lock tap branch {bad_branch} must perform zero writes:\n{log}"
+        );
+        std::fs::write(&main_sha_path, merged_sha).unwrap();
+    }
 }
 
 /// Shared `#847` resolver integration: `Settings::from_config` consumes
