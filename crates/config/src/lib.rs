@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub mod builder;
 pub mod console;
 pub mod fleet;
+pub mod forge;
 pub mod github;
 pub mod turns;
 mod work_labels;
@@ -24,6 +25,9 @@ pub use console::{
     Person, SmtpTls, Unresolved, User,
 };
 pub use fleet::{Fleet, Preference};
+pub use forge::{
+    Forge, ForgeProfile, ForgeProvider, ForgeRepoOverride, ResolvedProfile, ResolvedRepo,
+};
 pub use github::{ImplementorPool, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap};
 pub use owner::{Owner, OwnerTimeZone};
 pub use turns::Turns;
@@ -108,8 +112,11 @@ pub struct Config {
     pub limits: Limits,
     #[serde(default, skip_serializing_if = "Power::is_default")]
     pub power: Power,
-    #[serde(default)]
+    #[serde(default = "deserialized_github_defaults")]
     pub github: Github,
+    /// Named forge destinations and per-repository selection. Absent retains legacy `[github]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge: Option<Forge>,
     #[serde(default, skip_serializing_if = "Precheck::is_default")]
     pub precheck: Precheck,
     #[serde(default = "default_models")]
@@ -399,6 +406,8 @@ impl Default for Limits {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Github {
+    /// Legacy fleet owner. Empty when migrated to `[forge]`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub owner: String,
     pub repos: Vec<String>,
     pub branch_prefix: String,
@@ -501,12 +510,11 @@ pub struct Github {
     pub release: ReleaseWatch,
     #[serde(default = "github::tap", skip_serializing_if = "github::is_tap")]
     pub tap: Tap,
-    /// Clone URL template; `{owner}` and `{repo}` are replaced.
-    #[serde(default = "default_clone_url")]
+    /// Legacy clone URL template; `{owner}` and `{repo}` are replaced.
+    /// Empty when migrated to `[forge]`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub clone_url: String,
-    /// The forge's web root: issue, pull request and commit links are built under it.
-    /// Empty means the console links nothing. `examples/hgl-github.toml` records today's
-    /// value.
+    /// Legacy forge web root. Empty when migrated to `[forge]` or when console links are disabled.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub web_url: String,
     /// The coordinator's GitHub token, mode 0600. Use Issues: write for automatic Ready tier
@@ -523,6 +531,14 @@ pub struct Github {
 
 pub fn default_clone_url() -> String {
     "https://github.com/{owner}/{repo}.git".into()
+}
+
+fn deserialized_github_defaults() -> Github {
+    Github {
+        owner: String::new(),
+        clone_url: String::new(),
+        ..Github::default()
+    }
 }
 
 impl Github {
@@ -968,6 +984,7 @@ impl Config {
             limits: Limits::default(),
             power: Power::default(),
             github: Github::default(),
+            forge: None,
             precheck: Precheck::default(),
             models: default_models(),
             profile: BTreeMap::new(),
@@ -1245,6 +1262,7 @@ impl Config {
         self.github
             .validate_repo_names()
             .map_err(ConfigError::Invalid)?;
+        self.validate_forge()?;
         github::validate_pins(&self.github.pins).map_err(ConfigError::Invalid)?;
         github::validate_gates(&self.github.gate, &self.github.spec_repos)
             .map_err(ConfigError::Invalid)?;
@@ -1747,15 +1765,13 @@ model = "deepseek-flash[1m]"
     }
 
     #[test]
-    fn clone_url_default_and_template() {
+    fn clone_url_legacy_default_and_template() {
         let g: Github = toml::from_str(
             "owner = \"hhenson\"\nrepos = []\nbranch_prefix = \"codex/\"\nwrapper = \"w\"\n",
         )
         .unwrap();
-        assert_eq!(
-            g.clone_url_for("hgl_spec"),
-            "https://github.com/hhenson/hgl_spec.git"
-        );
+        assert_eq!(g.clone_url, "");
+        assert_eq!(g.clone_url_for("hgl_spec"), "");
         let g = Github {
             clone_url: "/srv/git/{repo}.git".into(),
             ..Github::default()
@@ -1845,7 +1861,7 @@ model = "deepseek-flash[1m]"
     fn github_service_keys() {
         // Defaults fill in, and migration-sensitive defaults survive a save.
         let c: Config = toml::from_str("host = \"h\"\n").unwrap();
-        assert_eq!(c.github, Github::default());
+        assert_eq!(c.github, deserialized_github_defaults());
         assert_eq!(c.controller_inbox_overdue(), Duration::from_secs(20 * 60));
         assert_eq!(c.github.review_bot, "chatgpt-codex-connector");
         assert_eq!(c.github.gate["hgl-compiler"].verdicts.len(), 3);
@@ -1907,8 +1923,7 @@ anchor = "x"
         cfg.validate().unwrap();
         let mut expected = Github {
             spec_repos: vec!["hgl_spec".into(), "hgl_core".into()],
-            web_url: "https://github.com".into(),
-            ..Github::default()
+            ..deserialized_github_defaults()
         };
         expected.gate.get_mut("hgl-ai").unwrap().tier3_paths =
             Some(github::default_tier3_paths("hgl-ai"));
