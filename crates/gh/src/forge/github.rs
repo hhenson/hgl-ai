@@ -243,6 +243,10 @@ pub fn parse_pr(v: &Value) -> Result<PullRequest> {
 }
 
 fn parse_commit_status_entry(s: &Value) -> Result<CheckRun> {
+    let id = s
+        .get("id")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| resp("commit status", "missing status id"))?;
     let state = s
         .get("state")
         .and_then(Value::as_str)
@@ -257,7 +261,7 @@ fn parse_commit_status_entry(s: &Value) -> Result<CheckRun> {
         _ => ("pending", None),
     };
     Ok(CheckRun {
-        id: s.get("id").and_then(Value::as_u64).unwrap_or(0),
+        id,
         name: name.to_owned(),
         status: status.into(),
         conclusion: conclusion.map(String::from),
@@ -266,47 +270,73 @@ fn parse_commit_status_entry(s: &Value) -> Result<CheckRun> {
 }
 
 /// Parse and validate every page of `commits/SHA/status`.
+///
+/// Completeness is checked against distinct provider record IDs before reducing
+/// by context name, so overlapping pages repeating the same ID cannot satisfy
+/// `total_count` while distinct reruns of the same context are preserved.
 fn parse_commit_statuses_pages(pages: &[Value]) -> Result<Vec<CheckRun>> {
     if pages.is_empty() {
         return Err(resp("commit status", "missing status page"));
     }
+    let mut seen_ids: BTreeMap<u64, CheckRun> = BTreeMap::new();
     let mut by: BTreeMap<String, CheckRun> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
-    let mut raw_count: u64 = 0;
     let mut expected_total: Option<u64> = None;
+    let mut saw_missing_total = false;
     for page in pages {
-        if let Some(total) = page.get("total_count").filter(|v| !v.is_null()) {
-            let count = total
-                .as_u64()
-                .ok_or_else(|| resp("commit status", "malformed total_count"))?;
-            if expected_total
-                .replace(count)
-                .is_some_and(|prev| prev != count)
-            {
-                return Err(resp("commit status", "inconsistent total_count"));
+        match page.get("total_count") {
+            Some(total) if !total.is_null() => {
+                let count = total
+                    .as_u64()
+                    .ok_or_else(|| resp("commit status", "malformed total_count"))?;
+                if saw_missing_total
+                    || expected_total
+                        .replace(count)
+                        .is_some_and(|prev| prev != count)
+                {
+                    return Err(resp("commit status", "inconsistent total_count"));
+                }
+            }
+            _ => {
+                if expected_total.is_some() {
+                    return Err(resp("commit status", "inconsistent total_count"));
+                }
+                saw_missing_total = true;
             }
         }
         let statuses = page
             .get("statuses")
             .and_then(Value::as_array)
             .ok_or_else(|| resp("commit status", "missing statuses array"))?;
-        raw_count += statuses.len() as u64;
         for entry in statuses {
             let run = parse_commit_status_entry(entry)?;
+            if let Some(prev) = seen_ids.get(&run.id) {
+                if *prev != run {
+                    return Err(resp("commit status", "conflicting duplicate status id"));
+                }
+                continue;
+            }
+            seen_ids.insert(run.id, run.clone());
             match by.get(&run.name) {
                 None => {
                     order.push(run.name.clone());
                     by.insert(run.name.clone(), run);
                 }
-                Some(existing) if existing.id <= run.id => {
+                Some(existing) if existing.id < run.id => {
                     by.insert(run.name.clone(), run);
                 }
                 Some(_) => {}
             }
         }
     }
-    if expected_total.is_some_and(|total| raw_count < total) {
-        return Err(resp("commit status", "incomplete status count"));
+    if let Some(total) = expected_total {
+        let distinct = seen_ids.len() as u64;
+        if distinct < total {
+            return Err(resp("commit status", "incomplete status count"));
+        }
+        if distinct > total {
+            return Err(resp("commit status", "contradictory status total_count"));
+        }
     }
     Ok(order
         .into_iter()
@@ -344,31 +374,48 @@ pub fn commit_statuses(v: &Value) -> Vec<CheckRun> {
 }
 
 /// Parse and validate every page of `commits/SHA/check-runs?filter=all`.
+///
+/// Completeness is checked against distinct provider record IDs before reducing
+/// by check name, preserving distinct reruns of the same named check while
+/// rejecting overlapping duplicate IDs and contradictory `total_count` values.
 fn parse_latest_checks_pages(pages: &[Value]) -> Result<Vec<CheckRun>> {
     if pages.is_empty() {
         return Err(resp("check runs", "missing check-runs page"));
     }
+    let mut seen_ids: BTreeMap<u64, CheckRun> = BTreeMap::new();
     let mut by: BTreeMap<String, CheckRun> = BTreeMap::new();
-    let mut raw_count: u64 = 0;
     let mut expected_total: Option<u64> = None;
+    let mut saw_missing_total = false;
     for page in pages {
-        if let Some(total) = page.get("total_count").filter(|v| !v.is_null()) {
-            let count = total
-                .as_u64()
-                .ok_or_else(|| resp("check runs", "malformed total_count"))?;
-            if expected_total
-                .replace(count)
-                .is_some_and(|prev| prev != count)
-            {
-                return Err(resp("check runs", "inconsistent total_count"));
+        match page.get("total_count") {
+            Some(total) if !total.is_null() => {
+                let count = total
+                    .as_u64()
+                    .ok_or_else(|| resp("check runs", "malformed total_count"))?;
+                if saw_missing_total
+                    || expected_total
+                        .replace(count)
+                        .is_some_and(|prev| prev != count)
+                {
+                    return Err(resp("check runs", "inconsistent total_count"));
+                }
+            }
+            _ => {
+                if expected_total.is_some() {
+                    return Err(resp("check runs", "inconsistent total_count"));
+                }
+                saw_missing_total = true;
             }
         }
         let runs = page
             .get("check_runs")
             .and_then(Value::as_array)
             .ok_or_else(|| resp("check runs", "missing check_runs array"))?;
-        raw_count += runs.len() as u64;
         for c in runs {
+            let id = c
+                .get("id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| resp("check runs", "missing check run id"))?;
             let name = c
                 .get("name")
                 .and_then(Value::as_str)
@@ -383,19 +430,32 @@ fn parse_latest_checks_pages(pages: &[Value]) -> Result<Vec<CheckRun>> {
                 Some(_) => return Err(resp("check runs", "malformed check run conclusion")),
             };
             let run = CheckRun {
-                id: c.get("id").and_then(Value::as_u64).unwrap_or(0),
+                id,
                 name: name.to_owned(),
                 status: status.to_owned(),
                 conclusion,
                 commit_status: false,
             };
+            if let Some(prev) = seen_ids.get(&run.id) {
+                if *prev != run {
+                    return Err(resp("check runs", "conflicting duplicate check run id"));
+                }
+                continue;
+            }
+            seen_ids.insert(run.id, run.clone());
             if by.get(&run.name).is_none_or(|o| o.id < run.id) {
                 by.insert(run.name.clone(), run);
             }
         }
     }
-    if expected_total.is_some_and(|total| raw_count < total) {
-        return Err(resp("check runs", "incomplete check_runs count"));
+    if let Some(total) = expected_total {
+        let distinct = seen_ids.len() as u64;
+        if distinct < total {
+            return Err(resp("check runs", "incomplete check_runs count"));
+        }
+        if distinct > total {
+            return Err(resp("check runs", "contradictory check_runs total_count"));
+        }
     }
     Ok(by.into_values().collect())
 }
@@ -643,21 +703,35 @@ fn parse_commit_parents(commit: &Value, what: &str) -> Result<Vec<String>> {
 }
 
 /// Read a private role credential file without echoing its path or contents on failure.
+/// Opens the file once, checks metadata on that handle, and bounds the read to 4097 bytes.
 fn read_role_token(path: &std::path::Path) -> Result<String> {
+    use std::io::Read as _;
+    const MAX_TOKEN_BYTES: u64 = 4096;
     let err = || Error::Auth("could not read forge role credential".into());
     let path_str = path.to_str().ok_or_else(err)?;
     let expanded = hgl_ai_config::expand(path_str).map_err(|_| err())?;
+    let file = std::fs::File::open(&expanded).map_err(|_| err())?;
+    let meta = file.metadata().map_err(|_| err())?;
+    if !meta.is_file() || meta.len() > MAX_TOKEN_BYTES {
+        return Err(err());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let meta = std::fs::metadata(&expanded).map_err(|_| err())?;
-        if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
+        if meta.permissions().mode() & 0o077 != 0 {
             return Err(err());
         }
     }
-    let raw = std::fs::read_to_string(&expanded).map_err(|_| err())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_TOKEN_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| err())?;
+    if bytes.len() > MAX_TOKEN_BYTES as usize {
+        return Err(err());
+    }
+    let raw = std::str::from_utf8(&bytes).map_err(|_| err())?;
     let trimmed = raw.trim();
-    if raw.len() > 4096 || trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(err());
     }
     Ok(trimmed.to_owned())
@@ -717,6 +791,18 @@ impl<G: Gh> Gh for ScopedGh<'_, G> {
     ) -> Result<exec::Output> {
         self.gh
             .exec_with_token(args, stdin, token.or(self.token))
+            .await
+    }
+
+    async fn graphql_read_with_token(
+        &self,
+        endpoint: &exec::GraphqlEndpoint,
+        query: &str,
+        vars: &[(&str, String)],
+        token: Option<&str>,
+    ) -> Result<exec::Output> {
+        self.gh
+            .graphql_read_with_token(endpoint, query, vars, token.or(self.token))
             .await
     }
 }
@@ -807,14 +893,8 @@ impl<'a, G> GithubForge<'a, G> {
         }
     }
 
-    fn graphql_endpoint(&self) -> String {
-        if self.resolved.is_default_github_api() {
-            "graphql".to_owned()
-        } else if let Some(prefix) = self.api_base().strip_suffix("/v3") {
-            format!("{prefix}/graphql")
-        } else {
-            format!("{}/graphql", self.api_base())
-        }
+    fn graphql_endpoint(&self) -> Result<exec::GraphqlEndpoint> {
+        exec::GraphqlEndpoint::for_resolved(&self.resolved)
     }
 
     fn merge_request_of(&self, target: &LandingTarget) -> Result<MergeRequest> {
@@ -1504,8 +1584,8 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
             ("name", repo.to_owned()),
         ];
         let query = THREADS_QUERY.replace("NUMBER", &number.to_string());
-        let pages =
-            exec::graphql_at(&scoped, &self.graphql_endpoint(), &query, &vars, true).await?;
+        let endpoint = self.graphql_endpoint()?;
+        let pages = exec::graphql_at(&scoped, &endpoint, &query, &vars, true).await?;
         parse_review_threads_for(&pages, self.web_base(), &self.full(repo), number)
     }
 
@@ -1540,8 +1620,8 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
             ("name", repo.to_owned()),
         ];
         let query = CLOSING_ISSUES.replace("PR_NUMBER", &number.to_string());
-        let pages =
-            exec::graphql_at(&scoped, &self.graphql_endpoint(), &query, &args, true).await?;
+        let endpoint = self.graphql_endpoint()?;
+        let pages = exec::graphql_at(&scoped, &endpoint, &query, &args, true).await?;
         if pages.is_empty() {
             return Err(resp("linked issues", "missing GraphQL page"));
         }
@@ -1574,7 +1654,8 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
             ("name", repo.to_owned()),
         ];
         let query = CLOSING_ISSUES.replace("PR_NUMBER", &number.to_string());
-        let pages = exec::graphql_at(&scoped, &self.graphql_endpoint(), &query, &args, true)
+        let endpoint = self.graphql_endpoint()?;
+        let pages = exec::graphql_at(&scoped, &endpoint, &query, &args, true)
             .await
             .map_err(redacted_gh_error(
                 "reading closing issues for the owner gate",

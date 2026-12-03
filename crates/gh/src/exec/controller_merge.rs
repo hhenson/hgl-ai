@@ -67,7 +67,7 @@ impl MergeRequest {
         let mut req = Self::new(&full, number, head)?;
         let api_base = resolved.api_base.trim_end_matches('/');
         if !resolved.is_default_github_api() {
-            let host = super::url_host(api_base)
+            let host = super::cli_hostname(api_base)
                 .ok_or_else(|| crate::invalid("invalid resolved forge api_base"))?;
             req.hostname = host.to_owned();
             req.pull = format!("{api_base}/repos/{full}/pulls/{number}");
@@ -183,6 +183,28 @@ pub(super) async fn submit(
     send(gh, request, write, &token).await
 }
 
+#[cfg(test)]
+pub(crate) async fn submit_under(
+    gh: &GhCli,
+    root: &std::path::Path,
+    request: &MergeRequest,
+    write: LandingWrite,
+) -> Result<Output> {
+    let path = request
+        .credential_file
+        .as_deref()
+        .or(gh.merge_token_file.as_deref())
+        .ok_or_else(credential_error)?;
+    let rel = std::path::Path::new(path)
+        .strip_prefix(root)
+        .map_err(|_| credential_error())?;
+    let token = read_beneath(
+        std::fs::File::open(root).map_err(|_| credential_error())?,
+        rel,
+    )?;
+    send(gh, request, write, &token).await
+}
+
 async fn send(
     gh: &GhCli,
     request: &MergeRequest,
@@ -208,24 +230,27 @@ async fn send_inner(
     token: &str,
 ) -> Result<Output> {
     let failed = || crate::invalid("could not complete the controller merge request");
-    let mut child = tokio::process::Command::from(
+    let mut cmd = tokio::process::Command::from(
         hgl_ai_usage::unattended::command(&gh.program).map_err(|_| failed())?,
-    )
-    .args(request.args(write))
-    .args(["--hostname", &request.hostname])
-    .env_clear()
-    .envs(hgl_ai_usage::unattended::ENV.iter().copied())
-    .current_dir("/")
-    .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-    .env("GH_CONFIG_DIR", "/etc/hgl-ai/gh-empty")
-    .env("GH_TOKEN", token)
-    .env("GH_PROMPT_DISABLED", "1")
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true)
-    .spawn()
-    .map_err(|_| failed())?;
+    );
+    cmd.args(request.args(write))
+        .args(["--hostname", &request.hostname])
+        .env_clear()
+        .envs(hgl_ai_usage::unattended::ENV.iter().copied())
+        .current_dir("/")
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("GH_CONFIG_DIR", "/etc/hgl-ai/gh-empty")
+        .env("GH_PROMPT_DISABLED", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if request.hostname.eq_ignore_ascii_case("github.com") {
+        cmd.env("GH_TOKEN", token);
+    } else {
+        cmd.env("GH_ENTERPRISE_TOKEN", token);
+    }
+    let mut child = cmd.spawn().map_err(|_| failed())?;
 
     // A closed pipe or timeout can follow an accepted PUT. Leave the intent for
     // read-back on retry. Never report the child environment or its raw diagnostics.

@@ -159,6 +159,19 @@ impl<G: Gh> Gh for Checked<'_, G> {
         self.g.check(&what).await?;
         self.gh.exec_with_token(args, stdin, token).await
     }
+
+    async fn graphql_read_with_token(
+        &self,
+        endpoint: &exec::GraphqlEndpoint,
+        query: &str,
+        vars: &[(&str, String)],
+        token: Option<&str>,
+    ) -> Result<Output> {
+        self.g.check("reading GraphQL state").await?;
+        self.gh
+            .graphql_read_with_token(endpoint, query, vars, token)
+            .await
+    }
 }
 
 /// Whether `e` is a call the guard stopped (a hold, a lost lease): no answer of GitHub's.

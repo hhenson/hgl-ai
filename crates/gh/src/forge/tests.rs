@@ -181,10 +181,10 @@ fn forge_port_carries_no_github_only_notions() {
 
 /// Finding 3 (re-review): `ReadOnly` must preserve HTTP method enforcement and never
 /// misclassify a REST write ending in `/graphql` (or an unverified query) as read-only.
-#[test]
-fn read_only_enforces_http_method_and_verified_graphql_query() {
+#[tokio::test]
+async fn read_only_enforces_http_method_and_verified_graphql_query() {
     let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-    // Genuine GraphQL queries on default and enterprise endpoints are allowed.
+    // Genuine single-operation GraphQL queries on default `"graphql"` endpoint are allowed.
     assert!(exec::is_read_only(&args(&[
         "api",
         "graphql",
@@ -194,23 +194,91 @@ fn read_only_enforces_http_method_and_verified_graphql_query() {
     ])));
     assert!(exec::is_read_only(&args(&[
         "api",
+        "graphql",
+        "-f",
+        "query={ viewer { login } }",
+    ])));
+    // Raw `gh api` GraphQL calls on arbitrary URL path suffixes are refused (resolved
+    // non-default GraphQL endpoints must go through `Gh::graphql_read_with_token`).
+    assert!(!exec::is_read_only(&args(&[
+        "api",
         "https://ghe.example.test/enterprise/api/graphql",
         "--include",
         "-f",
         "query=query { viewer { login } }",
     ])));
-    assert!(exec::is_read_only(&args(&[
+    assert!(!exec::is_read_only(&args(&[
         "api",
-        "graphql",
+        "https://ghe.example.test/service/graphql",
+        "--include",
         "-f",
-        "query={ viewer { login } }",
+        "query=query { viewer { login } }",
     ])));
-    // Mutations, missing queries, --input, and REST write methods on /graphql paths are refused.
+    // Multi-operation documents, operationName overrides, -F file fields, mutations,
+    // subscriptions, unrecognized/attached option forms, duplicate --method, --input,
+    // and REST write methods on /graphql paths are all refused.
     assert!(!exec::is_read_only(&args(&[
         "api",
         "graphql",
         "-f",
         "query=mutation { addComment { id } }",
+    ])));
+    assert!(!exec::is_read_only(&args(&[
+        "api",
+        "graphql",
+        "-f",
+        "query=subscription { updates { id } }",
+    ])));
+    assert!(!exec::is_read_only(&args(&[
+        "api",
+        "graphql",
+        "-f",
+        "query=query Read { viewer { login } } mutation Write { deleteRef { id } }",
+        "-f",
+        "operationName=Write",
+    ])));
+    assert!(!exec::is_read_only(&args(&[
+        "api",
+        "graphql",
+        "-f",
+        "query=query A { viewer { login } } query B { viewer { login } }",
+    ])));
+    assert!(!exec::is_read_only(&args(&[
+        "api",
+        "graphql",
+        "-f",
+        "query=query Read { viewer { login } }",
+        "-f",
+        "operationName=Read",
+    ])));
+    assert!(!exec::is_read_only(&args(&[
+        "api",
+        "graphql",
+        "-F",
+        "query=@mutation.gql",
+    ])));
+    assert!(!exec::is_read_only(&args(&[
+        "api",
+        "-XDELETE",
+        "repos/org/repo/contents/graphql",
+    ])));
+    assert!(!exec::is_read_only(&args(&[
+        "api",
+        "-fbody=hi",
+        "repos/org/repo/issues/1/comments",
+    ])));
+    assert!(!exec::is_read_only(&args(&[
+        "api",
+        "-Fbody=hi",
+        "repos/org/repo/issues/1/comments",
+    ])));
+    assert!(!exec::is_read_only(&args(&[
+        "api",
+        "-X",
+        "POST",
+        "-X",
+        "GET",
+        "repos/org/repo/pulls/1",
     ])));
     assert!(!exec::is_read_only(&args(&[
         "api",
@@ -234,26 +302,68 @@ fn read_only_enforces_http_method_and_verified_graphql_query() {
     ])));
     assert!(!exec::is_read_only(&args(&[
         "api",
-        "-X",
-        "DELETE",
-        "https://ghe.example.test/enterprise/api/graphql",
-        "-f",
-        "query=query { x }",
-    ])));
-    assert!(!exec::is_read_only(&args(&[
-        "api",
-        "https://ghe.example.test/enterprise/api/graphql",
-        "-f",
-        "foo=bar",
-    ])));
-    assert!(!exec::is_read_only(&args(&[
-        "api",
-        "https://ghe.example.test/enterprise/api/graphql",
+        "graphql",
         "--input",
         "-",
         "-f",
         "query=query { x }",
     ])));
+
+    // ReadOnly also refuses any exec call carrying stdin.
+    let ro_stdin = exec::ReadOnly(FakeGh::default().on("", "{}"));
+    assert!(
+        ro_stdin
+            .exec(
+                args(&["api", "repos/org/repo/pulls/1"]),
+                Some(b"{}".to_vec())
+            )
+            .await
+            .is_err()
+    );
+
+    // Adapter's own review_threads read on a configured `/service/v3` API base targets
+    // `/service/graphql` through `ReadOnly` bound to the resolved endpoint, and succeeds.
+    let resolved_service = ResolvedRepo::new(
+        "beta",
+        ForgeProvider::Github,
+        "org-beta",
+        "https://ghe.example.test/service",
+        "https://ghe.example.test/service/v3",
+        "https://ghe.example.test/service/org-beta/beta.git",
+    );
+    let inner = FakeGh::default().on(
+        "https://ghe.example.test/service/graphql",
+        r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
+    );
+    let ro = exec::ReadOnly(inner);
+    let forge =
+        GithubForge::from_resolved(&ro, resolved_service.clone(), RoleCredential::default())
+            .unwrap();
+    let threads = forge.review_threads("beta", 7).await.unwrap();
+    assert!(threads.is_empty());
+
+    // ReadOnly::graphql_read_with_token rejects multi-operation queries and operationName vars.
+    let ep = exec::GraphqlEndpoint::for_resolved(&resolved_service).unwrap();
+    assert!(
+        ro.graphql_read_with_token(
+            &ep,
+            "query A { viewer { login } } mutation B { x }",
+            &[],
+            None
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        ro.graphql_read_with_token(
+            &ep,
+            "query A { viewer { login } }",
+            &[("operationName", "A".into())],
+            None
+        )
+        .await
+        .is_err()
+    );
 }
 
 /// Pure in-memory stub implementing [`Forge`] without touching [`Gh`] or JSON.
@@ -1474,6 +1584,152 @@ async fn conformance_complete_and_incomplete_gate_evidence() {
     )
     .await;
 
+    // Duplicate provider record IDs across overlapping pages cannot satisfy total_count,
+    // contradictory page totals are rejected, and distinct reruns of the same named check
+    // are preserved with the latest ID.
+    let dup_status_p1 = format!(
+        "HTTP/1.1 200 OK\r\nLink: <https://api.github.com/repos/org-alpha/alpha/commits/{HEAD}/status?per_page=100&page=2>; rel=\"next\"\r\n\r\n{}",
+        json!({"total_count": 2, "statuses": [{"id": 10, "context": "ci", "state": "success"}]})
+    );
+    let dup_status_p2 = format!(
+        "HTTP/1.1 200 OK\r\n\r\n{}",
+        json!({"total_count": 2, "statuses": [{"id": 10, "context": "ci", "state": "success"}]})
+    );
+    let gh_dup_status = FakeGh::default()
+        .on(
+            &format!("commits/{HEAD}/check-runs?per_page=100&filter=all"),
+            &json!({"total_count": 0, "check_runs": []}).to_string(),
+        )
+        .once(
+            &format!("commits/{HEAD}/status?per_page=100"),
+            &dup_status_p1,
+        )
+        .on(
+            &format!("commits/{HEAD}/status?per_page=100&page=2"),
+            &dup_status_p2,
+        );
+    assert!(
+        GithubForge::new(&gh_dup_status, "org-alpha")
+            .commit_checks("alpha", HEAD)
+            .await
+            .is_err(),
+        "overlapping status pages repeating the same ID must not satisfy total_count=2"
+    );
+
+    let dup_check_p1 = format!(
+        "HTTP/1.1 200 OK\r\nLink: <https://api.github.com/repos/org-alpha/alpha/commits/{HEAD}/check-runs?per_page=100&filter=all&page=2>; rel=\"next\"\r\n\r\n{}",
+        json!({"total_count": 2, "check_runs": [{"id": 20, "name": "lint", "status": "completed", "conclusion": "success"}]})
+    );
+    let dup_check_p2 = format!(
+        "HTTP/1.1 200 OK\r\n\r\n{}",
+        json!({"total_count": 2, "check_runs": [{"id": 20, "name": "lint", "status": "completed", "conclusion": "success"}]})
+    );
+    let gh_dup_check = FakeGh::default()
+        .once(
+            &format!("commits/{HEAD}/check-runs?per_page=100&filter=all"),
+            &dup_check_p1,
+        )
+        .on(
+            &format!("commits/{HEAD}/check-runs?per_page=100&filter=all&page=2"),
+            &dup_check_p2,
+        )
+        .on(
+            &format!("commits/{HEAD}/status?per_page=100"),
+            &json!({"total_count": 0, "statuses": []}).to_string(),
+        );
+    assert!(
+        GithubForge::new(&gh_dup_check, "org-alpha")
+            .commit_checks("alpha", HEAD)
+            .await
+            .is_err(),
+        "overlapping check-runs pages repeating the same ID must not satisfy total_count=2"
+    );
+
+    // Contradictory total_count (total_count=1 with 2 distinct IDs, or mismatched totals across pages).
+    let gh_over_total = FakeGh::default()
+        .on(
+            &format!("commits/{HEAD}/check-runs?per_page=100&filter=all"),
+            &json!({"total_count": 1, "check_runs": [
+                {"id": 1, "name": "ci", "status": "completed", "conclusion": "success"},
+                {"id": 2, "name": "lint", "status": "completed", "conclusion": "success"}
+            ]})
+            .to_string(),
+        )
+        .on(
+            &format!("commits/{HEAD}/status?per_page=100"),
+            &json!({"total_count": 0, "statuses": []}).to_string(),
+        );
+    assert!(
+        GithubForge::new(&gh_over_total, "org-alpha")
+            .commit_checks("alpha", HEAD)
+            .await
+            .is_err(),
+        "contradictory total_count < distinct IDs must be rejected"
+    );
+
+    let mismatched_p1 = format!(
+        "HTTP/1.1 200 OK\r\nLink: <https://api.github.com/repos/org-alpha/alpha/commits/{HEAD}/status?per_page=100&page=2>; rel=\"next\"\r\n\r\n{}",
+        json!({"total_count": 2, "statuses": [{"id": 1, "context": "a", "state": "success"}]})
+    );
+    let mismatched_p2 = format!(
+        "HTTP/1.1 200 OK\r\n\r\n{}",
+        json!({"statuses": [{"id": 2, "context": "b", "state": "success"}]})
+    );
+    let gh_missing_p2_total = FakeGh::default()
+        .on(
+            &format!("commits/{HEAD}/check-runs?per_page=100&filter=all"),
+            &json!({"total_count": 0, "check_runs": []}).to_string(),
+        )
+        .once(
+            &format!("commits/{HEAD}/status?per_page=100"),
+            &mismatched_p1,
+        )
+        .on(
+            &format!("commits/{HEAD}/status?per_page=100&page=2"),
+            &mismatched_p2,
+        );
+    assert!(
+        GithubForge::new(&gh_missing_p2_total, "org-alpha")
+            .commit_checks("alpha", HEAD)
+            .await
+            .is_err(),
+        "page 2 omitting total_count after page 1 declared total_count must be rejected"
+    );
+
+    // Distinct reruns of the same named check/status preserve the latest ID and satisfy total_count.
+    let gh_reruns = FakeGh::default()
+        .on(
+            &format!("commits/{HEAD}/check-runs?per_page=100&filter=all"),
+            &json!({"total_count": 2, "check_runs": [
+                {"id": 10, "name": "ci", "status": "completed", "conclusion": "failure"},
+                {"id": 11, "name": "ci", "status": "completed", "conclusion": "success"}
+            ]})
+            .to_string(),
+        )
+        .on(
+            &format!("commits/{HEAD}/status?per_page=100"),
+            &json!({"total_count": 2, "statuses": [
+                {"id": 30, "context": "docs", "state": "failure"},
+                {"id": 31, "context": "docs", "state": "success"}
+            ]})
+            .to_string(),
+        );
+    let rerun_checks = GithubForge::new(&gh_reruns, "org-alpha")
+        .commit_checks("alpha", HEAD)
+        .await
+        .unwrap();
+    assert_eq!(rerun_checks.len(), 2);
+    assert!(
+        rerun_checks
+            .iter()
+            .all(|c| c.conclusion.as_deref() == Some("success"))
+    );
+    assert_eq!(rerun_checks.iter().find(|c| c.name == "ci").unwrap().id, 11);
+    assert_eq!(
+        rerun_checks.iter().find(|c| c.name == "docs").unwrap().id,
+        31
+    );
+
     // 2. StubForge running the exact same conformance cases
     let mut statuses: Vec<CheckRun> = (1..=100)
         .map(|i| CheckRun {
@@ -1822,6 +2078,280 @@ async fn two_profiles_distinct_credentials_and_prefixed_bump_reads() {
     assert_eq!(
         req.credential_file.as_deref(),
         Some(merge_b.to_str().unwrap())
+    );
+
+    // Oversized (>4096 bytes) and world-readable credential files are refused with redacted errors.
+    let oversized = dir.path().join("oversized-secret-name.tok");
+    let big_content = "A".repeat(4097);
+    std::fs::write(&oversized, &big_content).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&oversized, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let bad_cred = RoleCredential {
+        role: Some("oversized".into()),
+        token_file: Some(oversized),
+        landing_token_file: None,
+    };
+    let err = GithubForge::from_resolved(&empty_gh, resolved_a.clone(), bad_cred)
+        .err()
+        .unwrap();
+    assert!(matches!(err, Error::Auth(_)));
+    let msg = err.to_string();
+    assert!(
+        !msg.contains("oversized-secret-name") && !msg.contains("AAAA"),
+        "credential error must redact path and contents: {msg}"
+    );
+}
+
+/// Real process-launch test with a local recording `gh` executable verifying that ordinary,
+/// conditional, bounded, GraphQL, and privileged controller-merge launches select the resolved
+/// hostname and populate the matching credential slot (`GH_ENTERPRISE_TOKEN` for enterprise
+/// hosts, `GH_TOKEN` for `github.com`, never mixing the two).
+#[tokio::test]
+async fn real_cli_launches_select_host_and_matching_credential_slot() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let log_path = dir.path().join("invocations.log");
+    let draft = dir.path().join("gh.draft");
+    let program = dir.path().join("gh");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+printf 'GH_TOKEN=%s|GH_ENTERPRISE_TOKEN=%s|ARGV=%s\n' "${{GH_TOKEN:-}}" "${{GH_ENTERPRISE_TOKEN:-}}" "$(printf '%s' "$*" | tr '\n' ' ')" >> "{log}"
+inc=0
+inm=""
+for arg in "$@"; do
+  case "$arg" in
+    --include) inc=1 ;;
+    If-None-Match:*) inm="$arg" ;;
+  esac
+done
+case "$*" in
+  *"/git/ref/heads/main"*)
+    if [ -n "$inm" ]; then
+      printf 'HTTP/2.0 304 Not Modified\r\nEtag: W/"v1"\r\n\r\n'
+      echo 'gh: HTTP 304' >&2
+      exit 1
+    fi
+    [ "$inc" = 1 ] && printf 'HTTP/2.0 200 OK\r\nEtag: W/"v1"\r\n\r\n'
+    printf '{{"object":{{"sha":"{main}"}}}}'
+    ;;
+  *"graphql"*)
+    printf 'HTTP/2.0 200 OK\r\n\r\n{{"data":{{"repository":{{"pullRequest":{{"reviewThreads":{{"pageInfo":{{"hasNextPage":false}},"nodes":[]}}}}}}}}}}'
+    ;;
+  *"/reviews"*)
+    cat >/dev/null
+    printf '{{"id":99,"state":"APPROVED","commit_id":"{head}","user":{{"login":"controller"}}}}'
+    ;;
+  *)
+    printf '{{}}'
+    ;;
+esac
+"#,
+        log = log_path.display(),
+        main = MAIN,
+        head = HEAD,
+    );
+    std::fs::write(&draft, script).unwrap();
+    assert!(
+        std::process::Command::new("cp")
+            .args([&draft, &program])
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let ent_tok = dir.path().join("ent-role.tok");
+    let ent_merge = dir.path().join("ent-merge.tok");
+    let pub_tok = dir.path().join("pub-role.tok");
+    let pub_merge = dir.path().join("pub-merge.tok");
+    for (p, v) in [
+        (&ent_tok, "ent-read-secret"),
+        (&ent_merge, "ent-merge-secret"),
+        (&pub_tok, "pub-read-secret"),
+        (&pub_merge, "pub-merge-secret"),
+    ] {
+        std::fs::write(p, format!("{v}\n")).unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let gh_cli = exec::GhCli {
+        launch: exec::GhLaunch::Unattended,
+        program: program.display().to_string(),
+        timeout: Duration::from_secs(10),
+        token: None,
+        merge_token_file: None,
+        etags: Default::default(),
+    };
+    struct RootedCli<'a>(&'a exec::GhCli, &'a std::path::Path);
+    impl Gh for RootedCli<'_> {
+        async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
+            self.0.exec(args, stdin).await
+        }
+        async fn exec_with_token(
+            &self,
+            args: Vec<String>,
+            stdin: Option<Vec<u8>>,
+            token: Option<&str>,
+        ) -> Result<Output> {
+            self.0.exec_with_token(args, stdin, token).await
+        }
+        async fn read_bounded_page(
+            &self,
+            path: &str,
+            include_headers: bool,
+            max: usize,
+        ) -> Result<String> {
+            self.0.read_bounded_page(path, include_headers, max).await
+        }
+        async fn read_bounded_page_with_token(
+            &self,
+            path: &str,
+            include_headers: bool,
+            max: usize,
+            token: Option<&str>,
+        ) -> Result<String> {
+            self.0
+                .read_bounded_page_with_token(path, include_headers, max, token)
+                .await
+        }
+        async fn graphql_read_with_token(
+            &self,
+            endpoint: &exec::GraphqlEndpoint,
+            query: &str,
+            vars: &[(&str, String)],
+            token: Option<&str>,
+        ) -> Result<Output> {
+            self.0
+                .graphql_read_with_token(endpoint, query, vars, token)
+                .await
+        }
+        async fn landing_write(
+            &self,
+            request: &MergeRequest,
+            write: LandingWrite,
+        ) -> Result<Output> {
+            exec::submit_landing_under(self.0, self.1, request, write).await
+        }
+    }
+    let rooted_cli = RootedCli(&gh_cli, dir.path());
+
+    // 1. Enterprise host with `/service/v3` prefix: main_head (2x for ETag revalidation),
+    // landing_main_head (bounded conditional), review_threads (GraphQL), and approve_landing
+    // (privileged controller_merge).
+    let ent_resolved = ResolvedRepo::new(
+        "beta",
+        ForgeProvider::Github,
+        "org-beta",
+        "https://forge-ent.example.test/service",
+        "https://forge-ent.example.test/service/v3",
+        "https://forge-ent.example.test/service/org-beta/beta.git",
+    );
+    let ent_cred = RoleCredential {
+        role: Some("controller".into()),
+        token_file: Some(ent_tok),
+        landing_token_file: Some(ent_merge),
+    };
+    let ent_forge = GithubForge::from_resolved(&rooted_cli, ent_resolved, ent_cred).unwrap();
+    assert_eq!(ent_forge.main_head("beta").await.unwrap(), MAIN);
+    assert_eq!(ent_forge.main_head("beta").await.unwrap(), MAIN);
+    assert_eq!(ent_forge.landing_main_head("beta").await.unwrap(), MAIN);
+    assert!(
+        ent_forge
+            .review_threads("beta", 7)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let target_ent = LandingTarget::from_full("org-beta/beta", 7, HEAD).unwrap();
+    let approved = ent_forge.approve_landing(&target_ent).await.unwrap();
+    assert!(matches!(approved, ApprovalOutcome::Approved(r) if r.id == 99));
+
+    let ent_log = std::fs::read_to_string(&log_path).unwrap();
+    let ent_lines: Vec<&str> = ent_log.lines().collect();
+    assert_eq!(
+        ent_lines.len(),
+        5,
+        "expected 5 enterprise launches:\n{ent_log}"
+    );
+    // First 4 are role-token calls: main_head (fresh), main_head (conditional 304),
+    // landing_main_head (bounded conditional), review_threads (GraphQL).
+    for (idx, line) in ent_lines[..4].iter().enumerate() {
+        assert!(
+            line.contains("GH_TOKEN=|GH_ENTERPRISE_TOKEN=ent-read-secret|"),
+            "enterprise read #{idx} must set only GH_ENTERPRISE_TOKEN: {line}"
+        );
+        assert!(
+            line.contains("--hostname forge-ent.example.test")
+                && !line.contains("--hostname github.com"),
+            "enterprise read #{idx} must pin --hostname forge-ent.example.test: {line}"
+        );
+    }
+    assert!(
+        ent_lines[1].contains("If-None-Match: W/\"v1\""),
+        "second main_head must revalidate with ETag: {}",
+        ent_lines[1]
+    );
+    // 5th is privileged landing write with merge token in GH_ENTERPRISE_TOKEN.
+    assert!(
+        ent_lines[4].contains("GH_TOKEN=|GH_ENTERPRISE_TOKEN=ent-merge-secret|")
+            && ent_lines[4].contains("--hostname forge-ent.example.test")
+            && ent_lines[4].contains(
+                "https://forge-ent.example.test/service/v3/repos/org-beta/beta/pulls/7/reviews"
+            ),
+        "enterprise merge write must set GH_ENTERPRISE_TOKEN and enterprise hostname: {}",
+        ent_lines[4]
+    );
+
+    // 2. Default github.com host: sets only GH_TOKEN (never GH_ENTERPRISE_TOKEN).
+    std::fs::write(&log_path, "").unwrap();
+    let pub_resolved = ResolvedRepo::from_legacy_github(
+        "org-alpha",
+        "alpha",
+        "https://github.com/org-alpha/alpha.git",
+    );
+    let pub_cred = RoleCredential {
+        role: Some("controller".into()),
+        token_file: Some(pub_tok),
+        landing_token_file: Some(pub_merge),
+    };
+    let pub_forge = GithubForge::from_resolved(&rooted_cli, pub_resolved, pub_cred).unwrap();
+    assert_eq!(pub_forge.main_head("alpha").await.unwrap(), MAIN);
+    assert_eq!(pub_forge.landing_main_head("alpha").await.unwrap(), MAIN);
+    assert!(
+        pub_forge
+            .review_threads("alpha", 7)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let target_pub = LandingTarget::from_full("org-alpha/alpha", 7, HEAD).unwrap();
+    let approved_pub = pub_forge.approve_landing(&target_pub).await.unwrap();
+    assert!(matches!(approved_pub, ApprovalOutcome::Approved(r) if r.id == 99));
+
+    let pub_log = std::fs::read_to_string(&log_path).unwrap();
+    let pub_lines: Vec<&str> = pub_log.lines().collect();
+    assert_eq!(
+        pub_lines.len(),
+        4,
+        "expected 4 github.com launches:\n{pub_log}"
+    );
+    for (idx, line) in pub_lines[..3].iter().enumerate() {
+        assert!(
+            line.contains("GH_TOKEN=pub-read-secret|GH_ENTERPRISE_TOKEN=|"),
+            "github.com read #{idx} must set only GH_TOKEN: {line}"
+        );
+    }
+    assert!(
+        pub_lines[3].contains("GH_TOKEN=pub-merge-secret|GH_ENTERPRISE_TOKEN=|")
+            && pub_lines[3].contains("--hostname github.com"),
+        "github.com merge write must set only GH_TOKEN: {}",
+        pub_lines[3]
     );
 }
 
