@@ -373,9 +373,11 @@ classify_slot() {{
     *) printf 'nonempty-other' ;;
   esac
 }}
-printf 'GH_TOKEN=%s|GH_ENTERPRISE_TOKEN=%s|ARGV=%s\n' \
+printf 'GH_TOKEN=%s|GH_ENTERPRISE_TOKEN=%s|GITHUB_TOKEN=%s|GITHUB_ENTERPRISE_TOKEN=%s|ARGV=%s\n' \
   "$(classify_slot "${{GH_TOKEN:-}}")" \
   "$(classify_slot "${{GH_ENTERPRISE_TOKEN:-}}")" \
+  "$(classify_slot "${{GITHUB_TOKEN:-}}")" \
+  "$(classify_slot "${{GITHUB_ENTERPRISE_TOKEN:-}}")" \
   "$(printf '%s' "$*" | tr '\n' ' ')" >> "{log}"
 case "$*" in
   "auth token --hostname github.com")
@@ -471,6 +473,7 @@ esac
                 "GH_TOKEN".into(),
                 "GH_ENTERPRISE_TOKEN".into(),
                 "GITHUB_TOKEN".into(),
+                "GITHUB_ENTERPRISE_TOKEN".into(),
                 "GH_HOST".into(),
             ],
             ..Default::default()
@@ -494,11 +497,12 @@ esac
         let pub_lines: Vec<&str> = pub_log.lines().collect();
         assert_eq!(
             pub_lines[0],
-            "GH_TOKEN=empty|GH_ENTERPRISE_TOKEN=empty|ARGV=auth token --hostname github.com"
+            "GH_TOKEN=empty|GH_ENTERPRISE_TOKEN=empty|GITHUB_TOKEN=empty|GITHUB_ENTERPRISE_TOKEN=empty|ARGV=auth token --hostname github.com"
         );
         assert!(pub_lines[1..].iter().all(|l| {
-            l.starts_with("GH_TOKEN=release-pub|GH_ENTERPRISE_TOKEN=empty|")
-                && l.contains("--hostname github.com")
+            l.starts_with(
+                "GH_TOKEN=release-pub|GH_ENTERPRISE_TOKEN=empty|GITHUB_TOKEN=empty|GITHUB_ENTERPRISE_TOKEN=empty|",
+            ) && l.contains("--hostname github.com")
         }));
 
         // 2. Enterprise release caller acquires and pins the enterprise host owner credential.
@@ -520,11 +524,12 @@ esac
         let ent_lines: Vec<&str> = ent_log.lines().collect();
         assert_eq!(
             ent_lines[0],
-            "GH_TOKEN=empty|GH_ENTERPRISE_TOKEN=empty|ARGV=auth token --hostname forge-ent.example.test"
+            "GH_TOKEN=empty|GH_ENTERPRISE_TOKEN=empty|GITHUB_TOKEN=empty|GITHUB_ENTERPRISE_TOKEN=empty|ARGV=auth token --hostname forge-ent.example.test"
         );
         assert!(ent_lines[1..].iter().all(|l| {
-            l.starts_with("GH_TOKEN=empty|GH_ENTERPRISE_TOKEN=release-ent|")
-                && l.contains("--hostname forge-ent.example.test")
+            l.starts_with(
+                "GH_TOKEN=empty|GH_ENTERPRISE_TOKEN=release-ent|GITHUB_TOKEN=empty|GITHUB_ENTERPRISE_TOKEN=empty|",
+            ) && l.contains("--hostname forge-ent.example.test")
         }));
 
         // 3. Cross-host reuse of either release owner client and non-GitHub profiles are refused

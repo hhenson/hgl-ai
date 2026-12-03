@@ -154,14 +154,14 @@ fn cacheable_exec(args: &[String]) -> bool {
 impl<G: Gh> Gh for PassCacheGh<'_, G> {
     async fn push_release_tag(
         &self,
-        full: &str,
+        resolved: &crate::forge::ResolvedRepo,
         tag: &str,
         commit: &str,
         main: &str,
         guard: Guard<'_>,
     ) -> Result<()> {
         self.inner
-            .push_release_tag(full, tag, commit, main, guard)
+            .push_release_tag(resolved, tag, commit, main, guard)
             .await
     }
 

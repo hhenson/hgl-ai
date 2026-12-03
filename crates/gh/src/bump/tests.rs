@@ -334,10 +334,8 @@ async fn tier_one_requires_only_the_exact_version_edits_and_file_modes() {
 async fn execution_rejects_foreign_login_and_pull_identity_without_echoing_diagnostics() {
     let secret = "ghp_abcdefghijklmnopqrstuvwxyz";
     let gh = FakeGh::default().on("user", &json!({"login":secret}).to_string());
-    let error = execute::owner(&gh, &settings())
-        .await
-        .unwrap_err()
-        .to_string();
+    let target = BumpRepo::resolve(&settings(), "test").unwrap();
+    let error = execute::owner(&gh, &target).await.unwrap_err().to_string();
     assert!(!error.contains(secret));
     let mut pr = json!({"user":{"login":"hhenson"},"head":{"ref":"release-bump/test","sha":MAIN,"repo":{"full_name":"hhenson/test"}},"base":{"ref":"main","repo":{"full_name":"hhenson/test"}}});
     for (pointer, tamper) in [
