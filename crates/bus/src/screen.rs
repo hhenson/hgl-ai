@@ -430,7 +430,10 @@ impl ScopedKv<'_> {
             .await
     }
 
-    pub(crate) async fn delete(&self, key: &str) -> Result<u64> {
+    /// Purge `key` and all of its prior historical revisions in the KV stream via NATS
+    /// subject rollup (`KV-Operation: PURGE`, `Nats-Rollup: sub`), immediately reclaiming
+    /// prior payload bytes from storage.
+    pub(crate) async fn purge(&self, key: &str) -> Result<u64> {
         let kv_subject = format!("$KV.{}.{key}", self.bucket);
         let subject = if self.api == LEGACY_API {
             kv_subject
@@ -438,17 +441,18 @@ impl ScopedKv<'_> {
             format!("{}.{kv_subject}", self.api)
         };
         let mut headers = async_nats::HeaderMap::new();
-        headers.insert("KV-Operation", "DEL");
+        headers.insert("KV-Operation", "PURGE");
+        headers.insert("Nats-Rollup", "sub");
         self.bus
             .guarded(&subject, async {
                 let ack = self
                     .js
                     .publish_with_headers(subject.clone(), headers, bytes::Bytes::new())
                     .await
-                    .map_err(|e| nats(&format!("deleting {} {key}", self.bucket), e))?;
+                    .map_err(|e| nats(&format!("purging {} {key}", self.bucket), e))?;
                 ack.await
                     .map(|a| a.sequence)
-                    .map_err(|e| nats(&format!("deleting {} {key}", self.bucket), e))
+                    .map_err(|e| nats(&format!("purging {} {key}", self.bucket), e))
             })
             .await
     }

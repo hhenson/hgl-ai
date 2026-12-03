@@ -8,9 +8,10 @@
 //! - [`inbox_release_key`] (`inbox.release.<seat>`) holds the compact decision and
 //!   pending-notice index, fenced by [`ReleaseFence`] and updated with JetStream
 //!   compare-and-set (`expected_last_subject_sequence`).
-//! - [`inbox_release_notice_key`] (`inbox.release.<seat>.n.<hash>`) holds one signed
-//!   [`PendingNotice`] body per notice ID so large dead-letter bodies never push the
-//!   index over the KV value limit.
+//! - [`inbox_release_notice_slot_key`] (`inbox.release.<seat>.n.<slot>`) holds one signed
+//!   [`PendingNotice`] body per reusable slot so large dead-letter bodies never push the
+//!   index over the KV value limit, and completed slots are purged via subject rollup
+//!   (`KV-Operation: PURGE`, `Nats-Rollup: sub`) to immediately reclaim payload storage.
 //!
 //! An unsigned, tampered, wrong-seat or wrong-key record is always ignored on read.
 
@@ -18,15 +19,21 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use async_nats::jetstream::context::Publish;
 use chrono::{DateTime, Utc};
-pub use hgl_ai_proto::inbox_release_notice_key;
+pub use hgl_ai_proto::inbox_release_notice_slot_key;
 use hgl_ai_proto::{KV_STATE, Seat, TaskKey};
 use nkeys::KeyPair;
 use serde::{Deserialize, Serialize};
 
-use crate::{Bus, BusError, Result, check_state_key, check_value_size, nats, screen::is_put};
+use crate::{Bus, BusError, Result, check_state_key, nats, screen::is_put};
 
 const RELEASE_DOMAIN: &[u8] = b"hgl-ai inbox release v2\0";
 const RELEASE_NOTICE_DOMAIN: &[u8] = b"hgl-ai inbox release notice v2\0";
+
+/// Effective encoded envelope limit for `inbox.release.>` records, reserving 4 KiB under
+/// [`crate::MAX_VALUE_BYTES`] for JetStream CAS headers (`Nats-Expected-Last-Subject-Sequence`),
+/// `KV-Operation` / rollup headers, and wire framing so a broker CAS never exceeds
+/// `max_value_size` / `max_msg_size`.
+pub const RELEASE_VALUE_LIMIT: usize = crate::MAX_VALUE_BYTES - 4096;
 
 /// Generate a fresh Ed25519 NKey user seed for isolated release signing.
 pub fn generate_release_seed() -> String {
@@ -76,12 +83,15 @@ pub enum NoticeReason {
 }
 
 /// Compact metadata for a pending notice stored in [`InboxRelease`]; the full body lives
-/// in its own signed KV record under [`inbox_release_notice_key`].
+/// in its own signed KV record under [`inbox_release_notice_slot_key`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingNoticeMeta {
     /// Stable `Nats-Msg-Id` so retries across failures and restarts deduplicate on the hub.
     pub id: String,
     pub reason: NoticeReason,
+    /// Reusable payload slot (`inbox.release.<seat>.n.<slot>`).
+    #[serde(default)]
+    pub slot: u64,
     /// Deliveries that must be terminated before this notice may be sent.
     #[serde(default)]
     pub wait_for: BTreeSet<u64>,
@@ -92,7 +102,7 @@ pub struct PendingNoticeMeta {
     pub created_at: DateTime<Utc>,
 }
 
-/// A pending dead-letter or cannot-start notice, kept in its own signed KV record across
+/// A pending dead-letter or cannot-start notice, kept in its own signed KV slot across
 /// termination and restart until the hub confirms its send with [`Self::id`] as
 /// `Nats-Msg-Id`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,10 +125,11 @@ pub struct PendingNotice {
 }
 
 impl PendingNotice {
-    pub fn meta(&self) -> PendingNoticeMeta {
+    pub fn meta(&self, slot: u64) -> PendingNoticeMeta {
         PendingNoticeMeta {
             id: self.id.clone(),
             reason: self.reason,
+            slot,
             wait_for: self.wait_for.clone(),
             after_seq: self.after_seq,
             created_at: self.created_at,
@@ -147,11 +158,55 @@ pub struct InboxRelease {
     /// confirmation.
     #[serde(default)]
     pub notices: BTreeMap<String, PendingNoticeMeta>,
+    /// Reusable payload slots whose notices finished (sent, reconciled or expired) and
+    /// still need a `KV-Operation: PURGE` rollup to reclaim their payload history.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub purge_slots: BTreeSet<u64>,
 }
 
 impl InboxRelease {
     pub fn is_empty(&self) -> bool {
-        self.decisions.is_empty() && self.notices.is_empty()
+        self.decisions.is_empty() && self.notices.is_empty() && self.purge_slots.is_empty()
+    }
+
+    /// Look up the durable release decision for `seq`, checking explicit per-sequence
+    /// `decisions` first and then any pending notice whose `wait_for` still lists `seq`
+    /// (preserving multi-chunk `CannotStart` / `DeadLetter` group membership across
+    /// restarts between chunks).
+    pub fn decision_for(&self, seq: u64) -> Option<ReleaseDecision> {
+        if let Some(entry) = self.decisions.get(&seq) {
+            return Some(entry.decision.clone());
+        }
+        self.notices.values().find_map(|n| {
+            n.wait_for.contains(&seq).then(|| match n.reason {
+                NoticeReason::CannotStart => ReleaseDecision::CannotStart {
+                    notice_id: n.id.clone(),
+                },
+                NoticeReason::DeadLetter => ReleaseDecision::DeadLetter {
+                    notice_id: Some(n.id.clone()),
+                },
+            })
+        })
+    }
+
+    /// Whether any sequence awaits settlement evidence (either in `decisions` or in any
+    /// notice's `wait_for` set).
+    pub fn has_pending_settlements(&self) -> bool {
+        !self.decisions.is_empty() || self.notices.values().any(|n| !n.wait_for.is_empty())
+    }
+
+    /// Allocate the lowest reusable payload slot not currently held by a pending notice
+    /// or waiting for purge.
+    pub fn allocate_slot(&self) -> u64 {
+        let mut used: BTreeSet<u64> = self.purge_slots.clone();
+        for n in self.notices.values() {
+            used.insert(n.slot);
+        }
+        let mut slot = 0u64;
+        while used.contains(&slot) {
+            slot += 1;
+        }
+        slot
     }
 }
 
@@ -170,6 +225,15 @@ struct NoticeEnvelope {
     payload: String,
     signer: String,
     signature: String,
+}
+
+fn check_release_size(key: &str, len: usize) -> Result<()> {
+    if len > RELEASE_VALUE_LIMIT {
+        return Err(BusError::Nats(format!(
+            "state {key} would be {len} bytes; the release limit is {RELEASE_VALUE_LIMIT}"
+        )));
+    }
+    Ok(())
 }
 
 fn signed_index_bytes(seat: &Seat, payload: &str) -> Vec<u8> {
@@ -216,12 +280,12 @@ fn encode_index_envelope(seat: &Seat, rec: &InboxRelease, signer: &KeyPair) -> R
     };
     let bytes =
         serde_json::to_vec(&envelope).map_err(|e| nats("encoding inbox release envelope", e))?;
-    check_value_size(&inbox_release_key(seat), bytes.len())?;
+    check_release_size(&inbox_release_key(seat), bytes.len())?;
     Ok(bytes)
 }
 
 /// Exact encoded byte size of a signed [`InboxRelease`] envelope for `seat` (for chunking
-/// large release batches within [`crate::MAX_VALUE_BYTES`]).
+/// large release batches within [`RELEASE_VALUE_LIMIT`]).
 pub fn encoded_inbox_release_size(seat: &Seat, rec: &InboxRelease) -> Result<usize> {
     let payload =
         serde_json::to_string(rec).map_err(|e| nats("encoding inbox release record", e))?;
@@ -298,7 +362,7 @@ fn encode_notice_envelope(
     };
     let bytes = serde_json::to_vec(&envelope)
         .map_err(|e| nats("encoding inbox release notice envelope", e))?;
-    check_value_size(key, bytes.len())?;
+    check_release_size(key, bytes.len())?;
     Ok(bytes)
 }
 
@@ -477,32 +541,33 @@ impl Bus {
         Ok((rec, rev))
     }
 
-    /// Persist one signed pending notice payload under `inbox.release.<seat>.n.<hash>`.
+    /// Persist one signed pending notice payload under `inbox.release.<seat>.n.<slot>`.
     pub async fn inbox_release_notice_put(
         &self,
         seat: &Seat,
+        slot: u64,
         notice: &PendingNotice,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let (target, signer) = self.release_channel()?;
-        let key = inbox_release_notice_key(seat, &notice.id);
+        let key = inbox_release_notice_slot_key(seat, slot);
         check_state_key(&key)?;
         let bytes = encode_notice_envelope(seat, &key, notice, signer)?;
         target
             .scoped_kv(KV_STATE, &key)
             .await?
             .put(&key, bytes)
-            .await?;
-        Ok(())
+            .await
     }
 
-    /// Read and authenticate one persisted pending notice payload.
+    /// Read and authenticate one persisted pending notice payload from `slot`.
     pub async fn inbox_release_notice_get(
         &self,
         seat: &Seat,
+        slot: u64,
         notice_id: &str,
     ) -> Result<Option<PendingNotice>> {
         let (target, signer) = self.release_channel()?;
-        let key = inbox_release_notice_key(seat, notice_id);
+        let key = inbox_release_notice_slot_key(seat, slot);
         check_state_key(&key)?;
         let Some(m) = target
             .scoped_kv(KV_STATE, &key)
@@ -518,12 +583,26 @@ impl Bus {
         ))
     }
 
-    /// Delete one persisted pending notice payload after its removal from the index.
-    pub async fn inbox_release_notice_del(&self, seat: &Seat, notice_id: &str) -> Result<()> {
+    /// Whether `inbox.release.<seat>.n.<slot>` currently holds a live (unpurged) entry.
+    pub async fn inbox_release_notice_has_live(&self, seat: &Seat, slot: u64) -> Result<bool> {
         let (target, _signer) = self.release_channel()?;
-        let key = inbox_release_notice_key(seat, notice_id);
+        let key = inbox_release_notice_slot_key(seat, slot);
         check_state_key(&key)?;
-        target.scoped_kv(KV_STATE, &key).await?.delete(&key).await?;
+        Ok(target
+            .scoped_kv(KV_STATE, &key)
+            .await?
+            .get(&key)
+            .await?
+            .is_some_and(|m| is_put(&m)))
+    }
+
+    /// Purge one persisted pending notice payload slot via subject rollup, immediately
+    /// reclaiming its payload history from `KV_HGL_STATE`.
+    pub async fn inbox_release_notice_purge(&self, seat: &Seat, slot: u64) -> Result<()> {
+        let (target, _signer) = self.release_channel()?;
+        let key = inbox_release_notice_slot_key(seat, slot);
+        check_state_key(&key)?;
+        target.scoped_kv(KV_STATE, &key).await?.purge(&key).await?;
         Ok(())
     }
 
@@ -606,10 +685,11 @@ mod tests {
             ]
             .into(),
             notices: [
-                (dead.id.clone(), dead.meta()),
-                (cannot.id.clone(), cannot.meta()),
+                (dead.id.clone(), dead.meta(0)),
+                (cannot.id.clone(), cannot.meta(1)),
             ]
             .into(),
+            purge_slots: Default::default(),
         }
     }
 
@@ -624,6 +704,15 @@ mod tests {
         check_state_key(&key_name).unwrap();
 
         let rec = sample_record(&seat);
+        assert_eq!(
+            rec.decision_for(12),
+            Some(ReleaseDecision::CannotStart {
+                notice_id: hgl_ai_proto::cannot_start_notice_id(&seat, &[11, 12]),
+            }),
+            "group member in wait_for resolves even without an explicit decisions entry"
+        );
+        assert_eq!(rec.allocate_slot(), 2);
+
         let signed = encode_index_envelope(&seat, &rec, &key).unwrap();
         assert_eq!(
             encoded_inbox_release_size(&seat, &rec).unwrap(),
@@ -634,21 +723,16 @@ mod tests {
             Some(rec.clone())
         );
 
-        // Wrong seat: rejected even with the same key.
         assert_eq!(decode_index_envelope(&other_seat, &signed, &key), None);
-        // Wrong key: rejected.
         assert_eq!(decode_index_envelope(&seat, &signed, &attacker), None);
-        // Forged signature by attacker: rejected by the real key.
         let forged = encode_index_envelope(&seat, &rec, &attacker).unwrap();
         assert_eq!(decode_index_envelope(&seat, &forged, &key), None);
-        // Unsigned payload (missing signer/signature): always rejected.
         let unsigned = serde_json::to_vec(&serde_json::json!({
             "seat": seat,
             "payload": serde_json::to_string(&rec).unwrap(),
         }))
         .unwrap();
         assert_eq!(decode_index_envelope(&seat, &unsigned, &key), None);
-        // Tampered payload: rejected.
         let mut env: ReleaseEnvelope = serde_json::from_slice(&signed).unwrap();
         env.payload.push(' ');
         let tampered = serde_json::to_vec(&env).unwrap();
@@ -662,11 +746,8 @@ mod tests {
         let key = KeyPair::new_user();
         let attacker = KeyPair::new_user();
         let (dead, cannot) = sample_notices(&seat);
-        let key_name = inbox_release_notice_key(&seat, &dead.id);
-        assert!(
-            key_name.starts_with("inbox.release.controller.n."),
-            "{key_name}"
-        );
+        let key_name = inbox_release_notice_slot_key(&seat, 0);
+        assert_eq!(key_name, "inbox.release.controller.n.0");
         check_state_key(&key_name).unwrap();
 
         let signed = encode_notice_envelope(&seat, &key_name, &dead, &key).unwrap();
@@ -674,7 +755,6 @@ mod tests {
             decode_notice_envelope(&seat, &key_name, &dead.id, &signed, &key),
             Some(dead.clone())
         );
-        // Wrong seat, wrong key, wrong notice id, wrong signer, tampered payload: all rejected.
         assert_eq!(
             decode_notice_envelope(&other_seat, &key_name, &dead.id, &signed, &key),
             None
@@ -682,7 +762,7 @@ mod tests {
         assert_eq!(
             decode_notice_envelope(
                 &seat,
-                &inbox_release_notice_key(&seat, &cannot.id),
+                &inbox_release_notice_slot_key(&seat, 1),
                 &dead.id,
                 &signed,
                 &key

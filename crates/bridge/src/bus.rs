@@ -58,23 +58,32 @@ pub trait BusApi: Registry + Send + Sync + 'static {
         &self,
         seat: &Seat,
     ) -> impl Future<Output = Result<(hgl_ai_bus::InboxRelease, u64)>> + Send;
-    /// Persist one signed pending notice payload under `inbox.release.<seat>.n.<hash>`.
+    /// Persist one signed pending notice payload under `inbox.release.<seat>.n.<slot>`.
     fn inbox_release_notice_put(
         &self,
         seat: &Seat,
+        slot: u64,
         notice: &hgl_ai_bus::PendingNotice,
     ) -> impl Future<Output = Result<()>> + Send;
-    /// Read and authenticate one persisted pending notice payload.
+    /// Read and authenticate one persisted pending notice payload from `slot`.
     fn inbox_release_notice_get(
         &self,
         seat: &Seat,
+        slot: u64,
         notice_id: &str,
     ) -> impl Future<Output = Result<Option<hgl_ai_bus::PendingNotice>>> + Send;
-    /// Delete one persisted pending notice payload after removal from the index.
-    fn inbox_release_notice_del(
+    /// Whether `inbox.release.<seat>.n.<slot>` currently holds a live (unpurged) entry.
+    fn inbox_release_notice_has_live(
         &self,
         seat: &Seat,
-        notice_id: &str,
+        slot: u64,
+    ) -> impl Future<Output = Result<bool>> + Send;
+    /// Purge one persisted pending notice payload slot via subject rollup to reclaim
+    /// storage immediately.
+    fn inbox_release_notice_purge(
+        &self,
+        seat: &Seat,
+        slot: u64,
     ) -> impl Future<Output = Result<()>> + Send;
     /// Highest stream sequence guaranteed already settled on `seat`'s inbox consumer.
     fn inbox_settled_through(
@@ -256,19 +265,26 @@ impl BusApi for hgl_ai_bus::Bus {
     async fn inbox_release_notice_put(
         &self,
         seat: &Seat,
+        slot: u64,
         notice: &hgl_ai_bus::PendingNotice,
     ) -> Result<()> {
-        hgl_ai_bus::Bus::inbox_release_notice_put(self, seat, notice).await
+        hgl_ai_bus::Bus::inbox_release_notice_put(self, seat, slot, notice)
+            .await
+            .map(drop)
     }
     async fn inbox_release_notice_get(
         &self,
         seat: &Seat,
+        slot: u64,
         notice_id: &str,
     ) -> Result<Option<hgl_ai_bus::PendingNotice>> {
-        hgl_ai_bus::Bus::inbox_release_notice_get(self, seat, notice_id).await
+        hgl_ai_bus::Bus::inbox_release_notice_get(self, seat, slot, notice_id).await
     }
-    async fn inbox_release_notice_del(&self, seat: &Seat, notice_id: &str) -> Result<()> {
-        hgl_ai_bus::Bus::inbox_release_notice_del(self, seat, notice_id).await
+    async fn inbox_release_notice_has_live(&self, seat: &Seat, slot: u64) -> Result<bool> {
+        hgl_ai_bus::Bus::inbox_release_notice_has_live(self, seat, slot).await
+    }
+    async fn inbox_release_notice_purge(&self, seat: &Seat, slot: u64) -> Result<()> {
+        hgl_ai_bus::Bus::inbox_release_notice_purge(self, seat, slot).await
     }
     async fn inbox_settled_through(&self, seat: &Seat) -> Result<Option<u64>> {
         hgl_ai_bus::Bus::inbox_settled_through(self, seat).await

@@ -104,7 +104,7 @@ impl<B: BusApi> Bridge<B> {
                 st.deferred.push((d, Instant::now() + self.opts.hub_retry));
                 return;
             }
-            if let Some(entry) = st.release.state.decisions.get(&seq).cloned() {
+            if let Some(decision) = st.release.state.decision_for(seq) {
                 if self.adopt_watch_record(seat.name(), st).await.is_err() {
                     st.deferred.push((d, Instant::now() + self.opts.hub_retry));
                     return;
@@ -114,14 +114,11 @@ impl<B: BusApi> Bridge<B> {
                     target: "hgl_ai_bridge",
                     seat = %seat.name(),
                     seq,
-                    action = ?entry.decision,
+                    action = ?decision,
                     "carrying out saved release decision"
                 );
                 st.releasing
-                    .push(crate::inbox_record::PendingRelease::saved(
-                        d,
-                        entry.decision,
-                    ));
+                    .push(crate::inbox_record::PendingRelease::saved(d, decision));
                 self.flush_releasing(seat, st, crate::inbox_record::SETTLE_TRIES)
                     .await;
                 return;

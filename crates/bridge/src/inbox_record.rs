@@ -5,21 +5,22 @@
 //! held for the tick (`held`), those owed a turn (`owed`), and a tick's batch while it is
 //! acknowledged (`settling`). Before a handled delivery leaves `owed` or is acknowledged
 //! or terminated, its decision (and any dead-letter or cannot-start notice, stored in its
-//! own signed KV record under `inbox.release.<seat>.n.<hash>` with a stable message ID)
+//! own signed reusable KV slot `inbox.release.<seat>.n.<slot>` with a stable message ID)
 //! is persisted to the fenced, CAS-updated release index ([`InboxRelease`]). Once
 //! persisted, the delivery is dropped from `InboxHeld` and acknowledged or terminated
 //! with consumer confirmation. A failed or unconfirmed ack/terminate keeps its decision
 //! pending for redelivery, restart, or consumer `ack_floor` reconciliation; a pending
 //! notice stays persisted across termination and restart until publication is confirmed
-//! (reconciling prior publication via `HGL_NOTES` retention beyond the duplicate window).
+//! (reconciling prior publication via `HGL_NOTES` retention beyond the duplicate window),
+//! after which its payload slot is purged via subject rollup to reclaim stream storage.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::{
-    BusError, InboxHeld, InboxRelease, PendingNotice, ReleaseDecision, ReleaseEntry, ReleaseFence,
-    encoded_inbox_release_size,
+    BusError, InboxHeld, InboxRelease, PendingNotice, RELEASE_VALUE_LIMIT, ReleaseDecision,
+    ReleaseEntry, ReleaseFence, encoded_inbox_release_size,
 };
 use hgl_ai_proto::{Kind, Seat, seat_lock_key};
 use tokio::time::Instant;
@@ -50,6 +51,118 @@ const RELEASE_RETENTION: chrono::TimeDelta =
 /// Maximum recovery interval for reconciling prior notice publication from `HGL_NOTES`.
 const NOTICE_RETENTION: chrono::TimeDelta =
     chrono::TimeDelta::seconds(hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64);
+
+/// Exact upper-bound byte delta inside `ReleaseEnvelope.payload` (which JSON-escapes the
+/// inner JSON string) for adding one map entry `,"<key>":<val_json>`.
+fn escaped_entry_delta(key: &str, val_json: &str) -> usize {
+    let raw = format!(",\"{key}\":{val_json}");
+    serde_json::to_string(&raw)
+        .map(|s| s.len().saturating_sub(2))
+        .unwrap_or(raw.len() * 2)
+}
+
+struct PlannedChunk {
+    next: InboxRelease,
+    indices: Vec<usize>,
+    notices_to_put: BTreeMap<String, (u64, Arc<PendingNotice>)>,
+}
+
+/// Build the largest chunk of unpersisted `(seq, decision, optional notice)` items that
+/// fits within [`RELEASE_VALUE_LIMIT`] using O(1) incremental sizing per item, then
+/// verify the exact final signed envelope size once per chunk.
+fn plan_release_chunk<D: DeliveryApi>(
+    seat: &Seat,
+    base: &InboxRelease,
+    releasing: &[PendingRelease<D>],
+    now: DateTime<Utc>,
+) -> hgl_ai_bus::Result<PlannedChunk> {
+    let mut next = base.clone();
+    let mut est_bytes = encoded_inbox_release_size(seat, &next)?;
+    let mut chunk: Vec<usize> = Vec::new();
+    let mut added_decisions: Vec<(usize, u64, Option<String>)> = Vec::new();
+    let mut notices_to_put: BTreeMap<String, (u64, Arc<PendingNotice>)> = BTreeMap::new();
+
+    for (idx, item) in releasing.iter().enumerate() {
+        if item.persisted {
+            continue;
+        }
+        let seq = item.delivery.seq();
+        let entry = ReleaseEntry {
+            decision: item.decision.clone(),
+            decided_at: now,
+        };
+        let mut delta = 0usize;
+        let adding_decision = !next.decisions.contains_key(&seq);
+        if adding_decision {
+            let val_json = serde_json::to_string(&entry)
+                .map_err(|e| BusError::Nats(format!("encoding release decision: {e}")))?;
+            delta += escaped_entry_delta(&seq.to_string(), &val_json);
+        }
+        let new_notice = item
+            .notice
+            .as_ref()
+            .filter(|n| !next.notices.contains_key(&n.id));
+        let allocated_meta = if let Some(notice) = new_notice {
+            let slot = next.allocate_slot();
+            let meta = notice.meta(slot);
+            let val_json = serde_json::to_string(&meta)
+                .map_err(|e| BusError::Nats(format!("encoding pending notice meta: {e}")))?;
+            delta += escaped_entry_delta(&notice.id, &val_json);
+            Some((slot, meta, Arc::clone(notice)))
+        } else {
+            None
+        };
+
+        if est_bytes + delta > RELEASE_VALUE_LIMIT && !chunk.is_empty() {
+            break;
+        }
+        let mut added_notice_id = None;
+        if let Some((slot, meta, notice)) = allocated_meta {
+            let id = notice.id.clone();
+            next.notices.insert(id.clone(), meta);
+            notices_to_put.insert(id.clone(), (slot, notice));
+            added_notice_id = Some(id);
+        }
+        if adding_decision {
+            next.decisions.insert(seq, entry);
+        }
+        est_bytes += delta;
+        chunk.push(idx);
+        added_decisions.push((idx, seq, added_notice_id));
+    }
+
+    // Verify the exact final signed envelope size once per chunk; trim from the tail if
+    // needed so we never attempt an oversized broker CAS.
+    while !chunk.is_empty() && encoded_inbox_release_size(seat, &next)? > RELEASE_VALUE_LIMIT {
+        if chunk.len() == 1 {
+            return Err(BusError::Nats(format!(
+                "state {} exceeds the release limit of {RELEASE_VALUE_LIMIT} bytes",
+                hgl_ai_bus::inbox_release_key(seat)
+            )));
+        }
+        let Some((_, seq, added_notice_id)) = added_decisions.pop() else {
+            break;
+        };
+        chunk.pop();
+        if !base.decisions.contains_key(&seq) {
+            next.decisions.remove(&seq);
+        }
+        if let Some(id) = added_notice_id {
+            let still_referenced = chunk
+                .iter()
+                .any(|&i| releasing[i].notice.as_ref().is_some_and(|n| n.id == id));
+            if !still_referenced && !base.notices.contains_key(&id) {
+                next.notices.remove(&id);
+                notices_to_put.remove(&id);
+            }
+        }
+    }
+    Ok(PlannedChunk {
+        next,
+        indices: chunk,
+        notices_to_put,
+    })
+}
 
 /// One delivery waiting to be acknowledged or terminated once its release decision is
 /// persisted and the watchdog record no longer lists it.
@@ -190,7 +303,7 @@ impl WatchRecord {
 /// The bridge's side of the durable release record, beside [`WatchRecord`].
 #[derive(Default)]
 pub(crate) struct ReleaseRecord {
-    /// Pending release decisions and pending notice metadata for this headless seat.
+    /// Pending release decisions, pending notice metadata, and slots pending purge.
     pub state: InboxRelease,
     /// Last confirmed KV revision of `inbox.release.<seat>` (for CAS updates).
     pub revision: u64,
@@ -220,9 +333,10 @@ impl ReleaseRecord {
         self.state.notices.values().any(|n| n.wait_for.is_empty())
     }
 
-    /// Whether any persisted release decision still awaits consumer settlement evidence.
-    pub(crate) fn has_pending_decisions(&self) -> bool {
-        !self.state.decisions.is_empty()
+    /// Whether any sequence still awaits consumer settlement evidence (in `decisions` or
+    /// any pending notice's `wait_for` set).
+    pub(crate) fn has_pending_settlements(&self) -> bool {
+        self.state.has_pending_settlements()
     }
 
     /// Mark `seq` settled on the hub: retire its decision and remove it from any notice's
@@ -238,6 +352,9 @@ impl ReleaseRecord {
     }
 
     /// Prune expired decisions and notices beyond the stream retention recovery interval.
+    /// Fresh notices (including a multi-chunk `CannotStart` group whose suffix is waiting
+    /// in `wait_for` between chunks) are never pruned until `NOTICE_RETENTION` expires.
+    /// Pruned notices enqueue their payload slot into `purge_slots` so storage is reclaimed.
     pub(crate) fn prune_expired(&mut self, now: DateTime<Utc>) -> bool {
         let decision_cutoff = now - RELEASE_RETENTION;
         let notice_cutoff = now - NOTICE_RETENTION;
@@ -245,13 +362,18 @@ impl ReleaseRecord {
         self.state
             .decisions
             .retain(|_, entry| entry.decided_at > decision_cutoff);
-        let decisions = &self.state.decisions;
+        let expired_notices: Vec<(String, u64)> = self
+            .state
+            .notices
+            .iter()
+            .filter(|(_, notice)| notice.created_at <= notice_cutoff)
+            .map(|(id, notice)| (id.clone(), notice.slot))
+            .collect();
         let before_n = self.state.notices.len();
-        self.state.notices.retain(|_, notice| {
-            notice.created_at > notice_cutoff
-                && (notice.wait_for.is_empty()
-                    || notice.wait_for.iter().any(|s| decisions.contains_key(s)))
-        });
+        for (id, slot) in expired_notices {
+            self.state.notices.remove(&id);
+            self.state.purge_slots.insert(slot);
+        }
         let kept = &self.state.notices;
         self.notice_bodies.retain(|id, _| kept.contains_key(id));
         self.reconcile_notices.retain(|id| kept.contains_key(id));
@@ -349,7 +471,7 @@ impl<D: DeliveryApi> SeatState<D> {
 
 impl<B: BusApi> Bridge<B> {
     /// Schedule the release retry timer whenever durable release work still needs hub
-    /// confirmation, reconciliation, or notice delivery.
+    /// confirmation, reconciliation, notice delivery, or payload slot purging.
     fn schedule_release_retry(&self, seat: &Arc<SeatRt>, st: &mut SeatState<B::Delivery>) {
         if !seat.cfg.headless || *seat.lost.borrow() {
             return;
@@ -358,8 +480,9 @@ impl<B: BusApi> Bridge<B> {
             && (!st.release.adopted
                 || st.release.dirty()
                 || !st.releasing.is_empty()
-                || st.release.has_pending_decisions()
-                || st.release.has_ready_notices())
+                || st.release.has_pending_settlements()
+                || st.release.has_ready_notices()
+                || !st.release.state.purge_slots.is_empty())
         {
             st.release.retry_at = Some(Instant::now() + self.opts.hub_retry);
         }
@@ -391,8 +514,14 @@ impl<B: BusApi> Bridge<B> {
     }
 
     /// Read, merge, and claim ownership of `inbox.release.<seat>` under this bridge's
-    /// active seat lease generation. Claiming via CAS immediately advances the KV
-    /// revision so any paused prior holder's delayed write fails with `Conflict`.
+    /// active seat lease generation.
+    ///
+    /// Ordering (read -> confirm lease -> CAS):
+    /// - If another bridge took over BEFORE `confirm_seat_lease`, `confirm_seat_lease`
+    ///   fails with `LeaseLost` and stops this bridge before any CAS write.
+    /// - If another bridge took over AFTER `confirm_seat_lease` and claimed the index,
+    ///   CAS at `rev` fails with `Conflict`, and re-confirming the lease fails with
+    ///   `LeaseLost` and stops this bridge without erasing the replacement's fence.
     pub(crate) async fn adopt_release_record(
         &self,
         seat: &Arc<SeatRt>,
@@ -401,8 +530,8 @@ impl<B: BusApi> Bridge<B> {
         if st.release.adopted {
             return Ok(());
         }
-        let token = self.confirm_seat_lease(seat).await?;
         let (previous, rev) = self.bus.inbox_release_get(seat.name()).await?;
+        let token = self.confirm_seat_lease(seat).await?;
         let mut merged = st.release.state.clone();
         for (seq, entry) in &previous.decisions {
             merged
@@ -416,6 +545,9 @@ impl<B: BusApi> Bridge<B> {
                 .entry(id.clone())
                 .or_insert_with(|| notice.clone());
         }
+        merged
+            .purge_slots
+            .extend(previous.purge_slots.iter().copied());
         if let Some(existing_fence) = &previous.fence
             && existing_fence.lease_token == token
         {
@@ -456,8 +588,6 @@ impl<B: BusApi> Bridge<B> {
                 Ok(())
             }
             Err(BusError::Conflict { key, expected }) => {
-                // Re-check our lease: if another host took over, confirm_seat_lease stops
-                // this seat immediately.
                 self.confirm_seat_lease(seat).await?;
                 Err(BusError::Conflict { key, expected })
             }
@@ -465,9 +595,10 @@ impl<B: BusApi> Bridge<B> {
         }
     }
 
-    /// Reconcile any pending decisions whose stream sequence is now at or below the
-    /// consumer's `ack_floor` (e.g. after a crash post-TERM, a lost TERM reply, a
-    /// startup consumer-info error, or an earlier held sequence finally acknowledging).
+    /// Reconcile any pending settlements (explicit `decisions` and `notices[*].wait_for`)
+    /// whose stream sequence is now at or below the consumer's `ack_floor` (e.g. after a
+    /// crash post-TERM, a lost TERM reply, a startup consumer-info error, or an earlier
+    /// held sequence finally acknowledging).
     async fn reconcile_settled_decisions(
         &self,
         seat: &Arc<SeatRt>,
@@ -476,7 +607,7 @@ impl<B: BusApi> Bridge<B> {
         if !seat.cfg.headless
             || !st.release.adopted
             || *seat.lost.borrow()
-            || st.release.state.decisions.is_empty()
+            || !st.release.has_pending_settlements()
         {
             return false;
         }
@@ -493,14 +624,19 @@ impl<B: BusApi> Bridge<B> {
                 return false;
             }
         };
-        let settled: Vec<(u64, bool)> = st
-            .release
-            .state
-            .decisions
-            .iter()
-            .filter(|(s, _)| **s <= floor)
-            .map(|(s, e)| (*s, !matches!(e.decision, ReleaseDecision::Ack)))
-            .collect();
+        let mut settled: BTreeMap<u64, bool> = BTreeMap::new();
+        for (s, e) in &st.release.state.decisions {
+            if *s <= floor {
+                settled.insert(*s, !matches!(e.decision, ReleaseDecision::Ack));
+            }
+        }
+        for notice in st.release.state.notices.values() {
+            for &s in &notice.wait_for {
+                if s <= floor {
+                    settled.entry(s).or_insert(true);
+                }
+            }
+        }
         if settled.is_empty() {
             return false;
         }
@@ -514,7 +650,8 @@ impl<B: BusApi> Bridge<B> {
         changed
     }
 
-    /// Reconcile `ack_floor` after any settlement, persist updates, and flush ready notices.
+    /// Reconcile `ack_floor` after any settlement, persist updates, flush ready notices,
+    /// and reclaim any completed payload slots.
     async fn reconcile_and_flush_releases(
         &self,
         seat: &Arc<SeatRt>,
@@ -533,12 +670,115 @@ impl<B: BusApi> Bridge<B> {
             st.release.retry_at = Some(Instant::now() + self.opts.hub_retry);
         }
         self.flush_pending_notices(seat, st).await;
+        self.flush_purge_slots(seat, st).await;
         self.schedule_release_retry(seat, st);
+    }
+
+    /// Purge any orphaned notice payload slots left behind by a crash between
+    /// `inbox_release_notice_put` and the subsequent index CAS commit.
+    async fn sweep_orphan_notice_slots(&self, seat: &Arc<SeatRt>, st: &SeatState<B::Delivery>) {
+        if !seat.cfg.headless || !st.release.adopted || *seat.lost.borrow() {
+            return;
+        }
+        let mut active: BTreeSet<u64> = st.release.state.purge_slots.clone();
+        for n in st.release.state.notices.values() {
+            active.insert(n.slot);
+        }
+        let max_active = active.last().copied().unwrap_or(0);
+        let limit = max_active.saturating_add(64);
+        let mut slot = 0u64;
+        while slot <= limit {
+            if *seat.lost.borrow() {
+                return;
+            }
+            if active.contains(&slot) {
+                slot += 1;
+                continue;
+            }
+            match self
+                .bus
+                .inbox_release_notice_has_live(seat.name(), slot)
+                .await
+            {
+                Ok(true) => {
+                    tracing::info!(
+                        target: "hgl_ai_bridge",
+                        seat = %seat.name(),
+                        slot,
+                        "purging orphaned release notice payload slot after restart"
+                    );
+                    let _ = self.bus.inbox_release_notice_purge(seat.name(), slot).await;
+                    slot += 1;
+                }
+                Ok(false) => {
+                    if slot >= max_active {
+                        break;
+                    }
+                    slot += 1;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        target: "hgl_ai_bridge",
+                        seat = %seat.name(),
+                        slot,
+                        "could not inspect release notice slot: {e}"
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Purge every finished notice payload slot listed in `InboxRelease.purge_slots` via
+    /// subject rollup (`KV-Operation: PURGE`, `Nats-Rollup: sub`), then remove the purged
+    /// slots from `InboxRelease`.
+    async fn flush_purge_slots(&self, seat: &Arc<SeatRt>, st: &mut SeatState<B::Delivery>) {
+        if !seat.cfg.headless
+            || !st.release.adopted
+            || *seat.lost.borrow()
+            || st.release.state.purge_slots.is_empty()
+        {
+            return;
+        }
+        let slots: Vec<u64> = st.release.state.purge_slots.iter().copied().collect();
+        let mut purged_any = false;
+        let mut failed_any = false;
+        for slot in slots {
+            if *seat.lost.borrow() {
+                return;
+            }
+            match self.bus.inbox_release_notice_purge(seat.name(), slot).await {
+                Ok(()) => {
+                    st.release.state.purge_slots.remove(&slot);
+                    purged_any = true;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        target: "hgl_ai_bridge",
+                        seat = %seat.name(),
+                        slot,
+                        "could not purge completed release notice slot: {e}"
+                    );
+                    failed_any = true;
+                }
+            }
+        }
+        if purged_any
+            && self
+                .sync_release_tries(seat, st, SETTLE_TRIES)
+                .await
+                .is_err()
+        {
+            failed_any = true;
+        }
+        if failed_any && !*seat.lost.borrow() {
+            st.release.retry_at = Some(Instant::now() + self.opts.hub_retry);
+        }
     }
 
     /// Adopt previous release state at startup, claim this bridge's lease fence,
     /// reconcile any deliveries already settled on `ack_floor`, prune expired entries,
-    /// and send ready notices.
+    /// sweep orphaned payload slots, send ready notices, and finish pending slot purges.
     pub(crate) async fn recover_release_state(
         &self,
         seat: &Arc<SeatRt>,
@@ -564,7 +804,9 @@ impl<B: BusApi> Bridge<B> {
         {
             st.release.retry_at = Some(Instant::now() + self.opts.hub_retry);
         }
+        self.sweep_orphan_notice_slots(seat, st).await;
         self.flush_pending_notices(seat, st).await;
+        self.flush_purge_slots(seat, st).await;
         self.schedule_release_retry(seat, st);
     }
 
@@ -603,10 +845,10 @@ impl<B: BusApi> Bridge<B> {
                 Ok(())
             }
             Err(BusError::Conflict { .. }) => {
-                // Verify whether we were displaced by a takeover or simply retried after
-                // a lost reply from our own prior write.
-                self.confirm_seat_lease(seat).await?;
+                // Read remote revision BEFORE confirming lease so we cannot read a
+                // replacement's state and reuse a stale lease check.
                 let (remote, remote_rev) = self.bus.inbox_release_get(seat.name()).await?;
+                self.confirm_seat_lease(seat).await?;
                 if remote.fence.as_ref() != Some(&my_fence) {
                     self.mark_seat_displaced(
                         seat,
@@ -635,8 +877,8 @@ impl<B: BusApi> Bridge<B> {
                         Ok(())
                     }
                     Err(BusError::Conflict { .. }) => {
-                        self.confirm_seat_lease(seat).await?;
                         let (remote2, _) = self.bus.inbox_release_get(seat.name()).await?;
+                        self.confirm_seat_lease(seat).await?;
                         if remote2.fence.as_ref() != Some(&my_fence) {
                             self.mark_seat_displaced(
                                 seat,
@@ -696,8 +938,8 @@ impl<B: BusApi> Bridge<B> {
     }
 
     /// Persist a bounded chunk of unpersisted decisions (and their individual signed
-    /// notice payloads) to `HGL_STATE/inbox.release.>` before dropping those deliveries
-    /// from `InboxHeld` or settling them.
+    /// notice payloads in reusable slots) to `HGL_STATE/inbox.release.>` before dropping
+    /// those deliveries from `InboxHeld` or settling them.
     async fn persist_pending_releases(
         &self,
         seat: &Arc<SeatRt>,
@@ -721,51 +963,29 @@ impl<B: BusApi> Bridge<B> {
                 last = Some(e);
                 continue;
             }
-            let now = Utc::now();
-            let mut next = st.release.state.clone();
-            next.fence = st.release.fence.clone();
-            let mut chunk: Vec<usize> = Vec::new();
-            let mut notices_to_put: BTreeMap<String, Arc<PendingNotice>> = BTreeMap::new();
-            for (idx, item) in st.releasing.iter().enumerate() {
-                if item.persisted {
+            let mut base = st.release.state.clone();
+            base.fence = st.release.fence.clone();
+            let PlannedChunk {
+                next,
+                indices: chunk,
+                notices_to_put,
+            } = match plan_release_chunk(seat.name(), &base, &st.releasing, Utc::now()) {
+                Ok(planned) => planned,
+                Err(e) => {
+                    last = Some(e);
                     continue;
                 }
-                let seq = item.delivery.seq();
-                let mut candidate = next.clone();
-                candidate
-                    .decisions
-                    .entry(seq)
-                    .or_insert_with(|| ReleaseEntry {
-                        decision: item.decision.clone(),
-                        decided_at: now,
-                    });
-                if let Some(notice) = &item.notice {
-                    candidate
-                        .notices
-                        .entry(notice.id.clone())
-                        .or_insert_with(|| notice.meta());
-                }
-                let fits = encoded_inbox_release_size(seat.name(), &candidate)
-                    .is_ok_and(|len| len <= hgl_ai_bus::MAX_VALUE_BYTES);
-                if !fits && !chunk.is_empty() {
-                    break;
-                }
-                next = candidate;
-                chunk.push(idx);
-                if let Some(notice) = &item.notice
-                    && !st.release.state.notices.contains_key(&notice.id)
-                {
-                    notices_to_put
-                        .entry(notice.id.clone())
-                        .or_insert_with(|| Arc::clone(notice));
-                }
-            }
+            };
             if chunk.is_empty() {
                 return Ok(0);
             }
             let mut notice_err = None;
-            for (id, notice) in &notices_to_put {
-                if let Err(e) = self.bus.inbox_release_notice_put(seat.name(), notice).await {
+            for (id, (slot, notice)) in &notices_to_put {
+                if let Err(e) = self
+                    .bus
+                    .inbox_release_notice_put(seat.name(), *slot, notice)
+                    .await
+                {
                     notice_err = Some(e);
                     break;
                 }
@@ -807,23 +1027,16 @@ impl<B: BusApi> Bridge<B> {
         let mut rec = rec;
         let size = |rec: &InboxHeld| serde_json::to_string(rec).map_or(usize::MAX, |t| t.len());
         if size(&rec) > hgl_ai_bus::MAX_VALUE_BYTES {
-            // Only a record left near the limit by an earlier bridge gets here. First
-            // move every adopted settling date to the latest of them: one group instead
-            // of several, each date only later, so an alert can only come later.
             tracing::warn!(%seat, "the inbox watchdog record is over the KV limit; merging adopted settling dates");
             st.watch.coarsen_adopted(&st.tick_batch);
             rec = st.watch_record();
         }
         if size(&rec) > hgl_ai_bus::MAX_VALUE_BYTES {
-            // Still over: drop the adopted dates so the loop can make progress. Those
-            // deliveries are then dated from their publication.
             tracing::warn!(%seat, "the inbox watchdog record is still over the KV limit; dropping adopted settling dates");
             let batch = &st.tick_batch;
             st.watch.settling.retain(|s, _| batch.contains_key(s));
             rec = st.watch_record();
         }
-        // A failed put may have committed: what the hub holds is unknown until a write
-        // is confirmed.
         st.watch.written = None;
         self.bus.inbox_held(seat, &rec).await?;
         st.watch.written = Some(rec);
@@ -896,7 +1109,7 @@ impl<B: BusApi> Bridge<B> {
     ) {
         if d.ack().await.is_ok() && seat.cfg.headless {
             st.watch.confirmed(d.seq());
-            if st.release.has_pending_decisions() {
+            if st.release.has_pending_settlements() {
                 self.reconcile_and_flush_releases(seat, st).await;
             }
         }
@@ -915,6 +1128,7 @@ impl<B: BusApi> Bridge<B> {
             let seq = item.delivery.seq();
             if let Some(existing) = st.releasing.iter_mut().find(|r| r.delivery.seq() == seq) {
                 existing.delivery = item.delivery;
+                existing.persisted |= item.persisted;
             } else {
                 st.releasing.push(item);
             }
@@ -923,7 +1137,8 @@ impl<B: BusApi> Bridge<B> {
     }
 
     /// Settle what waits in `releasing` once its release decision is persisted and the
-    /// watchdog record drops it, draining chunk by chunk if needed.
+    /// watchdog record drops it, draining already-persisted settlements FIRST so a full
+    /// index frees room before persisting new items, and draining chunk by chunk if needed.
     pub(crate) async fn flush_releasing(
         &self,
         seat: &Arc<SeatRt>,
@@ -932,7 +1147,9 @@ impl<B: BusApi> Bridge<B> {
     ) {
         while !st.releasing.is_empty() && !*seat.lost.borrow() {
             if seat.cfg.headless {
-                if st.releasing.iter().any(|r| !r.persisted)
+                // Settle already-persisted items BEFORE trying to persist new ones so a
+                // full index can drain saved settlements and free room for new work.
+                if !st.releasing.iter().any(|r| r.persisted)
                     && self
                         .persist_pending_releases(seat, st, tries)
                         .await
@@ -986,9 +1203,6 @@ impl<B: BusApi> Bridge<B> {
                     continue;
                 }
                 if let Err(e) = done {
-                    // Keep the persisted release decision (and any notice waiting on `seq`)
-                    // so redelivery, restart, or consumer `ack_floor` reconciliation
-                    // finishes it without running the note again.
                     tracing::warn!(
                         target: "hgl_ai_bridge",
                         seat = %seat.name(),
@@ -1012,7 +1226,7 @@ impl<B: BusApi> Bridge<B> {
                 }
                 return;
             }
-            if st.release.has_pending_decisions() {
+            if st.release.has_pending_settlements() {
                 release_changed |= self.reconcile_settled_decisions(seat, st).await;
             }
             if release_changed
@@ -1024,13 +1238,14 @@ impl<B: BusApi> Bridge<B> {
                 st.release.retry_at = Some(Instant::now() + self.opts.hub_retry);
             }
             self.flush_pending_notices(seat, st).await;
+            self.flush_purge_slots(seat, st).await;
             self.schedule_release_retry(seat, st);
         }
     }
 
     /// Send every pending notice whose deliveries have all been terminated, reconciling
-    /// prior publication against `HGL_NOTES` retention beyond the duplicate window and
-    /// removing each from durable storage only after confirmation.
+    /// prior publication against `HGL_NOTES` retention beyond the duplicate window,
+    /// moving finished slots into `purge_slots`, and purging them via subject rollup.
     pub(crate) async fn flush_pending_notices(
         &self,
         seat: &Arc<SeatRt>,
@@ -1039,15 +1254,15 @@ impl<B: BusApi> Bridge<B> {
         if !seat.cfg.headless || !st.release.adopted || *seat.lost.borrow() {
             return;
         }
-        let ready_ids: Vec<String> = st
+        let ready: Vec<(String, u64)> = st
             .release
             .state
             .notices
             .values()
             .filter(|n| n.wait_for.is_empty())
-            .map(|n| n.id.clone())
+            .map(|n| (n.id.clone(), n.slot))
             .collect();
-        if ready_ids.is_empty() {
+        if ready.is_empty() {
             return;
         }
         let to = match self.cfg.controller() {
@@ -1064,15 +1279,18 @@ impl<B: BusApi> Bridge<B> {
         };
         let mut index_changed = false;
         let mut failed_any = false;
-        let mut cleanup_keys: Vec<String> = Vec::new();
-        for id in ready_ids {
+        for (id, slot) in ready {
             if *seat.lost.borrow() {
                 return;
             }
             let notice = if let Some(cached) = st.release.notice_bodies.get(&id) {
                 Arc::clone(cached)
             } else {
-                match self.bus.inbox_release_notice_get(seat.name(), &id).await {
+                match self
+                    .bus
+                    .inbox_release_notice_get(seat.name(), slot, &id)
+                    .await
+                {
                     Ok(Some(loaded)) => {
                         let loaded = Arc::new(loaded);
                         st.release
@@ -1085,10 +1303,12 @@ impl<B: BusApi> Bridge<B> {
                             target: "hgl_ai_bridge",
                             seat = %seat.name(),
                             id = %id,
+                            slot,
                             "dropping pending notice whose signed payload is missing or invalid"
                         );
                         st.release.state.notices.remove(&id);
                         st.release.reconcile_notices.remove(&id);
+                        st.release.state.purge_slots.insert(slot);
                         index_changed = true;
                         continue;
                     }
@@ -1097,6 +1317,7 @@ impl<B: BusApi> Bridge<B> {
                             target: "hgl_ai_bridge",
                             seat = %seat.name(),
                             id = %id,
+                            slot,
                             "could not read pending notice payload: {e}"
                         );
                         failed_any = true;
@@ -1118,7 +1339,7 @@ impl<B: BusApi> Bridge<B> {
                         st.release.state.notices.remove(&id);
                         st.release.notice_bodies.remove(&id);
                         st.release.reconcile_notices.remove(&id);
-                        cleanup_keys.push(id);
+                        st.release.state.purge_slots.insert(slot);
                         index_changed = true;
                         continue;
                     }
@@ -1141,7 +1362,7 @@ impl<B: BusApi> Bridge<B> {
                 st.release.state.notices.remove(&id);
                 st.release.notice_bodies.remove(&id);
                 st.release.reconcile_notices.remove(&id);
-                cleanup_keys.push(id);
+                st.release.state.purge_slots.insert(slot);
                 index_changed = true;
             } else {
                 failed_any = true;
@@ -1149,14 +1370,8 @@ impl<B: BusApi> Bridge<B> {
         }
         if index_changed {
             match self.sync_release_tries(seat, st, SETTLE_TRIES).await {
-                Ok(()) => {
-                    for id in cleanup_keys {
-                        let _ = self.bus.inbox_release_notice_del(seat.name(), &id).await;
-                    }
-                }
-                Err(_) => {
-                    failed_any = true;
-                }
+                Ok(()) => self.flush_purge_slots(seat, st).await,
+                Err(_) => failed_any = true,
             }
         }
         if failed_any && !*seat.lost.borrow() {
@@ -1165,7 +1380,7 @@ impl<B: BusApi> Bridge<B> {
     }
 
     /// Retry pending release recovery, `ack_floor` reconciliation, dirty release writes,
-    /// or unsent ready notices.
+    /// unsent ready notices, or interrupted notice slot purges.
     pub(crate) async fn tick_release_retry(
         &self,
         seat: &Arc<SeatRt>,
@@ -1188,6 +1403,7 @@ impl<B: BusApi> Bridge<B> {
         }
         self.flush_releasing(seat, st, 1).await;
         self.flush_pending_notices(seat, st).await;
+        self.flush_purge_slots(seat, st).await;
         self.schedule_release_retry(seat, st);
     }
 
@@ -1264,7 +1480,7 @@ impl<B: BusApi> Bridge<B> {
             }
         }
         st.retire_adopted();
-        if acked_any && seat.cfg.headless && st.release.has_pending_decisions() {
+        if acked_any && seat.cfg.headless && st.release.has_pending_settlements() {
             self.reconcile_and_flush_releases(seat, st).await;
         }
         complete
@@ -1273,7 +1489,13 @@ impl<B: BusApi> Bridge<B> {
 
 #[cfg(test)]
 mod tests {
-    use super::WatchRecord;
+    use std::sync::Arc;
+
+    use chrono::Utc;
+    use hgl_ai_bus::{InboxRelease, RELEASE_VALUE_LIMIT, encoded_inbox_release_size};
+    use hgl_ai_proto::{Kind, Note, Seat};
+
+    use super::{PendingRelease, WatchRecord, plan_release_chunk};
 
     /// r6 6158102452: a confirmed ack is remembered however many follow it, until enough
     /// deliveries have arrived that no handle fetched before it can still be queued.
@@ -1296,5 +1518,28 @@ mod tests {
         w.received(drain);
         assert!(!w.was_acked(2));
         assert!(w.settled.is_empty(), "memory drains with deliveries");
+    }
+
+    /// r5 6163723246 (P2 · incremental chunk sizing): planning 1,000 deliveries does not
+    /// re-encode the growing index per delivery and stays within `RELEASE_VALUE_LIMIT`.
+    #[test]
+    fn incremental_chunk_planning_scales_linearly_and_respects_cas_limit() {
+        let seat = Seat::new("claude").unwrap();
+        let now = Utc::now();
+        let items: Vec<PendingRelease<hgl_ai_bus::Delivery>> = (1..=1_000u64)
+            .map(|seq| {
+                let n = Note::new(seat.clone(), seat.clone(), Kind::Note, "ok");
+                PendingRelease::ack(Arc::new(hgl_ai_bus::Delivery::detached(seq, 1, n)))
+            })
+            .collect();
+        let planned = plan_release_chunk(&seat, &InboxRelease::default(), &items, now).unwrap();
+        assert_eq!(planned.indices.len(), 1_000);
+        assert!(planned.notices_to_put.is_empty());
+        assert_eq!(planned.next.decisions.len(), 1_000);
+        let exact = encoded_inbox_release_size(&seat, &planned.next).unwrap();
+        assert!(
+            exact <= RELEASE_VALUE_LIMIT,
+            "{exact} > {RELEASE_VALUE_LIMIT}"
+        );
     }
 }

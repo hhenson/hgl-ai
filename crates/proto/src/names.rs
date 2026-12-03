@@ -183,21 +183,8 @@ pub fn cannot_start_notice_id(seat: &crate::Seat, seqs: &[u64]) -> String {
     }
 }
 
-/// The `HGL_STATE` key storing one pending notice payload for `seat` and `notice_id`
+/// The `HGL_STATE` key storing one pending notice payload in reusable `slot` for `seat`
 /// under `inbox.release.>` (hgl-ai#764).
-pub fn inbox_release_notice_key(seat: &crate::Seat, notice_id: &str) -> String {
-    use sha2::{Digest, Sha256};
-    use std::fmt::Write as _;
-
-    let mut h = Sha256::new();
-    h.update(b"hgl-ai inbox release notice key v1\0");
-    h.update(seat.as_str().as_bytes());
-    h.update(b"\0");
-    h.update(notice_id.as_bytes());
-    let digest = h.finalize();
-    let mut hex = String::with_capacity(32);
-    for b in &digest[..16] {
-        let _ = write!(hex, "{b:02x}");
-    }
-    format!("inbox.release.{seat}.n.{hex}")
+pub fn inbox_release_notice_slot_key(seat: &crate::Seat, slot: u64) -> String {
+    format!("inbox.release.{seat}.n.{slot}")
 }

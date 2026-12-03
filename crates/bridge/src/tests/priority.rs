@@ -324,6 +324,7 @@ pub(super) struct LiveHub {
 }
 
 impl LiveHub {
+    #[cfg(feature = "integration-tests")]
     pub(super) fn pid(&self) -> u32 {
         self.child.id()
     }

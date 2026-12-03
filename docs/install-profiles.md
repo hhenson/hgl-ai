@@ -550,8 +550,9 @@ shared-token hubs). Only bridge processes serving a headless controller seat loa
 credential. The seat index (`inbox.release.<seat>`) is fenced by the active seat lease
 generation and updated with JetStream compare-and-set so a paused predecessor cannot
 overwrite a replacement bridge's confirmed decisions; each pending notice payload lives
-in its own signed record (`inbox.release.<seat>.n.<hash>`) so large dead-letter batches
-stay within the KV value limit. Before a handled delivery leaves the watchdog record or
+in its own signed reusable slot (`inbox.release.<seat>.n.<slot>`) so large dead-letter
+batches stay within the KV value limit and completed slots are purged via subject rollup
+to reclaim stream storage. Before a handled delivery leaves the watchdog record or
 is acknowledged or terminated, the bridge persists its release decision (and any pending
 notice, with a stable message ID) to `inbox.release.>`. Until both writes succeed, the
 delivery waits where no turn can start it. Both acknowledgements and terminations wait

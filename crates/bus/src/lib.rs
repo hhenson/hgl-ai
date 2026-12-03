@@ -60,9 +60,9 @@ pub use cred::{Credential, parse_credential, read_credential};
 pub use feed::{Feed, StreamMsg};
 pub use fence::{FENCE_MIN_SERVER, fence_supported, server_version};
 pub use inbox_release::{
-    InboxRelease, NoticeReason, PendingNotice, PendingNoticeMeta, ReleaseDecision, ReleaseEntry,
-    ReleaseFence, encoded_inbox_release_size, generate_release_seed, inbox_release_key,
-    inbox_release_notice_key,
+    InboxRelease, NoticeReason, PendingNotice, PendingNoticeMeta, RELEASE_VALUE_LIMIT,
+    ReleaseDecision, ReleaseEntry, ReleaseFence, encoded_inbox_release_size, generate_release_seed,
+    inbox_release_key, inbox_release_notice_slot_key,
 };
 pub use inbox_wait::{CHECK_BUDGET, InboxHeld, MAX_LISTED, inbox_held_key};
 pub use screen::{ScreenAnswer, ScreenRuleEntry};

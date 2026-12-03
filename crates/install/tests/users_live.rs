@@ -468,7 +468,7 @@ async fn controller_runbook_writes_require_the_lander() {
 async fn inbox_release_writes_require_the_controller_bridge() {
     use hgl_ai_bus::{
         BusError, InboxRelease, NoticeReason, PendingNotice, ReleaseDecision, ReleaseEntry,
-        ReleaseFence, inbox_release_key, inbox_release_notice_key,
+        ReleaseFence, inbox_release_key, inbox_release_notice_slot_key,
     };
 
     let controller = Seat::new("controller").unwrap();
@@ -477,7 +477,7 @@ async fn inbox_release_writes_require_the_controller_bridge() {
     let now =
         chrono::DateTime::<chrono::Utc>::UNIX_EPOCH + chrono::Duration::seconds(1_700_000_000);
     let notice_id = hgl_ai_proto::dead_letter_notice_id(&controller, 7);
-    let notice_key = inbox_release_notice_key(&controller, &notice_id);
+    let notice_key = inbox_release_notice_slot_key(&controller, 0);
     let notice = PendingNotice {
         id: notice_id.clone(),
         reason: NoticeReason::DeadLetter,
@@ -485,7 +485,7 @@ async fn inbox_release_writes_require_the_controller_bridge() {
         after_seq: 7,
         from: controller.clone(),
         task: None,
-        body: "[bridge] Dead letter: live authority check".into(),
+        body: format!("[bridge] Dead letter: {}", "x".repeat(60 * 1024)),
         created_at: now,
     };
     let rec = InboxRelease {
@@ -501,7 +501,8 @@ async fn inbox_release_writes_require_the_controller_bridge() {
             },
         )]
         .into(),
-        notices: [(notice.id.clone(), notice.meta())].into(),
+        notices: [(notice.id.clone(), notice.meta(0))].into(),
+        purge_slots: Default::default(),
     };
     let rec2 = InboxRelease {
         fence: Some(ReleaseFence {
@@ -517,6 +518,7 @@ async fn inbox_release_writes_require_the_controller_bridge() {
         )]
         .into(),
         notices: Default::default(),
+        purge_slots: Default::default(),
     };
     let forged = InboxRelease {
         fence: None,
@@ -529,6 +531,7 @@ async fn inbox_release_writes_require_the_controller_bridge() {
         )]
         .into(),
         notices: Default::default(),
+        purge_slots: Default::default(),
     };
 
     for accounts in [false, true] {
@@ -542,14 +545,20 @@ async fn inbox_release_writes_require_the_controller_bridge() {
         let (initial, rev0) = authority.inbox_release_get(&controller).await.unwrap();
         assert_eq!((initial, rev0), (InboxRelease::default(), 0));
 
-        // Notice payload round-trip + delete, and CAS index update.
-        authority
-            .inbox_release_notice_put(&controller, &notice)
+        // Notice payload round-trip + subject-rollup purge, and CAS index update.
+        let put_seq = authority
+            .inbox_release_notice_put(&controller, 0, &notice)
             .await
             .unwrap();
+        assert!(
+            authority
+                .inbox_release_notice_has_live(&controller, 0)
+                .await
+                .unwrap()
+        );
         assert_eq!(
             authority
-                .inbox_release_notice_get(&controller, &notice_id)
+                .inbox_release_notice_get(&controller, 0, &notice_id)
                 .await
                 .unwrap(),
             Some(notice.clone()),
@@ -586,17 +595,45 @@ async fn inbox_release_writes_require_the_controller_bridge() {
             (rec2.clone(), rev2),
             "accounts {accounts}: replacement decision stays intact after stale write conflict"
         );
+
+        // Purging the slot reclaims the 60 KiB payload from KV_HGL_STATE immediately (not
+        // left readable in history at `put_seq`).
         authority
-            .inbox_release_notice_del(&controller, &notice_id)
+            .inbox_release_notice_purge(&controller, 0)
             .await
             .unwrap();
+        assert!(
+            !authority
+                .inbox_release_notice_has_live(&controller, 0)
+                .await
+                .unwrap(),
+            "accounts {accounts}: purged slot is no longer live"
+        );
         assert_eq!(
             authority
-                .inbox_release_notice_get(&controller, &notice_id)
+                .inbox_release_notice_get(&controller, 0, &notice_id)
                 .await
                 .unwrap(),
             None,
-            "accounts {accounts}: deleted notice is gone"
+            "accounts {accounts}: purged notice is gone"
+        );
+        let admin_seed = match hub.creds.get("hub-admin").unwrap() {
+            Credential::Nkey { seed, .. } => seed.clone(),
+            _ => panic!("expected admin NKey"),
+        };
+        let raw = async_nats::ConnectOptions::new()
+            .nkey(admin_seed)
+            .connect(&hub.url)
+            .await
+            .unwrap();
+        let js = async_nats::jetstream::new(raw);
+        let kv_stream = js
+            .get_stream(format!("KV_{}", hgl_ai_proto::KV_STATE))
+            .await
+            .unwrap();
+        assert!(
+            kv_stream.get_raw_message(put_seq).await.is_err(),
+            "accounts {accounts}: purged 60 KiB notice payload must be reclaimed from KV_HGL_STATE stream (seq {put_seq})"
         );
 
         // The controller-bridge cannot write any other HGL_STATE key.
@@ -627,16 +664,17 @@ async fn inbox_release_writes_require_the_controller_bridge() {
                 b.inbox_release_update(&controller, &forged, rev)
                     .await
                     .is_ok(),
-                b.inbox_release_notice_put(&controller, &notice)
+                b.inbox_release_notice_put(&controller, 0, &notice)
                     .await
                     .is_ok(),
+                b.inbox_release_notice_purge(&controller, 0).await.is_ok(),
                 b.state_put(&key, "forged").await.is_ok(),
                 b.state_put(&notice_key, "forged").await.is_ok(),
                 b.state_update(&key, "forged", rev).await.is_ok(),
                 b.state_create(&other_key, "forged").await.is_ok(),
                 b.state_del(&key).await.is_ok(),
             ];
-            assert_eq!(wrote, [false; 7], "{what}");
+            assert_eq!(wrote, [false; 8], "{what}");
             let (_, after_rev) = admin.state_last(&key).await.unwrap();
             assert_eq!(after_rev, rev, "{what}: record untouched");
             assert!(
