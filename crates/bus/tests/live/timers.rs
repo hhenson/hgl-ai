@@ -1,0 +1,596 @@
+use hgl_ai_bus::timers::{
+    KV_TIMERS, REQ_PURGE_TTL, TIMER_EPOCH_KEY, TIMER_GENERATOR_LEASE, TIMER_PROBE_KEY, TimerStore,
+    bucket_config,
+};
+
+use super::*;
+
+async fn setup_timers_hub(layout: Layout, locks_max_age: Duration) -> Option<(Hub, Bus)> {
+    let hub = Hub::start(layout)?;
+    let admin = hub.as_role(HubRole::Admin).await;
+    admin
+        .provision_with(ProvisionOptions { locks_max_age })
+        .await
+        .unwrap();
+    let js = hub.raw().await;
+    js.create_stream(bucket_config()).await.unwrap();
+    Some((hub, admin))
+}
+
+/// TIMER-18: a holder that confirms its lease, stalls, and resumes after a successor
+/// installs its epoch has its `st` write refused and stops; another holder that confirms,
+/// stalls before its first `def` write, and resumes after a successor's epoch has that
+/// first `def` write refused too.
+async fn stalled_holder_is_fenced_on_st_and_first_def_and_stops(layout: Layout) {
+    let Some((hub, a)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
+        return;
+    };
+    let b = hub.as_role(HubRole::Admin).await;
+    let c = hub.as_role(HubRole::Admin).await;
+
+    let mut store_a = TimerStore::try_acquire(&a, "gen-a").await.unwrap();
+    let def_rev = store_a
+        .put(&a, "def.coord.t1", br#"{"gen":1}"#)
+        .await
+        .unwrap();
+    let st_rev = store_a
+        .put(&a, "st.coord.t1", br#"{"phase":"idle"}"#)
+        .await
+        .unwrap();
+    assert!(st_rev > def_rev);
+
+    // A confirms its lease, then stalls until the lease expires.
+    store_a.refresh().await.unwrap();
+    let mut store_b = None;
+    within(
+        15,
+        "successor B acquires timer.generator",
+        async || match TimerStore::try_acquire(&b, "gen-b").await {
+            Ok(s) => {
+                store_b = Some(s);
+                true
+            }
+            Err(BusError::Held { .. }) => false,
+            Err(e) => panic!("unexpected acquire error: {e}"),
+        },
+    )
+    .await;
+    let mut store_b = store_b.unwrap();
+    assert!(store_b.generation() > store_a.generation());
+
+    // A resumes and tries to write `st`: refused with Fenced, value unchanged, A stops.
+    let err = store_a
+        .put(&a, "st.coord.t1", br#"{"phase":"stale"}"#)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BusError::Fenced { .. }), "{err:?}");
+    assert!(store_a.is_stopped());
+    assert_eq!(
+        b.timers_get("st.coord.t1").await.unwrap().unwrap().value,
+        br#"{"phase":"idle"}"#
+    );
+    // Once stopped, A refuses every further write/delete/purge/refresh without writing.
+    assert!(matches!(
+        store_a.put(&a, "def.coord.after_stop", br#"{}"#).await,
+        Err(BusError::LeaseLost { .. })
+    ));
+    assert!(matches!(
+        store_a.delete(&a, "st.coord.t1").await,
+        Err(BusError::LeaseLost { .. })
+    ));
+    assert!(matches!(
+        store_a.purge_req(&a, "req.coord.r1").await,
+        Err(BusError::LeaseLost { .. })
+    ));
+    assert!(matches!(
+        store_a.refresh().await,
+        Err(BusError::LeaseLost { .. })
+    ));
+    assert_eq!(b.timers_get("def.coord.after_stop").await.unwrap(), None);
+
+    // Now B confirms its lease and stalls BEFORE its first `def` write for a new timer.
+    store_b.refresh().await.unwrap();
+    let mut store_c = None;
+    within(
+        15,
+        "successor C acquires timer.generator",
+        async || match TimerStore::try_acquire(&c, "gen-c").await {
+            Ok(s) => {
+                store_c = Some(s);
+                true
+            }
+            Err(BusError::Held { .. }) => false,
+            Err(e) => panic!("unexpected acquire error: {e}"),
+        },
+    )
+    .await;
+    let mut store_c = store_c.unwrap();
+    assert!(store_c.generation() > store_b.generation());
+
+    // B resumes and attempts its first `def` write: refused, nothing created, B stops.
+    let err = store_b
+        .put(&b, "def.coord.brand-new", br#"{"gen":2}"#)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BusError::Fenced { .. }), "{err:?}");
+    assert!(store_b.is_stopped());
+    assert_eq!(c.timers_get("def.coord.brand-new").await.unwrap(), None);
+
+    // C's writes and deletes work, and key listing creates no consumers on KV_HGL_TIMERS.
+    store_c
+        .put(&c, "def.coord.brand-new", br#"{"gen":3}"#)
+        .await
+        .unwrap();
+    store_c.delete(&c, "def.coord.t1").await.unwrap();
+    assert_eq!(c.timers_get("def.coord.t1").await.unwrap(), None);
+    assert_eq!(
+        c.timers_keys("").await.unwrap(),
+        vec!["def.coord.brand-new", "st.coord.t1"]
+    );
+    assert_eq!(
+        c.timers_keys("def.").await.unwrap(),
+        vec!["def.coord.brand-new"]
+    );
+    let stream = hub
+        .raw()
+        .await
+        .get_stream(format!("KV_{KV_TIMERS}"))
+        .await
+        .unwrap();
+    let consumers: Vec<_> = stream.consumer_names().map(|r| r.unwrap()).collect().await;
+    assert!(
+        consumers.is_empty(),
+        "timers_keys must create no consumer on KV_HGL_TIMERS: {consumers:?}"
+    );
+    assert!(store_c.release().await.unwrap());
+}
+
+async fn key_history_count(stream: &mut jetstream::stream::Stream, key: &str) -> usize {
+    let subject = format!("$KV.{KV_TIMERS}.{key}");
+    let counts: Vec<(String, usize)> = stream
+        .info_with_subjects(subject)
+        .await
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+        .await;
+    counts.into_iter().map(|(_, n)| n).sum()
+}
+
+/// TIMER-18 & TIMER-22: a purged `req` key rolls up its history immediately and leaves no
+/// history or subject after its marker TTL expires; after 32 purge markers expire at the
+/// tip of `KV_HGL_TIMERS`, the current holder's next fenced write still succeeds while a
+/// former holder's write and purge are refused.
+async fn writes_succeed_after_32_purge_markers_expire_at_the_tip_and_req_leaves_no_history(
+    layout: Layout,
+) {
+    let Some((hub, a)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
+        return;
+    };
+    let b = hub.as_role(HubRole::Admin).await;
+    let js = hub.raw().await;
+    let kv = js.get_key_value(KV_TIMERS).await.unwrap();
+
+    // Hold a stale predecessor A whose lease expires so we can verify it stays fenced
+    // even after 32 purge markers expire at the tip.
+    let mut stale_a = TimerStore::try_acquire(&a, "gen-a").await.unwrap();
+    let mut store_b = None;
+    within(
+        15,
+        "successor B acquires timer.generator",
+        async || match TimerStore::try_acquire(&b, "gen-b").await {
+            Ok(s) => {
+                store_b = Some(s);
+                true
+            }
+            Err(BusError::Held { .. }) => false,
+            Err(e) => panic!("unexpected acquire error: {e}"),
+        },
+    )
+    .await;
+    let mut store_b = store_b.unwrap();
+
+    let mut stream = js.get_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
+
+    // Standard 1 h req purge (TIMER-22 default): accepted and rolls up prior history.
+    store_b
+        .put(&b, "req.alice.long-ttl", br#"{"ok":1}"#)
+        .await
+        .unwrap();
+    store_b
+        .put(&b, "req.alice.long-ttl", br#"{"ok":2}"#)
+        .await
+        .unwrap();
+    assert_eq!(
+        key_history_count(&mut stream, "req.alice.long-ttl").await,
+        2
+    );
+    let purge_long_seq = store_b.purge_req(&b, "req.alice.long-ttl").await.unwrap();
+    assert_eq!(b.timers_get("req.alice.long-ttl").await.unwrap(), None);
+    assert_eq!(
+        key_history_count(&mut stream, "req.alice.long-ttl").await,
+        1,
+        "prior revisions rolled up immediately"
+    );
+    let long_entry = kv.entry("req.alice.long-ttl").await.unwrap().unwrap();
+    assert_eq!(long_entry.operation, jetstream::kv::Operation::Purge);
+    assert_eq!(long_entry.revision, purge_long_seq);
+    assert_eq!(REQ_PURGE_TTL, Duration::from_secs(3600));
+
+    // Multi-revision `req` key purged with short marker TTL (1 s): prior revisions rolled
+    // up immediately, then after 1 s the purge marker itself expires leaving no history.
+    for n in 1..=3 {
+        store_b
+            .put(&b, "req.alice.multi", format!("{{\"v\":{n}}}").as_bytes())
+            .await
+            .unwrap();
+    }
+    assert_eq!(key_history_count(&mut stream, "req.alice.multi").await, 3);
+    store_b
+        .purge_req_with_ttl(&b, "req.alice.multi", Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(b.timers_get("req.alice.multi").await.unwrap(), None);
+    assert_eq!(key_history_count(&mut stream, "req.alice.multi").await, 1);
+    let mid_entry = kv.entry("req.alice.multi").await.unwrap().unwrap();
+    assert_eq!(mid_entry.operation, jetstream::kv::Operation::Purge);
+
+    // Write 32 `req` keys, then purge all 32 right at the tip of `KV_HGL_TIMERS` with 1 s
+    // marker TTL and write nothing after them.
+    for i in 0..32 {
+        store_b
+            .put(
+                &b,
+                &format!("req.batch.r{i}"),
+                format!("{{\"i\":{i}}}").as_bytes(),
+            )
+            .await
+            .unwrap();
+    }
+    for i in 0..32 {
+        store_b
+            .purge_req_with_ttl(&b, &format!("req.batch.r{i}"), Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+    let tip_seq = store_b.token().unwrap();
+    // Refresh B's lease while waiting for the 1 s markers to expire.
+    store_b.refresh().await.unwrap();
+
+    within(15, "all 32+1 short-TTL purge markers expire", async || {
+        store_b.refresh().await.unwrap();
+        let subjects: Vec<String> = stream
+            .info_with_subjects(format!("$KV.{KV_TIMERS}.req.batch.*"))
+            .await
+            .unwrap()
+            .map(|r| r.unwrap().0)
+            .collect()
+            .await;
+        let multi = kv.entry("req.alice.multi").await.unwrap();
+        subjects.is_empty() && multi.is_none()
+    })
+    .await;
+
+    // A purged `req` key leaves no entry, no history, and no subject in the stream.
+    assert!(kv.entry("req.alice.multi").await.unwrap().is_none());
+    assert_eq!(key_history_count(&mut stream, "req.alice.multi").await, 0);
+    assert!(
+        stream
+            .get_first_raw_message_by_subject(format!("$KV.{KV_TIMERS}.req.alice.multi"), 1)
+            .await
+            .is_err(),
+        "no stored message left for req.alice.multi"
+    );
+    for i in 0..32 {
+        let key = format!("req.batch.r{i}");
+        assert!(
+            kv.entry(&key).await.unwrap().is_none(),
+            "{key} still present"
+        );
+    }
+    let all_subjects: Vec<String> = stream
+        .info_with_subjects(format!("$KV.{KV_TIMERS}.>"))
+        .await
+        .unwrap()
+        .map(|r| r.unwrap().0)
+        .collect()
+        .await;
+    assert_eq!(
+        all_subjects.len(),
+        2,
+        "only epoch and req.alice.long-ttl remain: {all_subjects:?}"
+    );
+    // The stream's last sequence never went back after the 32 markers expired at the tip.
+    let info = stream.info().await.unwrap();
+    assert_eq!(info.state.last_sequence, tip_seq);
+
+    // With nothing written since the 32 markers expired, B's next fenced write succeeds.
+    let next_seq = store_b
+        .put(&b, "st.alice.after-expiry", br#"{"ok":true}"#)
+        .await
+        .unwrap();
+    assert_eq!(next_seq, tip_seq + 1);
+    assert_eq!(
+        b.timers_get("st.alice.after-expiry")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        br#"{"ok":true}"#
+    );
+
+    // A former holder's purge at its stale sequence is still refused.
+    let stale_err = stale_a
+        .purge_req_with_ttl(&a, "req.batch.r0", Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(stale_err, BusError::Fenced { .. }),
+        "{stale_err:?}"
+    );
+    assert!(stale_a.is_stopped());
+
+    assert!(store_b.release().await.unwrap());
+}
+
+/// PC-11: two generators contend for `timer.generator` — one holds and writes while the
+/// second waits until the first releases, then takes over with a higher generation.
+async fn two_generators_one_holds_the_other_waits(layout: Layout) {
+    let Some((hub, a)) = setup_timers_hub(layout, Duration::from_secs(30)).await else {
+        return;
+    };
+    let b = hub.as_role(HubRole::Admin).await;
+
+    let mut store_a = TimerStore::try_acquire(&a, "gen-a").await.unwrap();
+    let gen_a = store_a.generation();
+
+    // Immediate contention fails with Held naming gen-a.
+    let held = TimerStore::try_acquire(&b, "gen-b").await;
+    assert!(
+        matches!(
+            held,
+            Err(BusError::Held { ref name, ref holder, .. })
+                if name == TIMER_GENERATOR_LEASE && holder == "gen-a"
+        ),
+        "{held:?}"
+    );
+
+    // Second generator waits in the background while A writes and refreshes.
+    let (acquired_tx, mut acquired_rx) = tokio::sync::oneshot::channel::<u64>();
+    let waiter = tokio::spawn(async move {
+        let mut store_b = TimerStore::acquire_with_poll(
+            &b,
+            "gen-b",
+            Duration::from_secs(15),
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
+        let gen_b = store_b.generation();
+        let _ = acquired_tx.send(gen_b);
+        store_b
+            .put(&b, "st.u.t1", br#"{"owner":"gen-b"}"#)
+            .await
+            .unwrap();
+        assert!(store_b.release().await.unwrap());
+        gen_b
+    });
+
+    store_a
+        .put(&a, "def.u.t1", br#"{"owner":"gen-a"}"#)
+        .await
+        .unwrap();
+    store_a.refresh().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        acquired_rx.try_recv().is_err(),
+        "second generator must keep waiting while first holds"
+    );
+
+    // First generator releases; second acquires promptly with a higher generation.
+    assert!(store_a.release().await.unwrap());
+    let gen_b = tokio::time::timeout(Duration::from_secs(10), waiter)
+        .await
+        .expect("waiter finished in time")
+        .unwrap();
+    assert!(gen_b > gen_a);
+    assert_eq!(
+        a.timers_get("st.u.t1").await.unwrap().unwrap().value,
+        br#"{"owner":"gen-b"}"#
+    );
+    assert_eq!(a.timers_epoch().await.unwrap().unwrap().holder, "gen-b");
+}
+
+/// Bucket identity binding and epoch order:
+/// 1. A delayed holder whose lease expired before installing its epoch cannot install over
+///    a successor's epoch.
+/// 2. Recreating `HGL_LOCKS` invalidates the old holder's writes and release.
+/// 3. Recreating `HGL_TIMERS` invalidates the old holder's writes even if the new bucket
+///    reaches the exact same stream sequence number.
+async fn delayed_former_holder_cannot_install_epoch_or_hijack_recreated_buckets(layout: Layout) {
+    // (1) Delayed epoch installation.
+    {
+        let Some((hub, a)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
+            return;
+        };
+        let b = hub.as_role(HubRole::Admin).await;
+        let raw_lease_a = a
+            .lock_acquire(TIMER_GENERATOR_LEASE, "gen-a")
+            .await
+            .unwrap();
+        let mut store_b = None;
+        within(
+            15,
+            "B acquires after A's lease expires",
+            async || match TimerStore::try_acquire(&b, "gen-b").await {
+                Ok(s) => {
+                    store_b = Some(s);
+                    true
+                }
+                Err(BusError::Held { .. }) => false,
+                Err(e) => panic!("{e}"),
+            },
+        )
+        .await;
+        let mut store_b = store_b.unwrap();
+        store_b.put(&b, "st.u.t1", br#"{"by":"b"}"#).await.unwrap();
+
+        let late = TimerStore::from_lease(&a, raw_lease_a, "gen-a").await;
+        assert!(matches!(late, Err(BusError::LeaseLost { .. })), "{late:?}");
+        assert_eq!(b.timers_epoch().await.unwrap().unwrap().holder, "gen-b");
+        assert_eq!(
+            b.timers_get("st.u.t1").await.unwrap().unwrap().value,
+            br#"{"by":"b"}"#
+        );
+        // B's lease and token are untouched.
+        store_b.put(&b, "st.u.t1", br#"{"by":"b2"}"#).await.unwrap();
+        assert!(store_b.release().await.unwrap());
+    }
+
+    // (2) Recreating HGL_LOCKS invalidates A's writes and release.
+    {
+        let Some((hub, a)) = setup_timers_hub(layout, Duration::from_secs(30)).await else {
+            return;
+        };
+        let b = hub.as_role(HubRole::Admin).await;
+        let mut store_a = TimerStore::try_acquire(&a, "gen-a").await.unwrap();
+        let js = hub.raw().await;
+        js.delete_stream(format!("KV_{KV_LOCKS}")).await.unwrap();
+        b.provision_with(ProvisionOptions {
+            locks_max_age: Duration::from_secs(30),
+        })
+        .await
+        .unwrap();
+        let lease_b = b
+            .lock_acquire(TIMER_GENERATOR_LEASE, "gen-b")
+            .await
+            .unwrap();
+
+        let err = store_a.put(&a, "st.u.t1", br#"{"stale":true}"#).await;
+        assert!(matches!(err, Err(BusError::LeaseLost { .. })), "{err:?}");
+        assert!(store_a.is_stopped());
+        assert_eq!(b.timers_get("st.u.t1").await.unwrap(), None);
+        assert!(
+            !store_a.release().await.unwrap(),
+            "A must not delete B's lease in recreated HGL_LOCKS"
+        );
+        assert_eq!(
+            b.lock_get(TIMER_GENERATOR_LEASE)
+                .await
+                .unwrap()
+                .unwrap()
+                .holder,
+            "gen-b"
+        );
+        assert!(lease_b.release().await.unwrap());
+    }
+
+    // (3) Recreating HGL_TIMERS invalidates A's writes even at the exact same sequence.
+    {
+        let Some((hub, a)) = setup_timers_hub(layout, Duration::from_secs(30)).await else {
+            return;
+        };
+        let b = hub.as_role(HubRole::Admin).await;
+        let mut store_a = TimerStore::try_acquire(&a, "gen-a").await.unwrap();
+        let seq_a = store_a.put(&a, "st.u.t1", br#"{"v":1}"#).await.unwrap();
+        assert_eq!(seq_a, 2);
+
+        let js = hub.raw().await;
+        js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
+        js.create_stream(bucket_config()).await.unwrap();
+        // Bring the recreated KV_HGL_TIMERS to the exact same sequence (2) so only the
+        // bucket identity check prevents A's stale write from succeeding!
+        let kv = js.get_key_value(KV_TIMERS).await.unwrap();
+        kv.put(TIMER_EPOCH_KEY, br#"{"holder":"other"}"#.as_slice().into())
+            .await
+            .unwrap();
+        let new_seq = kv
+            .put("st.u.t1", br#"{"v":"new-bucket"}"#.as_slice().into())
+            .await
+            .unwrap();
+        assert_eq!(new_seq, seq_a);
+
+        let err = store_a
+            .put(&a, "st.u.t1", br#"{"v":"hijacked"}"#)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BusError::LeaseLost { .. }), "{err:?}");
+        assert!(store_a.is_stopped());
+        assert_eq!(
+            b.timers_get("st.u.t1").await.unwrap().unwrap().value,
+            br#"{"v":"new-bucket"}"#
+        );
+        assert!(store_a.release().await.unwrap());
+    }
+}
+
+/// Fail-closed stream fence check on an empty bucket, and automatic re-check after
+/// reconnecting to a restarted server on the same port and store.
+async fn timers_fence_check_fails_closed_and_rechecks_after_reconnect(layout: Layout) {
+    let Some((mut hub, bus)) = setup_timers_hub(layout, Duration::from_secs(30)).await else {
+        return;
+    };
+    // Empty bucket: asserting probe's own sequence (0) matches last_sequence (0) and is
+    // accepted, so the check fails closed and removes the probe.
+    for _ in 0..2 {
+        let err = bus.timers_fence_check().await;
+        assert!(matches!(err, Err(BusError::FenceUnsupported(_))), "{err:?}");
+        assert_eq!(bus.timers_get(TIMER_PROBE_KEY).await.unwrap(), None);
+    }
+
+    // Acquiring writes the epoch and passes the stream fence check.
+    let mut store = TimerStore::try_acquire(&bus, "gen-a").await.unwrap();
+    store.put(&bus, "st.u.t1", br#"{"v":1}"#).await.unwrap();
+
+    // Restart nats-server on the same port and store (new server_id): the next write
+    // re-runs the stream fence check on the new server and succeeds.
+    hub.restart_same_port();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while bus.timers_get("st.u.t1").await.is_err() {
+        assert!(Instant::now() < deadline, "no reconnect");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    store.put(&bus, "st.u.t2", br#"{"v":2}"#).await.unwrap();
+    assert_eq!(
+        bus.timers_get("st.u.t2").await.unwrap().unwrap().value,
+        br#"{"v":2}"#
+    );
+    assert!(store.release().await.unwrap());
+}
+
+/// PC-10: a fenced write that gets no answer (PubAck times out) returns Unreachable and
+/// stops the holder so no later write can proceed with an unknown fence token.
+async fn unanswered_fenced_write_stops_the_holder(layout: Layout) {
+    let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(30)).await else {
+        return;
+    };
+    let proxy = SlowAck::start(&hub.url).await;
+    let bus = hub.connect_at(&proxy.url, HubRole::Admin).await;
+    let mut store = TimerStore::try_acquire(&bus, "gen-slow").await.unwrap();
+
+    proxy.delay_next_subject(format!("$KV.{KV_TIMERS}.st.u.slow"), Duration::from_secs(7));
+    let err = store
+        .put(&bus, "st.u.slow", br#"{"phase":"firing"}"#)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BusError::Unreachable { .. }), "{err:?}");
+    assert!(store.is_stopped());
+
+    // Even after the delayed write actually landed on the hub, the holder refuses any
+    // subsequent write because its token became unknown.
+    assert!(matches!(
+        store.put(&bus, "st.u.after", br#"{"phase":"idle"}"#).await,
+        Err(BusError::LeaseLost { .. })
+    ));
+    assert_eq!(direct.timers_get("st.u.after").await.unwrap(), None);
+    assert!(store.release().await.unwrap());
+}
+
+live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
+    stalled_holder_is_fenced_on_st_and_first_def_and_stops,
+    writes_succeed_after_32_purge_markers_expire_at_the_tip_and_req_leaves_no_history,
+    two_generators_one_holds_the_other_waits,
+    delayed_former_holder_cannot_install_epoch_or_hijack_recreated_buckets,
+    timers_fence_check_fails_closed_and_rechecks_after_reconnect,
+    unanswered_fenced_write_stops_the_holder,
+} }

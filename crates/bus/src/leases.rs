@@ -39,6 +39,7 @@ impl Bus {
                     name: name.to_string(),
                     record,
                     value,
+                    generation: revision,
                     revision,
                     identity: same_identity(store, &self.url, name, identity).await?,
                 }))
@@ -101,6 +102,7 @@ impl Bus {
                     name: name.to_string(),
                     record,
                     value,
+                    generation: revision,
                     revision,
                     identity: same_identity(store, &self.url, name, identity).await?,
                 }))
@@ -172,6 +174,7 @@ impl Bus {
             name: name.to_owned(),
             record,
             value: entry.value,
+            generation: entry.revision,
             revision: entry.revision,
             identity: same_identity(store, &self.url, name, identity).await?,
         })))
@@ -245,8 +248,9 @@ impl Bus {
     }
 }
 
-/// The creation time of a bucket's stream, read fresh ([`Bus::locks_identity`]).
-async fn stream_identity(store: &kv::Store, url: &str) -> Result<i128> {
+/// The creation time (nanoseconds) and newest stream sequence of a bucket's stream, read
+/// fresh (never from `Store::status`'s cached info).
+pub(crate) async fn stream_state(store: &kv::Store, url: &str) -> Result<(i128, u64)> {
     use async_nats::jetstream::context::RequestErrorKind;
 
     // A request, not `Store::status`, which answers from the info cached at open.
@@ -258,7 +262,15 @@ async fn stream_identity(store: &kv::Store, url: &str) -> Result<i128> {
         },
         _ => nats(&format!("reading bucket {}", store.name), e),
     })?;
-    Ok(info.created.unix_timestamp_nanos())
+    Ok((
+        info.created.unix_timestamp_nanos(),
+        info.state.last_sequence,
+    ))
+}
+
+/// The creation time of a bucket's stream, read fresh ([`Bus::locks_identity`]).
+pub(crate) async fn stream_identity(store: &kv::Store, url: &str) -> Result<i128> {
+    stream_state(store, url).await.map(|(created, _)| created)
 }
 
 /// `before`, the identity read before a lease was written, still the bucket's after: the
@@ -281,6 +293,12 @@ impl Lease {
 
     pub fn record(&self) -> &LockRecord {
         &self.record
+    }
+
+    /// The revision that created this lease in `HGL_LOCKS` (its generation): stable across
+    /// refreshes; a later holder in the same bucket has a strictly greater generation.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// The revision of the lease's last write.

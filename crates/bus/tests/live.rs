@@ -300,6 +300,11 @@ impl SlowAck {
             Layout::Accounts => format!("{HUB_API_PREFIX}.{subject}"),
             _ => subject,
         };
+        self.delay_next_subject(subject, delay);
+    }
+
+    /// Hold back the hub's answer to the next publish on `subject`.
+    fn delay_next_subject(&self, subject: String, delay: Duration) {
         self.state.lock().unwrap().armed = Some((subject, delay));
     }
 
@@ -410,6 +415,8 @@ mod lease;
 mod notes;
 #[path = "live/state.rs"]
 mod state;
+#[path = "live/timers.rs"]
+mod timers;
 #[path = "live/usage.rs"]
 mod usage;
 

@@ -48,6 +48,7 @@ mod inbox_wait;
 mod kv_read;
 mod screen;
 mod startup;
+pub mod timers;
 mod turns;
 mod usage;
 
@@ -57,7 +58,7 @@ use std::time::{Duration, Instant};
 
 pub use cred::{Credential, parse_credential, read_credential};
 pub use feed::{Feed, StreamMsg};
-pub use fence::{FENCE_MIN_SERVER, fence_supported, server_version};
+pub use fence::{FENCE_MIN_SERVER, FenceEpoch, fence_supported, server_version};
 pub use inbox_wait::{CHECK_BUDGET, InboxHeld, MAX_LISTED, inbox_held_key};
 pub use screen::{ScreenAnswer, ScreenRuleEntry};
 pub use usage::UsagePut;
@@ -126,7 +127,7 @@ pub enum BusError {
     },
     /// The hub cannot fence (nats-server below 2.11.7, a stale fenced write it did not
     /// refuse, or a server the check has not passed on): nothing fenced is written.
-    #[error("the hub cannot fence the landing record: {0}")]
+    #[error("the hub cannot fence: {0}")]
     FenceUnsupported(String),
     /// A value read whole from the store that is not UTF-8: the read succeeded, the bytes
     /// are what is wrong (unlike a store failure).
@@ -330,9 +331,13 @@ pub struct Bus {
     slack: OnceCell<Box<kv::Store>>,
     usage: OnceCell<Box<kv::Store>>,
     build: OnceCell<Box<kv::Store>>,
-    /// The id of the server [`Bus::fence_check`] last passed on; a fenced write is made
-    /// only while the connection is on it (a reconnect may land on another server).
+    timers: OnceCell<Box<kv::Store>>,
+    /// The id of the server [`Bus::fence_check`] last passed on; a subject-fenced write is
+    /// made only while the connection is on it (a reconnect may land on another server).
     fence_checked: Mutex<Option<String>>,
+    /// The id of the server a stream-level fence check (`Nats-Expected-Last-Sequence`) last
+    /// passed on; checked again after reconnecting to another server.
+    stream_fence_checked: Mutex<Option<String>>,
 }
 
 mod connect;
@@ -445,6 +450,7 @@ impl Bus {
             scoped_api: OnceCell::new(),
             state: OnceCell::new(),
             fence_checked: Mutex::new(None),
+            stream_fence_checked: Mutex::new(None),
             verdicts: OnceCell::new(),
             hosts: OnceCell::new(),
             trees: OnceCell::new(),
@@ -456,6 +462,7 @@ impl Bus {
             slack: OnceCell::new(),
             usage: OnceCell::new(),
             build: OnceCell::new(),
+            timers: OnceCell::new(),
         };
         // A legacy user may be refused the probe, and an admin in HUB has no import.
         let imported = jetstream::with_prefix(bus.client.clone(), HUB_API_PREFIX);
@@ -1053,6 +1060,9 @@ pub struct Lease {
     name: String,
     record: LockRecord,
     value: bytes::Bytes,
+    /// The revision that created (or took over) this lease in `HGL_LOCKS`: never changes
+    /// across refreshes, so a later holder's generation in the same bucket is strictly greater.
+    generation: u64,
     revision: u64,
     /// The identity of the `HGL_LOCKS` the lease was taken in ([`Bus::locks_identity`]): a
     /// bucket made again restarts its revisions, so a revision is ours only under it.
