@@ -80,6 +80,42 @@ pub enum MergeKind {
     Author,
 }
 
+/// Consecutive failures of the same pending operation before alerting the controller
+/// (and, for a pending reset, asking the author seat to reset with a lease) (hgl-ai#762).
+pub const PENDING_ALERT_THRESHOLD: u32 = 3;
+
+/// Classified, safe train failure (hgl-ai#762). Every text field is a static string so
+/// untrusted GitHub bodies, branch names, URLs, or Git stderr can never be echoed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassifiedError {
+    pub op: &'static str,
+    pub pr: Option<u64>,
+    pub reason: &'static str,
+}
+
+impl ClassifiedError {
+    pub const fn for_pr(op: &'static str, pr: u64, reason: &'static str) -> Self {
+        Self {
+            op,
+            pr: Some(pr),
+            reason,
+        }
+    }
+}
+
+impl std::fmt::Display for ClassifiedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.pr {
+            Some(pr) => write!(f, "{} of #{pr} refused: {}", self.op, self.reason),
+            None => write!(f, "{} refused: {}", self.op, self.reason),
+        }
+    }
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pending {
     pub op: Operation,
@@ -97,6 +133,21 @@ pub struct Pending {
     pub at: Option<String>,
     #[serde(default)]
     pub refused: bool,
+    /// Consecutive failures of this pending operation (hgl-ai#762).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub failures: u32,
+    /// Last classified safe failure reason for this pending operation (hgl-ai#762).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// Timestamp of the last recorded failure (hgl-ai#762).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_at: Option<String>,
+    /// Whether the controller has been alerted for consecutive failures of this pending op.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alerted: bool,
+    /// Author seat asked to reset its own branch with a lease after repeated reset failures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_asked_of: Option<hgl_ai_proto::Seat>,
 }
 
 impl Pending {
@@ -206,12 +257,92 @@ pub enum Operation {
 }
 
 impl Operation {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Reset => "reset",
+            Self::Sendback => "sendback",
+            Self::Review => "review",
+            Self::Leave | Self::GateLeave { .. } => "gate departure",
+            Self::Retire => "retire",
+            Self::RebuildLeave => "rebuild departure",
+            Self::ExternalLeave => "external departure",
+            Self::ExcludedLeave => "excluded departure",
+            Self::Moved => "moved departure",
+        }
+    }
+
     fn matches_failure(self, gate: CarGate) -> bool {
         match (self, gate) {
             (Self::Leave, CarGate::Failed(_)) => true,
             (Self::GateLeave { failure, .. }, CarGate::Failed(current)) => current == failure,
             _ => false,
         }
+    }
+}
+
+fn is_deferral_or_bus(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Bus(_) | Error::Locked(_) | Error::LeaseLost(_) | Error::Held { .. }
+    )
+}
+
+fn classify_pending_error(op: Operation, pr: u64, error: &Error) -> ClassifiedError {
+    match error {
+        Error::Train(classified) => classified.clone(),
+        Error::RateLimited(_) => {
+            ClassifiedError::for_pr(op.label(), pr, "GitHub API rate limit reached")
+        }
+        Error::GraphqlReserve(_) => {
+            ClassifiedError::for_pr(op.label(), pr, "GitHub GraphQL reserve reached")
+        }
+        Error::Auth(_) => ClassifiedError::for_pr(op.label(), pr, "GitHub authentication failed"),
+        Error::ResponseTooLarge => {
+            ClassifiedError::for_pr(op.label(), pr, "GitHub response too large")
+        }
+        Error::BoundedReadNotFound => {
+            ClassifiedError::for_pr(op.label(), pr, "GitHub resource not found")
+        }
+        Error::Command { .. } => {
+            ClassifiedError::for_pr(op.label(), pr, "GitHub API request failed")
+        }
+        Error::Response { .. } => {
+            ClassifiedError::for_pr(op.label(), pr, "unexpected GitHub response")
+        }
+        Error::Invalid(msg) => {
+            let reason = match msg.as_str() {
+                "git fetch failed" => "git fetch failed",
+                "git fetch timed out" => "git fetch timed out",
+                "could not run git fetch" => "could not run git fetch",
+                "git ls-remote failed" => "git ls-remote failed",
+                "git branch write is not permitted" => "git write not permitted",
+                "train reset provenance not proven" => "provenance not proven",
+                "train reset refused: branch moved" => "branch moved",
+                "train reset requires an open same-repository branch" => {
+                    "branch not open on this repository"
+                }
+                "train rebuild requires controller intervention for an unproven merge" => {
+                    "unproven merge"
+                }
+                "invalid branch name" => "invalid branch name",
+                "invalid commit ID" => "invalid commit ID",
+                "train heads changed before merge"
+                | "train heads changed after gate"
+                | "train branch moved" => "branch moved",
+                "train gate changed before merge" | "train gate changed before sendback" => {
+                    "gate changed"
+                }
+                "car ahead changed" | "car ahead changed before merge" => "car ahead changed",
+                "train sendback requires one current author seat" => "author seat unavailable",
+                "no independent authenticated clean receipt at original head" => {
+                    "missing clean receipt"
+                }
+                _ => "operation failed",
+            };
+            ClassifiedError::for_pr(op.label(), pr, reason)
+        }
+        _ => ClassifiedError::for_pr(op.label(), pr, "operation failed"),
     }
 }
 
@@ -685,7 +816,21 @@ fn durable_step(pending: Option<&Pending>, car: &Car) -> Option<(&'static str, S
                 "waiting for review",
                 "asking for a merge-only review".into(),
             ),
-            Operation::Reset => ("rebuilding", "resetting the branch".into()),
+            Operation::Reset => {
+                if let Some(seat) = &p.reset_asked_of {
+                    (
+                        "waiting for author",
+                        format!(
+                            "from {seat}: reset branch to {} with lease",
+                            crate::short(&p.to)
+                        ),
+                    )
+                } else if let Some(err) = &p.last_error {
+                    ("rebuilding", format!("resetting the branch ({err})"))
+                } else {
+                    ("rebuilding", "resetting the branch".into())
+                }
+            }
             _ => ("blocked", "leaving the train".into()),
         });
     }
@@ -761,7 +906,7 @@ fn sync_view(train: &mut Train, repo: &str, now: &str) {
             row.since = now.into();
         }
         if let Some((state, why)) = step
-            && row.state != state
+            && (row.state != state || row.why.as_deref() != Some(why.as_str()))
         {
             row.state = state.into();
             row.why = Some(why);
@@ -1657,6 +1802,11 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
         tree: Some(tree.clone()),
         at: Some(hgl_ai_proto::utc_now_stamp()),
         refused: false,
+        failures: 0,
+        last_error: None,
+        last_error_at: None,
+        alerted: false,
+        reset_asked_of: None,
     });
     write(bus, repo, lock, snapshot).await?;
     // GitHub's merge API has no expected-head parameter: check immediately before
@@ -1751,6 +1901,311 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
     Ok(prediction)
 }
 
+fn pending_alert_id(repo: &str, pending: &Pending) -> String {
+    use sha2::{Digest, Sha256};
+    let key = format!(
+        "{repo}#{} {} {} {}",
+        pending.pr,
+        pending.op.label(),
+        pending.from,
+        pending.to
+    );
+    format!("train-pending-fail-{:x}", Sha256::digest(key))
+}
+
+fn reset_request_id(
+    repo: &str,
+    pr: u64,
+    from: &str,
+    to: &str,
+    seat: &hgl_ai_proto::Seat,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let key = format!("{repo}#{pr} {from} {to} {seat}");
+    format!("train-reset-ask-{:x}", Sha256::digest(key))
+}
+
+fn branch_safe_for_command(branch: &str) -> bool {
+    hgl_ai_proto::check_branch(branch).is_ok()
+        && !crate::precheck::sensitive(branch)
+        && !branch.chars().any(|c| "'\"`$;&|<>(){}".contains(c))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ask_author_for_reset<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    pending: &Pending,
+    pr_opt: Option<&crate::gate::Pr>,
+    classified: &ClassifiedError,
+    coordinator: bool,
+) -> Result<Option<hgl_ai_proto::Seat>> {
+    let fetched;
+    let pr = match pr_opt {
+        Some(pr) => pr,
+        None => {
+            let Ok(raw) = crate::exec::get(
+                gh,
+                &format!("repos/{}/pulls/{}", settings.full(repo), pending.pr),
+            )
+            .await
+            else {
+                return Ok(None);
+            };
+            let Ok(parsed) = crate::gate::Pr::from_rest(&raw) else {
+                return Ok(None);
+            };
+            if raw
+                .pointer("/head/repo/full_name")
+                .and_then(serde_json::Value::as_str)
+                != Some(settings.full(repo).as_str())
+            {
+                return Ok(None);
+            }
+            fetched = parsed;
+            &fetched
+        }
+    };
+    if pr.state != "open" || pr.draft || pr.merged || pr.head != pending.from {
+        return Ok(None);
+    }
+    if !pr.head_is_on(&settings.full(repo)) {
+        return Ok(None);
+    }
+    let trees = bus.trees().await?;
+    let issue = crate::state::pr_task(&trees, repo, &pr.branch, pending.pr);
+    let seat = if let Some(tree) = crate::state::current_implementor(&trees, repo, issue) {
+        tree.seat.clone()
+    } else if hold_now(bus).await?.is_none() {
+        match crate::land::author_seats(
+            gh,
+            settings,
+            bus,
+            &trees,
+            repo,
+            &pr.branch,
+            pending.pr,
+            Some(issue),
+            true,
+        )
+        .await
+        {
+            Ok(seats) => {
+                let [seat] = seats.as_slice() else {
+                    return Ok(None);
+                };
+                seat.clone()
+            }
+            Err(_) => return Ok(None),
+        }
+    } else {
+        return Ok(None);
+    };
+    let id = reset_request_id(repo, pending.pr, &pending.from, &pending.to, &seat);
+    if bus.retained_note(Some(&seat), 1, &id).await?.is_none() {
+        let sender = if coordinator {
+            &settings.coord_seat
+        } else {
+            &settings.controller
+        };
+        let sender_tag = if coordinator {
+            settings.coord_seat.as_str()
+        } else {
+            settings.controller_runtime.as_str()
+        };
+        let safe_branch = branch_safe_for_command(&pr.branch);
+        let body = if safe_branch {
+            format!(
+                "[{sender_tag}] Train reset needed for {repo}#{}: {classified}.\n\n\
+                 The train could not reset `{}` from `{}` back to `{}` after {} consecutive failures.\n\
+                 If the remote branch is still at `{}`, reset it with an exact lease and do not send a new Ready:\n\n\
+                     git fetch origin {}\n\
+                     git push --force-with-lease=refs/heads/{}:{} origin {}:refs/heads/{}\n\n\
+                 Once the branch is at `{}`, the train will recover automatically.\n",
+                pending.pr,
+                pr.branch,
+                pending.from,
+                pending.to,
+                pending.failures,
+                pending.from,
+                pending.to,
+                pr.branch,
+                pending.from,
+                pending.to,
+                pr.branch,
+                pending.to,
+            )
+        } else {
+            format!(
+                "[{sender_tag}] Train reset needed for {repo}#{}: {classified}.\n\n\
+                 The train could not reset the PR branch from `{}` back to `{}` after {} consecutive failures.\n\
+                 If the remote branch is still at `{}`, reset it back to `{}` with `--force-with-lease` on `{}` and do not send a new Ready.\n\
+                 Once the branch is at `{}`, the train will recover automatically.\n",
+                pending.pr,
+                pending.from,
+                pending.to,
+                pending.failures,
+                pending.from,
+                pending.to,
+                pending.from,
+                pending.to,
+            )
+        };
+        let mut note =
+            hgl_ai_proto::Note::new(sender.clone(), seat.clone(), hgl_ai_proto::Kind::Note, body);
+        note.repo = Some(repo.to_owned());
+        note.issue = issue;
+        note.head = Some(pending.from.clone());
+        lock.confirm("train reset assistance note").await?;
+        bus.send_with_id(&note, &id).await?;
+    }
+    Ok(Some(seat))
+}
+
+async fn alert_pending_failure(
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    pending: &Pending,
+    classified: &ClassifiedError,
+    coordinator: bool,
+) -> Result<()> {
+    let id = pending_alert_id(repo, pending);
+    if bus
+        .retained_note(Some(&settings.controller), 1, &id)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let sender = if coordinator {
+        &settings.coord_seat
+    } else {
+        &settings.controller
+    };
+    let sender_tag = if coordinator {
+        settings.coord_seat.as_str()
+    } else {
+        settings.controller_runtime.as_str()
+    };
+    let recovery = match (&pending.reset_asked_of, pending.op) {
+        (Some(seat), Operation::Reset) => format!(
+            " Asked {seat} to reset the branch to {} with lease {}.",
+            pending.to, pending.from
+        ),
+        (None, Operation::Reset) => format!(
+            " No single author seat found; reset the branch to {} with lease {} or check push access.",
+            pending.to, pending.from
+        ),
+        _ => String::new(),
+    };
+    let mut note = hgl_ai_proto::Note::new(
+        sender.clone(),
+        settings.controller.clone(),
+        hgl_ai_proto::Kind::Note,
+        format!(
+            "[{sender_tag}] Train: {repo}#{} pending {} failed {} consecutive times: {classified}.{recovery}",
+            pending.pr,
+            pending.op.label(),
+            pending.failures
+        ),
+    );
+    note.repo = Some(repo.to_owned());
+    note.issue = pending.pr;
+    note.head = Some(pending.from.clone());
+    lock.confirm("train pending failure alert").await?;
+    bus.send_with_id(&note, &id).await?;
+    Ok(())
+}
+
+/// Record a non-deferral failure on the active pending operation in durable train state
+/// (mirrored to `train.<repo>`), alert the controller after `PENDING_ALERT_THRESHOLD`
+/// consecutive failures, and for a failing reset ask the author seat to reset with a lease.
+#[allow(clippy::too_many_arguments)]
+async fn record_pending_failure<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    snapshot: &mut Snapshot,
+    pr_opt: Option<&crate::gate::Pr>,
+    error: Error,
+) -> Error {
+    if is_deferral_or_bus(&error) {
+        return error;
+    }
+    let Some(pending) = snapshot.train.pending.as_mut() else {
+        return error;
+    };
+    let classified = classify_pending_error(pending.op, pending.pr, &error);
+    pending.failures = pending.failures.saturating_add(1);
+    pending.last_error = Some(classified.to_string());
+    pending.last_error_at = Some(hgl_ai_proto::utc_now_stamp());
+    let pending_copy = pending.clone();
+    if pending_copy.failures >= PENDING_ALERT_THRESHOLD {
+        if pending_copy.op == Operation::Reset && pending_copy.reset_asked_of.is_none() {
+            match ask_author_for_reset(
+                gh,
+                settings,
+                bus,
+                repo,
+                lock,
+                &pending_copy,
+                pr_opt,
+                &classified,
+                snapshot.coordinator,
+            )
+            .await
+            {
+                Ok(Some(seat)) => {
+                    if let Some(p) = snapshot.train.pending.as_mut() {
+                        p.reset_asked_of = Some(seat);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) if is_deferral_or_bus(&e) => return e,
+                Err(_) => {}
+            }
+        }
+        let updated_copy = snapshot
+            .train
+            .pending
+            .as_ref()
+            .expect("pending still present")
+            .clone();
+        if !updated_copy.alerted {
+            match alert_pending_failure(
+                settings,
+                bus,
+                repo,
+                lock,
+                &updated_copy,
+                &classified,
+                snapshot.coordinator,
+            )
+            .await
+            {
+                Ok(()) => {
+                    if let Some(p) = snapshot.train.pending.as_mut() {
+                        p.alerted = true;
+                    }
+                }
+                Err(e) if is_deferral_or_bus(&e) => return e,
+                Err(_) => {}
+            }
+        }
+    }
+    if let Err(write_err) = write(bus, repo, lock, snapshot).await {
+        return write_err;
+    }
+    Error::Train(classified)
+}
+
 /// Reset a car whose predecessor left. The saved intent survives a crash before or
 /// after the leased push; only a branch still at `from` can be rewritten.
 #[allow(clippy::too_many_arguments)]
@@ -1763,6 +2218,64 @@ pub async fn rebuild_reset<G: crate::exec::Gh>(
     snapshot: &mut Snapshot,
     index: usize,
     url: &str,
+) -> Result<()> {
+    rebuild_reset_with_scratch(gh, settings, bus, repo, lock, snapshot, index, url, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn rebuild_reset_with_scratch<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    snapshot: &mut Snapshot,
+    index: usize,
+    url: &str,
+    scratch: Option<tempfile::TempDir>,
+) -> Result<()> {
+    let mut failed_pr = None;
+    match rebuild_reset_inner(
+        gh,
+        settings,
+        bus,
+        repo,
+        lock,
+        snapshot,
+        index,
+        url,
+        scratch,
+        &mut failed_pr,
+    )
+    .await
+    {
+        Ok(()) => Ok(()),
+        Err(error) => Err(record_pending_failure(
+            gh,
+            settings,
+            bus,
+            repo,
+            lock,
+            snapshot,
+            failed_pr.as_ref(),
+            error,
+        )
+        .await),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn rebuild_reset_inner<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    snapshot: &mut Snapshot,
+    index: usize,
+    url: &str,
+    scratch: Option<tempfile::TempDir>,
+    failed_pr: &mut Option<crate::gate::Pr>,
 ) -> Result<()> {
     use crate::{exec, gate};
     key(repo)?;
@@ -1790,6 +2303,7 @@ pub async fn rebuild_reset<G: crate::exec::Gh>(
     )
     .await?;
     let pr = gate::Pr::from_rest(&raw)?;
+    *failed_pr = Some(pr.clone());
     if raw
         .pointer("/head/repo/full_name")
         .and_then(serde_json::Value::as_str)
@@ -1798,9 +2312,11 @@ pub async fn rebuild_reset<G: crate::exec::Gh>(
         || pr.draft
         || pr.merged
     {
-        return Err(Error::Invalid(
-            "train reset requires an open same-repository branch".into(),
-        ));
+        return Err(Error::Train(ClassifiedError::for_pr(
+            "reset",
+            car.pr,
+            "branch not open on this repository",
+        )));
     }
     if pr.head == car.own && snapshot.train.pending.is_some() {
         let saved = &mut snapshot.train.cars[index];
@@ -1819,24 +2335,49 @@ pub async fn rebuild_reset<G: crate::exec::Gh>(
         return Ok(());
     }
     if pr.head != car.head {
-        return Err(Error::Invalid("train reset refused: branch moved".into()));
+        return Err(Error::Train(ClassifiedError::for_pr(
+            "reset",
+            car.pr,
+            "branch moved",
+        )));
+    }
+    if snapshot
+        .train
+        .pending
+        .as_ref()
+        .is_some_and(|p| p.reset_asked_of.is_some())
+    {
+        // Author seat was already asked to reset with a lease; wait for read-back of `car.own`.
+        return Ok(());
     }
     if car.unproven {
-        return Err(Error::Invalid(
-            "train rebuild requires controller intervention for an unproven merge".into(),
-        ));
+        return Err(Error::Train(ClassifiedError::for_pr(
+            "reset",
+            car.pr,
+            "unproven merge",
+        )));
     }
-    if !history::reset_proven_with_token(
-        url,
-        &car.own,
-        &car.head,
-        &car.tool_merges,
-        gh.git_read_token(),
-    )
-    .await?
-    {
-        return Err(Error::Invalid("train reset provenance not proven".into()));
-    }
+    let dir = match scratch {
+        Some(dir) => dir,
+        None => match history::fetch_and_prove_reset(
+            url,
+            &car.own,
+            &car.head,
+            &car.tool_merges,
+            gh.git_read_token(),
+        )
+        .await?
+        {
+            Some(dir) => dir,
+            None => {
+                return Err(Error::Train(ClassifiedError::for_pr(
+                    "reset",
+                    car.pr,
+                    "provenance not proven",
+                )));
+            }
+        },
+    };
     if snapshot.train.pending.is_none() {
         snapshot.train.pending = Some(Pending {
             op: Operation::Reset,
@@ -1848,6 +2389,11 @@ pub async fn rebuild_reset<G: crate::exec::Gh>(
             tree: None,
             at: None,
             refused: false,
+            failures: 0,
+            last_error: None,
+            last_error_at: None,
+            alerted: false,
+            reset_asked_of: None,
         });
         write(bus, repo, lock, snapshot).await?;
     }
@@ -1857,14 +2403,22 @@ pub async fn rebuild_reset<G: crate::exec::Gh>(
         ));
     }
     lock.confirm("train branch reset").await?;
-    history::push_reset(
+    let token = gh.git_write_token().map_err(|_| {
+        Error::Train(ClassifiedError::for_pr(
+            "reset",
+            car.pr,
+            "git write not permitted",
+        ))
+    })?;
+    history::push_reset_from_dir(
+        dir.path(),
         url,
         &pr.branch,
         &car.head,
         &car.own,
-        &car.tool_merges,
+        Some(car.pr),
         Some((bus, lock)),
-        gh.git_write_token()?,
+        token,
     )
     .await?;
     // On the next pass read GitHub back before clearing the intent.
@@ -2079,6 +2633,11 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
             tree: None,
             at: None,
             refused: false,
+            failures: 0,
+            last_error: None,
+            last_error_at: None,
+            alerted: false,
+            reset_asked_of: None,
         });
         write(bus, repo, lock, snapshot).await?;
     }
@@ -2569,6 +3128,11 @@ pub async fn request_review<G: crate::exec::Gh>(
             tree: None,
             at: None,
             refused: false,
+            failures: 0,
+            last_error: None,
+            last_error_at: None,
+            alerted: false,
+            reset_asked_of: None,
         });
         write(bus, repo, lock, snapshot).await?;
     }
@@ -2847,6 +3411,11 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
             tree: None,
             at: None,
             refused: false,
+            failures: 0,
+            last_error: None,
+            last_error_at: None,
+            alerted: false,
+            reset_asked_of: None,
         });
         write(bus, repo, lock, snapshot).await?;
     }
@@ -3012,6 +3581,11 @@ pub async fn retire_inactive<G: crate::exec::Gh>(
             tree: None,
             at: None,
             refused: false,
+            failures: 0,
+            last_error: None,
+            last_error_at: None,
+            alerted: false,
+            reset_asked_of: None,
         });
         write(bus, repo, lock, snapshot).await?;
     }
@@ -3105,6 +3679,11 @@ async fn leave_without_comment(
             tree: None,
             at: None,
             refused: false,
+            failures: 0,
+            last_error: None,
+            last_error_at: None,
+            alerted: false,
+            reset_asked_of: None,
         });
         write(bus, repo, lock, snapshot).await?;
     }
@@ -3218,6 +3797,11 @@ pub async fn retire_moved<G: crate::exec::Gh>(
             tree: None,
             at: None,
             refused: false,
+            failures: 0,
+            last_error: None,
+            last_error_at: None,
+            alerted: false,
+            reset_asked_of: None,
         });
         write(bus, repo, lock, snapshot).await?;
     }
@@ -3383,6 +3967,11 @@ async fn replace_merge_with_departure(
         tree: Some(MERGE_DEPARTURE.into()),
         at: None,
         refused: false,
+        failures: 0,
+        last_error: None,
+        last_error_at: None,
+        alerted: false,
+        reset_asked_of: None,
     });
     write(bus, repo, lock, snapshot).await
 }
@@ -3467,6 +4056,47 @@ pub async fn resume<G: crate::exec::Gh>(
     let Some(pending) = snapshot.train.pending.clone() else {
         return Ok(false);
     };
+    let mut failed_pr = None;
+    match resume_inner(
+        gh,
+        settings,
+        bus,
+        repo,
+        lock,
+        snapshot,
+        pending,
+        url,
+        &mut failed_pr,
+    )
+    .await
+    {
+        Ok(()) => Ok(true),
+        Err(error) => Err(record_pending_failure(
+            gh,
+            settings,
+            bus,
+            repo,
+            lock,
+            snapshot,
+            failed_pr.as_ref(),
+            error,
+        )
+        .await),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resume_inner<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    snapshot: &mut Snapshot,
+    pending: Pending,
+    url: &str,
+    failed_pr: &mut Option<crate::gate::Pr>,
+) -> Result<()> {
     let index = snapshot
         .train
         .cars
@@ -3483,7 +4113,7 @@ pub async fn resume<G: crate::exec::Gh>(
             // Keep the grant even if the GitHub comment or position has changed.
             remember_sendback(snapshot, index)?;
             write(bus, repo, lock, snapshot).await?;
-            return Ok(true);
+            return Ok(());
         }
     }
     if pending.op == Operation::Merge {
@@ -3495,6 +4125,7 @@ pub async fn resume<G: crate::exec::Gh>(
             return Err(Error::Invalid("invalid merge intent timestamp".into()));
         }
         let (action, pr, branch) = merge_decision(gh, settings, repo, &pending, url).await?;
+        *failed_pr = Some(pr.clone());
         match action {
             MergeAction::Retry => {
                 if pending.at.is_none() {
@@ -3539,13 +4170,13 @@ pub async fn resume<G: crate::exec::Gh>(
                 write(bus, repo, lock, snapshot).await?;
             }
         }
-        return Ok(true);
+        return Ok(());
     }
     if matches!(pending.op, Operation::Retire | Operation::Moved)
         && pending.tree.as_deref() == Some(MERGE_DEPARTURE)
     {
         finish_merge_departure(gh, settings, bus, repo, lock, snapshot, index, url).await?;
-        return Ok(true);
+        return Ok(());
     }
     // Cancel intents that can no longer be performed. An already-visible
     // comment must instead be finished with its original durable envelopes.
@@ -3559,6 +4190,7 @@ pub async fn resume<G: crate::exec::Gh>(
         builds: None,
     };
     let pr = crate::gate::fetch_pr(gh, settings, repo, car.pr).await?;
+    *failed_pr = Some(pr.clone());
     let open = pr.state == "open" && !pr.draft && !pr.merged;
     let prior = index.checked_sub(1).map(|i| &snapshot.train.cars[i]);
     let ahead = async || {
@@ -3638,7 +4270,7 @@ pub async fn resume<G: crate::exec::Gh>(
     if stale {
         snapshot.train.pending = None;
         write(bus, repo, lock, snapshot).await?;
-        return Ok(true);
+        return Ok(());
     }
     match pending.op {
         Operation::Merge => {
@@ -3658,7 +4290,10 @@ pub async fn resume<G: crate::exec::Gh>(
             .await?;
         }
         Operation::Reset => {
-            rebuild_reset(gh, settings, bus, repo, lock, snapshot, index, url).await?
+            rebuild_reset_inner(
+                gh, settings, bus, repo, lock, snapshot, index, url, None, failed_pr,
+            )
+            .await?;
         }
         Operation::Sendback => {
             sendback(
@@ -3672,21 +4307,21 @@ pub async fn resume<G: crate::exec::Gh>(
                 &pending.to,
                 &inspector,
             )
-            .await?
+            .await?;
         }
         Operation::Review => request_review(gh, settings, bus, repo, lock, snapshot, index).await?,
         Operation::RebuildLeave | Operation::ExternalLeave | Operation::ExcludedLeave => {
-            leave_without_comment(settings, bus, repo, lock, snapshot, index, pending.op).await?
+            leave_without_comment(settings, bus, repo, lock, snapshot, index, pending.op).await?;
         }
         Operation::Moved => retire_moved(gh, settings, bus, repo, lock, snapshot, index).await?,
         Operation::Retire => {
-            retire_inactive(gh, settings, bus, repo, lock, snapshot, index, url).await?
+            retire_inactive(gh, settings, bus, repo, lock, snapshot, index, url).await?;
         }
         Operation::Leave | Operation::GateLeave { .. } => {
             leave_failed(gh, settings, bus, repo, lock, snapshot, index, &inspector).await?;
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Gate classification used by the train driver. The gate remains authoritative;
@@ -3823,6 +4458,21 @@ async fn settle_pending(
     }
     if !dry_run {
         resume(gh, settings, bus, repo, lock, snapshot, url).await?;
+        if let Some(still) = &snapshot.train.pending
+            && still.op == Operation::Reset
+            && let Some(seat) = &still.reset_asked_of
+        {
+            let detail = still
+                .last_error
+                .as_deref()
+                .map(|err| format!(" ({err})"))
+                .unwrap_or_default();
+            return Ok(vec![format!(
+                "#{}: waiting for {seat} to reset branch{detail}",
+                still.pr
+            )]
+            .into());
+        }
     }
     Ok(vec![format!(
         "#{}: {} pending {:?}",
@@ -4021,27 +4671,41 @@ pub async fn step_existing<G: crate::exec::Gh, I: Inspect>(
             break;
         }
         if car.rebuild {
-            let proven = !car.unproven
-                && history::reset_proven_with_token(
+            let scratch = if !car.unproven {
+                history::fetch_and_prove_reset(
                     url,
                     &car.own,
                     &car.head,
                     &car.tool_merges,
                     gh.git_read_token(),
                 )
-                .await?;
+                .await?
+            } else {
+                None
+            };
             if dry_run {
                 lines.push(format!(
                     "#{}: {}",
                     car.pr,
-                    if proven {
+                    if scratch.is_some() {
                         "would reset"
                     } else {
                         "would leave (unsafe rebuild)"
                     }
                 ));
-            } else if proven {
-                rebuild_reset(gh, settings, bus, repo, lock, snapshot, index, url).await?;
+            } else if let Some(dir) = scratch {
+                rebuild_reset_with_scratch(
+                    gh,
+                    settings,
+                    bus,
+                    repo,
+                    lock,
+                    snapshot,
+                    index,
+                    url,
+                    Some(dir),
+                )
+                .await?;
                 lines.push(format!("#{}: reset pending read-back", car.pr));
             } else {
                 leave_without_comment(
@@ -4664,7 +5328,15 @@ async fn step_pass<G: crate::exec::Gh>(
                 let (action, _, _) = merge_decision(gh, settings, repo, &p, url).await?;
                 return Ok(vec![format!("#{}: would settle {:?}", p.pr, action)].into());
             }
-            lines.push(format!("#{}: pending {:?}", p.pr, p.op));
+            let detail = match (&p.last_error, &p.reset_asked_of) {
+                (Some(err), Some(seat)) => {
+                    format!(" ({err}; failure {}; asked {seat} to reset)", p.failures)
+                }
+                (Some(err), None) => format!(" ({err}; failure {})", p.failures),
+                (None, Some(seat)) => format!(" (asked {seat} to reset)"),
+                (None, None) => String::new(),
+            };
+            lines.push(format!("#{}: pending {:?}{detail}", p.pr, p.op));
             return Ok(lines.into());
         }
         if let Some(car) = snapshot.train.cars.first()
@@ -5291,7 +5963,21 @@ pub async fn status<G: crate::exec::Gh>(
     let snapshot = read(bus, repo).await?;
     let mut lines = Vec::new();
     if let Some(pending) = &snapshot.train.pending {
-        lines.push(format!("pending {:?} for #{}", pending.op, pending.pr));
+        let detail = match (&pending.last_error, &pending.reset_asked_of) {
+            (Some(err), Some(seat)) => {
+                format!(
+                    " ({err}; failure {}; asked {seat} to reset)",
+                    pending.failures
+                )
+            }
+            (Some(err), None) => format!(" ({err}; failure {})", pending.failures),
+            (None, Some(seat)) => format!(" (asked {seat} to reset)"),
+            (None, None) => String::new(),
+        };
+        lines.push(format!(
+            "pending {:?} for #{}{detail}",
+            pending.op, pending.pr
+        ));
     }
     let (open, ready) = if snapshot.train.left.is_empty() {
         Default::default()
@@ -5443,6 +6129,11 @@ mod tests {
             tree: Some("b".repeat(40)),
             at: Some(at.into()),
             refused,
+            failures: 0,
+            last_error: None,
+            last_error_at: None,
+            alerted: false,
+            reset_asked_of: None,
         }
     }
     fn table_case(
@@ -5782,6 +6473,11 @@ mod tests {
                     tree: None,
                     at: None,
                     refused: false,
+                    failures: 0,
+                    last_error: None,
+                    last_error_at: None,
+                    alerted: false,
+                    reset_asked_of: None,
                 }),
                 left: vec![],
                 view: None,
@@ -5853,6 +6549,11 @@ mod tests {
             tree: None,
             at: None,
             refused: false,
+            failures: 0,
+            last_error: None,
+            last_error_at: None,
+            alerted: false,
+            reset_asked_of: None,
         });
         sync_view(&mut train, "alpha", "20261202T000001Z");
         let view = train.view.clone().unwrap();
@@ -6197,5 +6898,79 @@ mod tests {
         assert!(key(&"r".repeat(55)).is_err());
         assert_eq!(key("hgl-ai").unwrap(), "landing.hgl-ai.t");
         assert_eq!(legacy_key("hgl-ai").unwrap(), "train.hgl-ai");
+    }
+
+    #[test]
+    fn pending_legacy_json_without_failure_fields_deserializes_cleanly() {
+        let from = "b".repeat(40);
+        let to = "a".repeat(40);
+        let legacy = format!(
+            r#"{{"op":"reset","pr":1962,"from":"{from}","to":"{to}","notes":[],"result":null,"tree":null,"at":null,"refused":false}}"#
+        );
+        let pending: Pending = serde_json::from_str(&legacy).unwrap();
+        assert_eq!(pending.op, Operation::Reset);
+        assert_eq!(pending.pr, 1962);
+        assert_eq!(pending.failures, 0);
+        assert!(pending.last_error.is_none());
+        assert!(pending.last_error_at.is_none());
+        assert!(!pending.alerted);
+        assert!(pending.reset_asked_of.is_none());
+        let encoded = serde_json::to_string(&pending).unwrap();
+        assert!(!encoded.contains("failures"));
+        assert!(!encoded.contains("last_error"));
+        assert!(!encoded.contains("alerted"));
+        assert!(!encoded.contains("reset_asked_of"));
+    }
+
+    #[test]
+    fn durable_step_reflects_reset_failure_and_author_wait() {
+        let car = Car {
+            pr: 1962,
+            own: "a".repeat(40),
+            ready_at: "2026-12-02T18:26:52Z".into(),
+            head: "b".repeat(40),
+            ahead: Some("c".repeat(40)),
+            merge: Some(MergeKind::Tool),
+            asked: None,
+            asked_at: None,
+            waiting_on: None,
+            delegated: false,
+            yielded_at: None,
+            review_asked: None,
+            rebuild: true,
+            unproven: false,
+            tool_merges: vec![],
+        };
+        let mut pending = Pending {
+            op: Operation::Reset,
+            pr: 1962,
+            from: car.head.clone(),
+            to: car.own.clone(),
+            notes: vec![],
+            result: None,
+            tree: None,
+            at: None,
+            refused: false,
+            failures: 2,
+            last_error: Some("reset of #1962 refused: workflow scope required".into()),
+            last_error_at: Some("20261203T020000Z".into()),
+            alerted: false,
+            reset_asked_of: None,
+        };
+        assert_eq!(
+            durable_step(Some(&pending), &car),
+            Some((
+                "rebuilding",
+                "resetting the branch (reset of #1962 refused: workflow scope required)".into()
+            ))
+        );
+        pending.reset_asked_of = Some(hgl_ai_proto::Seat::new("w15").unwrap());
+        assert_eq!(
+            durable_step(Some(&pending), &car),
+            Some((
+                "waiting for author",
+                "from w15: reset branch to aaaaaaaa with lease".into()
+            ))
+        );
     }
 }

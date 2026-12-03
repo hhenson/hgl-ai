@@ -40,7 +40,7 @@ impl Screen<'_> {
             let mut events = Events::default();
             let mut parser = Parser::new(model.runtime);
             let (_stop, stopped) = watch::channel(Stop::None);
-            let marker = self.bridge.next_marker(&Seat::screen());
+            let marker = self.bridge.next_turn_id(&Seat::screen());
             let limits = Limits {
                 mem_bytes: self.bridge.cfg.limits.memcap_gb.saturating_mul(1 << 30),
                 timeout: time_left.min(Duration::from_secs(60)),
