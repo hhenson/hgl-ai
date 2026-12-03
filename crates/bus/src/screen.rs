@@ -430,6 +430,29 @@ impl ScopedKv<'_> {
             .await
     }
 
+    pub(crate) async fn delete(&self, key: &str) -> Result<u64> {
+        let kv_subject = format!("$KV.{}.{key}", self.bucket);
+        let subject = if self.api == LEGACY_API {
+            kv_subject
+        } else {
+            format!("{}.{kv_subject}", self.api)
+        };
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert("KV-Operation", "DEL");
+        self.bus
+            .guarded(&subject, async {
+                let ack = self
+                    .js
+                    .publish_with_headers(subject.clone(), headers, bytes::Bytes::new())
+                    .await
+                    .map_err(|e| nats(&format!("deleting {} {key}", self.bucket), e))?;
+                ack.await
+                    .map(|a| a.sequence)
+                    .map_err(|e| nats(&format!("deleting {} {key}", self.bucket), e))
+            })
+            .await
+    }
+
     pub(crate) async fn update(&self, key: &str, publish: Publish, revision: u64) -> Result<u64> {
         let kv_subject = format!("$KV.{}.{key}", self.bucket);
         let subject = if self.api == LEGACY_API {

@@ -542,16 +542,25 @@ For the inbox watchdog, the bridge keeps a record in `HGL_STATE/inbox.held.<seat
 It lists held deliveries and owed ones (queued, deferred or running). The watchdog
 record only dates watchdog alerts and never authorizes discarding a delivery.
 Durable release decisions and pending dead-letter or cannot-start notices live
-separately in `HGL_STATE/inbox.release.<seat>`, writable only by the dedicated
-`controller-bridge` hub role (`[controller] credential_file`) in both hub layouts and
-authenticated with its NKey signature. Before a handled delivery leaves the watchdog
-record or is acknowledged or terminated, the bridge persists its release decision
-(and any pending notice, with a stable message ID) to `inbox.release.<seat>`. Until
-both writes succeed, the delivery waits where no turn can start it. A failed
-acknowledgement or termination keeps its decision pending so redelivery or a restart
-carries out the original ack or terminate without running the note again. Dead-letter
-and cannot-start reasons stay distinct; each pending notice stays persisted across
-termination and restart until publication with its stable message ID is confirmed.
+separately in `HGL_STATE/inbox.release.>`, writable only by the dedicated
+`controller-bridge` hub role (`[controller] credential_file`) in both NKey hub layouts
+and always authenticated with an isolated Ed25519 NKey signature (including on legacy
+shared-token hubs). Only bridge processes serving a headless controller seat load
+`[controller] credential_file`, which must be isolated from the bridge's ordinary hub
+credential. The seat index (`inbox.release.<seat>`) is fenced by the active seat lease
+generation and updated with JetStream compare-and-set so a paused predecessor cannot
+overwrite a replacement bridge's confirmed decisions; each pending notice payload lives
+in its own signed record (`inbox.release.<seat>.n.<hash>`) so large dead-letter batches
+stay within the KV value limit. Before a handled delivery leaves the watchdog record or
+is acknowledged or terminated, the bridge persists its release decision (and any pending
+notice, with a stable message ID) to `inbox.release.>`. Until both writes succeed, the
+delivery waits where no turn can start it. Both acknowledgements and terminations wait
+for consumer confirmation before clearing their decision; a failed or unconfirmed
+settlement keeps its decision pending for redelivery, restart, or ongoing consumer
+`ack_floor` reconciliation without running the note again. Dead-letter and cannot-start
+reasons stay distinct; each pending notice stays persisted across termination and
+restart until publication is confirmed, reconciling prior publication against
+`HGL_NOTES` retention beyond the 24-hour duplicate window.
 Before a tick's acks, the record moves the batch to settling,
 which is owed from the tick's publish time. If that write fails, nothing is acked
 and the tick returns. An ack whose confirmation is lost stays settling. A later

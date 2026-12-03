@@ -231,6 +231,58 @@ impl<B: BusApi> Bridge<B> {
         lock(&self.lease_timing).every
     }
 
+    /// Confirm this bridge still holds `seat`'s lease on the hub, returning its unique
+    /// acquisition token. Marks `seat.lost` if the lease is gone or taken over.
+    pub(crate) async fn confirm_seat_lease(
+        &self,
+        seat: &Arc<SeatRt>,
+    ) -> hgl_ai_bus::Result<String> {
+        let name = seat_lock_key(seat.name());
+        if *seat.lost.borrow() {
+            return Err(BusError::LeaseLost { name });
+        }
+        let mut leases = self.leases.lock().await;
+        let Some(held) = leases.get_mut(seat.name()) else {
+            drop(leases);
+            self.mark_seat_displaced(seat, "seat lease is no longer held".into())
+                .await;
+            return Err(BusError::LeaseLost { name });
+        };
+        match held.lease.refresh().await {
+            Ok(()) => {
+                held.ok_at = Instant::now();
+                Ok(held.lease.claim().record.token)
+            }
+            Err(BusError::LeaseLost { .. }) => {
+                let held = leases.remove(seat.name()).expect("held lease");
+                drop(leases);
+                let why = "is no longer ours (it expired or another bridge took it)".to_string();
+                tracing::error!(
+                    target: "hgl_ai_bridge",
+                    seat = %seat.name(),
+                    "the seat lease {why}; stopping the seat"
+                );
+                *lock(&held.seat.lost_why) = why;
+                held.seat.lost.send_replace(true);
+                Err(BusError::LeaseLost { name })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Stop `seat` immediately after detecting that another bridge took over its lease or
+    /// release fence.
+    pub(crate) async fn mark_seat_displaced(&self, seat: &Arc<SeatRt>, why: String) {
+        self.leases.lock().await.remove(seat.name());
+        tracing::error!(
+            target: "hgl_ai_bridge",
+            seat = %seat.name(),
+            "stopping displaced seat: {why}"
+        );
+        *lock(&seat.lost_why) = why;
+        seat.lost.send_replace(true);
+    }
+
     pub(super) async fn keep_alive(&self, st: &SeatState<B::Delivery>) {
         let mut all: Vec<Arc<B::Delivery>> = st.pending.to_vec();
         all.extend(st.tick_batch.values().cloned());

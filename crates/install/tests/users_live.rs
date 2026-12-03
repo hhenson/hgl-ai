@@ -457,23 +457,59 @@ async fn controller_runbook_writes_require_the_lander() {
     }
 }
 
-/// hgl-ai#764 (r6 6159253333): only the `controller-bridge` hub role writes durable
-/// release decisions (`HGL_STATE/inbox.release.>`), in both install layouts, and its
-/// reader rejects records not signed by its own key. Every other role is refused writes
-/// to `inbox.release.>` while keeping its normal `HGL_STATE` writes, and the controller
-/// bridge cannot write any other key.
+/// hgl-ai#764 (r6 6159253333, r5 6163310921): only the `controller-bridge` hub role writes
+/// durable release decisions and notice payloads (`HGL_STATE/inbox.release.>`), in both
+/// install layouts, updates are CAS-fenced by revision, and its reader rejects records not
+/// signed by its own key. Integration tier (hgl-ai#305): it needs `nats-server`, which the
+/// recipe step `controller-release-authority-integration` declares, so a missing broker is
+/// not a pass.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn inbox_release_writes_require_the_controller_bridge() {
-    use hgl_ai_bus::{InboxRelease, ReleaseDecision, ReleaseEntry, inbox_release_key};
+    use hgl_ai_bus::{
+        BusError, InboxRelease, NoticeReason, PendingNotice, ReleaseDecision, ReleaseEntry,
+        ReleaseFence, inbox_release_key, inbox_release_notice_key,
+    };
 
     let controller = Seat::new("controller").unwrap();
     let key = inbox_release_key(&controller);
     let other_key = inbox_release_key(&Seat::new("other").unwrap());
     let now =
         chrono::DateTime::<chrono::Utc>::UNIX_EPOCH + chrono::Duration::seconds(1_700_000_000);
+    let notice_id = hgl_ai_proto::dead_letter_notice_id(&controller, 7);
+    let notice_key = inbox_release_notice_key(&controller, &notice_id);
+    let notice = PendingNotice {
+        id: notice_id.clone(),
+        reason: NoticeReason::DeadLetter,
+        wait_for: [7].into(),
+        after_seq: 7,
+        from: controller.clone(),
+        task: None,
+        body: "[bridge] Dead letter: live authority check".into(),
+        created_at: now,
+    };
     let rec = InboxRelease {
+        fence: Some(ReleaseFence {
+            generation: 1,
+            lease_token: "token-gen-1".into(),
+        }),
         decisions: [(
             7,
+            ReleaseEntry {
+                decision: ReleaseDecision::Ack,
+                decided_at: now,
+            },
+        )]
+        .into(),
+        notices: [(notice.id.clone(), notice.meta())].into(),
+    };
+    let rec2 = InboxRelease {
+        fence: Some(ReleaseFence {
+            generation: 2,
+            lease_token: "token-gen-2".into(),
+        }),
+        decisions: [(
+            8,
             ReleaseEntry {
                 decision: ReleaseDecision::Ack,
                 decided_at: now,
@@ -483,6 +519,7 @@ async fn inbox_release_writes_require_the_controller_bridge() {
         notices: Default::default(),
     };
     let forged = InboxRelease {
+        fence: None,
         decisions: [(
             99,
             ReleaseEntry {
@@ -496,21 +533,72 @@ async fn inbox_release_writes_require_the_controller_bridge() {
 
     for accounts in [false, true] {
         let Some(hub) = Hub::start_layout(accounts, &[], |_, conf| conf) else {
-            return;
+            panic!("the integration tier needs nats-server on PATH");
         };
         let admin = hub.bus("hub-admin").await;
         admin.provision().await.unwrap();
         let authority = hub.bus("controller-bridge").await;
 
+        let (initial, rev0) = authority.inbox_release_get(&controller).await.unwrap();
+        assert_eq!((initial, rev0), (InboxRelease::default(), 0));
+
+        // Notice payload round-trip + delete, and CAS index update.
         authority
-            .inbox_release_put(&controller, &rec)
+            .inbox_release_notice_put(&controller, &notice)
+            .await
+            .unwrap();
+        assert_eq!(
+            authority
+                .inbox_release_notice_get(&controller, &notice_id)
+                .await
+                .unwrap(),
+            Some(notice.clone()),
+            "accounts {accounts}: controller-bridge reads back its signed notice"
+        );
+        let rev1 = authority
+            .inbox_release_update(&controller, &rec, rev0)
             .await
             .unwrap();
         assert_eq!(
             authority.inbox_release_get(&controller).await.unwrap(),
-            rec,
+            (rec.clone(), rev1),
             "accounts {accounts}: controller-bridge reads back its signed record"
         );
+
+        // Two live bus clients racing on the same revision: second writer advances rev1 ->
+        // rev2, and a stale writer submitting expected_revision = rev1 gets Conflict without
+        // erasing rev2.
+        let authority_b = hub.bus("controller-bridge").await;
+        let rev2 = authority_b
+            .inbox_release_update(&controller, &rec2, rev1)
+            .await
+            .unwrap();
+        assert!(rev2 > rev1);
+        assert!(
+            matches!(
+                authority.inbox_release_update(&controller, &rec, rev1).await,
+                Err(BusError::Conflict { expected, .. }) if expected == rev1
+            ),
+            "accounts {accounts}: stale CAS write must fail with Conflict"
+        );
+        assert_eq!(
+            authority.inbox_release_get(&controller).await.unwrap(),
+            (rec2.clone(), rev2),
+            "accounts {accounts}: replacement decision stays intact after stale write conflict"
+        );
+        authority
+            .inbox_release_notice_del(&controller, &notice_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            authority
+                .inbox_release_notice_get(&controller, &notice_id)
+                .await
+                .unwrap(),
+            None,
+            "accounts {accounts}: deleted notice is gone"
+        );
+
         // The controller-bridge cannot write any other HGL_STATE key.
         assert!(
             authority.state_put("mode", "drain").await.is_err(),
@@ -536,13 +624,19 @@ async fn inbox_release_writes_require_the_controller_bridge() {
             let b = hub.bus(who).await;
             let what = format!("accounts {accounts}: {who}");
             let wrote = [
-                b.inbox_release_put(&controller, &forged).await.is_ok(),
+                b.inbox_release_update(&controller, &forged, rev)
+                    .await
+                    .is_ok(),
+                b.inbox_release_notice_put(&controller, &notice)
+                    .await
+                    .is_ok(),
                 b.state_put(&key, "forged").await.is_ok(),
+                b.state_put(&notice_key, "forged").await.is_ok(),
                 b.state_update(&key, "forged", rev).await.is_ok(),
                 b.state_create(&other_key, "forged").await.is_ok(),
                 b.state_del(&key).await.is_ok(),
             ];
-            assert_eq!(wrote, [false; 5], "{what}");
+            assert_eq!(wrote, [false; 7], "{what}");
             let (_, after_rev) = admin.state_last(&key).await.unwrap();
             assert_eq!(after_rev, rev, "{what}: record untouched");
             assert!(
@@ -555,19 +649,23 @@ async fn inbox_release_writes_require_the_controller_bridge() {
         }
         assert_eq!(
             authority.inbox_release_get(&controller).await.unwrap(),
-            rec,
+            (rec2.clone(), rev2),
             "accounts {accounts}: record still intact"
         );
 
         // Even if a privileged writer plants an unsigned or differently-signed record
-        // directly at the key, the controller-bridge refuses to act on it.
-        admin.inbox_release_put(&controller, &forged).await.unwrap();
+        // directly at the key, the controller-bridge refuses to act on it (while still
+        // returning the broker revision so it can safely replace it via CAS).
+        let forged_rev = admin
+            .inbox_release_update(&controller, &forged, rev2)
+            .await
+            .unwrap();
         assert_eq!(
             authority.inbox_release_get(&controller).await.unwrap(),
-            InboxRelease::default(),
+            (InboxRelease::default(), forged_rev),
             "accounts {accounts}: wrong-key record ignored"
         );
-        admin
+        let unsigned_rev = admin
             .state_put(
                 &key,
                 r#"{"seat":"controller","payload":"{\"decisions\":{}}"}"#,
@@ -576,7 +674,7 @@ async fn inbox_release_writes_require_the_controller_bridge() {
             .unwrap();
         assert_eq!(
             authority.inbox_release_get(&controller).await.unwrap(),
-            InboxRelease::default(),
+            (InboxRelease::default(), unsigned_rev),
             "accounts {accounts}: unsigned record ignored"
         );
     }

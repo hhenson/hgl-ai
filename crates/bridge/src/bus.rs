@@ -44,21 +44,52 @@ pub trait BusApi: Registry + Send + Sync + 'static {
         &self,
         seat: &Seat,
     ) -> impl Future<Output = Result<hgl_ai_bus::InboxHeld>> + Send;
-    /// Write the durable, authenticated release record for `seat` (hgl-ai#764).
-    fn inbox_release_put(
+    /// Compare-and-set update of the durable, authenticated release index for `seat`
+    /// (hgl-ai#764), returning the new KV revision.
+    fn inbox_release_update(
         &self,
         seat: &Seat,
         rec: &hgl_ai_bus::InboxRelease,
-    ) -> impl Future<Output = Result<()>> + Send;
-    /// Read and authenticate the durable release record for `seat` (hgl-ai#764).
+        expected_revision: u64,
+    ) -> impl Future<Output = Result<u64>> + Send;
+    /// Read and authenticate the durable release index and its current KV revision (`0`
+    /// when absent) for `seat` (hgl-ai#764).
     fn inbox_release_get(
         &self,
         seat: &Seat,
-    ) -> impl Future<Output = Result<hgl_ai_bus::InboxRelease>> + Send;
+    ) -> impl Future<Output = Result<(hgl_ai_bus::InboxRelease, u64)>> + Send;
+    /// Persist one signed pending notice payload under `inbox.release.<seat>.n.<hash>`.
+    fn inbox_release_notice_put(
+        &self,
+        seat: &Seat,
+        notice: &hgl_ai_bus::PendingNotice,
+    ) -> impl Future<Output = Result<()>> + Send;
+    /// Read and authenticate one persisted pending notice payload.
+    fn inbox_release_notice_get(
+        &self,
+        seat: &Seat,
+        notice_id: &str,
+    ) -> impl Future<Output = Result<Option<hgl_ai_bus::PendingNotice>>> + Send;
+    /// Delete one persisted pending notice payload after removal from the index.
+    fn inbox_release_notice_del(
+        &self,
+        seat: &Seat,
+        notice_id: &str,
+    ) -> impl Future<Output = Result<()>> + Send;
     /// Highest stream sequence guaranteed already settled on `seat`'s inbox consumer.
     fn inbox_settled_through(
         &self,
         _seat: &Seat,
+    ) -> impl Future<Output = Result<Option<u64>>> + Send {
+        async { Ok(None) }
+    }
+    /// Check whether a note with `msg_id` is already retained in `HGL_NOTES` for
+    /// `recipient` at or after `from`, covering recovery beyond the duplicate window.
+    fn retained_note(
+        &self,
+        _recipient: &Seat,
+        _from: u64,
+        _msg_id: &str,
     ) -> impl Future<Output = Result<Option<u64>>> + Send {
         async { Ok(None) }
     }
@@ -206,14 +237,48 @@ impl BusApi for hgl_ai_bus::Bus {
     async fn inbox_held_get(&self, seat: &Seat) -> Result<hgl_ai_bus::InboxHeld> {
         Ok(hgl_ai_bus::Bus::inbox_held(self, seat).await?.0)
     }
-    async fn inbox_release_put(&self, seat: &Seat, rec: &hgl_ai_bus::InboxRelease) -> Result<()> {
-        hgl_ai_bus::Bus::inbox_release_put(self, seat, rec).await
+    async fn inbox_release_update(
+        &self,
+        seat: &Seat,
+        rec: &hgl_ai_bus::InboxRelease,
+        expected_revision: u64,
+    ) -> Result<u64> {
+        hgl_ai_bus::Bus::inbox_release_update(self, seat, rec, expected_revision).await
     }
-    async fn inbox_release_get(&self, seat: &Seat) -> Result<hgl_ai_bus::InboxRelease> {
+    async fn inbox_release_get(&self, seat: &Seat) -> Result<(hgl_ai_bus::InboxRelease, u64)> {
         hgl_ai_bus::Bus::inbox_release_get(self, seat).await
+    }
+    async fn inbox_release_notice_put(
+        &self,
+        seat: &Seat,
+        notice: &hgl_ai_bus::PendingNotice,
+    ) -> Result<()> {
+        hgl_ai_bus::Bus::inbox_release_notice_put(self, seat, notice).await
+    }
+    async fn inbox_release_notice_get(
+        &self,
+        seat: &Seat,
+        notice_id: &str,
+    ) -> Result<Option<hgl_ai_bus::PendingNotice>> {
+        hgl_ai_bus::Bus::inbox_release_notice_get(self, seat, notice_id).await
+    }
+    async fn inbox_release_notice_del(&self, seat: &Seat, notice_id: &str) -> Result<()> {
+        hgl_ai_bus::Bus::inbox_release_notice_del(self, seat, notice_id).await
     }
     async fn inbox_settled_through(&self, seat: &Seat) -> Result<Option<u64>> {
         hgl_ai_bus::Bus::inbox_settled_through(self, seat).await
+    }
+    async fn retained_note(
+        &self,
+        recipient: &Seat,
+        from: u64,
+        msg_id: &str,
+    ) -> Result<Option<u64>> {
+        Ok(
+            hgl_ai_bus::Bus::retained_note(self, Some(recipient), from.max(1), msg_id)
+                .await?
+                .map(|n| n.seq),
+        )
     }
     async fn send(&self, note: &Note) -> Result<()> {
         hgl_ai_bus::Bus::send(self, note).await.map(|_| ())

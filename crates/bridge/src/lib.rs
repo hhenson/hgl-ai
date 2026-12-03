@@ -936,7 +936,7 @@ impl<B: BusApi> Bridge<B> {
             }
             // When an idle seat may start something it holds: a target no longer busy, the
             // end of a quota hold.
-            if seat.cfg.headless && !forced {
+            if seat.cfg.headless && !forced && !*lost.borrow() {
                 self.refresh_watch_record(seat.name(), &mut st).await;
                 self.flush_releasing(seat, &mut st, 1).await;
             }

@@ -351,7 +351,9 @@ async fn dead_letters_persist_decision_across_restart_without_replaying() {
         "stable dead-letter message ID"
     );
     eventually("release record empties after send confirmation", || {
-        h.bus.release_record("claude") == Some(hgl_ai_bus::InboxRelease::default())
+        h.bus
+            .release_record("claude")
+            .is_some_and(|rec| rec.is_empty())
     })
     .await;
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -367,12 +369,21 @@ async fn dead_letters_persist_decision_across_restart_without_replaying() {
 async fn release_decision_must_persist_before_dropping_or_settling() {
     let mut h = harness();
     headless_controller(&mut h);
+    let (tx, j) = h.start(&["claude"]);
+    eventually("bridge adopted and fenced its release record", || {
+        h.bus
+            .release_record("claude")
+            .and_then(|rec| rec.fence)
+            .is_some()
+    })
+    .await;
+    // Now refuse release writes before the delivery arrives: turn runs, but the decision
+    // cannot persist so the delivery stays owed and unacked.
+    h.bus.refuse_release_records(true);
     let decision = h.bus.push(
         "claude",
         message(Kind::Note, "coord", "[coord] Alert: persist first"),
     );
-    h.bus.refuse_release_records(true);
-    let (tx, j) = h.start(&["claude"]);
     eventually("turn ran while release writes refused", || {
         h.calls("codex").len() == 1
     })
@@ -418,7 +429,9 @@ async fn release_decision_must_persist_before_dropping_or_settling() {
     .await;
     assert_eq!(h.calls("codex").len(), 2, "no third turn");
     eventually("release record empties", || {
-        h.bus.release_record("claude") == Some(hgl_ai_bus::InboxRelease::default())
+        h.bus
+            .release_record("claude")
+            .is_some_and(|rec| rec.is_empty())
     })
     .await;
     stop(tx, j).await;
@@ -466,7 +479,9 @@ async fn failed_ack_and_term_keep_their_decisions_across_refresh_and_restart() {
     eventually("retried ack succeeds", || h.bus.events(seq) == [Ev::Ack]).await;
     assert_eq!(h.calls("codex").len(), 1, "no second turn on redelivery");
     eventually("decision cleared after confirmed ack", || {
-        h.bus.release_record("claude") == Some(hgl_ai_bus::InboxRelease::default())
+        h.bus
+            .release_record("claude")
+            .is_some_and(|rec| rec.is_empty())
     })
     .await;
     stop(tx, j).await;
@@ -520,7 +535,9 @@ async fn failed_ack_and_term_keep_their_decisions_across_refresh_and_restart() {
     })
     .await;
     eventually("release record empties", || {
-        h.bus.release_record("claude") == Some(hgl_ai_bus::InboxRelease::default())
+        h.bus
+            .release_record("claude")
+            .is_some_and(|rec| rec.is_empty())
     })
     .await;
     stop(tx, j).await;
@@ -538,9 +555,21 @@ async fn delayed_saved_term_survives_an_unrelated_tick_settlement() {
     let delayed = 500u64;
     let notice_id = hgl_ai_proto::dead_letter_notice_id(&seat("claude"), delayed);
     let now = chrono::Utc::now();
+    let notice = PendingNotice {
+        id: notice_id.clone(),
+        reason: NoticeReason::DeadLetter,
+        wait_for: [delayed].into(),
+        after_seq: delayed,
+        from: seat("claude"),
+        task: None,
+        body: "[bridge] Dead letter: delayed failure".into(),
+        created_at: now,
+    };
+    h.bus.set_release_notice("claude", notice.clone());
     h.bus.set_release_record(
         "claude",
         InboxRelease {
+            fence: None,
             decisions: [(
                 delayed,
                 ReleaseEntry {
@@ -551,19 +580,7 @@ async fn delayed_saved_term_survives_an_unrelated_tick_settlement() {
                 },
             )]
             .into(),
-            notices: [(
-                notice_id.clone(),
-                PendingNotice {
-                    id: notice_id.clone(),
-                    reason: NoticeReason::DeadLetter,
-                    wait_for: [delayed].into(),
-                    from: seat("claude"),
-                    task: None,
-                    body: "[bridge] Dead letter: delayed failure".into(),
-                    created_at: now,
-                },
-            )]
-            .into(),
+            notices: [(notice_id.clone(), notice.meta())].into(),
         },
     );
     let (tx, j) = h.start(&["claude"]);
@@ -605,7 +622,9 @@ async fn delayed_saved_term_survives_an_unrelated_tick_settlement() {
     })
     .await;
     eventually("release record empties", || {
-        h.bus.release_record("claude") == Some(InboxRelease::default())
+        h.bus
+            .release_record("claude")
+            .is_some_and(|rec| rec.is_empty())
     })
     .await;
     stop(tx, j).await;
@@ -685,7 +704,9 @@ async fn cannot_start_stays_distinct_from_dead_letter_across_restart_and_partial
         "stable cannot-start message ID"
     );
     eventually("release record empties", || {
-        h.bus.release_record("claude") == Some(hgl_ai_bus::InboxRelease::default())
+        h.bus
+            .release_record("claude")
+            .is_some_and(|rec| rec.is_empty())
     })
     .await;
     stop(tx, j).await;
@@ -739,13 +760,15 @@ async fn pending_notices_survive_failed_send_lost_reply_and_restart_with_stable_
         .collect();
     assert!(dl_calls.len() >= 2, "retried with stable ID: {dl_calls:?}");
     eventually("release record empties", || {
-        h.bus.release_record("claude") == Some(hgl_ai_bus::InboxRelease::default())
+        h.bus
+            .release_record("claude")
+            .is_some_and(|rec| rec.is_empty())
     })
     .await;
     stop(tx, j).await;
 
     // Part 2: cannot-start notice whose first send commits on the hub but loses its reply
-    // is retried across restart with the exact same stable message ID, deduplicating to 1.
+    // is reconciled via `retained_note` on retry without publishing a duplicate.
     let mut h = harness();
     headless_controller(&mut h);
     h.opts
@@ -757,9 +780,11 @@ async fn pending_notices_survive_failed_send_lost_reply_and_restart_with_stable_
         message(Kind::Note, "coord", "[coord] Alert: lost send reply"),
     );
     let (tx, j) = h.start(&["claude"]);
-    eventually("terminated and retried send with same stable ID", || {
+    eventually("terminated and reconciled lost send reply", || {
         h.bus.events(missing) == [Ev::Term]
-            && h.bus.release_record("claude") == Some(hgl_ai_bus::InboxRelease::default())
+            && h.bus
+                .release_record("claude")
+                .is_some_and(|rec| rec.is_empty())
     })
     .await;
     let cs_id = hgl_ai_proto::cannot_start_notice_id(&seat("claude"), &[missing]);
@@ -769,11 +794,15 @@ async fn pending_notices_survive_failed_send_lost_reply_and_restart_with_stable_
         .into_iter()
         .filter(|(id, _)| id == &cs_id)
         .collect();
-    assert_eq!(cs_calls.len(), 2, "retried after lost reply with same ID");
+    assert_eq!(
+        cs_calls.len(),
+        1,
+        "reconciled prior commit via retained_note without resending"
+    );
     assert_eq!(
         h.bus.sent_containing("cannot start a turn in").len(),
         1,
-        "deduplicated to exactly one notice"
+        "exactly one notice delivered"
     );
     stop(tx, j).await;
 
@@ -784,9 +813,21 @@ async fn pending_notices_survive_failed_send_lost_reply_and_restart_with_stable_
     let settled = 77u64;
     let id = hgl_ai_proto::dead_letter_notice_id(&seat("claude"), settled);
     let now = chrono::Utc::now();
+    let notice = hgl_ai_bus::PendingNotice {
+        id: id.clone(),
+        reason: hgl_ai_bus::NoticeReason::DeadLetter,
+        wait_for: [settled].into(),
+        after_seq: settled,
+        from: seat("claude"),
+        task: None,
+        body: "[bridge] Dead letter: settled before crash".into(),
+        created_at: now,
+    };
+    h.bus.set_release_notice("claude", notice.clone());
     h.bus.set_release_record(
         "claude",
         hgl_ai_bus::InboxRelease {
+            fence: None,
             decisions: [(
                 settled,
                 hgl_ai_bus::ReleaseEntry {
@@ -797,19 +838,7 @@ async fn pending_notices_survive_failed_send_lost_reply_and_restart_with_stable_
                 },
             )]
             .into(),
-            notices: [(
-                id.clone(),
-                hgl_ai_bus::PendingNotice {
-                    id,
-                    reason: hgl_ai_bus::NoticeReason::DeadLetter,
-                    wait_for: [settled].into(),
-                    from: seat("claude"),
-                    task: None,
-                    body: "[bridge] Dead letter: settled before crash".into(),
-                    created_at: now,
-                },
-            )]
-            .into(),
+            notices: [(id, notice.meta())].into(),
         },
     );
     h.bus.set_settled_through("claude", settled);
@@ -819,7 +848,9 @@ async fn pending_notices_survive_failed_send_lost_reply_and_restart_with_stable_
             .sent_containing("[bridge] Dead letter: settled before crash")
             .len()
             == 1
-            && h.bus.release_record("claude") == Some(hgl_ai_bus::InboxRelease::default())
+            && h.bus
+                .release_record("claude")
+                .is_some_and(|rec| rec.is_empty())
     })
     .await;
     stop(tx, j).await;
@@ -1125,10 +1156,13 @@ async fn a_failed_turn_stopped_by_its_end_retires_the_adopted_date() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_tick_acks_the_held_delivery_and_clears_its_pending_state() {
     let Some(hub) = super::priority::LiveHub::start() else {
-        return;
+        panic!("controller-delivery-integration requires nats-server on PATH");
     };
+    let seed = hgl_ai_bus::generate_release_seed();
     let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
         .await
+        .unwrap()
+        .with_release_signer_seed(&seed)
         .unwrap();
     bus.provision().await.unwrap();
     let mut h = harness();
@@ -1177,6 +1211,8 @@ async fn live_tick_acks_the_held_delivery_and_clears_its_pending_state() {
             &h.cfg,
             hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
                 .await
+                .unwrap()
+                .with_release_signer_seed(&seed)
                 .unwrap(),
         ),
     );
@@ -1227,10 +1263,13 @@ async fn live_tick_acks_the_held_delivery_and_clears_its_pending_state() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_an_old_release_marker_does_not_suppress_the_note() {
     let Some(hub) = super::priority::LiveHub::start() else {
-        return;
+        panic!("controller-delivery-integration requires nats-server on PATH");
     };
+    let seed = hgl_ai_bus::generate_release_seed();
     let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
         .await
+        .unwrap()
+        .with_release_signer_seed(&seed)
         .unwrap();
     bus.provision().await.unwrap();
     let mut h = harness();
@@ -1273,26 +1312,28 @@ async fn live_an_old_release_marker_does_not_suppress_the_note() {
 }
 
 /// hgl-ai#764 (live JetStream): durable release decisions and pending notices survive a
-/// restart, deduplicate via `Nats-Msg-Id` on the real broker, and reject forged records
-/// not authenticated by the seat's bridge authority.
+/// restart, reconcile prior publication via `HGL_NOTES` retention, and reject unsigned
+/// or forged records.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_durable_release_decisions_and_notices_recover_on_jetstream() {
     use hgl_ai_bus::{InboxRelease, NoticeReason, PendingNotice, ReleaseDecision, ReleaseEntry};
 
     let Some(hub) = super::priority::LiveHub::start() else {
-        return;
+        panic!("controller-delivery-integration requires nats-server on PATH");
     };
+    let seed = hgl_ai_bus::generate_release_seed();
     let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
         .await
+        .unwrap()
+        .with_release_signer_seed(&seed)
         .unwrap();
     bus.provision().await.unwrap();
     let mut h = harness();
     headless_controller(&mut h);
     let controller = seat("claude");
 
-    // 1. Seed a saved Ack decision and a ready pending dead-letter notice (plus an
-    //    already-sent duplicate of that notice on the stream to verify JetStream
-    //    deduplicates by `Nats-Msg-Id`).
+    // 1. Seed a saved Ack decision and two pending notices (one already committed to
+    //    HGL_NOTES just before crash, one unsent).
     let handled = bus
         .send(&message(
             Kind::Note,
@@ -1311,14 +1352,39 @@ async fn live_durable_release_decisions_and_notices_recover_on_jetstream() {
         body.clone(),
     );
     pre.created_at = hgl_ai_proto::utc_now_stamp();
-    // Simulate a notice that reached JetStream just before the previous bridge crashed.
     let first_receipt = bus.send_with_id(&pre, &notice_id).await.unwrap();
     assert!(!first_receipt.duplicate);
-    // Advance past `first_receipt`? No, let's keep a second distinct unsent notice too.
     let unsent_id = hgl_ai_proto::cannot_start_notice_id(&controller, &[998]);
     let unsent_body = "[bridge] host/claude: cannot start recovered live".to_string();
     let now = chrono::Utc::now();
+    let pre_notice = PendingNotice {
+        id: notice_id.clone(),
+        reason: NoticeReason::DeadLetter,
+        wait_for: Default::default(),
+        after_seq: handled,
+        from: controller.clone(),
+        task: None,
+        body: body.clone(),
+        created_at: now,
+    };
+    let unsent_notice = PendingNotice {
+        id: unsent_id.clone(),
+        reason: NoticeReason::CannotStart,
+        wait_for: Default::default(),
+        after_seq: handled,
+        from: controller.clone(),
+        task: None,
+        body: unsent_body.clone(),
+        created_at: now,
+    };
+    bus.inbox_release_notice_put(&controller, &pre_notice)
+        .await
+        .unwrap();
+    bus.inbox_release_notice_put(&controller, &unsent_notice)
+        .await
+        .unwrap();
     let seeded = InboxRelease {
+        fence: None,
         decisions: [(
             handled,
             ReleaseEntry {
@@ -1328,34 +1394,14 @@ async fn live_durable_release_decisions_and_notices_recover_on_jetstream() {
         )]
         .into(),
         notices: [
-            (
-                notice_id.clone(),
-                PendingNotice {
-                    id: notice_id.clone(),
-                    reason: NoticeReason::DeadLetter,
-                    wait_for: Default::default(),
-                    from: controller.clone(),
-                    task: None,
-                    body: body.clone(),
-                    created_at: now,
-                },
-            ),
-            (
-                unsent_id.clone(),
-                PendingNotice {
-                    id: unsent_id.clone(),
-                    reason: NoticeReason::CannotStart,
-                    wait_for: Default::default(),
-                    from: controller.clone(),
-                    task: None,
-                    body: unsent_body.clone(),
-                    created_at: now,
-                },
-            ),
+            (notice_id.clone(), pre_notice.meta()),
+            (unsent_id.clone(), unsent_notice.meta()),
         ]
         .into(),
     };
-    bus.inbox_release_put(&controller, &seeded).await.unwrap();
+    bus.inbox_release_update(&controller, &seeded, 0)
+        .await
+        .unwrap();
 
     let bridge = h.bridge(&h.cfg, bus);
     let bus = bridge.bus();
@@ -1366,7 +1412,13 @@ async fn live_durable_release_decisions_and_notices_recover_on_jetstream() {
         async move { bridge.run(&only, rx).await }
     });
     let end = std::time::Instant::now() + Duration::from_secs(20);
-    while bus.inbox_release_get(&controller).await.unwrap() != InboxRelease::default() {
+    while !bus
+        .inbox_release_get(&controller)
+        .await
+        .unwrap()
+        .0
+        .is_empty()
+    {
         assert!(
             std::time::Instant::now() < end,
             "release record never cleared: {:?}",
@@ -1374,8 +1426,6 @@ async fn live_durable_release_decisions_and_notices_recover_on_jetstream() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // Wait until `handled` is acknowledged on the consumer (later bridge notices may be
-    // deferred for the next tick).
     while bus
         .oldest_inbox_note(&controller)
         .await
@@ -1388,15 +1438,12 @@ async fn live_durable_release_decisions_and_notices_recover_on_jetstream() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // `handled` was acked from the saved release decision and NEVER ran in codex.
     assert!(
         !h.calls("codex")
             .iter()
             .any(|c| c.stdin.contains("[coord] Alert: already handled")),
         "saved Ack decision must not run a turn"
     );
-    // The recovered dead-letter notice was deduplicated by JetStream (only 1 on stream),
-    // and the unsent cannot-start notice was published once.
     let stream_notes = bus
         .read_notes(
             std::slice::from_ref(&controller),
@@ -1412,7 +1459,7 @@ async fn live_durable_release_decisions_and_notices_recover_on_jetstream() {
             .filter(|n| n.note.body.trim_end() == body)
             .count(),
         1,
-        "JetStream deduplicated the retried dead-letter notice by Nats-Msg-Id"
+        "recovered dead-letter notice reconciled to exactly 1 on stream"
     );
     assert_eq!(
         stream_notes
@@ -1583,4 +1630,614 @@ async fn restart_keeps_deferred_originals_for_the_tick_and_counts_actual_wakes()
     turns.push((Kind::Tick, next));
     assert_eq!(h.bus.controller_turns(), turns);
     stop(tx, j).await;
+}
+
+/// r5 6163310921 (P1 · Fence release writes across seat takeover): when an old bridge
+/// pauses during settlement and a replacement takes over the seat lease and persists its
+/// own decision, the old bridge's delayed write fails with `Conflict`, stops the old
+/// writer immediately, and never erases the replacement's confirmed decision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_release_writer_is_fenced_and_stopped_on_takeover() {
+    use hgl_ai_bus::{InboxRelease, ReleaseDecision, ReleaseEntry, ReleaseFence};
+
+    let mut h = harness();
+    headless_controller(&mut h);
+    let seq_old = h.bus.push(
+        "claude",
+        message(Kind::Note, "coord", "[coord] Alert: old holder note"),
+    );
+    // Start Bridge A; let it adopt the release record and finish the turn, pausing it
+    // right as it attempts to commit its release decision.
+    let (tx_a, j_a) = h.start(&["claude"]);
+    eventually(
+        "Bridge A adopted release fence and acked initial note",
+        || {
+            h.bus
+                .release_record("claude")
+                .and_then(|r| r.fence)
+                .is_some_and(|f| f.generation == 1)
+                && h.bus.events(seq_old) == [Ev::Ack]
+                && h.bus.release_record("claude").is_some_and(|r| r.is_empty())
+        },
+    )
+    .await;
+    // Pause the next release update right before seq_paused finishes its turn.
+    h.bus.hold_release_updates();
+    let seq_paused = h.bus.push(
+        "claude",
+        message(Kind::Note, "coord", "[coord] Alert: paused settlement"),
+    );
+    eventually("Bridge A paused inside inbox_release_update", || {
+        h.bus.release_updates_held() == 1
+    })
+    .await;
+
+    // Simulate seat takeover while Bridge A is paused: another host steals the seat lease
+    // and commits a newer fenced decision (generation 2, decision for seq 900).
+    h.bus
+        .steal_lease(&hgl_ai_proto::seat_lock_key(&seat("claude")), "replacement");
+    let now = chrono::Utc::now();
+    let replacement = InboxRelease {
+        fence: Some(ReleaseFence {
+            generation: 2,
+            lease_token: "replacement-lease-token".into(),
+        }),
+        decisions: [(
+            900,
+            ReleaseEntry {
+                decision: ReleaseDecision::Ack,
+                decided_at: now,
+            },
+        )]
+        .into(),
+        notices: Default::default(),
+    };
+    h.bus.set_release_record("claude", replacement.clone());
+
+    // Resume Bridge A: its stale CAS write fails with Conflict, it detects displacement,
+    // stops without acking `seq_paused`, and leaves the replacement's decision untouched.
+    h.bus.release_release_updates();
+    eventually("Bridge A stops after detecting displacement", || {
+        h.bus.lease_stops().contains_key(&seat("claude"))
+    })
+    .await;
+    assert!(
+        !h.bus.events(seq_paused).contains(&Ev::Ack),
+        "displaced Bridge A must not ack seq_paused"
+    );
+    assert_eq!(
+        h.bus.release_record("claude"),
+        Some(replacement),
+        "replacement decision must remain intact"
+    );
+    stop(tx_a, j_a).await;
+}
+
+/// r5 6163310921 (P1 · Reconcile pending settlements after startup):
+/// - Part 1: seq 2 terminated before recording settlement while earlier seq 1 held the
+///   floor at 0 across restart + a transient consumer_info error. Once seq 1 acks and the
+///   floor advances to 2, the bridge reconciles seq 2 without a second restart and sends
+///   its pending notice.
+/// - Part 2: a lost TERM confirmation reply keeps the decision pending until consumer
+///   `ack_floor` confirms settlement, then clears the decision and sends the notice once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn out_of_order_terminated_delivery_reconciles_when_earlier_seq_acks_and_after_consumer_info_error()
+ {
+    use hgl_ai_bus::{InboxRelease, NoticeReason, PendingNotice, ReleaseDecision, ReleaseEntry};
+
+    // Part 1: out-of-order seq 2 blocked behind held seq 1 + startup consumer_info error.
+    let mut h = harness();
+    headless_controller(&mut h);
+    let seq1 = h.bus.push(
+        "claude",
+        message(Kind::Note, "coord", "[coord] Alert: earlier seq 1"),
+    );
+    let seq2 = seq1 + 1;
+    let id = hgl_ai_proto::dead_letter_notice_id(&seat("claude"), seq2);
+    let now = chrono::Utc::now();
+    let notice = PendingNotice {
+        id: id.clone(),
+        reason: NoticeReason::DeadLetter,
+        wait_for: [seq2].into(),
+        after_seq: seq2,
+        from: seat("claude"),
+        task: None,
+        body: "[bridge] Dead letter: out-of-order seq 2".into(),
+        created_at: now,
+    };
+    h.bus.set_release_notice("claude", notice.clone());
+    h.bus.set_release_record(
+        "claude",
+        InboxRelease {
+            fence: None,
+            decisions: [(
+                seq2,
+                ReleaseEntry {
+                    decision: ReleaseDecision::DeadLetter {
+                        notice_id: Some(id.clone()),
+                    },
+                    decided_at: now,
+                },
+            )]
+            .into(),
+            notices: [(id.clone(), notice.meta())].into(),
+        },
+    );
+    // Floor starts pinned at 0 behind seq 1, and the first consumer_info call errors.
+    h.bus.set_settled_through("claude", 0);
+    h.bus.fail_settled_through(1);
+    let (tx, j) = h.start(&["claude"]);
+    eventually("seq 1 acked while seq 2 still awaits floor", || {
+        h.bus.events(seq1) == [Ev::Ack]
+    })
+    .await;
+    assert!(
+        h.bus
+            .sent_containing("[bridge] Dead letter: out-of-order seq 2")
+            .is_empty(),
+        "notice stays blocked while floor is 0"
+    );
+    // Advance floor to seq2 (as JetStream does once seq1 acks).
+    h.bus.set_settled_through("claude", seq2);
+    eventually(
+        "seq 2 reconciled via periodic ack_floor retry and notice sent once",
+        || {
+            h.bus
+                .sent_containing("[bridge] Dead letter: out-of-order seq 2")
+                .len()
+                == 1
+                && h.bus
+                    .release_record("claude")
+                    .is_some_and(|rec| rec.is_empty())
+        },
+    )
+    .await;
+    stop(tx, j).await;
+
+    // Part 2: lost TERM reply keeps decision pending until ack_floor proves termination.
+    let mut h = harness();
+    headless_controller(&mut h);
+    h.opts.max_failures = 1;
+    h.script("codex", "echo boom >&2; exit 9");
+    let seq = h.bus.push(
+        "claude",
+        message(Kind::Note, "coord", "[coord] Alert: lost term reply"),
+    );
+    h.bus.lose_term_reply(seq);
+    h.bus.set_settled_through("claude", 0);
+    let (tx, j) = h.start(&["claude"]);
+    eventually(
+        "term attempted but reply lost; decision kept pending",
+        || {
+            h.bus.events(seq) == [Ev::Term]
+                && h.bus
+                    .release_record("claude")
+                    .is_some_and(|rec| rec.decisions.contains_key(&seq))
+        },
+    )
+    .await;
+    assert!(
+        h.bus.sent_containing("[bridge] Dead letter:").is_empty(),
+        "no notice before consumer confirms TERM"
+    );
+    // Once consumer ack_floor reflects the applied TERM, bridge reconciles and sends notice.
+    h.bus.set_settled_through("claude", seq);
+    eventually(
+        "lost TERM reply reconciled via ack_floor and dead-letter notice sent",
+        || {
+            h.bus.sent_containing("[bridge] Dead letter:").len() == 1
+                && h.bus
+                    .release_record("claude")
+                    .is_some_and(|rec| rec.is_empty())
+        },
+    )
+    .await;
+    stop(tx, j).await;
+}
+
+/// r5 6163310921 (P1 · Recover publication beyond the duplicate window): when a pending
+/// notice commits to `HGL_NOTES`, its reply is lost, and the bridge restarts after the
+/// 24-hour JetStream duplicate window has expired, `retained_note` reconciles the prior
+/// publication so no second notice is published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_notice_reconciles_prior_publication_after_duplicate_window_expires() {
+    let mut h = harness();
+    headless_controller(&mut h);
+    h.opts
+        .bins
+        .insert(Runtime::Codex, h.bin.join("missing-codex"));
+    // Commit the first send, lose its reply, and refuse the post-send release clear so
+    // the notice remains persisted when we stop.
+    h.bus.lose_send_reply(Kind::Note, 1);
+    let seq = h.bus.push(
+        "claude",
+        message(Kind::Note, "coord", "[coord] Alert: expired dup window"),
+    );
+    let (tx, j) = h.start(&["claude"]);
+    eventually("first send committed on stream", || {
+        h.bus.events(seq) == [Ev::Term]
+            && h.bus.sent_containing("cannot start a turn in").len() == 1
+    })
+    .await;
+    stop(tx, j).await;
+
+    // Re-seed the notice as if the bridge crashed right after the first publish committed
+    // and BEFORE clearing `InboxRelease`, then expire the duplicate window so a naive
+    // resend would publish a second copy!
+    let id = hgl_ai_proto::cannot_start_notice_id(&seat("claude"), &[seq]);
+    let now = chrono::Utc::now();
+    let notice = hgl_ai_bus::PendingNotice {
+        id: id.clone(),
+        reason: hgl_ai_bus::NoticeReason::CannotStart,
+        wait_for: Default::default(),
+        after_seq: seq,
+        from: seat("claude"),
+        task: None,
+        body: "[bridge] test-host/claude: cannot start a turn in ...".into(),
+        created_at: now,
+    };
+    h.bus.set_release_notice("claude", notice.clone());
+    h.bus.set_release_record(
+        "claude",
+        hgl_ai_bus::InboxRelease {
+            fence: None,
+            decisions: Default::default(),
+            notices: [(id.clone(), notice.meta())].into(),
+        },
+    );
+    h.bus.expire_dup_window();
+    let calls_before = h.bus.sent_id_calls().len();
+
+    let (tx, j) = h.start(&["claude"]);
+    eventually(
+        "restarted bridge reconciles via retained_note and clears",
+        || {
+            h.bus
+                .release_record("claude")
+                .is_some_and(|rec| rec.is_empty())
+        },
+    )
+    .await;
+    assert_eq!(
+        h.bus.sent_id_calls().len(),
+        calls_before,
+        "reconciled via retained_note without calling send_with_id after dup-window expiry"
+    );
+    assert_eq!(
+        h.bus.sent_containing("cannot start a turn in").len(),
+        1,
+        "no duplicate notice published after duplicate window expired"
+    );
+    stop(tx, j).await;
+}
+
+/// r5 6163310921 (P1 · Keep release persistence within the KV limit; P2 · Share the
+/// cannot-start batch notice):
+/// - Part 1: 16 valid 64 KiB dead-letter bodies (which previously produced a >1 MiB
+///   envelope and deadlocked every retry) persist as individual signed notice records
+///   and drain cleanly within `MAX_VALUE_BYTES`.
+/// - Part 2: a multi-note `CannotStart` batch shares a single `Arc<PendingNotice>` and
+///   issues only one `inbox_release_notice_put` for the whole group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_dead_letter_batch_persists_and_drains_within_kv_limit() {
+    // Part 1: 16 x 64 KiB dead-letter bodies.
+    let mut h = harness();
+    headless_controller(&mut h);
+    h.opts.max_failures = 1;
+    h.script("codex", "echo fail >&2; exit 9");
+    let big_body = format!("[coord] Alert: {}", "x".repeat(64 * 1024));
+    let mut seqs = Vec::new();
+    for _ in 0..16 {
+        seqs.push(
+            h.bus
+                .push("claude", message(Kind::Note, "coord", &big_body)),
+        );
+    }
+    let (tx, j) = h.start(&["claude"]);
+    eventually("all 16 large dead letters terminated and noticed", || {
+        seqs.iter().all(|s| h.bus.events(*s) == [Ev::Term])
+            && h.bus.sent_containing("[bridge] Dead letter:").len() == 16
+            && h.bus
+                .release_record("claude")
+                .is_some_and(|rec| rec.is_empty())
+    })
+    .await;
+    stop(tx, j).await;
+
+    // Part 2: a 12-note CannotStart batch writes ONE shared notice KV record.
+    let mut h = harness();
+    headless_controller(&mut h);
+    h.opts
+        .bins
+        .insert(Runtime::Codex, h.bin.join("missing-codex"));
+    let mut seqs = Vec::new();
+    for i in 0..12 {
+        seqs.push(h.bus.push(
+            "claude",
+            message(Kind::Note, "coord", &format!("[coord] Alert: batch {i}")),
+        ));
+    }
+    let (tx, j) = h.start(&["claude"]);
+    eventually("all 12 cannot-start notes terminated with 1 notice", || {
+        seqs.iter().all(|s| h.bus.events(*s) == [Ev::Term])
+            && h.bus.sent_containing("cannot start a turn in").len() == 1
+            && h.bus
+                .release_record("claude")
+                .is_some_and(|rec| rec.is_empty())
+    })
+    .await;
+    assert_eq!(
+        h.bus.release_notice_puts(),
+        1,
+        "cannot-start batch shares one notice record instead of cloning per delivery"
+    );
+    stop(tx, j).await;
+}
+
+/// r5 6163310921 (P1 · Confirm TERM before retiring its decision): on live JetStream,
+/// `Delivery::term()` waits for consumer confirmation and fails when the broker is paused
+/// (SIGSTOP), then succeeds once resumed (SIGCONT).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_term_confirms_with_consumer_and_fails_when_broker_is_paused() {
+    let Some(hub) = super::priority::LiveHub::start() else {
+        panic!("controller-delivery-integration requires nats-server on PATH");
+    };
+    let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
+        .await
+        .unwrap();
+    bus.provision().await.unwrap();
+    let controller = seat("claude");
+    let seq = bus
+        .send(&message(Kind::Note, "coord", "[coord] Alert: term confirm"))
+        .await
+        .unwrap()
+        .seq;
+    let mut inbox = bus.inbox(&controller).await.unwrap();
+    let ds = inbox.fetch(1, Duration::from_secs(5)).await.unwrap();
+    assert_eq!(ds.len(), 1);
+    assert_eq!(ds[0].seq, seq);
+
+    // Pause the live nats-server process: Delivery::term() MUST NOT return Ok while the
+    // consumer cannot confirm termination.
+    let pid = hub.pid() as libc::pid_t;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let paused_term = tokio::time::timeout(Duration::from_secs(12), ds[0].term()).await;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+    match paused_term {
+        Ok(Err(_)) | Err(_) => {}
+        Ok(Ok(())) => panic!("Delivery::term() returned Ok while JetStream was stopped"),
+    }
+
+    // With the broker resumed, a fresh term confirms cleanly and advances ack_floor.
+    let second = bus
+        .send(&message(
+            Kind::Note,
+            "coord",
+            "[coord] Alert: term confirm resumed",
+        ))
+        .await
+        .unwrap()
+        .seq;
+    let ds2 = inbox.fetch(1, Duration::from_secs(5)).await.unwrap();
+    assert_eq!(ds2.len(), 1);
+    assert_eq!(ds2[0].seq, second);
+    ds2[0].term().await.unwrap();
+    // Ensure seq 1 is also terminated so ack_floor advances past both.
+    let _ = ds[0].term().await;
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while bus.inbox_settled_through(&controller).await.unwrap() != Some(second) {
+        assert!(
+            std::time::Instant::now() < end,
+            "ack_floor never reached {second}: {:?}",
+            bus.inbox_settled_through(&controller).await.unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// r5 6163310921 (P1 · Out-of-order reconciliation & expired duplicate window on live
+/// JetStream):
+/// - Part 1: seq 1 held, seq 2 terminated before recording settlement -> restart sees
+///   floor pinned at 0 -> seq 1 acks -> floor jumps to 2 -> bridge reconciles seq 2 and
+///   delivers its dead-letter notice once.
+/// - Part 2: shorten `HGL_NOTES` `duplicate_window` to 1s, publish a notice, wait past
+///   expiry, then start a bridge with that notice still pending in `InboxRelease`: it
+///   reconciles via `retained_note` and publishes ZERO duplicates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_out_of_order_reconciliation_and_expired_dup_window_on_jetstream() {
+    use hgl_ai_bus::{InboxRelease, NoticeReason, PendingNotice, ReleaseDecision, ReleaseEntry};
+
+    let Some(hub) = super::priority::LiveHub::start() else {
+        panic!("controller-delivery-integration requires nats-server on PATH");
+    };
+    let seed = hgl_ai_bus::generate_release_seed();
+    let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
+        .await
+        .unwrap()
+        .with_release_signer_seed(&seed)
+        .unwrap();
+    bus.provision().await.unwrap();
+
+    // Shrink HGL_NOTES duplicate_window to 1s so we can exercise post-window recovery live.
+    let raw_client = async_nats::ConnectOptions::new()
+        .token(hub.token.clone())
+        .connect(&hub.url)
+        .await
+        .unwrap();
+    let js = async_nats::jetstream::new(raw_client);
+    let mut stream = js.get_stream(hgl_ai_proto::STREAM_NOTES).await.unwrap();
+    let mut cfg = stream.info().await.unwrap().config.clone();
+    cfg.duplicate_window = Duration::from_secs(1);
+    js.update_stream(cfg).await.unwrap();
+
+    let controller = seat("claude");
+    // Part 1: seq1 stays unacked (pinning ack_floor at 0) while seq2 is already TERMed.
+    let _seq1 = bus
+        .send(&message(
+            Kind::Note,
+            "coord",
+            "[coord] Alert: live seq1 pins floor",
+        ))
+        .await
+        .unwrap()
+        .seq;
+    let seq2 = bus
+        .send(&message(
+            Kind::Note,
+            "coord",
+            "[coord] Alert: live seq2 termed out of order",
+        ))
+        .await
+        .unwrap()
+        .seq;
+    let mut inbox = bus.inbox(&controller).await.unwrap();
+    let fetched = inbox.fetch(2, Duration::from_secs(5)).await.unwrap();
+    assert_eq!(fetched.len(), 2);
+    // Terminate seq2, nak seq1 so seq1 will redeliver to the restarted bridge.
+    fetched[1].term().await.unwrap();
+    fetched[0].nak(Duration::ZERO).await.unwrap();
+    drop(inbox);
+    assert_eq!(
+        bus.inbox_settled_through(&controller).await.unwrap(),
+        Some(0),
+        "seq1 pins ack_floor at 0 even though seq2 is terminated"
+    );
+
+    // Part 2 setup: publish a notice, wait past the 1s duplicate window, and seed BOTH
+    // seq2's pending decision/notice AND the already-published notice in InboxRelease.
+    let ooo_id = hgl_ai_proto::dead_letter_notice_id(&controller, seq2);
+    let ooo_body = "[bridge] Dead letter: live out-of-order seq2".to_string();
+    let dup_id = hgl_ai_proto::cannot_start_notice_id(&controller, &[9001]);
+    let dup_body = "[bridge] host/claude: cannot start past dup window".to_string();
+    let mut pre = Note::new(
+        controller.clone(),
+        controller.clone(),
+        Kind::Note,
+        dup_body.clone(),
+    );
+    pre.created_at = hgl_ai_proto::utc_now_stamp();
+    let r1 = bus.send_with_id(&pre, &dup_id).await.unwrap();
+    assert!(!r1.duplicate);
+    // Wait past the 1s duplicate_window so a naive send_with_id WOULD publish a duplicate!
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let now = chrono::Utc::now();
+    let ooo_notice = PendingNotice {
+        id: ooo_id.clone(),
+        reason: NoticeReason::DeadLetter,
+        wait_for: [seq2].into(),
+        after_seq: seq2,
+        from: controller.clone(),
+        task: None,
+        body: ooo_body.clone(),
+        created_at: now,
+    };
+    let dup_notice = PendingNotice {
+        id: dup_id.clone(),
+        reason: NoticeReason::CannotStart,
+        wait_for: Default::default(),
+        after_seq: seq2,
+        from: controller.clone(),
+        task: None,
+        body: dup_body.clone(),
+        created_at: now,
+    };
+    bus.inbox_release_notice_put(&controller, &ooo_notice)
+        .await
+        .unwrap();
+    bus.inbox_release_notice_put(&controller, &dup_notice)
+        .await
+        .unwrap();
+    let seeded = InboxRelease {
+        fence: None,
+        decisions: [(
+            seq2,
+            ReleaseEntry {
+                decision: ReleaseDecision::DeadLetter {
+                    notice_id: Some(ooo_id.clone()),
+                },
+                decided_at: now,
+            },
+        )]
+        .into(),
+        notices: [
+            (ooo_id.clone(), ooo_notice.meta()),
+            (dup_id.clone(), dup_notice.meta()),
+        ]
+        .into(),
+    };
+    bus.inbox_release_update(&controller, &seeded, 0)
+        .await
+        .unwrap();
+
+    let mut h = harness();
+    headless_controller(&mut h);
+    let bridge = h.bridge(&h.cfg, bus);
+    let bus = bridge.bus();
+    let (tx, rx) = watch::channel(RunState::Serving);
+    let run = tokio::spawn({
+        let bridge = bridge.clone();
+        let only = [controller.clone()];
+        async move { bridge.run(&only, rx).await }
+    });
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while !bus
+        .inbox_release_get(&controller)
+        .await
+        .unwrap()
+        .0
+        .is_empty()
+    {
+        assert!(
+            std::time::Instant::now() < end,
+            "release record never cleared: {:?}",
+            bus.inbox_release_get(&controller).await.unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        bus.inbox_settled_through(&controller)
+            .await
+            .unwrap()
+            .is_some_and(|f| f >= seq2),
+        "ack_floor advanced past seq2 once seq1 acked"
+    );
+    let stream_notes = bus
+        .read_notes(
+            std::slice::from_ref(&controller),
+            1,
+            100,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stream_notes
+            .iter()
+            .filter(|n| n.note.body.trim_end() == ooo_body)
+            .count(),
+        1,
+        "out-of-order seq2 reconciled and noticed once"
+    );
+    assert_eq!(
+        stream_notes
+            .iter()
+            .filter(|n| n.note.body.trim_end() == dup_body)
+            .count(),
+        1,
+        "post-dup-window notice reconciled via retained_note with zero duplicates"
+    );
+    assert!(
+        h.calls("codex")
+            .iter()
+            .any(|c| c.stdin.contains("live seq1 pins floor")),
+        "seq1 ran normally"
+    );
+    assert!(
+        !h.calls("codex")
+            .iter()
+            .any(|c| c.stdin.contains("live seq2 termed out of order")),
+        "seq2 never ran"
+    );
+    stop(tx, run).await;
 }

@@ -43,6 +43,9 @@ struct Inner {
     sent_ids: Mutex<std::collections::HashSet<String>>,
     /// Every `send_with_id` attempt (message id, note) in call order, including retries.
     sent_id_calls: Mutex<Vec<(String, Note)>>,
+    /// Committed notes retained in the simulated `HGL_NOTES` stream: `(recipient, seq, id)`.
+    /// Survives `expire_dup_window` so `retained_note` reconciles prior publication.
+    retained_notes: Mutex<Vec<(Seat, u64, String)>>,
     /// `send_with_id` calls that commit the note but lose their reply, by kind.
     send_lost_replies: Mutex<HashMap<Kind, u64>>,
     routes: Mutex<HashMap<u64, hgl_ai_proto::routing::RoutingEvent>>,
@@ -51,13 +54,21 @@ struct Inner {
     /// Each held set recorded per seat, with the sequences acked by then.
     held: Mutex<HashMap<Seat, Vec<HeldRecord>>>,
     held_now: Mutex<HashMap<Seat, hgl_ai_bus::InboxHeld>>,
-    /// Durable release record per seat (hgl-ai#764).
-    release_now: Mutex<HashMap<Seat, hgl_ai_bus::InboxRelease>>,
+    /// Durable release record and CAS revision per seat (hgl-ai#764).
+    release_now: Mutex<HashMap<Seat, (hgl_ai_bus::InboxRelease, u64)>>,
+    /// Per-notice signed KV payloads: `(seat, notice_id) -> PendingNotice`.
+    release_notices: Mutex<HashMap<(Seat, String), hgl_ai_bus::PendingNotice>>,
+    release_notice_puts: AtomicU64,
     release_refused: std::sync::atomic::AtomicBool,
     release_read_failures: Mutex<usize>,
     release_lost_replies: Mutex<usize>,
+    /// Pause the next `inbox_release_update` (for seat takeover race tests).
+    release_update_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    release_updates_held: AtomicU64,
     /// Simulated consumer ack_floor per seat, when explicitly set by a test.
     settled_through: Mutex<HashMap<Seat, u64>>,
+    /// Fail the next `n` `inbox_settled_through` calls.
+    settled_through_failures: Mutex<usize>,
     /// Held-record writes that would settle the given sequence, failed so many times.
     settle_failures: Mutex<Option<(u64, usize)>>,
     /// Held-record writes that would drop the given sequence from `owed`, failed so
@@ -69,6 +80,8 @@ struct Inner {
     held_read_failures: Mutex<usize>,
     /// Acks the hub takes but whose confirmation is lost, once each.
     lost_acks: Mutex<std::collections::HashSet<u64>>,
+    /// Terms the hub takes but whose confirmation is lost, once each.
+    lost_terms: Mutex<std::collections::HashSet<u64>>,
     /// Acks that fail without being accepted by the hub, `n` times per seq.
     ack_failures: Mutex<HashMap<u64, usize>>,
     /// Terms that fail without being accepted by the hub, `n` times per seq.
@@ -186,17 +199,35 @@ impl FakeBus {
     pub fn fail_term(&self, seq: u64, n: usize) {
         g(&self.0.term_failures).insert(seq, n);
     }
+    /// Take the term of `seq` but report it failed, once.
+    #[cfg(feature = "integration-tests")]
+    pub fn lose_term_reply(&self, seq: u64) {
+        g(&self.0.lost_terms).insert(seq);
+    }
     /// The durable release record as the hub holds it.
     #[cfg(feature = "integration-tests")]
     pub fn release_record(&self, seat: &str) -> Option<hgl_ai_bus::InboxRelease> {
         g(&self.0.release_now)
             .get(&Seat::new(seat).unwrap())
-            .cloned()
+            .map(|(rec, _)| rec.clone())
     }
-    /// Seed the durable release record a previous bridge left for `seat`.
+    /// Seed the durable release record a previous bridge left for `seat`, advancing its
+    /// CAS revision.
     #[cfg(feature = "integration-tests")]
-    pub fn set_release_record(&self, seat: &str, rec: hgl_ai_bus::InboxRelease) {
-        g(&self.0.release_now).insert(Seat::new(seat).unwrap(), rec);
+    pub fn set_release_record(&self, seat: &str, rec: hgl_ai_bus::InboxRelease) -> u64 {
+        let rev = self.0.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        g(&self.0.release_now).insert(Seat::new(seat).unwrap(), (rec, rev));
+        rev
+    }
+    /// Seed a signed pending notice payload for `seat`.
+    #[cfg(feature = "integration-tests")]
+    pub fn set_release_notice(&self, seat: &str, notice: hgl_ai_bus::PendingNotice) {
+        g(&self.0.release_notices).insert((Seat::new(seat).unwrap(), notice.id.clone()), notice);
+    }
+    /// Number of `inbox_release_notice_put` calls made.
+    #[cfg(feature = "integration-tests")]
+    pub fn release_notice_puts(&self) -> u64 {
+        self.0.release_notice_puts.load(Ordering::SeqCst)
     }
     /// Refuse every release-record write while `on`.
     #[cfg(feature = "integration-tests")]
@@ -215,10 +246,31 @@ impl FakeBus {
     pub fn lose_release_write_replies(&self, n: usize) {
         *g(&self.0.release_lost_replies) = n;
     }
+    /// Hold every `inbox_release_update` until [`FakeBus::release_release_updates`].
+    #[cfg(feature = "integration-tests")]
+    pub fn hold_release_updates(&self) {
+        *g(&self.0.release_update_gate) = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+    }
+    #[cfg(feature = "integration-tests")]
+    pub fn release_release_updates(&self) {
+        if let Some(s) = g(&self.0.release_update_gate).take() {
+            s.close();
+        }
+    }
+    #[cfg(feature = "integration-tests")]
+    pub fn release_updates_held(&self) -> u64 {
+        self.0.release_updates_held.load(Ordering::SeqCst)
+    }
     /// Commit the next `n` `send_with_id` calls of `kind`, then report them failed.
     #[cfg(feature = "integration-tests")]
     pub fn lose_send_reply(&self, kind: Kind, n: u64) {
         g(&self.0.send_lost_replies).insert(kind, n);
+    }
+    /// Expire the simulated duplicate window so future `send_with_id` calls with the same
+    /// ID would publish a duplicate unless reconciled via `retained_note`.
+    #[cfg(feature = "integration-tests")]
+    pub fn expire_dup_window(&self) {
+        g(&self.0.sent_ids).clear();
     }
     /// Every `send_with_id` call recorded (message id, note), including retries.
     #[cfg(feature = "integration-tests")]
@@ -229,6 +281,11 @@ impl FakeBus {
     #[cfg(feature = "integration-tests")]
     pub fn set_settled_through(&self, seat: &str, floor: u64) {
         g(&self.0.settled_through).insert(Seat::new(seat).unwrap(), floor);
+    }
+    /// Fail the next `n` `inbox_settled_through` calls.
+    #[cfg(feature = "integration-tests")]
+    pub fn fail_settled_through(&self, n: usize) {
+        *g(&self.0.settled_through_failures) = n;
     }
     /// The held record as the hub holds it.
     pub fn held_record(&self, seat: &str) -> Option<hgl_ai_bus::InboxHeld> {
@@ -296,6 +353,8 @@ impl FakeBus {
         Ok(FakeLease {
             bus: self.clone(),
             name: name.into(),
+            holder: holder.into(),
+            token: format!("fake-{rev:024x}"),
             rev,
         })
     }
@@ -607,19 +666,48 @@ impl BusApi for FakeBus {
         drop(failures);
         Ok(g(&self.0.held_now).get(seat).cloned().unwrap_or_default())
     }
-    async fn inbox_release_put(&self, seat: &Seat, rec: &hgl_ai_bus::InboxRelease) -> Result<()> {
+    async fn inbox_release_update(
+        &self,
+        seat: &Seat,
+        rec: &hgl_ai_bus::InboxRelease,
+        expected_revision: u64,
+    ) -> Result<u64> {
+        let gate = g(&self.0.release_update_gate).clone();
+        if let Some(s) = gate {
+            self.0.release_updates_held.fetch_add(1, Ordering::SeqCst);
+            let _ = s.acquire().await;
+            self.0.release_updates_held.fetch_sub(1, Ordering::SeqCst);
+        }
         if self.0.release_refused.load(Ordering::SeqCst) {
             return Err(BusError::Nats("release record refused".into()));
         }
-        g(&self.0.release_now).insert(seat.clone(), rec.clone());
+        let encoded_len = hgl_ai_bus::encoded_inbox_release_size(seat, rec)?;
+        if encoded_len > hgl_ai_bus::MAX_VALUE_BYTES {
+            return Err(BusError::Nats(format!(
+                "state {} would be {encoded_len} bytes; the limit is {}",
+                hgl_ai_bus::inbox_release_key(seat),
+                hgl_ai_bus::MAX_VALUE_BYTES
+            )));
+        }
+        let mut map = g(&self.0.release_now);
+        let actual_rev = map.get(seat).map_or(0, |(_, rev)| *rev);
+        if actual_rev != expected_revision {
+            return Err(BusError::Conflict {
+                key: hgl_ai_bus::inbox_release_key(seat),
+                expected: expected_revision,
+            });
+        }
+        let new_rev = self.0.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        map.insert(seat.clone(), (rec.clone(), new_rev));
+        drop(map);
         let mut lost = g(&self.0.release_lost_replies);
         if *lost > 0 {
             *lost -= 1;
             return Err(BusError::Nats("release record reply lost".into()));
         }
-        Ok(())
+        Ok(new_rev)
     }
-    async fn inbox_release_get(&self, seat: &Seat) -> Result<hgl_ai_bus::InboxRelease> {
+    async fn inbox_release_get(&self, seat: &Seat) -> Result<(hgl_ai_bus::InboxRelease, u64)> {
         let mut failures = g(&self.0.release_read_failures);
         if *failures > 0 {
             *failures -= 1;
@@ -629,10 +717,67 @@ impl BusApi for FakeBus {
         Ok(g(&self.0.release_now)
             .get(seat)
             .cloned()
-            .unwrap_or_default())
+            .unwrap_or_else(|| (hgl_ai_bus::InboxRelease::default(), 0)))
+    }
+    async fn inbox_release_notice_put(
+        &self,
+        seat: &Seat,
+        notice: &hgl_ai_bus::PendingNotice,
+    ) -> Result<()> {
+        if self.0.release_refused.load(Ordering::SeqCst) {
+            return Err(BusError::Nats("release notice refused".into()));
+        }
+        let len = serde_json::to_vec(notice)
+            .map_err(|e| BusError::Nats(e.to_string()))?
+            .len();
+        if len + 512 > hgl_ai_bus::MAX_VALUE_BYTES {
+            return Err(BusError::Nats(format!(
+                "release notice {} exceeds MAX_VALUE_BYTES",
+                notice.id
+            )));
+        }
+        self.0.release_notice_puts.fetch_add(1, Ordering::SeqCst);
+        g(&self.0.release_notices).insert((seat.clone(), notice.id.clone()), notice.clone());
+        Ok(())
+    }
+    async fn inbox_release_notice_get(
+        &self,
+        seat: &Seat,
+        notice_id: &str,
+    ) -> Result<Option<hgl_ai_bus::PendingNotice>> {
+        let mut failures = g(&self.0.release_read_failures);
+        if *failures > 0 {
+            *failures -= 1;
+            return Err(BusError::Nats("release notice unreadable".into()));
+        }
+        drop(failures);
+        Ok(g(&self.0.release_notices)
+            .get(&(seat.clone(), notice_id.to_string()))
+            .cloned())
+    }
+    async fn inbox_release_notice_del(&self, seat: &Seat, notice_id: &str) -> Result<()> {
+        g(&self.0.release_notices).remove(&(seat.clone(), notice_id.to_string()));
+        Ok(())
     }
     async fn inbox_settled_through(&self, seat: &Seat) -> Result<Option<u64>> {
+        let mut failures = g(&self.0.settled_through_failures);
+        if *failures > 0 {
+            *failures -= 1;
+            return Err(BusError::Nats("consumer info unavailable".into()));
+        }
+        drop(failures);
         Ok(g(&self.0.settled_through).get(seat).copied())
+    }
+    async fn retained_note(
+        &self,
+        recipient: &Seat,
+        from: u64,
+        msg_id: &str,
+    ) -> Result<Option<u64>> {
+        Ok(g(&self.0.retained_notes)
+            .iter()
+            .find(|(to, seq, id)| to == recipient && *seq >= from && id == msg_id)
+            .map(|(_, seq, _)| *seq))
     }
     async fn send(&self, note: &Note) -> Result<()> {
         note.validate().map_err(BusError::Proto)?;
@@ -663,7 +808,9 @@ impl BusApi for FakeBus {
             });
         }
         if g(&self.0.sent_ids).insert(id.to_string()) {
+            let seq = self.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
             g(&self.0.sent).push(note.clone());
+            g(&self.0.retained_notes).push((note.recipient.clone(), seq, id.to_string()));
         }
         if let Some(n) = g(&self.0.send_lost_replies)
             .get_mut(&note.kind)
@@ -792,6 +939,8 @@ fn no_responders() -> BusError {
 pub struct FakeLease {
     bus: FakeBus,
     name: String,
+    holder: String,
+    token: String,
     rev: u64,
 }
 
@@ -821,7 +970,15 @@ impl FakeLease {
 
 impl LeaseApi for FakeLease {
     fn claim(&self) -> hgl_ai_bus::power::Claim {
-        unreachable!("legacy host")
+        hgl_ai_bus::power::Claim {
+            name: self.name.clone(),
+            identity: 1,
+            record: hgl_ai_proto::LockRecord {
+                holder: self.holder.clone(),
+                acquired_at: "now".into(),
+                token: self.token.clone(),
+            },
+        }
     }
     async fn refresh(&mut self) -> Result<()> {
         loop {
@@ -954,6 +1111,9 @@ impl DeliveryApi for FakeDelivery {
             return Err(BusError::Nats("term failed".into()));
         }
         self.record(Ev::Term);
+        if g(&self.bus.0.lost_terms).remove(&self.seq) {
+            return Err(BusError::Nats("term confirmation lost".into()));
+        }
         Ok(())
     }
     async fn in_progress(&self) -> Result<()> {

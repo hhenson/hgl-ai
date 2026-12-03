@@ -1,25 +1,52 @@
 //! Durable, authenticated release decisions and pending termination notices for a
 //! headless controller's bridge (hgl-ai#764).
 //!
-//! Stored in `HGL_STATE` under [`inbox_release_key`], writable only by the
-//! `controller-bridge` hub role (and admin) in both install layouts, and signed with
-//! the authority's NKey when connected via NKey. An unauthenticated, tampered or
-//! wrong-seat record is ignored on read.
+//! Stored in `HGL_STATE` under `inbox.release.>`, writable only by the
+//! `controller-bridge` hub role (and admin) in both NKey install layouts, and always
+//! signed with an isolated Ed25519 NKey (including on legacy shared-token hubs).
+//!
+//! - [`inbox_release_key`] (`inbox.release.<seat>`) holds the compact decision and
+//!   pending-notice index, fenced by [`ReleaseFence`] and updated with JetStream
+//!   compare-and-set (`expected_last_subject_sequence`).
+//! - [`inbox_release_notice_key`] (`inbox.release.<seat>.n.<hash>`) holds one signed
+//!   [`PendingNotice`] body per notice ID so large dead-letter bodies never push the
+//!   index over the KV value limit.
+//!
+//! An unsigned, tampered, wrong-seat or wrong-key record is always ignored on read.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use async_nats::jetstream::context::Publish;
 use chrono::{DateTime, Utc};
+pub use hgl_ai_proto::inbox_release_notice_key;
 use hgl_ai_proto::{KV_STATE, Seat, TaskKey};
 use nkeys::KeyPair;
 use serde::{Deserialize, Serialize};
 
 use crate::{Bus, BusError, Result, check_state_key, check_value_size, nats, screen::is_put};
 
-const RELEASE_DOMAIN: &[u8] = b"hgl-ai inbox release v1\0";
+const RELEASE_DOMAIN: &[u8] = b"hgl-ai inbox release v2\0";
+const RELEASE_NOTICE_DOMAIN: &[u8] = b"hgl-ai inbox release notice v2\0";
+
+/// Generate a fresh Ed25519 NKey user seed for isolated release signing.
+pub fn generate_release_seed() -> String {
+    KeyPair::new_user()
+        .seed()
+        .expect("fresh user keypair has seed")
+}
 
 /// The `HGL_STATE` key holding [`InboxRelease`] for `seat`.
 pub fn inbox_release_key(seat: &Seat) -> String {
     format!("inbox.release.{seat}")
+}
+
+/// Identifies the seat lease generation that owns `inbox.release.<seat>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseFence {
+    /// Monotonic generation incremented on every seat takeover (starts at 1).
+    pub generation: u64,
+    /// The `HGL_LOCKS` seat lease acquisition token owning this generation.
+    pub lease_token: String,
 }
 
 /// What the seat's bridge decided for a handled delivery until the hub confirms its
@@ -48,8 +75,26 @@ pub enum NoticeReason {
     CannotStart,
 }
 
-/// A pending dead-letter or cannot-start notice, kept across termination and restart
-/// until the hub confirms its send with [`Self::id`] as `Nats-Msg-Id`.
+/// Compact metadata for a pending notice stored in [`InboxRelease`]; the full body lives
+/// in its own signed KV record under [`inbox_release_notice_key`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingNoticeMeta {
+    /// Stable `Nats-Msg-Id` so retries across failures and restarts deduplicate on the hub.
+    pub id: String,
+    pub reason: NoticeReason,
+    /// Deliveries that must be terminated before this notice may be sent.
+    #[serde(default)]
+    pub wait_for: BTreeSet<u64>,
+    /// Highest stream sequence among the deliveries reported by this notice; any prior
+    /// publication of `id` in `HGL_NOTES` has sequence `> after_seq`.
+    #[serde(default)]
+    pub after_seq: u64,
+    pub created_at: DateTime<Utc>,
+}
+
+/// A pending dead-letter or cannot-start notice, kept in its own signed KV record across
+/// termination and restart until the hub confirms its send with [`Self::id`] as
+/// `Nats-Msg-Id`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingNotice {
     /// Stable `Nats-Msg-Id` so retries across failures and restarts deduplicate on the hub.
@@ -58,11 +103,27 @@ pub struct PendingNotice {
     /// Deliveries that must be terminated before this notice may be sent.
     #[serde(default)]
     pub wait_for: BTreeSet<u64>,
+    /// Highest stream sequence among the deliveries reported by this notice; any prior
+    /// publication of `id` in `HGL_NOTES` has sequence `> after_seq`.
+    #[serde(default)]
+    pub after_seq: u64,
     pub from: Seat,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<TaskKey>,
     pub body: String,
     pub created_at: DateTime<Utc>,
+}
+
+impl PendingNotice {
+    pub fn meta(&self) -> PendingNoticeMeta {
+        PendingNoticeMeta {
+            id: self.id.clone(),
+            reason: self.reason,
+            wait_for: self.wait_for.clone(),
+            after_seq: self.after_seq,
+            created_at: self.created_at,
+        }
+    }
 }
 
 /// One persisted release decision with the time it was decided.
@@ -72,17 +133,20 @@ pub struct ReleaseEntry {
     pub decided_at: DateTime<Utc>,
 }
 
-/// Durable release decisions and pending notices for one headless controller seat.
+/// Durable release decisions and pending-notice index for one headless controller seat.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxRelease {
+    /// Seat lease generation owning the current record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<ReleaseFence>,
     /// Stream sequence -> pending ack or terminate decision, kept until the hub confirms
     /// settlement.
     #[serde(default)]
     pub decisions: BTreeMap<u64, ReleaseEntry>,
-    /// Notice ID -> pending dead-letter or cannot-start notice, kept until send
+    /// Notice ID -> pending dead-letter or cannot-start metadata, kept until send
     /// confirmation.
     #[serde(default)]
-    pub notices: BTreeMap<String, PendingNotice>,
+    pub notices: BTreeMap<String, PendingNoticeMeta>,
 }
 
 impl InboxRelease {
@@ -95,13 +159,20 @@ impl InboxRelease {
 struct ReleaseEnvelope {
     seat: Seat,
     payload: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    signer: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    signature: Option<String>,
+    signer: String,
+    signature: String,
 }
 
-fn signed_bytes(seat: &Seat, payload: &str) -> Vec<u8> {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NoticeEnvelope {
+    seat: Seat,
+    key: String,
+    payload: String,
+    signer: String,
+    signature: String,
+}
+
+fn signed_index_bytes(seat: &Seat, payload: &str) -> Vec<u8> {
     [
         RELEASE_DOMAIN,
         seat.as_str().as_bytes(),
@@ -111,23 +182,37 @@ fn signed_bytes(seat: &Seat, payload: &str) -> Vec<u8> {
     .concat()
 }
 
-fn encode_envelope(seat: &Seat, rec: &InboxRelease, signer: Option<&KeyPair>) -> Result<Vec<u8>> {
+fn signed_notice_bytes(seat: &Seat, key: &str, payload: &str) -> Vec<u8> {
+    [
+        RELEASE_NOTICE_DOMAIN,
+        seat.as_str().as_bytes(),
+        b"\0",
+        key.as_bytes(),
+        b"\0",
+        payload.as_bytes(),
+    ]
+    .concat()
+}
+
+fn verify_sig(key: &KeyPair, expected_pub: &str, signer: &str, sig_hex: &str, data: &[u8]) -> bool {
+    signer == expected_pub
+        && sig_hex.len() == 128
+        && hex::decode(sig_hex)
+            .ok()
+            .is_some_and(|sig| key.verify(data, &sig).is_ok())
+}
+
+fn encode_index_envelope(seat: &Seat, rec: &InboxRelease, signer: &KeyPair) -> Result<Vec<u8>> {
     let payload =
         serde_json::to_string(rec).map_err(|e| nats("encoding inbox release record", e))?;
-    let (signer, signature) = match signer {
-        Some(key) => {
-            let sig = key
-                .sign(&signed_bytes(seat, &payload))
-                .map_err(|_| BusError::Nats("cannot sign inbox release record".into()))?;
-            (Some(key.public_key()), Some(hex::encode(sig)))
-        }
-        None => (None, None),
-    };
+    let sig = signer
+        .sign(&signed_index_bytes(seat, &payload))
+        .map_err(|_| BusError::Nats("cannot sign inbox release record".into()))?;
     let envelope = ReleaseEnvelope {
         seat: seat.clone(),
         payload,
-        signer,
-        signature,
+        signer: signer.public_key(),
+        signature: hex::encode(sig),
     };
     let bytes =
         serde_json::to_vec(&envelope).map_err(|e| nats("encoding inbox release envelope", e))?;
@@ -135,10 +220,27 @@ fn encode_envelope(seat: &Seat, rec: &InboxRelease, signer: Option<&KeyPair>) ->
     Ok(bytes)
 }
 
-fn decode_envelope(
+/// Exact encoded byte size of a signed [`InboxRelease`] envelope for `seat` (for chunking
+/// large release batches within [`crate::MAX_VALUE_BYTES`]).
+pub fn encoded_inbox_release_size(seat: &Seat, rec: &InboxRelease) -> Result<usize> {
+    let payload =
+        serde_json::to_string(rec).map_err(|e| nats("encoding inbox release record", e))?;
+    // NKey user public keys are 56 ASCII bytes; Ed25519 signatures are 128 hex bytes.
+    let envelope = ReleaseEnvelope {
+        seat: seat.clone(),
+        payload,
+        signer: "U".repeat(56),
+        signature: "0".repeat(128),
+    };
+    serde_json::to_vec(&envelope)
+        .map(|b| b.len())
+        .map_err(|e| nats("encoding inbox release envelope", e))
+}
+
+fn decode_index_envelope(
     seat: &Seat,
     raw: &[u8],
-    expected_signer: Option<&KeyPair>,
+    expected_signer: &KeyPair,
 ) -> Option<InboxRelease> {
     let envelope: ReleaseEnvelope = match serde_json::from_slice(raw) {
         Ok(e) => e,
@@ -155,36 +257,17 @@ fn decode_envelope(
         );
         return None;
     }
-    match expected_signer {
-        Some(key) => {
-            let expected_pub = key.public_key();
-            let valid = envelope.signer.as_deref() == Some(expected_pub.as_str())
-                && envelope
-                    .signature
-                    .as_deref()
-                    .filter(|s| s.len() == 128)
-                    .and_then(|s| hex::decode(s).ok())
-                    .is_some_and(|sig| {
-                        key.verify(&signed_bytes(seat, &envelope.payload), &sig)
-                            .is_ok()
-                    });
-            if !valid {
-                tracing::warn!(
-                    %seat,
-                    "ignoring unauthenticated inbox release record"
-                );
-                return None;
-            }
-        }
-        None => {
-            if envelope.signer.is_some() || envelope.signature.is_some() {
-                tracing::warn!(
-                    %seat,
-                    "ignoring signed inbox release record on unauthenticated connection"
-                );
-                return None;
-            }
-        }
+    let expected_pub = expected_signer.public_key();
+    let data = signed_index_bytes(seat, &envelope.payload);
+    if !verify_sig(
+        expected_signer,
+        &expected_pub,
+        &envelope.signer,
+        &envelope.signature,
+        &data,
+    ) {
+        tracing::warn!(%seat, "ignoring unauthenticated inbox release record");
+        return None;
     }
     match serde_json::from_str::<InboxRelease>(&envelope.payload) {
         Ok(rec) => Some(rec),
@@ -195,44 +278,253 @@ fn decode_envelope(
     }
 }
 
+fn encode_notice_envelope(
+    seat: &Seat,
+    key: &str,
+    notice: &PendingNotice,
+    signer: &KeyPair,
+) -> Result<Vec<u8>> {
+    let payload =
+        serde_json::to_string(notice).map_err(|e| nats("encoding inbox release notice", e))?;
+    let sig = signer
+        .sign(&signed_notice_bytes(seat, key, &payload))
+        .map_err(|_| BusError::Nats("cannot sign inbox release notice".into()))?;
+    let envelope = NoticeEnvelope {
+        seat: seat.clone(),
+        key: key.to_string(),
+        payload,
+        signer: signer.public_key(),
+        signature: hex::encode(sig),
+    };
+    let bytes = serde_json::to_vec(&envelope)
+        .map_err(|e| nats("encoding inbox release notice envelope", e))?;
+    check_value_size(key, bytes.len())?;
+    Ok(bytes)
+}
+
+fn decode_notice_envelope(
+    seat: &Seat,
+    key: &str,
+    notice_id: &str,
+    raw: &[u8],
+    expected_signer: &KeyPair,
+) -> Option<PendingNotice> {
+    let envelope: NoticeEnvelope = match serde_json::from_slice(raw) {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::warn!(%seat, key, "ignoring unreadable inbox release notice: {e}");
+            return None;
+        }
+    };
+    if envelope.seat != *seat || envelope.key != key {
+        tracing::warn!(
+            %seat,
+            key,
+            recorded_seat = %envelope.seat,
+            recorded_key = %envelope.key,
+            "ignoring inbox release notice for another seat or key"
+        );
+        return None;
+    }
+    let expected_pub = expected_signer.public_key();
+    let data = signed_notice_bytes(seat, key, &envelope.payload);
+    if !verify_sig(
+        expected_signer,
+        &expected_pub,
+        &envelope.signer,
+        &envelope.signature,
+        &data,
+    ) {
+        tracing::warn!(%seat, key, "ignoring unauthenticated inbox release notice");
+        return None;
+    }
+    match serde_json::from_str::<PendingNotice>(&envelope.payload) {
+        Ok(notice) if notice.id == notice_id => Some(notice),
+        Ok(notice) => {
+            tracing::warn!(
+                %seat,
+                key,
+                expected = notice_id,
+                actual = %notice.id,
+                "ignoring inbox release notice with mismatched id"
+            );
+            None
+        }
+        Err(e) => {
+            tracing::warn!(%seat, key, "ignoring malformed inbox release notice payload: {e}");
+            None
+        }
+    }
+}
+
 impl Bus {
-    /// Persist `rec` for `seat` using the dedicated release authority when configured.
-    pub async fn inbox_release_put(&self, seat: &Seat, rec: &InboxRelease) -> Result<()> {
-        let target = self.release_authority.as_deref().unwrap_or(self);
-        target.inbox_release_put_direct(seat, rec).await
+    /// Attach an isolated bridge-only release identity from `[controller] credential_file`
+    /// (hgl-ai#764). On NKey hubs this opens a separate `controller-bridge` connection
+    /// whose public key must differ from this connection's key. On legacy shared-token
+    /// hubs this attaches an isolated Ed25519 NKey signer so release records remain
+    /// cryptographically authenticated and separate from turn credentials.
+    pub async fn with_release_credential(
+        self,
+        hub_url: &str,
+        cred: Option<crate::Credential>,
+    ) -> Result<Self> {
+        let Some(cred) = cred else {
+            return Err(BusError::Nats(
+                "controller.credential_file must hold an isolated NKey credential".into(),
+            ));
+        };
+        let kp = cred.nkey_keypair()?.ok_or_else(|| {
+            BusError::Nats("controller.credential_file must hold an NKey credential".into())
+        })?;
+        if self.uses_nkey() {
+            if cred.role() != Some("controller-bridge") {
+                return Err(BusError::Nats(
+                    "controller.credential_file needs a controller-bridge NKey hub credential"
+                        .into(),
+                ));
+            }
+            if self.nkey_public().as_deref() == Some(kp.public_key().as_str()) {
+                return Err(BusError::Nats(
+                    "controller.credential_file must be isolated from the bridge's ordinary hub NKey"
+                        .into(),
+                ));
+            }
+            let authority = Bus::connect_with(hub_url, Some(cred)).await?;
+            Ok(self.with_release_authority(authority))
+        } else {
+            if !matches!(cred.role(), None | Some("controller-bridge")) {
+                return Err(BusError::Nats(
+                    "controller.credential_file cannot reuse a non-controller-bridge hub role"
+                        .into(),
+                ));
+            }
+            Ok(self.with_release_signer(kp))
+        }
     }
 
-    async fn inbox_release_put_direct(&self, seat: &Seat, rec: &InboxRelease) -> Result<()> {
+    /// Attach an isolated Ed25519 NKey signer from its seed string (for legacy
+    /// shared-token hubs and tests).
+    pub fn with_release_signer_seed(self, seed: &str) -> Result<Self> {
+        let kp = KeyPair::from_seed(seed)
+            .map_err(|_| BusError::Nats("invalid release signer NKey seed".into()))?;
+        Ok(self.with_release_signer(kp))
+    }
+
+    /// Resolve the transport `Bus` and required Ed25519 release signer. Never falls back
+    /// to an unsigned connection.
+    fn release_channel(&self) -> Result<(&Bus, &KeyPair)> {
+        if let Some(authority) = self.release_authority.as_deref() {
+            let signer = authority
+                .release_signer
+                .as_deref()
+                .or(authority.note_signer.as_deref())
+                .ok_or_else(|| {
+                    BusError::Nats("release authority connection requires an NKey signer".into())
+                })?;
+            return Ok((authority, signer));
+        }
+        if let Some(signer) = self.release_signer.as_deref() {
+            return Ok((self, signer));
+        }
+        if let Some(signer) = self.note_signer.as_deref() {
+            return Ok((self, signer));
+        }
+        Err(BusError::Nats(
+            "inbox release decisions require an isolated NKey release signer".into(),
+        ))
+    }
+
+    /// Compare-and-set update of `inbox.release.<seat>` at `expected_revision` (0 means
+    /// the key does not exist yet). Returns the new KV revision, or [`BusError::Conflict`]
+    /// if another writer updated the record first.
+    pub async fn inbox_release_update(
+        &self,
+        seat: &Seat,
+        rec: &InboxRelease,
+        expected_revision: u64,
+    ) -> Result<u64> {
+        let (target, signer) = self.release_channel()?;
         let key = inbox_release_key(seat);
         check_state_key(&key)?;
-        let bytes = encode_envelope(seat, rec, self.note_signer.as_deref())?;
-        self.scoped_kv(KV_STATE, &key)
+        let bytes = encode_index_envelope(seat, rec, signer)?;
+        target
+            .scoped_kv(KV_STATE, &key)
+            .await?
+            .update(
+                &key,
+                Publish::build().payload(bytes.into()),
+                expected_revision,
+            )
+            .await
+    }
+
+    /// Read and authenticate the persisted release index for `seat` together with its
+    /// current KV revision (`0` when absent). An unreadable, deleted or unauthenticated
+    /// entry returns an empty [`InboxRelease`] with the existing KV revision so a fenced
+    /// CAS write can safely replace it.
+    pub async fn inbox_release_get(&self, seat: &Seat) -> Result<(InboxRelease, u64)> {
+        let (target, signer) = self.release_channel()?;
+        let key = inbox_release_key(seat);
+        check_state_key(&key)?;
+        let Some(m) = target.scoped_kv(KV_STATE, &key).await?.get(&key).await? else {
+            return Ok((InboxRelease::default(), 0));
+        };
+        let rev = m.sequence;
+        if !is_put(&m) {
+            return Ok((InboxRelease::default(), rev));
+        }
+        let rec = decode_index_envelope(seat, &m.payload, signer).unwrap_or_default();
+        Ok((rec, rev))
+    }
+
+    /// Persist one signed pending notice payload under `inbox.release.<seat>.n.<hash>`.
+    pub async fn inbox_release_notice_put(
+        &self,
+        seat: &Seat,
+        notice: &PendingNotice,
+    ) -> Result<()> {
+        let (target, signer) = self.release_channel()?;
+        let key = inbox_release_notice_key(seat, &notice.id);
+        check_state_key(&key)?;
+        let bytes = encode_notice_envelope(seat, &key, notice, signer)?;
+        target
+            .scoped_kv(KV_STATE, &key)
             .await?
             .put(&key, bytes)
             .await?;
         Ok(())
     }
 
-    /// Read and authenticate the persisted release record for `seat`. An absent,
-    /// unreadable or unauthenticated record returns an empty [`InboxRelease`].
-    pub async fn inbox_release_get(&self, seat: &Seat) -> Result<InboxRelease> {
-        let target = self.release_authority.as_deref().unwrap_or(self);
-        target.inbox_release_get_direct(seat).await
-    }
-
-    async fn inbox_release_get_direct(&self, seat: &Seat) -> Result<InboxRelease> {
-        let key = inbox_release_key(seat);
+    /// Read and authenticate one persisted pending notice payload.
+    pub async fn inbox_release_notice_get(
+        &self,
+        seat: &Seat,
+        notice_id: &str,
+    ) -> Result<Option<PendingNotice>> {
+        let (target, signer) = self.release_channel()?;
+        let key = inbox_release_notice_key(seat, notice_id);
         check_state_key(&key)?;
-        let Some(m) = self
+        let Some(m) = target
             .scoped_kv(KV_STATE, &key)
             .await?
             .get(&key)
             .await?
             .filter(is_put)
         else {
-            return Ok(InboxRelease::default());
+            return Ok(None);
         };
-        Ok(decode_envelope(seat, &m.payload, self.note_signer.as_deref()).unwrap_or_default())
+        Ok(decode_notice_envelope(
+            seat, &key, notice_id, &m.payload, signer,
+        ))
+    }
+
+    /// Delete one persisted pending notice payload after its removal from the index.
+    pub async fn inbox_release_notice_del(&self, seat: &Seat, notice_id: &str) -> Result<()> {
+        let (target, _signer) = self.release_channel()?;
+        let key = inbox_release_notice_key(seat, notice_id);
+        check_state_key(&key)?;
+        target.scoped_kv(KV_STATE, &key).await?.delete(&key).await?;
+        Ok(())
     }
 
     /// Highest stream sequence guaranteed already settled (acked or terminated) on
@@ -247,11 +539,44 @@ impl Bus {
 mod tests {
     use super::*;
 
-    fn sample_record(seat: &Seat) -> InboxRelease {
+    fn sample_notices(seat: &Seat) -> (PendingNotice, PendingNotice) {
         let now = DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::seconds(1_700_000_000);
         let dead_id = hgl_ai_proto::dead_letter_notice_id(seat, 10);
         let cannot_id = hgl_ai_proto::cannot_start_notice_id(seat, &[12, 11]);
+        let dead = PendingNotice {
+            id: dead_id,
+            reason: NoticeReason::DeadLetter,
+            wait_for: [10].into(),
+            after_seq: 10,
+            from: seat.clone(),
+            task: Some(TaskKey {
+                repo: "demo".into(),
+                issue: 7,
+            }),
+            body: "[bridge] Dead letter: ...".into(),
+            created_at: now,
+        };
+        let cannot = PendingNotice {
+            id: cannot_id,
+            reason: NoticeReason::CannotStart,
+            wait_for: [11, 12].into(),
+            after_seq: 12,
+            from: seat.clone(),
+            task: None,
+            body: "[bridge] host/controller: cannot start...".into(),
+            created_at: now,
+        };
+        (dead, cannot)
+    }
+
+    fn sample_record(seat: &Seat) -> InboxRelease {
+        let now = DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::seconds(1_700_000_000);
+        let (dead, cannot) = sample_notices(seat);
         InboxRelease {
+            fence: Some(ReleaseFence {
+                generation: 3,
+                lease_token: "0123456789abcdef0123456789abcdef".into(),
+            }),
             decisions: [
                 (
                     9,
@@ -264,7 +589,7 @@ mod tests {
                     10,
                     ReleaseEntry {
                         decision: ReleaseDecision::DeadLetter {
-                            notice_id: Some(dead_id.clone()),
+                            notice_id: Some(dead.id.clone()),
                         },
                         decided_at: now,
                     },
@@ -273,7 +598,7 @@ mod tests {
                     11,
                     ReleaseEntry {
                         decision: ReleaseDecision::CannotStart {
-                            notice_id: cannot_id.clone(),
+                            notice_id: cannot.id.clone(),
                         },
                         decided_at: now,
                     },
@@ -281,33 +606,8 @@ mod tests {
             ]
             .into(),
             notices: [
-                (
-                    dead_id.clone(),
-                    PendingNotice {
-                        id: dead_id,
-                        reason: NoticeReason::DeadLetter,
-                        wait_for: [10].into(),
-                        from: seat.clone(),
-                        task: Some(TaskKey {
-                            repo: "demo".into(),
-                            issue: 7,
-                        }),
-                        body: "[bridge] Dead letter: ...".into(),
-                        created_at: now,
-                    },
-                ),
-                (
-                    cannot_id.clone(),
-                    PendingNotice {
-                        id: cannot_id,
-                        reason: NoticeReason::CannotStart,
-                        wait_for: [11, 12].into(),
-                        from: seat.clone(),
-                        task: None,
-                        body: "[bridge] host/controller: cannot start...".into(),
-                        created_at: now,
-                    },
-                ),
+                (dead.id.clone(), dead.meta()),
+                (cannot.id.clone(), cannot.meta()),
             ]
             .into(),
         }
@@ -324,29 +624,86 @@ mod tests {
         check_state_key(&key_name).unwrap();
 
         let rec = sample_record(&seat);
-        let signed = encode_envelope(&seat, &rec, Some(&key)).unwrap();
+        let signed = encode_index_envelope(&seat, &rec, &key).unwrap();
         assert_eq!(
-            decode_envelope(&seat, &signed, Some(&key)),
+            encoded_inbox_release_size(&seat, &rec).unwrap(),
+            signed.len()
+        );
+        assert_eq!(
+            decode_index_envelope(&seat, &signed, &key),
             Some(rec.clone())
         );
 
         // Wrong seat: rejected even with the same key.
-        assert_eq!(decode_envelope(&other_seat, &signed, Some(&key)), None);
+        assert_eq!(decode_index_envelope(&other_seat, &signed, &key), None);
         // Wrong key: rejected.
-        assert_eq!(decode_envelope(&seat, &signed, Some(&attacker)), None);
+        assert_eq!(decode_index_envelope(&seat, &signed, &attacker), None);
         // Forged signature by attacker: rejected by the real key.
-        let forged = encode_envelope(&seat, &rec, Some(&attacker)).unwrap();
-        assert_eq!(decode_envelope(&seat, &forged, Some(&key)), None);
-        // Unsigned payload: rejected by an NKey authority.
-        let unsigned = encode_envelope(&seat, &rec, None).unwrap();
-        assert_eq!(decode_envelope(&seat, &unsigned, Some(&key)), None);
-        // Unsigned payload accepted on a non-NKey (shared-token) connection.
-        assert_eq!(decode_envelope(&seat, &unsigned, None), Some(rec.clone()));
+        let forged = encode_index_envelope(&seat, &rec, &attacker).unwrap();
+        assert_eq!(decode_index_envelope(&seat, &forged, &key), None);
+        // Unsigned payload (missing signer/signature): always rejected.
+        let unsigned = serde_json::to_vec(&serde_json::json!({
+            "seat": seat,
+            "payload": serde_json::to_string(&rec).unwrap(),
+        }))
+        .unwrap();
+        assert_eq!(decode_index_envelope(&seat, &unsigned, &key), None);
         // Tampered payload: rejected.
         let mut env: ReleaseEnvelope = serde_json::from_slice(&signed).unwrap();
         env.payload.push(' ');
         let tampered = serde_json::to_vec(&env).unwrap();
-        assert_eq!(decode_envelope(&seat, &tampered, Some(&key)), None);
+        assert_eq!(decode_index_envelope(&seat, &tampered, &key), None);
+    }
+
+    #[test]
+    fn signed_notice_payload_round_trips_and_rejects_forgery() {
+        let seat = Seat::new("controller").unwrap();
+        let other_seat = Seat::new("other").unwrap();
+        let key = KeyPair::new_user();
+        let attacker = KeyPair::new_user();
+        let (dead, cannot) = sample_notices(&seat);
+        let key_name = inbox_release_notice_key(&seat, &dead.id);
+        assert!(
+            key_name.starts_with("inbox.release.controller.n."),
+            "{key_name}"
+        );
+        check_state_key(&key_name).unwrap();
+
+        let signed = encode_notice_envelope(&seat, &key_name, &dead, &key).unwrap();
+        assert_eq!(
+            decode_notice_envelope(&seat, &key_name, &dead.id, &signed, &key),
+            Some(dead.clone())
+        );
+        // Wrong seat, wrong key, wrong notice id, wrong signer, tampered payload: all rejected.
+        assert_eq!(
+            decode_notice_envelope(&other_seat, &key_name, &dead.id, &signed, &key),
+            None
+        );
+        assert_eq!(
+            decode_notice_envelope(
+                &seat,
+                &inbox_release_notice_key(&seat, &cannot.id),
+                &dead.id,
+                &signed,
+                &key
+            ),
+            None
+        );
+        assert_eq!(
+            decode_notice_envelope(&seat, &key_name, &cannot.id, &signed, &key),
+            None
+        );
+        assert_eq!(
+            decode_notice_envelope(&seat, &key_name, &dead.id, &signed, &attacker),
+            None
+        );
+        let mut env: NoticeEnvelope = serde_json::from_slice(&signed).unwrap();
+        env.payload.push(' ');
+        let tampered = serde_json::to_vec(&env).unwrap();
+        assert_eq!(
+            decode_notice_envelope(&seat, &key_name, &dead.id, &tampered, &key),
+            None
+        );
     }
 
     #[test]

@@ -59,7 +59,9 @@ pub use cred::{Credential, parse_credential, read_credential};
 pub use feed::{Feed, StreamMsg};
 pub use fence::{FENCE_MIN_SERVER, fence_supported, server_version};
 pub use inbox_release::{
-    InboxRelease, NoticeReason, PendingNotice, ReleaseDecision, ReleaseEntry, inbox_release_key,
+    InboxRelease, NoticeReason, PendingNotice, PendingNoticeMeta, ReleaseDecision, ReleaseEntry,
+    ReleaseFence, encoded_inbox_release_size, generate_release_seed, inbox_release_key,
+    inbox_release_notice_key,
 };
 pub use inbox_wait::{CHECK_BUDGET, InboxHeld, MAX_LISTED, inbox_held_key};
 pub use screen::{ScreenAnswer, ScreenRuleEntry};
@@ -315,6 +317,8 @@ pub struct Bus {
     note_signer: Option<Box<nkeys::KeyPair>>,
     /// Dedicated `controller-bridge` hub connection for durable release decisions (hgl-ai#764).
     release_authority: Option<Arc<Bus>>,
+    /// Isolated Ed25519 signer for durable release decisions on legacy shared-token hubs (hgl-ai#764).
+    release_signer: Option<Arc<nkeys::KeyPair>>,
     intake: Arc<Intake>,
     url: String,
     who: String,
@@ -449,6 +453,7 @@ impl Bus {
             cred_role,
             note_signer,
             release_authority: None,
+            release_signer: None,
             intake: Arc::default(),
             url: url.to_string(),
             who,
@@ -493,6 +498,13 @@ impl Bus {
         self
     }
 
+    /// Attach an isolated Ed25519 NKey signer for durable release decisions on legacy
+    /// shared-token hubs (hgl-ai#764), keeping release signing separate from turn credentials.
+    pub fn with_release_signer(mut self, signer: nkeys::KeyPair) -> Self {
+        self.release_signer = Some(Arc::new(signer));
+        self
+    }
+
     /// Whether this connection authenticated with an NKey hub user credential.
     pub fn uses_nkey(&self) -> bool {
         self.uses_nkey
@@ -501,6 +513,11 @@ impl Bus {
     /// The hub role named in this connection's NKey credential, if any.
     pub fn credential_role(&self) -> Option<&str> {
         self.cred_role.as_deref()
+    }
+
+    /// The public NKey of this connection's hub credential, if connected via NKey.
+    pub fn nkey_public(&self) -> Option<String> {
+        self.note_signer.as_deref().map(nkeys::KeyPair::public_key)
     }
 
     fn api_subject(&self, suffix: &str) -> String {

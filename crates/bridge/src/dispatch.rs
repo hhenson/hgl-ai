@@ -100,7 +100,7 @@ impl<B: BusApi> Bridge<B> {
         // durable release record first so any saved ack or terminate decision runs without
         // starting a turn again (hgl-ai#764).
         if seat.cfg.headless {
-            if self.adopt_release_record(seat.name(), st).await.is_err() {
+            if self.adopt_release_record(seat, st).await.is_err() {
                 st.deferred.push((d, Instant::now() + self.opts.hub_retry));
                 return;
             }
@@ -848,7 +848,7 @@ impl<B: BusApi> Bridge<B> {
         d: &Arc<B::Delivery>,
         n: u32,
         why: &str,
-    ) -> Option<hgl_ai_bus::PendingNotice> {
+    ) -> Option<Arc<hgl_ai_bus::PendingNotice>> {
         let note = d.note();
         let seq = d.seq();
         tracing::error!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %note.kind, failures = n, "dead letter: {why}");
@@ -868,8 +868,8 @@ impl<B: BusApi> Bridge<B> {
             note.kind,
             note.sender
         );
-        // Bound the quoted note so multiple pending dead letters still fit inside one
-        // `InboxRelease` KV value (`MAX_VALUE_BYTES`).
+        // Bound the quoted note so each signed notice KV record stays well under the KV
+        // value limit and the published notice fits comfortably inside `MAX_NOTE_BYTES`.
         let room = (64usize << 10).saturating_sub(head.len());
         let mut quoted = describe_note(seq, note);
         if quoted.len() > room {
@@ -880,15 +880,16 @@ impl<B: BusApi> Bridge<B> {
             quoted.truncate(cut);
             quoted.push_str("\n(cut off)\n");
         }
-        Some(hgl_ai_bus::PendingNotice {
+        Some(Arc::new(hgl_ai_bus::PendingNotice {
             id: hgl_ai_proto::dead_letter_notice_id(seat.name(), seq),
             reason: hgl_ai_bus::NoticeReason::DeadLetter,
             wait_for: [seq].into(),
+            after_seq: seq,
             from: seat.name().clone(),
             task: note.task(),
             body: head + &quoted,
             created_at: chrono::Utc::now(),
-        })
+        }))
     }
 
     /// `runtime family/model`.
