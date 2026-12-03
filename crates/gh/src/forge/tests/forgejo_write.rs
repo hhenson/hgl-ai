@@ -49,6 +49,7 @@ enum Opened {
 }
 
 type Hook = Box<dyn FnOnce() + Send>;
+type StateHook = Box<dyn FnOnce(&mut State) + Send>;
 
 struct State {
     head: String,
@@ -73,6 +74,9 @@ struct State {
     reviews_reads: usize,
     /// Run when the reviews list has been read this many times.
     on_reviews_read: Option<(usize, Hook)>,
+    pull_reads: usize,
+    /// Applied when pull request #7 has been read this many times (a push between reads).
+    on_pull_read: Option<(usize, StateHook)>,
 }
 
 /// A stateful Forgejo for pull request #7 of `org-alpha/alpha`.
@@ -106,6 +110,8 @@ impl Fake {
                 writes: Vec::new(),
                 reviews_reads: 0,
                 on_reviews_read: None,
+                pull_reads: 0,
+                on_pull_read: None,
             }),
         })
     }
@@ -179,7 +185,18 @@ impl Fake {
         if let Some(hook) = pending {
             hook();
         }
-        let s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap();
+        if path == format!("{R}/pulls/7") {
+            s.pull_reads += 1;
+            if let Some((n, hook)) = s.on_pull_read.take() {
+                if n == s.pull_reads {
+                    hook(&mut s);
+                } else {
+                    s.on_pull_read = Some((n, hook));
+                }
+            }
+        }
+        let s = s;
         let review_comments = format!("{R}/pulls/7/reviews/");
         match path {
             p if p == format!("{R}/pulls/7") || p == format!("{R}/pulls/42") => Self::json(
@@ -435,9 +452,9 @@ impl Fx {
     }
 }
 
-/// The link that names the thread whose first comment is `id` on pull request `pr`.
-fn link(pr: u64, id: u64) -> String {
-    format!("{WEB}/org-alpha/alpha/pulls/{pr}/files#issuecomment-{id}")
+/// The thread ID (`ReviewThread::id`) of the thread whose first comment is `id`.
+fn tid(id: u64) -> String {
+    id.to_string()
 }
 
 fn key(id: u64) -> ThreadKey {
@@ -456,7 +473,7 @@ fn none() -> Guard<'static> {
 fn request(thread: u64, head: &str) -> Request {
     Request {
         number: 7,
-        thread: link(7, thread),
+        thread: tid(thread),
         head: head.into(),
         reply: "Fixed in the next commit.".into(),
     }
@@ -515,11 +532,12 @@ impl Run for ForgejoRun {
     }
 
     fn thread(&self) -> String {
-        link(wc::NUMBER, self.thread)
+        tid(self.thread)
     }
 
     fn foreign_thread(&self) -> String {
-        link(8, self.thread)
+        // Another pull request's thread: no thread of this one has its ID.
+        tid(999_999)
     }
 }
 
@@ -539,7 +557,10 @@ impl Harness for Forgejo {
         let record = |store: &Memory, id: u64, resolved: bool| {
             let mut r = key(id).open();
             if resolved {
-                r.resolved = Some(findings::Resolved { head: HEAD.into() });
+                r.resolved = Some(findings::Resolved {
+                    head: HEAD.into(),
+                    covered: id,
+                });
             }
             store
                 .entries
@@ -699,13 +720,7 @@ async fn a_thread_is_opened_when_first_seen_and_unresolved_until_resolved() {
         .unwrap();
     assert_eq!(threads.len(), 1);
     assert!(!threads[0].resolved);
-    let url = threads[0]
-        .first_comment
-        .as_ref()
-        .unwrap()
-        .discussion_url
-        .clone();
-    assert_eq!(url.as_deref(), Some(link(7, t).as_str()));
+    assert_eq!(threads[0].id, tid(t));
     // Opened, not resolved, and by the hub key of this forge, repository, PR and comment.
     let entries = store.entries.lock().unwrap().clone();
     assert_eq!(entries.len(), 1);
@@ -724,7 +739,7 @@ async fn a_thread_is_opened_when_first_seen_and_unresolved_until_resolved() {
     // Resolved through the port: the next read says so.
     assert_eq!(
         fx.forge(Some(&store))
-            .resolve_review_thread("alpha", 7, HEAD, &link(7, t), &none())
+            .resolve_review_thread("alpha", 7, HEAD, &tid(t), &none())
             .await
             .unwrap(),
         ThreadResolution::Resolved
@@ -844,7 +859,7 @@ async fn a_truncated_answer_is_settled_by_reading_the_thread() {
     fx.fake.set(|s| s.review_answer = Answer::Truncated);
     let got = fx
         .forge(Some(&store))
-        .reply_to_review_thread("alpha", 7, HEAD, &link(7, t), "fixed", &none())
+        .reply_to_review_thread("alpha", 7, HEAD, &tid(t), "fixed", &none())
         .await
         .unwrap();
     assert!(
@@ -894,13 +909,13 @@ async fn a_retry_after_the_head_moved_is_already_resolved() {
         .fake
         .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 3);
     fx.forge(Some(&store))
-        .resolve_review_thread("alpha", 7, HEAD, &link(7, t), &none())
+        .resolve_review_thread("alpha", 7, HEAD, &tid(t), &none())
         .await
         .unwrap();
     fx.fake.set(|s| s.head = OTHER_HEAD.into());
     assert_eq!(
         fx.forge(Some(&store))
-            .resolve_review_thread("alpha", 7, HEAD, &link(7, t), &none())
+            .resolve_review_thread("alpha", 7, HEAD, &tid(t), &none())
             .await
             .unwrap(),
         ThreadResolution::AlreadyResolved
@@ -971,7 +986,8 @@ impl findings::FindingStore for Racing {
             let mut e = self.inner.entries.lock().unwrap();
             if let Some((v, rev)) = e.get_mut(key) {
                 let mut r: Value = serde_json::from_str(v).unwrap();
-                r["claims"] = json!(1);
+                r["pending"] =
+                    json!({"owner": "f".repeat(32), "head": HEAD, "reply": "e".repeat(32)});
                 *v = r.to_string();
                 *rev += 1000;
             }
@@ -1004,10 +1020,14 @@ async fn of_two_replies_started_together_only_one_posts() {
     .unwrap()
     .with_findings(&store);
     let err = forge
-        .reply_to_review_thread("alpha", 7, HEAD, &link(7, t), "fixed", &none())
+        .reply_to_review_thread("alpha", 7, HEAD, &tid(t), "fixed", &none())
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("in progress"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("owns the record now; nothing written"),
+        "{err}"
+    );
     assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 0);
 }
 
@@ -1052,7 +1072,7 @@ async fn without_records_every_thread_is_unresolved_and_resolve_cannot_be_satisf
     let forge = fx.forge(None);
     assert!(!forge.review_threads("alpha", 7).await.unwrap()[0].resolved);
     let err = forge
-        .resolve_review_thread("alpha", 7, HEAD, &link(7, t), &none())
+        .resolve_review_thread("alpha", 7, HEAD, &tid(t), &none())
         .await
         .unwrap_err();
     assert!(
@@ -1342,4 +1362,342 @@ async fn writes_without_a_credential_are_refused_before_any_request() {
         Err(Error::Auth(_))
     ));
     assert!(fx.fake.writes().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------
+// Review 5912
+// ---------------------------------------------------------------------------------------
+
+/// 5912.1: a comment that joins a resolved conversation (here a later owner question at
+/// the same file and line) opens it again; the gate sees it, and a resolve closes it anew.
+#[tokio::test]
+async fn a_later_comment_at_a_resolved_line_opens_the_thread_again() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let s = settings();
+    let t = fx
+        .fake
+        .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 1);
+    let forge = fx.forge(Some(&store));
+    thread_resolve::resolve(
+        &forge,
+        &s,
+        "alpha",
+        &Asker::Seat(seat("r5")),
+        &request(t, HEAD),
+        &none(),
+    )
+    .await
+    .unwrap();
+    assert!(forge.review_threads("alpha", 7).await.unwrap()[0].resolved);
+    // The owner asks at the line just resolved, on a later commit.
+    fx.fake.set(|s| s.head = OTHER_HEAD.into());
+    fx.fake
+        .thread("owner-login", "Why this default?", "src/a.rs", 1);
+    let threads = forge.review_threads("alpha", 7).await.unwrap();
+    assert_eq!(threads.len(), 1, "one conversation at that line");
+    assert!(
+        !threads[0].resolved,
+        "the late question keeps the gate closed"
+    );
+    assert_eq!(
+        crate::gate::unresolved_threads(&threads, &s.review_bot).other,
+        1
+    );
+    // Not an already-resolved retry: resolved again, covering the question.
+    assert_eq!(
+        forge
+            .resolve_review_thread("alpha", 7, OTHER_HEAD, &tid(t), &none())
+            .await
+            .unwrap(),
+        ThreadResolution::Resolved
+    );
+    assert!(forge.review_threads("alpha", 7).await.unwrap()[0].resolved);
+}
+
+/// 5912.2: one owner per reply. An attempt whose claim was taken over (by a retry of the
+/// same reply) before it posted posts nothing.
+#[tokio::test]
+async fn a_reply_taken_over_before_its_post_posts_nothing() {
+    let fx = Fx::new();
+    let t = fx
+        .fake
+        .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 3);
+    let store = Hooked {
+        inner: Memory::default(),
+        gets: Mutex::new(0),
+        // Reads: none yet (1), the record just opened (2), then the ownership check right
+        // before the post (3).
+        at: 3,
+    };
+    let forge = fx.forge_over(&store);
+    let err = forge
+        .reply_to_review_thread("alpha", 7, HEAD, &tid(t), "fixed", &none())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("owns the record now"), "{err}");
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 0);
+}
+
+/// 5912.2 and .4: another reply whose outcome is not known (claimed, and not on the
+/// thread) blocks a different reply: nothing is written.
+#[tokio::test]
+async fn a_different_reply_waits_for_one_whose_outcome_is_unknown() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx
+        .fake
+        .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 3);
+    let k = key(t);
+    let mut r = k.open();
+    r.pending = Some(findings::Pending {
+        owner: "a".repeat(32),
+        head: HEAD.into(),
+        reply: findings::reply_digest("an earlier reply"),
+    });
+    store
+        .entries
+        .lock()
+        .unwrap()
+        .insert(k.key(), (serde_json::to_string(&r).unwrap(), 1));
+    let err = fx
+        .forge(Some(&store))
+        .reply_to_review_thread("alpha", 7, HEAD, &tid(t), "fixed", &none())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("is pending and its outcome is not known"),
+        "{err}"
+    );
+    assert!(fx.fake.writes().is_empty());
+}
+
+/// 5912.4: a reply made at A whose answer was lost is settled by its own marker before a
+/// different reply at B posts; the closure at B covers B's reply, and A's is not taken
+/// for B's.
+#[tokio::test]
+async fn a_reply_lost_at_one_head_is_settled_before_a_reply_at_another() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx
+        .fake
+        .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 3);
+    fx.fake.set(|s| s.review_answer = Answer::Lost);
+    assert!(
+        fx.forge(Some(&store))
+            .reply_to_review_thread("alpha", 7, HEAD, &tid(t), "fixed at A", &none())
+            .await
+            .is_err()
+    );
+    fx.fake.set(|s| {
+        s.review_answer = Answer::Ok;
+        s.head = OTHER_HEAD.into();
+    });
+    let s = settings();
+    let mut req = request(t, OTHER_HEAD);
+    req.reply = "fixed at B".into();
+    assert_eq!(
+        thread_resolve::resolve(
+            &fx.forge(Some(&store)),
+            &s,
+            "alpha",
+            &Asker::Owner,
+            &req,
+            &none()
+        )
+        .await
+        .unwrap(),
+        ThreadResolution::Resolved
+    );
+    let posts: Vec<Value> = fx
+        .fake
+        .writes()
+        .into_iter()
+        .filter(|(w, _)| *w == format!("POST {R}/pulls/7/reviews"))
+        .filter_map(|(_, b)| b)
+        .collect();
+    assert_eq!(posts.len(), 2, "A's reply once, B's once");
+    assert_eq!(posts[1]["commit_id"], OTHER_HEAD);
+    assert!(
+        posts[1]["comments"][0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("fixed at B")
+    );
+    let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+    assert_eq!(record.pending, None);
+    assert_eq!(record.resolved.unwrap().head, OTHER_HEAD);
+}
+
+/// 5912.3: a push while the thread is being resolved leaves it open: before the closure
+/// (nothing written) or right after it (the closure is undone), reported as HeadMoved.
+#[tokio::test]
+async fn a_push_during_resolution_leaves_the_thread_open() {
+    // Pull reads in a resolve: the head check (1), right before the closure (2), right
+    // after it (3).
+    for at in [2, 3] {
+        let fx = Fx::new();
+        let store = Memory::default();
+        let t = fx
+            .fake
+            .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 3);
+        let before = fx.fake.state.lock().unwrap().pull_reads;
+        fx.fake.set(move |s| {
+            s.on_pull_read = Some((
+                before + at,
+                Box::new(|s: &mut State| s.head = OTHER_HEAD.into()),
+            ))
+        });
+        let got = fx
+            .forge(Some(&store))
+            .resolve_review_thread("alpha", 7, HEAD, &tid(t), &none())
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            ThreadResolution::HeadMoved {
+                head: OTHER_HEAD.into()
+            },
+            "push at read {at}"
+        );
+        assert!(
+            !fx.forge(Some(&store))
+                .review_threads("alpha", 7)
+                .await
+                .unwrap()[0]
+                .resolved,
+            "push at read {at}"
+        );
+    }
+}
+
+/// 5912.3: a reply is made on the head asked for, never on the opening comment's commit.
+#[tokio::test]
+async fn a_reply_is_made_on_the_head_asked_for() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    fx.fake.set(|s| s.head = MAIN.into());
+    let t = fx
+        .fake
+        .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 3);
+    fx.fake.set(|s| s.head = HEAD.into());
+    fx.forge(Some(&store))
+        .reply_to_review_thread("alpha", 7, HEAD, &tid(t), "fixed", &none())
+        .await
+        .unwrap();
+    let (_, Some(review)) = fx.writes_last() else {
+        panic!()
+    };
+    assert_eq!(review["commit_id"], HEAD);
+}
+
+/// 5912.5: a reader whose role may not write records (a seat, a builder) reads a thread
+/// with no record as open, and cannot resolve it.
+#[tokio::test]
+async fn a_reader_that_may_not_write_records_reads_threads_open() {
+    let fx = Fx::new();
+    let t = fx
+        .fake
+        .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 3);
+    let store = ReadOnly(Memory::default());
+    let forge = fx.forge_over(&store);
+    let threads = forge.review_threads("alpha", 7).await.unwrap();
+    assert!(!threads[0].resolved);
+    let err = forge
+        .resolve_review_thread("alpha", 7, HEAD, &tid(t), &none())
+        .await
+        .unwrap_err();
+    assert!(findings::denied(&err), "{err}");
+    assert!(store.0.entries.lock().unwrap().is_empty());
+}
+
+/// A store whose `at`-th read finds another attempt's claim (it took the reply over).
+struct Hooked {
+    inner: Memory,
+    gets: Mutex<usize>,
+    at: usize,
+}
+
+impl findings::FindingStore for Hooked {
+    fn get<'a>(&'a self, key: &'a str) -> Boxed<'a, Result<Option<(String, u64)>>> {
+        let n = {
+            let mut g = self.gets.lock().unwrap();
+            *g += 1;
+            *g
+        };
+        if n == self.at {
+            let mut e = self.inner.entries.lock().unwrap();
+            if let Some((v, rev)) = e.get_mut(key) {
+                let mut r: Value = serde_json::from_str(v).unwrap();
+                assert!(
+                    r["pending"].is_object(),
+                    "the hook runs on a claimed record"
+                );
+                r["pending"]["owner"] = json!("b".repeat(32));
+                *v = r.to_string();
+                *rev += 1000;
+            }
+        }
+        self.inner.get(key)
+    }
+
+    fn create<'a>(&'a self, key: &'a str, value: &'a str) -> Boxed<'a, Result<bool>> {
+        self.inner.create(key, value)
+    }
+
+    fn update<'a>(
+        &'a self,
+        key: &'a str,
+        value: &'a str,
+        revision: u64,
+    ) -> Boxed<'a, Result<Option<u64>>> {
+        self.inner.update(key, value, revision)
+    }
+}
+
+/// A store this role may read and not write, as the hub answers it.
+struct ReadOnly(Memory);
+
+fn refused_write() -> Error {
+    Error::Bus(hgl_ai_bus::BusError::Denied {
+        subject: "$KV.HGL_STATE.forge.findings.x".into(),
+        who: "seat".into(),
+    })
+}
+
+impl findings::FindingStore for ReadOnly {
+    fn get<'a>(&'a self, key: &'a str) -> Boxed<'a, Result<Option<(String, u64)>>> {
+        self.0.get(key)
+    }
+
+    fn create<'a>(&'a self, _key: &'a str, _value: &'a str) -> Boxed<'a, Result<bool>> {
+        Box::pin(async { Err(refused_write()) })
+    }
+
+    fn update<'a>(
+        &'a self,
+        _key: &'a str,
+        _value: &'a str,
+        _revision: u64,
+    ) -> Boxed<'a, Result<Option<u64>>> {
+        Box::pin(async { Err(refused_write()) })
+    }
+}
+
+impl Fx {
+    /// A provider over the fake, keeping its records in `store`.
+    fn forge_over<'a>(&self, store: &'a dyn findings::FindingStore) -> ForgejoForge<'a> {
+        ForgejoForge::with_transport(
+            self.fake.clone(),
+            resolved_repo(),
+            RoleCredential {
+                role: Some("bridge".into()),
+                token_file: Some(self.tok.clone()),
+                landing_token_file: None,
+            },
+        )
+        .unwrap()
+        .with_findings(store)
+    }
 }

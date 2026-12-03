@@ -1209,14 +1209,7 @@ async fn landing_is_not_satisfied_in_this_slice() {
             other => panic!("expected cannot satisfy, got {other}"),
         })
         .collect();
-    assert_eq!(
-        names,
-        [
-            "update_branch",
-            "merge_at_head",
-            "poll_merge"
-        ]
-    );
+    assert_eq!(names, ["update_branch", "merge_at_head", "poll_merge"]);
     assert!(fx.t.calls().is_empty());
 }
 

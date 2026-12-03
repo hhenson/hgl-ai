@@ -218,8 +218,9 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             if role != Role::Coord {
                 deny.push(format!("$KV.{KV_STATE}.authors.>"));
             }
-            // FORGE-5's finding records: a builder reads them and writes none (hgl-ai#833).
-            if role == Role::Builder {
+            // FORGE-5's finding records: only the controller, the lander and the coordinator
+            // write them; a seat or a builder reads them (hgl-ai#833).
+            if !matches!(role, Role::Controller | Role::Lander | Role::Coord) {
                 deny.push(format!(
                     "$KV.{KV_STATE}.{}.>",
                     hgl_ai_proto::KEY_FORGE_FINDINGS

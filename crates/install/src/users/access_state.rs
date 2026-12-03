@@ -34,13 +34,18 @@ pub(super) fn rows() -> Vec<Row> {
                 [R, R, R, R, No, R, No, No, No],
             )
         },
-        // The forge providers' finding records (FORGE-5): opened by whoever reads a pull
-        // request's threads through the port (a bridge, the lander, the coordinator) and
-        // closed by `thread resolve` on a bridge. Builders and the console only read.
-        row(
-            keys(KV_STATE, &format!("{KEY_FORGE_FINDINGS}.>")),
-            [RW, RW, R, R, No, No, No, No, No],
-        ),
+        // The forge providers' finding records (FORGE-5): opened when a thread is first seen
+        // and closed by `thread resolve`, which checks the opener, owner or controller rule:
+        // only the roles that run it (the controller, the lander, the coordinator) write them.
+        // A seat, a builder, the console and the screen read them, as they read the bucket.
+        Row {
+            controller: RW,
+            lander: RW,
+            ..row(
+                keys(KV_STATE, &format!("{KEY_FORGE_FINDINGS}.>")),
+                [R, RW, R, R, No, R, No, No, No],
+            )
+        },
         // Durable release decisions and pending notices for headless controller seats
         // (hgl-ai#764): only the controller-bridge role may read and write them.
         Row {

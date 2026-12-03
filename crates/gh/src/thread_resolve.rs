@@ -10,6 +10,11 @@
 //! is the owner's; one a fleet login opened (`note_authors`) names its seat in its first
 //! line, as every fleet comment does (`[family] (seat, model) ...`). A thread opened by
 //! anyone else names no seat, so only the owner or the controller may resolve it.
+//!
+//! Only the hub roles that run this check write the records it closes (the controller, the
+//! lander, the coordinator; hgl-ai#833): a seat asks one of them, which authenticates the
+//! asker before it calls [`resolve`]. A seat's own hub credential can read a record and not
+//! write one.
 
 use std::sync::LazyLock;
 
@@ -71,7 +76,7 @@ pub fn may_resolve(s: &Settings, asker: &Asker, opener: &Opener) -> bool {
     }
 }
 
-/// One `thread resolve`: the thread (its opening comment's link) of pull request `number`,
+/// One `thread resolve`: the thread (its [`crate::forge::ReviewThread::id`]) of pull request `number`,
 /// judged at `head`, and the reply to leave on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -96,7 +101,7 @@ pub async fn resolve<F: ForgeWrite>(
     let Some((resolved, first)) = threads.iter().find_map(|t| {
         t.first_comment
             .as_ref()
-            .filter(|c| c.discussion_url.as_deref() == Some(request.thread.as_str()))
+            .filter(|_| t.id == request.thread)
             .map(|c| (t.resolved, c))
     }) else {
         return Ok(ThreadResolution::NotFound);

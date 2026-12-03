@@ -566,36 +566,43 @@ async fn only_the_coordinator_writes_author_ledgers() {
         .unwrap();
 }
 
-/// FORGE-5's finding records (hgl-ai#833): a bridge (seat), the lander and the coordinator
-/// open and close them; builders and the console read them and write none. In the
-/// one-account layout and with an account per role.
+/// FORGE-5's finding records (hgl-ai#833): only the roles that run `thread resolve`, which
+/// checks the opener, owner or controller rule, write them: the controller, the lander and
+/// the coordinator. A seat (an ordinary bridge), a builder, the console and the screen read
+/// them and are refused every write, in the one-account layout and with an account per role.
 #[tokio::test]
-async fn only_bridges_the_lander_and_the_coordinator_write_finding_records() {
+async fn only_the_controller_the_lander_and_the_coordinator_write_finding_records() {
     for hub in [Hub::start(), Hub::accounts()] {
         let Some(hub) = hub else { return };
         let admin = hub.bus("hub-admin").await;
         admin.provision().await.unwrap();
         let prefix = hgl_ai_proto::KEY_FORGE_FINDINGS;
-        for (i, who) in ["build-1", "hub-lander", "hub-coord"].iter().enumerate() {
+        for (i, who) in ["hub-controller", "hub-lander", "hub-coord"]
+            .iter()
+            .enumerate()
+        {
             let w = hub.bus(who).await;
             let key = format!("{prefix}.{i:040}");
             let rev = w.state_create(&key, "{\"open\":1}").await.unwrap();
             w.state_update(&key, "{\"closed\":1}", rev).await.unwrap();
         }
         let key = format!("{prefix}.{:040}", 0);
-        for who in ["lab1-builder", "console"] {
+        for who in ["build-1", "lab1-builder", "console", "screen"] {
             let r = hub.bus(who).await;
             let seen = r.state_get(&key).await.unwrap().unwrap();
             assert_eq!(seen.value, "{\"closed\":1}", "{who}");
             denied(r.state_update(&key, "{\"open\":1}", seen.revision).await);
+            denied(r.state_put(&key, "{\"open\":1}").await);
             denied(r.state_create(&format!("{prefix}.{:040}", 9), "{}").await);
             denied(r.state_del(&key).await);
         }
-        // A builder still writes the rest of the state bucket.
-        hub.bus("lab1-builder")
-            .await
-            .state_put("mode", "normal")
-            .await
-            .unwrap();
+        // A seat and a builder still write the rest of the state bucket.
+        for who in ["build-1", "lab1-builder"] {
+            hub.bus(who)
+                .await
+                .state_put("mode", "normal")
+                .await
+                .unwrap();
+        }
     }
 }

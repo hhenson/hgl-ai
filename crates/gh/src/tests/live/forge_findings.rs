@@ -31,7 +31,11 @@ async fn finding_records_open_once_and_close_once_in_a_live_hub() {
     assert!(a.state_get(&t.key()).await.unwrap().is_some());
     // A claim at the revision read wins; a second at the same revision is refused.
     let mut claimed = ra.clone();
-    claimed.claims += 1;
+    claimed.pending = Some(findings::Pending {
+        owner: findings::nonce(),
+        head: HEAD.into(),
+        reply: findings::reply_digest("fixed"),
+    });
     let rev2 = findings::replace(&a, &t, &claimed, rev)
         .await
         .unwrap()
@@ -41,7 +45,11 @@ async fn finding_records_open_once_and_close_once_in_a_live_hub() {
         None
     );
     // Closed once; a restarted process reads it closed.
-    claimed.resolved = Some(Resolved { head: HEAD.into() });
+    claimed.pending = None;
+    claimed.resolved = Some(Resolved {
+        head: HEAD.into(),
+        covered: 101,
+    });
     assert!(
         findings::replace(&a, &t, &claimed, rev2)
             .await
@@ -51,6 +59,10 @@ async fn finding_records_open_once_and_close_once_in_a_live_hub() {
     drop(a);
     let c = bus(&h).await;
     let (back, _) = findings::read(&c, &t).await.unwrap().unwrap();
+    assert!(
+        back.covers(101) && !back.covers(102),
+        "a later comment opens it again"
+    );
     assert_eq!(back.resolved.unwrap().head, HEAD);
     // Another thread's record is another key.
     assert_ne!(key(102).key(), t.key());

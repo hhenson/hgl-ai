@@ -49,9 +49,8 @@ use super::github::continuation_in_scope;
 use super::{
     ChangedPath, CheckRun, CommitMeta, DiffFileStat, Forge, IssueRef, LabelAction,
     LabelHistoryEntry, LandingAttempt, LandingChecks, LandingPullSnapshot, LandingTarget,
-    MergePoll, OpenPrHead, PostedComment, PrFile, PullRequest, PullReview, ResolvedRepo,
-    ReviewState, ReviewThread, ReviewThreadComment, RoleCredential, TierIssue,
-    TierPullSnapshot,
+    MergePoll, OpenPrHead, PrFile, PullRequest, PullReview, ResolvedRepo, ReviewState,
+    ReviewThread, ReviewThreadComment, RoleCredential, TierIssue, TierPullSnapshot,
 };
 use crate::guard::Guard;
 use transport::{Accept, Reply, Transport};
@@ -422,6 +421,17 @@ struct Conversation {
     signed: i64,
     first: Value,
     comments: Vec<Value>,
+}
+
+impl Conversation {
+    /// The newest comment's ID.
+    fn newest(&self) -> u64 {
+        self.comments
+            .iter()
+            .filter_map(|c| c.get("id").and_then(Value::as_u64))
+            .max()
+            .unwrap_or(self.id)
+    }
 }
 
 /// Forgejo provider over a [`Transport`] (real HTTP or scripted).
@@ -1095,15 +1105,17 @@ impl<'a> ForgejoForge<'a> {
         }
     }
 
-    /// Whether the thread's record is closed; the record is opened if this is the first
-    /// time the thread is seen. With no records kept, no thread is resolved.
-    async fn thread_resolved(&self, repo: &str, number: u64, thread: u64) -> Result<bool> {
+    /// Whether the thread's record is closed and covers every comment the conversation
+    /// holds now: a later comment opens it again. The record is opened when the thread is
+    /// first seen. With no records kept, or none this role may open, it is not resolved.
+    async fn thread_resolved(&self, repo: &str, number: u64, c: &Conversation) -> Result<bool> {
         let Some(store) = self.findings else {
             return Ok(false);
         };
-        let (record, _) =
-            findings::ensure_open(store, &self.thread_key(repo, number, thread)).await?;
-        Ok(record.resolved.is_some())
+        let key = self.thread_key(repo, number, c.id);
+        Ok(findings::seen(store, &key)
+            .await?
+            .is_some_and(|r| r.covers(c.newest())))
     }
 
     /// The commit `sha`, or `None` when absent; a reply naming another commit is an error.
@@ -1406,7 +1418,7 @@ impl Forge for ForgejoForge<'_> {
             out.push(ReviewThread {
                 id: c.id.to_string(),
                 // FORGE-5: the provider's record, never the forge's `resolver`.
-                resolved: self.thread_resolved(repo, number, c.id).await?,
+                resolved: self.thread_resolved(repo, number, c).await?,
                 first_comment: Some(ReviewThreadComment {
                     author: str_at(first, "/user/login"),
                     author_is_bot: false,
@@ -1656,8 +1668,10 @@ impl Forge for ForgejoForge<'_> {
         Ok(list.iter().map(Comment::from_rest).collect())
     }
 
-    async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<PostedComment> {
-        self.post_comment_or_fail(repo, number, body).await
+    async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
+        self.post_comment_or_fail(repo, number, body)
+            .await
+            .map(|_| ())
     }
 
     async fn update_branch(&self, _repo: &str, _number: u64, _expected_head: &str) -> Result<()> {

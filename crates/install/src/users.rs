@@ -939,7 +939,6 @@ mod tests {
                 "$KV.HGL_LOCKS.>",
                 "$KV.HGL_SCREEN.intake.>",
                 "$KV.HGL_STATE.>",
-                "$KV.HGL_STATE.forge.findings.>",
                 "$KV.HGL_TREES.>",
                 "$KV.HGL_USAGE.>",
                 "hgl.console.>",
@@ -964,6 +963,8 @@ mod tests {
             [
                 "$KV.HGL_STATE.controller.runbook".into(),
                 "$KV.HGL_STATE.controller.runbook.>".into(),
+                // FORGE-5's finding records (hgl-ai#833).
+                "$KV.HGL_STATE.forge.findings.>".into(),
             ],
         );
         assert_eq!(writes(Role::Lander), lander);
@@ -971,6 +972,13 @@ mod tests {
         // controller bridge it holds no release authority, and no active recipe write.
         let mut controller = writes(Role::Seat);
         controller.insert(0, "$KV.HGL_BUILD.review-recipe.>".into());
+        // It resolves review threads: FORGE-5's finding records (hgl-ai#833).
+        let at = controller
+            .iter()
+            .position(|s| s == "$KV.HGL_STATE.>")
+            .unwrap()
+            + 1;
+        controller.insert(at, "$KV.HGL_STATE.forge.findings.>".into());
         assert_eq!(writes(Role::Controller), controller);
         assert!(!writes(Role::Controller).iter().any(
             |s| s.contains("inbox.release") || s.contains("recipe.>") && !s.contains("review-")
@@ -985,13 +993,12 @@ mod tests {
         coord.insert(5, "$KV.HGL_PRECHECK.counter.>".into());
         coord.insert(6, "$KV.HGL_PRECHECK_REQUESTS.precheck.request.*.*".into());
         coord.insert(9, "$KV.HGL_STATE.authors.>".into());
+        coord.insert(10, "$KV.HGL_STATE.forge.findings.>".into());
         coord.insert(coord.len() - 1, "hgl.routing.event.>".into());
         assert_eq!(writes(Role::Coord), coord);
         let mut builder: Vec<String> = writes(Role::Seat)
             .into_iter()
             .filter(|s| s != "hgl.turns.record.>")
-            // Builders read the finding records (FORGE-5) and do not write them.
-            .filter(|s| s != "$KV.HGL_STATE.forge.findings.>")
             .collect();
         builder.insert(8, "$KV.HGL_VERDICTS.>".into());
         assert_eq!(writes(Role::Builder), builder);

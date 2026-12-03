@@ -5,10 +5,11 @@
 //! else is one write, with the reads it needs to answer, the fence checked right before it.
 //! Errors carry the status and a fixed description, never the reply body or the token.
 //!
-//! A review thread is named by its opening comment's link
-//! ([`crate::forge::ReviewThreadComment::discussion_url`]). Its resolution is the hub record
-//! of [`super::findings`]; a reply on it carries a marker made from that record, so a retry
-//! finds its own reply instead of posting another.
+//! A review thread is named by its [`crate::forge::ReviewThread::id`] (its first comment's ID);
+//! another pull request's thread is not found. Its resolution is the hub record of
+//! [`super::findings`], bound to the head asked for on both sides of the closure. A reply is
+//! claimed in that record by one owner, posted on the head asked for, and carries a marker
+//! made from the record, so a retry finds it instead of posting another.
 
 use serde_json::{Value, json};
 
@@ -187,23 +188,6 @@ impl ForgejoForge<'_> {
         }
     }
 
-    /// The first comment's ID of thread link `thread`, which must be one of pull request
-    /// `number`'s; anything else is refused before any request.
-    fn thread_id(&self, repo: &str, number: u64, thread: &str) -> Result<u64> {
-        let pr_url = format!(
-            "{}/{}/pulls/{number}/files",
-            self.web_base(),
-            self.full(repo)
-        );
-        thread
-            .strip_prefix(&pr_url)
-            .and_then(|rest| rest.strip_prefix("#issuecomment-"))
-            .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
-            .and_then(|id| id.parse::<u64>().ok())
-            .filter(|id| *id != 0)
-            .ok_or_else(|| invalid("not a thread of this pull request"))
-    }
-
     /// The pull request's head now.
     async fn head_now(&self, repo: &str, number: u64) -> Result<String> {
         let pr = self.pr_value(repo, number, MAX_JSON).await?;
@@ -212,14 +196,79 @@ impl ForgejoForge<'_> {
             .ok_or_else(|| resp("pull request", "no head"))
     }
 
-    /// The conversation thread `id` opens, if the pull request has one.
-    async fn conversation(&self, repo: &str, number: u64, id: u64) -> Result<Option<Conversation>> {
+    /// The conversation thread `thread` (its [`crate::forge::ReviewThread::id`]) names on pull
+    /// request `number`, if it has one. Another pull request's thread is not found.
+    async fn conversation(
+        &self,
+        repo: &str,
+        number: u64,
+        thread: &str,
+    ) -> Result<Option<Conversation>> {
+        let Some(id) = thread_id(thread) else {
+            return Ok(None);
+        };
         Ok(self
             .conversations(repo, number)
             .await?
             .into_iter()
             .find(|c| c.id == id))
     }
+
+    /// Clear `record`'s pending reply once it is known to be on the thread (best effort: a
+    /// record another writer changed is reconciled by the next reply).
+    async fn settle(
+        &self,
+        store: &dyn findings::FindingStore,
+        key: &findings::ThreadKey,
+        mut record: findings::FindingRecord,
+        revision: u64,
+    ) -> Result<()> {
+        if record.pending.take().is_some() {
+            findings::replace(store, key, &record, revision).await?;
+        }
+        Ok(())
+    }
+
+    /// The reply with the record's `marker` on the thread, posted at `head`. Only the owner
+    /// of the record's pending entry posts, and only while the head is still `head`.
+    #[allow(clippy::too_many_arguments)]
+    async fn post_reply(
+        &self,
+        repo: &str,
+        number: u64,
+        head: &str,
+        c: &Conversation,
+        text: &str,
+        fence: &Guard<'_>,
+    ) -> Result<Reply> {
+        // A reply is a comment on the same file and line, so it joins the conversation, made
+        // on the head asked for: never on another commit.
+        let mut comment = json!({ "path": c.path, "body": text });
+        if c.signed > 0 {
+            comment["new_position"] = json!(c.signed);
+        } else {
+            comment["old_position"] = json!(-c.signed);
+        }
+        let review = json!({
+            "event": "COMMENT", "body": "", "commit_id": head, "comments": [comment],
+        });
+        let api = self.repo_api(repo)?;
+        fence.check("replying on the review thread").await?;
+        self.send(
+            Method::Post,
+            &format!("{api}/pulls/{number}/reviews"),
+            Some(&review),
+        )
+        .await
+    }
+}
+
+/// A thread ID as Forgejo's provider gives it (its first comment's ID), or `None`.
+fn thread_id(thread: &str) -> Option<u64> {
+    (!thread.is_empty() && thread.len() <= 20 && thread.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| thread.parse::<u64>().ok())
+        .flatten()
+        .filter(|id| *id != 0)
 }
 
 /// The comment in `c` after its first that carries `marker`.
@@ -229,6 +278,13 @@ fn carrying<'a>(c: &'a Conversation, marker: &str) -> Option<&'a Value> {
             .and_then(Value::as_str)
             .is_some_and(|b| b.contains(marker))
     })
+}
+
+fn moved_away(what: &str) -> Error {
+    resp(
+        what,
+        "another reply to this thread owns the record now; nothing written",
+    )
 }
 
 impl ForgeWrite for ForgejoForge<'_> {
@@ -416,14 +472,18 @@ impl ForgeWrite for ForgejoForge<'_> {
         fence: &Guard<'_>,
     ) -> Result<ThreadResolution> {
         input_head(expected_head)?;
-        let id = self.thread_id(repo, number, thread)?;
         let Some(store) = self.findings else {
             return Err(Error::Unsupported("resolve_review_thread".into()));
         };
-        let key = self.thread_key(repo, number, id);
-        // A retry after the resolution was recorded writes nothing, whatever the head is now.
+        let Some(c) = self.conversation(repo, number, thread).await? else {
+            return Ok(ThreadResolution::NotFound);
+        };
+        let newest = c.newest();
+        let key = self.thread_key(repo, number, c.id);
+        // A retry after the resolution was recorded writes nothing, whatever the head is now,
+        // unless a later comment opened the thread again.
         if let Some((record, _)) = findings::read(store, &key).await?
-            && record.resolved.is_some()
+            && record.covers(newest)
         {
             return Ok(ThreadResolution::AlreadyResolved);
         }
@@ -431,27 +491,41 @@ impl ForgeWrite for ForgejoForge<'_> {
         if !head.eq_ignore_ascii_case(expected_head) {
             return Ok(ThreadResolution::HeadMoved { head });
         }
-        if self.conversation(repo, number, id).await?.is_none() {
-            return Ok(ThreadResolution::NotFound);
-        }
         let (mut record, revision) = findings::ensure_open(store, &key).await?;
-        if record.resolved.is_some() {
+        if record.covers(newest) {
             return Ok(ThreadResolution::AlreadyResolved);
         }
-        record.resolved = Some(Resolved { head });
+        record.resolved = Some(Resolved {
+            head: expected_head.to_ascii_lowercase(),
+            covered: newest,
+        });
         fence.check("resolving the review thread").await?;
-        if findings::replace(store, &key, &record, revision)
-            .await?
-            .is_some()
-        {
+        // The head right before the closure, and right after it: a closure stands only if
+        // the pull request held the head asked for on both sides of the write.
+        let head = self.head_now(repo, number).await?;
+        if !head.eq_ignore_ascii_case(expected_head) {
+            return Ok(ThreadResolution::HeadMoved { head });
+        }
+        let Some(closed) = findings::replace(store, &key, &record, revision).await? else {
+            return match findings::read(store, &key).await? {
+                Some((r, _)) if r.covers(newest) => Ok(ThreadResolution::AlreadyResolved),
+                _ => Err(resp(
+                    "thread resolve",
+                    "the record changed; not resolved, nothing written",
+                )),
+            };
+        };
+        let after = self.head_now(repo, number).await?;
+        if after.eq_ignore_ascii_case(expected_head) {
             return Ok(ThreadResolution::Resolved);
         }
-        // Another writer changed the record first: resolved by it, or an error.
-        match findings::read(store, &key).await? {
-            Some((r, _)) if r.resolved.is_some() => Ok(ThreadResolution::AlreadyResolved),
-            _ => Err(resp(
+        // The head moved while the record was closed: open it again and say so.
+        record.resolved = None;
+        match findings::replace(store, &key, &record, closed).await? {
+            Some(_) => Ok(ThreadResolution::HeadMoved { head: after }),
+            None => Err(resp(
                 "thread resolve",
-                "the record changed; not resolved, nothing written",
+                "the head moved while the thread was resolved and the record changed since; the finding may read resolved: check it",
             )),
         }
     }
@@ -466,90 +540,117 @@ impl ForgeWrite for ForgejoForge<'_> {
         fence: &Guard<'_>,
     ) -> Result<ThreadReply> {
         input_head(expected_head)?;
-        let id = self.thread_id(repo, number, thread)?;
         if body.trim().is_empty() || body.len() > MAX_REPLY {
             return Err(invalid("a reply of 1 byte to 32 KiB"));
         }
+        let expected_head = expected_head.to_ascii_lowercase();
         let head = self.head_now(repo, number).await?;
-        if !head.eq_ignore_ascii_case(expected_head) {
+        if head != expected_head {
             return Ok(ThreadReply::HeadMoved { head });
         }
-        let Some(c) = self.conversation(repo, number, id).await? else {
+        let Some(c) = self.conversation(repo, number, thread).await? else {
             return Ok(ThreadReply::NotFound);
         };
-        // With the hub, the reply is once across a restart: it carries a marker only the
-        // record knows, found on the thread before any post; a claim at the revision read
-        // lets one of two identical replies started together post.
-        let marked = match self.findings {
-            Some(store) => {
-                let key = self.thread_key(repo, number, id);
-                let (mut record, revision) = findings::ensure_open(store, &key).await?;
-                let marker = findings::reply_marker(&record, body);
-                if let Some(made) = carrying(&c, &marker) {
-                    return Ok(ThreadReply::Posted(PostedComment {
-                        created_at: str_at(made, "/created_at").filter(|s| !s.is_empty()),
-                    }));
-                }
-                record.claims += 1;
-                if findings::replace(store, &key, &record, revision)
-                    .await?
-                    .is_none()
-                {
-                    return Err(resp(
-                        "thread reply",
-                        "another reply to this thread is in progress; nothing written",
-                    ));
-                }
-                Some(marker)
+        let Some(store) = self.findings else {
+            // No records: one post, with no marker to find it again (as the GitHub provider).
+            let sent = self
+                .post_reply(repo, number, &expected_head, &c, body, fence)
+                .await?;
+            if !(200..300).contains(&sent.status) {
+                return Err(refused("thread reply", sent.status));
             }
-            None => None,
-        };
-        let text = match &marked {
-            Some(marker) => format!("{}\n\n{marker}", body.trim_end()),
-            None => body.to_owned(),
-        };
-        // A reply is a comment on the same file and line, so it joins the conversation.
-        let mut comment = json!({ "path": c.path, "body": text });
-        if c.signed > 0 {
-            comment["new_position"] = json!(c.signed);
-        } else {
-            comment["old_position"] = json!(-c.signed);
-        }
-        let mut review = json!({ "event": "COMMENT", "body": "", "comments": [comment] });
-        if let Some(commit) =
-            sha_at(&c.first, "/original_commit_id").or_else(|| sha_at(&c.first, "/commit_id"))
-        {
-            review["commit_id"] = json!(commit);
-        }
-        let api = self.repo_api(repo)?;
-        fence.check("replying on the review thread").await?;
-        let sent = self
-            .send(
-                Method::Post,
-                &format!("{api}/pulls/{number}/reviews"),
-                Some(&review),
-            )
-            .await?;
-        if !(200..300).contains(&sent.status) {
-            return Err(refused("thread reply", sent.status));
-        }
-        let Some(marker) = marked else {
             let created_at = json_of("thread reply", &sent)
                 .ok()
                 .and_then(|v| str_at(&v, "/submitted_at"))
                 .filter(|s| !s.is_empty());
             return Ok(ThreadReply::Posted(PostedComment { created_at }));
         };
-        // The reply is known by its marker on the thread, not by the write's answer.
+        let key = self.thread_key(repo, number, c.id);
+        let (mut record, mut revision) = findings::ensure_open(store, &key).await?;
+        let digest = findings::reply_digest(body);
+        let marker = findings::reply_marker(&record, &expected_head, &digest);
+        let posted = |made: &Value| {
+            ThreadReply::Posted(PostedComment {
+                created_at: str_at(made, "/created_at").filter(|s| !s.is_empty()),
+            })
+        };
+        // This very reply is on the thread already (an earlier attempt's answer was lost).
+        if let Some(made) = carrying(&c, &marker) {
+            let same = record
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.head == expected_head && p.reply == digest);
+            if same {
+                self.settle(store, &key, record, revision).await?;
+            }
+            return Ok(posted(made));
+        }
+        // Another reply in flight: settle it by its marker, or refuse while its outcome is
+        // not known. A retry of that very reply takes it over below.
+        if let Some(p) = record.pending.clone()
+            && !(p.head == expected_head && p.reply == digest)
+        {
+            let theirs = findings::reply_marker(&record, &p.head, &p.reply);
+            if carrying(&c, &theirs).is_none() {
+                return Err(resp(
+                    "thread reply",
+                    &format!(
+                        "another reply, at {}, is pending and its outcome is not known: retry that reply first; nothing written",
+                        crate::short(&p.head)
+                    ),
+                ));
+            }
+            record.pending = None;
+        }
+        // Claim the reply at the revision read: one owner, this attempt.
+        let owner = findings::nonce();
+        record.pending = Some(findings::Pending {
+            owner: owner.clone(),
+            head: expected_head.clone(),
+            reply: digest.clone(),
+        });
+        revision = findings::replace(store, &key, &record, revision)
+            .await?
+            .ok_or_else(|| moved_away("thread reply"))?;
+        // Still the owner, at the head asked for, right before the post.
+        match findings::read(store, &key).await? {
+            Some((r, rev))
+                if rev == revision && r.pending.as_ref().is_some_and(|p| p.owner == owner) => {}
+            _ => return Err(moved_away("thread reply")),
+        }
+        let head = self.head_now(repo, number).await?;
+        if head != expected_head {
+            record.pending = None;
+            let _ = findings::replace(store, &key, &record, revision).await?;
+            return Ok(ThreadReply::HeadMoved { head });
+        }
+        let text = format!("{}\n\n{marker}", body.trim_end());
+        let sent = self
+            .post_reply(repo, number, &expected_head, &c, &text, fence)
+            .await?;
+        if (400..500).contains(&sent.status) {
+            // Refused: nothing was written, so the claim is released.
+            record.pending = None;
+            let _ = findings::replace(store, &key, &record, revision).await?;
+        }
+        if !(200..300).contains(&sent.status) {
+            return Err(refused("thread reply", sent.status));
+        }
+        // The reply is known by its marker on the thread, not by the write's answer. Not
+        // found: the claim stays, and a retry of this reply settles it.
         let c = self
-            .conversation(repo, number, id)
+            .conversation(repo, number, thread)
             .await?
             .ok_or_else(|| resp("thread reply", "the thread is gone"))?;
         let made = carrying(&c, &marker)
             .ok_or_else(|| resp("thread reply", "the reply is not on the thread"))?;
-        Ok(ThreadReply::Posted(PostedComment {
-            created_at: str_at(made, "/created_at").filter(|s| !s.is_empty()),
-        }))
+        let out = posted(made);
+        if let Some((r, rev)) = findings::read(store, &key).await?
+            && r.pending.as_ref().is_some_and(|p| p.owner == owner)
+        {
+            self.settle(store, &key, r, rev).await?;
+        }
+        Ok(out)
     }
 
     async fn submit_review(

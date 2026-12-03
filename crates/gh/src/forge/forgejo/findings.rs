@@ -1,10 +1,16 @@
 //! The Forgejo provider's finding records (FORGE-5): one hub record per review thread,
 //! keyed by the thread's first comment. A record is opened when the provider first sees
-//! the thread and closed only by [`crate::forge::ForgeWrite::resolve_thread`]. No caller
-//! reads them: callers see only [`crate::forge::ReviewThread::resolved`].
+//! the thread and closed only by [`crate::forge::ForgeWrite::resolve_review_thread`]. No
+//! caller reads them: callers see only [`crate::forge::ReviewThread::resolved`].
+//!
+//! A closure covers the comments the thread held when it was made: a later comment in the
+//! conversation opens it again. A reply in flight is the record's `pending` entry: one owner,
+//! its head and its reply's digest, reconciled by its marker before any other reply posts.
 //!
 //! Forgejo's API cannot be shown to read or set a conversation's resolution (§12.11), so
-//! the forge's own `resolver` field is never trusted.
+//! the forge's own `resolver` field is never trusted. Records are written by the hub roles
+//! that resolve threads (the controller, the lander, the coordinator); a reader whose role
+//! may not write one reads a thread without a record as open.
 
 use std::hash::{BuildHasher, Hasher};
 
@@ -27,12 +33,22 @@ pub struct FindingRecord {
     /// retry finds its own reply. Known only to the hub's record, so no forge user can plant
     /// a marker.
     pub marker: String,
-    /// How many replies have claimed the thread before posting: a revision-checked step, so
-    /// of two identical replies that start together only one posts.
-    #[serde(default)]
-    pub claims: u64,
+    /// The reply in flight, if one is: whose it is, at which head, and which reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Pending>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved: Option<Resolved>,
+}
+
+/// A reply that has been claimed and whose outcome may not be known yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pending {
+    /// The attempt that may post it (random, per attempt).
+    pub owner: String,
+    /// The pull request head the reply is made at.
+    pub head: String,
+    /// The reply's digest ([`reply_digest`]).
+    pub reply: String,
 }
 
 /// How a thread was resolved.
@@ -40,6 +56,15 @@ pub struct FindingRecord {
 pub struct Resolved {
     /// The pull request head it was resolved at.
     pub head: String,
+    /// The newest comment of the conversation the resolution covers.
+    pub covered: u64,
+}
+
+impl FindingRecord {
+    /// Whether the thread is resolved, given the newest comment it holds now.
+    pub fn covers(&self, newest: u64) -> bool {
+        self.resolved.as_ref().is_some_and(|r| newest <= r.covered)
+    }
 }
 
 /// The thread a record belongs to.
@@ -51,36 +76,55 @@ pub struct ThreadKey {
     pub thread: u64,
 }
 
+/// 32 random hex digits.
+pub fn nonce() -> String {
+    let a = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    let mut b = std::collections::hash_map::RandomState::new().build_hasher();
+    b.write_u64(a);
+    format!("{a:016x}{:016x}", b.finish())
+}
+
+fn hex32(text: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(text);
+    hex::encode(h.finalize())[..32].to_owned()
+}
+
+fn is_hex32(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl ThreadKey {
-    /// The hub key (`KV_STATE`, granted by its own access row): the prefix and a digest of the identity (keys are at most 64 bytes;
-    /// names are not).
+    /// The hub key (`KV_STATE`, granted by its own access row): the prefix and a digest of
+    /// the identity (keys are at most 64 bytes; names are not).
     pub fn key(&self) -> String {
-        let mut h = Sha256::new();
-        h.update(format!(
+        let digest = hex32(&format!(
             "{}\n{}\n{}\n{}",
             self.forge,
             self.repo.to_ascii_lowercase(),
             self.pr,
             self.thread
         ));
-        let digest = hex::encode(h.finalize());
-        format!("{}.{}", hgl_ai_proto::KEY_FORGE_FINDINGS, &digest[..40])
+        let more = hex32(&digest);
+        format!(
+            "{}.{}{}",
+            hgl_ai_proto::KEY_FORGE_FINDINGS,
+            digest,
+            &more[..8]
+        )
     }
 
     /// A new open record for this thread.
     pub fn open(&self) -> FindingRecord {
-        let s = std::collections::hash_map::RandomState::new();
-        let mut a = s.build_hasher();
-        a.write(self.key().as_bytes());
-        let mut b = std::collections::hash_map::RandomState::new().build_hasher();
-        b.write_u64(a.finish());
         FindingRecord {
             forge: self.forge.clone(),
             repo: self.repo.to_ascii_lowercase(),
             pr: self.pr,
             thread: self.thread,
-            marker: format!("{:016x}{:016x}", a.finish(), b.finish()),
-            claims: 0,
+            marker: nonce(),
+            pending: None,
             resolved: None,
         }
     }
@@ -90,17 +134,25 @@ impl ThreadKey {
             && r.repo == self.repo.to_ascii_lowercase()
             && r.pr == self.pr
             && r.thread == self.thread
-            && r.marker.len() == 32
-            && r.marker.bytes().all(|b| b.is_ascii_hexdigit())
+            && is_hex32(&r.marker)
     }
 }
 
-/// The marker line of reply `body` on the thread `record` keeps: the same for a retry of the
-/// same reply, unknowable without the record.
-pub fn reply_marker(record: &FindingRecord, body: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(format!("{}\n{body}", record.marker));
-    format!("<!-- hgl-ai reply {} -->", &hex::encode(h.finalize())[..32])
+/// The digest that names a reply's text.
+pub fn reply_digest(body: &str) -> String {
+    hex32(body)
+}
+
+/// The marker line of the reply with digest `reply` at `head` on the thread `record` keeps:
+/// the same for a retry of that reply, another for another head or text, and unknowable
+/// without the record.
+pub fn reply_marker(record: &FindingRecord, head: &str, reply: &str) -> String {
+    let mark = hex32(&format!(
+        "{}\n{}\n{reply}",
+        record.marker,
+        head.to_ascii_lowercase()
+    ));
+    format!("<!-- hgl-ai reply {mark} -->")
 }
 
 /// Where the records are kept: the hub's state bucket, or memory in tests.
@@ -157,6 +209,11 @@ fn bad(msg: &str) -> Error {
     }
 }
 
+/// The hub refused this role's write (its row grants a read only).
+pub fn denied(e: &Error) -> bool {
+    matches!(e, Error::Bus(hgl_ai_bus::BusError::Denied { .. }))
+}
+
 /// The thread's record and its revision, opening it if this is the first time it is seen.
 /// A record that is not this thread's is an error, never a resolution.
 pub async fn ensure_open(
@@ -173,6 +230,16 @@ pub async fn ensure_open(
         store.create(&key, &value).await?;
     }
     Err(bad("the record could not be opened"))
+}
+
+/// The thread's record when it is seen, opened if this role may write it; `None` when it
+/// has none and this role may not open one (the thread then reads open).
+pub async fn seen(store: &dyn FindingStore, thread: &ThreadKey) -> Result<Option<FindingRecord>> {
+    match ensure_open(store, thread).await {
+        Ok((record, _)) => Ok(Some(record)),
+        Err(e) if denied(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The thread's record and revision, if it exists.
@@ -192,6 +259,13 @@ pub async fn read(
         && hgl_ai_proto::check_head(&r.head).is_err()
     {
         return Err(bad("unreadable resolution"));
+    }
+    if let Some(p) = &record.pending
+        && (hgl_ai_proto::check_head(&p.head).is_err()
+            || !is_hex32(&p.owner)
+            || !is_hex32(&p.reply))
+    {
+        return Err(bad("unreadable pending reply"));
     }
     Ok(Some((record, revision)))
 }

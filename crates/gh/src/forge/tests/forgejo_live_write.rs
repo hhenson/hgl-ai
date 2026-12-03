@@ -19,8 +19,8 @@ use crate::forge::forgejo::ForgejoForge;
 use crate::forge::forgejo::findings::memory::Memory;
 use crate::forge::forgejo::transport::{Http, Method, Transport};
 use crate::forge::{
-    BranchMerge, ForgeWrite, NewIssue, NewPullRequest, ReviewSubmission, ReviewVerdict,
-    ThreadResolution,
+    BranchMerge, CommentOutcome, ForgeWrite, NewIssue, NewPullRequest, ReviewSubmission,
+    ReviewVerdict, ThreadResolution,
 };
 use crate::guard::Guard;
 use crate::thread_resolve::{self, Asker, Request};
@@ -307,10 +307,13 @@ async fn live_forgejo_writes_and_thread_resolve() {
 
     // Comments.
     let posted = forge
-        .post_comment("alpha", n, "hello from the provider")
+        .post_comment_unless_declined("alpha", n, "hello from the provider")
         .await
         .unwrap();
-    assert!(posted.created_at.is_some());
+    assert!(
+        matches!(&posted, CommentOutcome::Posted(p) if p.created_at.is_some()),
+        "{posted:?}"
+    );
     assert!(
         forge
             .issue_comments("alpha", n)
@@ -356,13 +359,7 @@ async fn live_forgejo_writes_and_thread_resolve() {
     let threads = forge.review_threads("alpha", n).await.unwrap();
     assert_eq!(threads.len(), 1);
     assert!(!threads[0].resolved);
-    let thread = threads[0]
-        .first_comment
-        .as_ref()
-        .unwrap()
-        .discussion_url
-        .clone()
-        .unwrap();
+    let thread = threads[0].id.clone();
     let fence = Guard::new(None, None);
     let ask = |head: &str| Request {
         number: n,
@@ -436,21 +433,29 @@ async fn live_forgejo_writes_and_thread_resolve() {
             .iter()
             .all(|c| c["path"] == "src/a.rs" && c["position"] == 1)
     );
-    // A thread opened later blocks again.
-    call(
-        &http,
-        &api,
-        &token,
-        Method::Post,
-        &format!("{r}/pulls/{n}/reviews"),
-        json!({
-            "event": "COMMENT", "body": "", "commit_id": head,
-            "comments": [{"path": "src/a.rs", "body": "Why this?", "new_position": 2}],
-        }),
-    )
-    .await;
+    // A thread opened later blocks again; so does a later question at the line just
+    // resolved (review 5912.1), which joins that conversation and opens it again.
+    for line in [2, 1] {
+        call(
+            &http,
+            &api,
+            &token,
+            Method::Post,
+            &format!("{r}/pulls/{n}/reviews"),
+            json!({
+                "event": "COMMENT", "body": "", "commit_id": head,
+                "comments": [{"path": "src/a.rs", "body": "Why this?", "new_position": line}],
+            }),
+        )
+        .await;
+    }
     let threads = forge.review_threads("alpha", n).await.unwrap();
-    assert_eq!(threads.iter().filter(|t| !t.resolved).count(), 1);
+    assert_eq!(threads.len(), 2, "{threads:?}");
+    assert_eq!(
+        threads.iter().filter(|t| !t.resolved).count(),
+        2,
+        "{threads:?}"
+    );
 
     // No Git data writes on this forge.
     let merge = BranchMerge {
