@@ -94,6 +94,22 @@ impl Bus {
             })
             .await
             .map_err(|e| nats(&format!("provisioning stream {STREAM_USAGE}"), e))?;
+        self.js
+            .create_or_update_stream(stream::Config {
+                name: STREAM_TURNS.to_string(),
+                description: Some("hgl-ai turn records".to_string()),
+                subjects: vec![format!("{}.>", hgl_ai_proto::turns::TURNS_PREFIX)],
+                retention: stream::RetentionPolicy::Limits,
+                discard: stream::DiscardPolicy::Old,
+                storage: stream::StorageType::File,
+                max_age: hgl_ai_proto::turns::TURNS_MAX_AGE,
+                max_bytes: hgl_ai_proto::turns::TURNS_MAX_BYTES,
+                duplicate_window: hgl_ai_proto::turns::TURNS_DUPLICATE_WINDOW,
+                max_message_size: (hgl_ai_proto::turns::RECORD_MAX + (64 << 10)) as i32,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| nats(&format!("provisioning stream {STREAM_TURNS}"), e))?;
         let buckets = [
             (
                 KV_STATE,

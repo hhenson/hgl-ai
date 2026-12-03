@@ -1,5 +1,79 @@
 use super::*;
 
+/// hgl-ai#728 phase 3: a captured seat's turn publishes one record with its trigger, the
+/// runtime's summary, the CLI audit's semantic action and the turn id as the processes'
+/// `HGL_AI_TURN` marker. The stream's guess at the same `hgl-ai` operation is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_captured_turn_publishes_one_merged_record() {
+    let mut h = harness();
+    h.cfg.seats[0].role = Role::Architect;
+    h.cfg.validate().unwrap();
+    h.script(
+        "codex",
+        &format!(
+            "printf '%s' \"$HGL_AI_TURN\" > \"$HGL_AI_TASK_DIR/seen-turn\"\n\
+             cat '{f}'\n\
+             echo '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"command_execution\",\"command\":\"cargo test -p hgl-ai-proto\",\"exit_code\":0}}}}'\n\
+             echo '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"command_execution\",\"command\":\"hgl-ai note send --to controller --kind note\",\"exit_code\":0}}}}'\n\
+             echo '{{\"kind\":\"note\",\"at\":\"20261202T143205Z\",\"note_kind\":\"note\",\"to\":\"controller\",\"repo\":\"demo\",\"issue\":6}}' >> \"$HGL_AI_TASK_DIR/turn-audit.jsonl\"\n\
+             echo '{{\"kind\":\"decision\",\"at\":\"20261202T143206Z\",\"text\":\"prefer the stream\"}}' >> \"$HGL_AI_TASK_DIR/turn-audit.jsonl\"",
+            f = fixture("codex-ok.jsonl")
+        ),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let id = h.bus.push(
+        "w1",
+        note(Kind::Question, "w1", 6, "[claude] Question: why?"),
+    );
+    eventually("turn acked", || h.bus.events(id) == [Ev::Ack]).await;
+    let turns = h.bus.turns();
+    assert_eq!(turns.len(), 1, "{turns:?}");
+    let r = &turns[0];
+    r.validate().unwrap();
+    assert_eq!(r.seat.as_str(), "w1");
+    assert_eq!(r.role, Role::Architect);
+    assert_eq!(r.outcome, "clean");
+    assert_eq!(r.summary.as_deref(), Some("OK"));
+    assert_eq!(r.runbook, None, "only controller turns name a runbook");
+    assert_eq!(r.trigger.len(), 1);
+    assert_eq!(r.trigger[0].seq, id);
+    assert_eq!(r.trigger[0].kind, Kind::Question);
+    let seen = std::fs::read_to_string(h.work().join("w1/_inbox/seen-turn")).unwrap();
+    assert_eq!(seen, r.id, "the record id is the processes' HGL_AI_TURN");
+    assert!(r.actions.iter().any(|a| matches!(a,
+        hgl_ai_proto::turns::TurnAction::Command { argv, exit, .. }
+            if argv == "cargo test -p hgl-ai-proto" && *exit == Some(0))));
+    assert!(
+        r.actions
+            .iter()
+            .any(|a| matches!(a, hgl_ai_proto::turns::TurnAction::Note { .. }))
+    );
+    assert!(r.actions.iter().any(|a| matches!(a,
+        hgl_ai_proto::turns::TurnAction::Decision { text, .. } if text == "prefer the stream")));
+    assert!(
+        !r.actions.iter().any(|a| matches!(a,
+            hgl_ai_proto::turns::TurnAction::Command { argv, .. } if argv.contains("hgl-ai note"))),
+        "the audit wins over the stream's guess: {:?}",
+        r.actions
+    );
+    stop(tx, j).await;
+}
+
+/// A seat outside the capture scope publishes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_uncaptured_seat_publishes_no_record() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let id = h.bus.push(
+        "w1",
+        note(Kind::Question, "w1", 6, "[claude] Question: why?"),
+    );
+    eventually("turn acked", || h.bus.events(id) == [Ev::Ack]).await;
+    assert!(h.bus.turns().is_empty());
+    stop(tx, j).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_oversized_line_then_a_hang_is_killed_and_turns_never_overlap() {
     let mut h = harness();

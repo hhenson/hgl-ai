@@ -181,7 +181,7 @@ impl Worker<'_> {
             return RunReply::unavailable(ModelStatus::Failed);
         };
         let seat = Seat::precheck();
-        let marker = self.bridge.next_marker(&seat);
+        let marker = self.bridge.next_turn_id(&seat);
         let run = model::run(
             bin,
             binding,
