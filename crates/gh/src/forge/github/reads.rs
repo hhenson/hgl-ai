@@ -10,7 +10,7 @@ use crate::exec::{self, Gh};
 use crate::forge::{
     BranchPull, BranchPulls, CommentRecord, IssueSummary, OpenPull, PullIdentity,
 };
-use crate::{Error, Result, invalid};
+use crate::{Result, invalid};
 
 /// The most a listing of open pull requests or comments may read.
 const LIST_MAX: usize = 16 << 20;
@@ -44,11 +44,10 @@ pub(super) async fn issue<G: Gh>(
     number: u64,
 ) -> Result<Option<IssueSummary>> {
     let path = format!("repos/{}/issues/{number}", forge.full(repo));
-    let text = match forge.read_bounded(&path, ITEM_MAX).await {
-        Err(Error::BoundedReadNotFound) => return Ok(None),
+    let v = match forge.get(&path).await {
+        Err(e) if exec::is_not_found(&e) => return Ok(None),
         other => other?,
     };
-    let v: Value = serde_json::from_str(&text).map_err(|_| invalid("invalid issue response"))?;
     let state = v["state"]
         .as_str()
         .filter(|s| matches!(*s, "open" | "closed"))
@@ -212,4 +211,18 @@ pub(super) async fn account<G: Gh>(forge: &GithubForge<'_, G>) -> Result<String>
         .filter(|login| !login.is_empty())
         .map(String::from)
         .ok_or_else(|| invalid("invalid account response"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::percent_encode;
+
+    /// An untrusted ref cannot add a parameter or end the query.
+    #[test]
+    fn branch_lookup_encodes_every_reserved_character() {
+        assert_eq!(
+            percent_encode("o:a&state=x#y z"),
+            "o%3Aa%26state%3Dx%23y%20z"
+        );
+    }
 }
