@@ -11,6 +11,7 @@ pub mod builder;
 pub mod console;
 pub mod fleet;
 pub mod forge;
+pub mod forge_install;
 pub mod github;
 pub mod turns;
 mod work_labels;
@@ -27,6 +28,10 @@ pub use console::{
 pub use fleet::{Fleet, Preference};
 pub use forge::{
     Forge, ForgeProfile, ForgeProvider, ForgeRepoOverride, ResolvedProfile, ResolvedRepo,
+};
+pub use forge_install::{
+    ForgeCredential, ForgeDatabase, ForgeInstall, ForgeRole, ForgeServer, ForgeUser, InstallTarget,
+    SeatAccess, parse_version,
 };
 pub use github::{ImplementorPool, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap};
 pub use owner::{Owner, OwnerTimeZone};
@@ -146,6 +151,11 @@ pub struct Config {
     /// The Slack Q&A adapter (server side only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slack: Option<slack::Slack>,
+    /// How this host installs, provisions and checks the internal forge
+    /// (docs/install-profiles.md, Forge; design §12). Private to the install: the shared
+    /// `[forge]` profiles belong to the resolver (hgl-ai#847).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge_install: Option<forge_install::ForgeInstall>,
     /// On a hub host whose server side runs as its own OS user (the client's
     /// configuration): that user, for `server status` and `doctor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1011,6 +1021,72 @@ fn toml_str(s: &str) -> String {
 }
 
 impl Config {
+    /// `[forge_install]` resolved against the shared forge profiles (hgl-ai#847): the profile it
+    /// serves gives the owner and the address, and the repositories are those of `[github] repos`
+    /// that resolve to that profile (all of them with no `[forge]`, as the legacy inventory).
+    /// `Ok(None)` when this host installs no forge.
+    pub fn resolve_forge_install(&self) -> Result<Option<forge_install::ForgeInstall>> {
+        let Some(f) = &self.forge_install else {
+            return Ok(None);
+        };
+        let target = match (&f.profile, &self.forge) {
+            (Some(id), Some(_)) => {
+                let p = self.resolve_forge_profile(id)?;
+                if p.provider != forge::ForgeProvider::Forgejo {
+                    return Err(ConfigError::Invalid(format!(
+                        "forge_install.profile: {id} is a {} profile; the install makes a Forgejo",
+                        p.provider.as_str()
+                    )));
+                }
+                let mut repos = Vec::new();
+                let mut clone_urls = std::collections::BTreeMap::new();
+                for repo in &self.github.repos {
+                    let r = self.resolve_forge_repo(repo)?;
+                    if r.profile_id != *id {
+                        continue;
+                    }
+                    if r.owner != p.owner {
+                        return Err(ConfigError::Invalid(format!(
+                            "forge.repos.{repo}: owner {} differs from profile {id}'s {}; one installation serves one owner",
+                            r.owner, p.owner
+                        )));
+                    }
+                    clone_urls.insert(repo.clone(), r.clone_url.clone());
+                    repos.push(repo.clone());
+                }
+                forge_install::InstallTarget {
+                    owner: p.owner,
+                    web_base: p.web_base,
+                    api_base: p.api_base,
+                    clone_urls,
+                    repos,
+                    bounded: true,
+                }
+            }
+            (Some(id), None) => {
+                return Err(ConfigError::Invalid(format!(
+                    "forge_install.profile {id} needs a [forge] table"
+                )));
+            }
+            (None, Some(_)) => {
+                return Err(ConfigError::Invalid(
+                    "[forge] is configured: set forge_install.profile to the profile this installation serves".into(),
+                ));
+            }
+            (None, None) => forge_install::InstallTarget {
+                owner: self.github.owner.clone(),
+                repos: self.github.repos.clone(),
+                ..forge_install::InstallTarget::default()
+            },
+        };
+        f.resolve(&target).map(Some).map_err(ConfigError::Invalid)
+    }
+
+    /// [`Config::resolve_forge_install`], or `None` when there is none or it does not resolve.
+    pub fn forge_install_resolved(&self) -> Option<forge_install::ForgeInstall> {
+        self.resolve_forge_install().ok().flatten()
+    }
+
     /// A fresh configuration for `host` with defaults everywhere else.
     pub fn new(host: impl Into<String>) -> Self {
         Config {
@@ -1034,6 +1110,7 @@ impl Config {
             turns: Turns::default(),
             console: None,
             slack: None,
+            forge_install: None,
             server_user: None,
             builder: Builder::default(),
             bridge: Bridge::default(),
@@ -1347,6 +1424,10 @@ impl Config {
         }
         if let Some(s) = &self.slack {
             s.validate().map_err(ConfigError::Invalid)?;
+        }
+        if let Some(f) = &self.forge_install {
+            f.validate().map_err(ConfigError::Invalid)?;
+            self.resolve_forge_install()?;
         }
         builder::validate(&self.builder, &self.host).map_err(ConfigError::Invalid)?;
         for d in [
