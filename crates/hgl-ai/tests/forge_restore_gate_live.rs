@@ -597,6 +597,7 @@ owner = "fleet"
 repos = ["one"]
 branch_prefix = "codex/"
 wrapper = "w"
+controller = "chief"
 [forge]
 default_profile = "internal"
 [forge.profiles.internal]
@@ -829,6 +830,91 @@ off_host_dir = "{dumps}"
         GateKind::WouldMerge,
         "recovered PR must pass gate after fresh PROTO-19 receipt: {}",
         after.line
+    );
+
+    // 3. Cover a renamed controller against real `Progress` record shape (`by` present, `sender` absent).
+    git(&work, None, &["checkout", "-b", "feat-2", &c0]);
+    std::fs::write(work.join("f2.txt"), "renamed controller\n").unwrap();
+    git(&work, None, &["add", "f2.txt"]);
+    git(&work, None, &["commit", "-m", "feat-2"]);
+    let h2 = git(&work, None, &["rev-parse", "HEAD"]);
+    git(&work, None, &["checkout", "--detach", &c0]);
+    git(
+        &work,
+        None,
+        &["merge", "--no-ff", "-m", "Merge #2", "feat-2"],
+    );
+    let m2 = git(&work, None, &["rev-parse", "HEAD"]);
+    git(
+        &work,
+        None,
+        &["push", &mirror_url, &format!("{m2}:refs/heads/main")],
+    );
+    staging::push_staged_ref(&sys, &work, &mirror_url, &m2, "2").unwrap();
+
+    let mut progress = hgl_ai_gh::intent::progress::Progress::intent_by(
+        &h2,
+        hgl_ai_gh::intent::Lander::Controller,
+    );
+    progress.branch = Some("codex/q77-renamed-ctrl".into());
+    progress.task = Some(77);
+    progress.notes_at = Some("20261203T120000Z".into());
+    progress.landed_body = Some("Landed one #2 via renamed controller.".into());
+    progress.done = vec!["landed.log".into(), "main".into()];
+    let mut progress_json = serde_json::to_value(&progress).unwrap();
+    progress_json
+        .as_object_mut()
+        .unwrap()
+        .insert("merge".into(), serde_json::json!(m2));
+    assert_eq!(progress_json["by"], serde_json::json!("controller"));
+    assert!(
+        !progress_json.as_object().unwrap().contains_key("sender"),
+        "real Progress record must omit sender"
+    );
+    bus.state_put("landing.one.2", &progress_json.to_string())
+        .await
+        .unwrap();
+
+    let landed_cli = tokio::process::Command::new(hgl_ai_bin)
+        .args([
+            "--config",
+            &cli_cfg_path.display().to_string(),
+            "--json",
+            "forge",
+            "reconcile",
+            "--repo",
+            "one",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        landed_cli.status.success(),
+        "renamed-controller reconcile failed (exit {:?}):\nstdout: {}\nstderr: {}",
+        landed_cli.status.code(),
+        String::from_utf8_lossy(&landed_cli.stdout),
+        String::from_utf8_lossy(&landed_cli.stderr)
+    );
+    let broadcast_notes = bus
+        .read_notes(&[Seat::broadcast()], 1, 200, Duration::ZERO)
+        .await
+        .unwrap();
+    let landed_note = broadcast_notes
+        .iter()
+        .find(|d| d.note.kind == Kind::Landed && d.note.base.as_deref() == Some(m2.as_str()))
+        .expect("reconcile must emit Kind::Landed for m2");
+    assert_eq!(landed_note.note.sender, Seat::new("chief").unwrap());
+    assert_eq!(landed_note.note.issue, 77);
+    assert_eq!(landed_note.note.pr, Some(2));
+    assert_eq!(landed_note.note.head.as_deref(), Some(h2.as_str()));
+    assert_eq!(
+        landed_note.note.branch.as_deref(),
+        Some("codex/q77-renamed-ctrl")
+    );
+    assert_eq!(landed_note.note.created_at, "20261203T120000Z");
+    assert_eq!(
+        landed_note.note.body.trim_end(),
+        "Landed one #2 via renamed controller."
     );
 
     drop(forge_proc);
