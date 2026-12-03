@@ -1066,8 +1066,8 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Write atomically (temporary file, then rename), creating the directory.
-    pub fn save(&self, path: &Path) -> Result<()> {
+    /// Validate and serialize, omitting legacy defaults that a named profile replaces.
+    pub fn to_toml(&self) -> Result<String> {
         self.validate()?;
         let mut output = self.clone();
         if output.forge.is_some() {
@@ -1081,8 +1081,12 @@ impl Config {
                 output.github.clone_url.clear();
             }
         }
-        let text =
-            toml::to_string_pretty(&output).map_err(|e| ConfigError::Invalid(e.to_string()))?;
+        toml::to_string_pretty(&output).map_err(|e| ConfigError::Invalid(e.to_string()))
+    }
+
+    /// Write atomically (temporary file, then rename), creating the directory.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let text = self.to_toml()?;
         let w = |source| ConfigError::Write {
             path: path.into(),
             source,
