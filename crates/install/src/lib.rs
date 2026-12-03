@@ -109,7 +109,8 @@ pub fn load_config(sys: &dyn System, env: &Env) -> Result<Option<hgl_ai_config::
 /// Validate and write the configuration through `sys` (mode 0644).
 pub fn save_config(sys: &dyn System, env: &Env, cfg: &hgl_ai_config::Config) -> Result<()> {
     cfg.validate()?;
-    let text = toml::to_string_pretty(cfg)
+    let text = cfg
+        .to_toml()
         .map_err(|e| other(format!("serialising the configuration: {e}")))?;
     sys.write(&env.config_path, text.as_bytes(), 0o644)
         .map_err(io_at(&env.config_path))

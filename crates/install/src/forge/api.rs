@@ -107,6 +107,16 @@ pub struct Client {
 impl Client {
     /// `url` is the forge's base URL (`[forge] url`).
     pub fn new(url: &str) -> Result<Client, String> {
+        Client::with_api(format!("{}/api/v1", url.trim_end_matches('/')))
+    }
+
+    /// The client for an installation: its API route, which a profile may keep apart from
+    /// the web and Git routes.
+    pub fn for_install(f: &hgl_ai_config::ForgeInstall) -> Result<Client, String> {
+        Client::with_api(f.api_url())
+    }
+
+    fn with_api(api: String) -> Result<Client, String> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
             .timeout(TIMEOUT)
@@ -117,7 +127,7 @@ impl Client {
             .build()
             .map_err(|_| "cannot build an HTTP client".to_string())?;
         Ok(Client {
-            base: url.trim_end_matches('/').to_string(),
+            base: api.trim_end_matches('/').to_string(),
             http,
         })
     }
@@ -127,7 +137,7 @@ impl Http for Client {
     fn send(&self, req: Req) -> Boxed<'_, Result<Reply, String>> {
         Box::pin(async move {
             let url = match &req.target {
-                Target::Api(p) => format!("{}/api/v1{p}", self.base),
+                Target::Api(p) => format!("{}{p}", self.base),
                 Target::Absolute(u) => u.clone(),
             };
             let method = reqwest::Method::from_bytes(req.method.as_bytes())
@@ -211,6 +221,28 @@ pub(crate) mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_installation_reaches_the_api_where_its_profile_puts_it() {
+        let mut f: hgl_ai_config::ForgeInstall = toml::from_str(
+            "product = \"forgejo\"\nlts_line = \"15\"\nversion = \"15.0.12\"\nurl = \"https://web.example/forge/\"\nbinary = \"/usr/local/bin/forgejo\"\n",
+        )
+        .unwrap();
+        // No profile: the API is under the connection address.
+        let c = Client::for_install(&f).unwrap();
+        assert_eq!(
+            c.base,
+            "https://web.example/forge/api/v1".trim_end_matches('/')
+        );
+        // A profile's API base, apart from its web base, is used as it is given.
+        f.api_base = "https://api.example/v1/".into();
+        let c = Client::for_install(&f).unwrap();
+        assert_eq!(c.base, "https://api.example/v1");
+        assert_eq!(
+            Client::new("https://x.example/").unwrap().base,
+            "https://x.example/api/v1"
+        );
+    }
 
     #[test]
     fn a_request_never_shows_its_token() {

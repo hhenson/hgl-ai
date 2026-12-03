@@ -1039,6 +1039,7 @@ impl Config {
                     )));
                 }
                 let mut repos = Vec::new();
+                let mut clone_urls = std::collections::BTreeMap::new();
                 for repo in &self.github.repos {
                     let r = self.resolve_forge_repo(repo)?;
                     if r.profile_id != *id {
@@ -1050,12 +1051,16 @@ impl Config {
                             r.owner, p.owner
                         )));
                     }
+                    clone_urls.insert(repo.clone(), r.clone_url.clone());
                     repos.push(repo.clone());
                 }
                 forge_install::InstallTarget {
                     owner: p.owner,
                     web_base: p.web_base,
+                    api_base: p.api_base,
+                    clone_urls,
                     repos,
+                    bounded: true,
                 }
             }
             (Some(id), None) => {
@@ -1070,8 +1075,8 @@ impl Config {
             }
             (None, None) => forge_install::InstallTarget {
                 owner: self.github.owner.clone(),
-                web_base: String::new(),
                 repos: self.github.repos.clone(),
+                ..forge_install::InstallTarget::default()
             },
         };
         f.resolve(&target).map(Some).map_err(ConfigError::Invalid)
@@ -1138,8 +1143,8 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Write atomically (temporary file, then rename), creating the directory.
-    pub fn save(&self, path: &Path) -> Result<()> {
+    /// Validate and serialize, omitting legacy defaults that a named profile replaces.
+    pub fn to_toml(&self) -> Result<String> {
         self.validate()?;
         let mut output = self.clone();
         if output.forge.is_some() {
@@ -1153,8 +1158,12 @@ impl Config {
                 output.github.clone_url.clear();
             }
         }
-        let text =
-            toml::to_string_pretty(&output).map_err(|e| ConfigError::Invalid(e.to_string()))?;
+        toml::to_string_pretty(&output).map_err(|e| ConfigError::Invalid(e.to_string()))
+    }
+
+    /// Write atomically (temporary file, then rename), creating the directory.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let text = self.to_toml()?;
         let w = |source| ConfigError::Write {
             path: path.into(),
             source,
@@ -1268,7 +1277,11 @@ impl Config {
                 ));
             }
             let bot = &policy.fleet_bot;
-            let bot_is_owner = (!self.github.owner.is_empty()
+            let legacy_owner_selected = self.forge.is_none()
+                || self.github.legacy_presence.owner
+                || self.github.owner != default_legacy_owner();
+            let bot_is_owner = (legacy_owner_selected
+                && !self.github.owner.is_empty()
                 && bot.eq_ignore_ascii_case(&self.github.owner))
                 || self
                     .resolve_forge_repos()?

@@ -22,6 +22,9 @@ pub fn include_path(token_file: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// The first line of every include this command writes.
+const INCLUDE_HEADER: &str = "; Written by `hgl-ai forge credential install`";
+
 /// What the include says: for the forge's URL, this user, and the token read from its file.
 pub fn include_text(url: &str, user: &str, token_file: &Path) -> Result<String> {
     let file = token_file.display().to_string();
@@ -31,7 +34,7 @@ pub fn include_text(url: &str, user: &str, token_file: &Path) -> Result<String> 
         )));
     }
     Ok(format!(
-        "; Written by `hgl-ai forge credential install`; holds no token.\n\
+        "{INCLUDE_HEADER}; holds no token.\n\
          [credential \"{url}\"]\n\
          \tusername = {user}\n\
          \thelper = \"!f() {{ test \\\"$1\\\" = get && echo \\\"password=$(cat '{file}')\\\"; }}; f\"\n",
@@ -85,7 +88,7 @@ pub async fn install_credential(
     let include = include_path(&file);
     sys.write(
         &include,
-        include_text(&f.url, &c.user, &file)?.as_bytes(),
+        include_text(&f.git_origin(), &c.user, &file)?.as_bytes(),
         0o644,
     )
     .map_err(io_at(&include))?;
@@ -103,6 +106,34 @@ pub async fn install_credential(
             &Cmd::new("git").args(["config", "--global", "--add", "include.path", &want]),
         )?;
         out.push(format!("git: {want} included in the global configuration"));
+    }
+    // An earlier version wrote its include beside the token under another name. Once this one is
+    // in place, each other include listed beside this token that this command wrote is unlisted
+    // and removed; a listed file this command did not write is left alone.
+    let beside = file.display().to_string();
+    for prior in listed.lines().map(str::trim) {
+        let path = Path::new(prior);
+        if prior == want
+            || !prior.starts_with(&beside)
+            || !sys
+                .read_to_string(path)
+                .is_ok_and(|t| t.starts_with(INCLUDE_HEADER))
+        {
+            continue;
+        }
+        crate::run_ok(
+            sys,
+            &Cmd::new("git").args([
+                "config",
+                "--global",
+                "--fixed-value",
+                "--unset-all",
+                "include.path",
+                prior,
+            ]),
+        )?;
+        sys.remove_file(path).map_err(io_at(path))?;
+        out.push(format!("git: {prior} replaced by {want} and removed"));
     }
     Ok(out)
 }
@@ -269,6 +300,71 @@ file = "{d}/cred/forge.token"
         assert!(
             sys.runs().iter().all(|r| !r.contains("tok123")),
             "no process argument carries the token"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_include_an_earlier_version_wrote_is_unlisted_and_removed_after_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let file = dir.path().join("cred/forge.token");
+        let prior = dir.path().join("cred/forge.token.old-include");
+        let sys = Fake::new(dir.path(), crate::Os::Linux);
+        std::fs::create_dir_all(dir.path().join("cred")).unwrap();
+        std::fs::write(
+            &prior,
+            format!("{INCLUDE_HEADER}; holds no token.\n[credential \"https://old.example\"]\n"),
+        )
+        .unwrap();
+        let listed = format!("{}\n", prior.display());
+        sys.on(move |c| {
+            if c.line().contains("--get-all") {
+                Output::success(listed.clone())
+            } else {
+                Output::success("")
+            }
+        });
+        let out = install_credential(
+            &sys,
+            &f,
+            &forge_of(ForgeRole::Bridge, "", "bridge-a"),
+            "tok",
+            &att("tok"),
+        )
+        .await
+        .unwrap();
+        let runs = sys.runs();
+        let add = runs.iter().position(|r| r.contains("--add")).unwrap();
+        let unset = runs.iter().position(|r| r.contains("--unset-all")).unwrap();
+        assert!(
+            add < unset,
+            "the new include is in place before the old goes: {runs:?}"
+        );
+        assert!(
+            runs[unset].contains("--fixed-value")
+                && runs[unset].ends_with(&prior.display().to_string())
+        );
+        assert!(!prior.exists(), "{out:?}");
+        assert!(include_path(&file).exists());
+        // A listed file this command did not write is left alone, and so is its listing.
+        std::fs::write(&prior, "[user]\n\tname = x\n").unwrap();
+        let before = sys.runs().len();
+        install_credential(
+            &sys,
+            &f,
+            &forge_of(ForgeRole::Bridge, "", "bridge-a"),
+            "tok",
+            &att("tok"),
+        )
+        .await
+        .unwrap();
+        assert!(prior.exists());
+        assert!(
+            sys.runs()[before..]
+                .iter()
+                .all(|r| !r.contains("--unset-all")),
+            "{:?}",
+            sys.runs()
         );
     }
 

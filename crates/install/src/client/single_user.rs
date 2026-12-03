@@ -247,6 +247,10 @@ pub async fn install(
     // client settings, never its server credentials, tool paths or helpers.
     let mut cfg = Config::new(&opts.host);
     cfg.github.owner = source.github.owner;
+    cfg.github.clone_url = source.github.clone_url;
+    cfg.github.web_url = source.github.web_url;
+    cfg.github.legacy_presence = source.github.legacy_presence;
+    cfg.forge = source.forge;
     cfg.github.repos = source.github.repos;
     cfg.github.note_authors = source.github.note_authors;
     cfg.github.controller = source.github.controller;
@@ -305,8 +309,9 @@ pub async fn install(
             .map_err(|_| other("expected a role credential on a role-account hub"))?;
     }
     check_credentials(sys, &cfg, &root)?;
-    let config =
-        toml::to_string_pretty(&cfg).map_err(|_| other("cannot render stack configuration"))?;
+    let config = cfg
+        .to_toml()
+        .map_err(|_| other("cannot render stack configuration"))?;
     if config.len() as u64 > MAX_CONFIG_BYTES {
         return Err(other("stack configuration exceeds the size limit"));
     }

@@ -88,7 +88,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         Sub::Provision { dry_run } => {
             let sys: &dyn System = if dry_run { &dry } else { &real };
             let f = forge_config(sys)?;
-            let client = api::Client::new(&f.url).map_err(anyhow::Error::msg)?;
+            let client = api::Client::for_install(&f).map_err(anyhow::Error::msg)?;
             for line in forge::provision::provision(sys, &f, &client)
                 .await
                 .map_err(super::server::lift)?
@@ -107,7 +107,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             } else {
                 std::fs::read_to_string(&from)?
             };
-            let client = api::Client::new(&f.url).map_err(anyhow::Error::msg)?;
+            let client = api::Client::for_install(&f).map_err(anyhow::Error::msg)?;
             let attestation = std::fs::read_to_string(&attest)?;
             for line in
                 forge::credential::install_credential(&real, &f, &client, &text, &attestation)
@@ -119,7 +119,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         }
         Sub::Probe => {
             let f = forge_config(&real)?;
-            let client = api::Client::new(&f.url).map_err(anyhow::Error::msg)?;
+            let client = api::Client::for_install(&f).map_err(anyhow::Error::msg)?;
             print!("{}", forge::probe::run(&real, &f, &client).await);
         }
         Sub::Upgrade { to, dry_run } => {

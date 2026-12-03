@@ -164,8 +164,14 @@ impl ForgeServer {
 pub struct InstallTarget {
     pub owner: String,
     pub web_base: String,
+    /// The profile's API base; empty with no profile.
+    pub api_base: String,
+    /// Each repository's clone URL as the profile gives it.
+    pub clone_urls: std::collections::BTreeMap<String, String>,
     /// The repositories this installation may serve.
     pub repos: Vec<String>,
+    /// A named profile bounds `repos` and the owner; the legacy inventory does not.
+    pub bounded: bool,
 }
 
 /// `[forge_install]`.
@@ -207,6 +213,16 @@ pub struct ForgeInstall {
     /// Public and not secret; `forge provision` prints it. Required where a credential is held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attestation_key: Option<String>,
+    /// Resolved, never configured: the service's public URL (`ROOT_URL`): the profile's
+    /// `web_base`, which `url` (the host's own connection address) does not replace.
+    #[serde(skip)]
+    pub public_url: String,
+    /// Resolved: the profile's API base, when no `url` override replaces the connection address.
+    #[serde(skip)]
+    pub api_base: String,
+    /// Resolved: each repository's clone URL as the profile gives it (same rule as `api_base`).
+    #[serde(skip)]
+    pub clone_urls: std::collections::BTreeMap<String, String>,
     /// The command line that runs a program the way a turn is run on this host, which
     /// `doctor` puts in front of the forge probe to see what a turn can do. An unconfined
     /// host may use `["/usr/bin/env"]`. Absent: the turn's context is not probed.
@@ -413,28 +429,57 @@ impl ForgeInstall {
     /// the repositories when it names none (or the subset of them it names).
     pub fn resolve(&self, t: &InstallTarget) -> Result<ForgeInstall, String> {
         let mut r = self.clone();
-        if r.owner.is_none() && !t.owner.is_empty() {
-            r.owner = Some(t.owner.clone());
+        // A profile's owner is the one the fleet's own operations use for these repositories:
+        // a private owner that says otherwise would provision another account's repositories.
+        match (&r.owner, t.bounded && !t.owner.is_empty()) {
+            (Some(own), true) if *own != t.owner => {
+                return Err(format!(
+                    "[forge_install] owner {own} differs from the selected profile's {}: drop it, or serve the profile that has it",
+                    t.owner
+                ));
+            }
+            (None, _) if !t.owner.is_empty() => r.owner = Some(t.owner.clone()),
+            _ => {}
         }
-        if r.url.is_empty() {
+        match r.owner.as_deref() {
+            None => return Err("[forge_install] has no owner and the profile names none".into()),
+            Some(o) if !name_ok(o) => {
+                return Err(format!("[forge_install] owner {o:?}: use [a-z0-9._-]"));
+            }
+            Some(_) => {}
+        }
+        // The address the install and its checks connect to may be this host's own (`url`); the
+        // service's public URL stays the profile's web_base, and the profile's API and Git
+        // routes are used unless an override replaces the connection address.
+        let overridden = !r.url.is_empty();
+        r.public_url = if t.web_base.is_empty() {
+            r.url.clone()
+        } else {
+            t.web_base.clone()
+        };
+        if !overridden {
             r.url = t.web_base.clone();
+            r.api_base = t.api_base.clone();
+            r.clone_urls = t.clone_urls.clone();
         }
-        if r.url.is_empty() || !plain_url(&r.url) {
-            return Err(
-                "[forge_install] has no usable address: set url, or serve a profile with a web_base"
-                    .into(),
-            );
+        for u in [&r.url, &r.public_url] {
+            if u.is_empty() || !plain_url(u) {
+                return Err(
+                    "[forge_install] has no usable address: set url, or serve a profile with a web_base"
+                        .into(),
+                );
+            }
         }
         if r.repos.is_empty() {
             r.repos = t.repos.clone();
-        } else if let Some(not_served) = r.repos.iter().find(|x| !t.repos.contains(x)) {
+        } else if t.bounded
+            && let Some(not_served) = r.repos.iter().find(|x| !t.repos.contains(x))
+        {
             return Err(format!(
                 "[forge_install] repos: {not_served} is not a repository this installation serves"
             ));
         }
-        if r.owner.is_none() {
-            return Err("[forge_install] has no owner and the profile names none".into());
-        }
+        r.clone_urls.retain(|repo, _| r.repos.contains(repo));
         if r.repos.is_empty() {
             return Err("[forge_install] serves no repositories".into());
         }
@@ -447,6 +492,48 @@ impl ForgeInstall {
             }
         }
         Ok(r)
+    }
+
+    /// The service's public URL (`ROOT_URL`): the profile's web base, else `url`.
+    pub fn service_url(&self) -> &str {
+        if self.public_url.is_empty() {
+            &self.url
+        } else {
+            &self.public_url
+        }
+    }
+
+    /// The API base this installation's checks use: the profile's, or `<url>/api/v1`.
+    pub fn api_url(&self) -> String {
+        if self.api_base.is_empty() {
+            format!("{}/api/v1", self.url.trim_end_matches('/'))
+        } else {
+            self.api_base.trim_end_matches('/').to_string()
+        }
+    }
+
+    /// The Git URL of `repo`: the profile's clone URL, else `<url>/<owner>/<repo>.git`.
+    pub fn clone_url(&self, repo: &str) -> String {
+        self.clone_urls.get(repo).cloned().unwrap_or_else(|| {
+            format!(
+                "{}/{}/{repo}.git",
+                self.url.trim_end_matches('/'),
+                self.owner()
+            )
+        })
+    }
+
+    /// The origin or prefix Git credentials are keyed to: a repository's clone URL without its
+    /// `<owner>/<repo>.git` tail.
+    pub fn git_origin(&self) -> String {
+        let repo = self.repos.first().map(String::as_str).unwrap_or_default();
+        let clone = self.clone_url(repo);
+        let tail = format!("/{}/{repo}.git", self.owner());
+        clone
+            .strip_suffix(&tail)
+            .unwrap_or_else(|| clone.rsplit_once('/').map_or(&clone, |(a, _)| a))
+            .trim_end_matches('/')
+            .to_string()
     }
 
     /// The owner, once resolved.
@@ -520,6 +607,8 @@ role = "bridge"
             owner: "inv-owner".into(),
             web_base: "https://forge.example/base".into(),
             repos: vec!["a".into(), "b".into()],
+            bounded: true,
+            ..InstallTarget::default()
         };
         let mut f = sample();
         f.owner = None;
@@ -540,6 +629,16 @@ role = "bridge"
         assert_eq!(f.resolve(&target).unwrap().repos, vec!["b".to_string()]);
         f.repos = vec!["zzz".into()];
         assert!(f.resolve(&target).is_err());
+        // With no named profile (the legacy inventory) an explicit list stands as given.
+        let legacy = InstallTarget {
+            bounded: false,
+            ..target.clone()
+        };
+        f.repos = vec!["archive".into()];
+        assert_eq!(
+            f.resolve(&legacy).unwrap().repos,
+            vec!["archive".to_string()]
+        );
         // No owner, no address and no repositories anywhere are each an error.
         f.repos.clear();
         let none = InstallTarget::default();
@@ -561,14 +660,71 @@ role = "bridge"
                 .unwrap_err()
                 .contains("no repositories")
         );
-        // This section's own values win.
+        // This section's own address wins, and so does its owner where no profile is named; a
+        // named profile's owner is the one the fleet uses, and a private owner that differs is
+        // refused. The service's public URL stays the profile's web base.
         let mut own = sample();
         own.repos = vec!["a".into()];
-        let r = own.resolve(&target).unwrap();
+        let r = own.resolve(&legacy).unwrap();
         assert_eq!(
             (r.owner(), r.url.as_str()),
             ("fleet", "https://forge.example/forge")
         );
+        assert_eq!(r.service_url(), "https://forge.example/base");
+        assert!(
+            own.resolve(&target)
+                .unwrap_err()
+                .contains("differs from the selected profile")
+        );
+        // The profile's own owner may be restated.
+        own.owner = Some("inv-owner".into());
+        assert!(own.resolve(&target).is_ok());
+        // A final owner that is not a name is refused wherever it came from.
+        let mut odd = target.clone();
+        odd.owner = "has space".into();
+        let mut none = sample();
+        none.owner = None;
+        assert!(none.resolve(&odd).unwrap_err().contains("owner"));
+    }
+
+    #[test]
+    fn the_profiles_routes_are_kept_apart_and_a_connection_override_replaces_them_all() {
+        let mut target = InstallTarget {
+            owner: "fleet".into(),
+            web_base: "https://web.example/forge".into(),
+            api_base: "https://api.example/v1".into(),
+            clone_urls: [(
+                "one".to_string(),
+                "https://git.example/g/fleet/one.git".to_string(),
+            )]
+            .into(),
+            repos: vec!["one".into()],
+            bounded: true,
+        };
+        let mut f = sample();
+        f.owner = None;
+        f.repos.clear();
+        f.url.clear();
+        f.profile = Some("local".into());
+        // No override: the web, API and Git routes are the profile's, each its own.
+        let r = f.resolve(&target).unwrap();
+        assert_eq!(r.service_url(), "https://web.example/forge");
+        assert_eq!(r.api_url(), "https://api.example/v1");
+        assert_eq!(r.clone_url("one"), "https://git.example/g/fleet/one.git");
+        assert_eq!(r.git_origin(), "https://git.example/g");
+        // An override is where this host connects, and it replaces the API and Git routes with
+        // its own; the public URL (ROOT_URL) is still the profile's.
+        f.url = "http://127.0.0.1:3000".into();
+        let r = f.resolve(&target).unwrap();
+        assert_eq!(r.service_url(), "https://web.example/forge");
+        assert_eq!(r.api_url(), "http://127.0.0.1:3000/api/v1");
+        assert_eq!(r.clone_url("one"), "http://127.0.0.1:3000/fleet/one.git");
+        // A clone URL for a repository this installation does not serve is dropped.
+        f.url.clear();
+        target
+            .clone_urls
+            .insert("zzz".into(), "https://git.example/g/fleet/zzz.git".into());
+        assert!(!f.resolve(&target).unwrap().clone_urls.contains_key("zzz"));
     }
 
     #[test]
@@ -602,6 +758,7 @@ role = "bridge"
         assert!(
             f.resolve(&InstallTarget {
                 repos: vec!["two".into()],
+                bounded: true,
                 ..InstallTarget::default()
             })
             .unwrap_err()
