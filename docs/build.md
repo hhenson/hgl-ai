@@ -455,7 +455,9 @@ would need (the comment on hgl-ai#766). Each point, and where it went:
     consumption (BUILD-24).
   - **The publish is fenced in the notes stream.** The run and verdict epochs do not
     reach a publish, so it has a fence of its own, on the inbox subject:
-    1. Read the last sequence `N` on the label's inbox subject.
+    1. Read the last sequence `N` on the label's inbox subject. If the subject is
+       empty, send a `note` to the inbox and read again: **a publish never asserts
+       zero.**
     2. Confirm this process owns the label (its epoch, BUILD-16) and that
        `sched.retired.<label>` is absent.
     3. Publish with `Nats-Expected-Last-Subject-Sequence: N`.
@@ -469,6 +471,16 @@ would need (the comment on hgl-ai#766). Each point, and where it went:
     publish, and resuming at any later time, publishes nothing: no duplicate window
     is relied on. Any other message to the inbox also refuses the publish, once; it
     reads again.
+    - **The condition cannot come true twice.** The stream gives each sequence once,
+      so "the last message on this subject is `N`", for a nonzero `N`, holds from that
+      message until the next one and never again: not after later messages, and not
+      after every message on the subject has aged out, when the last sequence reads
+      zero. Zero is the one value that recurs, each time the subject empties, the
+      fence note with it. That is why it is never asserted. The priming note is
+      unfenced and harmless: a lane acknowledges it and does nothing.
+    - This holds within one notes stream. A hub store made again restarts its
+      sequences; as for the landing fence (`docs/protocol.md` §8), schedules are
+      retired before a store is replaced.
   - The action is safe to repeat. A repeated publish is dropped by the stream inside
     its duplicate window; `published_at` stops the reconciler repeating it later; and
     the inbox loop holds one request per id and builds a final run no more.
@@ -706,6 +718,13 @@ would need (the comment on hgl-ai#766). Each point, and where it went:
     publish resumes after `retire` returned, after the duplicate window, and after the
     completed run was trimmed. Its publish is refused. No message passes the
     certified floor, and the old builder runs nothing.
+  - *An inbox empty from the start, through the fence's expiry* (live NATS JetStream,
+    a short `max_age`): the subject has no message. The publisher primes it, reads a
+    nonzero `N` and pauses. `retire` writes its key and its note and returns. Every
+    message on the subject then ages out, the fence note and the primer included, so
+    the last sequence reads zero. The publisher resumes: refused. A publisher built
+    to assert zero in the same history is accepted, which is the case the rule
+    exists for. The same with one ordinary job arriving after the expiry: refused.
   - *Rollback without it*, the second line: the run queued and marked; the schedule
     ended while the delivery waits, then more than 1000 newer runs written and `trim`
     run. In each the run is still there, the old builder acknowledges the delivery
@@ -720,7 +739,9 @@ of many subjects with a duplicate window, not on the hub: a publish asserting th
 subject's last sequence is refused (10071) after a note to that inbox and accepted at
 a fresh snapshot; a note to another seat does not disturb it; a repeat inside the
 window returns the first sequence; and the messages above a floor on one subject can
-be read in order. Nothing else here has run.
+be read in order. On a subject emptied again, an assertion of zero was accepted a
+second time and a nonzero one was refused, also after a later message. Nothing else
+here has run.
 
 **What the timer design changes when this lands** (`docs/design.md` §10): the builder
 row of TIMER-16 becomes "`call` to itself, actions `build <name>`"; the action table's
