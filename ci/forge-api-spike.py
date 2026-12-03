@@ -328,6 +328,7 @@ def main():
     f = Forge(a.forgejo, a.dir)
     f.setup()
     worst = 0
+    results = {}
     try:
         for name, fn in [
             ("resolved", lambda: probe_resolved(f)),
@@ -341,9 +342,13 @@ def main():
                 result, ev = "failed", f"{type(e).__name__}: {e}"
             if result == "failed":
                 worst = 1
+            results[name] = result
             print(json.dumps({"probe": name, "result": result, "evidence": ev}), flush=True)
+        version = f.api("GET", "/version")[1]
     finally:
         f.stop()
+    # One last line, so a step that exits 0 still shows each probe's outcome at a glance.
+    print(json.dumps({"probe": "summary", "results": results, "forge_version": version}), flush=True)
     # A `failed` probe is a finding the forge gave, not a broken run: only --strict turns it
     # into an exit status. A forge that did not start, or no binary, never gets here.
     return worst if a.strict else 0
