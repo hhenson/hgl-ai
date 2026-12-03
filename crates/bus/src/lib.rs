@@ -81,6 +81,11 @@ use kv_read::keys;
 
 mod build;
 pub use build::BUILD_HISTORY;
+mod builder;
+pub use builder::{
+    BuilderBucket, BuilderDecision, BuilderEntry, BuilderEpoch, BuilderOwner, BuilderPrev,
+    BuilderSnapshot, BuilderStore,
+};
 use hgl_ai_proto::build::KV_VERDICTS;
 
 #[derive(Debug, thiserror::Error)]
@@ -125,7 +130,7 @@ pub enum BusError {
     },
     /// The hub cannot fence (nats-server below 2.11.7, a stale fenced write it did not
     /// refuse, or a server the check has not passed on): nothing fenced is written.
-    #[error("the hub cannot fence the landing record: {0}")]
+    #[error("the hub cannot fence the record: {0}")]
     FenceUnsupported(String),
     /// A value read whole from the store that is not UTF-8: the read succeeded, the bytes
     /// are what is wrong (unlike a store failure).
@@ -1052,6 +1057,9 @@ pub struct Lease {
     name: String,
     record: LockRecord,
     value: bytes::Bytes,
+    /// The revision that created this lease, unchanged by refreshes.
+    generation: u64,
+    /// The revision of the lease's last write, refreshes included.
     revision: u64,
     /// The identity of the `HGL_LOCKS` the lease was taken in ([`Bus::locks_identity`]): a
     /// bucket made again restarts its revisions, so a revision is ours only under it.
