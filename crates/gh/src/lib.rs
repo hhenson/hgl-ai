@@ -49,6 +49,7 @@ pub mod power;
 pub mod precheck;
 pub use intent::progress;
 pub mod release;
+pub mod release_back;
 mod repo_config;
 pub mod review_record;
 pub mod routing;
@@ -102,6 +103,9 @@ pub enum Error {
     Response { what: String, msg: String },
     #[error("{0}")]
     Invalid(String),
+    /// Operation not supported by the configured forge provider (#820).
+    #[error("unsupported forge operation: {0}")]
+    Unsupported(String),
     /// Classified train failure whose text is static and safe to display (hgl-ai#762).
     #[error("{0}")]
     Train(train::ClassifiedError),
@@ -221,6 +225,8 @@ pub struct Settings {
     pub release: ReleaseWatch,
     pub release_timeout: Duration,
     pub tap: Tap,
+    /// Pluggable forge and release-back settings (`[forge]`, #820/#839).
+    pub forge: hgl_ai_config::Forge,
     /// Runtime named in the first line of note bodies the controller sends (PROTO-11).
     pub controller_runtime: String,
     pub data_dir: PathBuf,
@@ -239,6 +245,7 @@ impl Settings {
     pub fn from_config(cfg: &Config) -> Result<Settings> {
         let g = &cfg.github;
         g.validate_repo_names().map_err(invalid)?;
+        cfg.forge.validate().map_err(invalid)?;
         hgl_ai_config::github::validate_gates(&g.gate, &g.spec_repos).map_err(invalid)?;
         let dur = |what: &str, s: &str| {
             parse_duration(s).ok_or_else(|| invalid(format!("{what}: duration {s:?}")))
@@ -322,6 +329,7 @@ impl Settings {
             release: g.release.clone(),
             release_timeout: dur("github.release.timeout", &g.release.timeout)?,
             tap: g.tap.clone(),
+            forge: cfg.forge.clone(),
             controller_runtime,
             data_dir: cfg.data_dir()?,
             api_retry: Duration::from_secs(2),
@@ -401,6 +409,11 @@ impl Settings {
         self.clone_url
             .replace("{owner}", &self.owner)
             .replace("{repo}", repo)
+    }
+
+    /// Configured clone URL template (`{owner}` and `{repo}` placeholders).
+    pub fn clone_url_template(&self) -> &str {
+        &self.clone_url
     }
 
     /// Repositories whose merges are followed by a pin update of the wrapper (ROLE-12),

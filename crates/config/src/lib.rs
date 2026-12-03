@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub mod builder;
 pub mod console;
 pub mod fleet;
+pub mod forge;
 pub mod github;
 pub mod turns;
 mod work_labels;
@@ -24,6 +25,10 @@ pub use console::{
     Person, SmtpTls, Unresolved, User,
 };
 pub use fleet::{Fleet, Preference};
+pub use forge::{
+    CommitIdentity, Forge, ForgeEndpoint, ForgeProvider, ReleaseBackConfig, ReleaseBackRepoConfig,
+    ReleaseCheck,
+};
 pub use github::{ImplementorPool, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap};
 pub use owner::{Owner, OwnerTimeZone};
 pub use turns::Turns;
@@ -110,6 +115,8 @@ pub struct Config {
     pub power: Power,
     #[serde(default)]
     pub github: Github,
+    #[serde(default, skip_serializing_if = "Forge::is_default")]
+    pub forge: Forge,
     #[serde(default, skip_serializing_if = "Precheck::is_default")]
     pub precheck: Precheck,
     #[serde(default = "default_models")]
@@ -962,6 +969,7 @@ impl Config {
             limits: Limits::default(),
             power: Power::default(),
             github: Github::default(),
+            forge: Forge::default(),
             precheck: Precheck::default(),
             models: default_models(),
             profile: BTreeMap::new(),
@@ -1083,6 +1091,7 @@ impl Config {
             }
         }
         self.fleet.validate().map_err(ConfigError::Invalid)?;
+        self.forge.validate().map_err(ConfigError::Invalid)?;
         self.turns.validate().map_err(ConfigError::Invalid)?;
         fleet::check_head(self).map_err(ConfigError::Invalid)?;
         let mut seen = std::collections::BTreeSet::new();
