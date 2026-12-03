@@ -296,6 +296,397 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   startup cleanup of `jobs/` leaves alone, and takes turns with the builder on the
   shared clone (a host lock, beside the remote's control socket for a proxy).
 
+## 2b. Builder ownership (hgl-ai#766)
+
+Status: proposed, not implemented. Rules BUILD-16 to BUILD-20.
+
+**What exists (at 34e12cd0).** `HGL_LOCKS/builder.<label>` and a host `flock` admit one
+serving process (BUILD-6). A job moved to another builder is fenced by its delivery
+(`moved.build.<id>`, `owns_delivery`). Nothing fences a second process of the *same*
+label, which holds the same label and the same delivery sequence:
+
+- `run_put_claimed` reads the run's revision, checks `owns_delivery`, then writes at that
+  revision. A holder that stalls after the read and resumes after another process took
+  the lease writes over the successor's record: its loop reads the new revision and the
+  check still passes. Verdict writes have the same shape.
+- A stalled service cannot stop its children. Their records are in memory only
+  (`orphans` in `exec/ssh.rs`; the process group in `crates/cap`), so a later process
+  cleans `jobs/` and the Cargo cache under a child it cannot see. That child and the
+  next job share a stable checkout path and a cache slot.
+- A successor reaches a predecessor's files in two cases only: the next process on the
+  same host (the `flock` is free, so the predecessor is dead), and a second proxy host
+  serving the same remote.
+
+- **BUILD-16 — Storage epoch.** A builder owns its storage from the write of an epoch,
+  not from the lease.
+  - **Prerequisite: the `builder` hub role.** A lane serves only with a hub user that
+    may write `HGL_VERDICTS` (the probe of BUILD-15). Today a lane with a seat's
+    credential serves ordinary jobs and refuses gate builds; under this rule it does
+    not start, and `hgl-ai doctor` fails it first. Without that one credential a
+    run-only successor could not fence a former holder's verdicts, and would have no
+    store a seat cannot write for BUILD-17's owed receipts. A hub with one shared token
+    passes the probe and is unchanged.
+  - After the lease and before any other write or executor command, the process writes
+    `run.e.<label>` in `HGL_BUILD` and `epoch.<label>` in `HGL_VERDICTS`: JSON
+    `{"holder","at","generation","locks","prev"}`, the lease's creating revision and the
+    identity of its `HGL_LOCKS`, as the landing epoch has (`docs/protocol.md` §8).
+    `prev` is the generation and `locks` of the epoch it replaced, read in the same
+    step. Both names lie inside the `builder` role's write subjects. Every scan of
+    `run.` skips the first, `trim` included; scans of `verdict.` do not meet the second.
+  - Each install is a BUILD-17 write: read the snapshot, read the epoch, stop on a later
+    generation of the same `locks`, confirm the lease, write. A delayed former holder so
+    cannot install after a later one.
+  - Then one deliberately stale write (asserting the sequence before its epoch) must be
+    refused with 10071. Otherwise the lane does not serve.
+  - A missing epoch, or one that is not this process's, is a lost lease (BUILD-18).
+  - Ownership of a bucket changes at its epoch, each bucket at its own. A former
+    holder's write the store accepted before that bucket's epoch stands, also after the
+    lease changed hands; the same write after it is refused. The successor reads
+    builder state only after both epochs are in, so it decides on what stands.
+- **BUILD-17 — Fenced writes.** Every builder write and delete of `run.<id>`, of a
+  verdict key and of an owed receipt is one optimistic step over its bucket.
+  1. Read the bucket stream's last sequence `N`.
+  2. Read the epoch; it must be this process's.
+  3. Read the key and what else the decision needs (the handoff for `owns_delivery`).
+  4. Publish with `Nats-Expected-Last-Sequence: N`.
+
+  - The store refuses the write (10071) when anything was written to the bucket after
+    `N`: a successor's epoch, a cancel, a handoff, another builder's run. Refused, the
+    process starts again at 1, at most 16 times, then reports a transient error. A write
+    with no answer starts again as well; the key shows whether it landed.
+  - The sequence of an accepted write may serve as the next `N`: nothing lies between.
+    One writer per bucket in a process, so its slots do not refuse each other.
+  - This replaces the per-key revision check for builder writes. One publish carries one
+    expected-sequence header, so the key's revision and an epoch cannot both be asserted;
+    the stream's sequence asserts both, with everything read after `N`. Requesters, the
+    canceller and the handoff keep their per-key writes. Cancel against start stays one
+    winner: whichever lands first refuses the other.
+  - The stream form, as TIMER-18 chose: a delete at the tip never takes the stream's
+    last sequence back.
+  - **The fence is for one label's succession.** A handoff to another builder writes
+    `HGL_BUILD` and `HGL_STATE`, never `HGL_VERDICTS`, so it cannot refuse a verdict
+    write already under way. That stays with the readers: the gate, `build gate` and
+    the builder count a verdict only through `effective_verdict`, which checks its
+    builder and delivery against the handoff, as today. No consuming path drops it.
+  - A final run stays final: a builder write never replaces a final `run.<id>`.
+  - A job's first step runs only after its `running` write was accepted.
+  - **The end of a job**, in order: the result saved on disk with the writer's epoch;
+    the owed receipt; the verdict; the final run; the receipts; the owed receipt marked
+    `sent`; the delivery acknowledged, with the hub's confirmation; the owed receipt
+    deleted.
+  - **The owed receipt is the commitment.** `owed.<label>.<id>` in `HGL_VERDICTS` holds
+    the validated job, its JetStream delivery sequence, the bounded final summary and,
+    for a gate build, the verdict to publish. Only the `builder` role writes that
+    bucket, so its content is a builder's. Once the store accepted it, the result is
+    committed, whatever becomes of `run.<id>`: that key is seat-writable and trimmed by
+    retention, and is neither the source of a receipt nor the proof of one.
+    - **Nothing final precedes it.** The final verdict is written after the owed
+      record, from it. A stop after the owed record leaves a commitment the successor
+      completes, the verdict first. A stop before it leaves a `running` verdict and
+      run and no commitment, and then one of two things, by the custody decision below:
+      on the same root, with the result saved on disk and custody held, the successor
+      commits that result itself (its own owed record, then verdict, run and
+      receipts); on a fresh root, or with custody not held, it abandons the run and
+      the receipt is that refusal. In each case the gate, the run and the receipt
+      agree, and the gate never reads a `pass` that the other two can then deny.
+    - **Recovery completes owed records before any delivery is taken.** For each owed
+      record of its label not yet `sent`, with the delivery still this builder's
+      (`owns_delivery` at the stored sequence): write the verdict from the record
+      unless the key is final; write `run.<id>` final from the record if the run is
+      not final; send the receipts from the record to the recipients of the job stored
+      in it; mark it `sent`. A run that is absent (trimmed) or was rewritten changes
+      none of this. So a successor on another host sends what a paused or dead holder
+      committed, also when that holder's verdict or final run was refused.
+    - With the delivery handed off, the record is deleted and nothing is written or
+      sent from it.
+    - **A `sent` record is the evidence that its delivery was served**, and it stays
+      until that is confirmed: the delivery of the stored sequence arrives and its
+      acknowledgement is confirmed by the hub, or the stream no longer holds that
+      sequence (the note expired). Until then no state of `run.<id>`, a trimmed one
+      included, lets the job run again: before the local `claim` and before any write
+      of the run, the lane reads the owed record, and a delivery whose sequence is the
+      stored one is acknowledged and the record deleted. Nothing is built.
+    - An owed record is completed only by recovery, or by the job flow holding the
+      delivery of the stored sequence.
+    - **While an owed record exists, its id is taken.** A delivery of another
+      sequence with that id never claims, builds or writes a run, a verdict or an owed
+      record, whatever `run.<id>` shows or lacks, and it never sends from or deletes
+      the record. If it carries the stored job, field for field, it is the same
+      request delivered again: it is acknowledged as served, and no second receipt is
+      sent. If it carries another job (another `notify` included), it is terminated
+      as an id used for another request, as `claim` refuses one today, and gets no
+      receipt. The record stays for the delivery it names. Once that delivery is
+      acknowledged and the record deleted, today's rules for an id apply again.
+    - Partial sending: every recipient is sent again under the delivery's receipt id.
+      The stream drops a repeat inside its duplicate window (24 h); after it a recipient
+      can get the same receipt twice.
+  - **A final run with no owed record.** A redelivered job whose run is final
+    `not-run`, cancelled or abandoned, gets the refusal built from the validated job,
+    as today (BUILD-6): a cancel that landed while the builder was down is answered at
+    redelivery, by whichever process holds the label. The refusal is a function of
+    the job and one of two reasons, so sending it again is the same receipt. Any other
+    final run with no owed record owes nothing, and the delivery is acknowledged.
+  - **A result on disk only.** At start a process on the same root can find a saved
+    result whose run is still `running`. There is one custody decision, made after
+    both epochs are installed and before any recovery write. The saved result names
+    its writer's epoch (one generation for both buckets). It is published, through
+    the end of a job above, only when in **both** buckets that epoch is this process's
+    own or the `prev` its install read. If either bucket saw another holder, the
+    result is dropped as a whole: the run is abandoned as a run without one is, and
+    the verdict is `not-run`. The writer is dead in every case (the `flock`).
+  - Not fenced, with the reason:
+
+    | Write | Why |
+    | --- | --- |
+    | Receipts | sent only from an accepted owed record, or as the refusal built from the validated job; one id per delivery |
+    | `trim`, and the purge of an ended pull request's verdicts | true whoever does them: retention, and GitHub's answer |
+    | `HGL_HOSTS/builder.<label>` and the power record | unchanged here. The record is rewritten each heartbeat and the inbox is the label's, so a stale one moves no job |
+    | The legacy verdict copy in `HGL_STATE` | written after the accepted write in `HGL_VERDICTS`; a stale non-final copy can delay the gate until its `until`. Ends with the verdict cutover |
+    | Foreground `build run` | no lane and no lease; its id is its own |
+
+
+  - Two buckets are two epochs, not one instant. A former holder can have its owed
+    receipt accepted in `HGL_VERDICTS` and its verdict or final run refused. The build
+    was complete and no successor had touched the executor (BUILD-19), so the result
+    stands: recovery writes the verdict and the final run from the owed record and
+    sends its receipts.
+  - Limit: a seat's hub user may write `run.>` today, so it can write an epoch and stop
+    a builder. It can already overwrite any run. Per-process identity is hgl-ai#16.
+- **BUILD-18 — After a lost lease.** The lease is lost when a refresh says so, when none
+  was confirmed for half of `max_age` (both exist), or when a BUILD-17 step finds the
+  epoch not its own (new).
+  - The lane stops. It writes nothing more to the hub: no run, verdict, owed receipt or
+    receipt, and no "queued again" record. It does not ack, nak or extend its
+    deliveries; `ack_wait` returns them, and the successor sends what is owed
+    (BUILD-17).
+  - It kills each child and waits for it to be gone:
+
+    | Lane | The service is running | The service is paused | The service is dead |
+    | --- | --- | --- | --- |
+    | Local | kills each recorded child, then removes its job directories and cache leases (it still holds the `flock`) | the child runs on, with no time limit. The successor is on another host and shares nothing with it. On resume: the first column | the next process on this host takes the executor over before it cleans (BUILD-19) |
+    | Remote | kills its recorded children through a guarded command (BUILD-19), then closes its sessions. A remote with a newer owner refuses the command | the successor's takeover deals with them before its first job. With no successor on that remote: as local | the same takeover |
+
+  - A build that ended after its holder lost the storage gives no result: its verdict
+    and owed receipt are refused, and its result on disk is dropped at the next start
+    (BUILD-17). One whose owed receipt was accepted before the successor's epoch is
+    committed, and the successor completes it.
+  - Decision, no dead-man timer in the child. An unsupervised child shares nothing a
+    successor uses, and its results are refused. A self-limiting step wrapper (killed when
+    the service stops renewing it) would bound its CPU time. It costs a second
+    supervisor on each executor, Windows included, and is not needed for correctness.
+- **BUILD-19 — Executor ownership.** The executor is where children run and job files
+  live: the work root of a local lane, the remote `work_dir` of a proxy lane. No command
+  of a former holder changes it after a successor owns it, and a successor uses no path
+  a former holder's child may still write.
+  - The claim is about succession. What a command's leftover process can do to the
+    next job of the *same* service is today's and is not changed here.
+  - **Every child is recorded.** Each process the lane starts that can change the
+    executor goes through one launcher: Git in `prepare` and on the shared clone, the
+    toolchain installer, the dependency fetch, recipe steps, cleanup, cache eviction,
+    kills. None is started another way (a test reads the executors for a direct
+    spawn). Before the command runs, the launcher writes a record: its container, a
+    nonce that is also in the command's environment, and its **writable roots**. The
+    record is removed when the command has ended and its container is empty.
+  - **Writable roots** are everything the operation may write, not the path it is
+    aimed at:
+
+    | Operation | Roots |
+    | --- | --- |
+    | checkout, a step, one job's cleanup | that job's checkout and cache slot |
+    | Git on the shared clone | the clone |
+    | the toolchain installer of a profiled macOS builder (`exec/toolchain.rs`) | the toolchain root: the rustup home and its install lock |
+    | the dependency fetch of a profiled macOS builder (`exec/fetch.rs`) | the fetch cache: `cargo/`, `npm/` and its run directory |
+    | `clean_all`, cache cleaning and eviction | the whole parent: `jobs/`, the cache |
+
+    Each root is a directory the lane names itself (`jobs.<n>`, a slot id, `clone.<n>`,
+    `fetch.<n>`, `toolchain.<n>`), so it can be replaced. The rustup home so becomes the
+    lane's own: the builder sets `RUSTUP_HOME` to its toolchain root for the installer
+    and for steps, and the install lock lies inside that root, so a new root has a new
+    lock over a new installation. A lane whose children could write a root it cannot
+    replace (a rustup home it does not own) does not serve.
+  - **A new toolchain root is provisioned before the lane takes a job.** An empty
+    rustup home has no default, and a checkout without a pin is built with the
+    default (`ensure` installs only a pin). So the lane installs a default into each
+    new root and sets it there: `[builder] rust_default` when configured, else the
+    channel the host's own rustup home names as its default, read once and never
+    written. With neither, the lane does not serve, and says which is missing. The
+    default has the base components `ensure` adds to a pin. The builder record's tool
+    versions are read from the new root.
+  - **Containers.** A child's descendants stay in its container when the child exits.
+
+    | Executor | Container | Proves it empty |
+    | --- | --- | --- |
+    | Local, Linux with cgroups (`crates/cap`) | a cgroup | yes |
+    | Remote, PowerShell | a named Job Object | yes |
+    | Local without cgroups (macOS); remote, `sh` | a session | no: a descendant can leave a session |
+
+  - **Signals need ownership.** A process is signalled only when it is positively the
+    recorded command's: a member of its cgroup or Job Object, or in its session and
+    carrying its nonce. Never because it has a file open or its working directory
+    under a root: another slot's step, a `build shell` or a foreground build may read a
+    shared root, and is left alone. An unidentified user of a root is a reason to
+    replace the root, not to kill.
+  - **A successor uses a former holder's root only on proof.** At a takeover, for the
+    roots the former holder used:
+    - On an executor whose container proves emptiness: kill what each record's
+      container holds. Roots with no record, and roots whose records' containers are
+      then empty, are kept. A root whose container will not empty is replaced.
+    - On a session executor nothing proves that no writer is left, for a command cut
+      off and for one that ended by itself alike: a descendant can have left the
+      session and can open its former output again. So recorded sessions are killed
+      and **every** root is replaced: the lane takes the next `jobs.<n>`, slot ids,
+      `clone.<n>`, `fetch.<n>` and `toolchain.<n>`, all empty, and deletes the old ones
+      at this start and each later one. A writer that survived writes where nothing
+      is built or read.
+    - Replacing a parent replaces everything under it, so a surviving `clean_all`
+      cannot reach a successor's checkout.
+  - **The cost, stated.** On macOS and on an `sh` remote, the first build after every
+    restart of the builder service installs its toolchain, fetches its dependencies,
+    clones and builds cold. Linux with cgroups and Windows keep their caches. Two
+    ways to keep them on macOS are not in this design and need their own: a container
+    that proves (a dedicated OS user for a lane's children), or roots whose write
+    access can be withdrawn (a volume per root, detached by force and attached at a
+    new path). A scan for leftover processes is not one of them: it cannot see a
+    process that left the session and cleared its environment.
+  - **Local.** The `flock` is the owner: a second process on the host means the first is
+    dead. Takeover runs before `clean_all`.
+  - **Remote.** Ownership is the highest marker `owner/<locks>.<generation>` under
+    `work_dir`, made by exclusive create at takeover. A late former holder's marker is
+    lower and changes nothing.
+    - Every recorded command writes its record, then reads the highest marker, and exits
+      unless it is its own.
+    - Takeover: create the marker, then apply the rules above to the records of lower
+      markers, repeating until none is left, then clean.
+    - Order makes it safe without a remote lock. A command records before it checks; a
+      takeover creates before it lists. A command that passed its check was recorded
+      before the marker, so the takeover sees it. One that checks after exits.
+    - `build shell` (BUILD-14) is not a builder command: it is not recorded and not
+      killed.
+  - Startup order: lease, epochs (BUILD-16), the custody decision for results on disk,
+    executor takeover, owed records, recovery of runs, cleanup, then jobs.
+- **BUILD-20 — Tests.** Scripted time in unit tests; real processes and lease expiry in
+  the path-gated integration tier (hgl-ai#305).
+  - **The acceptance case** (live NATS JetStream, real processes, `locks_max_age` of
+    seconds). Builder P serves label L and runs job J with a live child. `SIGSTOP` P. The
+    lease expires. S, on another work root and host id, takes L: its epochs are written,
+    `run.J` becomes `not-run`, abandoned, and the redelivered J gets that refusal as its
+    receipt. P's child is still alive. `SIGCONT` P. Then: P's next write of `run.J` is
+    refused; `run.J`'s history has no value of P after S's epoch; P wrote no verdict and
+    sent no receipt, ack or nak; P's child is gone; P exits with the lost lease.
+  - **Both sides of each epoch**, at the store, scripted (live NATS JetStream). For a
+    run write and for a verdict write: after the lease changed and before that
+    bucket's epoch, the former holder's write is accepted and the successor's recovery
+    reads it; after the epoch, the same snapshot is refused, with the key's revision
+    unchanged. With the successor paused between its two installs: one bucket accepts
+    and the other refuses. A late epoch install and a delete are refused.
+  - Cancel against start, and handoff against a progress write: one winner each.
+  - Handoff against a final verdict: the former builder's verdict write is accepted in
+    `HGL_VERDICTS`, and the gate does not count it (`effective_verdict`).
+  - An unrelated write refuses the holder once; it reads again and writes.
+  - A result on disk only, the run still `running`, a restart on the same root. With
+    the writer's epoch as `prev` in both buckets: published once, run and verdict. With
+    another holder between in both: dropped. With another holder that installed the
+    run epoch and stopped before the verdict epoch: dropped as a whole. In each
+    dropped case the run is `abandoned` and the verdict the gate reads is `not-run`.
+  - A committed result, the holder stopped before any receipt, then before the second
+    of two: a successor on another root sends each recipient the committed result
+    before it takes a delivery. The same with the final run trimmed out of retention,
+    and with it rewritten by a seat's user: the same receipts, and the rewritten run
+    is not replaced. The same with the holder's final run refused: the successor
+    writes the final run from the owed record. A handed-off delivery: nothing is sent.
+  - *One execution through retention.* A fresh-root successor completes an owed record;
+    the final run is trimmed, also immediately after recovery restored it; then the
+    original delivery arrives. It is acknowledged from the `sent` record, the step
+    count stays one, and the record goes only after the confirmed acknowledgement.
+    With the delivery never arriving, the record goes when the stream no longer holds
+    its sequence.
+  - *The gate, the run and the receipt agree.* A gate build stopped after the owed
+    record and before the verdict: the successor writes `pass`, the final run and the
+    original receipt, all the committed result. Stopped before the owed record, with
+    the result saved on disk: a successor on the same root holding custody writes its
+    own owed record, then `pass`, the final run and the receipt; a successor on a
+    fresh root, and one on the same root without custody, leaves no final verdict,
+    the run is `abandoned` and the receipt is that refusal. In none is a `pass`
+    readable while the run or receipt denies it.
+  - *A second delivery of the id while the first is owed.* Recovery marks A's record
+    `sent`, retention trims the run, and delivery B with the same id arrives before A
+    redelivers. With A's job: B is acknowledged, no step runs, no receipt is sent.
+    With another `notify`: B is terminated, no step runs, B's recipient gets nothing
+    and the record is unchanged. Then A arrives: acknowledged, the record deleted.
+    The step count is one throughout, and A's recipients have exactly their receipt.
+  - A second request reusing the id, head and builder with another `notify`, arriving
+    before the original redelivery: it gets no receipt from the owed record and does
+    not delete it; the first request's recipients get theirs.
+  - A queued run cancelled while the builder is down, between delivery and claim: the
+    redelivery sends the `cancelled` refusal to the validated requester, on the same
+    root and on a fresh one (`restart_abandons_owned_runs_and_skips_cancelled_deliveries`
+    keeps passing).
+  - A lane with a seat's credential does not start, with the installed role grants;
+    `doctor` names it. A `builder` user serves an ordinary job.
+  - Local, the service killed while Git in `prepare` updates the checkout: the next
+    start does not reach `clean_all` or a job while that Git is alive.
+  - On a proving container, a wrapper that completed by itself, having left a
+    background worker: the worker is killed, the record goes when the container is
+    empty, and the roots are kept across a restart.
+  - On a session executor, a wrapper that completed by itself, having left a worker
+    that left the session and cleared its environment, invisible to any scan; restart
+    the lane; the successor opens its slot; the worker then writes its former output
+    path. The write lands in a replaced root and the successor's slot is untouched.
+    The same for a command cut off by the takeover with its recorded session empty.
+  - *Two slots.* One slot's step reads the shared fetch cache while another slot's
+    fetch ends: the reader is not signalled and finishes. At a takeover a `build
+    shell` reading a root is not signalled; a former holder's step is, under its own
+    record only.
+  - A `clean_all` that survives a failed kill: the successor builds under another
+    `jobs.<n>`, and the survivor's deletes do not reach it. A fetch child cut off on a
+    profiled macOS builder: the successor fetches into another `fetch.<n>`.
+  - A takeover during a toolchain installation on a profiled macOS builder: the
+    successor installs into another `toolchain.<n>` under that root's own lock, and
+    its first step runs the toolchain of that root (`rustup which`), not the
+    interrupted one. A rustup home the lane does not own: the lane does not serve.
+  - *An unpinned checkout on a fresh toolchain root*: a checkout with a `Cargo.lock`
+    and no `rust-toolchain` file, after a takeover replaced the root: the dependency
+    fetch resolves and the first step runs, both with the provisioned default
+    (`rustup default` in that root). With no configured default and none in the
+    host's rustup home: the lane does not start.
+  - Remote, with a scripted remote in a directory: a paused proxy with a live child; a
+    second proxy takes the remote before its first job, and the first proxy's cleanup
+    and kill commands exit on the marker check. A lower marker created late changes
+    nothing. A command that checks just before the marker is seen by the takeover.
+  - A recorded container id reused by an unrelated process is not signalled.
+
+**Evidence.** A spike on a local nats-server 2.15.3 over the raw protocol, on a stream
+with a KV bucket's limits, not on the hub: the stalled holder's write, late epoch and
+purge are refused with 10071 while the run's revision is unchanged; cancel and start
+give one winner; an unrelated write refuses once; purging a marker at the tip leaves the
+last sequence unchanged. An epoch on a subject filter that leaves out the written key
+also works, but takes the one header the key's revision needs. Nothing else here has
+run: the builder, executor and credential rules are proposed.
+
+**Slices**, in an order that keeps `main` working. None touches `crates/bridge`.
+
+1. `crates/bus`: the fenced step for `HGL_BUILD` and `HGL_VERDICTS` (snapshot, epoch
+   check, asserted publish, the stale-write check) and the epoch install bound to the
+   lease. Live tests at the store. No caller yet.
+2. `crates/hgl-ai`, `crates/build`: `doctor` fails a builder without the `builder`
+   role; then the lane does not start without it. Operators move credentials between
+   the two.
+3. `crates/build`: epochs at lane start; run writes through slice 1; a final run stays
+   final; the saved result's epoch; BUILD-18's stop. The acceptance case, local.
+4. `crates/build`: verdict writes through slice 1; owed receipts.
+5. `crates/build/src/exec/local.rs`, `toolchain.rs`, `crates/cap`: the launcher,
+   records, containers, replaceable roots and the lane's own rustup home, local.
+6. `crates/build/src/exec/ssh.rs`: owner markers, guarded commands, the takeover.
+7. Docs: `docs/protocol.md` §8 (the epoch and owed keys), BUILD-6, BUILD-15's
+   credential text, and the builder row of `docs/design.md` §10.5.
+
+Slices 3 and 4 need 1 and 2. Slices 5 and 6 are independent of 1 to 4. hgl-ai#766
+closes with slice 7 and the scheduled-build design (§3a, hgl-ai#771).
+
+**Not covered.** Delivering a scheduled build to a builder is §3a (hgl-ai#771). After
+this section, a builder `call` whose action touches only the executor and its own run
+record has a fence at both.
+
 ## 3. The merge queue
 
 - **BUILD-8 — Queue.** An approved pull request (`approved` at its exact head) joins the
@@ -315,6 +706,462 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   three-platform build, then the release workflow and the owner's tag (release tags stay
   with the owner).
 
+## 3a. Scheduled builds (hgl-ai#766)
+
+Status: proposed, not implemented. Rules BUILD-21 to BUILD-25. A builder timer has two
+prerequisites, and hgl-ai#766 tracks both: the storage and executor fence (§2b,
+BUILD-16 to BUILD-20, hgl-ai#770) and this section. Both need the timer service
+(`docs/design.md` §10).
+
+**Shape.** A scheduled build is a timer `call` to the builder service. The service
+then queues an ordinary `build` job in its own inbox. The timer delivers no job. So
+the fire is verified, expired and ordered by the timer's registrant path (TIMER-10),
+which the train runner uses too, and the job reaches the inbox loop as any job does.
+An earlier revision of §10 had the timer publish the job; review listed what that
+would need (the comment on hgl-ai#766). Each point, and where it went:
+
+| Point | Here |
+| --- | --- |
+| Who resolves and pins the commit of `main` per fire; what when absent | the builder, from `HGL_STATE/main`, pinned by the schedule record; absent is a recorded failure and no job (BUILD-22) |
+| A job id in the builder's format, from the fire; fields a timer job may not set | BUILD-23; no field comes from the fire (BUILD-21) |
+| Proof that the inbox is the registering builder's own, local and proxy | the service queues only for a lane it serves under its epoch (BUILD-22) |
+| The inbox loop verifying the timer's signature, dropping an expired job, taking the newest fire; the inbox filter cutover | no signature and no filter change in the inbox loop; the expiry is in the schedule record (BUILD-23, BUILD-24) |
+
+- **BUILD-21 — A schedule is the builder's configuration.**
+
+  ```toml
+  [[builder.schedule]]
+  name = "nightly-hgl-ai"     # the timer's <name> (docs/design.md §10.3)
+  repo = "hgl-ai"
+  label = "mac1"              # a lane of this host; default its local lane
+  cron = "0 2 * * *"          # any schedule form of TIMER-5
+  expire = "20h"              # at most the schedule's shortest period
+  notify = "controller"       # optional: one seat told of the result
+  ```
+
+  - At start the service registers each as a `call` timer of its own hub user, action
+    `build <name>`, and lists those actions in `act.<user>`. A timer of its user whose
+    action is no longer configured is cancelled. The owner and the controller may
+    register one `--for` the builder's user; the generator refuses an action not
+    listed (TIMER-16).
+  - The fire's `data` is the name and nothing else. Every job field comes from the
+    configuration on the builder's host: `repo`, the lane, `notify`. Never set:
+    `verdict`, `issue`, `base`, `train_base`, `recipe_rev`, `steps`. `reply_to` is the
+    build's own `r-<id>`, as `BuildJob::check` requires; nobody waits on it. `requester` is the fire's id,
+    `timer.<user>.<name>.g<gen>.<seq>`.
+  - `max_run` is 5 min: the action is the queueing, not the build.
+- **BUILD-22 — The action and the schedule record.** The decision for a fire is one
+  durable record, `sched.<id>` in `HGL_VERDICTS`. Only the `builder` role writes that
+  bucket (BUILD-16), retention of runs does not touch it, and nothing else rewrites
+  it. `run.<id>` shows the job as for any build and decides nothing here.
+
+  On an admitted claim (TIMER-10), inside `start_within`:
+  1. Derive the id (BUILD-23) and read `sched.<id>`.
+     - Present for this fire: go to 5. Nothing is read from the configuration or from
+       `main` again.
+     - Present for another fire, or absent with a `run.<id>` present: `done`,
+       `failed: build id in use`. Nothing is written.
+  2. The schedule's lane must be one this process serves, with its lease and epochs
+     (BUILD-16). Otherwise `done`, `failed: lane not served`.
+  3. Read `HGL_STATE/main` and take the repository's line, a 40-hex commit. The
+     outcome is `queued <id> <head>`; with no line, a malformed one or a failed read
+     it is `failed: no main commit for <repo>`. No branch name is used.
+  4. Create `sched.<id>` by a BUILD-17 write that requires the key absent. It holds:
+     the fire's id; the **outcome**; the **owning label** and its inbox, for every
+     outcome; for `queued`, the **whole `BuildJob`**; `notify`; `expires`;
+     `keep_until`; and its progress, at first empty. This write is the decision. It
+     pins commit, repository, lane, `notify` and expiry.
+  5. Complete the record if this process owns its label (below), then `done` with the
+     stored outcome.
+
+  - **One fire, one outcome.** `done` always carries the outcome stored in step 4.
+    `queued` stays `queued` when the build later fails, expires or is trimmed: the
+    timer's outcome is the queueing, as a note's is its publication (TIMER-21), and
+    the build's result is the run and the receipt. A change of configuration or of
+    `main` between two admissions changes later fires only. Two outcomes write
+    nothing and are not pinned: `lane not served` and `build id in use` can differ
+    on a retry, until the generator has recorded a `done`.
+  - **Completion** is the work of the process that owns the stored label: the action
+    in step 5, the lane holding the job's delivery, and the reconciler at lane start
+    and each minute, which reads every schedule record of its label. It needs no
+    second admission. Progress is kept in the record, each step by a BUILD-17 write
+    made **before** the work it names, so what was done or begun is never inferred
+    from `run.<id>`, which may be trimmed:
+
+    | Field | Set | Then |
+    | --- | --- | --- |
+    | `published_at` | after the job was published and its queued run refreshed | no further publish. It is bookkeeping only: what is outstanding is read from the stream (BUILD-24) |
+    | `started` | by the lane holding the delivery, before its `running` write (BUILD-24) | the record is that delivery's alone: the reconciler leaves it |
+    | `ending: <cause>` | before a schedule is ended without a build | the final run, the notice, `ended`, in that order, resumed from here whatever the run shows |
+    | `ended` | last | nothing more is written, published or sent, whatever the run shows or lacks |
+
+    - **To end without a build**: outcome `failed`; or `queued`, not `started`, with
+      `now >= expires`; or a foreign run under the id (BUILD-23). This comes
+      **before** any publication, so a record first read at or after its expiry
+      publishes no job, with or without a queued run. Set `ending`; write `run.<id>`
+      final `not-run` (BUILD-24 gives its reason) unless it is final or foreign; send
+      the notice (below); set `ended`. A record with `ending` and no `ended` is
+      resumed at each scan: the run again if it is absent, the notice again, `ended`.
+    - **To publish**: outcome `queued`, no `published_at`, no `ending`, not expired.
+      Create `run.<id>` queued, marked scheduled (BUILD-24), if it is absent; publish
+      the stored job to the stored inbox with `Nats-Msg-Id: build.<id>`, by the fenced
+      publish below; refresh the queued run; set `published_at`. The refresh is a
+      BUILD-17 write
+      made only when, in its snapshot, the run is still this schedule's own queued
+      run: it never follows a `running` or final run, and a process that lost the
+      label cannot make it.
+    - **`ending` outranks `started`.** A record with `ending` and no `ended` is
+      finished by whoever reads it first, the reconciler or the delivery: the final
+      run if it is absent, the notice, `ended`. What is due for it is the notice,
+      which either can send under its one id, so a delivery acknowledged after the
+      reconciler finished it has lost nothing.
+    - **A `started` record with no `ending` belongs to its delivery.** The reconciler
+      does not expire it, end it or send for it. Only the flow that holds the delivery
+      sets `ended`, and always before its confirmed acknowledgement, so a delivery
+      that is owed a receipt is never acknowledged silently because a scan got there
+      first. The delivery is
+      unacknowledged until then, so it comes back after any stop, and the lane
+      decides by what it finds (BUILD-24). A build that ran is so never turned into
+      an expiry, also after its run was trimmed.
+    - The record is deleted when it is `ended` and `now >= keep_until`, or when it is
+      older than the notes' `max_age`, after which no delivery of it can arrive.
+      `keep_until` is the later of `expires` and the first admission plus `max_run`
+      and one hour, so the decision outlives every admission of its fire.
+
+    So a stop anywhere after step 4 ends in a published job or in a notice within a
+    minute of the label being served, by this process or its successor. A label
+    nobody serves keeps its record until one does.
+  - **The notice.** A schedule that ends without a build has no commit and no
+    delivery, so it cannot be a `receipt` (`publish_receipt` and `Note::validate`
+    require a commit) and is not one of #770's owed receipts. It is a `note` from the
+    label's inbox to `notify`, with the repository and no head: `[builder] Scheduled
+    build not run: <name> <id>: <reason>`. Its `Nats-Msg-Id` is `sched.<id>.end`. With
+    no `notify` nothing is sent; the outcome is in the timer's state and the run.
+    Nobody waits on `r-<id>` for a scheduled build, so nothing is sent there. A stop
+    between the send and `ended` repeats the send within a minute, and the stream
+    drops it; only a label unserved for longer than the duplicate window (24 h) can
+    repeat a notice once.
+  - **What authorizes a job in the inbox** is the schedule record: the note is the
+    stored job, byte for byte, to the stored inbox, and the lane checks it at
+    consumption (BUILD-24).
+  - **The publish is fenced in the notes stream.** The run and verdict epochs do not
+    reach a publish, so it has a fence of its own, on the inbox subject:
+    1. Read the last sequence `N` on the label's inbox subject. If the subject is
+       empty, send a `note` to the inbox and read again: **a publish never asserts
+       zero.**
+    2. Confirm this process owns the label (its epoch, BUILD-16) and that
+       `sched.retired.<label>` is absent.
+    3. Publish with `Nats-Expected-Last-Subject-Sequence: N`.
+
+    A process taking the label, after its epochs and before it serves, sends a `note`
+    to the label's own inbox. So does `schedules retire`, after writing
+    `sched.retired.<label>`. Every lane acknowledges a `note` in its inbox and does
+    nothing with it, the lane at `main` today included. A publisher that read `N`
+    before that note is refused by the store (10071); one that reads it after finds
+    the epoch or the retired key in step 2. So a former holder paused before its
+    publish, and resuming at any later time, publishes nothing: no duplicate window
+    is relied on. Any other message to the inbox also refuses the publish, once; it
+    reads again.
+    - **The condition cannot come true twice.** The stream gives each sequence once,
+      so "the last message on this subject is `N`", for a nonzero `N`, holds from that
+      message until the next one and never again: not after later messages, and not
+      after every message on the subject has aged out, when the last sequence reads
+      zero. Zero is the one value that recurs, each time the subject empties, the
+      fence note with it. That is why it is never asserted. The priming note is
+      unfenced and harmless: a lane acknowledges it and does nothing.
+    - This holds within one notes stream. A hub store made again restarts its
+      sequences; as for the landing fence (`docs/protocol.md` §8), schedules are
+      retired before a store is replaced.
+  - The action is safe to repeat. A repeated publish is dropped by the stream inside
+    its duplicate window; `published_at` stops the reconciler repeating it later; and
+    the inbox loop holds one request per id and builds a final run no more.
+  - A process that lost the lane cannot decide: step 4 is refused (BUILD-17).
+  - Limit: a seat's hub user can write `HGL_STATE/main`, so it can choose the commit.
+    It can already ask any builder to build any commit. A scheduled build writes no
+    verdict.
+- **BUILD-23 — Job id and expiry.**
+  - **A scheduled id is in a space of its own.** It has the build id's form
+    (`check_build_id`): the fire's `due` date, then its hour **plus 30**, minute and
+    second, then the first 6 hex digits of the SHA-256 of the fire's id
+    (`20261203-320000-1a2b3c` for 02:00:00). `new_build_id` is a clock time, whose
+    hour is below 24. Ids order nothing (BUILD-15). Two fires meeting in one id is
+    step 1's refusal or step 4's refused create.
+  - **Ordinary entry points refuse the scheduled space.** Every place that takes or
+    makes an id for an ordinary build checks it with one function that refuses an
+    hour of 24 or more: the foreground `build run --id`, the detached restart, the
+    sender (`request::send`), the gate's dispatch, `build cancel` and the lane for a
+    job with no schedule record.
+  - **When both exist all the same** (an older command line, a seat's direct write):
+    a run belongs to whoever created it. A schedule never writes a run that is not
+    its own (its fire as `requester` and the marker). Step 4 refuses when it reads a
+    foreign `run.<id>`, and completion that finds one ends the schedule without a
+    build, `build id in use`, leaving that run as it is. The two stores cannot be
+    written in one step, so this is arbitration after the fact, not a reservation.
+  - **The limit with an older writer.** `run.<id>` is seat-writable and an older
+    command line writes it without a condition. No older code *makes* a
+    scheduled-space id; one arrives only when a person types it as `--id`. If one
+    does, in either order:
+    - the older write first: the schedule ends `build id in use`, as above;
+    - the schedule's marked run first, then the older write over it: the foreground
+      build owns the key from then on. What the schedule does depends on how far it
+      had come, and no step is ever started over a foreign run:
+
+      | The overwrite lands | Outcome | Told |
+      | --- | --- | --- |
+      | before `started` | ended without a build, `build id in use`, at the next scan or at its delivery | `notify`, by the notice |
+      | after `started`, before the `running` write was accepted | the `running` write finds a foreign run and is not made; no step starts; ended without a build, `build id in use`. A redelivery on any root, a fresh one included, finds `started` and a foreign run and does the same | `notify`, by the notice |
+      | after the `running` write, the build under way in a live lane | the build finishes; its BUILD-17 writes do not replace the foreign run | the job's recipients, by its receipts (the owed record) |
+      | after the `running` write, the build cut off, then redelivered | not built again; ended, `build id in use`; the foreign run is not rewritten as abandoned | `notify`, by the notice |
+
+    Neither order builds a commit nobody asked for or leaves a job without an end.
+    There is no gate for this: it needs a hand-typed id from a 30-hour clock.
+  - `expires` is a field of the schedule record: `due` plus `expire`, a compact UTC
+    time. `BuildJob` and its version do not change.
+  - A job is expired when `now >= expires`.
+  - Registration refuses an `expire` longer than the schedule's shortest period;
+    equal is allowed. So at the instant a later scheduled fire is due, every earlier
+    job of that schedule is expired: after an outage at most the newest scheduled job
+    builds. A manual `fire` can add one more build; whoever fired it asked for it.
+- **BUILD-24 — The inbox loop.**
+  - **Every `build` delivery is checked against `sched.<id>`**, before the local
+    `claim` and before any write of the run.
+    - A record is present: the delivered job must be the stored job, field for
+      field, `requester` included, this lane the stored label, and the record not
+      `ended`. Otherwise the delivery is acknowledged, nothing runs and the run is
+      not touched. Which path is taken depends on the record, never on what the
+      delivery says of itself.
+    - No record, and the id is in the scheduled space or the `requester` has a timer
+      fire's form: acknowledged, not run. **No run is written or ended**: a missing
+      record authorizes nothing.
+    - No record otherwise: an ordinary job, as today.
+  - **Expiry is decided at the queued-to-running write.** The lane reads its clock
+    after every wait (a free slot, a wake, a reachable remote) and immediately before
+    the write of `running`. With `now >= expires` it ends the schedule without a
+    build (BUILD-22: `ending`, the final run, the notice, `ended`) and acknowledges.
+    Otherwise it sets `started` in the record, then writes `running`. A job that
+    became `running` in time builds to its end.
+  - **A delivery that finds its record `started`** (a redelivery after a stop) is
+    decided by the run and the owed record, in this order. Each ends with `ended`,
+    then the confirmed acknowledgement.
+
+    | Found | The build | Done | Due |
+    | --- | --- | --- | --- |
+    | `ending` set | being ended without a build; a stop fell inside it | the final run if absent, the notice, `ended` | the notice, once under its id |
+    | an owed record for this sequence | ended and committed | BUILD-17 completes it | its receipts, already sent or sent now |
+    | a run that is not this schedule's (BUILD-23) | overtaken by a foreign writer | ended without a build, `build id in use`; the run is left | the notice |
+    | the run still this schedule's queued run | never began: the stop fell between `started` and `running` | decided again as at first: with `now >= expires` ended without a build, else built | the notice, or the build's receipts |
+    | the run `running`, final `abandoned`, or absent | began and was cut off | never built again; the run is `abandoned` (recovery wrote it, or the lane does) | the `abandoned` refusal built from the validated job, as a receipt, on BUILD-17's ordinary path | The clock is the host's, compared with
+    the generator's `due`; skew moves the cut by the skew and decides only whether a
+    late build runs.
+  - It verifies no timer signature. The fire was verified before the record was made.
+  - No inbox filter changes and nothing is cut over: the job arrives on the subject
+    `build` jobs use today.
+  - Local and proxy lanes are the same path. An unreachable remote holds the job, as
+    today, until `expires`.
+  - **A scheduled job never leaves its label.**
+    - *No handoff.* A coordinator moves only the jobs a lane lists in its sleep
+      record. The lane does not list a scheduled delivery there. With the lane asleep
+      or gone the job waits in the label's inbox, and the label's next owner builds it
+      or ends it at its expiry. So no lane chosen by a handoff, of any version or
+      joining at any time, receives one, and the coordinator needs no change.
+    - *A lane that does not know schedules* can serve the label only by a rollback
+      of this builder. It must not build an outstanding scheduled job, since it would
+      ignore the expiry. **A rollback first retires the label's scheduled
+      deliveries.** `hgl-ai builder schedules retire LABEL`, run with the builder
+      that knows schedules still serving:
+      1. It writes `sched.retired.<label>` and then sends the fence `note` to the
+         inbox. From that note on, no process can publish a scheduled job to this
+         label (BUILD-22), whenever it wakes. `schedules resume LABEL` removes the key.
+      2. It cancels the label's schedule timers and ends every record with no
+         `started`.
+      3. It reads the stream, not the records: every message on the label's inbox
+         subject above the inbox consumer's acknowledgement floor. It waits until
+         none of them is a `build` job with a scheduled-space id. So a publication
+         whose bookkeeping was never written, and one whose record was already
+         deleted at `keep_until`, are both seen for as long as the message is pending
+         and the stream holds it.
+
+      It exits 0 only then: no scheduled delivery is left for any lane to take, and
+      none can be added. The install guide's downgrade steps run it first, and `doctor`
+      on the builder reports what step 3 finds. An older binary cannot be made to
+      check this, so it is a rule for the operator, with the command as its proof.
+    - *Second line, not a guarantee.* If a rollback skips that step, the old lane
+      builds only when `run.<id>` is absent, and the run is kept in a form it refuses.
+      This narrows the exposure and does not close it: a stop between the publish and
+      the refresh leaves the run older than its note, and a run of a build that
+      completed is trimmed as any other. Those are the limits of skipping the step.
+      - The run is written with `base: "scheduled"`, which the job does not have.
+        `run_job` at `main` today refuses a delivery whose `base` differs from its
+        run's ("existing run belongs to another request"): it acknowledges and
+        builds nothing. The lane that knows schedules reads the marker as such.
+      - Retention does not remove it first. `store::trim` at `main` keeps a run that
+        is not final, and a final `not-run` whose reason is `cancelled while queued`
+        or `abandoned after builder restart`, while it is younger than the notes'
+        `max_age`. So a schedule ended without a build writes its final run with the
+        reason `cancelled while queued` (the cause, `expired` or the missing commit,
+        is in the schedule record and the notice), and the queued run is refreshed
+        after the publish, so that once `published_at` is set it is not
+        older than its note.
+- **BUILD-25 — Tests.** Scripted time; an admitted fire is a value handed to the
+  action, so no generator runs in unit tests.
+  - No line for the repository in `main`, a malformed line: a `failed` record, a final
+    `not-run` run, a notice, no job.
+  - *The notice through the real sender and receiver*: a missing-main schedule with
+    `notify` set: the seat's inbox receives a valid `note` with no head (live NATS
+    JetStream, `Note::validate`), once. With no `notify`: nothing is sent. No message
+    goes to `r-<id>`.
+  - *Stop before the first notification*: stop after the final missing-main run and
+    before the notice; restart with no further admission: the notice arrives once and
+    the record is `ended`.
+  - *A completed, trimmed failure beyond retention*: the record is `ended`, its run is
+    trimmed, the notice has left the stream; the reconciler runs for longer than the
+    duplicate window: no run is recreated and nothing is sent.
+  - *Trim between attempts*: a missing-main fire for an old `due`; the run is trimmed
+    before `done` arrived; `main` appears; the fire is admitted again. `done` is the
+    same failure and nothing is built.
+  - *Lost `done`, readmission after completion*: the job was queued, `done` was lost,
+    the build failed, the fire is admitted again. `done` is `queued <id> <head>`.
+  - Two admissions of one fire with `main`, `repo`, the lane, `notify` and `expire`
+    all changed between them: one record, one job, the first values, the first inbox.
+  - A stop between steps 4 and 5, restart after the claim's deadline and before
+    `expires`, no further admission: the reconciler creates the run, publishes once
+    and the job builds.
+  - *Expiry before first publication*: stop after step 4, resume at `expires`, once
+    with no run and once with the queued run already created: in both no job is
+    published, the run ends, one notice with the one id `sched.<id>.end`.
+  - *Stop inside an expiry*: after `ending` and before the final run; after the final
+    run and before the notice; after the notice and before `ended`. Each restart, with
+    no delivery and no admission, finishes: one final run, one notice, `ended`.
+  - *A completed build is never reported expired*. `ended` precedes the
+    acknowledgement, so the stops are: after the receipts and before `ended`; and
+    after `ended` and before the acknowledgement. Restart on a fresh root past
+    `expires`, once with the final run retained and once with it trimmed. In the
+    first the redelivery finds `started` and #770's owed record, sets `ended` and is
+    acknowledged; in the second it finds `ended` and is acknowledged. In neither is
+    anything expired, a run recreated, a notice sent or a step run again.
+  - *Stop inside an expiry decided at the delivery*: a redelivery finds `started` and
+    its queued run at or after `expires`, writes `ending` and the final run, and
+    stops before the notice. The record holds `started` and `ending`. The reconciler
+    finishes it (the notice, `ended`); the redelivery, arriving before or after the
+    scan, sends nothing twice and is acknowledged after `ended`.
+  - *A build cut off*: `started`, no owed record, the run `running`, the service
+    restarted, and the reconciler has scanned before the redelivery: the record is
+    still not `ended`. The redelivery sends the `abandoned` refusal as a receipt to
+    the validated job's recipients, sets `ended`, and is acknowledged with the hub's
+    confirmation. No notice, no second build. The same with the run trimmed.
+  - *Stop between `started` and `running`*: the run is still queued and no owed record
+    exists. Redelivered before `expires`: it builds once. Redelivered at or after
+    `expires`: ended without a build, the notice is sent, no receipt. In neither does
+    the reconciler act on the record.
+  - *The refresh does not regress a run*: the lane claims the job between the publish
+    and the refresh: the refresh is skipped and the run stays `running`. A former
+    holder's refresh after a successor's epoch is refused.
+  - Takeover between steps 4 and 5 (live NATS JetStream): the former holder's publish
+    after the successor's fence note is refused, with its snapshot taken before the
+    note and after it; the successor's reconciler publishes. One job runs, the stored
+    one. A former holder's step 4 after the epoch is refused and nothing is published.
+  - *A stop after the stream accepted the job and before `published_at`*, the delivery
+    pending, restart at or after `expires`: nothing is published again, the schedule
+    ends with its notice, and the pending delivery is acknowledged unbuilt when it
+    arrives. `retire` in that state sees the pending message and waits for it.
+  - *The check is bound to the record*: a delivery for a scheduled id with another
+    `requester`, with one field changed, or to another lane: acknowledged, not run,
+    the run and the record unchanged, before any local claim.
+  - *No record, no write*: a delivery with a timer `requester` or a scheduled id and
+    no record, while a queued run with that id exists on the label: acknowledged, and
+    that run is unchanged.
+  - *Ids*: `new_build_id` over a day of clock times never yields an hour of 24 or
+    more; a scheduled id passes `check_build_id`. Each ordinary entry point refuses a
+    scheduled-space id, `build run --id` among them. Two fires colliding in the 6
+    digits: one record, the other `build id in use`.
+  - *Both exist*: a run with a scheduled-space id written straight to the store (an
+    older command line) between steps 1 and 4: the schedule ends `build id in use`
+    with its notice, publishes nothing, and that run is unchanged. Written before
+    step 1: step 4 refuses and nothing is created.
+  - *The marked run first, then an older foreground write with that id*: before
+    `started`, the schedule ends `build id in use`, its delivery is acknowledged
+    unbuilt and the foreground run is unchanged. After `started` and before the
+    `running` write, with the foreground run already `pass`: no step starts, the
+    notice goes to `notify`, the run stays `pass`; the same on a fresh-root
+    redelivery. After the `running` write in a live lane: the build finishes, does not
+    replace the foreground run, and its receipts are sent. Cut off after the
+    `running` write and redelivered: not built again, the notice, the run unchanged.
+  - A lane not served: nothing is created.
+  - A fire whose `data` carries extra fields, a `verdict` among them: the job has none.
+  - Expiry: `now == expires` at the `running` write is `expired`; one tick earlier
+    builds. A wake wait that spans `expires` ends `expired`. `expire` equal to the
+    period, two fires, identical clocks: at the second `due` the first is `expired`.
+    `expire` over the period is refused at registration.
+  - Three fires queued through an outage: one builds, two are `expired`.
+  - *No handoff*: a lane sleeps with a scheduled and an ordinary job in flight. Its
+    sleep record lists the ordinary one only. The coordinator at `main` before this
+    change hands that one off and releases the record (live NATS JetStream). A lane
+    without schedules that joins later and is the sole replacement gets no scheduled
+    job. The scheduled job is built or expired by the label's next owner.
+  - *Rollback after `schedules retire`* (live NATS JetStream, the builder at `main`
+    before this change): with a queued scheduled job behind two ordinary ones, with
+    one interrupted between the publish and the refresh, with one building, and with
+    one whose `ended` record was deleted at `keep_until` while its delivery is still
+    pending: `retire` returns 0 only when no scheduled job is above the
+    acknowledgement floor; it does not return while one is. The old builder then
+    receives no scheduled delivery and runs no scheduled step.
+  - *A publisher that wakes after the retirement*: a former holder paused before its
+    publish resumes after `retire` returned, after the duplicate window, and after the
+    completed run was trimmed. Its publish is refused. No message passes the
+    certified floor, and the old builder runs nothing.
+  - *An inbox empty from the start, through the fence's expiry* (live NATS JetStream,
+    a short `max_age`): the subject has no message. The publisher primes it, reads a
+    nonzero `N` and pauses. `retire` writes its key and its note and returns. Every
+    message on the subject then ages out, the fence note and the primer included, so
+    the last sequence reads zero. The publisher resumes: refused. A publisher built
+    to assert zero in the same history is accepted, which is the case the rule
+    exists for. The same with one ordinary job arriving after the expiry: refused.
+  - *Rollback without it*, the second line: the run queued and marked; the schedule
+    ended while the delivery waits, then more than 1000 newer runs written and `trim`
+    run. In each the run is still there, the old builder acknowledges the delivery
+    and runs no step. The interrupted publish with its run aged out is the stated
+    limit, and is not claimed.
+  - A proxy lane: the job goes to the remote's label and waits while it is unreachable.
+  - Live NATS JetStream: the duplicate publish is dropped; the job is taken from the
+    inbox by the ordinary loop.
+
+**Evidence.** A spike on a local nats-server 2.15.3 over the raw protocol, on a stream
+of many subjects with a duplicate window, not on the hub: a publish asserting the inbox
+subject's last sequence is refused (10071) after a note to that inbox and accepted at
+a fresh snapshot; a note to another seat does not disturb it; a repeat inside the
+window returns the first sequence; and the messages above a floor on one subject can
+be read in order. On a subject emptied again, an assertion of zero was accepted a
+second time and a nonzero one was refused, also after a later message. Nothing else
+here has run.
+
+**What the timer design changes when this lands** (`docs/design.md` §10): the builder
+row of TIMER-16 becomes "`call` to itself, actions `build <name>`"; the action table's
+builder entry names BUILD-16 to BUILD-19 as the fence and says the build itself runs
+later, outside the timer; the admin provisions a `timer-<user>` consumer and grants
+for each builder user (TIMER-19, TIMER-20). The service holds `timer.reg.<user>`.
+
+**Slices.** After §2b's slices 1 to 4 (the fenced step, the `builder` role, fenced run
+writes, owed receipts).
+
+1. `crates/proto`, `crates/bus`, `crates/build`, `crates/hgl-ai`, `crates/gh`: the
+   scheduled id and the check at ordinary entry points; the fenced publish and the
+   takeover's fence note; the schedule record, its
+   completion, the notice and the reconciler; the inbox loop's check, the expiry at
+   the `running` write, the scheduled run's marker and the sleep record's omission.
+   Records are made by tests only. Needs no timer, and does not change the job
+   envelope or the handoff.
+2. `crates/config`, `crates/build`, `crates/hgl-ai`: `[[builder.schedule]]`, the action
+   as a function of an admitted fire, and `builder schedules retire` with `doctor`'s
+   report and the install guide's downgrade step, with BUILD-25's scripted tests.
+   Needs no generator.
+3. `crates/build`: the registrant (claims, `done`, the `act` list, registration and
+   cancellation at start). Needs the timer service's registrant path.
+4. Docs: the §10 rows above, `docs/protocol.md` §8 (the key), BUILD-6, the user guide.
+
+**Not covered.** A cache prune and a toolchain probe are `call` actions that touch only
+the executor and their own record. BUILD-19 fences them; their actions are specified
+when they are wanted.
+
 ## 4. What this replaces
 
 The landing scripts, the desk's regression sets (now recipe steps), the three platform gate
@@ -331,9 +1178,9 @@ as the role user on a read-only root, including a deliberately wrong NATS pin.
 
 `containers/versions.toml` lists supported native platforms, the Ubuntu
 base digest, dated Ubuntu snapshot, package versions, Rust toolchains and CLI pins.
-APT verifies package sources with Ubuntu archive keys. A quick snapshot probe
-precedes bounded attempts against Azure, archive and ports mirrors. Mirrors may
-have different contents, but every attempt uses the same exact package pins.
+APT verifies package sources with Ubuntu archive keys. A snapshot probe retries
+with backoff before bounded attempts against Azure, archive and ports mirrors.
+Mirrors may have different contents, but every attempt uses the same exact package pins.
 The static
 `hgl-ai` binary is built from this checkout with Cargo.lock. Update its
 version in the image lock when the workspace version changes.

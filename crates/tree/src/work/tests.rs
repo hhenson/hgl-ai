@@ -1,0 +1,2092 @@
+//! Commits and pushes against a local bare "remote" (no network). Pushes are counted by a
+//! `git` wrapper that logs each `push` it runs, and fails pushes while `<root>/push-off`
+//! exists and `ls-remote` while `<root>/remote-off` does. `<root>/on-diff`, when present,
+//! runs once at the step's `diff --cached --quiet`: another process acting mid-step.
+//! `<root>/ancestry-off` fails the next `merge-base` once.
+//! `<root>/at-<arg>` runs once before the step's next git with that argument.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Barrier};
+
+use super::*;
+use crate::testing::{commit, git, remote};
+use crate::{Create, Layout, Seat, TaskKey, Trees};
+
+struct Env {
+    _dir: tempfile::TempDir,
+    git: crate::Git,
+    seed: PathBuf,
+    pushes: PathBuf,
+    root: PathBuf,
+    trees: Trees,
+    dir: PathBuf,
+    file: TaskFile,
+}
+
+fn rules() -> Rules {
+    let cfg = hgl_ai_config::Config::new("build-1");
+    let mut r = Rules::new(&cfg).unwrap();
+    r.max_file_bytes = 64;
+    r
+}
+
+fn stamp() -> Stamp {
+    Stamp {
+        seat: "w1".into(),
+        family: "claude".into(),
+        model: "claude-opus-5-5".into(),
+    }
+}
+
+/// A task tree of `demo#7` on a new branch, its turn stamped.
+fn env() -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut git = git(&root);
+    for (k, v) in [
+        ("GIT_AUTHOR_NAME", "bot"),
+        ("GIT_AUTHOR_EMAIL", "bot@example.invalid"),
+        ("GIT_COMMITTER_NAME", "bot"),
+        ("GIT_COMMITTER_EMAIL", "bot@example.invalid"),
+    ] {
+        git.env.push((k.into(), v.into()));
+    }
+    let (_bare, seed) = remote(&git, &root, "demo");
+    let pushes = root.join("pushes.log");
+    let wrapper = root.join("git-wrapper");
+    std::fs::write(
+        &wrapper,
+        format!(
+            r#"#!/bin/sh
+for a in "$@"; do
+  if [ -f "{r}/at-$a" ]; then mv "{r}/at-$a" "{r}/at-$a.run"; sh "{r}/at-$a.run"; break; fi
+done
+for a in "$@"; do
+  case "$a" in
+    push) [ -f '{r}/push-off' ] && {{ echo 'fatal: unable to access origin' >&2; exit 128; }}
+          echo push >> '{p}'; break;;
+    ls-remote) [ -f '{r}/remote-off' ] && {{ echo 'fatal: unable to access origin' >&2; exit 128; }}; break;;
+    merge-base) if [ -f '{r}/ancestry-off' ]; then rm '{r}/ancestry-off'; echo 'fatal: bad object' >&2; exit 128; fi; break;;
+    --cached) case " $* " in *" --quiet "*) ;; *) break;; esac
+      if [ -f '{r}/on-diff' ]; then mv '{r}/on-diff' '{r}/on-diff.run'; sh '{r}/on-diff.run'; fi; break;;
+  esac
+done
+exec git "$@"
+"#,
+            p = pushes.display(),
+            r = root.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut counted = git.clone();
+    counted.program = wrapper;
+    let github = hgl_ai_config::Github {
+        clone_url: format!("{}/{{repo}}.git", root.display()),
+        ..hgl_ai_config::Github::default()
+    };
+    let trees = Trees::with(
+        Layout::new(root.join("work")).unwrap(),
+        "build-1",
+        &github,
+        counted,
+    );
+    let task = TaskKey {
+        repo: "demo".into(),
+        issue: 7,
+    };
+    let made = trees
+        .create(
+            &Seat::new("w1").unwrap(),
+            &task,
+            &Create::Implement {
+                title: "Work steps".into(),
+                base: None,
+            },
+        )
+        .unwrap();
+    trees.work_begin(&made.dir, stamp()).unwrap();
+    Env {
+        _dir: dir,
+        git,
+        seed,
+        pushes,
+        root,
+        trees,
+        dir: made.dir,
+        file: made.file,
+    }
+}
+
+impl Env {
+    fn src(&self) -> PathBuf {
+        self.dir.join("src")
+    }
+    fn branch(&self) -> &str {
+        self.file.branch.as_deref().unwrap()
+    }
+    fn pushes(&self) -> usize {
+        std::fs::read_to_string(&self.pushes)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+    fn write(&self, name: &str, text: &str) {
+        let p = self.src().join(name);
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(p, text).unwrap();
+    }
+    fn head(&self) -> String {
+        self.rev(&self.src(), "HEAD")
+    }
+    fn rev(&self, at: &Path, rev: &str) -> String {
+        self.git.run(at, ["rev-parse", rev]).unwrap().trim().into()
+    }
+    /// Origin's branch, read from the seed checkout.
+    fn origin(&self) -> Option<String> {
+        let out = self
+            .git
+            .run(
+                &self.seed,
+                [
+                    "ls-remote",
+                    "origin",
+                    &format!("refs/heads/{}", self.branch()),
+                ],
+            )
+            .unwrap();
+        out.split_whitespace().next().map(str::to_string)
+    }
+    fn status(&self) -> String {
+        self.git
+            .run(&self.src(), ["status", "--porcelain"])
+            .unwrap()
+    }
+    fn turn_end(&self) -> std::result::Result<Done, Refused> {
+        self.trees
+            .work_turn_end(&self.dir, &self.file, &rules())
+            .unwrap()
+    }
+    fn checkpoint(&self, msg: &str) -> std::result::Result<Done, Refused> {
+        self.trees
+            .work_checkpoint(&self.dir, &self.file, msg, &rules())
+            .unwrap()
+    }
+    fn record(&self) -> WorkRecord {
+        read_work(&self.dir).unwrap()
+    }
+}
+
+#[test]
+fn turn_end_commits_what_is_left_as_wip_and_pushes() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    let done = e.turn_end().unwrap();
+    assert!(done.pushed);
+    assert_eq!(done.commit.as_deref(), Some(done.head.as_str()));
+    assert_eq!(e.origin().as_deref(), Some(done.head.as_str()));
+    let msg = e.git.run(&e.src(), ["log", "-1", "--format=%B"]).unwrap();
+    assert!(msg.starts_with("wip: demo#7 turn end (w1)\n"), "{msg}");
+    assert!(
+        msg.contains(
+            "Hgl-Ai-Seat: w1\nHgl-Ai-Model: claude/claude-opus-5-5\nHgl-Ai-Task: demo#7\n"
+        ),
+        "{msg}"
+    );
+    assert_eq!(e.status(), "");
+    let rec = e.record();
+    assert_eq!(rec.pushed.as_deref(), Some(done.head.as_str()));
+    assert_eq!((rec.pending, rec.held), (None, None));
+    // A clean tree at origin's head: no commit, no push.
+    let again = e.turn_end().unwrap();
+    assert_eq!((again.commit, again.pushed), (None, false));
+    assert_eq!(e.pushes(), 1);
+}
+
+#[test]
+fn a_checkpoint_needs_a_message_and_stamps_its_own_trailers() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    for empty in ["", "  \n\n", "Hgl-Ai-Seat: someone-else\n"] {
+        assert_eq!(
+            e.checkpoint(empty),
+            Err(Refused::Message("the message is empty".into()))
+        );
+    }
+    assert_eq!(e.pushes(), 0);
+    let done = e
+        .checkpoint("Add a\n\nBody.\nhgl-ai-seat: forged\nHgl-Ai-Task: other#1\n")
+        .unwrap();
+    assert!(done.pushed);
+    let msg = e.git.run(&e.src(), ["log", "-1", "--format=%B"]).unwrap();
+    assert_eq!(
+        msg.trim_end(),
+        "Add a\n\nBody.\n\nHgl-Ai-Seat: w1\nHgl-Ai-Model: claude/claude-opus-5-5\nHgl-Ai-Task: demo#7"
+    );
+}
+
+#[test]
+fn hygiene_and_size_hits_are_refused_by_line_and_the_index_is_left_as_it_was() {
+    let e = env();
+    // Built at run time so this source holds no local path.
+    let local = format!("const P: &str = \"/{}/{}\";\n", "Users", "someone");
+    e.write("ok.txt", "fine\n");
+    e.write("src/lib.rs", &format!("// one\n{local}"));
+    e.git.run(&e.src(), ["add", "ok.txt"]).unwrap();
+    let staged = e.status();
+    let before = e.head();
+    match e.checkpoint("Add lib").unwrap_err() {
+        Refused::Hygiene(n) => assert_eq!(n.items, vec!["src/lib.rs:2".to_string()]),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.status(), staged, "the index is put back");
+    assert_eq!(e.head(), before);
+    std::fs::remove_file(e.src().join("src/lib.rs")).unwrap();
+    e.write("x.orig", "left over\n");
+    match e.turn_end().unwrap_err() {
+        Refused::Hygiene(n) => assert_eq!(n.items, vec!["x.orig".to_string()]),
+        other => panic!("{other:?}"),
+    }
+    let held = e.record().held.unwrap();
+    assert!(
+        held.contains("hygiene") && held.contains("x.orig"),
+        "{held}"
+    );
+    std::fs::remove_file(e.src().join("x.orig")).unwrap();
+    e.write("big.bin", &"x".repeat(65));
+    match e.turn_end().unwrap_err() {
+        Refused::Size(n) => assert_eq!(n.items, vec!["big.bin (65 bytes)".to_string()]),
+        other => panic!("{other:?}"),
+    }
+    std::fs::remove_file(e.src().join("big.bin")).unwrap();
+    assert!(e.turn_end().unwrap().pushed);
+    assert_eq!(
+        e.record().held,
+        None,
+        "a step that works clears what was held"
+    );
+    assert_eq!(e.pushes(), 1);
+}
+
+#[test]
+fn many_hits_are_bounded_and_escaped() {
+    let e = env();
+    for i in 0..13 {
+        e.write(&format!("f{i}\u{1b}.orig"), "x\n");
+    }
+    match e.turn_end().unwrap_err() {
+        Refused::Hygiene(n) => {
+            assert_eq!((n.items.len(), n.omitted), (10, 3));
+            assert!(n.items.iter().all(|i| !i.contains('\u{1b}')), "{n:?}");
+            assert!(n.to_string().ends_with(", and 3 more"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn unresolved_conflicts_and_their_markers_are_refused() {
+    let e = env();
+    let src = e.src();
+    e.write("c.txt", "base\n");
+    e.checkpoint("Base").unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", "-b", "side"])
+        .unwrap();
+    e.write("c.txt", "side\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "side"])
+        .unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    e.write("c.txt", "ours\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "ours"])
+        .unwrap();
+    assert!(!e.git.output(&src, ["merge", "side"]).unwrap().ok);
+    match e.turn_end().unwrap_err() {
+        Refused::Conflict(n) => assert_eq!(n.items, vec!["c.txt".to_string()]),
+        other => panic!("{other:?}"),
+    }
+    // Marked resolved with its markers still in: refused by line.
+    e.git.run(&src, ["add", "c.txt"]).unwrap();
+    match e.turn_end().unwrap_err() {
+        Refused::Conflict(n) => {
+            assert_eq!(n.items, vec!["c.txt:1".to_string(), "c.txt:5".to_string()])
+        }
+        other => panic!("{other:?}"),
+    }
+    let pushed = e.pushes();
+    // Resolved: the checkpoint is the merge commit, holding only the resolution.
+    e.write("c.txt", "both\n");
+    let done = e.checkpoint("Merge side").unwrap();
+    let parents = e
+        .git
+        .run(&src, ["rev-list", "--parents", "-n1", "HEAD"])
+        .unwrap();
+    assert_eq!(parents.split_whitespace().count(), 3, "a merge commit");
+    assert!(done.pushed);
+    assert_eq!(e.pushes(), pushed + 1);
+}
+
+#[test]
+fn a_detached_head_another_branch_or_an_operation_in_progress_is_blocked() {
+    let e = env();
+    let src = e.src();
+    e.write("a.txt", "one\n");
+    e.git
+        .run(&src, ["checkout", "--quiet", "--detach"])
+        .unwrap();
+    match e.turn_end().unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains("detached"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    e.git
+        .run(&src, ["checkout", "--quiet", "-b", "other"])
+        .unwrap();
+    match e.turn_end().unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains("branch other"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    let git_dir = e.trees.git.checkout_git_dir(&src).unwrap().unwrap();
+    std::fs::write(git_dir.join("CHERRY_PICK_HEAD"), e.head()).unwrap();
+    match e.turn_end().unwrap_err() {
+        Refused::Blocked(why) => assert_eq!(why, "a cherry-pick is in progress"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.pushes(), 0);
+    assert_eq!(e.origin(), None);
+}
+
+#[test]
+fn the_agents_own_commits_are_adopted_and_its_own_push_is_not_repeated() {
+    let e = env();
+    let src = e.src();
+    let own = commit(&e.git, &src, "a.txt", "one\n", "agent commit");
+    let done = e.turn_end().unwrap();
+    assert_eq!(
+        (done.commit, done.head.as_str(), done.pushed),
+        (None, own.as_str(), true)
+    );
+    // An old-skill turn that pushed itself (#399): no second push.
+    let own = commit(&e.git, &src, "b.txt", "two\n", "agent commit 2");
+    e.git
+        .run(
+            &src,
+            ["push", "--quiet", "origin", &format!("HEAD:{}", e.branch())],
+        )
+        .unwrap();
+    let before = e.pushes();
+    let done = e.turn_end().unwrap();
+    assert_eq!((done.head.as_str(), done.pushed), (own.as_str(), false));
+    assert_eq!(e.pushes(), before);
+    assert_eq!(e.record().pushed.as_deref(), Some(own.as_str()));
+}
+
+/// PC-10: a bridge stopped between its commit and its push finishes once.
+#[test]
+fn a_step_stopped_between_commit_and_push_pushes_once() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    let made = e
+        .trees
+        .work_step(&e.dir, &e.file, None, &rules(), Until::Commit)
+        .unwrap()
+        .unwrap();
+    let commit = made.commit.clone().unwrap();
+    assert_eq!(e.record().pending.as_deref(), Some(commit.as_str()));
+    assert_eq!((e.pushes(), e.origin()), (0, None));
+    // The restarted bridge's next step: no second commit, one push.
+    let done = e.turn_end().unwrap();
+    assert_eq!(
+        (done.commit, done.head.as_str(), done.pushed),
+        (None, commit.as_str(), true)
+    );
+    assert_eq!(e.pushes(), 1);
+    assert_eq!(e.record().pending, None);
+    // Stopped after the push and before the record: origin has it, nothing is pushed again.
+    let mut rec = e.record();
+    rec.pending = Some(commit.clone());
+    write_work(&e.dir, &rec).unwrap();
+    let done = e.turn_end().unwrap();
+    assert_eq!((done.commit, done.pushed), (None, false));
+    assert_eq!(e.pushes(), 1);
+    assert_eq!(e.record().pending, None);
+}
+
+/// PC-11: two checkpoints at once make one commit and one push.
+#[test]
+fn two_checkpoints_race_to_one_commit_and_one_push() {
+    let e = Arc::new(env());
+    let start = e.head();
+    e.write("a.txt", "one\n");
+    e.write("b.txt", "two\n");
+    let gate = Arc::new(Barrier::new(2));
+    let runs: Vec<_> = ["First", "Second"]
+        .into_iter()
+        .map(|m| {
+            let (e, gate) = (e.clone(), gate.clone());
+            std::thread::spawn(move || {
+                gate.wait();
+                e.checkpoint(m).unwrap()
+            })
+        })
+        .collect();
+    let done: Vec<Done> = runs.into_iter().map(|t| t.join().unwrap()).collect();
+    assert_eq!(
+        done.iter().filter(|d| d.commit.is_some()).count(),
+        1,
+        "{done:?}"
+    );
+    assert_eq!(done[0].head, done[1].head);
+    let count = e
+        .git
+        .run(&e.src(), ["rev-list", "--count", &format!("{start}..HEAD")])
+        .unwrap();
+    assert_eq!(count.trim(), "1");
+    assert_eq!(e.pushes(), 1);
+    assert_eq!(e.origin().as_deref(), Some(done[0].head.as_str()));
+}
+
+#[test]
+fn a_refused_push_keeps_the_commit_local_and_names_both_commits() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    let first = e.turn_end().unwrap().head;
+    // Someone else moves origin's branch.
+    e.git
+        .run(&e.seed, ["fetch", "--quiet", "origin", e.branch()])
+        .unwrap();
+    e.git
+        .run(
+            &e.seed,
+            ["checkout", "--quiet", "-b", "moved", "FETCH_HEAD"],
+        )
+        .unwrap();
+    let theirs = commit(&e.git, &e.seed, "theirs.txt", "x\n", "theirs");
+    e.git
+        .run(
+            &e.seed,
+            [
+                "push",
+                "--quiet",
+                "origin",
+                &format!("moved:{}", e.branch()),
+            ],
+        )
+        .unwrap();
+    e.write("b.txt", "two\n");
+    match e.turn_end().unwrap_err() {
+        Refused::Push { local, remote, .. } => {
+            assert_eq!(local, e.head());
+            assert_ne!(local, first);
+            assert_eq!(remote.as_deref(), Some(theirs.as_str()));
+        }
+        other => panic!("{other:?}"),
+    }
+    let held = e.record().held.unwrap();
+    assert!(held.contains(&e.head()) && held.contains(&theirs), "{held}");
+    assert_eq!(e.origin().as_deref(), Some(theirs.as_str()));
+    assert_eq!(e.status(), "", "the commit was made");
+}
+
+#[test]
+fn rewritten_history_is_blocked_and_never_forced() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    let pushed = e.turn_end().unwrap().head;
+    e.git
+        .run(&e.src(), ["reset", "--quiet", "--hard", &e.file.start])
+        .unwrap();
+    e.write("b.txt", "two\n");
+    match e.turn_end().unwrap_err() {
+        Refused::Blocked(why) => assert!(
+            why.starts_with("history rewritten") && why.contains(&pushed),
+            "{why}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.origin().as_deref(), Some(pushed.as_str()));
+    assert_eq!(e.pushes(), 1);
+}
+
+#[test]
+fn no_stamp_no_commit() {
+    let e = env();
+    std::fs::remove_file(e.dir.join(WORK_FILE)).unwrap();
+    e.write("a.txt", "one\n");
+    match e.turn_end().unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains("no turn stamp"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.pushes(), 0);
+}
+
+#[test]
+fn status_reports_branch_heads_and_changed_files() {
+    let e = env();
+    let s = e.trees.work_status(&e.dir, &e.file).unwrap();
+    assert_eq!(s.on.as_deref(), Some(e.branch()));
+    assert_eq!((s.head, s.pushed, s.operation), (e.head(), Ok(None), None));
+    assert!(s.changed.is_empty());
+    e.write("a.txt", "one\n");
+    let done = e.checkpoint("A").unwrap();
+    e.write("b.txt", "two\n");
+    let s = e.trees.work_status(&e.dir, &e.file).unwrap();
+    assert_eq!(s.pushed, Ok(Some(done.head)));
+    assert_eq!(s.changed.items, vec!["?? b.txt".to_string()]);
+}
+
+#[test]
+fn added_lines_are_numbered_in_the_new_file() {
+    // The second header carries the trailing tab git writes after a name with a space;
+    // sections, not header names, identify the files.
+    let diff = "diff --git a.txt a.txt\n--- a.txt\n+++ a.txt\n@@ -1 +1,2 @@\n-old\n+new\n+++x\n@@ -5,0 +7 @@\n+seven\ndiff --git two words two words\n--- two words\t\n+++ two words\t\n@@ -0,0 +1 @@\n+b1\n";
+    let (added, sections) = added_lines(diff);
+    assert_eq!(sections, 2);
+    let got: Vec<_> = added
+        .into_iter()
+        .map(|(i, l, t)| format!("{i}:{l}:{t}"))
+        .collect();
+    assert_eq!(got, ["0:1:new", "0:2:++x", "0:7:seven", "1:1:b1"]);
+}
+
+impl Env {
+    fn flag(&self, name: &str, on: bool) {
+        let p = self.root.join(name);
+        if on {
+            std::fs::write(p, "").unwrap();
+        } else {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+    fn git_dir(&self) -> PathBuf {
+        self.trees
+            .git
+            .checkout_git_dir(&self.src())
+            .unwrap()
+            .unwrap()
+    }
+}
+
+/// Review 14993 P1: an owed commit is never replaced by one that lacks it.
+#[test]
+fn an_owed_commit_is_never_replaced_by_one_lacking_it() {
+    let e = env();
+    e.flag("push-off", true);
+    e.write("a.txt", "one\n");
+    let owed = match e.turn_end().unwrap_err() {
+        Refused::Push { local, remote, .. } => {
+            assert_eq!(remote, None);
+            local
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(e.record().pending.as_deref(), Some(owed.as_str()));
+    e.git
+        .run(&e.src(), ["reset", "--quiet", "--hard", &e.file.start])
+        .unwrap();
+    e.write("b.txt", "two\n");
+    match e.checkpoint("Replacement").unwrap_err() {
+        Refused::Blocked(why) => {
+            assert!(
+                why.contains(&owed) && why.contains("owed to origin"),
+                "{why}"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.head(), e.file.start, "nothing committed");
+    assert_eq!(e.status(), "?? b.txt\n", "nothing staged");
+    assert_eq!(e.record().pending.as_deref(), Some(owed.as_str()));
+    // Brought back: the next commit holds the debt, and its push pays it.
+    e.git
+        .run(&e.src(), ["merge", "--quiet", "--ff-only", &owed])
+        .unwrap();
+    e.flag("push-off", false);
+    let done = e.checkpoint("B").unwrap();
+    assert!(done.pushed);
+    assert_eq!(e.rev(&e.src(), "HEAD^"), owed);
+    assert_eq!(e.record().pending, None);
+    assert_eq!(e.pushes(), 1);
+}
+
+/// Review 14993 P1: the debt is written before origin is read.
+#[test]
+fn an_unreachable_origin_leaves_the_new_commit_owed() {
+    let e = env();
+    e.flag("remote-off", true);
+    e.write("a.txt", "one\n");
+    assert!(e.trees.work_turn_end(&e.dir, &e.file, &rules()).is_err());
+    let made = e.head();
+    assert_ne!(made, e.file.start);
+    let rec = e.record();
+    assert_eq!(rec.pending.as_deref(), Some(made.as_str()));
+    assert!(rec.held.unwrap().starts_with("commit or push failed"));
+    e.flag("remote-off", false);
+    let done = e.turn_end().unwrap();
+    assert_eq!(
+        (done.commit, done.head.as_str(), done.pushed),
+        (None, made.as_str(), true)
+    );
+    assert_eq!(e.record().pending, None);
+    assert_eq!(e.pushes(), 1);
+}
+
+/// Review 14993 P1: a rewind past a pushed commit is blocked before anything is staged.
+#[test]
+fn a_rewind_past_a_pushed_commit_is_blocked_before_staging() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    let pushed = e.turn_end().unwrap().head;
+    e.git
+        .run(&e.src(), ["reset", "--quiet", "--hard", "HEAD^"])
+        .unwrap();
+    for dirty in [false, true] {
+        if dirty {
+            e.write("b.txt", "two\n");
+        }
+        match e.checkpoint("Again").unwrap_err() {
+            Refused::Blocked(why) => {
+                assert!(why.contains(&pushed) && why.contains("on origin"), "{why}")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(e.head(), e.file.start);
+        assert!(e.record().held.is_some(), "the refusal stays held");
+    }
+    assert_eq!(e.status(), "?? b.txt\n", "nothing staged");
+    assert_eq!(e.pushes(), 1);
+}
+
+/// Review 14993 P2: the tree's own index is not changed by a refusal, and a copy left by a
+/// step stopped after staging is not the index.
+#[test]
+fn the_trees_own_index_is_untouched_by_a_refusal_or_a_stopped_step() {
+    let e = env();
+    let index = e.git_dir().join("index");
+    let copy = e.git_dir().join("hgl-ai-work.index");
+    std::fs::write(&copy, "left by a killed step").unwrap();
+    e.write("ok.txt", "fine\n");
+    e.write("x.orig", "left over\n");
+    let before = std::fs::read(&index).unwrap();
+    let status = e.status();
+    assert!(matches!(
+        e.checkpoint("Add").unwrap_err(),
+        Refused::Hygiene(_)
+    ));
+    assert_eq!(std::fs::read(&index).unwrap(), before);
+    assert_eq!(e.status(), status);
+    assert!(!copy.exists());
+    std::fs::remove_file(e.src().join("x.orig")).unwrap();
+    let done = e.checkpoint("Add").unwrap();
+    assert_eq!(done.commit.as_deref(), Some(e.head().as_str()));
+    assert_eq!(e.status(), "", "the index matches the commit");
+}
+
+/// Review 14993 P2: markers of a path's own `conflict-marker-size`.
+#[test]
+fn conflict_markers_of_a_configured_size_are_refused() {
+    let e = env();
+    let src = e.src();
+    e.write(".gitattributes", "c.txt conflict-marker-size=10\n");
+    e.write("c.txt", "base\n");
+    e.checkpoint("Base").unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", "-b", "side"])
+        .unwrap();
+    e.write("c.txt", "side\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "side"])
+        .unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    e.write("c.txt", "ours\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "ours"])
+        .unwrap();
+    assert!(!e.git.output(&src, ["merge", "side"]).unwrap().ok);
+    let text = std::fs::read_to_string(src.join("c.txt")).unwrap();
+    assert!(text.starts_with("<<<<<<<<<< "), "{text}");
+    e.git.run(&src, ["add", "c.txt"]).unwrap();
+    let pushed = e.pushes();
+    match e.turn_end().unwrap_err() {
+        Refused::Conflict(n) => {
+            assert_eq!(n.items, vec!["c.txt:1".to_string(), "c.txt:5".to_string()])
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.pushes(), pushed);
+    assert!(is_marker("<<< x", 3) && is_marker(">>>>>>>", 7) && is_marker("||||||| base", 7));
+    assert!(!is_marker("<<<<<<<< x", 7) && !is_marker("<<<<<<<x", 7) && !is_marker("<<", 3));
+}
+
+/// Review 14993 P2: no hook runs in a step, the fetch of origin's head included.
+#[test]
+fn no_hook_runs_in_a_step() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    let clone = e.root.join("work/clones/demo");
+    let hooks = e.root.join("hooks");
+    let ran = e.root.join("hook-ran");
+    std::fs::create_dir_all(&hooks).unwrap();
+    for hook in [
+        "reference-transaction",
+        "post-commit",
+        "pre-push",
+        "pre-commit",
+    ] {
+        let p = hooks.join(hook);
+        let body = format!("#!/bin/sh\necho {hook} >> \"{}\"\n", ran.display());
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let hooks_path = hooks.display().to_string();
+    e.git
+        .run(&clone, ["config", "core.hooksPath", &hooks_path])
+        .unwrap();
+    e.write("a.txt", "one\n");
+    e.turn_end().unwrap();
+    e.write("b.txt", "two\n");
+    e.checkpoint("B").unwrap();
+    e.trees.work_status(&e.dir, &e.file).unwrap();
+    assert!(
+        !ran.exists(),
+        "{}",
+        std::fs::read_to_string(&ran).unwrap_or_default()
+    );
+    // The hooks do run for git without the step's settings.
+    e.git
+        .run(&clone, ["update-ref", "refs/x", "refs/remotes/origin/main"])
+        .unwrap();
+    assert!(ran.exists());
+}
+
+impl Env {
+    /// A step stopped at `until`, as a bridge killed there would be.
+    fn stopped_at(&self, until: Until) {
+        assert!(
+            self.trees
+                .work_step(&self.dir, &self.file, None, &rules(), until)
+                .is_err()
+        );
+    }
+    /// Run `script` once at the next step's `diff --cached --quiet`.
+    fn on_diff(&self, script: &str) {
+        std::fs::write(self.root.join("on-diff"), script).unwrap();
+    }
+    /// A shell line that moves the tree's branch to `to`, as another process would.
+    fn move_branch(&self, to: &str) -> String {
+        format!(
+            "env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE git -C '{}' update-ref refs/heads/{} {to}\n",
+            self.src().display(),
+            self.file.local().unwrap()
+        )
+    }
+}
+
+/// Review 15402 P1: killed after the branch moved and before the debt was written, then
+/// rewound: the commit is still owed, and the rewind is refused.
+#[test]
+fn a_commit_killed_before_its_record_stays_owed_after_a_rewind() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    e.stopped_at(Until::Ref);
+    let made = e.head();
+    assert_ne!(made, e.file.start);
+    assert_eq!(
+        e.record().pending,
+        None,
+        "killed before the debt was written"
+    );
+    // Review 15638 P1: rewound with the commit's changes gone and no reflog to read.
+    e.git
+        .run(&e.src(), ["reflog", "expire", "--expire=now", "--all"])
+        .unwrap();
+    e.git
+        .run(&e.src(), ["reset", "--quiet", "--hard", &e.file.start])
+        .unwrap();
+    std::fs::remove_file(e.src().join("a.txt")).unwrap();
+    e.write("b.txt", "two\n");
+    match e.checkpoint("Replacement").unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains(&made) && why.contains("owed"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.head(), e.file.start);
+    assert_eq!(e.status(), "?? b.txt\n", "nothing staged or committed");
+    let rec = e.record();
+    assert_eq!(
+        (rec.pending.as_deref(), rec.committing),
+        (Some(made.as_str()), None)
+    );
+    assert_eq!(e.pushes(), 0);
+}
+
+/// Review 15402 P2: killed after the branch moved and before the index was replaced: the
+/// retry, with nothing new, finishes the index and pushes the commit once.
+#[test]
+fn a_commit_killed_before_its_index_is_finished_by_the_retry() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    e.git.run(&e.src(), ["add", "a.txt"]).unwrap();
+    e.write("a.txt", "one, then more\n");
+    e.stopped_at(Until::Ref);
+    let made = e.head();
+    assert_ne!(e.status(), "", "the index is still the old one");
+    let done = e.turn_end().unwrap();
+    assert_eq!(
+        (done.commit, done.head.as_str(), done.pushed),
+        (None, made.as_str(), true)
+    );
+    assert_eq!(e.status(), "", "the index is the commit's");
+    assert_eq!(e.origin().as_deref(), Some(made.as_str()));
+    assert_eq!(e.record().committing, None);
+    assert_eq!(e.pushes(), 1);
+}
+
+/// Killed after the journal and before the branch moved: never applied, so the retry
+/// commits the same changes and pushes once.
+#[test]
+fn a_commit_killed_before_the_branch_moved_is_made_again() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    e.stopped_at(Until::Journal);
+    assert_eq!(e.head(), e.file.start);
+    assert!(e.record().committing.is_some());
+    let journaled = e.record().committing.unwrap().commit;
+    let done = e.turn_end().unwrap();
+    // The exact journaled commit is applied, not a replacement.
+    assert_eq!(
+        (done.commit, done.head.as_str(), done.pushed),
+        (None, journaled.as_str(), true)
+    );
+    assert_eq!(e.origin().as_deref(), Some(journaled.as_str()));
+    assert_eq!(e.status(), "");
+    assert_eq!(e.record().committing, None);
+    assert_eq!(e.pushes(), 1);
+}
+
+/// Review 15638 P1: rewound to the parent with the commit's changes still in the tree (and
+/// no reflog): the exact commit is applied again and reaches origin, the new work on it.
+#[test]
+fn a_rewind_keeping_the_commits_changes_applies_the_exact_commit() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    e.stopped_at(Until::Ref);
+    let made = e.head();
+    e.git
+        .run(&e.src(), ["reflog", "expire", "--expire=now", "--all"])
+        .unwrap();
+    e.git
+        .run(&e.src(), ["reset", "--quiet", "--soft", &e.file.start])
+        .unwrap();
+    e.write("b.txt", "two\n");
+    let done = e.checkpoint("B").unwrap();
+    assert!(done.pushed);
+    assert_eq!(e.rev(&e.src(), "HEAD^"), made);
+    assert_eq!(e.origin().as_deref(), Some(done.head.as_str()));
+    assert_eq!(e.status(), "");
+    assert_eq!(e.pushes(), 1);
+}
+
+/// Review 15638 P1: stopped after the index was replaced and before the debt was written,
+/// then a merge of the user's own conflicts: the retry leaves that merge and its unmerged
+/// index, refuses, and owes the commit; no markers are committed or pushed.
+#[test]
+fn a_users_merge_after_a_stopped_step_is_left_alone() {
+    let e = env();
+    let src = e.src();
+    e.write("c.txt", "base\n");
+    e.checkpoint("Base").unwrap();
+    e.git.run(&src, ["branch", "side"]).unwrap();
+    e.git.run(&src, ["checkout", "--quiet", "side"]).unwrap();
+    e.write("c.txt", "side\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "side"])
+        .unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    e.write("c.txt", "ours\n");
+    e.stopped_at(Until::Installed);
+    let made = e.head();
+    assert_eq!(e.status(), "", "the index was installed");
+    assert!(!e.git.output(&src, ["merge", "side"]).unwrap().ok);
+    let side = e.rev(&src, "side");
+    match e.turn_end().unwrap_err() {
+        Refused::Conflict(n) => assert_eq!(n.items, ["c.txt"]),
+        other => panic!("{other:?}"),
+    }
+    let merge_head = std::fs::read_to_string(e.git_dir().join("MERGE_HEAD")).unwrap();
+    assert_eq!(
+        merge_head.trim(),
+        side,
+        "the user's merge is still in progress"
+    );
+    let unmerged = e
+        .git
+        .run(&src, ["diff", "--name-only", "--diff-filter=U"])
+        .unwrap();
+    assert_eq!(unmerged, "c.txt\n", "its unmerged index is kept");
+    assert_eq!(e.head(), made);
+    let rec = e.record();
+    assert_eq!(
+        (rec.pending.as_deref(), rec.committing),
+        (Some(made.as_str()), None)
+    );
+    assert_eq!(e.pushes(), 1, "only the base was pushed");
+}
+
+/// Review 15638 P2: a tracked file turned into a symlink (two patch sections, one path).
+#[test]
+fn a_file_turned_into_a_symlink_is_committed() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    e.checkpoint("A").unwrap();
+    std::fs::remove_file(e.src().join("a.txt")).unwrap();
+    std::os::unix::fs::symlink("README", e.src().join("a.txt")).unwrap();
+    let done = e.checkpoint("Link").unwrap();
+    assert!(done.commit.is_some() && done.pushed);
+    let tree = e.git.run(&e.src(), ["ls-tree", "HEAD", "a.txt"]).unwrap();
+    assert!(tree.starts_with("120000 "), "{tree}");
+    assert_eq!(e.status(), "");
+}
+
+/// Review 15402 P1: a HEAD moved by another process mid-step neither replaces the debt nor
+/// is pushed: the step pushes the exact head it checked, or commits nothing.
+#[test]
+fn a_head_moved_mid_step_is_never_the_one_recorded_or_pushed() {
+    let e = env();
+    e.flag("push-off", true);
+    e.write("a.txt", "one\n");
+    let owed = match e.turn_end().unwrap_err() {
+        Refused::Push { local, .. } => local,
+        other => panic!("{other:?}"),
+    };
+    e.flag("push-off", false);
+    // Clean retry: the branch is reset to the parent after the step read HEAD.
+    e.on_diff(&e.move_branch(&e.file.start));
+    let done = e.turn_end().unwrap();
+    assert_eq!((done.commit, done.head.as_str()), (None, owed.as_str()));
+    assert_eq!(e.origin().as_deref(), Some(owed.as_str()));
+    assert_eq!(e.record().pending, None);
+    // With changes: the branch moved in the compare-and-set's window refuses it.
+    e.git
+        .run(&e.src(), ["reset", "--quiet", "--hard", &owed])
+        .unwrap();
+    e.write("b.txt", "two\n");
+    e.at("--create-reflog", &e.move_branch(&e.file.start));
+    match e.checkpoint("B").unwrap_err() {
+        Refused::Blocked(why) => assert!(why.starts_with("HEAD moved"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.head(), e.file.start, "only the other process moved it");
+    let rec = e.record();
+    assert_eq!(
+        (rec.committing, rec.pushed.as_deref()),
+        (None, Some(owed.as_str()))
+    );
+    assert_eq!(e.pushes(), 1);
+}
+
+/// Review 15402 P2: a staging-index lock left by a killed `git add` is recovered; one a
+/// running process holds is not taken.
+#[test]
+fn a_stale_staging_index_lock_is_recovered() {
+    // Review 15895 P2: private index files and locks a stopped step left, even one still
+    // open, neither block a later step nor are reused: each step names its own afresh.
+    let e = env();
+    let stale = [
+        "hgl-ai-work.index.lock",
+        "hgl-ai-work.read.index.lock",
+        "hgl-ai-work.read.index",
+    ];
+    for name in stale {
+        std::fs::write(e.git_dir().join(name), "left by a killed step").unwrap();
+    }
+    let held = std::fs::File::open(e.git_dir().join(stale[0])).unwrap();
+    e.write("a.txt", "one\n");
+    e.stopped_at(Until::Ref);
+    std::fs::write(e.git_dir().join(stale[1]), "left by a killed read-tree").unwrap();
+    let done = e.turn_end().unwrap();
+    assert!(done.pushed);
+    assert_eq!(e.status(), "", "the recovery installed the commit's index");
+    drop(held);
+    for name in stale {
+        assert!(!e.git_dir().join(name).exists(), "{name} removed");
+    }
+}
+
+/// Review 15402 P2: the marker size of a path with a space (its patch header ends in a tab).
+#[test]
+fn marker_sizes_follow_the_exact_path() {
+    let e = env();
+    let src = e.src();
+    e.write(".gitattributes", "two?words.txt conflict-marker-size=10\n");
+    e.write("two words.txt", "base\n");
+    e.checkpoint("Base").unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", "-b", "side"])
+        .unwrap();
+    e.write("two words.txt", "side\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "side"])
+        .unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    e.write("two words.txt", "ours\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "ours"])
+        .unwrap();
+    assert!(!e.git.output(&src, ["merge", "side"]).unwrap().ok);
+    let text = std::fs::read_to_string(src.join("two words.txt")).unwrap();
+    assert!(text.starts_with("<<<<<<<<<< "), "{text}");
+    e.git.run(&src, ["add", "two words.txt"]).unwrap();
+    let pushed = e.pushes();
+    match e.turn_end().unwrap_err() {
+        Refused::Conflict(n) => assert_eq!(n.items, ["two words.txt:1", "two words.txt:5"]),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.pushes(), pushed);
+}
+
+/// Review 15402 P2: no step invokes a configured file monitor.
+#[test]
+fn no_file_monitor_runs_in_a_step() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = env();
+    let clone = e.root.join("work/clones/demo");
+    let ran = e.root.join("fsmonitor-ran");
+    let hook = e.root.join("fsmonitor-hook");
+    let body = format!("#!/bin/sh\necho ran >> \"{}\"\nexit 1\n", ran.display());
+    std::fs::write(&hook, body).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let hook_path = hook.display().to_string();
+    e.git
+        .run(&clone, ["config", "core.fsmonitor", &hook_path])
+        .unwrap();
+    e.write("a.txt", "one\n");
+    e.turn_end().unwrap();
+    e.write("b.txt", "two\n");
+    e.checkpoint("B").unwrap();
+    e.trees.work_status(&e.dir, &e.file).unwrap();
+    assert!(!ran.exists(), "the file monitor ran in a step");
+    // It does run for git without the step's settings.
+    let _ = e.git.output(&e.src(), ["diff", "--cached", "--quiet"]);
+    let _ = e.git.output(&e.src(), ["status", "--porcelain"]);
+    assert!(ran.exists());
+}
+
+impl Env {
+    fn owed_ref(&self) -> Option<String> {
+        let r = format!("{OWED_REF}/{}", self.file.local().unwrap());
+        self.git
+            .output(&self.src(), ["rev-parse", "--verify", "--quiet", &r])
+            .unwrap()
+            .ok
+            .then(|| self.rev(&self.src(), &r))
+    }
+}
+
+/// Review 15787 P1: an ancestry lookup that fails during recovery keeps the journal and
+/// the debt, and the journaled commit stays reachable; the next step pushes it.
+#[test]
+fn a_failed_ancestry_lookup_keeps_the_journal_and_the_debt() {
+    let e = env();
+    e.flag("push-off", true);
+    e.write("a.txt", "one\n");
+    let owed = match e.turn_end().unwrap_err() {
+        Refused::Push { local, .. } => local,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(e.owed_ref().as_deref(), Some(owed.as_str()));
+    e.write("b.txt", "two\n");
+    e.stopped_at(Until::Ref);
+    let made = e.head();
+    e.flag("ancestry-off", true);
+    assert!(e.trees.work_turn_end(&e.dir, &e.file, &rules()).is_err());
+    let rec = e.record();
+    assert_eq!(rec.committing.map(|j| j.commit), Some(made.clone()));
+    assert_eq!(rec.pending.as_deref(), Some(owed.as_str()));
+    assert_eq!(e.owed_ref().as_deref(), Some(made.as_str()));
+    assert_eq!(e.pushes(), 0);
+    e.flag("push-off", false);
+    let done = e.turn_end().unwrap();
+    assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
+    assert_eq!(e.origin().as_deref(), Some(made.as_str()));
+    let rec = e.record();
+    assert_eq!((rec.committing, rec.pending), (None, None));
+    assert_eq!(e.owed_ref(), None, "paid: the ref goes");
+}
+
+/// Review 15787 P1: a rewound journaled commit survives `gc --prune=now` while owed.
+#[test]
+fn an_owed_commit_stays_reachable_after_a_rewind() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    e.stopped_at(Until::Ref);
+    let made = e.head();
+    e.git
+        .run(&e.src(), ["reset", "--quiet", "--hard", &e.file.start])
+        .unwrap();
+    std::fs::remove_file(e.src().join("a.txt")).unwrap();
+    e.git
+        .run(&e.src(), ["reflog", "expire", "--expire=now", "--all"])
+        .unwrap();
+    e.git
+        .run(&e.src(), ["gc", "--quiet", "--prune=now"])
+        .unwrap();
+    assert!(matches!(e.turn_end().unwrap_err(), Refused::Blocked(_)));
+    assert!(
+        e.git
+            .output(&e.src(), ["cat-file", "-e", &format!("{made}^{{commit}}")])
+            .unwrap()
+            .ok
+    );
+    assert_eq!(e.owed_ref().as_deref(), Some(made.as_str()));
+}
+
+/// Review 15787 P1: the same side merged again, unresolved, after a stopped merge commit:
+/// recovery neither moves HEAD nor quits that merge nor touches its index.
+#[test]
+fn a_repeated_merge_of_the_same_side_is_left_alone() {
+    let e = env();
+    let src = e.src();
+    e.write("c.txt", "base\n");
+    e.checkpoint("Base").unwrap();
+    e.git.run(&src, ["branch", "side"]).unwrap();
+    e.git.run(&src, ["checkout", "--quiet", "side"]).unwrap();
+    e.write("c.txt", "side\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "side"])
+        .unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    e.write("c.txt", "ours\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "ours"])
+        .unwrap();
+    let parent = e.head();
+    assert!(!e.git.output(&src, ["merge", "side"]).unwrap().ok);
+    e.write("c.txt", "both\n");
+    e.git.run(&src, ["add", "c.txt"]).unwrap();
+    e.stopped_at(Until::Ref);
+    let made = e.head();
+    assert_eq!(e.rev(&src, &format!("{made}^2")), e.rev(&src, "side"));
+    // The user undoes it and merges the same side again, resolving in the file only.
+    e.git
+        .run(&src, ["reset", "--quiet", "--hard", &parent])
+        .unwrap();
+    assert!(!e.git.output(&src, ["merge", "side"]).unwrap().ok);
+    e.write("c.txt", "both\n");
+    match e.turn_end().unwrap_err() {
+        Refused::Conflict(n) => assert_eq!(n.items, ["c.txt"]),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.head(), parent, "HEAD not moved");
+    let merge_head = std::fs::read_to_string(e.git_dir().join("MERGE_HEAD")).unwrap();
+    assert_eq!(merge_head.trim(), e.rev(&src, "side"), "the merge is kept");
+    let unmerged = e
+        .git
+        .run(&src, ["diff", "--name-only", "--diff-filter=U"])
+        .unwrap();
+    assert_eq!(unmerged, "c.txt\n", "its unmerged index is kept");
+    assert_eq!(e.record().pending.as_deref(), Some(made.as_str()));
+}
+
+/// Review 15787 P1: the index is replaced only under git's own `index.lock`, in both
+/// installation paths; staging that holds the lock is never overwritten.
+#[test]
+fn the_index_is_installed_only_under_its_lock() {
+    let e = env();
+    let index = e.git_dir().join("index");
+    let lock = e.git_dir().join("index.lock");
+    // Review 15895 P1: a git that owns the lock with its descriptor closed (waiting for its
+    // editor): the lock is never removed, in either installation path.
+    let owned = |what: &str| std::fs::write(&lock, what).unwrap();
+    // Recovery path: stopped after the branch moved; the journal is kept, nothing changed.
+    e.write("a.txt", "one\n");
+    e.stopped_at(Until::Ref);
+    let made = e.head();
+    owned("a git waiting for its editor");
+    let before = std::fs::read(&index).unwrap();
+    let err = e
+        .trees
+        .work_turn_end(&e.dir, &e.file, &rules())
+        .unwrap_err();
+    assert!(err.to_string().contains("the journal is kept"), "{err}");
+    assert_eq!(std::fs::read(&index).unwrap(), before, "left while locked");
+    assert_eq!(
+        std::fs::read_to_string(&lock).unwrap(),
+        "a git waiting for its editor"
+    );
+    assert_eq!(e.record().committing.map(|j| j.commit), Some(made.clone()));
+    assert_eq!(e.pushes(), 0);
+    std::fs::remove_file(&lock).unwrap();
+    assert!(
+        e.turn_end().unwrap().pushed,
+        "released: the journal is finished"
+    );
+    assert_eq!(e.status(), "");
+    // Normal path: the branch does not move while the lock is someone else's.
+    e.write("b.txt", "two\n");
+    owned("another writer");
+    let head = e.head();
+    match e.checkpoint("B").unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains("locked by a running git"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.head(), head, "not committed");
+    assert_eq!(std::fs::read_to_string(&lock).unwrap(), "another writer");
+    assert_eq!(e.record().committing, None);
+    std::fs::remove_file(&lock).unwrap();
+    assert!(e.checkpoint("B").unwrap().commit.is_some());
+    assert_eq!(e.status(), "");
+}
+
+/// Review 15895 P1: the journal stays through the final ancestry check: when that check
+/// fails after the commit is installed, the commit stays journaled and pinned, and survives
+/// a rewind and `gc --prune=now` until it is the recorded debt.
+#[test]
+fn the_journal_stays_through_the_final_ancestry_check() {
+    let e = env();
+    e.flag("push-off", true);
+    e.write("a.txt", "one\n");
+    let owed = match e.turn_end().unwrap_err() {
+        Refused::Push { local, .. } => local,
+        other => panic!("{other:?}"),
+    };
+    e.write("b.txt", "two\n");
+    e.flag("ancestry-off", true);
+    assert!(
+        e.trees
+            .work_checkpoint(&e.dir, &e.file, "B", &rules())
+            .is_err()
+    );
+    let made = e.head();
+    assert_ne!(made, owed);
+    let rec = e.record();
+    assert_eq!(rec.committing.map(|j| j.commit), Some(made.clone()));
+    assert_eq!(rec.pending.as_deref(), Some(owed.as_str()));
+    assert_eq!(e.owed_ref().as_deref(), Some(made.as_str()));
+    e.git
+        .run(&e.src(), ["reset", "--quiet", "--hard", &owed])
+        .unwrap();
+    e.git
+        .run(&e.src(), ["reflog", "expire", "--expire=now", "--all"])
+        .unwrap();
+    e.git
+        .run(&e.src(), ["gc", "--quiet", "--prune=now"])
+        .unwrap();
+    let object = format!("{made}^{{commit}}");
+    assert!(
+        e.git
+            .output(&e.src(), ["cat-file", "-e", &object])
+            .unwrap()
+            .ok
+    );
+    match e.turn_end().unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains(&made), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.record().pending.as_deref(), Some(made.as_str()));
+}
+
+/// Review 15895 P1: the head a step adopts is pinned as it is read: a rewind and a gc
+/// during the step cannot prune it before it is owed and pushed.
+#[test]
+fn an_adopted_commit_is_pinned_as_it_is_read() {
+    let e = env();
+    let own = commit(&e.git, &e.src(), "a.txt", "one\n", "agent commit");
+    e.on_diff(&format!(
+        "{}env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE git -C '{src}' reflog expire --expire=now --all\nenv -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE git -C '{src}' gc --quiet --prune=now\n",
+        e.move_branch(&e.file.start),
+        src = e.src().display()
+    ));
+    let done = e.turn_end().unwrap();
+    assert_eq!((done.head.as_str(), done.pushed), (own.as_str(), true));
+    assert_eq!(e.origin().as_deref(), Some(own.as_str()));
+}
+
+/// Review 15895 P1: a merge started while a recovery holds the index (here, during its
+/// check that the tree holds the commit) cannot begin, so the replay and its cleanup do not
+/// race it.
+#[test]
+fn a_merge_cannot_start_while_a_recovery_holds_the_index() {
+    let e = env();
+    let src = e.src();
+    e.write("c.txt", "base\n");
+    e.checkpoint("Base").unwrap();
+    e.git.run(&src, ["branch", "side"]).unwrap();
+    e.git.run(&src, ["checkout", "--quiet", "side"]).unwrap();
+    e.write("c.txt", "side\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "side"])
+        .unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    let parent = e.head();
+    e.write("c.txt", "ours\n");
+    e.stopped_at(Until::Ref);
+    let made = e.head();
+    e.git
+        .run(&src, ["reset", "--quiet", "--soft", &parent])
+        .unwrap();
+    let tried = e.root.join("merge-exit");
+    e.on_diff(&format!(
+        "env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE git -C '{}' merge side >/dev/null 2>'{}.err'; echo $? > '{}'\n",
+        src.display(),
+        tried.display(),
+        tried.display()
+    ));
+    let done = e.turn_end().unwrap();
+    let err = std::fs::read_to_string(tried.with_extension("err")).unwrap();
+    assert_ne!(std::fs::read_to_string(&tried).unwrap().trim(), "0");
+    assert!(
+        err.contains("index.lock': File exists"),
+        "the merge could not take the index lock: {err}"
+    );
+    assert!(!e.git_dir().join("MERGE_HEAD").exists());
+    assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
+    assert_eq!(e.status(), "");
+}
+
+/// Review 15787 P2: a submodule update under `diff.submodule=log`.
+#[test]
+fn a_submodule_update_is_committed_whatever_diff_submodule_says() {
+    let e = env();
+    let src = e.src();
+    let sub = src.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    e.git.run(&sub, ["init", "--quiet", "-b", "main"]).unwrap();
+    commit(&e.git, &sub, "s.txt", "1\n", "s1");
+    e.git
+        .run(
+            &e.root.join("work/clones/demo"),
+            ["config", "diff.submodule", "log"],
+        )
+        .unwrap();
+    e.checkpoint("Add sub").unwrap();
+    let tree = e.git.run(&src, ["ls-tree", "HEAD", "sub"]).unwrap();
+    assert!(tree.starts_with("160000 "), "{tree}");
+    commit(&e.git, &sub, "s.txt", "2\n", "s2");
+    let done = e.checkpoint("Update sub").unwrap();
+    assert!(done.commit.is_some() && done.pushed);
+}
+
+/// Review 15787 P1: a stopped merge commit whose conflict the user re-creates under the
+/// same `MERGE_HEAD` (`checkout -m`): recovery does not quit that merge or touch its index.
+#[test]
+fn a_conflict_recreated_under_the_same_merge_is_left_alone() {
+    let e = env();
+    let src = e.src();
+    e.write("c.txt", "base\n");
+    e.checkpoint("Base").unwrap();
+    e.git.run(&src, ["branch", "side"]).unwrap();
+    e.git.run(&src, ["checkout", "--quiet", "side"]).unwrap();
+    e.write("c.txt", "side\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "side"])
+        .unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    e.write("c.txt", "ours\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "ours"])
+        .unwrap();
+    assert!(!e.git.output(&src, ["merge", "side"]).unwrap().ok);
+    e.write("c.txt", "both\n");
+    e.git.run(&src, ["add", "c.txt"]).unwrap();
+    e.stopped_at(Until::Ref);
+    let made = e.head();
+    e.git
+        .run(&src, ["checkout", "--quiet", "-m", "c.txt"])
+        .unwrap();
+    match e.turn_end().unwrap_err() {
+        Refused::Conflict(n) => assert_eq!(n.items, ["c.txt"]),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.head(), made);
+    assert!(
+        e.git_dir().join("MERGE_HEAD").is_file(),
+        "the merge is kept"
+    );
+    let unmerged = e
+        .git
+        .run(&src, ["diff", "--name-only", "--diff-filter=U"])
+        .unwrap();
+    assert_eq!(unmerged, "c.txt\n", "its unmerged index is kept");
+    assert_eq!(e.record().pending.as_deref(), Some(made.as_str()));
+}
+
+impl Env {
+    /// Run `script` once before the step's next git with `arg`.
+    fn at(&self, arg: &str, script: &str) {
+        std::fs::write(self.root.join(format!("at-{arg}")), script).unwrap();
+    }
+    /// A shell line running git in the checkout as a user would.
+    fn user_git(&self, cmd: &str) -> String {
+        format!(
+            "env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE git -C '{}' -c user.name=u -c user.email=u@example.invalid {cmd}\n",
+            self.src().display()
+        )
+    }
+    fn branch_tip(&self) -> String {
+        self.rev(
+            &self.src(),
+            &format!("refs/heads/{}", self.file.local().unwrap()),
+        )
+    }
+}
+
+/// Review 16151/16264 P1: a checkout switch tried while the step reads its head and stages
+/// cannot run (the step holds `index.lock` and `HEAD.lock`): the task branch's own tip and
+/// tree are the ones committed and pushed.
+#[test]
+fn a_switched_checkout_lends_neither_its_commit_nor_its_changes() {
+    let e = env();
+    let own = commit(&e.git, &e.src(), "a.txt", "one\n", "agent commit");
+    e.git
+        .run(&e.src(), ["branch", "side", &e.file.start])
+        .unwrap();
+    e.at("update-ref", &e.tried("checkout -q side", "tried-1"));
+    let done = e.turn_end().unwrap();
+    e.failed_on_a_lock("tried-1");
+    assert_eq!((done.head.as_str(), done.pushed), (own.as_str(), true));
+    let on = e.git.run(&e.src(), ["symbolic-ref", "HEAD"]).unwrap();
+    assert_eq!(on.trim(), format!("refs/heads/{}", e.file.local().unwrap()));
+    // While staging, too: a same-commit switch cannot run, the commit is the task tree's.
+    e.git.run(&e.src(), ["branch", "-f", "side", &own]).unwrap();
+    e.write("b.txt", "two\n");
+    e.at("add", &e.tried("checkout -q side", "tried-2"));
+    let done = e.checkpoint("B").unwrap();
+    e.failed_on_a_lock("tried-2");
+    assert_eq!(e.rev(&e.src(), &format!("{}^", done.head)), own);
+    assert_eq!(e.branch_tip(), done.head);
+    assert_eq!(e.status(), "");
+    // A switch that needs only HEAD (`symbolic-ref`) runs while the step stages; the step,
+    // verifying HEAD under `HEAD.lock` after the staging, writes nothing.
+    e.write("c.txt", "three\n");
+    let tip = e.branch_tip();
+    e.at("add", &e.user_git("symbolic-ref HEAD refs/heads/side"));
+    match e.checkpoint("C").unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains("HEAD left the task branch"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.branch_tip(), tip, "nothing committed");
+    assert_eq!(e.record().committing, None);
+    let on = e.git.run(&e.src(), ["symbolic-ref", "HEAD"]).unwrap();
+    assert_eq!(on.trim(), "refs/heads/side");
+}
+
+/// Review 16264 P1/P2: the one window where `HEAD.lock` is let go, the branch's
+/// compare-and-set: HEAD switched there (at the same commit) fails the step with the
+/// journal kept and the other branch's index untouched; back on the task branch, the next
+/// step finishes the commit.
+#[test]
+fn a_same_commit_switch_keeps_the_commit_out_of_the_other_index() {
+    let e = env();
+    let index = e.git_dir().join("index");
+    e.git.run(&e.src(), ["branch", "side"]).unwrap();
+    e.write("b.txt", "two\n");
+    let before = std::fs::read(&index).unwrap();
+    e.at(
+        "--create-reflog",
+        &e.user_git("symbolic-ref HEAD refs/heads/side"),
+    );
+    let err = e
+        .trees
+        .work_turn_end(&e.dir, &e.file, &rules())
+        .unwrap_err();
+    assert!(err.to_string().contains("the journal is kept"), "{err}");
+    let made = e.branch_tip();
+    assert_eq!(
+        std::fs::read(&index).unwrap(),
+        before,
+        "side's index untouched"
+    );
+    assert_eq!(e.record().committing.map(|j| j.commit), Some(made.clone()));
+    assert_eq!(e.pushes(), 0);
+    // Still off the branch: refused, the journal kept.
+    assert!(matches!(e.turn_end().unwrap_err(), Refused::Blocked(_)));
+    assert!(e.record().committing.is_some());
+    let local = e.file.local().unwrap().to_string();
+    e.git
+        .run(
+            &e.src(),
+            ["symbolic-ref", "HEAD", &format!("refs/heads/{local}")],
+        )
+        .unwrap();
+    let done = e.turn_end().unwrap();
+    assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
+    assert_eq!(e.status(), "");
+    assert_eq!(e.record().committing, None);
+}
+
+/// Review 16151/16264 P1: a switch tried while recovery holds the checkout cannot run;
+/// recovery finishes the journaled commit on the task branch.
+#[test]
+fn recovery_keeps_the_index_of_a_switched_checkout() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    e.stopped_at(Until::Ref);
+    let made = e.head();
+    e.at("rev-parse", &e.tried("checkout -q -b side", "tried-3"));
+    let done = e.turn_end().unwrap();
+    e.failed_on_a_lock("tried-3");
+    assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
+    let on = e.git.run(&e.src(), ["symbolic-ref", "HEAD"]).unwrap();
+    assert_eq!(on.trim(), format!("refs/heads/{}", e.file.local().unwrap()));
+    assert_eq!(e.status(), "");
+}
+
+/// Review 16151/16264 P1: a merge abort tried while the step stages cannot run, and a merge
+/// state that disappears in the branch move's window (not by git) leaves the index as it is.
+#[test]
+fn an_aborted_merge_is_not_committed() {
+    let e = env();
+    let src = e.src();
+    e.write("c.txt", "base\n");
+    e.checkpoint("Base").unwrap();
+    e.git.run(&src, ["branch", "side"]).unwrap();
+    e.git.run(&src, ["checkout", "--quiet", "side"]).unwrap();
+    e.write("c.txt", "side\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "side"])
+        .unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    e.write("c.txt", "ours\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "ours"])
+        .unwrap();
+    assert!(!e.git.output(&src, ["merge", "side"]).unwrap().ok);
+    e.write("c.txt", "both\n");
+    e.git.run(&src, ["add", "c.txt"]).unwrap();
+    e.at("commit-tree", &e.tried("merge --abort", "tried-4"));
+    let index = e.git_dir().join("index");
+    let merge_head = e.git_dir().join("MERGE_HEAD");
+    e.at(
+        "--create-reflog",
+        &format!("rm -f '{}'\n", merge_head.display()),
+    );
+    let before = std::fs::read(&index).unwrap();
+    let done = e.turn_end().unwrap();
+    e.failed_on_a_lock("tried-4");
+    let parents = e
+        .git
+        .run(&src, ["rev-list", "--parents", "-n1", &done.head])
+        .unwrap();
+    assert_eq!(
+        parents.split_whitespace().count(),
+        3,
+        "the merge, as staged"
+    );
+    assert_eq!(
+        std::fs::read(&index).unwrap(),
+        before,
+        "not installed: its merge state went"
+    );
+}
+
+/// Review 16151 P2: a step killed holding its own `index.lock` (here, before installing the
+/// index) leaves that lock; the next step recovers it, and the commit is finished once.
+#[test]
+fn a_steps_own_abandoned_index_lock_is_recovered() {
+    let e = env();
+    let lock = e.git_dir().join("index.lock");
+    let head_lock = e.git_dir().join("HEAD.lock");
+    e.write("a.txt", "one\n");
+    e.stopped_at(Until::Locked);
+    let made = e.head();
+    // Review 16264 P2: both locks the killed step held carry its mark from the moment
+    // they appeared (published whole by a hard link).
+    for l in [&lock, &head_lock] {
+        assert!(
+            is_marked(l),
+            "{} left by the killed step, marked",
+            l.display()
+        );
+    }
+    let done = e.turn_end().unwrap();
+    assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
+    assert!(!lock.exists() && !head_lock.exists());
+    assert_eq!(e.status(), "");
+    let again = e.turn_end().unwrap();
+    assert_eq!((again.commit, again.pushed), (None, false));
+    assert_eq!(e.pushes(), 1);
+    // Git's own locks (an empty index.lock just created, a HEAD.lock naming a ref) are kept.
+    for (l, text) in [(&lock, ""), (&head_lock, "ref: refs/heads/other\n")] {
+        std::fs::write(l, text).unwrap();
+        e.write("b.txt", "two\n");
+        match e.checkpoint("B").unwrap_err() {
+            Refused::Blocked(why) => assert!(why.contains("locked by a running git"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(l).unwrap(), text, "git's lock kept");
+        std::fs::remove_file(l).unwrap();
+    }
+    assert!(e.checkpoint("B").unwrap().pushed);
+}
+
+/// Review 16151 P2: a merge made with `--autostash`: the commit's cleanup keeps the stashed
+/// edit (in the stash list, as `git merge --quit` keeps it), and a later autostashing merge
+/// runs.
+#[test]
+fn a_merge_autostash_is_kept_in_the_stash_list() {
+    let e = env();
+    let src = e.src();
+    e.write("c.txt", "base\n");
+    e.write("u.txt", "unrelated\n");
+    e.checkpoint("Base").unwrap();
+    e.git.run(&src, ["branch", "side"]).unwrap();
+    e.git.run(&src, ["checkout", "--quiet", "side"]).unwrap();
+    e.write("c.txt", "side\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "side"])
+        .unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    e.write("c.txt", "ours\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "ours"])
+        .unwrap();
+    e.write("u.txt", "the user's edit\n");
+    assert!(
+        !e.git
+            .output(&src, ["merge", "--autostash", "side"])
+            .unwrap()
+            .ok
+    );
+    assert!(e.git_dir().join("MERGE_AUTOSTASH").exists());
+    e.write("c.txt", "both\n");
+    e.git.run(&src, ["add", "c.txt"]).unwrap();
+    let done = e.checkpoint("Merge side").unwrap();
+    assert!(done.commit.is_some() && done.pushed);
+    assert!(!e.git_dir().join("MERGE_AUTOSTASH").exists());
+    let stashed = e
+        .git
+        .run(&src, ["stash", "show", "-p", "stash@{0}"])
+        .unwrap();
+    assert!(stashed.contains("+the user's edit"), "{stashed}");
+    // A later autostashing merge is not blocked.
+    e.git.run(&src, ["branch", "side2"]).unwrap();
+    e.write("u.txt", "another edit\n");
+    assert!(
+        e.git
+            .output(&src, ["merge", "--autostash", "side2"])
+            .unwrap()
+            .ok
+    );
+}
+
+/// Review 16151 P2: recovery keeps the journal until every ancestry lookup the record needs
+/// (against the owed and the pushed commit) succeeds.
+#[test]
+fn recovery_keeps_the_journal_until_its_ancestry_lookups_succeed() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    let pushed = e.turn_end().unwrap().head;
+    e.write("b.txt", "two\n");
+    e.stopped_at(Until::Ref);
+    let made = e.head();
+    e.flag("ancestry-off", true);
+    assert!(e.trees.work_turn_end(&e.dir, &e.file, &rules()).is_err());
+    let rec = e.record();
+    assert_eq!(rec.committing.map(|j| j.commit), Some(made.clone()));
+    assert_eq!(rec.pushed.as_deref(), Some(pushed.as_str()));
+    let done = e.turn_end().unwrap();
+    assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
+}
+
+impl Env {
+    /// A script that runs `cmd` as a user would and records its exit code in `<name>` and
+    /// its stderr in `<name>.err`; and the check that it failed on one of git's locks.
+    fn tried(&self, cmd: &str, name: &str) -> String {
+        let out = self.root.join(name);
+        format!(
+            "{} 2>'{}.err'; echo $? > '{}'\n",
+            self.user_git(cmd).trim_end(),
+            out.display(),
+            out.display()
+        )
+    }
+    fn failed_on_a_lock(&self, name: &str) {
+        let out = self.root.join(name);
+        let code = std::fs::read_to_string(&out).unwrap();
+        let err = std::fs::read_to_string(out.with_extension("err")).unwrap_or_default();
+        assert_ne!(code.trim(), "0", "{name} ran: {err}");
+        assert!(
+            err.contains(".lock': File exists"),
+            "{name} failed otherwise: {err}"
+        );
+    }
+}
+
+/// Review 16438 P1: a checkout already past its index write when the step starts (its
+/// worktree and index are the other branch's; it is about to move HEAD) finishes while the
+/// step stages: the step sees HEAD left the task branch and writes nothing.
+#[test]
+fn a_checkout_in_flight_leaves_nothing_on_the_task_branch() {
+    let e = env();
+    let src = e.src();
+    e.git.run(&src, ["branch", "side"]).unwrap();
+    e.git.run(&src, ["checkout", "--quiet", "side"]).unwrap();
+    commit(&e.git, &src, "side.txt", "side\n", "side");
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    let tip = e.branch_tip();
+    // The checkout's first half: index and worktree are side's; HEAD not moved yet.
+    e.git
+        .run(&src, ["read-tree", "--reset", "-u", "side"])
+        .unwrap();
+    // Its second half, while the step stages.
+    e.at("add", &e.user_git("symbolic-ref HEAD refs/heads/side"));
+    match e.turn_end().unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains("HEAD left the task branch"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.branch_tip(), tip, "side's tree is not on the task branch");
+    assert_eq!((e.origin(), e.pushes()), (None, 0));
+    assert_eq!(e.record().committing, None);
+}
+
+/// Review 16438 P1: an abort already past its index reset when the step starts (the merge's
+/// changes gone from the tree, `MERGE_HEAD` not yet removed) finishes while the step stages:
+/// the step sees the merge state changed and publishes no merge.
+#[test]
+fn an_abort_in_flight_publishes_no_merge() {
+    let e = env();
+    let src = e.src();
+    e.write("c.txt", "base\n");
+    e.checkpoint("Base").unwrap();
+    e.git.run(&src, ["branch", "side"]).unwrap();
+    e.git.run(&src, ["checkout", "--quiet", "side"]).unwrap();
+    e.write("c.txt", "side\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "side"])
+        .unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    e.write("o.txt", "ours\n");
+    e.git.run(&src, ["add", "o.txt"]).unwrap();
+    e.git
+        .run(&src, ["commit", "--quiet", "-m", "ours"])
+        .unwrap();
+    let parent = e.head();
+    assert!(
+        e.git
+            .output(&src, ["merge", "--no-commit", "side"])
+            .unwrap()
+            .ok
+    );
+    let pushed = e.pushes();
+    // The abort's first half: index and worktree back at HEAD; MERGE_HEAD still there.
+    e.git
+        .run(&src, ["read-tree", "--reset", "-u", "HEAD"])
+        .unwrap();
+    assert!(e.git_dir().join("MERGE_HEAD").exists());
+    // Its second half, while the step stages.
+    let merge_head = e.git_dir().join("MERGE_HEAD");
+    e.at("add", &format!("rm -f '{}'\n", merge_head.display()));
+    match e.turn_end().unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains("merge state changed"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.branch_tip(), parent, "no merge published");
+    assert_eq!(e.pushes(), pushed);
+}
+
+impl Env {
+    /// The task branch's ref lock in the clone, as a git holding it would leave it.
+    fn branch_ref_lock(&self) -> PathBuf {
+        let p = self
+            .root
+            .join("work/clones/demo/refs/heads")
+            .join(format!("{}.lock", self.file.local().unwrap()));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        p
+    }
+}
+
+/// Review 16438 P2: the branch's ref locked for a moment by another git when a step moves
+/// it, from a replay or freshly: the journal is kept and the next step applies the exact
+/// commit.
+#[test]
+fn a_ref_lock_in_the_move_keeps_the_journal() {
+    let e = env();
+    let lock = e.branch_ref_lock();
+    // Replay: never applied, then the ref locked as the recovery moves the branch.
+    e.write("a.txt", "one\n");
+    e.stopped_at(Until::Journal);
+    let journaled = e.record().committing.unwrap().commit;
+    e.at("--create-reflog", &format!("touch '{}'\n", lock.display()));
+    let err = e
+        .trees
+        .work_turn_end(&e.dir, &e.file, &rules())
+        .unwrap_err();
+    assert!(err.to_string().contains("the journal is kept"), "{err}");
+    assert_eq!(
+        e.record().committing.map(|j| j.commit),
+        Some(journaled.clone())
+    );
+    std::fs::remove_file(&lock).unwrap();
+    let done = e.turn_end().unwrap();
+    assert_eq!(
+        (done.head.as_str(), done.pushed),
+        (journaled.as_str(), true)
+    );
+    // Fresh: the ref locked as the step moves the branch.
+    e.write("b.txt", "two\n");
+    e.at("--create-reflog", &format!("touch '{}'\n", lock.display()));
+    let err = e
+        .trees
+        .work_turn_end(&e.dir, &e.file, &rules())
+        .unwrap_err();
+    assert!(err.to_string().contains("the journal is kept"), "{err}");
+    let made = e.record().committing.unwrap().commit;
+    std::fs::remove_file(&lock).unwrap();
+    let done = e.turn_end().unwrap();
+    assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
+    assert_eq!(e.pushes(), 2);
+}
+
+/// Review 16438 P2: a dead step's locks are reclaimed under `work.lock` at both entry
+/// paths: a step that returns early (HEAD off the branch), and the turn start's refresh.
+#[test]
+fn a_dead_steps_locks_are_reclaimed_at_both_entries() {
+    let e = env();
+    let locks = [
+        e.git_dir().join("index.lock"),
+        e.git_dir().join("HEAD.lock"),
+    ];
+    // A step returning early, HEAD off the task branch.
+    e.write("a.txt", "one\n");
+    e.stopped_at(Until::Locked);
+    assert!(locks.iter().all(|l| is_marked(l)));
+    e.git.run(&e.src(), ["branch", "side"]).unwrap();
+    std::fs::write(e.git_dir().join("HEAD"), "ref: refs/heads/side\n").unwrap();
+    match e.turn_end().unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains("HEAD is on branch side"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        locks.iter().all(|l| !l.exists()),
+        "reclaimed before the early return"
+    );
+    // The turn start's refresh.
+    let local = e.file.local().unwrap().to_string();
+    e.git
+        .run(
+            &e.src(),
+            ["symbolic-ref", "HEAD", &format!("refs/heads/{local}")],
+        )
+        .unwrap();
+    e.write("b.txt", "two\n");
+    e.stopped_at(Until::Locked);
+    assert!(locks.iter().all(|l| is_marked(l)));
+    e.trees.refresh_branch(&e.dir, &e.file).unwrap();
+    assert!(
+        locks.iter().all(|l| !l.exists()),
+        "reclaimed by the refresh"
+    );
+    assert!(e.turn_end().unwrap().pushed);
+}
+
+/// A git process running in the checkout until [`Writer::finish`]: a checkout or abort
+/// paused past its index write, as a still-active writer.
+struct Writer(std::process::Child);
+
+impl Writer {
+    fn start(e: &Env) -> Writer {
+        Writer(
+            std::process::Command::new("git")
+                .current_dir(e.src())
+                .args(["cat-file", "--batch"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+    fn finish(mut self) {
+        drop(self.0.stdin.take());
+        self.0.wait().unwrap();
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Review 16601 P1: a checkout still running through the whole step (index and worktree
+/// already the other branch's, HEAD not moved yet): the step publishes nothing and is
+/// deferred; after the writer finishes, the remote has nothing of the other branch.
+#[test]
+fn a_checkout_still_running_through_the_step_is_deferred() {
+    let e = env();
+    let src = e.src();
+    e.git.run(&src, ["branch", "side"]).unwrap();
+    e.git.run(&src, ["checkout", "--quiet", "side"]).unwrap();
+    commit(&e.git, &src, "side.txt", "side\n", "side");
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    let tip = e.branch_tip();
+    e.git
+        .run(&src, ["read-tree", "--reset", "-u", "side"])
+        .unwrap();
+    let writer = Writer::start(&e);
+    match e.turn_end().unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains("running in the checkout"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.branch_tip(), tip);
+    assert_eq!(e.record().committing, None);
+    assert_eq!((e.origin(), e.pushes()), (None, 0));
+    // The writer finishes: HEAD moves to side.
+    writer.finish();
+    e.git
+        .run(&src, ["symbolic-ref", "HEAD", "refs/heads/side"])
+        .unwrap();
+    match e.turn_end().unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains("HEAD is on branch side"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.branch_tip(), tip);
+    assert_eq!(
+        (e.origin(), e.pushes()),
+        (None, 0),
+        "the remote has nothing of side"
+    );
+}
+
+/// Review 16601 P1: an abort still running through the whole step (the merge's changes
+/// already gone, `MERGE_HEAD` not yet dropped): the step publishes no merge and is
+/// deferred; after the writer finishes, the remote holds no merge.
+#[test]
+fn an_abort_still_running_through_the_step_is_deferred() {
+    let e = env();
+    let src = e.src();
+    e.write("c.txt", "base\n");
+    e.checkpoint("Base").unwrap();
+    e.git.run(&src, ["branch", "side"]).unwrap();
+    e.git.run(&src, ["checkout", "--quiet", "side"]).unwrap();
+    e.write("c.txt", "side\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "side"])
+        .unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    e.write("o.txt", "ours\n");
+    e.checkpoint("Ours").unwrap();
+    let parent = e.head();
+    assert_eq!(e.origin().as_deref(), Some(parent.as_str()));
+    assert!(
+        e.git
+            .output(&src, ["merge", "--no-commit", "side"])
+            .unwrap()
+            .ok
+    );
+    let pushed = e.pushes();
+    e.git
+        .run(&src, ["read-tree", "--reset", "-u", "HEAD"])
+        .unwrap();
+    let writer = Writer::start(&e);
+    match e.turn_end().unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains("running in the checkout"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.branch_tip(), parent);
+    assert_eq!(e.pushes(), pushed);
+    // The writer finishes: the merge is dropped.
+    writer.finish();
+    std::fs::remove_file(e.git_dir().join("MERGE_HEAD")).unwrap();
+    let done = e.turn_end().unwrap();
+    assert_eq!((done.commit, done.head.as_str()), (None, parent.as_str()));
+    assert_eq!(
+        e.origin().as_deref(),
+        Some(parent.as_str()),
+        "no merge on the remote"
+    );
+    assert_eq!(e.pushes(), pushed);
+}
+
+/// Review 16601 P1: a recovery defers too while a git runs in the checkout, keeping the
+/// journal; once it ends, the journaled commit is applied and pushed.
+#[test]
+fn a_running_git_defers_recovery_with_the_journal_kept() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    e.stopped_at(Until::Ref);
+    let made = e.head();
+    let writer = Writer::start(&e);
+    let err = e
+        .trees
+        .work_turn_end(&e.dir, &e.file, &rules())
+        .unwrap_err();
+    assert!(err.to_string().contains("the journal is kept"), "{err}");
+    assert_eq!(e.record().committing.map(|j| j.commit), Some(made.clone()));
+    assert_eq!(e.pushes(), 0);
+    writer.finish();
+    let done = e.turn_end().unwrap();
+    assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
+}
+
+/// Review 16722 P1 (Linux): a step outside the bridge's PID namespace (a sandboxed
+/// command's own), or given none, cannot see every git writer: fresh publication and a
+/// journal replay both defer, nothing published, the journal kept.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_step_outside_the_bridges_pid_namespace_defers() {
+    let e = env();
+    for ns in [Some("pid:[1]".to_string()), None] {
+        let mut r = rules();
+        r.pid_ns = ns;
+        e.write("a.txt", "one\n");
+        match e
+            .trees
+            .work_checkpoint(&e.dir, &e.file, "A", &r)
+            .unwrap()
+            .unwrap_err()
+        {
+            Refused::Blocked(why) => assert!(why.contains("PID namespace"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(e.head(), e.file.start, "nothing committed");
+        assert_eq!(e.pushes(), 0);
+    }
+    e.stopped_at(Until::Ref);
+    let made = e.head();
+    let mut r = rules();
+    r.pid_ns = Some("pid:[1]".into());
+    let err = e.trees.work_turn_end(&e.dir, &e.file, &r).unwrap_err();
+    assert!(err.to_string().contains("the journal is kept"), "{err}");
+    assert_eq!(e.record().committing.map(|j| j.commit), Some(made.clone()));
+    assert_eq!(e.pushes(), 0);
+    // In the bridge's own namespace: published.
+    let done = e.turn_end().unwrap();
+    assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
+}

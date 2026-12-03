@@ -19,7 +19,7 @@ use hgl_ai_proto::{
     CONSOLE_PREFIX, KV_CANARY, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_PRECHECK,
     KV_PRECHECK_REQUESTS, KV_PRECHECK_RUNS, KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES,
     KV_USAGE, OWNER_NOTES_PREFIX, OWNER_PREFIX, SLACK_DIGEST_PREFIX, SLACK_FEED,
-    SLACK_OWNER_FILTER, SLACK_STATUS_FEED, STREAM_NOTES, STREAM_OWNER, STREAM_USAGE,
+    SLACK_OWNER_FILTER, SLACK_STATUS_FEED, STREAM_NOTES, STREAM_OWNER, STREAM_TURNS, STREAM_USAGE,
     SUBJECT_PREFIX, USAGE_PREFIX, VIEWER_INBOX, VIEWER_STATE_KEYS,
 };
 use serde::{Deserialize, Serialize};
@@ -37,6 +37,7 @@ mod access_owner;
 mod access_screen;
 mod access_slack;
 mod access_state;
+mod access_turns;
 mod access_usage;
 mod accounts;
 mod audit;
@@ -261,6 +262,7 @@ pub fn access_table() -> Vec<Row> {
     [
         access_notes::rows(),
         access_owner::rows(),
+        access_turns::rows(),
         access_state::rows(),
         access_usage::rows(),
         access_build::rows(),
@@ -478,6 +480,53 @@ mod tests {
                 .any(|a| a == SLACK_OWNER_FILTER)
         );
         assert!(permissions(Role::Admin).is_none());
+    }
+
+    /// hgl-ai#728 phase 3: a bridge publishes one record per captured turn, and only the
+    /// console's hub user reads them.
+    #[test]
+    fn turn_records_are_published_by_bridges_and_read_by_the_console_only() {
+        assert!(
+            permissions(Role::Seat)
+                .unwrap()
+                .publish_allow
+                .iter()
+                .any(|a| a == "hgl.turns.record.>")
+        );
+        let console = permissions(Role::Console).unwrap();
+        for s in [
+            format!("$JS.API.CONSUMER.CREATE.{STREAM_TURNS}"),
+            format!("$JS.API.CONSUMER.MSG.NEXT.{STREAM_TURNS}.*"),
+            format!("$JS.ACK.{STREAM_TURNS}.>"),
+        ] {
+            assert!(console.publish_allow.contains(&s), "{s}");
+        }
+        // The stream itself is looked up through the wildcard every role has.
+        assert!(
+            console
+                .publish_allow
+                .contains(&"$JS.API.STREAM.INFO.*".to_string())
+        );
+        assert!(
+            !console
+                .publish_allow
+                .iter()
+                .any(|a| a.starts_with("hgl.turns."))
+        );
+        for role in [Role::Viewer, Role::Coord, Role::Builder, Role::Slack] {
+            let p = permissions(role).unwrap();
+            assert!(
+                !p.publish_allow.iter().any(|a| a.contains("HGL_TURNS")),
+                "{role}"
+            );
+        }
+        assert!(stream_reads(Role::Console).contains(STREAM_TURNS));
+        assert!(!stream_reads(Role::Viewer).contains(STREAM_TURNS));
+        assert!(
+            role_services(Role::Console)
+                .iter()
+                .any(|s| s.subject == "$JS.API.STREAM.INFO.HGL_TURNS")
+        );
     }
 
     #[test]
@@ -856,6 +905,7 @@ mod tests {
                 "$KV.HGL_USAGE.>",
                 "hgl.console.>",
                 "hgl.notes.*",
+                "hgl.turns.record.>",
                 "hgl.usage.>",
             ]
         );
@@ -877,14 +927,22 @@ mod tests {
             ],
         );
         assert_eq!(writes(Role::Lander), lander);
-        let mut coord = writes(Role::Seat);
+        // Turn records are the bridge's (the seat and lander columns); the coordinator
+        // and builder columns do not publish them in the access table.
+        let mut coord: Vec<String> = writes(Role::Seat)
+            .into_iter()
+            .filter(|s| s != "hgl.turns.record.>")
+            .collect();
         coord.insert(4, "$KV.HGL_METRICS.>".into());
         coord.insert(5, "$KV.HGL_PRECHECK.counter.>".into());
         coord.insert(6, "$KV.HGL_PRECHECK_REQUESTS.precheck.request.*.*".into());
         coord.insert(9, "$KV.HGL_STATE.authors.>".into());
         coord.insert(coord.len() - 1, "hgl.routing.event.>".into());
         assert_eq!(writes(Role::Coord), coord);
-        let mut builder = writes(Role::Seat);
+        let mut builder: Vec<String> = writes(Role::Seat)
+            .into_iter()
+            .filter(|s| s != "hgl.turns.record.>")
+            .collect();
         builder.insert(8, "$KV.HGL_VERDICTS.>".into());
         assert_eq!(writes(Role::Builder), builder);
         assert_eq!(

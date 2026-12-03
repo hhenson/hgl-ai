@@ -21,6 +21,7 @@ pub mod precheck;
 pub mod proc;
 pub mod prompt;
 pub mod reclaim;
+mod record;
 mod screen;
 mod seatbelt;
 mod service;
@@ -292,8 +293,8 @@ impl LeaseTiming {
     }
 }
 
-/// Turns started by this process, for [`Bridge::next_marker`]: counted per process, not per
-/// bridge, so two bridges of one process (tests) never share a marker and reap each other.
+/// Turns started by this process, for [`Bridge::next_turn_id`]: counted per process, not
+/// per bridge, so two bridges of one process (tests) never share an id and reap each other.
 static TURNS: AtomicU64 = AtomicU64::new(0);
 
 struct HeldLease<L> {
@@ -353,6 +354,7 @@ impl TurnMark {
         seat: &Arc<SeatRt>,
         target: &Target,
         through: Option<u64>,
+        runbook: Option<hgl_ai_proto::turns::TurnRunbook>,
         beat: &Arc<tokio::sync::Notify>,
     ) -> TurnMark {
         let id = MARKS.fetch_add(1, Ordering::Relaxed);
@@ -365,6 +367,7 @@ impl TurnMark {
             task,
             review,
             started_at: hgl_ai_proto::utc_now_stamp(),
+            runbook,
         };
         *lock(&seat.turn) = Some((id, turn));
         beat.notify_one();
@@ -540,10 +543,17 @@ impl<B: BusApi> Bridge<B> {
         &self.bus
     }
 
-    /// A value of `HGL_AI_TURN` no other turn of any bridge has.
-    fn next_marker(&self, seat: &Seat) -> String {
+    /// A turn id no other turn of any bridge has: the UTC instant, the configured host
+    /// label, the seat, this process and a counter. It is also the `HGL_AI_TURN` marker of
+    /// the turn's processes and the id of its published record.
+    fn next_turn_id(&self, seat: &Seat) -> String {
         let n = TURNS.fetch_add(1, Ordering::Relaxed);
-        format!("{}-{seat}-{}-{n}", self.cfg.host, std::process::id())
+        format!(
+            "{}-{}-{seat}-{}-{n}",
+            hgl_ai_proto::utc_now_stamp(),
+            self.cfg.host,
+            std::process::id()
+        )
     }
 
     /// The seats to serve: the named ones, or every configured seat but interactive

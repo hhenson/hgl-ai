@@ -331,6 +331,17 @@ parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
 
 [[step]]
+name = "bridge-work-integration"
+# Live nats-server and a real bridge killed between its commit and its push (hgl-ai#498).
+run = "cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli work::"
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/bridge/**", "crates/tree/**", "crates/config/**", "crates/bus/**", "crates/proto/**", ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server", "tool:git"]
+
+[[step]]
 name = "client-relabel-integration"
 run = "cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli relabel::"
 platforms = ["linux", "macos"]

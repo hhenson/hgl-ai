@@ -18,7 +18,10 @@ class AptInstallTest(unittest.TestCase):
             sources.write_text(original)
             (root / "apt-helper").write_text('''#!/bin/sh
 printf '%s\\n' "$*" >> "$PROBES"
-case "$SCENARIO" in skip|outage) exit 1;; esac
+case "$SCENARIO" in
+  skip|outage|outage-pin) exit 1;;
+  recover) [ "$(wc -l < "$PROBES")" -ge 2 ] || exit 1;;
+esac
 ''')
             (root / "apt-get").write_text('''#!/bin/sh
 for arg in "$@"; do
@@ -29,6 +32,7 @@ printf '%s %s\\n' "$uri" "$*" >> "$CALLS"
 cat "$sourcefile" >> "$SEEN"
 case "$SCENARIO:$uri:$*" in
   outage:*) echo '503 Service Unavailable'; exit 100;;
+  outage-pin:*:*install*) echo "E: Version '0' for 'example' was not found"; exit 100;;
   down:*) echo 'Unable to connect'; exit 100;;
   skip:http://azure.archive.ubuntu.com/*:*update*) echo 'Unable to connect'; exit 100;;
   pin:*) case "$*" in *install*) echo "E: Version '0' for 'example' was not found"; exit 100;; esac;;
@@ -36,7 +40,8 @@ case "$SCENARIO:$uri:$*" in
 esac
 ''')
             (root / "timeout").write_text("#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$LIMITS\"\nshift\nexec \"$@\"\n")
-            for name in ("apt-get", "apt-helper", "timeout"):
+            (root / "sleep").write_text("#!/bin/sh\nprintf 'sleep %s\\n' \"$*\" >> \"$PROBES\"\n")
+            for name in ("apt-get", "apt-helper", "timeout", "sleep"):
                 (root / name).chmod(0o755)
             env = os.environ | {"PATH": f"{root}:{os.environ['PATH']}", "APT_SOURCES": str(sources),
                                 "APT_HELPER": str(root / "apt-helper"), "CALLS": str(root / "calls"),
@@ -80,12 +85,33 @@ esac
                     self.assertIn("Acquire::Retries=1", line)
                 self.assertEqual(sources, original)
 
-    def test_failed_probe_skips_snapshot(self):
-        result, calls, _, _, _, _ = self.run_install("skip")
+    def test_transient_probe_failure_recovers_with_the_exact_pin(self):
+        result, calls, seen, probes, sources, original = self.run_install("recover")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(probes.count("download-file"), 2, probes)
+        self.assertIn("sleep 5", probes)
+        self.assertNotIn("azure.archive.ubuntu.com", calls)
+        self.assertIn("install -y --no-install-recommends example=0", calls)
+        self.assertIn(f"https://snapshot.ubuntu.com/ubuntu/{SNAPSHOT}", seen)
+        self.assertEqual(sources, original)
+
+    def test_failed_probe_skips_snapshot_after_bounded_retries(self):
+        result, calls, _, probes, _, _ = self.run_install("skip")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(probes.count("download-file"), 3, probes)
+        self.assertIn("sleep 5", probes)
+        self.assertIn("sleep 10", probes)
         self.assertNotIn("snapshot.ubuntu.com/ubuntu/", calls)
         self.assertIn("http://azure.archive.ubuntu.com/ubuntu", calls)
         self.assertIn("http://archive.ubuntu.com/ubuntu", calls)
+
+    def test_sustained_probe_outage_does_not_relax_missing_pins(self):
+        result, calls, _, probes, _, _ = self.run_install("outage-pin")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(probes.count("download-file"), 3, probes)
+        self.assertEqual(calls.count("install -y --no-install-recommends example=0"), 2, calls)
+        self.assertNotIn("snapshot.ubuntu.com/ubuntu/", calls)
+        self.assertIn("Pinned Ubuntu package unavailable", result.stderr)
 
     def test_stale_pin_falls_back(self):
         result, calls, _, _, _, _ = self.run_install("stale")

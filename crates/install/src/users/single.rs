@@ -149,6 +149,8 @@ pub fn permissions(role: Role) -> Option<Permissions> {
     streams.extend(buckets.iter().map(|b| kv(b)));
     if role == Role::Console {
         streams.push(STREAM_OWNER.to_string());
+        // The turn records (hgl-ai#728 phase 3): the console's hub user reads them.
+        streams.push(STREAM_TURNS.to_string());
         streams.push(kv(KV_CONSOLE));
     }
     for s in &streams {
@@ -181,6 +183,8 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             }
             // Usage records and their history (PROTO-23).
             allow.push(format!("{USAGE_PREFIX}.>"));
+            // The bridge's turn records (hgl-ai#728 phase 3).
+            allow.push(format!("{}.>", hgl_ai_proto::turns::TURNS_PREFIX));
             // `HGL_BUILD`: run summaries, and active configuration for the dedicated lander.
             allow.push(format!("$KV.{KV_BUILD}.run.>"));
             if role == Role::Lander {
@@ -263,6 +267,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                 format!("$KV.{KV_THREADS}.>"),
             ]);
             allow.extend(pull_from(STREAM_OWNER));
+            allow.extend(pull_from(STREAM_TURNS));
             allow.push(format!("$JS.API.CONSUMER.MSG.NEXT.{}.*", kv(KV_CONSOLE)));
             allow.push(format!("$KV.{KV_STATE}.decisions.log"));
             allow.push(format!("$KV.{KV_CONSOLE}.>"));
