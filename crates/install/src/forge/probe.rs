@@ -56,10 +56,11 @@ pub async fn run(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> String 
     // does not count as "no route"; a context that can connect but cannot log in is not a
     // context with no route.
     let repo = f.repos.first().map(String::as_str).unwrap_or_default();
-    // The API and the Git routes are separate addresses; both must connect.
-    let route = [f.api_url(), f.clone_url(repo)]
-        .iter()
-        .all(|u| host_port(u).is_some_and(|(host, port)| sys.port_open(&host, port)));
+    // The API and each repository's Git route are separate addresses; a connection to any one of
+    // them is a route (a confined turn must have none).
+    let route = std::iter::once(f.api_url())
+        .chain(f.repos.iter().map(|r| f.clone_url(r)))
+        .any(|u| host_port(&u).is_some_and(|(host, port)| sys.port_open(&host, port)));
     let credential = file.as_deref().is_some_and(|p| sys.can_read(p));
     let token = file.as_deref().and_then(|p| read_token(sys, p).ok());
     // One fetch: the repository's head by Git, with the host's own configuration.
@@ -198,6 +199,25 @@ binary = "/usr/local/bin/forgejo"
         sys.ports_open.set(false);
         let out = run(&sys, &forge(), &broken).await;
         assert!(out.contains("route FAIL"), "{out}");
+        // A profile keeps the API and the Git routes on different hosts: a connection to either
+        // is a route, and neither is none.
+        let mut f = forge();
+        f.api_base = "https://api.example/v1".into();
+        f.clone_urls = [(
+            "one".to_string(),
+            "https://git.example/fleet/one.git".to_string(),
+        )]
+        .into();
+        sys.ports_open.set(true);
+        for (open, want) in [
+            (vec!["api.example"], "route ok"),
+            (vec!["git.example"], "route ok"),
+            (vec!["elsewhere.example"], "route FAIL"),
+        ] {
+            *sys.only_hosts.borrow_mut() = Some(open.iter().map(|h| h.to_string()).collect());
+            let out = run(&sys, &f, &broken).await;
+            assert!(out.contains(want), "{open:?}: {out}");
+        }
         // The connection was made to the forge's own host and port, not to a proxy's.
         assert!(sys.queries().iter().all(|q| !q.contains("curl")));
     }
