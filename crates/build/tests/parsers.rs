@@ -344,6 +344,46 @@ fn ctest_mixed_result_keeps_the_real_failure() {
         && t.outcome == Outcome::Pass));
 }
 
+/// hgl-ai#861 review 5977: CTest puts a failure's reason after the status word and a
+/// killed test's signal before it; both must keep the test, its name and its count. The
+/// last regular-expression failure is split over two lines by CTest itself. Captured
+/// from a live ctest 4.2.3 probe (`FAIL_REGULAR_EXPRESSION`, `PASS_REGULAR_EXPRESSION`,
+/// SIGQUIT, SIGHUP, timeout).
+#[test]
+fn ctest_reasons_and_signal_prefixes_keep_their_tests() {
+    let (p, _) = run(ParserKind::Ctest, "ctest-reasons.txt");
+    let t: Vec<_> = p
+        .tests
+        .iter()
+        .map(|t| (t.name.as_str(), t.outcome))
+        .collect();
+    assert_eq!(
+        t,
+        [
+            ("a passing test", Outcome::Pass),
+            ("fails a regular expression", Outcome::Fail),
+            ("lacks the pass regular expression", Outcome::Fail),
+            ("killed by SIGQUIT", Outcome::Fail),
+            ("killed by SIGHUP", Outcome::Fail),
+            ("aborted", Outcome::Fail),
+            ("skips itself", Outcome::Skip),
+            ("times out", Outcome::Fail),
+        ]
+    );
+    assert_eq!(
+        p.tests[1].message,
+        "Failed  Error regular expression found in output. Regex=[boom]"
+    );
+    assert_eq!(
+        p.tests[2].message,
+        "Failed  Required regular expression not found. Regex=[needle"
+    );
+    assert_eq!(p.tests[3].message, "SIGQUIT Exception:");
+    assert_eq!(p.tests[4].message, "SIGHUP Exception:");
+    assert_eq!(p.tests[5].message, "Subprocess aborted Exception:");
+    assert_eq!(p.tests[7].message, "Timeout");
+}
+
 /// hgl-ai#861: collecting the captured steps as the driver does keeps the passing and
 /// skipped counts; only the false failures go. `pytest-excerpt.xml` is the first three
 /// cases of the wheel-test step's captured pytest.xml report.
