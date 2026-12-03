@@ -52,7 +52,7 @@ pub trait Gh: Sync {
     /// Publish a create-only tag using the same authenticated owner as the API calls.
     fn push_release_tag(
         &self,
-        _full: &str,
+        _resolved: &crate::forge::ResolvedRepo,
         _tag: &str,
         _commit: &str,
         _main: &str,
@@ -443,6 +443,8 @@ impl GhCli {
             cmd.env_remove(key);
         }
         if let Some(token) = &self.token {
+            cmd.env_remove("GITHUB_TOKEN")
+                .env_remove("GITHUB_ENTERPRISE_TOKEN");
             if host.eq_ignore_ascii_case("github.com") {
                 cmd.env("GH_TOKEN", token).env_remove("GH_ENTERPRISE_TOKEN");
             } else {
@@ -486,13 +488,13 @@ impl GhCli {
 impl Gh for GhCli {
     async fn push_release_tag(
         &self,
-        full: &str,
+        resolved: &crate::forge::ResolvedRepo,
         tag: &str,
         commit: &str,
         main: &str,
         guard: crate::guard::Guard<'_>,
     ) -> Result<()> {
-        crate::bump::push_owner_tag(self, full, tag, commit, main, guard).await
+        crate::bump::push_owner_tag(self, resolved, tag, commit, main, guard).await
     }
 
     async fn update_branch_if(
