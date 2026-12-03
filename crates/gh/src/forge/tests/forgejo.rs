@@ -63,7 +63,8 @@ fn pr(number: u64, head: &str) -> Value {
         "head": {"ref": "codex/q7", "sha": head, "repo": {"full_name": "org-alpha/alpha"}},
         "base": {"ref": "main", "sha": MAIN, "repo": {"full_name": "org-alpha/alpha"}},
         "labels": [{"name": "tier-2"}], "user": {"login": "octo"},
-        "changed_files": 2, "merged_at": null
+        "changed_files": 2, "additions": 3, "deletions": 1, "merged_at": null,
+        "merge_base": MAIN
     })
 }
 
@@ -77,6 +78,22 @@ fn commit(sha: &str, parents: &[&str]) -> Value {
 
 fn range_url(base: &str, head: &str) -> String {
     format!("{R}/commits?sha={head}&not={base}&{Q}&limit=50")
+}
+
+/// A limit-one commit count reply whose body agrees with its count.
+trait Counted {
+    fn counted(self, from: &str, not: &str, n: usize) -> Self;
+}
+
+impl Counted for Scripted {
+    fn counted(self, from: &str, not: &str, n: usize) -> Self {
+        let body = if n == 0 {
+            "[]".to_owned()
+        } else {
+            json!([commit(from, &[])]).to_string()
+        };
+        self.reply(&count_url(from, not), 200, &body, Some(n), None)
+    }
 }
 
 fn count_url(from: &str, not: &str) -> String {
@@ -149,8 +166,8 @@ async fn forgejo_conformance_pc1_moved_head_and_base() {
             .ok(&format!("{R}/pulls/7"), &pr(7, OTHER_HEAD).to_string())
             .ok(&format!("{R}/branches/main"), &branch(MAIN)),
     );
-    // Dismissing that stale approval is a landing write (slice 3c): until then the provider
-    // cannot satisfy it and the landing stops there, before any merge.
+    // NOT THE SHARED CASE (slice 3c): dismissing that stale approval is a landing write, so
+    // the provider cannot satisfy it and the landing stops there, before any merge.
     let err = merge::approve_and_merge_with_forge(
         &race_after.f,
         &target,
@@ -270,19 +287,16 @@ async fn forgejo_conformance_complete_and_incomplete_gate_evidence() {
             )
             .ok(&tree_url(MAIN, 2, true), &tree(MAIN, 2, 3, &[])),
     );
-    // TierComparisonLimit is GitHub's 300-file comparison cap; Forgejo has no such cap and
-    // cannot give line counts, so its `compare_diff_stats` is `cannot satisfy` (reported on
-    // #829). The stub stands in for that one GitHub-specific slot.
+    // STUBBED SLOT (#829 comment 28725, item 1): TierComparisonLimit is GitHub's 300-file
+    // comparison cap, which Forgejo does not have. Forgejo's `compare_diff_stats` answers
+    // from a matching pull request or is `cannot satisfy`
+    // (`diff_stats_from_the_matching_pull_request`). The stub fills only that slot.
     let stub = StubForge::ready();
     *stub.compare_diff_stats_res.lock().unwrap() = Err(Error::TierComparisonLimit);
     conformance::assert_complete_gate_evidence(
         &checks.f, &threads.f, &capped.f, &capped.f, &stub, "alpha",
     )
     .await;
-    assert!(matches!(
-        capped.f.compare_diff_stats("alpha", MAIN, HEAD, None).await,
-        Err(Error::Unsupported(op)) if op == "compare_diff_stats"
-    ));
 
     let empty_cont = forgejo(
         script()
@@ -322,15 +336,22 @@ async fn forgejo_conformance_foreign_and_out_of_prefix_continuations_rejected() 
             "https://forge.example.test/forge/api/v1/../../admin?page=2",
         ),
     ] {
-        let fx = forgejo(script().page(
-            &format!("{R}/pulls/7/files?limit=50"),
-            &files,
-            2,
-            Some(next),
-        ));
+        let fx = forgejo(
+            script()
+                .ok(&format!("{R}/pulls/7"), &pr(7, HEAD).to_string())
+                .page(
+                    &format!("{R}/pulls/7/files?limit=50"),
+                    &files,
+                    2,
+                    Some(next),
+                ),
+        );
+        // The pull request is read first to bind the pages to its head; the count is of
+        // requests for the file list, which must stop at its first page.
         let t = fx.t.clone();
-        conformance::assert_continuation_rejected(&fx.f, "alpha", 7, || t.calls().len(), label)
-            .await;
+        let file_pages = || t.calls().iter().filter(|c| c.contains("/files")).count();
+        conformance::assert_continuation_rejected(&fx.f, "alpha", 7, file_pages, label).await;
+        assert_eq!(fx.t.calls().len(), 2, "{label}");
     }
 }
 
@@ -468,7 +489,7 @@ async fn errors_are_bounded_and_carry_no_reply_body() {
 #[tokio::test]
 async fn pull_request_reads_fail_on_malformed_fields() {
     for (field, value) in [
-        ("mergeable", json!(null)),
+        ("mergeable", json!("yes")),
         ("draft", json!("no")),
         ("merge_commit_sha", json!("abc")),
         ("state", json!("merged")),
@@ -491,6 +512,22 @@ async fn pull_request_reads_fail_on_malformed_fields() {
         fx.f.fetch_pr("alpha", 8).await.unwrap().mergeable_state,
         "DIRTY"
     );
+    // Architect Q4: not yet computed, and closed or merged, are not known.
+    let mut pending = pr(8, HEAD);
+    pending["mergeable"] = json!(null);
+    let mut merged = pr(8, HEAD);
+    merged["state"] = json!("closed");
+    merged["merged"] = json!(true);
+    merged["mergeable"] = json!(false);
+    merged["merge_commit_sha"] = json!(MERGE_SHA);
+    for v in [pending, merged] {
+        let fx = forgejo(script().ok(&format!("{R}/pulls/8"), &v.to_string()));
+        let got = fx.f.fetch_pr("alpha", 8).await.unwrap();
+        assert_eq!(
+            (got.mergeable, got.mergeable_state.as_str()),
+            (None, "UNKNOWN")
+        );
+    }
 }
 
 /// Comparisons start at the unique best common ancestor: a branch that merged `main`
@@ -528,8 +565,8 @@ async fn comparisons_use_the_merge_base_and_exact_trees() {
     let fx = forgejo(
         script()
             .page(&range_url(MAIN, head), &range.to_string(), 3, None)
-            .reply(&count_url(&old, &merged_main), 200, "[]", Some(0), None)
-            .reply(&count_url(&merged_main, &old), 200, "[]", Some(7), None)
+            .counted(&old, &merged_main, 0)
+            .counted(&merged_main, &old, 7)
             .ok(&tree_url(&merged_main, 1, true), &base_tree)
             .ok(&tree_url(head, 1, true), &head_tree),
     );
@@ -561,8 +598,8 @@ async fn comparisons_use_the_merge_base_and_exact_trees() {
     let cross = forgejo(
         script()
             .page(&range_url(MAIN, head), &range.to_string(), 3, None)
-            .reply(&count_url(&old, &merged_main), 200, "[]", Some(2), None)
-            .reply(&count_url(&merged_main, &old), 200, "[]", Some(7), None),
+            .counted(&old, &merged_main, 2)
+            .counted(&merged_main, &old, 7),
     );
     assert!(matches!(
         cross.f.compare_files("alpha", MAIN, head).await,
@@ -605,8 +642,8 @@ async fn ranges_ancestry_and_behind_counts() {
                 2,
                 None,
             )
-            .reply(&count_url(MAIN, HEAD), 200, "[]", Some(0), None)
-            .reply(&count_url(HEAD, MAIN), 200, "[]", Some(3), None)
+            .counted(MAIN, HEAD, 0)
+            .counted(HEAD, MAIN, 3)
             .status(&count_url(OTHER_HEAD, MAIN), 404),
     );
     let got = fx.f.unlanded_commits("alpha", MAIN, HEAD).await.unwrap();
@@ -669,6 +706,195 @@ async fn pull_request_files_are_complete_and_match_changed_files() {
             .ok(&format!("{R}/pulls/7"), &three.to_string()),
     );
     assert!(short.f.pr_files("alpha", 7).await.is_err());
+
+    // r5 5866: one filename on both pages satisfies both counts but is not the list.
+    let dup = forgejo(
+        script()
+            .ok(&format!("{R}/pulls/7"), &pr(7, HEAD).to_string())
+            .page(&format!("{R}/pulls/7/files?limit=50"), &first, 2, Some(&p2))
+            .page(&p2[API.len() + 1..], &first, 2, None),
+    );
+    assert!(dup.f.pr_files("alpha", 7).await.is_err());
+
+    // A push between the pages: the pull request read after them names another head.
+    let moved = forgejo(
+        script()
+            .ok(&format!("{R}/pulls/7"), &pr(7, HEAD).to_string())
+            .ok(&format!("{R}/pulls/7"), &pr(7, OTHER_HEAD).to_string())
+            .page(&format!("{R}/pulls/7/files?limit=50"), &first, 2, Some(&p2))
+            .page(&p2[API.len() + 1..], &second, 2, None),
+    );
+    let e = moved.f.pr_files("alpha", 7).await.unwrap_err();
+    assert!(e.to_string().contains("moved"), "{e}");
+}
+
+/// Line counts come from an open pull request with the same head and merge base, checked
+/// against its totals; with none, the entry is not satisfied.
+#[tokio::test]
+async fn diff_stats_from_the_matching_pull_request() {
+    let files = json!([
+        {"filename": "a.rs", "status": "changed", "additions": 2, "deletions": 1},
+        {"filename": "new.rs", "status": "renamed", "previous_filename": "old.rs",
+         "additions": 1, "deletions": 0}
+    ]);
+    let open = json!([pr(9, OTHER_HEAD), pr(7, HEAD)]);
+    let base = |s: Scripted| {
+        s.page(
+            &range_url(MOVED_MAIN, HEAD),
+            &json!([commit(HEAD, &[MAIN])]).to_string(),
+            1,
+            None,
+        )
+        .page(
+            &format!("{R}/pulls?state=open&limit=50"),
+            &open.to_string(),
+            2,
+            None,
+        )
+        .page(
+            &format!("{R}/pulls/7/files?limit=50"),
+            &files.to_string(),
+            2,
+            None,
+        )
+    };
+    let fx = forgejo(base(script()).ok(&format!("{R}/pulls/7"), &pr(7, HEAD).to_string()));
+    let got =
+        fx.f.compare_diff_stats("alpha", MOVED_MAIN, HEAD, None)
+            .await
+            .unwrap();
+    assert_eq!(
+        got[1],
+        ChangedFile {
+            path: "new.rs".into(),
+            previous_path: Some("old.rs".into()),
+            status: "renamed".into(),
+            additions: 1,
+            deletions: 0
+        }
+    );
+    assert_eq!(got[0].status, "modified");
+
+    let mut short = pr(7, HEAD);
+    short["additions"] = json!(4);
+    let fx = forgejo(base(script()).ok(&format!("{R}/pulls/7"), &short.to_string()));
+    assert!(
+        fx.f.compare_diff_stats("alpha", MOVED_MAIN, HEAD, None)
+            .await
+            .is_err()
+    );
+}
+
+fn blob(id: &str, bytes: &[u8]) -> String {
+    json!({"sha": id, "encoding": "base64", "size": bytes.len(),
+           "content": base64::engine::general_purpose::STANDARD.encode(bytes)})
+    .to_string()
+}
+
+/// Architect ruling Q1 / r5 5877: with no open pull request making the same comparison, the
+/// line counts come from the merge-base tree diff and the changed files' blobs, as Git
+/// counts them, within budgets; past a budget the comparison is incomplete.
+#[tokio::test]
+async fn diff_stats_without_a_matching_pull_request_count_blobs() {
+    let (old_a, new_a, added, bin_old, bin_new, sub_old, sub_new) = (
+        sha('a'),
+        sha('b'),
+        sha('c'),
+        sha('d'),
+        sha('e'),
+        sha('1'),
+        sha('2'),
+    );
+    let base_tree = tree(
+        MAIN,
+        1,
+        3,
+        &[
+            ("a.rs", "100644", "blob", &old_a),
+            ("logo.png", "100644", "blob", &bin_old),
+            ("vendor", "160000", "commit", &sub_old),
+        ],
+    );
+    let head_tree = tree(
+        HEAD,
+        1,
+        4,
+        &[
+            ("a.rs", "100644", "blob", &new_a),
+            ("b.rs", "100644", "blob", &added),
+            ("logo.png", "100644", "blob", &bin_new),
+            ("vendor", "160000", "commit", &sub_new),
+        ],
+    );
+    let setup = |s: Scripted| {
+        s.page(
+            &range_url(MOVED_MAIN, HEAD),
+            &json!([commit(HEAD, &[MAIN])]).to_string(),
+            1,
+            None,
+        )
+        .page(&format!("{R}/pulls?state=open&limit=50"), "[]", 0, None)
+        .ok(&tree_url(MAIN, 1, true), &base_tree)
+        .ok(&tree_url(HEAD, 1, true), &head_tree)
+    };
+    let fx = forgejo(
+        setup(script())
+            .ok(
+                &format!("{R}/git/blobs/{old_a}"),
+                &blob(&old_a, b"one\ntwo\nthree"),
+            )
+            .ok(
+                &format!("{R}/git/blobs/{new_a}"),
+                &blob(&new_a, b"one\n2\nthree\nfour\n"),
+            )
+            .ok(&format!("{R}/git/blobs/{added}"), &blob(&added, b"x\ny\n"))
+            .ok(
+                &format!("{R}/git/blobs/{bin_old}"),
+                &blob(&bin_old, b"\x89PNG\0a\n"),
+            )
+            .ok(
+                &format!("{R}/git/blobs/{bin_new}"),
+                &blob(&bin_new, b"\x89PNG\0b\n"),
+            ),
+    );
+    let got =
+        fx.f.compare_diff_stats("alpha", MOVED_MAIN, HEAD, None)
+            .await
+            .unwrap();
+    let counts: Vec<_> = got
+        .iter()
+        .map(|f| (f.path.as_str(), f.status.as_str(), f.additions, f.deletions))
+        .collect();
+    // `git diff --numstat`: a.rs 3 2 (line 2 and the unterminated last line change, one
+    // added), b.rs 2 0, logo.png binary (counted as nothing), vendor 1 1.
+    assert_eq!(
+        counts,
+        [
+            ("a.rs", "modified", 3, 2),
+            ("b.rs", "added", 2, 0),
+            ("logo.png", "modified", 0, 0),
+            ("vendor", "modified", 1, 1),
+        ]
+    );
+
+    // A blob reply naming another blob, or one over the byte budget, is refused.
+    let wrong =
+        forgejo(setup(script()).ok(&format!("{R}/git/blobs/{old_a}"), &blob(&new_a, b"one\n")));
+    assert!(
+        wrong
+            .f
+            .compare_diff_stats("alpha", MOVED_MAIN, HEAD, None)
+            .await
+            .is_err()
+    );
+    let big = json!({"sha": old_a, "encoding": "base64", "size": (4u64 << 20) + 1, "content": ""});
+    let over = forgejo(setup(script()).ok(&format!("{R}/git/blobs/{old_a}"), &big.to_string()));
+    assert!(matches!(
+        over.f
+            .compare_diff_stats("alpha", MOVED_MAIN, HEAD, None)
+            .await,
+        Err(Error::IncompleteComparison(_))
+    ));
 }
 
 #[tokio::test]
@@ -686,10 +912,6 @@ async fn issues_labels_history_and_closing_references() {
         {"id": 4, "type": "label", "body": "1", "label": {"name": "ready"},
          "user": {"login": "octo"}, "created_at": "2026-12-03T12:00:00Z"}
     ]);
-    let mut body = pr(7, HEAD);
-    body["body"] = json!(
-        "Fixes #3, resolves org-beta/beta#4\nCloses: #5 and closes #5 again; not #6, prefix#7, closes#8"
-    );
     let fx = forgejo(
         script()
             .ok(&format!("{R}/issues/12"), &issue.to_string())
@@ -704,8 +926,7 @@ async fn issues_labels_history_and_closing_references() {
                 &timeline.to_string(),
                 4,
                 None,
-            )
-            .ok(&format!("{R}/pulls/7"), &body.to_string()),
+            ),
     );
     let key = IssueRef::new("org-alpha/alpha", 12);
     let missing = IssueRef::new("org-alpha/alpha", 13);
@@ -731,19 +952,110 @@ async fn issues_labels_history_and_closing_references() {
         ]
     );
     assert_eq!(history[0].at.to_rfc3339(), "2026-12-03T07:52:28+00:00");
+}
+
+fn xref(id: u64, action: &str, repo: &str, number: u64) -> Value {
+    json!({"id": id, "type": "pull_ref", "ref_action": action,
+           "ref_issue": {"number": number, "repository": {"full_name": repo}}})
+}
+
+/// The closing set is what Forgejo resolves on merge (r5 5866): references from the title,
+/// description, comments and code comments, decided by the last close or reopen action
+/// Forgejo recorded from this pull request on each issue.
+#[tokio::test]
+async fn closing_issues_are_the_references_forgejo_recorded() {
+    let mut p = pr(7, HEAD);
+    p["title"] = json!("Closes #41");
+    p["body"] = json!("Plain text; see #50 and org-beta/beta#4.");
+    let me = "org-alpha/alpha";
+    let page = |s: Scripted, rel: &str, events: Value| {
+        let n = events.as_array().unwrap().len();
+        s.page(rel, &events.to_string(), n, None)
+    };
+    let mut s = script()
+        .ok(&format!("{R}/pulls/7"), &p.to_string())
+        .page(
+            &format!("{R}/issues/7/comments?limit=50"),
+            &json!([{"id": 1, "body": "fixes #60"}]).to_string(),
+            1,
+            None,
+        )
+        .page(
+            &format!("{R}/pulls/7/reviews?limit=50"),
+            &json!([{"id": 10, "comments_count": 1}]).to_string(),
+            1,
+            None,
+        )
+        .ok(
+            &format!("{R}/pulls/7/reviews/10/comments"),
+            &json!([{"id": 200, "body": "resolves #70", "path": "a.rs", "position": 1, "original_position": 0}])
+                .to_string(),
+        )
+        .status(&format!("{R}/issues/4/timeline?limit=50"), 404);
+    // Title reference, closed by this pull request (another one's action does not count).
+    s = page(
+        s,
+        &format!("{R}/issues/41/timeline?limit=50"),
+        json!([
+            xref(99, "closes", me, 8),
+            xref(100, "closes", me, 7),
+            xref(101, "none", me, 8)
+        ]),
+    );
+    // A plain mention.
+    s = page(
+        s,
+        &format!("{R}/issues/50/timeline?limit=50"),
+        json!([xref(102, "none", me, 7)]),
+    );
+    // Another repository, closed from this pull request.
+    s = page(
+        s,
+        "repos/org-beta/beta/issues/4/timeline?limit=50",
+        json!([xref(5, "closes", me, 7)]),
+    );
+    // A keyword Forgejo did not honour (no permission): recorded as no action.
+    s = page(
+        s,
+        &format!("{R}/issues/60/timeline?limit=50"),
+        json!([xref(103, "none", me, 7)]),
+    );
+    // Closed, then reopened later: the last action decides.
+    s = page(
+        s,
+        &format!("{R}/issues/70/timeline?limit=50"),
+        json!([xref(109, "reopens", me, 7), xref(104, "closes", me, 7)]),
+    );
+    let fx = forgejo(s);
     let closing = fx.f.closing_issues("alpha", 7).await.unwrap();
     assert_eq!(
         closing,
-        [
-            IssueRef::new("org-alpha/alpha", 3),
-            IssueRef::new("org-beta/beta", 4),
-            IssueRef::new("org-alpha/alpha", 5),
-        ]
+        [IssueRef::new(me, 41), IssueRef::new("org-beta/beta", 4)]
     );
     assert_eq!(
         fx.f.verified_closing_issues("alpha", 7).await.unwrap(),
         closing
     );
+    assert!(fx.t.all_authenticated());
+
+    // Too many candidates cannot be shown complete: the named refusal.
+    let mut many = pr(7, HEAD);
+    many["body"] = json!(
+        (1..=65)
+            .map(|n| format!("#{}", n + 100))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let fx = forgejo(
+        script()
+            .ok(&format!("{R}/pulls/7"), &many.to_string())
+            .page(&format!("{R}/issues/7/comments?limit=50"), "[]", 0, None)
+            .page(&format!("{R}/pulls/7/reviews?limit=50"), "[]", 0, None),
+    );
+    assert!(matches!(
+        fx.f.verified_closing_issues("alpha", 7).await,
+        Err(Error::Unsupported(op)) if op == "verified_closing_issues"
+    ));
 }
 
 /// Conversations are grouped by file and line across reviews, complete, and unresolved
@@ -1100,12 +1412,182 @@ async fn version_only_bump_through_forgejo_reads() {
     }
 }
 
+/// r5 5866: replies that repeat, disagree or are partial are refused, not counted as read.
+#[tokio::test]
+async fn repeated_disagreeing_and_partial_replies_are_refused() {
+    // One comment ID twice satisfies comments_count=2 but is one finding read.
+    let c = json!({"id": 100, "path": "a.rs", "position": 3, "original_position": 0,
+                   "user": {"login": "r5"}, "body": "**P1**"});
+    let threads = forgejo(
+        script()
+            .page(
+                &format!("{R}/pulls/7/reviews?limit=50"),
+                &json!([{"id": 10, "comments_count": 2}]).to_string(),
+                1,
+                None,
+            )
+            .ok(
+                &format!("{R}/pulls/7/reviews/10/comments"),
+                &json!([c, c]).to_string(),
+            ),
+    );
+    assert!(threads.f.review_threads("alpha", 7).await.is_err());
+    // ... and across two reviews.
+    let across = forgejo(
+        script()
+            .page(
+                &format!("{R}/pulls/7/reviews?limit=50"),
+                &json!([{"id": 10, "comments_count": 1}, {"id": 11, "comments_count": 1}])
+                    .to_string(),
+                2,
+                None,
+            )
+            .ok(
+                &format!("{R}/pulls/7/reviews/10/comments"),
+                &json!([c]).to_string(),
+            )
+            .ok(
+                &format!("{R}/pulls/7/reviews/11/comments"),
+                &json!([c]).to_string(),
+            ),
+    );
+    assert!(across.f.review_threads("alpha", 7).await.is_err());
+
+    // A directory repeated on the second tree page takes the place of the last entry.
+    let tree_dup = forgejo(
+        script()
+            .page(
+                &range_url(MAIN, HEAD),
+                &json!([commit(HEAD, &[MAIN])]).to_string(),
+                1,
+                None,
+            )
+            .ok(
+                &format!("{R}/git/trees/{MAIN}?per_page=1000&page=1&recursive=true"),
+                &tree(
+                    MAIN,
+                    1,
+                    3,
+                    &[
+                        ("docs", "040000", "tree", &sha('d')),
+                        ("docs/a.md", "100644", "blob", &sha('a')),
+                    ],
+                ),
+            )
+            .ok(
+                &format!("{R}/git/trees/{MAIN}?per_page=1000&page=2&recursive=true"),
+                &tree(MAIN, 2, 3, &[("docs", "040000", "tree", &sha('d'))]),
+            ),
+    );
+    assert!(matches!(
+        tree_dup.f.compare_files("alpha", MAIN, HEAD).await,
+        Err(Error::IncompleteComparison(_))
+    ));
+    // ... also in a root listing hashed for commit metadata.
+    let c7 = sha('7');
+    let root_dup = forgejo(
+        script()
+            .ok(
+                &format!("{R}/git/commits/{c7}?{Q}"),
+                &json!({"sha": c7, "parents": [{"sha": MAIN}]}).to_string(),
+            )
+            .ok(
+                &tree_url(&c7, 1, false),
+                &tree(
+                    &c7,
+                    1,
+                    2,
+                    &[
+                        ("a", "100644", "blob", &sha('1')),
+                        ("a", "100644", "blob", &sha('2')),
+                    ],
+                ),
+            ),
+    );
+    assert!(root_dup.f.commit_meta("alpha", &c7).await.is_err());
+
+    // A zero count with a commit on the page is not "no commits".
+    let zero = forgejo(script().reply(
+        &count_url(HEAD, MAIN),
+        200,
+        &json!([commit(HEAD, &[])]).to_string(),
+        Some(0),
+        None,
+    ));
+    assert!(zero.f.is_ancestor("alpha", HEAD, MAIN).await.is_err());
+    // A positive count with an empty page disagrees too.
+    let empty = forgejo(script().reply(&count_url(MAIN, HEAD), 200, "[]", Some(3), None));
+    assert!(empty.f.commits_behind("alpha", HEAD, MAIN).await.is_err());
+
+    // A commit reply that names another commit does not supply its parents.
+    let other = forgejo(script().ok(
+        &format!("{R}/git/commits/{HEAD}?{Q}"),
+        &commit(OTHER_HEAD, &[MAIN]).to_string(),
+    ));
+    assert!(other.f.commit_parents("alpha", HEAD).await.is_err());
+    assert!(other.f.commit_meta("alpha", HEAD).await.is_err());
+
+    // r5 5877: a tree page naming another object does not answer for the requested one.
+    let c8 = sha('8');
+    let other_tree = forgejo(
+        script()
+            .ok(
+                &format!("{R}/git/commits/{c8}?{Q}"),
+                &json!({"sha": c8, "parents": [{"sha": MAIN}]}).to_string(),
+            )
+            .ok(
+                &tree_url(&c8, 1, false),
+                &tree(&sha('9'), 1, 1, &[("a", "100644", "blob", &sha('1'))]),
+            ),
+    );
+    assert!(other_tree.f.commit_meta("alpha", &c8).await.is_err());
+
+    // r5 5877: a closing action whose source cannot be identified refuses the read.
+    let mut p41 = pr(7, HEAD);
+    p41["title"] = json!("Closes #41");
+    p41["body"] = json!("");
+    let anonymous = forgejo(
+        script()
+            .ok(&format!("{R}/pulls/7"), &p41.to_string())
+            .page(&format!("{R}/issues/7/comments?limit=50"), "[]", 0, None)
+            .page(&format!("{R}/pulls/7/reviews?limit=50"), "[]", 0, None)
+            .page(
+                &format!("{R}/issues/41/timeline?limit=50"),
+                &json!([{"id": 1, "type": "pull_ref", "ref_action": "closes",
+                         "ref_issue": {"number": 7}}])
+                .to_string(),
+                1,
+                None,
+            ),
+    );
+    assert!(
+        anonymous
+            .f
+            .verified_closing_issues("alpha", 7)
+            .await
+            .is_err()
+    );
+
+    // Partial content is not the diff.
+    let partial = forgejo(script().reply(
+        &format!("{R}/pulls/7.diff"),
+        206,
+        "diff --git a/a b/a\n+x\n",
+        None,
+        None,
+    ));
+    let e = partial.f.pr_diff("alpha", 7).await.unwrap_err();
+    assert!(e.to_string().contains("206"), "{e}");
+}
+
 /// Integration tier (hgl-ai#305): the read entries against a real Forgejo, checked against
 /// a local clone of the same repository. Read-only. Configured by the environment only, so
 /// no host, owner or credential path is in a tracked file; skipped when unset:
 /// `HGL_FORGEJO_WEB`, `HGL_FORGEJO_API`, `HGL_FORGEJO_OWNER`, `HGL_FORGEJO_REPO`,
 /// `HGL_FORGEJO_TOKEN_FILE` (mode 0600), `HGL_FORGEJO_PR` (an open pull request),
-/// `HGL_FORGEJO_THREADS_PR` (one with code comments), `HGL_FORGEJO_LABELLED_ISSUE`, and
+/// `HGL_FORGEJO_THREADS_PR` (one with code comments), `HGL_FORGEJO_LABELLED_ISSUE`,
+/// `HGL_FORGEJO_CLOSES` (an issue the pull request closes), `HGL_FORGEJO_STATS_BASE` and
+/// `HGL_FORGEJO_STATS_HEAD` (a comparison no open pull request makes), and
 /// `HGL_FORGEJO_CHECKOUT` (a clone holding both commits of the pull request).
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
@@ -1212,7 +1694,58 @@ async fn live_forgejo_reads_agree_with_git() {
     );
     f.commit_checks(&repo, &head).await.unwrap();
     f.issue_comments(&repo, pr).await.unwrap();
-    f.closing_issues(&repo, pr).await.unwrap();
+    let closing = f.verified_closing_issues(&repo, pr).await.unwrap();
+    assert_eq!(f.closing_issues(&repo, pr).await.unwrap(), closing);
+    if let Some(n) = var("HGL_FORGEJO_CLOSES").and_then(|n| n.parse().ok()) {
+        assert!(
+            closing.contains(&IssueRef::new(format!("{owner}/{repo}"), n)),
+            "{closing:?}"
+        );
+    }
+    // Line counts from the pull request's own diff agree with Git's.
+    let stats = f
+        .compare_diff_stats(&repo, &base, &head, None)
+        .await
+        .unwrap();
+    assert_eq!(stats.len(), tier.changed_files);
+    let (mut adds, mut dels) = (0u64, 0u64);
+    for l in git(&["diff", "--numstat", "-M", &format!("{base}...{head}")]).lines() {
+        let mut cols = l.split('\t');
+        adds += cols.next().unwrap().parse::<u64>().unwrap_or(0);
+        dels += cols.next().unwrap().parse::<u64>().unwrap_or(0);
+    }
+    assert_eq!(
+        (
+            stats.iter().map(|s| s.additions).sum::<u64>(),
+            stats.iter().map(|s| s.deletions).sum::<u64>()
+        ),
+        (adds, dels)
+    );
+    // Ruling Q1: line counts from blobs, per file, against `git diff --numstat`.
+    if let (Some(b), Some(h)) = (var("HGL_FORGEJO_STATS_BASE"), var("HGL_FORGEJO_STATS_HEAD")) {
+        let got: Vec<(String, u64, u64)> = f
+            .compare_diff_stats(&repo, &b, &h, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.path, c.additions, c.deletions))
+            .collect();
+        let mut want: Vec<(String, u64, u64)> =
+            git(&["diff", "--numstat", "--no-renames", &format!("{b}...{h}")])
+                .lines()
+                .map(|l| {
+                    let c: Vec<&str> = l.splitn(3, '\t').collect();
+                    (
+                        c[2].to_owned(),
+                        c[0].parse().unwrap_or(0),
+                        c[1].parse().unwrap_or(0),
+                    )
+                })
+                .collect();
+        want.sort();
+        assert!(!want.is_empty());
+        assert_eq!(got, want);
+    }
     let target = LandingTarget::from_full(&format!("{owner}/{repo}"), pr, &head).unwrap();
     assert_eq!(f.landing_pull(&target).await.unwrap().head, head);
     f.latest_owner_review(&target).await.unwrap();
