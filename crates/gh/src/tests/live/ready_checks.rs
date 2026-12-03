@@ -1042,7 +1042,7 @@ async fn open_bot_threads_go_to_the_reviewer_without_a_precheck_sendback() {
     };
     let seq = f.ready("unit tests").await;
     let thread = |id, login, author_type, sha, resolved, priority| {
-        json!({"isResolved":resolved,"comments":{"nodes":[{
+        json!({"id":format!("PRRT_{id}"),"isResolved":resolved,"comments":{"nodes":[{
             "author":{"login":login,"__typename":author_type},
             "originalCommit":{"oid":sha},
             "commit":{"oid":HEAD},

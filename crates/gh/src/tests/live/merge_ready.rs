@@ -348,7 +348,7 @@ async fn merge_only_ready_routes_to_prior_reviewer_without_queueing_the_bot() {
 
     let restarted = self::bus(&hub).await;
     let threads = json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{
-        "isResolved":false,"comments":{"nodes":[{
+        "id":"PRRT_mr_1","isResolved":false,"comments":{"nodes":[{
             "author":{"login":settings.review_bot,"__typename":"Bot"},"originalCommit":{"oid":head},
             "url":"https://github.com/owner/alpha/pull/7#discussion_r739"
         }]}

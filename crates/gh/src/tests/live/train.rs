@@ -10,7 +10,7 @@ async fn admission_skips_configured_labels_and_unreadable_labels() {
     let Some(r) = GateRig::start(false).await else {
         return;
     };
-    let mut s = settings();
+    let mut s = without_receipts(settings(), &["demo"]);
     s.repos = vec!["demo".into()];
     s.gates
         .entry("demo".into())
@@ -18,6 +18,7 @@ async fn admission_skips_configured_labels_and_unreadable_labels() {
         .auto_land_block_labels
         .push("manual-only".into());
     let pr = json!({"number":7,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":r.head,"ref":"feature","repo":{"full_name":s.full("demo")}},"base":{"ref":"main"},"draft":false}).to_string();
+    let comments = fixture("comments-clean.json").replace(HEAD, &r.head);
     let candidate = Candidate {
         repo: "demo".into(),
         number: 7,
@@ -26,6 +27,42 @@ async fn admission_skips_configured_labels_and_unreadable_labels() {
         ready_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
         url: String::new(),
     };
+    let build_gh = |labels: &str| {
+        auto_land_fixture(
+            FakeGh::default()
+                .on(
+                    "reviewThreads",
+                    r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
+                )
+                .on("issues/7/labels?per_page=100", labels)
+                .on("issues/7/comments?", &comments)
+                .on("pulls/7/files?", &fixture("pr-files.json"))
+                .on("pulls/7 -H Accept:", "+fn ok() {}\n")
+                .on("pulls/7", &pr)
+                .on("pulls?state=open", "[]")
+                .on("compare/", r#"{"ahead_by":0}"#)
+                .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
+                .on("/status?", r#"{"total_count":0,"statuses":[]}"#)
+                .on(
+                    "git/ref/heads/main",
+                    &json!({"object":{"sha":r.m1}}).to_string(),
+                ),
+            &s.full("demo"),
+            &r.m1,
+        )
+    };
+    // Control: with no blocking label, the candidate is admitted.
+    let clear_gh = build_gh("[]");
+    let clear_gate = train::GateAdapter {
+        gh: &clear_gh,
+        settings: &s,
+        bus: &r.b,
+        repo: "demo",
+        url: "unused",
+        builds: None,
+    };
+    assert!(clear_gate.approved(&candidate, &r.m1).await.unwrap());
+
     for labels in [
         r#"[{"name":"risk-high"}]"#,
         r#"[{"name":"hold"}]"#,
@@ -33,13 +70,7 @@ async fn admission_skips_configured_labels_and_unreadable_labels() {
         r#"[{"name":"manual-only"}]"#,
         "{}",
     ] {
-        let gh = auto_land_fixture(
-            FakeGh::default()
-                .on("issues/7/labels?per_page=100", labels)
-                .on("pulls/7", &pr),
-            &s.full("demo"),
-            &r.m1,
-        );
+        let gh = build_gh(labels);
         let gate = train::GateAdapter {
             gh: &gh,
             settings: &s,
@@ -93,8 +124,8 @@ async fn train_step_admits_listed_ready_before_unlisted_and_skips_nonready() {
         .on("issues/7/comments?", &comments)
         .on("issues/8/comments?", &comments)
         .on("compare/", r#"{"ahead_by":0}"#)
-        .on("/check-runs?", r#"{"check_runs":[]}"#)
-        .on("/status?", r#"{"statuses":[]}"#);
+        .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
+        .on("/status?", r#"{"total_count":0,"statuses":[]}"#);
     let gh = auto_land_fixture(gh, &s.full("demo"), &r.m1);
     let origin = r.seed.parent().unwrap().join("origin.git");
     let pass = train::step(
@@ -158,8 +189,8 @@ async fn coordinator_admits_unlisted_ready_on_next_page_after_clean_receipt() {
             &json!({"object":{"sha":r.m1}}).to_string(),
         )
         .on("compare/", r#"{"ahead_by":0}"#)
-        .on("/check-runs?", r#"{"check_runs":[]}"#)
-        .on("/status?", r#"{"statuses":[]}"#);
+        .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
+        .on("/status?", r#"{"total_count":0,"statuses":[]}"#);
     let gh = auto_land_fixture(gh, &s.full("demo"), &r.m1);
     let origin = r.seed.parent().unwrap().join("origin.git");
     let pass = async || {
@@ -294,8 +325,8 @@ async fn departed_follower_alerts_once_and_reuses_ready_when_predecessor_lands()
                     &fixture("comments-clean.json").replace(HEAD, &merged),
                 )
                 .on("compare/", r#"{"ahead_by":0}"#)
-                .on("/check-runs?", r#"{"check_runs":[]}"#)
-                .on("/status?", r#"{"statuses":[]}"#),
+                .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
+                .on("/status?", r#"{"total_count":0,"statuses":[]}"#),
             &s.full("demo"),
             main,
         )
@@ -447,8 +478,8 @@ async fn conflicting_train_pair() {
                 )
                 .on("issues/7/comments?", &review(&r.head))
                 .on("compare/", r#"{"ahead_by":0}"#)
-                .on("/check-runs?", r#"{"check_runs":[]}"#)
-                .on("/status?", r#"{"statuses":[]}"#),
+                .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
+                .on("/status?", r#"{"total_count":0,"statuses":[]}"#),
             &s.full("demo"),
             &r.m1,
         )
@@ -703,8 +734,8 @@ async fn busy_author_front_handoff_yields_and_returns_to_its_position() {
                     &fixture("comments-clean.json").replace(HEAD, &tail),
                 )
                 .on("compare/", r#"{"status":"ahead","ahead_by":0}"#)
-                .on("/check-runs?", r#"{"check_runs":[]}"#)
-                .on("/status?", r#"{"statuses":[]}"#),
+                .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
+                .on("/status?", r#"{"total_count":0,"statuses":[]}"#),
             &s.full("demo"),
             &main,
         )
@@ -1138,7 +1169,7 @@ async fn train_rechecks_transient_departure(failure: crate::gate::GateFailure) {
         .on(
             "pullRequest(number: 7)",
             &json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[
-                {"isResolved":!unresolved || recovered,"comments":{"nodes":[{"author":{"login":"reviewer","__typename":"User"}}]}}
+                {"id":"PRRT_train_1","isResolved":!unresolved || recovered,"comments":{"nodes":[{"author":{"login":"reviewer","__typename":"User"}}]}}
             ]}}}}}).to_string(),
         )
                 .on(
@@ -1156,8 +1187,8 @@ async fn train_rechecks_transient_departure(failure: crate::gate::GateFailure) {
             &json!({"object":{"sha":r.m1}}).to_string(),
         )
         .on("compare/", r#"{"ahead_by":0}"#)
-        .on("/check-runs?", &json!({"check_runs":[{"id":1,"name":"hosted","status":"completed","conclusion":conclusion}]}).to_string())
-        .on("/status?", r#"{"statuses":[]}"#)
+        .on("/check-runs?", &json!({"total_count":1,"check_runs":[{"id":1,"name":"hosted","status":"completed","conclusion":conclusion}]}).to_string())
+        .on("/status?", r#"{"total_count":0,"statuses":[]}"#)
         .once("issues/7/comments?", &reviewed)
         .on("issues/7/comments?", &json!(posted).to_string())
         .on("issues/8/comments?", &reviewed)
@@ -1302,8 +1333,8 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
             &json!({"object":{"sha":r.m1}}).to_string(),
         )
         .on("compare/", r#"{"ahead_by":0}"#)
-        .on("/check-runs?", r#"{"check_runs":[]}"#)
-        .on("/status?", r#"{"statuses":[]}"#)
+        .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
+        .on("/status?", r#"{"total_count":0,"statuses":[]}"#)
         .on("Accept: application/vnd.github.v3.diff", "");
     for pr in [7, 8, 9, 10, 3] {
         let branch = format!("car-{pr}");
@@ -1625,8 +1656,8 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
         .on("issues/8/comments?", &reviewed(&follower))
         .on("issues/10/comments?", &reviewed(&follower))
         .on("compare/", r#"{"ahead_by":0}"#)
-        .on("/check-runs?", r#"{"check_runs":[]}"#)
-        .on("/status?", r#"{"statuses":[]}"#);
+        .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
+        .on("/status?", r#"{"total_count":0,"statuses":[]}"#);
     let gh = auto_land_fixture(gh, &s.full("demo"), &r.m1);
     let origin = r.seed.parent().unwrap().join("origin.git");
     let url = origin.to_str().unwrap();
@@ -4794,8 +4825,8 @@ async fn dry_run_predicts_three_car_train_without_writes() {
         .on("/files?", "[]")
         .on("/comments?", "[]")
         .on("/reviews?", "[]")
-        .on("/check-runs?", r#"{"check_runs":[]}"#)
-        .on("/status?", r#"{"statuses":[]}"#)
+        .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
+        .on("/status?", r#"{"total_count":0,"statuses":[]}"#)
         .on("git/commits/", r#"{"parents":[]}"#)
         .on(
             "reviewThreads",
@@ -6125,8 +6156,8 @@ async fn stacked_pr_waits_for_predecessor_and_then_uses_its_delta_receipt() {
                 "reviewThreads",
                 r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
             )
-            .on("check-runs", r#"{"check_runs":[]}"#)
-            .on("/status?", r#"{"statuses":[]}"#)
+            .on("check-runs", r#"{"total_count":0,"check_runs":[]}"#)
+            .on("/status?", r#"{"total_count":0,"statuses":[]}"#)
             .on("/files?", &fixture("pr-files.json"))
             .on(
                 "Accept: application/vnd.github.v3.diff",
@@ -6734,7 +6765,7 @@ async fn admission_defers_auto_land_block_and_pass_cache_deduplicates_without_sk
     let owner_signoff =
         json!([{"user":{"login":"owner"},"state":"APPROVED","commit_id":r.head}]).to_string();
     let no_threads = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#;
-    let one_unresolved = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{"isResolved":false}]}}}}}"#;
+    let one_unresolved = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"PRRT_train_2","isResolved":false}]}}}}}"#;
     let compare_for = |head: &str, files: serde_json::Value| {
         json!({
             "ahead_by": 1,
@@ -6787,8 +6818,8 @@ async fn admission_defers_auto_land_block_and_pass_cache_deduplicates_without_sk
         .on(&format!("compare/{}...{}", r.m1, unresolved_head), &compare_for(&unresolved_head, json!([])))
         .on(&format!("compare/{}...{}", r.m1, risk_head), &compare_for(&risk_head, doc_files))
         .on("compare/", r#"{"ahead_by":0,"commits":[],"files":[]}"#)
-        .on("/check-runs?", r#"{"check_runs":[]}"#)
-        .on("/status?", r#"{"statuses":[]}"#);
+        .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
+        .on("/status?", r#"{"total_count":0,"statuses":[]}"#);
     let origin = r.seed.parent().unwrap().join("origin.git");
     let url = origin.to_str().unwrap();
     let builds = controller_builds();
@@ -7052,8 +7083,8 @@ async fn stacked_car_failing_reset_records_classified_error_alerts_and_recovers_
                 &serde_json::json!({"number":2,"labels":[],"pull_request":{},"repository_url":format!("https://api.github.com/repos/{full}")}).to_string(),
             )
             .on("compare/", r#"{"ahead_by":0,"commits":[],"files":[]}"#)
-            .on("/check-runs?", r#"{"check_runs":[]}"#)
-            .on("/status?", r#"{"statuses":[]}"#);
+            .on("/check-runs?", r#"{"total_count":0,"check_runs":[]}"#)
+            .on("/status?", r#"{"total_count":0,"statuses":[]}"#);
         auto_land_fixture(gh, &full, &main_sha)
     };
     let gh_failing = make_gh(&merged_sha);

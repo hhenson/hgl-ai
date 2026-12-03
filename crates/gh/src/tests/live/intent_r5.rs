@@ -1571,7 +1571,7 @@ async fn failed_poll_dismisses_stale_approval_before_a_diagnostic_write_fault() 
         return;
     };
     let approved = serde_json::json!({"id":9, "user":{"login":"hhenson"}, "commit_id":HEAD,
-        "state":"APPROVED", "body":crate::merge::APPROVAL_BODY});
+        "state":"APPROVED", "body":crate::forge::github::APPROVAL_BODY});
     let mut dismissed = approved.clone();
     dismissed["state"] = "DISMISSED".into();
     let mut moved = crate::testutil::json("pr-open.json");

@@ -26,7 +26,11 @@ impl<G: Gh> Service<'_, G> {
                 "batch writes reach only the default GitHub API; this repository resolves elsewhere",
             ));
         }
-        crate::forge::for_resolved(self.gh, resolved, crate::forge::RoleCredential::default())
+        crate::forge::for_resolved(
+            Some(self.gh),
+            resolved,
+            crate::forge::RoleCredential::default(),
+        )
     }
 
     /// The principal that performs the batch's writes is a trusted note author.

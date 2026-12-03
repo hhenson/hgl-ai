@@ -493,7 +493,7 @@ mod tests {
     /// The GitHub provider for `owner/repo` on `gh`.
     fn forge_of<'a>(gh: &'a GhCli, owner: &str, repo: &str) -> forge::Adapter<'a, GhCli> {
         forge::for_resolved(
-            gh,
+            Some(gh),
             forge::ResolvedRepo::new(
                 repo,
                 forge::ForgeProvider::Github,
@@ -704,7 +704,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let gh = fake_gh(
             d.path(),
-            r#"for last; do :; done; case "$last" in
+            r#"case "$*" in
           */issues/*) echo '{"number":41,"state":"open","pull_request":{}}';;
           */pulls/*) echo '{"number":41,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":null,"draft":false,"mergeable_state":"unknown","base":{"ref":"main"},"head":{"ref":"claude/spec-place-assignment","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"o/r"}}}';;
           *) exit 1;; esac"#,
