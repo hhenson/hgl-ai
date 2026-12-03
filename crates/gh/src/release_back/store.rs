@@ -654,6 +654,15 @@ impl MemoryReleaseStore {
             .insert(lease_key(repo), (new_holder.to_string(), token));
     }
 
+    /// Test helper: the current holder's lease expires with no guard to release it (a
+    /// successor that stopped), so the next caller can acquire it.
+    pub fn expire_lease(&self, repo: &str) {
+        self.leases
+            .lock()
+            .expect("lock poisoned")
+            .remove(&lease_key(repo));
+    }
+
     pub fn set_record(&self, repo: &str, record: ReleaseBackRecord) {
         let mut guard = self.records.lock().expect("lock poisoned");
         let next_rev = guard.get(&repo_key(repo)).map_or(1, |(_, r)| *r + 1);

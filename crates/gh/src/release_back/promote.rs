@@ -185,9 +185,10 @@ struct Pass<'a> {
 impl Pass<'_> {
     async fn save(&mut self, step: &str) -> Result<()> {
         self.lease.confirm(step).await?;
+        // Fenced by the lease's ownership epoch (#857): a displaced holder's write is refused.
         self.rev = self
             .store
-            .save_record(&self.repo, &self.rec, self.rev)
+            .save_record_fenced(&self.repo, &self.rec, self.rev, self.lease)
             .await?;
         Ok(())
     }
@@ -267,6 +268,24 @@ impl Remotes<'_> {
         Ok(self.ws.as_ref().expect("set above"))
     }
 
+    /// Push `commit` to a fork ref together with the fork's release epoch (#857), so a
+    /// displaced holder's push is refused atomically. `expected_old` empty means create-only.
+    async fn push_fork_fenced(
+        &mut self,
+        lease: &ReleaseLease,
+        commit: &str,
+        target_ref: &str,
+        expected_old: &str,
+    ) -> Result<()> {
+        let owner = lease.identity()?;
+        let fork = self.fork.clone();
+        let ws = self.ws().await?;
+        let epoch = ws.install_fork_epoch(&fork, &owner, commit).await?;
+        ws.push_ref_fenced(&fork, commit, target_ref, expected_old, &owner, &epoch)
+            .await?;
+        Ok(())
+    }
+
     async fn public_main(&mut self) -> Result<Option<String>> {
         let ep = self.public.clone();
         let branch = format!("refs/heads/{}", self.opts.prepare.branch);
@@ -289,7 +308,7 @@ impl Remotes<'_> {
             return Ok(r);
         }
         if ws
-            .fetch_ref(&fork, &fork_release_ref(&a.id), "refs/remotes/fork/release")
+            .fetch_ref_full(&fork, &fork_release_ref(&a.id), "refs/remotes/fork/release")
             .await?
             .as_deref()
             == Some(r.as_str())
@@ -372,11 +391,6 @@ async fn pass_held(
         rec,
         rev,
     };
-    // Fence: a write of the record under this lease moves its revision, so any write a
-    // displaced holder dispatched against the revision it read is refused (review 5859).
-    if pass.rev != 0 {
-        pass.save("fencing the release record").await?;
-    }
     let mut remotes = Remotes {
         fork: fork_port.git_endpoint(repo)?,
         public: public_port.git_endpoint(repo)?,
@@ -540,9 +554,7 @@ async fn drive(
                         remotes.ensure_release_commit(&a).await?;
                         pass.lease.confirm("keeping R on the fork").await?;
                         remotes
-                            .ws()
-                            .await?
-                            .push_ref(&fork, &r, &fork_ref, Some(""))
+                            .push_fork_fenced(pass.lease, &r, &fork_ref, "")
                             .await?;
                     }
                     Some(other) => {
@@ -735,9 +747,7 @@ async fn finish_owed(
                 remotes.ensure_release_commit(a).await?;
                 pass.lease.confirm("moving the fork's public").await?;
                 remotes
-                    .ws()
-                    .await?
-                    .push_ref(&fork, r, "refs/heads/public", Some(p))
+                    .push_fork_fenced(pass.lease, r, "refs/heads/public", p)
                     .await?;
             }
             other => {

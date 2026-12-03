@@ -1112,7 +1112,7 @@ pub(crate) async fn ensure_baseline_held(
         let mut cur_rev = state.expected_revision;
         if let Some(rec) = &state.write_record {
             cur_rev = store
-                .save_record_fenced(&repo_k, rec, cur_rev, &lease)
+                .save_record_fenced(&repo_k, rec, cur_rev, lease)
                 .await?;
         }
         if let Some((expected_old, pub_commit)) = &state.update_public {
@@ -1121,14 +1121,14 @@ pub(crate) async fn ensure_baseline_held(
                 &fork_ep,
                 pub_commit,
                 expected_old.as_str(),
-                &lease,
+                lease,
                 &mut active_epoch,
             )
             .await?;
         }
         if let Some(clear_rec) = &state.clear_pending_record {
             store
-                .save_record_fenced(&repo_k, clear_rec, cur_rev, &lease)
+                .save_record_fenced(&repo_k, clear_rec, cur_rev, lease)
                 .await?;
         }
         Ok(state)

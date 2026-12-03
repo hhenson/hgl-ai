@@ -624,7 +624,7 @@ impl ReleaseWorkspace {
 
     /// Fetch `full_ref` from `endpoint` into `local_ref` when it exists (slice 4b's
     /// `refs/release/<attempt>`).
-    pub async fn fetch_ref(
+    pub async fn fetch_ref_full(
         &self,
         endpoint: &GitEndpoint,
         full_ref: &str,

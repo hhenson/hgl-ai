@@ -12,6 +12,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hgl_ai_config::{CommitIdentity, ReleaseCheck};
 
 use super::super::checks::{JobResult, WorkflowRun, candidate_branch};
+use super::super::git::RELEASE_EPOCH_REF;
 use super::super::port::BoxFuture;
 use super::super::promote::{PassOpts, PassOutcome, ReleaseAlerts, fork_release_ref, release_pass};
 use super::super::public::{ItemState, PublicComment, ReleasePublicPort};
@@ -220,6 +221,8 @@ struct CrashStore {
     crash_at: AtomicUsize,
     /// Whether the crashing write lands before the stop.
     after: AtomicBool,
+    /// A successor takes the lease over right before this write number (1-based; 0 never).
+    take_over_at: AtomicUsize,
 }
 
 impl CrashStore {
@@ -257,6 +260,34 @@ impl ReleaseStore for CrashStore {
             }
             self.inner
                 .save_record(repo, record, expected_revision)
+                .await
+        })
+    }
+
+    fn save_record_fenced<'a>(
+        &'a self,
+        repo: &'a str,
+        record: &'a ReleaseBackRecord,
+        expected_revision: u64,
+        lease: &'a ReleaseLease,
+    ) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async move {
+            let n = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == self.take_over_at.load(Ordering::SeqCst) {
+                self.take_over_at.store(0, Ordering::SeqCst);
+                self.inner.transfer_lease(repo, "successor");
+            }
+            if n == self.crash_at.load(Ordering::SeqCst) {
+                self.crash_at.store(0, Ordering::SeqCst);
+                if self.after.load(Ordering::SeqCst) {
+                    self.inner
+                        .save_record_fenced(repo, record, expected_revision, lease)
+                        .await?;
+                }
+                return Err(crate::invalid("scripted crash"));
+            }
+            self.inner
+                .save_record_fenced(repo, record, expected_revision, lease)
                 .await
         })
     }
@@ -308,6 +339,7 @@ struct Harness {
     p: String,
     m: String,
     now: Mutex<DateTime<Utc>>,
+    history: Mutex<History>,
 }
 
 impl Harness {
@@ -347,6 +379,7 @@ impl Harness {
             p,
             m,
             now: Mutex::new(fixed_time()),
+            history: Mutex::new(History::Full),
         };
         h.api.set_now(fixed_time());
         h
@@ -364,7 +397,7 @@ impl Harness {
         let opts = PassOpts {
             prepare: PrepareOpts {
                 repo: "alpha",
-                history: History::Full,
+                history: *self.history.lock().unwrap(),
                 identity: &self.identity,
                 now,
                 branch: "main",
@@ -612,7 +645,7 @@ async fn stopped_in_promoting_with_the_update_lost_or_arrived() {
         let (id, r, _) = h.attempt().await;
         h.api.green(&id, &r);
         // Stop right after `promoting` is stored (the write lands, the process stops).
-        h.store.arm(2, true);
+        h.store.arm(1, true);
         let err = h.pass().await.unwrap_err();
         assert!(err.to_string().contains("scripted crash"), "{err}");
         assert_eq!(h.attempt().await.2, AttemptState::Promoting);
@@ -684,7 +717,7 @@ async fn stopped_at_each_step_a_restart_finishes_once() {
     clean.store.arm(0, false);
     assert_eq!(run(&clean).await.0, 1);
     let total = clean.store.writes.load(Ordering::SeqCst);
-    assert!(total >= 12, "{total}");
+    assert!(total >= 10, "{total}");
 
     // The cases are independent; run them side by side (their Git work is subprocesses).
     let mut cases = tokio::task::JoinSet::new();
@@ -823,7 +856,7 @@ async fn a_main_that_is_neither_p_nor_r_is_never_forced() {
     h.pass().await.unwrap();
     let (id, r, _) = h.attempt().await;
     h.api.green(&id, &r);
-    h.store.arm(3, true); // fence, promoting, confirmed: stop after confirmed lands
+    h.store.arm(2, true); // promoting, confirmed: stop after confirmed lands
     assert!(h.pass().await.is_err());
     assert_eq!(h.attempt().await.2, AttemptState::Confirmed);
     run_git(&h.public.bare, &["update-ref", "refs/heads/main", &h.p, &r]);
@@ -861,8 +894,16 @@ async fn unsupported_checks_and_missing_configuration_stop() {
 async fn two_releases_race_one_lease() {
     let h = Harness::new();
     let (a, b) = tokio::join!(h.pass_as("release-a"), h.pass_as("release-b"));
-    assert!(matches!(a.unwrap(), PassOutcome::Waiting(_)));
-    assert!(matches!(b.unwrap(), PassOutcome::Waiting(_)));
+    // One holds the lease; the other waits for it, or gives up waiting with nothing written.
+    let mut waiting = 0;
+    for out in [a, b] {
+        match out {
+            Ok(PassOutcome::Waiting(_)) => waiting += 1,
+            Err(Error::Bus(hgl_ai_bus::BusError::Held { .. })) => {}
+            other => panic!("unexpected race outcome {other:?}"),
+        }
+    }
+    assert!(waiting >= 1);
     let (id, r, _) = h.attempt().await;
     let candidates = run_git(
         &h.public.bare,
@@ -873,27 +914,117 @@ async fn two_releases_race_one_lease() {
         &h.fork.bare,
         &["for-each-ref", "--format=%(refname)", "refs/release/"],
     );
-    assert_eq!(releases, fork_release_ref(&id));
+    assert_eq!(
+        releases
+            .lines()
+            .filter(|l| *l != RELEASE_EPOCH_REF)
+            .collect::<Vec<_>>(),
+        [fork_release_ref(&id)]
+    );
     assert_eq!(h.candidate(&id), Some(r));
 }
 
-/// Review 5859: a write a displaced holder dispatched against the revision it read is refused
-/// once the next holder's pass has fenced the record.
+/// Review 5859 with #857's epoch fence: a holder whose lease is taken over before a write
+/// writes nothing more, and the next holder finishes the attempt from what was stored.
 #[tokio::test]
-async fn a_displaced_holders_write_is_refused_after_the_fence() {
+async fn a_displaced_holder_writes_nothing_and_the_next_holder_finishes() {
+    // Taken over before `promoting` is stored: nothing is sent to main.
     let h = Harness::new();
     h.pass().await.unwrap();
-    let (stale, stale_rev) = h.store.inner.load_record("alpha").await.unwrap().unwrap();
-    h.advance(1);
-    h.pass().await.unwrap();
-    let mut forged = stale.clone();
-    forged.attempt.as_mut().unwrap().state = AttemptState::Promoting;
-    let err = h
-        .store
-        .inner
-        .save_record("alpha", &forged, stale_rev)
-        .await
-        .unwrap_err();
-    assert!(matches!(err, Error::Bus(_)), "{err}");
+    let (id, r, _) = h.attempt().await;
+    h.api.green(&id, &r);
+    h.store.arm(0, false);
+    h.store.take_over_at.store(1, Ordering::SeqCst);
+    let err = h.pass().await.unwrap_err();
+    assert!(matches!(err, Error::LeaseLost(_)), "{err}");
     assert_eq!(h.attempt().await.2, AttemptState::Checking);
+    assert_eq!(h.public_main(), h.p, "the displaced holder sent no update");
+    h.store.inner.expire_lease("alpha");
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Released { .. }
+    ));
+    assert_eq!(h.public_main(), r);
+
+    // Taken over after the update was sent, before `confirmed` is stored: the next holder
+    // reads main at R with the attempt `promoting` and confirms without sending again.
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.green(&id, &r);
+    h.store.arm(0, false);
+    h.store.take_over_at.store(2, Ordering::SeqCst);
+    let err = h.pass().await.unwrap_err();
+    assert!(matches!(err, Error::LeaseLost(_)), "{err}");
+    assert_eq!(h.attempt().await.2, AttemptState::Promoting);
+    assert_eq!(h.public_main(), r);
+    assert_eq!(
+        h.fork_public().as_deref(),
+        Some(h.p.as_str()),
+        "public waits for confirmed"
+    );
+    h.store.inner.expire_lease("alpha");
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Released { .. }
+    ));
+    assert_eq!(h.fork_public().as_deref(), Some(r.as_str()));
+    assert_eq!(h.alerts.count(), 0);
+}
+
+/// FORGE-6 and FORGE-16 through the candidate path (#857's squash/full restore): a squash
+/// release, the record lost and rebuilt from the trailer on public main, then a full release.
+#[tokio::test]
+async fn squash_then_record_loss_then_full_through_the_candidate_path() {
+    let h = Harness::new();
+    let parents = |c: &str| run_git(&h.public.bare, &["log", "-1", "--format=%P", c]);
+
+    *h.history.lock().unwrap() = History::Squash;
+    h.pass().await.unwrap();
+    let (id1, r1, _) = h.attempt().await;
+    assert_eq!(parents(&r1), h.p, "a squash has the one parent P");
+    h.api.green(&id1, &r1);
+    h.advance(2);
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Released { .. }
+    ));
+    assert_eq!(h.public.tree(&r1), h.fork.tree(&h.m));
+    assert!(!h.public.is_ancestor(&h.m, &r1));
+
+    // The hub's record is lost; the next release rebuilds M-prev from R1's trailer.
+    h.store.inner.remove_record("alpha");
+    let (m2, _) = h.fork.merge_feature(
+        "feat-2",
+        &[("file.txt", "two\n", "change 2")],
+        "Merge pull request #2 from feat-2",
+    );
+    *h.history.lock().unwrap() = History::Full;
+    h.advance(2);
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+    let a = h.record().await.attempt.unwrap();
+    let r2 = a.release_commit.clone().unwrap();
+    assert_eq!(
+        (a.base_release.as_str(), a.base_fork_commit.as_str()),
+        (r1.as_str(), h.m.as_str())
+    );
+    assert_eq!(
+        a.manifest.entries.len(),
+        1,
+        "nothing of the squash is listed twice"
+    );
+    assert_eq!(parents(&r2), format!("{r1} {m2}"));
+    h.api.green(&a.id, &r2);
+    h.advance(2);
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Released { .. }
+    ));
+    assert_eq!(h.public_main(), r2);
+    assert_eq!(h.fork_public().as_deref(), Some(r2.as_str()));
+    assert!(
+        h.public.is_ancestor(&h.m, &r2),
+        "the full release restores reachability"
+    );
+    assert_eq!(h.alerts.count(), 0);
 }
