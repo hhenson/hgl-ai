@@ -15,7 +15,7 @@ const LIST_MAX: usize = 16 << 20;
 /// The most an issue read may read.
 const ISSUE_MAX: usize = 1 << 20;
 /// The most a single issue or pull request read may read.
-const ITEM_MAX: usize = 8 << 20;
+const ITEM_MAX: usize = 1 << 20;
 
 fn stream(what: &str, text: &str) -> Result<Vec<Value>> {
     let pages = exec::parse_stream(what, text)?;
@@ -144,18 +144,37 @@ pub(super) async fn open_pulls<G: Gh>(
 ) -> Result<Vec<OpenPull>> {
     let path = format!("repos/{}/pulls?state=open&per_page=100", forge.full(repo));
     let text = forge.read_bounded_pages(&path, LIST_MAX).await?;
-    Ok(stream("open pull requests", &text)?
+    // Every row whole: an open pull request with its number, head, branch, draft flag and
+    // source (null only when the forge reports the source repository gone).
+    stream("open pull requests", &text)?
         .iter()
-        .filter(|pr| pr["state"] == "open")
-        .map(|pr| OpenPull {
-            number: pr["number"].as_u64().unwrap_or(0),
-            head: pr["head"]["sha"].as_str().unwrap_or("").to_owned(),
-            branch: pr["head"]["ref"].as_str().unwrap_or("").to_owned(),
-            head_repo: pr["head"]["repo"]["full_name"].as_str().map(String::from),
-            // Unknown is a draft: never counted as ready for review.
-            draft: pr["draft"] != false,
+        .map(|pr| {
+            let bad = || invalid("an open pull request row without its identity");
+            let source = pr["head"].get("repo").ok_or_else(bad)?;
+            let head_repo = match source {
+                Value::Null => None,
+                repo => Some(repo["full_name"].as_str().ok_or_else(bad)?.to_owned()),
+            };
+            let head = pr["head"]["sha"]
+                .as_str()
+                .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
+                .ok_or_else(bad)?;
+            if pr["state"] != "open" {
+                return Err(bad());
+            }
+            Ok(OpenPull {
+                number: pr["number"].as_u64().filter(|n| *n != 0).ok_or_else(bad)?,
+                head: head.to_owned(),
+                branch: pr["head"]["ref"]
+                    .as_str()
+                    .filter(|b| !b.is_empty())
+                    .ok_or_else(bad)?
+                    .to_owned(),
+                head_repo,
+                draft: pr["draft"].as_bool().ok_or_else(bad)?,
+            })
         })
-        .collect())
+        .collect()
 }
 
 pub(super) async fn comment_records<G: Gh>(
@@ -194,8 +213,12 @@ pub(super) async fn pull_identity<G: Gh>(
     let text = forge.read_bounded(&path, ITEM_MAX).await?;
     let raw: Value =
         serde_json::from_str(&text).map_err(|_| invalid("invalid pull request response"))?;
+    let pr = parse_pr(&raw)?;
+    if pr.number != number {
+        return Err(invalid("a pull request read answered for another number"));
+    }
     Ok(PullIdentity {
-        pr: parse_pr(&raw)?,
+        pr,
         author: raw["user"]["login"].as_str().map(String::from),
         base_repo: raw["base"]["repo"]["full_name"].as_str().map(String::from),
     })

@@ -137,6 +137,16 @@ pub(crate) mod cases {
         assert_eq!(pull.base_repo.as_deref(), Some("org-alpha/alpha"));
     }
 
+    /// Scenario O2: `alpha`'s open list holds a row with no head; the list is refused.
+    pub(crate) async fn open_pulls_refuse_a_row_without_identity(forge: &impl Forge) {
+        assert!(forge.open_pulls("alpha").await.is_err());
+    }
+
+    /// Scenario P2: asking for #7 returns #8; the answer is refused.
+    pub(crate) async fn pull_identity_refuses_another_number(forge: &impl Forge) {
+        assert!(forge.pull_identity("alpha", 7).await.is_err());
+    }
+
     /// Scenario A1: the credential acts as `fleet`.
     pub(crate) async fn account_names_the_acting_login(forge: &impl Forge) {
         assert_eq!(forge.account().await.unwrap(), "fleet");
@@ -998,4 +1008,33 @@ async fn github_changes_follow_the_configured_order() {
         &[("zulu", 9), ("alpha", 1), ("alpha", 3)],
     )
     .await;
+}
+
+/// r6 5984 finding 4: a malformed open row and a pull request read for another number are
+/// refused, not skipped or accepted.
+#[tokio::test]
+async fn github_reads_refuse_malformed_rows_and_other_numbers() {
+    let row = |number: u64, sha: Option<&str>| {
+        let mut pr = json!({"number": number, "state": "open", "draft": false,
+            "head": {"ref": "b", "repo": {"full_name": "org-alpha/alpha"}}});
+        if let Some(sha) = sha {
+            pr["head"]["sha"] = json!(sha);
+        }
+        pr
+    };
+    let gh = FakeGh::default().on(
+        "pulls?state=open&per_page=100",
+        &included(&json!([row(3, Some(HEAD)), row(4, None)])),
+    );
+    cases::open_pulls_refuse_a_row_without_identity(&GithubForge::new(&gh, "org-alpha")).await;
+    let gh = FakeGh::default().on(
+        "pulls/7",
+        &json!({"number": 8, "state": "open", "merged": false, "merge_commit_sha": null,
+            "mergeable": null, "mergeable_state": "unknown", "draft": false,
+            "head": {"ref": "b", "sha": HEAD, "repo": {"full_name": "org-alpha/alpha"}},
+            "base": {"ref": "main", "repo": {"full_name": "org-alpha/alpha"}},
+            "user": {"login": "fleet"}})
+        .to_string(),
+    );
+    cases::pull_identity_refuses_another_number(&GithubForge::new(&gh, "org-alpha")).await;
 }
