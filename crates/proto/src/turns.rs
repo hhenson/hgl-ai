@@ -412,15 +412,23 @@ fn replace_task_dir(s: &str, task_dir: Option<&str>) -> String {
     }
 }
 
-/// Punctuation that can surround a path, including Markdown inline code.
-const PATH_LEAD: [char; 7] = ['(', '[', '{', '\'', '"', '<', '`'];
-const PATH_TAIL: [char; 10] = [')', ']', '}', '\'', '"', '>', ',', ';', '.', '`'];
+/// Punctuation that can surround a word, outside its quote delimiters.
+const WORD_LEAD: [char; 4] = ['(', '[', '{', '<'];
+const WORD_TAIL: [char; 7] = [')', ']', '}', '>', ',', ';', '.'];
+/// Markdown inline code and quoted values.
+const QUOTES: [char; 3] = ['"', '\'', '`'];
 
 /// Absolute paths and file URIs become `[path]`; punctuation around a token and a
 /// leading `--key=` stay for readability. A quoted span (backticks included) keeps the
-/// spaces inside it, so a path with spaces is masked whole, never by its suffix.
+/// spaces inside it, so a path with spaces is masked whole, never by its suffix. A span
+/// that is not itself one path (a command in inline code) is masked word by word inside.
 fn mask_paths(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
+    mask_into(&mut out, s);
+    out
+}
+
+fn mask_into(out: &mut String, s: &str) {
     let mut word_start = 0;
     let mut quote: Option<char> = None;
     for (i, c) in s.char_indices() {
@@ -432,7 +440,7 @@ fn mask_paths(s: &str) -> String {
             }
             None if matches!(c, '"' | '\'' | '`') && opens_span(s, i) => quote = Some(c),
             None if c.is_whitespace() => {
-                push_word(&mut out, &s[word_start..i]);
+                mask_word(out, &s[word_start..i]);
                 out.push(c);
                 word_start = i + c.len_utf8();
             }
@@ -440,9 +448,8 @@ fn mask_paths(s: &str) -> String {
         }
     }
     if word_start < s.len() {
-        push_word(&mut out, &s[word_start..]);
+        mask_word(out, &s[word_start..]);
     }
-    out
 }
 
 /// Whether the quote at `i` starts a span rather than sitting inside a word, as an
@@ -453,36 +460,67 @@ fn opens_span(s: &str, i: usize) -> bool {
     })
 }
 
-fn push_word(out: &mut String, word: &str) {
-    let lead = word.len() - word.trim_start_matches(PATH_LEAD).len();
+fn mask_word(out: &mut String, word: &str) {
+    let lead = word.len() - word.trim_start_matches(WORD_LEAD).len();
     let all = &word[lead..];
-    let tail = all.len() - all.trim_end_matches(PATH_TAIL).len();
+    let tail = all.len() - all.trim_end_matches(WORD_TAIL).len();
     let core = &all[..all.len() - tail];
+    out.push_str(&word[..lead]);
     let (prefix, value) = match core.split_once('=') {
         Some((key, value)) if key.starts_with('-') => (&core[..key.len() + 1], value),
         _ => ("", core),
     };
-    // Judge the value inside its own delimiters (`--dir="/a b"`, `` `path` ``).
-    let vlead = value.len() - value.trim_start_matches(PATH_LEAD).len();
-    let vtail = value.len() - value.trim_end_matches(PATH_TAIL).len();
-    let bare = &value[vlead..value.len() - vtail];
-    let absolute = bare.starts_with('/')
-        || bare.starts_with("~/")
-        || bare.starts_with("file:")
-        || (bare.len() > 2
-            && bare.as_bytes()[1] == b':'
-            && matches!(bare.as_bytes()[2], b'\\' | b'/')
-            && bare.as_bytes()[0].is_ascii_alphabetic());
-    if absolute {
-        out.push_str(&word[..lead]);
-        out.push_str(prefix);
-        out.push_str(&value[..vlead]);
-        out.push_str("[path]");
-        out.push_str(&value[value.len() - vtail..]);
-        out.push_str(&all[all.len() - tail..]);
-    } else {
-        out.push_str(word);
+    out.push_str(prefix);
+    mask_value(out, value);
+    out.push_str(&all[all.len() - tail..]);
+}
+
+fn mask_value(out: &mut String, value: &str) {
+    if value.is_empty() {
+        return;
     }
+    // A closed span: one path is masked whole, anything else (a command) is masked
+    // inside its delimiters.
+    if let Some(open) = value.chars().next()
+        && matches!(open, '"' | '\'' | '`')
+        && value.len() >= 2
+        && value.ends_with(open)
+    {
+        let inner = &value[1..value.len() - 1];
+        out.push(open);
+        if is_absolute(inner) {
+            out.push_str("[path]");
+        } else {
+            mask_into(out, inner);
+        }
+        out.push(open);
+        return;
+    }
+    // Quote punctuation around a value that is not a closed span: judge what it quotes.
+    let lead = value.len() - value.trim_start_matches(QUOTES).len();
+    let tail = value.len() - value.trim_end_matches(QUOTES).len();
+    if lead + tail >= value.len() {
+        out.push_str(value);
+        return;
+    }
+    let bare = &value[lead..value.len() - tail];
+    if is_absolute(bare) {
+        out.push_str(&value[..lead]);
+        out.push_str("[path]");
+        out.push_str(&value[value.len() - tail..]);
+    } else {
+        out.push_str(value);
+    }
+}
+
+fn is_absolute(value: &str) -> bool {
+    value.starts_with('/')
+        || value.starts_with("~/")
+        || value.starts_with("file:")
+        || (value.len() > 2
+            && value.as_bytes()[1] == b':'
+            && matches!(value.as_bytes()[2], b'\\' | b'/')
+            && value.as_bytes()[0].is_ascii_alphabetic())
 }
 
 fn strip_controls(s: &str) -> String {
@@ -724,6 +762,24 @@ mod tests {
         assert!(s.contains("`--dir=\"[path]\"`"), "{s}");
         assert!(s.contains("`plain words`"), "{s}");
         assert!(s.contains("don't"), "an apostrophe is not a span: {s}");
+    }
+
+    /// A command in a Markdown code span is masked word by word, including a quoted
+    /// argument with spaces; a span that is one path stays masked whole.
+    #[test]
+    fn commands_in_inline_code_have_their_paths_masked() {
+        let text = "run `cargo test -- --dir /srv/private/file --out=/srv/keyed/file` and \
+                    `cp \"/srv/my file\" /srv/out`";
+        let s = sanitize_text(text, None, 4096);
+        assert!(!s.contains("/srv/private/file"), "{s}");
+        assert!(!s.contains("/srv/keyed/file"), "{s}");
+        assert!(!s.contains("/srv/my file"), "{s}");
+        assert!(!s.contains("/srv/out"), "{s}");
+        assert!(
+            s.contains("`cargo test -- --dir [path] --out=[path]`"),
+            "{s}"
+        );
+        assert!(s.contains("`cp \"[path]\" [path]`"), "{s}");
     }
 
     #[test]

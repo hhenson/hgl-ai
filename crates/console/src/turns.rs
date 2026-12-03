@@ -358,7 +358,8 @@ mod tests {
             kind: "summary".into(),
             runtime: Runtime::Claude,
             text: format!(
-                "used ghp_abcdefghijklmnop under `{home}/my dir` and `/srv/private/my secret dir`"
+                "used ghp_abcdefghijklmnop under `{home}/my dir` and `/srv/private/my secret dir`; \
+                 `cargo run --dir /srv/command/file` and `cp \"/srv/quoted file\" /srv/out`"
             ),
             truncated: false,
         });
@@ -372,13 +373,18 @@ mod tests {
             !text.contains("secret dir") && !text.contains("my dir"),
             "{text}"
         );
+        assert!(!text.contains("/srv/command/file"), "{text}");
+        assert!(!text.contains("/srv/quoted file"), "{text}");
+        assert!(!text.contains("/srv/out"), "{text}");
         let thinking = served.thinking.as_ref().unwrap();
         assert!(thinking.text.contains("[redacted]"), "{text}");
         assert_eq!(
-            thinking.text.matches("`[path]`").count(),
-            2,
-            "both quoted paths are masked whole: {text}"
+            thinking.text.matches("[path]").count(),
+            5,
+            "quoted paths and command arguments are masked: {text}"
         );
+        assert!(thinking.text.contains("`cargo run --dir [path]`"), "{text}");
+        assert!(thinking.text.contains("`cp \"[path]\" [path]`"), "{text}");
         assert!(read(&payload, "hgl.turns.record.other", "20261202T150000Z").is_none());
         assert!(read(b"not json", &subject, "20261202T150000Z").is_none());
     }
