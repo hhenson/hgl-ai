@@ -2,16 +2,22 @@
 //! version bump bindings (`HGL_BUILD/bump.<repo>`), and intake records (FORGE-11).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hgl_ai_bus::{Bus, BusError, Lease};
 use hgl_ai_proto::repo_key;
 use serde::{Deserialize, Serialize};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 use super::ReleaseBackRecord;
 use super::port::BoxFuture;
 use crate::{Error, Result, invalid};
+
+const MIN_LEASE_REFRESH: Duration = Duration::from_millis(25);
+const MAX_LEASE_REFRESH: Duration = Duration::from_secs(60);
 
 /// `HGL_BUILD/release-back.<repo>` (§12.6, no age limit).
 pub fn record_key(repo: &str) -> String {
@@ -107,15 +113,33 @@ fn default_true() -> bool {
 }
 
 /// Held per-repository release lease (§12.6, §12.8).
+///
+/// Refreshed in the background while held so long Git reads cannot outlive the lock bucket's
+/// `max_age`. Callers MUST call [`ReleaseLease::confirm`] right before each write step so a
+/// displaced holder stops with [`Error::LeaseLost`] and writes nothing.
 pub struct ReleaseLease {
     inner: Option<Box<dyn ReleaseLeaseGuard>>,
 }
 
-trait ReleaseLeaseGuard: Send {
+trait ReleaseLeaseGuard: Send + Sync {
+    fn confirm<'a>(&'a self, step: &'a str) -> BoxFuture<'a, Result<()>>;
     fn release_boxed(self: Box<Self>) -> BoxFuture<'static, Result<()>>;
 }
 
 impl ReleaseLease {
+    /// Confirm, via a live compare-and-set refresh on the hub (or token check in memory),
+    /// that this lease is still ours right before `step`. Fails with [`Error::LeaseLost`] if
+    /// expired or transferred to another holder.
+    pub async fn confirm(&self, step: &str) -> Result<()> {
+        let Some(guard) = self.inner.as_ref() else {
+            return Err(Error::LeaseLost(format!(
+                "release lease already released; stopped before {step}"
+            )));
+        };
+        guard.confirm(step).await
+    }
+
+    /// Stop background renewal and delete the lease if it is still ours.
     pub async fn release(mut self) -> Result<()> {
         if let Some(guard) = self.inner.take() {
             guard.release_boxed().await?;
@@ -124,32 +148,146 @@ impl ReleaseLease {
     }
 }
 
-struct BusLeaseGuard(Lease);
+struct BusSharedLease {
+    name: String,
+    lease: tokio::sync::Mutex<Option<Lease>>,
+    lost: AtomicBool,
+}
+
+impl BusSharedLease {
+    async fn refresh(&self) -> Result<bool> {
+        if self.lost.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let mut guard = self.lease.lock().await;
+        let Some(lease) = guard.as_mut() else {
+            return Ok(false);
+        };
+        match lease.refresh().await {
+            Ok(()) => Ok(true),
+            Err(BusError::LeaseLost { .. }) => {
+                self.lost.store(true, Ordering::SeqCst);
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+struct BusLeaseGuard {
+    shared: Arc<BusSharedLease>,
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl BusLeaseGuard {
+    fn new(lease: Lease, max_age: Duration) -> Self {
+        let name = lease.name().to_string();
+        let every = if max_age.is_zero() {
+            MAX_LEASE_REFRESH
+        } else {
+            (max_age / 3).clamp(MIN_LEASE_REFRESH, MAX_LEASE_REFRESH)
+        };
+        let shared = Arc::new(BusSharedLease {
+            name,
+            lease: tokio::sync::Mutex::new(Some(lease)),
+            lost: AtomicBool::new(false),
+        });
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(keep_release_lease(Arc::clone(&shared), every, stopped));
+        Self {
+            shared,
+            stop: Some(stop),
+            task: Some(task),
+        }
+    }
+}
+
+impl Drop for BusLeaseGuard {
+    fn drop(&mut self) {
+        // Dropping the sender wakes the refresher task so it releases the lease cleanly.
+        self.stop.take();
+    }
+}
+
+async fn keep_release_lease(
+    shared: Arc<BusSharedLease>,
+    every: Duration,
+    mut stopped: oneshot::Receiver<()>,
+) {
+    let mut lost = false;
+    loop {
+        tokio::select! {
+            _ = &mut stopped => break,
+            _ = tokio::time::sleep(every), if !lost => match shared.refresh().await {
+                Ok(true) => {}
+                Ok(false) => {
+                    lost = true;
+                }
+                Err(_) => {}
+            },
+        }
+    }
+    let lease = shared.lease.lock().await.take();
+    if let Some(l) = lease {
+        let _ = l.release().await;
+    }
+}
 
 impl ReleaseLeaseGuard for BusLeaseGuard {
-    fn release_boxed(self: Box<Self>) -> BoxFuture<'static, Result<()>> {
+    fn confirm<'a>(&'a self, step: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let _ = self.0.release().await?;
+            if self.shared.refresh().await? {
+                return Ok(());
+            }
+            Err(Error::LeaseLost(format!(
+                "release lease {} is no longer ours (expired or transferred); stopped before {step}",
+                self.shared.name
+            )))
+        })
+    }
+
+    fn release_boxed(mut self: Box<Self>) -> BoxFuture<'static, Result<()>> {
+        Box::pin(async move {
+            if let Some(stop) = self.stop.take() {
+                let _ = stop.send(());
+            }
+            if let Some(task) = self.task.take() {
+                let _ = task.await;
+            }
             Ok(())
         })
     }
 }
 
 struct MemoryLeaseGuard {
-    leases: Arc<Mutex<BTreeMap<String, String>>>,
+    leases: Arc<Mutex<BTreeMap<String, (String, u64)>>>,
     key: String,
     holder: String,
-    released: bool,
+    token: u64,
+    released: AtomicBool,
 }
 
 impl MemoryLeaseGuard {
-    fn clear(&mut self) {
-        if self.released {
+    fn is_ours(&self) -> bool {
+        if self.released.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.leases
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&self.key).cloned())
+            .is_some_and(|(h, t)| h == self.holder && t == self.token)
+    }
+
+    fn clear(&self) {
+        if self.released.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.released = true;
         if let Ok(mut guard) = self.leases.lock()
-            && guard.get(&self.key).is_some_and(|h| h == &self.holder)
+            && guard
+                .get(&self.key)
+                .is_some_and(|(h, t)| h == &self.holder && *t == self.token)
         {
             guard.remove(&self.key);
         }
@@ -163,7 +301,19 @@ impl Drop for MemoryLeaseGuard {
 }
 
 impl ReleaseLeaseGuard for MemoryLeaseGuard {
-    fn release_boxed(mut self: Box<Self>) -> BoxFuture<'static, Result<()>> {
+    fn confirm<'a>(&'a self, step: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if self.is_ours() {
+                return Ok(());
+            }
+            Err(Error::LeaseLost(format!(
+                "release lease {} is no longer ours (expired or transferred); stopped before {step}",
+                self.key
+            )))
+        })
+    }
+
+    fn release_boxed(self: Box<Self>) -> BoxFuture<'static, Result<()>> {
         self.clear();
         Box::pin(async { Ok(()) })
     }
@@ -294,9 +444,10 @@ impl ReleaseStore for BusReleaseStore<'_> {
         holder: &'a str,
     ) -> BoxFuture<'a, Result<ReleaseLease>> {
         Box::pin(async move {
+            let max_age = self.bus.locks_max_age().await?;
             let lease = self.bus.lock_acquire(&lease_key(repo), holder).await?;
             Ok(ReleaseLease {
-                inner: Some(Box::new(BusLeaseGuard(lease))),
+                inner: Some(Box::new(BusLeaseGuard::new(lease, max_age))),
             })
         })
     }
@@ -337,7 +488,8 @@ impl ReleaseStore for BusReleaseStore<'_> {
 pub struct MemoryReleaseStore {
     records: Mutex<BTreeMap<String, (ReleaseBackRecord, u64)>>,
     write_counts: Mutex<BTreeMap<String, usize>>,
-    leases: Arc<Mutex<BTreeMap<String, String>>>,
+    leases: Arc<Mutex<BTreeMap<String, (String, u64)>>>,
+    next_lease_token: AtomicU64,
     bumps: Mutex<BTreeMap<String, BumpBinding>>,
     intake: Mutex<BTreeMap<String, Vec<IntakeRecord>>>,
 }
@@ -345,6 +497,16 @@ pub struct MemoryReleaseStore {
 impl MemoryReleaseStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Test helper: simulate lease expiration and transfer to `new_holder` while an earlier
+    /// guard is still in scope.
+    pub fn transfer_lease(&self, repo: &str, new_holder: &str) {
+        let token = self.next_lease_token.fetch_add(1, Ordering::SeqCst) + 1;
+        self.leases
+            .lock()
+            .expect("lock poisoned")
+            .insert(lease_key(repo), (new_holder.to_string(), token));
     }
 
     pub fn set_record(&self, repo: &str, record: ReleaseBackRecord) {
@@ -450,20 +612,22 @@ impl ReleaseStore for MemoryReleaseStore {
         Box::pin(async move {
             let key = lease_key(repo);
             let mut guard = self.leases.lock().expect("lock poisoned");
-            if let Some(existing) = guard.get(&key) {
+            if let Some((existing, _)) = guard.get(&key) {
                 return Err(Error::Bus(BusError::Held {
                     name: key,
                     holder: existing.clone(),
                     since: "active".into(),
                 }));
             }
-            guard.insert(key.clone(), holder.to_string());
+            let token = self.next_lease_token.fetch_add(1, Ordering::SeqCst) + 1;
+            guard.insert(key.clone(), (holder.to_string(), token));
             Ok(ReleaseLease {
                 inner: Some(Box::new(MemoryLeaseGuard {
                     leases: Arc::clone(&self.leases),
                     key,
                     holder: holder.to_string(),
-                    released: false,
+                    token,
+                    released: AtomicBool::new(false),
                 })),
             })
         })

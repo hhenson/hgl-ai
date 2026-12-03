@@ -187,6 +187,30 @@ impl ReleaseAttempt {
     }
 }
 
+/// Pending move of fork `refs/heads/public` during a second cut-over step 3 (§12.8).
+///
+/// Persisted alongside the new baseline `B` before updating `refs/heads/public`, and cleared
+/// once `refs/heads/public` reaches `B`, so a retry after an interrupted ref update finishes
+/// safely while an unrelated change to `refs/heads/public` still stops.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPublicMove {
+    /// Expected prior SHA of fork `refs/heads/public` (`None` if absent before move).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Target baseline commit `B` that `refs/heads/public` must move to.
+    pub to: String,
+}
+
+impl PendingPublicMove {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(from) = &self.from {
+            hgl_ai_proto::check_head(from)?;
+        }
+        hgl_ai_proto::check_head(&self.to)?;
+        Ok(())
+    }
+}
+
 /// Durable record stored at `HGL_BUILD/release-back.<repo>` (§12.6, §12.8, no age limit).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseBackRecord {
@@ -204,6 +228,9 @@ pub struct ReleaseBackRecord {
     /// to write a newer baseline and move fork `public`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<String>,
+    /// Pending fork `refs/heads/public` move persisted across a second cut-over step 3 retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_public_move: Option<PendingPublicMove>,
 }
 
 impl ReleaseBackRecord {
@@ -216,6 +243,7 @@ impl ReleaseBackRecord {
             confirmed: None,
             attempt: None,
             closed_at: None,
+            pending_public_move: None,
         }
     }
 
@@ -227,6 +255,7 @@ impl ReleaseBackRecord {
             confirmed: None,
             attempt: None,
             closed_at: Some(commit.into()),
+            pending_public_move: None,
         }
     }
 
@@ -252,6 +281,19 @@ impl ReleaseBackRecord {
         }
         if let Some(g) = &self.closed_at {
             hgl_ai_proto::check_head(g)?;
+        }
+        if let Some(m) = &self.pending_public_move {
+            m.validate()?;
+            if self.baseline.as_deref() != Some(m.to.as_str()) {
+                return Err(invalid(
+                    "release-back record pending_public_move target disagrees with baseline",
+                ));
+            }
+            if self.confirmed.is_some() || self.closed_at.is_some() {
+                return Err(invalid(
+                    "release-back record pending_public_move is only valid on an unconfirmed baseline",
+                ));
+            }
         }
         Ok(())
     }
@@ -599,6 +641,7 @@ pub async fn prepare_release(
         }),
         attempt: None,
         closed_at: None,
+        pending_public_move: None,
     };
 
     let plan = DryRunPlan {
@@ -703,20 +746,88 @@ pub async fn write_baseline(
                         short(commit)
                     )));
                 }
+                lease.confirm("writing baseline record").await?;
                 store.save_record(&repo_k, &target_record, 0).await?;
                 if fork_public.is_none() {
+                    lease.confirm("creating fork public branch").await?;
                     ws.push_ref(&fork_ep, commit, "refs/heads/public", Some(""))
                         .await?;
                 }
                 Ok(target_record)
             }
             Some((rec, rev)) if rec.closed_at.is_some() => {
-                // Second cut-over after going back: store newer B and move `public` to it.
-                store.save_record(&repo_k, &target_record, rev).await?;
+                // Second cut-over after going back: persist the pending move alongside B before
+                // moving `public`, then clear `pending_public_move` once `public` reaches B so
+                // any retry after an interrupted ref update can finish safely.
+                if fork_public.as_deref() == Some(commit) {
+                    lease.confirm("writing second cut-over baseline record").await?;
+                    store.save_record(&repo_k, &target_record, rev).await?;
+                    return Ok(target_record);
+                }
+                let mut pending_record = target_record.clone();
+                pending_record.pending_public_move = Some(PendingPublicMove {
+                    from: fork_public.clone(),
+                    to: commit.to_string(),
+                });
+                lease
+                    .confirm("persisting pending second cut-over baseline")
+                    .await?;
+                let next_rev = store.save_record(&repo_k, &pending_record, rev).await?;
                 let expected_old = fork_public.as_deref().unwrap_or("");
+                lease
+                    .confirm("moving fork public branch for second cut-over")
+                    .await?;
                 ws.push_ref(&fork_ep, commit, "refs/heads/public", Some(expected_old))
                     .await?;
+                lease
+                    .confirm("clearing pending second cut-over move")
+                    .await?;
+                store.save_record(&repo_k, &target_record, next_rev).await?;
                 Ok(target_record)
+            }
+            Some((rec, rev))
+                if rec.confirmed.is_none()
+                    && rec.baseline.as_deref() == Some(commit)
+                    && rec.pending_public_move.is_some() =>
+            {
+                let pending = rec
+                    .pending_public_move
+                    .as_ref()
+                    .expect("checked is_some above");
+                if fork_public.as_deref() == Some(commit) {
+                    // Ref move already landed before the previous attempt stopped; clear pending flag.
+                    lease
+                        .confirm("clearing completed second cut-over move")
+                        .await?;
+                    store.save_record(&repo_k, &target_record, rev).await?;
+                    return Ok(target_record);
+                }
+                if fork_public == pending.from {
+                    let expected_old = pending.from.as_deref().unwrap_or("");
+                    lease
+                        .confirm("resuming fork public branch move for second cut-over")
+                        .await?;
+                    ws.push_ref(&fork_ep, commit, "refs/heads/public", Some(expected_old))
+                        .await?;
+                    lease
+                        .confirm("clearing resumed second cut-over move")
+                        .await?;
+                    store.save_record(&repo_k, &target_record, rev).await?;
+                    return Ok(target_record);
+                }
+                let observed = fork_public
+                    .as_deref()
+                    .map(short)
+                    .unwrap_or("<absent>");
+                let expected = pending
+                    .from
+                    .as_deref()
+                    .map(short)
+                    .unwrap_or("<absent>");
+                Err(invalid(format!(
+                    "FORGE-16: fork public branch ({observed}) disagrees with pending second cut-over expected ref ({expected}) and target {}; refusing to overwrite",
+                    short(commit)
+                )))
             }
             Some((rec, rev))
                 if rec.confirmed.is_none()
@@ -733,9 +844,11 @@ pub async fn write_baseline(
                     )));
                 }
                 if rec.initial_public.is_none() {
+                    lease.confirm("filling baseline initial_public").await?;
                     store.save_record(&repo_k, &target_record, rev).await?;
                 }
                 if fork_public.is_none() {
+                    lease.confirm("creating fork public branch").await?;
                     ws.push_ref(&fork_ep, commit, "refs/heads/public", Some(""))
                         .await?;
                 }
@@ -751,8 +864,10 @@ pub async fn write_baseline(
                         short(commit)
                     )));
                 }
+                lease.confirm("writing baseline record").await?;
                 store.save_record(&repo_k, &target_record, rev).await?;
                 if fork_public.is_none() {
+                    lease.confirm("creating fork public branch").await?;
                     ws.push_ref(&fork_ep, commit, "refs/heads/public", Some(""))
                         .await?;
                 }
@@ -830,11 +945,13 @@ pub async fn ensure_baseline(
         .await?;
 
         if let Some(rec) = &state.write_record {
+            lease.confirm("writing baseline record").await?;
             store
                 .save_record(&repo_k, rec, state.expected_revision)
                 .await?;
         }
         if let Some(pub_commit) = &state.create_public_at {
+            lease.confirm("creating fork public branch").await?;
             ws.push_ref(&fork_ep, pub_commit, "refs/heads/public", Some(""))
                 .await?;
         }
@@ -946,6 +1063,16 @@ async fn evaluate_baseline(
     if let Some((rec, rev)) = existing
         && let Some(b) = rec.baseline.as_deref()
     {
+        if let Some(pending) = rec.pending_public_move.as_ref()
+            && fork_public != Some(b)
+        {
+            let observed = fork_public.map(short).unwrap_or("<absent>");
+            let expected = pending.from.as_deref().map(short).unwrap_or("<absent>");
+            return Err(invalid(format!(
+                "FORGE-16: second cut-over for {repo} has unfinished fork public move ({expected} -> {}, observed {observed}); retry write-baseline before releasing",
+                short(&pending.to)
+            )));
+        }
         let create_public_at = match fork_public {
             // Row 2: B without `public` -> create `public` at B (create-only).
             None => Some(b.to_string()),
@@ -974,9 +1101,10 @@ async fn evaluate_baseline(
                 short(fork_main)
             )));
         }
-        let write_record = if rec.initial_public.is_none() {
+        let write_record = if rec.initial_public.is_none() || rec.pending_public_move.is_some() {
             let mut updated = rec.clone();
             updated.initial_public = Some(b.to_string());
+            updated.pending_public_move = None;
             Some(updated)
         } else {
             None
@@ -1024,10 +1152,17 @@ async fn evaluate_baseline(
                 )));
             }
             let parents = ws.parents_of(public_main).await?;
-            let history = if parents.len() == 2 && parents[1] == from_trailer {
-                History::Full
-            } else {
-                History::Squash
+            let history = match parents.as_slice() {
+                [p] if p != &from_trailer => History::Squash,
+                [p, m] if m == &from_trailer && p != m => History::Full,
+                _ => {
+                    return Err(invalid(format!(
+                        "FORGE-16: restore check failed — public main ({}) has invalid release parent layout ({} parents) for Fork-Commit trailer {}",
+                        short(public_main),
+                        parents.len(),
+                        short(&from_trailer)
+                    )));
+                }
             };
             let rebuilt = ReleaseBackRecord {
                 baseline: None,
@@ -1044,6 +1179,7 @@ async fn evaluate_baseline(
                 }),
                 attempt: None,
                 closed_at: None,
+                pending_public_move: None,
             };
             return Ok(BaselineState {
                 base_release: pub_sha.to_string(),

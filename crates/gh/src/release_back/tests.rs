@@ -3013,3 +3013,579 @@ async fn link_header_commas_in_target_quoted_params_and_same_field_conflicts() {
         "GitHub CLI same-field conflict must fail: {err}"
     );
 }
+
+/// R5 P1 (store.rs:297):
+/// - On live JetStream with a 1-second lock lifetime, the release lease background refresher
+///   keeps the lease live past `max_age` so a second holder cannot steal it while held.
+/// - In both `write_baseline` and `ensure_baseline`, if lease ownership transfers before the
+///   record or ref write, the displaced writer stops with `Error::LeaseLost` and writes neither
+///   the baseline record nor fork `refs/heads/public`.
+#[tokio::test]
+async fn live_release_lease_renews_past_max_age_and_fences_displaced_writer() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use super::store::{ReleaseLease, lease_key};
+    use crate::Error;
+
+    // Wrapper store that simulates lease ownership transfer right after lease acquisition
+    // (when the baseline flow reads the record after Git fetches, before writing).
+    struct DisplacingStore<S> {
+        inner: S,
+        displace_once: AtomicBool,
+        on_displace: Box<dyn Fn() + Send + Sync>,
+    }
+
+    impl<S: ReleaseStore> ReleaseStore for DisplacingStore<S> {
+        fn load_record<'a>(
+            &'a self,
+            repo: &'a str,
+        ) -> BoxFuture<'a, Result<Option<(ReleaseBackRecord, u64)>>> {
+            Box::pin(async move {
+                let res = self.inner.load_record(repo).await?;
+                if self.displace_once.swap(false, Ordering::SeqCst) {
+                    (self.on_displace)();
+                }
+                Ok(res)
+            })
+        }
+
+        fn save_record<'a>(
+            &'a self,
+            repo: &'a str,
+            record: &'a ReleaseBackRecord,
+            expected_revision: u64,
+        ) -> BoxFuture<'a, Result<u64>> {
+            ReleaseStore::save_record(&self.inner, repo, record, expected_revision)
+        }
+
+        fn acquire_release_lease<'a>(
+            &'a self,
+            repo: &'a str,
+            holder: &'a str,
+        ) -> BoxFuture<'a, Result<ReleaseLease>> {
+            self.inner.acquire_release_lease(repo, holder)
+        }
+
+        fn load_bump<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<Option<BumpBinding>>> {
+            self.inner.load_bump(repo)
+        }
+
+        fn load_intake<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<Vec<IntakeRecord>>> {
+            self.inner.load_intake(repo)
+        }
+    }
+
+    // 1. Deterministic displacement check for both `write_baseline` and `ensure_baseline`.
+    for mode in ["write_baseline", "ensure_baseline"] {
+        let fork = GitFixture::new(&format!("disp-fork-{mode}"));
+        let public = GitFixture::new(&format!("disp-pub-{mode}"));
+        let archive = GitFixture::new(&format!("disp-arch-{mode}"));
+        let c0 = fork.commit_file("a.txt", "0\n", "import");
+        public.seed_from(&fork);
+        archive.seed_from(&fork);
+
+        let fork_port = ScriptedPort::new([("alpha", fork.url())]);
+        let pub_port = ScriptedPort::new([("alpha", public.url())]);
+
+        // Share the exact same `MemoryReleaseStore` between the wrapper and callback.
+        struct SharedMem(Arc<MemoryReleaseStore>);
+        impl ReleaseStore for SharedMem {
+            fn load_record<'a>(
+                &'a self,
+                repo: &'a str,
+            ) -> BoxFuture<'a, Result<Option<(ReleaseBackRecord, u64)>>> {
+                self.0.load_record(repo)
+            }
+            fn save_record<'a>(
+                &'a self,
+                repo: &'a str,
+                record: &'a ReleaseBackRecord,
+                expected_revision: u64,
+            ) -> BoxFuture<'a, Result<u64>> {
+                self.0.save_record(repo, record, expected_revision)
+            }
+            fn acquire_release_lease<'a>(
+                &'a self,
+                repo: &'a str,
+                holder: &'a str,
+            ) -> BoxFuture<'a, Result<ReleaseLease>> {
+                self.0.acquire_release_lease(repo, holder)
+            }
+            fn load_bump<'a>(
+                &'a self,
+                repo: &'a str,
+            ) -> BoxFuture<'a, Result<Option<BumpBinding>>> {
+                self.0.load_bump(repo)
+            }
+            fn load_intake<'a>(
+                &'a self,
+                repo: &'a str,
+            ) -> BoxFuture<'a, Result<Vec<IntakeRecord>>> {
+                self.0.load_intake(repo)
+            }
+        }
+
+        let mem = Arc::new(MemoryReleaseStore::new());
+        let mem_cb = Arc::clone(&mem);
+        let store = DisplacingStore {
+            inner: SharedMem(Arc::clone(&mem)),
+            displace_once: AtomicBool::new(true),
+            on_displace: Box::new(move || {
+                mem_cb.transfer_lease("alpha", "replacement-holder");
+            }),
+        };
+
+        let err = if mode == "write_baseline" {
+            write_baseline(&fork_port, &pub_port, &store, "alpha", "main", &c0, "orig")
+                .await
+                .unwrap_err()
+        } else {
+            ensure_baseline(
+                &fork_port,
+                &pub_port,
+                &store,
+                "alpha",
+                "main",
+                Some(&archive.url()),
+                "orig",
+            )
+            .await
+            .unwrap_err()
+        };
+        assert!(
+            matches!(err, Error::LeaseLost(_)),
+            "{mode}: expected Error::LeaseLost on displaced writer, got {err:?}"
+        );
+        assert!(
+            mem.load_record("alpha").await.unwrap().is_none(),
+            "{mode}: displaced writer must not write baseline record"
+        );
+        assert!(
+            fork.public_ref().is_none(),
+            "{mode}: displaced writer must not create fork public ref"
+        );
+    }
+
+    // 2. Live JetStream with `locks_max_age = 1s`:
+    //    (a) Background renewal keeps the lease live past 1s so a second holder is refused.
+    //    (b) Transferring the live lease via `lock_take_over` fences a paused `write_baseline`
+    //        so neither record nor fork `public` is written.
+    let Some(hub) = crate::live_tests::hub() else {
+        return;
+    };
+    let bus = hgl_ai_bus::Bus::connect_url(hub.url_for_test(), None)
+        .await
+        .unwrap();
+    bus.provision_with(hgl_ai_bus::ProvisionOptions {
+        locks_max_age: Duration::from_secs(1),
+    })
+    .await
+    .unwrap();
+    let store = BusReleaseStore::new(&bus);
+
+    let lease = store
+        .acquire_release_lease("lease-renew", "holder-1")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1350)).await;
+    assert!(
+        matches!(
+            bus.lock_acquire(&lease_key("lease-renew"), "holder-2")
+                .await,
+            Err(hgl_ai_bus::BusError::Held { .. })
+        ),
+        "refreshed release lease must block a second acquirer past locks_max_age"
+    );
+    lease.confirm("still held after 1.35s").await.unwrap();
+    lease.release().await.unwrap();
+    let second = bus
+        .lock_acquire(&lease_key("lease-renew"), "holder-2")
+        .await
+        .unwrap();
+    second.release().await.unwrap();
+
+    // Live JetStream lease transfer during `write_baseline`.
+    let fork = GitFixture::new("live-disp-fork");
+    let public = GitFixture::new("live-disp-pub");
+    let c0 = fork.commit_file("a.txt", "0\n", "import");
+    public.seed_from(&fork);
+    let fork_port = ScriptedPort::new([("live-disp", fork.url())]);
+    let pub_port = ScriptedPort::new([("live-disp", public.url())]);
+
+    struct LiveDisplacingStore<'a> {
+        bus: &'a hgl_ai_bus::Bus,
+        inner: BusReleaseStore<'a>,
+        transferred: AtomicBool,
+        replacement: Mutex<Option<hgl_ai_bus::Lease>>,
+    }
+
+    impl ReleaseStore for LiveDisplacingStore<'_> {
+        fn load_record<'a>(
+            &'a self,
+            repo: &'a str,
+        ) -> BoxFuture<'a, Result<Option<(ReleaseBackRecord, u64)>>> {
+            Box::pin(async move {
+                let res = self.inner.load_record(repo).await?;
+                if !self.transferred.swap(true, Ordering::SeqCst) {
+                    let replacement = self
+                        .bus
+                        .lock_take_over(&lease_key(repo), "replacement", "orig-live")
+                        .await
+                        .unwrap();
+                    *self.replacement.lock().unwrap() = Some(replacement);
+                }
+                Ok(res)
+            })
+        }
+
+        fn save_record<'a>(
+            &'a self,
+            repo: &'a str,
+            record: &'a ReleaseBackRecord,
+            expected_revision: u64,
+        ) -> BoxFuture<'a, Result<u64>> {
+            ReleaseStore::save_record(&self.inner, repo, record, expected_revision)
+        }
+
+        fn acquire_release_lease<'a>(
+            &'a self,
+            repo: &'a str,
+            holder: &'a str,
+        ) -> BoxFuture<'a, Result<ReleaseLease>> {
+            self.inner.acquire_release_lease(repo, holder)
+        }
+
+        fn load_bump<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<Option<BumpBinding>>> {
+            self.inner.load_bump(repo)
+        }
+
+        fn load_intake<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<Vec<IntakeRecord>>> {
+            self.inner.load_intake(repo)
+        }
+    }
+
+    let live_disp = LiveDisplacingStore {
+        bus: &bus,
+        inner: BusReleaseStore::new(&bus),
+        transferred: AtomicBool::new(false),
+        replacement: Mutex::new(None),
+    };
+    let err = write_baseline(
+        &fork_port,
+        &pub_port,
+        &live_disp,
+        "live-disp",
+        "main",
+        &c0,
+        "orig-live",
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::LeaseLost(_)),
+        "live displaced write_baseline must fail with Error::LeaseLost, got {err:?}"
+    );
+    assert!(store.load_record("live-disp").await.unwrap().is_none());
+    assert!(fork.public_ref().is_none());
+    let rep = live_disp.replacement.lock().unwrap().take();
+    if let Some(rep) = rep {
+        let _ = rep.release().await;
+    }
+}
+
+/// R5 P1 (release_back.rs:715):
+/// - Second cut-over persists `pending_public_move` before moving `refs/heads/public`.
+/// - When that ref update is blocked (e.g. `refs/heads/public.lock`), retrying `write_baseline`
+///   after removing the lock finishes the move and clears `pending_public_move`.
+/// - If an unrelated change moved `refs/heads/public` to a third commit in the meantime, retry
+///   stops without overwriting the ref or record.
+#[tokio::test]
+async fn second_cutover_resumes_after_blocked_public_ref_and_rejects_unrelated_move() {
+    let fork = GitFixture::new("resume-gb-fork");
+    let public = GitFixture::new("resume-gb-pub");
+    let old_pub = fork.commit_file("f.txt", "0\n", "old import");
+    let third_commit = fork.commit_file("f.txt", "1\n", "intermediate commit");
+    let g_commit = fork.commit_file("f.txt", "2\n", "went back commit G");
+    public.seed_from(&fork);
+    fork.set_public(&old_pub);
+    let (new_m, _) = fork.merge_feature(
+        "post-cutover",
+        &[("f.txt", "3\n", "post second cutover")],
+        "Merge pull request #12 from post-cutover",
+    );
+
+    let fork_port = ScriptedPort::new([("alpha", fork.url())]);
+    let pub_port = ScriptedPort::new([("alpha", public.url())]);
+    let store = MemoryReleaseStore::new();
+    store.set_record("alpha", ReleaseBackRecord::closed(&g_commit));
+
+    let id = test_identity();
+    let fleet = vec!["alpha".to_string()];
+    let repo_pins = BTreeMap::new();
+    let opts = PrepareOpts {
+        repo: "alpha",
+        history: History::Full,
+        identity: &id,
+        now: fixed_time(),
+        branch: "main",
+        fleet_repos: &fleet,
+        wrapper: "",
+        wrapper_pins: &[],
+        repo_pins: &repo_pins,
+        known_owners: &[],
+        legacy_archive: None,
+    };
+
+    // Block ONLY `refs/heads/public` update in the bare fork repo.
+    let lock_file = fork.bare.join("refs/heads/public.lock");
+    std::fs::write(&lock_file, b"blocked\n").unwrap();
+    assert!(
+        write_baseline(
+            &fork_port,
+            &pub_port,
+            &store,
+            "alpha",
+            "main",
+            &g_commit,
+            "attempt-1",
+        )
+        .await
+        .is_err(),
+        "blocked refs/heads/public update must fail"
+    );
+    // Record persisted the pending move and old ref; `public` is still at `old_pub`.
+    let (mid_rec, _) = store.load_record("alpha").await.unwrap().unwrap();
+    assert_eq!(mid_rec.baseline.as_deref(), Some(g_commit.as_str()));
+    let pending = mid_rec
+        .pending_public_move
+        .as_ref()
+        .expect("pending_public_move must be persisted");
+    assert_eq!(pending.from.as_deref(), Some(old_pub.as_str()));
+    assert_eq!(pending.to, g_commit);
+    assert_eq!(fork.public_ref().as_deref(), Some(old_pub.as_str()));
+
+    // Dry-run release MUST refuse while the second cut-over move is unfinished.
+    let err = plan_dry_run(&fork_port, &pub_port, &store, &opts)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unfinished fork public move"), "{err}");
+
+    // Remove lock and retry the exact same command -> finishes cleanly!
+    std::fs::remove_file(&lock_file).unwrap();
+    let done = write_baseline(
+        &fork_port,
+        &pub_port,
+        &store,
+        "alpha",
+        "main",
+        &g_commit,
+        "attempt-2",
+    )
+    .await
+    .unwrap();
+    assert_eq!(done.baseline.as_deref(), Some(g_commit.as_str()));
+    assert!(done.pending_public_move.is_none());
+    assert_eq!(fork.public_ref().as_deref(), Some(g_commit.as_str()));
+    let (final_rec, _) = store.load_record("alpha").await.unwrap().unwrap();
+    assert!(final_rec.pending_public_move.is_none());
+
+    // Now release-back dry-run succeeds from `g_commit` to `new_m`!
+    let plan = plan_dry_run(&fork_port, &pub_port, &store, &opts)
+        .await
+        .unwrap();
+    assert_eq!(plan.base_release, g_commit);
+    assert_eq!(plan.fork_commit, new_m);
+
+    // Unrelated ref change while `pending_public_move` is set MUST stop without overwriting!
+    fork.set_public(&old_pub);
+    store.set_record("alpha", ReleaseBackRecord::closed(&g_commit));
+    std::fs::write(&lock_file, b"blocked\n").unwrap();
+    assert!(
+        write_baseline(
+            &fork_port,
+            &pub_port,
+            &store,
+            "alpha",
+            "main",
+            &g_commit,
+            "attempt-3",
+        )
+        .await
+        .is_err()
+    );
+    std::fs::remove_file(&lock_file).unwrap();
+    // Simulate an unrelated process moving `refs/heads/public` to `third_commit`.
+    fork.set_public(&third_commit);
+    let err = write_baseline(
+        &fork_port,
+        &pub_port,
+        &store,
+        "alpha",
+        "main",
+        &g_commit,
+        "attempt-4",
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("disagrees with pending second cut-over expected ref"),
+        "{err}"
+    );
+    assert_eq!(fork.public_ref().as_deref(), Some(third_commit.as_str()));
+    assert!(
+        store
+            .load_record("alpha")
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .pending_public_move
+            .is_some(),
+        "record must remain untouched on unrelated ref mismatch"
+    );
+}
+
+/// R5 P1 (release_back.rs:1027): restore with a `Fork-Commit` trailer MUST verify allowed release
+/// parent layouts — 1 parent (`squash`) or 2 parents with trailer second (`full`) — and refuse
+/// 0-parent (parentless), mismatched 2-parent, or 3-parent commits leaving the record empty.
+#[tokio::test]
+async fn restore_rejects_invalid_release_parent_layouts_and_accepts_valid_squash_and_full() {
+    let fork = GitFixture::new("parent-fork");
+    let c0 = fork.commit_file("a.txt", "0\n", "init");
+    let (m1, _) = fork.merge_feature(
+        "f1",
+        &[("a.txt", "1\n", "one")],
+        "Merge pull request #1 from f1",
+    );
+    let extra_branch = fork.commit_file("b.txt", "extra\n", "extra");
+    let m1_tree = fork.tree(&m1);
+    let msg = format!(
+        "Release alpha at {}\n\nFork-Commit: {m1}\n",
+        crate::short(&m1)
+    );
+
+    // Helper: create a bare public repo with a commit having exact `parents` and `m1_tree`,
+    // mirror it to `fork`'s `refs/heads/public`, and run `ensure_baseline` with an empty record.
+    let run_restore_case = |label: &str, parents: &[&str]| {
+        let public = GitFixture::new(&format!("parent-pub-{label}"));
+        public.seed_from(&fork);
+        let mut args = vec!["commit-tree", m1_tree.as_str()];
+        for p in parents {
+            args.push("-p");
+            args.push(p);
+        }
+        args.push("-m");
+        args.push(&msg);
+        let tip = run_git(&public.bare, &args);
+        run_git(&public.bare, &["update-ref", "refs/heads/main", &tip]);
+        run_git(
+            &fork.bare,
+            &[
+                "fetch",
+                "-q",
+                &public.url(),
+                "+refs/heads/main:refs/heads/public",
+            ],
+        );
+        (public, tip)
+    };
+
+    // 1. Parentless root commit (0 parents) -> MUST FAIL and leave record empty!
+    let (pub0, _) = run_restore_case("zero", &[]);
+    let fork_port = ScriptedPort::new([("alpha", fork.url())]);
+    let store0 = MemoryReleaseStore::new();
+    let err = ensure_baseline(
+        &fork_port,
+        &ScriptedPort::new([("alpha", pub0.url())]),
+        &store0,
+        "alpha",
+        "main",
+        None,
+        "restore-0",
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("invalid release parent layout"), "{err}");
+    assert!(store0.load_record("alpha").await.unwrap().is_none());
+
+    // 2. Two parents with WRONG second parent (`[c0, extra_branch]`, second != m1) -> MUST FAIL!
+    let (pub_wrong2, _) = run_restore_case("wrong2", &[&c0, &extra_branch]);
+    let store_w2 = MemoryReleaseStore::new();
+    let err = ensure_baseline(
+        &fork_port,
+        &ScriptedPort::new([("alpha", pub_wrong2.url())]),
+        &store_w2,
+        "alpha",
+        "main",
+        None,
+        "restore-w2",
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("invalid release parent layout"), "{err}");
+    assert!(store_w2.load_record("alpha").await.unwrap().is_none());
+
+    // 3. Three parents (octopus `[c0, m1, extra_branch]`) -> MUST FAIL!
+    let (pub3, _) = run_restore_case("three", &[&c0, &m1, &extra_branch]);
+    let store3 = MemoryReleaseStore::new();
+    let err = ensure_baseline(
+        &fork_port,
+        &ScriptedPort::new([("alpha", pub3.url())]),
+        &store3,
+        "alpha",
+        "main",
+        None,
+        "restore-3",
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("invalid release parent layout"), "{err}");
+    assert!(store3.load_record("alpha").await.unwrap().is_none());
+
+    // 4. One parent (`[c0]`) -> valid Squash restore!
+    let (pub1, tip1) = run_restore_case("one", &[&c0]);
+    let store1 = MemoryReleaseStore::new();
+    ensure_baseline(
+        &fork_port,
+        &ScriptedPort::new([("alpha", pub1.url())]),
+        &store1,
+        "alpha",
+        "main",
+        None,
+        "restore-1",
+    )
+    .await
+    .unwrap();
+    let rec1 = store1.load_record("alpha").await.unwrap().unwrap().0;
+    let conf1 = rec1.confirmed.unwrap();
+    assert_eq!(conf1.release_commit, tip1);
+    assert_eq!(conf1.fork_commit, m1);
+    assert_eq!(conf1.history, History::Squash);
+
+    // 5. Two parents (`[c0, m1]`) -> valid Full restore!
+    let (pub2, tip2) = run_restore_case("two", &[&c0, &m1]);
+    let store2 = MemoryReleaseStore::new();
+    ensure_baseline(
+        &fork_port,
+        &ScriptedPort::new([("alpha", pub2.url())]),
+        &store2,
+        "alpha",
+        "main",
+        None,
+        "restore-2",
+    )
+    .await
+    .unwrap();
+    let rec2 = store2.load_record("alpha").await.unwrap().unwrap().0;
+    let conf2 = rec2.confirmed.unwrap();
+    assert_eq!(conf2.release_commit, tip2);
+    assert_eq!(conf2.fork_commit, m1);
+    assert_eq!(conf2.history, History::Full);
+}
