@@ -281,40 +281,44 @@ def metadata_problem(text):
                     return "has text after a closing quote"
                 open_quote = None
             continue
-        if not line.strip():
-            if nested == "block" and not seen_content:
-                # With the indentation inferred, a leading blank line may not be longer than the content line
-                # that sets it (with an explicit indicator the extra spaces are content).
-                lead_blank = max(lead_blank, len(line))
-            continue
         ind = len(line) - len(line.lstrip(" "))
-        if line.lstrip().startswith("#"):
-            if nested != "block":
-                continue
-            # In a block scalar an indented `#` line is content, as long as it is indented as the
-            # content is (or no content has set that yet); a comment below that indentation, or at
-            # column 0, ends the block, and what follows is no longer part of it.
+        rest = line[ind:]
+        if nested == "block":
+            # A block scalar's lines, read as libyaml reads them. The indentation is the explicit
+            # indicator, or else the larger of the longest leading blank line and the first content
+            # line (a content line less indented than a longer leading blank line is not part of the
+            # block, which is then empty). A tab where indentation is still expected is an error; a
+            # tab at or beyond it is content. A line less indented than the block ends it: a comment
+            # is then just a comment, any other text is stray.
             width = block_width if block_width is not None else block_indent
-            if not (ind > 0 and (width is None or ind >= width)):
-                nested = None
+            if rest.strip() == "" and "\t" not in rest:
+                if width is None:
+                    lead_blank = max(lead_blank, len(line))
+                continue  # a genuine blank line
+            if rest.startswith("\t") and (width is None or ind < width):
+                return "has a tab where a block scalar's indentation is expected"
+            if rest.strip() == "":
+                continue  # spaces and tabs only, at or beyond the indentation: content
+            if ind == 0:
+                nested = None  # the block ended: this is the next key (or a comment)
+            elif width is None:
+                if ind >= max(lead_blank, 1):
+                    block_indent = ind  # sets the indentation; a `#` line here is content
+                    continue
+                nested = None  # a longer leading blank line made the block empty
+            elif ind >= width:
                 continue
+            elif rest.startswith("#"):
+                nested = None  # a comment below the content ends the block
+            else:
+                return f"has a block scalar line indented {ind} where {width} is required"
+        if not line.strip():
+            continue
+        if line.lstrip().startswith("#"):
+            continue
         body = line.strip()
         if line[0] == "\t" or (ind < len(line) and line[ind] == "\t"):
             return "has a tab in its indentation"
-        if nested == "block":
-            if ind == 0:
-                nested = None  # the block ended: this is the next key
-            else:
-                width = block_width if block_width is not None else block_indent
-                if width is None:
-                    block_indent = ind  # the first content line sets the indentation
-                    if lead_blank > ind:
-                        return f"has a leading blank line of {lead_blank} spaces before block content indented {ind}"
-                    seen_content = True
-                elif ind < width:
-                    return f"has a block scalar line indented {ind} where {width} is required"
-                seen_content = True
-                continue
         entry = body.startswith("- ") or body == "-"
         if nested == "null" and ind == 0 and not entry:
             nested = None  # a top-level key ends the children
