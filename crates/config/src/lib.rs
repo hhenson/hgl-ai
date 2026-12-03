@@ -30,8 +30,8 @@ pub use forge::{
     Forge, ForgeProfile, ForgeProvider, ForgeRepoOverride, ResolvedProfile, ResolvedRepo,
 };
 pub use forge_install::{
-    ForgeCredential, ForgeDatabase, ForgeInstall, ForgeRole, ForgeServer, ForgeUser, SeatAccess,
-    parse_version,
+    ForgeCredential, ForgeDatabase, ForgeInstall, ForgeRole, ForgeServer, ForgeUser, InstallTarget,
+    SeatAccess, parse_version,
 };
 pub use github::{ImplementorPool, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap};
 pub use owner::{Owner, OwnerTimeZone};
@@ -984,12 +984,65 @@ fn toml_str(s: &str) -> String {
 }
 
 impl Config {
-    /// `[forge_install]` with the owner and repositories resolved (the seam to the shared
-    /// resolver, hgl-ai#847); `None` when this host installs no forge.
+    /// `[forge_install]` resolved against the shared forge profiles (hgl-ai#847): the profile it
+    /// serves gives the owner and the address, and the repositories are those of `[github] repos`
+    /// that resolve to that profile (all of them with no `[forge]`, as the legacy inventory).
+    /// `Ok(None)` when this host installs no forge.
+    pub fn resolve_forge_install(&self) -> Result<Option<forge_install::ForgeInstall>> {
+        let Some(f) = &self.forge_install else {
+            return Ok(None);
+        };
+        let target = match (&f.profile, &self.forge) {
+            (Some(id), Some(_)) => {
+                let p = self.resolve_forge_profile(id)?;
+                if p.provider != forge::ForgeProvider::Forgejo {
+                    return Err(ConfigError::Invalid(format!(
+                        "forge_install.profile: {id} is a {} profile; the install makes a Forgejo",
+                        p.provider.as_str()
+                    )));
+                }
+                let mut repos = Vec::new();
+                for repo in &self.github.repos {
+                    let r = self.resolve_forge_repo(repo)?;
+                    if r.profile_id != *id {
+                        continue;
+                    }
+                    if r.owner != p.owner {
+                        return Err(ConfigError::Invalid(format!(
+                            "forge.repos.{repo}: owner {} differs from profile {id}'s {}; one installation serves one owner",
+                            r.owner, p.owner
+                        )));
+                    }
+                    repos.push(repo.clone());
+                }
+                forge_install::InstallTarget {
+                    owner: p.owner,
+                    web_base: p.web_base,
+                    repos,
+                }
+            }
+            (Some(id), None) => {
+                return Err(ConfigError::Invalid(format!(
+                    "forge_install.profile {id} needs a [forge] table"
+                )));
+            }
+            (None, Some(_)) => {
+                return Err(ConfigError::Invalid(
+                    "[forge] is configured: set forge_install.profile to the profile this installation serves".into(),
+                ));
+            }
+            (None, None) => forge_install::InstallTarget {
+                owner: self.github.owner.clone(),
+                web_base: String::new(),
+                repos: self.github.repos.clone(),
+            },
+        };
+        f.resolve(&target).map(Some).map_err(ConfigError::Invalid)
+    }
+
+    /// [`Config::resolve_forge_install`], or `None` when there is none or it does not resolve.
     pub fn forge_install_resolved(&self) -> Option<forge_install::ForgeInstall> {
-        self.forge_install
-            .as_ref()
-            .and_then(|f| f.resolve(&self.github.owner, &self.github.repos).ok())
+        self.resolve_forge_install().ok().flatten()
     }
 
     /// A fresh configuration for `host` with defaults everywhere else.
@@ -1305,8 +1358,7 @@ impl Config {
         }
         if let Some(f) = &self.forge_install {
             f.validate().map_err(ConfigError::Invalid)?;
-            f.resolve(&self.github.owner, &self.github.repos)
-                .map_err(ConfigError::Invalid)?;
+            self.resolve_forge_install()?;
         }
         builder::validate(&self.builder, &self.host).map_err(ConfigError::Invalid)?;
         for d in [

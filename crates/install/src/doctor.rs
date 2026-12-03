@@ -225,11 +225,19 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             None
         }
     };
-    if let Some(f) = cfg.as_ref().and_then(|c| c.forge_install_resolved()) {
-        match crate::forge::api::Client::new(&f.url) {
+    match cfg.as_ref().map(|c| c.resolve_forge_install()) {
+        Some(Ok(Some(f))) => match crate::forge::api::Client::new(&f.url) {
             Ok(client) => out.extend(forge::checks(sys, &f, &client).await),
-            Err(e) => out.push(Check::fail("forge service", e, "check [forge] url")),
-        }
+            Err(e) => out.push(Check::fail("forge service", e, "check [forge_install] url")),
+        },
+        // A [forge_install] that does not resolve against the shared [forge] profiles is a
+        // failure to report, not a forge to skip.
+        Some(Err(e)) => out.push(Check::fail(
+            "forge install",
+            e.to_string(),
+            "check [forge_install] profile against [forge.profiles]",
+        )),
+        _ => {}
     }
     let reinstall = cfg.as_ref().map_or_else(
         || "`hgl-ai client install`".to_string(),
