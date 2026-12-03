@@ -397,6 +397,19 @@ role = "builder"
     assert_eq!(text, ini, "nothing rewrote app.ini");
     assert_eq!(adopt::problems(&text, &f, s), Vec::<String>::new());
     let _again = start_server();
+    // Listening is not serving: wait until the restarted forge answers a request (transport
+    // errors are retried here; a status is never retried, so the assertions below stand).
+    let ready = Instant::now();
+    loop {
+        match client.send(Req::get("/version", &admin)).await {
+            Ok(r) if r.status == 200 => break,
+            other => assert!(
+                ready.elapsed() < Duration::from_secs(90),
+                "the restarted forge never answered: {other:?}"
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
     let repo = client
         .send(Req::get("/repos/fleet/one", &admin))
         .await

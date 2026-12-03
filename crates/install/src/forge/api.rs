@@ -97,7 +97,8 @@ pub trait Http: Send + Sync {
     fn send(&self, req: Req) -> Boxed<'_, Result<Reply, String>>;
 }
 
-/// The real transport: `reqwest`, no redirects (a token never follows one), a time limit.
+/// The real transport: `reqwest`, no redirects (a token never follows one), no kept
+/// connections, a time limit.
 pub struct Client {
     base: String,
     http: reqwest::Client,
@@ -110,6 +111,9 @@ impl Client {
         let http = reqwest::Client::builder()
             .timeout(TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
+            // One connection per request: a kept connection to a forge that was killed and
+            // started again is reset under the first request after the restart.
+            .pool_max_idle_per_host(0)
             .build()
             .map_err(|_| "cannot build an HTTP client".to_string())?;
         Ok(Client {
@@ -238,5 +242,76 @@ mod tests {
             .json()
             .is_some()
         );
+    }
+
+    /// A server that answers one request on a kept-alive connection, then resets it as a killed
+    /// process's kernel would.
+    fn serve_then_reset(
+        listener: std::net::TcpListener,
+        reset: std::sync::mpsc::Receiver<()>,
+    ) -> std::thread::JoinHandle<()> {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::AsRawFd as _;
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = conn.read(&mut buf).unwrap();
+                seen.extend_from_slice(&buf[..n]);
+            }
+            conn.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}",
+            )
+            .unwrap();
+            reset.recv().unwrap();
+            let linger = libc::linger {
+                l_onoff: 1,
+                l_linger: 0,
+            };
+            // SAFETY: a valid socket and a correctly sized option.
+            unsafe {
+                libc::setsockopt(
+                    conn.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_LINGER,
+                    (&raw const linger).cast(),
+                    std::mem::size_of::<libc::linger>() as libc::socklen_t,
+                );
+            }
+            drop(conn);
+            drop(listener);
+        })
+    }
+
+    /// The restart check of the live forge test: a forge that is killed and started again on
+    /// its address is read by the same transport. A kept connection to the old process must
+    /// not be what the first request goes down.
+    #[tokio::test]
+    async fn the_transport_reads_a_server_that_was_killed_and_started_again() {
+        for round in 0..20 {
+            let a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = a.local_addr().unwrap().port();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let killed = serve_then_reset(a, rx);
+            let client = Client::new(&format!("http://127.0.0.1:{port}")).unwrap();
+            let first = client.send(Req::get("/version", "t")).await.unwrap();
+            assert_eq!(first.status, 200);
+            tx.send(()).unwrap();
+            killed.join().unwrap();
+            // The new process listens at once, and answers what it is asked.
+            let b = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let (tx2, rx2) = std::sync::mpsc::channel();
+            let second_server = serve_then_reset(b, rx2);
+            let second = client
+                .send(Req::get("/repos/o/r", "t"))
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("round {round}: the first read after a restart failed: {e}")
+                });
+            assert_eq!(second.status, 200);
+            tx2.send(()).unwrap();
+            second_server.join().unwrap();
+        }
     }
 }
