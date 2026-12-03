@@ -3300,3 +3300,124 @@ async fn ordinary_seat_keeps_one_cannot_start_notice_across_256_257_boundary() {
         stop(tx, j).await;
     }
 }
+
+/// r5 forge review 5777 (P1 · `inbox_record.rs:761, :874`): after a Phase 3 commit loses
+/// its reply, a lagged direct-get read returning the reservation revision must NEVER let
+/// cleanup purge the committed notice payload. Claiming cleanup with an index CAS at the
+/// reservation revision fails with `Conflict` against the committed index, rereads and
+/// adopts the committed notice (or retries cleanly if reads stay lagged), and a fresh
+/// restart before TERM terminates once and delivers the dead-letter notice once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_reservation_read_after_lost_phase3_reply_preserves_notice_payload_across_restart() {
+    // Test both 1 lagged recovery read (r5's exact repro) and 6 consecutive lagged reads
+    // spanning inline retries and `tick_release_retry`.
+    for stale_reads in [1usize, 6usize] {
+        let mut h = harness();
+        headless_controller(&mut h);
+        h.opts.max_failures = 1;
+        h.opts.hub_retry = Duration::from_millis(50);
+        h.script("codex", "echo fail >&2; exit 9");
+
+        let (tx_a, j_a) = h.start(&["claude"]);
+        eventually("Bridge A adopted gen 1", || {
+            h.bus
+                .release_record("claude")
+                .and_then(|r| r.fence)
+                .is_some_and(|f| f.generation == 1)
+        })
+        .await;
+
+        h.bus.hold_notice_puts();
+        let seq = h.bus.push(
+            "claude",
+            message(
+                Kind::Note,
+                "coord",
+                &format!("[coord] Alert: lagged read after lost Phase 3 ({stale_reads})"),
+            ),
+        );
+        eventually(
+            "Bridge A ran once, committed Phase 1 reservation, and paused before Phase 2 put",
+            || {
+                h.calls("codex").len() == 1
+                    && h.bus.notice_puts_held() == 1
+                    && h.bus
+                        .release_record("claude")
+                        .is_some_and(|r| r.reserved_slots.get(&0) == Some(&0))
+            },
+        )
+        .await;
+
+        let (reserve_rec, reserve_rev) = h.bus.release_record_with_rev("claude").unwrap();
+        // Phase 3 commits the final decision + notice on the broker leader and loses its
+        // reply; the next `stale_reads` direct-get reads return the lagged reservation.
+        // Fail TERM so we stop before TERM and recover with fresh in-memory state.
+        h.bus.lose_release_write_replies(1);
+        h.bus
+            .lag_release_reads(reserve_rec, reserve_rev, stale_reads);
+        h.bus.fail_term(seq, usize::MAX);
+        h.bus.unblock_notice_puts();
+
+        eventually(
+            "cleanup-claim CAS conflicted, adopted committed decision+notice, and dropped seq from owed",
+            || {
+                h.bus
+                    .held_record("claude")
+                    .is_some_and(|r| !r.owed.contains(&seq))
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            h.bus.events(seq).is_empty(),
+            "stale_reads={stale_reads}: TERM still blocked before restart"
+        );
+        assert!(
+            h.bus.release_notice_live("claude", 0),
+            "stale_reads={stale_reads}: committed notice payload must NOT be purged on stale read"
+        );
+        assert_eq!(
+            h.bus.release_notice_puts(),
+            1,
+            "stale_reads={stale_reads}: notice payload written once"
+        );
+        let rec = h.bus.release_record("claude").unwrap();
+        assert!(
+            rec.decisions.contains_key(&seq)
+                && rec.notices.len() == 1
+                && rec.reserved_slots.is_empty()
+                && rec.purge_slots.is_empty(),
+            "stale_reads={stale_reads}: broker index keeps committed decision and notice: {rec:?}"
+        );
+
+        // Crash/stop before TERM, then recover with fresh in-memory state and redeliver.
+        stop(tx_a, j_a).await;
+        h.bus.fail_term(seq, 0);
+        let (tx_b, j_b) = h.start(&["claude"]);
+        h.bus.redeliver(
+            "claude",
+            seq,
+            message(
+                Kind::Note,
+                "coord",
+                &format!("[coord] Alert: lagged read after lost Phase 3 ({stale_reads})"),
+            ),
+        );
+        eventually(
+            "fresh restart terminated once, delivered dead-letter notice once, and cleared index",
+            || {
+                h.bus.events(seq) == [Ev::Term]
+                    && h.bus.sent_containing("[bridge] Dead letter:").len() == 1
+                    && h.bus.release_record("claude").is_some_and(|r| r.is_empty())
+                    && !h.bus.release_notice_live("claude", 0)
+            },
+        )
+        .await;
+        assert_eq!(
+            h.calls("codex").len(),
+            1,
+            "stale_reads={stale_reads}: handled delivery must never run a second turn"
+        );
+        stop(tx_b, j_b).await;
+    }
+}

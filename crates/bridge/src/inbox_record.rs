@@ -748,7 +748,20 @@ impl<B: BusApi> Bridge<B> {
             return Err(BusError::LeaseLost { name: lock_name });
         }
         let mut newly_persisted = 0usize;
+        if remote_rev < st.release.revision {
+            return Err(BusError::Nats(format!(
+                "stale release record read at rev {remote_rev} (local rev {})",
+                st.release.revision
+            )));
+        }
         if remote_rev > st.release.revision {
+            for id in remote.notices.keys() {
+                if !st.release.state.notices.contains_key(id)
+                    && !st.release.notice_bodies.contains_key(id)
+                {
+                    st.release.reconcile_notices.insert(id.clone());
+                }
+            }
             st.release.state = remote.clone();
             st.release.revision = remote_rev;
             for item in &mut st.releasing {
@@ -760,6 +773,91 @@ impl<B: BusApi> Bridge<B> {
         }
         st.release.written = Some(remote);
         Ok(newly_persisted)
+    }
+
+    /// Move any `reserved_slots` into `purge_slots` via a linearizable index CAS at
+    /// `st.release.revision` before purging any slot payload.
+    ///
+    /// A direct-get read (`inbox_release_get`) can return a lagged reservation revision
+    /// even after Phase 3 committed the decision and notice on the broker leader. Claiming
+    /// cleanup with an index CAS at the observed reservation revision either:
+    /// - succeeds, advancing the index revision so no prior Phase 3 write can commit and
+    ///   giving `purge_slots` exclusive durable ownership of those slots; or
+    /// - conflicts against a committed Phase 3 (or takeover), in which case we reread and
+    ///   adopt the committed notice (or stop on `LeaseLost`) without purging the payload.
+    ///
+    /// Returns `true` only when every slot in `purge_slots` is durably owned for cleanup
+    /// on the broker index and `reserved_slots` is empty.
+    async fn claim_cleanup_slots(
+        &self,
+        seat: &Arc<SeatRt>,
+        st: &mut SeatState<B::Delivery>,
+    ) -> bool {
+        if st.release.state.reserved_slots.is_empty() {
+            if st.release.dirty()
+                && self
+                    .sync_release_tries(seat, st, SETTLE_TRIES)
+                    .await
+                    .is_err()
+            {
+                if !*seat.lost.borrow() {
+                    st.release.retry_at = Some(Instant::now() + self.opts.hub_retry);
+                }
+                return false;
+            }
+            return !st.release.state.purge_slots.is_empty();
+        }
+        let prev_rev = st.release.revision;
+        let mut claim = st.release.state.clone();
+        claim.fence = st.release.fence.clone();
+        for (slot, rev) in std::mem::take(&mut claim.reserved_slots) {
+            claim.purge_slots.insert(slot, rev);
+        }
+        match self.put_release_record(seat, st, claim.clone()).await {
+            Ok(()) => {
+                st.release.state = claim;
+                !st.release.state.purge_slots.is_empty()
+            }
+            Err(BusError::LeaseLost { .. }) => false,
+            Err(BusError::Conflict { .. }) => {
+                match self.reconcile_uncertain_release_write(seat, st).await {
+                    Ok(_) if st.release.revision == prev_rev => {
+                        // Reread was still lagged at the reservation revision despite the
+                        // leader returning `Conflict`: keep state uncertain and retry later
+                        // without purging any slot.
+                        st.release.written = None;
+                        st.release.retry_at = Some(Instant::now() + self.opts.hub_retry);
+                        false
+                    }
+                    Ok(_) if st.release.state.reserved_slots.is_empty() => {
+                        !st.release.state.purge_slots.is_empty() && !st.release.dirty()
+                    }
+                    Ok(_) => {
+                        st.release.retry_at = Some(Instant::now() + self.opts.hub_retry);
+                        false
+                    }
+                    Err(BusError::LeaseLost { .. }) => false,
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "hgl_ai_bridge",
+                            seat = %seat.name(),
+                            "could not reread release record after cleanup-claim conflict: {e}"
+                        );
+                        st.release.retry_at = Some(Instant::now() + self.opts.hub_retry);
+                        false
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: "hgl_ai_bridge",
+                    seat = %seat.name(),
+                    "could not claim reserved notice slots for cleanup: {e}"
+                );
+                st.release.retry_at = Some(Instant::now() + self.opts.hub_retry);
+                false
+            }
+        }
     }
 
     /// If the prior release index write had an uncertain outcome (`written == None`),
@@ -808,10 +906,10 @@ impl<B: BusApi> Bridge<B> {
         if st.release.state.purge_slots.is_empty() && st.release.state.reserved_slots.is_empty() {
             return;
         }
-        let mut work: BTreeMap<u64, u64> = st.release.state.reserved_slots.clone();
-        for (&slot, &rev) in &st.release.state.purge_slots {
-            work.insert(slot, rev);
+        if !self.claim_cleanup_slots(seat, st).await {
+            return;
         }
+        let work: BTreeMap<u64, u64> = st.release.state.purge_slots.clone();
         let mut purged_any = false;
         let mut failed_any = false;
         for (slot, expected_rev) in work {
@@ -825,7 +923,6 @@ impl<B: BusApi> Bridge<B> {
             {
                 Ok(_) => {
                     st.release.state.purge_slots.remove(&slot);
-                    st.release.state.reserved_slots.remove(&slot);
                     purged_any = true;
                 }
                 Err(BusError::Conflict { .. }) => {
@@ -865,7 +962,6 @@ impl<B: BusApi> Bridge<B> {
                     }
                     if !live && cur_rev > expected_rev {
                         st.release.state.purge_slots.remove(&slot);
-                        st.release.state.reserved_slots.remove(&slot);
                         purged_any = true;
                         continue;
                     }
@@ -876,7 +972,6 @@ impl<B: BusApi> Bridge<B> {
                     {
                         Ok(_) => {
                             st.release.state.purge_slots.remove(&slot);
-                            st.release.state.reserved_slots.remove(&slot);
                             purged_any = true;
                         }
                         Err(BusError::Conflict { .. }) => {
@@ -1005,7 +1100,7 @@ impl<B: BusApi> Bridge<B> {
                     .await;
                     return Err(BusError::LeaseLost { name: lock_name });
                 }
-                if remote == rec {
+                if remote_rev > st.release.revision && remote == rec {
                     st.release.revision = remote_rev;
                     st.release.written = Some(rec);
                     return Ok(());
@@ -1153,7 +1248,7 @@ impl<B: BusApi> Bridge<B> {
                 if !stale_live.is_empty() {
                     let mut reclaim_index = st.release.state.clone();
                     reclaim_index.fence = st.release.fence.clone();
-                    reclaim_index.reserved_slots.extend(stale_live);
+                    reclaim_index.purge_slots.extend(stale_live);
                     match self
                         .put_release_record(seat, st, reclaim_index.clone())
                         .await

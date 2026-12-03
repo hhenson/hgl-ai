@@ -76,6 +76,9 @@ struct Inner {
     notice_purges_held: AtomicU64,
     release_refused: std::sync::atomic::AtomicBool,
     release_read_failures: Mutex<usize>,
+    /// Stale `(record, rev)` snapshots returned by the next `inbox_release_get` calls
+    /// (simulating JetStream KV direct-get lag behind the Raft leader).
+    stale_release_reads: Mutex<VecDeque<(hgl_ai_bus::InboxRelease, u64)>>,
     release_lost_replies: Mutex<usize>,
     /// Pause right after `inbox_release_get` reads the revision (before lease confirmation).
     release_get_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
@@ -232,6 +235,21 @@ impl FakeBus {
         g(&self.0.release_now)
             .get(&Seat::new(seat).unwrap())
             .map(|(rec, _)| rec.clone())
+    }
+    /// The durable release record and CAS revision as the hub holds them.
+    #[cfg(feature = "integration-tests")]
+    pub fn release_record_with_rev(&self, seat: &str) -> Option<(hgl_ai_bus::InboxRelease, u64)> {
+        g(&self.0.release_now)
+            .get(&Seat::new(seat).unwrap())
+            .cloned()
+    }
+    /// Return a lagged `(rec, rev)` snapshot from the next `n` `inbox_release_get` calls.
+    #[cfg(feature = "integration-tests")]
+    pub fn lag_release_reads(&self, rec: hgl_ai_bus::InboxRelease, rev: u64, n: usize) {
+        let mut q = g(&self.0.stale_release_reads);
+        for _ in 0..n {
+            q.push_back((rec.clone(), rev));
+        }
     }
     /// Every committed durable release record written for `seat`, oldest first.
     #[cfg(feature = "integration-tests")]
@@ -880,10 +898,14 @@ impl BusApi for FakeBus {
                 return Err(BusError::Nats("release record unreadable".into()));
             }
         }
-        let snapshot = g(&self.0.release_now)
-            .get(seat)
-            .cloned()
-            .unwrap_or_else(|| (hgl_ai_bus::InboxRelease::default(), 0));
+        let snapshot = if let Some(stale) = g(&self.0.stale_release_reads).pop_front() {
+            stale
+        } else {
+            g(&self.0.release_now)
+                .get(seat)
+                .cloned()
+                .unwrap_or_else(|| (hgl_ai_bus::InboxRelease::default(), 0))
+        };
         let gate = g(&self.0.release_get_gate).clone();
         if let Some(s) = gate {
             self.0.release_gets_held.fetch_add(1, Ordering::SeqCst);
