@@ -26,6 +26,8 @@ pub struct GitReleaseEpoch {
     pub holder: String,
     pub epoch: u64,
     pub locks: String,
+    #[serde(default)]
+    pub claim_generation: u64,
     pub step: String,
 }
 
@@ -473,24 +475,86 @@ impl ReleaseWorkspace {
     }
 
     /// Advance `refs/release/epoch` on `endpoint` to a strictly newer monotonic epoch
-    /// (`>= min_epoch` and `> current.epoch`) using compare-and-set (`--force-with-lease`).
+    /// (`>= min_epoch` and `> current.epoch`), bound to the active transition `claim_generation`.
     ///
-    /// Called BEFORE committing ownership transfer on `HGL_LOCKS` so any already-dispatched
-    /// `refs/heads/public` push from a displaced holder is already fenced before ownership changes.
+    /// Before EVERY attempt:
+    /// - Calls `confirm_claim()` (refreshing the `HGL_LOCKS` transition claim so an expired
+    ///   claim stops immediately with [`Error::LeaseLost`]).
+    /// - Refuses to overwrite any `refs/release/epoch` already stamped with a newer
+    ///   `claim_generation` in the same `HGL_LOCKS` bucket (or the same `claim_generation` from
+    ///   another holder / already at `>= min_epoch`), preventing an expired claimant from
+    ///   retrying against a successor's epoch.
+    ///
     /// Returns `(installed_epoch_sha, installed_epoch_number)`.
-    pub async fn advance_fork_epoch(
+    pub async fn advance_fork_epoch<C, CFut>(
         &self,
         endpoint: &GitEndpoint,
         holder: &str,
         locks: &str,
+        claim_generation: u64,
         min_epoch: u64,
-    ) -> Result<(String, u64)> {
+        confirm_claim: C,
+    ) -> Result<(String, u64)>
+    where
+        C: FnMut() -> CFut,
+        CFut: std::future::Future<Output = Result<()>>,
+    {
+        self.advance_fork_epoch_with_hook(
+            endpoint,
+            holder,
+            locks,
+            claim_generation,
+            min_epoch,
+            confirm_claim,
+            || async {},
+        )
+        .await
+    }
+
+    /// Testable variant of [`Self::advance_fork_epoch`] allowing a hook immediately before each
+    /// `git push --force-with-lease` so tests can pause a pending fork-epoch push past the claim TTL.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn advance_fork_epoch_with_hook<C, CFut, H, HFut>(
+        &self,
+        endpoint: &GitEndpoint,
+        holder: &str,
+        locks: &str,
+        claim_generation: u64,
+        min_epoch: u64,
+        mut confirm_claim: C,
+        mut before_push: H,
+    ) -> Result<(String, u64)>
+    where
+        C: FnMut() -> CFut,
+        CFut: std::future::Future<Output = Result<()>>,
+        H: FnMut() -> HFut,
+        HFut: std::future::Future<Output = ()>,
+    {
         let tree = self.empty_tree().await?;
         let epoch_id = epoch_commit_identity();
         let epoch_time = DateTime::from_timestamp(0, 0).expect("valid unix epoch");
 
         for _ in 0..8 {
+            confirm_claim().await?;
             let current = self.read_fork_epoch(endpoint).await?;
+            if let Some((_, Some(ref existing))) = current
+                && existing.locks == locks
+            {
+                if existing.claim_generation > claim_generation {
+                    return Err(Error::LeaseLost(format!(
+                        "fork {RELEASE_EPOCH_REF} already owned by newer claim generation {} (ours is {claim_generation})",
+                        existing.claim_generation
+                    )));
+                }
+                if existing.claim_generation == claim_generation
+                    && (existing.holder != holder || existing.epoch >= min_epoch.max(1))
+                {
+                    return Err(Error::LeaseLost(format!(
+                        "fork {RELEASE_EPOCH_REF} already advanced at claim generation {claim_generation}"
+                    )));
+                }
+            }
             let current_num = current
                 .as_ref()
                 .and_then(|(_, parsed)| parsed.as_ref().map(|e| e.epoch))
@@ -500,6 +564,7 @@ impl ReleaseWorkspace {
                 holder: holder.to_string(),
                 epoch: next_num,
                 locks: locks.to_string(),
+                claim_generation,
                 step: "fenced".into(),
             })
             .map_err(|_| invalid("cannot encode fork release epoch"))?;
@@ -507,6 +572,9 @@ impl ReleaseWorkspace {
                 .commit_tree(&tree, &[], &payload, &epoch_id, epoch_time)
                 .await?;
             let expected_old = current.as_ref().map(|(sha, _)| sha.as_str()).unwrap_or("");
+
+            before_push().await;
+
             if self
                 .push_ref(endpoint, &epoch_sha, RELEASE_EPOCH_REF, Some(expected_old))
                 .await
@@ -522,7 +590,8 @@ impl ReleaseWorkspace {
 
     /// Install or verify a specific ownership epoch on `endpoint` at `refs/release/epoch`.
     ///
-    /// Returns [`Error::LeaseLost`] if a newer epoch already owns `refs/release/epoch`.
+    /// Returns [`Error::LeaseLost`] if a newer epoch or claim generation already owns
+    /// `refs/release/epoch`.
     pub async fn install_fork_epoch(
         &self,
         endpoint: &GitEndpoint,
@@ -535,14 +604,21 @@ impl ReleaseWorkspace {
         for _ in 0..4 {
             let current = self.read_fork_epoch(endpoint).await?;
             if let Some((ref cur_sha, Some(ref existing))) = current {
-                if existing.locks == owner.locks && existing.epoch > owner.epoch {
+                if existing.locks == owner.locks
+                    && (existing.epoch > owner.epoch
+                        || existing.claim_generation > owner.claim_generation)
+                {
                     return Err(Error::LeaseLost(format!(
-                        "fork {RELEASE_EPOCH_REF} already advanced to epoch {} (ours is {})",
-                        existing.epoch, owner.epoch
+                        "fork {RELEASE_EPOCH_REF} already advanced to epoch {} / claim {} (ours is {} / {})",
+                        existing.epoch,
+                        existing.claim_generation,
+                        owner.epoch,
+                        owner.claim_generation
                     )));
                 }
                 if existing.locks == owner.locks
                     && existing.epoch == owner.epoch
+                    && existing.claim_generation == owner.claim_generation
                     && existing.holder == owner.holder
                 {
                     return Ok(cur_sha.clone());
@@ -553,6 +629,7 @@ impl ReleaseWorkspace {
                 holder: owner.holder.clone(),
                 epoch: owner.epoch,
                 locks: owner.locks.clone(),
+                claim_generation: owner.claim_generation,
                 step: "fenced".into(),
             })
             .map_err(|_| invalid("cannot encode fork release epoch"))?;
@@ -601,6 +678,7 @@ impl ReleaseWorkspace {
             holder: owner.holder.clone(),
             epoch: owner.epoch,
             locks: owner.locks.clone(),
+            claim_generation: owner.claim_generation,
             step: format!("commit:{target_ref}:{commit}:{expected_epoch}"),
         })
         .map_err(|_| invalid("cannot encode fork release epoch commit"))?;

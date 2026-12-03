@@ -4029,11 +4029,13 @@ async fn fenced_inflight_record_write_and_atomic_git_push_reject_displaced_holde
         holder: "holder-1".into(),
         epoch: 1,
         locks: "test-locks".into(),
+        claim_generation: 1,
     };
     let id2 = LeaseIdentity {
         holder: "holder-2".into(),
         epoch: 2,
         locks: "test-locks".into(),
+        claim_generation: 2,
     };
 
     let e1 = ws1.install_fork_epoch(&fork_ep, &id1).await.unwrap();
@@ -4635,4 +4637,346 @@ async fn fence_before_transfer_blocks_empty_and_existing_writes_before_lock_move
 
     let _ = l1_ex.release().await;
     let _ = l2_ex.release().await;
+}
+
+/// Review 5925 P1 #1 (`store.rs:626`, `git.rs:492`):
+/// A transition claim that expires while its first fork-epoch push is pending MUST NOT retry
+/// against or overwrite a successor claimant's epoch; the winner's record write and public-ref
+/// update MUST both succeed.
+#[tokio::test]
+async fn expired_claim_fork_push_cannot_overwrite_successor_epoch_after_ttl() {
+    use std::time::Duration;
+
+    use super::git::ReleaseWorkspace;
+    use super::store::lease_key;
+    use crate::Error;
+
+    // 1. Pure-Git claim-generation guard: even if `confirm_claim` succeeds, an older
+    //    `claim_generation` MUST refuse to overwrite a successor's `claim_generation`.
+    let fork_git = GitFixture::new("claim-gen-git");
+    fork_git.commit_file("a.txt", "0\n", "init");
+    let fork_git_ep = GitEndpoint::unauthenticated(fork_git.url());
+    let ws = ReleaseWorkspace::new().await.unwrap();
+    let (winner_sha, _) = ws
+        .advance_fork_epoch(&fork_git_ep, "winner", "locks-1", 5, 1, || async { Ok(()) })
+        .await
+        .unwrap();
+    let stale_err = ws
+        .advance_fork_epoch(&fork_git_ep, "stale", "locks-1", 4, 1, || async { Ok(()) })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(stale_err, Error::LeaseLost(_)),
+        "older claim_generation must fail with Error::LeaseLost, got {stale_err:?}"
+    );
+    let (cur_sha, _) = ws.read_fork_epoch(&fork_git_ep).await.unwrap().unwrap();
+    assert_eq!(
+        cur_sha, winner_sha,
+        "stale claim must leave winner's fork epoch untouched"
+    );
+
+    // 2. Live JetStream with `locks_max_age = 1s`: pause Claimant 1's first fork-epoch push
+    //    past the claim TTL, let Claimant 2 complete takeover on the same fork endpoint, then
+    //    resume Claimant 1. Claimant 1 MUST fail with `Error::LeaseLost` without overwriting
+    //    Claimant 2's fork epoch, and BOTH Claimant 2's record write AND public-ref push succeed!
+    let Some(hub) = crate::live_tests::hub() else {
+        return;
+    };
+    let bus = hgl_ai_bus::Bus::connect_url(hub.url_for_test(), None)
+        .await
+        .unwrap();
+    bus.provision_with(hgl_ai_bus::ProvisionOptions {
+        locks_max_age: Duration::from_secs(1),
+    })
+    .await
+    .unwrap();
+    let store = BusReleaseStore::new(&bus);
+
+    let fork = GitFixture::new("claim-ttl-fork");
+    let c0 = fork.commit_file("x.txt", "0\n", "init");
+    let fork_ep = GitEndpoint::unauthenticated(fork.url());
+
+    let l0 = store
+        .acquire_release_lease("claim-ttl", "holder-0", Some(&fork_ep))
+        .await
+        .unwrap();
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    let bus_c1 = hgl_ai_bus::Bus::connect_url(hub.url_for_test(), None)
+        .await
+        .unwrap();
+    let ep_c1 = fork_ep.clone();
+    let mut entered_tx = Some(entered_tx);
+    let mut resume_rx = Some(resume_rx);
+    let c1_task = tokio::spawn(async move {
+        let store1 = BusReleaseStore::new(&bus_c1);
+        store1
+            .take_over_release_lease_with_push_hook(
+                "claim-ttl",
+                "claimant-1",
+                "holder-0",
+                Some(&ep_c1),
+                move || {
+                    let tx = entered_tx.take();
+                    let rx = resume_rx.take();
+                    async move {
+                        if let Some(tx) = tx {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                    }
+                },
+            )
+            .await
+    });
+
+    // Wait until Claimant 1 has acquired the transition claim and is paused right before its
+    // first fork-epoch Git push, then let Claimant 1's claim expire past `locks_max_age = 1s`.
+    entered_rx.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1250)).await;
+
+    // Claimant 2 acquires the expired transition claim and completes takeover cleanly.
+    let l2 = store
+        .take_over_release_lease("claim-ttl", "claimant-2", "holder-0", Some(&fork_ep))
+        .await
+        .unwrap();
+    let l2_fork_epoch = l2
+        .fork_epoch()
+        .expect("winner holds pre-installed fork epoch");
+
+    // Resume Claimant 1's paused push: its original CAS fails, and it MUST NOT retry against
+    // Claimant 2's newer claim generation!
+    let _ = resume_tx.send(());
+    let c1_err = c1_task
+        .await
+        .unwrap()
+        .err()
+        .expect("expired claimant-1 takeover must fail");
+    assert!(
+        matches!(c1_err, Error::LeaseLost(_)),
+        "expired claimant-1 must fail with Error::LeaseLost, got {c1_err:?}"
+    );
+
+    // `HGL_LOCKS`, `HGL_BUILD`, AND fork `refs/release/epoch` STILL name Claimant 2!
+    assert_eq!(
+        bus.lock_get(&lease_key("claim-ttl"))
+            .await
+            .unwrap()
+            .unwrap()
+            .holder,
+        "claimant-2"
+    );
+    let (cur_fork_sha, _) = ws.read_fork_epoch(&fork_ep).await.unwrap().unwrap();
+    assert_eq!(
+        cur_fork_sha, l2_fork_epoch,
+        "expired claimant-1 must NOT overwrite claimant-2's fork epoch"
+    );
+
+    // BOTH Claimant 2's fenced record write AND Claimant 2's fenced public-ref push SUCCEED!
+    let rec = ReleaseBackRecord::from_baseline(&c0);
+    store
+        .save_record_fenced("claim-ttl", &rec, 0, &l2)
+        .await
+        .unwrap();
+    let ws2 = ReleaseWorkspace::new().await.unwrap();
+    ws2.fetch_branch(&fork_ep, "main", "refs/remotes/fork/main")
+        .await
+        .unwrap();
+    ws2.push_ref_fenced(
+        &fork_ep,
+        &c0,
+        "refs/heads/public",
+        "",
+        &l2.identity().unwrap(),
+        &l2_fork_epoch,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fork.public_ref().as_deref(), Some(c0.as_str()));
+
+    let _ = l0.release().await;
+    let _ = l2.release().await;
+}
+
+/// Review 5925 P1 #2 (`store.rs:653`):
+/// Once a repository has a fork-bound lease, EVERY successor (`take_over_release_lease` AND
+/// subsequent `acquire_release_lease` even after release/expiry) MUST pass the bound fork
+/// endpoint; `None` or a different fork endpoint is rejected BEFORE mutating `HGL_BUILD` or
+/// `HGL_LOCKS`.
+#[tokio::test]
+async fn fork_bound_lease_rejects_none_or_wrong_fork_across_takeover_and_expiry() {
+    use super::git::ReleaseWorkspace;
+    use super::store::lease_key;
+
+    let fork = GitFixture::new("bound-fork-primary");
+    let other_fork = GitFixture::new("bound-fork-other");
+    let c0 = fork.commit_file("a.txt", "0\n", "init");
+    let c1 = fork.commit_file("a.txt", "1\n", "v1");
+    other_fork.commit_file("b.txt", "0\n", "other");
+    let fork_ep = GitEndpoint::unauthenticated(fork.url());
+    let other_ep = GitEndpoint::unauthenticated(other_fork.url());
+
+    // 1. In-memory store enforces identical fork binding preservation.
+    let mem = MemoryReleaseStore::new();
+    let m1 = mem
+        .acquire_release_lease("bound-mem", "h1", Some(&fork_ep))
+        .await
+        .unwrap();
+    let err = mem
+        .take_over_release_lease("bound-mem", "h2", "h1", None)
+        .await
+        .err()
+        .expect("None takeover of fork-bound memory lease must fail")
+        .to_string();
+    assert!(err.contains("is bound to fork"), "{err}");
+    let err = mem
+        .take_over_release_lease("bound-mem", "h2", "h1", Some(&other_ep))
+        .await
+        .err()
+        .expect("wrong-fork takeover of fork-bound memory lease must fail")
+        .to_string();
+    assert!(err.contains("is bound to fork"), "{err}");
+    m1.release().await.unwrap();
+    let err = mem
+        .acquire_release_lease("bound-mem", "h2", None)
+        .await
+        .err()
+        .expect("None acquire after fork-bound memory lease must fail")
+        .to_string();
+    assert!(err.contains("is bound to fork"), "{err}");
+    let m2 = mem
+        .acquire_release_lease("bound-mem", "h2", Some(&fork_ep))
+        .await
+        .unwrap();
+    m2.release().await.unwrap();
+
+    // 2. Live JetStream + bare Git fork binding enforcement across takeover and release.
+    let Some(hub) = crate::live_tests::hub() else {
+        return;
+    };
+    let bus = hgl_ai_bus::Bus::connect_url(hub.url_for_test(), None)
+        .await
+        .unwrap();
+    bus.provision().await.unwrap();
+    let store = BusReleaseStore::new(&bus);
+
+    let l1 = store
+        .acquire_release_lease("fork-bound", "holder-1", Some(&fork_ep))
+        .await
+        .unwrap();
+    let e1 = l1.fork_epoch().unwrap();
+    let id1 = l1.identity().unwrap();
+
+    // `None` takeover MUST fail BEFORE mutating `HGL_BUILD` or `HGL_LOCKS`!
+    let none_err = store
+        .take_over_release_lease("fork-bound", "holder-2", "holder-1", None)
+        .await
+        .err()
+        .expect("takeover with None on fork-bound lease must be refused")
+        .to_string();
+    assert!(none_err.contains("is bound to fork"), "{none_err}");
+    assert_eq!(
+        bus.lock_get(&lease_key("fork-bound"))
+            .await
+            .unwrap()
+            .unwrap()
+            .holder,
+        "holder-1",
+        "refused None takeover must leave HGL_LOCKS untouched"
+    );
+
+    // Wrong-fork takeover MUST also fail BEFORE mutating `HGL_BUILD` or `HGL_LOCKS`!
+    let wrong_err = store
+        .take_over_release_lease("fork-bound", "holder-2", "holder-1", Some(&other_ep))
+        .await
+        .err()
+        .expect("takeover with different fork endpoint must be refused")
+        .to_string();
+    assert!(wrong_err.contains("is bound to fork"), "{wrong_err}");
+    assert_eq!(
+        bus.lock_get(&lease_key("fork-bound"))
+            .await
+            .unwrap()
+            .unwrap()
+            .holder,
+        "holder-1"
+    );
+
+    // Because both bad takeovers were refused before touching any epoch, Holder 1 still cleanly
+    // commits its initial record + public ref.
+    let rec0 = ReleaseBackRecord::from_baseline(&c0);
+    let rev1 = store
+        .save_record_fenced("fork-bound", &rec0, 0, &l1)
+        .await
+        .unwrap();
+    let ws = ReleaseWorkspace::new().await.unwrap();
+    ws.fetch_branch(&fork_ep, "main", "refs/remotes/fork/main")
+        .await
+        .unwrap();
+    let e1_after = ws
+        .push_ref_fenced(&fork_ep, &c0, "refs/heads/public", "", &id1, &e1)
+        .await
+        .unwrap();
+    assert_eq!(fork.public_ref().as_deref(), Some(c0.as_str()));
+
+    // Takeover WITH the bound fork endpoint succeeds and fences Holder 1 on BOTH `HGL_BUILD`
+    // and existing fork `refs/heads/public`!
+    let l2 = store
+        .take_over_release_lease("fork-bound", "holder-2", "holder-1", Some(&fork_ep))
+        .await
+        .unwrap();
+    let rec1 = ReleaseBackRecord::from_baseline(&c1);
+    assert!(matches!(
+        store
+            .save_record_fenced("fork-bound", &rec1, rev1, &l1)
+            .await,
+        Err(crate::Error::LeaseLost(_))
+    ));
+    assert!(matches!(
+        ws.push_ref_fenced(&fork_ep, &c1, "refs/heads/public", &c0, &id1, &e1_after)
+            .await,
+        Err(crate::Error::LeaseLost(_))
+    ));
+    assert_eq!(fork.public_ref().as_deref(), Some(c0.as_str()));
+
+    // Release l2 (`HGL_LOCKS` is now free): acquiring with `None` or wrong fork MUST STILL fail!
+    l2.release().await.unwrap();
+    let _ = l1.release().await;
+    let reacquire_none = store
+        .acquire_release_lease("fork-bound", "holder-3", None)
+        .await
+        .err()
+        .expect("re-acquire with None after fork-bound lease must be refused")
+        .to_string();
+    assert!(
+        reacquire_none.contains("is bound to fork"),
+        "{reacquire_none}"
+    );
+    let reacquire_wrong = store
+        .acquire_release_lease("fork-bound", "holder-3", Some(&other_ep))
+        .await
+        .err()
+        .expect("re-acquire with wrong fork must be refused")
+        .to_string();
+    assert!(
+        reacquire_wrong.contains("is bound to fork"),
+        "{reacquire_wrong}"
+    );
+    assert!(
+        bus.lock_get(&lease_key("fork-bound"))
+            .await
+            .unwrap()
+            .is_none(),
+        "refused re-acquire must leave HGL_LOCKS empty"
+    );
+
+    // Re-acquire WITH the bound fork succeeds cleanly.
+    let l3 = store
+        .acquire_release_lease("fork-bound", "holder-3", Some(&fork_ep))
+        .await
+        .unwrap();
+    l3.release().await.unwrap();
 }

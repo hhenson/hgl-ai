@@ -1731,7 +1731,7 @@ pub fn render_message(
     out
 }
 
-fn normalize_endpoint_url(url: &str) -> String {
+pub(crate) fn normalize_endpoint_url(url: &str) -> String {
     let trimmed = url.trim().trim_end_matches('/');
     trimmed
         .strip_suffix(".git")

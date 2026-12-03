@@ -2,9 +2,11 @@
 //! `HGL_BUILD/release-back-epoch.<repo>` namespace, and compare-and-set writes fenced by
 //! the bucket stream's last sequence (mirroring `builder.rs` / hgl-ai#774).
 //!
-//! Callers advance the durable epoch (alongside fork Git's `refs/release/epoch`) BEFORE
-//! committing ownership transfer on `HGL_LOCKS/release-back.<repo>`, so no already-dispatched
-//! write from a displaced holder can succeed after ownership transfers.
+//! Callers advance the durable epoch (alongside fork Git's `refs/release/epoch`) while
+//! holding the transition claim (`HGL_LOCKS/release-back-claim.<repo>`) and BEFORE
+//! committing ownership transfer on `HGL_LOCKS/release-back.<repo>`, binding each epoch
+//! update to the claim generation and preserving any bound fork endpoint across every
+//! subsequent acquisition or takeover.
 
 use async_nats::jetstream::context::{Publish, PublishErrorKind, RequestErrorKind};
 use async_nats::jetstream::kv;
@@ -12,7 +14,7 @@ use hgl_ai_proto::build::KV_BUILD;
 use hgl_ai_proto::repo_key;
 use serde::{Deserialize, Serialize};
 
-use super::{Bus, BusError, Result, check_kv_key, check_value_size, nats, utc_now_stamp};
+use super::{Bus, BusError, Lease, Result, check_kv_key, check_value_size, nats, utc_now_stamp};
 
 const STEP_ATTEMPTS: u32 = 16;
 
@@ -42,11 +44,19 @@ pub struct ReleaseBackEpoch {
     pub at: String,
     pub epoch: u64,
     pub locks: String,
+    #[serde(default)]
+    pub claim_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_url: Option<String>,
 }
 
 impl ReleaseBackEpoch {
     fn same_owner(&self, other: &Self) -> bool {
-        self.holder == other.holder && self.epoch == other.epoch && self.locks == other.locks
+        self.holder == other.holder
+            && self.epoch == other.epoch
+            && self.locks == other.locks
+            && self.claim_generation == other.claim_generation
+            && self.fork_url == other.fork_url
     }
 }
 
@@ -69,6 +79,14 @@ impl ReleaseBackFence {
 
     pub fn epoch_number(&self) -> u64 {
         self.epoch.epoch
+    }
+
+    pub fn claim_generation(&self) -> u64 {
+        self.epoch.claim_generation
+    }
+
+    pub fn fork_url(&self) -> Option<&str> {
+        self.epoch.fork_url.as_deref()
     }
 
     pub fn locks(&self) -> &str {
@@ -108,34 +126,47 @@ impl Bus {
         Ok(Some(epoch))
     }
 
-    /// Advance `repo`'s durable `HGL_BUILD/release-back-epoch.<repo>` entry BEFORE committing
-    /// ownership on `HGL_LOCKS/release-back.<repo>`.
+    /// Advance `repo`'s durable `HGL_BUILD/release-back-epoch.<repo>` entry under `claim`
+    /// (`HGL_LOCKS/release-back-claim.<repo>`) BEFORE committing ownership on
+    /// `HGL_LOCKS/release-back.<repo>`.
     ///
-    /// Before mutating the epoch, verifies `HGL_LOCKS/release-back.<repo>` eligibility:
-    /// - When `expected_stale` is `None` (normal acquisition), fails with [`BusError::Held`] if
-    ///   anyone currently holds `HGL_LOCKS`.
-    /// - When `expected_stale` is `Some(stale)` (takeover), fails with [`BusError::Held`] if
-    ///   anyone other than `stale` holds `HGL_LOCKS`.
-    ///
-    /// Installs a strictly newer epoch (`>= min_epoch` and `> current.epoch`) fenced by
-    /// `Nats-Expected-Last-Sequence` and verifies stale-write rejection.
+    /// Enforces on every CAS attempt:
+    /// - `claim.refresh()` succeeds (expired or displaced claims stop with [`BusError::LeaseLost`]).
+    /// - No same-or-newer claim generation in the same `HGL_LOCKS` bucket already installed an
+    ///   epoch (prevents an expired claimant from overwriting a successor's epoch).
+    /// - `HGL_LOCKS/release-back.<repo>` matches `expected_stale` (`None` = must be free;
+    ///   `Some(stale)` = must be free or held by `stale`).
+    /// - Once a repository is bound to a fork URL (`existing.fork_url == Some(bound)`), every
+    ///   subsequent epoch advance MUST pass `fork_url == Some(bound)`.
     pub async fn release_back_epoch_advance(
         &self,
+        claim: &mut Lease,
         repo: &str,
         holder: &str,
-        locks_id: &str,
         min_epoch: u64,
         expected_stale: Option<&str>,
+        fork_url: Option<&str>,
     ) -> Result<ReleaseBackFence> {
         let repo_k = repo_key(repo);
+        let expected_claim = release_back_claim_key(&repo_k);
+        if claim.name() != expected_claim {
+            return Err(BusError::Nats(format!(
+                "release repo {repo_k} requires transition claim {expected_claim}, not {}",
+                claim.name()
+            )));
+        }
         let lease_name = release_back_lease_key(&repo_k);
         let key = release_back_epoch_key(&repo_k);
         check_kv_key(&key)?;
         let store = self.store(&self.build, KV_BUILD).await?;
         let at = utc_now_stamp();
+        let locks_id = claim.identity().to_string();
+        let claim_gen = claim.generation();
         let mut last = None;
 
         for _ in 0..STEP_ATTEMPTS {
+            claim.refresh().await?;
+
             if let Some(held) = self.lock_get(&lease_name).await?
                 && expected_stale != Some(held.holder.as_str())
             {
@@ -152,21 +183,40 @@ impl Bus {
                 last = Some(sequence_conflict(&key, sequence));
                 continue;
             }
-            let current_epoch_num = match current.and_then(|e| e.value) {
+            let existing = match current.and_then(|e| e.value) {
                 Some(value) => {
                     let parsed: ReleaseBackEpoch = serde_json::from_slice(&value)
                         .map_err(|e| nats(&format!("reading release epoch {key}"), e))?;
-                    parsed.epoch
+                    Some(parsed)
                 }
-                None => 0,
+                None => None,
             };
 
+            if let Some(ref prev) = existing {
+                if prev.locks == locks_id && prev.claim_generation >= claim_gen {
+                    return Err(BusError::LeaseLost { name: lease_name });
+                }
+                if let Some(bound) = prev.fork_url.as_deref()
+                    && fork_url != Some(bound)
+                {
+                    return Err(BusError::Nats(format!(
+                        "release lease for {repo_k} is bound to fork {bound}; successor must fence the bound fork"
+                    )));
+                }
+            }
+
+            let current_epoch_num = existing.as_ref().map_or(0, |e| e.epoch);
             let next_epoch_num = current_epoch_num.saturating_add(1).max(min_epoch.max(1));
+            let bound_fork = existing
+                .and_then(|e| e.fork_url)
+                .or_else(|| fork_url.map(String::from));
             let epoch = ReleaseBackEpoch {
                 holder: holder.to_string(),
                 at: at.clone(),
                 epoch: next_epoch_num,
-                locks: locks_id.to_string(),
+                locks: locks_id.clone(),
+                claim_generation: claim_gen,
+                fork_url: bound_fork,
             };
             let value = serde_json::to_vec(&epoch)
                 .map_err(|e| nats(&format!("encoding release epoch {key}"), e))?;
