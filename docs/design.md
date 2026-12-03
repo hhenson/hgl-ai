@@ -2383,7 +2383,8 @@ hgl-ai#749.
 All three are answered; the records are comments on hgl-ai#755. None is open.
 
 - **A. Where the write credential lives** (thread `q-52b57de2`,
-  [record](https://github.com/hhenson/hgl-ai/issues/755#issuecomment-7366340078)). HPH, 2026-12-03:
+  [record](https://github.com/hhenson/hgl-ai/issues/755#issuecomment-7366340078)).
+  HPH, 2026-12-03:
   "The exact control mechanism can be experimented with, but it needs to support
   operations over multiple distributed computers" and "Ultimately the objective is
   mostly to reduce the amount of work and time spent on tasks that can be automated
@@ -2393,10 +2394,12 @@ All three are answered; the records are comments on hgl-ai#755. None is open.
   bridge first (ACCESS-4), custody on the hub alone as a possible later experiment
   (ACCESS-28).
 - **B. Free comments** (thread `q-4ecaeb8c`,
-  [record](https://github.com/hhenson/hgl-ai/issues/755#issuecomment-7366199680)). HPH, 2026-12-03: "accept a: Any seat on
+  [record](https://github.com/hhenson/hgl-ai/issues/755#issuecomment-7366199680)).
+  HPH, 2026-12-03: "accept a: Any seat on
   any mirrored issue or pull request, stamped and limited". Agreed (ACCESS-13).
 - **C. Where the controller, triage and the architect run** (thread `q-28dea0f6`,
-  [record](https://github.com/hhenson/hgl-ai/issues/755#issuecomment-7366176531)). HPH, 2026-12-03: "first get the bridge to start performing the operations as we
+  [record](https://github.com/hhenson/hgl-ai/issues/755#issuecomment-7366176531)).
+  HPH, 2026-12-03: "first get the bridge to start performing the operations as we
   want. Then once we can see the bridge is working correctly we can introduce the
   pod man controlled images where we can more finely control what each worker
   sees. I am not a fan of the multiple user-account approach". Seats stay on the
