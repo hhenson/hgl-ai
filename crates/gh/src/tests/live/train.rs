@@ -685,6 +685,7 @@ async fn busy_author_front_handoff_yields_and_returns_to_its_position() {
                     r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
                 )
                 .on("api graphql", &batch)
+                .on("/files?", "[]")
                 .on("pulls/7", &pr(7, head, branch, head != old))
                 .on("pulls/8", &pr(8, &tail, "tail", true))
                 .on(
@@ -1140,6 +1141,7 @@ async fn train_rechecks_transient_departure(failure: crate::gate::GateFailure) {
                     r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
                 )
                 .on("api graphql", &batch.to_string())
+                .on("pulls/7/files", "[]")
                 .on("pulls/8/files", "[]")
                 .on("application/vnd.github.v3.diff", &fixture("pr.diff"))
         .on("pulls/7", &pr(7))
@@ -4782,11 +4784,16 @@ async fn dry_run_predicts_three_car_train_without_writes() {
     let batch = batch.to_string();
     let gh = FakeGh::default()
         .on("compare/", r#"{"ahead_by":0}"#)
+        .on("/files?", "[]")
         .on("/comments?", "[]")
         .on("/reviews?", "[]")
         .on("/check-runs?", r#"{"check_runs":[]}"#)
         .on("/status?", r#"{"statuses":[]}"#)
         .on("git/commits/", r#"{"parents":[]}"#)
+        .on(
+            "reviewThreads",
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+        )
         .on("api graphql", &batch)
         .on("pulls/1", &pr(1, &one))
         .on("pulls/2", &pr(2, &two))

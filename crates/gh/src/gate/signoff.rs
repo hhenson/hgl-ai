@@ -101,8 +101,16 @@ pub(super) async fn check<F: Forge>(
         return Ok(Signoff::Missing);
     }
     if repo != super::RECEIPT_CARRY_REPO {
-        let mine = forge.compare_files(repo, main, signed).await?;
-        let theirs = forge.compare_files(repo, signed, main).await?;
+        let to_list = |res: Result<Vec<String>>| match res {
+            Ok(files) => Ok(super::FileList { files, whole: true }),
+            Err(crate::Error::IncompleteComparison(_)) => Ok(super::FileList {
+                files: Vec::new(),
+                whole: false,
+            }),
+            Err(e) => Err(e),
+        };
+        let mine = to_list(forge.compare_files(repo, main, signed).await)?;
+        let theirs = to_list(forge.compare_files(repo, signed, main).await)?;
         if moved_in(&mine, &theirs, &rules.global_paths).is_some() {
             return Ok(Signoff::Missing);
         }

@@ -24,7 +24,7 @@ pub use console::{
     Person, SmtpTls, Unresolved, User,
 };
 pub use fleet::{Fleet, Preference};
-pub use github::{ForgeKind, ImplementorPool, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap};
+pub use github::{ImplementorPool, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap};
 pub use owner::{Owner, OwnerTimeZone};
 pub use turns::Turns;
 
@@ -511,9 +511,6 @@ pub struct Github {
     /// Private controller or coordinator file, opened only to approve and merge a gated head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_token_file: Option<String>,
-    /// Default forge adapter for repositories without a per-repository override (FORGE-2).
-    #[serde(default, skip_serializing_if = "ForgeKind::is_github")]
-    pub forge: ForgeKind,
     /// Delegate agent-initiated landings to the fixed, separately installed sudo helper.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub landing_via_sudo: bool,
@@ -586,15 +583,6 @@ impl Github {
             .replace("{owner}", &self.owner)
             .replace("{repo}", repo)
     }
-
-    /// The configured forge adapter for `repo` (FORGE-2), defaulting to `github`.
-    pub fn forge_for(&self, repo: &str) -> ForgeKind {
-        let key = hgl_ai_proto::repo_key(repo);
-        self.gate
-            .get(&key)
-            .and_then(|gate| gate.forge)
-            .unwrap_or(self.forge)
-    }
 }
 
 fn default_controller_inbox_overdue() -> String {
@@ -645,7 +633,6 @@ impl Default for Github {
             clone_url: default_clone_url(),
             token_file: None,
             merge_token_file: None,
-            forge: ForgeKind::default(),
             landing_via_sudo: false,
         }
     }
@@ -1888,25 +1875,6 @@ anchor = "x"
         assert!(bad.validate().is_err());
         let unknown = "host = \"h\"\n[github]\nowner=\"o\"\nrepos=[]\nbranch_prefix=\"\"\nwrapper=\"w\"\nbogus=1\n";
         assert!(toml::from_str::<Config>(unknown).is_err());
-    }
-
-    #[test]
-    fn forge_adapter_configuration_resolves_per_repo_with_github_default() {
-        let mut cfg = Config::new("test");
-        assert_eq!(cfg.github.forge, ForgeKind::Github);
-        assert_eq!(cfg.github.forge_for("hgl-ai"), ForgeKind::Github);
-        assert_eq!(cfg.github.forge_for("unknown"), ForgeKind::Github);
-
-        cfg.github.forge = ForgeKind::Forgejo;
-        cfg.github.gate.entry("hgl-ai".into()).or_default().forge = Some(ForgeKind::Github);
-        assert_eq!(cfg.github.forge_for("HGL-AI"), ForgeKind::Github);
-        assert_eq!(cfg.github.forge_for("hgl_spec"), ForgeKind::Forgejo);
-
-        let saved = toml::to_string(&cfg).unwrap();
-        let reloaded: Config = toml::from_str(&saved).unwrap();
-        assert_eq!(reloaded.github.forge, ForgeKind::Forgejo);
-        assert_eq!(reloaded.github.forge_for("hgl-ai"), ForgeKind::Github);
-        assert_eq!(reloaded.github.forge_for("hgl_spec"), ForgeKind::Forgejo);
     }
 
     #[test]

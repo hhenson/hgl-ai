@@ -11,16 +11,100 @@
 pub mod github;
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::future::Future;
+use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
-use hgl_ai_config::ForgeKind;
+use hgl_ai_bus::Bus;
 
 use crate::bot::Comment;
 use crate::exec::Gh;
 use crate::guard::Guard;
 use crate::merge::{Merge, Submission};
 use crate::{Error, Result, Settings};
+
+/// Supported forge providers behind the functional [`Forge`] port (FORGE-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ForgeProvider {
+    #[default]
+    Github,
+    Forgejo,
+}
+
+/// A repository's resolved working-forge profile (`#847` contract).
+///
+/// Carries only non-secret repository metadata (`provider`, `owner`, `web_base`, `api_base`,
+/// `clone_url`). Private role credentials travel separately in [`RoleCredential`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRepo {
+    pub repo: String,
+    pub provider: ForgeProvider,
+    pub owner: String,
+    pub web_base: String,
+    pub api_base: String,
+    pub clone_url: String,
+}
+
+impl ResolvedRepo {
+    /// Construct a normalized resolved repository profile.
+    pub fn new(
+        repo: impl Into<String>,
+        provider: ForgeProvider,
+        owner: impl Into<String>,
+        web_base: impl Into<String>,
+        api_base: impl Into<String>,
+        clone_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            repo: repo.into(),
+            provider,
+            owner: owner.into(),
+            web_base: web_base.into().trim_end_matches('/').to_owned(),
+            api_base: api_base.into().trim_end_matches('/').to_owned(),
+            clone_url: clone_url.into(),
+        }
+    }
+
+    /// Derive a legacy GitHub working-repo profile until `#847`'s shared resolver lands.
+    pub fn from_legacy_github(owner: &str, repo: &str, clone_url: &str) -> Self {
+        github::legacy_resolved_repo(owner, repo, clone_url)
+    }
+
+    pub fn full_name(&self) -> String {
+        format!("{}/{}", self.owner, self.repo)
+    }
+
+    pub(crate) fn is_default_github_api(&self) -> bool {
+        github::is_default_api_base(&self.api_base)
+    }
+}
+
+/// Private, role-scoped credential references supplied separately from public repo metadata.
+///
+/// Paths are redacted from `Debug` output and never placed in public projections.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RoleCredential {
+    pub role: Option<String>,
+    pub token_file: Option<PathBuf>,
+    pub landing_token_file: Option<PathBuf>,
+}
+
+impl fmt::Debug for RoleCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RoleCredential")
+            .field("role", &self.role)
+            .field(
+                "token_file",
+                &self.token_file.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "landing_token_file",
+                &self.landing_token_file.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
 
 /// The pull request fields the gate and lander read.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -84,13 +168,6 @@ impl CheckRun {
     }
 }
 
-/// Files of a comparison; a list truncated by the forge has `whole == false`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct FileList {
-    pub files: Vec<String>,
-    pub whole: bool,
-}
-
 /// One changed file of a pull request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrFile {
@@ -112,14 +189,6 @@ impl ChangedFile {
     pub(crate) fn paths(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.path.as_str()).chain(self.previous_path.as_deref())
     }
-}
-
-/// Result of a bounded commit comparison used to check path-only rules.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChangedFiles {
-    pub files: Vec<ChangedFile>,
-    /// False when the forge truncated or size-capped the comparison.
-    pub complete: bool,
 }
 
 /// Commit metadata returned by a bounded commit read.
@@ -293,7 +362,13 @@ pub enum ApprovalOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergePoll {
     Done(Merge),
-    InProgress { status: String },
+    InProgress {
+        status: String,
+    },
+    /// A transient unreadable/5xx poll reply that may be retried until the deadline.
+    Retryable {
+        detail: String,
+    },
 }
 
 /// Functional forge port for the merge gate and the lander (FORGE-2).
@@ -350,28 +425,33 @@ pub trait Forge: Sync {
         base: &str,
     ) -> impl Future<Output = Result<u64>> + Send;
 
-    /// Changed file paths between `base` and `head`, noting whether the list is complete.
+    /// Complete sorted unique list of changed file paths between `base` and `head`.
+    /// Returns [`Error::IncompleteComparison`] if completeness cannot be established.
     fn compare_files(
         &self,
         repo: &str,
         base: &str,
         head: &str,
-    ) -> impl Future<Output = Result<FileList>> + Send;
+    ) -> impl Future<Output = Result<Vec<String>>> + Send;
 
-    /// Bounded comparison of changed files (with statuses and rename sources) between `base` and `head`.
+    /// Complete list of changed files (with statuses and rename sources) between `base` and `head`.
+    /// Returns [`Error::IncompleteComparison`] if completeness cannot be established.
     fn compare_changes(
         &self,
         repo: &str,
         base: &str,
         head: &str,
-    ) -> impl Future<Output = Result<ChangedFiles>> + Send;
+    ) -> impl Future<Output = Result<Vec<ChangedFile>>> + Send;
 
-    /// Detailed comparison file stats (paths, statuses, additions, deletions) for tier classification.
+    /// Complete comparison file stats (paths, statuses, additions, deletions) for tier classification.
+    /// `expected_files` is `Some(n)` when `base` matches the pull request's exact base and `n`
+    /// changed files are expected, allowing a provider to verify completeness against its page cap.
     fn compare_diff_stats(
         &self,
         repo: &str,
         base: &str,
         head: &str,
+        expected_files: Option<usize>,
     ) -> impl Future<Output = Result<Vec<ChangedFile>>> + Send;
 
     /// Changed files of pull request `number`.
@@ -543,20 +623,85 @@ pub enum Adapter<'a, G> {
     Github(github::GithubForge<'a, G>),
 }
 
-/// Resolve the configured forge adapter for `repo` (default `github`).
+/// Construct a forge adapter from a resolved working repository and private role credential
+/// (`#847` contract, FORGE-2).
+pub fn for_resolved<'a, G: Gh>(
+    gh: &'a G,
+    resolved: ResolvedRepo,
+    credential: RoleCredential,
+) -> Result<Adapter<'a, G>> {
+    match resolved.provider {
+        ForgeProvider::Github => Ok(Adapter::Github(github::GithubForge::from_resolved(
+            gh, resolved, credential,
+        )?)),
+        ForgeProvider::Forgejo => Err(Error::Unsupported(format!(
+            "provider:forgejo (repository {:?})",
+            resolved.repo
+        ))),
+    }
+}
+
+/// Resolve `repo` from [`Settings`] and construct its configured forge adapter.
 pub fn for_repo<'a, G: Gh>(
     gh: &'a G,
     settings: &'a Settings,
     repo: &str,
 ) -> Result<Adapter<'a, G>> {
-    match settings.forge_adapter(repo) {
-        ForgeKind::Github => Ok(Adapter::Github(github::GithubForge::new(
-            gh,
-            &settings.owner,
-        ))),
-        ForgeKind::Forgejo => Err(Error::Unsupported(format!(
-            "repository {repo:?} is configured for forge adapter \"forgejo\", which is not implemented yet"
-        ))),
+    for_resolved(
+        gh,
+        settings.resolved_repo(repo),
+        settings.role_credential_for(repo),
+    )
+}
+
+/// Emit one deduplicated controller alert when a provider cannot satisfy a required
+/// operation (FORGE-2). Best-effort: bus errors are logged and never mask the refusal.
+pub(crate) async fn alert_unsupported_once(
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    head: &str,
+    op: &str,
+) {
+    let op_clean = hgl_ai_proto::redact::single_line(op.trim(), 120);
+    let op_id: String = op_clean
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    let repo_key = s.repo_name(repo);
+    let head_key = head.to_ascii_lowercase();
+    let id = format!("forge-unsupported/{repo_key}/{number}/{head_key}/{op_id}");
+    match bus.retained_note(Some(&s.controller), 1, &id).await {
+        Ok(Some(_)) => return,
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!("checking retained forge unsupported alert: {e}");
+            return;
+        }
+    }
+    let mut note = hgl_ai_proto::Note::new(
+        s.controller.clone(),
+        s.controller.clone(),
+        hgl_ai_proto::Kind::Note,
+        format!(
+            "[{}] Alert: forge cannot satisfy {op_clean} for {repo_key}#{number} at {}; landing stopped.",
+            s.controller_runtime,
+            crate::short(head),
+        ),
+    );
+    note.repo = Some(repo_key);
+    note.issue = number;
+    note.head = Some(head.to_owned());
+    if let Err(e) = bus.send_with_id(&note, &id).await {
+        tracing::warn!("sending forge unsupported alert: {e}");
     }
 }
 
@@ -627,13 +772,18 @@ impl<G: Gh> Forge for Adapter<'_, G> {
         }
     }
 
-    async fn compare_files(&self, repo: &str, base: &str, head: &str) -> Result<FileList> {
+    async fn compare_files(&self, repo: &str, base: &str, head: &str) -> Result<Vec<String>> {
         match self {
             Self::Github(f) => f.compare_files(repo, base, head).await,
         }
     }
 
-    async fn compare_changes(&self, repo: &str, base: &str, head: &str) -> Result<ChangedFiles> {
+    async fn compare_changes(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<ChangedFile>> {
         match self {
             Self::Github(f) => f.compare_changes(repo, base, head).await,
         }
@@ -644,9 +794,10 @@ impl<G: Gh> Forge for Adapter<'_, G> {
         repo: &str,
         base: &str,
         head: &str,
+        expected_files: Option<usize>,
     ) -> Result<Vec<ChangedFile>> {
         match self {
-            Self::Github(f) => f.compare_diff_stats(repo, base, head).await,
+            Self::Github(f) => f.compare_diff_stats(repo, base, head, expected_files).await,
         }
     }
 
@@ -880,12 +1031,17 @@ impl<F: Forge> Forge for Guarded<'_, F> {
         self.forge.commits_behind(repo, head, base).await
     }
 
-    async fn compare_files(&self, repo: &str, base: &str, head: &str) -> Result<FileList> {
+    async fn compare_files(&self, repo: &str, base: &str, head: &str) -> Result<Vec<String>> {
         self.guard.check("comparing changed files").await?;
         self.forge.compare_files(repo, base, head).await
     }
 
-    async fn compare_changes(&self, repo: &str, base: &str, head: &str) -> Result<ChangedFiles> {
+    async fn compare_changes(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<ChangedFile>> {
         self.guard.check("comparing changed files").await?;
         self.forge.compare_changes(repo, base, head).await
     }
@@ -895,9 +1051,12 @@ impl<F: Forge> Forge for Guarded<'_, F> {
         repo: &str,
         base: &str,
         head: &str,
+        expected_files: Option<usize>,
     ) -> Result<Vec<ChangedFile>> {
         self.guard.check("comparing diff stats").await?;
-        self.forge.compare_diff_stats(repo, base, head).await
+        self.forge
+            .compare_diff_stats(repo, base, head, expected_files)
+            .await
     }
 
     async fn pr_files(&self, repo: &str, number: u64) -> Result<Vec<PrFile>> {

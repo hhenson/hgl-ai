@@ -5,9 +5,7 @@ use std::collections::BTreeSet;
 use hgl_ai_bus::Bus;
 use serde::Serialize;
 
-use crate::forge::{
-    self, ChangedFile, Forge, IssueRef, LabelAction, TierPullSnapshot, github::COMPARE_FILE_LIMIT,
-};
+use crate::forge::{self, ChangedFile, Forge, IssueRef, LabelAction, TierPullSnapshot};
 use crate::lock::LandLock;
 use crate::table::PrInfo;
 use crate::{Error, GateRules, Result, Settings, exec, invalid, state};
@@ -220,7 +218,8 @@ async fn issue_labels_with_forge<F: Forge>(
                 .ok_or_else(|| invalid("missing issue labels page"))?;
         }
         if !issue_risk {
-            issue_risk = risk_high_with_forge(forge, &s.owner, &resolved, &issue.labels).await?;
+            issue_risk =
+                risk_high_with_forge(forge, s.owner_for(repo), &resolved, &issue.labels).await?;
         }
         bug &= key.full_repo == full
             && issue.full_repo.eq_ignore_ascii_case(&full)
@@ -271,7 +270,7 @@ pub(crate) async fn auto_land_block_with_forge<F: Forge>(
         .issue_labels(&pr_issue)
         .await?
         .ok_or_else(|| invalid("missing labels page"))?;
-    let pr_risk = risk_high_with_forge(forge, &s.owner, &pr_issue, &labels).await?;
+    let pr_risk = risk_high_with_forge(forge, s.owner_for(repo), &pr_issue, &labels).await?;
     let issue_risk = if pr_risk {
         false
     } else {
@@ -345,12 +344,10 @@ async fn assess_with_forge<F: Forge>(
     }
     let base = main.unwrap_or(&pr.base_sha);
     hgl_ai_proto::check_head(base)?;
-    let files = forge.compare_diff_stats(repo, base, head).await?;
-    // When main advanced, the PR's older file count cannot prove completeness.
-    if files.len() >= COMPARE_FILE_LIMIT && (base != pr.base_sha || files.len() != pr.changed_files)
-    {
-        return Err(Error::TierComparisonLimit);
-    }
+    let expected_files = (base == pr.base_sha).then_some(pr.changed_files);
+    let files = forge
+        .compare_diff_stats(repo, base, head, expected_files)
+        .await?;
     if base == pr.base_sha && files.len() != pr.changed_files {
         return Err(invalid(format!(
             "{repo} #{number} has an incomplete comparison at {head} ({} of {} files)",
@@ -389,8 +386,8 @@ async fn assess_with_forge<F: Forge>(
         return Ok(None);
     }
     let pr_issue = IssueRef::new(&full, number);
-    let risk_high =
-        issue_risk || risk_high_with_forge(forge, &s.owner, &pr_issue, &current.labels).await?;
+    let risk_high = issue_risk
+        || risk_high_with_forge(forge, s.owner_for(repo), &pr_issue, &current.labels).await?;
     let (tier, paths) = classify(repo, &s.gate_rules(repo), &files, risk_high, bug);
     let bump_branch = current.head_branch.starts_with("release-bump/");
     let tier = if tier < 3
@@ -1089,7 +1086,7 @@ mod tests {
     async fn landing_tier_refuses_a_lagging_pr_comparison_at_the_file_limit() {
         let s = settings();
         let main = "b".repeat(40);
-        let files: Vec<_> = (0..crate::gate::COMPARE_FILE_LIMIT)
+        let files: Vec<_> = (0..crate::forge::github::COMPARE_FILE_LIMIT)
             .map(|i| json!({"filename": format!("docs/{i}.md"), "status": "modified", "additions": 1, "deletions": 0}))
             .collect();
         let gh = fake(&[]).on(PR_PATH, &pr(HEAD, 1, &[]).to_string()).on(

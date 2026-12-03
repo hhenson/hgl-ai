@@ -65,6 +65,7 @@ fn front_github(
                 r#"{"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{"nodes":[]}}}}"#,
             )
             .on("pulls/7/files", &fixture("pr-files.json"))
+            .on("pulls/8/files", "[]")
             .on("application/vnd.github.v3.diff", &fixture("pr.diff"))
             .on("pulls/7/reviews", "[]")
             .on("pulls/7", pr)

@@ -67,7 +67,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use hgl_ai_config::{
-    Config, ForgeKind, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap, WorkLabels, parse_duration,
+    Config, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap, WorkLabels, parse_duration,
 };
 use hgl_ai_proto::Seat;
 use regex::Regex;
@@ -103,9 +103,12 @@ pub enum Error {
     Response { what: String, msg: String },
     #[error("{0}")]
     Invalid(String),
-    /// A configured forge adapter or forge operation is not supported.
-    #[error("unsupported forge operation: {0}")]
+    /// A configured forge provider or operation cannot be satisfied (FORGE-2).
+    #[error("forge cannot satisfy {0}")]
     Unsupported(String),
+    /// A forge comparison could not be established as complete.
+    #[error("forge comparison incomplete: {0}")]
+    IncompleteComparison(String),
     /// Classified train failure whose text is static and safe to display (hgl-ai#762).
     #[error("{0}")]
     Train(train::ClassifiedError),
@@ -136,7 +139,14 @@ pub(crate) fn invalid(msg: impl Into<String>) -> Error {
 // Keep quota and authentication failures actionable without publishing raw diagnostics.
 pub(crate) fn redacted_gh_error(context: &'static str) -> impl FnOnce(Error) -> Error {
     move |error| match error {
-        e if guard::not_github(&e) || matches!(e, Error::Locked(_) | Error::Unsupported(_)) => e,
+        e if guard::not_github(&e)
+            || matches!(
+                e,
+                Error::Locked(_) | Error::Unsupported(_) | Error::IncompleteComparison(_)
+            ) =>
+        {
+            e
+        }
         Error::RateLimited(_) => Error::RateLimited(context.into()),
         Error::Auth(_) => Error::Auth(context.into()),
         _ => invalid(context),
@@ -195,7 +205,11 @@ pub struct Settings {
     /// Local installation identity recorded by landing commands for stale recovery.
     pub landing_host_id: Option<String>,
     pub owner: String,
-    pub forge: ForgeKind,
+    /// Per-repository resolved working-forge profiles (`#847` contract).
+    /// When empty for a repo, [`Settings::resolved_repo`] derives legacy `[github]` values.
+    pub resolved_repos: BTreeMap<String, forge::ResolvedRepo>,
+    /// Private role credential references kept separate from public repository metadata.
+    pub role_credential: forge::RoleCredential,
     pub(crate) receipt_carry_url: String,
     clone_url: String,
     pub repos: Vec<String>,
@@ -294,7 +308,12 @@ impl Settings {
             host: cfg.host.clone(),
             landing_host_id: None,
             owner: g.owner.clone(),
-            forge: g.forge,
+            resolved_repos: BTreeMap::new(),
+            role_credential: forge::RoleCredential {
+                role: Some("controller".into()),
+                token_file: g.token_file.as_deref().map(PathBuf::from),
+                landing_token_file: g.merge_token_file.as_deref().map(PathBuf::from),
+            },
             receipt_carry_url: g.clone_url_for(gate::RECEIPT_CARRY_REPO),
             clone_url: g.clone_url.clone(),
             repos: g.repos.clone(),
@@ -398,12 +417,41 @@ impl Settings {
         )
     }
 
+    /// Resolve `repo` to its working-forge profile (`#847` contract).
+    ///
+    /// Uses an explicit resolved entry when present, otherwise derives the legacy
+    /// `[github]` profile from `owner` and `clone_url`.
+    pub fn resolved_repo(&self, repo: &str) -> forge::ResolvedRepo {
+        let key = self.repo_name(repo);
+        if let Some(resolved) = self.resolved_repos.get(&key) {
+            return resolved.clone();
+        }
+        let clone_url = self
+            .clone_url
+            .replace("{owner}", &self.owner)
+            .replace("{repo}", repo);
+        forge::ResolvedRepo::from_legacy_github(&self.owner, repo, &clone_url)
+    }
+
+    /// The resolved repository owner for `repo`.
+    pub fn owner_for(&self, repo: &str) -> &str {
+        let key = self.repo_name(repo);
+        self.resolved_repos
+            .get(&key)
+            .map(|r| r.owner.as_str())
+            .unwrap_or(&self.owner)
+    }
+
     /// `owner/name`
     pub fn full(&self, repo: &str) -> String {
-        format!("{}/{}", self.owner, repo)
+        format!("{}/{}", self.owner_for(repo), repo)
     }
 
     pub(crate) fn clone_url_for(&self, repo: &str) -> String {
+        let key = self.repo_name(repo);
+        if let Some(resolved) = self.resolved_repos.get(&key) {
+            return resolved.clone_url.clone();
+        }
         self.clone_url
             .replace("{owner}", &self.owner)
             .replace("{repo}", repo)
@@ -421,12 +469,9 @@ impl Settings {
         out
     }
 
-    /// The configured forge adapter for `repo` (FORGE-2), defaulting to `github`.
-    pub fn forge_adapter(&self, repo: &str) -> ForgeKind {
-        self.gates
-            .get(&self.repo_name(repo))
-            .and_then(|gate| gate.forge)
-            .unwrap_or(self.forge)
+    /// The private role credential reference for `repo`.
+    pub fn role_credential_for(&self, _repo: &str) -> forge::RoleCredential {
+        self.role_credential.clone()
     }
 
     /// The repository argument as a key for records, locks, pins and gate rules.

@@ -42,9 +42,17 @@ pub use crate::builds::{GateBuilds, VerdictState};
 use crate::exec::Gh;
 use crate::forge::{self, Forge, Guarded, LandingTarget, ReviewThread, ReviewThreadComment};
 pub use crate::forge::{
-    CheckRun, FileList, PrFile, PullRequest as Pr,
-    github::{COMPARE_FILE_LIMIT, commit_statuses, compare_files, latest_checks, pr_files},
+    CheckRun, PrFile, PullRequest as Pr,
+    github::{commit_statuses, compare_files, latest_checks, pr_files},
 };
+
+/// Files of a comparison for gate overlap checks; `whole == false` when the provider
+/// reported the comparison incomplete.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FileList {
+    pub files: Vec<String>,
+    pub whole: bool,
+}
 use crate::guard::Guard;
 use crate::intent::{self, Change, Lander};
 use crate::landing::{self, Put, Verdict as Landing};
@@ -128,13 +136,16 @@ pub(crate) async fn skip_local_verdicts_with_forge<F: Forge>(
     if patterns.is_empty() {
         return Ok(false);
     }
-    let changes = forge.compare_changes(repo, base, head).await?;
+    let files = match forge.compare_changes(repo, base, head).await {
+        Ok(files) => files,
+        Err(Error::IncompleteComparison(_)) => return Ok(false),
+        Err(e) => return Err(e),
+    };
     let matches = |name: Option<&str>| {
         name.is_some_and(|s| !s.is_empty() && patterns.iter().any(|pattern| pattern.is_match(s)))
     };
-    Ok(changes.complete
-        && !changes.files.is_empty()
-        && changes.files.iter().all(|f| {
+    Ok(!files.is_empty()
+        && files.iter().all(|f| {
             matches(Some(&f.path))
                 && match f.status.as_str() {
                     "renamed" | "copied" => matches(f.previous_path.as_deref()),
@@ -1583,7 +1594,12 @@ const RECEIPT_WINDOW: usize = 1000;
 /// The review receipts for `repo` #`pr` among the controller's notes on the hub (HGL_NOTES
 /// keeps 14 days): `receipt` notes whose body holds PROTO-19 JSON for this pull request.
 pub async fn receipts(bus: &Bus, s: &Settings, repo: &str, pr: u64) -> Result<Vec<SeenReceipt>> {
-    let mut out = all_receipts(bus, s).await?;
+    let hosts = bus.hosts().await?;
+    let owner = s.owner_for(repo);
+    let mut out = read_receipts_for_owner(bus, s, owner, |r| {
+        r.kind == ReceiptKind::Review && state::reviewer_family_matches(&hosts, r) != Some(false)
+    })
+    .await?;
     out.retain(|r| r.receipt.repo == repo && r.receipt.pr == pr);
     Ok(out)
 }
@@ -1628,6 +1644,15 @@ async fn read_receipts(
     s: &Settings,
     eligible: impl Fn(&ReviewReceipt) -> bool + Send,
 ) -> Result<Vec<SeenReceipt>> {
+    read_receipts_for_owner(bus, s, &s.owner, eligible).await
+}
+
+async fn read_receipts_for_owner(
+    bus: &Bus,
+    s: &Settings,
+    owner: &str,
+    eligible: impl Fn(&ReviewReceipt) -> bool + Send,
+) -> Result<Vec<SeenReceipt>> {
     let mut out = Vec::new();
     let mut from = 1;
     let mut seats = vec![s.controller.clone()];
@@ -1642,8 +1667,7 @@ async fn read_receipts(
         };
         from = last + 1;
         for sn in got {
-            let receipt =
-                state::bound_receipt(&s.owner, &sn.note, sn.note.recipient == s.controller);
+            let receipt = state::bound_receipt(owner, &sn.note, sn.note.recipient == s.controller);
             if let Some(r) = receipt.filter(&eligible) {
                 let seen = SeenReceipt {
                     sender: sn.note.sender.to_string(),
@@ -1752,8 +1776,16 @@ async fn fill<F: Forge>(
             f.checks = Some(forge.commit_checks(repo, &head).await?);
         }
         Need::CompareFiles => {
-            f.mine = Some(forge.compare_files(repo, main, &head).await?);
-            f.theirs = Some(forge.compare_files(repo, &head, main).await?);
+            let to_list = |res: Result<Vec<String>>| match res {
+                Ok(files) => Ok(FileList { files, whole: true }),
+                Err(Error::IncompleteComparison(_)) => Ok(FileList {
+                    files: Vec::new(),
+                    whole: false,
+                }),
+                Err(e) => Err(e),
+            };
+            f.mine = Some(to_list(forge.compare_files(repo, main, &head).await)?);
+            f.theirs = Some(to_list(forge.compare_files(repo, &head, main).await)?);
         }
         Need::PrFiles => {
             f.pr_files = Some(forge.pr_files(repo, n).await?);
@@ -1774,8 +1806,16 @@ async fn fill<F: Forge>(
                 .and_then(|p| p.first())
                 .cloned()
                 .ok_or_else(|| resp("git/commits", "no parent"))?;
-            let mine = forge.compare_files(repo, main, &parent).await?;
-            let theirs = forge.compare_files(repo, &parent, main).await?;
+            let to_list = |res: Result<Vec<String>>| match res {
+                Ok(files) => Ok(FileList { files, whole: true }),
+                Err(Error::IncompleteComparison(_)) => Ok(FileList {
+                    files: Vec::new(),
+                    whole: false,
+                }),
+                Err(e) => Err(e),
+            };
+            let mine = to_list(forge.compare_files(repo, main, &parent).await)?;
+            let theirs = to_list(forge.compare_files(repo, &parent, main).await)?;
             f.update_files = Some((mine, theirs));
         }
         Need::Receipts => {
@@ -1943,23 +1983,33 @@ pub async fn evaluate_with_forge<F: Forge>(
     lock: Option<&LandLock>,
     builds: Option<&GateBuilds>,
 ) -> Result<Outcome> {
-    if let Some(pin) = opts.pinned_main
-        && pr.head != asked
-    {
-        let main = std::str::from_utf8(&pin).map_err(|_| crate::invalid("invalid pinned main"))?;
-        if !Box::pin(matches_branch_update(forge, s, repo, asked, main, &pr.head)).await? {
-            return Ok(Outcome::new(
-                Kind::Blocked,
-                "helper target changed after dispatch BLOCKED".into(),
-                false,
-                asked,
-            ));
+    let result = async {
+        if let Some(pin) = opts.pinned_main
+            && pr.head != asked
+        {
+            let main =
+                std::str::from_utf8(&pin).map_err(|_| crate::invalid("invalid pinned main"))?;
+            if !Box::pin(matches_branch_update(forge, s, repo, asked, main, &pr.head)).await? {
+                return Ok(Outcome::new(
+                    Kind::Blocked,
+                    "helper target changed after dispatch BLOCKED".into(),
+                    false,
+                    asked,
+                ));
+            }
         }
+        evaluate_with(
+            forge, s, bus, repo, number, asked, pr, opts, act, lock, builds, None,
+        )
+        .await
     }
-    evaluate_with(
-        forge, s, bus, repo, number, asked, pr, opts, act, lock, builds, None,
-    )
-    .await
+    .await;
+    if let Err(Error::Unsupported(ref op)) = result
+        && let Some(b) = bus
+    {
+        forge::alert_unsupported_once(s, b, repo, number, asked, op).await;
+    }
+    result
 }
 
 /// Evaluate a train car or candidate without changing the forge. Reviews and checks
@@ -2018,6 +2068,10 @@ async fn matches_branch_update<F: Forge>(
     };
     if commit.sha != observed
         || commit.parents.len() != 2
+        || !commit
+            .parents
+            .iter()
+            .all(|p| hgl_ai_proto::check_head(p).is_ok())
         || commit.parents[0] != asked
         || commit.parents[1] != main
     {
@@ -2236,7 +2290,7 @@ async fn evaluate_with<F: Forge>(
                     Err(Error::Held { until, .. }) => {
                         intent::held(repo, number, &f.pr.head, &until)
                     }
-                    Err(e @ Error::LeaseLost(_)) => return Err(e),
+                    Err(e @ (Error::LeaseLost(_) | Error::Unsupported(_))) => return Err(e),
                     Err(e) => Outcome::new(
                         Kind::Blocked,
                         format!("{line} update failed ({e}) BLOCKED"),
@@ -2656,6 +2710,13 @@ async fn merge_step<F: Forge>(
         // A request that got no answer, or accepted and its poll stopped, waiting: the
         // intent is kept, the error the caller's (rows 3, 7, 2a).
         Landing::Wait(_) if stop.is_some() => Err(stop.expect("matched").into_error()),
+        Landing::Unread(e) if matches!(stop, Some(merge::Stop::Unsupported(_))) => {
+            if matches!(e, Error::Unsupported(_)) {
+                Err(e)
+            } else {
+                Err(stop.expect("matched").into_error())
+            }
+        }
         Landing::WaitAfterMerge { head, .. } if stop.is_some() => {
             let left = left_of(None, opts.after, &s.wrapper);
             Outcome::partial(
@@ -2894,7 +2955,7 @@ mod tests {
         assert_eq!(cmp.files, ["Cargo.lock", "crates/x/src/lib.rs"]);
         assert!(cmp.whole);
         let pages = [json("threads-page1.json"), json("threads-page2.json")];
-        let parsed = crate::forge::github::parse_review_threads(&pages, "o/r", 7);
+        let parsed = crate::forge::github::parse_review_threads(&pages, "o/r", 7).unwrap();
         assert_eq!(unresolved_threads(&parsed, "").other, 2);
     }
 
@@ -3548,7 +3609,11 @@ mod tests {
             (vec![moved], true, false),
             (vec![incomplete], true, false),
             (vec![], true, false),
-            (vec![md; COMPARE_FILE_LIMIT], true, false),
+            (
+                vec![md; crate::forge::github::COMPARE_FILE_LIMIT],
+                true,
+                false,
+            ),
         ] {
             let mut s = settings();
             let mut config = s.gates["hgl-ai"].clone();
@@ -4710,7 +4775,7 @@ mod tests {
         );
         let (_, body) = gh.inputs.lock().unwrap()[0].clone();
         let body: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(body, merge::body(HEAD));
+        assert_eq!(body, crate::forge::github::merge_body(HEAD));
         assert!(body.get("bypass_rules").is_none());
         // A merged pull request is not the gate's to judge (the landing's verdict is):
         // BLOCKED; a short head is refused before any call.

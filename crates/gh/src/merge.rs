@@ -10,7 +10,7 @@ use tokio::time::Instant;
 use crate::exec::Gh;
 use crate::forge::{
     self, ApprovalOutcome, Forge, Guarded, LandingPullSnapshot, LandingTarget, MergePoll,
-    PullReview, ReviewState, github::GithubForge,
+    PullReview, ReviewState,
 };
 use crate::guard::Guard;
 use crate::{Error, Result, Settings};
@@ -72,6 +72,7 @@ pub enum Merge {
 pub enum Stop {
     Auth(String),
     RateLimited(String),
+    Unsupported(String),
 }
 
 impl Stop {
@@ -80,6 +81,7 @@ impl Stop {
         match e {
             Error::Auth(_) => Some(Stop::Auth("landing credentials refused".into())),
             Error::RateLimited(_) => Some(Stop::RateLimited("landing request".into())),
+            Error::Unsupported(op) => Some(Stop::Unsupported(op.clone())),
             _ => None,
         }
     }
@@ -87,6 +89,7 @@ impl Stop {
         match self {
             Stop::Auth(m) => Error::Auth(m),
             Stop::RateLimited(m) => Error::RateLimited(m),
+            Stop::Unsupported(op) => Error::Unsupported(op),
         }
     }
 }
@@ -137,9 +140,6 @@ impl Submission {
     }
 }
 
-/// A direct merge payload at the reviewed commit, subject to repository rules.
-pub use crate::forge::github::merge_body as body;
-
 /// At most [`SHOWN`] characters of a text the forge sent, for a line.
 fn bounded(t: &str) -> String {
     match t.char_indices().nth(SHOWN) {
@@ -150,8 +150,6 @@ fn bounded(t: &str) -> String {
 
 /// Characters of an answer shown in a line.
 const SHOWN: usize = 200;
-
-pub use crate::exec::http_status;
 
 pub(crate) const FAILED: &str = "asynchronous merge failed";
 
@@ -220,11 +218,6 @@ async fn read_target<F: Forge>(
     Ok(pr)
 }
 
-/// Read the repository's live main ref for landing dispatch and the last check before writes.
-pub async fn current_main<G: Gh>(gh: &G, full: &str) -> Result<String> {
-    forge::github::current_main(gh, full).await
-}
-
 /// Read the repository's live main ref through the repository's configured forge adapter.
 pub async fn current_main_for<G: Gh>(gh: &G, s: &Settings, repo: &str) -> Result<String> {
     let forge = forge::for_repo(gh, s, repo)?;
@@ -246,6 +239,13 @@ pub(crate) async fn test_merge_matches<F: Forge>(
     let Some(commit) = forge.commit_meta(repo, test_merge).await? else {
         return Ok(false);
     };
+    if !commit
+        .parents
+        .iter()
+        .all(|p| hgl_ai_proto::check_head(p).is_ok())
+    {
+        return Ok(false);
+    }
     Ok(matches!(
         commit.parents.as_slice(),
         [base, topic] if base == main && topic == head
@@ -459,28 +459,21 @@ pub(crate) async fn retire_stale_approval<F: Forge>(
 
 /// Ask about the accepted request `id` every `every` until `deadline`. With the hub, the
 /// hold is read right before each poll (row 13): held, nothing more is asked. Refused
-/// credentials or a rate limit stop the poll: pending, with the stop for the caller.
+/// credentials, a rate limit, or an unsupported poll operation stop polling immediately:
+/// pending, with the stop for the caller.
 #[allow(clippy::too_many_arguments)]
-pub async fn poll<G: Gh>(
-    gh: &G,
+pub async fn poll<F: Forge>(
+    forge: &F,
     bus: Option<&hgl_ai_bus::Bus>,
-    full: &str,
+    repo: &str,
     number: u64,
     id: &str,
     last: String,
     deadline: Instant,
     every: Duration,
 ) -> Merge {
-    let Some((owner, repo)) = full.split_once('/') else {
-        return Merge::Pending {
-            uuid: Some(id.to_string()),
-            why: "invalid merge target repository".into(),
-            stop: None,
-        };
-    };
-    let forge = GithubForge::new(gh, owner);
     poll_on(
-        &forge,
+        forge,
         bus,
         repo,
         number,
@@ -564,6 +557,7 @@ pub(crate) async fn poll_on<F: Forge>(
         match forge.poll_merge(repo, number, id).await {
             Ok(MergePoll::Done(done)) => return done,
             Ok(MergePoll::InProgress { status }) => last = status,
+            Ok(MergePoll::Retryable { detail }) => last = detail,
             // Stopped before the call: not asked. A hold is HOLD; a lost lease leaves the
             // request as it is, for its next holder.
             Err(Error::Held { until, .. }) => {
@@ -587,12 +581,16 @@ pub(crate) async fn poll_on<F: Forge>(
                     Stop::of(&e),
                 );
             }
-            // A 5xx, a timeout, an unreadable answer: asked again.
-            Err(e) => {
-                last = http_status(&e.to_string())
-                    .map(|c| format!("status unreadable (HTTP {c})"))
-                    .unwrap_or_else(|| "status unreadable".into())
+            // Not retried: provider cannot satisfy poll_merge; retain the submitted merge for
+            // reconciliation and preserve the typed Unsupported operation name for the caller.
+            Err(Error::Unsupported(op)) => {
+                return pending(
+                    format!("forge cannot satisfy {op}"),
+                    Some(Stop::Unsupported(op)),
+                );
             }
+            // An unreadable answer: asked again.
+            Err(_) => last = "status unreadable".into(),
         }
     }
     pending(format!("{poll}: {last} at the deadline"), None)
@@ -604,8 +602,8 @@ pub(crate) use tests::{approve_and_merge, approve_and_merge_with_forge};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::{MergeRequest, Output, fake::FakeGh};
-    use crate::forge::github::merge_failure_reason as failure_reason;
+    use crate::exec::{MergeRequest, Output, fake::FakeGh, http_status};
+    use crate::forge::github::{GithubForge, merge_failure_reason as failure_reason};
     use serde_json::{Value, json};
 
     pub(crate) async fn approve_and_merge<G: Gh>(

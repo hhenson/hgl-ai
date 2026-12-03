@@ -12,6 +12,8 @@ use crate::{Error, Result};
 /// command-line options or an arbitrary request body.
 pub struct MergeRequest {
     pub(crate) pull: String,
+    pub(crate) hostname: String,
+    pub(crate) credential_file: Option<String>,
     #[cfg(test)]
     pub(crate) full: String,
     #[cfg(test)]
@@ -47,8 +49,34 @@ impl MergeRequest {
             #[cfg(all(test, feature = "integration-tests"))]
             owner: owner.to_owned(),
             pull: format!("repos/{full}/pulls/{number}"),
+            hostname: "github.com".to_owned(),
+            credential_file: None,
             head: head.to_owned(),
         })
+    }
+
+    /// Construct a landing write request bound to a resolved working repository and private
+    /// role credential (`#847` contract).
+    pub(crate) fn with_resolved(
+        resolved: &crate::forge::ResolvedRepo,
+        number: u64,
+        head: &str,
+        credential: &crate::forge::RoleCredential,
+    ) -> Result<Self> {
+        let full = resolved.full_name();
+        let mut req = Self::new(&full, number, head)?;
+        let api_base = resolved.api_base.trim_end_matches('/');
+        if !resolved.is_default_github_api() {
+            let host = super::url_host(api_base)
+                .ok_or_else(|| crate::invalid("invalid resolved forge api_base"))?;
+            req.hostname = host.to_owned();
+            req.pull = format!("{api_base}/repos/{full}/pulls/{number}");
+        }
+        req.credential_file = credential
+            .landing_token_file
+            .as_ref()
+            .map(|p| p.display().to_string());
+        Ok(req)
     }
 
     pub(crate) fn args(&self, write: LandingWrite) -> Vec<String> {
@@ -65,7 +93,7 @@ impl MergeRequest {
         match write {
             LandingWrite::Approve => serde_json::json!({"event":"APPROVE", "commit_id": self.head, "body": crate::merge::APPROVAL_BODY}),
             LandingWrite::Dismiss(_) => serde_json::json!({"message":"Gated head changed before landing."}),
-            LandingWrite::Merge => crate::merge::body(&self.head),
+            LandingWrite::Merge => crate::forge::github::merge_body(&self.head),
         }
         .to_string()
         .into_bytes()
@@ -146,7 +174,12 @@ pub(super) async fn submit(
     request: &MergeRequest,
     write: LandingWrite,
 ) -> Result<Output> {
-    let token = read_token(gh.merge_token_file.as_deref())?;
+    let token = read_token(
+        request
+            .credential_file
+            .as_deref()
+            .or(gh.merge_token_file.as_deref()),
+    )?;
     send(gh, request, write, &token).await
 }
 
@@ -179,7 +212,7 @@ async fn send_inner(
         hgl_ai_usage::unattended::command(&gh.program).map_err(|_| failed())?,
     )
     .args(request.args(write))
-    .args(["--hostname", "github.com"])
+    .args(["--hostname", &request.hostname])
     .env_clear()
     .envs(hgl_ai_usage::unattended::ENV.iter().copied())
     .current_dir("/")

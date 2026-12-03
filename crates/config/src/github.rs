@@ -93,28 +93,6 @@ impl ReviewPool {
     }
 }
 
-/// Forge adapter serving a repository (FORGE-2).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ForgeKind {
-    #[default]
-    Github,
-    Forgejo,
-}
-
-impl ForgeKind {
-    pub fn is_github(&self) -> bool {
-        *self == Self::Github
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Github => "github",
-            Self::Forgejo => "forgejo",
-        }
-    }
-}
-
 /// How hosted GitHub checks affect the landing gate.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -135,9 +113,6 @@ impl HostedChecks {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepoGate {
-    /// Forge adapter for this repository; omitted inherits `[github] forge` (FORGE-2).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forge: Option<ForgeKind>,
     /// A merge needs a clean review receipt (docs/protocol.md PROTO-19) for the exact head,
     /// from a model family other than the author's (docs/roles.md ROLE-11). Default `true`.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
@@ -247,7 +222,6 @@ fn is_default_auto_land_block_labels(labels: &[String]) -> bool {
 impl Default for RepoGate {
     fn default() -> Self {
         RepoGate {
-            forge: None,
             review_receipt: true,
             owner_bar: false,
             owner_question_labels: default_owner_question_labels(),
@@ -771,24 +745,6 @@ tier3 = []"#,
                 .iter()
                 .all(|(repo, gate)| gate.train == (repo == "hgl-ai"))
         );
-    }
-
-    #[test]
-    fn forge_adapter_defaults_to_github_and_round_trips() {
-        assert_eq!(ForgeKind::default(), ForgeKind::Github);
-        let default = RepoGate::default();
-        assert_eq!(default.forge, None);
-        assert_eq!(toml::to_string(&default).unwrap(), "");
-        for (input, expected) in [
-            ("", None),
-            (r#"forge = "github""#, Some(ForgeKind::Github)),
-            (r#"forge = "forgejo""#, Some(ForgeKind::Forgejo)),
-        ] {
-            let gate: RepoGate = toml::from_str(input).unwrap();
-            assert_eq!(gate.forge, expected);
-            assert_eq!(toml::to_string(&gate).unwrap().trim(), input);
-        }
-        assert!(toml::from_str::<RepoGate>(r#"forge = "gitlab""#).is_err());
     }
 
     #[test]

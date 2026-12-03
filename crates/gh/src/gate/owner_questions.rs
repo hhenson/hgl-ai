@@ -314,6 +314,7 @@ mod tests {
         FakeGh::default()
             .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}"#)
             .on("issues/7/labels?", "[]")
+            .on("pulls/7/files?", "[]")
             .on("pulls/7/reviews?", &json!([{"user":{"login":"hhenson"},"state":"APPROVED","commit_id":pr.head}]).to_string())
             .on("pulls/7", &rest.to_string())
             .on("git/ref/heads/main", &json!({"object":{"sha":MAIN}}).to_string())

@@ -509,7 +509,7 @@ pub(crate) async fn skips_paths(
     let paths = diff.stdout.split(|b| *b == 0).filter(|p| !p.is_empty());
     Ok(diff.status.success()
         && !diff.stdout.is_empty()
-        && paths.clone().count() < crate::gate::COMPARE_FILE_LIMIT
+        && paths.clone().count() < crate::forge::github::COMPARE_FILE_LIMIT
         && paths
             .into_iter()
             .all(|p| std::str::from_utf8(p).is_ok_and(|p| patterns.iter().any(|r| r.is_match(p)))))

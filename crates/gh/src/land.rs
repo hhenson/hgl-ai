@@ -358,6 +358,25 @@ async fn land_locked<G: Gh>(
     lock: &LandLock,
     front: Option<&crate::train::Car>,
 ) -> Result<(Landing, String)> {
+    let result = land_locked_inner(gh, s, bus, repo, number, head, o, lock, front).await;
+    if let Err(Error::Unsupported(ref op)) = result {
+        forge::alert_unsupported_once(s, bus, repo, number, head, op).await;
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn land_locked_inner<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    head: &str,
+    o: &LandOpts,
+    lock: &LandLock,
+    front: Option<&crate::train::Car>,
+) -> Result<(Landing, String)> {
     // Every forge call under the lock, reads included, after the lease and hold check.
     let gh = &Checked::new(gh, Guard::new(Some(bus), Some(lock)));
     let forge = forge::for_repo(gh, s, repo)?;
@@ -462,7 +481,12 @@ async fn land_locked<G: Gh>(
                 continue;
             }
             // A read that failed after a merge was seen: the merge is still evidence.
-            Verdict::Unread(e) => return failed_read(seen.as_ref(), e),
+            Verdict::Unread(e) => {
+                if let Error::Unsupported(ref op) = e {
+                    forge::alert_unsupported_once(s, bus, repo, number, head, op).await;
+                }
+                return failed_read(seen.as_ref(), e);
+            }
             v => {
                 let out = v.outcome(repo, number, head)?;
                 approved = out.waiting_after_merge
@@ -747,6 +771,24 @@ pub async fn merge_once<G: Gh>(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn merge_locked<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    head: &str,
+    o: &LandOpts,
+    lock: &LandLock,
+) -> Result<Landing> {
+    let result = merge_locked_inner(gh, s, bus, repo, number, head, o, lock).await;
+    if let Err(Error::Unsupported(ref op)) = result {
+        forge::alert_unsupported_once(s, bus, repo, number, head, op).await;
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn merge_locked_inner<G: Gh>(
     gh: &G,
     s: &Settings,
     bus: &Bus,

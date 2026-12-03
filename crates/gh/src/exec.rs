@@ -158,7 +158,11 @@ fn bounded_read_error(stderr: &[u8], stdout: &[u8]) -> Error {
 }
 
 fn read_args(path: &str, include_headers: bool) -> Vec<String> {
-    let mut args = s(&["api", "--method", "GET", "--hostname", "github.com"]);
+    let host = match url_host(path) {
+        None | Some("api.github.com") => "github.com",
+        Some(other) => other,
+    };
+    let mut args = s(&["api", "--method", "GET", "--hostname", host]);
     if include_headers {
         args.push("--include".into());
     }
@@ -535,7 +539,9 @@ pub fn is_read_only(args: &[String]) -> bool {
                 }
                 i += 1;
             }
-            if a.get(1) == Some(&"graphql") {
+            if a.get(1)
+                .is_some_and(|endpoint| *endpoint == "graphql" || endpoint.ends_with("/graphql"))
+            {
                 let query = a
                     .iter()
                     .find_map(|s| s.strip_prefix("query="))
@@ -815,7 +821,7 @@ pub async fn get_list<G: Gh>(gh: &G, path: &str) -> Result<Vec<Value>> {
 }
 
 /// The most pages one paginated read follows.
-const MAX_PAGES: usize = 1000;
+pub(crate) const MAX_PAGES: usize = 1000;
 
 /// Every page of a paginated read (GET), each as returned: one `gh api --include` per page,
 /// the next named by the answer's `Link` header, so a runner that checks before each call
@@ -858,18 +864,36 @@ pub async fn get_pages<G: Gh>(gh: &G, path: &str) -> Result<Vec<Value>> {
 /// GitHub's REST API, where a relative path goes.
 const API_ORIGIN: &str = "https://api.github.com";
 
-/// `scheme://host[:port]` of an absolute URL.
-fn origin_of(url: &str) -> Option<&str> {
+/// `scheme://host[:port]` of an absolute URL (rejecting userinfo).
+pub(crate) fn origin_of(url: &str) -> Option<&str> {
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
-    let end = rest.find('/').unwrap_or(rest.len());
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
     Some(&url[..url.len() - rest.len() + end])
+}
+
+/// Host (without port) of an absolute URL, rejecting userinfo.
+pub(crate) fn url_host(url: &str) -> Option<&str> {
+    let origin = origin_of(url)?;
+    let authority = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))?;
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next()?
+    } else {
+        authority.split(':').next()?
+    };
+    (!host.is_empty()).then_some(host)
 }
 
 /// The status line and headers `gh api --include` prints, and the body after them. Output
 /// without them (a runner that does not print them) is all body.
-fn split_included(t: &str) -> (Option<&str>, &str) {
+pub(crate) fn split_included(t: &str) -> (Option<&str>, &str) {
     if !t.starts_with("HTTP/") {
         return (None, t);
     }
@@ -884,7 +908,7 @@ fn split_included(t: &str) -> (Option<&str>, &str) {
 }
 
 /// The `rel="next"` target of a `Link` header among `headers`.
-fn next_link(headers: &str) -> Option<String> {
+pub(crate) fn next_link(headers: &str) -> Option<String> {
     headers
         .lines()
         .filter_map(|l| l.split_once(':'))
@@ -983,11 +1007,35 @@ pub async fn graphql<G: Gh>(
     vars: &[(&str, String)],
     paginate: bool,
 ) -> Result<Vec<Value>> {
-    Box::pin(graphql_pages(gh, query, vars, paginate, None)).await
+    Box::pin(graphql_pages_at(gh, "graphql", query, vars, paginate, None)).await
+}
+
+pub(crate) async fn graphql_at<G: Gh>(
+    gh: &G,
+    endpoint: &str,
+    query: &str,
+    vars: &[(&str, String)],
+    paginate: bool,
+) -> Result<Vec<Value>> {
+    Box::pin(graphql_pages_at(gh, endpoint, query, vars, paginate, None)).await
 }
 
 pub(crate) async fn graphql_pages<G: Gh>(
     gh: &G,
+    query: &str,
+    vars: &[(&str, String)],
+    paginate: bool,
+    reserve: Option<u64>,
+) -> Result<Vec<Value>> {
+    Box::pin(graphql_pages_at(
+        gh, "graphql", query, vars, paginate, reserve,
+    ))
+    .await
+}
+
+async fn graphql_pages_at<G: Gh>(
+    gh: &G,
+    endpoint: &str,
     query: &str,
     vars: &[(&str, String)],
     paginate: bool,
@@ -1015,7 +1063,7 @@ pub(crate) async fn graphql_pages<G: Gh>(
             vars.retain(|(k, _)| *k != "endCursor");
             vars.push(("endCursor", c.clone()));
         }
-        let pages = graphql_page(gh, query, &vars, reserve).await?;
+        let pages = graphql_page(gh, endpoint, query, &vars, reserve).await?;
         let next = pages.last().and_then(page_info);
         if paginate
             && matches!(next, Some((true, _)))
@@ -1066,11 +1114,12 @@ fn numeric_header(headers: Option<&str>, name: &str) -> Option<u64> {
 /// One GraphQL request ([`graphql`]).
 async fn graphql_page<G: Gh>(
     gh: &G,
+    endpoint: &str,
     query: &str,
     vars: &[(&str, String)],
     reserve: Option<u64>,
 ) -> Result<Vec<Value>> {
-    let mut args = s(&["api", "graphql", "--include"]);
+    let mut args = s(&["api", endpoint, "--include"]);
     args.push("-f".into());
     args.push(format!("query={query}"));
     for (k, v) in vars {

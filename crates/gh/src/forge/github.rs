@@ -1,7 +1,7 @@
 //! GitHub adapter implementing [`Forge`] over the existing [`Gh`] executor (FORGE-2).
 //!
 //! All GitHub REST paths, GraphQL queries, pagination loops, response schemas, and
-//! GitHub web URLs live here.
+//! GitHub web/API URL construction live here.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,18 +11,22 @@ use serde_json::Value;
 
 use crate::bot::Comment;
 use crate::exec::{self, Gh, LandingWrite, MergeRequest};
+use crate::gate::FileList;
 use crate::merge::{Asked, FAILED, Merge, Stop, Submission};
 use crate::{Error, Result, invalid, redacted_gh_error};
 
 use super::{
-    ApprovalOutcome, ChangedFile, ChangedFiles, CheckRun, CommitMeta, FileList, Forge, IssueRef,
+    ApprovalOutcome, ChangedFile, CheckRun, CommitMeta, Forge, ForgeProvider, IssueRef,
     LabelAction, LabelHistoryEntry, LandingPullSnapshot, LandingTarget, MergePoll, OpenPrHead,
-    PrFile, PullRequest, PullReview, ReviewState, ReviewThread, ReviewThreadComment, TierIssue,
-    TierPullSnapshot,
+    PrFile, PullRequest, PullReview, ResolvedRepo, ReviewState, ReviewThread, ReviewThreadComment,
+    RoleCredential, TierIssue, TierPullSnapshot,
 };
 
 /// GitHub's first comparison page lists at most this many files.
 pub const COMPARE_FILE_LIMIT: usize = 300;
+
+const DEFAULT_WEB_BASE: &str = "https://github.com";
+const DEFAULT_API_BASE: &str = "https://api.github.com";
 
 /// The values of `mergeable_state` GitHub defines; any other is a failed read.
 const MERGEABLE_STATES: [&str; 8] = [
@@ -72,6 +76,76 @@ fn decode<T: DeserializeOwned>(what: &str, value: &Value) -> Result<T> {
         what: what.into(),
         msg: e.to_string(),
     })
+}
+
+pub(crate) fn is_default_api_base(api_base: &str) -> bool {
+    api_base
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(DEFAULT_API_BASE)
+}
+
+/// Derive a legacy GitHub [`ResolvedRepo`] from `[github]` owner/clone_url until `#847` lands.
+pub(crate) fn legacy_resolved_repo(owner: &str, repo: &str, clone_url: &str) -> ResolvedRepo {
+    let web_base =
+        derive_web_base(clone_url, owner, repo).unwrap_or_else(|| DEFAULT_WEB_BASE.into());
+    let api_base = if web_base.eq_ignore_ascii_case(DEFAULT_WEB_BASE) {
+        DEFAULT_API_BASE.to_owned()
+    } else {
+        format!("{}/api/v3", web_base.trim_end_matches('/'))
+    };
+    ResolvedRepo::new(
+        repo,
+        ForgeProvider::Github,
+        owner,
+        web_base,
+        api_base,
+        clone_url,
+    )
+}
+
+fn derive_web_base(clone_url: &str, owner: &str, repo: &str) -> Option<String> {
+    exec::origin_of(clone_url)?;
+    let trimmed = clone_url.trim_end_matches('/');
+    let suffix_git = format!("/{owner}/{repo}.git");
+    let suffix_plain = format!("/{owner}/{repo}");
+    let base = trimmed
+        .strip_suffix(&suffix_git)
+        .or_else(|| trimmed.strip_suffix(&suffix_plain))?;
+    exec::origin_of(base)?;
+    Some(base.trim_end_matches('/').to_owned())
+}
+
+/// Check whether a pagination continuation URL stays within `api_base`'s exact origin and path
+/// prefix (rejecting foreign origins, userinfo, wrong prefixes, and path traversal).
+pub(crate) fn continuation_in_scope(api_base: &str, next: &str) -> bool {
+    let base = api_base.trim_end_matches('/');
+    let Some(base_origin) = exec::origin_of(base) else {
+        return false;
+    };
+    let Some(next_origin) = exec::origin_of(next) else {
+        return false;
+    };
+    if !base_origin.eq_ignore_ascii_case(next_origin) {
+        return false;
+    }
+    let base_path = &base[base_origin.len()..];
+    let next_rest = &next[next_origin.len()..];
+    let next_path = next_rest.split(['?', '#']).next().unwrap_or("");
+    let lowered = next_path.to_ascii_lowercase();
+    if lowered.contains("%2e") || lowered.contains("%2f") || lowered.contains("%5c") {
+        return false;
+    }
+    if next_path.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    if base_path.is_empty() {
+        next_path.starts_with('/')
+    } else {
+        next_path == base_path
+            || next_path
+                .strip_prefix(base_path)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
 }
 
 impl PullRequest {
@@ -168,6 +242,61 @@ pub fn parse_pr(v: &Value) -> Result<PullRequest> {
     })
 }
 
+fn parse_commit_status_entry(s: &Value) -> Result<CheckRun> {
+    let state = s
+        .get("state")
+        .and_then(Value::as_str)
+        .ok_or_else(|| resp("commit status", "missing status state"))?;
+    let name = s
+        .get("context")
+        .and_then(Value::as_str)
+        .ok_or_else(|| resp("commit status", "missing status context"))?;
+    let (status, conclusion) = match state {
+        "success" => ("completed", Some("success")),
+        "failure" | "error" => ("completed", Some(state)),
+        _ => ("pending", None),
+    };
+    Ok(CheckRun {
+        id: s.get("id").and_then(Value::as_u64).unwrap_or(0),
+        name: name.to_owned(),
+        status: status.into(),
+        conclusion: conclusion.map(String::from),
+        commit_status: true,
+    })
+}
+
+/// Parse and validate every page of `commits/SHA/status`.
+fn parse_commit_statuses_pages(pages: &[Value]) -> Result<Vec<CheckRun>> {
+    if pages.is_empty() {
+        return Err(resp("commit status", "missing status page"));
+    }
+    let mut by: BTreeMap<String, CheckRun> = BTreeMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for page in pages {
+        let statuses = page
+            .get("statuses")
+            .and_then(Value::as_array)
+            .ok_or_else(|| resp("commit status", "missing statuses array"))?;
+        for entry in statuses {
+            let run = parse_commit_status_entry(entry)?;
+            match by.get(&run.name) {
+                None => {
+                    order.push(run.name.clone());
+                    by.insert(run.name.clone(), run);
+                }
+                Some(existing) if existing.id <= run.id => {
+                    by.insert(run.name.clone(), run);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(order
+        .into_iter()
+        .filter_map(|name| by.remove(&name))
+        .collect())
+}
+
 /// The commit statuses of `commits/SHA/status` (the latest per context), as checks named
 /// by their context: `pending` is not completed, `failure` and `error` failed.
 pub fn commit_statuses(v: &Value) -> Vec<CheckRun> {
@@ -195,6 +324,46 @@ pub fn commit_statuses(v: &Value) -> Vec<CheckRun> {
             }
         })
         .collect()
+}
+
+/// Parse and validate every page of `commits/SHA/check-runs?filter=all`.
+fn parse_latest_checks_pages(pages: &[Value]) -> Result<Vec<CheckRun>> {
+    if pages.is_empty() {
+        return Err(resp("check runs", "missing check-runs page"));
+    }
+    let mut by: BTreeMap<String, CheckRun> = BTreeMap::new();
+    for page in pages {
+        let runs = page
+            .get("check_runs")
+            .and_then(Value::as_array)
+            .ok_or_else(|| resp("check runs", "missing check_runs array"))?;
+        for c in runs {
+            let name = c
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| resp("check runs", "missing check run name"))?;
+            let status = c
+                .get("status")
+                .and_then(Value::as_str)
+                .ok_or_else(|| resp("check runs", "missing check run status"))?;
+            let conclusion = match c.get("conclusion") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => return Err(resp("check runs", "malformed check run conclusion")),
+            };
+            let run = CheckRun {
+                id: c.get("id").and_then(Value::as_u64).unwrap_or(0),
+                name: name.to_owned(),
+                status: status.to_owned(),
+                conclusion,
+                commit_status: false,
+            };
+            if by.get(&run.name).is_none_or(|o| o.id < run.id) {
+                by.insert(run.name.clone(), run);
+            }
+        }
+    }
+    Ok(by.into_values().collect())
 }
 
 /// The latest run of each check from the pages of `commits/SHA/check-runs?filter=all`.
@@ -275,6 +444,36 @@ pub fn pr_files(list: &[Value]) -> Vec<PrFile> {
         .collect()
 }
 
+/// Parse and validate paginated `pulls/N/files` responses.
+fn parse_pr_files_pages(pages: &[Value]) -> Result<Vec<PrFile>> {
+    if pages.is_empty() {
+        return Err(resp("pull request files", "missing page"));
+    }
+    let mut out = Vec::new();
+    for page in pages {
+        let items = page
+            .as_array()
+            .ok_or_else(|| resp("pull request files", "page is not a JSON array"))?;
+        for item in items {
+            let name = item
+                .get("filename")
+                .and_then(Value::as_str)
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| resp("pull request files", "missing filename"))?;
+            let status = match item.get("status") {
+                None | Some(Value::Null) => "",
+                Some(Value::String(s)) => s.as_str(),
+                Some(_) => return Err(resp("pull request files", "malformed file status")),
+            };
+            out.push(PrFile {
+                name: name.to_owned(),
+                status: status.to_owned(),
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// A direct merge at the reviewed commit, subject to repository rules.
 pub fn merge_body(head: &str) -> Value {
     serde_json::json!({
@@ -284,94 +483,308 @@ pub fn merge_body(head: &str) -> Value {
     })
 }
 
-/// Parse paginated GraphQL `reviewThreads` responses into [`ReviewThread`]s.
+/// Parse and validate paginated GraphQL `reviewThreads` responses into [`ReviewThread`]s.
+pub(crate) fn parse_review_threads_for(
+    pages: &[Value],
+    web_base: &str,
+    full_repo: &str,
+    number: u64,
+) -> Result<Vec<ReviewThread>> {
+    if pages.is_empty() {
+        return Err(resp("review threads", "missing GraphQL page"));
+    }
+    let pr_url = format!(
+        "{}/{full_repo}/pull/{number}",
+        web_base.trim_end_matches('/')
+    );
+    let mut out = Vec::new();
+    for (idx, page) in pages.iter().enumerate() {
+        let container = page
+            .pointer("/data/repository/pullRequest/reviewThreads")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| resp("review threads", "missing reviewThreads object"))?;
+        if let Some(page_info) = container.get("pageInfo").filter(|v| !v.is_null()) {
+            let has_next = page_info
+                .get("hasNextPage")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| resp("review threads", "malformed pageInfo.hasNextPage"))?;
+            if has_next && idx + 1 == pages.len() {
+                return Err(resp(
+                    "review threads",
+                    "incomplete review threads pagination",
+                ));
+            }
+        }
+        let nodes = container
+            .get("nodes")
+            .and_then(Value::as_array)
+            .ok_or_else(|| resp("review threads", "missing reviewThreads.nodes array"))?;
+        for thread in nodes {
+            if !thread.is_object() {
+                return Err(resp("review threads", "malformed review thread node"));
+            }
+            let resolved = thread
+                .get("isResolved")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| resp("review threads", "missing review thread isResolved"))?;
+            let first_comment = match thread.get("comments") {
+                None | Some(Value::Null) => None,
+                Some(comments) => {
+                    let comment_nodes = comments
+                        .get("nodes")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| resp("review threads", "missing thread comments.nodes"))?;
+                    match comment_nodes.first() {
+                        None => None,
+                        Some(comment) if !comment.is_object() => {
+                            return Err(resp("review threads", "malformed thread comment node"));
+                        }
+                        Some(comment) => {
+                            let author_is_bot = comment
+                                .pointer("/author/__typename")
+                                .and_then(Value::as_str)
+                                == Some("Bot");
+                            let author = comment
+                                .pointer("/author/login")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            let body = comment["body"].as_str().unwrap_or_default().to_owned();
+                            let commit = comment
+                                .pointer("/originalCommit/oid")
+                                .or_else(|| comment.pointer("/commit/oid"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            let discussion_url = comment["url"]
+                                .as_str()
+                                .and_then(|url| url.rsplit_once("#discussion_r"))
+                                .and_then(|(_, id)| id.parse::<u64>().ok())
+                                .map(|id| format!("{pr_url}#discussion_r{id}"));
+                            Some(ReviewThreadComment {
+                                author,
+                                author_is_bot,
+                                body,
+                                commit,
+                                discussion_url,
+                            })
+                        }
+                    }
+                }
+            };
+            out.push(ReviewThread {
+                resolved,
+                first_comment,
+            });
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
 pub(crate) fn parse_review_threads(
     pages: &[Value],
     full_repo: &str,
     number: u64,
-) -> Vec<ReviewThread> {
-    let pr_url = format!("https://github.com/{full_repo}/pull/{number}");
-    let mut out = Vec::new();
-    for thread in pages
-        .iter()
-        .filter_map(|p| p.pointer("/data/repository/pullRequest/reviewThreads/nodes"))
-        .filter_map(Value::as_array)
-        .flatten()
-    {
-        let Some(resolved) = thread["isResolved"].as_bool() else {
-            continue;
-        };
-        let first_comment = thread.pointer("/comments/nodes/0").map(|comment| {
-            let author_is_bot = comment
-                .pointer("/author/__typename")
-                .and_then(Value::as_str)
-                == Some("Bot");
-            let author = comment
-                .pointer("/author/login")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let body = comment["body"].as_str().unwrap_or_default().to_owned();
-            let commit = comment
-                .pointer("/originalCommit/oid")
-                .or_else(|| comment.pointer("/commit/oid"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let discussion_url = comment["url"]
-                .as_str()
-                .and_then(|url| url.rsplit_once("#discussion_r"))
-                .and_then(|(_, id)| id.parse::<u64>().ok())
-                .map(|id| format!("{pr_url}#discussion_r{id}"));
-            ReviewThreadComment {
-                author,
-                author_is_bot,
-                body,
-                commit,
-                discussion_url,
-            }
-        });
-        out.push(ReviewThread {
-            resolved,
-            first_comment,
-        });
-    }
-    out
+) -> Result<Vec<ReviewThread>> {
+    parse_review_threads_for(pages, DEFAULT_WEB_BASE, full_repo, number)
 }
 
-/// Bounded read of `repos/{full}/git/ref/heads/main`.
-pub async fn current_main<G: Gh>(gh: &G, full: &str) -> Result<String> {
-    let reference = gh
-        .read_bounded(
-            &format!("repos/{full}/git/ref/heads/main"),
-            false,
-            64 * 1024,
-        )
-        .await?;
-    let reference: Value =
-        serde_json::from_str(&reference).map_err(|_| invalid("unreadable main reference"))?;
-    reference
-        .pointer("/object/sha")
-        .and_then(Value::as_str)
-        .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
-        .map(str::to_owned)
-        .ok_or_else(|| invalid("unreadable main reference"))
+/// Parse commit `parents` strictly: must be an array where every entry has a valid 40-hex SHA.
+fn parse_commit_parents(commit: &Value, what: &str) -> Result<Vec<String>> {
+    let arr = commit
+        .get("parents")
+        .and_then(Value::as_array)
+        .ok_or_else(|| resp(what, "missing commit parents array"))?;
+    let mut parents = Vec::with_capacity(arr.len());
+    for parent in arr {
+        let sha = parent
+            .get("sha")
+            .and_then(Value::as_str)
+            .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
+            .ok_or_else(|| resp(what, "malformed parent commit SHA"))?;
+        parents.push(sha.to_owned());
+    }
+    Ok(parents)
 }
 
 /// GitHub adapter over any [`Gh`] executor (real CLI, `ReadOnly`, `Checked`, or scripted `FakeGh`).
 pub struct GithubForge<'a, G> {
     gh: &'a G,
-    owner: String,
+    resolved: ResolvedRepo,
+    credential: RoleCredential,
 }
 
 impl<'a, G> GithubForge<'a, G> {
+    /// Construct from a resolved working repository and private role credential (`#847` contract).
+    pub fn from_resolved(
+        gh: &'a G,
+        resolved: ResolvedRepo,
+        credential: RoleCredential,
+    ) -> Result<Self> {
+        if exec::origin_of(&resolved.web_base).is_none() {
+            return Err(invalid("invalid resolved forge web_base"));
+        }
+        if exec::origin_of(&resolved.api_base).is_none() {
+            return Err(invalid("invalid resolved forge api_base"));
+        }
+        Ok(Self {
+            gh,
+            resolved: ResolvedRepo::new(
+                resolved.repo,
+                resolved.provider,
+                resolved.owner,
+                resolved.web_base,
+                resolved.api_base,
+                resolved.clone_url,
+            ),
+            credential,
+        })
+    }
+
+    #[cfg(test)]
     pub fn new(gh: &'a G, owner: &str) -> Self {
+        let clone_url = format!("{DEFAULT_WEB_BASE}/{owner}/repo.git");
         Self {
             gh,
-            owner: owner.to_owned(),
+            resolved: legacy_resolved_repo(owner, "repo", &clone_url),
+            credential: RoleCredential::default(),
         }
     }
 
+    pub fn resolved(&self) -> &ResolvedRepo {
+        &self.resolved
+    }
+
+    fn owner(&self) -> &str {
+        &self.resolved.owner
+    }
+
+    fn web_base(&self) -> &str {
+        self.resolved.web_base.trim_end_matches('/')
+    }
+
+    fn api_base(&self) -> &str {
+        self.resolved.api_base.trim_end_matches('/')
+    }
+
     fn full(&self, repo: &str) -> String {
-        format!("{}/{repo}", self.owner)
+        format!("{}/{repo}", self.resolved.owner)
+    }
+
+    fn endpoint(&self, relative: &str) -> String {
+        if self.resolved.is_default_github_api() {
+            relative.to_owned()
+        } else {
+            format!("{}/{}", self.api_base(), relative.trim_start_matches('/'))
+        }
+    }
+
+    fn graphql_endpoint(&self) -> String {
+        if self.resolved.is_default_github_api() {
+            "graphql".to_owned()
+        } else if let Some(prefix) = self.api_base().strip_suffix("/v3") {
+            format!("{prefix}/graphql")
+        } else {
+            format!("{}/graphql", self.api_base())
+        }
+    }
+
+    fn merge_request_of(&self, target: &LandingTarget) -> Result<MergeRequest> {
+        let mut resolved = self.resolved.clone();
+        if !target.repo.is_empty() {
+            resolved.repo = target.repo.clone();
+        }
+        if !target.owner.is_empty() {
+            resolved.owner = target.owner.clone();
+        }
+        MergeRequest::with_resolved(&resolved, target.number, &target.head, &self.credential)
+    }
+}
+
+impl<G: Gh> GithubForge<'_, G> {
+    async fn get(&self, relative: &str) -> Result<Value> {
+        exec::get(self.gh, &self.endpoint(relative)).await
+    }
+
+    async fn get_pages(&self, relative: &str) -> Result<Vec<Value>> {
+        let first = self.endpoint(relative);
+        let api_base = self.api_base();
+        let mut pages = Vec::new();
+        let mut next = Some(first);
+        let mut asked = 0;
+        while let Some(p) = next.take() {
+            asked += 1;
+            if asked > exec::MAX_PAGES {
+                return Err(resp(
+                    relative,
+                    &format!("more than {} pages", exec::MAX_PAGES),
+                ));
+            }
+            let t = exec::text(self.gh, vec!["api".into(), "--include".into(), p]).await?;
+            let (headers, body) = exec::split_included(&t);
+            pages.extend(exec::parse_stream(relative, body)?);
+            next = headers.and_then(exec::next_link);
+            if let Some(n) = &next
+                && !continuation_in_scope(api_base, n)
+            {
+                return Err(resp(
+                    relative,
+                    &format!(
+                        "the next page is outside the configured API base ({}); not followed",
+                        n.chars().take(80).collect::<String>()
+                    ),
+                ));
+            }
+        }
+        Ok(pages)
+    }
+
+    async fn read_bounded(&self, relative: &str, max: usize) -> Result<String> {
+        self.gh
+            .read_bounded_page(&self.endpoint(relative), false, max)
+            .await
+    }
+
+    async fn read_bounded_pages(&self, relative: &str, max: usize) -> Result<String> {
+        let api_base = self.api_base();
+        let mut text = String::new();
+        let mut remaining = max;
+        let mut next = self.endpoint(relative);
+        for page_index in 0..exec::MAX_PAGES {
+            let page = self
+                .gh
+                .read_bounded_page(&next, true, remaining)
+                .await
+                .map_err(|error| match error {
+                    Error::BoundedReadNotFound if page_index > 0 => {
+                        invalid("missing continuation of bounded GitHub response")
+                    }
+                    error => error,
+                })?;
+            remaining = remaining
+                .checked_sub(page.len())
+                .ok_or(Error::ResponseTooLarge)?;
+            let (headers, body) = exec::split_included(&page);
+            if body.trim().is_empty() {
+                return Err(invalid("empty bounded GitHub page"));
+            }
+            text.push_str(body);
+            let Some(url) = headers.and_then(exec::next_link) else {
+                return Ok(text);
+            };
+            if !continuation_in_scope(api_base, &url) {
+                return Err(invalid("invalid next page for bounded GitHub response"));
+            }
+            next = url;
+        }
+        Err(Error::ResponseTooLarge)
+    }
+
+    async fn bounded_pages<T: DeserializeOwned>(&self, relative: &str) -> Result<Vec<T>> {
+        let body = self.read_bounded_pages(relative, 32 * 1024 * 1024).await?;
+        serde_json::Deserializer::from_str(&body)
+            .into_iter()
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|_| resp("stack history", "malformed GitHub page"))
     }
 }
 
@@ -467,16 +880,9 @@ struct LabelEvent {
     actor: Option<LabelActor>,
 }
 
-async fn bounded_pages<T: DeserializeOwned>(gh: &impl Gh, path: &str) -> Result<Vec<T>> {
-    let body = gh.read_bounded(path, true, 32 * 1024 * 1024).await?;
-    serde_json::Deserializer::from_str(&body)
-        .into_iter()
-        .collect::<std::result::Result<_, _>>()
-        .map_err(|_| resp("stack history", "malformed GitHub page"))
-}
-
-fn issue_repo_from_url(url: &str) -> Result<&str> {
-    if let Some(repo) = url.strip_prefix("https://api.github.com/repos/")
+fn issue_repo_from_url_for<'a>(api_base: &str, url: &'a str) -> Result<&'a str> {
+    let prefix = format!("{}/repos/", api_base.trim_end_matches('/'));
+    if let Some(repo) = url.strip_prefix(&prefix)
         && let Some((owner, name)) = repo.split_once('/')
         && hgl_ai_proto::build::check_repo(owner).is_ok()
         && hgl_ai_proto::build::check_repo(name).is_ok()
@@ -521,10 +927,6 @@ fn parse_pull_review(v: &Value) -> PullReview {
             .unwrap_or_default()
             .to_owned(),
     }
-}
-
-fn merge_request_of(target: &LandingTarget) -> Result<MergeRequest> {
-    MergeRequest::new(&target.full, target.number, &target.head)
 }
 
 fn merge_status(v: &Value) -> String {
@@ -629,6 +1031,7 @@ fn stop_of(e: &Error) -> Option<Stop> {
     match e {
         Error::Auth(_) => Some(Stop::Auth("landing credentials refused".into())),
         Error::RateLimited(_) => Some(Stop::RateLimited("landing request".into())),
+        Error::Unsupported(op) => Some(Stop::Unsupported(op.clone())),
         _ => None,
     }
 }
@@ -639,28 +1042,30 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
     }
 
     fn commit_url(&self, repo: &str, head: &str) -> String {
-        format!("https://github.com/{}/commit/{head}", self.full(repo))
+        format!("{}/{}/commit/{head}", self.web_base(), self.full(repo))
     }
 
     fn check_url(&self, repo: &str, head: &str, check: &CheckRun) -> String {
         if check.commit_status || check.id == 0 {
             self.commit_url(repo, head)
         } else {
-            format!("https://github.com/{}/runs/{}", self.full(repo), check.id)
+            format!("{}/{}/runs/{}", self.web_base(), self.full(repo), check.id)
         }
     }
 
     fn pr_files_url(&self, repo: &str, number: u64) -> String {
-        format!("https://github.com/{}/pull/{number}/files", self.full(repo))
+        format!(
+            "{}/{}/pull/{number}/files",
+            self.web_base(),
+            self.full(repo)
+        )
     }
 
     async fn fetch_pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
         let pr = parse_pr(
-            &exec::get(
-                self.gh,
-                &format!("repos/{}/pulls/{number}", self.full(repo)),
-            )
-            .await?,
+            &self
+                .get(&format!("repos/{}/pulls/{number}", self.full(repo)))
+                .await?,
         )?;
         if pr.number != number {
             return Err(resp(
@@ -672,11 +1077,9 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
     }
 
     async fn main_head(&self, repo: &str) -> Result<String> {
-        let v = exec::get(
-            self.gh,
-            &format!("repos/{}/git/ref/heads/main", self.full(repo)),
-        )
-        .await?;
+        let v = self
+            .get(&format!("repos/{}/git/ref/heads/main", self.full(repo)))
+            .await?;
         v.pointer("/object/sha")
             .and_then(Value::as_str)
             .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
@@ -693,37 +1096,38 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
     }
 
     async fn landing_main_head(&self, repo: &str) -> Result<String> {
-        current_main(self.gh, &self.full(repo)).await
+        let reference = self
+            .read_bounded(
+                &format!("repos/{}/git/ref/heads/main", self.full(repo)),
+                64 * 1024,
+            )
+            .await?;
+        let reference: Value =
+            serde_json::from_str(&reference).map_err(|_| invalid("unreadable main reference"))?;
+        reference
+            .pointer("/object/sha")
+            .and_then(Value::as_str)
+            .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
+            .map(str::to_owned)
+            .ok_or_else(|| invalid("unreadable main reference"))
     }
 
     async fn commit_parents(&self, repo: &str, sha: &str) -> Result<Vec<String>> {
-        let commit = exec::get(
-            self.gh,
-            &format!("repos/{}/git/commits/{sha}", self.full(repo)),
-        )
-        .await?;
-        Ok(commit["parents"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|parent| parent["sha"].as_str().map(String::from))
-            .collect())
+        let commit = self
+            .get(&format!("repos/{}/git/commits/{sha}", self.full(repo)))
+            .await?;
+        parse_commit_parents(&commit, "git/commits")
     }
 
     async fn commit_meta(&self, repo: &str, sha: &str) -> Result<Option<CommitMeta>> {
         let path = format!("repos/{}/git/commits/{sha}", self.full(repo));
-        let raw = match self.gh.read_bounded(&path, false, 256 * 1024).await {
+        let raw = match self.read_bounded(&path, 256 * 1024).await {
             Err(Error::BoundedReadNotFound) => return Ok(None),
             other => other?,
         };
         let commit: Value =
             serde_json::from_str(&raw).map_err(|_| invalid("unreadable branch update commit"))?;
-        let parents = commit["parents"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|parent| parent["sha"].as_str().map(String::from))
-            .collect();
+        let parents = parse_commit_parents(&commit, "git/commits")?;
         Ok(Some(CommitMeta {
             sha: commit["sha"].as_str().unwrap_or_default().to_owned(),
             tree: commit["tree"]["sha"].as_str().map(str::to_owned),
@@ -732,57 +1136,105 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
     }
 
     async fn commits_behind(&self, repo: &str, head: &str, base: &str) -> Result<u64> {
-        let v = exec::get(
-            self.gh,
-            &format!("repos/{}/compare/{head}...{base}", self.full(repo)),
-        )
-        .await?;
+        let v = self
+            .get(&format!(
+                "repos/{}/compare/{head}...{base}",
+                self.full(repo)
+            ))
+            .await?;
         v.get("ahead_by")
             .and_then(Value::as_u64)
             .ok_or_else(|| resp("compare", "no ahead_by"))
     }
 
-    async fn compare_files(&self, repo: &str, base: &str, head: &str) -> Result<FileList> {
-        compare_files(
-            &exec::get(
-                self.gh,
-                &format!("repos/{}/compare/{base}...{head}", self.full(repo)),
-            )
-            .await?,
-        )
+    async fn compare_files(&self, repo: &str, base: &str, head: &str) -> Result<Vec<String>> {
+        let parsed = compare_files(
+            &self
+                .get(&format!(
+                    "repos/{}/compare/{base}...{head}",
+                    self.full(repo)
+                ))
+                .await?,
+        )?;
+        if !parsed.whole {
+            return Err(Error::IncompleteComparison(
+                "comparison reached GitHub's 300-file limit".into(),
+            ));
+        }
+        Ok(parsed.files)
     }
 
-    async fn compare_changes(&self, repo: &str, base: &str, head: &str) -> Result<ChangedFiles> {
+    async fn compare_changes(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<ChangedFile>> {
         let url = format!(
             "repos/{}/compare/{base}...{head}?per_page=1",
             self.full(repo)
         );
-        let raw = match self.gh.read_bounded(&url, false, 1024 * 1024).await {
+        let raw = match self.read_bounded(&url, 1024 * 1024).await {
             Err(Error::ResponseTooLarge) => {
-                return Ok(ChangedFiles {
-                    files: Vec::new(),
-                    complete: false,
-                });
+                return Err(Error::IncompleteComparison(
+                    "comparison exceeded response size limit".into(),
+                ));
             }
             other => other?,
         };
         let comparison: Value =
             serde_json::from_str(&raw).map_err(|_| resp("comparison", "invalid JSON"))?;
-        let list = comparison["files"]
-            .as_array()
+        let list = comparison
+            .get("files")
+            .and_then(Value::as_array)
             .ok_or_else(|| resp("comparison", "no files list"))?;
-        let complete = list.len() < COMPARE_FILE_LIMIT;
-        let files = list
-            .iter()
-            .map(|f| ChangedFile {
-                path: f["filename"].as_str().unwrap_or_default().to_owned(),
-                previous_path: f["previous_filename"].as_str().map(str::to_owned),
-                status: f["status"].as_str().unwrap_or_default().to_owned(),
-                additions: f["additions"].as_u64().unwrap_or(0),
-                deletions: f["deletions"].as_u64().unwrap_or(0),
-            })
-            .collect();
-        Ok(ChangedFiles { files, complete })
+        if list.len() >= COMPARE_FILE_LIMIT {
+            return Err(Error::IncompleteComparison(
+                "comparison reached GitHub's 300-file limit".into(),
+            ));
+        }
+        let mut files = Vec::with_capacity(list.len());
+        for f in list {
+            if !f.is_object() {
+                return Err(resp("comparison", "malformed file entry"));
+            }
+            let path = f
+                .get("filename")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| resp("comparison", "missing or empty filename"))?
+                .to_owned();
+            let previous_path = match f.get("previous_filename") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => return Err(resp("comparison", "malformed previous_filename")),
+            };
+            let status = f
+                .get("status")
+                .and_then(Value::as_str)
+                .ok_or_else(|| resp("comparison", "missing or malformed status"))?
+                .to_owned();
+            let additions = match f.get("additions") {
+                None | Some(Value::Null) => 0,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| resp("comparison", "malformed additions count"))?,
+            };
+            let deletions = match f.get("deletions") {
+                None | Some(Value::Null) => 0,
+                Some(v) => v
+                    .as_u64()
+                    .ok_or_else(|| resp("comparison", "malformed deletions count"))?,
+            };
+            files.push(ChangedFile {
+                path,
+                previous_path,
+                status,
+                additions,
+                deletions,
+            });
+        }
+        Ok(files)
     }
 
     async fn compare_diff_stats(
@@ -790,12 +1242,18 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         repo: &str,
         base: &str,
         head: &str,
+        expected_files: Option<usize>,
     ) -> Result<Vec<ChangedFile>> {
         let compare = format!(
             "repos/{}/compare/{base}...{head}?per_page=1",
             self.full(repo)
         );
-        let RestComparison { files } = decode("comparison", &exec::get(self.gh, &compare).await?)?;
+        let RestComparison { files } = decode("comparison", &self.get(&compare).await?)?;
+        if files.len() >= COMPARE_FILE_LIMIT
+            && expected_files.is_none_or(|expected| files.len() != expected)
+        {
+            return Err(Error::TierComparisonLimit);
+        }
         Ok(files
             .into_iter()
             .map(|f| ChangedFile {
@@ -809,22 +1267,19 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
     }
 
     async fn pr_files(&self, repo: &str, number: u64) -> Result<Vec<PrFile>> {
-        Ok(pr_files(
-            &exec::get_list(
-                self.gh,
-                &format!(
-                    "repos/{}/pulls/{number}/files?per_page=100",
-                    self.full(repo)
-                ),
-            )
-            .await?,
-        ))
+        let pages = self
+            .get_pages(&format!(
+                "repos/{}/pulls/{number}/files?per_page=100",
+                self.full(repo)
+            ))
+            .await?;
+        parse_pr_files_pages(&pages)
     }
 
     async fn pr_diff(&self, repo: &str, number: u64) -> Result<String> {
         exec::get_raw(
             self.gh,
-            &format!("repos/{}/pulls/{number}", self.full(repo)),
+            &self.endpoint(&format!("repos/{}/pulls/{number}", self.full(repo))),
             "application/vnd.github.v3.diff",
         )
         .await
@@ -832,7 +1287,7 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
 
     async fn open_pr_heads(&self, repo: &str) -> Result<Vec<OpenPrHead>> {
         let path = format!("repos/{}/pulls?state=open&per_page=100", self.full(repo));
-        let pages = bounded_pages::<Vec<OpenPrNode>>(self.gh, &path).await?;
+        let pages = self.bounded_pages::<Vec<OpenPrNode>>(&path).await?;
         if pages.is_empty() {
             return Err(resp("open PRs", "missing page"));
         }
@@ -861,7 +1316,7 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         );
         let mut commits = BTreeSet::new();
         let mut total = None;
-        for page in bounded_pages::<CommitComparison>(self.gh, &path).await? {
+        for page in self.bounded_pages::<CommitComparison>(&path).await? {
             if total
                 .replace(page.ahead_by)
                 .is_some_and(|previous| previous != page.ahead_by)
@@ -881,14 +1336,12 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
     }
 
     async fn is_ancestor(&self, repo: &str, ancestor: &str, descendant: &str) -> Result<bool> {
-        let compare = match exec::get(
-            self.gh,
-            &format!(
+        let compare = match self
+            .get(&format!(
                 "repos/{}/compare/{ancestor}...{descendant}?per_page=1",
                 self.full(repo)
-            ),
-        )
-        .await
+            ))
+            .await
         {
             Ok(v) => v,
             Err(e) if exec::is_not_found(&e) => return Ok(false),
@@ -902,10 +1355,14 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
     }
 
     async fn review_threads(&self, repo: &str, number: u64) -> Result<Vec<ReviewThread>> {
-        let vars = [("owner", self.owner.clone()), ("name", repo.to_owned())];
+        let vars = [
+            ("owner", self.owner().to_owned()),
+            ("name", repo.to_owned()),
+        ];
         let query = THREADS_QUERY.replace("NUMBER", &number.to_string());
-        let pages = exec::graphql(self.gh, &query, &vars, true).await?;
-        Ok(parse_review_threads(&pages, &self.full(repo), number))
+        let pages =
+            exec::graphql_at(self.gh, &self.graphql_endpoint(), &query, &vars, true).await?;
+        parse_review_threads_for(&pages, self.web_base(), &self.full(repo), number)
     }
 
     async fn commit_checks(&self, repo: &str, head: &str) -> Result<Vec<CheckRun>> {
@@ -917,27 +1374,29 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
             | Error::RateLimited(_) => redacted_gh_error("could not read hosted checks")(e),
             other => other,
         };
-        let pages = exec::get_pages(
-            self.gh,
-            &format!("repos/{r}/commits/{head}/check-runs?per_page=100&filter=all"),
-        )
-        .await
-        .map_err(safe_error)?;
-        let mut checks = latest_checks(&pages);
-        let status = exec::get(
-            self.gh,
-            &format!("repos/{r}/commits/{head}/status?per_page=100"),
-        )
-        .await
-        .map_err(safe_error)?;
-        checks.extend(commit_statuses(&status));
+        let pages = self
+            .get_pages(&format!(
+                "repos/{r}/commits/{head}/check-runs?per_page=100&filter=all"
+            ))
+            .await
+            .map_err(safe_error)?;
+        let mut checks = parse_latest_checks_pages(&pages).map_err(safe_error)?;
+        let status_pages = self
+            .get_pages(&format!("repos/{r}/commits/{head}/status?per_page=100"))
+            .await
+            .map_err(safe_error)?;
+        checks.extend(parse_commit_statuses_pages(&status_pages).map_err(safe_error)?);
         Ok(checks)
     }
 
     async fn closing_issues(&self, repo: &str, number: u64) -> Result<Vec<IssueRef>> {
-        let args = [("owner", self.owner.clone()), ("name", repo.to_owned())];
+        let args = [
+            ("owner", self.owner().to_owned()),
+            ("name", repo.to_owned()),
+        ];
         let query = CLOSING_ISSUES.replace("PR_NUMBER", &number.to_string());
-        let pages = exec::graphql(self.gh, &query, &args, true).await?;
+        let pages =
+            exec::graphql_at(self.gh, &self.graphql_endpoint(), &query, &args, true).await?;
         let mut out = Vec::new();
         for page in pages {
             let issues = page
@@ -949,14 +1408,16 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
     }
 
     async fn verified_closing_issues(&self, repo: &str, number: u64) -> Result<Vec<IssueRef>> {
-        let args = [("owner", self.owner.clone()), ("name", repo.to_owned())];
+        let args = [
+            ("owner", self.owner().to_owned()),
+            ("name", repo.to_owned()),
+        ];
         let query = CLOSING_ISSUES.replace("PR_NUMBER", &number.to_string());
-        let pages =
-            exec::graphql(self.gh, &query, &args, true)
-                .await
-                .map_err(redacted_gh_error(
-                    "reading closing issues for the owner gate",
-                ))?;
+        let pages = exec::graphql_at(self.gh, &self.graphql_endpoint(), &query, &args, true)
+            .await
+            .map_err(redacted_gh_error(
+                "reading closing issues for the owner gate",
+            ))?;
         let mut out = Vec::new();
         for page in pages {
             let linked = page
@@ -985,7 +1446,7 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
             "repos/{}/issues/{}/labels?per_page=100",
             issue.full_repo, issue.number
         );
-        let text = match self.gh.read_bounded(&path, true, 1024 * 1024).await {
+        let text = match self.read_bounded_pages(&path, 1024 * 1024).await {
             Err(Error::BoundedReadNotFound) => return Ok(None),
             other => other?,
         };
@@ -1004,13 +1465,14 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
 
     async fn tier_issue(&self, issue: &IssueRef) -> Result<Option<TierIssue>> {
         let path = format!("repos/{}/issues/{}", issue.full_repo, issue.number);
-        let value = match exec::get(self.gh, &path).await {
+        let value = match self.get(&path).await {
             Ok(v) => v,
             Err(e) if exec::is_not_found(&e) => return Ok(None),
             Err(e) => return Err(e),
         };
         let parsed: RestIssue = decode(&path, &value)?;
-        let returned_repo = issue_repo_from_url(&parsed.repository_url)?.to_owned();
+        let returned_repo =
+            issue_repo_from_url_for(self.api_base(), &parsed.repository_url)?.to_owned();
         Ok(Some(TierIssue {
             full_repo: returned_repo,
             number: parsed.number,
@@ -1028,7 +1490,8 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
             "repos/{}/issues/{}/events?per_page=100",
             issue.full_repo, issue.number
         );
-        let pages = exec::get_pages(self.gh, &endpoint)
+        let pages = self
+            .get_pages(&endpoint)
             .await
             .map_err(crate::tier::landing_read_error)?;
         if pages.is_empty() {
@@ -1072,7 +1535,7 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
 
     async fn tier_pull(&self, repo: &str, number: u64) -> Result<TierPullSnapshot> {
         let path = format!("repos/{}/pulls/{number}", self.full(repo));
-        let raw = exec::get(self.gh, &path).await?;
+        let raw = self.get(&path).await?;
         let pr: RestPull = decode(&path, &raw)?;
         Ok(TierPullSnapshot {
             head_sha: pr.head.sha,
@@ -1102,35 +1565,41 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
     }
 
     async fn is_closed_issue(&self, repo: &str, number: u64) -> Result<bool> {
-        let issue = exec::get(
-            self.gh,
-            &format!("repos/{}/issues/{number}", self.full(repo)),
-        )
-        .await?;
+        let issue = self
+            .get(&format!("repos/{}/issues/{number}", self.full(repo)))
+            .await?;
         Ok(issue.get("state").and_then(Value::as_str) == Some("closed")
             && issue.get("pull_request").is_none())
     }
 
     async fn issue_comments(&self, repo: &str, number: u64) -> Result<Vec<Comment>> {
-        let list = exec::get_list(
-            self.gh,
-            &format!(
+        let pages = self
+            .get_pages(&format!(
                 "repos/{}/issues/{number}/comments?per_page=100",
                 self.full(repo)
-            ),
-        )
-        .await?;
+            ))
+            .await?;
+        if pages.is_empty() || !pages.iter().all(Value::is_array) {
+            return Err(resp("issue comments", "malformed issue comments page"));
+        }
+        let list = exec::flatten(pages);
         Ok(list.iter().map(Comment::from_rest).collect())
     }
 
     async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
-        let path = format!("repos/{}/issues/{number}/comments", self.full(repo));
+        let path = self.endpoint(&format!(
+            "repos/{}/issues/{number}/comments",
+            self.full(repo)
+        ));
         exec::write(self.gh, "POST", &path, &[("body", body)]).await?;
         Ok(())
     }
 
     async fn update_branch(&self, repo: &str, number: u64, expected_head: &str) -> Result<()> {
-        let path = format!("repos/{}/pulls/{number}/update-branch", self.full(repo));
+        let path = self.endpoint(&format!(
+            "repos/{}/pulls/{number}/update-branch",
+            self.full(repo)
+        ));
         exec::write(
             self.gh,
             "PUT",
@@ -1142,15 +1611,11 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
     }
 
     async fn latest_owner_review(&self, target: &LandingTarget) -> Result<Option<PullReview>> {
-        let request = merge_request_of(target)?;
-        let text = self
-            .gh
-            .read_bounded(
-                &format!("{}/reviews?per_page=100", request.pull),
-                true,
-                8 * 1024 * 1024,
-            )
-            .await?;
+        let relative = format!(
+            "repos/{}/pulls/{}/reviews?per_page=100",
+            target.full, target.number
+        );
+        let text = self.read_bounded_pages(&relative, 8 * 1024 * 1024).await?;
         let pages = exec::parse_stream("approval reviews", &text)?;
         if pages.is_empty() || !pages.iter().all(Value::is_array) {
             return Err(invalid("unreadable approval reviews"));
@@ -1171,11 +1636,8 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
     }
 
     async fn landing_pull(&self, target: &LandingTarget) -> Result<LandingPullSnapshot> {
-        let request = merge_request_of(target)?;
-        let current = self
-            .gh
-            .read_bounded(&request.pull, false, 512 * 1024)
-            .await?;
+        let relative = format!("repos/{}/pulls/{}", target.full, target.number);
+        let current = self.read_bounded(&relative, 512 * 1024).await?;
         let pr: Value =
             serde_json::from_str(&current).map_err(|_| invalid("unreadable landing target"))?;
         Ok(LandingPullSnapshot {
@@ -1188,16 +1650,18 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
     }
 
     async fn read_review(&self, target: &LandingTarget, review_id: u64) -> Result<PullReview> {
-        let request = merge_request_of(target)?;
-        let path = format!("{}/reviews/{review_id}", request.pull);
-        let review = self.gh.read_bounded(&path, false, 256 * 1024).await?;
+        let relative = format!(
+            "repos/{}/pulls/{}/reviews/{review_id}",
+            target.full, target.number
+        );
+        let review = self.read_bounded(&relative, 256 * 1024).await?;
         let r: Value =
             serde_json::from_str(&review).map_err(|_| invalid("unreadable stale approval"))?;
         Ok(parse_pull_review(&r))
     }
 
     async fn approve_landing(&self, target: &LandingTarget) -> Result<ApprovalOutcome> {
-        let request = merge_request_of(target)?;
+        let request = self.merge_request_of(target)?;
         let out = self
             .gh
             .landing_write(&request, LandingWrite::Approve)
@@ -1219,7 +1683,7 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         target: &LandingTarget,
         review_id: u64,
     ) -> Result<Option<PullReview>> {
-        let request = merge_request_of(target)?;
+        let request = self.merge_request_of(target)?;
         let out = self
             .gh
             .landing_write(&request, LandingWrite::Dismiss(review_id))
@@ -1233,7 +1697,7 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
     }
 
     async fn submit_merge(&self, target: &LandingTarget) -> Result<Submission> {
-        let request = merge_request_of(target)?;
+        let request = self.merge_request_of(target)?;
         let head = target.head.as_str();
         let done = |m| {
             Ok(Submission {
@@ -1367,7 +1831,21 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
             "repos/{}/pulls/{number}/merge-async/{request_id}",
             self.full(repo)
         );
-        let v = exec::get(self.gh, &poll).await?;
+        let v = match self.get(&poll).await {
+            Ok(v) => v,
+            Err(e)
+                if crate::guard::not_github(&e)
+                    || matches!(e, Error::Auth(_) | Error::RateLimited(_)) =>
+            {
+                return Err(e);
+            }
+            Err(e) => {
+                let detail = exec::http_status(&e.to_string())
+                    .map(|c| format!("status unreadable (HTTP {c})"))
+                    .unwrap_or_else(|| "status unreadable".into());
+                return Ok(MergePoll::Retryable { detail });
+            }
+        };
         Ok(match terminal_merge(&v, Some(request_id), true) {
             Some(done) => MergePoll::Done(done),
             None => MergePoll::InProgress {
