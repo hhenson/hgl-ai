@@ -371,23 +371,38 @@ label, which holds the same label and the same delivery sequence:
   - A final run stays final: a builder write never replaces a final `run.<id>`.
   - A job's first step runs only after its `running` write was accepted.
   - **The end of a job**, in order: the result saved on disk with the writer's epoch;
-    the verdict; the owed receipt; the final run; the receipts; the owed receipt
-    deleted; the delivery acknowledged.
+    the owed receipt; the verdict; the final run; the receipts; the owed receipt marked
+    `sent`; the delivery acknowledged, with the hub's confirmation; the owed receipt
+    deleted.
   - **The owed receipt is the commitment.** `owed.<label>.<id>` in `HGL_VERDICTS` holds
-    the validated job, its JetStream delivery sequence and the bounded final summary.
-    Only the `builder` role writes that bucket, so its content is a builder's. Once the
-    store accepted it, the result is committed, whatever becomes of `run.<id>`: that
-    key is seat-writable and trimmed by retention, and is neither the source of a
-    receipt nor the proof of one.
+    the validated job, its JetStream delivery sequence, the bounded final summary and,
+    for a gate build, the verdict to publish. Only the `builder` role writes that
+    bucket, so its content is a builder's. Once the store accepted it, the result is
+    committed, whatever becomes of `run.<id>`: that key is seat-writable and trimmed by
+    retention, and is neither the source of a receipt nor the proof of one.
+    - **Nothing final precedes it.** The final verdict is written after the owed
+      record, from it. A stop before the owed record leaves a `running` verdict and
+      run and no commitment: the successor abandons the run, and gate, run and receipt
+      agree on that. A stop after it leaves a commitment the successor completes, the
+      verdict first. The gate so never reads a `pass` that the run and the receipt
+      can then deny.
     - **Recovery completes owed records before any delivery is taken.** For each owed
-      record of its label, with the delivery still this builder's (`owns_delivery` at
-      the stored sequence): write `run.<id>` final from the record if the run is not
-      final; send the receipts from the record to the recipients of the job stored in
-      it; delete the record. A run that is absent (trimmed) or was rewritten changes
-      neither the receipts nor the deletion. So a successor on another host sends what a
-      paused or dead holder committed, also when that holder's final run was refused.
+      record of its label not yet `sent`, with the delivery still this builder's
+      (`owns_delivery` at the stored sequence): write the verdict from the record
+      unless the key is final; write `run.<id>` final from the record if the run is
+      not final; send the receipts from the record to the recipients of the job stored
+      in it; mark it `sent`. A run that is absent (trimmed) or was rewritten changes
+      none of this. So a successor on another host sends what a paused or dead holder
+      committed, also when that holder's verdict or final run was refused.
     - With the delivery handed off, the record is deleted and nothing is written or
       sent from it.
+    - **A `sent` record is the evidence that its delivery was served**, and it stays
+      until that is confirmed: the delivery of the stored sequence arrives and its
+      acknowledgement is confirmed by the hub, or the stream no longer holds that
+      sequence (the note expired). Until then no state of `run.<id>`, a trimmed one
+      included, lets the job run again: before the local `claim` and before any write
+      of the run, the lane reads the owed record, and a delivery whose sequence is the
+      stored one is acknowledged and the record deleted. Nothing is built.
     - An owed record is completed only by recovery, or by the job flow holding the
       delivery of the stored sequence. A delivery of another sequence never reads,
       sends from or deletes it, also with the same id, head and builder: it meets a
@@ -420,11 +435,11 @@ label, which holds the same label and the same delivery sequence:
     | Foreground `build run` | no lane and no lease; its id is its own |
 
 
-  - Two buckets are two epochs, not one instant. A former holder can have its verdict
-    and owed receipt accepted in `HGL_VERDICTS` and its final run refused in
-    `HGL_BUILD`. The build was complete and no successor had touched the executor
-    (BUILD-19), so the result stands: recovery writes the final run from the owed
-    record and sends its receipts.
+  - Two buckets are two epochs, not one instant. A former holder can have its owed
+    receipt accepted in `HGL_VERDICTS` and its verdict or final run refused. The build
+    was complete and no successor had touched the executor (BUILD-19), so the result
+    stands: recovery writes the verdict and the final run from the owed record and
+    sends its receipts.
   - Limit: a seat's hub user may write `run.>` today, so it can write an epoch and stop
     a builder. It can already overwrite any run. Per-process identity is hgl-ai#16.
 - **BUILD-18 — After a lost lease.** The lease is lost when a refresh says so, when none
@@ -453,12 +468,15 @@ label, which holds the same label and the same delivery sequence:
   live: the work root of a local lane, the remote `work_dir` of a proxy lane. No command
   of a former holder changes it after a successor owns it, and a successor uses no path
   a former holder's child may still write.
+  - The claim is about succession. What a command's leftover process can do to the
+    next job of the *same* service is today's and is not changed here.
   - **Every child is recorded.** Each process the lane starts that can change the
     executor goes through one launcher: Git in `prepare` and on the shared clone, the
-    dependency fetch, recipe steps, cleanup, cache eviction, kills. None is started
-    another way (a test reads the executors for a direct spawn). Before the command
-    runs, the launcher writes a record: its container, a nonce that is also in the
-    command's environment, and its **writable roots**.
+    toolchain installer, the dependency fetch, recipe steps, cleanup, cache eviction,
+    kills. None is started another way (a test reads the executors for a direct
+    spawn). Before the command runs, the launcher writes a record: its container, a
+    nonce that is also in the command's environment, and its **writable roots**. The
+    record is removed when the command has ended and its container is empty.
   - **Writable roots** are everything the operation may write, not the path it is
     aimed at:
 
@@ -466,12 +484,16 @@ label, which holds the same label and the same delivery sequence:
     | --- | --- |
     | checkout, a step, one job's cleanup | that job's checkout and cache slot |
     | Git on the shared clone | the clone |
+    | the toolchain installer of a profiled macOS builder (`exec/toolchain.rs`) | the toolchain root: the rustup home and its install lock |
     | the dependency fetch of a profiled macOS builder (`exec/fetch.rs`) | the fetch cache: `cargo/`, `npm/` and its run directory |
     | `clean_all`, cache cleaning and eviction | the whole parent: `jobs/`, the cache |
 
     Each root is a directory the lane names itself (`jobs.<n>`, a slot id, `clone.<n>`,
-    `fetch.<n>`), so it can be replaced. A lane whose children could write a root it
-    cannot replace does not serve.
+    `fetch.<n>`, `toolchain.<n>`), so it can be replaced. The rustup home so becomes the
+    lane's own: the builder sets `RUSTUP_HOME` to its toolchain root for the installer
+    and for steps, and the install lock lies inside that root, so a new root has a new
+    lock over a new installation. A lane whose children could write a root it cannot
+    replace (a rustup home it does not own) does not serve.
   - **Containers.** A child's descendants stay in its container when the child exits.
 
     | Executor | Container | Proves it empty |
@@ -480,27 +502,34 @@ label, which holds the same label and the same delivery sequence:
     | Remote, PowerShell | a named Job Object | yes |
     | Local without cgroups (macOS); remote, `sh` | a session | no: a descendant can leave a session |
 
-  - **When roots may be used again.** A record is removed, and its roots are free, only
-    by one of two rules. They apply the same way when a command ends, when the service
-    stops and at the next start, so a record that survives a restart means the rule has
-    not passed yet.
-    1. *Proof*: the container is empty, on an executor whose container proves it.
-    2. *Scan*, on a session executor, and only for a command that ended by itself: no
-       process of the builder's OS user is in the session, carries the nonce in its
-       environment, or has its working directory or an open file under the roots.
-       The launcher kills what the scan finds and scans again. This is a check, not a
-       proof: a descendant that left the session, cleared its environment and holds
-       nothing under the roots at that moment passes it. That limit is today's inside
-       one service's life, and a restart does not widen it.
-
-    Everything else is **retired**: a command that was in flight at a takeover on a
-    session executor (it was cut off while writing, and nothing proves its tree gone),
-    a kill that failed, a scan that still finds a process. A retired root is never
-    issued again: the lane takes the next directory or slot id, and deletes the old one
-    at this start and each later one. A writer that escaped writes where nothing is
-    built. Retiring a parent retires everything under it, so a surviving `clean_all`
-    cannot reach a successor's checkout. The cost is a cold build of what was retired.
-    A clean restart leaves no record and retires nothing.
+  - **Signals need ownership.** A process is signalled only when it is positively the
+    recorded command's: a member of its cgroup or Job Object, or in its session and
+    carrying its nonce. Never because it has a file open or its working directory
+    under a root: another slot's step, a `build shell` or a foreground build may read a
+    shared root, and is left alone. An unidentified user of a root is a reason to
+    replace the root, not to kill.
+  - **A successor uses a former holder's root only on proof.** At a takeover, for the
+    roots the former holder used:
+    - On an executor whose container proves emptiness: kill what each record's
+      container holds. Roots with no record, and roots whose records' containers are
+      then empty, are kept. A root whose container will not empty is replaced.
+    - On a session executor nothing proves that no writer is left, for a command cut
+      off and for one that ended by itself alike: a descendant can have left the
+      session and can open its former output again. So recorded sessions are killed
+      and **every** root is replaced: the lane takes the next `jobs.<n>`, slot ids,
+      `clone.<n>`, `fetch.<n>` and `toolchain.<n>`, all empty, and deletes the old ones
+      at this start and each later one. A writer that survived writes where nothing
+      is built or read.
+    - Replacing a parent replaces everything under it, so a surviving `clean_all`
+      cannot reach a successor's checkout.
+  - **The cost, stated.** On macOS and on an `sh` remote, the first build after every
+    restart of the builder service installs its toolchain, fetches its dependencies,
+    clones and builds cold. Linux with cgroups and Windows keep their caches. Two
+    ways to keep them on macOS are not in this design and need their own: a container
+    that proves (a dedicated OS user for a lane's children), or roots whose write
+    access can be withdrawn (a volume per root, detached by force and attached at a
+    new path). A scan for leftover processes is not one of them: it cannot see a
+    process that left the session and cleared its environment.
   - **Local.** The `flock` is the owner: a second process on the host means the first is
     dead. Takeover runs before `clean_all`.
   - **Remote.** Ownership is the highest marker `owner/<locks>.<generation>` under
@@ -547,6 +576,17 @@ label, which holds the same label and the same delivery sequence:
     and with it rewritten by a seat's user: the same receipts, and the rewritten run
     is not replaced. The same with the holder's final run refused: the successor
     writes the final run from the owed record. A handed-off delivery: nothing is sent.
+  - *One execution through retention.* A fresh-root successor completes an owed record;
+    the final run is trimmed, also immediately after recovery restored it; then the
+    original delivery arrives. It is acknowledged from the `sent` record, the step
+    count stays one, and the record goes only after the confirmed acknowledgement.
+    With the delivery never arriving, the record goes when the stream no longer holds
+    its sequence.
+  - *The gate, the run and the receipt agree.* A gate build stopped after the owed
+    record and before the verdict: the successor writes `pass`, the final run and the
+    original receipt, all the committed result. Stopped before the owed record: the
+    verdict the gate reads was never final, the run is `abandoned` and the receipt is
+    that refusal. In neither is a `pass` readable while the run or receipt denies it.
   - A second request reusing the id, head and builder with another `notify`, arriving
     before the original redelivery: it gets no receipt from the owed record and does
     not delete it; the first request's recipients get theirs.
@@ -558,17 +598,25 @@ label, which holds the same label and the same delivery sequence:
     `doctor` names it. A `builder` user serves an ordinary job.
   - Local, the service killed while Git in `prepare` updates the checkout: the next
     start does not reach `clean_all` or a job while that Git is alive.
-  - On each container kind, a wrapper that completed by itself, having left a
-    background worker: a proving container kills it and frees the roots; on a session
-    executor the scan finds it by nonce after it left the session, kills it, and the
-    record stays until a scan passes. Restart the lane between the wrapper's end and
-    the scan: the record is still there and the same rule runs.
-  - On a session executor, a command cut off by a takeover, its recorded session
-    already empty: its roots are retired and the next job gets another checkout id
-    and slot.
+  - On a proving container, a wrapper that completed by itself, having left a
+    background worker: the worker is killed, the record goes when the container is
+    empty, and the roots are kept across a restart.
+  - On a session executor, a wrapper that completed by itself, having left a worker
+    that left the session and cleared its environment, invisible to any scan; restart
+    the lane; the successor opens its slot; the worker then writes its former output
+    path. The write lands in a replaced root and the successor's slot is untouched.
+    The same for a command cut off by the takeover with its recorded session empty.
+  - *Two slots.* One slot's step reads the shared fetch cache while another slot's
+    fetch ends: the reader is not signalled and finishes. At a takeover a `build
+    shell` reading a root is not signalled; a former holder's step is, under its own
+    record only.
   - A `clean_all` that survives a failed kill: the successor builds under another
     `jobs.<n>`, and the survivor's deletes do not reach it. A fetch child cut off on a
     profiled macOS builder: the successor fetches into another `fetch.<n>`.
+  - A takeover during a toolchain installation on a profiled macOS builder: the
+    successor installs into another `toolchain.<n>` under that root's own lock, and
+    its first step runs the toolchain of that root (`rustup which`), not the
+    interrupted one. A rustup home the lane does not own: the lane does not serve.
   - Remote, with a scripted remote in a directory: a paused proxy with a live child; a
     second proxy takes the remote before its first job, and the first proxy's cleanup
     and kill commands exit on the marker check. A lower marker created late changes
@@ -594,8 +642,8 @@ run: the builder, executor and credential rules are proposed.
 3. `crates/build`: epochs at lane start; run writes through slice 1; a final run stays
    final; the saved result's epoch; BUILD-18's stop. The acceptance case, local.
 4. `crates/build`: verdict writes through slice 1; owed receipts.
-5. `crates/build/src/exec/local.rs`, `crates/cap`: the launcher, records, containers
-   and retirement, local.
+5. `crates/build/src/exec/local.rs`, `toolchain.rs`, `crates/cap`: the launcher,
+   records, containers, replaceable roots and the lane's own rustup home, local.
 6. `crates/build/src/exec/ssh.rs`: owner markers, guarded commands, the takeover.
 7. Docs: `docs/protocol.md` §8 (the epoch and owed keys), BUILD-6, BUILD-15's
    credential text, and the builder row of `docs/design.md` §10.5.
