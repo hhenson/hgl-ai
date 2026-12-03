@@ -400,9 +400,10 @@ needs = ["tool:python3"]
 [[step]]
 name = "forge-snapshot-convert"
 # The slice 0 snapshot converter on a synthetic snapshot, read back by the dump check (hgl-ai#827).
-# It needs PyYAML; a builder without it fails the step, which is a finding and not a skip.
+# It needs PyYAML, which the Linux builder has and the macOS builder's interpreters do not (no
+# install is made at build time); a builder without it fails the step rather than skipping it.
 run = "python3 -I -B -W error::ResourceWarning -m unittest discover -s ci -p test_forge_snapshot_to_dump.py"
-platforms = ["linux", "macos"]
+platforms = ["linux"]
 paths = ["ci/forge-snapshot-to-dump.py", "ci/test_forge_snapshot_to_dump.py", "ci/forge-dump-check.py", "recipes/hgl-ai.toml"]
 memcap_gb = 32
 time = "5m"

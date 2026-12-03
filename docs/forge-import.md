@@ -7,7 +7,7 @@ an import, and **probes** of the forge's API. Neither stands in for the other.
 
 | Tool | What | Runs |
 | --- | --- | --- |
-| `ci/forge-snapshot-to-dump.py` | one repository of the slice 0 snapshot (#824) into Forgejo's dump format; reads only the snapshot, never GitHub; needs PyYAML | offline; step `forge-snapshot-convert` runs it on a synthetic snapshot |
+| `ci/forge-snapshot-to-dump.py` | one repository of the slice 0 snapshot (#824) into Forgejo's dump format; reads only the snapshot, never GitHub; needs PyYAML | offline; step `forge-snapshot-convert` (Linux only: the macOS builder has no PyYAML) runs it on a synthetic snapshot |
 | `ci/forge-dump-check.py` | counts and numbers of a Forgejo dump; `--forge` compares with the live forge, read only | offline; step `forge-dump-check` runs its fixture tests |
 | `ci/forge-api-spike.py` | the four §12.11 probes on a disposable local forge | step `forge-api-spike` (Linux, `tool:forgejo`) |
 
