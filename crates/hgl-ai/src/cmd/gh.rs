@@ -1125,7 +1125,7 @@ async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 return Err(NotReady("review bot is disabled".into()).into());
             }
             let outcome = if dry_run {
-                bot_request::verify_owner(&gh, &s)
+                bot_request::verify_owner(&gh, &s, &repo)
                     .await
                     .map_err(bot_error)?;
                 bot_request::check(&ReadOnly(gh), &s, &repo, pr, &head)

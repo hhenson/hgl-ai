@@ -1941,7 +1941,7 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
 
     let thread = |commit: &str, priority, resolved| {
         json!({
-            "isResolved":resolved,"comments":{"nodes":[{
+            "id":"PRRT_land_1","isResolved":resolved,"comments":{"nodes":[{
                 "author":{"login":s.review_bot,"__typename":"Bot"},
                 "originalCommit":{"oid":commit},
                 "commit":{"oid":head},
@@ -4121,7 +4121,7 @@ async fn delegated_landing_returns_each_wait_and_merges_on_a_fresh_attempt() {
         .on("/events?per_page=100", "[]")
         .on("issues/980", r#"{"number":980,"labels":[],"repository_url":"https://api.github.com/repos/hhenson/hgl-ai"}"#)
         .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#)
-        .once("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{"isResolved":false}]}}}}}"#)
+        .once("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"PRRT_land_2","isResolved":false}]}}}}}"#)
         .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#)
         .on("compare/", files)
         .once("check-runs", r#"{"total_count":1,"check_runs":[{"id":1,"name":"lint","status":"in_progress","conclusion":null}]}"#)

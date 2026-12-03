@@ -1164,7 +1164,7 @@ async fn train_rechecks_transient_departure(failure: crate::gate::GateFailure) {
         .on(
             "pullRequest(number: 7)",
             &json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[
-                {"isResolved":!unresolved || recovered,"comments":{"nodes":[{"author":{"login":"reviewer","__typename":"User"}}]}}
+                {"id":"PRRT_train_1","isResolved":!unresolved || recovered,"comments":{"nodes":[{"author":{"login":"reviewer","__typename":"User"}}]}}
             ]}}}}}).to_string(),
         )
                 .on(
@@ -6757,7 +6757,7 @@ async fn admission_defers_auto_land_block_and_pass_cache_deduplicates_without_sk
     let owner_signoff =
         json!([{"user":{"login":"owner"},"state":"APPROVED","commit_id":r.head}]).to_string();
     let no_threads = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#;
-    let one_unresolved = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{"isResolved":false}]}}}}}"#;
+    let one_unresolved = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"PRRT_train_2","isResolved":false}]}}}}}"#;
     let compare_for = |head: &str, files: serde_json::Value| {
         json!({
             "ahead_by": 1,
