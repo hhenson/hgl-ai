@@ -35,7 +35,9 @@ requires a row for every pull request in `pulls.json` (an empty stream is right 
 listed): an emptied or cut-off stream is an interrupted export and replaces nothing. The bulk
 query takes the first 100 reviews of a pull request and declares the total, so a row whose distinct
 review ids are fewer than its `totalCount` (after `reviews-pr-N-full.json`, taken for a pull
-request of more than 100, replaces the row's list) is refused too, naming the pull request.
+request of more than 100, replaces the row's list) is refused too, naming the pull request. What
+is written is that set: every review has an id and appears once, the full list holds every review
+the bulk page had (a substituted id is a lost review), and a pull request has one row.
 
 Everything a conversion sets aside lives in one private work area named for the exact output,
 `.NAME.fsd` beside `NAME` (holding `lock`, `staging/` and `previous/`); no other path is matched,
