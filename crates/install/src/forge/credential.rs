@@ -107,18 +107,21 @@ pub async fn install_credential(
         )?;
         out.push(format!("git: {want} included in the global configuration"));
     }
-    // An earlier version wrote its include beside the token under another name. Once this one is
-    // in place, each other include listed beside this token that this command wrote is unlisted
-    // and removed; a listed file this command did not write is left alone.
+    // An include this command wrote earlier stays active beside the new one: an earlier version
+    // named it differently, or the token moved to another path while the forge's URL stayed. Git
+    // asks every helper of a URL, so an old one could still answer. Once the new include is in
+    // place, each other listed include this command wrote that sits beside this token or is for
+    // this origin is unlisted and removed; a listed file this command did not write is left alone.
     let beside = file.display().to_string();
+    let section = format!("[credential \"{}\"]", f.git_origin().trim_end_matches('/'));
     for prior in listed.lines().map(str::trim) {
         let path = Path::new(prior);
-        if prior == want
-            || !prior.starts_with(&beside)
-            || !sys
-                .read_to_string(path)
-                .is_ok_and(|t| t.starts_with(INCLUDE_HEADER))
-        {
+        let ours = sys
+            .read_to_string(path)
+            .ok()
+            .filter(|t| t.starts_with(INCLUDE_HEADER));
+        let Some(text) = ours else { continue };
+        if prior == want || !(prior.starts_with(&beside) || text.contains(&section)) {
             continue;
         }
         crate::run_ok(
@@ -346,6 +349,50 @@ file = "{d}/cred/forge.token"
         );
         assert!(!prior.exists(), "{out:?}");
         assert!(include_path(&file).exists());
+        // An include for the same origin beside another token path goes too, and one for
+        // another origin beside another token stays.
+        let moved = dir.path().join("elsewhere.include");
+        let other = dir.path().join("another.include");
+        std::fs::write(
+            &moved,
+            format!(
+                "{INCLUDE_HEADER}; holds no token.\n[credential \"https://forge.example/forge\"]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &other,
+            format!(
+                "{INCLUDE_HEADER}; holds no token.\n[credential \"https://elsewhere.example\"]\n"
+            ),
+        )
+        .unwrap();
+        let listed = format!("{}\n{}\n", moved.display(), other.display());
+        let sys2 = Fake::new(dir.path(), crate::Os::Linux);
+        sys2.on(move |c| {
+            if c.line().contains("--get-all") {
+                Output::success(listed.clone())
+            } else {
+                Output::success("")
+            }
+        });
+        install_credential(
+            &sys2,
+            &f,
+            &forge_of(ForgeRole::Bridge, "", "bridge-a"),
+            "tok",
+            &att("tok"),
+        )
+        .await
+        .unwrap();
+        assert!(!moved.exists() && other.exists(), "{:?}", sys2.runs());
+        assert_eq!(
+            sys2.runs()
+                .iter()
+                .filter(|r| r.contains("--unset-all"))
+                .count(),
+            1
+        );
         // A listed file this command did not write is left alone, and so is its listing.
         std::fs::write(&prior, "[user]\n\tname = x\n").unwrap();
         let before = sys.runs().len();
