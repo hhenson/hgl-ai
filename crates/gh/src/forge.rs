@@ -8,6 +8,7 @@
 //! transport, pagination, headers, and URL construction. No GitHub-only notions (node IDs,
 //! GraphQL cursors, transport flags) cross this boundary.
 
+pub mod forgejo;
 pub mod github;
 mod write;
 
@@ -28,7 +29,7 @@ use crate::bot::Comment;
 use crate::exec::Gh;
 use crate::guard::Guard;
 use crate::merge::{Merge, Submission};
-use crate::{Error, Result, Settings};
+use crate::{Result, Settings};
 
 /// Supported forge providers behind the functional [`Forge`] port (FORGE-2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -627,6 +628,7 @@ pub trait Forge: Sync {
 /// The configured forge adapter for a repository (FORGE-2).
 pub enum Adapter<'a, G> {
     Github(github::GithubForge<'a, G>),
+    Forgejo(forgejo::ForgejoForge),
 }
 
 /// Construct a forge adapter from a resolved working repository and private role credential
@@ -640,10 +642,9 @@ pub fn for_resolved<'a, G: Gh>(
         ForgeProvider::Github => Ok(Adapter::Github(github::GithubForge::from_resolved(
             gh, resolved, credential,
         )?)),
-        ForgeProvider::Forgejo => Err(Error::Unsupported(format!(
-            "provider:forgejo (repository {:?})",
-            resolved.repo
-        ))),
+        ForgeProvider::Forgejo => Ok(Adapter::Forgejo(forgejo::ForgejoForge::from_resolved(
+            resolved, credential,
+        )?)),
     }
 }
 
@@ -715,72 +716,84 @@ impl<G: Gh> Forge for Adapter<'_, G> {
     fn git_read_token(&self) -> Option<&str> {
         match self {
             Self::Github(f) => f.git_read_token(),
+            Self::Forgejo(f) => f.git_read_token(),
         }
     }
 
     fn commit_url(&self, repo: &str, head: &str) -> String {
         match self {
             Self::Github(f) => f.commit_url(repo, head),
+            Self::Forgejo(f) => f.commit_url(repo, head),
         }
     }
 
     fn check_url(&self, repo: &str, head: &str, check: &CheckRun) -> String {
         match self {
             Self::Github(f) => f.check_url(repo, head, check),
+            Self::Forgejo(f) => f.check_url(repo, head, check),
         }
     }
 
     fn pr_files_url(&self, repo: &str, number: u64) -> String {
         match self {
             Self::Github(f) => f.pr_files_url(repo, number),
+            Self::Forgejo(f) => f.pr_files_url(repo, number),
         }
     }
 
     async fn fetch_pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
         match self {
             Self::Github(f) => f.fetch_pr(repo, number).await,
+            Self::Forgejo(f) => f.fetch_pr(repo, number).await,
         }
     }
 
     async fn main_head(&self, repo: &str) -> Result<String> {
         match self {
             Self::Github(f) => f.main_head(repo).await,
+            Self::Forgejo(f) => f.main_head(repo).await,
         }
     }
 
     async fn main_head_if_present(&self, repo: &str) -> Result<Option<String>> {
         match self {
             Self::Github(f) => f.main_head_if_present(repo).await,
+            Self::Forgejo(f) => f.main_head_if_present(repo).await,
         }
     }
 
     async fn landing_main_head(&self, repo: &str) -> Result<String> {
         match self {
             Self::Github(f) => f.landing_main_head(repo).await,
+            Self::Forgejo(f) => f.landing_main_head(repo).await,
         }
     }
 
     async fn commit_parents(&self, repo: &str, sha: &str) -> Result<Vec<String>> {
         match self {
             Self::Github(f) => f.commit_parents(repo, sha).await,
+            Self::Forgejo(f) => f.commit_parents(repo, sha).await,
         }
     }
 
     async fn commit_meta(&self, repo: &str, sha: &str) -> Result<Option<CommitMeta>> {
         match self {
             Self::Github(f) => f.commit_meta(repo, sha).await,
+            Self::Forgejo(f) => f.commit_meta(repo, sha).await,
         }
     }
 
     async fn commits_behind(&self, repo: &str, head: &str, base: &str) -> Result<u64> {
         match self {
             Self::Github(f) => f.commits_behind(repo, head, base).await,
+            Self::Forgejo(f) => f.commits_behind(repo, head, base).await,
         }
     }
 
     async fn compare_files(&self, repo: &str, base: &str, head: &str) -> Result<Vec<String>> {
         match self {
             Self::Github(f) => f.compare_files(repo, base, head).await,
+            Self::Forgejo(f) => f.compare_files(repo, base, head).await,
         }
     }
 
@@ -792,6 +805,7 @@ impl<G: Gh> Forge for Adapter<'_, G> {
     ) -> Result<Vec<ChangedFile>> {
         match self {
             Self::Github(f) => f.compare_changes(repo, base, head).await,
+            Self::Forgejo(f) => f.compare_changes(repo, base, head).await,
         }
     }
 
@@ -804,24 +818,28 @@ impl<G: Gh> Forge for Adapter<'_, G> {
     ) -> Result<Vec<ChangedFile>> {
         match self {
             Self::Github(f) => f.compare_diff_stats(repo, base, head, expected_files).await,
+            Self::Forgejo(f) => f.compare_diff_stats(repo, base, head, expected_files).await,
         }
     }
 
     async fn pr_files(&self, repo: &str, number: u64) -> Result<Vec<PrFile>> {
         match self {
             Self::Github(f) => f.pr_files(repo, number).await,
+            Self::Forgejo(f) => f.pr_files(repo, number).await,
         }
     }
 
     async fn pr_diff(&self, repo: &str, number: u64) -> Result<String> {
         match self {
             Self::Github(f) => f.pr_diff(repo, number).await,
+            Self::Forgejo(f) => f.pr_diff(repo, number).await,
         }
     }
 
     async fn open_pr_heads(&self, repo: &str) -> Result<Vec<OpenPrHead>> {
         match self {
             Self::Github(f) => f.open_pr_heads(repo).await,
+            Self::Forgejo(f) => f.open_pr_heads(repo).await,
         }
     }
 
@@ -833,60 +851,70 @@ impl<G: Gh> Forge for Adapter<'_, G> {
     ) -> Result<BTreeSet<String>> {
         match self {
             Self::Github(f) => f.unlanded_commits(repo, base, head).await,
+            Self::Forgejo(f) => f.unlanded_commits(repo, base, head).await,
         }
     }
 
     async fn is_ancestor(&self, repo: &str, ancestor: &str, descendant: &str) -> Result<bool> {
         match self {
             Self::Github(f) => f.is_ancestor(repo, ancestor, descendant).await,
+            Self::Forgejo(f) => f.is_ancestor(repo, ancestor, descendant).await,
         }
     }
 
     async fn review_threads(&self, repo: &str, number: u64) -> Result<Vec<ReviewThread>> {
         match self {
             Self::Github(f) => f.review_threads(repo, number).await,
+            Self::Forgejo(f) => f.review_threads(repo, number).await,
         }
     }
 
     async fn commit_checks(&self, repo: &str, head: &str) -> Result<Vec<CheckRun>> {
         match self {
             Self::Github(f) => f.commit_checks(repo, head).await,
+            Self::Forgejo(f) => f.commit_checks(repo, head).await,
         }
     }
 
     async fn closing_issues(&self, repo: &str, number: u64) -> Result<Vec<IssueRef>> {
         match self {
             Self::Github(f) => f.closing_issues(repo, number).await,
+            Self::Forgejo(f) => f.closing_issues(repo, number).await,
         }
     }
 
     async fn verified_closing_issues(&self, repo: &str, number: u64) -> Result<Vec<IssueRef>> {
         match self {
             Self::Github(f) => f.verified_closing_issues(repo, number).await,
+            Self::Forgejo(f) => f.verified_closing_issues(repo, number).await,
         }
     }
 
     async fn issue_labels(&self, issue: &IssueRef) -> Result<Option<Vec<String>>> {
         match self {
             Self::Github(f) => f.issue_labels(issue).await,
+            Self::Forgejo(f) => f.issue_labels(issue).await,
         }
     }
 
     async fn tier_issue(&self, issue: &IssueRef) -> Result<Option<TierIssue>> {
         match self {
             Self::Github(f) => f.tier_issue(issue).await,
+            Self::Forgejo(f) => f.tier_issue(issue).await,
         }
     }
 
     async fn label_history(&self, issue: &IssueRef, label: &str) -> Result<Vec<LabelHistoryEntry>> {
         match self {
             Self::Github(f) => f.label_history(issue, label).await,
+            Self::Forgejo(f) => f.label_history(issue, label).await,
         }
     }
 
     async fn tier_pull(&self, repo: &str, number: u64) -> Result<TierPullSnapshot> {
         match self {
             Self::Github(f) => f.tier_pull(repo, number).await,
+            Self::Forgejo(f) => f.tier_pull(repo, number).await,
         }
     }
 
@@ -899,54 +927,63 @@ impl<G: Gh> Forge for Adapter<'_, G> {
     ) -> Result<bool> {
         match self {
             Self::Github(f) => f.is_version_only_bump(repo, base, head, branch).await,
+            Self::Forgejo(f) => f.is_version_only_bump(repo, base, head, branch).await,
         }
     }
 
     async fn is_closed_issue(&self, repo: &str, number: u64) -> Result<bool> {
         match self {
             Self::Github(f) => f.is_closed_issue(repo, number).await,
+            Self::Forgejo(f) => f.is_closed_issue(repo, number).await,
         }
     }
 
     async fn issue_comments(&self, repo: &str, number: u64) -> Result<Vec<Comment>> {
         match self {
             Self::Github(f) => f.issue_comments(repo, number).await,
+            Self::Forgejo(f) => f.issue_comments(repo, number).await,
         }
     }
 
     async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<PostedComment> {
         match self {
             Self::Github(f) => f.post_comment(repo, number, body).await,
+            Self::Forgejo(f) => f.post_comment(repo, number, body).await,
         }
     }
 
     async fn update_branch(&self, repo: &str, number: u64, expected_head: &str) -> Result<()> {
         match self {
             Self::Github(f) => f.update_branch(repo, number, expected_head).await,
+            Self::Forgejo(f) => f.update_branch(repo, number, expected_head).await,
         }
     }
 
     async fn latest_owner_review(&self, target: &LandingTarget) -> Result<Option<PullReview>> {
         match self {
             Self::Github(f) => f.latest_owner_review(target).await,
+            Self::Forgejo(f) => f.latest_owner_review(target).await,
         }
     }
 
     async fn landing_pull(&self, target: &LandingTarget) -> Result<LandingPullSnapshot> {
         match self {
             Self::Github(f) => f.landing_pull(target).await,
+            Self::Forgejo(f) => f.landing_pull(target).await,
         }
     }
 
     async fn read_review(&self, target: &LandingTarget, review_id: u64) -> Result<PullReview> {
         match self {
             Self::Github(f) => f.read_review(target, review_id).await,
+            Self::Forgejo(f) => f.read_review(target, review_id).await,
         }
     }
 
     async fn approve_landing(&self, target: &LandingTarget) -> Result<ApprovalOutcome> {
         match self {
             Self::Github(f) => f.approve_landing(target).await,
+            Self::Forgejo(f) => f.approve_landing(target).await,
         }
     }
 
@@ -957,18 +994,21 @@ impl<G: Gh> Forge for Adapter<'_, G> {
     ) -> Result<Option<PullReview>> {
         match self {
             Self::Github(f) => f.dismiss_landing_approval(target, review_id).await,
+            Self::Forgejo(f) => f.dismiss_landing_approval(target, review_id).await,
         }
     }
 
     async fn submit_merge(&self, target: &LandingTarget) -> Result<Submission> {
         match self {
             Self::Github(f) => f.submit_merge(target).await,
+            Self::Forgejo(f) => f.submit_merge(target).await,
         }
     }
 
     async fn poll_merge(&self, repo: &str, number: u64, request_id: &str) -> Result<MergePoll> {
         match self {
             Self::Github(f) => f.poll_merge(repo, number, request_id).await,
+            Self::Forgejo(f) => f.poll_merge(repo, number, request_id).await,
         }
     }
 }

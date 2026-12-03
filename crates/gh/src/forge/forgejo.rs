@@ -1,0 +1,1450 @@
+//! Forgejo provider implementing [`Forge`] over Forgejo's REST API with a role token
+//! (FORGE-2, slice 3a: the read entries).
+//!
+//! This is a provider, not an adapter of GitHub's calls: it answers each entry by its own
+//! means and owns its paging and limits. Every list is complete or an error: a page that
+//! fails, a missing or inconsistent `X-Total-Count`, an item count that differs from it, a
+//! repeated item, or a continuation outside the configured API base refuses the read.
+//!
+//! Where Forgejo's API has no direct answer:
+//! - Comparisons (`compare_files`, `compare_changes`) are computed from the merge base (the
+//!   unique best common ancestor, found from `commits?sha=HEAD&not=BASE`) and two complete
+//!   recursive tree listings. Renames appear as a removal and an addition; line counts are
+//!   not part of the answer. `compare_diff_stats` needs line counts and cannot be satisfied.
+//! - Review threads are the conversations of the pull request's code comments (one per file
+//!   and line). Their resolution is the provider's own record (FORGE-5, slice 3b); until it
+//!   exists every thread is reported unresolved.
+//! - Closing issues are the references Forgejo itself closes on merge: closing keywords in
+//!   the pull request's description.
+//!
+//! Writes and landing (slices 3b and 3c) return [`Error::Unsupported`] with the entry's name.
+
+pub mod transport;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, LazyLock};
+
+use base64::Engine as _;
+use chrono::{DateTime, Utc};
+use regex::Regex;
+use serde_json::Value;
+use sha1::Digest as _;
+
+use crate::bot::Comment;
+use crate::bump::{TreeNode, VersionReader};
+use crate::exec;
+use crate::merge::Submission;
+use crate::{Error, Result, invalid};
+
+use super::github::continuation_in_scope;
+use super::{
+    ApprovalOutcome, ChangedFile, CheckRun, CommitMeta, Forge, IssueRef, LabelAction,
+    LabelHistoryEntry, LandingPullSnapshot, LandingTarget, MergePoll, OpenPrHead, PrFile,
+    PullRequest, PullReview, ResolvedRepo, ReviewState, ReviewThread, ReviewThreadComment,
+    RoleCredential, TierIssue, TierPullSnapshot,
+};
+use transport::{Accept, Reply, Transport};
+
+/// Items asked for per page (Forgejo's default `MAX_RESPONSE_ITEMS`).
+const PAGE_LIMIT: usize = 50;
+/// Entries asked for per tree page.
+const TREE_PAGE: usize = 1000;
+/// Largest JSON reply read for one page or object.
+const MAX_JSON: usize = 8 << 20;
+/// Largest total of one paged list.
+const MAX_LIST: usize = 64 << 20;
+/// Largest pull request diff read.
+const MAX_DIFF: usize = 64 << 20;
+/// Most boundary commits examined when finding a merge base.
+const MAX_BOUNDARY: usize = 16;
+
+fn resp(what: &str, msg: &str) -> Error {
+    Error::Response {
+        what: what.into(),
+        msg: msg.into(),
+    }
+}
+
+fn not_found(what: &str) -> Error {
+    resp(what, "HTTP 404 not found")
+}
+
+fn incomplete(msg: &str) -> Error {
+    Error::IncompleteComparison(msg.into())
+}
+
+fn sha_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
+    v.pointer(pointer)
+        .and_then(Value::as_str)
+        .filter(|s| hgl_ai_proto::check_head(s).is_ok())
+}
+
+fn check_sha(what: &str, sha: &str) -> Result<()> {
+    hgl_ai_proto::check_head(sha).map_err(|_| invalid(format!("invalid commit for {what}")))
+}
+
+fn str_at(v: &Value, pointer: &str) -> Option<String> {
+    v.pointer(pointer)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn labels_of(what: &str, v: &Value) -> Result<Vec<String>> {
+    let list = match v.get("labels") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(list)) => list,
+        Some(_) => return Err(resp(what, "malformed labels")),
+    };
+    list.iter()
+        .map(|l| {
+            l.get("name")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| resp(what, "label without a name"))
+        })
+        .collect()
+}
+
+fn full_name_of(what: &str, v: &Value) -> Result<String> {
+    let full = v
+        .as_str()
+        .ok_or_else(|| resp(what, "no repository full_name"))?;
+    match full.split_once('/') {
+        Some((owner, name))
+            if hgl_ai_proto::build::check_repo(owner).is_ok()
+                && hgl_ai_proto::build::check_repo(name).is_ok() =>
+        {
+            Ok(full.to_owned())
+        }
+        _ => Err(resp(what, "invalid repository full_name")),
+    }
+}
+
+/// Parse Forgejo's `pulls/N` into a [`PullRequest`], failing on any field a verdict uses
+/// that is absent or malformed (as GitHub's parser does). Forgejo reports conflicts only as
+/// `mergeable`; the state is `DRAFT`, `DIRTY` (not mergeable) or `CLEAN`.
+pub(crate) fn parse_pr(v: &Value) -> Result<PullRequest> {
+    let bad = |what: &str| resp("pull request", what);
+    let state = str_at(v, "/state").ok_or_else(|| bad("no state"))?;
+    if state != "open" && state != "closed" {
+        return Err(bad("state neither open nor closed"));
+    }
+    let merged = v
+        .get("merged")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| bad("no merged"))?;
+    if merged && state != "closed" {
+        return Err(bad("merged but not closed"));
+    }
+    let head = sha_at(v, "/head/sha")
+        .ok_or_else(|| bad("no head.sha of 40 hex"))?
+        .to_owned();
+    let nonempty = |pointer: &str, what: &str| {
+        str_at(v, pointer)
+            .filter(|x| !x.is_empty())
+            .ok_or_else(|| bad(&format!("no {what}")))
+    };
+    let branch = nonempty("/head/ref", "head.ref")?;
+    let base = nonempty("/base/ref", "base.ref")?;
+    let merge_commit = match v.get("merge_commit_sha") {
+        Some(Value::Null) => None,
+        Some(Value::String(m)) if hgl_ai_proto::check_head(m).is_ok() => Some(m.clone()),
+        None => return Err(bad("no merge_commit_sha")),
+        Some(_) => return Err(bad("merge_commit_sha neither null nor 40 hex")),
+    };
+    let draft = v
+        .get("draft")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| bad("no draft boolean"))?;
+    let mergeable = match v.get("mergeable") {
+        Some(Value::Bool(b)) => *b,
+        _ => return Err(bad("no mergeable boolean")),
+    };
+    let mergeable_state = if draft {
+        "DRAFT"
+    } else if mergeable {
+        "CLEAN"
+    } else {
+        "DIRTY"
+    };
+    let head_repo = match v.pointer("/head/repo") {
+        None | Some(Value::Null) => None,
+        Some(repo) => Some(full_name_of(
+            "pull request",
+            repo.get("full_name").unwrap_or(&Value::Null),
+        )?),
+    };
+    Ok(PullRequest {
+        number: v
+            .get("number")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| bad("no number"))?,
+        state,
+        merged,
+        mergeable_state: mergeable_state.into(),
+        mergeable: Some(mergeable),
+        head,
+        branch,
+        head_repo,
+        base,
+        draft,
+        title: str_at(v, "/title").unwrap_or_default(),
+        merge_commit,
+        url: str_at(v, "/html_url").unwrap_or_default(),
+        review_tier: crate::review_record::label_tier(v),
+        merged_at: str_at(v, "/merged_at")
+            .as_deref()
+            .and_then(crate::table::parse_time),
+    })
+}
+
+fn parse_parents(what: &str, commit: &Value) -> Result<Vec<String>> {
+    let arr = commit
+        .get("parents")
+        .and_then(Value::as_array)
+        .ok_or_else(|| resp(what, "missing commit parents array"))?;
+    arr.iter()
+        .map(|p| {
+            sha_at(p, "/sha")
+                .map(str::to_owned)
+                .ok_or_else(|| resp(what, "malformed parent commit SHA"))
+        })
+        .collect()
+}
+
+/// Forgejo's file status in the vocabulary of the port (`removed`, `modified`, ...).
+fn file_status(status: &str) -> String {
+    match status {
+        "deleted" | "removed" => "removed",
+        "changed" | "modified" => "modified",
+        other => other,
+    }
+    .to_owned()
+}
+
+fn parse_review(v: &Value) -> Result<PullReview> {
+    let id = v
+        .get("id")
+        .and_then(Value::as_u64)
+        .filter(|id| *id != 0)
+        .ok_or_else(|| resp("review", "no review id"))?;
+    let state = if v.get("dismissed").and_then(Value::as_bool) == Some(true) {
+        ReviewState::Dismissed
+    } else {
+        match v.get("state").and_then(Value::as_str) {
+            Some("APPROVED") => ReviewState::Approved,
+            Some("REQUEST_CHANGES") => ReviewState::ChangesRequested,
+            _ => ReviewState::Other,
+        }
+    };
+    Ok(PullReview {
+        id,
+        author: str_at(v, "/user/login").unwrap_or_default(),
+        state,
+        commit: str_at(v, "/commit_id"),
+        body: str_at(v, "/body").unwrap_or_default(),
+    })
+}
+
+/// The closing references Forgejo acts on when a pull request merges: a closing keyword,
+/// an optional colon, then `#N` or `owner/repo#N`.
+static CLOSING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:^|[\s(\[])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?[ \t]+(?:([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+))?#([0-9]+)(?:$|[\s.,;:!?)\]])",
+    )
+    .unwrap()
+});
+
+fn closing_refs(full_repo: &str, body: &str) -> Vec<IssueRef> {
+    let mut out: Vec<IssueRef> = Vec::new();
+    // Each match consumes its trailing separator; scan again from that separator so
+    // `Fixes #1 fixes #2` finds both.
+    let mut at = 0;
+    while let Some(c) = CLOSING.captures_at(body, at) {
+        let whole = c.get(0).unwrap();
+        at = c.get(3).unwrap().end();
+        let Ok(number) = c[3].parse::<u64>() else {
+            continue;
+        };
+        let repo = match (c.get(1), c.get(2)) {
+            (Some(owner), Some(name))
+                if hgl_ai_proto::build::check_repo(owner.as_str()).is_ok()
+                    && hgl_ai_proto::build::check_repo(name.as_str()).is_ok() =>
+            {
+                format!("{}/{}", owner.as_str(), name.as_str())
+            }
+            (None, None) => full_repo.to_owned(),
+            _ => continue,
+        };
+        let issue = IssueRef::new(repo, number);
+        if number != 0 && !out.contains(&issue) {
+            out.push(issue);
+        }
+        if at <= whole.start() {
+            break;
+        }
+    }
+    out
+}
+
+/// One entry of a tree listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TreeEntry {
+    path: String,
+    mode: String,
+    sha: String,
+    kind: String,
+}
+
+/// Git's object ID of a tree from its complete, non-recursive listing.
+fn git_tree_id(entries: &[TreeEntry]) -> Result<String> {
+    let bad = || resp("tree", "malformed tree entry");
+    let mut items = Vec::with_capacity(entries.len());
+    for e in entries {
+        let mode = match e.mode.as_str() {
+            "040000" | "40000" => "40000",
+            m @ ("100644" | "100755" | "120000" | "160000") => m,
+            _ => return Err(bad()),
+        };
+        if e.path.is_empty() || e.path.contains(['/', '\0']) {
+            return Err(bad());
+        }
+        let id = hex::decode(&e.sha).map_err(|_| bad())?;
+        let mut key = e.path.as_bytes().to_vec();
+        if mode == "40000" {
+            key.push(b'/');
+        }
+        items.push((key, mode, e.path.as_str(), id));
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut content = Vec::new();
+    for (_, mode, name, id) in items {
+        content.extend_from_slice(mode.as_bytes());
+        content.push(b' ');
+        content.extend_from_slice(name.as_bytes());
+        content.push(0);
+        content.extend_from_slice(&id);
+    }
+    let mut hasher = sha1::Sha1::new();
+    hasher.update(format!("tree {}\0", content.len()).as_bytes());
+    hasher.update(&content);
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Forgejo provider over a [`Transport`] (real HTTP or scripted).
+pub struct ForgejoForge {
+    transport: Arc<dyn Transport>,
+    resolved: ResolvedRepo,
+    token: Option<String>,
+}
+
+impl ForgejoForge {
+    /// Construct from a resolved working repository and private role credential, over HTTP.
+    pub fn from_resolved(resolved: ResolvedRepo, credential: RoleCredential) -> Result<Self> {
+        Self::with_transport(Arc::new(transport::Http::new()?), resolved, credential)
+    }
+
+    /// Construct over `transport` (scripted in tests).
+    pub fn with_transport(
+        transport: Arc<dyn Transport>,
+        resolved: ResolvedRepo,
+        credential: RoleCredential,
+    ) -> Result<Self> {
+        if exec::origin_of(&resolved.web_base).is_none() {
+            return Err(invalid("invalid resolved forge web_base"));
+        }
+        if exec::origin_of(&resolved.api_base).is_none() {
+            return Err(invalid("invalid resolved forge api_base"));
+        }
+        if hgl_ai_proto::build::check_repo(&resolved.owner).is_err() {
+            return Err(invalid("invalid resolved forge owner"));
+        }
+        let token = match &credential.token_file {
+            Some(path) => Some(super::github::read_role_token(path)?),
+            None => None,
+        };
+        Ok(Self {
+            transport,
+            resolved,
+            token,
+        })
+    }
+
+    pub fn resolved(&self) -> &ResolvedRepo {
+        &self.resolved
+    }
+
+    fn web_base(&self) -> &str {
+        self.resolved.web_base.trim_end_matches('/')
+    }
+
+    fn api_base(&self) -> &str {
+        self.resolved.api_base.trim_end_matches('/')
+    }
+
+    fn full(&self, repo: &str) -> String {
+        format!("{}/{repo}", self.resolved.owner)
+    }
+
+    /// `repos/OWNER/REPO` for `repo` under the resolved owner, validated.
+    fn repo_api(&self, repo: &str) -> Result<String> {
+        hgl_ai_proto::build::check_repo(repo).map_err(|_| invalid("invalid repository name"))?;
+        Ok(format!("repos/{}", self.full(repo)))
+    }
+
+    /// `repos/OWNER/REPO` for an issue's repository, validated.
+    fn issue_api(issue: &IssueRef) -> Result<String> {
+        match issue.full_repo.split_once('/') {
+            Some((owner, name))
+                if hgl_ai_proto::build::check_repo(owner).is_ok()
+                    && hgl_ai_proto::build::check_repo(name).is_ok() =>
+            {
+                Ok(format!("repos/{owner}/{name}"))
+            }
+            _ => Err(invalid("invalid issue repository")),
+        }
+    }
+
+    fn url(&self, relative: &str) -> String {
+        format!("{}/{}", self.api_base(), relative.trim_start_matches('/'))
+    }
+
+    /// One authenticated read. `Ok(None)` is HTTP 404. Errors carry no reply body.
+    async fn fetch(
+        &self,
+        url: &str,
+        accept: Accept,
+        max: usize,
+        what: &str,
+    ) -> Result<Option<Reply>> {
+        let token = self
+            .token
+            .as_deref()
+            .ok_or_else(|| Error::Auth("no forge read credential for this repository".into()))?;
+        let reply = self.transport.get(url, accept, Some(token), max).await?;
+        match reply.status {
+            200..=299 => Ok(Some(reply)),
+            404 => Ok(None),
+            401 | 403 => Err(Error::Auth(format!(
+                "the forge refused the read credential for {what} (HTTP {})",
+                reply.status
+            ))),
+            429 => Err(Error::RateLimited(format!("forge {what}"))),
+            status => Err(resp(what, &format!("HTTP {status}"))),
+        }
+    }
+
+    async fn get_opt(&self, what: &str, relative: &str, max: usize) -> Result<Option<Value>> {
+        match self
+            .fetch(&self.url(relative), Accept::Json, max, what)
+            .await?
+        {
+            None => Ok(None),
+            Some(reply) => serde_json::from_str(&reply.body)
+                .map(Some)
+                .map_err(|_| resp(what, "invalid JSON")),
+        }
+    }
+
+    async fn get(&self, what: &str, relative: &str, max: usize) -> Result<Value> {
+        self.get_opt(what, relative, max)
+            .await?
+            .ok_or_else(|| not_found(what))
+    }
+
+    /// A complete paged list: every page read, `X-Total-Count` present and consistent, the
+    /// item count equal to it, no item ID repeated, and every continuation inside the API base.
+    async fn list(&self, what: &str, relative: &str) -> Result<Vec<Value>> {
+        let sep = if relative.contains('?') { '&' } else { '?' };
+        let mut next = Some(self.url(&format!("{relative}{sep}limit={PAGE_LIMIT}")));
+        let mut items = Vec::new();
+        let mut ids = BTreeSet::new();
+        let mut total: Option<usize> = None;
+        let mut bytes = 0usize;
+        let mut pages = 0usize;
+        while let Some(url) = next.take() {
+            pages += 1;
+            if pages > exec::MAX_PAGES {
+                return Err(resp(what, "too many pages"));
+            }
+            let reply = self
+                .fetch(&url, Accept::Json, MAX_JSON, what)
+                .await?
+                .ok_or_else(|| {
+                    if pages == 1 {
+                        not_found(what)
+                    } else {
+                        resp(what, "a continuation page is missing")
+                    }
+                })?;
+            bytes = bytes.saturating_add(reply.body.len());
+            if bytes > MAX_LIST {
+                return Err(Error::ResponseTooLarge);
+            }
+            let count = reply
+                .total_count
+                .as_deref()
+                .and_then(|t| t.trim().parse::<usize>().ok())
+                .ok_or_else(|| resp(what, "no X-Total-Count; the list cannot be shown complete"))?;
+            if total.replace(count).is_some_and(|prev| prev != count) {
+                return Err(resp(what, "X-Total-Count changed between pages"));
+            }
+            let page = match serde_json::from_str::<Value>(&reply.body) {
+                Ok(Value::Array(page)) => page,
+                _ => return Err(resp(what, "page is not a JSON array")),
+            };
+            if page.is_empty() && items.len() < count {
+                return Err(resp(what, "empty page before the list was complete"));
+            }
+            for item in page {
+                if let Some(id) = item.get("id").and_then(Value::as_u64)
+                    && !ids.insert(id)
+                {
+                    return Err(resp(what, "an item repeats across pages"));
+                }
+                items.push(item);
+            }
+            if items.len() > count {
+                return Err(resp(what, "more items than X-Total-Count"));
+            }
+            next = reply
+                .link
+                .as_deref()
+                .and_then(|link| exec::next_link(&format!("link: {link}")));
+            if let Some(n) = &next
+                && !continuation_in_scope(self.api_base(), n)
+            {
+                return Err(resp(
+                    what,
+                    "the next page is outside the configured API base; not followed",
+                ));
+            }
+        }
+        if Some(items.len()) != total {
+            return Err(resp(
+                what,
+                "incomplete list (fewer items than X-Total-Count)",
+            ));
+        }
+        Ok(items)
+    }
+
+    /// Commits reachable from `from` and not from `not`: their count, or `None` when either
+    /// commit is unknown.
+    async fn count_commits(&self, api: &str, from: &str, not: &str) -> Result<Option<usize>> {
+        let url = self.url(&format!(
+            "{api}/commits?sha={from}&not={not}&limit=1&stat=false&verification=false&files=false"
+        ));
+        let Some(reply) = self
+            .fetch(&url, Accept::Json, MAX_JSON, "commit count")
+            .await?
+        else {
+            return Ok(None);
+        };
+        reply
+            .total_count
+            .as_deref()
+            .and_then(|t| t.trim().parse::<usize>().ok())
+            .map(Some)
+            .ok_or_else(|| resp("commit count", "no X-Total-Count"))
+    }
+
+    /// Every commit reachable from `head` and not from `base`, as `sha -> parents`.
+    async fn range(
+        &self,
+        api: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<BTreeMap<String, Vec<String>>> {
+        let list = self
+            .list(
+                "comparison commits",
+                &format!(
+                    "{api}/commits?sha={head}&not={base}&stat=false&verification=false&files=false"
+                ),
+            )
+            .await?;
+        let mut out = BTreeMap::new();
+        for c in &list {
+            let sha = sha_at(c, "/sha")
+                .ok_or_else(|| resp("comparison commits", "invalid commit ID"))?
+                .to_owned();
+            let parents = parse_parents("comparison commits", c)?;
+            if out.insert(sha, parents).is_some() {
+                return Err(resp("comparison commits", "a commit repeats"));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The unique best common ancestor of `base` and `head`, or an incomplete comparison.
+    async fn merge_base(&self, api: &str, base: &str, head: &str) -> Result<String> {
+        let range = self.range(api, base, head).await?;
+        if range.is_empty() {
+            return Ok(head.to_owned());
+        }
+        if !range.contains_key(head) {
+            return Err(incomplete("the comparison does not reach its head"));
+        }
+        let boundary: BTreeSet<&String> = range
+            .values()
+            .flatten()
+            .filter(|p| !range.contains_key(*p))
+            .collect();
+        if boundary.is_empty() {
+            return Err(incomplete("no common ancestor"));
+        }
+        if boundary.len() > MAX_BOUNDARY {
+            return Err(incomplete("too many merge base candidates"));
+        }
+        let mut best = Vec::new();
+        for b in &boundary {
+            let mut dominated = false;
+            for c in &boundary {
+                if b != c && self.count_commits(api, b, c).await? == Some(0) {
+                    dominated = true;
+                    break;
+                }
+            }
+            if !dominated {
+                best.push((*b).clone());
+            }
+        }
+        match best.as_slice() {
+            [one] => Ok(one.clone()),
+            _ => Err(incomplete("no unique merge base")),
+        }
+    }
+
+    /// A complete tree listing at `sha` (recursive or the root only). `Ok(None)` when absent.
+    async fn tree(&self, api: &str, sha: &str, recursive: bool) -> Result<Option<Vec<TreeEntry>>> {
+        let what = "tree";
+        let mut entries = Vec::new();
+        let mut total: Option<usize> = None;
+        for page in 1..=exec::MAX_PAGES {
+            let url = self.url(&format!(
+                "{api}/git/trees/{sha}?per_page={TREE_PAGE}&page={page}{}",
+                if recursive { "&recursive=true" } else { "" }
+            ));
+            let Some(reply) = self.fetch(&url, Accept::Json, MAX_JSON, what).await? else {
+                if page == 1 {
+                    return Ok(None);
+                }
+                return Err(incomplete("a tree page is missing"));
+            };
+            let v: Value =
+                serde_json::from_str(&reply.body).map_err(|_| resp(what, "invalid JSON"))?;
+            let count = v
+                .get("total_count")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .ok_or_else(|| resp(what, "no total_count"))?;
+            if total.replace(count).is_some_and(|prev| prev != count) {
+                return Err(incomplete("tree total_count changed between pages"));
+            }
+            if v.get("page").and_then(Value::as_u64) != Some(page as u64) {
+                return Err(resp(what, "tree page number differs from the one asked"));
+            }
+            let list = match v.get("tree") {
+                Some(Value::Array(list)) => list.as_slice(),
+                Some(Value::Null) if count == 0 => &[],
+                _ => return Err(resp(what, "missing tree array")),
+            };
+            if list.is_empty() && entries.len() < count {
+                return Err(incomplete(
+                    "empty tree page before the listing was complete",
+                ));
+            }
+            for e in list {
+                let field = |k: &str| {
+                    e.get(k)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .ok_or_else(|| resp(what, "malformed tree entry"))
+                };
+                let entry = TreeEntry {
+                    path: field("path")?,
+                    mode: field("mode")?,
+                    sha: field("sha")?,
+                    kind: field("type")?,
+                };
+                if hgl_ai_proto::check_head(&entry.sha).is_err() {
+                    return Err(resp(what, "malformed tree entry"));
+                }
+                entries.push(entry);
+            }
+            if entries.len() > count {
+                return Err(incomplete("more tree entries than total_count"));
+            }
+            if entries.len() == count {
+                return Ok(Some(entries));
+            }
+        }
+        Err(incomplete("tree listing has too many pages"))
+    }
+
+    /// Path to node of every non-tree entry under `sha`.
+    async fn files_at(&self, api: &str, sha: &str) -> Result<BTreeMap<String, TreeEntry>> {
+        let entries = self
+            .tree(api, sha, true)
+            .await?
+            .ok_or_else(|| not_found("tree"))?;
+        let mut out = BTreeMap::new();
+        for e in entries {
+            if e.kind == "tree" {
+                continue;
+            }
+            if out.insert(e.path.clone(), e).is_some() {
+                return Err(resp("tree", "a path repeats"));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The changed files between the merge base of `base` and `head`, and `head`.
+    async fn changes(&self, repo: &str, base: &str, head: &str) -> Result<Vec<ChangedFile>> {
+        check_sha("comparison", base)?;
+        check_sha("comparison", head)?;
+        let api = self.repo_api(repo)?;
+        let merge_base = self.merge_base(&api, base, head).await?;
+        if merge_base == head {
+            return Ok(Vec::new());
+        }
+        let before = self.files_at(&api, &merge_base).await?;
+        let after = self.files_at(&api, head).await?;
+        let paths: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+        let mut out = Vec::new();
+        for path in paths {
+            let status = match (before.get(path), after.get(path)) {
+                (Some(a), Some(b)) if a.sha != b.sha || a.kind != b.kind => "modified",
+                (Some(a), Some(b)) if a.mode != b.mode => "changed",
+                (Some(_), Some(_)) => continue,
+                (None, Some(_)) => "added",
+                (Some(_), None) => "removed",
+                (None, None) => continue,
+            };
+            out.push(ChangedFile {
+                path: path.clone(),
+                previous_path: None,
+                status: status.into(),
+                additions: 0,
+                deletions: 0,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn pr_value(&self, repo: &str, number: u64, max: usize) -> Result<Value> {
+        let api = self.repo_api(repo)?;
+        self.get("pull request", &format!("{api}/pulls/{number}"), max)
+            .await
+    }
+
+    async fn closing(&self, repo: &str, number: u64) -> Result<Vec<IssueRef>> {
+        let pr = self.pr_value(repo, number, MAX_JSON).await?;
+        if pr.get("number").and_then(Value::as_u64) != Some(number) {
+            return Err(resp("linked issues", "read a different pull request"));
+        }
+        let body = match pr.get("body") {
+            Some(Value::String(body)) => body.as_str(),
+            Some(Value::Null) => "",
+            _ => return Err(resp("linked issues", "no pull request body")),
+        };
+        Ok(closing_refs(&self.full(repo).to_ascii_lowercase(), body))
+    }
+
+    async fn branch_head(&self, repo: &str, max: usize) -> Result<Option<String>> {
+        let api = self.repo_api(repo)?;
+        let Some(branch) = self
+            .get_opt("main branch", &format!("{api}/branches/main"), max)
+            .await?
+        else {
+            return Ok(None);
+        };
+        sha_at(&branch, "/commit/id")
+            .map(|s| Some(s.to_owned()))
+            .ok_or_else(|| resp("main branch", "no commit.id of 40 hex"))
+    }
+
+    async fn commit(&self, repo: &str, sha: &str) -> Result<Option<Value>> {
+        check_sha("commit", sha)?;
+        let api = self.repo_api(repo)?;
+        self.get_opt(
+            "commit",
+            &format!("{api}/git/commits/{sha}?stat=false&verification=false&files=false"),
+            MAX_JSON,
+        )
+        .await
+    }
+}
+
+/// The version-only check's reads, answered by this provider for one repository.
+struct Versions<'a> {
+    forge: &'a ForgejoForge,
+    api: String,
+}
+
+impl VersionReader for Versions<'_> {
+    async fn tree(&self, at: &str) -> Result<BTreeMap<String, TreeNode>> {
+        check_sha("release tree", at)?;
+        let entries = self
+            .forge
+            .tree(&self.api, at, true)
+            .await?
+            .ok_or_else(|| not_found("release tree"))?;
+        let mut out = BTreeMap::new();
+        for e in entries {
+            let node = TreeNode {
+                mode: e.mode,
+                sha: e.sha,
+                kind: e.kind,
+            };
+            if out.insert(e.path, node).is_some() {
+                return Err(invalid("a release tree path repeats"));
+            }
+        }
+        Ok(out)
+    }
+
+    async fn file(&self, at: &str, path: &str) -> Result<String> {
+        check_sha("release file", at)?;
+        let failed = || invalid("invalid forge version file response");
+        if path.is_empty()
+            || path.starts_with('/')
+            || path.contains(['?', '#', '%', '\\'])
+            || path
+                .split('/')
+                .any(|s| s.is_empty() || s == "." || s == "..")
+        {
+            return Err(failed());
+        }
+        let file = self
+            .forge
+            .get(
+                "release file",
+                &format!("{}/contents/{path}?ref={at}", self.api),
+                2 << 20,
+            )
+            .await?;
+        if file.get("type").and_then(Value::as_str) != Some("file")
+            || file.get("encoding").and_then(Value::as_str) != Some("base64")
+        {
+            return Err(failed());
+        }
+        let encoded: Vec<u8> = file
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or_else(failed)?
+            .bytes()
+            .filter(|b| !matches!(b, b'\r' | b'\n'))
+            .collect();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|_| failed())?;
+        String::from_utf8(decoded).map_err(|_| failed())
+    }
+}
+
+impl Forge for ForgejoForge {
+    fn git_read_token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
+    fn commit_url(&self, repo: &str, head: &str) -> String {
+        format!("{}/{}/commit/{head}", self.web_base(), self.full(repo))
+    }
+
+    fn check_url(&self, repo: &str, head: &str, _check: &CheckRun) -> String {
+        self.commit_url(repo, head)
+    }
+
+    fn pr_files_url(&self, repo: &str, number: u64) -> String {
+        format!(
+            "{}/{}/pulls/{number}/files",
+            self.web_base(),
+            self.full(repo)
+        )
+    }
+
+    async fn fetch_pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
+        let pr = parse_pr(&self.pr_value(repo, number, MAX_JSON).await?)?;
+        if pr.number != number {
+            return Err(resp(
+                "pull request",
+                &format!("read #{number}, got #{}", pr.number),
+            ));
+        }
+        Ok(pr)
+    }
+
+    async fn main_head(&self, repo: &str) -> Result<String> {
+        self.branch_head(repo, MAX_JSON)
+            .await?
+            .ok_or_else(|| not_found("main branch"))
+    }
+
+    async fn main_head_if_present(&self, repo: &str) -> Result<Option<String>> {
+        self.branch_head(repo, MAX_JSON).await
+    }
+
+    async fn landing_main_head(&self, repo: &str) -> Result<String> {
+        self.branch_head(repo, 64 * 1024)
+            .await?
+            .ok_or_else(|| invalid("unreadable main reference"))
+    }
+
+    async fn commit_parents(&self, repo: &str, sha: &str) -> Result<Vec<String>> {
+        let commit = self
+            .commit(repo, sha)
+            .await?
+            .ok_or_else(|| not_found("commit"))?;
+        parse_parents("git/commits", &commit)
+    }
+
+    async fn commit_meta(&self, repo: &str, sha: &str) -> Result<Option<CommitMeta>> {
+        let Some(commit) = self.commit(repo, sha).await? else {
+            return Ok(None);
+        };
+        let parents = parse_parents("git/commits", &commit)?;
+        let found = sha_at(&commit, "/sha")
+            .ok_or_else(|| resp("git/commits", "no sha of 40 hex"))?
+            .to_owned();
+        // Forgejo's commit object names the commit, not its tree, as `tree.sha`: hash the
+        // complete root listing instead.
+        let api = self.repo_api(repo)?;
+        let root = self
+            .tree(&api, &found, false)
+            .await?
+            .ok_or_else(|| resp("git/commits", "commit without a tree"))?;
+        Ok(Some(CommitMeta {
+            sha: found,
+            tree: Some(git_tree_id(&root)?),
+            parents,
+        }))
+    }
+
+    async fn commits_behind(&self, repo: &str, head: &str, base: &str) -> Result<u64> {
+        check_sha("comparison", head)?;
+        check_sha("comparison", base)?;
+        let api = self.repo_api(repo)?;
+        self.count_commits(&api, base, head)
+            .await?
+            .map(|n| n as u64)
+            .ok_or_else(|| not_found("comparison"))
+    }
+
+    async fn compare_files(&self, repo: &str, base: &str, head: &str) -> Result<Vec<String>> {
+        let paths: BTreeSet<String> = self
+            .changes(repo, base, head)
+            .await?
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
+        Ok(paths.into_iter().collect())
+    }
+
+    async fn compare_changes(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<ChangedFile>> {
+        self.changes(repo, base, head).await
+    }
+
+    async fn compare_diff_stats(
+        &self,
+        _repo: &str,
+        _base: &str,
+        _head: &str,
+        _expected_files: Option<usize>,
+    ) -> Result<Vec<ChangedFile>> {
+        Err(Error::Unsupported("compare_diff_stats".into()))
+    }
+
+    async fn pr_files(&self, repo: &str, number: u64) -> Result<Vec<PrFile>> {
+        let api = self.repo_api(repo)?;
+        let list = self
+            .list("pull request files", &format!("{api}/pulls/{number}/files"))
+            .await?;
+        let mut files = Vec::with_capacity(list.len());
+        for f in &list {
+            let name = str_at(f, "/filename")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| resp("pull request files", "missing filename"))?;
+            let status =
+                str_at(f, "/status").ok_or_else(|| resp("pull request files", "missing status"))?;
+            files.push(PrFile {
+                name,
+                status: file_status(&status),
+            });
+        }
+        // The files list is the server's diff; check it against the pull request's own count.
+        let pr = self.pr_value(repo, number, MAX_JSON).await?;
+        if pr.get("changed_files").and_then(Value::as_u64) != Some(files.len() as u64) {
+            return Err(resp(
+                "pull request files",
+                "file count differs from the pull request's changed_files",
+            ));
+        }
+        Ok(files)
+    }
+
+    async fn pr_diff(&self, repo: &str, number: u64) -> Result<String> {
+        let api = self.repo_api(repo)?;
+        let url = self.url(&format!("{api}/pulls/{number}.diff"));
+        self.fetch(&url, Accept::Diff, MAX_DIFF, "pull request diff")
+            .await?
+            .map(|r| r.body)
+            .ok_or_else(|| not_found("pull request diff"))
+    }
+
+    async fn open_pr_heads(&self, repo: &str) -> Result<Vec<OpenPrHead>> {
+        let api = self.repo_api(repo)?;
+        let list = self
+            .list("open PRs", &format!("{api}/pulls?state=open"))
+            .await?;
+        list.iter()
+            .map(|pr| {
+                let number = pr
+                    .get("number")
+                    .and_then(Value::as_u64)
+                    .filter(|n| *n != 0)
+                    .ok_or_else(|| resp("open PRs", "invalid number"))?;
+                let head = sha_at(pr, "/head/sha")
+                    .ok_or_else(|| resp("open PRs", "invalid head"))?
+                    .to_owned();
+                Ok(OpenPrHead { number, head })
+            })
+            .collect()
+    }
+
+    async fn unlanded_commits(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<BTreeSet<String>> {
+        check_sha("comparison", base)?;
+        check_sha("comparison", head)?;
+        let api = self.repo_api(repo)?;
+        let commits: BTreeSet<String> = self.range(&api, base, head).await?.into_keys().collect();
+        if !commits.is_empty() && !commits.contains(head) {
+            return Err(resp("compare", "incomplete commit history"));
+        }
+        Ok(commits)
+    }
+
+    async fn is_ancestor(&self, repo: &str, ancestor: &str, descendant: &str) -> Result<bool> {
+        check_sha("ancestry", ancestor)?;
+        check_sha("ancestry", descendant)?;
+        let api = self.repo_api(repo)?;
+        Ok(self.count_commits(&api, ancestor, descendant).await? == Some(0))
+    }
+
+    async fn review_threads(&self, repo: &str, number: u64) -> Result<Vec<ReviewThread>> {
+        let api = self.repo_api(repo)?;
+        let reviews = self
+            .list("review threads", &format!("{api}/pulls/{number}/reviews"))
+            .await?;
+        // (path, signed line) -> comments of that conversation.
+        let mut conversations: BTreeMap<(String, i64), Vec<Value>> = BTreeMap::new();
+        for review in &reviews {
+            let id = review
+                .get("id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| resp("review threads", "review without an id"))?;
+            let count = review
+                .get("comments_count")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| resp("review threads", "review without comments_count"))?;
+            if count == 0 {
+                continue;
+            }
+            let comments = match self
+                .get(
+                    "review threads",
+                    &format!("{api}/pulls/{number}/reviews/{id}/comments"),
+                    MAX_JSON,
+                )
+                .await?
+            {
+                Value::Array(list) => list,
+                _ => return Err(resp("review threads", "missing review comments array")),
+            };
+            if comments.len() as u64 != count {
+                return Err(resp(
+                    "review threads",
+                    "review comments differ from comments_count",
+                ));
+            }
+            for c in comments {
+                let path = str_at(&c, "/path")
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| resp("review threads", "review comment without a path"))?;
+                let line = |k: &str| {
+                    c.get(k)
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| resp("review threads", "review comment without a line"))
+                };
+                let (new, old) = (line("position")?, line("original_position")?);
+                let signed = if new > 0 { new as i64 } else { -(old as i64) };
+                if c.get("id").and_then(Value::as_u64).is_none() {
+                    return Err(resp("review threads", "review comment without an id"));
+                }
+                conversations.entry((path, signed)).or_default().push(c);
+            }
+        }
+        let pr_url = format!(
+            "{}/{}/pulls/{number}/files",
+            self.web_base(),
+            self.full(repo)
+        );
+        let mut out = Vec::with_capacity(conversations.len());
+        for comments in conversations.into_values() {
+            let first = comments
+                .iter()
+                .min_by_key(|c| c.get("id").and_then(Value::as_u64))
+                .expect("a conversation has a comment");
+            let id = first.get("id").and_then(Value::as_u64).unwrap_or(0);
+            out.push(ReviewThread {
+                // FORGE-5: resolution is the provider's record (slice 3b), not the forge's
+                // `resolver`; until that record exists, no thread is resolved.
+                resolved: false,
+                first_comment: Some(ReviewThreadComment {
+                    author: str_at(first, "/user/login"),
+                    author_is_bot: false,
+                    body: str_at(first, "/body").unwrap_or_default(),
+                    commit: sha_at(first, "/original_commit_id")
+                        .or_else(|| sha_at(first, "/commit_id"))
+                        .map(str::to_owned),
+                    discussion_url: Some(format!("{pr_url}#issuecomment-{id}")),
+                }),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn commit_checks(&self, repo: &str, head: &str) -> Result<Vec<CheckRun>> {
+        check_sha("commit statuses", head)?;
+        let api = self.repo_api(repo)?;
+        let list = self
+            .list("commit statuses", &format!("{api}/commits/{head}/statuses"))
+            .await?;
+        let mut latest: BTreeMap<String, CheckRun> = BTreeMap::new();
+        let mut order = Vec::new();
+        for s in &list {
+            let id = s
+                .get("id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| resp("commit status", "missing status id"))?;
+            let state = s
+                .get("status")
+                .or_else(|| s.get("state"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| resp("commit status", "missing status state"))?;
+            let name = str_at(s, "/context")
+                .ok_or_else(|| resp("commit status", "missing status context"))?;
+            let (status, conclusion) = match state {
+                "success" => ("completed", Some("success")),
+                "failure" | "error" => ("completed", Some(state)),
+                _ => ("pending", None),
+            };
+            let run = CheckRun {
+                id,
+                name: name.clone(),
+                status: status.into(),
+                conclusion: conclusion.map(String::from),
+                commit_status: true,
+            };
+            match latest.get(&name) {
+                None => {
+                    order.push(name.clone());
+                    latest.insert(name, run);
+                }
+                Some(existing) if existing.id < id => {
+                    latest.insert(name, run);
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(order
+            .into_iter()
+            .filter_map(|n| latest.remove(&n))
+            .collect())
+    }
+
+    async fn closing_issues(&self, repo: &str, number: u64) -> Result<Vec<IssueRef>> {
+        self.closing(repo, number).await
+    }
+
+    async fn verified_closing_issues(&self, repo: &str, number: u64) -> Result<Vec<IssueRef>> {
+        self.closing(repo, number)
+            .await
+            .map_err(crate::redacted_gh_error(
+                "reading closing issues for the owner gate",
+            ))
+    }
+
+    async fn issue_labels(&self, issue: &IssueRef) -> Result<Option<Vec<String>>> {
+        let api = Self::issue_api(issue)?;
+        let what = "issue labels";
+        let Some(v) = self
+            .get_opt(
+                what,
+                &format!("{api}/issues/{}/labels", issue.number),
+                1 << 20,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let list = v
+            .as_array()
+            .ok_or_else(|| invalid("unreadable issue labels"))?;
+        list.iter()
+            .map(|l| {
+                l.get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| invalid("unreadable issue labels"))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
+    }
+
+    async fn tier_issue(&self, issue: &IssueRef) -> Result<Option<TierIssue>> {
+        let api = Self::issue_api(issue)?;
+        let what = "issue";
+        let Some(v) = self
+            .get_opt(what, &format!("{api}/issues/{}", issue.number), MAX_JSON)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let full_repo = full_name_of(
+            what,
+            v.pointer("/repository/full_name").unwrap_or(&Value::Null),
+        )?;
+        Ok(Some(TierIssue {
+            full_repo,
+            number: v
+                .get("number")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| resp(what, "no number"))?,
+            labels: labels_of(what, &v)?,
+            is_pull_request: !matches!(v.get("pull_request"), None | Some(Value::Null)),
+        }))
+    }
+
+    async fn label_history(
+        &self,
+        issue: &IssueRef,
+        target_label: &str,
+    ) -> Result<Vec<LabelHistoryEntry>> {
+        let api = Self::issue_api(issue)?;
+        let events = self
+            .list(
+                "issue timeline",
+                &format!("{api}/issues/{}/timeline", issue.number),
+            )
+            .await
+            .map_err(crate::tier::landing_read_error)?;
+        let mut out = Vec::new();
+        for e in &events {
+            if e.get("type").and_then(Value::as_str) != Some("label") {
+                continue;
+            }
+            let label = e
+                .pointer("/label/name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("forge label event has no label name"))?;
+            if !label.eq_ignore_ascii_case(target_label) {
+                continue;
+            }
+            let action = match e.get("body").and_then(Value::as_str) {
+                Some("1") => LabelAction::Added,
+                Some("") => LabelAction::Removed,
+                _ => return Err(invalid("invalid forge label event")),
+            };
+            let id = e
+                .get("id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| invalid("invalid forge label event"))?;
+            let at = e
+                .get("created_at")
+                .and_then(Value::as_str)
+                .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                .map(|t| t.with_timezone(&Utc))
+                .ok_or_else(|| invalid("invalid forge label event"))?;
+            out.push(LabelHistoryEntry {
+                id,
+                action,
+                label: label.to_owned(),
+                actor: str_at(e, "/user/login"),
+                at,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn tier_pull(&self, repo: &str, number: u64) -> Result<TierPullSnapshot> {
+        let what = "pull request";
+        let raw = self.pr_value(repo, number, MAX_JSON).await?;
+        let need = |pointer: &str| {
+            str_at(&raw, pointer)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| resp(what, "missing tier field"))
+        };
+        let head_repo = match raw.pointer("/head/repo") {
+            None | Some(Value::Null) => None,
+            Some(r) => Some(full_name_of(
+                what,
+                r.get("full_name").unwrap_or(&Value::Null),
+            )?),
+        };
+        Ok(TierPullSnapshot {
+            head_sha: need("/head/sha")?,
+            head_branch: need("/head/ref")?,
+            head_repo,
+            base_sha: need("/base/sha")?,
+            base_branch: need("/base/ref")?,
+            base_repo: full_name_of(
+                what,
+                raw.pointer("/base/repo/full_name").unwrap_or(&Value::Null),
+            )?,
+            changed_files: raw
+                .get("changed_files")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| resp(what, "no changed_files"))? as usize,
+            labels: labels_of(what, &raw)?,
+            author: str_at(&raw, "/user/login"),
+            number: raw.get("number").and_then(Value::as_u64),
+            open: raw
+                .get("state")
+                .and_then(Value::as_str)
+                .map(|s| s == "open"),
+            draft: raw.get("draft").and_then(Value::as_bool),
+            landing_pr: parse_pr(&raw).ok(),
+        })
+    }
+
+    async fn is_version_only_bump(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+        branch: &str,
+    ) -> Result<bool> {
+        let reader = Versions {
+            forge: self,
+            api: self.repo_api(repo)?,
+        };
+        crate::bump::version_only_with(&reader, repo, base, head, branch).await
+    }
+
+    async fn is_closed_issue(&self, repo: &str, number: u64) -> Result<bool> {
+        let api = self.repo_api(repo)?;
+        let issue = self
+            .get("issue", &format!("{api}/issues/{number}"), MAX_JSON)
+            .await?;
+        Ok(issue.get("state").and_then(Value::as_str) == Some("closed")
+            && matches!(issue.get("pull_request"), None | Some(Value::Null)))
+    }
+
+    async fn issue_comments(&self, repo: &str, number: u64) -> Result<Vec<Comment>> {
+        let api = self.repo_api(repo)?;
+        let list = self
+            .list("issue comments", &format!("{api}/issues/{number}/comments"))
+            .await?;
+        Ok(list.iter().map(Comment::from_rest).collect())
+    }
+
+    async fn post_comment(&self, _repo: &str, _number: u64, _body: &str) -> Result<()> {
+        Err(Error::Unsupported("post_comment".into()))
+    }
+
+    async fn update_branch(&self, _repo: &str, _number: u64, _expected_head: &str) -> Result<()> {
+        Err(Error::Unsupported("update_branch".into()))
+    }
+
+    async fn latest_owner_review(&self, target: &LandingTarget) -> Result<Option<PullReview>> {
+        let api = self.repo_api(&target.repo)?;
+        let list = self
+            .list(
+                "approval reviews",
+                &format!("{api}/pulls/{}/reviews", target.number),
+            )
+            .await
+            .map_err(|e| match e {
+                Error::Response { .. } => invalid("unreadable approval reviews"),
+                e => e,
+            })?;
+        let mut reviews = list.iter().map(parse_review).collect::<Result<Vec<_>>>()?;
+        reviews.sort_by_key(|r| r.id);
+        Ok(reviews.into_iter().rev().find(|r| {
+            r.author.eq_ignore_ascii_case(&target.owner)
+                && matches!(
+                    r.state,
+                    ReviewState::Approved | ReviewState::Dismissed | ReviewState::ChangesRequested
+                )
+        }))
+    }
+
+    async fn landing_pull(&self, target: &LandingTarget) -> Result<LandingPullSnapshot> {
+        let pr = self
+            .pr_value(&target.repo, target.number, 512 * 1024)
+            .await
+            .map_err(|e| match e {
+                Error::Response { .. } => invalid("unreadable landing target"),
+                e => e,
+            })?;
+        Ok(LandingPullSnapshot {
+            number: pr["number"].as_u64().unwrap_or(0),
+            open: pr["state"] == "open",
+            draft: pr["draft"] != false,
+            base: pr["base"]["ref"].as_str().unwrap_or_default().to_owned(),
+            head: pr["head"]["sha"].as_str().unwrap_or_default().to_owned(),
+        })
+    }
+
+    async fn read_review(&self, target: &LandingTarget, review_id: u64) -> Result<PullReview> {
+        let api = self.repo_api(&target.repo)?;
+        let v = self
+            .get(
+                "review",
+                &format!("{api}/pulls/{}/reviews/{review_id}", target.number),
+                256 * 1024,
+            )
+            .await
+            .map_err(|e| match e {
+                Error::Response { .. } => invalid("unreadable stale approval"),
+                e => e,
+            })?;
+        parse_review(&v)
+    }
+
+    async fn approve_landing(&self, _target: &LandingTarget) -> Result<ApprovalOutcome> {
+        Err(Error::Unsupported("approve_landing".into()))
+    }
+
+    async fn dismiss_landing_approval(
+        &self,
+        _target: &LandingTarget,
+        _review_id: u64,
+    ) -> Result<Option<PullReview>> {
+        Err(Error::Unsupported("dismiss_landing_approval".into()))
+    }
+
+    async fn submit_merge(&self, _target: &LandingTarget) -> Result<Submission> {
+        Err(Error::Unsupported("submit_merge".into()))
+    }
+
+    async fn poll_merge(&self, _repo: &str, _number: u64, _request_id: &str) -> Result<MergePoll> {
+        Err(Error::Unsupported("poll_merge".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests;

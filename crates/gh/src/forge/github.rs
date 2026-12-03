@@ -706,7 +706,7 @@ fn parse_commit_parents(commit: &Value, what: &str) -> Result<Vec<String>> {
 
 /// Read a private role credential file without echoing its path or contents on failure.
 /// Opens the file once, checks metadata on that handle, and bounds the read to 4097 bytes.
-fn read_role_token(path: &std::path::Path) -> Result<String> {
+pub(super) fn read_role_token(path: &std::path::Path) -> Result<String> {
     use std::io::Read as _;
     const MAX_TOKEN_BYTES: u64 = 4096;
     let err = || Error::Auth("could not read forge role credential".into());
