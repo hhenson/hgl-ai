@@ -196,42 +196,70 @@ impl ForgejoForge<'_> {
             .ok_or_else(|| resp("pull request", "no head"))
     }
 
-    /// The conversation thread `thread` (its [`crate::forge::ReviewThread::id`]) names on pull
-    /// request `number`, if it has one. Another pull request's thread is not found.
+    /// The conversation a thread ID names on pull request `number`, if it has one, and the
+    /// version the ID was read at (the newest comment then, other than this provider's own
+    /// replies), if it names one. Another pull request's thread is not found.
     async fn conversation(
         &self,
         repo: &str,
         number: u64,
         thread: &str,
-    ) -> Result<Option<Conversation>> {
-        let Some(id) = thread_id(thread) else {
+    ) -> Result<Option<(Conversation, Option<u64>)>> {
+        let Some((id, version)) = thread_id(thread) else {
             return Ok(None);
         };
         Ok(self
             .conversations(repo, number)
             .await?
             .into_iter()
-            .find(|c| c.id == id))
+            .find(|c| c.id == id)
+            .map(|c| (c, version)))
     }
 
-    /// Clear `record`'s pending reply once it is known to be on the thread (best effort: a
-    /// record another writer changed is reconciled by the next reply).
+    /// Record that this reply is on the thread: the record's pending claim for it is cleared
+    /// and the comment is remembered as the provider's own (so it opens nothing). Retried on
+    /// another writer's change, up to a bound.
     async fn settle(
         &self,
         store: &dyn findings::FindingStore,
         key: &findings::ThreadKey,
-        mut record: findings::FindingRecord,
-        revision: u64,
+        head: &str,
+        digest: &str,
+        reply: Option<u64>,
     ) -> Result<()> {
-        if record.pending.take().is_some() {
-            findings::replace(store, key, &record, revision).await?;
+        for _ in 0..3 {
+            let Some((mut record, revision)) = findings::read(store, key).await? else {
+                return Ok(());
+            };
+            let ours = record
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.head == head && p.reply == digest);
+            let known = reply.is_none_or(|id| record.replies.contains(&id));
+            if !ours && known {
+                return Ok(());
+            }
+            if ours {
+                record.pending = None;
+            }
+            if let Some(id) = reply {
+                record.add_reply(id);
+            }
+            if findings::replace(store, key, &record, revision)
+                .await?
+                .is_some()
+            {
+                return Ok(());
+            }
         }
-        Ok(())
+        Err(resp(
+            "thread reply",
+            "the reply is on the thread but the record kept changing; a retry settles it",
+        ))
     }
 
-    /// The reply with the record's `marker` on the thread, posted at `head`. Only the owner
-    /// of the record's pending entry posts, and only while the head is still `head`.
-    #[allow(clippy::too_many_arguments)]
+    /// Post `text` on the thread at `head`. No wait between the caller's last check and the
+    /// request: the caller checks the fence, the claim and its age right before this.
     async fn post_reply(
         &self,
         repo: &str,
@@ -239,7 +267,6 @@ impl ForgejoForge<'_> {
         head: &str,
         c: &Conversation,
         text: &str,
-        fence: &Fence<'_>,
     ) -> Result<Reply> {
         // A reply is a comment on the same file and line, so it joins the conversation, made
         // on the head asked for: never on another commit.
@@ -253,7 +280,6 @@ impl ForgejoForge<'_> {
             "event": "COMMENT", "body": "", "commit_id": head, "comments": [comment],
         });
         let api = self.repo_api(repo)?;
-        fence.check("replying on the review thread").await?;
         self.send(
             Method::Post,
             &format!("{api}/pulls/{number}/reviews"),
@@ -263,12 +289,22 @@ impl ForgejoForge<'_> {
     }
 }
 
-/// A thread ID as Forgejo's provider gives it (its first comment's ID), or `None`.
-fn thread_id(thread: &str) -> Option<u64> {
-    (!thread.is_empty() && thread.len() <= 20 && thread.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| thread.parse::<u64>().ok())
-        .flatten()
-        .filter(|id| *id != 0)
+/// A thread ID as Forgejo's provider gives it: the first comment's ID, and after `@` the
+/// version read. `None` for anything else.
+fn thread_id(thread: &str) -> Option<(u64, Option<u64>)> {
+    let number = |s: &str| {
+        (!s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u64>().ok())
+            .flatten()
+            .filter(|n| *n != 0)
+    };
+    match thread.split_once('@') {
+        None => Some((number(thread)?, None)),
+        Some((first, version)) => {
+            let (first, version) = (number(first)?, number(version)?);
+            (version >= first).then_some((first, Some(version)))
+        }
+    }
 }
 
 /// The comment in `c` after its first that carries `marker`.
@@ -496,15 +532,20 @@ impl ForgeWrite for ForgejoForge<'_> {
         let Some(store) = self.findings else {
             return Err(Error::Unsupported("resolve_review_thread".into()));
         };
-        let Some(c) = self.conversation(repo, number, thread).await? else {
+        let Some((c, version)) = self.conversation(repo, number, thread).await? else {
             return Ok(ThreadResolution::NotFound);
         };
-        let newest = c.newest();
         let key = self.thread_key(repo, number, c.id);
-        // A retry after the resolution was confirmed writes nothing, whatever the head is
-        // now, unless a later comment opened the thread again.
+        // The closure covers the conversation as the caller read it (the version its ID
+        // names), never a comment that came after: a question asked between the caller's read
+        // and this closure stays open. Without a version, the conversation as it is now.
+        let covers_up_to = |record: Option<&findings::FindingRecord>| {
+            let now = c.newest_other(&c.own_replies(record));
+            version.map_or(now, |v| v.min(now))
+        };
+        // A retry after the resolution was confirmed writes nothing, whatever the head is now.
         if let Some((record, _)) = findings::read(store, &key).await?
-            && record.covers(newest)
+            && record.covers(covers_up_to(Some(&record)))
         {
             return Ok(ThreadResolution::AlreadyResolved);
         }
@@ -513,15 +554,20 @@ impl ForgeWrite for ForgejoForge<'_> {
             return Ok(ThreadResolution::HeadMoved { head });
         }
         let (mut record, revision) = findings::ensure_open(store, &key).await?;
-        if record.covers(newest) {
+        let target = covers_up_to(Some(&record));
+        if record.covers(target) {
             return Ok(ThreadResolution::AlreadyResolved);
         }
         // Two steps: a closure written as `closing` reads open, and becomes `resolved` only
         // once the head is read again after it. A stop or a failed read in between leaves the
         // finding open; the next resolve writes its own.
+        let covered = record
+            .resolved
+            .as_ref()
+            .map_or(target, |r| r.covered.max(target));
         record.closing = Some(Resolved {
             head: expected_head.to_ascii_lowercase(),
-            covered: newest,
+            covered,
         });
         fence.check("resolving the review thread").await?;
         let head = self.head_now(repo, number).await?;
@@ -530,7 +576,7 @@ impl ForgeWrite for ForgejoForge<'_> {
         }
         let Some(closing) = findings::replace(store, &key, &record, revision).await? else {
             return match findings::read(store, &key).await? {
-                Some((r, _)) if r.covers(newest) => Ok(ThreadResolution::AlreadyResolved),
+                Some((r, _)) if r.covers(target) => Ok(ThreadResolution::AlreadyResolved),
                 _ => Err(resp(
                     "thread resolve",
                     "the record changed; not resolved, nothing written",
@@ -573,13 +619,14 @@ impl ForgeWrite for ForgejoForge<'_> {
         if head != expected_head {
             return Ok(ThreadReply::HeadMoved { head });
         }
-        let Some(c) = self.conversation(repo, number, thread).await? else {
+        let Some((c, _)) = self.conversation(repo, number, thread).await? else {
             return Ok(ThreadReply::NotFound);
         };
         let Some(store) = self.findings else {
             // No records: one post, with no marker to find it again (as the GitHub provider).
+            fence.check("replying on the review thread").await?;
             let sent = self
-                .post_reply(repo, number, &expected_head, &c, body, fence)
+                .post_reply(repo, number, &expected_head, &c, body)
                 .await?;
             if !(200..300).contains(&sent.status) {
                 return Err(refused("thread reply", sent.status));
@@ -599,15 +646,11 @@ impl ForgeWrite for ForgejoForge<'_> {
                 created_at: str_at(made, "/created_at").filter(|s| !s.is_empty()),
             })
         };
+        let id_of = |made: &Value| made.get("id").and_then(Value::as_u64);
         // This very reply is on the thread already (an earlier attempt's answer was lost).
         if let Some(made) = carrying(&c, &marker) {
-            let same = record
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.head == expected_head && p.reply == digest);
-            if same {
-                self.settle(store, &key, record, revision).await?;
-            }
+            self.settle(store, &key, &expected_head, &digest, id_of(made))
+                .await?;
             return Ok(posted(made));
         }
         // A claim already on the record, this reply's or another's: settled when its reply is
@@ -641,14 +684,32 @@ impl ForgeWrite for ForgejoForge<'_> {
         revision = findings::replace(store, &key, &record, revision)
             .await?
             .ok_or_else(|| moved_away("thread reply"))?;
+        let claimed = &key;
+        let release = |mut record: findings::FindingRecord| async move {
+            record.pending = None;
+            let _ = findings::replace(store, claimed, &record, revision).await;
+        };
+        // Every wait comes before the last checks: the fence, the head, and the thread read
+        // again now that the claim is ours (an identical reply that posted and settled between
+        // this attempt's first read and its claim is found here, not posted twice).
+        fence.check("replying on the review thread").await?;
         let head = self.head_now(repo, number).await?;
         if head != expected_head {
-            record.pending = None;
-            let _ = findings::replace(store, &key, &record, revision).await?;
+            release(record).await;
             return Ok(ThreadReply::HeadMoved { head });
         }
-        // Still the owner, right before the post, with the claim young enough that nobody
-        // may yet treat it as abandoned.
+        let Some((c, _)) = self.conversation(repo, number, thread).await? else {
+            release(record).await;
+            return Ok(ThreadReply::NotFound);
+        };
+        if let Some(made) = carrying(&c, &marker) {
+            self.settle(store, &key, &expected_head, &digest, id_of(made))
+                .await?;
+            return Ok(posted(made));
+        }
+        // Still the owner, and the claim young enough that nobody may yet treat it as
+        // abandoned; nothing is awaited between this and the request, whose own time limit
+        // ends well inside the claim's.
         match findings::read(store, &key).await? {
             Some((r, rev))
                 if rev == revision && r.pending.as_ref().is_some_and(|p| p.owner == owner) => {}
@@ -662,30 +723,26 @@ impl ForgeWrite for ForgejoForge<'_> {
         }
         let text = format!("{}\n\n{marker}", body.trim_end());
         let sent = self
-            .post_reply(repo, number, &expected_head, &c, &text, fence)
+            .post_reply(repo, number, &expected_head, &c, &text)
             .await?;
         if (400..500).contains(&sent.status) {
             // Refused: nothing was written, so the claim is released.
-            record.pending = None;
-            let _ = findings::replace(store, &key, &record, revision).await?;
+            release(record).await;
         }
         if !(200..300).contains(&sent.status) {
             return Err(refused("thread reply", sent.status));
         }
         // The reply is known by its marker on the thread, not by the write's answer. Not
         // found: the claim stays, and a retry of this reply settles it.
-        let c = self
+        let (c, _) = self
             .conversation(repo, number, thread)
             .await?
             .ok_or_else(|| resp("thread reply", "the thread is gone"))?;
         let made = carrying(&c, &marker)
             .ok_or_else(|| resp("thread reply", "the reply is not on the thread"))?;
         let out = posted(made);
-        if let Some((r, rev)) = findings::read(store, &key).await?
-            && r.pending.as_ref().is_some_and(|p| p.owner == owner)
-        {
-            self.settle(store, &key, r, rev).await?;
-        }
+        self.settle(store, &key, &expected_head, &digest, id_of(made))
+            .await?;
         Ok(out)
     }
 

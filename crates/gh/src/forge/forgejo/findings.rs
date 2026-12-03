@@ -38,6 +38,10 @@ pub struct FindingRecord {
     pub pending: Option<Pending>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved: Option<Resolved>,
+    /// The comments this provider posted on the thread (its replies, newest last): they
+    /// neither open a resolved thread again nor count as a later question.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replies: Vec<u64>,
     /// A closure written and not yet confirmed (the head is read again after the write):
     /// the thread reads open until it is confirmed into `resolved`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,7 +77,20 @@ pub struct Resolved {
     pub covered: u64,
 }
 
+/// How many of its own replies a record remembers.
+const MAX_REPLIES: usize = 64;
+
 impl FindingRecord {
+    /// Remember that comment `id` is this provider's own reply.
+    pub fn add_reply(&mut self, id: u64) {
+        if !self.replies.contains(&id) {
+            self.replies.push(id);
+            if self.replies.len() > MAX_REPLIES {
+                self.replies.remove(0);
+            }
+        }
+    }
+
     /// Whether the thread is resolved, given the newest comment it holds now.
     pub fn covers(&self, newest: u64) -> bool {
         self.resolved.as_ref().is_some_and(|r| newest <= r.covered)
@@ -140,6 +157,7 @@ impl ThreadKey {
             pending: None,
             resolved: None,
             closing: None,
+            replies: Vec::new(),
         }
     }
 

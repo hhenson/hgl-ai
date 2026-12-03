@@ -503,12 +503,46 @@ fn none() -> Fence<'static> {
     Fence::none()
 }
 
-fn request(thread: u64, head: &str) -> Request {
-    Request {
-        number: 7,
-        thread: tid(thread),
-        head: head.into(),
-        reply: "Fixed in the next commit.".into(),
+impl Fx {
+    /// A `thread resolve` of the thread whose first comment is `thread`, named as a reader
+    /// sees it now: its ID and the version read (the newest comment at its file and line
+    /// that is not one of the provider's own replies).
+    fn request(&self, thread: u64, head: &str) -> Request {
+        Request {
+            number: 7,
+            thread: self.read_id(thread),
+            head: head.into(),
+            reply: "Fixed in the next commit.".into(),
+        }
+    }
+
+    fn read_id(&self, thread: u64) -> String {
+        let s = self.fake.state.lock().unwrap();
+        let all: Vec<&Value> = s.reviews.iter().flat_map(|(_, _, c)| c.iter()).collect();
+        let first = all
+            .iter()
+            .find(|c| c["id"] == thread)
+            .expect("the thread's first comment");
+        let at = |c: &Value| {
+            (
+                c["path"].clone(),
+                c["position"].clone(),
+                c["original_position"].clone(),
+            )
+        };
+        let version = all
+            .iter()
+            .filter(|c| at(c) == at(first))
+            .filter(|c| {
+                !c["body"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("<!-- hgl-ai reply ")
+            })
+            .filter_map(|c| c["id"].as_u64())
+            .max()
+            .unwrap_or(thread);
+        format!("{thread}@{version}")
     }
 }
 
@@ -790,7 +824,7 @@ async fn a_thread_is_opened_when_first_seen_and_unresolved_until_resolved() {
         .unwrap();
     assert_eq!(threads.len(), 1);
     assert!(!threads[0].resolved);
-    assert_eq!(threads[0].id, tid(t));
+    assert_eq!(threads[0].id, fx.read_id(t));
     // Opened, not resolved, and by the hub key of this forge, repository, PR and comment.
     let entries = store.entries.lock().unwrap().clone();
     assert_eq!(entries.len(), 1);
@@ -839,7 +873,7 @@ async fn thread_resolve_is_once_across_a_restart() {
         &s,
         "alpha",
         &asker,
-        &request(t, HEAD),
+        &fx.request(t, HEAD),
         &none(),
     )
     .await
@@ -863,7 +897,7 @@ async fn thread_resolve_is_once_across_a_restart() {
         &s,
         "alpha",
         &asker,
-        &request(t, HEAD),
+        &fx.request(t, HEAD),
         &none(),
     )
     .await
@@ -890,7 +924,7 @@ async fn a_reply_whose_answer_was_lost_is_found_by_its_marker_not_posted_again()
         &s,
         "alpha",
         &asker,
-        &request(t, HEAD),
+        &fx.request(t, HEAD),
         &none(),
     )
     .await
@@ -909,7 +943,7 @@ async fn a_reply_whose_answer_was_lost_is_found_by_its_marker_not_posted_again()
         &s,
         "alpha",
         &asker,
-        &request(t, HEAD),
+        &fx.request(t, HEAD),
         &none(),
     )
     .await
@@ -953,7 +987,7 @@ async fn a_refused_reply_leaves_the_thread_open() {
         &settings(),
         "alpha",
         &Asker::Owner,
-        &request(t, HEAD),
+        &fx.request(t, HEAD),
         &none(),
     )
     .await
@@ -1007,7 +1041,7 @@ async fn a_moved_head_writes_nothing() {
         &settings(),
         "alpha",
         &Asker::Owner,
-        &request(t, HEAD),
+        &fx.request(t, HEAD),
         &none(),
     )
     .await
@@ -1171,7 +1205,7 @@ async fn a_late_owner_thread_after_a_clean_receipt_blocks() {
         &s,
         "alpha",
         &Asker::Seat(seat("r5")),
-        &request(r5, HEAD),
+        &fx.request(r5, HEAD),
         &none(),
     )
     .await
@@ -1220,7 +1254,7 @@ async fn a_late_owner_thread_after_a_clean_receipt_blocks() {
         &s,
         "alpha",
         &Asker::Seat(seat("r9")),
-        &request(owner, HEAD),
+        &fx.request(owner, HEAD),
         &none(),
     )
     .await
@@ -1241,7 +1275,7 @@ async fn a_late_owner_thread_after_a_clean_receipt_blocks() {
             &s,
             "alpha",
             &Asker::Owner,
-            &request(owner, HEAD),
+            &fx.request(owner, HEAD),
             &none()
         )
         .await
@@ -1306,7 +1340,7 @@ async fn thread_resolve_by_another_seat_is_refused() {
             &s,
             "alpha",
             &asker,
-            &request(t, HEAD),
+            &fx.request(t, HEAD),
             &none(),
         )
         .await;
@@ -1454,7 +1488,7 @@ async fn a_later_comment_at_a_resolved_line_opens_the_thread_again() {
         &s,
         "alpha",
         &Asker::Seat(seat("r5")),
-        &request(t, HEAD),
+        &fx.request(t, HEAD),
         &none(),
     )
     .await
@@ -1565,7 +1599,7 @@ async fn a_reply_lost_at_one_head_is_settled_before_a_reply_at_another() {
         s.head = OTHER_HEAD.into();
     });
     let s = settings();
-    let mut req = request(t, OTHER_HEAD);
+    let mut req = fx.request(t, OTHER_HEAD);
     req.reply = "fixed at B".into();
     assert_eq!(
         thread_resolve::resolve(
@@ -1795,7 +1829,7 @@ async fn a_later_question_at_a_resolved_line_has_its_own_opener() {
             &s,
             "alpha",
             &Asker::Seat(seat("r5")),
-            &request(t, HEAD),
+            &fx.request(t, HEAD),
             &none(),
         )
         .await
@@ -1821,7 +1855,7 @@ async fn a_later_question_at_a_resolved_line_has_its_own_opener() {
             &s,
             "alpha",
             &Asker::Seat(seat("r5")),
-            &request(t, HEAD),
+            &fx.request(t, HEAD),
             &none(),
         )
         .await
@@ -1837,7 +1871,7 @@ async fn a_later_question_at_a_resolved_line_has_its_own_opener() {
             Asker::Owner
         };
         assert_eq!(
-            thread_resolve::resolve(&forge, &s, "alpha", &closer, &request(t, HEAD), &none())
+            thread_resolve::resolve(&forge, &s, "alpha", &closer, &fx.request(t, HEAD), &none())
                 .await
                 .unwrap(),
             ThreadResolution::Resolved,
@@ -1970,4 +2004,187 @@ async fn an_unconfirmed_closure_reads_open_and_is_made_again() {
             .unwrap()[0]
             .resolved
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// Review 6078
+// ---------------------------------------------------------------------------------------
+
+type StoreHook = Box<dyn FnOnce(&Memory) + Send>;
+
+/// A store that runs `hook` on its `at`-th read, before answering it: another actor's work
+/// landing at that moment.
+struct Interleave {
+    inner: Memory,
+    gets: Mutex<usize>,
+    at: usize,
+    hook: Mutex<Option<StoreHook>>,
+}
+
+impl Interleave {
+    fn new(at: usize, hook: StoreHook) -> Self {
+        Self {
+            inner: Memory::default(),
+            gets: Mutex::new(0),
+            at,
+            hook: Mutex::new(Some(hook)),
+        }
+    }
+}
+
+impl findings::FindingStore for Interleave {
+    fn get<'a>(&'a self, key: &'a str) -> Boxed<'a, Result<Option<(String, u64)>>> {
+        let n = {
+            let mut g = self.gets.lock().unwrap();
+            *g += 1;
+            *g
+        };
+        if n == self.at
+            && let Some(hook) = self.hook.lock().unwrap().take()
+        {
+            hook(&self.inner);
+        }
+        self.inner.get(key)
+    }
+
+    fn create<'a>(&'a self, key: &'a str, value: &'a str) -> Boxed<'a, Result<bool>> {
+        self.inner.create(key, value)
+    }
+
+    fn update<'a>(
+        &'a self,
+        key: &'a str,
+        value: &'a str,
+        revision: u64,
+    ) -> Boxed<'a, Result<Option<u64>>> {
+        self.inner.update(key, value, revision)
+    }
+}
+
+/// 6078.1: a closure covers the conversation as it was authorized. A same-line question that
+/// arrives between the authorization and the closure stays open, with its own opener.
+#[tokio::test]
+async fn a_question_between_authorization_and_closure_stays_open() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let s = settings();
+    let t = fx
+        .fake
+        .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 1);
+    // The owner asks at that line while the seat's resolve is replying (the reply's first
+    // read of the pull request), after thread_resolve read and authorized the thread.
+    let before = fx.fake.state.lock().unwrap().pull_reads;
+    fx.fake.set(move |s| {
+        s.on_pull_read = Some((
+            before + 1,
+            Box::new(|s: &mut State| {
+                let review = 900;
+                let c = json!({
+                    "id": 901, "path": "src/a.rs", "position": 1, "original_position": 0,
+                    "body": "Why this default?", "user": {"login": "owner-login"},
+                    "created_at": "2026-12-03T09:30:00Z",
+                    "original_commit_id": s.head, "commit_id": s.head,
+                });
+                let head = s.head.clone();
+                s.reviews.push((review, head, vec![c]));
+            }),
+        ))
+    });
+    let forge = fx.forge(Some(&store));
+    let asked = fx.request(t, HEAD);
+    assert_eq!(
+        thread_resolve::resolve(
+            &forge,
+            &s,
+            "alpha",
+            &Asker::Seat(seat("r5")),
+            &asked,
+            &none()
+        )
+        .await
+        .unwrap(),
+        ThreadResolution::Resolved
+    );
+    let threads = forge.review_threads("alpha", 7).await.unwrap();
+    assert!(!threads[0].resolved, "the owner's question is not covered");
+    assert_eq!(
+        threads[0].first_comment.as_ref().unwrap().author.as_deref(),
+        Some("owner-login")
+    );
+}
+
+/// 6078.2: an identical reply that posted and settled between this attempt's first read of
+/// the thread and its claim is found on the thread read again after the claim: no second
+/// post.
+#[tokio::test]
+async fn a_reply_settled_before_the_claim_is_found_after_it() {
+    let fx = Fx::new();
+    let t = fx
+        .fake
+        .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 3);
+    let fake = fx.fake.clone();
+    // Reads: the review read finds no record (1) and reads the one it opened (2); this
+    // attempt reads it after its own read of the thread (3), when the other attempt's reply
+    // is on the thread and settled.
+    let store = Interleave::new(
+        3,
+        Box::new(move |inner: &Memory| {
+            let mut e = inner.entries.lock().unwrap();
+            let (value, rev) = e.values_mut().next().unwrap();
+            let mut record: findings::FindingRecord = serde_json::from_str(value).unwrap();
+            let marker = findings::reply_marker(&record, HEAD, &findings::reply_digest("fixed"));
+            let id = 950;
+            let mut s = fake.state.lock().unwrap();
+            let c = json!({
+                "id": id, "path": "src/a.rs", "position": 3, "original_position": 0,
+                "body": format!("fixed\n\n{marker}"), "user": {"login": "bridge-host"},
+                "created_at": "2026-12-03T11:30:00Z",
+                "original_commit_id": HEAD, "commit_id": HEAD,
+            });
+            s.reviews.push((949, HEAD.into(), vec![c]));
+            record.add_reply(id);
+            *value = serde_json::to_string(&record).unwrap();
+            *rev += 1;
+        }),
+    );
+    let forge = fx.forge_over(&store);
+    forge.review_threads("alpha", 7).await.unwrap();
+    // The thread as first read by this attempt does not hold the other reply yet: the hook
+    // runs on the record read after it.
+    let got = forge
+        .reply_to_review_thread("alpha", 7, HEAD, &tid(t), "fixed", &none())
+        .await
+        .unwrap();
+    assert!(matches!(got, ThreadReply::Posted(_)), "{got:?}");
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 0, "no second post");
+}
+
+/// 6078.3: the claim's age is checked after the last wait before the post. A wait that
+/// outlasts half the claim's time to live (here the ownership read, as a slow fence would)
+/// stops the post.
+#[tokio::test]
+async fn a_claim_that_expires_during_the_last_wait_posts_nothing() {
+    let fx = Fx::new();
+    let t = fx
+        .fake
+        .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 3);
+    let clock = fx.clock.clone();
+    // Reads: none yet (1), the record just opened (2), the ownership read right before the
+    // post (3).
+    let store = Interleave::new(
+        3,
+        Box::new(move |_: &Memory| {
+            clock.fetch_add(
+                findings::CLAIM_TTL / 2 + 1,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }),
+    );
+    let err = fx
+        .forge_over(&store)
+        .reply_to_review_thread("alpha", 7, HEAD, &tid(t), "fixed", &none())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("claim aged"), "{err}");
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 0);
 }

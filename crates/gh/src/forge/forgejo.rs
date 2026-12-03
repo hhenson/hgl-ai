@@ -432,14 +432,14 @@ struct Conversation {
 impl Conversation {
     /// The first comment after `covered`, and its author when every comment after `covered`
     /// is by one identity (one login and one seat named on the first line); `None` otherwise.
-    fn opened_after(&self, covered: u64) -> (&Value, Option<String>) {
+    fn opened_after(&self, covered: u64, own: &[u64]) -> (&Value, Option<String>) {
         let later: Vec<&Value> = self
             .comments
             .iter()
             .filter(|c| {
                 c.get("id")
                     .and_then(Value::as_u64)
-                    .is_some_and(|id| id > covered)
+                    .is_some_and(|id| id > covered && !own.contains(&id))
             })
             .collect();
         let Some(first) = later.first() else {
@@ -468,11 +468,32 @@ impl Conversation {
         )
     }
 
-    /// The newest comment's ID.
-    fn newest(&self) -> u64 {
+    /// This provider's own replies in the conversation: those the record lists, and one
+    /// carrying the marker of the record's pending claim (posted, not yet settled).
+    pub(super) fn own_replies(&self, record: Option<&findings::FindingRecord>) -> Vec<u64> {
+        let Some(record) = record else {
+            return Vec::new();
+        };
+        let mut own = record.replies.clone();
+        if let Some(p) = &record.pending {
+            let marker = findings::reply_marker(record, &p.head, &p.reply);
+            own.extend(
+                self.comments
+                    .iter()
+                    .skip(1)
+                    .filter(|m| str_at(m, "/body").is_some_and(|b| b.contains(&marker)))
+                    .filter_map(|m| m.get("id").and_then(Value::as_u64)),
+            );
+        }
+        own
+    }
+
+    /// The newest comment's ID that is not one of `own` (this provider's replies).
+    fn newest_other(&self, own: &[u64]) -> u64 {
         self.comments
             .iter()
             .filter_map(|c| c.get("id").and_then(Value::as_u64))
+            .filter(|id| !own.contains(id))
             .max()
             .unwrap_or(self.id)
     }
@@ -1736,7 +1757,10 @@ impl Forge for ForgejoForge<'_> {
         for c in &conversations {
             // FORGE-5: the provider's record, never the forge's `resolver`.
             let record = self.thread_record(repo, number, c).await?;
-            let resolved = record.as_ref().is_some_and(|r| r.covers(c.newest()));
+            let own = c.own_replies(record.as_ref());
+            let own = own.as_slice();
+            let newest = c.newest_other(own);
+            let resolved = record.as_ref().is_some_and(|r| r.covers(newest));
             // A thread a closure covered and a later comment opened again is opened by the
             // comments after the closure: their author, when they share one, else nobody (so
             // only the owner or the controller may close it).
@@ -1747,10 +1771,12 @@ impl Forge for ForgejoForge<'_> {
                 .map(|r| r.covered);
             let (first, author) = match reopened {
                 None => (&c.first, str_at(&c.first, "/user/login")),
-                Some(covered) => c.opened_after(covered),
+                Some(covered) => c.opened_after(covered, own),
             };
             out.push(ReviewThread {
-                id: c.id.to_string(),
+                // The first comment names the thread; the newest other comment names the
+                // version read, which a resolve then covers and no further.
+                id: format!("{}@{newest}", c.id),
                 resolved,
                 first_comment: Some(ReviewThreadComment {
                     author,
