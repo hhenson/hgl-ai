@@ -256,6 +256,13 @@ from the review turn header for the JSON `pr`; the bridge sets the note's issue.
 hgl-ai note send --to controller --kind receipt --body-file "$HGL_AI_TASK_DIR/receipt.json"
 ```
 
+In a turn with no task record (an inbox review) the bridge has no head to
+stamp, and a receipt needs a full head: pass the head you reviewed.
+
+```sh
+hgl-ai note send --to controller --kind receipt --head FULLHEAD --body-file "$HGL_AI_TASK_DIR/receipt.json"
+```
+
 For a stack delta review, include `review_base` with the exact predecessor commit
 you diffed against. Keep that base on a re-review that still omits the same history.
 The receipt counts once that commit is on main.

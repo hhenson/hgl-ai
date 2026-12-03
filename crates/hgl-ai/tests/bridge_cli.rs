@@ -1589,11 +1589,17 @@ fn a_taskless_routed_receipt_carries_its_normalized_target() {
     .unwrap();
     let bin = env!("CARGO_BIN_EXE_hgl-ai");
     let marker = codex_home(&host).join("sent");
+    // hgl-ai#876 r5: the skill's rendered inbox command without `--head` must be
+    // rejected ("needs a full head"); the documented explicit head must send.
+    let nohead = codex_home(&host).join("nohead.err");
     let body = format!(
         r#""{bin}" --config "{cfg}" note send --to claude --kind receipt \
+--body-file "{receipt}" 2> "{nohead}" || true
+"{bin}" --config "{cfg}" note send --to claude --kind receipt \
 --head {head} --body-file "{receipt}" && date > "{marker}""#,
         cfg = host.join("config.toml").display(),
         receipt = receipt.display(),
+        nohead = nohead.display(),
         marker = marker.display(),
     );
     let (dir, p) = seat_host(&d.0, &hub, &token, "host-a", &body);
@@ -1626,6 +1632,13 @@ fn a_taskless_routed_receipt_carries_its_normalized_target() {
     until("the taskless receipt send ran", 60, &log, || {
         marker.exists()
     });
+    // The rendered inbox command without --head fails with the full-head error.
+    let nohead = std::fs::read_to_string(&nohead).unwrap();
+    assert!(
+        nohead.contains("needs a full head"),
+        "{nohead:?}\n{}",
+        log()
+    );
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let notes = rt.block_on(async {
