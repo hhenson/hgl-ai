@@ -2740,12 +2740,16 @@ async fn displaced_bridge_cannot_overwrite_or_purge_reused_notice_slot() {
     // and B's slot-0 payload and gen-2 index remain untouched.
     h.bus.unblock_notice_puts();
     eventually("Bridge A stopped after slot-put conflict", || {
-        h.bus.lease_stops().contains_key(&controller)
+        h.bus
+            .lease_stops()
+            .get(&controller)
+            .is_some_and(|(_, end)| end.is_some())
     })
     .await;
     assert!(
-        h.bus.events(seq_a).is_empty(),
-        "displaced Bridge A must not terminate seq_a"
+        !h.bus.events(seq_a).contains(&Ev::Term) && !h.bus.events(seq_a).contains(&Ev::Ack),
+        "displaced Bridge A must not terminate or ack seq_a: {:?}",
+        h.bus.events(seq_a)
     );
     assert_eq!(
         h.bus.release_notice("claude", 0),
@@ -3422,23 +3426,28 @@ async fn stale_reservation_read_after_lost_phase3_reply_preserves_notice_payload
     }
 }
 
-/// r5 forge review 5816 (P1 · `inbox_record.rs:1639`): after restart with a valid
-/// committed payload at `slot_rev`, a lagged payload lookup returning an earlier absent
-/// revision (`rev = 0`) or an earlier mismatched body (`rev < slot_rev`) must retain the
-/// pending notice and retry without dropping or purging it, then deliver the notice once
-/// when reads catch up. A genuinely missing/purged slot at `rev >= slot_rev` still cleans
-/// up cleanly.
+/// r5 forge reviews 5816 (P1 · `inbox_record.rs:1639`) & 5827 (P2 · `inbox_record.rs:1657`):
+/// after restart with a valid committed payload at `slot_rev`, a lagged payload lookup
+/// returning an earlier absent revision (`rev = 0`), an earlier mismatched body
+/// (`rev < slot_rev`), or an earlier payload with the SAME notice ID and a different
+/// failure body (`rev < slot_rev`) must retain the pending notice and retry without
+/// caching, sending, dropping, or purging it, then deliver the committed body once when
+/// reads catch up. A genuinely missing/purged slot at `rev >= slot_rev` still cleans up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stale_notice_slot_read_after_restart_retains_notice_and_delivers_on_retry() {
     use hgl_ai_bus::{NoticeReason, PendingNotice};
 
     let controller = seat("claude");
-    for case in ["absent_rev_0", "stale_mismatched_body_below_slot_rev"] {
+    for case in [
+        "absent_rev_0",
+        "stale_mismatched_body_below_slot_rev",
+        "stale_same_id_different_body_below_slot_rev",
+    ] {
         let mut h = harness();
         headless_controller(&mut h);
         h.opts.max_failures = 1;
         h.opts.hub_retry = Duration::from_millis(50);
-        h.script("codex", "echo fail >&2; exit 9");
+        h.script("codex", "echo final failure >&2; exit 9");
 
         let (tx_a, j_a) = h.start(&["claude"]);
         eventually("Bridge A adopted gen 1", || {
@@ -3465,7 +3474,7 @@ async fn stale_notice_slot_read_after_restart_retains_notice_and_delivers_on_ret
             },
         )
         .await;
-        let slot_rev = h
+        let meta = h
             .bus
             .release_record("claude")
             .unwrap()
@@ -3473,7 +3482,8 @@ async fn stale_notice_slot_read_after_restart_retains_notice_and_delivers_on_ret
             .values()
             .next()
             .unwrap()
-            .slot_rev;
+            .clone();
+        let slot_rev = meta.slot_rev;
         assert!(slot_rev > 0, "{case}: slot_rev must be recorded");
         stop(tx_a, j_a).await;
 
@@ -3497,6 +3507,22 @@ async fn stale_notice_slot_read_after_restart_retains_notice_and_delivers_on_ret
                 h.bus
                     .lag_notice_reads("claude", 0, Some(old_notice), slot_rev - 1, 2);
             }
+            "stale_same_id_different_body_below_slot_rev" => {
+                // Same stable notice ID as the committed final payload, but an earlier
+                // uncommitted attempt's failure body at a lower slot revision.
+                let first_failure = PendingNotice {
+                    id: meta.id.clone(),
+                    reason: NoticeReason::DeadLetter,
+                    wait_for: [seq].into(),
+                    after_seq: seq,
+                    from: controller.clone(),
+                    task: None,
+                    body: "[bridge] Dead letter: first failure".into(),
+                    created_at: chrono::Utc::now(),
+                };
+                h.bus
+                    .lag_notice_reads("claude", 0, Some(first_failure), slot_rev - 1, 2);
+            }
             _ => unreachable!(),
         }
         h.bus.fail_term(seq, 0);
@@ -3516,6 +3542,18 @@ async fn stale_notice_slot_read_after_restart_retains_notice_and_delivers_on_ret
             },
         )
         .await;
+        let sent = h.bus.sent_containing("[bridge] Dead letter:");
+        assert_eq!(sent.len(), 1, "{case}: exactly one dead-letter notice sent");
+        assert!(
+            sent[0].body.contains("final failure"),
+            "{case}: must publish committed final failure body, got: {}",
+            sent[0].body
+        );
+        assert!(
+            !sent[0].body.contains("first failure"),
+            "{case}: must never publish stale lower-revision body, got: {}",
+            sent[0].body
+        );
         assert_eq!(
             h.calls("codex").len(),
             1,

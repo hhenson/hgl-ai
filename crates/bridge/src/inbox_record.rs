@@ -1654,14 +1654,7 @@ impl<B: BusApi> Bridge<B> {
                     .inbox_release_notice_get(seat.name(), slot, &id)
                     .await
                 {
-                    Ok((Some(loaded), _)) => {
-                        let loaded = Arc::new(loaded);
-                        st.release
-                            .notice_bodies
-                            .insert(id.clone(), Arc::clone(&loaded));
-                        loaded
-                    }
-                    Ok((None, observed_rev)) if observed_rev < slot_rev => {
+                    Ok((_, observed_rev)) if observed_rev < slot_rev => {
                         tracing::warn!(
                             target: "hgl_ai_bridge",
                             seat = %seat.name(),
@@ -1673,6 +1666,13 @@ impl<B: BusApi> Bridge<B> {
                         );
                         failed_any = true;
                         continue;
+                    }
+                    Ok((Some(loaded), _)) => {
+                        let loaded = Arc::new(loaded);
+                        st.release
+                            .notice_bodies
+                            .insert(id.clone(), Arc::clone(&loaded));
+                        loaded
                     }
                     Ok((None, observed_rev)) => {
                         tracing::warn!(
