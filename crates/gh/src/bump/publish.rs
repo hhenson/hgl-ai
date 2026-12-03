@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    Release,
+    BumpRepo, Release,
     config::{TapFlow, Target, component},
     execute::{Record, check_pull, sha, wait, write},
     file_contents, get,
@@ -50,6 +50,7 @@ fn archives(target: &Target, version: &str) -> Vec<(String, String)> {
 /// a bump PR. A configuration error can then be fixed without publishing a tag.
 pub(super) async fn validate_targets<G: Gh>(
     gh: &G,
+    api: &str,
     full: &str,
     release: &Release,
     r: &Record,
@@ -88,7 +89,7 @@ pub(super) async fn validate_targets<G: Gh>(
                 let path = template
                     .clone()
                     .unwrap_or_else(|| format!("packaging/{formula_name}.rb.tmpl"));
-                let text = file_contents(gh, &format!("repos/{full}"), &r.base, &path).await?;
+                let text = file_contents(gh, api, &r.base, &path).await?;
                 formula(&text, full, r, &outputs)?;
             }
         }
@@ -330,14 +331,15 @@ pub(super) async fn verify<G: Gh>(
     s: &Settings,
     guard: Guard<'_>,
     release: &Release,
-    full: &str,
+    repo_target: &BumpRepo,
     r: &Record,
     commit: &str,
     merge_targets: &[String],
     deadline: tokio::time::Instant,
     interval: Duration,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    let api = format!("repos/{full}");
+    let full = repo_target.full();
+    let api = repo_target.api();
     let mut outputs = Outputs::new();
     let mut assets = Vec::new();
     let mut taps = Vec::new();
@@ -367,8 +369,8 @@ pub(super) async fn verify<G: Gh>(
                     .clone()
                     .unwrap_or_else(|| format!("packaging/{formula_name}.rb.tmpl"));
                 let template = file_contents(gh, &api, commit, &template_path).await?;
-                let expected = formula(&template, full, r, &outputs)?;
-                let tap = s.full(repo);
+                let expected = formula(&template, &full, r, &outputs)?;
+                let tap_target = BumpRepo::resolve(s, repo)?;
                 let branch = branch
                     .as_ref()
                     .map(|b| b.replace("{version}", &r.next))
@@ -378,9 +380,8 @@ pub(super) async fn verify<G: Gh>(
                 }
                 let number = verify_tap(
                     gh,
-                    s,
                     guard,
-                    &tap,
+                    &tap_target,
                     &branch,
                     formula_name,
                     &expected,
@@ -389,7 +390,7 @@ pub(super) async fn verify<G: Gh>(
                     interval,
                 )
                 .await?;
-                taps.push(format!("https://github.com/{tap}/pull/{number}"));
+                taps.push(tap_target.pull_url(number));
             }
             _ => return Err(invalid("no execution adapter for this publish target")),
         }
@@ -400,9 +401,8 @@ pub(super) async fn verify<G: Gh>(
 #[allow(clippy::too_many_arguments)]
 async fn verify_tap<G: Gh>(
     gh: &G,
-    s: &Settings,
     guard: Guard<'_>,
-    tap: &str,
+    tap_target: &BumpRepo,
     branch: &str,
     formula_name: &str,
     expected: &str,
@@ -410,14 +410,13 @@ async fn verify_tap<G: Gh>(
     deadline: tokio::time::Instant,
     interval: Duration,
 ) -> Result<u64> {
-    let api = format!("repos/{tap}");
+    let tap = tap_target.full();
+    let api = tap_target.api();
+    let tap_owner = tap_target.owner();
     let path = format!("Formula/{formula_name}.rb");
     let matches: Vec<Value> = get(
         gh,
-        &format!(
-            "{api}/pulls?state=all&base=main&head={}:{branch}&per_page=2",
-            s.owner
-        ),
+        &format!("{api}/pulls?state=all&base=main&head={tap_owner}:{branch}&per_page=2"),
         1 << 20,
     )
     .await?;
@@ -434,7 +433,7 @@ async fn verify_tap<G: Gh>(
     loop {
         let pr_path = format!("{api}/pulls/{number}");
         let pr: Value = get(gh, &pr_path, 1 << 20).await?;
-        check_pull(&pr, tap, branch, &head, &s.owner)?;
+        check_pull(&pr, &tap, branch, &head, tap_owner)?;
         if pr["changed_files"] != 1 {
             return Err(invalid("tap PR must change only the configured formula"));
         }
@@ -457,7 +456,7 @@ async fn verify_tap<G: Gh>(
             ));
         }
         let latest: Value = get(gh, &pr_path, 1 << 20).await?;
-        check_pull(&latest, tap, branch, &head, &s.owner)?;
+        check_pull(&latest, &tap, branch, &head, tap_owner)?;
         if latest["base"]["sha"] != base || latest["merged"] != pr["merged"] {
             return Err(invalid("tap PR changed during formula verification; retry"));
         }
@@ -472,7 +471,7 @@ async fn verify_tap<G: Gh>(
         if pr["state"] != "open" || pr["draft"] != false {
             return Err(invalid("tap PR is closed or a draft"));
         }
-        if crate::repo_config::main_head(gh, tap).await? != base {
+        if tap_target.main_head(gh).await? != base {
             return Err(invalid("tap main moved while verifying; rerun gh bump"));
         }
         if !merge {
@@ -483,7 +482,7 @@ async fn verify_tap<G: Gh>(
             && green(gh, &api, &head).await?
         {
             let latest: Value = get(gh, &pr_path, 1 << 20).await?;
-            check_pull(&latest, tap, branch, &head, &s.owner)?;
+            check_pull(&latest, &tap, branch, &head, tap_owner)?;
             if latest["base"]["sha"] != base || latest["mergeable_state"] != "clean" {
                 return Err(invalid("tap base or mergeability changed; rerun gh bump"));
             }
