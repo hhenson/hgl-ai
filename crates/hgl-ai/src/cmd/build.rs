@@ -387,6 +387,15 @@ fn sender(cfg: &Config) -> anyhow::Result<Seat> {
     Ok(Seat::new(if s.is_empty() { cfg.host.clone() } else { s })?)
 }
 
+/// The seat recorded on a review import: `HGL_AI_SEAT`, which an operator sets by hand.
+fn review_importer() -> anyhow::Result<Seat> {
+    let s = std::env::var("HGL_AI_SEAT").unwrap_or_default();
+    if s.is_empty() {
+        bail!("a review import records its seat: set HGL_AI_SEAT to the importing seat");
+    }
+    Seat::new(s).map_err(|_| anyhow::anyhow!("HGL_AI_SEAT is not a valid seat name"))
+}
+
 async fn connect(ctx: &Ctx) -> anyhow::Result<(Config, Bus)> {
     let cfg = ctx.load_config()?;
     let bus = Bus::connect(&cfg).await?;
@@ -1422,7 +1431,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             if ctx.json {
                 println!(
                     "{}",
-                    serde_json::json!({ "repo": repo, "key": s.key, "revision": s.revision, "text": s.text })
+                    serde_json::json!({ "repo": repo, "key": s.key, "revision": s.revision, "imported_by": s.imported_by(), "text": s.text })
                 );
             } else {
                 eprintln!("# {} revision {}", s.key, s.revision);
@@ -1448,7 +1457,14 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 "the recipe",
                 hgl_ai_bus::MAX_VALUE_BYTES,
             )?;
-            let (repo, rev) = store::recipe_import(&bus, &text, repo.as_deref(), review).await?;
+            // The host name is no substitute: seats share a host (hgl-ai#866).
+            let importer = if review {
+                Some(review_importer()?)
+            } else {
+                None
+            };
+            let (repo, rev) =
+                store::recipe_import(&bus, &text, repo.as_deref(), importer.as_ref()).await?;
             let kind = if review { "review-recipe" } else { "recipe" };
             println!("{kind}.{repo} revision {rev}");
         }

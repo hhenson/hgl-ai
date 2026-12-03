@@ -218,8 +218,9 @@ listener, at `<console url>/nats` on the console's own origin, as the hub user
 shows: `train.*` is each repository's `train.<repo>` state, one token), `HGL_METRICS`,
 `HGL_BUILD` and `HGL_USAGE`, and nothing else (not `HGL_TREES`:
 its records hold paths), and sees no other client's replies. The page shows no titles
-but one exception: an issue or pull request is `repo #N` and a link to it on GitHub
-(`[github] owner`, from `GET /api/session`). A task with an open PR shows
+but one exception: an issue or pull request is `repo #N` and a link to it on the
+configured forge (`forge_links` in `GET /api/session`: each repository's resolved
+owner and web root). A task with an open PR shows
 `repo #ISSUE → PR #N`, with the issue and PR linked separately; without one it shows only the
 issue. The Queue tab still shows the titles `backlog` stores, those of private
 repositories included, as before this page

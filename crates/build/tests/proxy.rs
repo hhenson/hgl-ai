@@ -718,7 +718,7 @@ repo = "demo"
 name = "review-only"
 run = 'test -f main.c'
 "#;
-    let (_, rev) = store::recipe_import(&bus, review, None, true)
+    let (_, rev) = store::recipe_import(&bus, review, None, Some(&Seat::new("w1").unwrap()))
         .await
         .unwrap();
     let id = "20261127-090000-eeeeee";

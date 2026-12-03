@@ -482,21 +482,35 @@ async fn f10_a_locked_scan_checks_the_lease_before_each_read() {
     }
 }
 
-/// f11: with the real `gh`, a paginated read is one request per page, each checked: three
-/// pages followed by their `Link` headers; a hold raised while page one is served stops
-/// page two (no request reaches the server under the hold).
+/// f11: with a loopback HTTP `gh` fixture, a paginated read is one request per page, each
+/// checked: three pages followed by their `Link` headers; a hold raised while page one is
+/// served stops page two (no request reaches the server under the hold).
 #[tokio::test]
 async fn f11_each_page_is_checked() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    if std::process::Command::new("gh")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        return;
-    }
     let Some((h, b, _s)) = setup().await else {
         return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let program = {
+        use std::os::unix::fs::PermissionsExt as _;
+        let draft = dir.path().join("gh.draft");
+        let program = dir.path().join("gh");
+        std::fs::write(
+            &draft,
+            "#!/bin/sh\nset -eu\n[ \"${1:-}\" = api ] && [ \"${2:-}\" = --hostname ] && [ \"${3:-}\" = 127.0.0.1 ] && [ \"${4:-}\" = --include ] && [ \"$#\" -eq 5 ]\nexec curl --noproxy '*' -fsSi \"$5\"\n",
+        )
+        .unwrap();
+        // Avoid a parallel fork inheriting an open writer to the executable.
+        assert!(
+            std::process::Command::new("cp")
+                .args([&draft, &program])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        program
     };
     for hold in [false, true] {
         let other = bus(&h).await;
@@ -556,6 +570,7 @@ async fn f11_each_page_is_checked() {
             .await
             .unwrap();
         let cli = crate::exec::GhCli {
+            program: program.display().to_string(),
             token: Some("fixture".into()),
             ..Default::default()
         };

@@ -417,9 +417,24 @@ impl Delivery {
         self.signal(AckKind::Progress, "extending").await
     }
 
-    /// Stop redelivery without acknowledging (a note that can never be handled).
+    /// Stop redelivery without acknowledging, and wait for the hub to confirm it.
     pub async fn term(&self) -> Result<()> {
-        self.signal(AckKind::Term, "terminating").await
+        let Some(h) = &self.handle else { return Ok(()) };
+        let ctx = || format!("terminating note {}", self.seq);
+        let reply = h
+            .msg
+            .reply
+            .clone()
+            .ok_or_else(|| nats(&ctx(), "no JetStream ack reply subject"))?;
+        match tokio::time::timeout(SIGNAL_WAIT, h.client.request(reply, AckKind::Term.into())).await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(nats(&ctx(), e)),
+            Err(_) => Err(BusError::Nats(format!(
+                "{}: the hub did not confirm termination within {SIGNAL_WAIT:?}",
+                ctx()
+            ))),
+        }
     }
 
     async fn signal(&self, kind: AckKind, what: &str) -> Result<()> {

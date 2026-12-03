@@ -26,6 +26,7 @@ chrono.workspace = true
 sha2.workspace = true
 hex.workspace = true
 base64.workspace = true
+url.workspace = true
 reqwest = { workspace = true, features = ["json", "form", "query"] }
 rustls.workspace = true
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "form", "json", "query", "matched-path"] }
