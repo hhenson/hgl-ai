@@ -16,6 +16,15 @@ fn kimi_harness() -> H {
         r#"{"refresh_token":"fixture"}"#,
     )
     .unwrap();
+    h.cfg.usage.kimi = Some(hgl_ai_config::usage::KimiUsage {
+        managed: "managed:kimi-code".into(),
+        default_region: "mainland".into(),
+        regions: vec![hgl_ai_config::usage::KimiRegion {
+            name: "mainland".into(),
+            base: "https://api.kimi.example.test/coding/v1".into(),
+            oauth_host: None,
+        }],
+    });
     h.cfg.seats[0].binding = Binding {
         profile: None,
         runtime: Runtime::Kimi,
@@ -74,7 +83,7 @@ cat '{}'
         first
             .args
             .windows(2)
-            .any(|w| w == ["-m", "kimi-code/k3.1-pro"])
+            .any(|w| w == ["-m", "kimi-test/frontier"])
     );
     assert!(!first.args.iter().any(|arg| arg.starts_with("--session=")));
     let prompt = std::fs::read_to_string(h.calls.join("kimi/1/prompt")).unwrap();

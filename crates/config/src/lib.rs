@@ -21,6 +21,7 @@ mod owner;
 pub mod provider;
 pub mod screen;
 pub mod slack;
+pub mod usage;
 pub use builder::{Builder, Remote};
 pub use console::{
     AppleOAuth, Console, GithubOAuth, GoogleOAuth, Identity, Ids, LinkedEntry, Member, Notify,
@@ -128,7 +129,9 @@ pub struct Config {
     pub release: Option<ReleaseConfig>,
     #[serde(default, skip_serializing_if = "Precheck::is_default")]
     pub precheck: Precheck,
-    #[serde(default = "default_models")]
+    /// The tier models each family may run; deployment values live in
+    /// `examples/hgl-host.toml`, never in code (hgl-ai#850).
+    #[serde(default)]
     pub models: BTreeMap<Family, TierModels>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub profile: BTreeMap<String, Profile>,
@@ -160,6 +163,9 @@ pub struct Config {
     /// `[forge]` profiles belong to the resolver (hgl-ai#847).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forge_install: Option<forge_install::ForgeInstall>,
+    /// Usage collector origins (PROTO-23); Kimi's are required to collect Kimi.
+    #[serde(default)]
+    pub usage: usage::Usage,
     /// On a hub host whose server side runs as its own OS user (the client's
     /// configuration): that user, for `server status` and `doctor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -730,33 +736,6 @@ impl TierModels {
     }
 }
 
-pub fn default_models() -> BTreeMap<Family, TierModels> {
-    let m = |f: &str, b: &str, s: &str| TierModels {
-        frontier: f.into(),
-        balanced: b.into(),
-        fast: s.into(),
-    };
-    BTreeMap::from([
-        (
-            Family::Claude,
-            m("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"),
-        ),
-        (Family::Gpt, m("gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-luna")),
-        (
-            Family::Gemini,
-            m("gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash"),
-        ),
-        (
-            Family::Kimi,
-            m(
-                "kimi-code/k3.1-pro",
-                "kimi-code/k3",
-                "kimi-code/kimi-for-coding",
-            ),
-        ),
-    ])
-}
-
 /// Named model provider used by a seat.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -817,29 +796,9 @@ impl SeatConfig {
 #[serde(deny_unknown_fields)]
 pub struct Screen {
     pub credential_file: String,
-    #[serde(default = "screen_bindings")]
+    /// The screen's runtime/model bindings; deployment values live in
+    /// `examples/hgl-host.toml`, never in code (hgl-ai#850).
     pub bindings: Vec<Binding>,
-}
-
-fn screen_bindings() -> Vec<Binding> {
-    vec![
-        Binding {
-            profile: None,
-            runtime: Runtime::Codex,
-            family: None,
-            tier: None,
-            model: Some("gpt-6.1-terra".into()),
-            effort: Some("low".into()),
-        },
-        Binding {
-            profile: None,
-            runtime: Runtime::Claude,
-            family: None,
-            tier: Some(Tier::Fast),
-            model: None,
-            effort: None,
-        },
-    ]
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1104,7 +1063,7 @@ impl Config {
             forge: None,
             release: None,
             precheck: Precheck::default(),
-            models: default_models(),
+            models: BTreeMap::new(),
             profile: BTreeMap::new(),
             seats: Vec::new(),
             controller: Default::default(),
@@ -1116,6 +1075,7 @@ impl Config {
             console: None,
             slack: None,
             forge_install: None,
+            usage: usage::Usage::default(),
             server_user: None,
             builder: Builder::default(),
             bridge: Bridge::default(),
@@ -1457,6 +1417,7 @@ impl Config {
             f.validate().map_err(ConfigError::Invalid)?;
             self.resolve_forge_install()?;
         }
+        self.usage.validate().map_err(ConfigError::Invalid)?;
         builder::validate(&self.builder, &self.host).map_err(ConfigError::Invalid)?;
         for d in [
             &self.limits.stale_after,
@@ -1691,6 +1652,26 @@ host = "build-1"
 url = "nats://hub:4222"
 token_file = "~/.config/hgl-ai/hub.token"
 
+[models.claude]
+frontier = "claude-test-frontier"
+balanced = "claude-test-balanced"
+fast = "claude-test-fast"
+
+[models.gpt]
+frontier = "gpt-test-frontier"
+balanced = "gpt-test-balanced"
+fast = "gpt-test-fast"
+
+[models.gemini]
+frontier = "gemini-test-frontier"
+balanced = "gemini-test-balanced"
+fast = "gemini-test-fast"
+
+[models.kimi]
+frontier = "kimi-test/frontier"
+balanced = "kimi-test/balanced"
+fast = "kimi-test/fast"
+
 [[seat]]
 name = "w1"
 role = "implementor"
@@ -1703,7 +1684,7 @@ fallback = [{ runtime = "agy", family = "claude", tier = "frontier" }]
 name = "r1"
 role = "reviewer"
 runtime = "agy"
-model = "claude-opus-5-5-high"
+model = "claude-test-frontier-high"
 "#;
 
     #[test]
@@ -1758,11 +1739,14 @@ model = "deepseek-flash[1m]"
         assert_eq!(c.paths, Paths::default());
         let w1 = c.seat("w1").unwrap();
         let r = c.resolve(&w1.binding).unwrap();
-        assert_eq!((r.family, r.model.as_str()), (Family::Gpt, "gpt-6.2-astra"));
+        assert_eq!(
+            (r.family, r.model.as_str()),
+            (Family::Gpt, "gpt-test-frontier")
+        );
         let f = c.resolve(&w1.fallback[0]).unwrap();
         assert_eq!(
             (f.runtime, f.family, f.model.as_str()),
-            (Runtime::Agy, Family::Claude, "claude-opus-5-5")
+            (Runtime::Agy, Family::Claude, "claude-test-frontier")
         );
         let r1 = c.resolve(&c.seat("r1").unwrap().binding).unwrap();
         assert_eq!(
@@ -1869,7 +1853,7 @@ model = "deepseek-flash[1m]"
 
     #[test]
     fn headless_is_for_a_controller() {
-        let t = "host = \"h\"\n[[seat]]\nname = \"w1\"\nrole = \"implementor\"\nruntime = \"codex\"\ntier = \"fast\"\nheadless = true\n";
+        let t = "host = \"h\"\n[models.gpt]\nfrontier = \"gpt-test-frontier\"\nbalanced = \"gpt-test-balanced\"\nfast = \"gpt-test-fast\"\n[[seat]]\nname = \"w1\"\nrole = \"implementor\"\nruntime = \"codex\"\ntier = \"fast\"\nheadless = true\n";
         let c: Config = toml::from_str(t).unwrap();
         assert!(c.validate().is_err());
         let c: Config = toml::from_str(&t.replace("implementor", "controller")).unwrap();
@@ -2112,5 +2096,118 @@ anchor = "x"
         assert!(
             saved.contains("pin_branch") && saved.contains("pins") && saved.contains("tier3_paths")
         );
+    }
+
+    #[test]
+    fn hgl_host_example_carries_models_screen_slack_and_kimi_origins() {
+        let text = format!(
+            "host = \"example\"\n{}",
+            include_str!("../../../examples/hgl-host.toml")
+        );
+        let cfg: Config = toml::from_str(&text).unwrap();
+        cfg.validate().unwrap();
+        let tier = Binding {
+            profile: None,
+            runtime: Runtime::Claude,
+            family: None,
+            tier: Some(Tier::Frontier),
+            model: None,
+            effort: None,
+        };
+        assert_eq!(cfg.resolve(&tier).unwrap().model, "claude-opus-5-5");
+        let screen = cfg.screen.as_ref().unwrap();
+        assert_eq!(screen.bindings.len(), 2);
+        assert_eq!(screen.bindings[0].model.as_deref(), Some("gpt-6.1-terra"));
+        let slack = cfg.slack.as_ref().unwrap();
+        assert_eq!(slack.api_base, "https://slack.com/api");
+        assert_eq!(slack.permalink_origins, [".slack.com"]);
+        let kimi = cfg.usage.kimi.as_ref().unwrap();
+        assert_eq!(kimi.managed, "managed:kimi-code");
+        assert_eq!(
+            kimi.origin(Some("https://api.kimi.com/coding/v1"), None)
+                .unwrap(),
+            "https://api.kimi.com/coding/v1"
+        );
+        assert_eq!(
+            kimi.origin(None, Some("https://auth.kimi.ai")).unwrap(),
+            "https://api.kimi.ai/coding/v1"
+        );
+    }
+
+    #[test]
+    fn another_fleet_selects_its_own_models_screen_bindings_and_origins() {
+        let text = r#"
+host = "fleet-b"
+[models.claude]
+frontier = "b-frontier"
+balanced = "b-balanced"
+fast = "b-fast"
+[models.kimi]
+frontier = "kimi-b/frontier"
+balanced = "kimi-b/balanced"
+fast = "kimi-b/fast"
+[screen]
+credential_file = "unused"
+bindings = [
+  { runtime = "codex", model = "b-screen-model" },
+  { runtime = "kimi", tier = "frontier" },
+]
+[slack]
+team = "TB"
+channel = "CB"
+user = "UB"
+handle = "B Owner"
+api_base = "https://api.example.test/slack"
+permalink_origins = ["fleet-a.example.test", "fleet-b.example.test"]
+[usage.kimi]
+managed = "managed:kimi-b"
+default_region = "b"
+[[usage.kimi.regions]]
+name = "b"
+base = "https://api.kimi-b.example.test/coding/v1"
+"#;
+        let cfg: Config = toml::from_str(text).unwrap();
+        cfg.validate().unwrap();
+        let tier = Binding {
+            profile: None,
+            runtime: Runtime::Claude,
+            family: None,
+            tier: Some(Tier::Balanced),
+            model: None,
+            effort: None,
+        };
+        assert_eq!(cfg.resolve(&tier).unwrap().model, "b-balanced");
+        let screen = cfg.screen.as_ref().unwrap();
+        assert_eq!(screen.bindings[0].model.as_deref(), Some("b-screen-model"));
+        let kimi_binding = Binding {
+            profile: None,
+            runtime: Runtime::Kimi,
+            family: None,
+            tier: Some(Tier::Frontier),
+            model: None,
+            effort: None,
+        };
+        assert_eq!(cfg.resolve(&kimi_binding).unwrap().model, "kimi-b/frontier");
+        let kimi = cfg.usage.kimi.as_ref().unwrap();
+        assert_eq!(
+            kimi.origin(Some("https://api.kimi-b.example.test/coding/v1"), None)
+                .unwrap(),
+            "https://api.kimi-b.example.test/coding/v1"
+        );
+        assert!(
+            kimi.origin(Some("https://api.kimi.com/coding/v1"), None)
+                .is_err()
+        );
+        let slack = cfg.slack.as_ref().unwrap();
+        for link in [
+            "https://fleet-a.example.test/archives/CB/p1",
+            "https://fleet-b.example.test/archives/CB/p2",
+        ] {
+            assert!(slack::valid_permalink(link, &slack.permalink_origins));
+        }
+        assert!(!slack::valid_permalink(
+            "https://qa.example.test/archives/CB/p1",
+            &slack.permalink_origins
+        ));
     }
 }

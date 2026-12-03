@@ -67,7 +67,12 @@ async fn collect(ctx: &Ctx, runtimes: &[Runtime], dry_run: bool) -> anyhow::Resu
         eprintln!("no configured seat uses the requested runtimes");
         return Ok(EXIT_OK);
     }
-    let got = hgl_ai_usage::collect(&Sources::from_env(), &selected, &cfg.host).await;
+    let got = hgl_ai_usage::collect(
+        &Sources::from_env().with_kimi(cfg.usage.kimi.clone()),
+        &selected,
+        &cfg.host,
+    )
+    .await;
     if dry_run {
         for c in &got {
             match c {

@@ -1,17 +1,18 @@
 //! Read the managed OAuth login and the same endpoints as Kimi's `/usage` view.
+//!
+//! Requests go only to the trusted regional origins named in `[usage.kimi]`
+//! (hgl-ai#850); a saved login naming any other origin is not used.
 
 use std::path::Path;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use hgl_ai_config::usage::KimiUsage;
 use hgl_ai_proto::{Runtime, UsageBucket, UsageRecord, account_fingerprint, utc_stamp};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{Sources, auth, blocking, parse::Parsed, record};
-
-const MAINLAND: &str = "https://api.kimi.com/coding/v1";
-const GLOBAL: &str = "https://api.kimi.ai/coding/v1";
 
 #[derive(Deserialize)]
 struct OAuth {
@@ -40,29 +41,29 @@ struct Credential {
     refresh_token: String,
 }
 
-fn saved_oauth(home: &Path) -> Option<(Provider, Credential)> {
+fn saved_oauth(home: &Path, managed: &str) -> Option<(Provider, Credential)> {
     let config = auth::read(&home.join("config.toml"))?;
-    parse_oauth(&config, |name| {
-        auth::read(&home.join("credentials").join(name))
-    })
+    parse_oauth(
+        &config,
+        |name| auth::read(&home.join("credentials").join(name)),
+        managed,
+    )
 }
 
 fn parse_oauth(
     config: &[u8],
     read: impl FnOnce(&str) -> Option<Vec<u8>>,
+    managed: &str,
 ) -> Option<(Provider, Credential)> {
     let mut config: Config = toml::from_str(std::str::from_utf8(config).ok()?).ok()?;
-    let provider: Provider = config
-        .providers
-        .remove("managed:kimi-code")?
-        .try_into()
-        .ok()?;
+    let provider: Provider = config.providers.remove(managed)?.try_into().ok()?;
     let key = provider
         .oauth
         .key
         .strip_prefix("oauth/")
         .unwrap_or(&provider.oauth.key);
-    // Kimi uses kimi-code, or a scope-specific key when signing in to another region.
+    // `kimi-code` is the credential scope the Kimi CLI stores file logins
+    // under, also for a scope-specific key when signing in to another region.
     if provider.oauth.storage != "file"
         || !key.starts_with("kimi-code")
         || key.len() > 128
@@ -75,8 +76,12 @@ fn parse_oauth(
 }
 
 /// Validate a private Kimi file login using the caller's directory-relative reader.
-pub fn kimi_file_login(config: &[u8], read: impl FnOnce(&str) -> Option<Vec<u8>>) -> bool {
-    parse_oauth(config, read).is_some_and(|(_, c)| c.signed_in())
+pub fn kimi_file_login(
+    config: &[u8],
+    read: impl FnOnce(&str) -> Option<Vec<u8>>,
+    managed: &str,
+) -> bool {
+    parse_oauth(config, read, managed).is_some_and(|(_, c)| c.signed_in())
 }
 
 impl Credential {
@@ -85,41 +90,36 @@ impl Credential {
     }
 }
 
-pub(crate) fn signed_in(home: &Path) -> bool {
-    saved_oauth(home).is_some_and(|(_, c)| c.signed_in())
+pub(crate) fn signed_in(home: &Path, managed: &str) -> bool {
+    saved_oauth(home, managed).is_some_and(|(_, c)| c.signed_in())
 }
 
-fn usage_base(provider: &Provider) -> Result<&'static str, String> {
-    let oauth_host = provider
-        .oauth
-        .oauth_host
-        .as_deref()
-        .map(|host| host.trim_end_matches('/'));
-    match provider
-        .base_url
-        .as_deref()
-        .map(|url| url.trim_end_matches('/'))
-    {
-        Some(MAINLAND) => Ok(MAINLAND),
-        Some(GLOBAL) => Ok(GLOBAL),
-        None if oauth_host == Some("https://auth.kimi.ai") => Ok(GLOBAL),
-        None => Ok(MAINLAND),
-        Some(_) => Err("Kimi usage requires a first-party managed provider".into()),
-    }
+fn usage_base(provider: &Provider, kimi: &KimiUsage) -> Result<String, String> {
+    kimi.origin(
+        provider.base_url.as_deref(),
+        provider.oauth.oauth_host.as_deref(),
+    )
+    .map_err(|_| "Kimi usage requires a first-party managed provider".into())
 }
 
 struct Login {
     client: reqwest::Client,
-    base: &'static str,
+    base: String,
     token: String,
 }
 
 impl Login {
     async fn load(src: &Sources) -> Result<Self, String> {
+        let kimi = src
+            .kimi
+            .as_ref()
+            .ok_or("configure [usage.kimi] to collect Kimi usage")?;
         let home = src.credentials.kimi.clone().ok_or("no Kimi home")?;
+        let managed = kimi.managed.clone();
         let (provider, credential) =
-            blocking(move || saved_oauth(&home).ok_or_else(|| "not signed in".into())).await?;
-        let base = usage_base(&provider)?;
+            blocking(move || saved_oauth(&home, &managed).ok_or_else(|| "not signed in".into()))
+                .await?;
+        let base = usage_base(&provider, kimi)?;
         if credential.access_token.trim().is_empty() {
             return Err("no saved Kimi access token".into());
         }
@@ -231,6 +231,24 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Two synthetic regions: the collector must route only to these.
+    fn kimi() -> KimiUsage {
+        toml::from_str(
+            r#"
+managed = "managed:kimi-code"
+default_region = "mainland"
+[[regions]]
+name = "mainland"
+base = "https://api.kimi.example.test/coding/v1"
+[[regions]]
+name = "global"
+base = "https://api.kimi-global.example.test/coding/v1"
+oauth_host = "https://auth.kimi.example.test"
+"#,
+        )
+        .unwrap()
+    }
+
     #[test]
     fn kimi_usage_maps_windows_without_exposing_profile_fields() {
         let profile = json!({"user_id":"fixture-id", "email":"fixture@example.test"});
@@ -261,11 +279,18 @@ mod tests {
     #[test]
     fn kimi_usage_routes_global_oauth_without_an_explicit_base_url() {
         for key in ["oauth_host", "oauthHost"] {
-            for host in ["https://auth.kimi.ai", "https://auth.kimi.ai/"] {
+            for host in [
+                "https://auth.kimi.example.test",
+                "https://auth.kimi.example.test/",
+            ] {
                 let text =
                     format!("[oauth]\nstorage = 'file'\nkey = 'oauth/kimi-code'\n{key} = '{host}'");
                 let provider: Provider = toml::from_str(&text).unwrap();
-                assert_eq!(usage_base(&provider).unwrap(), GLOBAL, "{key} = {host}");
+                assert_eq!(
+                    usage_base(&provider, &kimi()).unwrap(),
+                    "https://api.kimi-global.example.test/coding/v1",
+                    "{key} = {host}"
+                );
             }
         }
     }
@@ -279,7 +304,7 @@ mod tests {
             &config,
             r#"
 [providers."managed:kimi-code"]
-base_url = "https://api.kimi.ai/coding/v1/"
+base_url = "https://api.kimi-global.example.test/coding/v1/"
 [providers."managed:kimi-code".oauth]
 storage = "file"
 key = "oauth/kimi-code-env-test"
@@ -288,23 +313,27 @@ key = "oauth/kimi-code-env-test"
         .unwrap();
         let credentials = root.join("credentials");
         std::fs::create_dir(&credentials).unwrap();
-        assert!(!signed_in(root));
+        assert!(!signed_in(root, "managed:kimi-code"));
         std::fs::write(
             credentials.join("kimi-code-env-test.json"),
             r#"{"refresh_token":"fixture"}"#,
         )
         .unwrap();
-        assert!(signed_in(root));
-        let (mut p, _) = saved_oauth(root).unwrap();
-        assert_eq!(usage_base(&p).unwrap(), GLOBAL);
-        p.base_url = Some("https://api.kimi.ai.example.test/coding/v1".into());
-        assert!(usage_base(&p).is_err());
+        assert!(signed_in(root, "managed:kimi-code"));
+        let (mut p, _) = saved_oauth(root, "managed:kimi-code").unwrap();
+        assert_eq!(
+            usage_base(&p, &kimi()).unwrap(),
+            "https://api.kimi-global.example.test/coding/v1"
+        );
+        p.base_url = Some("https://api.other.example.test/coding/v1".into());
+        assert!(usage_base(&p, &kimi()).is_err());
+        assert!(!signed_in(root, "managed:other"));
         let body = std::fs::read_to_string(&config).unwrap();
         std::fs::write(
             &config,
             body.replace("oauth/kimi-code-env-test", "oauth/../kimi-code"),
         )
         .unwrap();
-        assert!(!signed_in(root));
+        assert!(!signed_in(root, "managed:kimi-code"));
     }
 }

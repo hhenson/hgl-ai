@@ -60,6 +60,11 @@ needed to keep server-side credentials from agents.
    in `[github]` on every installation before upgrading past the built-in owner-merged list.
    Preserve any additional specification repositories already listed. Restart services after changes.
 
+   Model tables, screen bindings, the Slack API base and permalink origins and
+   Kimi usage origins have no compiled defaults either (hgl-ai#850); merge
+   [the host example](../examples/hgl-host.toml) with each host's configuration
+   the same way.
+
 ## Profiles and boundaries
 
 - [Guarded server](install-profiles.md#guarded-server-one-host): run hub services
