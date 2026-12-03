@@ -2015,7 +2015,7 @@ duplicate pushes.
   | Hub user | May |
   | --- | --- |
   | A host's seat user `U` (bridge and turn) | publish `hgl.gh.read.U`; in `HGL_GH`, direct get of the public prefixes and of `rr.U.>`; in `HGL_GH_OPS`, write `op.U.>` and `sh.U.>`; read and write its own `run.U`, and `rerun.>`, `id.>`, `it.>`, `pend.>` and `cm.>`, with the stream info their compare-and-set needs; direct get of every `op.` and of `q.>`; publish `hgl.gh.led.U.>` on `HGL_GH_LEDGER`, and nothing else there: no holder reads the log |
-  | `coord` | pull and acknowledge on the provisioned `gh-reads` of `HGL_GH_REQ`; read and write all of `HGL_GH`; in `HGL_GH_OPS`, write `q.>` and list and read `sh.>`; publish its own `hgl.gh.led.<coord>.>`; pull and acknowledge on the provisioned `gh-ledger` of `HGL_GH_LEDGER`, alone. No grant on `id.`, `it.` or `pend.` |
+  | `coord` | pull and acknowledge on the provisioned `gh-reads` of `HGL_GH_REQ`; read and write all of `HGL_GH`; in `HGL_GH_OPS`, write `q.>` and list and read `sh.>`; publish its own `hgl.gh.led.<coord>.>`; read `HGL_GH_LEDGER` by direct get of a sequence, alone; write `lc.>`; from step 8, direct get of `it.>` for the look at wanted state (ACCESS-12). No grant on `id.` or `pend.`, and no write of `it.` |
   | The train runner's user, the lander's | publish their own `hgl.gh.led.<user>.>`; in `HGL_GH`, direct get of the public prefixes |
   | `console` | read `HGL_GH_OPS` and the public prefixes through its own API (hgl-ai#148) |
   | `builder` | in `HGL_GH`, direct get of the public prefixes only. From step 2 until step 8 takes its token away it still calls GitHub (`pr_ended`), so for that interval it publishes its own `hgl.gh.led.<user>.>`, and reads nothing of the log: its restart needs only `start` (ACCESS-18) |
@@ -2074,23 +2074,45 @@ duplicate pushes.
   - **A later decision stands.** A field may be set again before an old claim
     is recovered: `work describe` rewrites the body; a `sendback`, which is
     allowed while a claim is pending, sets draft and takes the label off. So
-    every operation that sets a field first writes itself, by compare-and-set,
-    as that field's last writer in `it.<repo>.<n>`, the item's record of body,
-    draft state and each label, with a sequence. Whoever completes a claim,
-    holder or reconciler, takes each step the claim has not recorded:
+    `it.<repo>.<n>` holds the item's *wanted state*: for the body, the draft
+    state and each label, the value wanted, the operation that wants it and a
+    sequence. Every operation that sets a field first writes itself there by
+    compare-and-set. Whoever completes a claim, holder or reconciler, takes
+    each step the claim has not recorded:
     - the claim's operation is still the field's last writer: the step is
       read back and applied where missing;
     - a later operation is: the step is recorded `superseded` and not applied.
-      Nothing of the old request is written over the later value.
+  - **A look after every write.** GitHub has no conditional write, so that check
+    cannot fence the call: an older writer may pass it, pause, and write after
+    a newer decision has completed. So every write of a field is followed by a
+    look. The writer reads `it.` again after GitHub's answer and, where the
+    field's wanted value is no longer its own, applies the wanted value over
+    what it just wrote. An obsolete write is so undone by the writer that made
+    it. For a writer that stops between its write and its look:
+    - the bridge serving a field's last writer looks at that field again 2 min
+      after its own write, and applies the wanted value where GitHub differs;
+    - from step 8 the coordinator sets each `it.` record against the mirror
+      every round and alerts on a field that differs in two rounds running,
+      `GitHub differs from the recorded decision`.
 
-    A superseded body leaves the Ready whole: its label is applied, `done` is
-    written and its note published. A superseded draft state or label means a
-    later decision took the Ready or the approval back at that head: the claim
-    ends `superseded`, no further step is applied, its note is not published,
-    and the controller is told. Otherwise `done` is written when the marker
-    and every step are confirmed; the claim then carries the note as `owed`,
-    the note is published with the posted text (ACCESS-26), and the claim is
-    marked `sent`.
+    Before step 8 one case is left open and is stated as a limit: an obsolete
+    write that lands later than those 2 min, from a writer that then stops,
+    stands until the next operation on the item.
+  - **Completion checks again.** A claim with every step recorded can still be
+    overtaken. So `done`, and then the note, are each preceded by a read of
+    `it.`: where a later operation holds the draft state or the label, the
+    claim ends `superseded` and its note is not published, however many steps
+    were recorded, and the controller is told. A superseded body alone leaves
+    the Ready whole. Otherwise `done` is written when the marker and every
+    step are confirmed; the claim carries the note as `owed`, the note is
+    published with the posted text (ACCESS-26), and the claim is marked `sent`.
+  - **A decision's note carries its sequence.** That read cannot fence the
+    publish either. So a `ready`, `sendback` or `approved` note carries the
+    sequence its operation took on the draft state in `it.`. Every receiver
+    (the controller's bridge, the coordinator's gate, the work seat's bridge)
+    keeps the highest such sequence it has delivered for a pull request and
+    drops a decision note below it, recorded as stale. A Ready note published
+    after a same-head sendback, in any interleaving, is not acted on.
   - **The pending list comes first.** `pend.<seat>` lists a seat's identities
     not yet `sent` or `superseded`, changed only by revision-checked writes, as
     `run.<user>` is (ACCESS-20). The order is fixed:
@@ -2305,7 +2327,7 @@ step 14. The design of step 12 may start at once; only its rollout waits.
 | --- | --- | --- |
 | | **Phase 1: bridge operations** | |
 | 1 | The rule in docs/roles.md (ROLE-21) and here (landed, PR #758) | — |
-| 2 | The canary in `observe` (ACCESS-17, ACCESS-18). `HGL_GH_OPS` and `HGL_GH_LEDGER` with `gh-ledger` are provisioned with it: the `gh` shim counts by seat and verb (`sh.`); services, bridges and, until step 8, builders publish their requests and samples to the log; the coordinator writes the selected sample (`q.`) and compares, measuring only. It needs no mirror. It measures hgl-ai#753 and lists what the catalogue must cover | hgl-ai#749 for provisioning |
+| 2 | The canary in `observe` (ACCESS-17, ACCESS-18). `HGL_GH_OPS` and `HGL_GH_LEDGER` are provisioned with it: the `gh` shim counts by seat and verb (`sh.`); services, bridges and, until step 8, builders publish their requests and samples to the log; the coordinator writes the selected sample (`q.`) and compares, measuring only. It needs no mirror. It measures hgl-ai#753 and lists what the catalogue must cover | hgl-ai#749 for provisioning |
 | 3 | Implementor: #475, then #498 to #502 as agreed; `work rerun`; #504 | #497's slices |
 | 4 | The catalogue for every seat, through the endpoint: `comment`, `issue new`, `label`, `thread post`; the markers, the claims, the comment slots and the result record (ACCESS-11 to ACCESS-13); the turn audit sent to the endpoint (ACCESS-27) | #475; 2 |
 | 5 | Reviewer: the review with the receipt, `work reply`. A batch's findings on its members wait for the member list in the signed `review` note (ACCESS-19); until then they are admitted on the draft alone | 4 |
@@ -2508,8 +2530,9 @@ is `unattributed`: agreement of totals, not proof of who called. `active, alert`
       estimate: 1 for a REST request; for a GraphQL query none is known, and the
       entry says `unbounded`.
     - `conf`, with the id, what GitHub's answer charged (0 for a 304 or an
-      uncharged answer) and the reset the answer names; or `unsent`, when the
-      holder knows the request never left.
+      uncharged answer), the reset the answer names, and what that answer's
+      headers report for the principal: limit, used, remaining. Or `unsent`,
+      when the holder knows the request never left.
 
     GitHub charged the request somewhere between its two entries.
   - **A holder that starts** publishes `start`. Every `out` of that user before
@@ -2518,14 +2541,18 @@ is `unattributed`: agreement of totals, not proof of who called. `active, alert`
     and no holder has one.
   - **Samples.** GitHub reports use only to the credential that asks: the
     coordinator cannot read a second login's or an installation's by naming it.
-    So each holder samples its own principal, every 60 s at least, as two
-    entries around one read: `s1` before it asks, then `s2` with what GitHub
-    reported to its own token (the rate-limit endpoint, documented as
-    uncharged, or the headers of an answer it already has): limit, used,
-    remaining, reset. The observation lies between the two. A principal with no
-    sample younger than two rounds is `unmeasured`.
-  - **Compare.** The coordinator, alone, pulls the log (one provisioned consumer,
-    `gh-ledger`) and judges each sample one round after it, when most requests
+    So each holder samples its own principal, every 60 s at least. A sample is
+    the `conf` of one request, and its lower bracket is that same request's
+    `out`, which the hub acknowledged before the request left: the observation
+    lies between that request's two entries. A `conf` is built only from the
+    answer to the request its id names; nothing kept from an earlier answer is
+    ever published as a sample. A holder with no traffic asks the rate-limit
+    endpoint (documented as uncharged): an `out` of bound 0, then its `conf`.
+    The sampled request's own charge is in the `used` it reports, so it counts
+    as before. A principal with no sample younger than two rounds is
+    `unmeasured`.
+  - **Compare.** The coordinator, alone, reads the log, by direct get of a
+    sequence, and judges each sample one round after it, when most requests
     near it have their second entry. It takes a trusted sample where there is
     one and writes it as `q.<principal>.<resource>` in `HGL_GH_OPS` with its
     publisher. For that sample, each request of the principal's holders is one
@@ -2533,8 +2560,8 @@ is `unattributed`: agreement of totals, not proof of who called. `active, alert`
 
     | The request | Is |
     | --- | --- |
-    | `conf` before `s1`, naming the sample's reset | *before*: charged when GitHub was read. It counts in `lo` and `hi` at its charge |
-    | `out` after `s2`; or `unsent`; or `conf` naming another reset | *outside*: in neither |
+    | `conf` before the sample's `out`, naming the sample's reset; and the sampled request itself | *before*: charged when GitHub was read. It counts in `lo` and `hi` at its charge |
+    | `out` after the sample's `conf`; or `unsent`; or `conf` naming another reset | *outside*: in neither |
     | anything else: the two overlap the sample, or it is unsettled | *open*: it counts in `hi` only, at its charge if it has a `conf` by now, else at its bound |
 
     The use nobody published lies between `used` less `hi` (its least) and
@@ -2548,20 +2575,38 @@ is `unattributed`: agreement of totals, not proof of who called. `active, alert`
 
     An excess in two rounds running, or at a window's close, is the alert
     `GitHub calls outside the services`, to the controller and the owner's
-    feed, once per incident. Requests published after `s2` are outside, so
-    later traffic is never set against an earlier sample.
+    feed, once per incident. Requests published after the sample's `conf` are
+    outside, so later traffic is never set against an earlier sample.
+  - **Verdict and coverage are two things.**
+    - A sample's verdict comes from its bounds. It is `incomplete` for three
+      reasons only: the bounds straddle 20 units; an open request is
+      `unbounded`; or the log has a gap in the sample's window (*Restart*).
+      Lateness is not one: a late `conf` only makes a request open.
+    - Coverage is what no sample speaks for. The stretch from a window's last
+      sample to its reset is the *uncovered tail*, reported with its length
+      beside the window's verdicts and changing none of them.
+  - **Restart.** The coordinator keeps no ledger state in an acknowledgement; it
+    has no consumer on the log. Its state for a principal and resource is the
+    log folded up to one sequence, and it stores exactly that as
+    `lc.<principal>.<resource>` in `HGL_GH_OPS`: the sequence, the window's
+    confirmed charges, the open and unsettled ids, the baseline sample, and the
+    verdicts so far with the count of excesses running. It reads on from the
+    stored sequence, so an entry is folded once whichever side of the write
+    the coordinator stopped. With no checkpoint it replays from the first
+    entry kept. What is older than the 2 h kept and in no checkpoint is a gap:
+    the window it touches is `incomplete`, and a baseline lost with it is
+    taken anew.
   - **Across a reset.** A `conf` belongs to the window its answer names. An
     unsettled request whose `out` precedes a reset may have been charged in
     either window: it is open in both, at its bound, and an `unbounded` one
-    leaves both `incomplete` from its `out` on. A window closes on its last
-    sample; the stretch from that sample to the reset is reported as uncovered.
+    leaves both `incomplete` from its `out` on.
   - **Baseline.** A principal is watched from the time the last role that used one
     of its credentials in a turn is in `deny` on every host. The baseline is the
     first sample after that switch, and in the window it falls in a later
     sample is judged as a difference of two: `used` now less `used` then,
     against the requests between the two samples. A request is *between* when
-    its `out` follows the baseline's `s2` and its `conf` precedes the later
-    `s1`; it is open when it overlaps either sample or is unsettled; the same
+    its `out` follows the baseline sample's `conf` and its `conf` precedes the
+    later sample's `out`; it is open when it overlaps either sample or is unsettled; the same
     least, most and three verdicts follow. So a request outstanding at the
     switch is open, not assumed charged on either side. Later windows start
     from zero. Before the baseline the ledger measures and raises no alert.
@@ -2624,7 +2669,7 @@ is `unattributed`: agreement of totals, not proof of who called. `active, alert`
 | Grants per hub user (TIMER-19) | one change to the grant renderer serves both; this design's rows are ACCESS-24's table, with the same rule that no client makes a consumer |
 | Signed request and durable result per requester (TIMER-4, TIMER-10) | one library in `crates/bus`, used here by read requests (ACCESS-23) |
 | A privileged seat's key (TIMER-16, TIMER-17.4) | this design needs none: a seat asks its own bridge. TIMER-16 keeps a `timer-seat` key to a seat with "an account of its own or a Seatbelt profile"; under ruling C the Linux case is the seat's container (ACCESS-27), not an account. That sentence, and TIMER-16's mention of thread `q-28dea0f6` as open, are §10's to amend in a change of its own |
-| Provisioning at every hub start (TIMER-20, hgl-ai#749) | also makes `HGL_GH_OPS` and `HGL_GH_LEDGER` with `gh-ledger` (step 2), and `HGL_GH` and `HGL_GH_REQ` with `gh-reads` (step 8) |
+| Provisioning at every hub start (TIMER-20, hgl-ai#749) | also makes `HGL_GH_OPS` and `HGL_GH_LEDGER` (step 2), and `HGL_GH` and `HGL_GH_REQ` with `gh-reads` (step 8) |
 | Train runner under `hgl-train` (§10.6) | unchanged by this design; it adds its calls to the ledger |
 | Alerts (TIMER-14) | the same form and the owner's feed |
 | Single-user Mac (TIMER-17) | holds no merge token and runs no train runner (TIMER-17.1). Its bridge, and the coordinator where that Mac is the hub, are login items outside Seatbelt; their tokens are private state as TIMER-17.2 and 17.3 have the services' keys, denied to every seat and builder-step profile from step 11 |
@@ -2673,7 +2718,7 @@ integration tier (hgl-ai#305).
 | ACCESS-8 | below the reserve the pass stretches, `--fresh` is refused, a Ready is still made and a comment is deferred; the throttle does not write `HGL_STATE/hold`, and `gh land` still runs and spends from the reserve while the mirror is throttled; with `hold` set by its own writers a bridge defers the same operations |
 | ACCESS-11 | a request names no seat, role or task and gets the turn's; a role or task put in the request is ignored (PC-12); one id with other content is refused; two requests with one id race to one result (PC-11); a controller verb asked from a worker's turn is refused; the result record equals what the command printed |
 | ACCESS-26 | stopped after each of the four marks, with the turn ended: the restarted bridge finishes with one GitHub step and one note; the note's body is byte for byte the posted text; with task 755 and pull request 758, a Ready and a receipt carry 758 and the receipt binds, a sendback and an approval carry 755; a repeat of a delivered note, after PROTO-9's day, is dropped by the receiving bridge |
-| ACCESS-12 | stop after each GitHub call and restart: one comment, one review, one issue (PC-10); a head that moved is refused (PC-1); a free comment starting `Ready:` is refused; Ready twice at one head by two commands is one comment and one note; two reviewers assigned one head, and one reviewer assigned twice at different mains: each publishes its own review and receipt, and a replay of either adds nothing; two sendbacks at one head are two comments and two notes; re-run recovery by stored state, with a counter on the scripted executor's calls: stopped in `intended`, one call is made; stopped in `sending` before the call and stopped after the call with its response lost both end `indeterminate` with no further call; stopped in `accepted`, no call is made and the result is `done`; a refused call is `refused` and a new command may call; `indeterminate` counts one toward the limit; a head with failed Actions jobs in two workflow runs: recovery calls the run still `intended` once and the other never; two commands from two bridges (the work seat's and the controller's) arriving together with one slot used admit one (live for the compare-and-set); a named commit status and another application's check are refused before any record; a named check re-runs that job alone; `work rerun` at a head with no failed Actions job is refused and counts nothing. The claim, live for the create: two bridges asked for one Ready at one head during a transfer, neither marker yet posted: one creates `id.`, posts once and writes `done`, the other posts nothing and is answered with that result; the holder stopped in `claimed`: the successor takes the claim and posts once, and the old holder, resumed, fails its write of `sending` and makes no call; a Ready that set its body and posted its comment, stopped before its label, then a `work describe` with another body: recovery applies the label, leaves the later body, writes `done` and publishes one note; the same stop, then the controller's `sendback` at that head: recovery applies no label, leaves the draft state, ends the claim `superseded` and publishes no Ready note; a removal of a `pend.` entry decided before a takeover and delayed: landing before the new holder's write it is undone by that write, landing after it fails on the revision, before `sending` and after it, and with the new holder then stopped the owed note is still found and published; a Ready stopped after its comment and before its label, and an approval likewise: the serving bridge finds the marker, applies the missing label, and only then writes `done` and publishes, leaving one comment, the required label and one note; stops between the durable writes, each recovered with no third command: after the `pend.` entry and before the claim, the entry is dropped after 2 min; the creator dead after the claim, a second bridge takes it over, confirms its own seat's `pend.` entry before `sending`, posts and dies: its seat's serving bridge finds the entry and completes; stopped after `done` with the note `owed`: the entry is still listed and the note is published once; the holder stopped in `sending` after its post: the successor finds the marker, writes `done` and posts nothing; the holder's call still in flight at takeover, held by the scripted executor: the successor finds `sending` and no marker and posts nothing, the delayed call then completes, the serving bridge's next minute's look finds its marker, writes `done`, clears `pend.` and publishes the note, with no new command and under the bridge's own grants alone (live), and there is one comment and one note; the holder paused after writing `sending`, 10 min of scripted time pass, one alert is raised and the result is `indeterminate`, a second command at that identity is refused a dispatch, and the holder then resumes and posts: one Ready, recognized as `done`; with the call never completing the identity stays closed, and a Ready at a new head is made; the coordinator's user can neither read nor write `id.` or `pend.` (live) |
+| ACCESS-12 | stop after each GitHub call and restart: one comment, one review, one issue (PC-10); a head that moved is refused (PC-1); a free comment starting `Ready:` is refused; Ready twice at one head by two commands is one comment and one note; two reviewers assigned one head, and one reviewer assigned twice at different mains: each publishes its own review and receipt, and a replay of either adds nothing; two sendbacks at one head are two comments and two notes; re-run recovery by stored state, with a counter on the scripted executor's calls: stopped in `intended`, one call is made; stopped in `sending` before the call and stopped after the call with its response lost both end `indeterminate` with no further call; stopped in `accepted`, no call is made and the result is `done`; a refused call is `refused` and a new command may call; `indeterminate` counts one toward the limit; a head with failed Actions jobs in two workflow runs: recovery calls the run still `intended` once and the other never; two commands from two bridges (the work seat's and the controller's) arriving together with one slot used admit one (live for the compare-and-set); a named commit status and another application's check are refused before any record; a named check re-runs that job alone; `work rerun` at a head with no failed Actions job is refused and counts nothing. The claim, live for the create: two bridges asked for one Ready at one head during a transfer, neither marker yet posted: one creates `id.`, posts once and writes `done`, the other posts nothing and is answered with that result; the holder stopped in `claimed`: the successor takes the claim and posts once, and the old holder, resumed, fails its write of `sending` and makes no call; a Ready that set its body and posted its comment, stopped before its label, then a `work describe` with another body: recovery applies the label, leaves the later body, writes `done` and publishes one note; the same stop, then the controller's `sendback` at that head: recovery applies no label, leaves the draft state, ends the claim `superseded` and publishes no Ready note; a removal of a `pend.` entry decided before a takeover and delayed: landing before the new holder's write it is undone by that write, landing after it fails on the revision, before `sending` and after it, and with the new holder then stopped the owed note is still found and published; the six interleavings of a reconciler's check and label write with a sendback's registration and label removal: in each the final state is the sendback's, draft and no label; in the one where the sendback completes between the reconciler's last check and its write, the obsolete label lands and the reconciler's look removes it; with the reconciler stopped after that write, the sendback's bridge removes it at its 2 min look; a Ready stopped after its last field step was recorded and before `done`, then a same-head sendback: the restart ends the claim `superseded` and publishes no Ready note; stopped after `done` with the note `owed`, then the sendback, then the Ready note published late: it carries the lower sequence and the controller's bridge drops it as stale; a Ready stopped after its comment and before its label, and an approval likewise: the serving bridge finds the marker, applies the missing label, and only then writes `done` and publishes, leaving one comment, the required label and one note; stops between the durable writes, each recovered with no third command: after the `pend.` entry and before the claim, the entry is dropped after 2 min; the creator dead after the claim, a second bridge takes it over, confirms its own seat's `pend.` entry before `sending`, posts and dies: its seat's serving bridge finds the entry and completes; stopped after `done` with the note `owed`: the entry is still listed and the note is published once; the holder stopped in `sending` after its post: the successor finds the marker, writes `done` and posts nothing; the holder's call still in flight at takeover, held by the scripted executor: the successor finds `sending` and no marker and posts nothing, the delayed call then completes, the serving bridge's next minute's look finds its marker, writes `done`, clears `pend.` and publishes the note, with no new command and under the bridge's own grants alone (live), and there is one comment and one note; the holder paused after writing `sending`, 10 min of scripted time pass, one alert is raised and the result is `indeterminate`, a second command at that identity is refused a dispatch, and the holder then resumes and posts: one Ready, recognized as `done`; with the call never completing the identity stays closed, and a Ready at a new head is made; the coordinator's user can neither read nor write `id.` or `pend.`, nor write `it.` (live) |
 | ACCESS-13 | the table as data: every operation against every role, allowed and refused; `risk-high` added by a worker, removed by none; `thread post` text equals the thread record; a worker's comment on another task's issue is posted, stamped with its seat, and the eleventh in an hour on one item is refused; with nine slots taken, two commands at once (live for the compare-and-set): one posts the tenth and the other is refused with nothing posted; a bridge stopped after reserving and before posting, replaced by another: the command asked again posts once on the reserved slot, and stopped after posting it finds the marker and posts nothing; under scripted time: a slot reserved at minute 0 and posted at minute 9 counts until minute 69, so with ten such an eleventh command at minute 61 is refused and one at minute 70 is admitted; a `reserved` slot never sent is gone after 10 min and its command reserves again; a `sending` slot counts while unresolved, with one alert at 10 min, and becomes `posted` at the comment's creation time when the marker is found; with nine posted and the tenth `sending` from minute 0, a command at minute 11 is refused, the original is published at minute 12, and the seat has ten comments in the hour, not eleven; that slot frees at minute 72; one `released` by a refused call does not count; an architect assigned a design, with `deny` on, goes from the bridge's checkout through `work checkpoint`, `describe` and `ready` to an open pull request, and an architect without the assignment is refused the same verbs; `work reply` and `work rerun` from a seat holding two trees act on the turn's task; a batch receipt whose signed `review` note lists two members posts findings on both at their listed heads; a finding naming a pull request the note does not list, a listed member at another head, a second pull request at a listed member's commit, and a member written into the batch's state by a seat user and absent from the note are each refused; with a note that lists no members, findings are admitted on the draft alone |
 | ACCESS-14 | each of the four states: a new branch created; a retry after the push succeeded and before the result was stored is `done` with nothing pushed; an existing branch at `old` advanced; an unrelated tip, and an existing branch for `none`, refused with the three commits |
 | ACCESS-19 | an `assign` with a bad signature makes no task record; a turn cannot name another task's pull request in a task operation; after a sendback to another seat and that seat's first push, the former seat's bridge's push is refused, reported to the controller, and the branch is not rewritten |
@@ -2682,9 +2727,9 @@ integration tier (hgl-ai#305).
 | ACCESS-21 | an interactive controller started with a synthetic `GH_TOKEN` and a sign-in directory in the parent environment and in the tmux server's: in `deny` the launch holds neither; its `gh approve` is made by the keeper; a session of an older policy is refused by `attach`, `note wait` and an asking verb, and fails `doctor`; a process with `HGL_AI_SEAT` and no policy record is refused; the session writes no `HGL_HOSTS` record |
 | ACCESS-27 | integration tier. In a seat's container and in a seat's Seatbelt profile: canaries standing for `token_file`, the bridge's hub key, the login's home and another seat's tree and endpoint token cannot be read, and the probe's second part passes; the same canaries made readable fail it and the seat does not start; the turn's own checkout, scratch and endpoint work, and `work checkpoint` through `ready` succeeds from inside; the task record, the marks and the turn's lock can be neither read nor written from the turn, on both platforms; a reviewer's turn runs `git status`, `git log` and `git diff` of the reviewed `main` against the assigned head from its Git view; an implementor's turn edits one file and runs `work checkpoint`, after which `git status` is clean and `git diff` empty in that turn; a turn cannot write an object, a ref, the configuration or a hook; two seats whose trees are worktrees of one clone, in Podman and in Seatbelt: neither can read the other's index, `HEAD`, branch ref or an unpushed commit's object, nor the clone's own directory; a `decision add` and a `status post` made in a confined turn appear as typed actions in the completed turn record, and no `turn-audit.jsonl` is needed; a worker's turn cannot reach the controller's endpoint; live: the turn's credential reads the public prefixes and is refused a write to `op.`, `id.`, `it.`, `pend.`, `cm.`, `run.` and `rerun.` and a publish on `hgl.gh.led.>`; a host whose turns still use the bridge's hub user is not reported isolated |
 | ACCESS-17 | the probe's first part finds a planted variable, sign-in and credential helper, and the bridge then refuses the seat; its second part finds a readable token file, is a warning on an unconfined host before step 14 and a failure after; the shim records in `observe` and refuses in `deny`, with one alert; with the refusing shim first on `PATH` and a real sign-in present, the probe still finds it; `gh -R owner/repo pr view 5 --json body` is recorded as `pr view` and nothing else; an `hgl-ai gh pick-worker` in an `observe` turn before step 8 adds to the `tool` count and not to the `agent` count |
-| ACCESS-18 | scripted charges and reported use: two tokens of one login reconcile as one principal with no alert; a query charged several points counts its points; a reset starts new keys and the old window is judged alone; an excess in two rounds alerts once, in one round does not; an excess of exactly 20 units does not alert and 21 does; before the baseline no alert is raised and the state is `measuring`, never `quiet`; a host is not held back or advanced by `measuring`, and is held back by `active, alert`; on a fresh hub with no mirror bucket, step 2's log, samples, `q.` and the comparison run, and a builder's `pr_ended` sweep is published by the builder and leaves no excess; live, under a builder's actual grants: it publishes `out`, is killed, restarts, publishes `start`, and cannot read the log; two distinct principals: each is sampled by a holder of its own token and compared with its own holders' entries, and one whose holder stops sampling is `unmeasured`, never `quiet`; an entry published with a bridge's user on a host not yet isolated makes the principal `unattributed`, and with only trusted writers `attributed`; trusted entries with the selected sample from a shared bridge user, and a window with no request and such a sample, are `unattributed`; an entry from a user the registry does not list for the principal is ignored and reported; worked by sequence, with trusted publishers. (a) `s1`, `s2` reporting 21, then a holder's `out` and `conf` of 21: the request is outside, least 21, excess; the next sample reports 42 with that request before it, least 21, excess again, and the alert is raised; 21 more published after that `s2` change neither round. (b) Two hosts' clocks 4 s apart, the sampler reading 21 unexplained units and a holder charged 21 a second later: its `out` is after `s2` (excess) or before it (open: least 0, most 21, `incomplete`), and in no order quiet. (c) One query charged 42, its answer lost, the holder restarted: the request is unsettled and `unbounded`, the rounds are `incomplete` and no alert is raised, though `used` is 42; a lost REST answer is open at its bound of 1. (d) An unsettled request whose `out` precedes a reset is open in both windows; unbounded, both are `incomplete`. (e) The baseline: `used` 21 at the switch with one request outstanding, `used` 42 and that request confirmed at 21 at the next sample, in both histories (charged before the switch, charged after it): the request is open, least 0, most 21, `incomplete` in both, and never a quiet or an excess the other history contradicts. (f) A holder stopped after `out` and before sending, restarted: `start` makes the entry unsettled with no read of the log. Requests open at a sample within the tolerance are quiet; a sample delayed past a holder's points, and a reset between the last sample and the comparison, are each `incomplete` with the interval named, never `quiet`; a principal with 500 units of agent use earlier in the baseline's window: no alert at the baseline, none for counted use after it, and one for 21 unexplained units after it |
+| ACCESS-18 | scripted charges and reported use: two tokens of one login reconcile as one principal with no alert; a query charged several points counts its points; a reset starts a new window and the old one is judged alone; an excess in two rounds alerts once, in one round does not; an excess of exactly 20 units does not alert and 21 does; before the baseline no alert is raised and the state is `measuring`, never `quiet`; a host is not held back or advanced by `measuring`, and is held back by `active, alert`; on a fresh hub with no mirror bucket, step 2's log, samples, `q.` and the comparison run, and a builder's `pr_ended` sweep is published by the builder and leaves no excess; live, under a builder's actual grants: it publishes `out`, is killed, restarts, publishes `start`, and cannot read the log; two distinct principals: each is sampled by a holder of its own token and compared with its own holders' entries, and one whose holder stops sampling is `unmeasured`, never `quiet`; an entry published with a bridge's user on a host not yet isolated makes the principal `unattributed`, and with only trusted writers `attributed`; trusted entries with the selected sample from a shared bridge user, and a window with no request and such a sample, are `unattributed`; an entry from a user the registry does not list for the principal is ignored and reported; worked by sequence, with trusted publishers. A sample is a request's `out` and `conf`. (a) A sample reporting 21, then a holder's `out` and `conf` of 21: the request is outside, least 21, excess; the next sample reports 42 with that request before it, least 21, excess again, and the alert is raised; 21 more published after that sample's `conf` change neither round. (b) Two hosts' clocks 4 s apart, the sampler reading 21 unexplained units and a holder charged 21 a second later: its `out` is after the sample's `conf` (excess) or before it (open: least 0, most 21, `incomplete`), and in no order quiet. (c) One query charged 42, its answer lost, the holder restarted: the request is unsettled and `unbounded`, the rounds are `incomplete` and no alert is raised, though `used` is 42; a lost REST answer is open at its bound of 1. (d) An unsettled request whose `out` precedes a reset is open in both windows; unbounded, both are `incomplete`. (e) The baseline: `used` 21 at the switch with one request outstanding, `used` 42 and that request confirmed at 21 at the next sample, in both histories (charged before the switch, charged after it): the request is open, least 0, most 21, `incomplete` in both, and never a quiet or an excess the other history contradicts. (f) A holder stopped after `out` and before sending, restarted: `start` makes the entry unsettled with no read of the log. (g) A holder holds an answer that reported 21 unexplained units; a legitimate 21-unit request is then confirmed; the holder samples: the sample is the `conf` of a fresh request under its own `out`, reports 42 with those 21 before it, least 21, excess; the publishing library has no path that puts an earlier answer's headers in a `conf`. (h) The coordinator folds a legitimate 42-unit `out` and `conf` and stops, once before and once after writing `lc.`: restarted, it folds them once in both, two samples reporting 42 are quiet and no alert is raised; with `lc.` deleted it replays from the first entry kept to the same verdicts; with entries of the window older than what is kept and no checkpoint, the window is `incomplete`. Requests open at a sample within the tolerance are quiet: a one-unit request published and confirmed inside a sample's bracket with `used` 1 has least 0, most 1, quiet; a reset between the last sample and the comparison: that sample keeps its own verdict (quiet, with `used` 0 and nothing open) and the window reports an uncovered tail beside it; a sample is `incomplete` only where its bounds straddle 20 units, an open request is `unbounded`, or the log has a gap in its window; a principal with 500 units of agent use earlier in the baseline's window: no alert at the baseline, none for counted use after it, and one for 21 unexplained units after it |
 | ACCESS-22 | none: it states limits. Step 10's criterion is checked by the shim counts' test |
-| ACCESS-23, 24 | live, on the role-account layout: a seat user reads a log's chunks and a page by direct get; of two seat users neither reads the other's `rr.` by key or by stream sequence; a seat user writes its own `op.` and publishes its own ledger subject and not another's, and cannot read the log; the coordinator alone pulls `gh-reads` and `gh-ledger`, and can neither read nor write `id.`, `it.` or `pend.`; no user but the admin can make a consumer; a builder reads each public prefix and has no `rr.` |
+| ACCESS-23, 24 | live, on the role-account layout: a seat user reads a log's chunks and a page by direct get; of two seat users neither reads the other's `rr.` by key or by stream sequence; a seat user writes its own `op.` and publishes its own ledger subject and not another's, and cannot read the log; the coordinator alone pulls `gh-reads` and reads the ledger by sequence, writes `lc.`, and can neither read nor write `id.` or `pend.`, nor write `it.`; no user but the admin can make a consumer; a builder reads each public prefix and has no `rr.` |
 | ACCESS-25 | each row against a scripted executor that fails any GitHub call: `pick-worker`, `tier` (a rename, line counts, a `risk-high` removed by the owner and by another), `precheck`, `build gate` and `pr_ended` give today's answers from the mirror; a merged tree whose `HEAD` is the pull request's head, and one whose `HEAD` is an earlier commit of its branch, are both removed (PROTO-25) and listed by `tree list --stale`; a commit on no pull request is not; `gh precheck` from a controller with no checkout: with `df.` complete at the reviewed `main` and head it judges as today; with a file's patch left out, with the record cut at its bound, and with a record for an older `main`, it reports an incomplete comparison and judges nothing; `tree list --stale` lists an old tree and a young tree on another host whose issue closed with no pull request, and not a young tree on an open issue; a branch `Feature/Fix.A` and a 300-character branch read back from their `hb.` keys exactly, with case; the escapes count of `status post` from `ix.` and `i.` equals today's for an `escaped` issue naming a landed pull request in its body |
 | Step 9 | a lint over `skill/SKILL.md` and the bridge prompt: no `gh api`, `gh pr`, `gh issue`, `git push` for a role once its step 9 has landed |
 
@@ -2695,7 +2740,9 @@ accounts, which is r3's probe on nats-server 2.15.3 and was not repeated; that
 GitHub as it does locally; that every review-thread change moves an item's `updated`
 time (the full pass covers a miss); whether GitHub's reported use counts a 304
 (documented as not), and that its rate-limit endpoint is uncharged (documented);
-that Git reads work from a separate per-task Git directory through `GIT_DIR` with
+live JetStream delivery order and restart for the ledger, the claims and the pending
+list, which r6 checked in deterministic models only; that Git reads work from a
+separate per-task Git directory through `GIT_DIR` with
 each runtime (r6 ran status, log and diff locally with read-only modes and a scratch
 index; step 12 settles the rest);
 GitHub's limit on created content, taken from its
