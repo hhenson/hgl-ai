@@ -76,6 +76,28 @@ fn resolve_authorized_tap<G: Gh>(
     Ok(tap_target)
 }
 
+/// Render a tap branch name and reject components forbidden in Git refs (including any
+/// slash-separated component ending in `.lock`).
+fn render_tap_branch(
+    branch: Option<&str>,
+    branch_prefix: &str,
+    formula_name: &str,
+    version: &str,
+) -> Result<String> {
+    let branch = branch
+        .map(|b| b.replace("{version}", version))
+        .unwrap_or_else(|| format!("{branch_prefix}{formula_name}-{version}"));
+    if !branch.split('/').all(|part| {
+        component(part)
+            && !part
+                .get(part.len().saturating_sub(5)..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(".lock"))
+    }) {
+        return Err(invalid("invalid tap branch"));
+    }
+    Ok(branch)
+}
+
 /// Check the full set of names, authorize every tap destination, and render the tagged template
 /// before creating a bump PR, landing a resumed release, or pushing a tag. A configuration or
 /// profile error can then be fixed without publishing a tag.
@@ -126,13 +148,8 @@ pub(super) async fn validate_targets<G: Gh>(
                     return Err(invalid("no execution adapter for this publish target"));
                 }
                 let _ = resolve_authorized_tap(gh, repo_target, s, repo)?;
-                let branch = branch
-                    .as_ref()
-                    .map(|b| b.replace("{version}", &r.next))
-                    .unwrap_or_else(|| format!("{}{formula_name}-{}", s.branch_prefix, r.next));
-                if !branch.split('/').all(component) {
-                    return Err(invalid("invalid tap branch"));
-                }
+                let _ =
+                    render_tap_branch(branch.as_deref(), &s.branch_prefix, formula_name, &r.next)?;
                 let path = template
                     .clone()
                     .unwrap_or_else(|| format!("packaging/{formula_name}.rb.tmpl"));
@@ -426,13 +443,8 @@ pub(super) async fn verify<G: Gh>(
                     .unwrap_or_else(|| format!("packaging/{formula_name}.rb.tmpl"));
                 let template = file_contents(gh, &api, commit, &template_path).await?;
                 let expected = formula(&template, repo_target, r, &outputs)?;
-                let branch = branch
-                    .as_ref()
-                    .map(|b| b.replace("{version}", &r.next))
-                    .unwrap_or_else(|| format!("{}{formula_name}-{}", s.branch_prefix, r.next));
-                if !branch.split('/').all(component) {
-                    return Err(invalid("invalid tap branch"));
-                }
+                let branch =
+                    render_tap_branch(branch.as_deref(), &s.branch_prefix, formula_name, &r.next)?;
                 let number = verify_tap(
                     gh,
                     guard,
@@ -666,5 +678,29 @@ mod tests {
         s.resolved_repos.get_mut("beta").unwrap().web_base.clear();
         let empty_web_target = BumpRepo::resolve(&s, "beta").unwrap();
         assert!(formula(tmpl, &empty_web_target, &record, &outputs).is_err());
+    }
+
+    #[test]
+    fn tap_branch_rejects_lock_components() {
+        assert_eq!(
+            render_tap_branch(Some("release/{version}"), "codex/", "beta", "1.2.4").unwrap(),
+            "release/1.2.4"
+        );
+        assert_eq!(
+            render_tap_branch(None, "codex/", "beta", "1.2.4").unwrap(),
+            "codex/beta-1.2.4"
+        );
+        for bad in [
+            Some("release/{version}.lock"),
+            Some("release/{version}.LOCK"),
+            Some("release.lock/{version}"),
+            Some("nested/dir.lock/beta-{version}"),
+        ] {
+            assert!(
+                render_tap_branch(bad, "codex/", "beta", "1.2.4").is_err(),
+                "expected .lock tap branch {bad:?} to be rejected"
+            );
+        }
+        assert!(render_tap_branch(None, "codex.lock/", "beta", "1.2.4").is_err());
     }
 }
