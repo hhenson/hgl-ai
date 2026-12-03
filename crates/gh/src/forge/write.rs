@@ -378,6 +378,7 @@ impl<G: Gh> ForgeWrite for Adapter<'_, G> {
     async fn writer_login(&self) -> Result<String> {
         match self {
             Self::Github(f) => f.writer_login().await,
+            Self::Forgejo(f) => f.writer_login().await,
         }
     }
 
@@ -389,6 +390,7 @@ impl<G: Gh> ForgeWrite for Adapter<'_, G> {
     ) -> Result<()> {
         match self {
             Self::Github(f) => f.finish_branch_merge(repo, merge, fence).await,
+            Self::Forgejo(f) => f.finish_branch_merge(repo, merge, fence).await,
         }
     }
 

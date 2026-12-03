@@ -288,6 +288,27 @@ fn moved_away(what: &str) -> Error {
 }
 
 impl ForgeWrite for ForgejoForge<'_> {
+    /// The login of this provider's own credential.
+    async fn writer_login(&self) -> Result<String> {
+        self.get("user", "user", MAX_JSON)
+            .await?
+            .get("login")
+            .and_then(Value::as_str)
+            .filter(|login| !login.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| resp("user", "no login"))
+    }
+
+    /// Forgejo makes no merge into a branch here, so there is nothing of one to finish.
+    async fn finish_branch_merge(
+        &self,
+        _repo: &str,
+        _merge: &BranchMerge,
+        _fence: &Fence<'_>,
+    ) -> Result<()> {
+        Err(Error::Unsupported("finish_branch_merge".into()))
+    }
+
     async fn merge_into_branch(
         &self,
         _repo: &str,
@@ -724,14 +745,7 @@ impl ForgeWrite for ForgejoForge<'_> {
                 &format!("{api}/issues?state=all&type=issues&since={since}"),
             )
             .await?;
-        let writer = self
-            .get("user", "user", MAX_JSON)
-            .await?
-            .get("login")
-            .and_then(Value::as_str)
-            .filter(|login| !login.is_empty())
-            .ok_or_else(|| resp("user", "no login"))?
-            .to_owned();
+        let writer = self.writer_login().await?;
         for item in &items {
             if item.get("pull_request").is_some_and(|p| !p.is_null()) {
                 continue;
