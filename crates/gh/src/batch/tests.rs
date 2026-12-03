@@ -279,9 +279,9 @@ impl Gh for Github<'_> {
                             })
                         })
                         .collect();
-                    json!({"check_runs": checks})
+                    json!({"total_count": checks.len(), "check_runs": checks})
                 } else {
-                    json!({"sha": sha, "statuses":[]})
+                    json!({"sha": sha, "total_count": 0, "statuses":[]})
                 }
             }
             _ => panic!("unexpected fake request {args:?}"),
