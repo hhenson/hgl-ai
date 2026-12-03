@@ -768,6 +768,31 @@ impl ReleaseWorkspace {
         parse_ls_remote_head(&ls, full_ref)
     }
 
+    /// Every ref on `endpoint` matching `pattern` (an `ls-remote` pattern such as
+    /// `refs/heads/release/candidate-*`), as `(ref, sha)`.
+    pub async fn remote_refs(
+        &self,
+        endpoint: &GitEndpoint,
+        pattern: &str,
+    ) -> Result<Vec<(String, String)>> {
+        let ls = self
+            .run_checked(
+                &["ls-remote", "--", &endpoint.url, pattern],
+                Some(endpoint),
+                None,
+            )
+            .await?;
+        let mut out = Vec::new();
+        for line in ls.lines() {
+            let Some((sha, name)) = line.trim().split_once('\t') else {
+                continue;
+            };
+            hgl_ai_proto::check_head(sha.trim())?;
+            out.push((name.trim().to_string(), sha.trim().to_string()));
+        }
+        Ok(out)
+    }
+
     /// Fetch `full_ref` from `endpoint` into `local_ref` when it exists (slice 4b's
     /// `refs/release/<attempt>`).
     pub async fn fetch_ref_full(

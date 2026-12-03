@@ -87,24 +87,6 @@ pub struct OwedAlert {
     pub body: String,
 }
 
-/// A candidate branch an attempt's cleanup deleted. A delayed create from a displaced holder
-/// could bring it back; every pass deletes it again while it names this R, for a day.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClosedCandidate {
-    pub attempt: String,
-    pub release_commit: String,
-    pub closed_at: String,
-}
-
-impl ClosedCandidate {
-    pub fn validate(&self) -> Result<()> {
-        check_attempt_id(&self.attempt)?;
-        hgl_ai_proto::check_head(&self.release_commit)?;
-        replies::parse_time(&self.closed_at)?;
-        Ok(())
-    }
-}
-
 /// A confirmed version tag handed to FORGE-12 and FORGE-17 (slice 4c consumes and removes it).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TagHandoff {
@@ -145,7 +127,16 @@ impl ReleaseAlerts for BusAlerts<'_> {
                 format!("[release-back] Alert: {repo}: {body}"),
             );
             note.repo = Some(repo.to_string());
-            // A stable `Nats-Msg-Id`: a resend after a stop is deduplicated by the hub.
+            // The hub deduplicates a stable `Nats-Msg-Id` only within its window. A replay after
+            // downtime first looks the identity up among the retained notes (as coord/tiers.rs).
+            if self
+                .bus
+                .retained_note(Some(&self.settings.controller), 1, id)
+                .await?
+                .is_some()
+            {
+                return Ok(());
+            }
             self.bus.send_with_id(&note, id).await?;
             Ok(())
         })
@@ -486,7 +477,6 @@ async fn pass_held(
         opts,
     };
     pass.flush_owed_alerts().await?;
-    reconcile_closed_candidates(&mut pass, &mut remotes, now).await?;
 
     let outcome = if pass.rec.attempt.is_some() {
         drive(&mut pass, &mut remotes, public_api, now).await?
@@ -496,6 +486,9 @@ async fn pass_held(
             None => drive(&mut pass, &mut remotes, public_api, now).await?,
         }
     };
+    if !matches!(outcome, PassOutcome::Stopped(_)) {
+        sweep_candidates(&mut pass, &mut remotes).await?;
+    }
 
     // Replies are reconciled on every pass. Trouble with them never hides what happened to
     // the attempt; the next pass reconciles again.
@@ -805,36 +798,62 @@ async fn drive(
     }
 }
 
-/// Delete a cleaned-up candidate that came back at its R (a displaced holder's delayed
-/// create-only push), and forget closed candidates after a day.
-async fn reconcile_closed_candidates(
-    pass: &mut Pass<'_>,
-    remotes: &mut Remotes<'_>,
-    now: DateTime<Utc>,
-) -> Result<()> {
-    if pass.rec.closed_candidates.is_empty() {
+/// The public `main` values the recovery table accepts for what is stored now.
+fn accepted_mains(rec: &ReleaseBackRecord) -> Vec<String> {
+    match &rec.attempt {
+        Some(a) => {
+            let r = a.release_commit.clone();
+            match a.state {
+                AttemptState::Prepared | AttemptState::Checking | AttemptState::Failed => {
+                    vec![a.base_release.clone()]
+                }
+                AttemptState::Promoting => {
+                    std::iter::once(a.base_release.clone()).chain(r).collect()
+                }
+                AttemptState::Confirmed => r.into_iter().collect(),
+            }
+        }
+        None => rec
+            .confirmed
+            .as_ref()
+            .map(|c| c.release_commit.clone())
+            .or_else(|| rec.initial_public.clone())
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// Delete every `release/candidate-*` branch but the active attempt's, each only while it
+/// still names what was read. Only the release identity creates candidates (FORGE-10), so any
+/// other is a closed attempt's, including one a displaced holder's delayed create brought back
+/// after cleanup, however late. Runs only while public `main` is one the recovery table
+/// accepts: on a foreign main nothing is pushed or deleted.
+async fn sweep_candidates(pass: &mut Pass<'_>, remotes: &mut Remotes<'_>) -> Result<()> {
+    let main = remotes.public_main().await?;
+    let accepted = accepted_mains(&pass.rec);
+    if !main.is_some_and(|m| accepted.contains(&m)) {
         return Ok(());
     }
+    let active = pass.rec.attempt.as_ref().and_then(|a| {
+        let cleaned =
+            a.state == AttemptState::Failed || a.owed.as_ref().is_some_and(|o| o.candidate_deleted);
+        (!cleaned).then(|| format!("refs/heads/{}", checks::candidate_branch(&a.id)))
+    });
     let public = remotes.public.clone();
-    let mut keep = Vec::new();
-    for c in pass.rec.closed_candidates.clone() {
-        let full = format!("refs/heads/{}", checks::candidate_branch(&c.attempt));
-        let current = remotes.ws().await?.remote_ref(&public, &full).await?;
-        if current.as_deref() == Some(c.release_commit.as_str()) {
-            pass.lease.confirm("deleting a recreated candidate").await?;
-            remotes
-                .ws()
-                .await?
-                .delete_ref(&public, &full, &c.release_commit)
-                .await?;
+    let found = remotes
+        .ws()
+        .await?
+        .remote_refs(&public, "refs/heads/release/candidate-*")
+        .await?;
+    for (name, sha) in found {
+        // ls-remote patterns match a ref's tail; only the candidate namespace itself counts.
+        if !name.starts_with("refs/heads/release/candidate-")
+            || active.as_deref() == Some(name.as_str())
+        {
+            continue;
         }
-        if since(&c.closed_at, now)? < DAY {
-            keep.push(c);
-        }
-    }
-    if keep.len() != pass.rec.closed_candidates.len() {
-        pass.rec.closed_candidates = keep;
-        pass.save("forgetting old closed candidates").await?;
+        pass.lease.confirm("deleting a closed candidate").await?;
+        remotes.ws().await?.delete_ref(&public, &name, &sha).await?;
     }
     Ok(())
 }
@@ -888,11 +907,6 @@ async fn finish_owed(
     }
     if !owed.candidate_deleted {
         delete_candidate(pass, remotes, a, r).await?;
-        pass.rec.closed_candidates.push(ClosedCandidate {
-            attempt: a.id.clone(),
-            release_commit: r.to_string(),
-            closed_at: now.to_rfc3339(),
-        });
         pass.attempt_mut()
             .owed
             .get_or_insert_default()
@@ -995,11 +1009,6 @@ async fn close_failed(
     )
     .await?;
     delete_candidate(pass, remotes, a, r).await?;
-    pass.rec.closed_candidates.push(ClosedCandidate {
-        attempt: a.id.clone(),
-        release_commit: r.to_string(),
-        closed_at: now.to_rfc3339(),
-    });
     pass.rec.failures.push(FailedAttempt {
         id: a.id.clone(),
         at: now.to_rfc3339(),

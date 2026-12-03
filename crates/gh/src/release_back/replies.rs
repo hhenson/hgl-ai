@@ -113,25 +113,23 @@ pub async fn reconcile(
         let state = port.item_state(repo, reply.number).await?;
         if state.open {
             reply.closed_at = None;
-        }
-        if let Some(closed) = &reply.closed_at {
-            if now < after(closed, FINAL_SCAN_AFTER)? {
-                return Ok(ReplyNext::Wait);
-            }
-            // The owed final scan: complete, and begun at or after the due time.
             keep_oldest(port, lease, repo, author, &mark, reply).await?;
-            return Ok(ReplyNext::Done);
+            return Ok(ReplyNext::Wait);
         }
+        // The final scan is due a day after the closure the provider reports now: an item
+        // reopened and closed again between passes restarts the day.
+        let closed = state
+            .closed_at
+            .filter(|t| parse_time(t).is_ok())
+            .or_else(|| reply.closed_at.clone())
+            .unwrap_or_else(|| now.to_rfc3339());
+        reply.closed_at = Some(closed.clone());
+        if now < after(&closed, FINAL_SCAN_AFTER)? {
+            return Ok(ReplyNext::Wait);
+        }
+        // The owed final scan: complete, and begun at or after the due time.
         keep_oldest(port, lease, repo, author, &mark, reply).await?;
-        if !state.open {
-            reply.closed_at = Some(
-                state
-                    .closed_at
-                    .filter(|t| parse_time(t).is_ok())
-                    .unwrap_or_else(|| now.to_rfc3339()),
-            );
-        }
-        return Ok(ReplyNext::Wait);
+        return Ok(ReplyNext::Done);
     }
 
     if let Some(last) = reply.requests.last()

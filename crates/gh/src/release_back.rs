@@ -275,9 +275,6 @@ pub struct ReleaseBackRecord {
     /// Alerts stored before they are sent; a later pass sends any a stop left behind.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alerts_owed: Vec<promote::OwedAlert>,
-    /// Candidates deleted by cleanup, reconciled for a day against a delayed recreate.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub closed_candidates: Vec<promote::ClosedCandidate>,
 }
 
 impl ReleaseBackRecord {
@@ -349,9 +346,6 @@ impl ReleaseBackRecord {
         }
         for handoff in &self.tag_handoffs {
             handoff.validate()?;
-        }
-        for closed in &self.closed_candidates {
-            closed.validate()?;
         }
         Ok(())
     }

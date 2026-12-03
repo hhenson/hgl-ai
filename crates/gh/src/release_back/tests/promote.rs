@@ -1313,4 +1313,151 @@ async fn a_recreated_candidate_is_deleted_again() {
     h.pass().await.unwrap();
     assert_eq!(h.candidate(&id), None, "deleted again");
     assert_eq!(h.public_main(), h.p);
+
+    // Review 5956: however late the delayed create arrives, the next pass deletes it, while
+    // the active attempt's own candidate stays. Days later the second attempt has failed
+    // (its job absent) and a third is checking when the old candidate comes back.
+    h.advance(3 * 24 * 60);
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Failed { .. }
+    ));
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+    let (id3, r3, _) = h.attempt().await;
+    run_git(&h.public.bare, &["update-ref", &branch, &r]);
+    h.advance(1);
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+    assert_eq!(h.candidate(&id), None, "deleted after days");
+    assert_eq!(
+        h.candidate(&id3).as_deref(),
+        Some(r3.as_str()),
+        "the active one stays"
+    );
+}
+
+/// Review 5956: with a later attempt checking and main foreign, an older candidate brought
+/// back at its R is left alone; nothing is deleted on a foreign main.
+#[tokio::test]
+async fn no_candidate_cleanup_on_a_foreign_main() {
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (old_id, old_r, _) = h.attempt().await;
+    h.api.add_run(
+        ".github/workflows/ci.yml",
+        "push",
+        &candidate_branch(&old_id),
+        &old_r,
+        "failure",
+    );
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Failed { .. }
+    ));
+    h.advance(1);
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+    let (new_id, new_r, state) = h.attempt().await;
+    assert_eq!(state, AttemptState::Checking);
+    let old_branch = format!("refs/heads/{}", candidate_branch(&old_id));
+    run_git(&h.public.bare, &["update-ref", &old_branch, &old_r]);
+    let foreign = h.public.commit_file("other.txt", "x\n", "outside push");
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Stopped(_)));
+    assert_eq!(
+        h.candidate(&old_id).as_deref(),
+        Some(old_r.as_str()),
+        "not deleted"
+    );
+    assert_eq!(h.candidate(&new_id).as_deref(), Some(new_r.as_str()));
+    assert_eq!(h.public_main(), foreign);
+}
+
+/// Review 5956: an item reopened and closed again between passes waits a day from its latest
+/// closure, and the record stays until that final scan.
+#[tokio::test]
+async fn a_reclosed_item_waits_a_day_from_its_latest_closure() {
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.green(&id, &r);
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Released { .. }
+    ));
+    h.advance(5);
+    h.pass().await.unwrap();
+    assert!(h.record().await.replies[0].settled);
+    // First closure, seen by a pass.
+    let first = h.advance(1);
+    h.api
+        .closed
+        .lock()
+        .unwrap()
+        .insert(PUBLIC_ISSUE, first.to_rfc3339());
+    h.pass().await.unwrap();
+    // A day later it was reopened and closed again just now, between passes.
+    let latest = h.advance(24 * 60 + 1);
+    h.api
+        .closed
+        .lock()
+        .unwrap()
+        .insert(PUBLIC_ISSUE, latest.to_rfc3339());
+    h.pass().await.unwrap();
+    let rec = h.record().await;
+    assert_eq!(
+        rec.replies.len(),
+        1,
+        "the final scan is a day after the latest closure"
+    );
+    assert_eq!(
+        rec.replies[0].closed_at.as_deref(),
+        Some(latest.to_rfc3339().as_str())
+    );
+    h.advance(24 * 60 + 1);
+    h.pass().await.unwrap();
+    assert!(
+        h.record().await.replies.is_empty(),
+        "retired after its final scan"
+    );
+    assert_eq!(h.api.marked(PUBLIC_ISSUE).len(), 1);
+}
+
+/// Review 5956 (live NATS JetStream): an alert replayed under its identity after the hub's
+/// deduplication window has expired is found among the retained notes and not sent again.
+#[tokio::test]
+async fn live_alert_replay_after_the_duplicate_window_sends_one_note() {
+    use super::super::promote::BusAlerts;
+    let Some(hub) = crate::live_tests::hub() else {
+        return;
+    };
+    let bus = hgl_ai_bus::Bus::connect_url(hub.url_for_test(), None)
+        .await
+        .unwrap();
+    bus.provision().await.unwrap();
+    let js = async_nats::jetstream::new(async_nats::connect(hub.url_for_test()).await.unwrap());
+    let stream = js.get_stream(hgl_ai_proto::STREAM_NOTES).await.unwrap();
+    let mut config = stream.cached_info().config.clone();
+    config.duplicate_window = std::time::Duration::from_millis(100);
+    js.update_stream(&config).await.unwrap();
+
+    let settings = crate::Settings::from_config(&hgl_ai_config::Config::new("live")).unwrap();
+    let alerts = BusAlerts {
+        bus: &bus,
+        settings: &settings,
+    };
+    let id = "release-back.alpha.a1.failed";
+    alerts
+        .alert("alpha", id, "attempt a1 failed")
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    alerts
+        .alert("alpha", id, "attempt a1 failed")
+        .await
+        .unwrap();
+
+    let (notes, _) = bus.read_note_history_page_with_ids(1, 1000).await.unwrap();
+    let sent = notes
+        .iter()
+        .filter(|(_, msg)| msg.as_deref() == Some(id))
+        .count();
+    assert_eq!(sent, 1);
 }
