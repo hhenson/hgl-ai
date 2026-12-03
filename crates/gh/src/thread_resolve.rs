@@ -22,7 +22,6 @@ use hgl_ai_proto::Seat;
 use regex::Regex;
 
 use crate::forge::{ForgeWrite, ReviewThreadComment, ThreadReply, ThreadResolution};
-use crate::guard::Guard;
 use crate::{Error, Result, Settings};
 
 /// Who asks to resolve a thread, as authenticated by the caller.
@@ -95,7 +94,7 @@ pub async fn resolve<F: ForgeWrite>(
     repo: &str,
     asker: &Asker,
     request: &Request,
-    fence: &Guard<'_>,
+    fence: &crate::forge::Fence<'_>,
 ) -> Result<ThreadResolution> {
     let threads = forge.review_threads(repo, request.number).await?;
     let Some((resolved, first)) = threads.iter().find_map(|t| {

@@ -12,6 +12,7 @@ use hgl_ai_proto::Seat;
 
 use super::*;
 use crate::Settings;
+use crate::forge::Fence;
 use crate::forge::forgejo::ForgejoForge;
 use crate::forge::forgejo::findings::memory::Memory;
 use crate::forge::forgejo::findings::{self, ThreadKey};
@@ -20,7 +21,6 @@ use crate::forge::write::conformance::{self as wc, Fact, Harness, Run};
 use crate::forge::{
     BranchMerge, ForgeWrite, GitlinkCommit, NewPullRequest, Rerun, ThreadReply, ThreadResolution,
 };
-use crate::guard::Guard;
 use crate::thread_resolve::{self, Asker, Request};
 
 const WEB: &str = "https://forge.example.test/forge";
@@ -68,6 +68,8 @@ struct State {
     review_answer: Answer,
     /// The commit a submitted review is recorded on, if not the one asked.
     review_elsewhere: Option<String>,
+    /// A submitted review is recorded as an approval, whatever was asked.
+    review_as_approval: bool,
     comment_status: u16,
     comment_time: Option<&'static str>,
     writes: Vec<(String, Option<Value>)>,
@@ -105,6 +107,7 @@ impl Fake {
                 },
                 review_answer: Answer::Ok,
                 review_elsewhere: None,
+                review_as_approval: false,
                 comment_status: 201,
                 comment_time: Some("2026-12-03T10:00:00Z"),
                 writes: Vec::new(),
@@ -239,6 +242,7 @@ impl Fake {
             ),
             p if p == format!("{R}/issues/7/comments") => Self::page(s.issue_comments.clone()),
             p if p == format!("{R}/issues") => Self::page(s.issues.clone()),
+            "user" => Self::json(200, json!({"login": "bridge-host"})),
             p if p.starts_with(&format!("{R}/commits/")) && p.ends_with("/statuses") => {
                 Self::page(s.statuses.clone())
             }
@@ -297,7 +301,9 @@ impl Fake {
                 s.reviews.push((review, commit.clone(), Vec::new()));
                 Ok(Self::json(
                     200,
-                    json!({"id": review, "state": b["event"], "commit_id": commit,
+                    json!({"id": review,
+                           "state": if s.review_as_approval { json!("APPROVED") } else { b["event"].clone() },
+                           "commit_id": commit,
                            "body": b["body"], "user": {"login": "bridge-host"}}),
                 ))
             }
@@ -466,8 +472,8 @@ fn key(id: u64) -> ThreadKey {
     }
 }
 
-fn none() -> Guard<'static> {
-    Guard::new(None, None)
+fn none() -> Fence<'static> {
+    Fence::none()
 }
 
 fn request(thread: u64, head: &str) -> Request {
@@ -528,6 +534,10 @@ impl Run for ForgejoRun {
     }
 
     fn branch_moves(&self) -> usize {
+        0
+    }
+
+    fn destination_updates(&self) -> usize {
         0
     }
 
@@ -607,7 +617,16 @@ impl Harness for Forgejo {
                 record(&store, thread, false);
                 fx.fake.set(|s| s.head = wc::OTHER.into());
             }
-            Fact::ReviewRecorded => {}
+            Fact::ThreadHeadMovesAfterRead => {
+                thread = open_thread(&fx);
+                record(&store, thread, false);
+                // The pull request reads at HEAD once; a push lands before the next read.
+                fx.fake.set(|s| {
+                    s.on_pull_read = Some((2, Box::new(|s: &mut State| s.head = wc::OTHER.into())))
+                });
+            }
+            Fact::ReviewRecorded(_) => {}
+            Fact::ReviewRecordedAsApproval => fx.fake.set(|s| s.review_as_approval = true),
             Fact::ReviewRecordedElsewhere => {
                 fx.fake.set(|s| s.review_elsewhere = Some(wc::OTHER.into()))
             }
@@ -617,7 +636,20 @@ impl Harness for Forgejo {
             }),
             Fact::IssueEarlier { number } => fx.fake.set(|s| {
                 s.issues = vec![json!({"number": number, "title": "Follow up",
+                    "user": {"login": "bridge-host"},
                     "body": format!("body\n\n<!-- hgl-ai-key:{} -->\n", wc::KEY)})];
+            }),
+            Fact::IssueEarlierByAnotherAuthor { number } => fx.fake.set(|s| {
+                s.repo_labels = vec![(1, "priority".into())];
+                s.issues = vec![json!({"number": number, "title": "Follow up",
+                    "user": {"login": "someone-else"},
+                    "body": format!("body\n\n<!-- hgl-ai-key:{} -->\n", wc::KEY)})];
+            }),
+            Fact::IssueQuotingTheMarker { number } => fx.fake.set(|s| {
+                s.repo_labels = vec![(1, "priority".into())];
+                s.issues = vec![json!({"number": number, "title": "Follow up",
+                    "user": {"login": "bridge-host"},
+                    "body": format!("see <!-- hgl-ai-key:{} --> here", wc::KEY)})];
             }),
             Fact::IssueAnsweredWithoutNumber => fx.fake.set(|s| {
                 s.issue_answer_number = false;

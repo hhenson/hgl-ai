@@ -15,6 +15,7 @@ use hgl_ai_proto::Seat;
 
 use super::*;
 use crate::Settings;
+use crate::forge::Fence;
 use crate::forge::forgejo::ForgejoForge;
 use crate::forge::forgejo::findings::memory::Memory;
 use crate::forge::forgejo::transport::{Http, Method, Transport};
@@ -22,7 +23,6 @@ use crate::forge::{
     BranchMerge, CommentOutcome, ForgeWrite, NewIssue, NewPullRequest, ReviewSubmission,
     ReviewVerdict, ThreadResolution,
 };
-use crate::guard::Guard;
 use crate::thread_resolve::{self, Asker, Request};
 
 struct Running(Child);
@@ -360,7 +360,7 @@ async fn live_forgejo_writes_and_thread_resolve() {
     assert_eq!(threads.len(), 1);
     assert!(!threads[0].resolved);
     let thread = threads[0].id.clone();
-    let fence = Guard::new(None, None);
+    let fence = Fence::none();
     let ask = |head: &str| Request {
         number: n,
         thread: thread.clone(),

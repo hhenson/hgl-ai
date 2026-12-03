@@ -16,12 +16,12 @@ use serde_json::{Value, json};
 use super::findings::{self, Resolved};
 use super::transport::{Method, Reply};
 use super::{Conversation, ForgejoForge, MAX_JSON, check_sha, parse_review, resp, sha_at, str_at};
+use crate::forge::Fence;
 use crate::forge::{
     BranchMerge, BranchMergeOutcome, CommentOutcome, CreatedIssue, ForgeWrite, GitlinkCommit,
     IssueRef, NewIssue, NewPullRequest, OpenedPullRequest, PostedComment, PublishedBranch, Rerun,
-    ReviewSubmission, ReviewVerdict, ThreadReply, ThreadResolution,
+    ReviewState, ReviewSubmission, ReviewVerdict, ThreadReply, ThreadResolution,
 };
-use crate::guard::Guard;
 use crate::{Error, Result, invalid};
 
 /// Forgejo's default work-in-progress prefix: a pull request so titled is a draft.
@@ -239,7 +239,7 @@ impl ForgejoForge<'_> {
         head: &str,
         c: &Conversation,
         text: &str,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<Reply> {
         // A reply is a comment on the same file and line, so it joins the conversation, made
         // on the head asked for: never on another commit.
@@ -292,7 +292,7 @@ impl ForgeWrite for ForgejoForge<'_> {
         &self,
         _repo: &str,
         _merge: &BranchMerge,
-        _fence: &Guard<'_>,
+        _fence: &Fence<'_>,
     ) -> Result<BranchMergeOutcome> {
         Err(Error::Unsupported("merge_into_branch".into()))
     }
@@ -458,7 +458,7 @@ impl ForgeWrite for ForgejoForge<'_> {
         &self,
         _repo: &str,
         _commit: &GitlinkCommit,
-        _fence: &Guard<'_>,
+        _fence: &Fence<'_>,
     ) -> Result<PublishedBranch> {
         Err(Error::Unsupported("publish_gitlink_commit".into()))
     }
@@ -469,7 +469,7 @@ impl ForgeWrite for ForgejoForge<'_> {
         number: u64,
         expected_head: &str,
         thread: &str,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<ThreadResolution> {
         input_head(expected_head)?;
         let Some(store) = self.findings else {
@@ -537,7 +537,7 @@ impl ForgeWrite for ForgejoForge<'_> {
         expected_head: &str,
         thread: &str,
         body: &str,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<ThreadReply> {
         input_head(expected_head)?;
         if body.trim().is_empty() || body.len() > MAX_REPLY {
@@ -660,7 +660,7 @@ impl ForgeWrite for ForgejoForge<'_> {
         expected_head: &str,
         verdict: ReviewVerdict,
         body: &str,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<ReviewSubmission> {
         input_head(expected_head)?;
         let head = self.head_now(repo, number).await?;
@@ -691,6 +691,15 @@ impl ForgeWrite for ForgejoForge<'_> {
         {
             return Err(resp("review", "recorded on another commit"));
         }
+        // What was recorded is what was asked for: an approval is not a request for changes.
+        let asked = match verdict {
+            ReviewVerdict::Approve => ReviewState::Approved,
+            ReviewVerdict::RequestChanges => ReviewState::ChangesRequested,
+            ReviewVerdict::Comment => ReviewState::Other,
+        };
+        if review.state != asked {
+            return Err(resp("review", "recorded with another verdict"));
+        }
         Ok(ReviewSubmission::Submitted(review))
     }
 
@@ -698,7 +707,7 @@ impl ForgeWrite for ForgejoForge<'_> {
         &self,
         repo: &str,
         issue: &NewIssue,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<CreatedIssue> {
         let marker = key_marker(&issue.key)?;
         let api = self.repo_api(repo)?;
@@ -713,11 +722,28 @@ impl ForgeWrite for ForgejoForge<'_> {
                 &format!("{api}/issues?state=all&type=issues&since={since}"),
             )
             .await?;
+        let writer = self
+            .get("user", "user", MAX_JSON)
+            .await?
+            .get("login")
+            .and_then(Value::as_str)
+            .filter(|login| !login.is_empty())
+            .ok_or_else(|| resp("user", "no login"))?
+            .to_owned();
         for item in &items {
             if item.get("pull_request").is_some_and(|p| !p.is_null()) {
                 continue;
             }
-            if item["body"].as_str().is_some_and(|b| b.contains(&marker)) {
+            // An earlier attempt's issue is this writer's, with the marker on a line of
+            // its own: not another author's, nor a quotation of the marker.
+            let mine = item
+                .pointer("/user/login")
+                .and_then(Value::as_str)
+                .is_some_and(|login| login.eq_ignore_ascii_case(&writer));
+            let marked = item["body"]
+                .as_str()
+                .is_some_and(|b| b.lines().any(|line| line.trim_end() == marker));
+            if mine && marked {
                 let number = item["number"]
                     .as_u64()
                     .filter(|n| *n != 0)
@@ -775,7 +801,7 @@ impl ForgeWrite for ForgejoForge<'_> {
         repo: &str,
         head: &str,
         name: &str,
-        _fence: &Guard<'_>,
+        _fence: &Fence<'_>,
     ) -> Result<Rerun> {
         check_sha("rerun", head)?;
         let checks = crate::forge::Forge::commit_checks(self, repo, head).await?;
