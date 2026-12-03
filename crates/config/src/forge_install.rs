@@ -154,11 +154,11 @@ fn default_max_dump_age_secs() -> u64 {
 #[serde(deny_unknown_fields)]
 pub struct ForgeBackup {
     /// Git remote URL template on the second host for each repository's mirror
-    /// (for example `ssh://backup@second/srv/forge-backup/{repo}.git` or a local bare
-    /// repository path `/srv/backup/{repo}.git`). Supports `{owner}` and `{repo}`.
+    /// (for example `ssh://<backup-user>@<backup-host>/<backup-root>/{repo}.git` or a local
+    /// bare repository path `<mirror-root>/{repo}.git`). Supports `{owner}` and `{repo}`.
     pub mirror_url: String,
     /// Optional public Git remote URL template synced on release (`release-back.<repo>`,
-    /// for example `git@github.com:fleet/{repo}.git` or `/srv/public/{repo}.git`).
+    /// for example `ssh://<public-user>@<public-host>/{owner}/{repo}.git` or `<public-root>/{repo}.git`).
     /// Supports `{owner}` and `{repo}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,

@@ -1105,11 +1105,11 @@ role = "bridge"
 file = "<home>/.config/<name>/forge.token"
 
 [forge_install.backup]         # off-host backup, landing staging and reconcile (FORGE-15)
-mirror_url = "ssh://backup@second-host/srv/forge-backup/{repo}.git"
-# public_url = "git@github.com:{owner}/{repo}.git"
-off_host_dir = "backup@second-host:/srv/forge-backup/dumps"
-# dump_dir = "/var/lib/forgejo/backup"
-# hub_store_dir = "/var/lib/hgl-ai/nats"
+mirror_url = "ssh://<backup-user>@<backup-host>/<backup-root>/{repo}.git"
+# public_url = "ssh://<public-user>@<public-host>/{owner}/{repo}.git"
+off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
+# dump_dir = "<data_dir>/backup"
+# hub_store_dir = "<hub-store-dir>"
 # max_dump_age_secs = 7200
 ```
 

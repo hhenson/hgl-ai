@@ -2528,7 +2528,13 @@ async fn ensure_landing_acked(
             )
         });
 
-    let sender = Seat::new("controller").map_err(|e| other(e.to_string()))?;
+    let sender_name = landing_val
+        .as_ref()
+        .and_then(|v| v.get("sender").and_then(Value::as_str))
+        .filter(|s| Seat::new(s.to_string()).is_ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| hgl_ai_config::Github::default().controller);
+    let sender = Seat::new(sender_name).map_err(|e| other(e.to_string()))?;
     let mut n = Note::new(sender, Seat::broadcast(), Kind::Landed, body);
     n.created_at = created_at;
     n.repo = Some(cfg.repo.to_string());
