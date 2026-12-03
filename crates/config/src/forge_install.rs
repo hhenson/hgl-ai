@@ -125,6 +125,9 @@ pub struct ForgeServer {
     /// Where the service unit is written.
     #[serde(default = "default_unit_dir")]
     pub unit_dir: String,
+    /// The service manager's command (`systemctl`). A path or a bare name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_manager: Option<String>,
 }
 
 fn default_unit_dir() -> String {
@@ -142,6 +145,11 @@ pub enum SeatAccess {
 }
 
 impl ForgeServer {
+    /// The service manager's command: `systemctl` unless configured.
+    pub fn manager(&self) -> &str {
+        self.service_manager.as_deref().unwrap_or("systemctl")
+    }
+
     /// Where releases are installed.
     pub fn bin_dir(&self, product: &str) -> String {
         self.bin_dir
@@ -177,6 +185,11 @@ pub struct ForgeInstall {
     /// This host's seat access (FORGE-19).
     #[serde(default)]
     pub seat_access: SeatAccess,
+    /// The public key (an NKey, `U...`) of the forge's issuer: the hub signs each token's scope
+    /// record with it, and a host that holds or places a token verifies that record with it.
+    /// Public and not secret; `forge provision` prints it. Required where a credential is held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attestation_key: Option<String>,
     /// The command line that runs a program the way a turn is run on this host, which
     /// `doctor` puts in front of the forge probe to see what a turn can do. An unconfined
     /// host may use `["/usr/bin/env"]`. Absent: the turn's context is not probed.

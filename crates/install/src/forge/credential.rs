@@ -58,7 +58,9 @@ pub async fn install_credential(
     }
     // The token's whole scope list, from the forge's own record at issuance and bound to this
     // token: without it the token is not placed, however well the probes did.
-    let scopes = super::attest::verify(attestation, token, &c.user, c.role)
+    let issuer = super::attest::issuer_public_key(sys, f)
+        .map_err(|e| other(format!("not installed: {e}")))?;
+    let scopes = super::attest::verify(attestation, token, &c.user, c.role, &issuer)
         .map_err(|e| other(format!("not installed: {e}")))?;
     let detail = verify_token(http, f, &c.user, c.role, token)
         .await
@@ -116,7 +118,7 @@ mod tests {
     use hgl_ai_config::ForgeRole;
 
     fn forge(dir: &Path) -> ForgeInstall {
-        toml::from_str(&format!(
+        let mut f: ForgeInstall = toml::from_str(&format!(
             r#"
 product = "forgejo"
 lts_line = "15"
@@ -132,7 +134,9 @@ file = "{d}/cred/forge.token"
 "#,
             d = dir.display()
         ))
-        .unwrap()
+        .unwrap();
+        f.attestation_key = Some(crate::forge::attest::test_key().public_key());
+        f
     }
 
     /// A forge that knows `bridge-a`'s token, granting `role`'s row except where `extra` is
@@ -164,7 +168,14 @@ file = "{d}/cred/forge.token"
             .iter()
             .map(|s| s.to_string())
             .collect();
-        crate::forge::attest::render(token, "bridge-a", ForgeRole::Bridge, &scopes)
+        crate::forge::attest::render(
+            token,
+            "bridge-a",
+            ForgeRole::Bridge,
+            &scopes,
+            &crate::forge::attest::test_key(),
+        )
+        .unwrap()
     }
 
     #[tokio::test]
@@ -177,13 +188,22 @@ file = "{d}/cred/forge.token"
         let file = dir.path().join("cred/forge.token");
         // The probes would pass this token. The scopes the probes cannot see are in the
         // attestation, and these are not the token's, not its user's, or reach beyond the row.
-        let mut over = att("tok");
-        over = over.replace("scopes=", "scopes=read:misc,");
+        // Signed, with a scope the row lacks; and the real one edited after it was signed.
+        let over = crate::forge::attest::render(
+            "tok",
+            "bridge-a",
+            ForgeRole::Bridge,
+            &["read:user".to_string(), "read:misc".to_string()],
+            &crate::forge::attest::test_key(),
+        )
+        .unwrap();
+        let edited = att("tok").replace("scopes=", "scopes=read:misc,");
         for (why, bad) in [
             ("another token", att("someone-elses-token")),
             ("no attestation at all", String::new()),
             ("an unreadable one", "garbage".to_string()),
             ("a scope the row lacks", over),
+            ("scopes edited after signing", edited),
         ] {
             let e = install_credential(&sys, &f, &http, "tok", &bad)
                 .await
@@ -221,7 +241,8 @@ file = "{d}/cred/forge.token"
                     .unwrap(),
                 "tok123",
                 "bridge-a",
-                ForgeRole::Bridge
+                ForgeRole::Bridge,
+                &crate::forge::attest::test_key().public_key()
             )
             .is_ok(),
             "the attestation is kept beside the token for doctor"

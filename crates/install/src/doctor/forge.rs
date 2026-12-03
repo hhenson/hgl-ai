@@ -568,7 +568,10 @@ async fn token_check(
     let attested = sys
         .read_to_string(&attestation)
         .map_err(|e| format!("no attestation of its scopes beside it ({})", e.kind()))
-        .and_then(|text| crate::forge::attest::verify(&text, token, user, role));
+        .and_then(|text| {
+            let issuer = crate::forge::attest::issuer_public_key(sys, f)?;
+            crate::forge::attest::verify(&text, token, user, role, &issuer)
+        });
     if let Err(why) = attested {
         return Check::fail(
             name,
@@ -599,7 +602,7 @@ mod tests {
     use crate::sys::fake::Fake;
 
     fn forge(dir: &std::path::Path) -> ForgeInstall {
-        let f: ForgeInstall = toml::from_str(&format!(
+        let mut f: ForgeInstall = toml::from_str(&format!(
             r#"
 product = "forgejo"
 lts_line = "15"
@@ -628,6 +631,7 @@ role = "builder"
             d = dir.display()
         ))
         .unwrap();
+        f.attestation_key = Some(crate::forge::attest::test_key().public_key());
         f.validate().unwrap();
         f
     }
@@ -733,7 +737,15 @@ role = "builder"
         let scopes: Vec<String> = row(role).scopes.iter().map(|s| s.to_string()).collect();
         sys.write(
             &crate::forge::attest::beside(token_file),
-            crate::forge::attest::render(token, user, role, &scopes).as_bytes(),
+            crate::forge::attest::render(
+                token,
+                user,
+                role,
+                &scopes,
+                &crate::forge::attest::test_key(),
+            )
+            .unwrap()
+            .as_bytes(),
             0o644,
         )
         .unwrap();
@@ -1254,8 +1266,8 @@ role = "builder"
     async fn the_hub_fails_a_token_the_forge_records_with_more_than_its_row() {
         let dir = tempfile::tempdir().unwrap();
         let sys = setup(dir.path());
-        let rows = "lander\u{1f}a\u{1f}read:user,write:repository,write:issue\n\
-                    builder-a\u{1f}b\u{1f}read:repository,read:misc\n";
+        let rows = "lander\u{1f}a\u{1f}read:user,write:repository,write:issue\u{1f}aaaaaaaa\n\
+                    builder-a\u{1f}b\u{1f}read:repository,read:misc\u{1f}bbbbbbbb\n";
         sys.on(move |c| {
             if c.program == "sqlite3" {
                 crate::sys::Output::success(rows)

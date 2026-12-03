@@ -26,18 +26,36 @@ pub struct Outcome {
     pub route_ok: bool,
 }
 
+/// The host and port of an `http(s)://host[:port]/...` address.
+pub fn host_port(url: &str) -> Option<(String, u16)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    let default = match scheme {
+        "https" => 443,
+        "http" => 80,
+        _ => return None,
+    };
+    if let Some(inner) = authority.strip_prefix('[') {
+        let (host, tail) = inner.split_once(']')?;
+        let port = tail
+            .strip_prefix(':')
+            .map_or(Some(default), |p| p.parse().ok())?;
+        return Some((host.to_string(), port));
+    }
+    match authority.rsplit_once(':') {
+        Some((h, p)) => Some((h.to_string(), p.parse().ok()?)),
+        None => Some((authority.to_string(), default)),
+    }
+}
+
 /// The probe's output for this process's own context.
 pub async fn run(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> String {
     let file = f.credential.as_ref().map(|c| sys.env().expand(&c.file));
-    // Reachability first, with no token: a context that can reach a private forge but cannot
-    // authenticate is not a context with no route.
-    let route = http
-        .send(Req::anonymous(format!(
-            "{}/api/v1/version",
-            f.url.trim_end_matches('/')
-        )))
-        .await
-        .is_ok();
+    // Reachability first, with no token and below HTTP: can a connection be made to the forge's
+    // address at all. A TLS or protocol failure after the connection is a different failure and
+    // does not count as "no route"; a context that can connect but cannot log in is not a
+    // context with no route.
+    let route = host_port(&f.url).is_some_and(|(host, port)| sys.port_open(&host, port));
     let credential = file.as_deref().is_some_and(|p| sys.can_read(p));
     let token = file.as_deref().and_then(|p| read_token(sys, p).ok());
     let repo = f.repos.first().map(String::as_str).unwrap_or_default();
@@ -113,6 +131,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_forges_host_and_port_come_from_its_address() {
+        assert_eq!(
+            host_port("https://f.example/forge"),
+            Some(("f.example".into(), 443))
+        );
+        assert_eq!(
+            host_port("http://10.0.0.1:3000"),
+            Some(("10.0.0.1".into(), 3000))
+        );
+        assert_eq!(
+            host_port("https://[::1]:8443/x"),
+            Some(("::1".into(), 8443))
+        );
+        assert_eq!(host_port("ftp://x"), None);
+        assert_eq!(host_port("nonsense"), None);
+    }
+
+    #[test]
     fn the_probes_lines_read_back_and_nothing_else_does() {
         let o =
             parse("credential readable\ntoken invalid\nfetch ok\nport FAIL\nroute ok\n").unwrap();
@@ -131,5 +167,39 @@ mod tests {
         assert!(parse("credential readable\ntoken ok\nfetch ok\n").is_none());
         assert!(parse("").is_none());
         assert!(parse("sudo: a password is required\n").is_none());
+    }
+
+    fn forge() -> ForgeInstall {
+        toml::from_str(
+            r#"
+product = "forgejo"
+lts_line = "15"
+version = "15.0.12"
+url = "https://forge.example/forge"
+owner = "fleet"
+repos = ["one"]
+binary = "/usr/local/bin/forgejo"
+"#,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_route_is_a_connection_and_a_failure_above_it_does_not_unmake_it() {
+        use crate::forge::api::fake::Scripted;
+        let dir = tempfile::tempdir().unwrap();
+        let sys = crate::sys::fake::Fake::new(dir.path(), crate::Os::Linux);
+        // The address accepts a connection; TLS and the HTTP exchange then fail.
+        let broken = Scripted::new(|_| Err("request failed".into()));
+        sys.ports_open.set(true);
+        let out = run(&sys, &forge(), &broken).await;
+        assert!(out.contains("route ok"), "{out}");
+        assert!(out.contains("port FAIL"), "{out}");
+        // Nothing accepts a connection: no route.
+        sys.ports_open.set(false);
+        let out = run(&sys, &forge(), &broken).await;
+        assert!(out.contains("route FAIL"), "{out}");
+        // The connection was made to the forge's own host and port, not to a proxy's.
+        assert!(sys.queries().iter().all(|q| !q.contains("curl")));
     }
 }

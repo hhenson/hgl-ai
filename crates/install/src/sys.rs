@@ -302,6 +302,19 @@ pub trait System {
     ) -> io::Result<()> {
         crate::forge::handoff::hand_over_in(root, rel, mode, uid, gid)
     }
+    /// `root/rel` is created (it must not exist), filled with `contents`, given `mode` and the
+    /// owner `uid:gid`, all on its open descriptor, reached through no link.
+    fn create_secret_file(
+        &self,
+        root: &Path,
+        rel: &Path,
+        contents: &[u8],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> io::Result<()> {
+        crate::forge::handoff::create_in(root, rel, contents, mode, uid, gid)
+    }
     /// Run a command that changes the host.
     fn run(&self, cmd: &Cmd) -> io::Result<Output>;
     /// Ask the person at the terminal; `false` without one.
@@ -528,6 +541,21 @@ impl System for DryRun<'_> {
     }
     fn lock_exclusive(&self, _p: &Path) -> io::Result<Box<dyn std::any::Any>> {
         Ok(Box::new(()))
+    }
+    fn create_secret_file(
+        &self,
+        root: &Path,
+        rel: &Path,
+        _contents: &[u8],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> io::Result<()> {
+        self.say(&format!(
+            "would create {} ({mode:o}, {uid}:{gid})",
+            root.join(rel).display()
+        ));
+        Ok(())
     }
     fn hand_over_file(
         &self,
@@ -1151,6 +1179,35 @@ pub(crate) mod fake {
         fn chmod(&self, p: &Path, mode: u32) -> io::Result<()> {
             self.guard(p);
             set_mode(p, mode)
+        }
+        fn create_secret_file(
+            &self,
+            root: &Path,
+            rel: &Path,
+            contents: &[u8],
+            mode: u32,
+            uid: u32,
+            gid: u32,
+        ) -> io::Result<()> {
+            let p = root.join(rel);
+            self.guard(&p);
+            let cmd = Cmd::new("create-secret").args([
+                p.display().to_string(),
+                format!("{mode:o}"),
+                format!("{uid}:{gid}"),
+            ]);
+            self.cmds.borrow_mut().push((true, cmd.clone()));
+            let out = (self.respond.borrow())(&cmd);
+            if !out.ok() {
+                return Err(io::Error::other(out.detail()));
+            }
+            // The create is exclusive: a name that exists (a link, a file) is never reused.
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&p)?;
+            io::Write::write_all(&mut f, contents)?;
+            set_mode(&p, mode)
         }
         fn lock_exclusive(&self, p: &Path) -> io::Result<Box<dyn std::any::Any>> {
             self.guard(p);

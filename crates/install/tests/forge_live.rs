@@ -139,6 +139,12 @@ async fn a_real_forge_holds_each_row_and_doctor_sees_a_departure() {
         .to_string();
     let port = free_port();
     let data = root.join("data");
+    // The host's own service manager knows a forge unit that is not this fixture's, and the
+    // install is right to refuse it. The fixture asks a manager that has no such unit; the
+    // production refusal is the unit tests' (the_unit_the_service_manager_has_loaded_...).
+    let stub = root.join("no-service-manager");
+    std::fs::write(&stub, "#!/bin/sh\nprintf 'not-found\\n'\n").unwrap();
+    std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let f: ForgeInstall = toml::from_str(&format!(
         r#"
 product = "forgejo"
@@ -156,6 +162,7 @@ download_base = "https://releases.invalid/download"
 releases_url = "https://releases.invalid/api"
 admin_token_file = "{data}/admin.token"
 unit_dir = "{root}/units"
+service_manager = "{root}/no-service-manager"
 [[user]]
 name = "lander"
 role = "lander"
@@ -364,7 +371,10 @@ role = "builder"
     let over_file = root.join("over.token");
     std::fs::write(&over_file, format!("{over}\n")).unwrap();
     sys.chmod(&over_file, 0o600).unwrap();
+    let issuer_seed = read(&data.join("attest.seed"));
+    let issuer = nkeys::KeyPair::from_seed(&issuer_seed).unwrap();
     let mut held = f.clone();
+    held.attestation_key = Some(issuer.public_key());
     held.server = None;
     held.users.clear();
     held.credential = Some(ForgeCredential {
@@ -381,7 +391,14 @@ role = "builder"
         .expect("the over-scoped token is in the forge's table");
     std::fs::write(
         attest::beside(&over_file),
-        attest::render(&over, "bridge-a", ForgeRole::Bridge, &over_row.scopes),
+        attest::render(
+            &over,
+            "bridge-a",
+            ForgeRole::Bridge,
+            &over_row.scopes,
+            &issuer,
+        )
+        .unwrap(),
     )
     .unwrap();
     let e = scopes::check(&sys, &f).unwrap_err();

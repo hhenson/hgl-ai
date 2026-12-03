@@ -1017,6 +1017,7 @@ binary = "/usr/local/bin/forgejo"   # a link `forge install` makes to the releas
 code_owner = "owner-login"     # optional: the repository code owner (CODEOWNERS)
 seat_access = "interim"        # or "confined", after cut-over (FORGE-19)
 seat_launcher = ["/usr/bin/env"]  # how a turn is run on this host; see Contexts
+attestation_key = "U..."       # the issuer's public key, on a host that holds a credential
 
 [forge_install.server]         # the forge's host only
 listen = "127.0.0.1:3000"      # not a public address
@@ -1026,7 +1027,8 @@ bin_dir = "/opt/forgejo"       # root's: releases, apart from data_dir
 database = "sqlite3"
 download_base = "https://releases.example/download"      # <base>/v<version>/<asset>
 releases_url = "https://releases.example/api/releases"   # JSON array with `tag_name`
-admin_token_file = "/var/lib/forgejo/admin.token"
+admin_token_file = "/var/lib/forgejo/admin.token"   # under data_dir
+# service_manager = "systemctl"     # the command that asks the manager about the unit
 
 [[forge_install.user]]         # one per row of the table below
 name = "lander"
@@ -1047,10 +1049,11 @@ file = "~/.config/hgl-ai/forge.token"
    recorded beside it (a release found there later is used only while it still matches),
    generates the secrets once, writes `app.ini` and the unit, migrates, starts, and makes
    the owner's administrator account and its token. Everything from `/` down to `bin_dir` and
-   to the directory that holds `binary` must be root's and not group- or world-writable, both
-   along the path as configured (a link in a writable directory decides where it leads) and
-   along where it resolves: whoever owns or can write a directory can replace its entries,
-   and a service-owned parent is named as such. The install refuses before it writes anything
+   to the directory that holds `binary` must be root's and not group- or world-writable. The
+   path is walked one component at a time as the kernel walks it: every directory passed through
+   is checked, each one that holds a link and each one a link leads through, however long the
+   chain (a cycle or more than sixteen links is refused). Whoever owns or can write a directory
+   can replace its entries, and a service-owned parent is named as such. The install refuses before it writes anything
    otherwise, and also when metadata or a link cannot be read. `--dry-run` lists every step.
    - **Adoption.** A forge that already runs has an `app.ini` the install never rewrites.
      It checks that the file says what `[forge_install]` says (run user, work path, address,
@@ -1060,8 +1063,11 @@ file = "~/.config/hgl-ai/forge.token"
      it; a path with whitespace or quoting cannot be listed in the unit's `ReadWritePaths`
      and is refused before any write. An installed unit that runs from another configuration
      file, one that names no `--config` at all (the forge would then choose its own), or one whose
-     `app.ini` is missing, is not a fresh install and is refused; the unit is read as the service
-     manager merges it with its drop-ins (`systemctl cat`). The
+     `app.ini` is missing, is not a fresh install and is refused; the unit is what the service
+     manager has loaded (`systemctl show`: its state, its `ExecStart` with drop-ins merged,
+     and the command line of the running process), not the files on disk. A manager that cannot
+     answer is not a unit that is absent: the install refuses. The running process must have been
+     started with the same `--config`. The
      binary that runs now is copied once to `bin_dir` as `<product>-previous`, which is the
      rollback target.
    - **Restart owed.** Before the link or the unit of a running forge changes, a marker
@@ -1073,7 +1079,11 @@ file = "~/.config/hgl-ai/forge.token"
      new name. A file written (root's, 0600) and not yet handed to the service user is handed
      over on every run, through its open descriptor: it must be one regular file under
      `data_dir` with one name, reached through no link (the service user owns that directory),
-     and its mode and owner are set on that descriptor, not on a pathname. So
+     and its mode and owner are set on that descriptor, not on a pathname. A new token file is
+     created exclusively, filled, and given its mode and owner on one descriptor, never by
+     pathname, so nothing the service user does to the name in between changes where it goes;
+     a leftover that is empty or not a token is replaced. A FIFO at the name is refused (the
+     open does not block). So
      `admin_token_file` must be under `data_dir`.
 2. **Provision** (as `run_user`). `hgl-ai forge provision` makes each user, issues its token
    with its row's scopes into `<data_dir>/tokens/<name>` (mode 0600), gives it its row's
@@ -1087,8 +1097,15 @@ file = "~/.config/hgl-ai/forge.token"
 3. **Deliver.** On each consuming host, as the bridge's own user, `hgl-ai forge credential
    install --from - --attest FILE` takes the token on standard input (never as an argument) and
    the attestation `provision` wrote beside it (`<token file>.attest`). The attestation is the
-   forge's own record of the scopes it issued the token with, read back from its table at
-   issuance and bound to the token by its SHA-256, its user and its role; it holds no secret.
+   forge's own record of the scopes it issued the token with, read back from its table and
+   bound to the token by its SHA-256, its last eight characters (the forge's handle for the
+   row), its user and its role, all under an Ed25519 signature of the hub's issuer key. `provision`
+   makes the key once (`attest.seed`, the service user's, 0600) and prints its public half, which
+   each host that holds a credential sets as `attestation_key`; nothing is accepted that the key
+   did not sign, so editing the scopes breaks it. It holds no secret. A token whose attestation
+   is missing or no longer verifies (a run stopped before it, a table that could not be read, a
+   token from before attestations) is attested by the next `provision`, found by its last eight
+   characters.
    The command refuses, and writes nothing, unless the attestation names this token, this user
    and role and lists nothing beyond the row. It then checks that the token is that user's and
    has its row's rights and no others, and only then writes it to
@@ -1116,7 +1133,7 @@ What each user's token holds (FORGE-4). Every token also reads its own user.
 **Contexts (FORGE-19).** The provider owns its address and credential delivery on each host.
 `doctor` runs the provider's probe, `hgl-ai forge probe` (can the credential file be opened,
 does it hold a token the install accepts, can a fleet repository be fetched with the host's
-own Git configuration, can the port be read, does the forge's address answer at all, with no
+own Git configuration, can the port be read, can a connection be made to the forge's address at all, below HTTP and with no
 credential), in each context that consumes the forge on the
 host: always the bridge's own, and a turn's through `seat_launcher`, the command line that
 runs a program the way a turn is run (an unconfined host: `["/usr/bin/env"]`). The bridge's

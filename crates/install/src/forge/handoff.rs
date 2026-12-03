@@ -24,7 +24,7 @@ pub fn hand_over_in(root: &Path, rel: &Path, mode: u32, uid: u32, gid: u32) -> i
     let fd = rustix::fs::openat2(
         &dir,
         rel,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
         Mode::empty(),
         rustix::fs::ResolveFlags::BENEATH
             | rustix::fs::ResolveFlags::NO_SYMLINKS
@@ -35,7 +35,7 @@ pub fn hand_over_in(root: &Path, rel: &Path, mode: u32, uid: u32, gid: u32) -> i
     let fd = openat(
         &dir,
         rel,
-        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
         Mode::empty(),
     )
     .map_err(io::Error::from)?;
@@ -55,6 +55,47 @@ pub fn hand_over_in(root: &Path, rel: &Path, mode: u32, uid: u32, gid: u32) -> i
     fchmod(&fd, Mode::from_bits_truncate(mode as rustix::fs::RawMode)).map_err(io::Error::from)?;
     fchown(&fd, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid))).map_err(io::Error::from)?;
     Ok(())
+}
+
+/// `root/rel` is made (it must not exist), filled and given its mode and owner on one open
+/// descriptor, reached through no link: nothing the owner of `root` can do to a name between the
+/// calls changes where the bytes or the ownership go.
+pub fn create_in(
+    root: &Path,
+    rel: &Path,
+    contents: &[u8],
+    mode: u32,
+    uid: u32,
+    gid: u32,
+) -> io::Result<()> {
+    use std::io::Write as _;
+    let dir = open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    // Created owner-only whatever the umask says; the mode asked for is set on the descriptor.
+    #[cfg(target_os = "linux")]
+    let fd = rustix::fs::openat2(
+        &dir,
+        rel,
+        flags,
+        Mode::from_bits_truncate(0o600),
+        rustix::fs::ResolveFlags::BENEATH
+            | rustix::fs::ResolveFlags::NO_SYMLINKS
+            | rustix::fs::ResolveFlags::NO_MAGICLINKS,
+    )
+    .map_err(io::Error::from)?;
+    #[cfg(not(target_os = "linux"))]
+    let fd = openat(&dir, rel, flags, Mode::from_bits_truncate(0o600)).map_err(io::Error::from)?;
+    let mut file = std::fs::File::from(fd);
+    file.write_all(contents)?;
+    fchmod(&file, Mode::from_bits_truncate(mode as rustix::fs::RawMode))
+        .map_err(io::Error::from)?;
+    fchown(&file, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid))).map_err(io::Error::from)?;
+    file.sync_all()
 }
 
 #[cfg(test)]
@@ -119,5 +160,45 @@ mod tests {
         std::fs::write(dir.path().join("a"), "x").unwrap();
         std::fs::hard_link(dir.path().join("a"), dir.path().join("b")).unwrap();
         assert!(hand_over_in(dir.path(), Path::new("a"), 0o600, u, g).is_err());
+    }
+
+    #[test]
+    fn a_new_file_is_made_on_one_descriptor_and_never_over_a_name_that_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let (u, g) = me();
+        create_in(dir.path(), Path::new("t"), b"secret\n", 0o600, u, g).unwrap();
+        let md = std::fs::metadata(dir.path().join("t")).unwrap();
+        assert_eq!(md.permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(dir.path().join("t")).unwrap(), b"secret\n");
+        // A name that exists is refused, a link planted at the name is not followed, and what it
+        // pointed at is left alone.
+        assert!(create_in(dir.path(), Path::new("t"), b"x", 0o600, u, g).is_err());
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.path().join("planted")).unwrap();
+        assert!(create_in(dir.path(), Path::new("planted"), b"x", 0o600, u, g).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::os::unix::fs::symlink(&victim, dir.path().join("sub/other")).unwrap();
+        assert!(create_in(dir.path(), Path::new("sub/other"), b"x", 0o600, u, g).is_err());
+    }
+
+    #[test]
+    fn a_fifo_at_the_name_is_refused_and_does_not_hang_the_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("p");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (u, g) = me();
+        let root = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(hand_over_in(&root, Path::new("p"), 0o600, u, g));
+        });
+        let r = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("hand_over_in blocked on a FIFO");
+        assert!(r.is_err());
     }
 }

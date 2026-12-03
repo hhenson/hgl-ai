@@ -21,6 +21,8 @@ pub struct Recorded {
     pub user: String,
     pub name: String,
     pub scopes: Vec<String>,
+    /// The last eight characters of the token: the forge's own handle for which token this is.
+    pub last_eight: String,
 }
 
 const SEP: char = '\u{1f}';
@@ -58,7 +60,7 @@ pub fn recorded_tokens(sys: &dyn System, s: &ForgeServer) -> Result<Vec<Recorded
                 .arg(SEP.to_string())
                 .arg(db.display().to_string())
                 .arg(
-                    "select u.lower_name, a.name, a.scope from access_token a \
+                    "select u.lower_name, a.name, a.scope, a.token_last_eight from access_token a \
                      join \"user\" u on u.id = a.uid",
                 ),
         )
@@ -73,7 +75,9 @@ pub fn recorded_tokens(sys: &dyn System, s: &ForgeServer) -> Result<Vec<Recorded
     let mut v = Vec::new();
     for line in out.stdout.lines().filter(|l| !l.trim().is_empty()) {
         let mut f = line.split(SEP);
-        let (Some(user), Some(name), Some(scope)) = (f.next(), f.next(), f.next()) else {
+        let (Some(user), Some(name), Some(scope), Some(last)) =
+            (f.next(), f.next(), f.next(), f.next())
+        else {
             return Err("an unreadable row in the forge's token table".into());
         };
         v.push(Recorded {
@@ -85,6 +89,7 @@ pub fn recorded_tokens(sys: &dyn System, s: &ForgeServer) -> Result<Vec<Recorded
                 .filter(|x| !x.is_empty())
                 .map(str::to_string)
                 .collect(),
+            last_eight: last.trim().to_string(),
         });
     }
     Ok(v)
@@ -149,6 +154,7 @@ mod tests {
             user: user.into(),
             name: "t".into(),
             scopes: scopes.iter().map(|s| s.to_string()).collect(),
+            last_eight: "abcdefgh".into(),
         }
     }
 
@@ -235,9 +241,9 @@ role = "builder"
     fn the_hub_reads_every_token_of_each_user_from_the_forges_record() {
         let dir = tempfile::tempdir().unwrap();
         let f = forge(dir.path());
-        let rows = "lander\u{1f}hgl-ai-1\u{1f}read:user,write:repository,write:issue\n\
-                    builder-a\u{1f}hgl-ai-2\u{1f}read:user,read:repository,read:issue\n\
-                    fleet\u{1f}admin\u{1f}all\n";
+        let rows = "lander\u{1f}hgl-ai-1\u{1f}read:user,write:repository,write:issue\u{1f}aaaaaaaa\n\
+                    builder-a\u{1f}hgl-ai-2\u{1f}read:user,read:repository,read:issue\u{1f}bbbbbbbb\n\
+                    fleet\u{1f}admin\u{1f}all\u{1f}cccccccc\n";
         let sys = host(dir.path(), rows);
         let ok = check(&sys, &f).unwrap();
         assert!(ok.contains("2 tokens of 2 users"), "{ok}");
@@ -248,7 +254,7 @@ role = "builder"
             "{q}"
         );
         // An extra token with more than the row, however it came to exist, fails.
-        let rows = "builder-a\u{1f}old\u{1f}read:repository,write:package\n";
+        let rows = "builder-a\u{1f}old\u{1f}read:repository,write:package\u{1f}dddddddd\n";
         let sys = host(dir.path(), rows);
         let e = check(&sys, &f).unwrap_err();
         assert!(
