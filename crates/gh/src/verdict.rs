@@ -7,7 +7,7 @@ use hgl_ai_bus::Bus;
 use hgl_ai_proto::{Kind, Note, ReceiptKind, ReviewReceipt, Role, Seat, TaskClass, Verdict};
 
 use crate::exec::Gh;
-use crate::forge::{self, Forge as _};
+use crate::forge::{self, Forge};
 use crate::{Result, Settings, gate, invalid, land, short, state};
 
 #[derive(Debug, Clone)]
@@ -123,15 +123,43 @@ pub async fn signoff<G: Gh>(
         "[{}] ({seat}) Sign-off: {repo}#{number} at {head}\n\n{}\n",
         architect.runtime, receipt.evidence
     );
-    forge::for_repo(gh, s, &repo)
-        .map_err(crate::redacted_gh_error("posting the sign-off comment"))?
-        .post_comment(&repo, number, &comment)
-        .await
-        .map_err(crate::redacted_gh_error("posting the sign-off comment"))?;
+    post_once(
+        &forge::for_repo(gh, s, &repo)
+            .map_err(crate::redacted_gh_error("posting the sign-off comment"))?,
+        s,
+        &repo,
+        number,
+        &comment,
+    )
+    .await
+    .map_err(crate::redacted_gh_error("posting the sign-off comment"))?;
     bus.send(&note).await?;
     Ok(VerdictOutcome::Sent(format!(
         "sign-off for {repo}#{number} at {head}: commented and sent"
     )))
+}
+
+/// Post `body` on the pull request unless a note author's comment with exactly this text is
+/// there already. The text names the repository, pull request and head, so it is the
+/// operation's identity: a retry after an answer that was lost (a truncated response, a
+/// timeout) finds what the first attempt made instead of posting a second comment.
+async fn post_once(
+    forge: &impl Forge,
+    s: &Settings,
+    repo: &str,
+    number: u64,
+    body: &str,
+) -> Result<()> {
+    let comments = forge.issue_comments(repo, number).await?;
+    let want = body.trim_end();
+    if crate::bot::by_note_authors(&comments, &s.note_authors)
+        .iter()
+        .any(|c| c.body.trim_end() == want)
+    {
+        return Ok(());
+    }
+    forge.post_comment(repo, number, body).await?;
+    Ok(())
 }
 
 /// The body with a first line that names the runtime and the action (PROTO-11), unless it
@@ -274,9 +302,7 @@ pub async fn verdict<G: Gh>(
         )));
     }
     if o.comment {
-        forge::for_repo(gh, s, repo)?
-            .post_comment(repo, number, &body)
-            .await?;
+        post_once(&forge::for_repo(gh, s, repo)?, s, repo, number, &body).await?;
     }
     let mut sent = Vec::new();
     for seat in &to {
@@ -305,6 +331,47 @@ mod tests {
     use crate::testutil::{fixture, settings};
 
     const HEAD: &str = "1f461fa77bba922fe81383df4c475feb58b7c233";
+
+    fn writes(gh: &FakeGh) -> usize {
+        gh.calls().iter().filter(|c| c.contains("-X POST")).count()
+    }
+
+    /// Review finding 2 on #869: the forge kept the comment but the answer was lost (a
+    /// truncated response). The retry of the same verdict finds it and posts no second one.
+    #[tokio::test]
+    async fn a_retry_after_a_lost_answer_finds_the_comment_the_first_attempt_made() {
+        let s = settings();
+        let text = with_first_line("Read in full.", "claude", Kind::Approved, "alpha", 7, HEAD);
+        let first = FakeGh::default()
+            .on("issues/7/comments?", "[]")
+            .on("-X POST", "{\"id\":");
+        let forge = crate::forge::for_repo(&first, &s, "alpha").unwrap();
+        assert!(post_once(&forge, &s, "alpha", 7, &text).await.is_err());
+        assert_eq!(writes(&first), 1);
+
+        // The forge persisted it: the retry reads it back and writes nothing.
+        let ours = serde_json::json!([{"user": {"login": s.note_authors[0]}, "body": text}]);
+        let retry = FakeGh::default()
+            .on("issues/7/comments?", &ours.to_string())
+            .on("-X POST", "{}");
+        let forge = crate::forge::for_repo(&retry, &s, "alpha").unwrap();
+        post_once(&forge, &s, "alpha", 7, &text).await.unwrap();
+        assert_eq!(writes(&retry), 0);
+
+        // The same text from anyone else is not ours; and other text is not this verdict.
+        for (login, body) in [
+            ("stranger", text.as_str()),
+            (s.note_authors[0].as_str(), "other"),
+        ] {
+            let list = serde_json::json!([{"user": {"login": login}, "body": body}]);
+            let gh = FakeGh::default()
+                .on("issues/7/comments?", &list.to_string())
+                .on("-X POST", "{}");
+            let forge = crate::forge::for_repo(&gh, &s, "alpha").unwrap();
+            post_once(&forge, &s, "alpha", 7, &text).await.unwrap();
+            assert_eq!(writes(&gh), 1, "{login}");
+        }
+    }
 
     #[test]
     fn first_lines() {

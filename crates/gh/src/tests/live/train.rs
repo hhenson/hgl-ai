@@ -2166,6 +2166,10 @@ async fn refused_merge_response_is_durable_and_cancels_immediately() {
     let main = serde_json::json!({"object":{"sha":ahead}}).to_string();
     let gh = FakeGh::default()
         .on("-X POST", "")
+        .on(
+            "git/ref/heads/car",
+            &serde_json::json!({"object":{"sha":own}}).to_string(),
+        )
         .on("pulls/7", &pr)
         .on("git/ref/heads/main", &main);
     let lock = LandLock::acquire(&b, "alpha", "first", Duration::ZERO)
@@ -2223,6 +2227,98 @@ async fn refused_merge_response_is_durable_and_cancels_immediately() {
     .await
     .unwrap();
     assert!(snap.train.pending.is_none());
+    lock.release().await;
+}
+
+#[tokio::test]
+async fn a_car_branch_that_moved_before_the_merge_is_not_merged_into() {
+    let Some(h) = hub() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| -> String {
+        let output = Command::new("git")
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", dir.path().join("none"))
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap().trim().into()
+    };
+    git(&["init", "-q", "--template=", "-b", "main"]);
+    std::fs::write(dir.path().join("base"), "base").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    git(&["switch", "-qc", "car"]);
+    std::fs::write(dir.path().join("own"), "own").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "own"]);
+    let own = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-q", "main"]);
+    std::fs::write(dir.path().join("ahead"), "ahead").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "ahead"]);
+    let ahead = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-q", "car"]);
+    let b = bus(&h).await;
+    let s = settings();
+    let pr = serde_json::json!({"number":7,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":own,"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string();
+    let main = serde_json::json!({"object":{"sha":ahead}}).to_string();
+    let gh = FakeGh::default()
+        .on("-X POST", "")
+        .on(
+            "git/ref/heads/car",
+            &serde_json::json!({"object":{"sha":ahead}}).to_string(),
+        )
+        .on("pulls/7", &pr)
+        .on("git/ref/heads/main", &main);
+    let lock = LandLock::acquire(&b, "alpha", "first", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    snap.train.cars.push(train::Car {
+        pr: 7,
+        own: own.clone(),
+        ready_at: "20261129T000000Z".into(),
+        head: own,
+        ahead: None,
+        merge: None,
+        asked: None,
+        asked_at: None,
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
+        review_asked: None,
+        rebuild: false,
+        unproven: false,
+        tool_merges: vec![],
+    });
+    train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
+    let e = train::merge_car(
+        &gh,
+        &s,
+        &b,
+        "alpha",
+        &lock,
+        &mut snap,
+        0,
+        &ahead,
+        dir.path().to_str().unwrap(),
+        false,
+        &AllowMerge,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        e.to_string().contains("train heads changed before merge"),
+        "{e}"
+    );
+    assert!(
+        gh.calls().iter().all(|c| !c.contains("-X POST")),
+        "no merge was sent: {:?}",
+        gh.calls()
+    );
     lock.release().await;
 }
 
@@ -2929,7 +3025,14 @@ async fn merge_recovery_proves_tree_parents_and_recorded_response() {
     };
     let main = serde_json::json!({"object":{"sha":ahead}}).to_string();
     let before = FakeGh::default()
-        .on("-X POST", &serde_json::json!({"sha":merged}).to_string())
+        .on(
+            "-X POST",
+            &serde_json::json!({"sha":merged,"parents":[{"sha":own},{"sha":ahead}]}).to_string(),
+        )
+        .on(
+            "git/ref/heads/car",
+            &serde_json::json!({"object":{"sha":own}}).to_string(),
+        )
         .on("pulls/7", &pr(&own))
         .on("git/ref/heads/main", &main);
     let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
@@ -3057,7 +3160,14 @@ async fn unproven_merge_is_never_reset_or_propagated() {
     };
     let main = serde_json::json!({"object":{"sha":ahead}}).to_string();
     let before = FakeGh::default()
-        .on("-X POST", &serde_json::json!({"sha":merged}).to_string())
+        .on(
+            "-X POST",
+            &serde_json::json!({"sha":merged,"parents":[{"sha":own},{"sha":ahead}]}).to_string(),
+        )
+        .on(
+            "git/ref/heads/car",
+            &serde_json::json!({"object":{"sha":own}}).to_string(),
+        )
         .on("pulls/7", &pr(&own))
         .on("git/ref/heads/main", &main);
     let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
@@ -5363,7 +5473,14 @@ async fn three_car_step_builds_then_detects_conflict_after_restart() {
     };
     let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
     let first = FakeGh::default()
-        .on("-X POST", &serde_json::json!({"sha":merged}).to_string())
+        .on(
+            "-X POST",
+            &serde_json::json!({"sha":merged,"parents":[{"sha":one},{"sha":main}]}).to_string(),
+        )
+        .on(
+            "git/ref/heads/one",
+            &serde_json::json!({"object":{"sha":one}}).to_string(),
+        )
         .on("pulls/1", &pr(1, &one))
         .on("git/ref/heads/main", &main_json);
     let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
@@ -5548,7 +5665,14 @@ async fn changed_gate_refuses_merge_before_post() {
     };
     let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
     let first = FakeGh::default()
-        .on("-X POST", &serde_json::json!({"sha":merged}).to_string())
+        .on(
+            "-X POST",
+            &serde_json::json!({"sha":merged,"parents":[{"sha":one},{"sha":main}]}).to_string(),
+        )
+        .on(
+            "git/ref/heads/car",
+            &serde_json::json!({"object":{"sha":one}}).to_string(),
+        )
         .on("pulls/1", &pr(1, &one))
         .on("git/ref/heads/main", &main_json);
     let lock = LandLock::acquire(&b, "alpha", "test", Duration::ZERO)
@@ -5956,8 +6080,23 @@ async fn one_pass_builds_successive_clean_cars_after_read_back() {
         serde_json::json!({"tree":{"sha":tree_two},"parents":[{"sha":two},{"sha":merge_one}]})
             .to_string();
     let mut gh = FakeGh::default()
-        .once("-X POST", &serde_json::json!({"sha":merge_one}).to_string())
-        .on("-X POST", &serde_json::json!({"sha":merge_two}).to_string())
+        .once(
+            "-X POST",
+            &serde_json::json!({"sha":merge_one,"parents":[{"sha":one},{"sha":main}]}).to_string(),
+        )
+        .on(
+            "-X POST",
+            &serde_json::json!({"sha":merge_two,"parents":[{"sha":two},{"sha":merge_one}]})
+                .to_string(),
+        )
+        .on(
+            "git/ref/heads/one",
+            &serde_json::json!({"object":{"sha":one}}).to_string(),
+        )
+        .on(
+            "git/ref/heads/two",
+            &serde_json::json!({"object":{"sha":two}}).to_string(),
+        )
         .on(&format!("git/commits/{merge_one}"), &commit_one)
         .on(&format!("git/commits/{merge_two}"), &commit_two)
         .on("git/ref/heads/main", &main_json);

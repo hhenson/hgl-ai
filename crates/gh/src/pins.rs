@@ -564,6 +564,7 @@ async fn sync_pins<G: Gh>(
             async {
                 let main = gate::main_head(gh, s, &s.wrapper).await?;
                 let forge = forge::for_repo(gh, s, &s.wrapper)?;
+                let fence = Guard::new(Some(bus), None);
                 let published = forge
                     .publish_gitlink_commit(
                         &s.wrapper,
@@ -580,9 +581,10 @@ async fn sync_pins<G: Gh>(
                                 })
                                 .collect(),
                         },
+                        &fence,
                     )
                     .await?;
-                let n = forge
+                let opened = forge
                     .open_pull_request(
                         &s.wrapper,
                         &NewPullRequest {
@@ -598,6 +600,18 @@ async fn sync_pins<G: Gh>(
                         Error::Response { .. } => invalid("no pull request number"),
                         e => e,
                     })?;
+                // The head the forge reports for the pull request is what was published; a
+                // branch that moved between is not landed as the commit made here.
+                if opened.head != published.head {
+                    return Err(invalid(format!(
+                        "{}#{} opened at {}, not at the pin commit {}; not landed",
+                        s.wrapper,
+                        opened.number,
+                        short(&opened.head),
+                        short(&published.head)
+                    )));
+                }
+                let n = opened.number;
                 let made_earlier = if published.reused {
                     " (its branch made earlier)"
                 } else {

@@ -167,7 +167,7 @@ impl Gh for Github<'_> {
                 if fail(&mut writes, "draft-created") {
                     return error();
                 }
-                json!({"number": DRAFT})
+                json!({"number": DRAFT, "head": {"sha": "1".repeat(40), "ref": input()["head"]}})
             }
             (Some("PATCH"), "pulls/99") => {
                 if fail(&mut writes, "before-title") {

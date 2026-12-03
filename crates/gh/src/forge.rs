@@ -10,11 +10,12 @@
 
 pub mod forgejo;
 pub mod github;
-mod write;
+pub(crate) mod write;
 
 pub use write::{
-    BranchMerge, BranchMergeOutcome, CommentOutcome, ForgeWrite, Gitlink, GitlinkCommit,
-    NewPullRequest, PostedComment, PublishedBranch, ThreadResolution, ThreadResolveOutcome,
+    BranchMerge, BranchMergeOutcome, CommentOutcome, CreatedIssue, ForgeWrite, Gitlink,
+    GitlinkCommit, NewIssue, NewPullRequest, OpenedPullRequest, PostedComment, PublishedBranch,
+    Rerun, ReviewSubmission, ReviewVerdict, ThreadReply, ThreadResolution,
 };
 
 use std::collections::BTreeSet;
