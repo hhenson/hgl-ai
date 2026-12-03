@@ -638,10 +638,7 @@ impl GhCli {
         let shown = args.join(" ");
         let host = target_host(&args);
         let mut cmd = self.command_for_host(host)?;
-        let pin_host = args.first().is_some_and(|a| a == "api")
-            && !has_hostname_flag(&args)
-            && (!host.eq_ignore_ascii_case("github.com")
-                || matches!(self.launch, GhLaunch::Release));
+        let pin_host = args.first().is_some_and(|a| a == "api") && !has_hostname_flag(&args);
         if pin_host {
             cmd.args(["api", "--hostname", host]).args(&args[1..]);
         } else {
@@ -942,6 +939,7 @@ pub fn is_read_only(args: &[String]) -> bool {
     match a.first() {
         Some(&"api") => {
             let mut method: Option<String> = None;
+            let mut hostname: Option<&str> = None;
             let mut has_fields = false;
             let mut raw_fields: Vec<&str> = Vec::new();
             let mut typed_fields: Vec<&str> = Vec::new();
@@ -975,14 +973,29 @@ pub fn is_read_only(args: &[String]) -> bool {
                             return false;
                         }
                     }
-                    "-H" | "--header" | "--hostname" => {
+                    "-H" | "--header" => {
                         if a.get(i + 1).is_none_or(|v| v.is_empty()) {
                             return false;
                         }
                         i += 1;
                     }
-                    s if s.starts_with("--header=") || s.starts_with("--hostname=") => {
+                    s if s.starts_with("--header=") => {
                         if s.split_once('=').is_none_or(|(_, v)| v.is_empty()) {
+                            return false;
+                        }
+                    }
+                    "--hostname" => {
+                        let Some(val) = a.get(i + 1).copied() else {
+                            return false;
+                        };
+                        if val.is_empty() || hostname.replace(val).is_some() {
+                            return false;
+                        }
+                        i += 1;
+                    }
+                    s if s.starts_with("--hostname=") => {
+                        let val = &s[11..];
+                        if val.is_empty() || hostname.replace(val).is_some() {
                             return false;
                         }
                     }
@@ -1023,9 +1036,13 @@ pub fn is_read_only(args: &[String]) -> bool {
             let Some(endpoint) = endpoint else {
                 return false;
             };
-            // Raw `gh api` GraphQL exception is bound strictly to the default `"graphql"`
-            // endpoint; resolved non-default GraphQL endpoints use `Gh::graphql_read_with_token`.
-            if endpoint == "graphql" && matches!(method.as_deref(), None | Some("POST")) {
+            // Raw `gh api` GraphQL exception is bound strictly to the default provider's
+            // `"graphql"` endpoint (`github.com`); resolved non-default GraphQL endpoints use
+            // `Gh::graphql_read_with_token`.
+            if endpoint == "graphql"
+                && hostname.is_none_or(|h| h.eq_ignore_ascii_case("github.com"))
+                && matches!(method.as_deref(), None | Some("POST"))
+            {
                 if typed_fields.iter().any(|f| {
                     f.split_once('=').is_some_and(|(k, _)| {
                         k.eq_ignore_ascii_case("query") || k.eq_ignore_ascii_case("operationName")

@@ -685,9 +685,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let gh = fake_gh(
             d.path(),
-            r#"case "$2" in
-          */pulls) echo '[{"number":41,"merged_at":null,"head":{"ref":"claude/spec-place-assignment","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"o/r"}},"body":"Part of #283."}]';;
-          graphql) echo '{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}';;
+            r#"case "$*" in
+          */pulls*) echo '[{"number":41,"merged_at":null,"head":{"ref":"claude/spec-place-assignment","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"o/r"}},"body":"Part of #283."}]';;
+          *graphql*) echo '{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}';;
           *) exit 1;; esac"#,
         );
         let branch = "claude/spec-place-assignment";
@@ -728,7 +728,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let gh = fake_gh(
             d.path(),
-            r#"case "$2" in
+            r#"case "$*" in
           */issues/*) echo '{"number":41,"state":"open","pull_request":{}}';;
           */pulls/*) echo '{"state":"open","head":{"ref":"claude/spec-place-assignment","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"o/r"}}}';;
           *) exit 1;; esac"#,
