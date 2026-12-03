@@ -182,6 +182,10 @@ impl<G: Gh> Gh for PassCacheGh<'_, G> {
         self.inner.git_read_token()
     }
 
+    fn token_host(&self) -> Option<&str> {
+        self.inner.token_host()
+    }
+
     fn git_write_token(&self) -> Result<Option<&str>> {
         self.inner.git_write_token()
     }

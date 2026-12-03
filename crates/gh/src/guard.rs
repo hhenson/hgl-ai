@@ -130,6 +130,10 @@ impl<G: Gh> Gh for Checked<'_, G> {
         self.gh.git_read_token()
     }
 
+    fn token_host(&self) -> Option<&str> {
+        self.gh.token_host()
+    }
+
     async fn landing_write(
         &self,
         target: &exec::MergeRequest,
