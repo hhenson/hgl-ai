@@ -1145,6 +1145,25 @@ impl BusApi for FakeBus {
         g(&self.0.sent).push(note.clone());
         Ok(())
     }
+    async fn send_receipt(&self, note: &Note) -> Result<hgl_ai_bus::SendReceipt> {
+        note.validate().map_err(BusError::Proto)?;
+        if let Some(n) = g(&self.0.send_failures)
+            .get_mut(&note.kind)
+            .filter(|n| **n > 0)
+        {
+            *n -= 1;
+            return Err(BusError::Unreachable {
+                url: "fake".into(),
+                reason: "send failed".into(),
+            });
+        }
+        g(&self.0.sent).push(note.clone());
+        let seq = self.0.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(hgl_ai_bus::SendReceipt {
+            seq,
+            duplicate: false,
+        })
+    }
     async fn send_with_id(&self, note: &Note, id: &str) -> Result<()> {
         note.validate().map_err(BusError::Proto)?;
         g(&self.0.sent_id_calls).push((id.to_string(), note.clone()));

@@ -74,6 +74,13 @@ fn hgl(config: &Path, args: &[&str]) -> Command {
         .env_remove("HGL_AI_SEAT")
         .env_remove("HGL_AI_CONFIG")
         .env_remove("HGL_AI_HUB_CREDENTIAL")
+        // These tests are the tool outside a bridge turn, even when the suite runs inside
+        // one (hgl-ai#475).
+        .env_remove("HGL_AI_TURN")
+        .env_remove("HGL_AI_NOTE_ENDPOINT")
+        .env_remove("HGL_AI_NOTE_TOKEN")
+        .env_remove("HGL_AI_TASK_DIR")
+        .env_remove("HGL_AI_ROLE")
         .env("CODEX_HOME", codex_home(config.parent().unwrap()))
         .env("HGL_AI_USAGE_CLAUDE", config.with_extension("claude-usage"))
         .env("HGL_AI_USAGE_AGY", config.with_extension("agy-usage"))
@@ -1476,6 +1483,79 @@ if [ ! -e "$p" ]; then echo $$ > "$p.new" && mv "$p.new" "$p"; exec sleep 120; f
     until("the bridge says why", 30, &log, || {
         log().contains("was not refreshed for")
     });
+    stop_bridge(bridge, &log);
+    drop(hub);
+}
+
+/// hgl-ai#475: inside a turn, `hgl-ai note send` submits to the bridge's private endpoint;
+/// a task turn stamps the sender, repository, issue and head from the task record even
+/// when the caller passes conflicting legacy flags, with one warning. Linux only: the
+/// macOS seat profile grants the agent program and not a second binary inside the turn.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_in_turn_note_send_is_stamped_by_the_bridge() {
+    let d = Scratch::new("note-endpoint");
+    let Some(hub) = Hub::start(&d.0) else { return };
+    let g = git(&d.0);
+    remote(&g, &d.0, "demo");
+    let token = d.0.join("hub.token");
+    std::fs::write(&token, format!("{}\n", hub.token)).unwrap();
+    let bin = env!("CARGO_BIN_EXE_hgl-ai");
+    let host = d.0.join("host-a");
+    let marker = codex_home(&host).join("sent");
+    let warn = codex_home(&host).join("warn");
+    let out = codex_home(&host).join("stdout");
+    let wrong = "a".repeat(40);
+    let body = format!(
+        r#""{bin}" --config "{cfg}" note send --to claude --kind done --repo wrong \
+--issue 99 --head {wrong} --body "[gpt] Done" > "{out}" 2> "{warn}"
+date > "{marker}""#,
+        cfg = host.join("config.toml").display(),
+        warn = warn.display(),
+        out = out.display(),
+        marker = marker.display(),
+    );
+    let (dir, p) = seat_host(&d.0, &hub, &token, "host-a", &body);
+    assert!(hgl(&p, &["init"]).output().unwrap().status.success());
+    let log = || std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default();
+    let bridge = start_bridge(&d.0, &dir, &p);
+    send_w1(&p, "assign", "70", "[claude] Assign: demo#70 Seventy");
+    until("the in-turn send ran", 60, &log, || marker.exists());
+
+    let tree = dir.join("work/w1/demo-70");
+    let task = hgl_ai_tree::read_task(&tree).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let notes = rt.block_on(async {
+        let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
+            .await
+            .unwrap();
+        bus.read_notes(&[Seat::new("claude").unwrap()], 0, 20, Duration::ZERO)
+            .await
+            .unwrap()
+    });
+    let sent = notes
+        .iter()
+        .find(|n| n.note.kind == hgl_ai_proto::Kind::Done)
+        .unwrap_or_else(|| panic!("no done note: {notes:?}\n{}", log()));
+    assert_eq!(sent.note.sender, Seat::new("w1").unwrap());
+    assert_eq!(sent.note.repo.as_deref(), Some("demo"));
+    assert_eq!(sent.note.issue, 70);
+    assert_eq!(sent.note.head.as_deref(), Some(task.start.as_str()));
+    // The tool prints the sequence and the stamped header for the comment.
+    let printed = std::fs::read_to_string(&out).unwrap();
+    assert!(printed.starts_with("seq "), "{printed:?}");
+    assert!(
+        printed.contains(&format!("stamped demo#70 head={}", task.start)),
+        "{printed:?}"
+    );
+    assert!(printed.contains(" model="), "{printed:?}");
+    let warn = std::fs::read_to_string(&warn).unwrap();
+    let lines: Vec<&str> = warn.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(lines.len(), 1, "one warning per send: {warn:?}");
+    assert!(
+        lines[0].contains("ignoring --repo, --issue, --head"),
+        "{warn:?}"
+    );
     stop_bridge(bridge, &log);
     drop(hub);
 }

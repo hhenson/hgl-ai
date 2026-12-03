@@ -370,6 +370,11 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
                  `hgl-ai thread list --open` and `hgl-ai state get main` (OWN-8).\n",
             );
             let _ = writeln!(s, "Triggers in this turn: {}.", triggers(notes));
+            s.push_str(
+                "A turn with no task record names the target of each send: `hgl-ai note send \
+                 --to SEAT --kind KIND --repo REPO --issue N [--head SHA] --body-file F`; the \
+                 bridge sets the sender.\n",
+            );
             if let Some(runbook) = c.controller_runbook {
                 s.push_str(runbook);
             }
@@ -386,6 +391,9 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
             s.push_str(
                 "Run local builds in the foreground, never background them in the shell; wait for and report their summaries before ending the turn. When resolving merge conflicts, \
                  keep the merge commit separate from other fixes.\n",
+            );
+            s.push_str(
+                "The bridge sets the sender, the task and the head of your notes; `hgl-ai note send` prints the stamped header to use in the Ready comment. A note about another issue names it in the body.\n",
             );
             if let Some(checklist) = c.author_checklist {
                 s.push_str(checklist);
@@ -405,7 +413,8 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
         _ => {}
     }
     s.push_str(
-        "The `hgl-ai` skill describes the commands. Reply with `hgl-ai note send`.\n\
+        "The `hgl-ai` skill describes the commands. Reply with `hgl-ai note send --to S --kind K \
+         --body-file F`; the bridge fills the sender, the task and the head.\n\
          Never request `@codex review`; the bot is advisory. ",
     );
     // The controller's runbook and fleet policy may give bot threads their own

@@ -53,9 +53,10 @@ struct SendArgs {
     /// Recipient seat, or `all`.
     #[arg(long, value_name = "SEAT")]
     to: Seat,
-    /// Sending seat.
-    #[arg(long = "from", value_name = "SEAT", env = "HGL_AI_SEAT")]
-    from: Seat,
+    /// Sending seat, outside a bridge turn (`HGL_AI_SEAT` when not given). Inside a turn
+    /// the bridge sets the sender, and this is ignored with a warning.
+    #[arg(long = "from", value_name = "SEAT")]
+    from: Option<Seat>,
     /// assign, ready, blocked, question, answer, review, receipt, sendback,
     /// approved, landed, closed, done or note.
     #[arg(long)]
@@ -206,8 +207,211 @@ fn receipt_review_task(sender: &Seat, task_dir: &Path) -> anyhow::Result<Option<
     Ok(Some(task.task()))
 }
 
-async fn send(ctx: &Ctx, a: SendArgs) -> anyhow::Result<i32> {
-    let body = match (a.body, a.body_file) {
+/// The bridge's private send endpoint for this turn and the turn's task record
+/// (hgl-ai#475). `None` outside a bridge turn, where the sender and headers are arguments.
+struct TurnSend {
+    endpoint: String,
+    token: String,
+    seat: Seat,
+    task_dir: PathBuf,
+    task: Option<hgl_ai_tree::TaskFile>,
+}
+
+impl TurnSend {
+    fn detect() -> anyhow::Result<Option<TurnSend>> {
+        let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        if var("HGL_AI_TURN").is_none() {
+            return Ok(None);
+        }
+        let endpoint = var(hgl_ai_bridge::note_send::ENDPOINT_ENV).ok_or_else(|| {
+            anyhow::anyhow!(
+                "inside a bridge turn note send is routed through the bridge, but {} is not set; \
+                 restart the bridge",
+                hgl_ai_bridge::note_send::ENDPOINT_ENV
+            )
+        })?;
+        let token = var(hgl_ai_bridge::note_send::TOKEN_ENV).ok_or_else(|| {
+            anyhow::anyhow!(
+                "inside a bridge turn note send needs the bridge's per-turn token; restart the \
+                 bridge"
+            )
+        })?;
+        let seat = var("HGL_AI_SEAT")
+            .and_then(|seat| seat.parse().ok())
+            .ok_or_else(|| anyhow::anyhow!("inside a bridge turn HGL_AI_SEAT is not set"))?;
+        let task_dir = var("HGL_AI_TASK_DIR")
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow::anyhow!("inside a bridge turn HGL_AI_TASK_DIR is not set"))?;
+        let task = match hgl_ai_tree::read_task(&task_dir) {
+            Ok(task) => Some(task),
+            Err(hgl_ai_tree::TreeError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                None
+            }
+            Err(e) => return Err(e).context("reading the turn's task record"),
+        };
+        Ok(Some(TurnSend {
+            endpoint,
+            token,
+            seat,
+            task_dir,
+            task,
+        }))
+    }
+
+    /// Where the implementor tree's `HEAD` is read: the checkout inside the task directory.
+    fn checkout(&self) -> PathBuf {
+        self.task_dir.join("src")
+    }
+
+    /// The repository and issue the bridge will stamp: the task record's in a task turn,
+    /// the explicit arguments in a turn with no task.
+    fn task_headers(&self, a: &SendArgs) -> (Option<String>, u64) {
+        match &self.task {
+            Some(task) => (Some(task.repo.clone()), task.issue),
+            None => (a.repo.clone(), a.issue.unwrap_or(0)),
+        }
+    }
+
+    /// The head the bridge will stamp, for the routing checks: the review's assigned head,
+    /// the implementor tree's `HEAD`, or the explicit argument when the turn has no task.
+    fn head(&self, kind: Kind, claim: Option<&str>) -> anyhow::Result<Option<String>> {
+        let Some(task) = &self.task else {
+            return Ok(claim.map(str::to_string));
+        };
+        if task.review {
+            return Ok(task.head.clone());
+        }
+        let out = hgl_ai_tree::Git::default().output(&self.checkout(), ["rev-parse", "HEAD"]);
+        match out {
+            Ok(out) if out.ok => Ok(Some(out.stdout.trim().to_string())),
+            other if kind.needs_head() => {
+                let why = match other {
+                    Ok(out) => out.stderr.trim().to_string(),
+                    Err(e) => e.to_string(),
+                };
+                bail!(
+                    "could not read the task tree HEAD: {}",
+                    hgl_ai_proto::redact::single_line(&why, 300)
+                )
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn in_task_turn(&self) -> bool {
+        self.task.is_some()
+    }
+}
+
+/// The pre-send checks the sender makes: not to a sleeping seat, not for a task another
+/// live tree holds, and high priority only from the controller or triage.
+async fn check_target(cfg: &hgl_ai_config::Config, bus: &Bus, note: &Note) -> anyhow::Result<()> {
+    if matches!(note.kind, Kind::Assign | Kind::Review) {
+        let hosts = bus.hosts().await?;
+        if hgl_ai_proto::HostRecord::sleeping_seat(&hosts, &note.recipient) {
+            bail!("seat {} is asleep; select an awake host", note.recipient);
+        }
+        if note.kind == Kind::Assign
+            && let Some(task) = note.task()
+        {
+            let trees = bus.trees().await?;
+            let held_by = hgl_ai_gh::routing::worker::live_holders(
+                bus, &trees, &hosts, &task.repo, task.issue,
+            )
+            .await?;
+            if !held_by.is_empty() {
+                let names: Vec<&str> = held_by.iter().map(Seat::as_str).collect();
+                bail!(
+                    "task {}#{} is already held by {} (live worktree registered); send `closed` first or use `hgl-ai gh sendback --to` to move it",
+                    task.repo,
+                    task.issue,
+                    names.join(", ")
+                );
+            }
+        }
+    }
+    if note.priority == NotePriority::High {
+        if note.sender == note.recipient {
+            bail!("high priority cannot be sent to yourself");
+        }
+        let controller = cfg.controller()?;
+        let local_triage = note.sender.as_str() == "triage"
+            || cfg
+                .seats
+                .iter()
+                .any(|s| s.name == note.sender && s.role == hgl_ai_proto::Role::Triage);
+        let triage = if local_triage || note.sender == controller {
+            local_triage
+        } else {
+            bus.hosts()
+                .await?
+                .iter()
+                .flat_map(|h| &h.seats)
+                .any(|s| s.seat == note.sender && s.role == hgl_ai_proto::Role::Triage)
+        };
+        if !note.may_prioritize(&controller, triage, &note.recipient) {
+            bail!(
+                "high priority is reserved for the controller and triage assignments, never self-sent"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The arguments the bridge overrides: `--from` in every turn, and `--repo`, `--issue`
+/// and `--head` too in a task turn (hgl-ai#475).
+fn ignored_headers(a: &SendArgs, task_turn: bool) -> Vec<&'static str> {
+    let mut ignored = Vec::new();
+    if a.from.is_some() {
+        ignored.push("--from");
+    }
+    if task_turn {
+        if a.repo.is_some() {
+            ignored.push("--repo");
+        }
+        if a.issue.is_some() {
+            ignored.push("--issue");
+        }
+        if a.head.is_some() {
+            ignored.push("--head");
+        }
+    }
+    ignored
+}
+
+/// One warning per send, naming every dropped argument at once; `None` when quiet.
+fn ignored_warning(ignored: &[&str], task_turn: bool) -> Option<String> {
+    if ignored.is_empty() {
+        return None;
+    }
+    let set = if task_turn {
+        "the sender, repository, issue and head"
+    } else {
+        "the sender"
+    };
+    Some(format!(
+        "warning: the bridge sets {set} in a turn; ignoring {}",
+        ignored.join(", ")
+    ))
+}
+
+fn send_output(ctx: &Ctx, seq: u64, duplicate: bool) {
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::json!({ "seq": seq, "duplicate": duplicate })
+        );
+    } else if duplicate {
+        println!("seq {seq} duplicate");
+    } else {
+        println!("seq {seq}");
+    }
+}
+
+async fn send(ctx: &Ctx, mut a: SendArgs) -> anyhow::Result<i32> {
+    let body = match (a.body.take(), a.body_file.take()) {
         (Some(b), _) => b,
         (None, Some(p)) if p.as_os_str() == "-" => {
             read_bounded(std::io::stdin().lock(), "standard input", MAX_NOTE_BYTES)?
@@ -218,19 +422,114 @@ async fn send(ctx: &Ctx, a: SendArgs) -> anyhow::Result<i32> {
         }
         (None, None) => unreachable!("clap requires a body"),
     };
-    if a.from.is_reserved() && !a.from.is_screen() {
+    match TurnSend::detect()? {
+        Some(turn) => send_in_turn(ctx, a, turn, body).await,
+        None => send_outside_turn(ctx, a, body).await,
+    }
+}
+
+/// Inside a bridge turn the bridge stamps the sender, the task and the head and publishes;
+/// the tool keeps the routing and target checks and submits the draft (hgl-ai#475).
+async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> anyhow::Result<i32> {
+    let cfg = ctx.load_config()?;
+    let (repo, issue) = turn.task_headers(&a);
+    let mut note = Note::new(turn.seat.clone(), a.to.clone(), a.kind, body.clone());
+    note.priority = a.priority;
+    note.branch = a.branch.clone();
+    note.base = a.base.clone();
+    note.class = a.class;
+    note.repo = repo;
+    note.issue = issue;
+    note.head = turn.head(a.kind, a.head.as_deref())?;
+    note.validate()?;
+    // A Ready retried from the inbox (no task record) still needs its open pull request.
+    let retry_ready = note.kind == Kind::Ready
+        && std::env::var("HGL_AI_ROLE").as_deref() == Ok("implementor")
+        && !turn.in_task_turn();
+    if retry_ready {
+        let settings = hgl_ai_gh::Settings::from_config(&cfg)?;
+        let gh = super::gh::configured_gh(&cfg, hgl_ai_gh::exec::GhLaunch::Operator)?;
+        check_retry_ready(&gh, &settings, &note).await?;
+    }
+    let review_task = if note.kind == Kind::Receipt {
+        receipt_review_task(&note.sender, &turn.task_dir)?
+    } else {
+        None
+    };
+    hgl_ai_gh::routing::redirect(&cfg.github, &mut note, review_task.as_ref())?;
+    if note.priority == NotePriority::High || matches!(note.kind, Kind::Assign | Kind::Review) {
+        let bus = Bus::connect(&cfg).await?;
+        check_target(&cfg, &bus, &note).await?;
+    }
+    // The bridge answers the header itself; these task headers and the sender are dropped
+    // with one warning per send, however many of them the caller passed.
+    let ignored = ignored_headers(&a, turn.in_task_turn());
+    if let Some(warning) = ignored_warning(&ignored, turn.in_task_turn()) {
+        eprintln!("{warning}");
+    }
+    let draft = hgl_ai_bridge::note_send::Draft {
+        to: note.recipient.clone(),
+        kind: note.kind,
+        priority: note.priority,
+        body,
+        class: a.class,
+        branch: a.branch,
+        base: a.base,
+        repo: a.repo,
+        issue: a.issue,
+        head: a.head,
+        from: a.from,
+    };
+    let sent = hgl_ai_bridge::note_send::submit(&turn.endpoint, &turn.token, draft)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "seq": sent.seq,
+                "duplicate": sent.duplicate,
+                "repo": sent.note.repo,
+                "issue": sent.note.issue,
+                "head": sent.note.head,
+                "main": sent.main,
+                "family": sent.family,
+                "model": sent.model,
+                "runtime": sent.runtime,
+            })
+        );
+    } else {
+        send_output(ctx, sent.seq, sent.duplicate);
+        println!("stamped {}", sent.stamped());
+    }
+    super::audit::note(&sent.note);
+    Ok(EXIT_OK)
+}
+
+/// Outside a turn the operator supplies and validates the sender and the target.
+async fn send_outside_turn(ctx: &Ctx, a: SendArgs, body: String) -> anyhow::Result<i32> {
+    let from = a
+        .from
+        .clone()
+        .or_else(|| {
+            std::env::var("HGL_AI_SEAT")
+                .ok()
+                .and_then(|s| s.parse().ok())
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!("--from is required outside a bridge turn (or set HGL_AI_SEAT)")
+        })?;
+    if from.is_reserved() && !from.is_screen() {
         bail!(
-            "--from {}: `owner` and `console` speak only through the console (docs/owner.md, OWN-5)",
-            a.from
+            "--from {from}: `owner` and `console` speak only through the console (docs/owner.md, OWN-5)"
         );
     }
-    if hgl_ai_proto::build::is_build_address(&a.from) {
+    if hgl_ai_proto::build::is_build_address(&from) {
         bail!(
-            "--from {}: `builder-*` and `r-*` are builders' and builds' addresses, never a sender here",
-            a.from
+            "--from {from}: `builder-*` and `r-*` are builders' and builds' addresses, never a sender here"
         );
     }
-    let mut note = Note::new(a.from, a.to, a.kind, body);
+    let mut note = Note::new(from, a.to, a.kind, body);
     note.priority = a.priority;
     note.repo = a.repo;
     note.issue = a.issue.unwrap_or(0);
@@ -258,71 +557,14 @@ async fn send(ctx: &Ctx, a: SendArgs) -> anyhow::Result<i32> {
         None
     };
     hgl_ai_gh::routing::redirect(&cfg.github, &mut note, review_task.as_ref())?;
-    if note.priority == NotePriority::High && note.sender == note.recipient {
-        bail!("high priority cannot be sent to yourself");
-    }
     let bus = Bus::connect(&cfg).await?;
-    if matches!(note.kind, Kind::Assign | Kind::Review) {
-        let hosts = bus.hosts().await?;
-        if hgl_ai_proto::HostRecord::sleeping_seat(&hosts, &note.recipient) {
-            bail!("seat {} is asleep; select an awake host", note.recipient);
-        }
-        if note.kind == Kind::Assign
-            && let Some(task) = note.task()
-        {
-            let trees = bus.trees().await?;
-            let held_by = hgl_ai_gh::routing::worker::live_holders(
-                &bus, &trees, &hosts, &task.repo, task.issue,
-            )
-            .await?;
-            if !held_by.is_empty() {
-                let names: Vec<&str> = held_by.iter().map(Seat::as_str).collect();
-                bail!(
-                    "task {}#{} is already held by {} (live worktree registered); send `closed` first or use `hgl-ai gh sendback --to` to move it",
-                    task.repo,
-                    task.issue,
-                    names.join(", ")
-                );
-            }
-        }
-    }
-    if note.priority == NotePriority::High {
-        let controller = cfg.controller()?;
-        let local_triage = note.sender.as_str() == "triage"
-            || cfg
-                .seats
-                .iter()
-                .any(|s| s.name == note.sender && s.role == hgl_ai_proto::Role::Triage);
-        let triage = if local_triage || note.sender == controller {
-            local_triage
-        } else {
-            bus.hosts()
-                .await?
-                .iter()
-                .flat_map(|h| &h.seats)
-                .any(|s| s.seat == note.sender && s.role == hgl_ai_proto::Role::Triage)
-        };
-        if !note.may_prioritize(&controller, triage, &note.recipient) {
-            bail!(
-                "high priority is reserved for the controller and triage assignments, never self-sent"
-            );
-        }
-    }
+    check_target(&cfg, &bus, &note).await?;
     let r = bus.send(&note).await?;
     if let Some(event) = hgl_ai_proto::Event::for_note(&note) {
         bus.publish_hub_event_best_effort(&event).await;
     }
     super::audit::note(&note);
-    if ctx.json {
-        println!(
-            "{}",
-            serde_json::json!({ "seq": r.seq, "duplicate": r.duplicate })
-        );
-    } else if r.duplicate {
-        println!("seq {} duplicate", r.seq);
-    } else {
-        println!("seq {}", r.seq);
-    }
+    send_output(ctx, r.seq, r.duplicate);
     Ok(EXIT_OK)
 }
 
@@ -831,6 +1073,90 @@ mod tests {
         );
         std::fs::write(dir.path().join("task.json"), "{}").unwrap();
         assert!(stamp_ready(&mut note, Some(dir.path())).is_err());
+    }
+
+    fn send_args() -> SendArgs {
+        SendArgs {
+            to: seat("controller"),
+            from: None,
+            kind: Kind::Note,
+            priority: NotePriority::Normal,
+            repo: None,
+            issue: None,
+            head: None,
+            branch: None,
+            base: None,
+            class: None,
+            body: Some("body".into()),
+            body_file: None,
+        }
+    }
+
+    #[test]
+    fn legacy_task_headers_are_dropped_with_one_warning_per_send() {
+        let mut a = send_args();
+        a.from = Some(seat("w3"));
+        a.repo = Some("claimed".into());
+        a.issue = Some(9);
+        a.head = Some("a".repeat(40));
+        let ignored = ignored_headers(&a, true);
+        assert_eq!(ignored, ["--from", "--repo", "--issue", "--head"]);
+        let warning = ignored_warning(&ignored, true).unwrap();
+        assert_eq!(warning.matches("warning:").count(), 1, "{warning}");
+        assert!(
+            warning.contains("ignoring --from, --repo, --issue, --head"),
+            "{warning}"
+        );
+        // A send without legacy flags is quiet.
+        let quiet = send_args();
+        assert!(ignored_headers(&quiet, true).is_empty());
+        assert!(ignored_warning(&[], true).is_none());
+        // A turn with no task record keeps the explicit target; only the sender is dropped.
+        let mut taskless = send_args();
+        taskless.repo = Some("demo".into());
+        taskless.issue = Some(7);
+        taskless.head = Some("b".repeat(40));
+        assert!(ignored_headers(&taskless, false).is_empty());
+        taskless.from = Some(seat("w3"));
+        assert_eq!(ignored_headers(&taskless, false), ["--from"]);
+        assert!(
+            ignored_warning(&["--from"], false)
+                .unwrap()
+                .contains("sets the sender")
+        );
+    }
+
+    #[test]
+    fn the_turn_takes_its_target_from_the_task_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = send_args();
+        a.repo = Some("claimed".into());
+        a.issue = Some(9);
+        let turn = TurnSend {
+            endpoint: "127.0.0.1:1".into(),
+            token: "token".into(),
+            seat: seat("w1"),
+            task_dir: dir.path().to_path_buf(),
+            task: None,
+        };
+        assert_eq!(turn.task_headers(&a), (Some("claimed".into()), 9));
+        assert!(!turn.in_task_turn());
+        let assigned = "c".repeat(40);
+        let task: hgl_ai_tree::TaskFile = serde_json::from_value(serde_json::json!({
+            "seat": "r1", "repo": "demo", "issue": 4, "review": true,
+            "head": assigned, "branch": "review/pr", "base": "origin/main",
+            "start": assigned, "created_at": "20261203T000000Z",
+        }))
+        .unwrap();
+        let turn = TurnSend {
+            task: Some(task),
+            seat: seat("r1"),
+            ..turn
+        };
+        assert_eq!(turn.task_headers(&a), (Some("demo".into()), 4));
+        assert!(turn.in_task_turn());
+        // The reviewer's head is the assigned one, never the merge tree's.
+        assert_eq!(turn.head(Kind::Receipt, None).unwrap(), Some(assigned));
     }
 
     #[test]

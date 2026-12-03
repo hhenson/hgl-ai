@@ -160,9 +160,16 @@ impl Hub {
         c.arg("--config")
             .arg(&self.config)
             .args(args)
+            // These tests are the tool outside a bridge turn, even when the suite runs
+            // inside one (hgl-ai#475).
             .env_remove("HGL_AI_SEAT")
             .env_remove("HGL_AI_CONFIG")
-            .env_remove("HGL_AI_HUB_CREDENTIAL");
+            .env_remove("HGL_AI_HUB_CREDENTIAL")
+            .env_remove("HGL_AI_TURN")
+            .env_remove("HGL_AI_NOTE_ENDPOINT")
+            .env_remove("HGL_AI_NOTE_TOKEN")
+            .env_remove("HGL_AI_TASK_DIR")
+            .env_remove("HGL_AI_ROLE");
         c
     }
 
