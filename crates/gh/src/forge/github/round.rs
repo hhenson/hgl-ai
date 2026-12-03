@@ -265,7 +265,12 @@ fn repo_round(repo: &str, r: &Value) -> RepoRound {
         // Complete only when the forge says so and every listed pull request was readable
         // and the list holds as many as the forge counts.
         complete: connection["pageInfo"]["hasNextPage"] == false
-            && listed.is_some_and(|nodes| nodes.iter().all(|n| evidence(n).is_some()))
+            && listed.is_some_and(|nodes| {
+                let mut seen = HashSet::new();
+                nodes
+                    .iter()
+                    .all(|n| evidence(n).is_some_and(|e| seen.insert(e.number)))
+            })
             && connection["totalCount"]
                 .as_u64()
                 .is_none_or(|total| listed.is_some_and(|nodes| nodes.len() as u64 == total)),
@@ -409,6 +414,12 @@ pub(crate) async fn train_pulls(
             return Err(resp("train read without page information"));
         }
         for node in nodes(&page["data"]["r0"], &["pullRequests"]) {
+            if node["number"]
+                .as_u64()
+                .is_some_and(|n| out.iter().any(|e: &OpenPullEvidence| e.number == n))
+            {
+                return Err(resp("train read with a pull request listed twice"));
+            }
             out.push(
                 evidence(node).ok_or_else(|| resp("train read with an unreadable pull request"))?,
             );

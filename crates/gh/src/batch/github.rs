@@ -16,9 +16,23 @@ impl<G: Gh> Service<'_, G> {
         crate::forge::for_repo(self.gh, self.settings, self.repo)
     }
 
+    /// The forge as the batch's writes reach it: the executor's own principal at the default
+    /// GitHub API, where `repo_path` and the push go. Any other resolved API is refused
+    /// before a write (#831 moves the writes behind the port).
+    fn writer(&self) -> Result<crate::forge::Adapter<'_, G>> {
+        let resolved = self.settings.resolved_repo(self.repo);
+        if !resolved.is_default_github_api() {
+            return Err(invalid(
+                "batch writes reach only the default GitHub API; this repository resolves elsewhere",
+            ));
+        }
+        crate::forge::for_resolved(self.gh, resolved, crate::forge::RoleCredential::default())
+    }
+
+    /// The principal that performs the batch's writes is a trusted note author.
     pub(super) async fn github_writer(&self) -> Result<()> {
         let user = self
-            .forge()?
+            .writer()?
             .account()
             .await
             .map_err(redacted_gh_error("invalid batch GitHub response"))?;

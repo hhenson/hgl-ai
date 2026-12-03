@@ -839,34 +839,57 @@ pub(crate) struct GithubFleet<'a, G> {
     gh: &'a G,
     /// The settings with only the GitHub-served repositories.
     settings: crate::Settings,
+    /// The role token the subset's repositories share, if one is configured.
+    read_token: Option<String>,
 }
 
 impl<'a, G> GithubFleet<'a, G> {
-    pub(crate) fn new(gh: &'a G, settings: crate::Settings) -> Self {
-        Self { gh, settings }
+    /// The reader for `settings.repos`, all served under `credential`.
+    pub(crate) fn new(
+        gh: &'a G,
+        settings: crate::Settings,
+        credential: &RoleCredential,
+    ) -> Result<Self> {
+        let read_token = match &credential.token_file {
+            Some(path) => Some(read_role_token(path)?),
+            None => None,
+        };
+        Ok(Self {
+            gh,
+            settings,
+            read_token,
+        })
+    }
+
+    /// The executor under the subset's principal.
+    fn scoped(&self) -> ScopedGh<'_, G> {
+        ScopedGh {
+            gh: self.gh,
+            token: self.read_token.as_deref(),
+        }
     }
 }
 
 impl<G: Gh> super::FleetReads for GithubFleet<'_, G> {
     async fn open_pull_requests(&self) -> Result<super::Round> {
-        let batch = round::read_batch(self.gh, &self.settings).await?;
+        let batch = round::read_batch(&self.scoped(), &self.settings).await?;
         round::parse_round(&batch, &self.settings.repos)
     }
 
     async fn backlog(&self, now: DateTime<Utc>) -> Result<crate::backlog::Reading> {
-        backlog::read(self.gh, &self.settings, now).await
+        backlog::read(&self.scoped(), &self.settings, now).await
     }
 
     async fn changed_since(&self, from: DateTime<Utc>) -> Result<crate::intake::Reading> {
-        intake::read(self.gh, &self.settings, from).await
+        intake::read(&self.scoped(), &self.settings, from).await
     }
 
     async fn check_access(&self) -> Result<()> {
-        exec::check_auth(self.gh).await
+        exec::check_auth(&self.scoped()).await
     }
 
     async fn read_resume_at(&self) -> Option<DateTime<Utc>> {
-        round::graphql_reset(self.gh).await
+        round::graphql_reset(&self.scoped()).await
     }
 }
 

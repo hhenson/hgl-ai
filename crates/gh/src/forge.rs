@@ -570,14 +570,18 @@ pub(crate) fn for_fleet<'a, G: Gh>(gh: &'a G, settings: &'a Settings) -> Result<
     let mut github_repos = Vec::new();
     let mut unserved = Vec::new();
     let mut foreign = Vec::new();
+    let mut principal: Option<RoleCredential> = None;
     for repo in &settings.repos {
         let resolved = settings.resolved_repo(repo);
+        let credential = settings.role_credential_for(repo);
         match resolved.provider {
-            // GitHub's batch serves one owner on one API.
+            // GitHub's batch serves one owner on one API under one principal.
             ForgeProvider::Github
                 if resolved.owner.eq_ignore_ascii_case(&settings.owner)
-                    && resolved.is_default_github_api() =>
+                    && resolved.is_default_github_api()
+                    && principal.as_ref().is_none_or(|p| *p == credential) =>
             {
+                principal = Some(credential);
                 github_repos.push(repo.clone())
             }
             ForgeProvider::Github => foreign.push(repo.clone()),
@@ -586,15 +590,18 @@ pub(crate) fn for_fleet<'a, G: Gh>(gh: &'a G, settings: &'a Settings) -> Result<
     }
     if !foreign.is_empty() {
         return Err(Error::Unsupported(format!(
-            "fleet reads across GitHub owners or APIs ({})",
+            "fleet reads across GitHub owners, APIs or credentials ({})",
             foreign.join(", ")
         )));
     }
-    let github = (!github_repos.is_empty()).then(|| {
-        let mut subset = settings.clone();
-        subset.repos = github_repos;
-        github::GithubFleet::new(gh, subset)
-    });
+    let github = match principal {
+        Some(credential) => {
+            let mut subset = settings.clone();
+            subset.repos = github_repos;
+            Some(github::GithubFleet::new(gh, subset, &credential)?)
+        }
+        None => None,
+    };
     Ok(Fleet {
         order: settings.repos.clone(),
         github,
@@ -1118,6 +1125,45 @@ pub(crate) async fn alert_unsupported_once(
     note.head = Some(head.to_owned());
     if let Err(e) = bus.send_with_id(&note, &id).await {
         tracing::warn!("sending forge unsupported alert: {e}");
+    }
+}
+
+/// Emit one deduplicated controller alert when the fleet's reads cannot be satisfied
+/// (FORGE-2): `why` names the provider, the entry and its repositories. Best-effort: bus
+/// errors are logged and never mask the refusal.
+pub(crate) async fn alert_fleet_unsupported_once(s: &Settings, bus: &Bus, why: &str) {
+    let why_clean = hgl_ai_proto::redact::single_line(why.trim(), 200);
+    let why_id: String = why_clean
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(96)
+        .collect();
+    let id = format!("forge-unsupported/fleet/{why_id}");
+    match bus.retained_note(Some(&s.controller), 1, &id).await {
+        Ok(Some(_)) => return,
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!("checking retained fleet unsupported alert: {e}");
+            return;
+        }
+    }
+    let note = hgl_ai_proto::Note::new(
+        s.controller.clone(),
+        s.controller.clone(),
+        hgl_ai_proto::Kind::Note,
+        format!(
+            "[{}] Alert: forge cannot satisfy the fleet's reads: {why_clean}; coordinator stopped.",
+            s.controller_runtime,
+        ),
+    );
+    if let Err(e) = bus.send_with_id(&note, &id).await {
+        tracing::warn!("sending fleet unsupported alert: {e}");
     }
 }
 

@@ -96,14 +96,127 @@ pub(crate) mod cases {
         assert_eq!(numbers, [8]);
     }
 
-    /// Scenario B2: a branch listing too long to prove absence is refused.
-    pub(crate) async fn branch_pulls_refuse_a_truncated_list(forge: &impl Forge) {
+    /// Scenario B2: branch `b`'s open list spans two pages, the second holding #3; the
+    /// whole list is read.
+    pub(crate) async fn branch_pulls_read_every_page(forge: &impl Forge) {
+        let open = forge
+            .branch_pulls("alpha", "b", BranchPulls::Open)
+            .await
+            .unwrap();
+        let numbers: Vec<u64> = open.iter().map(|p| p.number).collect();
+        assert_eq!(numbers, [3]);
+    }
+
+    /// Scenario B3: the second page of branch `b`'s list fails; no partial answer.
+    pub(crate) async fn branch_pulls_refuse_a_failed_page(forge: &impl Forge) {
         assert!(
             forge
                 .branch_pulls("alpha", "b", BranchPulls::Open)
                 .await
                 .is_err()
         );
+    }
+
+    /// Scenario O1: `alpha` has open #3 (branch `b`, head [`HEAD`], this repository, ready)
+    /// and open draft #4.
+    pub(crate) async fn open_pulls_list_every_open_pull(forge: &impl Forge) {
+        let pulls = forge.open_pulls("alpha").await.unwrap();
+        let three = pulls.iter().find(|p| p.number == 3).unwrap();
+        assert_eq!((three.head.as_str(), three.branch.as_str()), (HEAD, "b"));
+        assert_eq!(three.head_repo.as_deref(), Some("org-alpha/alpha"));
+        assert!(!three.draft);
+        assert!(pulls.iter().find(|p| p.number == 4).unwrap().draft);
+    }
+
+    /// Scenario P1: #7 at [`HEAD`] was opened by `fleet` against `org-alpha/alpha`'s `main`.
+    pub(crate) async fn pull_identity_names_author_and_base(forge: &impl Forge) {
+        let pull = forge.pull_identity("alpha", 7).await.unwrap();
+        assert_eq!((pull.pr.number, pull.pr.head.as_str()), (7, HEAD));
+        assert_eq!(pull.pr.base, "main");
+        assert_eq!(pull.author.as_deref(), Some("fleet"));
+        assert_eq!(pull.base_repo.as_deref(), Some("org-alpha/alpha"));
+    }
+
+    /// Scenario A1: the credential acts as `fleet`.
+    pub(crate) async fn account_names_the_acting_login(forge: &impl Forge) {
+        assert_eq!(forge.account().await.unwrap(), "fleet");
+    }
+
+    /// Scenario K1: `ok` reports one passing check at [`HEAD`]; `run_elsewhere` a check run
+    /// of [`OTHER`]; `status_elsewhere` a status page of [`OTHER`]. Only `ok` answers.
+    pub(crate) async fn checks_are_of_the_asked_head(
+        ok: &impl Forge,
+        run_elsewhere: &impl Forge,
+        status_elsewhere: &impl Forge,
+    ) {
+        let checks = ok.commit_checks("alpha", HEAD).await.unwrap();
+        assert!(checks.iter().any(|c| c.name == "ci" && c.passed()));
+        assert!(run_elsewhere.commit_checks("alpha", HEAD).await.is_err());
+        assert!(status_elsewhere.commit_checks("alpha", HEAD).await.is_err());
+    }
+
+    /// Scenario T2: the coordinator fixture round (alpha, beta, gamma) renders, read at
+    /// `read`, to exactly `expected`.
+    pub(crate) async fn round_renders_exactly(
+        fleet: &impl FleetReads,
+        s: &crate::Settings,
+        read: &str,
+        expected: &str,
+    ) {
+        let round = fleet.open_pull_requests().await.unwrap();
+        let table = crate::table::Table {
+            read: read.into(),
+            rate: Some(round.allowance.clone()),
+            rows: crate::table::rows(&round, &s.review_bot, &s.note_authors, &s.owner, read)
+                .into_iter()
+                .map(|i| i.row)
+                .collect(),
+            conflicts: None,
+        };
+        assert_eq!(table.render(), expected);
+    }
+
+    /// Scenario L1: the backlog fixture (alpha, beta, gamma) at `now` renders to exactly
+    /// `expected`.
+    pub(crate) async fn backlog_renders_exactly(
+        fleet: &impl FleetReads,
+        now: chrono::DateTime<chrono::Utc>,
+        expected: &str,
+    ) {
+        let reading = fleet.backlog(now).await.unwrap();
+        assert_eq!(reading.backlog.render(), expected);
+        assert!(reading.missing.is_empty());
+    }
+
+    /// Scenario N1: nothing changed since `from`: a complete, empty answer.
+    pub(crate) async fn nothing_changed_is_a_complete_answer(
+        fleet: &impl FleetReads,
+        from: chrono::DateTime<chrono::Utc>,
+    ) {
+        let reading = fleet.changed_since(from).await.unwrap();
+        assert!(reading.items.is_some_and(|items| items.is_empty()));
+    }
+
+    /// Scenario N2: a later page of changes does not advance; no partial answer.
+    pub(crate) async fn changes_that_do_not_advance_are_refused(
+        fleet: &impl FleetReads,
+        from: chrono::DateTime<chrono::Utc>,
+    ) {
+        assert!(fleet.changed_since(from).await.is_err());
+    }
+
+    /// Scenario R3: a refused read may resume at `at`.
+    pub(crate) async fn read_resume_at_reports_the_reset(
+        fleet: &impl FleetReads,
+        at: chrono::DateTime<chrono::Utc>,
+    ) {
+        assert_eq!(fleet.read_resume_at().await, Some(at));
+    }
+
+    /// Scenario X1: `allowed` can read the forge; `denied` cannot and says so as `Auth`.
+    pub(crate) async fn access_is_checked(allowed: &impl FleetReads, denied: &impl FleetReads) {
+        allowed.check_access().await.unwrap();
+        assert!(matches!(denied.check_access().await, Err(Error::Auth(_))));
     }
 
     /// Scenario M1: #9 has comments 11 then 12; #10 has a comment the forge gives no id.
@@ -242,11 +355,6 @@ async fn github_branch_pulls_keep_this_repository_and_the_asked_state() {
         "org-alpha",
     ))
     .await;
-    let many: Vec<_> = (1..=100)
-        .map(|n| json!({"number": n, "head": {"ref": "other", "sha": HEAD, "repo": {"full_name": "org-alpha/alpha"}}}))
-        .collect();
-    let gh = FakeGh::default().on("state=open", &json!(many).to_string());
-    cases::branch_pulls_refuse_a_truncated_list(&GithubForge::new(&gh, "org-alpha")).await;
 }
 
 #[tokio::test]
@@ -488,5 +596,312 @@ fn slice_2b_modules_read_only_through_the_port() {
         violations.is_empty(),
         "2b modules must read through the forge port:\n{}",
         violations.join("\n")
+    );
+}
+
+/// r6 5868 item 5: a fleet the forge cannot serve stops the coordinator with `cannot
+/// satisfy`, no request, and one controller alert across repeated runs (live JetStream).
+#[tokio::test]
+async fn an_unserved_fleet_alerts_the_controller_once() {
+    let Some(hub) = crate::live_tests::hub() else {
+        return;
+    };
+    let bus = crate::live_tests::bus(&hub).await;
+    let mut s = settings(&["alpha", "unserved-830"]);
+    let mut unserved = s.resolved_repo("unserved-830");
+    unserved.provider = ForgeProvider::Forgejo;
+    s.resolved_repos.insert("unserved-830".into(), unserved);
+    let gh = FakeGh::default();
+    let opts = crate::coord::CoordOpts {
+        once: true,
+        dry_run: false,
+        interval: crate::coord::MIN_INTERVAL,
+    };
+    for _ in 0..2 {
+        let refused = crate::coord::run(&gh, &s, Some(&bus), &opts, &mut Vec::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, Error::Unsupported(_)), "{refused}");
+    }
+    assert!(gh.calls().is_empty(), "{:?}", gh.calls());
+    let (notes, _) = bus
+        .read_page(std::slice::from_ref(&s.controller), 1, 1000)
+        .await
+        .unwrap();
+    let alerts = notes
+        .iter()
+        .filter(|n| {
+            n.note.body.contains("provider:forgejo") && n.note.body.contains("unserved-830")
+        })
+        .count();
+    assert_eq!(alerts, 1);
+}
+
+fn branch_page(number: u64, branch: &str) -> serde_json::Value {
+    json!({"number": number, "merged_at": null, "body": "", "base": {"ref": "main"},
+        "head": {"ref": branch, "sha": HEAD, "repo": {"full_name": "org-alpha/alpha"}}})
+}
+
+#[tokio::test]
+async fn github_branch_pulls_read_every_page_or_none() {
+    let first = format!(
+        "HTTP/1.1 200 OK\r\nLink: <https://api.github.com/repositories/1/pulls?page=2>; rel=\"next\"\r\n\r\n{}",
+        json!([branch_page(1, "other"), branch_page(2, "other")])
+    );
+    let gh = FakeGh::default()
+        .on("pulls?page=2", &included(&json!([branch_page(3, "b")])))
+        .on("state=open", &first);
+    cases::branch_pulls_read_every_page(&GithubForge::new(&gh, "org-alpha")).await;
+    let gh = FakeGh::default()
+        .fail("pulls?page=2", "gh: Server Error (HTTP 502)")
+        .on("state=open", &first);
+    cases::branch_pulls_refuse_a_failed_page(&GithubForge::new(&gh, "org-alpha")).await;
+}
+
+#[tokio::test]
+async fn github_open_pulls_list_every_open_pull() {
+    let pull = |number: u64, draft: bool| {
+        json!({"number": number, "state": "open", "draft": draft,
+            "head": {"ref": "b", "sha": HEAD, "repo": {"full_name": "org-alpha/alpha"}}})
+    };
+    let gh = FakeGh::default().on(
+        "pulls?state=open&per_page=100",
+        &included(&json!([pull(3, false), pull(4, true)])),
+    );
+    cases::open_pulls_list_every_open_pull(&GithubForge::new(&gh, "org-alpha")).await;
+}
+
+#[tokio::test]
+async fn github_pull_identity_and_account() {
+    let gh = FakeGh::default()
+        .on(
+            "pulls/7",
+            &json!({"number": 7, "state": "open", "merged": false, "merge_commit_sha": null,
+                "mergeable": null, "mergeable_state": "unknown", "draft": false,
+                "head": {"ref": "b", "sha": HEAD, "repo": {"full_name": "org-alpha/alpha"}},
+                "base": {"ref": "main", "repo": {"full_name": "org-alpha/alpha"}},
+                "user": {"login": "fleet"}})
+            .to_string(),
+        )
+        .on("user", r#"{"login":"fleet"}"#);
+    let forge = GithubForge::new(&gh, "org-alpha");
+    cases::pull_identity_names_author_and_base(&forge).await;
+    cases::account_names_the_acting_login(&forge).await;
+}
+
+#[tokio::test]
+async fn github_checks_are_of_the_asked_head() {
+    let checks = |run_sha: &str, status_sha: &str| {
+        FakeGh::default()
+            .on(
+                "check-runs",
+                &included(&json!({"total_count": 1, "check_runs": [{
+                    "id": 1, "name": "ci", "head_sha": run_sha,
+                    "status": "completed", "conclusion": "success"}]})),
+            )
+            .on(
+                "/status",
+                &included(&json!({"sha": status_sha, "total_count": 0, "statuses": []})),
+            )
+    };
+    let (ok, run, status) = (checks(HEAD, HEAD), checks(OTHER, HEAD), checks(HEAD, OTHER));
+    cases::checks_are_of_the_asked_head(
+        &GithubForge::new(&ok, "org-alpha"),
+        &GithubForge::new(&run, "org-alpha"),
+        &GithubForge::new(&status, "org-alpha"),
+    )
+    .await;
+}
+
+fn fixture_fleet() -> crate::Settings {
+    let mut s = settings(&["alpha", "beta", "gamma"]);
+    s.review_bot = "chatgpt-codex-connector".into();
+    s.note_authors = vec!["octo".into()];
+    s
+}
+
+#[tokio::test]
+async fn github_round_and_backlog_render_exactly() {
+    use crate::testutil::fixture;
+    let s = fixture_fleet();
+    let gh = FakeGh::default()
+        .on("query Backlog", &fixture("backlog-batch.json"))
+        .on("graphql", &fixture("coord-batch.json"));
+    let fleet = forge::for_fleet(&gh, &s).unwrap();
+    cases::round_renders_exactly(&fleet, &s, "20260105T120000Z", &fixture("coord-batch.prs")).await;
+    let now = crate::table::parse_time("2026-01-05T12:00:00Z").unwrap();
+    cases::backlog_renders_exactly(&fleet, now, &fixture("backlog-batch.backlog")).await;
+}
+
+#[tokio::test]
+async fn github_changes_are_complete_or_refused() {
+    let s = settings(&["alpha"]);
+    let from = crate::table::parse_time("2026-01-05T12:00:00Z").unwrap();
+    let gh = FakeGh::default().on(
+        "query Intake",
+        &crate::testutil::empty_intake(1).to_string(),
+    );
+    cases::nothing_changed_is_a_complete_answer(&forge::for_fleet(&gh, &s).unwrap(), from).await;
+    let mut stalled = crate::testutil::empty_intake(1);
+    stalled["data"]["r0"]["items"]["pageInfo"] = json!({"hasNextPage": true, "endCursor": null});
+    let gh = FakeGh::default().on("query Intake", &stalled.to_string());
+    cases::changes_that_do_not_advance_are_refused(&forge::for_fleet(&gh, &s).unwrap(), from).await;
+}
+
+#[tokio::test]
+async fn github_resume_time_and_access() {
+    let s = settings(&["alpha"]);
+    let gh = FakeGh::default().on(
+        "rate_limit",
+        r#"{"resources":{"graphql":{"reset":4102444800}}}"#,
+    );
+    let at = crate::table::parse_time("2100-01-01T00:00:00Z").unwrap();
+    cases::read_resume_at_reports_the_reset(&forge::for_fleet(&gh, &s).unwrap(), at).await;
+    let allowed = FakeGh::default().on("auth status", "");
+    let denied = FakeGh::default().fail("auth status", "You are not logged into any GitHub hosts.");
+    cases::access_is_checked(
+        &forge::for_fleet(&allowed, &s).unwrap(),
+        &forge::for_fleet(&denied, &s).unwrap(),
+    )
+    .await;
+}
+
+/// r6 5868 item 2: the fleet's reads and access check run as the subset's resolved role
+/// credential; repositories under different credentials do not share one batch.
+#[tokio::test]
+async fn fleet_reads_run_as_the_resolved_principal() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("coord.token");
+    std::fs::write(&token, "coordinator-token\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let credential = forge::RoleCredential {
+        role: None,
+        token_file: Some(token),
+        landing_token_file: None,
+    };
+    let mut s = settings(&["alpha"]);
+    s.repo_credentials
+        .insert("alpha".into(), credential.clone());
+    let gh = FakeGh::default().on("auth status", "").on(
+        "query Intake",
+        &crate::testutil::empty_intake(1).to_string(),
+    );
+    let fleet = forge::for_fleet(&gh, &s).unwrap();
+    fleet.check_access().await.unwrap();
+    fleet
+        .changed_since(crate::table::parse_time("2026-01-05T12:00:00Z").unwrap())
+        .await
+        .unwrap();
+    let tokens = gh.recorded_tokens();
+    assert_eq!(tokens.len(), 2);
+    assert!(
+        tokens
+            .iter()
+            .all(|(_, t)| t.as_deref() == Some("coordinator-token")),
+        "{tokens:?}"
+    );
+    let mut mixed = settings(&["alpha", "beta"]);
+    mixed.repo_credentials.insert("alpha".into(), credential);
+    assert!(matches!(
+        forge::for_fleet(&gh, &mixed).err(),
+        Some(Error::Unsupported(_))
+    ));
+}
+
+/// r6 5868 item 6: a branch PR of unknown base keeps the batch from reporting no draft.
+#[tokio::test]
+async fn branch_pulls_report_an_unknown_base_as_unknown() {
+    let mut pull = branch_page(5, "b");
+    pull.as_object_mut().unwrap().remove("base");
+    let gh = FakeGh::default().on("state=all", &included(&json!([pull])));
+    let found = GithubForge::new(&gh, "org-alpha")
+        .branch_pulls("alpha", "b", BranchPulls::Any)
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].base, None);
+}
+
+/// r6 5868 item 3: a round with an unreadable or repeated PR is not complete; the train read
+/// refuses either, and a page without its page information or one that stops early.
+#[tokio::test]
+async fn incomplete_pull_evidence_is_never_complete() {
+    let s = settings(&["alpha"]);
+    let mut headless = pr_node(2, OTHER, &[]);
+    headless.as_object_mut().unwrap().remove("headRefOid");
+    for (nodes, total) in [
+        (json!([pr_node(1, HEAD, &[]), headless.clone()]), 2),
+        (json!([pr_node(1, HEAD, &[]), pr_node(1, HEAD, &[])]), 2),
+        (json!([pr_node(1, HEAD, &[])]), 2),
+    ] {
+        let gh = FakeGh::default().on(
+            "query CoordinatorScan",
+            &json!({"data": {
+                "rateLimit": {"cost": 1, "remaining": 4000},
+                "r0": {"main": {"target": {"oid": MAIN}}, "pullRequests": {
+                    "totalCount": total, "pageInfo": {"hasNextPage": false}, "nodes": nodes}},
+            }})
+            .to_string(),
+        );
+        let round = forge::for_fleet(&gh, &s)
+            .unwrap()
+            .open_pull_requests()
+            .await
+            .unwrap();
+        assert!(!round.repo("alpha").unwrap().complete, "{nodes}");
+    }
+    let train = |connection: serde_json::Value| {
+        FakeGh::default().on(
+            "query TrainReady",
+            &json!({"data": {"rateLimit": {"remaining": 4000}, "r0": {"pullRequests": connection}}})
+                .to_string(),
+        )
+    };
+    let complete = json!({"hasNextPage": false});
+    for connection in [
+        json!({"pageInfo": complete, "nodes": [pr_node(1, HEAD, &[]), headless]}),
+        json!({"pageInfo": complete, "nodes": [pr_node(1, HEAD, &[]), pr_node(1, HEAD, &[])]}),
+        json!({"nodes": [pr_node(1, HEAD, &[])]}),
+    ] {
+        let gh = train(connection.clone());
+        cases::open_pull_evidence_refuses_a_partial_list(&GithubForge::new(&gh, "org-alpha")).await;
+    }
+}
+
+/// r6 5868 item 3: a queue page that promises more without a cursor, or a later page without
+/// its repository, refuses the backlog.
+#[tokio::test]
+async fn an_incomplete_queue_refuses_the_backlog() {
+    use crate::testutil::json as fixture_json;
+    let s = fixture_fleet();
+    let now = crate::table::parse_time("2026-01-05T12:00:00Z").unwrap();
+    let mut no_cursor = fixture_json("backlog-batch.json");
+    no_cursor["data"]["r0"]["legacyReady"]["pageInfo"] = json!({"hasNextPage": true});
+    let gh = FakeGh::default().on("query Backlog", &no_cursor.to_string());
+    assert!(
+        forge::for_fleet(&gh, &s)
+            .unwrap()
+            .backlog(now)
+            .await
+            .is_err()
+    );
+    let mut more = fixture_json("backlog-batch.json");
+    more["data"]["r0"]["legacyReady"]["pageInfo"] =
+        json!({"hasNextPage": true, "endCursor": "Y3Vyc29y"});
+    let gh = FakeGh::default()
+        .on(
+            "query=query Page",
+            r#"{"data":{"rateLimit":{"cost":1,"remaining":4900},"repository":null}}"#,
+        )
+        .on("query Backlog", &more.to_string());
+    assert!(
+        forge::for_fleet(&gh, &s)
+            .unwrap()
+            .backlog(now)
+            .await
+            .is_err()
     );
 }

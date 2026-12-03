@@ -803,3 +803,57 @@ async fn batch_replays_a_commented_drop_after_member_moves_and_old_head_is_prune
         "no note should be published at a superseded head"
     );
 }
+
+/// r6 5868 item 4: the account checked is the one whose writes the batch makes (the
+/// executor's own login, not a repository read credential), and a repository resolved to
+/// another API is refused before any request.
+#[tokio::test]
+async fn batch_checks_the_account_that_writes() {
+    let Some(hub) = hub() else { return };
+    let bus = bus(&hub).await;
+    let mut s = crate::testutil::settings();
+    s.repos.push(REPO.into());
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("read.token");
+    std::fs::write(&token, "reader-token\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    s.repo_credentials.insert(
+        REPO.into(),
+        crate::forge::RoleCredential {
+            role: None,
+            token_file: Some(token),
+            landing_token_file: None,
+        },
+    );
+    let writer = s.note_authors[0].clone();
+    let gh = crate::exec::fake::FakeGh::default().on("user", &json!({"login": writer}).to_string());
+    let service = Service {
+        gh: &gh,
+        settings: &s,
+        bus: &bus,
+        repo: REPO,
+    };
+    service.github_writer().await.unwrap();
+    let tokens = gh.recorded_tokens();
+    assert!(!tokens.is_empty());
+    assert!(
+        tokens.iter().all(|(_, token)| token.is_none()),
+        "{tokens:?}"
+    );
+
+    let mut elsewhere = s.resolved_repo(REPO);
+    elsewhere.api_base = "https://forge.example.test/api/v3".into();
+    s.resolved_repos.insert(REPO.into(), elsewhere);
+    let gh = crate::exec::fake::FakeGh::default();
+    let service = Service {
+        gh: &gh,
+        settings: &s,
+        bus: &bus,
+        repo: REPO,
+    };
+    assert!(service.github_writer().await.is_err());
+    assert!(gh.calls().is_empty());
+}

@@ -431,6 +431,9 @@ where
         Err(e) => Err(e),
     };
     if let Err(auth) = access {
+        if let (Error::Unsupported(why), Some(b)) = (&auth, bus) {
+            forge::alert_fleet_unsupported_once(s, b, why).await;
+        }
         if let Err(e) = retry_alerts(bus, s).await {
             tracing::warn!("retrying coordinator alerts: {e}");
         }
