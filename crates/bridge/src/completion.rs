@@ -1,5 +1,5 @@
 use super::*;
-use crate::inbox_record::Release;
+use crate::inbox_record::PendingRelease;
 
 impl<B: BusApi> Bridge<B> {
     /// Start the next turn from `pending`: the first group of notes sharing a target that
@@ -298,7 +298,7 @@ impl<B: BusApi> Bridge<B> {
             for d in ds {
                 if d.seq() < e {
                     lock(&seat.failures).clear(d.seq());
-                    moot.push((d, Release::Ack));
+                    moot.push(PendingRelease::ack(d));
                 } else {
                     keep.push(d);
                 }
@@ -338,7 +338,7 @@ impl<B: BusApi> Bridge<B> {
                     if !complete && d.note().kind == Kind::Tick {
                         let _ = d.nak(self.opts.nak_delay).await;
                     } else {
-                        done.push((d.clone(), Release::Ack));
+                        done.push(PendingRelease::ack(d.clone()));
                     }
                 }
                 self.release(seat, st, done).await;
@@ -352,7 +352,7 @@ impl<B: BusApi> Bridge<B> {
                 for d in ds {
                     if end.is_none_or(|e| d.seq() < e) {
                         lock(&seat.failures).clear(d.seq());
-                        moot.push((d, Release::Ack));
+                        moot.push(PendingRelease::ack(d));
                     } else {
                         let _ = d.nak(self.opts.nak_delay).await;
                     }
@@ -405,33 +405,20 @@ impl<B: BusApi> Bridge<B> {
                 }
             }
             Outcome::CannotStart(msg) => {
-                // A retry fails alike: drop the notes at once and say which.
-                for d in &ds {
-                    lock(&seat.failures).clear(d.seq());
-                }
-                let notes: Vec<String> = ds
-                    .iter()
-                    .map(|d| format!("seq {} {} from {}", d.seq(), d.note().kind, d.note().sender))
-                    .collect();
-                let body = format!(
-                    "[bridge] {}/{}: cannot start a turn in {}: {msg}. A retry would fail alike, so its notes are dropped, not retried: {}. Fix the cause and send them again.",
-                    self.cfg.host,
+                // A retry fails alike: on headless seats, cap each cannot-start group to
+                // `MAX_CANNOT_START_GROUP` deliveries so even huge batches always fit
+                // inside the first release index chunk. Ordinary seats have no durable
+                // release index and keep one cannot-start notice per failed turn.
+                let ds = newest(ds);
+                let releases = cannot_start_releases(
+                    &self.cfg.host,
                     seat.name(),
-                    r.target,
-                    notes.join("; ")
+                    &r.target,
+                    &msg,
+                    ds,
+                    seat.cfg.headless.then_some(MAX_CANNOT_START_GROUP),
                 );
-                // Said once the notes are terminated, so the notice matches what happened.
-                let tell = Arc::new(crate::inbox_record::Tell {
-                    task: r.target.task().cloned(),
-                    body,
-                });
-                self.release(
-                    seat,
-                    st,
-                    ds.iter()
-                        .map(|d| (d.clone(), Release::TermThenTell(tell.clone()))),
-                )
-                .await;
+                self.release(seat, st, releases).await;
             }
             Outcome::Failed(msg) => self.failed(seat, st, &ds, &msg).await,
             Outcome::Shutdown => nak_all(&ds, self.opts.nak_delay).await,
@@ -502,19 +489,14 @@ impl<B: BusApi> Bridge<B> {
             done.push(d.seq());
             dead.push((d, n));
         }
-        // Reported once terminated, so a note that runs again after a restart is
-        // reported once.
+        // Persist the dead-letter decision and notice, terminate, then deliver the notice
+        // with its stable message ID until send confirmation.
         self.release(
             seat,
             st,
             dead.into_iter().map(|(d, failures)| {
-                (
-                    d,
-                    Release::DeadLetter {
-                        failures,
-                        why: why.to_owned(),
-                    },
-                )
+                let notice = self.dead_letter_notice(seat, &d, failures, why);
+                PendingRelease::dead_letter(d, notice)
             }),
         )
         .await;
@@ -767,4 +749,65 @@ impl<B: BusApi> Bridge<B> {
             names.join(", ")
         ))
     }
+}
+
+/// Maximum deliveries sharing one `CannotStart` notice group so `wait_for` and the
+/// notice body always fit comfortably inside the first release index chunk (hgl-ai#764).
+pub(crate) const MAX_CANNOT_START_GROUP: usize = 256;
+
+/// Partition `ds` into `CannotStart` release items, optionally capping each notice group
+/// to `max_group` deliveries (used by headless seats so `wait_for` always fits inside the
+/// first release index chunk; ordinary seats pass `None` to keep one notice per failed
+/// turn).
+pub(crate) fn cannot_start_releases<D: DeliveryApi>(
+    host: &str,
+    seat: &Seat,
+    target: &Target,
+    msg: &str,
+    mut ds: Vec<Arc<D>>,
+    max_group: Option<usize>,
+) -> Vec<PendingRelease<D>> {
+    ds.sort_by_key(|d| d.seq());
+    let msg: String = msg.chars().take(500).collect();
+    let now = chrono::Utc::now();
+    let chunk_size = max_group.unwrap_or_else(|| ds.len().max(1)).max(1);
+    let mut out = Vec::with_capacity(ds.len());
+    for group in ds.chunks(chunk_size) {
+        let seqs: Vec<u64> = group.iter().map(|d| d.seq()).collect();
+        let mut listed = String::new();
+        let mut omitted = 0usize;
+        for (i, d) in group.iter().enumerate() {
+            let entry = format!("seq {} {} from {}", d.seq(), d.note().kind, d.note().sender);
+            let sep = if i == 0 { "" } else { "; " };
+            if listed.len() + sep.len() + entry.len() > (64usize << 10) {
+                omitted = group.len() - i;
+                break;
+            }
+            listed.push_str(sep);
+            listed.push_str(&entry);
+        }
+        if omitted > 0 {
+            listed.push_str(&format!("; ... ({omitted} more)"));
+        }
+        let body = format!(
+            "[bridge] {host}/{seat}: cannot start a turn in {target}: {msg}. A retry would fail alike, so its notes are dropped, not retried: {listed}. Fix the cause and send them again."
+        );
+        let notice = Arc::new(hgl_ai_bus::PendingNotice {
+            id: hgl_ai_proto::cannot_start_notice_id(seat, &seqs),
+            reason: hgl_ai_bus::NoticeReason::CannotStart,
+            wait_for: seqs.iter().copied().collect(),
+            after_seq: seqs.iter().copied().max().unwrap_or(0),
+            from: seat.clone(),
+            task: target.task().cloned(),
+            body,
+            created_at: now,
+        });
+        for d in group {
+            out.push(PendingRelease::cannot_start(
+                Arc::clone(d),
+                Arc::clone(&notice),
+            ));
+        }
+    }
+    out
 }

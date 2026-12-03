@@ -54,6 +54,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             "authors.>" => ("authors.seed", "seed.a"),
                             "controller.runbook" => ("controller.runbook", "seed.a"),
                             "controller.runbook.>" => ("controller.runbook.r1", "seed.a"),
+                            "inbox.release.>" => ("inbox.release.seed", "seed.a"),
                             _ => ("links.a.b", "d.a.b.c"),
                         };
                         let value = if keys == "decisions.log" {
@@ -223,7 +224,8 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                     Target::Keys { bucket, keys }
                         if bucket != KV_SCREEN
                             && bucket != hgl_ai_proto::KV_PRECHECK
-                            && keys != "decisions.log" =>
+                            && keys != "decisions.log"
+                            && keys != hgl_ai_proto::INBOX_RELEASE_KEYS =>
                     {
                         let key = subject.strip_prefix(&format!("$KV.{bucket}.")).unwrap();
                         js.get_key_value(bucket)
@@ -255,7 +257,12 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
         // (hgl-ai#105); only roles with access to all of them run it.
         if !matches!(
             role,
-            Role::Slack | Role::Screen | Role::ScreenRules | Role::PrecheckRules | Role::Precheck
+            Role::Slack
+                | Role::Screen
+                | Role::ScreenRules
+                | Role::PrecheckRules
+                | Role::Precheck
+                | Role::ControllerBridge
         ) {
             hgl_ai_install::hub::lasting_consumers(&js)
                 .await
@@ -343,6 +350,8 @@ async fn check_write_rows(roles: &[(Role, &str)]) {
         // By the reply route: requests the role may make, replying onto each subject.
         let request = if role == Role::PrecheckRules {
             "$JS.API.DIRECT.GET.KV_HGL_PRECHECK.$KV.HGL_PRECHECK.rules"
+        } else if role == Role::ControllerBridge {
+            "$JS.API.DIRECT.GET.KV_HGL_STATE.$KV.HGL_STATE.inbox.release.seed"
         } else if role == Role::ScreenRules {
             "$JS.API.DIRECT.GET.KV_HGL_SCREEN.$KV.HGL_SCREEN.log.seed"
         } else {
