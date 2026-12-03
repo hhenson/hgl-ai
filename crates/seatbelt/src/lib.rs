@@ -171,14 +171,16 @@ const REMOVE_OPEN: usize = 32;
 /// depth is removed (hgl-ai#863): a directory [`REMOVE_OPEN`] levels down is moved up
 /// into `name` and removed on a later pass, so the handles held stay bounded. A
 /// directory its owner cannot list, enter or change gets those rights first
-/// (hgl-ai#863 review 5914): the remover owns what it removes.
+/// (hgl-ai#863 review 5914): the remover owns what it removes. One that cannot be
+/// opened at all (mode 0000) is changed only where the change binds to its inode
+/// (Linux); elsewhere its removal fails with `EACCES`.
 pub fn remove_at(dir: &impl std::os::fd::AsFd, name: &std::ffi::CStr) -> rustix::io::Result<()> {
     use rustix::fs::{AtFlags, FileType, statat, unlinkat};
     let st = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
     if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
         return unlinkat(dir, name, AtFlags::empty());
     }
-    let top = open_owned(dir, name, st.st_mode)?;
+    let top = open_owned(dir, name, &st)?;
     let mut moved = 0usize;
     loop {
         let names = dir_names(&top)?;
@@ -205,28 +207,78 @@ fn open_subdir(
     )
 }
 
-/// Open directory `name` in `dir` (statted with `mode`) with its owner able to list,
-/// enter and change it, as removing its entries needs. Rights are only added: through
-/// the handle, or by name when the directory cannot be opened at all.
+/// The mode `mode` with its owner able to list, enter and change the directory.
+fn owner_rwx(mode: rustix::fs::RawMode) -> rustix::fs::Mode {
+    rustix::fs::Mode::from_raw_mode(mode & 0o7777) | rustix::fs::Mode::RWXU
+}
+
+/// Open directory `name` in `dir` (`st` from a no-follow stat) with its owner able to
+/// list, enter and change it, as removing its entries needs. Rights are only added,
+/// and only to that directory (hgl-ai#863 review 5945): through the open handle, or,
+/// when it cannot be opened, through [`grant_unopenable`].
 fn open_owned(
     dir: &impl std::os::fd::AsFd,
     name: &std::ffi::CStr,
-    mode: rustix::fs::RawMode,
+    st: &rustix::fs::Stat,
 ) -> rustix::io::Result<std::os::fd::OwnedFd> {
-    use rustix::fs::{AtFlags, Mode, chmodat, fchmod, fstat};
-    let owner = |mode: rustix::fs::RawMode| Mode::from_raw_mode(mode & 0o7777) | Mode::RWXU;
+    use rustix::fs::{fchmod, fstat};
     let fd = match open_subdir(dir, name) {
         Err(rustix::io::Errno::ACCESS) => {
-            chmodat(dir, name, owner(mode), AtFlags::empty())?;
-            open_subdir(dir, name)?
+            grant_unopenable(dir, name, st)?;
+            let fd = open_subdir(dir, name)?;
+            if !same_inode(&fstat(&fd)?, st) {
+                return Err(rustix::io::Errno::ACCESS);
+            }
+            fd
         }
         r => r?,
     };
-    let st = fstat(&fd)?;
-    if st.st_mode & 0o700 != 0o700 {
-        fchmod(&fd, owner(st.st_mode))?;
+    let now = fstat(&fd)?;
+    if now.st_mode & 0o700 != 0o700 {
+        fchmod(&fd, owner_rwx(now.st_mode))?;
     }
     Ok(fd)
+}
+
+fn same_inode(a: &rustix::fs::Stat, b: &rustix::fs::Stat) -> bool {
+    (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+}
+
+/// Give its owner rights on directory `name` in `dir`, which cannot be opened, only if
+/// it is still the directory `st` describes. Linux binds the change to that inode
+/// through an `O_PATH` handle (no link followed, no rights needed to open it). Where
+/// no such handle exists the removal fails closed.
+#[cfg(target_os = "linux")]
+fn grant_unopenable(
+    dir: &impl std::os::fd::AsFd,
+    name: &std::ffi::CStr,
+    st: &rustix::fs::Stat,
+) -> rustix::io::Result<()> {
+    use rustix::fs::{Mode, OFlags, chmod, fstat, openat};
+    use std::os::fd::AsRawFd as _;
+    let path = openat(
+        dir,
+        name,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    if !same_inode(&fstat(&path)?, st) {
+        return Err(rustix::io::Errno::ACCESS);
+    }
+    // The handle's magic link names exactly the inode it holds.
+    chmod(
+        format!("/proc/self/fd/{}", path.as_raw_fd()).as_str(),
+        owner_rwx(st.st_mode),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn grant_unopenable(
+    _dir: &impl std::os::fd::AsFd,
+    _name: &std::ffi::CStr,
+    _st: &rustix::fs::Stat,
+) -> rustix::io::Result<()> {
+    Err(rustix::io::Errno::ACCESS)
 }
 
 fn dir_names(dir: &impl std::os::fd::AsFd) -> rustix::io::Result<Vec<std::ffi::CString>> {
@@ -257,7 +309,7 @@ fn clear(
         return unlinkat(dir, name, AtFlags::empty());
     }
     // Moving a directory to another parent can need write access to it, too.
-    let sub = open_owned(dir, name, st.st_mode)?;
+    let sub = open_owned(dir, name, &st)?;
     if depth >= REMOVE_OPEN {
         drop(sub);
         loop {
@@ -1552,9 +1604,6 @@ mod tests {
         let outside = root.path().join("outside");
         std::fs::create_dir(&outside).unwrap();
         let tree = root.path().join("tree");
-        let shut = tree.join("shut");
-        std::fs::create_dir_all(&shut).unwrap();
-        std::fs::write(shut.join("file"), "").unwrap();
         let mut deep = tree.join("deep");
         let mut chain = Vec::new();
         for i in 0..2 * REMOVE_OPEN {
@@ -1568,7 +1617,6 @@ mod tests {
         for d in chain.iter().rev() {
             mode(d, 0o555);
         }
-        mode(&shut, 0o000);
         mode(&outside, 0o555);
         mode(&tree, 0o555);
         let dir = std::fs::File::open(root.path()).unwrap();
@@ -1579,5 +1627,48 @@ mod tests {
             0o555
         );
         mode(&outside, 0o755);
+    }
+
+    /// hgl-ai#863 review 5945: a directory that cannot be opened (0000) is changed only
+    /// through its own inode. Linux removes it; elsewhere removal fails closed.
+    #[test]
+    fn an_unopenable_directory_is_changed_only_through_its_inode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        let mode_of = |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        let root = tempfile::tempdir().unwrap();
+        let dir = std::fs::File::open(root.path()).unwrap();
+        let stat = |n: &std::ffi::CStr| {
+            rustix::fs::statat(&dir, n, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).unwrap()
+        };
+        let shut = root.path().join("shut");
+        let other = root.path().join("other");
+        for d in [&shut, &other] {
+            std::fs::create_dir(d).unwrap();
+            std::fs::write(d.join("file"), "").unwrap();
+            mode(d, 0o000);
+        }
+        // The entry is now another directory, or a link to one: nothing is changed.
+        assert_eq!(
+            grant_unopenable(&dir, c"shut", &stat(c"other")),
+            Err(rustix::io::Errno::ACCESS)
+        );
+        symlink(&other, root.path().join("link")).unwrap();
+        assert!(grant_unopenable(&dir, c"link", &stat(c"other")).is_err());
+        assert_eq!((mode_of(&shut), mode_of(&other)), (0, 0));
+
+        let removed = remove_at(&dir, c"shut");
+        if cfg!(target_os = "linux") {
+            removed.unwrap();
+            assert!(!shut.exists());
+        } else {
+            assert_eq!(removed, Err(rustix::io::Errno::ACCESS));
+            assert_eq!(mode_of(&shut), 0);
+            mode(&shut, 0o755);
+        }
+        assert_eq!(mode_of(&other), 0);
+        mode(&other, 0o755);
     }
 }

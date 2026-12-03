@@ -806,7 +806,18 @@ pub(crate) fn archive_dir(root: &Path) -> Result<PathBuf, String> {
 pub(crate) struct Claim {
     pub dir: PathBuf,
     pub runs: PathBuf,
-    pub hold: Fd,
+    pub hold: Hold,
+}
+
+/// The lock on a claimed directory. Dropping it unlocks with `LOCK_UN`, which
+/// releases the open file description's lock even while a forked child still has a
+/// copy of the descriptor (hgl-ai#863 review 5945), as [`crate::lock::FileLock`] does.
+pub(crate) struct Hold(Fd);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
 }
 
 /// Claim a source directory in `base`, first removing those no live build holds
@@ -857,7 +868,11 @@ fn claim_with(base: &Path, created: &mut dyn FnMut()) -> Result<Claim, String> {
         }
         let runs = dir.join("runs");
         std::fs::create_dir(&runs).map_err(|e| format!("{}: {e}", runs.display()))?;
-        return Ok(Claim { dir, runs, hold });
+        return Ok(Claim {
+            dir,
+            runs,
+            hold: Hold(hold),
+        });
     }
     Err(format!(
         "{}: no source directory could be claimed",
@@ -1185,13 +1200,9 @@ mod tests {
         let base = dir.path().join("hgl-ai-sources");
         let ended = claim(&base).unwrap();
         let ro = ended.dir.join("tree/docs");
-        let shut = ended.dir.join("tree/shut");
-        for d in [&ro, &shut] {
-            fs::create_dir_all(d).unwrap();
-            fs::write(d.join("README"), "").unwrap();
-        }
+        fs::create_dir_all(&ro).unwrap();
+        fs::write(ro.join("README"), "").unwrap();
         fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
-        fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
         fs::set_permissions(ended.dir.join("tree"), fs::Permissions::from_mode(0o555)).unwrap();
         let gone = ended.dir.clone();
         drop(ended);
@@ -1201,6 +1212,26 @@ mod tests {
             entries(&base),
             [next.dir.file_name().unwrap().to_str().unwrap()]
         );
+    }
+
+    /// hgl-ai#863 review 5945: a child forked while a build held its claim keeps a
+    /// copy of the descriptor. Releasing the claim still unlocks it, so the next claim
+    /// reclaims the ended build's directory.
+    #[test]
+    fn a_released_claim_is_unlocked_despite_a_copied_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("hgl-ai-sources");
+        let ended = claim(&base).unwrap();
+        let copy = rustix::io::dup(&ended.hold.0).unwrap();
+        let gone = ended.dir.clone();
+        drop(ended);
+        let next = claim(&base).unwrap();
+        assert!(!gone.exists());
+        assert_eq!(
+            entries(&base),
+            [next.dir.file_name().unwrap().to_str().unwrap()]
+        );
+        drop(copy);
     }
 
     /// The claimed directory a staged tree is in.

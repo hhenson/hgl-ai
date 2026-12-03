@@ -24,7 +24,7 @@ pub struct Local {
     require_seatbelt: bool,
     /// The source directories claimed for live builds, by build directory
     /// (hgl-ai#636): each lock is held until the build's cleanup, or its process ends.
-    source_holds: std::sync::Mutex<Vec<(String, std::os::fd::OwnedFd)>>,
+    source_holds: std::sync::Mutex<Vec<(String, super::source::Hold)>>,
 }
 
 impl Local {
