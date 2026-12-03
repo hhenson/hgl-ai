@@ -1648,6 +1648,42 @@ mod tests {
     use crate::sys::fake::Fake;
     use crate::{Os, Output};
 
+    /// Synthetic tier models for fixtures; never live deployment names (hgl-ai#850).
+    pub(super) fn models()
+    -> std::collections::BTreeMap<hgl_ai_proto::Family, hgl_ai_config::TierModels> {
+        let m = |f: &str, b: &str, s: &str| hgl_ai_config::TierModels {
+            frontier: f.into(),
+            balanced: b.into(),
+            fast: s.into(),
+        };
+        std::collections::BTreeMap::from([
+            (
+                hgl_ai_proto::Family::Claude,
+                m(
+                    "claude-test-frontier",
+                    "claude-test-balanced",
+                    "claude-test-fast",
+                ),
+            ),
+            (
+                hgl_ai_proto::Family::Gpt,
+                m("gpt-test-frontier", "gpt-test-balanced", "gpt-test-fast"),
+            ),
+            (
+                hgl_ai_proto::Family::Gemini,
+                m(
+                    "gemini-test-frontier",
+                    "gemini-test-balanced",
+                    "gemini-test-fast",
+                ),
+            ),
+            (
+                hgl_ai_proto::Family::Kimi,
+                m("kimi-test/frontier", "kimi-test/balanced", "kimi-test/fast"),
+            ),
+        ])
+    }
+
     const DF: &str = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/x 976762584 100 524288000 47% /home\n";
 
     #[test]
@@ -1835,6 +1871,7 @@ mod tests {
         )
         .unwrap();
         let mut cfg = Config::new("build-1");
+        cfg.models = models();
         cfg.github.gate.get_mut("hgl-ai").unwrap().tier3_paths =
             Some(hgl_ai_config::github::default_tier3_paths("hgl-ai"));
         cfg.seats = toml::from_str::<Config>(
@@ -2176,6 +2213,8 @@ mod tests {
             status_channel: None,
             user: "UQA".into(),
             handle: "Owner".into(),
+            api_base: "https://api.example.test".into(),
+            permalink_origins: vec![".example.test".into()],
         });
         for (channel, level, detail) in [
             (None, Level::Warn, "unset"),
@@ -2846,6 +2885,8 @@ mod tests {
             status_channel: None,
             user: "UTEST".into(),
             handle: "Owner".into(),
+            api_base: "https://api.example.test".into(),
+            permalink_origins: vec![".example.test".into()],
         });
         let checks = separation_checks(&f, &cfg, None, false);
         let slack = |file| {

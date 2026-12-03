@@ -5,8 +5,43 @@ use crate::{Output, System};
 use hgl_ai_config::{Binding, SeatConfig, SingleUser};
 use hgl_ai_proto::{Family, Role, Runtime, Seat, Tier};
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+
+/// Synthetic tier models for fixtures; never live deployment names (hgl-ai#850).
+fn models() -> BTreeMap<Family, hgl_ai_config::TierModels> {
+    let m = |f: &str, b: &str, s: &str| hgl_ai_config::TierModels {
+        frontier: f.into(),
+        balanced: b.into(),
+        fast: s.into(),
+    };
+    BTreeMap::from([
+        (
+            Family::Claude,
+            m(
+                "claude-test-frontier",
+                "claude-test-balanced",
+                "claude-test-fast",
+            ),
+        ),
+        (
+            Family::Gpt,
+            m("gpt-test-frontier", "gpt-test-balanced", "gpt-test-fast"),
+        ),
+        (
+            Family::Gemini,
+            m(
+                "gemini-test-frontier",
+                "gemini-test-balanced",
+                "gemini-test-fast",
+            ),
+        ),
+        (
+            Family::Kimi,
+            m("kimi-test/frontier", "kimi-test/balanced", "kimi-test/fast"),
+        ),
+    ])
+}
 
 #[derive(Default)]
 struct Jobs {
@@ -95,6 +130,7 @@ impl Fixture {
             .unwrap();
         }
         let mut cfg = Config::new("client");
+        cfg.models = models();
         cfg.github.note_authors.push("fleet".into());
         cfg.single_user = Some(SingleUser {
             fleet_bot: "fleet".into(),
@@ -324,6 +360,15 @@ async fn single_user_checks_all_file_logins_including_fallbacks() {
     fs::remove_file(config).unwrap();
     f.install(false).await.unwrap();
     cfg.seats[0].fallback.push(binding(Runtime::Kimi));
+    cfg.usage.kimi = Some(hgl_ai_config::usage::KimiUsage {
+        managed: "managed:kimi-code".into(),
+        default_region: "mainland".into(),
+        regions: vec![hgl_ai_config::usage::KimiRegion {
+            name: "mainland".into(),
+            base: "https://api.kimi.example.test/coding/v1".into(),
+            oauth_host: None,
+        }],
+    });
     crate::save_config(&f.sys, f.sys.env(), &cfg).unwrap();
     assert!(f.install(false).await.is_err());
     let kimi = root.join("cli-home/.kimi-code");

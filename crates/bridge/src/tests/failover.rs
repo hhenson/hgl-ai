@@ -58,7 +58,7 @@ async fn quota_refusal_naks_fails_over_and_tells_the_controller() {
     );
     assert_eq!(refusal.seat, seat("w1"));
     assert_eq!(refusal.family, Family::Gpt);
-    assert_eq!(refusal.model, "gpt-6.2-astra");
+    assert_eq!(refusal.model, "gpt-test-frontier");
     assert!(h.bus.usage().is_empty());
     let tf = hgl_ai_tree::read_task(&h.work().join("w1/demo-3")).unwrap();
     assert_eq!(tf.families, [Family::Claude]);
@@ -66,9 +66,9 @@ async fn quota_refusal_naks_fails_over_and_tells_the_controller() {
         h.bus.trees()["build-1.w1.demo-3"].families,
         [Family::Claude]
     );
-    let moved = h
-        .bus
-        .sent_containing("moved from codex gpt/gpt-6.2-astra to agy claude/claude-opus-5-5");
+    let moved = h.bus.sent_containing(
+        "moved from codex gpt/gpt-test-frontier to agy claude/claude-test-frontier",
+    );
     assert_eq!(moved.len(), 1);
     assert_eq!(
         (moved[0].kind, moved[0].recipient.as_str()),
@@ -77,7 +77,7 @@ async fn quota_refusal_naks_fails_over_and_tells_the_controller() {
     let agy = h.calls("agy");
     assert_eq!(agy.len(), 1);
     let i = agy[0].args.iter().position(|a| a == "--model").unwrap();
-    assert_eq!(agy[0].args[i + 1], "claude-opus-5-5-low");
+    assert_eq!(agy[0].args[i + 1], "claude-test-frontier-low");
     assert!(
         !agy[0].args.contains(&"--conversation".to_string()),
         "no agy session yet"
@@ -364,7 +364,7 @@ async fn a_failed_over_seat_returns_to_its_primary_after_the_cool_down() {
     assert_eq!(h.calls("codex").len(), 2);
     assert_eq!(
         h.bus
-            .sent_containing("to its primary codex gpt/gpt-6.2-astra after")
+            .sent_containing("to its primary codex gpt/gpt-test-frontier after")
             .len(),
         1
     );

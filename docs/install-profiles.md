@@ -383,6 +383,8 @@ team = "T12345678"
 channel = "C12345678"
 user = "U12345678"
 handle = "Owner Handle"
+api_base = "https://slack.com/api"
+permalink_origins = [".slack.com"]   # trusted workspace link hosts; empty: no links
 ```
 
 In the app settings, generate an app-level token with `connections:write` under
@@ -631,9 +633,9 @@ Set `[github] screen_intake = "screen"` and provision the hub to subscribe the
 screen to the controller's notes. Give `[screen] credential_file` the screen
 role's NKey credential and run `hgl-ai bridge run --seat screen` alongside
 the ordinary bridge. The ordinary host credential records usage and holds
-the screen lease. The screen runs Claude Haiku with tools disabled. The
-configured Terra primary is skipped until the Codex CLI can enforce an empty
-tool list.
+the screen lease. The screen runs the `[screen]` `bindings` with tools
+disabled; set them explicitly (the compiled defaults are retired, hgl-ai#850;
+see `examples/hgl-host.toml`).
 Load one JSON rule with `id`, `kinds`, `roles`, a one-sentence `when`,
 `action` (`close` or `answer`), `reply` for an answer, `cites`
 (`repo#number` or an exact decision line), and `expires` (UTC

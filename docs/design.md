@@ -354,7 +354,10 @@ the shared token of an older hub. `HGL_AI_HUB_CREDENTIAL` overrides it for one
 process; the coordinator and console services set it to their own users.
 
 A model's family comes from the `[models.<family>]` table that names it; an
-`agy` seat with a Claude slug is family `claude`.
+`agy` seat with a Claude slug is family `claude`. There is no compiled default:
+a `tier` binding needs its family's table, and the fleet's current values live
+in `examples/hgl-host.toml` (hgl-ai#850). The screen's bindings are the `[screen]`
+`bindings` list, likewise set per fleet.
 
 ## 4. Runtime adapters
 
