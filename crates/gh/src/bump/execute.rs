@@ -7,13 +7,14 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 use super::{
-    BumpRepo, PlanOpts, Release,
+    BumpRepo, PlanOpts, Release, TargetIdentity,
     config::{TapFlow, Target, TriggerKind},
     files, get, plan_snapshot, publish,
 };
 use crate::{
     Error, Result, Settings, bot_request,
     exec::{self, Gh},
+    forge::ForgeProvider,
     guard::Guard,
     invalid,
     lock::{LandLock, holder},
@@ -65,6 +66,8 @@ pub(super) struct Record {
     pub current: String,
     pub next: String,
     pub tag: String,
+    #[serde(default)]
+    target: Option<TargetIdentity>,
     revision: u64,
     created: String,
     merge_targets: Vec<String>,
@@ -80,6 +83,27 @@ pub(super) struct Record {
 impl Record {
     fn branch(&self) -> String {
         format!("release-bump/{}/{}/{}", self.name, self.next, self.base)
+    }
+
+    fn target_matches(&self, target: &BumpRepo, s: &Settings) -> bool {
+        match &self.target {
+            Some(recorded) => {
+                let expected = target.identity();
+                recorded.provider == expected.provider
+                    && recorded.profile_id == expected.profile_id
+                    && recorded.api_base.eq_ignore_ascii_case(&expected.api_base)
+                    && recorded.web_base.eq_ignore_ascii_case(&expected.web_base)
+                    && recorded.owner.eq_ignore_ascii_case(&expected.owner)
+                    && recorded.repo.eq_ignore_ascii_case(&expected.repo)
+            }
+            // Legacy records predating named profiles belong strictly to the legacy default GitHub profile.
+            None => {
+                target.resolved.legacy_github
+                    && target.resolved.provider == ForgeProvider::Github
+                    && target.resolved.is_default_github_api()
+                    && target.owner().eq_ignore_ascii_case(&s.owner)
+            }
+        }
     }
 }
 
@@ -143,14 +167,33 @@ pub(super) async fn owner<G: Gh>(gh: &G, target: &BumpRepo) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn allowed_bump_author(login: &str, s: &Settings) -> bool {
-    allowed_bump_author_for(login, &s.owner, s)
+pub(crate) fn allowed_bump_author(login: &str, repo: &str, s: &Settings) -> bool {
+    allowed_bump_author_for(login, s.owner_for(repo), s)
 }
 
 fn allowed_bump_author_for(login: &str, owner: &str, s: &Settings) -> bool {
     !login.is_empty()
         && !login.eq_ignore_ascii_case(owner)
         && s.note_authors.iter().any(|a| a.eq_ignore_ascii_case(login))
+}
+
+fn check_bound_token<G: Gh>(gh: &G, target_host: &str, role: &str) -> Result<()> {
+    if gh.git_read_token().is_some() {
+        match gh.token_host() {
+            Some(bound) if bound.eq_ignore_ascii_case(target_host) => {}
+            Some(bound) => {
+                return Err(Error::Auth(format!(
+                    "pinned {role} GitHub credential for {bound} cannot be used for {target_host}"
+                )));
+            }
+            None => {
+                return Err(Error::Auth(format!(
+                    "explicit {role} GitHub credential must be bound to {target_host}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub async fn execute<G: Gh>(
@@ -169,6 +212,8 @@ pub async fn execute<G: Gh>(
         ));
     }
     let target = BumpRepo::resolve(s, repo)?;
+    check_bound_token(gh, target.host(), "owner")?;
+    check_bound_token(fleet, target.host(), "fleet")?;
     Guard::new(Some(bus), None)
         .check("authenticating release owner")
         .await?;
@@ -252,6 +297,17 @@ async fn run<G: Gh>(
     let name = release.name(repo);
     if !super::config::component(name) {
         return Err(invalid("release name cannot form a safe version branch"));
+    }
+    if let Some(r) = &saved
+        && !r.target_matches(target, s)
+    {
+        if !r.done {
+            return Err(invalid(
+                "an unfinished release belongs to a different forge profile or repository",
+            ));
+        }
+        // Never return a prior profile's completed report/URLs as a release on the new profile.
+        saved = None;
     }
     if let Some(r) = &saved
         && r.done
@@ -346,6 +402,7 @@ async fn run<G: Gh>(
             current: plan.current,
             next: plan.next,
             tag: plan.tag,
+            target: Some(target.identity()),
             revision: plan.config_revision,
             created: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             merge_targets: plan.merge_targets.into_iter().map(str::to_owned).collect(),
@@ -372,7 +429,7 @@ async fn run<G: Gh>(
                 "active release configuration differs from release.toml at current main",
             ));
         }
-        publish::validate_targets(gh, &api, &full, release, &r).await?;
+        publish::validate_targets(gh, target, s, release, &r).await?;
         publish::preflight(gh, &api, release).await?;
         guard.check("saving release intent").await?;
         journal.save(&r).await?;

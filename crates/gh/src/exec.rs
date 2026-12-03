@@ -240,18 +240,29 @@ fn bounded_read_error(stderr: &[u8], stdout: &[u8]) -> Error {
     }
 }
 
-/// CLI `--hostname` value for an absolute URL (`api.github.com` maps to `github.com`).
+/// Default public GitHub web base URL for legacy `[github]` profiles without `web_url`.
+pub(crate) const GITHUB_WEB_BASE: &str = "https://github.com";
+/// Default public GitHub REST API base URL for legacy `[github]` profiles.
+pub(crate) const GITHUB_API_BASE: &str = "https://api.github.com";
+/// Default public GitHub CLI hostname.
+pub(crate) const GITHUB_HOST: &str = "github.com";
+
+pub(crate) fn is_github_api_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case(&GITHUB_API_BASE["https://".len()..])
+}
+
+/// CLI `--hostname` value for an absolute URL (normalizing the default GitHub API host).
 pub(crate) fn cli_hostname(url: &str) -> Option<&str> {
     let host = url_host(url)?;
-    if host.eq_ignore_ascii_case("api.github.com") {
-        Some("github.com")
+    if is_github_api_host(host) {
+        Some(GITHUB_HOST)
     } else {
         Some(host)
     }
 }
 
-/// Resolved GitHub CLI hostname for a [`crate::forge::ResolvedRepo`] (`api.github.com`
-/// normalized to `"github.com"`). Fails closed when `api_base` has no valid origin.
+/// Resolved GitHub CLI hostname for a [`crate::forge::ResolvedRepo`] (normalizing the default
+/// public API host). Fails closed when `api_base` has no valid origin.
 pub fn host_for_resolved(resolved: &crate::forge::ResolvedRepo) -> Result<&str> {
     cli_hostname(&resolved.api_base)
         .ok_or_else(|| crate::invalid("invalid resolved forge api_base"))
@@ -270,7 +281,7 @@ pub(crate) fn has_hostname_flag(args: &[String]) -> bool {
 }
 
 /// Target CLI hostname for `args`: explicit `--hostname`, else the host of an absolute
-/// `gh api` endpoint URL (`api.github.com` normalized to `github.com`), else `"github.com"`.
+/// `gh api` endpoint URL, else the default public host.
 pub(crate) fn target_host(args: &[String]) -> &str {
     let mut i = 0;
     while i < args.len() {
@@ -280,8 +291,8 @@ pub(crate) fn target_host(args: &[String]) -> &str {
         }
         if a == "--hostname" {
             if let Some(h) = args.get(i + 1) {
-                return if h.eq_ignore_ascii_case("api.github.com") {
-                    "github.com"
+                return if is_github_api_host(h) {
+                    GITHUB_HOST
                 } else {
                     h.as_str()
                 };
@@ -289,8 +300,8 @@ pub(crate) fn target_host(args: &[String]) -> &str {
             break;
         }
         if let Some(h) = a.strip_prefix("--hostname=") {
-            return if h.eq_ignore_ascii_case("api.github.com") {
-                "github.com"
+            return if is_github_api_host(h) {
+                GITHUB_HOST
             } else {
                 h
             };
@@ -341,11 +352,11 @@ pub(crate) fn target_host(args: &[String]) -> &str {
             break;
         }
     }
-    "github.com"
+    GITHUB_HOST
 }
 
 fn read_args(path: &str, include_headers: bool) -> Vec<String> {
-    let host = cli_hostname(path).unwrap_or("github.com");
+    let host = cli_hostname(path).unwrap_or(GITHUB_HOST);
     let mut args = s(&["api", "--method", "GET", "--hostname", host]);
     if include_headers {
         args.push("--include".into());
@@ -445,7 +456,7 @@ impl GhCli {
         if let Some(token) = &self.token {
             cmd.env_remove("GITHUB_TOKEN")
                 .env_remove("GITHUB_ENTERPRISE_TOKEN");
-            if host.eq_ignore_ascii_case("github.com") {
+            if host.eq_ignore_ascii_case(GITHUB_HOST) {
                 cmd.env("GH_TOKEN", token).env_remove("GH_ENTERPRISE_TOKEN");
             } else {
                 cmd.env("GH_ENTERPRISE_TOKEN", token).env_remove("GH_TOKEN");
@@ -1134,10 +1145,10 @@ pub fn is_read_only(args: &[String]) -> bool {
                 return false;
             };
             // Raw `gh api` GraphQL exception is bound strictly to the default provider's
-            // `"graphql"` endpoint (`github.com`); resolved non-default GraphQL endpoints use
+            // `"graphql"` endpoint; resolved non-default GraphQL endpoints use
             // `Gh::graphql_read_with_token`.
             if endpoint == "graphql"
-                && hostname.is_none_or(|h| h.eq_ignore_ascii_case("github.com"))
+                && hostname.is_none_or(|h| h.eq_ignore_ascii_case(GITHUB_HOST))
                 && matches!(method.as_deref(), None | Some("POST"))
             {
                 if typed_fields.iter().any(|f| {
@@ -1521,7 +1532,18 @@ pub async fn get_pages<G: Gh>(gh: &G, path: &str) -> Result<Vec<Value>> {
 }
 
 /// GitHub's REST API, where a relative path goes.
-const API_ORIGIN: &str = "https://api.github.com";
+const API_ORIGIN: &str = GITHUB_API_BASE;
+
+/// `https://host[:port]` of an HTTPS URL (rejecting `http://`, userinfo, empty authority).
+pub(crate) fn https_origin_of(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    Some(&url[..url.len() - rest.len() + end])
+}
 
 /// `scheme://host[:port]` of an absolute URL (rejecting userinfo).
 pub(crate) fn origin_of(url: &str) -> Option<&str> {

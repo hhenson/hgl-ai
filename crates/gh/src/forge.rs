@@ -33,25 +33,24 @@ use crate::merge::{Merge, Submission};
 use crate::{Error, Result, Settings};
 
 /// Supported forge providers behind the functional [`Forge`] port (FORGE-2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ForgeProvider {
-    #[default]
-    Github,
-    Forgejo,
-}
+pub use hgl_ai_config::ForgeProvider;
 
 /// A repository's resolved working-forge profile (`#847` contract).
 ///
-/// Carries only non-secret repository metadata (`provider`, `owner`, `web_base`, `api_base`,
-/// `clone_url`). Private role credentials travel separately in [`RoleCredential`].
+/// Carries only non-secret repository metadata (`profile_id`, `provider`, `owner`, `web_base`,
+/// `api_base`, `clone_url`, `legacy_github`). Private role credentials travel separately in
+/// [`RoleCredential`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedRepo {
     pub repo: String,
+    pub profile_id: String,
     pub provider: ForgeProvider,
     pub owner: String,
+    /// Empty disables public links on named profiles (`#847` invariant).
     pub web_base: String,
     pub api_base: String,
     pub clone_url: String,
+    pub legacy_github: bool,
 }
 
 impl ResolvedRepo {
@@ -66,15 +65,45 @@ impl ResolvedRepo {
     ) -> Self {
         Self {
             repo: repo.into(),
+            profile_id: String::new(),
             provider,
             owner: owner.into(),
             web_base: web_base.into().trim_end_matches('/').to_owned(),
             api_base: api_base.into().trim_end_matches('/').to_owned(),
             clone_url: clone_url.into(),
+            legacy_github: false,
         }
     }
 
-    /// Derive a legacy GitHub working-repo profile until `#847`'s shared resolver lands.
+    /// Convert a resolved repository from `hgl_ai_config::Config::resolve_forge_repos()`,
+    /// applying legacy GitHub defaults when `legacy_github == true` (`#847` invariants) and
+    /// preserving empty `web_base` (disabled public links) on named profiles.
+    pub fn from_config(cfg: hgl_ai_config::ResolvedRepo) -> Self {
+        if cfg.legacy_github {
+            let mut derived = github::legacy_resolved_repo(&cfg.owner, &cfg.repo, &cfg.clone_url);
+            derived.profile_id = cfg.profile_id;
+            derived.legacy_github = true;
+            if !cfg.web_base.is_empty() {
+                derived.web_base = cfg.web_base.trim_end_matches('/').to_owned();
+            }
+            if !cfg.api_base.is_empty() {
+                derived.api_base = cfg.api_base.trim_end_matches('/').to_owned();
+            }
+            return derived;
+        }
+        Self {
+            repo: cfg.repo,
+            profile_id: cfg.profile_id,
+            provider: cfg.provider,
+            owner: cfg.owner,
+            web_base: cfg.web_base.trim_end_matches('/').to_owned(),
+            api_base: cfg.api_base.trim_end_matches('/').to_owned(),
+            clone_url: cfg.clone_url,
+            legacy_github: false,
+        }
+    }
+
+    /// Derive a legacy GitHub working-repo profile from `[github]` owner/clone_url.
     pub fn from_legacy_github(owner: &str, repo: &str, clone_url: &str) -> Self {
         github::legacy_resolved_repo(owner, repo, clone_url)
     }

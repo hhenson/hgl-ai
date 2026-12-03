@@ -498,9 +498,7 @@ async fn f11_each_page_is_checked() {
         let program = dir.path().join("gh");
         std::fs::write(
             &draft,
-            // `gh api [--hostname H] --include URL`: the client names the URL's host since
-            // #859 922b1ac0 bound credentials to it; the URL is the last argument.
-            "#!/bin/sh\nset -eu\n[ \"${1:-}\" = api ] || exit 2\ncase \" $* \" in *\" --include \"*) ;; *) exit 2 ;; esac\nfor url in \"$@\"; do :; done\nexec curl --noproxy '*' -fsSi \"$url\"\n",
+            "#!/bin/sh\nset -eu\n[ \"${1:-}\" = api ] && [ \"${2:-}\" = --hostname ] && [ \"${3:-}\" = 127.0.0.1 ] && [ \"${4:-}\" = --include ] && [ \"$#\" -eq 5 ]\nexec curl --noproxy '*' -fsSi \"$5\"\n",
         )
         .unwrap();
         // Avoid a parallel fork inheriting an open writer to the executable.

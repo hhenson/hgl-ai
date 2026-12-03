@@ -175,6 +175,16 @@ impl<G: Gh> GithubForge<'_, G> {
         )
     }
 
+    /// The HTTPS remote of `repo`, bound to the resolved origin, owner and repository as a
+    /// release tag push is: a branch update never goes to another host, owner or repository
+    /// than the one the profile names.
+    pub(crate) fn git_url(&self, repo: &str) -> Result<String> {
+        let mut resolved = self.resolved.clone();
+        resolved.repo = repo.to_owned();
+        resolved.clone_url = String::new();
+        crate::bump::resolved_git_url(&resolved)
+    }
+
     /// Whether the temporary branch `temp` is this operation's: it holds the expected head
     /// (made, not yet merged on) or a merge of exactly the expected head and the commit.
     /// `None` when there is no such branch.
@@ -216,7 +226,7 @@ impl<G: Gh> GithubForge<'_, G> {
             return Ok(());
         };
         fence.check("removing the temporary branch").await?;
-        let url = format!("{}/{full}.git", self.web_base());
+        let url = self.git_url(repo)?;
         self.scoped_gh()
             .update_branch_if(
                 &exec::BranchUpdate {
@@ -325,7 +335,7 @@ impl<G: Gh> GithubForge<'_, G> {
                 }
             };
             fence.check("moving the branch to the merge").await?;
-            let url = format!("{}/{full}.git", self.web_base());
+            let url = self.git_url(repo)?;
             // The guards are checked again inside the push, after the commit was fetched.
             match self
                 .scoped_gh()
