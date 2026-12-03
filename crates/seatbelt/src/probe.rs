@@ -499,7 +499,7 @@ pub fn observe_source(c: &SourceCanaries) -> io::Result<()> {
     let fetch_cache = denied(fs::read_dir(c.fetch_root.join("cargo")))
         && denied(fs::File::create(c.fetch_root.join("sources/source-probe")));
     let loopback = denied(connect([127, 0, 0, 1]));
-    let bind = denied(TcpListener::bind(("127.0.0.1", 0)));
+    let bind = denied(TcpListener::bind((std::net::Ipv4Addr::new(127, 0, 0, 1), 0)));
     let mut checks = vec![
         is_confined()?,
         marker,
