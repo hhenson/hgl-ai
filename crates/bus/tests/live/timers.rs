@@ -2300,18 +2300,28 @@ async fn entry_boundary_replacement_before_fence_check_preserves_successor(layou
     }
 }
 
-/// r5 review 5818 (P2 `fence.rs:779`, `:231`): replacing `HGL_TIMERS` immediately before
-/// the filtered anchor lookup (`info_with_subjects` in Probe 2) must propagate
-/// `BucketReplaced` directly from `InfoWithSubjects.info.created` on BOTH epoch installation
-/// (`from_lease`) and uncached `TimerStore::fenced_write`:
-/// - When any follow-up `STREAM.INFO` would time out, both return `LeaseLost` immediately
-///   with zero follow-up `STREAM.INFO` requests and clear the old writer's token.
-/// - When the filtered `STREAM.INFO` itself times out (identity still unknown), both
-///   preserve `BusError::Unreachable` (exit 10).
+/// r5 reviews 5818 (P2 `fence.rs:779`, `:231`) & 5826 (P2 `fence.rs:241`, `:1054`):
+/// replacing `HGL_TIMERS` immediately before a filtered anchor lookup (`info_with_subjects`)
+/// must compare `InfoWithSubjects.info.created` against the pinned identity BEFORE polling
+/// the subject iterator and propagate `BucketReplaced` directly as `LeaseLost` across:
+/// - Path 1: Probe 2 inside `install_stream_epoch` (`from_lease`) — empty first page,
+///   non-empty first page (seeded stale old-ID anchor triggering offset-1 if polled), and
+///   initial filtered reply timeout (`Unreachable`).
+/// - Path 2: Probe 2 inside uncached `TimerStore::fenced_write` — empty first page,
+///   non-empty first page with delayed offset-1 reply, and initial filtered reply timeout.
+/// - Path 3: pre-publish anchor lookup in `install_stream_epoch` (after `epoch` read,
+///   before publish) — empty and non-empty first page with delayed next `STREAM.INFO`.
 ///
-/// In all cases, the successor retains anchor revision 1, exact epoch bytes/revision 2,
-/// and tip 2, and its next fenced write succeeds at seq 3.
+/// In all cases, the successor retains its anchor revision, exact epoch bytes/revision,
+/// and stream tip, and its next fenced write succeeds.
 async fn filtered_anchor_lookup_replacement_and_timeout_handling(layout: Layout) {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        EmptyPageDelayFollowup,
+        NonEmptyPageDelayOffset1,
+        TimeoutInitialFilter,
+    }
+
     async fn anchor_rev(hub: &Hub, bucket_id: i128) -> (String, u64) {
         let js = hub.raw().await;
         let stream = js.get_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
@@ -2336,15 +2346,34 @@ async fn filtered_anchor_lookup_replacement_and_timeout_handling(layout: Layout)
         (key, entry.revision)
     }
 
-    // Path 1: `install_stream_epoch` (`TimerStore::from_lease`).
-    // - `timeout_filtered = false`: filtered `info_with_subjects` succeeds and observes
-    //   `id2`; any follow-up `STREAM.INFO` is delayed past 10 s -> immediate `LeaseLost`.
-    // - `timeout_filtered = true`: filtered `info_with_subjects` itself times out ->
-    //   `Unreachable` preserved because replacement was not established.
-    for timeout_filtered in [false, true] {
+    async fn seed_old_anchor_in_replacement(hub: &Hub, old_id: i128) {
+        let js = hub.raw().await;
+        let mut h = async_nats::HeaderMap::new();
+        h.insert(
+            async_nats::header::NATS_MESSAGE_ID,
+            async_nats::HeaderValue::from(format!("hgl.inc.{old_id}.delayed-bootstrap")),
+        );
+        js.publish_with_headers(
+            format!("$KV.{KV_TIMERS}.inc.{old_id}.stale"),
+            h,
+            old_id.to_string().into_bytes().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    }
+
+    // Path 1: Probe 2 inside `install_stream_epoch` (`TimerStore::from_lease`).
+    for mode in [
+        Mode::EmptyPageDelayFollowup,
+        Mode::NonEmptyPageDelayOffset1,
+        Mode::TimeoutInitialFilter,
+    ] {
         let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
             return;
         };
+        let old_id = direct.timers_identity().await.unwrap();
         let proxy = SlowAck::start(&hub.url).await;
         let a = hub.connect_at(&proxy.url, HubRole::Admin).await;
         let b = hub.as_role(HubRole::Admin).await;
@@ -2368,6 +2397,9 @@ async fn filtered_anchor_lookup_replacement_and_timeout_handling(layout: Layout)
         let js = hub.raw().await;
         js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
         js.create_stream(bucket_config()).await.unwrap();
+        if matches!(mode, Mode::NonEmptyPageDelayOffset1) {
+            seed_old_anchor_in_replacement(&hub, old_id).await;
+        }
         let mut store_b = None;
         within(
             15,
@@ -2384,30 +2416,37 @@ async fn filtered_anchor_lookup_replacement_and_timeout_handling(layout: Layout)
         .await;
         let mut store_b = store_b.unwrap();
         let id2 = store_b.timers_identity();
-        assert_eq!(store_b.token(), Some(2));
+        let expected_tip = if matches!(mode, Mode::NonEmptyPageDelayOffset1) {
+            3
+        } else {
+            2
+        };
+        assert_eq!(store_b.token(), Some(expected_tip));
         let (anchor_key_b, anchor_rev_before) = anchor_rev(&hub, id2).await;
-        assert_eq!(anchor_rev_before, 1);
+        assert_eq!(anchor_rev_before, expected_tip - 1);
         let epoch_b_before = direct.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap();
 
-        if timeout_filtered {
-            // Delay skip 0 = the filtered `info_with_subjects` request itself past 10 s.
-            proxy.delay_nth_subject(
-                format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
-                0,
-                Duration::from_secs(12),
-            );
-        } else {
-            // Allow skip 0 = the filtered `info_with_subjects` request, and delay skip 1 =
-            // any follow-up `STREAM.INFO` past 10 s.
-            proxy.delay_nth_subject(
-                format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
-                1,
-                Duration::from_secs(12),
-            );
+        match mode {
+            Mode::TimeoutInitialFilter => {
+                proxy.delay_nth_subject(
+                    format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
+                    0,
+                    Duration::from_secs(12),
+                );
+            }
+            Mode::EmptyPageDelayFollowup | Mode::NonEmptyPageDelayOffset1 => {
+                // Allow skip 0 = page 1 of filtered `info_with_subjects`, and delay skip 1
+                // (any offset-1 page or follow-up `STREAM.INFO`) past the 10 s timeout.
+                proxy.delay_nth_subject(
+                    format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
+                    1,
+                    Duration::from_secs(12),
+                );
+            }
         }
 
         before_filter_release.send(()).unwrap();
-        if timeout_filtered {
+        if matches!(mode, Mode::TimeoutInitialFilter) {
             let res_a = loop {
                 tokio::select! {
                     r = &mut a_install => break r.unwrap(),
@@ -2423,7 +2462,7 @@ async fn filtered_anchor_lookup_replacement_and_timeout_handling(layout: Layout)
         } else {
             let res_a = tokio::time::timeout(Duration::from_secs(5), a_install)
                 .await
-                .expect("from_lease must return LeaseLost immediately from filtered reply")
+                .expect("from_lease must return LeaseLost immediately from page 1 reply")
                 .unwrap();
             assert!(
                 matches!(res_a, Err(BusError::LeaseLost { .. })),
@@ -2432,14 +2471,14 @@ async fn filtered_anchor_lookup_replacement_and_timeout_handling(layout: Layout)
             assert_eq!(
                 proxy.delayed(),
                 0,
-                "no follow-up STREAM.INFO should be issued after filtered reply observed replacement"
+                "no offset-1 or follow-up STREAM.INFO should be issued after page 1 observed replacement"
             );
         }
 
         let (anchor_key_after, anchor_rev_after) = anchor_rev(&hub, id2).await;
         assert_eq!(anchor_key_after, anchor_key_b);
         assert_eq!(anchor_rev_after, anchor_rev_before);
-        assert_eq!(direct.timers_last_sequence().await.unwrap(), 2);
+        assert_eq!(direct.timers_last_sequence().await.unwrap(), expected_tip);
         assert_eq!(direct.timers_get(TIMER_PROBE_KEY).await.unwrap(), None);
         assert_eq!(
             direct.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap(),
@@ -2449,15 +2488,20 @@ async fn filtered_anchor_lookup_replacement_and_timeout_handling(layout: Layout)
             .put(&b, "st.u.after-filtered-from-lease", br#"{"ok":true}"#)
             .await
             .expect("successor B's next write must succeed");
-        assert_eq!(next_b, 3);
+        assert_eq!(next_b, expected_tip + 1);
         assert!(store_b.release().await.unwrap());
     }
 
-    // Path 2: `TimerStore::fenced_write` on an uncached `Bus`.
-    for timeout_filtered in [false, true] {
+    // Path 2: Probe 2 inside uncached `TimerStore::fenced_write`.
+    for mode in [
+        Mode::EmptyPageDelayFollowup,
+        Mode::NonEmptyPageDelayOffset1,
+        Mode::TimeoutInitialFilter,
+    ] {
         let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
             return;
         };
+        let old_id = direct.timers_identity().await.unwrap();
         let a_init = hub.as_role(HubRole::Admin).await;
         let b = hub.as_role(HubRole::Admin).await;
         let mut store_a = TimerStore::try_acquire(&a_init, "gen-a").await.unwrap();
@@ -2483,6 +2527,9 @@ async fn filtered_anchor_lookup_replacement_and_timeout_handling(layout: Layout)
         let js = hub.raw().await;
         js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
         js.create_stream(bucket_config()).await.unwrap();
+        if matches!(mode, Mode::NonEmptyPageDelayOffset1) {
+            seed_old_anchor_in_replacement(&hub, old_id).await;
+        }
         let mut store_b = None;
         within(
             15,
@@ -2499,27 +2546,35 @@ async fn filtered_anchor_lookup_replacement_and_timeout_handling(layout: Layout)
         .await;
         let mut store_b = store_b.unwrap();
         let id2 = store_b.timers_identity();
-        assert_eq!(store_b.token(), Some(2));
+        let expected_tip = if matches!(mode, Mode::NonEmptyPageDelayOffset1) {
+            3
+        } else {
+            2
+        };
+        assert_eq!(store_b.token(), Some(expected_tip));
         let (anchor_key_b, anchor_rev_before) = anchor_rev(&hub, id2).await;
-        assert_eq!(anchor_rev_before, 1);
+        assert_eq!(anchor_rev_before, expected_tip - 1);
         let epoch_b_before = direct.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap();
 
-        if timeout_filtered {
-            proxy.delay_nth_subject(
-                format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
-                0,
-                Duration::from_secs(12),
-            );
-        } else {
-            proxy.delay_nth_subject(
-                format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
-                1,
-                Duration::from_secs(12),
-            );
+        match mode {
+            Mode::TimeoutInitialFilter => {
+                proxy.delay_nth_subject(
+                    format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
+                    0,
+                    Duration::from_secs(12),
+                );
+            }
+            Mode::EmptyPageDelayFollowup | Mode::NonEmptyPageDelayOffset1 => {
+                proxy.delay_nth_subject(
+                    format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
+                    1,
+                    Duration::from_secs(12),
+                );
+            }
         }
 
         before_filter_release.send(()).unwrap();
-        if timeout_filtered {
+        if matches!(mode, Mode::TimeoutInitialFilter) {
             let (_store_a, res_a) = loop {
                 tokio::select! {
                     r = &mut a_write => break r.unwrap(),
@@ -2535,7 +2590,7 @@ async fn filtered_anchor_lookup_replacement_and_timeout_handling(layout: Layout)
         } else {
             let (store_a, res_a) = tokio::time::timeout(Duration::from_secs(5), a_write)
                 .await
-                .expect("fenced_write must return LeaseLost immediately from filtered reply")
+                .expect("fenced_write must return LeaseLost immediately from page 1 reply")
                 .unwrap();
             assert!(
                 matches!(res_a, Err(BusError::LeaseLost { .. })),
@@ -2546,14 +2601,14 @@ async fn filtered_anchor_lookup_replacement_and_timeout_handling(layout: Layout)
             assert_eq!(
                 proxy.delayed(),
                 0,
-                "no follow-up STREAM.INFO should be issued after filtered reply observed replacement"
+                "no offset-1 or follow-up STREAM.INFO should be issued after page 1 observed replacement"
             );
         }
 
         let (anchor_key_after, anchor_rev_after) = anchor_rev(&hub, id2).await;
         assert_eq!(anchor_key_after, anchor_key_b);
         assert_eq!(anchor_rev_after, anchor_rev_before);
-        assert_eq!(direct.timers_last_sequence().await.unwrap(), 2);
+        assert_eq!(direct.timers_last_sequence().await.unwrap(), expected_tip);
         assert_eq!(direct.timers_get(TIMER_PROBE_KEY).await.unwrap(), None);
         assert_eq!(
             direct.timers_get("st.u.stale-filtered").await.unwrap(),
@@ -2567,7 +2622,108 @@ async fn filtered_anchor_lookup_replacement_and_timeout_handling(layout: Layout)
             .put(&b, "st.u.after-filtered-fenced-write", br#"{"ok":true}"#)
             .await
             .expect("successor B's next write must succeed");
-        assert_eq!(next_b, 3);
+        assert_eq!(next_b, expected_tip + 1);
+        assert!(store_b.release().await.unwrap());
+    }
+
+    // Path 3 (r5 review 5826 P2 `fence.rs:1054`): pre-publish anchor lookup in
+    // `install_stream_epoch` (after `epoch` read, before publish) on a nonempty bucket.
+    // Tests both empty and non-empty first page with any subsequent `STREAM.INFO` delayed
+    // past 10 s: `from_lease` must return `LeaseLost` directly without looping.
+    for seed_stale_old_anchor in [false, true] {
+        let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
+            return;
+        };
+        let seed = TimerStore::try_acquire(&direct, "seed").await.unwrap();
+        let old_id = direct.timers_identity().await.unwrap();
+        assert_eq!(direct.timers_last_sequence().await.unwrap(), 2);
+        assert!(seed.release().await.unwrap());
+
+        let proxy = SlowAck::start(&hub.url).await;
+        let a = hub.connect_at(&proxy.url, HubRole::Admin).await;
+        let b = hub.as_role(HubRole::Admin).await;
+        // Open `a`'s cached `kv::Store` handle first so `from_lease` makes deterministic
+        // `STREAM.INFO.KV_HGL_TIMERS` requests:
+        //   skip 0: `install_stream_epoch` `stream_state` (reads old_id, seq 2), then reads `epoch`
+        //   skip 1: pre-publish `find_incarnation_anchor` filtered `info_with_subjects`!
+        assert_eq!(a.timers_identity().await.unwrap(), old_id);
+
+        let lease_a = a
+            .lock_acquire(TIMER_GENERATOR_LEASE, "gen-a")
+            .await
+            .unwrap();
+        let (pre_pub_seen, pre_pub_release) =
+            proxy.hold_nth_outbound(format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"), 1);
+        let a_install = tokio::spawn(async move { TimerStore::from_lease(&a, lease_a).await });
+        tokio::time::timeout(Duration::from_secs(10), pre_pub_seen)
+            .await
+            .expect("A sent pre-publish filtered STREAM.INFO in install_stream_epoch")
+            .unwrap();
+
+        let js = hub.raw().await;
+        js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
+        js.create_stream(bucket_config()).await.unwrap();
+        if seed_stale_old_anchor {
+            seed_old_anchor_in_replacement(&hub, old_id).await;
+        }
+        let mut store_b = None;
+        within(
+            15,
+            "B acquires on replacement bucket during pre-publish anchor lookup",
+            async || match TimerStore::try_acquire(&b, "gen-b").await {
+                Ok(s) => {
+                    store_b = Some(s);
+                    true
+                }
+                Err(BusError::Held { .. }) => false,
+                Err(e) => panic!("{e}"),
+            },
+        )
+        .await;
+        let mut store_b = store_b.unwrap();
+        let id2 = store_b.timers_identity();
+        let expected_tip = if seed_stale_old_anchor { 3 } else { 2 };
+        assert_eq!(store_b.token(), Some(expected_tip));
+        let (anchor_key_b, anchor_rev_before) = anchor_rev(&hub, id2).await;
+        assert_eq!(anchor_rev_before, expected_tip - 1);
+        let epoch_b_before = direct.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap();
+
+        // The paused filtered `STREAM.INFO` already passed `armed`; delay the VERY NEXT
+        // `STREAM.INFO.KV_HGL_TIMERS` (offset-1 or retry loop) past the 10 s timeout.
+        proxy.delay_next_subject(
+            format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
+            Duration::from_secs(12),
+        );
+
+        pre_pub_release.send(()).unwrap();
+        let res_a = tokio::time::timeout(Duration::from_secs(5), a_install)
+            .await
+            .expect("pre-publish BucketReplaced must return LeaseLost directly without looping")
+            .unwrap();
+        assert!(
+            matches!(res_a, Err(BusError::LeaseLost { .. })),
+            "pre-publish anchor lookup replacement must return LeaseLost (stale_old={seed_stale_old_anchor}): {res_a:?}"
+        );
+        assert_eq!(
+            proxy.delayed(),
+            0,
+            "no follow-up or offset-1 STREAM.INFO should be issued after pre-publish replacement"
+        );
+
+        let (anchor_key_after, anchor_rev_after) = anchor_rev(&hub, id2).await;
+        assert_eq!(anchor_key_after, anchor_key_b);
+        assert_eq!(anchor_rev_after, anchor_rev_before);
+        assert_eq!(direct.timers_last_sequence().await.unwrap(), expected_tip);
+        assert_eq!(direct.timers_get(TIMER_PROBE_KEY).await.unwrap(), None);
+        assert_eq!(
+            direct.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap(),
+            epoch_b_before
+        );
+        let next_b = store_b
+            .put(&b, "st.u.after-pre-publish-lookup", br#"{"ok":true}"#)
+            .await
+            .expect("successor B's next write must succeed");
+        assert_eq!(next_b, expected_tip + 1);
         assert!(store_b.release().await.unwrap());
     }
 }

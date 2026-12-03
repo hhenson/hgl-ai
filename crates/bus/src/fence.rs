@@ -216,14 +216,18 @@ async fn raw_tip_at(store: &kv::Store, url: &str, seq: u64) -> Result<Option<(St
     }
 }
 
-/// List stream subjects matching `filter` together with the stream's creation identity
-/// (`created` unix nanos) returned in the same filtered `STREAM.INFO` response, preserving
-/// [`BusError::Unreachable`] on timeout or no-responders.
-async fn stream_subjects_with_identity_at(
+/// List stream subjects matching `filter` for `expected_bucket_id`, comparing
+/// `InfoWithSubjects.info.created` against `expected_bucket_id` BEFORE polling the subject
+/// iterator (so a replacement stream with a non-empty first page never triggers an
+/// offset-1 follow-up `STREAM.INFO`) and re-checking after each page. Returns `Ok(None)`
+/// when replacement is observed, preserving [`BusError::Unreachable`] on timeout or
+/// no-responders.
+async fn stream_subjects_for_bucket_at(
     store: &kv::Store,
     url: &str,
     filter: &str,
-) -> Result<(i128, Vec<String>)> {
+    expected_bucket_id: i128,
+) -> Result<Option<Vec<String>>> {
     let map_err = |e: async_nats::jetstream::context::RequestError| match e.kind() {
         RequestErrorKind::TimedOut | RequestErrorKind::NoResponders => BusError::Unreachable {
             url: url.to_owned(),
@@ -236,15 +240,23 @@ async fn stream_subjects_with_identity_at(
         .info_with_subjects(filter)
         .await
         .map_err(map_err)?;
-    let created = stream.info.created.unix_timestamp_nanos();
+    if stream.info.created.unix_timestamp_nanos() != expected_bucket_id {
+        return Ok(None);
+    }
     let mut out = Vec::new();
     while let Some(item) = stream.next().await {
         let (subject, _) = item.map_err(map_err)?;
+        if stream.info.created.unix_timestamp_nanos() != expected_bucket_id {
+            return Ok(None);
+        }
         out.push(subject);
+    }
+    if stream.info.created.unix_timestamp_nanos() != expected_bucket_id {
+        return Ok(None);
     }
     out.sort();
     out.dedup();
-    Ok((created, out))
+    Ok(Some(out))
 }
 
 enum AnchorLookup {
@@ -260,8 +272,9 @@ enum AnchorLookup {
 
 /// Look up the committed incarnation anchor for `bucket_id`
 /// (`$KV.<bucket>.inc.<bucket_id>.<nonce>`), comparing the stream creation time returned
-/// in the filtered `STREAM.INFO` reply against `bucket_id` so replacement is propagated
-/// immediately without a follow-up `STREAM.INFO`.
+/// in the first filtered `STREAM.INFO` reply against `bucket_id` before polling any
+/// pagination iterator so replacement is propagated immediately with zero follow-up
+/// `STREAM.INFO` requests.
 async fn find_incarnation_anchor_entry(
     store: &kv::Store,
     url: &str,
@@ -269,12 +282,16 @@ async fn find_incarnation_anchor_entry(
     bucket_id: i128,
 ) -> Result<AnchorLookup> {
     let prefix = format!("$KV.{bucket}.");
-    let (observed_id, subjects) =
-        stream_subjects_with_identity_at(store, url, &format!("$KV.{bucket}.inc.{bucket_id}.*"))
-            .await?;
-    if observed_id != bucket_id {
+    let Some(subjects) = stream_subjects_for_bucket_at(
+        store,
+        url,
+        &format!("$KV.{bucket}.inc.{bucket_id}.*"),
+        bucket_id,
+    )
+    .await?
+    else {
         return Ok(AnchorLookup::BucketReplaced);
-    }
+    };
     if subjects.is_empty() {
         return Ok(AnchorLookup::Missing);
     }
@@ -1051,7 +1068,11 @@ impl Bus {
                         subject, revision, ..
                     } => Some((subject, revision)),
                     AnchorLookup::Missing => None,
-                    AnchorLookup::BucketReplaced => continue,
+                    AnchorLookup::BucketReplaced => {
+                        return Err(BusError::LeaseLost {
+                            name: lease.name().to_string(),
+                        });
+                    }
                 }
             };
 
