@@ -77,13 +77,26 @@ pub struct SessionOut {
     pub timezone: &'static str,
 }
 
+/// Whether every path segment keeps its boundary after one percent-decoding. A proxy
+/// that unescapes separators before normalizing must not move a generated link outside
+/// its configured root; ordinary escaped text (a space, a unicode letter) stays public.
+fn stable_public_path(path: &str) -> bool {
+    path.split('/').all(|raw| {
+        let lower = raw.to_ascii_lowercase();
+        !lower.contains("%2f") && !lower.contains("%5c") && {
+            let decoded = lower.replace("%2e", ".");
+            decoded != "." && decoded != ".."
+        }
+    })
+}
+
 /// A public HTTPS deployment root: only the origin and path, so credentials, query and
-/// fragment never reach the browser. Empty for anything but a parsed HTTPS URL.
+/// fragment never reach the browser. Empty for anything but a stable parsed HTTPS URL.
 fn public_web_base(value: &str) -> String {
     let Ok(url) = url::Url::parse(value) else {
         return String::new();
     };
-    if url.scheme() != "https" || url.host_str().is_none() {
+    if url.scheme() != "https" || url.host_str().is_none() || !stable_public_path(url.path()) {
         return String::new();
     }
     let mut base = url.origin().ascii_serialization();
@@ -284,6 +297,31 @@ mod tests {
         assert_eq!(
             links("acme", "https://forge.invalid/", &["widgets"])["widgets"].web_base,
             "https://forge.invalid"
+        );
+        // Ordinary escaped text stays public; a decoding boundary change does not.
+        assert_eq!(
+            links("acme", "https://forge.invalid/my%20root", &["widgets"])["widgets"].web_base,
+            "https://forge.invalid/my%20root"
+        );
+        for bad in [
+            "https://forge.invalid/root%2F..%2Fevil",
+            "https://forge.invalid/root/a%5Cb",
+        ] {
+            assert_eq!(
+                links("acme", bad, &["widgets"])["widgets"].web_base,
+                "",
+                "{bad}"
+            );
+        }
+        // The URL parser normalizes dot segments, so the projection is still a clean path.
+        assert_eq!(
+            links(
+                "acme",
+                "https://forge.invalid/root/%2e%2e/evil",
+                &["widgets"]
+            )["widgets"]
+                .web_base,
+            "https://forge.invalid/evil"
         );
     }
 

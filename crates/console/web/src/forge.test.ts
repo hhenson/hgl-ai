@@ -45,6 +45,9 @@ it("allows owner Markdown links only at or below a complete repository root", ()
     "https://forge.example/root/acme/widgets/pull/7",
     "https://forge.example/root/other/sprockets/issues/3#note",
     "https://public.example/base/beta/gadgets/issues/9",
+    // Ordinary escaped text stays linkable.
+    "https://forge.example/root/acme/widgets/branch%20name",
+    "https://forge.example/root/acme/widgets/caf%C3%A9",
   ]) expect(forgeUrl(ok, roots)).toBe(new URL(ok).href);
   for (const bad of [
     "https://forge.example/root",
@@ -59,6 +62,13 @@ it("allows owner Markdown links only at or below a complete repository root", ()
     "https://public.example/other",
     "/root/acme/widgets/pull/7",
     "javascript:alert(1)",
+    // Decoding must not change a segment boundary or normalize a dot segment.
+    "https://forge.example/root/acme/widgets/%2e%2e/other/issues/1",
+    "https://forge.example/root/acme/widgets/%2E%2E/other/issues/1",
+    "https://forge.example/root/acme/widgets/.%2e/other/issues/1",
+    "https://forge.example/root/acme/widgets/a%2Fb",
+    "https://forge.example/root/acme/widgets/a%5Cb",
+    "https://forge.example/root/acme/widgets/bad%zz",
   ]) expect(forgeUrl(bad, roots)).toBeUndefined();
   expect(forgeUrl("https://forge.example/root/acme/widgets/pull/7", [])).toBeUndefined();
 });

@@ -58,11 +58,27 @@ export function forgeRepoRoots(links: ForgeLinks | undefined): string[] {
   return [...new Set(roots)];
 }
 
+/** Whether every path segment keeps its boundary after percent-decoding. A proxy that
+ *  unescapes separators before normalizing must not move a link outside its configured
+ *  root; ordinary escaped text such as a space or a unicode letter stays linkable. */
+function stablePath(pathname: string): boolean {
+  for (const raw of pathname.split("/")) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(raw);
+    } catch {
+      return false; // A malformed escape can be read differently elsewhere.
+    }
+    if (decoded === "." || decoded === ".." || decoded.includes("/") || decoded.includes("\\")) return false;
+  }
+  return true;
+}
+
 /** `value` when it is an HTTPS URL at or below one of `roots`; else no href. */
 export function forgeUrl(value: string, roots: readonly string[]): string | undefined {
   try {
     const url = new URL(value);
-    if (url.protocol !== "https:" || url.username || url.password) return undefined;
+    if (url.protocol !== "https:" || url.username || url.password || !stablePath(url.pathname)) return undefined;
     for (const root of roots) {
       const base = new URL(root);
       if (url.origin !== base.origin) continue;
