@@ -127,6 +127,14 @@ pub(crate) struct InstalledEpoch {
     pub epoch: FenceEpoch,
 }
 
+/// Outcome of [`Bus::stream_fence_check_checked`] distinguishing an observed bucket
+/// replacement from other errors so callers can classify [`BusError::LeaseLost`] without
+/// issuing a follow-up `STREAM.INFO`.
+pub(crate) enum StreamFenceCheckError {
+    BucketReplaced,
+    Other(BusError),
+}
+
 enum PublishFencedError {
     WrongLastSequence,
     WrongLastMessageId,
@@ -631,14 +639,37 @@ impl Bus {
     /// if any probe is accepted, no incarnation anchor exists, the bucket is replaced
     /// before or during the check, races persist past retries, `probe_key` moves, or the
     /// server is below [`FENCE_MIN_SERVER`].
+    /// Wrapper around [`Bus::stream_fence_check_checked`] for public callers that do not
+    /// carry a lease/writer handle (mapping an observed bucket replacement to
+    /// [`BusError::FenceUnsupported`]).
     pub(crate) async fn stream_fence_check(
         &self,
         store: &kv::Store,
         bucket: &str,
         probe_key: &str,
-        expected_bucket_id: Option<i128>,
     ) -> Result<()> {
-        check_kv_key(probe_key)?;
+        self.stream_fence_check_checked(store, bucket, probe_key, None)
+            .await
+            .map_err(|e| match e {
+                StreamFenceCheckError::BucketReplaced => BusError::FenceUnsupported(format!(
+                    "{bucket} was replaced during the stream fence check; try again"
+                )),
+                StreamFenceCheckError::Other(err) => err,
+            })
+    }
+
+    /// Core implementation of [`Bus::stream_fence_check`] that returns
+    /// [`StreamFenceCheckError::BucketReplaced`] directly whenever an identity change is
+    /// observed before or during the check, so lease/writer callers can immediately stop
+    /// and return [`BusError::LeaseLost`] without a follow-up `STREAM.INFO`.
+    pub(crate) async fn stream_fence_check_checked(
+        &self,
+        store: &kv::Store,
+        bucket: &str,
+        probe_key: &str,
+        expected_bucket_id: Option<i128>,
+    ) -> std::result::Result<(), StreamFenceCheckError> {
+        check_kv_key(probe_key).map_err(StreamFenceCheckError::Other)?;
         let info = self.client.server_info();
         if self
             .stream_fence_checked
@@ -649,13 +680,15 @@ impl Bus {
         {
             return Ok(());
         }
-        check_server_version(&info.version)?;
-        let own = last_revision(store, &self.url, probe_key).await?;
-        let (observed_id, tip, messages) = stream_state_with_messages(store, &self.url).await?;
+        check_server_version(&info.version).map_err(StreamFenceCheckError::Other)?;
+        let own = last_revision(store, &self.url, probe_key)
+            .await
+            .map_err(StreamFenceCheckError::Other)?;
+        let (observed_id, tip, messages) = stream_state_with_messages(store, &self.url)
+            .await
+            .map_err(StreamFenceCheckError::Other)?;
         if expected_bucket_id.is_some_and(|expected| observed_id != expected) {
-            return Err(BusError::FenceUnsupported(format!(
-                "{bucket} was replaced before the stream fence check; try again"
-            )));
+            return Err(StreamFenceCheckError::BucketReplaced);
         }
         let bucket_id = expected_bucket_id.unwrap_or(observed_id);
 
@@ -685,21 +718,23 @@ impl Bus {
         {
             Err(PublishFencedError::WrongLastSequence) => {}
             Err(PublishFencedError::WrongLastMessageId) => {
-                return Err(BusError::FenceUnsupported(format!(
-                    "unexpected wrong-last-message-id during sequence probe on {bucket}/{probe_key}"
+                return Err(StreamFenceCheckError::Other(BusError::FenceUnsupported(
+                    format!(
+                        "unexpected wrong-last-message-id during sequence probe on {bucket}/{probe_key}"
+                    ),
                 )));
             }
             Ok(_) => {
-                return Err(BusError::FenceUnsupported(format!(
-                    "a stale stream-fenced write to {bucket}/{probe_key} was accepted"
+                return Err(StreamFenceCheckError::Other(BusError::FenceUnsupported(
+                    format!("a stale stream-fenced write to {bucket}/{probe_key} was accepted"),
                 )));
             }
-            Err(PublishFencedError::Other(e)) => return Err(e),
+            Err(PublishFencedError::Other(e)) => return Err(StreamFenceCheckError::Other(e)),
         }
 
         if tip == 0 || messages == 0 {
-            return Err(BusError::FenceUnsupported(format!(
-                "{bucket} has no incarnation anchor to prove subject-selector fencing"
+            return Err(StreamFenceCheckError::Other(BusError::FenceUnsupported(
+                format!("{bucket} has no incarnation anchor to prove subject-selector fencing"),
             )));
         }
 
@@ -711,33 +746,45 @@ impl Bus {
         // - Selector-ignoring server: falls back to checking `inc.<bucket_id>.<nonce>`,
         //   accepting on the same incarnation (`FenceUnsupported`) while STILL refusing on
         //   any replacement incarnation because `inc.<bucket_id>.<nonce>` is absent (`0 != dest_rev`).
-        // - Replacement mid-check (`cur_id != bucket_id`): fail closed immediately without
-        //   retrying on the replacement bucket.
+        // - Replacement mid-check (`cur_id != bucket_id`): return `BucketReplaced`
+        //   immediately without retrying on the replacement bucket.
         let mut incarnation_proved = false;
         for _ in 0..FENCE_CHECK_ATTEMPTS {
-            let (cur_id, cur_tip, cur_messages) =
-                stream_state_with_messages(store, &self.url).await?;
+            let (cur_id, cur_tip, cur_messages) = stream_state_with_messages(store, &self.url)
+                .await
+                .map_err(StreamFenceCheckError::Other)?;
             if cur_id != bucket_id {
-                return Err(BusError::FenceUnsupported(format!(
-                    "{bucket} was replaced during the stream fence check; try again"
-                )));
+                return Err(StreamFenceCheckError::BucketReplaced);
             }
-            let cur_own = last_revision(store, &self.url, probe_key).await?;
+            let cur_own = last_revision(store, &self.url, probe_key)
+                .await
+                .map_err(StreamFenceCheckError::Other)?;
             if cur_own != own {
-                return Err(BusError::FenceUnsupported(format!(
-                    "{bucket}/{probe_key} was written during the stream fence check, so its refusal proves nothing; try again"
+                return Err(StreamFenceCheckError::Other(BusError::FenceUnsupported(
+                    format!(
+                        "{bucket}/{probe_key} was written during the stream fence check, so its refusal proves nothing; try again"
+                    ),
                 )));
             }
             if cur_tip == 0 || cur_messages == 0 {
-                return Err(BusError::FenceUnsupported(format!(
-                    "{bucket} has no incarnation anchor to prove subject-selector fencing"
+                return Err(StreamFenceCheckError::Other(BusError::FenceUnsupported(
+                    format!("{bucket} has no incarnation anchor to prove subject-selector fencing"),
                 )));
             }
             let Some((dest_key, _, dest_rev, dest_payload)) =
-                find_incarnation_anchor_entry(store, &self.url, bucket, cur_id).await?
+                find_incarnation_anchor_entry(store, &self.url, bucket, cur_id)
+                    .await
+                    .map_err(StreamFenceCheckError::Other)?
             else {
-                return Err(BusError::FenceUnsupported(format!(
-                    "{bucket} has no incarnation anchor to prove subject-selector fencing"
+                if stream_identity(store, &self.url)
+                    .await
+                    .map_err(StreamFenceCheckError::Other)?
+                    != bucket_id
+                {
+                    return Err(StreamFenceCheckError::BucketReplaced);
+                }
+                return Err(StreamFenceCheckError::Other(BusError::FenceUnsupported(
+                    format!("{bucket} has no incarnation anchor to prove subject-selector fencing"),
                 )));
             };
             let selected_subj = format!("$KV.{bucket}.inc.probe.{}", crate::lease_token());
@@ -758,14 +805,17 @@ impl Bus {
                 .await
             {
                 Err(PublishFencedError::WrongLastSequence) => {
-                    let (after_id, after_tip) = stream_state(store, &self.url).await?;
+                    let (after_id, after_tip) = stream_state(store, &self.url)
+                        .await
+                        .map_err(StreamFenceCheckError::Other)?;
                     if after_id != bucket_id {
-                        return Err(BusError::FenceUnsupported(format!(
-                            "{bucket} was replaced during the stream fence check; try again"
-                        )));
+                        return Err(StreamFenceCheckError::BucketReplaced);
                     }
                     if after_tip == cur_tip
-                        && last_revision(store, &self.url, &dest_key).await? == dest_rev
+                        && last_revision(store, &self.url, &dest_key)
+                            .await
+                            .map_err(StreamFenceCheckError::Other)?
+                            == dest_rev
                     {
                         incarnation_proved = true;
                         break;
@@ -773,21 +823,25 @@ impl Bus {
                     // Concurrent write in the same incarnation raced the tip; retry.
                 }
                 Err(PublishFencedError::WrongLastMessageId) => {
-                    return Err(BusError::FenceUnsupported(format!(
-                        "unexpected wrong-last-message-id during incarnation probe on {bucket}/{dest_key}"
+                    return Err(StreamFenceCheckError::Other(BusError::FenceUnsupported(
+                        format!(
+                            "unexpected wrong-last-message-id during incarnation probe on {bucket}/{dest_key}"
+                        ),
                     )));
                 }
                 Ok(_) => {
-                    return Err(BusError::FenceUnsupported(format!(
-                        "a mismatched incarnation-subject write to {bucket}/{dest_key} was accepted"
+                    return Err(StreamFenceCheckError::Other(BusError::FenceUnsupported(
+                        format!(
+                            "a mismatched incarnation-subject write to {bucket}/{dest_key} was accepted"
+                        ),
                     )));
                 }
-                Err(PublishFencedError::Other(e)) => return Err(e),
+                Err(PublishFencedError::Other(e)) => return Err(StreamFenceCheckError::Other(e)),
             }
         }
         if !incarnation_proved {
-            return Err(BusError::FenceUnsupported(format!(
-                "{bucket} kept advancing during the incarnation fence check; try again"
+            return Err(StreamFenceCheckError::Other(BusError::FenceUnsupported(
+                format!("{bucket} kept advancing during the incarnation fence check; try again"),
             )));
         }
 
@@ -795,15 +849,15 @@ impl Bus {
         // Strictly require 10070 (WrongLastMessageId); retry or fail closed on 10071.
         let mut msg_id_proved = false;
         for _ in 0..FENCE_CHECK_ATTEMPTS {
-            let (cur_id, cur_tip) = stream_state(store, &self.url).await?;
+            let (cur_id, cur_tip) = stream_state(store, &self.url)
+                .await
+                .map_err(StreamFenceCheckError::Other)?;
             if cur_id != bucket_id {
-                return Err(BusError::FenceUnsupported(format!(
-                    "{bucket} was replaced during the stream fence check; try again"
-                )));
+                return Err(StreamFenceCheckError::BucketReplaced);
             }
             if cur_tip == 0 {
-                return Err(BusError::FenceUnsupported(format!(
-                    "{bucket} became empty during the message-id fence check; try again"
+                return Err(StreamFenceCheckError::Other(BusError::FenceUnsupported(
+                    format!("{bucket} became empty during the message-id fence check; try again"),
                 )));
             }
             let mismatch = format!("hgl.probe.mismatch.{}", crate::lease_token());
@@ -832,36 +886,44 @@ impl Bus {
                     continue;
                 }
                 Ok(_) => {
-                    return Err(BusError::FenceUnsupported(format!(
-                        "a mismatched Nats-Expected-Last-Msg-Id write to {bucket}/{probe_key} was accepted"
+                    return Err(StreamFenceCheckError::Other(BusError::FenceUnsupported(
+                        format!(
+                            "a mismatched Nats-Expected-Last-Msg-Id write to {bucket}/{probe_key} was accepted"
+                        ),
                     )));
                 }
-                Err(PublishFencedError::Other(e)) => return Err(e),
+                Err(PublishFencedError::Other(e)) => return Err(StreamFenceCheckError::Other(e)),
             }
         }
         if !msg_id_proved {
-            return Err(BusError::FenceUnsupported(format!(
-                "{bucket} kept advancing during the message-id fence check; try again"
+            return Err(StreamFenceCheckError::Other(BusError::FenceUnsupported(
+                format!("{bucket} kept advancing during the message-id fence check; try again"),
             )));
         }
 
-        if stream_identity(store, &self.url).await? != bucket_id {
-            return Err(BusError::FenceUnsupported(format!(
-                "{bucket} was replaced during the stream fence check; try again"
-            )));
+        if stream_identity(store, &self.url)
+            .await
+            .map_err(StreamFenceCheckError::Other)?
+            != bucket_id
+        {
+            return Err(StreamFenceCheckError::BucketReplaced);
         }
 
-        let after = last_revision(store, &self.url, probe_key).await?;
+        let after = last_revision(store, &self.url, probe_key)
+            .await
+            .map_err(StreamFenceCheckError::Other)?;
         if after != own {
-            return Err(BusError::FenceUnsupported(format!(
-                "{bucket}/{probe_key} was written during the stream fence check, so its refusal proves nothing; try again"
+            return Err(StreamFenceCheckError::Other(BusError::FenceUnsupported(
+                format!(
+                    "{bucket}/{probe_key} was written during the stream fence check, so its refusal proves nothing; try again"
+                ),
             )));
         }
         if self.client.server_info().server_id != info.server_id {
-            return Err(BusError::FenceUnsupported(
+            return Err(StreamFenceCheckError::Other(BusError::FenceUnsupported(
                 "the connection moved to another server during the stream fence check; try again"
                     .into(),
-            ));
+            )));
         }
         *self
             .stream_fence_checked
@@ -1057,21 +1119,16 @@ impl Bus {
                         });
                     }
                     match self
-                        .stream_fence_check(store, bucket, probe_key, Some(bucket_id))
+                        .stream_fence_check_checked(store, bucket, probe_key, Some(bucket_id))
                         .await
                     {
                         Ok(()) => {}
-                        Err(BusError::FenceUnsupported(_))
-                            if matches!(
-                                stream_identity(store, &self.url).await,
-                                Ok(id) if id != bucket_id
-                            ) =>
-                        {
+                        Err(StreamFenceCheckError::BucketReplaced) => {
                             return Err(BusError::LeaseLost {
                                 name: lease.name().to_string(),
                             });
                         }
-                        Err(e) => return Err(e),
+                        Err(StreamFenceCheckError::Other(e)) => return Err(e),
                     }
                     // Reconfirm lease ownership and verify the stream tip while staying
                     // strictly inside the confirmation deadline through the final read.

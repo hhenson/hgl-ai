@@ -277,8 +277,8 @@ struct OutboundGate {
 
 #[derive(Default)]
 struct SlowAckState {
-    /// The subject whose next publish gets a late answer, and how late.
-    armed: Option<(String, Duration)>,
+    /// The subject whose `skip`-th (0-indexed) publish gets a late answer, and how late.
+    armed: Option<(String, usize, Duration)>,
     /// Reply subjects to hold back, with their delay.
     held: Vec<(String, Duration)>,
     /// Answers whose delay started.
@@ -327,7 +327,12 @@ impl SlowAck {
 
     /// Hold back the hub's answer to the next publish on `subject`.
     fn delay_next_subject(&self, subject: String, delay: Duration) {
-        self.state.lock().unwrap().armed = Some((subject, delay));
+        self.delay_nth_subject(subject, 0, delay);
+    }
+
+    /// Hold back the hub's answer to the `skip`-th (0-indexed) publish on `subject`.
+    fn delay_nth_subject(&self, subject: String, skip: usize, delay: Duration) {
+        self.state.lock().unwrap().armed = Some((subject, skip, delay));
     }
 
     /// Pause the next outbound PUB/HPUB frame to `subject` right before forwarding it to
@@ -433,11 +438,16 @@ impl SlowAck {
                         {
                             frame = strip_hpub_header(&frame, header_name);
                         }
-                        if let Some((subject, delay)) = s.armed.take() {
+                        if let Some((subject, mut skip, delay)) = s.armed.take() {
                             if words[1] == subject {
-                                s.held.push((words[2].clone(), delay));
+                                if skip == 0 {
+                                    s.held.push((words[2].clone(), delay));
+                                } else {
+                                    skip -= 1;
+                                    s.armed = Some((subject, skip, delay));
+                                }
                             } else {
-                                s.armed = Some((subject, delay));
+                                s.armed = Some((subject, skip, delay));
                             }
                         }
                         if let Some(mut gate) = s.outbound_gate.take() {

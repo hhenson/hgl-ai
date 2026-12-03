@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use async_nats::jetstream::{kv, stream};
 use hgl_ai_proto::LockRecord;
 
-use crate::fence::{FenceEpoch, KvWrite, format_nats_ttl, stream_msg_id};
+use crate::fence::{FenceEpoch, KvWrite, StreamFenceCheckError, format_nats_ttl, stream_msg_id};
 use crate::leases::{stream_identity, stream_state};
 use crate::{
     Bus, BusError, Lease, MAX_VALUE_BYTES, Result, check_kv_key, check_value_size, kv_read,
@@ -205,13 +205,19 @@ impl Bus {
     /// server version is below [`crate::FENCE_MIN_SERVER`].
     pub async fn timers_fence_check(&self) -> Result<()> {
         let store = self.timers_store().await?;
-        self.stream_fence_check(store, KV_TIMERS, TIMER_PROBE_KEY, None)
+        self.stream_fence_check(store, KV_TIMERS, TIMER_PROBE_KEY)
             .await
     }
 
-    pub(crate) async fn timers_fence_check_for(&self, expected_bucket_id: i128) -> Result<()> {
-        let store = self.timers_store().await?;
-        self.stream_fence_check(store, KV_TIMERS, TIMER_PROBE_KEY, Some(expected_bucket_id))
+    pub(crate) async fn timers_fence_check_for(
+        &self,
+        expected_bucket_id: i128,
+    ) -> std::result::Result<(), StreamFenceCheckError> {
+        let store = self
+            .timers_store()
+            .await
+            .map_err(StreamFenceCheckError::Other)?;
+        self.stream_fence_check_checked(store, KV_TIMERS, TIMER_PROBE_KEY, Some(expected_bucket_id))
             .await
     }
 }
@@ -482,15 +488,15 @@ impl TimerStore {
         }
         // Zero network calls on the server already checked; re-verifies after a reconnect
         // to a different server id or on an uncached `Bus` while pinned strictly to this
-        // handle's `timers_identity`.
+        // handle's `timers_identity`. Any observed bucket replacement immediately stops
+        // this handle and returns `LeaseLost` without a follow-up `STREAM.INFO`.
         match bus.timers_fence_check_for(self.timers_identity).await {
             Ok(()) => {}
-            Err(BusError::FenceUnsupported(_)) if matches!(bus.timers_identity().await, Ok(id) if id != self.timers_identity) =>
-            {
+            Err(StreamFenceCheckError::BucketReplaced) => {
                 self.stop();
                 return Err(self.lost());
             }
-            Err(e) => return Err(e),
+            Err(StreamFenceCheckError::Other(e)) => return Err(e),
         }
         // Re-check the confirmation deadline after the awaited reads above.
         if self.confirmation_expired() {

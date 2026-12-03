@@ -2048,13 +2048,15 @@ async fn delayed_capability_probes_cannot_advance_replacement_stream_or_fence_su
     }
 }
 
-/// r5 review 5780 (P1 `fence.rs:1049`): replacing `HGL_TIMERS` in the entry window
-/// between the caller's identity check (`install_stream_epoch` / `TimerStore::fenced_write`)
-/// and `stream_fence_check`'s baseline read must NOT allow the fence check to adopt the
-/// replacement bucket as its baseline. Even on a connection stripping
-/// `Nats-Expected-Last-Subject-Sequence-Subject`, the check fails before probing so the
-/// successor retains its anchor revision, epoch bytes, and stream tip, and its next fenced
-/// write succeeds.
+/// r5 reviews 5780 (P1 `fence.rs:1049`) & 5806 (P2 `timers.rs:488`, `fence.rs:1066`):
+/// replacing `HGL_TIMERS` in the entry window between the caller's identity check
+/// (`install_stream_epoch` / `TimerStore::fenced_write`) and `stream_fence_check_checked`'s
+/// baseline read must NOT allow the fence check to adopt the replacement bucket as its
+/// baseline AND must NOT depend on a follow-up `STREAM.INFO` to classify `LeaseLost`.
+/// Covers both reachable-successor and timed-out follow-up `STREAM.INFO` cases on both
+/// paths while stripping `Nats-Expected-Last-Subject-Sequence-Subject`: both return
+/// `LeaseLost` immediately, stop/clear the old writer token, leave the successor's anchor
+/// revision, epoch bytes, and stream tip untouched, and let the successor write at seq 3.
 async fn entry_boundary_replacement_before_fence_check_preserves_successor(layout: Layout) {
     // Helper to read the single incarnation anchor `(key, revision)` for `bucket_id`.
     async fn anchor_rev(hub: &Hub, bucket_id: i128) -> (String, u64) {
@@ -2081,14 +2083,15 @@ async fn entry_boundary_replacement_before_fence_check_preserves_successor(layou
         (key, entry.revision)
     }
 
-    // Path 1: `install_stream_epoch` (`TimerStore::from_lease`) entry boundary.
-    {
+    // Path 1: `install_stream_epoch` (`TimerStore::from_lease`) entry boundary, with both
+    // reachable follow-up (`false`) and timed-out follow-up `STREAM.INFO` (`true`).
+    for timeout_followup in [false, true] {
         let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
             return;
         };
         let proxy = SlowAck::start(&hub.url).await;
         // Strip the selector on ALL `inc.` publishes (including any replacement bucket's
-        // anchor!) while allowing `epoch` installation to reach `stream_fence_check`.
+        // anchor!) while allowing `epoch` installation to reach `stream_fence_check_checked`.
         proxy.strip_outbound_header(
             format!("$KV.{KV_TIMERS}.inc."),
             "Nats-Expected-Last-Subject-Sequence-Subject".into(),
@@ -2101,7 +2104,7 @@ async fn entry_boundary_replacement_before_fence_check_preserves_successor(layou
             .await
             .unwrap();
         // Pause right after `install_stream_epoch` verified `stream_identity == id1` and
-        // right before `stream_fence_check` reads `stream_state_with_messages`.
+        // right before `stream_fence_check_checked` reads `stream_state_with_messages`.
         let (entry_seen, entry_release) = proxy.hold_next_outbound(format!(
             "$JS.API.DIRECT.GET.KV_{KV_TIMERS}.$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"
         ));
@@ -2136,14 +2139,34 @@ async fn entry_boundary_replacement_before_fence_check_preserves_successor(layou
         assert_eq!(anchor_rev_before, 1);
         let epoch_b_before = direct.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap();
 
-        // Release A: `stream_fence_check` checks `expected_bucket_id` before any probe and
-        // `from_lease` returns LeaseLost without touching B's stream.
+        if timeout_followup {
+            // Allow skip 0 (`stream_state_with_messages` observing `id2`), then delay any
+            // follow-up `STREAM.INFO.KV_HGL_TIMERS` past the 10 s request timeout.
+            proxy.delay_nth_subject(
+                format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
+                1,
+                Duration::from_secs(12),
+            );
+        }
+
+        // Release A: `stream_fence_check_checked` returns `BucketReplaced` directly and
+        // `from_lease` returns `LeaseLost` immediately without a follow-up `STREAM.INFO`.
         entry_release.send(()).unwrap();
-        let res_a = a_install.await.unwrap();
+        let res_a = tokio::time::timeout(Duration::from_secs(5), a_install)
+            .await
+            .expect("from_lease must classify LeaseLost immediately without waiting on follow-up STREAM.INFO")
+            .unwrap();
         assert!(
             matches!(res_a, Err(BusError::LeaseLost { .. })),
-            "from_lease entry-boundary replacement must return LeaseLost: {res_a:?}"
+            "from_lease entry-boundary replacement must return LeaseLost (timeout_followup={timeout_followup}): {res_a:?}"
         );
+        if timeout_followup {
+            assert_eq!(
+                proxy.delayed(),
+                0,
+                "no follow-up STREAM.INFO.KV_HGL_TIMERS should be sent after observed replacement"
+            );
+        }
 
         let (anchor_key_after, anchor_rev_after) = anchor_rev(&hub, id2).await;
         assert_eq!(anchor_key_after, anchor_key_b);
@@ -2165,8 +2188,9 @@ async fn entry_boundary_replacement_before_fence_check_preserves_successor(layou
         assert!(store_b.release().await.unwrap());
     }
 
-    // Path 2: `TimerStore::fenced_write` entry boundary on an uncached `Bus`.
-    {
+    // Path 2: `TimerStore::fenced_write` entry boundary on an uncached `Bus`, with both
+    // reachable follow-up (`false`) and timed-out follow-up `STREAM.INFO` (`true`).
+    for timeout_followup in [false, true] {
         let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
             return;
         };
@@ -2223,15 +2247,36 @@ async fn entry_boundary_replacement_before_fence_check_preserves_successor(layou
         assert_eq!(anchor_rev_before, 1);
         let epoch_b_before = direct.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap();
 
-        // Release A: `timers_fence_check_for` rejects `id2 != id1` before any probe;
-        // `fenced_write` stops `store_a` and returns LeaseLost without touching B's stream.
+        if timeout_followup {
+            // Allow skip 0 (`stream_state_with_messages` observing `id2`), then delay any
+            // follow-up `STREAM.INFO.KV_HGL_TIMERS` past the 10 s request timeout.
+            proxy.delay_nth_subject(
+                format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
+                1,
+                Duration::from_secs(12),
+            );
+        }
+
+        // Release A: `timers_fence_check_for` returns `BucketReplaced` directly;
+        // `fenced_write` immediately stops `store_a`, clears its token, and returns `LeaseLost`.
         entry_release.send(()).unwrap();
-        let (store_a, res_a) = a_write.await.unwrap();
+        let (store_a, res_a) = tokio::time::timeout(Duration::from_secs(5), a_write)
+            .await
+            .expect("fenced_write must classify LeaseLost immediately without waiting on follow-up STREAM.INFO")
+            .unwrap();
         assert!(
             matches!(res_a, Err(BusError::LeaseLost { .. })),
-            "fenced_write entry-boundary replacement must return LeaseLost: {res_a:?}"
+            "fenced_write entry-boundary replacement must return LeaseLost (timeout_followup={timeout_followup}): {res_a:?}"
         );
         assert!(store_a.is_stopped());
+        assert_eq!(store_a.token(), None);
+        if timeout_followup {
+            assert_eq!(
+                proxy.delayed(),
+                0,
+                "no follow-up STREAM.INFO.KV_HGL_TIMERS should be sent after observed replacement"
+            );
+        }
 
         let (anchor_key_after, anchor_rev_after) = anchor_rev(&hub, id2).await;
         assert_eq!(anchor_key_after, anchor_key_b);
