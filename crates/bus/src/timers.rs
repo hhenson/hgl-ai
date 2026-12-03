@@ -205,7 +205,13 @@ impl Bus {
     /// server version is below [`crate::FENCE_MIN_SERVER`].
     pub async fn timers_fence_check(&self) -> Result<()> {
         let store = self.timers_store().await?;
-        self.stream_fence_check(store, KV_TIMERS, TIMER_PROBE_KEY)
+        self.stream_fence_check(store, KV_TIMERS, TIMER_PROBE_KEY, None)
+            .await
+    }
+
+    pub(crate) async fn timers_fence_check_for(&self, expected_bucket_id: i128) -> Result<()> {
+        let store = self.timers_store().await?;
+        self.stream_fence_check(store, KV_TIMERS, TIMER_PROBE_KEY, Some(expected_bucket_id))
             .await
     }
 }
@@ -475,8 +481,17 @@ impl TimerStore {
             return Err(self.lost());
         }
         // Zero network calls on the server already checked; re-verifies after a reconnect
-        // to a different server id on the same store.
-        bus.timers_fence_check().await?;
+        // to a different server id or on an uncached `Bus` while pinned strictly to this
+        // handle's `timers_identity`.
+        match bus.timers_fence_check_for(self.timers_identity).await {
+            Ok(()) => {}
+            Err(BusError::FenceUnsupported(_)) if matches!(bus.timers_identity().await, Ok(id) if id != self.timers_identity) =>
+            {
+                self.stop();
+                return Err(self.lost());
+            }
+            Err(e) => return Err(e),
+        }
         // Re-check the confirmation deadline after the awaited reads above.
         if self.confirmation_expired() {
             self.refresh().await?;

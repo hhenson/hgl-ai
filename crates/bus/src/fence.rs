@@ -623,16 +623,20 @@ impl Bus {
     ///    (strictly 10070 `WrongLastMessageId`, retrying or failing closed on 10071).
     ///
     /// Checked once per connected server id (re-checked after reconnecting to another
-    /// server). Every probe carries a unique `Nats-Msg-Id` and performs no cleanup write on
+    /// server). When `expected_bucket_id` is `Some(id)`, the check verifies the bucket
+    /// still has identity `id` before issuing any probe (preventing a replacement between
+    /// the caller's identity check and probe setup from becoming the check's baseline).
+    /// Every probe carries a unique `Nats-Msg-Id` and performs no cleanup write on
     /// refusal or unexpected acceptance. Fails closed with [`BusError::FenceUnsupported`]
     /// if any probe is accepted, no incarnation anchor exists, the bucket is replaced
-    /// mid-check, races persist past retries, `probe_key` moves, or the server is below
-    /// [`FENCE_MIN_SERVER`].
+    /// before or during the check, races persist past retries, `probe_key` moves, or the
+    /// server is below [`FENCE_MIN_SERVER`].
     pub(crate) async fn stream_fence_check(
         &self,
         store: &kv::Store,
         bucket: &str,
         probe_key: &str,
+        expected_bucket_id: Option<i128>,
     ) -> Result<()> {
         check_kv_key(probe_key)?;
         let info = self.client.server_info();
@@ -647,7 +651,13 @@ impl Bus {
         }
         check_server_version(&info.version)?;
         let own = last_revision(store, &self.url, probe_key).await?;
-        let (bucket_id, tip, messages) = stream_state_with_messages(store, &self.url).await?;
+        let (observed_id, tip, messages) = stream_state_with_messages(store, &self.url).await?;
+        if expected_bucket_id.is_some_and(|expected| observed_id != expected) {
+            return Err(BusError::FenceUnsupported(format!(
+                "{bucket} was replaced before the stream fence check; try again"
+            )));
+        }
+        let bucket_id = expected_bucket_id.unwrap_or(observed_id);
 
         // Probe 1: Nats-Expected-Last-Sequence strictly unreachable on any live or
         // replacement stream (never 0 or a low sequence that a recreated bucket could
@@ -1046,10 +1056,16 @@ impl Bus {
                             name: lease.name().to_string(),
                         });
                     }
-                    match self.stream_fence_check(store, bucket, probe_key).await {
+                    match self
+                        .stream_fence_check(store, bucket, probe_key, Some(bucket_id))
+                        .await
+                    {
                         Ok(()) => {}
                         Err(BusError::FenceUnsupported(_))
-                            if stream_identity(store, &self.url).await? != bucket_id =>
+                            if matches!(
+                                stream_identity(store, &self.url).await,
+                                Ok(id) if id != bucket_id
+                            ) =>
                         {
                             return Err(BusError::LeaseLost {
                                 name: lease.name().to_string(),

@@ -2048,6 +2048,213 @@ async fn delayed_capability_probes_cannot_advance_replacement_stream_or_fence_su
     }
 }
 
+/// r5 review 5780 (P1 `fence.rs:1049`): replacing `HGL_TIMERS` in the entry window
+/// between the caller's identity check (`install_stream_epoch` / `TimerStore::fenced_write`)
+/// and `stream_fence_check`'s baseline read must NOT allow the fence check to adopt the
+/// replacement bucket as its baseline. Even on a connection stripping
+/// `Nats-Expected-Last-Subject-Sequence-Subject`, the check fails before probing so the
+/// successor retains its anchor revision, epoch bytes, and stream tip, and its next fenced
+/// write succeeds.
+async fn entry_boundary_replacement_before_fence_check_preserves_successor(layout: Layout) {
+    // Helper to read the single incarnation anchor `(key, revision)` for `bucket_id`.
+    async fn anchor_rev(hub: &Hub, bucket_id: i128) -> (String, u64) {
+        let js = hub.raw().await;
+        let stream = js.get_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
+        let subjects: Vec<String> = stream
+            .info_with_subjects(format!("$KV.{KV_TIMERS}.inc.{bucket_id}.*"))
+            .await
+            .unwrap()
+            .map(|r| r.unwrap().0)
+            .collect()
+            .await;
+        assert_eq!(
+            subjects.len(),
+            1,
+            "expected 1 anchor for {bucket_id}: {subjects:?}"
+        );
+        let key = subjects[0]
+            .strip_prefix(&format!("$KV.{KV_TIMERS}."))
+            .unwrap()
+            .to_string();
+        let kv = js.get_key_value(KV_TIMERS).await.unwrap();
+        let entry = kv.entry(&key).await.unwrap().unwrap();
+        (key, entry.revision)
+    }
+
+    // Path 1: `install_stream_epoch` (`TimerStore::from_lease`) entry boundary.
+    {
+        let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
+            return;
+        };
+        let proxy = SlowAck::start(&hub.url).await;
+        // Strip the selector on ALL `inc.` publishes (including any replacement bucket's
+        // anchor!) while allowing `epoch` installation to reach `stream_fence_check`.
+        proxy.strip_outbound_header(
+            format!("$KV.{KV_TIMERS}.inc."),
+            "Nats-Expected-Last-Subject-Sequence-Subject".into(),
+        );
+        let a = hub.connect_at(&proxy.url, HubRole::Admin).await;
+        let b = hub.as_role(HubRole::Admin).await;
+
+        let lease_a = a
+            .lock_acquire(TIMER_GENERATOR_LEASE, "gen-a")
+            .await
+            .unwrap();
+        // Pause right after `install_stream_epoch` verified `stream_identity == id1` and
+        // right before `stream_fence_check` reads `stream_state_with_messages`.
+        let (entry_seen, entry_release) = proxy.hold_next_outbound(format!(
+            "$JS.API.DIRECT.GET.KV_{KV_TIMERS}.$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"
+        ));
+        let a_install = tokio::spawn(async move { TimerStore::from_lease(&a, lease_a).await });
+        tokio::time::timeout(Duration::from_secs(10), entry_seen)
+            .await
+            .expect("A entered stream_fence_check during from_lease")
+            .unwrap();
+
+        // Recreate HGL_TIMERS as `id2`, wait for A's 1 s lease to expire, and let B acquire.
+        let js = hub.raw().await;
+        js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
+        js.create_stream(bucket_config()).await.unwrap();
+        let mut store_b = None;
+        within(
+            15,
+            "B acquires on replacement bucket during from_lease entry window",
+            async || match TimerStore::try_acquire(&b, "gen-b").await {
+                Ok(s) => {
+                    store_b = Some(s);
+                    true
+                }
+                Err(BusError::Held { .. }) => false,
+                Err(e) => panic!("{e}"),
+            },
+        )
+        .await;
+        let mut store_b = store_b.unwrap();
+        let id2 = store_b.timers_identity();
+        assert_eq!(store_b.token(), Some(2));
+        let (anchor_key_b, anchor_rev_before) = anchor_rev(&hub, id2).await;
+        assert_eq!(anchor_rev_before, 1);
+        let epoch_b_before = direct.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap();
+
+        // Release A: `stream_fence_check` checks `expected_bucket_id` before any probe and
+        // `from_lease` returns LeaseLost without touching B's stream.
+        entry_release.send(()).unwrap();
+        let res_a = a_install.await.unwrap();
+        assert!(
+            matches!(res_a, Err(BusError::LeaseLost { .. })),
+            "from_lease entry-boundary replacement must return LeaseLost: {res_a:?}"
+        );
+
+        let (anchor_key_after, anchor_rev_after) = anchor_rev(&hub, id2).await;
+        assert_eq!(anchor_key_after, anchor_key_b);
+        assert_eq!(
+            anchor_rev_after, anchor_rev_before,
+            "successor B's anchor revision must not be rewritten"
+        );
+        assert_eq!(direct.timers_last_sequence().await.unwrap(), 2);
+        assert_eq!(direct.timers_get(TIMER_PROBE_KEY).await.unwrap(), None);
+        assert_eq!(
+            direct.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap(),
+            epoch_b_before
+        );
+        let next_b = store_b
+            .put(&b, "st.u.after-entry-from-lease", br#"{"ok":true}"#)
+            .await
+            .expect("successor B's next write must succeed");
+        assert_eq!(next_b, 3);
+        assert!(store_b.release().await.unwrap());
+    }
+
+    // Path 2: `TimerStore::fenced_write` entry boundary on an uncached `Bus`.
+    {
+        let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
+            return;
+        };
+        let a_init = hub.as_role(HubRole::Admin).await;
+        let b = hub.as_role(HubRole::Admin).await;
+        let mut store_a = TimerStore::try_acquire(&a_init, "gen-a").await.unwrap();
+
+        let proxy = SlowAck::start(&hub.url).await;
+        // Strip the selector on ALL HGL_TIMERS publishes on the uncached Bus.
+        proxy.strip_outbound_header(
+            format!("$KV.{KV_TIMERS}."),
+            "Nats-Expected-Last-Subject-Sequence-Subject".into(),
+        );
+        let a_uncached = hub.connect_at(&proxy.url, HubRole::Admin).await;
+
+        // Pause right after `fenced_write` verified `bus.timers_identity() == self.timers_identity`
+        // and right before `timers_fence_check_for` reads `stream_state_with_messages`.
+        let (entry_seen, entry_release) = proxy.hold_next_outbound(format!(
+            "$JS.API.DIRECT.GET.KV_{KV_TIMERS}.$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"
+        ));
+        let a_write = tokio::spawn(async move {
+            let res = store_a
+                .put(&a_uncached, "st.u.stale-entry", br#"{"stale":true}"#)
+                .await;
+            (store_a, res)
+        });
+        tokio::time::timeout(Duration::from_secs(10), entry_seen)
+            .await
+            .expect("A entered timers_fence_check_for during fenced_write")
+            .unwrap();
+
+        // Recreate HGL_TIMERS as `id2`, wait for A's 1 s lease to expire, and let B acquire.
+        let js = hub.raw().await;
+        js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
+        js.create_stream(bucket_config()).await.unwrap();
+        let mut store_b = None;
+        within(
+            15,
+            "B acquires on replacement bucket during fenced_write entry window",
+            async || match TimerStore::try_acquire(&b, "gen-b").await {
+                Ok(s) => {
+                    store_b = Some(s);
+                    true
+                }
+                Err(BusError::Held { .. }) => false,
+                Err(e) => panic!("{e}"),
+            },
+        )
+        .await;
+        let mut store_b = store_b.unwrap();
+        let id2 = store_b.timers_identity();
+        assert_eq!(store_b.token(), Some(2));
+        let (anchor_key_b, anchor_rev_before) = anchor_rev(&hub, id2).await;
+        assert_eq!(anchor_rev_before, 1);
+        let epoch_b_before = direct.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap();
+
+        // Release A: `timers_fence_check_for` rejects `id2 != id1` before any probe;
+        // `fenced_write` stops `store_a` and returns LeaseLost without touching B's stream.
+        entry_release.send(()).unwrap();
+        let (store_a, res_a) = a_write.await.unwrap();
+        assert!(
+            matches!(res_a, Err(BusError::LeaseLost { .. })),
+            "fenced_write entry-boundary replacement must return LeaseLost: {res_a:?}"
+        );
+        assert!(store_a.is_stopped());
+
+        let (anchor_key_after, anchor_rev_after) = anchor_rev(&hub, id2).await;
+        assert_eq!(anchor_key_after, anchor_key_b);
+        assert_eq!(
+            anchor_rev_after, anchor_rev_before,
+            "successor B's anchor revision must not be rewritten"
+        );
+        assert_eq!(direct.timers_last_sequence().await.unwrap(), 2);
+        assert_eq!(direct.timers_get(TIMER_PROBE_KEY).await.unwrap(), None);
+        assert_eq!(direct.timers_get("st.u.stale-entry").await.unwrap(), None);
+        assert_eq!(
+            direct.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap(),
+            epoch_b_before
+        );
+        let next_b = store_b
+            .put(&b, "st.u.after-entry-fenced-write", br#"{"ok":true}"#)
+            .await
+            .expect("successor B's next write must succeed");
+        assert_eq!(next_b, 3);
+        assert!(store_b.release().await.unwrap());
+    }
+}
+
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
     stalled_holder_is_fenced_on_st_and_first_def_and_stops,
     writes_succeed_after_32_purge_markers_expire_at_the_tip_and_req_leaves_no_history,
@@ -2068,4 +2275,5 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     empty_bucket_probe_rejects_cleanly_with_no_cleanup_and_interrupted_probe_recovers,
     incarnation_capability_probe_distinguishes_subject_selector_from_destination,
     delayed_capability_probes_cannot_advance_replacement_stream_or_fence_successor,
+    entry_boundary_replacement_before_fence_check_preserves_successor,
 } }
