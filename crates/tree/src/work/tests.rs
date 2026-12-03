@@ -1910,3 +1910,147 @@ fn a_dead_steps_locks_are_reclaimed_at_both_entries() {
     );
     assert!(e.turn_end().unwrap().pushed);
 }
+
+/// A git process running in the checkout until [`Writer::finish`]: a checkout or abort
+/// paused past its index write, as a still-active writer.
+struct Writer(std::process::Child);
+
+impl Writer {
+    fn start(e: &Env) -> Writer {
+        Writer(
+            std::process::Command::new("git")
+                .current_dir(e.src())
+                .args(["cat-file", "--batch"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+    fn finish(mut self) {
+        drop(self.0.stdin.take());
+        self.0.wait().unwrap();
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Review 16601 P1: a checkout still running through the whole step (index and worktree
+/// already the other branch's, HEAD not moved yet): the step publishes nothing and is
+/// deferred; after the writer finishes, the remote has nothing of the other branch.
+#[test]
+fn a_checkout_still_running_through_the_step_is_deferred() {
+    let e = env();
+    let src = e.src();
+    e.git.run(&src, ["branch", "side"]).unwrap();
+    e.git.run(&src, ["checkout", "--quiet", "side"]).unwrap();
+    commit(&e.git, &src, "side.txt", "side\n", "side");
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    let tip = e.branch_tip();
+    e.git
+        .run(&src, ["read-tree", "--reset", "-u", "side"])
+        .unwrap();
+    let writer = Writer::start(&e);
+    match e.turn_end().unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains("running in the checkout"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.branch_tip(), tip);
+    assert_eq!(e.record().committing, None);
+    assert_eq!((e.origin(), e.pushes()), (None, 0));
+    // The writer finishes: HEAD moves to side.
+    writer.finish();
+    e.git
+        .run(&src, ["symbolic-ref", "HEAD", "refs/heads/side"])
+        .unwrap();
+    match e.turn_end().unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains("HEAD is on branch side"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.branch_tip(), tip);
+    assert_eq!(
+        (e.origin(), e.pushes()),
+        (None, 0),
+        "the remote has nothing of side"
+    );
+}
+
+/// Review 16601 P1: an abort still running through the whole step (the merge's changes
+/// already gone, `MERGE_HEAD` not yet dropped): the step publishes no merge and is
+/// deferred; after the writer finishes, the remote holds no merge.
+#[test]
+fn an_abort_still_running_through_the_step_is_deferred() {
+    let e = env();
+    let src = e.src();
+    e.write("c.txt", "base\n");
+    e.checkpoint("Base").unwrap();
+    e.git.run(&src, ["branch", "side"]).unwrap();
+    e.git.run(&src, ["checkout", "--quiet", "side"]).unwrap();
+    e.write("c.txt", "side\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "side"])
+        .unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    e.write("o.txt", "ours\n");
+    e.checkpoint("Ours").unwrap();
+    let parent = e.head();
+    assert_eq!(e.origin().as_deref(), Some(parent.as_str()));
+    assert!(
+        e.git
+            .output(&src, ["merge", "--no-commit", "side"])
+            .unwrap()
+            .ok
+    );
+    let pushed = e.pushes();
+    e.git
+        .run(&src, ["read-tree", "--reset", "-u", "HEAD"])
+        .unwrap();
+    let writer = Writer::start(&e);
+    match e.turn_end().unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains("running in the checkout"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.branch_tip(), parent);
+    assert_eq!(e.pushes(), pushed);
+    // The writer finishes: the merge is dropped.
+    writer.finish();
+    std::fs::remove_file(e.git_dir().join("MERGE_HEAD")).unwrap();
+    let done = e.turn_end().unwrap();
+    assert_eq!((done.commit, done.head.as_str()), (None, parent.as_str()));
+    assert_eq!(
+        e.origin().as_deref(),
+        Some(parent.as_str()),
+        "no merge on the remote"
+    );
+    assert_eq!(e.pushes(), pushed);
+}
+
+/// Review 16601 P1: a recovery defers too while a git runs in the checkout, keeping the
+/// journal; once it ends, the journaled commit is applied and pushed.
+#[test]
+fn a_running_git_defers_recovery_with_the_journal_kept() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    e.stopped_at(Until::Ref);
+    let made = e.head();
+    let writer = Writer::start(&e);
+    let err = e
+        .trees
+        .work_turn_end(&e.dir, &e.file, &rules())
+        .unwrap_err();
+    assert!(err.to_string().contains("the journal is kept"), "{err}");
+    assert_eq!(e.record().committing.map(|j| j.commit), Some(made.clone()));
+    assert_eq!(e.pushes(), 0);
+    writer.finish();
+    let done = e.turn_end().unwrap();
+    assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
+}

@@ -494,8 +494,12 @@ standing Ready while it is retained.
      - The merge state is read; changes are staged and checked in a private index (named
        afresh each step; leftovers removed) and made into a commit object on the head with
        that merge state's heads.
-     - Under `HEAD.lock`, taken now: HEAD names the task branch (read from its file) and
-       the merge state is still the one read, else nothing is written.
+     - Under `HEAD.lock`, taken now: HEAD names the task branch (read from its file), the
+       merge state is still the one read, and no git process runs in the checkout (its
+       working directory inside it: `/proc` on Linux, `lsof` elsewhere; a listing that
+       cannot be read counts as one). Else nothing is written: the locks go, so a writer
+       still running (a checkout or abort past its index write) can finish, and the step
+       is deferred to the next one. A recovery defers the same way, keeping the journal.
      - The commit is pinned (`refs/hgl-ai/owed/<local>`, kept until origin holds it) and
        journaled in `work.json` (`committing`).
      - The branch moves by compare-and-set from the head read, only with no unmerged

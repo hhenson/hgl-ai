@@ -612,6 +612,10 @@ impl Trees {
         };
         // After the staging, under `HEAD.lock`: HEAD still the task branch and the merge
         // state still the one staged with, or nothing is written.
+        // A git still running in the checkout (a checkout or an abort past its index write,
+        // not yet done) may have changed what was staged and may yet move HEAD or drop the
+        // merge: nothing is published while one runs. The step lets the locks go, so the
+        // writer can finish, and is deferred to the next one.
         let verified = if !locks.hold_head()? {
             Some("HEAD is locked by a running git".to_string())
         } else if !locks.on_branch(local)? {
@@ -619,7 +623,7 @@ impl Trees {
         } else if merge_heads(&git_dir)? != merge {
             Some("the merge state changed during the step".to_string())
         } else {
-            None
+            git_running(&src)?
         };
         if let Some(why) = verified {
             let _ = std::fs::remove_file(&staged);
@@ -882,6 +886,9 @@ impl Trees {
             return Err(TreeError::Invalid(
                 "HEAD is locked or off the task branch; the journal is kept".into(),
             ));
+        }
+        if let Some(why) = git_running(src)? {
+            return Err(TreeError::Invalid(format!("{why}; the journal is kept")));
         }
         // On the branch already, or applied again now from its parent.
         let on_branch = head == j.commit
@@ -1437,6 +1444,76 @@ impl Drop for MarkedLock {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+/// Why the step defers: a git process whose working directory is in the checkout `src`
+/// (not this process). `None` when there is none. A listing that cannot be read is an
+/// error: the step defers then too.
+fn git_running(src: &Path) -> Result<Option<String>> {
+    let pids = git_processes_in(src)?;
+    Ok(pids
+        .first()
+        .map(|pid| format!("a git (pid {pid}) is running in the checkout; deferred until it ends")))
+}
+
+/// The pids of `git*` processes whose working directory is inside `src`.
+fn git_processes_in(src: &Path) -> Result<Vec<u32>> {
+    let root = src.canonicalize().map_err(|e| TreeError::io(src, e))?;
+    let me = std::process::id();
+    let mut found = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        let procs = std::fs::read_dir("/proc").map_err(|e| TreeError::io(Path::new("/proc"), e))?;
+        for p in procs.flatten() {
+            let Some(pid) = p.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+                continue;
+            };
+            if pid == me {
+                continue;
+            }
+            let is_git = std::fs::read_to_string(p.path().join("comm"))
+                .is_ok_and(|c| c.trim_end().starts_with("git"));
+            if is_git
+                && std::fs::read_link(p.path().join("cwd")).is_ok_and(|cwd| cwd.starts_with(&root))
+            {
+                found.push(pid);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let run = |program: &str| {
+            std::process::Command::new(program)
+                .args(["-a", "-c", "git", "-d", "cwd", "-F", "pn"])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+        };
+        let out = run("/usr/sbin/lsof")
+            .or_else(|_| run("lsof"))
+            .map_err(|e| TreeError::Invalid(format!("listing git processes: {e}")))?;
+        // lsof exits 1 when nothing matches.
+        if !out.status.success() && !(out.status.code() == Some(1) && out.stdout.is_empty()) {
+            return Err(TreeError::Invalid(format!(
+                "listing git processes failed ({:?})",
+                out.status.code()
+            )));
+        }
+        let mut pid = None;
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some(p) = line.strip_prefix('p') {
+                pid = p.parse::<u32>().ok();
+            } else if let (Some(path), Some(p)) = (line.strip_prefix('n'), pid)
+                && p != me
+                && Path::new(path).starts_with(&root)
+            {
+                found.push(p);
+            }
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    Ok(found)
 }
 
 /// Remove the checkout's `index.lock` and `HEAD.lock` when a dead step left them (they
