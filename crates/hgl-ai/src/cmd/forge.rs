@@ -166,7 +166,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 .ok_or_else(|| {
                     anyhow::anyhow!("no configuration at {}", sys.env().config_path.display())
                 })?;
-            let f = cfg.forge_install_resolved().ok_or_else(|| {
+            let f = cfg.resolve_forge_install()?.ok_or_else(|| {
                 anyhow::anyhow!("no [forge_install] in {}", sys.env().config_path.display())
             })?;
             let lines = if install_timer {
@@ -184,7 +184,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             public_remote,
         } => {
             let cfg = ctx.load_config()?;
-            let f = cfg.forge_install_resolved().ok_or_else(|| {
+            let f = cfg.resolve_forge_install()?.ok_or_else(|| {
                 anyhow::anyhow!("no [forge_install] in {}", real.env().config_path.display())
             })?;
             let s = f
