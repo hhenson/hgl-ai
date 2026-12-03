@@ -4,6 +4,7 @@
 pub(crate) mod ahead;
 mod front;
 pub mod history;
+mod pass_cache;
 pub(crate) use front::can_land_open;
 pub use front::{Front, land_front};
 
@@ -949,6 +950,21 @@ impl<G: crate::exec::Gh> GateAdapter<'_, G> {
         candidate: &crate::candidates::Candidate,
         base: &str,
     ) -> Result<Option<crate::gate::Outcome>> {
+        let position = BuildPosition {
+            base,
+            url: self.url,
+            prefix: None,
+            synthetic: false,
+        };
+        // Run the read-only gate before auto_land_block so unresolved/unreviewed
+        // candidates never pay tier/risk-high label/event reads, and never request
+        // builds until auto_land_block has cleared.
+        let outcome =
+            Box::pin(self.evaluate_position(candidate.number, &candidate.head, position, None))
+                .await?;
+        if !admits(&outcome) {
+            return Ok(None);
+        }
         if !matches!(
             crate::tier::auto_land_block(
                 self.gh,
@@ -964,9 +980,20 @@ impl<G: crate::exec::Gh> GateAdapter<'_, G> {
         ) {
             return Ok(None);
         }
-        let outcome = self
-            .evaluate(candidate.number, &candidate.head, base)
-            .await?;
+        let outcome = if outcome.waiting_for_verdict
+            && self.builds.is_some()
+            && !read(self.bus, self.repo)
+                .await?
+                .train
+                .cars
+                .first()
+                .is_some_and(|car| car.pr != candidate.number)
+        {
+            self.evaluate(candidate.number, &candidate.head, base)
+                .await?
+        } else {
+            outcome
+        };
         Ok(admits(&outcome).then_some(outcome))
     }
 }
@@ -1249,6 +1276,7 @@ async fn admit_candidates<G: crate::exec::Gh, A: Admission>(
     }
     let mut added = Vec::new();
     let mut dry_run_tail: Option<&str> = None;
+    let mut main_sha: Option<String> = None;
     for candidate in candidates.iter().filter(|c| c.repo == repo) {
         if !ready_after_departure(&snapshot.train.left, candidate)
             || snapshot.train.cars.iter().any(|c| c.pr == candidate.number)
@@ -1264,7 +1292,14 @@ async fn admit_candidates<G: crate::exec::Gh, A: Admission>(
         if pr.state != "open" || pr.draft || pr.merged || pr.head != candidate.head {
             continue;
         }
-        let main = crate::gate::main_head(gh, settings, repo).await?;
+        let main = match &main_sha {
+            Some(sha) => sha.clone(),
+            None => {
+                let sha = crate::gate::main_head(gh, settings, repo).await?;
+                main_sha = Some(sha.clone());
+                sha
+            }
+        };
         let request = yielded_for(&snapshot.train.left, candidate.number);
         if request.is_some_and(|request| {
             request.from == candidate.head && (request.delegated || request.base == main)
@@ -4341,6 +4376,8 @@ pub async fn step<G: crate::exec::Gh>(
     dry_run: bool,
     builds: Option<&crate::gate::GateBuilds>,
 ) -> Result<Pass> {
+    let cached = pass_cache::PassCacheGh::new(gh);
+    let gh = &cached;
     let mut pass = Box::pin(step_pass(
         gh, settings, bus, repo, url, dry_run, builds, false,
     ))
@@ -4369,6 +4406,8 @@ pub async fn step_coordinator<G: crate::exec::Gh>(
     url: &str,
     builds: Option<&crate::gate::GateBuilds>,
 ) -> Result<Pass> {
+    let cached = pass_cache::PassCacheGh::new(gh);
+    let gh = &cached;
     // Keep the full train pass off the coordinator worker's stack.
     Box::pin(step_pass(gh, settings, bus, repo, url, false, builds, true))
         .instrument(tracing::info_span!(target: "hgl_ai_gh::budget", "train_step", repo))
@@ -4425,11 +4464,15 @@ async fn step_pass<G: crate::exec::Gh>(
             "train deferred while GitHub is on hold".into(),
         ));
     }
-    // Only skip a no-op. A pending write, departed car or order edit still needs reconciliation.
+    // Only skip a no-op. A pending write, departed car, or order edit still needs
+    // reconciliation, except a worker pass with only non-yielded departed cars on an idle repo.
     let snapshot = read(bus, repo).await?;
     if snapshot.train.pending.is_none()
         && snapshot.train.cars.is_empty()
-        && snapshot.train.left.is_empty()
+        && (snapshot.train.left.is_empty()
+            || (!coordinator
+                && !dry_run
+                && !snapshot.train.left.iter().any(|l| l.yielded.is_some())))
         && preferred_order(bus, repo).await?.is_empty()
         && bus
             .state_get(crate::state::KEY_PRS)

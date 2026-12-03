@@ -968,29 +968,6 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             return done(Kind::Blocked, line, false);
         }
     }
-    if tiered && pr.base == "main" && !pr.draft {
-        let reason = match *need!(f.tier, Need::Tier) {
-            LandingTier::Labeled(_) | LandingTier::RecordedBump => Ok(()),
-            LandingTier::Missing(minimum) => {
-                Err(format!("missing tier label (minimum tier-{minimum})"))
-            }
-            LandingTier::TooLow { label, minimum } => {
-                Err(format!("tier-{label} is below computed tier-{minimum}"))
-            }
-            LandingTier::Moved => {
-                return done(
-                    Kind::Wait,
-                    format!("{prefix} pull request or main moved while checking the tier WAIT"),
-                    true,
-                );
-            }
-        };
-        if let Err(why) = reason {
-            return done(Kind::Blocked, format!("{prefix} {why} BLOCKED"), false);
-        }
-    }
-    let needs_receipt =
-        rules.receipt && !opts.tool_made && f.tier != Some(LandingTier::RecordedBump);
     let hosted_advisory = rules.hosted_advisory_after_builds();
     let threads = need!(f.threads, Need::Unresolved);
     let unresolved = threads.other + threads.bot_at(head);
@@ -1017,6 +994,29 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     if pr.draft {
         return done(Kind::Blocked, format!("{line} draft BLOCKED"), false);
     }
+    if tiered && pr.base == "main" && !pr.draft {
+        let reason = match *need!(f.tier, Need::Tier) {
+            LandingTier::Labeled(_) | LandingTier::RecordedBump => Ok(()),
+            LandingTier::Missing(minimum) => {
+                Err(format!("missing tier label (minimum tier-{minimum})"))
+            }
+            LandingTier::TooLow { label, minimum } => {
+                Err(format!("tier-{label} is below computed tier-{minimum}"))
+            }
+            LandingTier::Moved => {
+                return done(
+                    Kind::Wait,
+                    format!("{prefix} pull request or main moved while checking the tier WAIT"),
+                    true,
+                );
+            }
+        };
+        if let Err(why) = reason {
+            return done(Kind::Blocked, format!("{prefix} {why} BLOCKED"), false);
+        }
+    }
+    let needs_receipt =
+        rules.receipt && !opts.tool_made && f.tier != Some(LandingTier::RecordedBump);
     if let Some(n) = need!(f.predecessor, Need::Predecessor) {
         return blocked(
             GateFailure::Stacked,
@@ -5212,5 +5212,50 @@ mod tests {
             .unwrap();
         assert!(up.contains(&format!("expected_head_sha={HEAD}")));
         assert!(!gh.calls().iter().any(|c| c.contains("/merge")));
+    }
+
+    #[test]
+    fn unresolved_threads_block_before_tier_reads_and_clear_case_still_checks_tier_and_signoff() {
+        let repo = tier::LANDING_REPO;
+        let mut rules = settings().gate_rules(repo);
+        rules.required_checks.clear();
+        rules.verdicts.clear();
+        rules.owner_bar = true;
+        let opts = Opts {
+            train: true,
+            ..Opts::default()
+        };
+
+        let mut f = allowed();
+        f.tier = None;
+        f.signoff = None;
+        f.owner_question = None;
+        f.threads = Some(BlockingThreads {
+            other: 1,
+            ..BlockingThreads::default()
+        });
+        let step = decide(&f, repo, HEAD, &rules, &opts);
+        assert!(
+            matches!(step, Step::Done(ref o) if o.kind() == Kind::Blocked && o.failure == GateFailure::Unresolved),
+            "unresolved review threads should block without fetching Need::Tier: {step:?}"
+        );
+
+        f.threads = Some(BlockingThreads::default());
+        assert!(matches!(
+            decide(&f, repo, HEAD, &rules, &opts),
+            Step::Need(Need::Tier)
+        ));
+
+        f.tier = Some(LandingTier::Labeled(1));
+        assert!(matches!(
+            decide(&f, repo, HEAD, &rules, &opts),
+            Step::Need(Need::OwnerQuestion)
+        ));
+
+        f.owner_question = Some(None);
+        assert!(matches!(
+            decide(&f, repo, HEAD, &rules, &opts),
+            Step::Need(Need::Signoff)
+        ));
     }
 }
