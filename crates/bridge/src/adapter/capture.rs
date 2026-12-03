@@ -8,7 +8,7 @@
 //! redacted and bounded by the turn record like every other free-text field.
 
 use hgl_ai_proto::Runtime;
-use hgl_ai_proto::turns::{ACTION_MAX, THINKING_MAX, TurnAction, clip};
+use hgl_ai_proto::turns::{ACTION_MAX, THINKING_MAX, TurnAction};
 use serde_json::Value;
 
 use super::str_at;
@@ -101,7 +101,11 @@ impl Capture {
     }
 
     /// Append thinking text, bounded at [`THINKING_MAX`]; `separate` starts a new block
-    /// with a blank line. The raw text is kept: the turn record redacts it at the end.
+    /// with a blank line. The raw text is kept until the record's sanitizer redacts it.
+    ///
+    /// Once the bound is reached, capture stops and the trailing whitespace-delimited
+    /// token is dropped. A token cut in half can no longer be recognized as a credential
+    /// (a URL losing the `@` of its authority, say), so it must not reach the sanitizer.
     fn grow_thinking(&mut self, kind: &'static str, text: &str, mut separate: bool) {
         if if separate {
             text.trim().is_empty()
@@ -118,24 +122,26 @@ impl Capture {
                 text: String::new(),
                 truncated: false,
             });
+        if t.truncated {
+            return;
+        }
         if t.text.is_empty() {
             separate = false;
         }
-        let sep = usize::from(separate) * 2;
-        if t.text.len() + sep >= THINKING_MAX {
+        let sep = if separate { "\n\n" } else { "" };
+        if t.text.len() + sep.len() + text.len() > THINKING_MAX {
             t.truncated = true;
+            if t.text.len() + sep.len() <= THINKING_MAX {
+                t.text.push_str(sep);
+                let room = THINKING_MAX - t.text.len();
+                let end = floor_char_boundary(text, room);
+                t.text.push_str(&text[..end]);
+            }
+            trim_partial_token(&mut t.text);
             return;
         }
-        if separate {
-            t.text.push_str("\n\n");
-        }
-        let room = THINKING_MAX - t.text.len();
-        if text.len() > room {
-            t.text.push_str(&clip(text.to_string(), room));
-            t.truncated = true;
-        } else {
-            t.text.push_str(text);
-        }
+        t.text.push_str(sep);
+        t.text.push_str(text);
     }
 
     fn claude(&mut self, v: &Value) {
@@ -160,11 +166,13 @@ impl Capture {
                                 self.files(1);
                             }
                         }
-                        // The model's thinking text. `redacted_thinking` is encrypted and
-                        // is skipped, never shown or recorded.
+                        // The runtime's thinking display. Anthropic documents that
+                        // nonempty thinking blocks in summarized display mode hold the
+                        // runtime's summary, so this is never labelled full text.
+                        // `redacted_thinking` is encrypted and is skipped.
                         Some("thinking") => {
                             if let Some(text) = str_at(block, "thinking") {
-                                self.thinking("full", text);
+                                self.thinking("summary", text);
                             }
                         }
                         _ => {}
@@ -251,11 +259,12 @@ impl Capture {
                     }
                 } else if kind.contains("thinking") || kind.contains("reasoning") {
                     // Best effort: agy may stream the step as deltas or as one text.
+                    // The step does not attest full text, so it is labelled a summary.
                     let text = ["text_delta", "text", "content"]
                         .iter()
                         .find_map(|k| str_at(step, k));
                     if let Some(text) = text {
-                        self.thinking_delta("full", text);
+                        self.thinking_delta("summary", text);
                     }
                 }
             }
@@ -309,6 +318,24 @@ impl Capture {
                 self.files(1);
             }
         }
+    }
+}
+
+/// The largest index at or below `end` that is a UTF-8 boundary of `s`.
+fn floor_char_boundary(s: &str, mut end: usize) -> usize {
+    end = end.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+/// Drop the last whitespace-delimited token of `s`, so a token cut at the bound cannot
+/// survive as an unrecognizable fragment of a credential or path.
+fn trim_partial_token(s: &mut String) {
+    match s.char_indices().rev().find(|(_, c)| c.is_whitespace()) {
+        Some((i, c)) => s.truncate(i + c.len_utf8()),
+        None => s.clear(),
     }
 }
 
@@ -404,7 +431,7 @@ mod tests {
             ],
         );
         let t = c.thinking.expect("thinking");
-        assert_eq!(t.kind, "full");
+        assert_eq!(t.kind, "summary");
         assert_eq!(t.text, "first thought\n\nsecond thought");
         assert!(!t.truncated);
         assert!(!t.text.contains("encrypted"), "{t:?}");
@@ -437,7 +464,7 @@ mod tests {
             ],
         );
         let t = a.thinking.expect("thinking");
-        assert_eq!((t.kind, t.text.as_str()), ("full", "plan the work"));
+        assert_eq!((t.kind, t.text.as_str()), ("summary", "plan the work"));
         // The answer is the summary, never thinking.
         assert_eq!(a.summary, None);
         let k = capture(
@@ -456,12 +483,31 @@ mod tests {
         let mut c = Capture::new(Runtime::Claude, true);
         let long = format!(
             r#"{{"type":"assistant","message":{{"content":[{{"type":"thinking","thinking":"{}"}}]}}}}"#,
-            "x".repeat(THINKING_MAX + 100)
+            "word ".repeat(THINKING_MAX / 2)
         );
         c.line(&long);
         let t = c.finish().thinking.expect("thinking");
         assert!(t.truncated);
         assert!(t.text.len() <= THINKING_MAX, "{}", t.text.len());
+        assert!(t.text.starts_with("word "), "keeps the fitting prefix");
+        assert!(!t.text.ends_with('w'), "the cut token is dropped");
+    }
+
+    /// A URL credential whose authority ends past the 16 KiB bound: clipping the raw
+    /// text there would leave `https://user:password` with no `@` for the sanitizer to
+    /// recognize, so capture drops the incomplete token instead.
+    #[test]
+    fn a_url_credential_cut_at_the_thinking_boundary_is_dropped() {
+        let pad = "a".repeat(THINKING_MAX - 21);
+        let raw = format!("{pad} https://user:hunter2@example.com");
+        let mut c = Capture::new(Runtime::Codex, true);
+        c.thinking("summary", &raw);
+        let t = c.finish().thinking.expect("thinking");
+        assert!(t.truncated);
+        let stored = hgl_ai_proto::turns::sanitize_text(&t.text, None, THINKING_MAX);
+        assert!(!stored.contains("hunter2"), "password survived: {stored}");
+        assert!(!stored.contains("https://user:"), "url survived: {stored}");
+        assert!(stored.len() <= THINKING_MAX);
     }
 
     /// Design §5.3: every arm's thinking is model output, so the record's sanitizer must

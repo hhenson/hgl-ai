@@ -2,7 +2,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
-import type { Session, TurnPage, TurnRecord } from "./api";
+import {
+  normalizeTurn,
+  type Session,
+  type TurnPage,
+  type TurnRecord,
+  type TurnRecordWire,
+} from "./api";
 import { OwnerTimeZone } from "./OwnerTime";
 import { TurnDetail, turnDuration, Turns, targetText, thinkingSize } from "./Turns";
 
@@ -167,6 +173,29 @@ it("names a runtime that exposed no thinking and marks truncated text", () => {
   expect(cut).toContain("truncated");
   expect(cut).toContain("the runtime exposed more");
   expect(cut).toContain("2.0 KB");
+});
+
+it("renders a turn whose wire form omits empty actions and triggers", () => {
+  // Rust omits empty vectors; the API boundary restores the arrays both views read.
+  const wire: TurnRecordWire = { ...record, trigger: undefined, actions: undefined };
+  const normalized = normalizeTurn(wire);
+  expect(normalized.trigger).toEqual([]);
+  expect(normalized.actions).toEqual([]);
+
+  const list = renderTurns("", {
+    ...page,
+    total: 1,
+    pages: 1,
+    entries: [normalized],
+  });
+  expect(list).toContain("0 triggers · 0 actions");
+  expect(list).toContain("thinking");
+
+  const detail = renderTurn(normalized);
+  expect(detail).toContain("No trigger recorded.");
+  expect(detail).toContain("No action recorded.");
+  expect(detail).toContain("Thinking summary");
+  expect(detail).toContain("Weighed the two landings");
 });
 
 it("renders thinking as text, never as markup", () => {

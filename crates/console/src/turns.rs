@@ -357,7 +357,7 @@ mod tests {
         r.thinking = Some(TurnThinking {
             kind: "summary".into(),
             runtime: Runtime::Claude,
-            text: format!("used ghp_abcdefghijklmnop under {home}/repo"),
+            text: format!("used ghp_abcdefghijklmnop under `{home}/repo` and `/srv/private/file`"),
             truncated: false,
         });
         let payload = serde_json::to_vec(&r).unwrap();
@@ -365,15 +365,26 @@ mod tests {
         let served = read(&payload, &subject, "20261202T150000Z").unwrap();
         let text = serde_json::to_string(&served).unwrap();
         assert!(!text.contains("ghp_") && !text.contains(&home), "{text}");
-        assert!(
-            served
-                .thinking
-                .as_ref()
-                .is_some_and(|t| t.text.contains("[redacted]")),
-            "{text}"
-        );
+        assert!(!text.contains("/srv/private/file"), "{text}");
+        let thinking = served.thinking.as_ref().unwrap();
+        assert!(thinking.text.contains("[redacted]"), "{text}");
+        assert!(thinking.text.contains("`[path]`"), "{text}");
         assert!(read(&payload, "hgl.turns.record.other", "20261202T150000Z").is_none());
         assert!(read(b"not json", &subject, "20261202T150000Z").is_none());
+    }
+
+    /// The wire omits empty vectors; the web API client restores them before a view
+    /// reads `actions` or `trigger` (hgl-ai#728 r6).
+    #[test]
+    fn empty_trigger_and_action_arrays_are_omitted_from_the_wire() {
+        let r = record(
+            "20261202T143100Z-build-1-architect-1-1",
+            "architect",
+            "clean",
+        );
+        let json = serde_json::to_value(&r).unwrap();
+        assert!(json.get("trigger").is_none(), "{json}");
+        assert!(json.get("actions").is_none(), "{json}");
     }
 
     #[test]

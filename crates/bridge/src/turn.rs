@@ -1096,6 +1096,7 @@ impl<B: BusApi> Bridge<B> {
             resume: resume.as_deref(),
             cwd: &cwd,
             writable: &writable,
+            capture: draft.capture,
         };
         let mut spec = adapter::command_with_policy(&program, &input, cfg!(target_os = "macos"));
         if let Some(dir) = &login_dir {

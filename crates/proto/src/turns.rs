@@ -429,14 +429,16 @@ fn mask_paths(s: &str) -> String {
 }
 
 fn push_word(out: &mut String, word: &str) {
+    // Markdown inline code quotes a path with backticks; strip those with the other
+    // punctuation so the path itself is recognized.
     let lead = word.len()
         - word
-            .trim_start_matches(['(', '[', '{', '\'', '"', '<'])
+            .trim_start_matches(['(', '[', '{', '\'', '"', '<', '`'])
             .len();
     let all = &word[lead..];
     let tail = all.len()
         - all
-            .trim_end_matches([')', ']', '}', '\'', '"', '>', ',', ';', '.'])
+            .trim_end_matches([')', ']', '}', '\'', '"', '>', ',', ';', '.', '`'])
             .len();
     let core = &all[..all.len() - tail];
     let (prefix, value) = match core.split_once('=') {
@@ -636,15 +638,17 @@ mod tests {
         let home = format!("/{}/{}", "home", "someone");
         let mut r = record();
         r.thinking = Some(TurnThinking {
-            kind: "full".into(),
+            kind: "summary".into(),
             runtime: Runtime::Claude,
-            text: format!("token={secret}\n{home}/notes\n\x1b[31mred\x1b[0m"),
+            text: format!("token={secret}\n{home}/notes\n`/srv/private/file`\n\x1b[31mred\x1b[0m"),
             truncated: false,
         });
         r.sanitize(Some("/work/w1/r-1"), "20261202T144000Z");
         let t = r.thinking.as_ref().unwrap();
         assert!(!t.text.contains(secret), "{t:?}");
         assert!(!t.text.contains(&home), "{t:?}");
+        assert!(!t.text.contains("/srv/private/file"), "{t:?}");
+        assert!(t.text.contains("`[path]`"), "inline code is masked: {t:?}");
         assert!(!t.text.contains('\u{1b}'), "{t:?}");
         assert!(!t.truncated);
         r.validate().unwrap();

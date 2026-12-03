@@ -27,6 +27,8 @@ pub struct TurnInput<'a> {
     pub cwd: &'a Path,
     /// Writable beyond `cwd`: the task directory and the shared clone (worktree metadata).
     pub writable: &'a [PathBuf],
+    /// This seat's turns are captured (`[turns]`); a runtime may then expose more.
+    pub capture: bool,
 }
 
 /// The agent command line of a headless turn. The supervisor receives the prompt
@@ -84,9 +86,12 @@ fn command_with_env(
             // running read-only, without network (hgl-ai#59). `doctor` probes both.
             s(&mut a, &["--json", "--strict-config"]);
             s(&mut a, &models);
-            // Ask for the reasoning summary the turn record keeps (hgl-ai#728 phase 4);
-            // without it the stream may carry a reasoning item with no summary text.
-            s(&mut a, &["-c", "model_reasoning_summary=concise"]);
+            if t.capture {
+                // Ask for the reasoning summary the turn record keeps (hgl-ai#728);
+                // without it the stream may carry a reasoning item with no summary text.
+                // Seats outside the capture scope keep their configured setting.
+                s(&mut a, &["-c", "model_reasoning_summary=concise"]);
+            }
             if seatbelt {
                 s(&mut a, &["--dangerously-bypass-approvals-and-sandbox"]);
             } else {
@@ -567,6 +572,7 @@ mod tests {
             resume: Some("S1"),
             cwd: Path::new("/w/w1/r-1/src"),
             writable: &w,
+            capture: true,
         };
         let c = command(Path::new("claude"), &t);
         assert_eq!(c.input, b"PROMPT");
@@ -621,6 +627,7 @@ mod tests {
             resume: None,
             cwd: Path::new("/w/w1/r-1/src"),
             writable: &w,
+            capture: true,
         };
         let profile = [
             "-c",
@@ -683,6 +690,40 @@ mod tests {
             assert!(
                 !a.contains("sandbox") && !a.contains("writable_roots"),
                 "{a}"
+            );
+        }
+    }
+
+    /// hgl-ai#728 r6: the concise-summary override belongs to captured turns only. A
+    /// seat outside `[turns]` keeps its configured setting on fresh and resumed commands.
+    #[test]
+    fn codex_reasoning_summary_is_only_requested_for_captured_turns() {
+        let w = [PathBuf::from("/w/w1/r-1")];
+        let r = resolved(Runtime::Codex, Family::Gpt, "gpt-6.1-sol", Some("high"));
+        let captured = TurnInput {
+            prompt: "PROMPT",
+            resolved: &r,
+            resume: None,
+            cwd: Path::new("/x"),
+            writable: &w,
+            capture: true,
+        };
+        let args = strs(&command(Path::new("codex"), &captured));
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "-c" && w[1] == "model_reasoning_summary=concise"),
+            "{args:?}"
+        );
+        for resume in [None, Some("T1")] {
+            let plain = TurnInput {
+                resume,
+                capture: false,
+                ..captured.clone()
+            };
+            let args = strs(&command(Path::new("codex"), &plain));
+            assert!(
+                !args.iter().any(|a| a.contains("model_reasoning_summary")),
+                "{resume:?}: {args:?}"
             );
         }
     }
@@ -807,6 +848,7 @@ mod tests {
                 resume: None,
                 cwd: Path::new("/x"),
                 writable: &[],
+                capture: true,
             };
             let c = command_with_env(Path::new(runtime.as_str()), &t, false, |key| match key {
                 "PATH" => Some("/usr/bin:/bin".into()),
@@ -837,6 +879,7 @@ mod tests {
             resume: Some("C1"),
             cwd: Path::new("/x"),
             writable: &w,
+            capture: true,
         };
         let c = command(Path::new("agy"), &t);
         let line = std::str::from_utf8(&c.input).unwrap();
