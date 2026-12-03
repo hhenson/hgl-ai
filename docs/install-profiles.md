@@ -1166,7 +1166,10 @@ file = "<home>/.config/<name>/forge.token"
    has its row's rights and no others, and only then writes it to
    `[forge_install.credential] file` (mode 0600) and makes Git read it through a credential
    helper in an included configuration file: no token is in a Git configuration or a process
-   argument. A confined turn has neither the file nor the configuration.
+   argument. The include is keyed to the Git origin of the profile's clone URLs. A host that
+   installed with an earlier version has its include under `<file>.gitconfig`: once the new one
+   is in place, that name is unlisted from the global configuration and its file removed (only
+   a file this command wrote). A confined turn has neither the file nor the configuration.
 4. **Check.** `hgl-ai doctor`. `forge upgrade --to X.Y.Z` stays on the line and goes
    forward: it keeps the running binary where a rollback finds it, dumps the data, stops the
    service, switches, restarts, and checks that the process answering is the new executable. On
