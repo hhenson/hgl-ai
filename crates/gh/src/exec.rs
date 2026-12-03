@@ -1847,6 +1847,18 @@ pub(crate) mod fake {
         pub fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
         }
+        /// The `body` field of the JSON each run sent on standard input, for runs whose
+        /// arguments contain `fragment` (a comment posted through the forge port).
+        pub fn sent_bodies(&self, fragment: &str) -> Vec<String> {
+            self.inputs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(args, _)| args.contains(fragment))
+                .filter_map(|(_, input)| serde_json::from_str::<serde_json::Value>(input).ok())
+                .filter_map(|v| v["body"].as_str().map(str::to_owned))
+                .collect()
+        }
         pub fn recorded_tokens(&self) -> Vec<(String, Option<String>)> {
             self.tokens.lock().unwrap().clone()
         }

@@ -1069,7 +1069,11 @@ impl<G: Gh> Job<'_, G> {
             if !comments.posted(&self.s.note_authors, last.seq) {
                 self.lease.confirm("pre-check comment").await?;
                 let posted = format!("{}{}", note.body, marker(last.seq));
-                exec::write_json(self.gh, "POST", path, &serde_json::json!({"body":posted}))
+                crate::forge::for_repo(self.gh, self.s, self.repo)
+                    .map_err(crate::redacted_gh_error(
+                        "could not confirm pre-check comment",
+                    ))?
+                    .post_comment(self.repo, self.pr, &posted)
                     .await
                     .map_err(crate::redacted_gh_error(
                         "could not confirm pre-check comment",

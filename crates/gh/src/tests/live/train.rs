@@ -4627,11 +4627,13 @@ async fn failed_middle_car_comments_once_and_marks_followers_for_rebuild() {
     );
     assert_eq!(snap.train.left[0].pr, 2);
     let calls = gh.calls();
+    let bodies = gh.sent_bodies("issues/2/comments");
     assert!(calls.iter().all(|call| !call.contains("untrusted secret")));
+    assert!(bodies.iter().all(|body| !body.contains("untrusted secret")));
     assert!(
-        calls
+        bodies
             .iter()
-            .any(|call| call.contains(&format!("https://github.com/{}/alpha/pull/2", s.owner)))
+            .any(|body| body.contains(&format!("https://github.com/{}/alpha/pull/2", s.owner)))
     );
     assert_eq!(calls.iter().filter(|c| c.contains("-X POST")).count(), 1);
     lock.release().await;

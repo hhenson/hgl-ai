@@ -11,9 +11,10 @@ use std::time::Duration;
 
 use hgl_ai_bus::Bus;
 use hgl_ai_config::Pin;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::exec::{self, Gh};
+use crate::forge::{self, ForgeWrite as _, Gitlink, GitlinkCommit, NewPullRequest};
 use crate::gate::{self, Kind, Outcome};
 use crate::guard::{Checked, Guard};
 use crate::intent::Lander;
@@ -143,17 +144,6 @@ pub fn texts(s: &Settings, p: &Plan, o: &PinOpts) -> Result<(String, String, Str
     Ok((branch, title, message, body))
 }
 
-/// The body of the git data API's tree request: the gitlinks on top of `base_tree`.
-pub fn tree_request(base_tree: &str, p: &Plan) -> Value {
-    let entries: Vec<Value> = p
-        .want
-        .iter()
-        .map(|(path, sha, _)| json!({"path": path, "mode": "160000", "type": "commit", "sha": sha}))
-        .collect();
-    json!({"base_tree": base_tree, "tree": entries})
-}
-
-/// The commit a submodule path holds in `repo` at `rev`, if it is a submodule there.
 pub async fn submodule_at<G: Gh>(
     gh: &G,
     s: &Settings,
@@ -566,60 +556,59 @@ async fn sync_pins<G: Gh>(
             return Ok(Synced::Would(what));
         }
     };
-    // Every write through the guard: the hold read right before each (no landing lock is
-    // held while the pin pull request is made; `land` takes the wrapper's).
-    let g = Guard::new(Some(bus), None);
+    // Every write is checked right before it: `gh` reads the hold before each call (no
+    // landing lock is held while the pin pull request is made; `land` takes the wrapper's).
     let made = match existing {
         Some(e) => Ok(e),
         None => {
             async {
                 let main = gate::main_head(gh, s, &s.wrapper).await?;
-                let commit = exec::get(gh, &format!("repos/{w}/git/commits/{main}")).await?;
-                let base_tree = commit
-                    .pointer("/tree/sha")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| invalid("no tree of main"))?;
-                let tree = g
-                    .gh_write_json(
-                        gh,
-                        "POST",
-                        &format!("repos/{w}/git/trees"),
-                        &tree_request(base_tree, &p),
+                let forge = forge::for_repo(gh, s, &s.wrapper)?;
+                let published = forge
+                    .publish_gitlink_commit(
+                        &s.wrapper,
+                        &GitlinkCommit {
+                            branch: branch.clone(),
+                            main,
+                            message: message.clone(),
+                            gitlinks: p
+                                .want
+                                .iter()
+                                .map(|(path, sha, _)| Gitlink {
+                                    path: path.clone(),
+                                    commit: sha.clone(),
+                                })
+                                .collect(),
+                        },
                     )
                     .await?;
-                let tree = tree
-                    .get("sha")
-                    .and_then(Value::as_str)
-                    .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
-                    .ok_or_else(|| invalid("invalid pin tree sha"))?;
-                // A branch an earlier attempt made (its pull request not opened): reused when
-                // its tip is the commit this would make (r5's F7 at b8b0ef2b on #257).
-                if let Some(tip) = made_before(gh, &w, &branch, &main, tree).await? {
-                    let pr = open_pull(gh, &g, &w, &title, &branch, &body).await?;
-                    eprintln!(
-                        "opened {}#{pr} at {} (its branch made earlier)",
-                        s.wrapper,
-                        short(&tip)
-                    );
-                    return Ok((pr, tip));
-                }
-                let c = g
-                    .gh_write_json(
-                        gh,
-                        "POST",
-                        &format!("repos/{w}/git/commits"),
-                        &json!({"message": message, "tree": tree, "parents": [main]}),
+                let n = forge
+                    .open_pull_request(
+                        &s.wrapper,
+                        &NewPullRequest {
+                            title: title.clone(),
+                            body: body.clone(),
+                            branch: branch.clone(),
+                            base: "main".into(),
+                            draft: false,
+                        },
                     )
-                    .await?;
-                let sha = c
-                    .get("sha")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| invalid("no commit sha"))?
-                    .to_string();
-                point_branch(gh, &g, &w, &branch, &sha).await?;
-                let n = open_pull(gh, &g, &w, &title, &branch, &body).await?;
-                eprintln!("opened {}#{n} at {}", s.wrapper, short(&sha));
-                Ok((n, sha))
+                    .await
+                    .map_err(|e| match e {
+                        Error::Response { .. } => invalid("no pull request number"),
+                        e => e,
+                    })?;
+                let made_earlier = if published.reused {
+                    " (its branch made earlier)"
+                } else {
+                    ""
+                };
+                eprintln!(
+                    "opened {}#{n} at {}{made_earlier}",
+                    s.wrapper,
+                    short(&published.head)
+                );
+                Ok((n, published.head))
             }
             .await
         }
@@ -655,57 +644,6 @@ async fn sync_pins<G: Gh>(
         Ok(landed) => Synced::Landed(landed),
         Err(o) => Synced::NotLanded(*o),
     })
-}
-
-/// The pin pull request of `branch`, opened.
-async fn open_pull<G: Gh>(
-    gh: &G,
-    g: &Guard<'_>,
-    w: &str,
-    title: &str,
-    branch: &str,
-    body: &str,
-) -> Result<u64> {
-    let pr = g
-        .gh_write_json(
-            gh,
-            "POST",
-            &format!("repos/{w}/pulls"),
-            &json!({"title": title, "head": branch, "base": "main", "body": body}),
-        )
-        .await?;
-    pr.get("number")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| invalid("no pull request number"))
-}
-
-/// The tip of `branch` when it is the commit a sync would make now: one commit on `main`
-/// (its only parent), changing only the pin paths, each at the commit wanted. Anything else
-/// (no branch, another parent, other files, another pin) is `None`.
-async fn made_before<G: Gh>(
-    gh: &G,
-    w: &str,
-    branch: &str,
-    main: &str,
-    tree: &str,
-) -> Result<Option<String>> {
-    let tip = match exec::get(gh, &format!("repos/{w}/git/ref/heads/{branch}")).await {
-        Ok(v) => v
-            .pointer("/object/sha")
-            .and_then(Value::as_str)
-            .map(String::from)
-            .filter(|t| hgl_ai_proto::check_head(t).is_ok()),
-        Err(e) if exec::is_not_found(&e) => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let Some(tip) = tip else { return Ok(None) };
-    let c = exec::get(gh, &format!("repos/{w}/git/commits/{tip}")).await?;
-    let one_parent = c.get("parents").and_then(Value::as_array).is_some_and(|parents| {
-        matches!(parents.as_slice(), [p] if p.get("sha").and_then(Value::as_str) == Some(main))
-    });
-    // Tree equality covers every added, modified and deleted path, including rename sources.
-    let same_tree = c.pointer("/tree/sha").and_then(Value::as_str) == Some(tree);
-    Ok((one_parent && same_tree).then_some(tip))
 }
 
 /// How a pin pull request is landed.
@@ -913,58 +851,12 @@ pub(crate) fn is_pin_branch(s: &Settings, branch: &str) -> bool {
         })
 }
 
-/// Point `refs/heads/<branch>` of `w` at `sha`: a branch left by an earlier attempt is
-/// moved there only as a fast-forward, never forced, so an older sync cannot replace a newer
-/// tip (r5's finding 7 on #257); one that does not fast-forward (another sync moved it, or a
-/// closed attempt's) is refused, to be assessed again by the next sync. Else it is made.
-async fn point_branch<G: Gh>(
-    gh: &G,
-    g: &Guard<'_>,
-    w: &str,
-    branch: &str,
-    sha: &str,
-) -> Result<()> {
-    match exec::get(gh, &format!("repos/{w}/git/ref/heads/{branch}")).await {
-        Ok(_) => {
-            match g
-                .gh_write_json(
-                    gh,
-                    "PATCH",
-                    &format!("repos/{w}/git/refs/heads/{branch}"),
-                    &json!({"sha": sha, "force": false}),
-                )
-                .await
-            {
-                Ok(_) => {}
-                Err(e) if crate::guard::stopped(&e) => return Err(e),
-                Err(e) if exec::http_status(&e.to_string()) == Some(422) => {
-                    return Err(invalid(format!(
-                        "{w} branch {branch} does not fast-forward to {} (another sync's, or an earlier attempt's); not overwritten: delete it or land its pull request, then sync again ({e})",
-                        short(sha)
-                    )));
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Err(e) if exec::is_not_found(&e) => {
-            g.gh_write_json(
-                gh,
-                "POST",
-                &format!("repos/{w}/git/refs"),
-                &json!({"ref": format!("refs/heads/{branch}"), "sha": sha}),
-            )
-            .await?;
-        }
-        Err(e) => return Err(e),
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::exec::fake::FakeGh;
     use crate::testutil::settings;
+    use serde_json::json;
 
     fn sha(c: char) -> String {
         c.to_string().repeat(40)
@@ -1024,12 +916,6 @@ mod tests {
             "Pin the compiler at cccccccc\n\nhgl-compiler main at cccccccc: format patterns (hhenson/hgl-compiler#7).\nhgl_spec at 55555555 and hgl_core at 66666666: the commits hgl-compiler builds against.\n\nCo-Authored-By: X\n"
         );
         assert!(body.starts_with("`hgl-compiler` `main` at `cccccccc`: format patterns"));
-        let t = tree_request("t0", &the_plan('b'));
-        assert_eq!(t["base_tree"], "t0");
-        assert_eq!(
-            t["tree"][1],
-            json!({"path": "hgl_spec", "mode": "160000", "type": "commit", "sha": sha('5')})
-        );
     }
 
     #[test]
@@ -1078,102 +964,6 @@ mod tests {
         ] {
             assert!(!is_pin_branch(&s, b), "{b}");
         }
-    }
-
-    #[tokio::test]
-    async fn a_branch_left_behind_is_moved_not_made_again() {
-        let w = "hhenson/hgl-project";
-        let b = "codex/pins-compiler-cccccccc";
-        // Left by an earlier attempt: forced to the new commit, no `POST git/refs` (HTTP 422).
-        let gh = FakeGh::default()
-            .on(
-                &format!("{w}/git/ref/heads/{b}"),
-                &format!(
-                    "{{\"ref\":\"refs/heads/{b}\",\"object\":{{\"sha\":\"{}\"}}}}",
-                    sha('1')
-                ),
-            )
-            .on("-X PATCH", "{}");
-        point_branch(&gh, &Guard::new(None, None), w, b, &sha('2'))
-            .await
-            .unwrap();
-        let calls = gh.calls();
-        assert!(
-            calls
-                .iter()
-                .any(|c| c.contains("-X PATCH") && c.contains(&format!("git/refs/heads/{b}"))),
-            "{calls:?}"
-        );
-        assert!(!calls.iter().any(|c| c.contains("-X POST")), "{calls:?}");
-        // r5's finding 7 on #257: a fast-forward only, never forced.
-        let sent: Value = serde_json::from_str(&gh.inputs.lock().unwrap()[0].1).unwrap();
-        assert_eq!(sent["force"], false, "{sent}");
-        // One that does not fast-forward (a newer tip): refused, not overwritten.
-        let gh = FakeGh::default()
-            .on(&format!("{w}/git/ref/heads/{b}"), "{}")
-            .fail("-X PATCH", "gh: Update is not a fast forward (HTTP 422)");
-        let e = point_branch(&gh, &Guard::new(None, None), w, b, &sha('2'))
-            .await
-            .unwrap_err();
-        assert!(e.to_string().contains("does not fast-forward"), "{e}");
-        assert!(!gh.calls().iter().any(|c| c.contains("-X POST")));
-        // Not there: made.
-        let gh = FakeGh::default()
-            .fail("git/ref/heads/", "gh: Not Found (HTTP 404)")
-            .on("-X POST", "{}");
-        point_branch(&gh, &Guard::new(None, None), w, b, &sha('2'))
-            .await
-            .unwrap();
-        assert!(
-            gh.calls()
-                .iter()
-                .any(|c| c.contains("-X POST") && c.contains("git/refs"))
-        );
-        // Any other failure stops it.
-        let gh = FakeGh::default().fail("git/ref/heads/", "gh: Server Error (HTTP 502)");
-        assert!(
-            point_branch(&gh, &Guard::new(None, None), w, b, &sha('2'))
-                .await
-                .is_err()
-        );
-        assert_eq!(gh.calls().len(), 1);
-    }
-
-    /// r5's F7 at b8b0ef2b on #257: a branch an earlier attempt made (its pull request's
-    /// creation failed) is reused when its tip is the commit a sync would make: one commit on
-    /// `main`, only the pin paths changed, each at the commit wanted. Anything else is not.
-    #[tokio::test]
-    async fn a_branch_made_earlier_is_reused_only_when_it_is_the_commit_wanted() {
-        let w = "hhenson/hgl-project";
-        let branch = "codex/pins-compiler-cccccccc";
-        let main = sha('a');
-        let tip = sha('e');
-        let tree = sha('c');
-        for (parents, actual_tree, reused) in [
-            (json!([{"sha": main}]), &tree, true),
-            (json!([{"sha": main}]), &sha('d'), false),
-            (json!([{"sha": sha('9')}]), &tree, false),
-            (json!([{"sha": main}, {"sha": sha('9')}]), &tree, false),
-        ] {
-            let gh = FakeGh::default()
-                .on(
-                    &format!("{w}/git/ref/heads/{branch}"),
-                    &json!({"object":{"sha":tip}}).to_string(),
-                )
-                .on(
-                    &format!("{w}/git/commits/{tip}"),
-                    &json!({"parents":parents,"tree":{"sha":actual_tree}}).to_string(),
-                );
-            assert_eq!(
-                made_before(&gh, w, branch, &main, &tree).await.unwrap(),
-                reused.then(|| tip.clone())
-            );
-        }
-        let none = FakeGh::default().fail("git/ref/heads/", "gh: Not Found (HTTP 404)");
-        assert_eq!(
-            made_before(&none, w, branch, &main, &tree).await.unwrap(),
-            None
-        );
     }
 
     #[tokio::test]

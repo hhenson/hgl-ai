@@ -9,6 +9,12 @@
 //! GraphQL cursors, transport flags) cross this boundary.
 
 pub mod github;
+mod write;
+
+pub use write::{
+    BranchMerge, BranchMergeOutcome, CommentOutcome, ForgeWrite, Gitlink, GitlinkCommit,
+    NewPullRequest, PostedComment, PublishedBranch,
+};
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -561,7 +567,7 @@ pub trait Forge: Sync {
         repo: &str,
         number: u64,
         body: &str,
-    ) -> impl Future<Output = Result<()>> + Send;
+    ) -> impl Future<Output = Result<PostedComment>> + Send;
 
     /// Ask the forge to merge the base branch into pull request `number` at `expected_head`.
     fn update_branch(
@@ -908,7 +914,7 @@ impl<G: Gh> Forge for Adapter<'_, G> {
         }
     }
 
-    async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
+    async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<PostedComment> {
         match self {
             Self::Github(f) => f.post_comment(repo, number, body).await,
         }
@@ -976,6 +982,14 @@ pub struct Guarded<'a, F> {
 impl<'a, F> Guarded<'a, F> {
     pub fn new(forge: &'a F, guard: Guard<'a>) -> Self {
         Self { forge, guard }
+    }
+
+    pub(super) fn forge(&self) -> &'a F {
+        self.forge
+    }
+
+    pub(super) fn guard(&self) -> &Guard<'a> {
+        &self.guard
     }
 }
 
@@ -1152,7 +1166,7 @@ impl<F: Forge> Forge for Guarded<'_, F> {
         self.forge.issue_comments(repo, number).await
     }
 
-    async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
+    async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<PostedComment> {
         self.guard.check("posting comment").await?;
         self.forge.post_comment(repo, number, body).await
     }

@@ -18,9 +18,11 @@ use crate::{Error, Result, invalid, redacted_gh_error};
 use super::{
     ApprovalOutcome, ChangedFile, CheckRun, CommitMeta, Forge, ForgeProvider, IssueRef,
     LabelAction, LabelHistoryEntry, LandingPullSnapshot, LandingTarget, MergePoll, OpenPrHead,
-    PrFile, PullRequest, PullReview, ResolvedRepo, ReviewState, ReviewThread, ReviewThreadComment,
-    RoleCredential, TierIssue, TierPullSnapshot,
+    PostedComment, PrFile, PullRequest, PullReview, ResolvedRepo, ReviewState, ReviewThread,
+    ReviewThreadComment, RoleCredential, TierIssue, TierPullSnapshot,
 };
+
+mod write;
 
 /// GitHub's first comparison page lists at most this many files.
 pub const COMPARE_FILE_LIMIT: usize = 300;
@@ -1834,14 +1836,17 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         Ok(list.iter().map(Comment::from_rest).collect())
     }
 
-    async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
-        let scoped = self.scoped_gh();
-        let path = self.endpoint(&format!(
-            "repos/{}/issues/{number}/comments",
-            self.full(repo)
-        ));
-        exec::write(&scoped, "POST", &path, &[("body", body)]).await?;
-        Ok(())
+    async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<PostedComment> {
+        let path = format!("repos/{}/issues/{number}/comments", self.full(repo));
+        let posted = self
+            .write_json("POST", &path, &serde_json::json!({"body": body}))
+            .await?;
+        Ok(PostedComment {
+            created_at: posted["created_at"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        })
     }
 
     async fn update_branch(&self, repo: &str, number: u64, expected_head: &str) -> Result<()> {

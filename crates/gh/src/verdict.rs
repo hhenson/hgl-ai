@@ -6,7 +6,8 @@
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::{Kind, Note, ReceiptKind, ReviewReceipt, Role, Seat, TaskClass, Verdict};
 
-use crate::exec::{self, Gh};
+use crate::exec::Gh;
+use crate::forge::{self, Forge as _};
 use crate::{Result, Settings, gate, invalid, land, short, state};
 
 #[derive(Debug, Clone)]
@@ -122,14 +123,11 @@ pub async fn signoff<G: Gh>(
         "[{}] ({seat}) Sign-off: {repo}#{number} at {head}\n\n{}\n",
         architect.runtime, receipt.evidence
     );
-    exec::write_json(
-        gh,
-        "POST",
-        &format!("repos/{full}/issues/{number}/comments"),
-        &serde_json::json!({"body": comment}),
-    )
-    .await
-    .map_err(crate::redacted_gh_error("posting the sign-off comment"))?;
+    forge::for_repo(gh, s, &repo)
+        .map_err(crate::redacted_gh_error("posting the sign-off comment"))?
+        .post_comment(&repo, number, &comment)
+        .await
+        .map_err(crate::redacted_gh_error("posting the sign-off comment"))?;
     bus.send(&note).await?;
     Ok(VerdictOutcome::Sent(format!(
         "sign-off for {repo}#{number} at {head}: commented and sent"
@@ -276,13 +274,9 @@ pub async fn verdict<G: Gh>(
         )));
     }
     if o.comment {
-        exec::write(
-            gh,
-            "POST",
-            &format!("repos/{}/issues/{number}/comments", s.full(repo)),
-            &[("body", &body)],
-        )
-        .await?;
+        forge::for_repo(gh, s, repo)?
+            .post_comment(repo, number, &body)
+            .await?;
     }
     let mut sent = Vec::new();
     for seat in &to {

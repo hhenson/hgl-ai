@@ -14,6 +14,7 @@ use hgl_ai_bus::Bus;
 use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 
+use crate::forge::{Forge as _, ForgeWrite as _};
 use crate::{Error, Result, gate::GateFailure, lock::LandLock};
 
 pub(crate) async fn hold_now(bus: &Bus) -> Result<Option<String>> {
@@ -1881,26 +1882,20 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
         ));
     }
     lock.confirm("train merge").await?;
-    let (out, shown) = exec::send_json(gh, "POST", &format!("repos/{}/merges", settings.full(repo)), &serde_json::json!({"base":pr.branch,"head":ahead,"commit_message":format!("Train merge for #{} (own {})",car.pr,car.own)})).await?;
-    let refused = (out.ok && out.stdout.trim().is_empty())
-        || (!out.ok
-            && ["HTTP 404", "HTTP 409", "HTTP 422"]
-                .iter()
-                .any(|status| out.stderr.contains(status)));
-    if !out.ok && !refused {
-        return Err(exec::failure(shown, &out));
-    }
-    let result = if refused {
-        None
-    } else {
-        let json: serde_json::Value = serde_json::from_str(&out.stdout)
-            .map_err(|_| Error::Invalid("train merge response invalid".into()))?;
-        let sha = json
-            .get("sha")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| Error::Invalid("train merge did not return a commit".into()))?;
-        hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
-        Some(sha.to_string())
+    let merged = crate::forge::for_repo(gh, settings, repo)?
+        .merge_into_branch(
+            repo,
+            &crate::forge::BranchMerge {
+                branch: pr.branch.clone(),
+                commit: ahead.to_string(),
+                message: format!("Train merge for #{} (own {})", car.pr, car.own),
+            },
+        )
+        .await?;
+    let refused = matches!(merged, crate::forge::BranchMergeOutcome::Refused);
+    let result = match merged {
+        crate::forge::BranchMergeOutcome::Merged { commit } => Some(commit),
+        crate::forge::BranchMergeOutcome::Refused => None,
     };
     let pending = snapshot.train.pending.as_mut().expect("intent recorded");
     pending.result = result;
@@ -2731,13 +2726,9 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
             .await?;
         }
         lock.confirm("train sendback comment").await?;
-        exec::write(
-            gh,
-            "POST",
-            &format!("repos/{full_repo}/issues/{}/comments", car.pr),
-            &[("body", body)],
-        )
-        .await?;
+        crate::forge::for_repo(gh, settings, repo)?
+            .post_comment(repo, car.pr, body)
+            .await?;
         let read_back = exec::get_list(gh, &path)
             .await?
             .iter()
@@ -3465,13 +3456,9 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
             ));
         }
         lock.confirm("train removal comment").await?;
-        exec::write(
-            gh,
-            "POST",
-            &format!("repos/{}/issues/{}/comments", settings.full(repo), car.pr),
-            &[("body", body)],
-        )
-        .await?;
+        crate::forge::for_repo(gh, settings, repo)?
+            .post_comment(repo, car.pr, body)
+            .await?;
         if !has(exec::get_list(gh, &path).await?) {
             return Err(Error::Invalid(
                 "train removal comment not yet visible".into(),

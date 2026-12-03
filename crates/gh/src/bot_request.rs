@@ -5,6 +5,7 @@ use crate::{
     Result, Settings,
     bot::{self, BotView, Comment, Review},
     exec::{self, Gh},
+    forge::{self, Forge},
     gate, invalid,
     lock::{LandLock, holder},
 };
@@ -129,12 +130,9 @@ pub async fn check<G: Gh>(
         return Ok(Request::Refused("review bot is disabled".into()));
     }
     let repo = validate(s, repo, pr, head)?;
-    let path = format!("repos/{}/issues/{pr}/comments?per_page=100", s.full(repo));
-    let comments: Vec<Comment> = exec::get_list(gh, &path)
-        .await?
-        .iter()
-        .map(Comment::from_rest)
-        .collect();
+    let comments: Vec<Comment> = forge::for_repo(gh, s, repo)?
+        .issue_comments(repo, pr)
+        .await?;
     let marker = format!("<!-- hgl-ai-bot-request:v1 {head} -->");
     if let Some(c) = comments
         .iter()
@@ -213,10 +211,10 @@ pub async fn request<G: Gh>(
                 }
                 check_hold(bus).await?;
                 lock.confirm("bot review request").await?;
-                let posted = exec::write(gh, "POST", &format!("repos/{}/issues/{pr}/comments", s.full(repo)), &[("body", &body(head))]).await?;
-                let created = posted["created_at"].as_str().filter(|s| !s.is_empty())
+                let posted = forge::for_repo(gh, s, repo)?.post_comment(repo, pr, &body(head)).await?;
+                let created = posted.created_at
                     .ok_or_else(|| invalid("request posted but response lacks created_at; retry to recover its decision record"))?;
-                (created.to_string(), Request::Posted)
+                (created, Request::Posted)
             }
             other => {
                 lock.confirm("obsolete bot request intent removal").await?;

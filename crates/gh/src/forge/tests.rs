@@ -744,10 +744,15 @@ impl Forge for StubForge {
         Ok(Vec::new())
     }
 
-    async fn post_comment(&self, _repo: &str, _number: u64, _body: &str) -> Result<()> {
+    async fn post_comment(
+        &self,
+        _repo: &str,
+        _number: u64,
+        _body: &str,
+    ) -> Result<forge::PostedComment> {
         self.write_calls.fetch_add(1, Ordering::SeqCst);
         match &*self.post_comment_res.lock().unwrap() {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(forge::PostedComment { created_at: None }),
             Err(e) => Err(clone_err(e)),
         }
     }

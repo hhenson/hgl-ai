@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use hgl_ai_bus::Bus;
 use serde::Serialize;
 
-use crate::forge::{self, ChangedFile, Forge, IssueRef, LabelAction, TierPullSnapshot};
+use crate::forge::{self, ChangedFile, Forge, ForgeWrite, IssueRef, LabelAction, TierPullSnapshot};
 use crate::lock::LandLock;
 use crate::table::PrInfo;
 use crate::{Error, GateRules, Result, Settings, exec, invalid, state};
@@ -504,7 +504,6 @@ pub(crate) async fn label_ready<G: exec::Gh>(
     let number = ready.row.number;
     let head = &ready.row.head;
     let full = s.full(repo);
-    let labels_path = format!("repos/{full}/issues/{number}/labels");
     let forge = forge::for_repo(gh, s, repo)?;
     let result = async {
         check_ready_hold(bus).await?;
@@ -551,10 +550,9 @@ pub(crate) async fn label_ready<G: exec::Gh>(
             }
             lock.confirm("writing Ready labels").await?;
             let write = if add {
-                let body = serde_json::json!({"labels": [label]});
-                exec::write_json(gh, "POST", &labels_path, &body).await
+                forge.add_label(repo, number, label).await
             } else {
-                exec::write(gh, "DELETE", &format!("{labels_path}/{label}"), &[]).await
+                forge.remove_label(repo, number, label).await
             };
             write.map_err(|error| Error::ReadyTierWrite {
                 number,
