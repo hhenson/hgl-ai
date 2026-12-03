@@ -742,6 +742,8 @@ mod carried;
 mod disk;
 #[path = "tests/live/gate.rs"]
 mod gate;
+#[path = "tests/live/inbox_held.rs"]
+mod inbox_held;
 #[path = "tests/live/intake.rs"]
 mod intake;
 #[path = "tests/live/intent.rs"]

@@ -33,6 +33,17 @@ pub trait BusApi: Registry + Send + Sync + 'static {
         trigger: hgl_ai_proto::Kind,
         seq: u64,
     ) -> impl Future<Output = Result<()>> + Send;
+    /// Write the inbox watchdog's record for `seat`.
+    fn inbox_held(
+        &self,
+        seat: &Seat,
+        rec: &hgl_ai_bus::InboxHeld,
+    ) -> impl Future<Output = Result<()>> + Send;
+    /// The inbox watchdog's record for `seat`.
+    fn inbox_held_get(
+        &self,
+        seat: &Seat,
+    ) -> impl Future<Output = Result<hgl_ai_bus::InboxHeld>> + Send;
     fn send(&self, note: &Note) -> impl Future<Output = Result<()>> + Send;
     fn send_with_id(&self, note: &Note, id: &str) -> impl Future<Output = Result<()>> + Send;
     fn state_get(&self, key: &str) -> impl Future<Output = Result<Option<String>>> + Send;
@@ -143,6 +154,10 @@ pub trait DeliveryApi: Send + Sync + 'static {
     fn note(&self) -> &Note;
     fn seq(&self) -> u64;
     fn delivered(&self) -> u64;
+    /// When the hub stored it; an in-memory delivery says now.
+    fn published_at(&self) -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc::now()
+    }
     fn ack(&self) -> impl Future<Output = Result<()>> + Send;
     fn nak(&self, delay: Duration) -> impl Future<Output = Result<()>> + Send;
     /// Stop redelivery without acknowledging: a note that can never be handled.
@@ -166,6 +181,12 @@ impl BusApi for hgl_ai_bus::Bus {
     }
     async fn screen_turn(&self, trigger: hgl_ai_proto::Kind, seq: u64) -> Result<()> {
         self.screen_turn(trigger, seq).await
+    }
+    async fn inbox_held(&self, seat: &Seat, rec: &hgl_ai_bus::InboxHeld) -> Result<()> {
+        self.inbox_held_put(seat, rec).await
+    }
+    async fn inbox_held_get(&self, seat: &Seat) -> Result<hgl_ai_bus::InboxHeld> {
+        Ok(hgl_ai_bus::Bus::inbox_held(self, seat).await?.0)
     }
     async fn send(&self, note: &Note) -> Result<()> {
         hgl_ai_bus::Bus::send(self, note).await.map(|_| ())
@@ -309,6 +330,9 @@ impl DeliveryApi for hgl_ai_bus::Delivery {
     }
     fn delivered(&self) -> u64 {
         self.delivered
+    }
+    fn published_at(&self) -> chrono::DateTime<chrono::Utc> {
+        self.published_at
     }
     async fn ack(&self) -> Result<()> {
         hgl_ai_bus::Delivery::ack(self).await
