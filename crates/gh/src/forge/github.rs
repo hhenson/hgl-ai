@@ -4,6 +4,7 @@
 //! GitHub web/API URL construction live here.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -12,18 +13,22 @@ use serde_json::Value;
 use crate::bot::Comment;
 use crate::exec::{self, Gh, LandingWrite, MergeRequest};
 use crate::gate::FileList;
+use crate::guard::Guard;
 use crate::merge::{Asked, FAILED, Merge, Stop, Submission};
 use crate::{Error, Result, invalid, redacted_gh_error};
 
 use super::{
-    ApprovalOutcome, ChangedFile, CheckRun, CommitMeta, Forge, ForgeProvider, IssueRef,
-    LabelAction, LabelHistoryEntry, LandingPullSnapshot, LandingTarget, MergePoll, OpenPrHead,
-    PrFile, PullRequest, PullReview, ResolvedRepo, ReviewState, ReviewThread, ReviewThreadComment,
-    RoleCredential, TierIssue, TierPullSnapshot,
+    ChangedPath, CheckRun, CommitMeta, DiffFileStat, Forge, ForgeProvider, IssueRef, LabelAction,
+    LabelHistoryEntry, LandingAttempt, LandingChecks, LandingPullSnapshot, LandingTarget,
+    MergePoll, OpenPrHead, PrFile, PullRequest, PullReview, ResolvedRepo, ReviewState,
+    ReviewThread, ReviewThreadComment, RoleCredential, TierIssue, TierPullSnapshot,
 };
 
 /// GitHub's first comparison page lists at most this many files.
 pub const COMPARE_FILE_LIMIT: usize = 300;
+
+/// Body text of GitHub landing-gate approval reviews (provider-internal branch-protection workaround).
+pub(crate) const APPROVAL_BODY: &str = "Approved by the hgl-ai landing gate.";
 
 const DEFAULT_WEB_BASE: &str = "https://github.com";
 const DEFAULT_API_BASE: &str = "https://api.github.com";
@@ -44,6 +49,7 @@ const THREADS_QUERY: &str = "query ReviewThreads($owner: String!, $name: String!
   rateLimit { cost remaining resetAt limit }
   repository(owner: $owner, name: $name) { pullRequest(number: NUMBER) {
     reviewThreads(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes {
+      id
       isResolved
       comments(first: 1) { nodes { author { login __typename } url body originalCommit { oid } commit { oid } } }
     } }
@@ -271,9 +277,10 @@ fn parse_commit_status_entry(s: &Value) -> Result<CheckRun> {
 
 /// Parse and validate every page of `commits/SHA/status`.
 ///
-/// Completeness is checked against distinct provider record IDs before reducing
-/// by context name, so overlapping pages repeating the same ID cannot satisfy
-/// `total_count` while distinct reruns of the same context are preserved.
+/// Requires a numeric `total_count` on every page and checks completeness against
+/// distinct provider record IDs before reducing by context name, so overlapping pages
+/// repeating the same ID cannot satisfy `total_count` while distinct reruns of the
+/// same context are preserved.
 fn parse_commit_statuses_pages(pages: &[Value]) -> Result<Vec<CheckRun>> {
     if pages.is_empty() {
         return Err(resp("commit status", "missing status page"));
@@ -282,27 +289,16 @@ fn parse_commit_statuses_pages(pages: &[Value]) -> Result<Vec<CheckRun>> {
     let mut by: BTreeMap<String, CheckRun> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut expected_total: Option<u64> = None;
-    let mut saw_missing_total = false;
     for page in pages {
-        match page.get("total_count") {
-            Some(total) if !total.is_null() => {
-                let count = total
-                    .as_u64()
-                    .ok_or_else(|| resp("commit status", "malformed total_count"))?;
-                if saw_missing_total
-                    || expected_total
-                        .replace(count)
-                        .is_some_and(|prev| prev != count)
-                {
-                    return Err(resp("commit status", "inconsistent total_count"));
-                }
-            }
-            _ => {
-                if expected_total.is_some() {
-                    return Err(resp("commit status", "inconsistent total_count"));
-                }
-                saw_missing_total = true;
-            }
+        let count = page
+            .get("total_count")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| resp("commit status", "missing or malformed total_count"))?;
+        if expected_total
+            .replace(count)
+            .is_some_and(|prev| prev != count)
+        {
+            return Err(resp("commit status", "inconsistent total_count"));
         }
         let statuses = page
             .get("statuses")
@@ -329,14 +325,13 @@ fn parse_commit_statuses_pages(pages: &[Value]) -> Result<Vec<CheckRun>> {
             }
         }
     }
-    if let Some(total) = expected_total {
-        let distinct = seen_ids.len() as u64;
-        if distinct < total {
-            return Err(resp("commit status", "incomplete status count"));
-        }
-        if distinct > total {
-            return Err(resp("commit status", "contradictory status total_count"));
-        }
+    let total = expected_total.ok_or_else(|| resp("commit status", "missing total_count"))?;
+    let distinct = seen_ids.len() as u64;
+    if distinct < total {
+        return Err(resp("commit status", "incomplete status count"));
+    }
+    if distinct > total {
+        return Err(resp("commit status", "contradictory status total_count"));
     }
     Ok(order
         .into_iter()
@@ -375,9 +370,10 @@ pub fn commit_statuses(v: &Value) -> Vec<CheckRun> {
 
 /// Parse and validate every page of `commits/SHA/check-runs?filter=all`.
 ///
-/// Completeness is checked against distinct provider record IDs before reducing
-/// by check name, preserving distinct reruns of the same named check while
-/// rejecting overlapping duplicate IDs and contradictory `total_count` values.
+/// Requires a numeric `total_count` on every page and checks completeness against
+/// distinct provider record IDs before reducing by check name, preserving distinct
+/// reruns of the same named check while rejecting overlapping duplicate IDs and
+/// contradictory `total_count` values.
 fn parse_latest_checks_pages(pages: &[Value]) -> Result<Vec<CheckRun>> {
     if pages.is_empty() {
         return Err(resp("check runs", "missing check-runs page"));
@@ -385,27 +381,16 @@ fn parse_latest_checks_pages(pages: &[Value]) -> Result<Vec<CheckRun>> {
     let mut seen_ids: BTreeMap<u64, CheckRun> = BTreeMap::new();
     let mut by: BTreeMap<String, CheckRun> = BTreeMap::new();
     let mut expected_total: Option<u64> = None;
-    let mut saw_missing_total = false;
     for page in pages {
-        match page.get("total_count") {
-            Some(total) if !total.is_null() => {
-                let count = total
-                    .as_u64()
-                    .ok_or_else(|| resp("check runs", "malformed total_count"))?;
-                if saw_missing_total
-                    || expected_total
-                        .replace(count)
-                        .is_some_and(|prev| prev != count)
-                {
-                    return Err(resp("check runs", "inconsistent total_count"));
-                }
-            }
-            _ => {
-                if expected_total.is_some() {
-                    return Err(resp("check runs", "inconsistent total_count"));
-                }
-                saw_missing_total = true;
-            }
+        let count = page
+            .get("total_count")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| resp("check runs", "missing or malformed total_count"))?;
+        if expected_total
+            .replace(count)
+            .is_some_and(|prev| prev != count)
+        {
+            return Err(resp("check runs", "inconsistent total_count"));
         }
         let runs = page
             .get("check_runs")
@@ -448,14 +433,13 @@ fn parse_latest_checks_pages(pages: &[Value]) -> Result<Vec<CheckRun>> {
             }
         }
     }
-    if let Some(total) = expected_total {
-        let distinct = seen_ids.len() as u64;
-        if distinct < total {
-            return Err(resp("check runs", "incomplete check_runs count"));
-        }
-        if distinct > total {
-            return Err(resp("check runs", "contradictory check_runs total_count"));
-        }
+    let total = expected_total.ok_or_else(|| resp("check runs", "missing total_count"))?;
+    let distinct = seen_ids.len() as u64;
+    if distinct < total {
+        return Err(resp("check runs", "incomplete check_runs count"));
+    }
+    if distinct > total {
+        return Err(resp("check runs", "contradictory check_runs total_count"));
     }
     Ok(by.into_values().collect())
 }
@@ -619,6 +603,11 @@ pub(crate) fn parse_review_threads_for(
             if !thread.is_object() {
                 return Err(resp("review threads", "malformed review thread node"));
             }
+            let id = match thread.get("id") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(s)) => s.clone(),
+                Some(_) => return Err(resp("review threads", "malformed review thread id")),
+            };
             let resolved = thread
                 .get("isResolved")
                 .and_then(Value::as_bool)
@@ -667,6 +656,7 @@ pub(crate) fn parse_review_threads_for(
                 }
             };
             out.push(ReviewThread {
+                id,
                 resolved,
                 first_comment,
             });
@@ -703,14 +693,25 @@ fn parse_commit_parents(commit: &Value, what: &str) -> Result<Vec<String>> {
 }
 
 /// Read a private role credential file without echoing its path or contents on failure.
-/// Opens the file once, checks metadata on that handle, and bounds the read to 4097 bytes.
+/// Opens the file nonblocking on Unix so a FIFO or special file cannot hang before the
+/// handle metadata check, validates `is_file()` + mode `0600` + size on that open handle,
+/// and bounds the read to 4097 bytes.
 pub(super) fn read_role_token(path: &std::path::Path) -> Result<String> {
     use std::io::Read as _;
     const MAX_TOKEN_BYTES: u64 = 4096;
     let err = || Error::Auth("could not read forge role credential".into());
     let path_str = path.to_str().ok_or_else(err)?;
     let expanded = hgl_ai_config::expand(path_str).map_err(|_| err())?;
-    let file = std::fs::File::open(&expanded).map_err(|_| err())?;
+    let file = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        opts.open(&expanded).map_err(|_| err())?
+    };
     let meta = file.metadata().map_err(|_| err())?;
     if !meta.is_file() || meta.len() > MAX_TOKEN_BYTES {
         return Err(err());
@@ -807,12 +808,21 @@ impl<G: Gh> Gh for ScopedGh<'_, G> {
     }
 }
 
+struct TierPrCount {
+    base_sha: String,
+    head_sha: String,
+    changed_files: usize,
+}
+
 /// GitHub adapter over any [`Gh`] executor (real CLI, `ReadOnly`, `Checked`, or scripted `FakeGh`).
 pub struct GithubForge<'a, G> {
     gh: &'a G,
     resolved: ResolvedRepo,
     credential: RoleCredential,
     read_token: Option<String>,
+    /// Last observed PR file count per `(repo, number)` from `tier_pull`, used internally by
+    /// `pull_diff_stats` to enforce GitHub's 300-file completeness rule without extra round-trips.
+    tier_pr_counts: Mutex<BTreeMap<(String, u64), TierPrCount>>,
 }
 
 impl<'a, G> GithubForge<'a, G> {
@@ -844,6 +854,7 @@ impl<'a, G> GithubForge<'a, G> {
             ),
             credential,
             read_token,
+            tier_pr_counts: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -855,6 +866,7 @@ impl<'a, G> GithubForge<'a, G> {
             resolved: legacy_resolved_repo(owner, "repo", &clone_url),
             credential: RoleCredential::default(),
             read_token: None,
+            tier_pr_counts: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -1391,7 +1403,7 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         repo: &str,
         base: &str,
         head: &str,
-    ) -> Result<Vec<ChangedFile>> {
+    ) -> Result<Vec<ChangedPath>> {
         let url = format!(
             "repos/{}/compare/{base}...{head}?per_page=1",
             self.full(repo)
@@ -1436,49 +1448,50 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
                 .and_then(Value::as_str)
                 .ok_or_else(|| resp("comparison", "missing or malformed status"))?
                 .to_owned();
-            let additions = match f.get("additions") {
-                None | Some(Value::Null) => 0,
-                Some(v) => v
-                    .as_u64()
-                    .ok_or_else(|| resp("comparison", "malformed additions count"))?,
-            };
-            let deletions = match f.get("deletions") {
-                None | Some(Value::Null) => 0,
-                Some(v) => v
-                    .as_u64()
-                    .ok_or_else(|| resp("comparison", "malformed deletions count"))?,
-            };
-            files.push(ChangedFile {
+            files.push(ChangedPath {
                 path,
                 previous_path,
                 status,
-                additions,
-                deletions,
             });
         }
         Ok(files)
     }
 
-    async fn compare_diff_stats(
+    async fn pull_diff_stats(
         &self,
         repo: &str,
+        number: u64,
         base: &str,
         head: &str,
-        expected_files: Option<usize>,
-    ) -> Result<Vec<ChangedFile>> {
+    ) -> Result<Vec<DiffFileStat>> {
         let compare = format!(
             "repos/{}/compare/{base}...{head}?per_page=1",
             self.full(repo)
         );
         let RestComparison { files } = decode("comparison", &self.get(&compare).await?)?;
+        let expected_files = self
+            .tier_pr_counts
+            .lock()
+            .expect("tier_pr_counts poisoned")
+            .get(&(repo.to_owned(), number))
+            .filter(|c| c.base_sha == base && c.head_sha == head)
+            .map(|c| c.changed_files);
         if files.len() >= COMPARE_FILE_LIMIT
             && expected_files.is_none_or(|expected| files.len() != expected)
         {
             return Err(Error::TierComparisonLimit);
         }
+        if let Some(expected) = expected_files
+            && files.len() != expected
+        {
+            return Err(invalid(format!(
+                "{repo} #{number} has an incomplete comparison at {head} ({} of {expected} files)",
+                files.len(),
+            )));
+        }
         Ok(files
             .into_iter()
-            .map(|f| ChangedFile {
+            .map(|f| DiffFileStat {
                 path: f.filename,
                 previous_path: f.previous_filename,
                 status: f.status,
@@ -1783,6 +1796,17 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         let path = format!("repos/{}/pulls/{number}", self.full(repo));
         let raw = self.get(&path).await?;
         let pr: RestPull = decode(&path, &raw)?;
+        self.tier_pr_counts
+            .lock()
+            .expect("tier_pr_counts poisoned")
+            .insert(
+                (repo.to_owned(), number),
+                TierPrCount {
+                    base_sha: pr.base.sha.clone(),
+                    head_sha: pr.head.sha.clone(),
+                    changed_files: pr.changed_files,
+                },
+            );
         Ok(TierPullSnapshot {
             head_sha: pr.head.sha,
             head_branch: pr.head.branch,
@@ -1861,28 +1885,10 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
     }
 
     async fn latest_owner_review(&self, target: &LandingTarget) -> Result<Option<PullReview>> {
-        let relative = format!(
-            "repos/{}/pulls/{}/reviews?per_page=100",
-            target.full, target.number
-        );
-        let text = self.read_bounded_pages(&relative, 8 * 1024 * 1024).await?;
-        let pages = exec::parse_stream("approval reviews", &text)?;
-        if pages.is_empty() || !pages.iter().all(Value::is_array) {
-            return Err(invalid("unreadable approval reviews"));
-        }
-        Ok(exec::flatten(pages)
-            .into_iter()
-            .rev()
-            .map(|r| parse_pull_review(&r))
-            .find(|r| {
-                r.author.eq_ignore_ascii_case(&target.owner)
-                    && matches!(
-                        r.state,
-                        ReviewState::Approved
-                            | ReviewState::Dismissed
-                            | ReviewState::ChangesRequested
-                    )
-            }))
+        let reviews = self.read_owner_reviews(target).await?;
+        // Filter out GitHub's own landing-gate approval reviews so callers only observe
+        // genuine owner sign-offs and `ChangesRequested` blocks.
+        Ok(reviews.into_iter().find(|r| r.body != APPROVAL_BODY))
     }
 
     async fn landing_pull(&self, target: &LandingTarget) -> Result<LandingPullSnapshot> {
@@ -1899,7 +1905,207 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         })
     }
 
-    async fn read_review(&self, target: &LandingTarget, review_id: u64) -> Result<PullReview> {
+    async fn landing_merge_ready(
+        &self,
+        repo: &str,
+        pr: &PullRequest,
+        main: &str,
+        head: &str,
+    ) -> Result<bool> {
+        let Some(test_merge) = pr.merge_commit.as_deref() else {
+            return Ok(false);
+        };
+        hgl_ai_proto::check_head(test_merge)?;
+        let Some(commit) = self.commit_meta(repo, test_merge).await? else {
+            return Ok(false);
+        };
+        if !commit
+            .parents
+            .iter()
+            .all(|p| hgl_ai_proto::check_head(p).is_ok())
+        {
+            return Ok(false);
+        }
+        Ok(matches!(
+            commit.parents.as_slice(),
+            [base, topic] if base == main && topic == head
+        ))
+    }
+
+    async fn merge_at_head<C: LandingChecks>(
+        &self,
+        target: &LandingTarget,
+        main: &str,
+        guard: Guard<'_>,
+        checks: &C,
+    ) -> Result<(Submission, LandingAttempt)> {
+        let approval_id = match self.owner_review_for_landing(target).await? {
+            GithubOwnerReview::ChangesRequested => {
+                return Ok((
+                    Submission::new(Asked::Done(Merge::Refused {
+                        why: "owner has requested changes on this pull request".into(),
+                        stop: None,
+                    })),
+                    LandingAttempt::default(),
+                ));
+            }
+            GithubOwnerReview::Approved(id) => id,
+            GithubOwnerReview::Needed => {
+                self.confirm_target(target, main, guard, None).await?;
+                match self.approve_landing_raw(target).await? {
+                    GithubApprovalOutcome::Refused { why } => {
+                        return Ok((
+                            Submission::new(Asked::Done(Merge::Refused { why, stop: None })),
+                            LandingAttempt::default(),
+                        ));
+                    }
+                    GithubApprovalOutcome::Approved(review) => {
+                        if !review_approved(&review, target) {
+                            return Err(invalid(
+                                "forge did not confirm the owner's approval at the requested head",
+                            ));
+                        }
+                        if review.id == 0 {
+                            return Err(invalid("missing landing approval ID"));
+                        }
+                        Some(review.id)
+                    }
+                }
+            }
+        };
+        if let Some(why) = checks.check_stack().await? {
+            if let Some(id) = approval_id {
+                self.dismiss_stale_guarded(target, guard, id).await?;
+            }
+            return Ok((
+                Submission::new(Asked::Done(Merge::Refused { why, stop: None })),
+                LandingAttempt::default(),
+            ));
+        }
+        self.confirm_target(target, main, guard, approval_id)
+            .await?;
+        let attempt = LandingAttempt(approval_id.map(|id| id.to_string()));
+        if let Some(why) = checks.check_automatic().await? {
+            return Ok((
+                Submission::new(Asked::Done(Merge::Refused { why, stop: None })),
+                attempt,
+            ));
+        }
+        let asked = self.submit_merge_raw(target).await?;
+        Ok((asked, attempt))
+    }
+
+    async fn finish_landing(
+        &self,
+        target: &LandingTarget,
+        guard: Guard<'_>,
+        attempt: LandingAttempt,
+        result: &Merge,
+    ) -> Result<()> {
+        if !matches!(result, Merge::Merged { .. })
+            && let Some(id) = attempt.0.as_deref().and_then(|s| s.parse::<u64>().ok())
+        {
+            self.read_target(target, guard, Some(id)).await?;
+        }
+        Ok(())
+    }
+
+    async fn poll_merge(&self, repo: &str, number: u64, request_id: &str) -> Result<MergePoll> {
+        let poll = format!(
+            "repos/{}/pulls/{number}/merge-async/{request_id}",
+            self.full(repo)
+        );
+        let v = match self.get(&poll).await {
+            Ok(v) => v,
+            Err(e)
+                if crate::guard::not_github(&e)
+                    || matches!(e, Error::Auth(_) | Error::RateLimited(_)) =>
+            {
+                return Err(e);
+            }
+            Err(e) => {
+                let detail = exec::http_status(&e.to_string())
+                    .map(|c| format!("status unreadable (HTTP {c})"))
+                    .unwrap_or_else(|| "status unreadable".into());
+                return Ok(MergePoll::Retryable { detail });
+            }
+        };
+        Ok(match terminal_merge(&v, Some(request_id), true) {
+            Some(done) => MergePoll::Done(done),
+            None => MergePoll::InProgress {
+                status: safe_merge_status(&v).into(),
+            },
+        })
+    }
+}
+
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(crate) enum GithubOwnerReview {
+    Needed,
+    ChangesRequested,
+    Approved(Option<u64>),
+}
+
+enum GithubApprovalOutcome {
+    Approved(PullReview),
+    Refused { why: String },
+}
+
+fn review_by_owner(review: &PullReview, target: &LandingTarget) -> bool {
+    review.author.eq_ignore_ascii_case(&target.owner)
+}
+
+fn review_approved(review: &PullReview, target: &LandingTarget) -> bool {
+    review.state == ReviewState::Approved
+        && review.commit.as_deref() == Some(target.head.as_str())
+        && review_by_owner(review, target)
+}
+
+impl<G: Gh> GithubForge<'_, G> {
+    /// Decisive owner reviews on `target`, newest first (including gate approvals).
+    async fn read_owner_reviews(&self, target: &LandingTarget) -> Result<Vec<PullReview>> {
+        let relative = format!(
+            "repos/{}/pulls/{}/reviews?per_page=100",
+            target.full, target.number
+        );
+        let text = self.read_bounded_pages(&relative, 8 * 1024 * 1024).await?;
+        let pages = exec::parse_stream("approval reviews", &text)?;
+        if pages.is_empty() || !pages.iter().all(Value::is_array) {
+            return Err(invalid("unreadable approval reviews"));
+        }
+        Ok(exec::flatten(pages)
+            .into_iter()
+            .rev()
+            .map(|r| parse_pull_review(&r))
+            .filter(|r| {
+                r.author.eq_ignore_ascii_case(&target.owner)
+                    && matches!(
+                        r.state,
+                        ReviewState::Approved
+                            | ReviewState::Dismissed
+                            | ReviewState::ChangesRequested
+                    )
+            })
+            .collect())
+    }
+
+    pub(crate) async fn owner_review_for_landing(
+        &self,
+        target: &LandingTarget,
+    ) -> Result<GithubOwnerReview> {
+        let latest = self.read_owner_reviews(target).await?.into_iter().next();
+        Ok(match latest.as_ref() {
+            Some(r) if r.state == ReviewState::ChangesRequested => {
+                GithubOwnerReview::ChangesRequested
+            }
+            Some(r) if review_approved(r, target) => {
+                GithubOwnerReview::Approved((r.id > 0 && r.body == APPROVAL_BODY).then_some(r.id))
+            }
+            _ => GithubOwnerReview::Needed,
+        })
+    }
+
+    async fn read_review_raw(&self, target: &LandingTarget, review_id: u64) -> Result<PullReview> {
         let relative = format!(
             "repos/{}/pulls/{}/reviews/{review_id}",
             target.full, target.number
@@ -1910,7 +2116,7 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         Ok(parse_pull_review(&r))
     }
 
-    async fn approve_landing(&self, target: &LandingTarget) -> Result<ApprovalOutcome> {
+    async fn approve_landing_raw(&self, target: &LandingTarget) -> Result<GithubApprovalOutcome> {
         let request = self.merge_request_of(target)?;
         let out = self
             .gh
@@ -1921,14 +2127,14 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
             let Merge::Refused { why, .. } = refused else {
                 unreachable!("landing_refusal returns Merge::Refused");
             };
-            return Ok(ApprovalOutcome::Refused { why });
+            return Ok(GithubApprovalOutcome::Refused { why });
         }
         let review: Value = serde_json::from_str(&out.stdout)
             .map_err(|_| invalid("unreadable landing approval"))?;
-        Ok(ApprovalOutcome::Approved(parse_pull_review(&review)))
+        Ok(GithubApprovalOutcome::Approved(parse_pull_review(&review)))
     }
 
-    async fn dismiss_landing_approval(
+    async fn dismiss_landing_approval_raw(
         &self,
         target: &LandingTarget,
         review_id: u64,
@@ -1946,7 +2152,112 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
             .map(|r| parse_pull_review(&r)))
     }
 
-    async fn submit_merge(&self, target: &LandingTarget) -> Result<Submission> {
+    async fn dismiss_stale(
+        &self,
+        target: &LandingTarget,
+        guard: Guard<'_>,
+        id: u64,
+        check_hold_before_reads: bool,
+    ) -> Result<()> {
+        if check_hold_before_reads {
+            guard.check("reading the landing target").await?;
+        }
+        let r = self.read_review_raw(target, id).await?;
+        if r.id != id
+            || !review_by_owner(&r, target)
+            || r.commit.as_deref() != Some(target.head.as_str())
+            || r.body != APPROVAL_BODY
+        {
+            return Err(invalid("could not confirm stale landing approval"));
+        }
+        if r.state == ReviewState::Dismissed {
+            return Ok(());
+        }
+        if !review_approved(&r, target) {
+            return Err(invalid("unexpected stale landing approval state"));
+        }
+        guard
+            .confirm_lock("dismissing stale landing approval")
+            .await?;
+        if check_hold_before_reads {
+            guard.check("writing the gated landing").await?;
+        }
+        let dismissed = |r: &PullReview| {
+            r.id == id
+                && review_by_owner(r, target)
+                && r.commit.as_deref() == Some(target.head.as_str())
+                && r.state == ReviewState::Dismissed
+        };
+        if let Some(review) = self.dismiss_landing_approval_raw(target, id).await?
+            && dismissed(&review)
+        {
+            return Ok(());
+        }
+        if check_hold_before_reads {
+            guard.check("reading the landing target").await?;
+        }
+        let readback = self.read_review_raw(target, id).await?;
+        if !dismissed(&readback) {
+            return Err(invalid(
+                "could not confirm dismissal of stale landing approval",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn dismiss_stale_guarded(
+        &self,
+        target: &LandingTarget,
+        guard: Guard<'_>,
+        id: u64,
+    ) -> Result<()> {
+        self.dismiss_stale(target, guard, id, true).await
+    }
+
+    async fn read_target(
+        &self,
+        target: &LandingTarget,
+        guard: Guard<'_>,
+        approval_id: Option<u64>,
+    ) -> Result<LandingPullSnapshot> {
+        let pr = self.landing_pull(target).await?;
+        if pr.number == target.number
+            && hgl_ai_proto::check_head(&pr.head).is_ok()
+            && pr.head != target.head
+            && let Some(id) = approval_id
+        {
+            self.dismiss_stale(target, guard, id, false).await?;
+        }
+        Ok(pr)
+    }
+
+    async fn confirm_target(
+        &self,
+        target: &LandingTarget,
+        main: &str,
+        guard: Guard<'_>,
+        approval_id: Option<u64>,
+    ) -> Result<()> {
+        guard.check_hold("confirming the landing target").await?;
+        let pr = self.read_target(target, guard, approval_id).await?;
+        if pr.number != target.number
+            || !pr.open
+            || pr.draft
+            || pr.base != "main"
+            || pr.head != target.head
+        {
+            return Err(invalid("pull request or main changed after the gate"));
+        }
+        if self.landing_main_head(&target.repo).await? != main {
+            return Err(invalid("pull request or main changed after the gate"));
+        }
+        guard
+            .confirm_lock("approving or merging the gated head")
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn submit_merge_raw(&self, target: &LandingTarget) -> Result<Submission> {
         let request = self.merge_request_of(target)?;
         let head = target.head.as_str();
         let done = |m| {
@@ -1957,10 +2268,7 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         };
         let out = match self.gh.landing_write(&request, LandingWrite::Merge).await {
             Ok(out) => out,
-            // Stopped by the check before the call: not sent.
-            // Or the guard's hub read failed: not sent either.
             Err(e) if crate::guard::not_github(&e) || matches!(e, Error::Auth(_)) => return Err(e),
-            // `gh` did not start, or gave no answer in time: the request may have left.
             Err(e) => {
                 return done(Merge::NoAnswer {
                     why: "controller merge request got no answer".into(),
@@ -1973,7 +2281,6 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         let answered_4xx = code.is_some_and(|c| (400..500).contains(&c));
         let v = match answer {
             Some(v) if out.ok => v,
-            // HTTP 409: a merge request is already pending; its uuid and options are the body.
             Some(v) if code == Some(409) && merge_detail(&v, "uuid").is_some() => {
                 let sha = merge_detail(&v, "expected_head_sha").unwrap_or("");
                 let method = merge_detail(&v, "merge_method").unwrap_or("");
@@ -1988,7 +2295,6 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
                         stop: None,
                     });
                 }
-                // Ours, pending: polled for its result, never decided from this body.
                 let Some(id) = merge_request_id(&v).map(String::from) else {
                     return done(Merge::Pending {
                         uuid: None,
@@ -2016,11 +2322,9 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
                 return done(if answered_4xx {
                     Merge::Refused { why, stop }
                 } else {
-                    // EOF, a timeout, 5xx, no status or an unclear one: the request may be in.
                     Merge::NoAnswer { why, stop }
                 });
             }
-            // Accepted (a success) without an answer to read: GitHub may be merging it.
             _ => {
                 return done(Merge::Pending {
                     uuid: None,
@@ -2037,8 +2341,6 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
                 stop: None,
             });
         }
-        // A success that says `failed` with an id: the request was accepted as that id, and
-        // only a poll of it says it failed (row 6; row 2 is a 4xx only: r5's finding 8 on #257).
         if merge_status(&v) == "failed" {
             let why = merge_failure_reason(&v);
             let asked = match id {
@@ -2073,34 +2375,6 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
                 last: safe_merge_status(&v).into(),
             },
             failure: None,
-        })
-    }
-
-    async fn poll_merge(&self, repo: &str, number: u64, request_id: &str) -> Result<MergePoll> {
-        let poll = format!(
-            "repos/{}/pulls/{number}/merge-async/{request_id}",
-            self.full(repo)
-        );
-        let v = match self.get(&poll).await {
-            Ok(v) => v,
-            Err(e)
-                if crate::guard::not_github(&e)
-                    || matches!(e, Error::Auth(_) | Error::RateLimited(_)) =>
-            {
-                return Err(e);
-            }
-            Err(e) => {
-                let detail = exec::http_status(&e.to_string())
-                    .map(|c| format!("status unreadable (HTTP {c})"))
-                    .unwrap_or_else(|| "status unreadable".into());
-                return Ok(MergePoll::Retryable { detail });
-            }
-        };
-        Ok(match terminal_merge(&v, Some(request_id), true) {
-            Some(done) => MergePoll::Done(done),
-            None => MergePoll::InProgress {
-                status: safe_merge_status(&v).into(),
-            },
         })
     }
 }

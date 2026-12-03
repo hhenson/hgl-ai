@@ -32,11 +32,16 @@ impl<'a> Guard<'a> {
         self.bus
     }
 
-    /// Right before the write `before`: the lease confirmed ours, then the hold read.
-    pub async fn check(&self, before: &str) -> Result<()> {
+    /// Confirm the landing lock lease alone (without blocking on an active hold).
+    pub(crate) async fn confirm_lock(&self, before: &str) -> Result<()> {
         if let Some(l) = self.lock {
             l.confirm(before).await?;
         }
+        Ok(())
+    }
+
+    /// Read the hub hold alone (without re-confirming the lease).
+    pub(crate) async fn check_hold(&self, before: &str) -> Result<()> {
         if let Some(b) = self.bus
             && let Some(until) = crate::intent::hold_now(b).await?
         {
@@ -46,6 +51,12 @@ impl<'a> Guard<'a> {
             });
         }
         Ok(())
+    }
+
+    /// Right before the write `before`: the lease confirmed ours, then the hold read.
+    pub async fn check(&self, before: &str) -> Result<()> {
+        self.confirm_lock(before).await?;
+        self.check_hold(before).await
     }
 
     /// [`exec::write`], checked.

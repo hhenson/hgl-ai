@@ -534,9 +534,9 @@ async fn both_landing_commands_merge_tier_one_with_a_receipt_and_no_bot() {
             .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#)
             .on(&format!("compare/{main}...{HEAD}?per_page=1"), r#"{"files":[{"filename":"docs/help.md","status":"modified","additions":1,"deletions":0}]}"#)
             .on("compare/", r#"{"ahead_by":0}"#)
-            .once("check-runs", r#"{"check_runs":[]}"#)
-            .on("check-runs", r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
-            .on("/status?per_page", r#"{"statuses":[]}"#)
+            .once("check-runs", r#"{"total_count":0,"check_runs":[]}"#)
+            .on("check-runs", r#"{"total_count":1,"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
+            .on("/status?per_page", r#"{"total_count":0,"statuses":[]}"#)
             .on("git/ref/heads/main", &format!(r#"{{"object":{{"sha":"{main}"}}}}"#));
         // Each tier assessment reads the PR twice, in addition to the landing entry reads.
         let open_reads = if full_landing { 9 } else { 8 };
@@ -617,8 +617,8 @@ async fn delegated_bump_landing_requires_the_recorded_exact_head() {
             .on(&format!("contents/docs/version.txt?ref={HEAD}"), &config_file('c', "1.2.4"))
             .on(&format!("compare/{main}...{HEAD}?per_page=1"), r#"{"files":[{"filename":"docs/version.txt","status":"modified","additions":1,"deletions":1}]}"#)
             .on("compare/", r#"{"ahead_by":0}"#)
-            .on("check-runs", r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
-            .on("/status?per_page", r#"{"statuses":[]}"#);
+            .on("check-runs", r#"{"total_count":1,"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
+            .on("/status?per_page", r#"{"total_count":0,"statuses":[]}"#);
         if merge {
             // Two entry reads and two tier assessments, with two reads each.
             (0..6)
@@ -661,7 +661,7 @@ async fn delegated_bump_landing_requires_the_recorded_exact_head() {
 
     save_intent(HEAD).await;
     let missing_check = fake(
-        FakeGh::default().on("check-runs", r#"{"check_runs":[]}"#),
+        FakeGh::default().on("check-runs", r#"{"total_count":0,"check_runs":[]}"#),
         false,
     );
     let waiting = land::land(&missing_check, &s, &b, repo, 7, HEAD, &opts)
@@ -759,7 +759,7 @@ async fn delegated_landing_uses_advisory_gate_when_the_table_reports_failed_chec
             &gh,
             FakeGh::default().on(
                 &format!("commits/{HEAD}/check-runs"),
-                r#"{"check_runs":[{"id":82,"name":"images","status":"completed","conclusion":"failure"}]}"#,
+                r#"{"total_count":1,"check_runs":[{"id":82,"name":"images","status":"completed","conclusion":"failure"}]}"#,
             ),
         );
         gh
@@ -852,7 +852,7 @@ async fn advisory_hosted_checks_are_reported_after_an_interrupted_landing() {
     let hosted = || {
         let gh = entry_reads_gh(1, |gh| gh);
         let name = format!("@someone`\nghp_{}", "x".repeat(240));
-        let checks = json!({"check_runs": [
+        let checks = json!({"total_count": 2, "check_runs": [
             {"id": 82, "name": "images (linux/amd64)", "status": "completed", "conclusion": "failure"},
             {"id": 83, "name": name, "status": "queued", "html_url": "https://untrusted.invalid/private"}
         ]});
@@ -860,7 +860,7 @@ async fn advisory_hosted_checks_are_reported_after_an_interrupted_landing() {
             &gh,
             FakeGh::default().on(&format!("commits/{HEAD}/check-runs"), &checks.to_string()),
         );
-        let statuses = json!({"statuses": [{"id": 84, "context": "docs", "state": "pending"}]});
+        let statuses = json!({"total_count": 1, "statuses": [{"id": 84, "context": "docs", "state": "pending"}]});
         put_first(
             &gh,
             FakeGh::default().on(&format!("commits/{HEAD}/status?"), &statuses.to_string()),
@@ -1805,9 +1805,9 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
         )
         .on(
             &format!("commits/{head}/check-runs"),
-            r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#,
+            r#"{"total_count":1,"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#,
         )
-        .on(&format!("commits/{head}/status?"), r#"{"statuses":[]}"#)
+        .on(&format!("commits/{head}/status?"), r#"{"total_count":0,"statuses":[]}"#)
     };
     let gh = scripted_gate(&[]);
     let receipt: ReviewReceipt = serde_json::from_str(&fixture("receipt.json")).unwrap();
@@ -1894,8 +1894,8 @@ async fn evaluate_carries_only_past_merges_without_unresolved_findings() {
             .on("issues/980", &json!({"number":980,"labels":[],"repository_url":format!("https://api.github.com/repos/{}",s.full(repo))}).to_string())
             .on("graphql", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#)
             .on(&format!("git/commits/{head}"), &json!({"parents": [{"sha": middle}, {"sha": main}]}).to_string())
-            .on("check-runs", r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
-            .on("/status?", r#"{"statuses":[]}"#)
+            .on("check-runs", r#"{"total_count":1,"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
+            .on("/status?", r#"{"total_count":0,"statuses":[]}"#)
             .on("git/ref/heads/main", &json!({"object":{"sha":main}}).to_string());
         // The entry and pre-merge tier checks each read the PR twice.
         for _ in 0..if use_land { 6 } else { 5 } {
@@ -3990,8 +3990,8 @@ async fn delegated_landing_finishes_its_own_branch_update() {
             .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#)
             .on(&format!("compare/{candidate}...{main}"), r#"{"ahead_by":0}"#)
             .on("compare/", files)
-            .on(&format!("commits/{candidate}/check-runs"), r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
-            .on("/status?per_page", r#"{"statuses":[]}"#)
+            .on(&format!("commits/{candidate}/check-runs"), r#"{"total_count":1,"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
+            .on("/status?per_page", r#"{"total_count":0,"statuses":[]}"#)
             .on("update-branch", "{}")
             .on("reviews?per_page", "[]")
             .on("-X POST repos/hhenson/hgl-ai/pulls/7/reviews", &approval.to_string())
@@ -4124,9 +4124,9 @@ async fn delegated_landing_returns_each_wait_and_merges_on_a_fresh_attempt() {
         .once("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{"isResolved":false}]}}}}}"#)
         .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#)
         .on("compare/", files)
-        .once("check-runs", r#"{"check_runs":[{"id":1,"name":"lint","status":"in_progress","conclusion":null}]}"#)
-        .on("check-runs", r#"{"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
-        .on("/status?per_page", r#"{"statuses":[]}"#)
+        .once("check-runs", r#"{"total_count":1,"check_runs":[{"id":1,"name":"lint","status":"in_progress","conclusion":null}]}"#)
+        .on("check-runs", r#"{"total_count":1,"check_runs":[{"id":1,"name":"lint","status":"completed","conclusion":"success"}]}"#)
+        .on("/status?per_page", r#"{"total_count":0,"statuses":[]}"#)
         .on("reviews?per_page", "[]")
         .on("-X POST repos/hhenson/hgl-ai/pulls/7/reviews", &approval.to_string())
         .on("merge-async", MERGED_ASYNC);

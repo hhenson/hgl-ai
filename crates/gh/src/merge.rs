@@ -9,8 +9,8 @@ use tokio::time::Instant;
 
 use crate::exec::Gh;
 use crate::forge::{
-    self, ApprovalOutcome, Forge, Guarded, LandingPullSnapshot, LandingTarget, MergePoll,
-    PullReview, ReviewState,
+    self, Forge, Guarded, LandingAttempt, LandingChecks, LandingTarget, MergePoll, PullReview,
+    ReviewState,
 };
 use crate::guard::Guard;
 use crate::{Error, Result, Settings};
@@ -132,7 +132,7 @@ pub struct Submission {
 }
 
 impl Submission {
-    fn new(asked: Asked) -> Self {
+    pub(crate) fn new(asked: Asked) -> Self {
         Self {
             asked,
             failure: None,
@@ -165,57 +165,16 @@ pub(crate) fn is_displayable_failure(text: &str) -> bool {
 fn approved(review: &PullReview, target: &LandingTarget) -> bool {
     review.state == ReviewState::Approved
         && review.commit.as_deref() == Some(target.head.as_str())
-        && by_owner(review, target)
-}
-
-fn by_owner(review: &PullReview, target: &LandingTarget) -> bool {
-    review.author.eq_ignore_ascii_case(&target.owner)
-}
-
-pub(crate) const APPROVAL_BODY: &str = "Approved by the hgl-ai landing gate.";
-
-#[derive(Debug, PartialEq)]
-enum OwnerReview {
-    Needed,
-    ChangesRequested,
-    Approved(Option<u64>),
-}
-
-/// Only the owner's latest decisive review can satisfy the approval step.
-async fn owner_review<F: Forge>(forge: &F, target: &LandingTarget) -> Result<OwnerReview> {
-    let latest = forge.latest_owner_review(target).await?;
-    Ok(match latest.as_ref() {
-        Some(r) if r.state == ReviewState::ChangesRequested => OwnerReview::ChangesRequested,
-        Some(r) if approved(r, target) => {
-            OwnerReview::Approved((r.id > 0 && r.body == APPROVAL_BODY).then_some(r.id))
-        }
-        _ => OwnerReview::Needed,
-    })
+        && review.author.eq_ignore_ascii_case(&target.owner)
 }
 
 /// An explicit owner review at this head satisfies the architect sign-off gate.
+/// Providers filter out any provider-internal landing-gate approvals in `latest_owner_review`.
 pub(crate) async fn owner_signoff<F: Forge>(forge: &F, target: &LandingTarget) -> Result<bool> {
     Ok(forge
         .latest_owner_review(target)
         .await?
-        .is_some_and(|review| approved(&review, target) && review.body != APPROVAL_BODY))
-}
-
-async fn read_target<F: Forge>(
-    forge: &F,
-    target: &LandingTarget,
-    lock: Option<&crate::lock::LandLock>,
-    approval_id: Option<u64>,
-) -> Result<LandingPullSnapshot> {
-    let pr = forge.landing_pull(target).await?;
-    if pr.number == target.number
-        && hgl_ai_proto::check_head(&pr.head).is_ok()
-        && pr.head != target.head
-        && let Some(id) = approval_id
-    {
-        dismiss(forge, target, lock, id).await?;
-    }
-    Ok(pr)
+        .is_some_and(|review| approved(&review, target)))
 }
 
 /// Read the repository's live main ref through the repository's configured forge adapter.
@@ -224,116 +183,65 @@ pub async fn current_main_for<G: Gh>(gh: &G, s: &Settings, repo: &str) -> Result
     forge.landing_main_head(repo).await
 }
 
-/// Observe whether the forge's speculative test merge commit matches the exact `(main, head)` pair.
-pub(crate) async fn test_merge_matches<F: Forge>(
-    forge: &F,
-    repo: &str,
-    test_merge: Option<&str>,
-    main: &str,
-    head: &str,
-) -> Result<bool> {
-    let Some(test_merge) = test_merge else {
-        return Ok(false);
-    };
-    hgl_ai_proto::check_head(test_merge)?;
-    let Some(commit) = forge.commit_meta(repo, test_merge).await? else {
-        return Ok(false);
-    };
-    if !commit
-        .parents
-        .iter()
-        .all(|p| hgl_ai_proto::check_head(p).is_ok())
-    {
-        return Ok(false);
-    }
-    Ok(matches!(
-        commit.parents.as_slice(),
-        [base, topic] if base == main && topic == head
-    ))
+struct GateLandingChecks<'a, F> {
+    forge: &'a F,
+    target: &'a LandingTarget,
+    main: &'a str,
+    guard: Guard<'a>,
+    automatic: Option<(&'a Settings, &'a str, Option<u64>)>,
 }
 
-async fn confirm_target<F: Forge>(
-    forge: &F,
-    target: &LandingTarget,
-    main: &str,
-    bus: Option<&hgl_ai_bus::Bus>,
-    lock: Option<&crate::lock::LandLock>,
-    approval_id: Option<u64>,
-) -> Result<()> {
-    if let Some(b) = bus
-        && let Some(until) = crate::intent::hold_now(b).await?
-    {
-        return Err(Error::Held {
-            until,
-            before: "confirming the landing target".into(),
-        });
+impl<F: Forge> LandingChecks for GateLandingChecks<'_, F> {
+    async fn check_stack(&self) -> Result<Option<String>> {
+        let checked = Guarded::new(self.forge, self.guard);
+        if let Some(pr) = Box::pin(crate::gate::stack::predecessor(
+            &checked,
+            &self.target.repo,
+            self.target.number,
+            &self.target.head,
+            self.main,
+            None,
+        ))
+        .await?
+        {
+            return Ok(Some(format!("stacked on #{pr} (not landed)")));
+        }
+        Ok(None)
     }
-    let pr = read_target(forge, target, lock, approval_id).await?;
-    if pr.number != target.number
-        || !pr.open
-        || pr.draft
-        || pr.base != "main"
-        || pr.head != target.head
-    {
-        return Err(crate::invalid(
-            "pull request or main changed after the gate",
-        ));
-    }
-    // The PR's cached base.sha can lag main in both directions.
-    if forge.landing_main_head(&target.repo).await? != main {
-        return Err(crate::invalid(
-            "pull request or main changed after the gate",
-        ));
-    }
-    if let Some(l) = lock {
-        l.confirm("approving or merging the gated head").await?;
-    }
-    Ok(())
-}
 
-async fn dismiss<F: Forge>(
-    forge: &F,
-    target: &LandingTarget,
-    lock: Option<&crate::lock::LandLock>,
-    id: u64,
-) -> Result<()> {
-    // Stale-review dismissal may already have happened on the forge.
-    let r = forge.read_review(target, id).await?;
-    if r.id != id
-        || !by_owner(&r, target)
-        || r.commit.as_deref() != Some(target.head.as_str())
-        || r.body != APPROVAL_BODY
-    {
-        return Err(crate::invalid("could not confirm stale landing approval"));
+    async fn check_automatic(&self) -> Result<Option<String>> {
+        let Some((settings, repo, closes)) = self.automatic else {
+            return Ok(None);
+        };
+        let checked = Guarded::new(self.forge, self.guard);
+        let eligible = async {
+            if checked.landing_main_head(repo).await? != self.main {
+                return Ok(false);
+            }
+            let clear = crate::tier::auto_land_block_with_forge(
+                &checked,
+                settings,
+                repo,
+                self.target.number,
+                &self.target.head,
+                self.guard.bus(),
+                closes,
+            )
+            .await?
+            .is_none();
+            Ok::<_, Error>(clear && checked.landing_main_head(repo).await? == self.main)
+        }
+        .await;
+        if !matches!(eligible, Ok(true)) {
+            if let Err(e) = eligible
+                && crate::guard::not_github(&e)
+            {
+                return Err(e);
+            }
+            return Ok(Some("automatic landing labels or target changed".into()));
+        }
+        Ok(None)
     }
-    if r.state == ReviewState::Dismissed {
-        return Ok(());
-    }
-    if !approved(&r, target) {
-        return Err(crate::invalid("unexpected stale landing approval state"));
-    }
-    if let Some(lock) = lock {
-        lock.confirm("dismissing stale landing approval").await?;
-    }
-    let dismissed = |r: &PullReview| {
-        r.id == id
-            && by_owner(r, target)
-            && r.commit.as_deref() == Some(target.head.as_str())
-            && r.state == ReviewState::Dismissed
-    };
-    if let Some(review) = forge.dismiss_landing_approval(target, id).await?
-        && dismissed(&review)
-    {
-        return Ok(());
-    }
-    // A concurrent forge dismissal or a lost reply is resolved by read-back.
-    let readback = forge.read_review(target, id).await?;
-    if !dismissed(&readback) {
-        return Err(crate::invalid(
-            "could not confirm dismissal of stale landing approval",
-        ));
-    }
-    Ok(())
 }
 
 /// Run under the landing lock after the gate has passed at this head and main.
@@ -344,117 +252,29 @@ pub(crate) async fn approved_request<F: Forge>(
     bus: Option<&hgl_ai_bus::Bus>,
     lock: Option<&crate::lock::LandLock>,
     automatic: Option<(&Settings, &str, Option<u64>)>,
-) -> Result<(Submission, Option<u64>)> {
-    let approval_id = match owner_review(forge, target).await? {
-        OwnerReview::ChangesRequested => {
-            return Ok((
-                Submission::new(Asked::Done(Merge::Refused {
-                    why: "owner has requested changes on this pull request".into(),
-                    stop: None,
-                })),
-                None,
-            ));
-        }
-        OwnerReview::Approved(id) => id,
-        OwnerReview::Needed => {
-            confirm_target(forge, target, main, bus, lock, None).await?;
-            match forge.approve_landing(target).await? {
-                ApprovalOutcome::Refused { why } => {
-                    return Ok((
-                        Submission::new(Asked::Done(Merge::Refused { why, stop: None })),
-                        None,
-                    ));
-                }
-                ApprovalOutcome::Approved(review) => {
-                    if !approved(&review, target) {
-                        return Err(crate::invalid(
-                            "GitHub did not confirm the owner's approval at the requested head",
-                        ));
-                    }
-                    if review.id == 0 {
-                        return Err(crate::invalid("missing landing approval ID"));
-                    }
-                    Some(review.id)
-                }
-            }
-        }
-    };
-    // A predecessor can open or move after the original gate, including during approval.
-    let checked = Guarded::new(forge, Guard::new(bus, lock));
-    if let Some(pr) = Box::pin(crate::gate::stack::predecessor(
-        &checked,
-        &target.repo,
-        target.number,
-        &target.head,
+) -> Result<(Submission, LandingAttempt)> {
+    let guard = Guard::new(bus, lock);
+    let checks = GateLandingChecks {
+        forge,
+        target,
         main,
-        None,
-    ))
-    .await?
-    {
-        if let Some(id) = approval_id {
-            dismiss(&checked, target, lock, id).await?;
-        }
-        return Ok((
-            Submission::new(Asked::Done(Merge::Refused {
-                why: format!("stacked on #{pr} (not landed)"),
-                stop: None,
-            })),
-            None,
-        ));
-    }
-    confirm_target(forge, target, main, bus, lock, approval_id).await?;
-    if let Some((settings, repo, closes)) = automatic {
-        let checked = Guarded::new(forge, Guard::new(bus, lock));
-        let eligible = async {
-            if checked.landing_main_head(repo).await? != main {
-                return Ok(false);
-            }
-            let clear = crate::tier::auto_land_block_with_forge(
-                &checked,
-                settings,
-                repo,
-                target.number,
-                &target.head,
-                bus,
-                closes,
-            )
-            .await?
-            .is_none();
-            Ok::<_, Error>(clear && checked.landing_main_head(repo).await? == main)
-        }
-        .await;
-        if !matches!(eligible, Ok(true)) {
-            if let Err(e) = eligible
-                && crate::guard::not_github(&e)
-            {
-                return Err(e);
-            }
-            return Ok((
-                Submission::new(Asked::Done(Merge::Refused {
-                    why: "automatic landing labels or target changed".into(),
-                    stop: None,
-                })),
-                approval_id,
-            ));
-        }
-    }
-    let asked = forge.submit_merge(target).await?;
-    Ok((asked, approval_id))
+        guard,
+        automatic,
+    };
+    forge.merge_at_head(target, main, guard, &checks).await
 }
 
 pub(crate) async fn retire_stale_approval<F: Forge>(
     forge: &F,
     target: &LandingTarget,
+    bus: Option<&hgl_ai_bus::Bus>,
     lock: Option<&crate::lock::LandLock>,
-    approval_id: Option<u64>,
+    attempt: LandingAttempt,
     result: &Merge,
 ) -> Result<()> {
-    if !matches!(result, Merge::Merged { .. })
-        && let Some(id) = approval_id
-    {
-        read_target(forge, target, lock, Some(id)).await?;
-    }
-    Ok(())
+    forge
+        .finish_landing(target, Guard::new(bus, lock), attempt, result)
+        .await
 }
 
 /// Ask about the accepted request `id` every `every` until `deadline`. With the hub, the
@@ -603,7 +423,9 @@ pub(crate) use tests::{approve_and_merge, approve_and_merge_with_forge};
 mod tests {
     use super::*;
     use crate::exec::{MergeRequest, Output, fake::FakeGh, http_status};
-    use crate::forge::github::{GithubForge, merge_failure_reason as failure_reason};
+    use crate::forge::github::{
+        APPROVAL_BODY, GithubForge, GithubOwnerReview, merge_failure_reason as failure_reason,
+    };
     use serde_json::{Value, json};
 
     pub(crate) async fn approve_and_merge<G: Gh>(
@@ -629,7 +451,7 @@ mod tests {
         deadline: Instant,
         every: Duration,
     ) -> Result<Merge> {
-        let (asked, id) = approved_request(forge, target, main, bus, lock, None).await?;
+        let (asked, attempt) = approved_request(forge, target, main, bus, lock, None).await?;
         let result = match asked.asked {
             Asked::Done(m) => m,
             Asked::Accepted { uuid, last } => {
@@ -645,7 +467,7 @@ mod tests {
                 .await
             }
         };
-        retire_stale_approval(forge, target, lock, id, &result).await?;
+        retire_stale_approval(forge, target, bus, lock, attempt, &result).await?;
         Ok(result)
     }
 
@@ -659,7 +481,7 @@ mod tests {
     ) -> Merge {
         let target = LandingTarget::from_full(full, number, head).unwrap();
         let forge = GithubForge::new(gh, &target.owner);
-        match forge.submit_merge(&target).await.map(|s| s.asked) {
+        match forge.submit_merge_raw(&target).await.map(|s| s.asked) {
             Ok(Asked::Done(m)) => m,
             Ok(Asked::Accepted { uuid, last }) => {
                 poll_on(
@@ -880,7 +702,7 @@ mod tests {
                 .unwrap_err();
             assert_eq!(
                 error.to_string(),
-                "GitHub did not confirm the owner's approval at the requested head"
+                "forge did not confirm the owner's approval at the requested head"
             );
             assert_eq!(calls(&gh, "-X POST"), 1);
             assert_eq!(calls(&gh, "-X PUT"), 0);
@@ -894,9 +716,14 @@ mod tests {
         let forge = GithubForge::new(&gh, "o");
         let landing_target = LandingTarget::from_full("o/r", 7, HEAD).unwrap();
         assert_eq!(
-            owner_review(&forge, &landing_target).await.unwrap(),
-            OwnerReview::Needed
+            forge
+                .latest_owner_review(&landing_target)
+                .await
+                .unwrap()
+                .map(|r| r.state),
+            Some(ReviewState::Dismissed)
         );
+        assert!(!owner_signoff(&forge, &landing_target).await.unwrap());
         let gh = FakeGh::default().on(
             "/reviews?",
             &json!([approval,{"state":"CHANGES_REQUESTED","user":{"login":"o"},"commit_id":HEAD}])
@@ -977,14 +804,20 @@ mod tests {
 
         let landing_target = LandingTarget::from_full("o/r", 7, HEAD).unwrap();
         for (state, commit, want) in [
-            ("DISMISSED", OTHER, OwnerReview::Needed),
-            ("APPROVED", OTHER, OwnerReview::Needed),
-            ("APPROVED", HEAD, OwnerReview::Approved(None)),
+            ("DISMISSED", OTHER, GithubOwnerReview::Needed),
+            ("APPROVED", OTHER, GithubOwnerReview::Needed),
+            ("APPROVED", HEAD, GithubOwnerReview::Approved(None)),
         ] {
             reviews.push(json!({"user":{"login":"o"}, "commit_id":commit, "state":state}));
             let gh = FakeGh::default().on("/reviews?", &json!(reviews).to_string());
             let forge = GithubForge::new(&gh, "o");
-            assert_eq!(owner_review(&forge, &landing_target).await.unwrap(), want);
+            assert_eq!(
+                forge
+                    .owner_review_for_landing(&landing_target)
+                    .await
+                    .unwrap(),
+                want
+            );
             reviews.pop();
         }
     }
