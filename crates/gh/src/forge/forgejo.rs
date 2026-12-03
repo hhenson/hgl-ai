@@ -17,7 +17,8 @@
 //! - Closing issues are those Forgejo itself closes on merge: the last close or reopen
 //!   action it recorded from the pull request on each referenced issue's timeline.
 //! - Line counts (`compare_diff_stats`) come from an open pull request's own diff with the
-//!   same head and merge base; with none, the entry cannot be satisfied.
+//!   same head and merge base; with none, from the merge-base tree diff and each changed
+//!   file's blobs within fixed budgets (architect ruling Q1), else an incomplete comparison.
 //!
 //! Writes and landing (slices 3b and 3c) return [`Error::Unsupported`] with the entry's name.
 
@@ -61,6 +62,12 @@ const MAX_DIFF: usize = 64 << 20;
 const MAX_BOUNDARY: usize = 16;
 /// Most issues a pull request may reference before its closing set is refused.
 const MAX_REFERENCES: usize = 64;
+/// Bounds for counting lines from blobs (architect ruling Q1): changed files, total and
+/// per-file blob bytes, and line-diff cells per file.
+const MAX_STATS_FILES: usize = 100;
+const MAX_STATS_BYTES: usize = 16 << 20;
+const MAX_BLOB: usize = 4 << 20;
+const MAX_DIFF_CELLS: usize = 16_000_000;
 
 fn resp(what: &str, msg: &str) -> Error {
     Error::Response {
@@ -305,14 +312,24 @@ fn recorded_action(events: &[Value], full_repo: &str, number: u64) -> Result<Opt
             Some("reopens") => false,
             _ => continue,
         };
-        let Some(by) = e.get("ref_issue").filter(|v| v.is_object()) else {
-            continue;
-        };
-        let same_repo = by
-            .pointer("/repository/full_name")
-            .and_then(Value::as_str)
-            .is_some_and(|r| r.eq_ignore_ascii_case(full_repo));
-        if !same_repo || by.get("number").and_then(Value::as_u64) != Some(number) {
+        // An actionable reference must name its source; one that cannot be identified may
+        // be this pull request's, so it refuses the read (r5 5877).
+        let unidentified = || resp("issue timeline", "a closing reference without its source");
+        let by = e
+            .get("ref_issue")
+            .filter(|v| v.is_object())
+            .ok_or_else(unidentified)?;
+        let source_repo = full_name_of(
+            "issue timeline",
+            by.pointer("/repository/full_name").unwrap_or(&Value::Null),
+        )
+        .map_err(|_| unidentified())?;
+        let source_number = by
+            .get("number")
+            .and_then(Value::as_u64)
+            .filter(|n| *n != 0)
+            .ok_or_else(unidentified)?;
+        if !source_repo.eq_ignore_ascii_case(full_repo) || source_number != number {
             continue;
         }
         let id = e
@@ -324,6 +341,53 @@ fn recorded_action(events: &[Value], full_repo: &str, number: u64) -> Result<Opt
         }
     }
     Ok(last.map(|(_, closes)| closes))
+}
+
+/// Whether Git treats a file as binary: a NUL byte in its first 8000 bytes.
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes[..bytes.len().min(8000)].contains(&0)
+}
+
+/// Lines added and deleted by a minimal line diff of `old` to `new` (a line keeps its
+/// newline, so a changed last-line ending counts as Git counts it); `None` past
+/// `max_cells` comparisons after the common prefix and suffix.
+fn line_counts(old: &[u8], new: &[u8], max_cells: usize) -> Option<(u64, u64)> {
+    let a: Vec<&[u8]> = old.split_inclusive(|c| *c == b'\n').collect();
+    let b: Vec<&[u8]> = new.split_inclusive(|c| *c == b'\n').collect();
+    let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[pre..], &b[pre..]);
+    let suf = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (a, b) = (&a[..a.len() - suf], &b[..b.len() - suf]);
+    if a.len().checked_mul(b.len())? > max_cells {
+        return None;
+    }
+    // Longest common subsequence, one row at a time.
+    let mut prev = vec![0u32; b.len() + 1];
+    let mut cur = vec![0u32; b.len() + 1];
+    for x in a {
+        for (j, y) in b.iter().enumerate() {
+            cur[j + 1] = if x == y {
+                prev[j] + 1
+            } else {
+                cur[j].max(prev[j + 1])
+            };
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    let common = prev[b.len()] as usize;
+    Some(((b.len() - common) as u64, (a.len() - common) as u64))
+}
+
+/// One path of a tree diff, with its entry on each side.
+struct TreeChange {
+    file: ChangedFile,
+    old: Option<TreeEntry>,
+    new: Option<TreeEntry>,
 }
 
 /// One entry of a tree listing.
@@ -700,6 +764,10 @@ impl ForgejoForge {
             if v.get("page").and_then(Value::as_u64) != Some(page as u64) {
                 return Err(resp(what, "tree page number differs from the one asked"));
             }
+            // Every page names the commit or tree asked for (r5 5877).
+            if v.get("sha").and_then(Value::as_str) != Some(sha) {
+                return Err(resp(what, "tree page names a different object"));
+            }
             let list = match v.get("tree") {
                 Some(Value::Array(list)) => list.as_slice(),
                 Some(Value::Null) if count == 0 => &[],
@@ -767,15 +835,26 @@ impl ForgejoForge {
         check_sha("comparison", head)?;
         let api = self.repo_api(repo)?;
         let merge_base = self.merge_base(&api, base, head).await?;
-        if merge_base == head {
+        Ok(self
+            .tree_diff(&api, &merge_base, head)
+            .await?
+            .into_iter()
+            .map(|d| d.file)
+            .collect())
+    }
+
+    /// Every path that differs between the trees of `from` and `to`, with both sides.
+    async fn tree_diff(&self, api: &str, from: &str, to: &str) -> Result<Vec<TreeChange>> {
+        if from == to {
             return Ok(Vec::new());
         }
-        let before = self.files_at(&api, &merge_base).await?;
-        let after = self.files_at(&api, head).await?;
+        let before = self.files_at(api, from).await?;
+        let after = self.files_at(api, to).await?;
         let paths: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
         let mut out = Vec::new();
         for path in paths {
-            let status = match (before.get(path), after.get(path)) {
+            let (old, new) = (before.get(path), after.get(path));
+            let status = match (old, new) {
                 (Some(a), Some(b)) if a.sha != b.sha || a.kind != b.kind => "modified",
                 (Some(a), Some(b)) if a.mode != b.mode => "changed",
                 (Some(_), Some(_)) => continue,
@@ -783,13 +862,117 @@ impl ForgejoForge {
                 (Some(_), None) => "removed",
                 (None, None) => continue,
             };
-            out.push(ChangedFile {
-                path: path.clone(),
-                previous_path: None,
-                status: status.into(),
-                additions: 0,
-                deletions: 0,
+            out.push(TreeChange {
+                file: ChangedFile {
+                    path: path.clone(),
+                    previous_path: None,
+                    status: status.into(),
+                    additions: 0,
+                    deletions: 0,
+                },
+                old: old.cloned(),
+                new: new.cloned(),
             });
+        }
+        Ok(out)
+    }
+
+    /// One blob's bytes, its identity and size checked, within `max` bytes.
+    async fn blob(&self, api: &str, sha: &str, max: usize) -> Result<Vec<u8>> {
+        let what = "blob";
+        let v = self
+            .get(
+                what,
+                &format!("{api}/git/blobs/{sha}"),
+                max.saturating_mul(2) + 4096,
+            )
+            .await
+            .map_err(|e| match e {
+                Error::ResponseTooLarge => incomplete("a changed file is over the byte budget"),
+                e => e,
+            })?;
+        if v.get("sha").and_then(Value::as_str) != Some(sha)
+            || v.get("encoding").and_then(Value::as_str) != Some("base64")
+        {
+            return Err(resp(what, "reply names a different blob or encoding"));
+        }
+        let size = v
+            .get("size")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| resp(what, "no size"))?;
+        if size > max as u64 {
+            return Err(incomplete("a changed file is over the byte budget"));
+        }
+        let encoded: Vec<u8> = v
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| resp(what, "no content"))?
+            .bytes()
+            .filter(|b| !matches!(b, b'\r' | b'\n'))
+            .collect();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|_| resp(what, "invalid content"))?;
+        if bytes.len() as u64 != size {
+            return Err(resp(what, "content differs from its size"));
+        }
+        Ok(bytes)
+    }
+
+    /// Architect ruling Q1 on #832: line counts for a comparison no open pull request
+    /// answers, from the merge-base tree diff and each changed file's two blobs, counted
+    /// as Git does (minimal line diff; binary files count nothing; a submodule pointer one
+    /// line). Past the file, byte or work budget the comparison is incomplete.
+    async fn bounded_stats(
+        &self,
+        api: &str,
+        merge_base: &str,
+        head: &str,
+    ) -> Result<Vec<ChangedFile>> {
+        let changes = self.tree_diff(api, merge_base, head).await?;
+        if changes.len() > MAX_STATS_FILES {
+            return Err(incomplete("too many changed files to count their lines"));
+        }
+        let mut budget = MAX_STATS_BYTES;
+        let mut out = Vec::with_capacity(changes.len());
+        for TreeChange { mut file, old, new } in changes {
+            let blob_of = |e: &Option<TreeEntry>| {
+                e.as_ref()
+                    .filter(|e| e.kind == "blob")
+                    .map(|e| e.sha.clone())
+            };
+            let submodule =
+                |e: &Option<TreeEntry>| u64::from(e.as_ref().is_some_and(|e| e.kind == "commit"));
+            let (old_sha, new_sha) = (blob_of(&old), blob_of(&new));
+            let (mut adds, mut dels) = (0, 0);
+            if old_sha != new_sha {
+                let mut read = Vec::with_capacity(2);
+                for sha in [&old_sha, &new_sha] {
+                    read.push(match sha {
+                        Some(sha) => {
+                            let bytes = self.blob(api, sha, budget.min(MAX_BLOB)).await?;
+                            budget = budget.checked_sub(bytes.len()).ok_or_else(|| {
+                                incomplete("changed files are over the byte budget")
+                            })?;
+                            Some(bytes)
+                        }
+                        None => None,
+                    });
+                }
+                let (before, after) = (read[0].as_deref(), read[1].as_deref());
+                if !before.is_some_and(is_binary) && !after.is_some_and(is_binary) {
+                    (adds, dels) = line_counts(
+                        before.unwrap_or_default(),
+                        after.unwrap_or_default(),
+                        MAX_DIFF_CELLS,
+                    )
+                    .ok_or_else(|| incomplete("a changed file is over the line diff budget"))?;
+                }
+            }
+            // A submodule pointer counts as one line on its side, as in Git.
+            file.additions = adds + submodule(&new);
+            file.deletions = dels + submodule(&old);
+            out.push(file);
         }
         Ok(out)
     }
@@ -1193,9 +1376,9 @@ impl Forge for ForgejoForge {
         self.changes(repo, base, head).await
     }
 
-    /// Line counts exist only in a pull request's own diff: answered from an open pull
-    /// request at `head` whose merge base is that of `base` and `head` (the same
-    /// comparison), with its counts checked against its totals; otherwise not satisfied.
+    /// Answered from an open pull request at `head` whose merge base is that of `base` and
+    /// `head` (the same comparison), its counts checked against its totals; otherwise from
+    /// the merge-base tree diff with line counts from blobs (ruling Q1, [`Self::bounded_stats`]).
     async fn compare_diff_stats(
         &self,
         repo: &str,
@@ -1226,7 +1409,8 @@ impl Forge for ForgejoForge {
             }
             return Ok(files);
         }
-        Err(Error::Unsupported("compare_diff_stats".into()))
+        // No open pull request makes the same comparison (ruling Q1).
+        self.bounded_stats(&api, &merge_base, head).await
     }
 
     async fn pr_files(&self, repo: &str, number: u64) -> Result<Vec<PrFile>> {

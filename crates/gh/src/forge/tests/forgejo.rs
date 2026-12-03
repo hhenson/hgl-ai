@@ -783,20 +783,117 @@ async fn diff_stats_from_the_matching_pull_request() {
             .await
             .is_err()
     );
+}
 
-    let none = forgejo(
-        script()
-            .page(
-                &range_url(MOVED_MAIN, HEAD),
-                &json!([commit(HEAD, &[MAIN])]).to_string(),
-                1,
-                None,
-            )
-            .page(&format!("{R}/pulls?state=open&limit=50"), "[]", 0, None),
+fn blob(id: &str, bytes: &[u8]) -> String {
+    json!({"sha": id, "encoding": "base64", "size": bytes.len(),
+           "content": base64::engine::general_purpose::STANDARD.encode(bytes)})
+    .to_string()
+}
+
+/// Architect ruling Q1 / r5 5877: with no open pull request making the same comparison, the
+/// line counts come from the merge-base tree diff and the changed files' blobs, as Git
+/// counts them, within budgets; past a budget the comparison is incomplete.
+#[tokio::test]
+async fn diff_stats_without_a_matching_pull_request_count_blobs() {
+    let (old_a, new_a, added, bin_old, bin_new, sub_old, sub_new) = (
+        sha('a'),
+        sha('b'),
+        sha('c'),
+        sha('d'),
+        sha('e'),
+        sha('1'),
+        sha('2'),
     );
+    let base_tree = tree(
+        MAIN,
+        1,
+        3,
+        &[
+            ("a.rs", "100644", "blob", &old_a),
+            ("logo.png", "100644", "blob", &bin_old),
+            ("vendor", "160000", "commit", &sub_old),
+        ],
+    );
+    let head_tree = tree(
+        HEAD,
+        1,
+        4,
+        &[
+            ("a.rs", "100644", "blob", &new_a),
+            ("b.rs", "100644", "blob", &added),
+            ("logo.png", "100644", "blob", &bin_new),
+            ("vendor", "160000", "commit", &sub_new),
+        ],
+    );
+    let setup = |s: Scripted| {
+        s.page(
+            &range_url(MOVED_MAIN, HEAD),
+            &json!([commit(HEAD, &[MAIN])]).to_string(),
+            1,
+            None,
+        )
+        .page(&format!("{R}/pulls?state=open&limit=50"), "[]", 0, None)
+        .ok(&tree_url(MAIN, 1, true), &base_tree)
+        .ok(&tree_url(HEAD, 1, true), &head_tree)
+    };
+    let fx = forgejo(
+        setup(script())
+            .ok(
+                &format!("{R}/git/blobs/{old_a}"),
+                &blob(&old_a, b"one\ntwo\nthree"),
+            )
+            .ok(
+                &format!("{R}/git/blobs/{new_a}"),
+                &blob(&new_a, b"one\n2\nthree\nfour\n"),
+            )
+            .ok(&format!("{R}/git/blobs/{added}"), &blob(&added, b"x\ny\n"))
+            .ok(
+                &format!("{R}/git/blobs/{bin_old}"),
+                &blob(&bin_old, b"\x89PNG\0a\n"),
+            )
+            .ok(
+                &format!("{R}/git/blobs/{bin_new}"),
+                &blob(&bin_new, b"\x89PNG\0b\n"),
+            ),
+    );
+    let got =
+        fx.f.compare_diff_stats("alpha", MOVED_MAIN, HEAD, None)
+            .await
+            .unwrap();
+    let counts: Vec<_> = got
+        .iter()
+        .map(|f| (f.path.as_str(), f.status.as_str(), f.additions, f.deletions))
+        .collect();
+    // `git diff --numstat`: a.rs 3 2 (line 2 and the unterminated last line change, one
+    // added), b.rs 2 0, logo.png binary (counted as nothing), vendor 1 1.
+    assert_eq!(
+        counts,
+        [
+            ("a.rs", "modified", 3, 2),
+            ("b.rs", "added", 2, 0),
+            ("logo.png", "modified", 0, 0),
+            ("vendor", "modified", 1, 1),
+        ]
+    );
+
+    // A blob reply naming another blob, or one over the byte budget, is refused.
+    let wrong =
+        forgejo(setup(script()).ok(&format!("{R}/git/blobs/{old_a}"), &blob(&new_a, b"one\n")));
+    assert!(
+        wrong
+            .f
+            .compare_diff_stats("alpha", MOVED_MAIN, HEAD, None)
+            .await
+            .is_err()
+    );
+    let big = json!({"sha": old_a, "encoding": "base64", "size": (4u64 << 20) + 1, "content": ""});
+    let over = forgejo(setup(script()).ok(&format!("{R}/git/blobs/{old_a}"), &big.to_string()));
     assert!(matches!(
-        none.f.compare_diff_stats("alpha", MOVED_MAIN, HEAD, None).await,
-        Err(Error::Unsupported(op)) if op == "compare_diff_stats"
+        over.f
+            .compare_diff_stats("alpha", MOVED_MAIN, HEAD, None)
+            .await,
+        Err(Error::IncompleteComparison(_))
     ));
 }
 
@@ -1432,6 +1529,47 @@ async fn repeated_disagreeing_and_partial_replies_are_refused() {
     assert!(other.f.commit_parents("alpha", HEAD).await.is_err());
     assert!(other.f.commit_meta("alpha", HEAD).await.is_err());
 
+    // r5 5877: a tree page naming another object does not answer for the requested one.
+    let c8 = sha('8');
+    let other_tree = forgejo(
+        script()
+            .ok(
+                &format!("{R}/git/commits/{c8}?{Q}"),
+                &json!({"sha": c8, "parents": [{"sha": MAIN}]}).to_string(),
+            )
+            .ok(
+                &tree_url(&c8, 1, false),
+                &tree(&sha('9'), 1, 1, &[("a", "100644", "blob", &sha('1'))]),
+            ),
+    );
+    assert!(other_tree.f.commit_meta("alpha", &c8).await.is_err());
+
+    // r5 5877: a closing action whose source cannot be identified refuses the read.
+    let mut p41 = pr(7, HEAD);
+    p41["title"] = json!("Closes #41");
+    p41["body"] = json!("");
+    let anonymous = forgejo(
+        script()
+            .ok(&format!("{R}/pulls/7"), &p41.to_string())
+            .page(&format!("{R}/issues/7/comments?limit=50"), "[]", 0, None)
+            .page(&format!("{R}/pulls/7/reviews?limit=50"), "[]", 0, None)
+            .page(
+                &format!("{R}/issues/41/timeline?limit=50"),
+                &json!([{"id": 1, "type": "pull_ref", "ref_action": "closes",
+                         "ref_issue": {"number": 7}}])
+                .to_string(),
+                1,
+                None,
+            ),
+    );
+    assert!(
+        anonymous
+            .f
+            .verified_closing_issues("alpha", 7)
+            .await
+            .is_err()
+    );
+
     // Partial content is not the diff.
     let partial = forgejo(script().reply(
         &format!("{R}/pulls/7.diff"),
@@ -1450,7 +1588,8 @@ async fn repeated_disagreeing_and_partial_replies_are_refused() {
 /// `HGL_FORGEJO_WEB`, `HGL_FORGEJO_API`, `HGL_FORGEJO_OWNER`, `HGL_FORGEJO_REPO`,
 /// `HGL_FORGEJO_TOKEN_FILE` (mode 0600), `HGL_FORGEJO_PR` (an open pull request),
 /// `HGL_FORGEJO_THREADS_PR` (one with code comments), `HGL_FORGEJO_LABELLED_ISSUE`,
-/// `HGL_FORGEJO_CLOSES` (an issue the pull request closes), and
+/// `HGL_FORGEJO_CLOSES` (an issue the pull request closes), `HGL_FORGEJO_STATS_BASE` and
+/// `HGL_FORGEJO_STATS_HEAD` (a comparison no open pull request makes), and
 /// `HGL_FORGEJO_CHECKOUT` (a clone holding both commits of the pull request).
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
@@ -1584,6 +1723,31 @@ async fn live_forgejo_reads_agree_with_git() {
         ),
         (adds, dels)
     );
+    // Ruling Q1: line counts from blobs, per file, against `git diff --numstat`.
+    if let (Some(b), Some(h)) = (var("HGL_FORGEJO_STATS_BASE"), var("HGL_FORGEJO_STATS_HEAD")) {
+        let got: Vec<(String, u64, u64)> = f
+            .compare_diff_stats(&repo, &b, &h, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.path, c.additions, c.deletions))
+            .collect();
+        let mut want: Vec<(String, u64, u64)> =
+            git(&["diff", "--numstat", "--no-renames", &format!("{b}...{h}")])
+                .lines()
+                .map(|l| {
+                    let c: Vec<&str> = l.splitn(3, '\t').collect();
+                    (
+                        c[2].to_owned(),
+                        c[0].parse().unwrap_or(0),
+                        c[1].parse().unwrap_or(0),
+                    )
+                })
+                .collect();
+        want.sort();
+        assert!(!want.is_empty());
+        assert_eq!(got, want);
+    }
     let target = LandingTarget::from_full(&format!("{owner}/{repo}"), pr, &head).unwrap();
     assert_eq!(f.landing_pull(&target).await.unwrap().head, head);
     f.latest_owner_review(&target).await.unwrap();
