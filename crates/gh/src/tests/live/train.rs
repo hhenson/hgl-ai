@@ -1187,7 +1187,7 @@ async fn train_rechecks_transient_departure(failure: crate::gate::GateFailure) {
             &json!({"object":{"sha":r.m1}}).to_string(),
         )
         .on("compare/", r#"{"ahead_by":0}"#)
-        .on("/check-runs?", &json!({"total_count":1,"check_runs":[{"id":1,"name":"hosted","status":"completed","conclusion":conclusion}]}).to_string())
+        .on("/check-runs?", &json!({"total_count":1,"check_runs":[{"id":1,"head_sha":r.head,"name":"hosted","status":"completed","conclusion":conclusion}]}).to_string())
         .on("/status?", r#"{"total_count":0,"statuses":[]}"#)
         .once("issues/7/comments?", &reviewed)
         .on("issues/7/comments?", &json!(posted).to_string())

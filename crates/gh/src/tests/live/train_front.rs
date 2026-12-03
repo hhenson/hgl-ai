@@ -405,7 +405,7 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
 
     for gh in [
         github(FakeGh::default(), &open.replace(&head, HEAD)),
-        github(FakeGh::default().on("check-runs", r#"{"total_count":1,"check_runs":[{"id":1,"name":"secret-marker","status":"completed","conclusion":"failure"}]}"#), &open),
+        github(FakeGh::default().on("check-runs", &serde_json::json!({"total_count":1,"check_runs":[{"id":1,"head_sha":&head,"name":"secret-marker","status":"completed","conclusion":"failure"}]}).to_string()), &open),
         github(
             FakeGh::default().on(
                 "git/ref/heads/main",

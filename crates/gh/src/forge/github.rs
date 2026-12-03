@@ -1770,14 +1770,14 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
             )
             .await
             .map_err(safe_error)?;
-        // Checks at `head` are checks of `head`: a run or status page naming another commit
-        // is refused.
+        // Checks at `head` are checks of `head`: every run and status page must name it; one
+        // naming another commit, or none, is refused.
         if pages.iter().any(|page| {
             page["check_runs"].as_array().is_some_and(|runs| {
                 runs.iter().any(|run| {
-                    run["head_sha"]
+                    !run["head_sha"]
                         .as_str()
-                        .is_some_and(|sha| !sha.eq_ignore_ascii_case(head))
+                        .is_some_and(|sha| sha.eq_ignore_ascii_case(head))
                 })
             })
         }) {
@@ -1791,10 +1791,11 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
             )
             .await
             .map_err(safe_error)?;
-        if status_pages.iter().any(|page| {
-            page["sha"]
-                .as_str()
-                .is_some_and(|sha| !sha.eq_ignore_ascii_case(head))
+        // A page that reports statuses must name `head`; any page naming another commit is
+        // refused. An empty page without a SHA contributes nothing to attribute.
+        if status_pages.iter().any(|page| match page["sha"].as_str() {
+            Some(sha) => !sha.eq_ignore_ascii_case(head),
+            None => page["statuses"].as_array().is_none_or(|s| !s.is_empty()),
         }) {
             return Err(resp("commit status", "a status page of another commit"));
         }

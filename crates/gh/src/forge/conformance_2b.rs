@@ -155,6 +155,16 @@ pub(crate) mod cases {
         assert!(status_elsewhere.commit_checks("alpha", HEAD).await.is_err());
     }
 
+    /// Scenario K2: `run_unnamed` reports a run that names no commit; `status_unnamed` a status
+    /// page with statuses that names no commit. Neither answers.
+    pub(crate) async fn checks_must_name_their_commit(
+        run_unnamed: &impl Forge,
+        status_unnamed: &impl Forge,
+    ) {
+        assert!(run_unnamed.commit_checks("alpha", HEAD).await.is_err());
+        assert!(status_unnamed.commit_checks("alpha", HEAD).await.is_err());
+    }
+
     /// Scenario T2: the coordinator fixture round (alpha, beta, gamma) renders, read at
     /// `read`, to exactly `expected`.
     pub(crate) async fn round_renders_exactly(
@@ -727,6 +737,31 @@ async fn github_checks_are_of_the_asked_head() {
         &GithubForge::new(&status, "org-alpha"),
     )
     .await;
+    let unnamed_run = FakeGh::default()
+        .on(
+            "check-runs",
+            &included(&json!({"total_count": 1, "check_runs": [{
+                "id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]})),
+        )
+        .on(
+            "/status",
+            &included(&json!({"sha": HEAD, "total_count": 0, "statuses": []})),
+        );
+    let unnamed_status = FakeGh::default()
+        .on(
+            "check-runs",
+            &included(&json!({"total_count": 0, "check_runs": []})),
+        )
+        .on(
+            "/status",
+            &included(&json!({"total_count": 1, "statuses": [
+                {"id": 2, "context": "docs", "state": "success"}]})),
+        );
+    cases::checks_must_name_their_commit(
+        &GithubForge::new(&unnamed_run, "org-alpha"),
+        &GithubForge::new(&unnamed_status, "org-alpha"),
+    )
+    .await;
 }
 
 fn fixture_fleet() -> crate::Settings {
@@ -920,7 +955,27 @@ async fn an_incomplete_queue_refuses_the_backlog() {
             .await
             .is_err()
     );
+    // r6 5984: a first page without its connection, its issues or its continuation flag.
+    for strip in ["nodes", "pageInfo", ""] {
+        let mut partial = fixture_json("backlog-batch.json");
+        let queue = partial.pointer_mut("/data/r0").unwrap();
+        if strip.is_empty() {
+            queue.as_object_mut().unwrap().remove("legacyReady");
+        } else {
+            queue["legacyReady"].as_object_mut().unwrap().remove(strip);
+        }
+        let gh = FakeGh::default().on("query Backlog", &partial.to_string());
+        assert!(
+            forge::for_fleet(&gh, &s)
+                .unwrap()
+                .backlog(now)
+                .await
+                .is_err(),
+            "{strip}"
+        );
+    }
 }
+
 #[tokio::test]
 async fn github_changes_follow_the_configured_order() {
     let s = settings(&["zulu", "alpha"]);

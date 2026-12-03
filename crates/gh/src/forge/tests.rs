@@ -1582,11 +1582,11 @@ async fn conformance_complete_and_incomplete_gate_evidence() {
     let page2_statuses = vec![json!({"id": 101, "context": "ctx-101", "state": "failure"})];
     let page1_resp = format!(
         "HTTP/1.1 200 OK\r\nLink: <https://api.github.com/repos/org-alpha/alpha/commits/{HEAD}/status?per_page=100&page=2>; rel=\"next\"\r\n\r\n{}",
-        json!({"total_count": 101, "statuses": page1_statuses})
+        json!({"total_count": 101, "sha": HEAD, "statuses": page1_statuses})
     );
     let page2_resp = format!(
         "HTTP/1.1 200 OK\r\n\r\n{}",
-        json!({"total_count": 101, "statuses": page2_statuses})
+        json!({"total_count": 101, "sha": HEAD, "statuses": page2_statuses})
     );
     let gh_checks = FakeGh::default()
         .on(
@@ -1684,7 +1684,7 @@ async fn conformance_complete_and_incomplete_gate_evidence() {
     // Incomplete pages (empty HTTP continuation body, short total_count, missing/null total_count, missing pageInfo)
     let empty_cont_p1 = format!(
         "HTTP/1.1 200 OK\r\nLink: <https://api.github.com/repos/org-alpha/alpha/commits/{HEAD}/status?per_page=100&page=2>; rel=\"next\"\r\n\r\n{}",
-        json!({"total_count": 2, "statuses": [{"id": 1, "context": "ctx-1", "state": "success"}]})
+        json!({"total_count": 2, "sha": HEAD, "statuses": [{"id": 1, "context": "ctx-1", "state": "success"}]})
     );
     let empty_cont_p2 = "HTTP/1.1 200 OK\r\n\r\n";
     let gh_empty_cont = FakeGh::default()
@@ -1703,22 +1703,22 @@ async fn conformance_complete_and_incomplete_gate_evidence() {
     let gh_short_total = FakeGh::default()
         .on(
             &format!("commits/{HEAD}/check-runs?per_page=100&filter=all"),
-            &json!({"total_count": 2, "check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]}).to_string(),
+            &json!({"total_count": 2, "check_runs": [{"id": 1, "head_sha": HEAD, "name": "ci", "status": "completed", "conclusion": "success"}]}).to_string(),
         )
         .on(
             &format!("commits/{HEAD}/status?per_page=100"),
-            &json!({"total_count": 0, "statuses": []}).to_string(),
+            &json!({"total_count": 0, "sha": HEAD, "statuses": []}).to_string(),
         );
     // Missing or null total_count on check-runs or status pages must fail closed even when empty.
     for (checks_body, status_body, label) in [
         (
             json!({"check_runs": []}).to_string(),
-            json!({"total_count": 0, "statuses": []}).to_string(),
+            json!({"total_count": 0, "sha": HEAD, "statuses": []}).to_string(),
             "check-runs missing total_count",
         ),
         (
             json!({"total_count": null, "check_runs": []}).to_string(),
-            json!({"total_count": 0, "statuses": []}).to_string(),
+            json!({"total_count": 0, "sha": HEAD, "statuses": []}).to_string(),
             "check-runs null total_count",
         ),
         (
@@ -1769,11 +1769,11 @@ async fn conformance_complete_and_incomplete_gate_evidence() {
     // are preserved with the latest ID.
     let dup_status_p1 = format!(
         "HTTP/1.1 200 OK\r\nLink: <https://api.github.com/repos/org-alpha/alpha/commits/{HEAD}/status?per_page=100&page=2>; rel=\"next\"\r\n\r\n{}",
-        json!({"total_count": 2, "statuses": [{"id": 10, "context": "ci", "state": "success"}]})
+        json!({"total_count": 2, "sha": HEAD, "statuses": [{"id": 10, "context": "ci", "state": "success"}]})
     );
     let dup_status_p2 = format!(
         "HTTP/1.1 200 OK\r\n\r\n{}",
-        json!({"total_count": 2, "statuses": [{"id": 10, "context": "ci", "state": "success"}]})
+        json!({"total_count": 2, "sha": HEAD, "statuses": [{"id": 10, "context": "ci", "state": "success"}]})
     );
     let gh_dup_status = FakeGh::default()
         .on(
@@ -1798,11 +1798,11 @@ async fn conformance_complete_and_incomplete_gate_evidence() {
 
     let dup_check_p1 = format!(
         "HTTP/1.1 200 OK\r\nLink: <https://api.github.com/repos/org-alpha/alpha/commits/{HEAD}/check-runs?per_page=100&filter=all&page=2>; rel=\"next\"\r\n\r\n{}",
-        json!({"total_count": 2, "check_runs": [{"id": 20, "name": "lint", "status": "completed", "conclusion": "success"}]})
+        json!({"total_count": 2, "check_runs": [{"id": 20, "head_sha": HEAD, "name": "lint", "status": "completed", "conclusion": "success"}]})
     );
     let dup_check_p2 = format!(
         "HTTP/1.1 200 OK\r\n\r\n{}",
-        json!({"total_count": 2, "check_runs": [{"id": 20, "name": "lint", "status": "completed", "conclusion": "success"}]})
+        json!({"total_count": 2, "check_runs": [{"id": 20, "head_sha": HEAD, "name": "lint", "status": "completed", "conclusion": "success"}]})
     );
     let gh_dup_check = FakeGh::default()
         .once(
@@ -1815,7 +1815,7 @@ async fn conformance_complete_and_incomplete_gate_evidence() {
         )
         .on(
             &format!("commits/{HEAD}/status?per_page=100"),
-            &json!({"total_count": 0, "statuses": []}).to_string(),
+            &json!({"total_count": 0, "sha": HEAD, "statuses": []}).to_string(),
         );
     assert!(
         GithubForge::new(&gh_dup_check, "org-alpha")
@@ -1830,14 +1830,14 @@ async fn conformance_complete_and_incomplete_gate_evidence() {
         .on(
             &format!("commits/{HEAD}/check-runs?per_page=100&filter=all"),
             &json!({"total_count": 1, "check_runs": [
-                {"id": 1, "name": "ci", "status": "completed", "conclusion": "success"},
-                {"id": 2, "name": "lint", "status": "completed", "conclusion": "success"}
+                {"id": 1, "head_sha": HEAD, "name": "ci", "status": "completed", "conclusion": "success"},
+                {"id": 2, "head_sha": HEAD, "name": "lint", "status": "completed", "conclusion": "success"}
             ]})
             .to_string(),
         )
         .on(
             &format!("commits/{HEAD}/status?per_page=100"),
-            &json!({"total_count": 0, "statuses": []}).to_string(),
+            &json!({"total_count": 0, "sha": HEAD, "statuses": []}).to_string(),
         );
     assert!(
         GithubForge::new(&gh_over_total, "org-alpha")
@@ -1849,7 +1849,7 @@ async fn conformance_complete_and_incomplete_gate_evidence() {
 
     let mismatched_p1 = format!(
         "HTTP/1.1 200 OK\r\nLink: <https://api.github.com/repos/org-alpha/alpha/commits/{HEAD}/status?per_page=100&page=2>; rel=\"next\"\r\n\r\n{}",
-        json!({"total_count": 2, "statuses": [{"id": 1, "context": "a", "state": "success"}]})
+        json!({"total_count": 2, "sha": HEAD, "statuses": [{"id": 1, "context": "a", "state": "success"}]})
     );
     let mismatched_p2 = format!(
         "HTTP/1.1 200 OK\r\n\r\n{}",
@@ -1881,14 +1881,14 @@ async fn conformance_complete_and_incomplete_gate_evidence() {
         .on(
             &format!("commits/{HEAD}/check-runs?per_page=100&filter=all"),
             &json!({"total_count": 2, "check_runs": [
-                {"id": 10, "name": "ci", "status": "completed", "conclusion": "failure"},
-                {"id": 11, "name": "ci", "status": "completed", "conclusion": "success"}
+                {"id": 10, "head_sha": HEAD, "name": "ci", "status": "completed", "conclusion": "failure"},
+                {"id": 11, "head_sha": HEAD, "name": "ci", "status": "completed", "conclusion": "success"}
             ]})
             .to_string(),
         )
         .on(
             &format!("commits/{HEAD}/status?per_page=100"),
-            &json!({"total_count": 2, "statuses": [
+            &json!({"total_count": 2, "sha": HEAD, "statuses": [
                 {"id": 30, "context": "docs", "state": "failure"},
                 {"id": 31, "context": "docs", "state": "success"}
             ]})
@@ -3655,7 +3655,7 @@ async fn conformance_unsupported_refusals_and_alerts_in_jetstream() {
         )
         .on(
             &format!("commits/{HEAD}/status?per_page=100"),
-            &json!({"total_count": 0, "statuses": []}).to_string(),
+            &json!({"total_count": 0, "sha": HEAD, "statuses": []}).to_string(),
         );
     let gh_poll = InjectUnsupportedGh::new(inner_poll, "merge-async/gh-poll-202", "poll_merge");
     let github_poll = forge::for_repo(&gh_poll, &s, "alpha").unwrap();

@@ -203,6 +203,19 @@ fn parse_batch(v: &Value, s: &Settings, now: DateTime<Utc>) -> Result<(Reading, 
             ),
             ("legacyReady", WorkLabel::Ready, WorkLabel::Ready.legacy()),
         ] {
+            // The first page of every queue class: its connection, issues and continuation flag.
+            let connection = r
+                .get(alias)
+                .filter(|c| c.is_object())
+                .ok_or_else(|| resp(format!("no {alias} queue in the first page")))?;
+            if !connection["nodes"].is_array()
+                || connection
+                    .pointer("/pageInfo/hasNextPage")
+                    .and_then(Value::as_bool)
+                    .is_none()
+            {
+                return Err(resp(format!("an incomplete first {alias} queue page")));
+            }
             if kind == WorkLabel::Ready {
                 b.unassigned.extend(
                     nodes(r, &[alias])
@@ -581,13 +594,15 @@ mod tests {
                 "assignees": {"totalCount": 0}
             })
         };
-        batch["data"]["r0"]["priority"] = json!({"nodes": [row(105, &["First", "codex"])]});
+        batch["data"]["r0"]["priority"] = json!({"nodes": [row(105, &["First", "codex"])],
+            "pageInfo": {"hasNextPage": false}});
         batch["data"]["r0"]["claimable"] = json!({
             "nodes": [row(201, &["Up next"]), row(202, &["Up next", "codex-ready"]),
                       row(203, &["Up next", "Waiting"])],
             "pageInfo": {"hasNextPage": true, "endCursor": "more"}
         });
-        batch["data"]["r1"]["claimable"] = json!({"nodes": [row(204, &["READY"])]});
+        batch["data"]["r1"]["claimable"] = json!({"nodes": [row(204, &["READY"])],
+            "pageInfo": {"hasNextPage": false}});
         let page = json!({"data": {"rateLimit": {"cost":1,"remaining":4929},
             "repository": {"issues": {"nodes": [row(205, &["up next"])],
                 "pageInfo": {"hasNextPage": false}}}}});
