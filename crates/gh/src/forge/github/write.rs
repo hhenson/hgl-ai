@@ -8,7 +8,7 @@ use super::{GithubForge, resp};
 use crate::exec::{self, Gh};
 use crate::forge::{
     BranchMerge, BranchMergeOutcome, CommentOutcome, ForgeWrite, GitlinkCommit, NewPullRequest,
-    PostedComment, PublishedBranch,
+    PostedComment, PublishedBranch, ThreadResolution, ThreadResolveOutcome,
 };
 use crate::{Error, Result, invalid, short};
 
@@ -119,6 +119,16 @@ impl<G: Gh> GithubForge<'_, G> {
 }
 
 impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
+    /// The GitHub provider's resolution write is #831's (GraphQL `resolveReviewThread` and a
+    /// reply); until it lands here the entry cannot be satisfied.
+    async fn resolve_thread(
+        &self,
+        _repo: &str,
+        _resolution: &ThreadResolution,
+    ) -> Result<ThreadResolveOutcome> {
+        Err(Error::Unsupported("resolve_thread".into()))
+    }
+
     async fn merge_into_branch(
         &self,
         repo: &str,

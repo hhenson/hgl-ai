@@ -652,12 +652,13 @@ pub(crate) fn parse_review_threads_for(
                                 .or_else(|| comment.pointer("/commit/oid"))
                                 .and_then(Value::as_str)
                                 .map(str::to_owned);
-                            let discussion_url = comment["url"]
+                            let id = comment["url"]
                                 .as_str()
                                 .and_then(|url| url.rsplit_once("#discussion_r"))
-                                .and_then(|(_, id)| id.parse::<u64>().ok())
-                                .map(|id| format!("{pr_url}#discussion_r{id}"));
+                                .and_then(|(_, id)| id.parse::<u64>().ok());
+                            let discussion_url = id.map(|id| format!("{pr_url}#discussion_r{id}"));
                             Some(ReviewThreadComment {
+                                id,
                                 author,
                                 author_is_bot,
                                 body,

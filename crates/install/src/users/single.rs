@@ -210,6 +210,13 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             if role != Role::Coord {
                 deny.push(format!("$KV.{KV_STATE}.authors.>"));
             }
+            // FORGE-5's finding records: a builder reads them and writes none (hgl-ai#833).
+            if role == Role::Builder {
+                deny.push(format!(
+                    "$KV.{KV_STATE}.{}.>",
+                    hgl_ai_proto::KEY_FORGE_FINDINGS
+                ));
+            }
             // Only the lander publishes the controller's runbook (hgl-ai#721).
             if role != Role::Lander {
                 let k = hgl_ai_proto::runbook::KEY;

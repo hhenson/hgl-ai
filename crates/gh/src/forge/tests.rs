@@ -2599,6 +2599,7 @@ async fn stub_forge_blocks_unresolved_threads_and_uses_adapter_urls_for_advisory
     *stub.threads_res.lock().unwrap() = Ok(vec![ReviewThread {
         resolved: false,
         first_comment: Some(ReviewThreadComment {
+            id: Some(99),
             author: Some("reviewer".into()),
             author_is_bot: false,
             body: "fix this".into(),
@@ -2651,3 +2652,5 @@ async fn stub_forge_blocks_unresolved_threads_and_uses_adapter_urls_for_advisory
 }
 
 mod forgejo;
+mod forgejo_live_write;
+mod forgejo_write;

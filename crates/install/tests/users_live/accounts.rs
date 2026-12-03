@@ -54,6 +54,7 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                             "authors.>" => ("authors.seed", "seed.a"),
                             "controller.runbook" => ("controller.runbook", "seed.a"),
                             "controller.runbook.>" => ("controller.runbook.r1", "seed.a"),
+                            "forge.findings.>" => ("forge.findings.seed", "seed.a"),
                             _ => ("links.a.b", "d.a.b.c"),
                         };
                         let value = if keys == "decisions.log" {
@@ -63,7 +64,10 @@ async fn accounts_every_role_reads_and_writes_its_rows() {
                         };
                         assert_eq!(get(key).await.as_deref(), Some(value), "{what}");
                         // Rows that narrow a bucket the role reads whole: no private key.
-                        if keys == "authors.>" || keys.starts_with("controller.runbook") {
+                        if keys == "authors.>"
+                            || keys.starts_with("controller.runbook")
+                            || keys == "forge.findings.>"
+                        {
                             continue;
                         }
                         if bucket != hgl_ai_proto::KV_PRECHECK || role == Role::PrecheckRules {

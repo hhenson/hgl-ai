@@ -85,8 +85,41 @@ pub enum BranchMergeOutcome {
     Refused,
 }
 
+/// Resolve one review thread of pull request `number` while its head is `head`, replying
+/// `reply` on the thread (FORGE-5). `thread` is the ID of the thread's first comment
+/// ([`super::ReviewThreadComment::id`]). Who may ask (the thread's opener, the owner or
+/// the controller) is checked above the port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadResolution {
+    pub number: u64,
+    pub thread: u64,
+    pub head: String,
+    pub reply: String,
+}
+
+/// What [`ForgeWrite::resolve_thread`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadResolveOutcome {
+    /// The reply is on the thread and the thread is resolved.
+    Resolved,
+    /// The thread was already resolved; nothing was written.
+    AlreadyResolved,
+    /// The pull request's head is not the one asked for; nothing was written.
+    HeadMoved { head: String },
+    /// The pull request has no thread with that first comment; nothing was written.
+    NoSuchThread,
+}
+
 /// The write half of the forge port.
 pub trait ForgeWrite: Forge {
+    /// Resolve a review thread at the pull request's exact head, with a reply on it. Once
+    /// across a restart: a retry finds its own reply and does not post a second.
+    fn resolve_thread(
+        &self,
+        repo: &str,
+        resolution: &ThreadResolution,
+    ) -> impl Future<Output = Result<ThreadResolveOutcome>> + Send;
+
     /// Merge a commit into a branch, or report that the forge refused (nothing written).
     /// Any other failure is an error.
     fn merge_into_branch(
@@ -158,6 +191,17 @@ pub trait ForgeWrite: Forge {
 }
 
 impl<G: Gh> ForgeWrite for Adapter<'_, G> {
+    async fn resolve_thread(
+        &self,
+        repo: &str,
+        resolution: &ThreadResolution,
+    ) -> Result<ThreadResolveOutcome> {
+        match self {
+            Self::Github(f) => f.resolve_thread(repo, resolution).await,
+            Self::Forgejo(f) => f.resolve_thread(repo, resolution).await,
+        }
+    }
+
     async fn merge_into_branch(
         &self,
         repo: &str,
@@ -165,6 +209,7 @@ impl<G: Gh> ForgeWrite for Adapter<'_, G> {
     ) -> Result<BranchMergeOutcome> {
         match self {
             Self::Github(f) => f.merge_into_branch(repo, merge).await,
+            Self::Forgejo(f) => f.merge_into_branch(repo, merge).await,
         }
     }
 
@@ -176,42 +221,49 @@ impl<G: Gh> ForgeWrite for Adapter<'_, G> {
     ) -> Result<CommentOutcome> {
         match self {
             Self::Github(f) => f.post_comment_unless_declined(repo, number, body).await,
+            Self::Forgejo(f) => f.post_comment_unless_declined(repo, number, body).await,
         }
     }
 
     async fn add_label(&self, repo: &str, number: u64, label: &str) -> Result<()> {
         match self {
             Self::Github(f) => f.add_label(repo, number, label).await,
+            Self::Forgejo(f) => f.add_label(repo, number, label).await,
         }
     }
 
     async fn remove_label(&self, repo: &str, number: u64, label: &str) -> Result<()> {
         match self {
             Self::Github(f) => f.remove_label(repo, number, label).await,
+            Self::Forgejo(f) => f.remove_label(repo, number, label).await,
         }
     }
 
     async fn repo_label_names(&self, repo: &str) -> Result<Vec<String>> {
         match self {
             Self::Github(f) => f.repo_label_names(repo).await,
+            Self::Forgejo(f) => f.repo_label_names(repo).await,
         }
     }
 
     async fn rename_label(&self, repo: &str, from: &str, to: &str) -> Result<()> {
         match self {
             Self::Github(f) => f.rename_label(repo, from, to).await,
+            Self::Forgejo(f) => f.rename_label(repo, from, to).await,
         }
     }
 
     async fn open_pull_request(&self, repo: &str, request: &NewPullRequest) -> Result<u64> {
         match self {
             Self::Github(f) => f.open_pull_request(repo, request).await,
+            Self::Forgejo(f) => f.open_pull_request(repo, request).await,
         }
     }
 
     async fn retitle_pull_request(&self, repo: &str, number: u64, title: &str) -> Result<()> {
         match self {
             Self::Github(f) => f.retitle_pull_request(repo, number, title).await,
+            Self::Forgejo(f) => f.retitle_pull_request(repo, number, title).await,
         }
     }
 
@@ -222,11 +274,21 @@ impl<G: Gh> ForgeWrite for Adapter<'_, G> {
     ) -> Result<PublishedBranch> {
         match self {
             Self::Github(f) => f.publish_gitlink_commit(repo, commit).await,
+            Self::Forgejo(f) => f.publish_gitlink_commit(repo, commit).await,
         }
     }
 }
 
 impl<F: ForgeWrite> ForgeWrite for Guarded<'_, F> {
+    async fn resolve_thread(
+        &self,
+        repo: &str,
+        resolution: &ThreadResolution,
+    ) -> Result<ThreadResolveOutcome> {
+        self.guard().check("resolving review thread").await?;
+        self.forge().resolve_thread(repo, resolution).await
+    }
+
     async fn merge_into_branch(
         &self,
         repo: &str,

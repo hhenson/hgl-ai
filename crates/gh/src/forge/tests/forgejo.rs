@@ -30,7 +30,7 @@ fn resolved() -> ResolvedRepo {
 
 struct Fx {
     t: Arc<Scripted>,
-    f: ForgejoForge,
+    f: ForgejoForge<'static>,
     _dir: tempfile::TempDir,
 }
 
@@ -958,11 +958,10 @@ async fn open_heads_comments_and_checks() {
 }
 
 #[tokio::test]
-async fn writes_and_landing_are_not_satisfied_in_this_slice() {
+async fn landing_is_not_satisfied_in_this_slice() {
     let fx = forgejo(script());
     let target = LandingTarget::from_full("org-alpha/alpha", 7, HEAD).unwrap();
     let names = [
-        fx.f.post_comment("alpha", 7, "x").await.unwrap_err(),
         fx.f.update_branch("alpha", 7, HEAD).await.unwrap_err(),
         fx.f.approve_landing(&target).await.unwrap_err(),
         fx.f.dismiss_landing_approval(&target, 1).await.unwrap_err(),
@@ -979,7 +978,6 @@ async fn writes_and_landing_are_not_satisfied_in_this_slice() {
     assert_eq!(
         names,
         [
-            "post_comment",
             "update_branch",
             "approve_landing",
             "dismiss_landing_approval",

@@ -12,14 +12,19 @@
 //!   recursive tree listings. Renames appear as a removal and an addition; line counts are
 //!   not part of the answer. `compare_diff_stats` needs line counts and cannot be satisfied.
 //! - Review threads are the conversations of the pull request's code comments (one per file
-//!   and line). Their resolution is the provider's own record (FORGE-5, slice 3b); until it
-//!   exists every thread is reported unresolved.
+//!   and line). Their resolution is the provider's own record in the hub (FORGE-5,
+//!   [`findings`]), opened when a thread is first seen and closed only by `resolve_thread`;
+//!   without the hub every thread is reported unresolved.
 //! - Closing issues are the references Forgejo itself closes on merge: closing keywords in
 //!   the pull request's description.
 //!
-//! Writes and landing (slices 3b and 3c) return [`Error::Unsupported`] with the entry's name.
+//! Writes (slice 3b) are in `forgejo/write.rs`. Landing (slice 3c) and the Git data writes Forgejo's API
+//! lacks (a merge into a branch, a gitlink commit) return [`Error::Unsupported`] with the
+//! entry's name.
 
+pub mod findings;
 pub mod transport;
+mod write;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock};
@@ -39,8 +44,8 @@ use crate::{Error, Result, invalid};
 use super::github::continuation_in_scope;
 use super::{
     ApprovalOutcome, ChangedFile, CheckRun, CommitMeta, Forge, IssueRef, LabelAction,
-    LabelHistoryEntry, LandingPullSnapshot, LandingTarget, MergePoll, OpenPrHead, PrFile,
-    PullRequest, PullReview, ResolvedRepo, ReviewState, ReviewThread, ReviewThreadComment,
+    LabelHistoryEntry, LandingPullSnapshot, LandingTarget, MergePoll, OpenPrHead, PostedComment,
+    PrFile, PullRequest, PullReview, ResolvedRepo, ReviewState, ReviewThread, ReviewThreadComment,
     RoleCredential, TierIssue, TierPullSnapshot,
 };
 use transport::{Accept, Reply, Transport};
@@ -331,14 +336,27 @@ fn git_tree_id(entries: &[TreeEntry]) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// One code conversation: its comments in ID order, keyed by the first.
+struct Conversation {
+    id: u64,
+    path: String,
+    /// The line: positive on the new side, negative on the old.
+    signed: i64,
+    first: Value,
+    comments: Vec<Value>,
+}
+
 /// Forgejo provider over a [`Transport`] (real HTTP or scripted).
-pub struct ForgejoForge {
+pub struct ForgejoForge<'a> {
     transport: Arc<dyn Transport>,
     resolved: ResolvedRepo,
     token: Option<String>,
+    /// FORGE-5's finding records; without them every thread reads unresolved and none
+    /// can be resolved.
+    findings: Option<&'a dyn findings::FindingStore>,
 }
 
-impl ForgejoForge {
+impl<'a> ForgejoForge<'a> {
     /// Construct from a resolved working repository and private role credential, over HTTP.
     pub fn from_resolved(resolved: ResolvedRepo, credential: RoleCredential) -> Result<Self> {
         Self::with_transport(Arc::new(transport::Http::new()?), resolved, credential)
@@ -367,7 +385,14 @@ impl ForgejoForge {
             transport,
             resolved,
             token,
+            findings: None,
         })
+    }
+
+    /// Keep FORGE-5's finding records in `store` (the hub).
+    pub fn with_findings(mut self, store: &'a dyn findings::FindingStore) -> Self {
+        self.findings = Some(store);
+        self
     }
 
     pub fn resolved(&self) -> &ResolvedRepo {
@@ -767,6 +792,100 @@ impl ForgejoForge {
             .ok_or_else(|| resp("main branch", "no commit.id of 40 hex"))
     }
 
+    /// Every code conversation of pull request `number`, complete or an error: the comments
+    /// of its reviews grouped by file and signed line, each keyed by its first comment.
+    async fn conversations(&self, repo: &str, number: u64) -> Result<Vec<Conversation>> {
+        let api = self.repo_api(repo)?;
+        let reviews = self
+            .list("review threads", &format!("{api}/pulls/{number}/reviews"))
+            .await?;
+        // (path, signed line) -> comments of that conversation.
+        let mut conversations: BTreeMap<(String, i64), Vec<Value>> = BTreeMap::new();
+        for review in &reviews {
+            let id = review
+                .get("id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| resp("review threads", "review without an id"))?;
+            let count = review
+                .get("comments_count")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| resp("review threads", "review without comments_count"))?;
+            if count == 0 {
+                continue;
+            }
+            let comments = match self
+                .get(
+                    "review threads",
+                    &format!("{api}/pulls/{number}/reviews/{id}/comments"),
+                    MAX_JSON,
+                )
+                .await?
+            {
+                Value::Array(list) => list,
+                _ => return Err(resp("review threads", "missing review comments array")),
+            };
+            if comments.len() as u64 != count {
+                return Err(resp(
+                    "review threads",
+                    "review comments differ from comments_count",
+                ));
+            }
+            for c in comments {
+                let path = str_at(&c, "/path")
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| resp("review threads", "review comment without a path"))?;
+                let line = |k: &str| {
+                    c.get(k)
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| resp("review threads", "review comment without a line"))
+                };
+                let (new, old) = (line("position")?, line("original_position")?);
+                let signed = if new > 0 { new as i64 } else { -(old as i64) };
+                if c.get("id").and_then(Value::as_u64).is_none() {
+                    return Err(resp("review threads", "review comment without an id"));
+                }
+                conversations.entry((path, signed)).or_default().push(c);
+            }
+        }
+        let mut out = Vec::with_capacity(conversations.len());
+        for ((path, signed), mut comments) in conversations {
+            comments.sort_by_key(|c| c.get("id").and_then(Value::as_u64));
+            let first = comments
+                .first()
+                .cloned()
+                .expect("a conversation has a comment");
+            let id = first.get("id").and_then(Value::as_u64).unwrap_or(0);
+            out.push(Conversation {
+                id,
+                path,
+                signed,
+                first,
+                comments,
+            });
+        }
+        Ok(out)
+    }
+
+    fn thread_key(&self, repo: &str, number: u64, thread: u64) -> findings::ThreadKey {
+        findings::ThreadKey {
+            forge: self.api_base().to_owned(),
+            repo: self.full(repo),
+            pr: number,
+            thread,
+        }
+    }
+
+    /// Whether the thread's record is closed; the record is opened if this is the first
+    /// time the thread is seen. With no records kept, no thread is resolved.
+    async fn thread_resolved(&self, repo: &str, number: u64, thread: u64) -> Result<bool> {
+        let Some(store) = self.findings else {
+            return Ok(false);
+        };
+        let (record, _) =
+            findings::ensure_open(store, &self.thread_key(repo, number, thread)).await?;
+        Ok(record.resolved.is_some())
+    }
+
     async fn commit(&self, repo: &str, sha: &str) -> Result<Option<Value>> {
         check_sha("commit", sha)?;
         let api = self.repo_api(repo)?;
@@ -781,7 +900,7 @@ impl ForgejoForge {
 
 /// The version-only check's reads, answered by this provider for one repository.
 struct Versions<'a> {
-    forge: &'a ForgejoForge,
+    forge: &'a ForgejoForge<'a>,
     api: String,
 }
 
@@ -846,7 +965,7 @@ impl VersionReader for Versions<'_> {
     }
 }
 
-impl Forge for ForgejoForge {
+impl Forge for ForgejoForge<'_> {
     fn git_read_token(&self) -> Option<&str> {
         self.token.as_deref()
     }
@@ -1044,82 +1163,27 @@ impl Forge for ForgejoForge {
     }
 
     async fn review_threads(&self, repo: &str, number: u64) -> Result<Vec<ReviewThread>> {
-        let api = self.repo_api(repo)?;
-        let reviews = self
-            .list("review threads", &format!("{api}/pulls/{number}/reviews"))
-            .await?;
-        // (path, signed line) -> comments of that conversation.
-        let mut conversations: BTreeMap<(String, i64), Vec<Value>> = BTreeMap::new();
-        for review in &reviews {
-            let id = review
-                .get("id")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| resp("review threads", "review without an id"))?;
-            let count = review
-                .get("comments_count")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| resp("review threads", "review without comments_count"))?;
-            if count == 0 {
-                continue;
-            }
-            let comments = match self
-                .get(
-                    "review threads",
-                    &format!("{api}/pulls/{number}/reviews/{id}/comments"),
-                    MAX_JSON,
-                )
-                .await?
-            {
-                Value::Array(list) => list,
-                _ => return Err(resp("review threads", "missing review comments array")),
-            };
-            if comments.len() as u64 != count {
-                return Err(resp(
-                    "review threads",
-                    "review comments differ from comments_count",
-                ));
-            }
-            for c in comments {
-                let path = str_at(&c, "/path")
-                    .filter(|p| !p.is_empty())
-                    .ok_or_else(|| resp("review threads", "review comment without a path"))?;
-                let line = |k: &str| {
-                    c.get(k)
-                        .and_then(Value::as_u64)
-                        .ok_or_else(|| resp("review threads", "review comment without a line"))
-                };
-                let (new, old) = (line("position")?, line("original_position")?);
-                let signed = if new > 0 { new as i64 } else { -(old as i64) };
-                if c.get("id").and_then(Value::as_u64).is_none() {
-                    return Err(resp("review threads", "review comment without an id"));
-                }
-                conversations.entry((path, signed)).or_default().push(c);
-            }
-        }
+        let conversations = self.conversations(repo, number).await?;
         let pr_url = format!(
             "{}/{}/pulls/{number}/files",
             self.web_base(),
             self.full(repo)
         );
         let mut out = Vec::with_capacity(conversations.len());
-        for comments in conversations.into_values() {
-            let first = comments
-                .iter()
-                .min_by_key(|c| c.get("id").and_then(Value::as_u64))
-                .expect("a conversation has a comment");
-            let id = first.get("id").and_then(Value::as_u64).unwrap_or(0);
+        for c in &conversations {
+            let first = &c.first;
             out.push(ReviewThread {
-                // FORGE-5: resolution is the provider's record (slice 3b), not the forge's
-                // `resolver`; until that record exists, no thread is resolved.
-                resolved: false,
+                // FORGE-5: the provider's record, never the forge's `resolver`.
+                resolved: self.thread_resolved(repo, number, c.id).await?,
                 first_comment: Some(ReviewThreadComment {
+                    id: Some(c.id),
                     author: str_at(first, "/user/login"),
                     author_is_bot: false,
                     body: str_at(first, "/body").unwrap_or_default(),
                     commit: sha_at(first, "/original_commit_id")
                         .or_else(|| sha_at(first, "/commit_id"))
                         .map(str::to_owned),
-                    discussion_url: Some(format!("{pr_url}#issuecomment-{id}")),
+                    discussion_url: Some(format!("{pr_url}#issuecomment-{}", c.id)),
                 }),
             });
         }
@@ -1361,8 +1425,8 @@ impl Forge for ForgejoForge {
         Ok(list.iter().map(Comment::from_rest).collect())
     }
 
-    async fn post_comment(&self, _repo: &str, _number: u64, _body: &str) -> Result<()> {
-        Err(Error::Unsupported("post_comment".into()))
+    async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<PostedComment> {
+        self.post_comment_or_fail(repo, number, body).await
     }
 
     async fn update_branch(&self, _repo: &str, _number: u64, _expected_head: &str) -> Result<()> {

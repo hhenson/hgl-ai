@@ -58,6 +58,7 @@ pub mod store;
 pub mod table;
 pub mod tap;
 pub mod tasks;
+pub mod thread_resolve;
 pub mod tier;
 pub mod train;
 pub mod verdict;

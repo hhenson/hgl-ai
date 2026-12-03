@@ -14,7 +14,7 @@ mod write;
 
 pub use write::{
     BranchMerge, BranchMergeOutcome, CommentOutcome, ForgeWrite, Gitlink, GitlinkCommit,
-    NewPullRequest, PostedComment, PublishedBranch,
+    NewPullRequest, PostedComment, PublishedBranch, ThreadResolution, ThreadResolveOutcome,
 };
 
 use std::collections::BTreeSet;
@@ -284,6 +284,8 @@ pub struct ReviewThread {
 /// The opening comment of a review thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewThreadComment {
+    /// The comment's numeric ID on the forge: the thread's key for [`ForgeWrite::resolve_thread`].
+    pub id: Option<u64>,
     pub author: Option<String>,
     pub author_is_bot: bool,
     pub body: String,
@@ -628,7 +630,7 @@ pub trait Forge: Sync {
 /// The configured forge adapter for a repository (FORGE-2).
 pub enum Adapter<'a, G> {
     Github(github::GithubForge<'a, G>),
-    Forgejo(forgejo::ForgejoForge),
+    Forgejo(forgejo::ForgejoForge<'a>),
 }
 
 /// Construct a forge adapter from a resolved working repository and private role credential
@@ -659,6 +661,17 @@ pub fn for_repo<'a, G: Gh>(
         settings.resolved_repo(repo),
         settings.role_credential_for(repo),
     )
+}
+
+impl<'a, G> Adapter<'a, G> {
+    /// Give the provider the hub for its own records (FORGE-5's finding records). A
+    /// provider that keeps none ignores it; no caller reads them.
+    pub fn with_hub(self, hub: Option<&'a Bus>) -> Self {
+        match (self, hub) {
+            (Self::Forgejo(f), Some(hub)) => Self::Forgejo(f.with_findings(hub)),
+            (adapter, _) => adapter,
+        }
+    }
 }
 
 /// Emit one deduplicated controller alert when a provider cannot satisfy a required

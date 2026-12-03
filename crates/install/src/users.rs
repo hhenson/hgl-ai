@@ -869,6 +869,7 @@ mod tests {
                 "$KV.HGL_LOCKS.>",
                 "$KV.HGL_SCREEN.intake.>",
                 "$KV.HGL_STATE.>",
+                "$KV.HGL_STATE.forge.findings.>",
                 "$KV.HGL_TREES.>",
                 "$KV.HGL_USAGE.>",
                 "hgl.console.>",
@@ -910,6 +911,8 @@ mod tests {
         let mut builder: Vec<String> = writes(Role::Seat)
             .into_iter()
             .filter(|s| s != "hgl.turns.record.>")
+            // Builders read the finding records (FORGE-5) and do not write them.
+            .filter(|s| s != "$KV.HGL_STATE.forge.findings.>")
             .collect();
         builder.insert(8, "$KV.HGL_VERDICTS.>".into());
         assert_eq!(writes(Role::Builder), builder);
