@@ -383,8 +383,11 @@ mod tests {
     fn release_provider_resolves_per_repo_and_rejects_fixed_multi_repo() {
         let cfg: hgl_ai_config::Config = toml::from_str(
             r#"
+host = "test"
 [github]
 repos = ["alpha", "beta"]
+branch_prefix = "codex/"
+wrapper = "w"
 
 [forge]
 default_profile = "internal"
