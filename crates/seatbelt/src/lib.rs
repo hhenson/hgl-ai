@@ -43,6 +43,8 @@ pub enum Network {
     Proxy(u16),
     /// The dependency fetch: HTTPS and HTTP to any host, and DNS.
     Fetch,
+    /// No network at all, loopback included (a recipe source's extraction).
+    None,
 }
 
 impl Role {
@@ -77,7 +79,9 @@ pub fn fetch_cache(home: &Path) -> PathBuf {
 
 /// The fetch cache's layout (hgl-ai#559 invariants A1, A5). Fetch-writable: `cargo/`,
 /// `npm/`, and one run's `runs/<random>/`. The supervisor's: the root, `runs/` itself,
-/// and `control/` (the npm global configuration, empty and read only to the fetch).
+/// `control/` (the npm global configuration, empty and read only to the fetch) and
+/// `sources/` (recipe source archives, extracted; no fetch child can write it,
+/// hgl-ai#636).
 #[derive(Debug, Clone)]
 pub struct FetchLayout {
     pub root: PathBuf,
@@ -85,6 +89,7 @@ pub struct FetchLayout {
     pub npm: PathBuf,
     pub runs: PathBuf,
     pub npm_globalconfig: PathBuf,
+    pub sources: PathBuf,
 }
 
 /// Create (or open) the fetch cache under `home` through handles: each directory made
@@ -107,7 +112,7 @@ pub fn fetch_layout(home: &Path) -> io::Result<FetchLayout> {
     };
     let parent_fd = openat(CWD, parent, dir, Mode::empty())?;
     let root_fd = made(&parent_fd, "seatbelt-fetch")?;
-    for name in ["cargo", "npm", "runs"] {
+    for name in ["cargo", "npm", "runs", "sources"] {
         made(&root_fd, name)?;
     }
     let control = made(&root_fd, "control")?;
@@ -124,6 +129,7 @@ pub fn fetch_layout(home: &Path) -> io::Result<FetchLayout> {
         npm: root.join("npm"),
         runs: root.join("runs"),
         npm_globalconfig: root.join("control/npm-globalconfig"),
+        sources: root.join("sources"),
         root,
     })
 }
@@ -154,50 +160,183 @@ pub fn remove_run_dir(layout: &FetchLayout, run_dir: &Path) -> io::Result<()> {
         Mode::empty(),
     )?;
     let name = std::ffi::CString::new(name).map_err(io::Error::other)?;
-    Ok(remove_at(&runs, &name, 0)?)
+    Ok(remove_at(&runs, &name)?)
 }
 
+/// Directory levels [`remove_at`] holds open at once.
+const REMOVE_OPEN: usize = 32;
+
 /// Remove `name` in `dir` and everything below it, through directory handles only:
-/// no path is resolved, no link followed, so nothing outside `dir` is reached.
-pub fn remove_at(
-    dir: &impl std::os::fd::AsFd,
-    name: &std::ffi::CStr,
-    depth: usize,
-) -> rustix::io::Result<()> {
-    use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat, unlinkat};
+/// no path is resolved, no link followed, so nothing outside `dir` is reached. Any
+/// depth is removed (hgl-ai#863): a directory [`REMOVE_OPEN`] levels down is moved up
+/// into `name` and removed on a later pass, so the handles held stay bounded. A
+/// directory its owner cannot list, enter or change gets those rights first
+/// (hgl-ai#863 review 5914): the remover owns what it removes. One that cannot be
+/// opened at all (mode 0000) is changed only where the change binds to its inode
+/// (Linux); elsewhere its removal fails with `EACCES`.
+pub fn remove_at(dir: &impl std::os::fd::AsFd, name: &std::ffi::CStr) -> rustix::io::Result<()> {
+    use rustix::fs::{AtFlags, FileType, statat, unlinkat};
     let st = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
     if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
         return unlinkat(dir, name, AtFlags::empty());
     }
-    if depth > 64 {
-        return Err(rustix::io::Errno::LOOP);
+    let top = open_owned(dir, name, &st)?;
+    let mut moved = 0usize;
+    loop {
+        let names = dir_names(&top)?;
+        if names.is_empty() {
+            break;
+        }
+        for n in names {
+            clear(&top, &top, &n, 1, &mut moved)?;
+        }
     }
-    let sub = openat(
+    unlinkat(dir, name, AtFlags::REMOVEDIR)
+}
+
+fn open_subdir(
+    dir: &impl std::os::fd::AsFd,
+    name: &std::ffi::CStr,
+) -> rustix::io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, openat};
+    openat(
         dir,
         name,
         OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
+    )
+}
+
+/// The mode `mode` with its owner able to list, enter and change the directory.
+fn owner_rwx(mode: rustix::fs::RawMode) -> rustix::fs::Mode {
+    rustix::fs::Mode::from_raw_mode(mode & 0o7777) | rustix::fs::Mode::RWXU
+}
+
+/// Open directory `name` in `dir` (`st` from a no-follow stat) with its owner able to
+/// list, enter and change it, as removing its entries needs. Rights are only added,
+/// and only to that directory (hgl-ai#863 review 5945): through the open handle, or,
+/// when it cannot be opened, through [`grant_unopenable`].
+fn open_owned(
+    dir: &impl std::os::fd::AsFd,
+    name: &std::ffi::CStr,
+    st: &rustix::fs::Stat,
+) -> rustix::io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{fchmod, fstat};
+    let fd = match open_subdir(dir, name) {
+        Err(rustix::io::Errno::ACCESS) => {
+            grant_unopenable(dir, name, st)?;
+            let fd = open_subdir(dir, name)?;
+            if !same_inode(&fstat(&fd)?, st) {
+                return Err(rustix::io::Errno::ACCESS);
+            }
+            fd
+        }
+        r => r?,
+    };
+    let now = fstat(&fd)?;
+    if now.st_mode & 0o700 != 0o700 {
+        fchmod(&fd, owner_rwx(now.st_mode))?;
+    }
+    Ok(fd)
+}
+
+fn same_inode(a: &rustix::fs::Stat, b: &rustix::fs::Stat) -> bool {
+    (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+}
+
+/// Give its owner rights on directory `name` in `dir`, which cannot be opened, only if
+/// it is still the directory `st` describes. Linux binds the change to that inode
+/// through an `O_PATH` handle (no link followed, no rights needed to open it). Where
+/// no such handle exists the removal fails closed.
+#[cfg(target_os = "linux")]
+fn grant_unopenable(
+    dir: &impl std::os::fd::AsFd,
+    name: &std::ffi::CStr,
+    st: &rustix::fs::Stat,
+) -> rustix::io::Result<()> {
+    use rustix::fs::{Mode, OFlags, chmod, fstat, openat};
+    use std::os::fd::AsRawFd as _;
+    let path = openat(
+        dir,
+        name,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
     )?;
+    if !same_inode(&fstat(&path)?, st) {
+        return Err(rustix::io::Errno::ACCESS);
+    }
+    // The handle's magic link names exactly the inode it holds.
+    chmod(
+        format!("/proc/self/fd/{}", path.as_raw_fd()).as_str(),
+        owner_rwx(st.st_mode),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn grant_unopenable(
+    _dir: &impl std::os::fd::AsFd,
+    _name: &std::ffi::CStr,
+    _st: &rustix::fs::Stat,
+) -> rustix::io::Result<()> {
+    Err(rustix::io::Errno::ACCESS)
+}
+
+fn dir_names(dir: &impl std::os::fd::AsFd) -> rustix::io::Result<Vec<std::ffi::CString>> {
     let mut names = Vec::new();
-    for entry in rustix::fs::Dir::read_from(&sub)? {
+    for entry in rustix::fs::Dir::read_from(dir)? {
         let entry = entry?;
         let n = entry.file_name();
         if n != c"." && n != c".." {
             names.push(n.to_owned());
         }
     }
-    for n in names {
-        remove_at(&sub, &n, depth + 1)?;
+    Ok(names)
+}
+
+/// Remove `name` in `dir`, `depth` levels below `top`. A directory at
+/// [`REMOVE_OPEN`] levels is moved into `top` instead, for the next pass.
+fn clear(
+    top: &std::os::fd::OwnedFd,
+    dir: &impl std::os::fd::AsFd,
+    name: &std::ffi::CStr,
+    depth: usize,
+    moved: &mut usize,
+) -> rustix::io::Result<()> {
+    use rustix::fs::{AtFlags, FileType, renameat, statat, unlinkat};
+    use rustix::io::Errno;
+    let st = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+        return unlinkat(dir, name, AtFlags::empty());
+    }
+    // Moving a directory to another parent can need write access to it, too.
+    let sub = open_owned(dir, name, &st)?;
+    if depth >= REMOVE_OPEN {
+        drop(sub);
+        loop {
+            *moved += 1;
+            let to = std::ffi::CString::new(format!(".hgl-ai-removing-{moved}"))
+                .expect("no NUL in a generated name");
+            match renameat(dir, name, top, &to) {
+                // The name is an entry still to be removed: take the next.
+                Err(Errno::EXIST | Errno::NOTEMPTY | Errno::NOTDIR) => continue,
+                r => return r,
+            }
+        }
+    }
+    for n in dir_names(&sub)? {
+        clear(top, &sub, &n, depth + 1, moved)?;
     }
     unlinkat(dir, name, AtFlags::REMOVEDIR)
 }
 
-/// A build step's view of the fetch cache (hgl-ai#559 A6): `cargo/` and `npm/` read
-/// only, nothing else of it (not `runs/`, which hold other builds' staged checkouts).
+/// A build step's view of the fetch cache (hgl-ai#559 A6): `cargo/`, `npm/` and
+/// `sources/` read only, nothing else of it (not `runs/`, which hold other builds'
+/// staged checkouts).
 /// The builder-step probe composes the same grants.
 pub fn grant_fetch_downloads(launch: &mut Launch, layout: &FetchLayout) -> io::Result<()> {
     launch.grant(&layout.cargo, false)?;
     launch.grant(&layout.npm, false)?;
+    launch.grant(&layout.sources, false)?;
     Ok(())
 }
 
@@ -225,6 +364,31 @@ pub fn fetch_launch(
         None,
     )?;
     compose_fetch(launch, home, layout, rustup_home)
+}
+
+/// The fetch profile for a recipe source's children (hgl-ai#636): the download, with
+/// `network` (HTTPS and DNS), and the listing and extraction, with none
+/// ([`Network::None`]). The run directory is the work root and the only writable
+/// root: no child gets the checkout, `cargo/`, `npm/` or `sources/` (only the
+/// supervisor writes it). Call [`Launch::keep_scratch`] when done.
+pub fn source_launch(run_dir: &Path, network: bool) -> io::Result<Launch> {
+    Launch::new(
+        Role::Fetch,
+        source_network(network),
+        Mode::MultiUser,
+        run_dir,
+        run_dir,
+        run_dir,
+        None,
+    )
+}
+
+fn source_network(network: bool) -> Network {
+    if network {
+        Network::Fetch
+    } else {
+        Network::None
+    }
 }
 
 /// [`fetch_launch`]'s grants on a fetch-role `launch`.
@@ -455,6 +619,7 @@ impl Launch {
                     Network::Local => part!("net-local"),
                     Network::Proxy(_) => part!("net-proxy"),
                     Network::Fetch => part!("net-fetch"),
+                    Network::None => part!("net-none"),
                 },
                 part!("deny-last")
             ),
@@ -1355,5 +1520,155 @@ mod tests {
             assert_eq!(status.success(), !refuse);
             assert_eq!(marker.exists(), !refuse);
         }
+    }
+
+    /// hgl-ai#636 review: a recipe source's children get their run directory as the work
+    /// root and nothing else of the host. The listing and extraction have no network,
+    /// loopback included; the download has the fetch's.
+    #[test]
+    fn a_source_child_gets_only_its_run_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run_dir = tmp.path().join("runs/run-x");
+        for d in [
+            &run_dir,
+            &tmp.path().join("darwin-tmp"),
+            &tmp.path().join("darwin-cache"),
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        for network in [false, true] {
+            // As source_launch composes it, past the service-account check.
+            let run = Launch::prepare(
+                Role::Fetch,
+                source_network(network),
+                Mode::MultiUser,
+                &run_dir,
+                &run_dir,
+                &run_dir,
+                None,
+                &tmp.path().join("darwin-tmp"),
+                &tmp.path().join("darwin-cache"),
+            )
+            .unwrap();
+            let canonical = run_dir.canonicalize().unwrap();
+            for (k, v) in &run.params {
+                if k.starts_with("ROOT") {
+                    panic!("{network}: a grant beyond the run directory: {v:?}");
+                }
+                if k == "WORK" || k == "CACHE" {
+                    assert_eq!(PathBuf::from(v), canonical, "{k}");
+                }
+            }
+            let text = format!("{}\n{}", run.profile, run.final_rules);
+            assert!(text.contains(part!("role-fetch")));
+            assert_eq!(text.contains(part!("net-fetch")), network);
+            assert_eq!(text.contains(part!("net-none")), !network);
+            assert!(!text.contains(part!("net-local")));
+        }
+    }
+
+    /// hgl-ai#863 review: a tree of any depth is removed, with its links not followed
+    /// and a name the remover would move a directory to already taken.
+    #[test]
+    fn remove_at_removes_any_depth() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept"), "").unwrap();
+        let mut d = root.path().join("tree");
+        for i in 0..5 * REMOVE_OPEN {
+            d.push(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("file"), "x").unwrap();
+        symlink(&outside, d.join("link")).unwrap();
+        std::fs::write(root.path().join("tree/.hgl-ai-removing-1"), "").unwrap();
+        std::fs::create_dir(root.path().join("tree/.hgl-ai-removing-2")).unwrap();
+        std::fs::write(root.path().join("tree/.hgl-ai-removing-2/f"), "").unwrap();
+        let dir = std::fs::File::open(root.path()).unwrap();
+        remove_at(&dir, c"tree").unwrap();
+        assert!(!root.path().join("tree").exists());
+        assert!(outside.join("kept").is_file());
+    }
+
+    /// hgl-ai#863 review 5914: directories their owner cannot change (0555), list or
+    /// enter (0000), at any depth, are removed with their contents. A link to such a
+    /// directory outside is not followed, and the outside keeps its mode.
+    #[test]
+    fn remove_at_removes_read_only_directories() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let tree = root.path().join("tree");
+        let mut deep = tree.join("deep");
+        let mut chain = Vec::new();
+        for i in 0..2 * REMOVE_OPEN {
+            deep.push(format!("d{i}"));
+            chain.push(deep.clone());
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("README"), "").unwrap();
+        std::fs::write(tree.join("README"), "").unwrap();
+        symlink(&outside, tree.join("link")).unwrap();
+        for d in chain.iter().rev() {
+            mode(d, 0o555);
+        }
+        mode(&outside, 0o555);
+        mode(&tree, 0o555);
+        let dir = std::fs::File::open(root.path()).unwrap();
+        remove_at(&dir, c"tree").unwrap();
+        assert!(!tree.exists());
+        assert_eq!(
+            std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        mode(&outside, 0o755);
+    }
+
+    /// hgl-ai#863 review 5945: a directory that cannot be opened (0000) is changed only
+    /// through its own inode. Linux removes it; elsewhere removal fails closed.
+    #[test]
+    fn an_unopenable_directory_is_changed_only_through_its_inode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        let mode_of = |p: &Path| std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        let root = tempfile::tempdir().unwrap();
+        let dir = std::fs::File::open(root.path()).unwrap();
+        let stat = |n: &std::ffi::CStr| {
+            rustix::fs::statat(&dir, n, rustix::fs::AtFlags::SYMLINK_NOFOLLOW).unwrap()
+        };
+        let shut = root.path().join("shut");
+        let other = root.path().join("other");
+        for d in [&shut, &other] {
+            std::fs::create_dir(d).unwrap();
+            std::fs::write(d.join("file"), "").unwrap();
+            mode(d, 0o000);
+        }
+        // The entry is now another directory, or a link to one: nothing is changed.
+        assert_eq!(
+            grant_unopenable(&dir, c"shut", &stat(c"other")),
+            Err(rustix::io::Errno::ACCESS)
+        );
+        symlink(&other, root.path().join("link")).unwrap();
+        assert!(grant_unopenable(&dir, c"link", &stat(c"other")).is_err());
+        assert_eq!((mode_of(&shut), mode_of(&other)), (0, 0));
+
+        let removed = remove_at(&dir, c"shut");
+        if cfg!(target_os = "linux") {
+            removed.unwrap();
+            assert!(!shut.exists());
+        } else {
+            assert_eq!(removed, Err(rustix::io::Errno::ACCESS));
+            assert_eq!(mode_of(&shut), 0);
+            mode(&shut, 0o755);
+        }
+        assert_eq!(mode_of(&other), 0);
+        mode(&other, 0o755);
     }
 }

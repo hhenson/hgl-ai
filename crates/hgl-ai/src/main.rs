@@ -73,6 +73,16 @@ enum Command {
         link_source: std::path::PathBuf,
         net_host: String,
     },
+    /// A recipe source's profile canaries (hgl-ai#636), run by the fetch probe.
+    #[cfg(target_os = "macos")]
+    #[command(hide = true)]
+    SeatbeltObserveSource {
+        run_dir: std::path::PathBuf,
+        checkout: std::path::PathBuf,
+        fetch_root: std::path::PathBuf,
+        /// `download` (with network) or `extract`.
+        phase: String,
+    },
     /// Manage this host's seats.
     Seat(cmd::seat::Args),
     /// Start or attach an interactive agent session for a seat.
@@ -303,6 +313,21 @@ fn dispatch(
                 control,
                 link_source,
                 net_host,
+            })?;
+            Ok(0)
+        }),
+        #[cfg(target_os = "macos")]
+        Command::SeatbeltObserveSource {
+            run_dir,
+            checkout,
+            fetch_root,
+            phase,
+        } => Box::pin(async move {
+            hgl_ai_seatbelt::probe::observe_source(&hgl_ai_seatbelt::probe::SourceCanaries {
+                run_dir,
+                checkout,
+                fetch_root,
+                network: phase == "download",
             })?;
             Ok(0)
         }),
