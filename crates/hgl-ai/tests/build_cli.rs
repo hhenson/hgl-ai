@@ -1949,7 +1949,9 @@ fn seat_submits_a_recipe_build_under_its_profile() {
     // A sibling of the configuration, in the same directory, with no grant.
     let secret = dir.join("secret.token");
     std::fs::write(&secret, "fixture\n").unwrap();
-    let recipe = dir.join("recipe.toml");
+    // The recipe lives under the task directory (the seat's work grant); the
+    // sibling token stays in the configuration directory without a grant.
+    let recipe = task.join("recipe.toml");
     std::fs::write(
         &recipe,
         format!(
