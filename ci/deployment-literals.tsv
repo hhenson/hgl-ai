@@ -266,7 +266,9 @@ crates/install/src/system.rs	coord	1	protocol	coord is a protocol role or docume
 crates/install/src/system.rs	~/.config/hgl-ai/hub.token	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/install/src/system.rs	~/.local/share/hgl-ai/system-units	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/install/src/train.rs	github.com	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
+crates/install/src/users/accounts.rs	CONTROLLER	1	protocol	CONTROLLER is a protocol role or documentation label in crates/install/src/users/accounts.rs; only routing identities are deployment settings
 crates/install/src/users/accounts.rs	COORD	1	protocol	COORD is a protocol role or documentation label in crates/install/src/users/accounts.rs; only routing identities are deployment settings
+crates/install/src/users/registry.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/install/src/users/registry.rs; only routing identities are deployment settings
 crates/install/src/users/registry.rs	coord	1	protocol	coord is a protocol role or documentation label in crates/install/src/users/registry.rs; only routing identities are deployment settings
 crates/notify/src/email.rs	localhost	2	deployment	Reviewed host deployment literal at crates/notify/src/email.rs; replacement is tracked through #839
 crates/owner/src/event.rs	architect	1	deployment	Configured architect recipient/seat binding remains hard-coded; replace through role bindings (#855)
@@ -455,6 +457,7 @@ docs/install-profiles.md	_hgl-build	2	deployment	OS role account identity moves 
 docs/install-profiles.md	antigravity.google	1	provenance	antigravity.google is an external vendor publication cited by the operator guide; retain attribution (#856)
 docs/install-profiles.md	claude-haiku-4-5	1	deployment	Concrete model default remains in source or operator guidance; move deployment choices to example/profile configuration (#850/#856)
 docs/install-profiles.md	console.cloud.google.com	1	provenance	console.cloud.google.com is an external vendor publication cited by the operator guide; retain attribution (#856)
+docs/install-profiles.md	controller	4	protocol	controller is a protocol role or documentation label in docs/install-profiles.md; only routing identities are deployment settings
 docs/install-profiles.md	coord	1	protocol	coord is a protocol role or documentation label in docs/install-profiles.md; only routing identities are deployment settings
 docs/install-profiles.md	developer.apple.com	1	provenance	developer.apple.com is an external vendor publication cited by the operator guide; retain attribution (#856)
 docs/install-profiles.md	github.com	5	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
