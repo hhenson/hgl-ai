@@ -2054,3 +2054,39 @@ fn a_running_git_defers_recovery_with_the_journal_kept() {
     let done = e.turn_end().unwrap();
     assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
 }
+
+/// Review 16722 P1 (Linux): a step outside the bridge's PID namespace (a sandboxed
+/// command's own), or given none, cannot see every git writer: fresh publication and a
+/// journal replay both defer, nothing published, the journal kept.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_step_outside_the_bridges_pid_namespace_defers() {
+    let e = env();
+    for ns in [Some("pid:[1]".to_string()), None] {
+        let mut r = rules();
+        r.pid_ns = ns;
+        e.write("a.txt", "one\n");
+        match e
+            .trees
+            .work_checkpoint(&e.dir, &e.file, "A", &r)
+            .unwrap()
+            .unwrap_err()
+        {
+            Refused::Blocked(why) => assert!(why.contains("PID namespace"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(e.head(), e.file.start, "nothing committed");
+        assert_eq!(e.pushes(), 0);
+    }
+    e.stopped_at(Until::Ref);
+    let made = e.head();
+    let mut r = rules();
+    r.pid_ns = Some("pid:[1]".into());
+    let err = e.trees.work_turn_end(&e.dir, &e.file, &r).unwrap_err();
+    assert!(err.to_string().contains("the journal is kept"), "{err}");
+    assert_eq!(e.record().committing.map(|j| j.commit), Some(made.clone()));
+    assert_eq!(e.pushes(), 0);
+    // In the bridge's own namespace: published.
+    let done = e.turn_end().unwrap();
+    assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
+}

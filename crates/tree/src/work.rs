@@ -110,6 +110,10 @@ pub struct Rules {
     pub files: Vec<regex::Regex>,
     pub lines: Vec<regex::Regex>,
     pub max_file_bytes: u64,
+    /// Linux: the PID namespace in which every process that can touch the checkout is
+    /// visible, the bridge's (agents' processes run in it or below it). A step running in
+    /// any other, or with none given, cannot see every git writer: it defers.
+    pub pid_ns: Option<String>,
 }
 
 impl Rules {
@@ -126,6 +130,7 @@ impl Rules {
             files: compile(&cfg.github.hygiene_files)?,
             lines: compile(&cfg.github.hygiene_lines)?,
             max_file_bytes: cfg.bridge.max_file_bytes,
+            pid_ns: own_pid_ns(),
         })
     }
 }
@@ -550,7 +555,7 @@ impl Trees {
         };
         // A commit a stopped step journaled: finished, or found never applied.
         if let Some(j) = rec.committing.clone() {
-            self.finish_journal(dir, &src, &git_dir, local, &j, rec, &mut locks)?;
+            self.finish_journal(dir, &src, &git_dir, local, &j, rec, &mut locks, rules)?;
         }
         // The merge state, read once under the locks: the commit is made of it and the
         // branch moves only while it is exactly this.
@@ -623,7 +628,7 @@ impl Trees {
         } else if merge_heads(&git_dir)? != merge {
             Some("the merge state changed during the step".to_string())
         } else {
-            git_running(&src)?
+            git_running(&src, rules)?
         };
         if let Some(why) = verified {
             let _ = std::fs::remove_file(&staged);
@@ -880,6 +885,7 @@ impl Trees {
         j: &Journal,
         rec: &mut WorkRecord,
         locks: &mut CheckoutLocks,
+        rules: &Rules,
     ) -> Result<()> {
         let head = self.rev(src, format!("refs/heads/{local}"))?;
         if head == j.commit && (!locks.hold_head()? || !locks.on_branch(local)?) {
@@ -887,7 +893,7 @@ impl Trees {
                 "HEAD is locked or off the task branch; the journal is kept".into(),
             ));
         }
-        if let Some(why) = git_running(src)? {
+        if let Some(why) = git_running(src, rules)? {
             return Err(TreeError::Invalid(format!("{why}; the journal is kept")));
         }
         // On the branch already, or applied again now from its parent.
@@ -1449,11 +1455,39 @@ impl Drop for MarkedLock {
 /// Why the step defers: a git process whose working directory is in the checkout `src`
 /// (not this process). `None` when there is none. A listing that cannot be read is an
 /// error: the step defers then too.
-fn git_running(src: &Path) -> Result<Option<String>> {
+fn git_running(src: &Path, rules: &Rules) -> Result<Option<String>> {
+    // Linux: only in the bridge's PID namespace is every process of the checkout visible;
+    // a command sandboxed in a namespace of its own (Codex runs each in one) cannot see a
+    // sibling's git. The decision is then the bridge's, at turn end.
+    if cfg!(target_os = "linux") {
+        let own = own_pid_ns();
+        if own.is_none() || rules.pid_ns != own {
+            return Ok(Some(
+                "this command cannot see every process of the checkout (its PID namespace is not the bridge's); deferred to the bridge's step at turn end".into(),
+            ));
+        }
+    }
     let pids = git_processes_in(src)?;
     Ok(pids
         .first()
         .map(|pid| format!("a git (pid {pid}) is running in the checkout; deferred until it ends")))
+}
+
+/// The environment variable that gives a turn the bridge's PID namespace ([`Rules::pid_ns`]).
+pub const PIDNS_ENV: &str = "HGL_AI_PIDNS";
+
+/// This process's PID namespace (`pid:[<inode>]`), on Linux.
+pub fn own_pid_ns() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link("/proc/self/ns/pid")
+            .ok()
+            .map(|p| p.display().to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// The pids of `git*` processes whose working directory is inside `src`.

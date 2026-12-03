@@ -6,6 +6,7 @@
 
 use super::*;
 
+#[cfg(feature = "integration-tests")]
 fn real_git() -> PathBuf {
     std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|d| d.join("git"))
@@ -16,6 +17,7 @@ fn real_git() -> PathBuf {
 /// Pushes are logged to `<dir>/pushes`. While `<dir>/hold-before` exists a push waits
 /// before it reaches origin, then fails; while `<dir>/hold-after` exists it waits after
 /// origin took it. A waiting push touches `<dir>/at-push`.
+#[cfg(feature = "integration-tests")]
 fn git_wrapper(dir: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let bin = dir.join("bin");
@@ -51,6 +53,7 @@ exec '{git}' "$@"
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+#[cfg(feature = "integration-tests")]
 fn pushes(dir: &Path) -> Vec<String> {
     std::fs::read_to_string(dir.join("pushes"))
         .unwrap_or_default()
@@ -220,6 +223,10 @@ fn the_work_commands_commit_push_and_report_in_the_turns_tree() {
     let run = |args: &[&str]| {
         let mut c = hgl(&p, args);
         isolate(&mut c, &d.0);
+        // The bridge's PID namespace, as the bridge gives it to a turn (Linux).
+        if let Some(ns) = hgl_ai_tree::work::own_pid_ns() {
+            c.env(hgl_ai_tree::work::PIDNS_ENV, ns);
+        }
         c.env("HGL_AI_TASK_DIR", &made.dir).output().unwrap()
     };
     let checkpoint = [
@@ -279,5 +286,115 @@ fn the_work_commands_commit_push_and_report_in_the_turns_tree() {
         err(&o).contains("HGL_AI_TASK_DIR is not set"),
         "{}",
         err(&o)
+    );
+}
+
+/// Review 16722 P1 (Linux): sibling commands sharing a checkout, each in a PID namespace of
+/// its own (as Codex runs them). A checkpoint in such a namespace cannot see the sibling's
+/// git: it defers and publishes nothing. In the bridge's namespace the same git is seen and
+/// the checkpoint defers on it; once it ends, the checkpoint publishes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_checkpoint_in_a_sandboxed_pid_namespace_defers() {
+    let unshare = ["-Urpf", "--mount-proc"];
+    let probe = Command::new("unshare").args(unshare).arg("true").output();
+    if !probe.is_ok_and(|o| o.status.success()) {
+        eprintln!("skipped: no unprivileged PID namespaces (unshare -Urpf --mount-proc)");
+        return;
+    }
+    let d = Scratch::new("work-pidns");
+    let g = git(&d.0);
+    let (_bare, seed) = remote(&g, &d.0, "demo");
+    std::fs::write(
+        d.0.join("gitconfig"),
+        "[user]\n\tname = bot\n\temail = bot@example.invalid\n",
+    )
+    .unwrap();
+    let (mut cfg, p) = config(&d.0, "nats://127.0.0.1:1", &d.0.join("none.token"));
+    cfg.bridge.work = hgl_ai_config::WorkMode::Assist;
+    cfg.save(&p).unwrap();
+    let trees = Trees::new(&cfg, g.clone()).unwrap();
+    let made = trees
+        .create(
+            &Seat::new("w1").unwrap(),
+            &TaskKey {
+                repo: "demo".into(),
+                issue: 4,
+            },
+            &Create::Implement {
+                title: "Four".into(),
+                base: None,
+            },
+        )
+        .unwrap();
+    trees
+        .work_begin(
+            &made.dir,
+            hgl_ai_tree::work::Stamp {
+                seat: "w1".into(),
+                family: "gpt".into(),
+                model: "gpt-6.2-astra".into(),
+            },
+        )
+        .unwrap();
+    let branch = made.file.branch.clone().unwrap();
+    let src = made.dir.join("src");
+    let msg = d.0.join("msg.txt");
+    std::fs::write(&msg, "Add four\n").unwrap();
+    std::fs::write(src.join("four.txt"), "4\n").unwrap();
+    let ns = hgl_ai_tree::work::own_pid_ns().expect("a PID namespace on Linux");
+    let checkpoint = |sandboxed: bool| {
+        let mut c = if sandboxed {
+            let mut c = Command::new("unshare");
+            c.args(unshare).arg(env!("CARGO_BIN_EXE_hgl-ai"));
+            c
+        } else {
+            Command::new(env!("CARGO_BIN_EXE_hgl-ai"))
+        };
+        c.arg("--config")
+            .arg(&p)
+            .args(["work", "checkpoint", "--message-file"])
+            .arg(&msg)
+            .env_remove("HGL_AI_CONFIG")
+            .env("HGL_AI_TASK_DIR", &made.dir)
+            .env(hgl_ai_tree::work::PIDNS_ENV, &ns)
+            .stdin(Stdio::null());
+        isolate(&mut c, &d.0);
+        c.output().unwrap()
+    };
+    let origin = || {
+        g.run(
+            &seed,
+            ["ls-remote", "origin", &format!("refs/heads/{branch}")],
+        )
+        .unwrap()
+    };
+    // A sibling command's git, active in the checkout.
+    let mut sibling = Command::new("git")
+        .current_dir(&src)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let o = checkpoint(true);
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    assert!(
+        err(&o).contains("PID namespace is not the bridge's"),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(origin(), "", "nothing published");
+    let o = checkpoint(false);
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    assert!(err(&o).contains("running in the checkout"), "{}", err(&o));
+    assert_eq!(origin(), "", "nothing published");
+    drop(sibling.stdin.take());
+    sibling.wait().unwrap();
+    let o = checkpoint(false);
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(
+        !origin().is_empty(),
+        "published once the sibling's git ended"
     );
 }

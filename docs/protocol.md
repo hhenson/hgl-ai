@@ -500,6 +500,11 @@ standing Ready while it is retained.
        cannot be read counts as one). Else nothing is written: the locks go, so a writer
        still running (a checkout or abort past its index write) can finish, and the step
        is deferred to the next one. A recovery defers the same way, keeping the journal.
+       On Linux every process of the checkout is visible only from the bridge's PID
+       namespace or above (agents' processes run in it or below it); the bridge gives it
+       to each turn as `HGL_AI_PIDNS`. A step in any other namespace (a command sandboxed
+       in one of its own, as Codex runs each) or given none defers the same way: the
+       bridge's step at turn end, which runs in that namespace, makes the decision.
      - The commit is pinned (`refs/hgl-ai/owed/<local>`, kept until origin holds it) and
        journaled in `work.json` (`committing`).
      - The branch moves by compare-and-set from the head read, only with no unmerged

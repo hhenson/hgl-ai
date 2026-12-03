@@ -45,7 +45,10 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     match args.cmd {
         Cmd::Checkpoint { message_file } => {
             let text = read_message(&message_file)?;
-            let rules = Rules::new(&cfg)?;
+            let mut rules = Rules::new(&cfg)?;
+            // The namespace every process of the turn is visible from: the bridge's, which
+            // it gives the turn. This command's own may be a sandbox's (PROTO-28).
+            rules.pid_ns = std::env::var(work::PIDNS_ENV).ok();
             let done = tokio::task::spawn_blocking(move || {
                 trees.work_checkpoint(&dir, &file, &text, &rules)
             })

@@ -1118,6 +1118,12 @@ impl<B: BusApi> Bridge<B> {
             ("HGL_AI_ROLE", seat.cfg.role.as_str().into()),
         ];
         spec.env.extend(env.into_iter().map(|(k, v)| (k.into(), v)));
+        // The bridge's PID namespace: a commit step the turn runs checks it runs there
+        // (PROTO-28).
+        if let Some(ns) = hgl_ai_tree::work::own_pid_ns() {
+            spec.env
+                .push((hgl_ai_tree::work::PIDNS_ENV.into(), ns.into()));
+        }
         if let Some(revision) = runbook.as_ref().map(|r| r.revision) {
             // The revision this turn runs under, for its turn record (hgl-ai#728).
             spec.env.push((
