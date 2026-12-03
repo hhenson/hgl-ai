@@ -459,7 +459,8 @@ pub struct Round {
     pub repos: Vec<RepoRound>,
     /// Configured repositories the forge gave no answer for.
     pub missing: Vec<String>,
-    /// The read allowance the provider reports after the round.
+    /// The read allowance the provider reports after the round; a provider without one
+    /// reports [`crate::table::RateLimit::unmetered`].
     pub allowance: crate::table::RateLimit,
 }
 

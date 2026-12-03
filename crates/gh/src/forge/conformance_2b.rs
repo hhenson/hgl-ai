@@ -282,6 +282,19 @@ async fn a_round_the_provider_cannot_satisfy_is_refused() {
     assert!(gh.calls().is_empty(), "{:?}", gh.calls());
 }
 
+/// A provider without an allowance never sets `hold` from a round, and never stops paging.
+#[test]
+fn an_unmetered_allowance_never_holds() {
+    use crate::table::{HoldChange, RateLimit, hold_after};
+    let unmetered = RateLimit::unmetered();
+    assert!(!unmetered.low(1000));
+    assert!(unmetered.before_next_page(1000).is_ok());
+    assert_eq!(
+        hold_after(&unmetered, 1000, None, chrono::Utc::now()),
+        HoldChange::Keep
+    );
+}
+
 fn source(rel: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
     let src = std::fs::read_to_string(&path)

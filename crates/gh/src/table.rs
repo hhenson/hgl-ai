@@ -233,6 +233,16 @@ pub struct RateLimit {
 }
 
 impl RateLimit {
+    /// The allowance a provider without one reports: never low, so no `hold` follows it.
+    pub fn unmetered() -> Self {
+        Self {
+            limit: 0,
+            cost: 0,
+            remaining: u64::MAX,
+            reset_at: String::new(),
+        }
+    }
+
     pub(crate) fn before_next_page(&self, floor: u64) -> Result<()> {
         if self.low(floor) {
             return Err(Error::GraphqlReserve(self.clone()));
