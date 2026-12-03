@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 pub mod builder;
 pub mod console;
 pub mod fleet;
-pub mod forge;
+pub mod forge_install;
 pub mod github;
 pub mod turns;
 mod work_labels;
@@ -25,8 +25,9 @@ pub use console::{
     Person, SmtpTls, Unresolved, User,
 };
 pub use fleet::{Fleet, Preference};
-pub use forge::{
-    Forge, ForgeCredential, ForgeDatabase, ForgeRole, ForgeServer, ForgeUser, parse_version,
+pub use forge_install::{
+    ForgeCredential, ForgeDatabase, ForgeInstall, ForgeRole, ForgeServer, ForgeUser, SeatAccess,
+    parse_version,
 };
 pub use github::{ImplementorPool, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap};
 pub use owner::{Owner, OwnerTimeZone};
@@ -143,9 +144,11 @@ pub struct Config {
     /// The Slack Q&A adapter (server side only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slack: Option<slack::Slack>,
-    /// The internal forge (docs/install-profiles.md, Forge; design §12).
+    /// How this host installs, provisions and checks the internal forge
+    /// (docs/install-profiles.md, Forge; design §12). Private to the install: the shared
+    /// `[forge]` profiles belong to the resolver (hgl-ai#847).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forge: Option<forge::Forge>,
+    pub forge_install: Option<forge_install::ForgeInstall>,
     /// On a hub host whose server side runs as its own OS user (the client's
     /// configuration): that user, for `server status` and `doctor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -959,6 +962,14 @@ fn toml_str(s: &str) -> String {
 }
 
 impl Config {
+    /// `[forge_install]` with the owner and repositories resolved (the seam to the shared
+    /// resolver, hgl-ai#847); `None` when this host installs no forge.
+    pub fn forge_install_resolved(&self) -> Option<forge_install::ForgeInstall> {
+        self.forge_install
+            .as_ref()
+            .and_then(|f| f.resolve(&self.github.owner, &self.github.repos).ok())
+    }
+
     /// A fresh configuration for `host` with defaults everywhere else.
     pub fn new(host: impl Into<String>) -> Self {
         Config {
@@ -981,7 +992,7 @@ impl Config {
             turns: Turns::default(),
             console: None,
             slack: None,
-            forge: None,
+            forge_install: None,
             server_user: None,
             builder: Builder::default(),
             bridge: Bridge::default(),
@@ -1268,8 +1279,10 @@ impl Config {
         if let Some(s) = &self.slack {
             s.validate().map_err(ConfigError::Invalid)?;
         }
-        if let Some(f) = &self.forge {
+        if let Some(f) = &self.forge_install {
             f.validate().map_err(ConfigError::Invalid)?;
+            f.resolve(&self.github.owner, &self.github.repos)
+                .map_err(ConfigError::Invalid)?;
         }
         builder::validate(&self.builder, &self.host).map_err(ConfigError::Invalid)?;
         for d in [

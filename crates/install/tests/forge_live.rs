@@ -14,10 +14,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use hgl_ai_config::{Forge, ForgeCredential, ForgeRole};
+use hgl_ai_config::{ForgeCredential, ForgeInstall, ForgeRole};
 use hgl_ai_install::doctor::{Check, Level, forge_checks};
 use hgl_ai_install::forge::api::{Boxed, Client, Http, Reply, Req, Target};
-use hgl_ai_install::forge::{product_cmd, provision, render};
+use hgl_ai_install::forge::{adopt, product_cmd, provision, render};
 use hgl_ai_install::{Env, RealSystem, System};
 
 struct Running(Child);
@@ -82,7 +82,7 @@ fn git(dir: &Path, home: &Path, token: Option<&str>, args: &[&str]) -> (bool, St
     )
 }
 
-fn token(sys: &RealSystem, f: &Forge, user: &str, name: &str, scopes: &str) -> String {
+fn token(sys: &RealSystem, f: &ForgeInstall, user: &str, name: &str, scopes: &str) -> String {
     let s = f.server.as_ref().unwrap();
     let out = sys
         .run(&product_cmd(
@@ -110,10 +110,12 @@ fn read(p: &Path) -> String {
     std::fs::read_to_string(p).unwrap().trim().to_string()
 }
 
+/// The failures, but for the context checks: they run this executable as `hgl-ai forge probe`,
+/// which the test harness is not.
 fn failures(checks: &[Check]) -> Vec<String> {
     checks
         .iter()
-        .filter(|c| c.level == Level::Fail)
+        .filter(|c| c.level == Level::Fail && !c.name.contains("context"))
         .map(Check::line)
         .collect()
 }
@@ -132,7 +134,7 @@ async fn a_real_forge_holds_each_row_and_doctor_sees_a_departure() {
         .to_string();
     let port = free_port();
     let data = root.join("data");
-    let f: Forge = toml::from_str(&format!(
+    let f: ForgeInstall = toml::from_str(&format!(
         r#"
 product = "forgejo"
 lts_line = "15"
@@ -183,11 +185,24 @@ role = "builder"
         jwt_secret: secret("JWT_SECRET"),
         lfs_jwt_secret: secret("LFS_JWT_SECRET"),
     };
-    std::fs::write(
-        render::ini_path(s),
-        render::app_ini(&f, s, &secrets).unwrap(),
-    )
-    .unwrap();
+    // A forge that is not laid out as the profile would: its database and repositories are
+    // elsewhere, which adoption must keep.
+    let db = root.join("custom-db");
+    let repos = root.join("custom-repos");
+    std::fs::create_dir_all(&db).unwrap();
+    std::fs::create_dir_all(&repos).unwrap();
+    let ini = render::app_ini(&f, s, &secrets)
+        .unwrap()
+        .replace(
+            &format!("PATH = {}/data/forge.db", data.display()),
+            &format!("PATH = {}/forge.db", db.display()),
+        )
+        .replace(
+            &format!("ROOT = {}/repos", data.display()),
+            &format!("ROOT = {}", repos.display()),
+        );
+    assert!(ini.contains("custom-db") && ini.contains("custom-repos"));
+    std::fs::write(render::ini_path(s), &ini).unwrap();
     let migrated = sys.run(&product_cmd(&f, s, &["migrate"])).unwrap();
     assert!(migrated.ok(), "migrate: {}", migrated.detail());
     let owner = sys
@@ -214,24 +229,28 @@ role = "builder"
     std::fs::write(&admin_file, format!("{admin}\n")).unwrap();
     sys.chmod(&admin_file, 0o600).unwrap();
 
-    let _server = Running(
-        Command::new(&bin)
-            .args(["--config", &render::ini_path(s), "--work-path"])
-            .arg(&data)
-            .arg("web")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let start = Instant::now();
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
-        assert!(
-            start.elapsed() < Duration::from_secs(90),
-            "forge did not start"
+    let start_server = || {
+        let server = Running(
+            Command::new(&bin)
+                .args(["--config", &render::ini_path(s), "--work-path"])
+                .arg(&data)
+                .arg("web")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
         );
-        std::thread::sleep(Duration::from_millis(250));
-    }
+        let start = Instant::now();
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(
+                start.elapsed() < Duration::from_secs(90),
+                "forge did not start"
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        server
+    };
+    let server = start_server();
     let client = Client::new(&f.url).unwrap();
 
     // The repository: the import makes it for real; here the owner makes one with a first commit.
@@ -370,4 +389,28 @@ role = "builder"
     provision::provision(&sys, &f, &client).await.unwrap();
     let c = forge_checks(&sys, &f, &http).await;
     assert!(failures(&c).is_empty(), "{c:#?}");
+
+    // Adoption through a restart: the file the forge runs from is accepted as it is, and the
+    // restarted forge still has its repository, its users and its protection.
+    drop(server);
+    let text = std::fs::read_to_string(render::ini_path(s)).unwrap();
+    assert_eq!(text, ini, "nothing rewrote app.ini");
+    assert_eq!(adopt::problems(&text, &f, s), Vec::<String>::new());
+    let _again = start_server();
+    let repo = client
+        .send(Req::get("/repos/fleet/one", &admin))
+        .await
+        .unwrap();
+    assert_eq!(repo.status, 200, "the repository survived the restart");
+    let rule = client
+        .send(Req::get("/repos/fleet/one/branch_protections/main", &admin))
+        .await
+        .unwrap();
+    assert_eq!(rule.status, 200, "the protection survived the restart");
+    let c = forge_checks(&sys, &f, &http).await;
+    assert!(failures(&c).is_empty(), "{c:#?}");
+    assert!(
+        std::fs::read_dir(&db).unwrap().count() > 0 && db.join("forge.db").exists(),
+        "the custom database is the one in use"
+    );
 }

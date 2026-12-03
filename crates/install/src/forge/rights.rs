@@ -79,13 +79,17 @@ pub struct Probe {
     pub method: &'static str,
     /// `{owner}` and `{repo}` are filled in.
     pub path: &'static str,
-    /// A write probe sends an empty JSON object, which no route accepts.
+    /// A write probe sends an empty JSON object (or names something that cannot exist), which
+    /// no route accepts.
     pub body: Option<&'static str>,
+    /// The statuses that show the scope is held. A read holds it only by answering 200;
+    /// a write by rejecting its empty body or its absent target.
+    pub allowed: &'static [u16],
 }
 
 impl Probe {
     pub fn is_write(&self) -> bool {
-        self.body.is_some()
+        self.method != "GET"
     }
     pub fn path_for(&self, owner: &str, repo: &str) -> String {
         self.path.replace("{owner}", owner).replace("{repo}", repo)
@@ -95,61 +99,105 @@ impl Probe {
     }
 }
 
+const READ: &[u16] = &[200];
+const REJECTED: &[u16] = &[400, 422];
+const ABSENT: &[u16] = &[404];
+
 pub const PROBES: &[Probe] = &[
     Probe {
         scope: "read:repository",
         method: "GET",
         path: "/repos/{owner}/{repo}",
         body: None,
+        allowed: READ,
     },
     Probe {
         scope: "read:issue",
         method: "GET",
         path: "/repos/{owner}/{repo}/issues?limit=1",
         body: None,
+        allowed: READ,
     },
     Probe {
         scope: "read:organization",
         method: "GET",
         path: "/user/orgs",
         body: None,
+        allowed: READ,
     },
     Probe {
         scope: "read:notification",
         method: "GET",
         path: "/notifications?limit=1",
         body: None,
+        allowed: READ,
+    },
+    Probe {
+        scope: "read:package",
+        method: "GET",
+        path: "/packages/{owner}",
+        body: None,
+        allowed: READ,
     },
     Probe {
         scope: "write:repository",
         method: "POST",
         path: "/repos/{owner}/{repo}/branches",
         body: Some("{}"),
+        allowed: REJECTED,
     },
     Probe {
         scope: "write:issue",
         method: "POST",
         path: "/repos/{owner}/{repo}/issues",
         body: Some("{}"),
+        allowed: REJECTED,
     },
     Probe {
         scope: "write:organization",
         method: "POST",
         path: "/orgs",
         body: Some("{}"),
+        allowed: REJECTED,
     },
     Probe {
         scope: "write:user",
         method: "POST",
         path: "/user/keys",
         body: Some("{}"),
+        allowed: REJECTED,
     },
     Probe {
         scope: "write:admin",
         method: "POST",
         path: "/admin/users",
         body: Some("{}"),
+        allowed: REJECTED,
     },
+    // Notification thread 0 does not exist; a package nobody made is not found.
+    Probe {
+        scope: "write:notification",
+        method: "PATCH",
+        path: "/notifications/threads/0",
+        body: Some("{}"),
+        allowed: ABSENT,
+    },
+    Probe {
+        scope: "write:package",
+        method: "DELETE",
+        path: "/packages/{owner}/generic/hgl-ai-doctor-probe/0",
+        body: None,
+        allowed: ABSENT,
+    },
+];
+
+/// Scopes the forge has that no request here can show safely: a token with one is not seen.
+/// The install issues none of them.
+pub const UNPROBED: &[&str] = &[
+    "read:misc",
+    "write:misc",
+    "read:activitypub",
+    "write:activitypub",
 ];
 
 /// What a probe's reply shows.
@@ -157,7 +205,8 @@ pub const PROBES: &[Probe] = &[
 pub enum Seen {
     Allowed,
     Denied,
-    /// The reply says nothing about rights (a server error).
+    /// The reply says nothing about rights: a server error, a throttle, a missing resource
+    /// where the scope's own answer was expected.
     Unclear,
     /// A write probe succeeded: the token may have changed something.
     Changed,
@@ -166,9 +215,9 @@ pub enum Seen {
 pub fn classify(p: &Probe, status: u16) -> Seen {
     match status {
         401 | 403 => Seen::Denied,
-        500..=599 => Seen::Unclear,
+        s if p.allowed.contains(&s) => Seen::Allowed,
         200..=299 if p.is_write() => Seen::Changed,
-        _ => Seen::Allowed,
+        _ => Seen::Unclear,
     }
 }
 
@@ -262,14 +311,58 @@ mod tests {
     #[test]
     fn replies_classify_by_status() {
         let read = PROBES[0];
-        let write = PROBES[4];
+        let write = PROBES[5];
         assert_eq!(classify(&read, 200), Seen::Allowed);
-        assert_eq!(classify(&read, 404), Seen::Allowed);
         assert_eq!(classify(&read, 403), Seen::Denied);
         assert_eq!(classify(&write, 422), Seen::Allowed);
+        assert_eq!(classify(&write, 400), Seen::Allowed);
         assert_eq!(classify(&write, 201), Seen::Changed);
-        assert_eq!(classify(&write, 503), Seen::Unclear);
         assert_eq!(classify(&write, 401), Seen::Denied);
+    }
+
+    #[test]
+    fn an_answer_that_is_not_the_scopes_own_is_unclear_not_allowed() {
+        let read = PROBES[0];
+        let write = PROBES[5];
+        // A missing repository, a throttle and a server error say nothing about the token.
+        for status in [404, 429, 500, 503, 301] {
+            assert_eq!(classify(&read, status), Seen::Unclear, "{status}");
+        }
+        assert_eq!(classify(&write, 404), Seen::Unclear);
+        assert_eq!(classify(&write, 429), Seen::Unclear);
+        // Where an absent target is the allowed answer, it is.
+        let absent = PROBES.iter().find(|p| p.scope == "write:package").unwrap();
+        assert_eq!(classify(absent, 404), Seen::Allowed);
+        assert_eq!(classify(absent, 204), Seen::Changed);
+    }
+
+    #[test]
+    fn every_scope_the_forge_names_is_probed_or_listed_as_unprobed() {
+        let all = [
+            "activitypub",
+            "admin",
+            "issue",
+            "misc",
+            "notification",
+            "organization",
+            "package",
+            "repository",
+            "user",
+        ];
+        for c in all {
+            for level in ["read", "write"] {
+                let scope = format!("{level}:{c}");
+                let probed = PROBES.iter().any(|p| p.scope == scope);
+                let listed = UNPROBED.contains(&scope.as_str());
+                // read:user is the identity check; `write:` implies `read:`.
+                let implied =
+                    level == "read" && PROBES.iter().any(|p| p.scope == format!("write:{c}"));
+                assert!(
+                    probed || listed || implied || scope == "read:user",
+                    "{scope} is neither probed nor listed"
+                );
+            }
+        }
     }
 
     #[test]
@@ -277,6 +370,12 @@ mod tests {
         for p in PROBES {
             assert_eq!(p.is_write(), p.scope.starts_with("write:"), "{p:?}");
             assert!(p.body.is_none_or(|b| b == "{}"));
+            assert!(
+                !p.allowed.is_empty()
+                    && p.allowed
+                        .iter()
+                        .all(|s| !(200..300).contains(s) || !p.is_write())
+            );
         }
         assert_eq!(PROBES[0].path_for("o", "r"), "/repos/o/r");
     }

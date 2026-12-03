@@ -4,6 +4,8 @@
 use hgl_ai_install::forge::{self, api};
 use hgl_ai_install::{self as install, DryRun, Env, RealSystem, System};
 
+use std::io::Read as _;
+
 use super::{Ctx, EXIT_OK};
 
 #[derive(clap::Args)]
@@ -28,6 +30,16 @@ enum Sub {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Place the token the hub issued for this host, after checking it is that user's and has
+    /// its row's rights and no others. Run as the bridge's own user on the consuming host.
+    Credential {
+        #[command(subcommand)]
+        cmd: CredentialCmd,
+    },
+    /// What this context can do with the forge: the credential, a fetch, a port read
+    /// (what `doctor` runs in the bridge's context and a turn's).
+    #[command(hide = true)]
+    Probe,
     /// Upgrade within the LTS line: dump, switch the binary, restart, and go back on failure.
     /// Run as root on the forge's host.
     Upgrade {
@@ -40,11 +52,20 @@ enum Sub {
     },
 }
 
-fn forge_config(sys: &dyn System) -> anyhow::Result<hgl_ai_config::Forge> {
+#[derive(clap::Subcommand)]
+enum CredentialCmd {
+    /// Install the token: `--from FILE`, or `--from -` for standard input.
+    Install {
+        #[arg(long, value_name = "FILE")]
+        from: String,
+    },
+}
+
+fn forge_config(sys: &dyn System) -> anyhow::Result<hgl_ai_config::ForgeInstall> {
     install::load_config(sys, sys.env())
         .map_err(super::server::lift)?
-        .and_then(|c| c.forge)
-        .ok_or_else(|| anyhow::anyhow!("no [forge] in {}", sys.env().config_path.display()))
+        .and_then(|c| c.forge_install_resolved())
+        .ok_or_else(|| anyhow::anyhow!("no [forge_install] in {}", sys.env().config_path.display()))
 }
 
 pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
@@ -69,6 +90,30 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 println!("{line}");
             }
         }
+        Sub::Credential {
+            cmd: CredentialCmd::Install { from },
+        } => {
+            let f = forge_config(&real)?;
+            let text = if from == "-" {
+                let mut t = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin().take(1024), &mut t)?;
+                t
+            } else {
+                std::fs::read_to_string(&from)?
+            };
+            let client = api::Client::new(&f.url).map_err(anyhow::Error::msg)?;
+            for line in forge::credential::install_credential(&real, &f, &client, &text)
+                .await
+                .map_err(super::server::lift)?
+            {
+                println!("{line}");
+            }
+        }
+        Sub::Probe => {
+            let f = forge_config(&real)?;
+            let client = api::Client::new(&f.url).map_err(anyhow::Error::msg)?;
+            print!("{}", forge::probe::run(&real, &f, &client).await);
+        }
         Sub::Upgrade { to, dry_run } => {
             let sys: &dyn System = if dry_run { &dry } else { &real };
             let f = forge_config(sys)?;
@@ -79,7 +124,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 let mut cfg = install::load_config(sys, sys.env())
                     .map_err(super::server::lift)?
                     .ok_or_else(|| anyhow::anyhow!("configuration vanished"))?;
-                if let Some(f) = cfg.forge.as_mut() {
+                if let Some(f) = cfg.forge_install.as_mut() {
                     f.version = to;
                 }
                 install::save_config(sys, sys.env(), &cfg).map_err(super::server::lift)?;

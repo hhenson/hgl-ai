@@ -994,62 +994,91 @@ configuration unless `--purge`. Both installers take `--dry-run`, and
 
 ## Forge (hub host)
 
-The fleet's internal forge (docs/design.md §12, FORGE-3 and FORGE-4; hgl-ai#820):
-Forgejo on the hub's hardware, on its LTS line, with no public address. The product is the
-design's suggestion and not yet the owner's decision, so the product, the address, the
-owner account and the download source are all `[forge]` configuration; nothing in the
-code names them. Linux only (a systemd service). Backup, restore and the import are
+The fleet's internal forge (docs/design.md §12, FORGE-3, FORGE-4 and FORGE-19; hgl-ai#820):
+Forgejo on its LTS line, on the hub's hardware, with no public address (the owner's decision
+A on #820). The product, its address, the owner account and the download source are
+configuration, not code. Linux only (a systemd service). Backup, restore and the import are
 separate (hgl-ai#826, #827).
 
+This section's `[forge_install]` is private to the install: how this host installs,
+provisions and checks the forge, and which token it holds. The shared `[forge]` profiles
+(endpoints, owners and the per-repository selection; hgl-ai#839, #847) are not defined here.
+`ForgeInstall::resolve` is the one place that reads them for the install; until that
+resolver lands it takes the owner and repositories from `[github] owner, repos` (this
+section may name its own) and the address from `url`.
+
 ```toml
-[forge]
+[forge_install]
 product = "forgejo"
 lts_line = "15"
 version = "15.0.12"            # what `forge install` installs; `forge upgrade` moves it
 url = "https://forge.example"  # as clients see it (a TLS proxy in front is fine)
-owner = "fleet"                # the account that owns the repositories, and administers
-repos = ["hgl-ai"]
-binary = "/usr/local/bin/forgejo"
+binary = "/usr/local/bin/forgejo"   # a link `forge install` makes to the release in bin_dir
+code_owner = "owner-login"     # optional: the repository code owner (CODEOWNERS)
+seat_access = "interim"        # or "confined", after cut-over (FORGE-19)
+seat_launcher = ["/usr/bin/env"]  # how a turn is run on this host; see Contexts
 
-[forge.server]                 # the forge's host only
+[forge_install.server]         # the forge's host only
 listen = "127.0.0.1:3000"      # not a public address
 run_user = "forgejo"
-data_dir = "/var/lib/forgejo"
+data_dir = "/var/lib/forgejo"  # the service's: database, repositories, tokens
+bin_dir = "/opt/forgejo"       # root's: releases, apart from data_dir
 database = "sqlite3"
 download_base = "https://releases.example/download"      # <base>/v<version>/<asset>
 releases_url = "https://releases.example/api/releases"   # JSON array with `tag_name`
 admin_token_file = "/var/lib/forgejo/admin.token"
 
-[[forge.user]]                 # one per row of the table below
+[[forge_install.user]]         # one per row of the table below
 name = "lander"
 role = "lander"
-[[forge.user]]
+[[forge_install.user]]
 name = "bridge-host1"
 role = "bridge"
 
-[forge.credential]             # on a host that holds a token: `doctor` checks it
+[forge_install.credential]     # on a host that holds a token (a bridge host, a builder)
 user = "bridge-host1"
 role = "bridge"
 file = "~/.config/hgl-ai/forge.token"
 ```
 
-1. **Install** (root, on the forge's host). `sudo hgl-ai forge install` makes the
-   service user, downloads the release and checks its SHA-256 against the one published
-   beside it (nothing runs from where it was downloaded), generates the secrets once,
-   writes `app.ini` and the unit, migrates, starts, and makes the owner's administrator
-   account and its token (`admin_token_file`, mode 0600). A second run keeps the
-   secrets and the token. `--dry-run` lists every step and changes nothing.
-2. **Provision** (as `run_user`). `hgl-ai forge provision` makes each `[[forge.user]]`,
-   issues its token with its row's scopes into `<data_dir>/tokens/<name>` (mode 0600),
-   gives it its row's permission on each repository and protects the main branch. Copy
-   a bridge host's or the builders' token to that host by hand, to the file its
-   `[forge.credential]` names. A repository the import has not made yet is skipped; run
-   it again after the import. Each step looks first and acts only when the forge differs,
-   so a run stopped anywhere is finished by the next; two runs cannot overlap.
-3. **Check.** `hgl-ai doctor` reports as below. `forge upgrade --to X.Y.Z` stays on
-   the line: it dumps the data, stops the service, switches the binary, starts it, and
-   goes back to the old binary if the service does not come up. A new LTS line is the
-   owner's decision (`lts_line`).
+1. **Install** (root, on the forge's host). `sudo hgl-ai forge install` makes the service
+   user, downloads the release and checks its SHA-256 against the one published beside it
+   (nothing runs from where it was downloaded), installs it under `bin_dir` with the hash
+   recorded beside it (a release found there later is used only while it still matches),
+   generates the secrets once, writes `app.ini` and the unit, migrates, starts, and makes
+   the owner's administrator account and its token. `bin_dir` and the directory that holds
+   `binary` must not belong to the service user or be group- or world-writable, and no
+   parent of either may belong to it: whoever owns a parent can replace the entry. The
+   install refuses before it writes anything otherwise. `--dry-run` lists every step.
+   - **Adoption.** A forge that already runs has an `app.ini` the install never rewrites.
+     It checks that the file says what `[forge_install]` says (run user, work path, address,
+     `ROOT_URL`, database type, a locked, closed service, every secret present as a value or a
+     `*_URI` file reference) and stops before the first write with the differences when it
+     does not. A custom database or repository root stays where it is. The binary that runs
+     now is copied once to `bin_dir` as `<product>-previous`, which is the rollback target.
+   - A token issuance interrupted between the forge making the token and the file holding it
+     leaves a token nobody can read; the next run issues another under a new name.
+2. **Provision** (as `run_user`). `hgl-ai forge provision` makes each user, issues its token
+   with its row's scopes into `<data_dir>/tokens/<name>` (mode 0600), gives it its row's
+   permission on each repository, gives the code owner admin, and protects the main branch.
+   A new rule asks for the landing fields only; an existing rule is changed in those fields
+   alone (pushes and merges for the lander only, no team, no deploy key, administrators
+   bound): its approvals, status checks and signing are somebody's policy and stay. A
+   repository the import has not made yet is skipped; run it again after the import. Each
+   step looks first, so a run stopped anywhere is finished by the next; two runs cannot
+   overlap.
+3. **Deliver.** On each consuming host, as the bridge's own user, `hgl-ai forge credential
+   install --from -` takes the token on standard input (never as an argument), checks that it
+   is that user's and has its row's rights and no others, and only then writes it to
+   `[forge_install.credential] file` (mode 0600) and makes Git read it through a credential
+   helper in an included configuration file: no token is in a Git configuration or a process
+   argument. A confined turn has neither the file nor the configuration.
+4. **Check.** `hgl-ai doctor`. `forge upgrade --to X.Y.Z` stays on the line and goes
+   forward: it keeps the running binary where a rollback finds it, dumps the data, stops the
+   service, switches, starts, and checks that the new binary answers. On any failure after the
+   stop it links the previous binary back, starts it, and checks that it answers; the error
+   says whether that worked (`ROLLBACK FAILED` when it did not). A new LTS line is the owner's
+   decision.
 
 What each user's token holds (FORGE-4). Every token also reads its own user.
 
@@ -1059,27 +1088,49 @@ What each user's token holds (FORGE-4). Every token also reads its own user.
 | `builder` | `read:repository`, `read:issue` | read | no |
 | `lander` (exactly one) | `write:repository`, `write:issue` | write | yes |
 | `release` | `write:repository` | write | no |
-| the owner (`[forge] owner`) | all, in `admin_token_file` | administrator | by the lander's rule only |
+| the owner (`[forge_install] owner`) | all, in `admin_token_file` | administrator | by the lander's rule only |
 
-The protection of the main branch lets only the lander push or merge, with no team and
-no deploy key, and binds administrators too, so the owner's token is off the landing
-path.
+**Contexts (FORGE-19).** The provider owns its address and credential delivery on each host.
+`doctor` runs the provider's probe, `hgl-ai forge probe` (can the credential be read, can a
+fleet repository be fetched with the host's own Git configuration, can the port be read), in
+each context that consumes the forge on the host: always the bridge's own, and a turn's
+through `seat_launcher`, the command line that runs a program the way a turn is run (an
+unconfined host: `["/usr/bin/env"]`).
+
+| `seat_access` | Bridge cannot read its credential, fetch or read the port | A turn cannot fetch | A turn can read the credential |
+| --- | --- | --- | --- |
+| `interim` (a turn fetches) | fails | fails | healthy |
+| `confined` (after cut-over) | fails | healthy, when the bridge's probe passes | fails |
+
+With no `seat_launcher`, interim fails (a turn that fetches cannot be shown to) and
+confined warns. A host that configures the forge and has neither a server nor a credential
+fails. A skill or a prompt names no forge address and no credential path; a test scans
+`skill/` and the bridge's prompts for the credential's file names and the install's keys.
+The real seat sandbox launchers (macOS Seatbelt, a Linux container) are wired through
+`seat_launcher` and are not exercised by this repository's tests.
 
 `doctor` fails when:
 
 - the service does not answer the owner's token, or runs another LTS line than `lts_line`;
 - its version is behind the latest of the line in `releases_url` (a warning when the
   listing cannot be read);
-- the main branch is not protected for the lander alone, or a user is missing, is an
-  administrator without being the owner, or has another permission than its row;
-- a token is refused, belongs to another user, or has a right outside its row.
+- `main` is not protected for the lander alone; the code owner does not administer a
+  repository; a user is missing, is an administrator without being the owner, or has another
+  permission than its row, or the forge has no permission record for it on a repository
+  that exists;
+- a token is refused, belongs to another user, or has a right outside its row, or a probe
+  gets an answer that is not the scope's own (a missing resource, a throttle, a server error:
+  ambiguous means failed);
+- a context fails as the table says.
 
-The last check cannot read a token's scopes (the forge lists them only to the user's
-password), so it asks the forge: for each scope, one request that is refused for want of
-the scope, and otherwise rejected for its empty body before it changes anything. A
-refusal of a right the row grants, an acceptance of one it does not, and an answer that
-says nothing (a server error) each fail; a write that is accepted is reported as a
-possible change. The owner's token is never used for a probe.
+A token's scopes cannot be read back with the token (the forge lists them only to the
+user's password), so `doctor` asks the forge: for each scope it probes, one request that is
+refused for want of the scope (403) and otherwise answered in one way (a read: 200; a write:
+a rejected empty body, or a missing thing that cannot exist). The probes cover the read scopes
+of repository, issue, organization, notification and package and the write scopes of
+repository, issue, organization, user, admin, notification and package. The `misc` and
+`activitypub` scopes have no probe that cannot change anything; the install issues none, and
+the check says so. The owner's token is never used for a probe.
 
 **API limits.** Nothing limits a fleet user's requests: `[quota]` (storage) is off, and
 the 15.0.12 binary has no setting for a request limit.
@@ -1090,20 +1141,21 @@ one and in several processes. On the development Mac, SQLite 3.54.1, one writer 
 235 per second (median 4.2 ms, p99 6.0 ms), four 229, sixteen 215. The fleet's load is
 tens of pull requests and hundreds of comments a day, under one write a minute. At
 one write a second (86,400 a day, about a hundred times that) SQLite would be at under
-half a percent of what it took. With sixteen writers saturating it, one waited up to 5.5 s: contention
-shows only at the saturation point, which the fleet is far from. This measures the
+half a percent of what it took. With sixteen writers saturating it, one waited up to 5.5 s:
+contention shows only at the saturation point, which the fleet is far from. This measures the
 engine on that Mac's disk, not the forge on the hub's: rerun the script on the hub's data
 filesystem before relying on the figure, and the integration tier measures the forge
 itself. Choose another database (`database = "postgres"`, whose connection settings
 are the owner's to add to `app.ini`) when the measured rate of the hub's own load
 approaches a tenth of the saturation figure.
 
-Not verified here: the forge's own command-line flags (`admin user create`,
-`generate-access-token --scopes --raw`, `dump --type --file`) are used as that CLI's
-documentation gives them and were found in the 15.0.12 binary's strings, not run (no
-Linux host); the probes' refusals and `422`s are what the forge's route middleware does
-by reading, not by a live run. The integration tier (`forge-integration`, needs a
-`forgejo` binary on `PATH`) runs both against a real forge.
+The forge's own commands were checked on Linux against Forgejo 15.0.12 in the review of
+hgl-ai#858: the four secret generators, migration, admin user create and list, raw token
+generation with each role's scopes, and `dump`. The integration tier (`forge-integration`,
+needs a `forgejo` binary on `PATH`) covers real pushes for each row, `doctor` departures, and
+an adopted forge with a custom database and repository root through a restart. Not exercised
+by any test: the seat sandbox launchers, and `forge credential install` against a real Git
+(its credential helper is written, not run).
 
 ## Console (hub host)
 

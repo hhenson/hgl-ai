@@ -3,7 +3,7 @@
 //! first and acts only when the forge differs, so a run stopped anywhere is finished by
 //! the next, and two runs cannot overlap (a lock in the data directory).
 
-use hgl_ai_config::{Forge, ForgeRole, ForgeServer};
+use hgl_ai_config::{ForgeInstall, ForgeRole, ForgeServer};
 use serde_json::json;
 
 use super::api::{Http, Reply, Req};
@@ -12,13 +12,11 @@ use super::{admin_token, product_cmd, token_from_output, token_path};
 use crate::sys::System;
 use crate::{Error, Result, io_at, other, run_ok};
 
-/// The branch protection that lets only `lander` move `branch`: pushes and merges are
-/// whitelisted to that one user, and the rule binds administrators too, so the owner's
-/// token is off the landing path.
-pub fn protection_body(branch: &str, lander: &str) -> serde_json::Value {
+/// The part of a branch protection this install owns: pushes and merges are whitelisted to
+/// `lander` alone, no team and no deploy key, and administrators are bound, so the owner's
+/// token is off the landing path. An existing rule is changed in these fields only.
+pub fn landing_fields(lander: &str) -> serde_json::Value {
     json!({
-        "rule_name": branch,
-        "branch_name": branch,
         "enable_push": true,
         "enable_push_whitelist": true,
         "push_whitelist_usernames": [lander],
@@ -28,14 +26,16 @@ pub fn protection_body(branch: &str, lander: &str) -> serde_json::Value {
         "merge_whitelist_usernames": [lander],
         "merge_whitelist_teams": [],
         "apply_to_admins": true,
-        "required_approvals": 0,
-        "enable_approvals_whitelist": false,
-        "enable_status_check": false,
-        "block_on_rejected_reviews": false,
-        "block_on_outdated_branch": false,
-        "dismiss_stale_approvals": false,
-        "require_signed_commits": false,
     })
+}
+
+/// A new rule for `branch`: the landing fields and nothing else (the forge's defaults: no
+/// approvals, no status checks). Another rule's approvals, checks and signing are never touched.
+pub fn protection_body(branch: &str, lander: &str) -> serde_json::Value {
+    let mut v = landing_fields(lander);
+    v["rule_name"] = json!(branch);
+    v["branch_name"] = json!(branch);
+    v
 }
 
 /// The address of `user`'s placeholder mail account: the forge needs one, nothing is sent.
@@ -67,7 +67,7 @@ async fn call(http: &dyn Http, dry: bool, req: Req) -> Result<Reply> {
 }
 
 /// Provision the forge. The lines say what was found and what changed; never a token.
-pub async fn provision(sys: &dyn System, f: &Forge, http: &dyn Http) -> Result<Vec<String>> {
+pub async fn provision(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> Result<Vec<String>> {
     let s = f.server.as_ref().ok_or_else(|| {
         other("no [forge.server] on this host: provision runs on the forge's host")
     })?;
@@ -96,7 +96,7 @@ pub async fn provision(sys: &dyn System, f: &Forge, http: &dyn Http) -> Result<V
         ensure_user(sys, f, s, http, &admin, &u.name, u.role, &mut out).await?;
     }
     for repo in &f.repos {
-        let path = format!("/repos/{}/{repo}", f.owner);
+        let path = format!("/repos/{}/{repo}", f.owner());
         let r = call(http, dry, Req::get(path, &admin)).await?;
         if r.status == 404 {
             out.push(format!(
@@ -105,19 +105,22 @@ pub async fn provision(sys: &dyn System, f: &Forge, http: &dyn Http) -> Result<V
             continue;
         }
         if !r.ok() {
-            return Err(refused(&format!("GET /repos/{}/{repo}", f.owner), &r));
+            return Err(refused(&format!("GET /repos/{}/{repo}", f.owner()), &r));
         }
         for u in &f.users {
             if let Some(perm) = row(u.role).permission {
-                set_permission(http, dry, &admin, &f.owner, repo, &u.name, perm).await?;
+                set_permission(http, dry, &admin, f.owner(), repo, &u.name, perm).await?;
             }
+        }
+        if let Some(owner) = f.code_owner.as_deref() {
+            code_owner(http, dry, &admin, f.owner(), repo, owner, &mut out).await?;
         }
         out.push(format!("repo {repo}: collaborators set"));
         protect(
             http,
             dry,
             &admin,
-            &f.owner,
+            f.owner(),
             repo,
             &f.main_branch,
             lander,
@@ -131,7 +134,7 @@ pub async fn provision(sys: &dyn System, f: &Forge, http: &dyn Http) -> Result<V
 #[allow(clippy::too_many_arguments)]
 async fn ensure_user(
     sys: &dyn System,
-    f: &Forge,
+    f: &ForgeInstall,
     s: &ForgeServer,
     http: &dyn Http,
     admin: &str,
@@ -209,7 +212,9 @@ async fn ensure_user(
     sys.write(&file, format!("{token}\n").as_bytes(), 0o600)
         .map_err(io_at(&file))?;
     out.push(format!(
-        "token {name}: issued with {scopes}; copy {} to its host (mode 0600)",
+        "token {name}: issued with {scopes}, held at {}; deliver it to its host with \
+         `hgl-ai forge credential install --from -` as the bridge's user there \
+         (the file on standard input; the command checks it before it places it)",
         file.display()
     ));
     Ok(())
@@ -219,6 +224,34 @@ fn short_nonce() -> String {
     crate::token::generate()
         .map(|t| t.chars().take(8).collect())
         .unwrap_or_else(|_| "00000000".into())
+}
+
+/// The repository's configured code owner exists and administers it.
+async fn code_owner(
+    http: &dyn Http,
+    dry: bool,
+    admin: &str,
+    owner: &str,
+    repo: &str,
+    code_owner: &str,
+    out: &mut Vec<String>,
+) -> Result<()> {
+    let r = call(http, dry, Req::get(format!("/users/{code_owner}"), admin)).await?;
+    if r.status == 404 {
+        return Err(other(format!(
+            "code owner {code_owner} is not a user of the forge; add them or change [forge_install] code_owner"
+        )));
+    }
+    if !r.ok() {
+        return Err(refused(&format!("GET /users/{code_owner}"), &r));
+    }
+    if code_owner != owner {
+        set_permission(http, dry, admin, owner, repo, code_owner, "admin").await?;
+    }
+    out.push(format!(
+        "repo {repo}: code owner {code_owner} administers it"
+    ));
+    Ok(())
 }
 
 async fn set_permission(
@@ -252,11 +285,22 @@ async fn protect(
     out: &mut Vec<String>,
 ) -> Result<()> {
     let base = format!("/repos/{owner}/{repo}/branch_protections");
-    let body = protection_body(branch, lander).to_string();
     let existing = call(http, dry, Req::get(format!("{base}/{branch}"), admin)).await?;
-    let (method, path, verb) = match existing.status {
-        200 => ("PATCH", format!("{base}/{branch}"), "updated"),
-        404 => ("POST", base.clone(), "created"),
+    // An existing rule is changed in the landing fields only: its approvals, status checks,
+    // signing and file patterns are somebody's policy and stay.
+    let (method, path, verb, body) = match existing.status {
+        200 => (
+            "PATCH",
+            format!("{base}/{branch}"),
+            "updated",
+            landing_fields(lander).to_string(),
+        ),
+        404 => (
+            "POST",
+            base.clone(),
+            "created",
+            protection_body(branch, lander).to_string(),
+        ),
         _ => return Err(refused(&format!("GET {base}/{branch}"), &existing)),
     };
     let r = call(http, dry, Req::with(method, path.clone(), admin, &body)).await?;
@@ -277,8 +321,8 @@ mod tests {
     use crate::forge::api::fake::{Scripted, reply};
     use crate::sys::{Output, fake::Fake};
 
-    fn forge(dir: &std::path::Path) -> Forge {
-        let f: Forge = toml::from_str(&format!(
+    fn forge(dir: &std::path::Path) -> ForgeInstall {
+        let f: ForgeInstall = toml::from_str(&format!(
             r#"
 product = "forgejo"
 lts_line = "15"
@@ -426,6 +470,108 @@ role = "builder"
         let text = lines.join("\n");
         assert!(text.contains("protection updated"), "{text}");
         assert!(text.contains("user bridge-a (bridge): present"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn an_existing_protection_is_changed_in_the_landing_fields_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let sys = fake_with_admin(dir.path());
+        provision(&sys, &f, &empty_forge()).await.unwrap();
+        // A correctly restricted repository: approvals, status checks and signing are set.
+        let http = Scripted::new(|r| match (r.method, format!("{r:?}")) {
+            ("GET", p) if p.contains("/users/") => reply(200, "{}"),
+            ("GET", p) if p.contains("branch_protections/main") => reply(
+                200,
+                r#"{"required_approvals":2,"enable_status_check":true,"require_signed_commits":true,
+                    "push_whitelist_usernames":["lander","someone"],"apply_to_admins":false}"#,
+            ),
+            ("GET", p) if p.contains("/repos/fleet/one") => reply(200, "{}"),
+            ("GET", _) => reply(404, "{}"),
+            ("PUT", _) => reply(204, ""),
+            ("PATCH", _) => reply(200, "{}"),
+            other => panic!("unscripted {other:?}"),
+        });
+        provision(&sys, &f, &http).await.unwrap();
+        let seen = http.seen.lock().unwrap();
+        let patch = seen.iter().find(|r| r.method == "PATCH").unwrap();
+        let v: serde_json::Value = serde_json::from_str(patch.body.as_deref().unwrap()).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut owned: Vec<String> = landing_fields("lander")
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        owned.sort_unstable();
+        assert_eq!(keys, owned.iter().map(String::as_str).collect::<Vec<_>>());
+        for kept in [
+            "required_approvals",
+            "enable_status_check",
+            "require_signed_commits",
+        ] {
+            assert!(
+                v.get(kept).is_none(),
+                "{kept} is somebody's policy and is not sent"
+            );
+        }
+        assert_eq!(v["push_whitelist_usernames"], json!(["lander"]));
+        assert_eq!(v["apply_to_admins"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn a_new_rule_asks_for_nothing_beyond_the_landing_fields() {
+        let b = protection_body("main", "lander");
+        for not in [
+            "required_approvals",
+            "enable_status_check",
+            "require_signed_commits",
+        ] {
+            assert!(b.get(not).is_none(), "{not}");
+        }
+        assert_eq!(b["rule_name"], json!("main"));
+    }
+
+    #[tokio::test]
+    async fn the_code_owner_must_exist_and_gets_admin_on_each_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = forge(dir.path());
+        f.code_owner = Some("codeowner".into());
+        let sys = fake_with_admin(dir.path());
+        let http = Scripted::new(|r| match (r.method, format!("{r:?}")) {
+            ("GET", p) if p.contains("/users/") => reply(200, "{}"),
+            ("GET", p) if p.contains("branch_protections") => reply(404, "{}"),
+            ("GET", p) if p.contains("/repos/fleet/one") => reply(200, "{}"),
+            ("GET", _) => reply(404, "{}"),
+            ("PUT", _) => reply(204, ""),
+            ("POST", _) => reply(201, "{}"),
+            other => panic!("unscripted {other:?}"),
+        });
+        let lines = provision(&sys, &f, &http).await.unwrap().join("\n");
+        assert!(
+            lines.contains("code owner codeowner administers it"),
+            "{lines}"
+        );
+        {
+            let seen = http.seen.lock().unwrap();
+            let put = seen
+                .iter()
+                .find(|r| r.method == "PUT" && format!("{r:?}").contains("collaborators/codeowner"))
+                .unwrap();
+            assert_eq!(put.body.as_deref(), Some(r#"{"permission":"admin"}"#));
+        }
+        // A code owner the forge does not know stops the run with a clear message.
+        let missing = Scripted::new(|r| match (r.method, format!("{r:?}")) {
+            ("GET", p) if p.contains("/users/codeowner") => reply(404, "{}"),
+            ("GET", p) if p.contains("/users/") => reply(200, "{}"),
+            ("GET", p) if p.contains("/repos/fleet/one") => reply(200, "{}"),
+            ("GET", _) => reply(404, "{}"),
+            ("PUT", _) => reply(204, ""),
+            other => panic!("unscripted {other:?}"),
+        });
+        let e = provision(&sys, &f, &missing).await.unwrap_err().to_string();
+        assert!(e.contains("code owner codeowner is not a user"), "{e}");
     }
 
     #[tokio::test]

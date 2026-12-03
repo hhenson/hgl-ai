@@ -1,6 +1,10 @@
-//! `[forge]`: the internal forge the fleet works in (docs/design.md §12, FORGE-3 and
-//! FORGE-4). Every name, address and path is configuration; nothing here names a product's
-//! host, a repository owner or a user.
+//! `[forge_install]`: how this host installs, provisions and checks the internal forge
+//! (docs/design.md §12, FORGE-3, FORGE-4, FORGE-19). It is private to the install: the
+//! shared `[forge]` profiles (endpoints, owners, per-repository selection; hgl-ai#839,
+//! #847) are not defined here. `ForgeInstall::resolve` is the one place that reads them
+//! on the install's behalf; until the shared resolver lands it reads the fleet inventory
+//! (`[github] owner, repos`) and this section's own `url`. Every name, address and path
+//! is configuration; nothing here names a product's host, a repository owner or a user.
 
 use std::str::FromStr;
 
@@ -114,6 +118,10 @@ pub struct ForgeServer {
     pub releases_url: String,
     /// The owner's administrator token (mode 0600); provisioning and `doctor` on the hub.
     pub admin_token_file: String,
+    /// Where releases are installed: root's, apart from the data directory the service
+    /// owns. Absent: `/opt/<product>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin_dir: Option<String>,
     /// Where the service unit is written.
     #[serde(default = "default_unit_dir")]
     pub unit_dir: String,
@@ -123,10 +131,29 @@ fn default_unit_dir() -> String {
     "/etc/systemd/system".into()
 }
 
-/// `[forge]`.
+/// Where a confined turn stands (FORGE-19): in the interim a turn fetches from the forge and
+/// needs a route and a credential; after cut-over it has neither, and only the bridge does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SeatAccess {
+    #[default]
+    Interim,
+    Confined,
+}
+
+impl ForgeServer {
+    /// Where releases are installed.
+    pub fn bin_dir(&self, product: &str) -> String {
+        self.bin_dir
+            .clone()
+            .unwrap_or_else(|| format!("/opt/{product}"))
+    }
+}
+
+/// `[forge_install]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Forge {
+pub struct ForgeInstall {
     /// The product's name, for messages and the service unit (kept in configuration:
     /// the product is the owner's decision, design §12.10 A).
     pub product: String,
@@ -134,11 +161,27 @@ pub struct Forge {
     pub lts_line: String,
     /// The installed version, such as `15.0.12`.
     pub version: String,
-    /// The forge's base URL, as clients and the service's own links see it.
+    /// The forge's base URL, as clients and the service's own links see it. Replaced by the
+    /// selected profile's `web_base` when the shared resolver lands.
     pub url: String,
-    /// The account that owns the fleet's repositories.
-    pub owner: String,
+    /// The account that owns the repositories; absent: `[github] owner`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// The repositories this installation provisions; absent: `[github] repos`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repos: Vec<String>,
+    /// The repository code owner (CODEOWNERS): a user that must exist on the forge and
+    /// administer each repository. Independent of the bot and release identities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_owner: Option<String>,
+    /// This host's seat access (FORGE-19).
+    #[serde(default)]
+    pub seat_access: SeatAccess,
+    /// The command line that runs a program the way a turn is run on this host, which
+    /// `doctor` puts in front of the forge probe to see what a turn can do. An unconfined
+    /// host may use `["/usr/bin/env"]`. Absent: the turn's context is not probed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seat_launcher: Vec<String>,
     #[serde(default = "default_main")]
     pub main_branch: String,
     /// Where the product's binary is installed.
@@ -195,7 +238,7 @@ pub fn plain_url(u: &str) -> bool {
         && rest.bytes().all(|b| b.is_ascii_graphic())
 }
 
-impl Forge {
+impl ForgeInstall {
     pub fn validate(&self) -> Result<(), String> {
         let bad = |field: &str, why: &str| Err(format!("[forge] {field}: {why}"));
         if !name_ok(&self.product) {
@@ -218,11 +261,11 @@ impl Forge {
                 "expected http(s)://host[:port][/path] with no credentials",
             );
         }
-        if !name_ok(&self.owner) {
+        if self.owner.as_deref().is_some_and(|o| !name_ok(o)) {
             return bad("owner", "use [a-z0-9._-]");
         }
-        if self.repos.is_empty() {
-            return bad("repos", "name at least one repository");
+        if self.code_owner.as_deref().is_some_and(|o| !name_ok(o)) {
+            return bad("code_owner", "use [a-z0-9._-]");
         }
         let mut seen = std::collections::BTreeSet::new();
         for r in &self.repos {
@@ -248,6 +291,19 @@ impl Forge {
             }
             if !s.data_dir.starts_with('/') {
                 return bad("server.data_dir", "expected an absolute path");
+            }
+            let bin = s.bin_dir(&self.product);
+            let data = s.data_dir.trim_end_matches('/');
+            if !bin.starts_with('/')
+                || bin.contains("/../")
+                || bin == data
+                || bin.starts_with(&format!("{data}/"))
+                || data.starts_with(&format!("{}/", bin.trim_end_matches('/')))
+            {
+                return bad(
+                    "server.bin_dir",
+                    "expected an absolute path apart from data_dir: the service owns data_dir, not what it runs",
+                );
             }
             if !plain_url(&s.download_base) || !plain_url(&s.releases_url) {
                 return bad(
@@ -288,12 +344,62 @@ impl Forge {
                 return bad("user", "FORGE-4: one lander only");
             }
         }
+        if self
+            .seat_launcher
+            .first()
+            .is_some_and(|p| !p.starts_with('/'))
+            || self.seat_launcher.iter().any(|a| a.is_empty())
+        {
+            return bad(
+                "seat_launcher",
+                "expected an absolute program and non-empty arguments",
+            );
+        }
         if let Some(c) = &self.credential
             && (!name_ok(&c.user) || c.file.trim().is_empty())
         {
             return bad("credential", "a user and a token file are required");
         }
         Ok(())
+    }
+
+    /// This installation with the owner and repositories the fleet inventory gives when this
+    /// section names none. The one seam to the shared resolver (hgl-ai#847): it will take the
+    /// selected profile's owner and the configured repositories instead.
+    pub fn resolve(
+        &self,
+        fleet_owner: &str,
+        fleet_repos: &[String],
+    ) -> Result<ForgeInstall, String> {
+        let mut r = self.clone();
+        if r.owner.is_none() && !fleet_owner.is_empty() {
+            r.owner = Some(fleet_owner.to_string());
+        }
+        if r.repos.is_empty() {
+            r.repos = fleet_repos.to_vec();
+        }
+        if r.owner.is_none() {
+            return Err("[forge_install] has no owner and the fleet inventory names none".into());
+        }
+        if r.repos.is_empty() {
+            return Err(
+                "[forge_install] names no repositories and the fleet inventory has none".into(),
+            );
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for repo in &r.repos {
+            if !name_ok(repo) || !seen.insert(repo) {
+                return Err(
+                    "[forge_install] repos: a repository name is invalid or repeated".into(),
+                );
+            }
+        }
+        Ok(r)
+    }
+
+    /// The owner, once resolved.
+    pub fn owner(&self) -> &str {
+        self.owner.as_deref().unwrap_or_default()
     }
 
     /// The lander's user name, when users are configured.
@@ -309,7 +415,7 @@ impl Forge {
 mod tests {
     use super::*;
 
-    fn sample() -> Forge {
+    fn sample() -> ForgeInstall {
         toml::from_str(
             r#"
 product = "forgejo"
@@ -344,9 +450,28 @@ role = "bridge"
     fn a_complete_profile_validates() {
         let f = sample();
         f.validate().unwrap();
+        let r = f.resolve("", &[]).unwrap();
+        assert_eq!(r.owner(), "fleet");
         assert_eq!(f.lander(), Some("lander"));
         assert_eq!(f.main_branch, "main");
         assert_eq!(f.server.as_ref().unwrap().database, ForgeDatabase::Sqlite3);
+    }
+
+    #[test]
+    fn the_fleet_inventory_fills_what_this_section_leaves_out() {
+        let mut f = sample();
+        f.owner = None;
+        f.repos.clear();
+        let r = f.resolve("inv-owner", &["a".into(), "b".into()]).unwrap();
+        assert_eq!(
+            (r.owner(), r.repos.as_slice()),
+            ("inv-owner", &["a".to_string(), "b".to_string()][..])
+        );
+        assert!(f.resolve("", &["a".into()]).is_err(), "no owner anywhere");
+        assert!(f.resolve("o", &[]).is_err(), "no repositories anywhere");
+        // This section's own values win.
+        let own = sample().resolve("inv-owner", &["zzz".into()]).unwrap();
+        assert_eq!((own.owner(), own.repos.len()), ("fleet", 2));
     }
 
     #[test]
@@ -377,7 +502,10 @@ role = "bridge"
         assert!(f.validate().unwrap_err().contains("one lander"));
         let mut f = sample();
         f.repos.push("one".into());
-        assert!(f.validate().unwrap_err().contains("repos"));
+        assert!(f.resolve("", &[]).unwrap_err().contains("repos"));
+        let mut f = sample();
+        f.server.as_mut().unwrap().bin_dir = Some("/var/lib/forgejo/bin".into());
+        assert!(f.validate().unwrap_err().contains("bin_dir"));
         let mut f = sample();
         f.main_branch = "release/*".into();
         assert!(f.validate().unwrap_err().contains("main_branch"));

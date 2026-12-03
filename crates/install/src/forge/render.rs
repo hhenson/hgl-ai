@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use hgl_ai_config::{Forge, ForgeDatabase, ForgeServer};
+use hgl_ai_config::{ForgeDatabase, ForgeInstall, ForgeServer};
 
 /// The four secrets of a running forge, generated once on the host.
 #[derive(Clone, PartialEq, Eq)]
@@ -65,7 +65,7 @@ pub fn tokens_dir(s: &ForgeServer) -> String {
 /// `app.ini`. The service answers only to signed-in users, takes no registrations, sends
 /// no mail, runs no workflows, and has no quota: nothing limits a fleet user's API use
 /// (FORGE-4). Git goes over HTTP with a token; there is no SSH server.
-pub fn app_ini(f: &Forge, s: &ForgeServer, secrets: &Secrets) -> Option<String> {
+pub fn app_ini(f: &ForgeInstall, s: &ForgeServer, secrets: &Secrets) -> Option<String> {
     let (host, port) = split_listen(&s.listen)?;
     let data = s.data_dir.trim_end_matches('/');
     let db = match s.database {
@@ -145,15 +145,19 @@ pub fn app_ini(f: &Forge, s: &ForgeServer, secrets: &Secrets) -> Option<String> 
 }
 
 /// The unit's file name: `<product>.service`.
-pub fn unit_name(f: &Forge) -> String {
+pub fn unit_name(f: &ForgeInstall) -> String {
     format!("{}.service", f.product)
 }
 
 /// The systemd unit that runs the forge as `run_user` from `app.ini`, hardened for a
 /// service that needs only its own directory.
-pub fn systemd_unit(f: &Forge, s: &ForgeServer) -> String {
+pub fn systemd_unit(f: &ForgeInstall, s: &ForgeServer, also_writable: &[String]) -> String {
     let data = s.data_dir.trim_end_matches('/');
     let user = &s.run_user;
+    let writable = std::iter::once(data.to_string())
+        .chain(also_writable.iter().cloned())
+        .collect::<Vec<_>>()
+        .join(" ");
     format!(
         "[Unit]\n\
          Description={product} (the fleet's forge)\n\
@@ -176,7 +180,7 @@ pub fn systemd_unit(f: &Forge, s: &ForgeServer) -> String {
          PrivateTmp=true\n\
          ProtectSystem=strict\n\
          ProtectHome=true\n\
-         ReadWritePaths={data}\n\
+         ReadWritePaths={writable}\n\
          \n\
          [Install]\n\
          WantedBy=multi-user.target\n",
@@ -187,7 +191,7 @@ pub fn systemd_unit(f: &Forge, s: &ForgeServer) -> String {
 }
 
 /// The path of the unit file.
-pub fn unit_path(f: &Forge, s: &ForgeServer) -> std::path::PathBuf {
+pub fn unit_path(f: &ForgeInstall, s: &ForgeServer) -> std::path::PathBuf {
     Path::new(&s.unit_dir).join(unit_name(f))
 }
 
@@ -195,7 +199,7 @@ pub fn unit_path(f: &Forge, s: &ForgeServer) -> std::path::PathBuf {
 mod tests {
     use super::*;
 
-    fn forge() -> Forge {
+    fn forge() -> ForgeInstall {
         toml::from_str(
             r#"
 product = "forgejo"
@@ -260,12 +264,12 @@ admin_token_file = "/var/lib/forgejo/admin.token"
     #[test]
     fn the_unit_runs_the_binary_as_its_user_from_its_ini() {
         let f = forge();
-        let unit = systemd_unit(&f, f.server.as_ref().unwrap());
+        let unit = systemd_unit(&f, f.server.as_ref().unwrap(), &["/srv/db".to_string()]);
         assert!(unit.contains("User=forgejo\n"));
         assert!(unit.contains(
             "ExecStart=/usr/local/bin/forgejo web --config /var/lib/forgejo/custom/conf/app.ini\n"
         ));
-        assert!(unit.contains("ReadWritePaths=/var/lib/forgejo\n"));
+        assert!(unit.contains("ReadWritePaths=/var/lib/forgejo /srv/db\n"));
         assert_eq!(unit_name(&f), "forgejo.service");
     }
 

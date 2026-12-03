@@ -4,20 +4,24 @@
 
 use std::path::{Path, PathBuf};
 
-use hgl_ai_config::{Forge, ForgeServer, parse_version};
+use hgl_ai_config::{ForgeInstall, ForgeServer, parse_version};
 
 use crate::sys::{Cmd, System};
 use crate::{Result, io_at, other};
 
+pub mod adopt;
 pub mod api;
+pub mod credential;
 pub mod install;
+pub mod probe;
 pub mod provision;
 pub mod render;
 pub mod rights;
+pub mod verify;
 
 /// The forge's own command line, for the host's service account: `--config` and
 /// `--work-path` first, then `args`.
-pub fn product_cmd(f: &Forge, s: &ForgeServer, args: &[&str]) -> Cmd {
+pub fn product_cmd(f: &ForgeInstall, s: &ForgeServer, args: &[&str]) -> Cmd {
     Cmd::new(f.binary.clone())
         .args(["--config".to_string(), render::ini_path(s)])
         .args(["--work-path".to_string(), s.data_dir.clone()])
@@ -26,7 +30,7 @@ pub fn product_cmd(f: &Forge, s: &ForgeServer, args: &[&str]) -> Cmd {
 
 /// The owner's administrator token, from `[forge.server] admin_token_file`: mode 0600,
 /// one line.
-pub fn admin_token(sys: &dyn System, f: &Forge) -> Result<String> {
+pub fn admin_token(sys: &dyn System, f: &ForgeInstall) -> Result<String> {
     let s = f
         .server
         .as_ref()

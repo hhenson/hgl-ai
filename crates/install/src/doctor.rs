@@ -225,9 +225,9 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             None
         }
     };
-    if let Some(f) = cfg.as_ref().and_then(|c| c.forge.as_ref()) {
+    if let Some(f) = cfg.as_ref().and_then(|c| c.forge_install_resolved()) {
         match crate::forge::api::Client::new(&f.url) {
-            Ok(client) => out.extend(forge::checks(sys, f, &client).await),
+            Ok(client) => out.extend(forge::checks(sys, &f, &client).await),
             Err(e) => out.push(Check::fail("forge service", e, "check [forge] url")),
         }
     }
