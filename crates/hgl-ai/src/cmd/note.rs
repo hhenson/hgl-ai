@@ -397,6 +397,21 @@ fn ignored_warning(ignored: &[&str], task_turn: bool) -> Option<String> {
     ))
 }
 
+/// The repository and PR a draft carries. `redirect` may fill a missing target for a
+/// taskless receipt from its PROTO-19 body (and route the note to the coordinator), so
+/// the draft must carry the normalized values, not the caller's original arguments
+/// (hgl-ai#876 r5). A task turn keeps its claims: the bridge drops them and stamps.
+fn draft_target(task_turn: bool, a: &SendArgs, note: &Note) -> (Option<String>, Option<u64>) {
+    if task_turn {
+        (a.repo.clone(), a.issue)
+    } else {
+        (
+            note.repo.clone(),
+            Some(note.issue).filter(|issue| *issue > 0),
+        )
+    }
+}
+
 fn send_output(ctx: &Ctx, seq: u64, duplicate: bool) {
     if ctx.json {
         println!(
@@ -467,6 +482,7 @@ async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> a
     if let Some(warning) = ignored_warning(&ignored, turn.in_task_turn()) {
         eprintln!("{warning}");
     }
+    let (repo, issue) = draft_target(turn.in_task_turn(), &a, &note);
     let draft = hgl_ai_bridge::note_send::Draft {
         to: note.recipient.clone(),
         kind: note.kind,
@@ -475,8 +491,8 @@ async fn send_in_turn(ctx: &Ctx, a: SendArgs, turn: TurnSend, body: String) -> a
         class: a.class,
         branch: a.branch,
         base: a.base,
-        repo: a.repo,
-        issue: a.issue,
+        repo,
+        issue,
         head: a.head,
         from: a.from,
     };
@@ -1123,6 +1139,32 @@ mod tests {
             ignored_warning(&["--from"], false)
                 .unwrap()
                 .contains("sets the sender")
+        );
+    }
+
+    #[test]
+    fn a_taskless_draft_carries_the_normalized_target() {
+        let a = send_args();
+        let mut note = Note::new(seat("r1"), seat("coord"), Kind::Receipt, "{}");
+        note.repo = Some("demo".into());
+        note.issue = 7;
+        // `redirect` filled the target from the receipt body; the draft keeps it.
+        assert_eq!(
+            draft_target(false, &a, &note),
+            (Some("demo".into()), Some(7))
+        );
+        // A note with no target carries none.
+        let mut bare = note.clone();
+        bare.repo = None;
+        bare.issue = 0;
+        assert_eq!(draft_target(false, &a, &bare), (None, None));
+        // A task turn keeps the caller's claims; the bridge drops and stamps them.
+        let mut claimed = send_args();
+        claimed.repo = Some("claimed".into());
+        claimed.issue = Some(9);
+        assert_eq!(
+            draft_target(true, &claimed, &note),
+            (Some("claimed".into()), Some(9))
         );
     }
 

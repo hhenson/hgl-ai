@@ -113,6 +113,9 @@ fn secret_key(key: &std::ffi::OsStr) -> bool {
                 | "ANTHROPIC_AUTH_TOKEN"
                 | "OPENAI_API_KEY"
                 | "GEMINI_API_KEY"
+                // The per-turn note send bearer token (hgl-ai#475): a child that prints
+                // it must not put a usable turn credential in the captured output.
+                | "HGL_AI_NOTE_TOKEN"
         )
     )
 }
@@ -1572,6 +1575,44 @@ mod tests {
         let _ = child.wait();
         assert!(!alive(pid));
         assert!(ps::zombie(pid), "gone counts as not running");
+    }
+
+    #[test]
+    fn the_turn_note_token_is_a_masked_credential() {
+        assert!(secret_key(std::ffi::OsStr::new(
+            crate::note_send::TOKEN_ENV
+        )));
+    }
+
+    /// hgl-ai#876 r5: the per-turn endpoint token is a bearer credential; a child that
+    /// echoes it to either stream must not put it in the captured output.
+    #[tokio::test]
+    async fn the_turn_note_token_is_masked_on_stdout_and_stderr() {
+        let d = tempfile::tempdir().unwrap();
+        let token = "synthetic-turn-token-0123456789abcdef";
+        let mut spec = sh(
+            "echo \"out=$HGL_AI_NOTE_TOKEN\"; echo \"err=$HGL_AI_NOTE_TOKEN\" >&2",
+            d.path(),
+        );
+        spec.env
+            .push((crate::note_send::TOKEN_ENV.into(), token.into()));
+        let mut got = Vec::new();
+        let r = run(
+            &spec,
+            limits(10_000, Method::Rlimit),
+            no_stop(),
+            None,
+            &marker("token-mask"),
+            None,
+            |l| got.push(l.to_string()),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(got, ["out=[redacted]"]);
+        assert_eq!(r.stderr_tail.trim(), "err=[redacted]");
+        assert!(!got.join("\n").contains(token));
+        assert!(!r.stderr_tail.contains(token));
     }
 
     #[cfg(feature = "integration-tests")]

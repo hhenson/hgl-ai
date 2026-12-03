@@ -338,13 +338,17 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    /// Bind a loopback port and make the per-turn token.
+    /// Bind a loopback port and make the per-turn token. Refused when the OS cannot give
+    /// entropy: the turn must not start with a predictable credential.
     pub async fn bind() -> std::io::Result<Endpoint> {
+        let token = token().map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("the turn needs OS randomness for its note send token: {e}"),
+            )
+        })?;
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-        Ok(Endpoint {
-            listener,
-            token: token(),
-        })
+        Ok(Endpoint { listener, token })
     }
 
     pub fn address(&self) -> String {
@@ -508,29 +512,22 @@ fn tokens_equal(given: &str, expected: &str) -> bool {
     diff == 0
 }
 
-/// A 256-bit token, hex.
-fn token() -> String {
-    use std::io::Read as _;
+/// A 256-bit token from OS randomness. Without it there is no token: a turn must not
+/// start with a guessable per-turn credential (hgl-ai#876 r5).
+fn token() -> std::io::Result<String> {
+    token_from(|bytes| {
+        use std::io::Read as _;
+        std::fs::File::open("/dev/urandom")?.read_exact(bytes)
+    })
+}
+
+/// [`token`] with its entropy source injected, so the failure path is testable.
+fn token_from(
+    mut entropy: impl FnMut(&mut [u8]) -> std::io::Result<()>,
+) -> std::io::Result<String> {
     let mut bytes = [0u8; 32];
-    if std::fs::File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut bytes))
-        .is_err()
-    {
-        // No entropy source: mix the process, the clock and an address into 32 bytes.
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seed = (nanos as u64) ^ (u64::from(std::process::id()) << 32) ^ (bytes.as_ptr() as u64);
-        let mut x = seed | 1;
-        for chunk in bytes.chunks_mut(8) {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            chunk.copy_from_slice(&x.to_le_bytes());
-        }
-    }
-    hex::encode(bytes)
+    entropy(&mut bytes)?;
+    Ok(hex::encode(bytes))
 }
 
 #[cfg(test)]
@@ -833,6 +830,23 @@ mod tests {
         let draft = ready_draft();
         let err = submit("192.0.2.10:9", "token", draft).await.unwrap_err();
         assert!(err.contains("not loopback"), "{err}");
+    }
+
+    /// hgl-ai#876 r5: no token rather than a predictable one when OS randomness fails.
+    #[test]
+    fn a_token_is_never_made_without_os_randomness() {
+        let err = token_from(|_| Err(std::io::Error::other("entropy unavailable"))).unwrap_err();
+        assert!(err.to_string().contains("entropy unavailable"), "{err}");
+        // The successful path still fills all 32 bytes.
+        let token = token_from(|bytes| {
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                *byte = i as u8;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(token.len(), 64);
+        assert!(token.starts_with("000102"));
     }
     #[tokio::test]
     async fn ready_refuses_when_origin_has_moved_ahead_and_names_both() {

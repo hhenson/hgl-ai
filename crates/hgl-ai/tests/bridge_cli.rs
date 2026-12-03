@@ -1560,6 +1560,100 @@ date > "{marker}""#,
     drop(hub);
 }
 
+/// hgl-ai#876 r5: a taskless receipt drafted without `--repo`/`--issue` gets its target
+/// from the PROTO-19 body in `redirect` and is routed to the coordinator. The draft must
+/// carry that normalized repository and PR so the coordinator can bind the receipt.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_taskless_routed_receipt_carries_its_normalized_target() {
+    let d = Scratch::new("taskless-receipt");
+    let Some(hub) = Hub::start(&d.0) else { return };
+    let g = git(&d.0);
+    remote(&g, &d.0, "demo");
+    let token = d.0.join("hub.token");
+    std::fs::write(&token, format!("{}\n", hub.token)).unwrap();
+    let host = d.0.join("host-a");
+    let receipt = host.join("receipt.json");
+    std::fs::create_dir_all(&host).unwrap();
+    let head = "1".repeat(40);
+    let main = "2".repeat(40);
+    std::fs::write(
+        &receipt,
+        serde_json::json!({
+            "repo": "demo", "pr": 7, "head": head, "main": main,
+            "reviewer": "r1", "family": "gpt", "model": "gpt-test",
+            "verdict": "clean", "evidence": "fixture",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_hgl-ai");
+    let marker = codex_home(&host).join("sent");
+    let body = format!(
+        r#""{bin}" --config "{cfg}" note send --to claude --kind receipt \
+--head {head} --body-file "{receipt}" && date > "{marker}""#,
+        cfg = host.join("config.toml").display(),
+        receipt = receipt.display(),
+        marker = marker.display(),
+    );
+    let (dir, p) = seat_host(&d.0, &hub, &token, "host-a", &body);
+    // A reviewer in an inbox turn, with automatic routing for demo: `redirect` fills the
+    // omitted repository and PR from the receipt body and addresses the coordinator.
+    let mut cfg = Config::load(&p).unwrap();
+    cfg.seats[0].name = Seat::new("r1").unwrap();
+    cfg.seats[0].role = Role::Reviewer;
+    cfg.github.repos = vec!["demo".into()];
+    cfg.github.review_pools.insert(
+        "demo".into(),
+        hgl_ai_config::ReviewPool {
+            seats: vec![Seat::new("r1").unwrap()],
+            ..Default::default()
+        },
+    );
+    cfg.save(&p).unwrap();
+    assert!(hgl(&p, &["init"]).output().unwrap().status.success());
+    let log = || std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default();
+    let bridge = start_bridge_with(&d.0, &dir, &p, &["--seat", "r1"]);
+    let trigger = hgl(
+        &p,
+        &[
+            "note", "send", "--from", "claude", "--to", "r1", "--kind", "question", "--body", "go",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(trigger.status.success(), "{}", err(&trigger));
+    until("the taskless receipt send ran", 60, &log, || {
+        marker.exists()
+    });
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let notes = rt.block_on(async {
+        let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
+            .await
+            .unwrap();
+        bus.read_notes(&[Seat::new("coord").unwrap()], 0, 20, Duration::ZERO)
+            .await
+            .unwrap()
+    });
+    let sent = notes
+        .iter()
+        .find(|n| n.note.kind == hgl_ai_proto::Kind::Receipt)
+        .unwrap_or_else(|| panic!("no routed receipt: {notes:?}\n{}", log()));
+    assert_eq!(sent.note.sender, Seat::new("r1").unwrap());
+    assert_eq!(sent.note.recipient, Seat::new("coord").unwrap());
+    assert_eq!(sent.note.repo.as_deref(), Some("demo"));
+    assert_eq!(sent.note.issue, 7);
+    assert_eq!(sent.note.head.as_deref(), Some(head.as_str()));
+    // The coordinator's intake binds the routed receipt to its envelope.
+    let bound = hgl_ai_gh::state::routed_receipt(&cfg.github.owner, &sent.note)
+        .unwrap_or_else(|| panic!("intake cannot bind the receipt: {:?}\n{}", sent.note, log()));
+    assert_eq!((bound.repo.as_str(), bound.pr), ("demo", 7));
+    assert_eq!(bound.head, head);
+    stop_bridge(bridge, &log);
+    drop(hub);
+}
+
 /// Whether `pid` runs: `kill -0` succeeds and it is no zombie.
 #[cfg(feature = "integration-tests")]
 fn running(pid: i32) -> bool {
