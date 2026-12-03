@@ -1,9 +1,9 @@
 //! Builder storage ownership: one lease-bound epoch per bucket, and optimistic writes
 //! fenced by the bucket stream's last sequence (docs/build.md §2b, BUILD-16 and BUILD-17).
 
-use async_nats::jetstream::context::{Publish, PublishErrorKind};
+use async_nats::jetstream::context::{Publish, PublishErrorKind, RequestErrorKind};
 use async_nats::jetstream::kv;
-use hgl_ai_proto::build::{KV_BUILD, KV_VERDICTS};
+use hgl_ai_proto::build::{KV_BUILD, KV_VERDICTS, builder_key};
 use serde::{Deserialize, Serialize};
 
 use super::{Bus, BusError, Lease, Result, check_kv_key, check_value_size, nats, utc_now_stamp};
@@ -159,15 +159,24 @@ impl BuilderStore {
         let epoch_key = self.bucket.epoch_key(&self.label);
         let mut last = None;
         for _ in 0..STEP_ATTEMPTS {
-            let sequence = bucket_sequence(store).await?;
-            let current = read_entry(store, &epoch_key).await?;
+            let sequence = bucket_sequence(bus, store).await?;
+            let current = read_entry(bus, store, &epoch_key).await?;
+            if current.as_ref().is_some_and(|e| e.revision > sequence) {
+                last = Some(sequence_conflict(self.bucket, &epoch_key, sequence));
+                continue;
+            }
             let current = current.and_then(|e| e.value).ok_or_else(|| self.lost())?;
-            let current: BuilderEpoch = serde_json::from_slice(&current)
-                .map_err(|e| nats(&format!("reading builder epoch {epoch_key}"), e))?;
+            let Ok(current) = serde_json::from_slice::<BuilderEpoch>(&current) else {
+                return Err(self.lost());
+            };
             if !same_epoch(&self.epoch, &current) {
                 return Err(self.lost());
             }
-            let entry = read_entry(store, key).await?;
+            let entry = read_entry(bus, store, key).await?;
+            if entry.as_ref().is_some_and(|e| e.revision > sequence) {
+                last = Some(sequence_conflict(self.bucket, key, sequence));
+                continue;
+            }
             let decision = decide(BuilderSnapshot { sequence, entry }).await?;
             let (value, result) = match decision {
                 BuilderDecision::Done(result) => return Ok(result),
@@ -198,6 +207,13 @@ impl Bus {
         label: &str,
         bucket: BuilderBucket,
     ) -> Result<BuilderStore> {
+        let lease_name = builder_key(label);
+        if lease.name() != lease_name {
+            return Err(BusError::Nats(format!(
+                "builder label {label} requires lease {lease_name}, not {}",
+                lease.name()
+            )));
+        }
         if !owner.matches_lease(lease) {
             return Err(BusError::Nats(
                 "builder owner does not match the lease being confirmed".into(),
@@ -209,14 +225,19 @@ impl Bus {
         let at = utc_now_stamp();
         let mut last = None;
         for _ in 0..STEP_ATTEMPTS {
-            let sequence = bucket_sequence(store).await?;
-            let current = read_entry(store, &key).await?;
+            let sequence = bucket_sequence(self, store).await?;
+            let current = read_entry(self, store, &key).await?;
+            if current.as_ref().is_some_and(|e| e.revision > sequence) {
+                last = Some(sequence_conflict(bucket, &key, sequence));
+                continue;
+            }
             let current_revision = current.as_ref().map(|e| e.revision);
             let previous = match current.and_then(|e| e.value) {
                 Some(value) => {
                     let epoch: BuilderEpoch = serde_json::from_slice(&value)
                         .map_err(|e| nats(&format!("reading builder epoch {key}"), e))?;
                     if owner.owns(&epoch) {
+                        lease.refresh().await?;
                         let installed = BuilderStore {
                             bucket,
                             label: label.to_string(),
@@ -295,20 +316,26 @@ fn same_epoch(expected: &BuilderEpoch, current: &BuilderEpoch) -> bool {
         && expected.locks == current.locks
 }
 
-async fn bucket_sequence(store: &kv::Store) -> Result<u64> {
+async fn bucket_sequence(bus: &Bus, store: &kv::Store) -> Result<u64> {
     let mut stream = store.stream.clone();
-    let info = stream
-        .info()
-        .await
-        .map_err(|e| nats(&format!("reading bucket {}", store.name), e))?;
+    let info = stream.info().await.map_err(|e| match e.kind() {
+        RequestErrorKind::TimedOut | RequestErrorKind::NoResponders => BusError::Unreachable {
+            url: bus.url.clone(),
+            reason: format!("reading bucket {}: {e}", store.name),
+        },
+        _ => nats(&format!("reading bucket {}", store.name), e),
+    })?;
     Ok(info.state.last_sequence)
 }
 
-async fn read_entry(store: &kv::Store, key: &str) -> Result<Option<BuilderEntry>> {
-    let entry = store
-        .entry(key)
-        .await
-        .map_err(|e| nats(&format!("reading {key}"), e))?;
+async fn read_entry(bus: &Bus, store: &kv::Store, key: &str) -> Result<Option<BuilderEntry>> {
+    let entry = store.entry(key).await.map_err(|e| match e.kind() {
+        kv::EntryErrorKind::TimedOut => BusError::Unreachable {
+            url: bus.url.clone(),
+            reason: format!("reading {key}: {e}"),
+        },
+        _ => nats(&format!("reading {key}"), e),
+    })?;
     let Some(entry) = entry else { return Ok(None) };
     if entry.operation == kv::Operation::Put {
         check_value_size(key, entry.value.len())?;
@@ -317,6 +344,13 @@ async fn read_entry(store: &kv::Store, key: &str) -> Result<Option<BuilderEntry>
         value: (entry.operation == kv::Operation::Put).then(|| entry.value.to_vec()),
         revision: entry.revision,
     }))
+}
+
+fn sequence_conflict(bucket: BuilderBucket, key: &str, sequence: u64) -> BusError {
+    BusError::Conflict {
+        key: format!("{}.{key}", bucket.name()),
+        expected: sequence,
+    }
 }
 
 async fn publish_fenced(
@@ -358,10 +392,7 @@ fn fenced_publish_error(
     e: async_nats::jetstream::context::PublishError,
 ) -> BusError {
     match e.kind() {
-        PublishErrorKind::WrongLastSequence => BusError::Conflict {
-            key: format!("{}.{key}", bucket.name()),
-            expected: sequence,
-        },
+        PublishErrorKind::WrongLastSequence => sequence_conflict(bucket, key, sequence),
         PublishErrorKind::TimedOut | PublishErrorKind::BrokenPipe => BusError::Unreachable {
             url: bus.url.clone(),
             reason: format!(

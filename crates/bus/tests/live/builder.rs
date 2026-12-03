@@ -100,6 +100,10 @@ async fn builder_epochs_fence_former_writes_and_deletes(layout: Layout) {
     put(&former_verdicts, &bus, verdict, b"former-initial").await;
 
     let (mut successor_lease, successor) = take_over(&bus, label, "successor", "former").await;
+    assert_lost(
+        bus.builder_epoch_install(&former, &mut former_lease, label, BuilderBucket::Build)
+            .await,
+    );
 
     // The lease changed, but neither bucket epoch has. Both former-holder writes stand.
     put(&former_build, &bus, run, b"before-build-epoch").await;
@@ -227,6 +231,16 @@ async fn builder_epochs_fence_former_writes_and_deletes(layout: Layout) {
             })
             .await,
     );
+    bus.build_put(&format!("run.e.{label}"), b"corrupt")
+        .await
+        .unwrap();
+    assert_lost(
+        successor_build
+            .step(&bus, run, |_| async {
+                Ok(BuilderDecision::Put(b"corrupt-epoch".to_vec(), ()))
+            })
+            .await,
+    );
 }
 
 async fn an_unrelated_bucket_write_refuses_one_attempt(layout: Layout) {
@@ -280,6 +294,19 @@ async fn an_unrelated_bucket_write_refuses_one_attempt(layout: Layout) {
         }
         let reinstalled = install(bus, &owner, &mut lease, "retry", bucket).await;
         assert_eq!(reinstalled.sequence(), store.sequence());
+        reinstalled
+            .step(bus, key, |_| async { Ok(BuilderDecision::Delete(())) })
+            .await
+            .unwrap();
+        match bucket {
+            BuilderBucket::Build => {
+                assert!(bus.build_get(key).await.unwrap().is_none());
+                assert!(bus.build_history(key).await.unwrap().is_empty());
+            }
+            BuilderBucket::Verdicts => {
+                assert!(bus.verdict_get(key).await.unwrap().is_none());
+            }
+        }
     }
 }
 
@@ -341,8 +368,155 @@ async fn cancel_against_fenced_start_has_one_winner(layout: Layout) {
     assert_eq!(bus.build_get(key).await.unwrap().unwrap().value, b"running");
 }
 
+async fn lease_turnover_between_installs_is_lost(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    hub.ready().await;
+    let bus = hub.as_role(HubRole::Builder).await;
+    let (mut former_lease, former) = acquire(&bus, "turnover", "former").await;
+    assert!(matches!(
+        bus.builder_epoch_install(&former, &mut former_lease, "other", BuilderBucket::Build)
+            .await,
+        Err(BusError::Nats(_))
+    ));
+    assert!(bus.build_get("run.e.other").await.unwrap().is_none());
+
+    let generation = former_lease.generation();
+    former_lease.refresh().await.unwrap();
+    assert_eq!(former_lease.generation(), generation);
+    install(
+        &bus,
+        &former,
+        &mut former_lease,
+        "turnover",
+        BuilderBucket::Build,
+    )
+    .await;
+    assert_eq!(former_lease.generation(), generation);
+
+    let (_successor_lease, _successor) = take_over(&bus, "turnover", "successor", "former").await;
+    assert_lost(
+        bus.builder_epoch_install(
+            &former,
+            &mut former_lease,
+            "turnover",
+            BuilderBucket::Verdicts,
+        )
+        .await,
+    );
+    assert_lost(
+        bus.builder_epoch_install(&former, &mut former_lease, "turnover", BuilderBucket::Build)
+            .await,
+    );
+}
+
+async fn an_unanswered_put_retries_and_observes_the_committed_key(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    hub.ready().await;
+    let proxy = SlowAck::start(&hub.url).await;
+    let bus = hub.connect_at(&proxy.url, HubRole::Builder).await;
+    let (mut lease, owner) = acquire(&bus, "slow-step", "holder").await;
+    let store = install(&bus, &owner, &mut lease, "slow-step", BuilderBucket::Build).await;
+    proxy.delay_next_kv_write(layout, "HGL_BUILD", "run.slow", Duration::from_millis(5500));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let in_attempt = attempts.clone();
+    store
+        .step(&bus, "run.slow", move |snapshot: BuilderSnapshot| {
+            let attempts = in_attempt.clone();
+            async move {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                if snapshot.entry.and_then(|e| e.value).as_deref() == Some(b"landed") {
+                    return Ok(BuilderDecision::Done(()));
+                }
+                if attempt == 0 {
+                    return Ok(BuilderDecision::Put(b"landed".to_vec(), ()));
+                }
+                Err(BusError::Nats(
+                    "the unanswered publish did not commit".into(),
+                ))
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    within(2, "the held PubAck", async || proxy.late() == 1).await;
+    let direct = hub.as_role(HubRole::Builder).await;
+    assert_eq!(
+        direct.build_get("run.slow").await.unwrap().unwrap().value,
+        b"landed"
+    );
+}
+
+async fn an_unanswered_epoch_install_revalidates_after_turnover(layout: Layout) {
+    let Some(hub) = Hub::start(layout) else {
+        return;
+    };
+    hub.ready().await;
+    let proxy = SlowAck::start(&hub.url).await;
+    let bus = hub.connect_at(&proxy.url, HubRole::Builder).await;
+    let (mut lease, owner) = acquire(&bus, "slow-install", "former").await;
+    proxy.delay_next_kv_write(
+        layout,
+        "HGL_BUILD",
+        "run.e.slow-install",
+        Duration::from_millis(5500),
+    );
+    let install =
+        bus.builder_epoch_install(&owner, &mut lease, "slow-install", BuilderBucket::Build);
+    let takeover = async {
+        within(2, "the epoch PubAck is delayed", async || {
+            proxy.delayed() == 1
+        })
+        .await;
+        let direct = hub.as_role(HubRole::Builder).await;
+        take_over(&direct, "slow-install", "successor", "former").await
+    };
+    let (result, (_successor_lease, _successor)) = tokio::join!(install, takeover);
+    assert_lost(result);
+}
+
+async fn an_unanswered_publish_preserves_recovery_read_unreachable(layout: Layout) {
+    let Some(mut hub) = Hub::start(layout) else {
+        return;
+    };
+    hub.ready().await;
+    let proxy = SlowAck::start(&hub.url).await;
+    let bus = hub.connect_at(&proxy.url, HubRole::Builder).await;
+    let (mut lease, owner) = acquire(&bus, "recovery", "holder").await;
+    let store = install(&bus, &owner, &mut lease, "recovery", BuilderBucket::Build).await;
+    proxy.delay_next_kv_write(
+        layout,
+        "HGL_BUILD",
+        "run.recovery",
+        Duration::from_millis(5500),
+    );
+    let step = store.step(&bus, "run.recovery", |_| async {
+        Ok(BuilderDecision::Put(b"committed".to_vec(), ()))
+    });
+    let stop = async {
+        within(2, "the recovery PubAck is delayed", async || {
+            proxy.delayed() == 1
+        })
+        .await;
+        hub.child.kill().unwrap();
+        hub.child.wait().unwrap();
+    };
+    let (result, ()) = tokio::join!(step, stop);
+    assert!(
+        matches!(result, Err(BusError::Unreachable { .. })),
+        "{result:?}"
+    );
+}
+
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
     builder_epochs_fence_former_writes_and_deletes,
     an_unrelated_bucket_write_refuses_one_attempt,
     cancel_against_fenced_start_has_one_winner,
+    lease_turnover_between_installs_is_lost,
+    an_unanswered_put_retries_and_observes_the_committed_key,
+    an_unanswered_epoch_install_revalidates_after_turnover,
+    an_unanswered_publish_preserves_recovery_read_unreachable,
 } }
