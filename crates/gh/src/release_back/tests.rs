@@ -2634,7 +2634,7 @@ async fn baseline_contention_second_cutover_and_restore_cases() {
     let gb_fork_port = ScriptedPort::new([("alpha", gb_fork.url())]);
     let gb_pub_port = ScriptedPort::new([("alpha", gb_pub.url())]);
     let gb_store = MemoryReleaseStore::new();
-    gb_store.set_record("alpha", ReleaseBackRecord::closed(&g_commit));
+    gb_store.set_record("alpha", ReleaseBackRecord::closed(&old_c0));
 
     let id = test_identity();
     let fleet = vec!["alpha".to_string()];
@@ -3295,19 +3295,25 @@ async fn live_release_lease_renews_past_max_age_and_fences_displaced_writer() {
     }
 }
 
-/// R5 P1 (release_back.rs:715):
-/// - Second cut-over persists `pending_public_move` before moving `refs/heads/public`.
-/// - When that ref update is blocked (e.g. `refs/heads/public.lock`), retrying `write_baseline`
-///   after removing the lock finishes the move and clears `pending_public_move`.
-/// - If an unrelated change moved `refs/heads/public` to a third commit in the meantime, retry
-///   stops without overwriting the ref or record.
+/// R5 P1 (release_back.rs:715) + #835 comment 28633 (interrupted second cut-over):
+/// - Closed record at G stops ordinary release operations (`ensure_baseline`, `plan_dry_run`)
+///   and alerts on a third `fork public` value without overwriting it.
+/// - Interrupt BEFORE the ref write (blocked `refs/heads/public.lock`): persists
+///   `pending_public_move { from: Some(G), to: B }`; retry and contending `ensure_baseline`
+///   complete the move `G -> B` once and clear `pending_public_move`.
+/// - Interrupt AFTER the ref write (`fork public == B` with `pending_public_move` still set):
+///   both `ensure_baseline` and `write_baseline` recognize completion and clear `pending_public_move`.
+/// - At a third value X (`!= G && != B`), `write_baseline`, `ensure_baseline`, and `plan_dry_run`
+///   each alert and preserve X and the record.
 #[tokio::test]
 async fn second_cutover_resumes_after_blocked_public_ref_and_rejects_unrelated_move() {
+    use std::sync::Arc;
+
     let fork = GitFixture::new("resume-gb-fork");
     let public = GitFixture::new("resume-gb-pub");
-    let old_pub = fork.commit_file("f.txt", "0\n", "old import");
-    let third_commit = fork.commit_file("f.txt", "1\n", "intermediate commit");
-    let g_commit = fork.commit_file("f.txt", "2\n", "went back commit G");
+    let old_pub = fork.commit_file("f.txt", "0\n", "went back commit G");
+    let third_commit = fork.commit_file("f.txt", "1\n", "unrelated third commit X");
+    let new_b = fork.commit_file("f.txt", "2\n", "new cut-over baseline B");
     public.seed_from(&fork);
     fork.set_public(&old_pub);
     let (new_m, _) = fork.merge_feature(
@@ -3316,10 +3322,10 @@ async fn second_cutover_resumes_after_blocked_public_ref_and_rejects_unrelated_m
         "Merge pull request #12 from post-cutover",
     );
 
-    let fork_port = ScriptedPort::new([("alpha", fork.url())]);
-    let pub_port = ScriptedPort::new([("alpha", public.url())]);
-    let store = MemoryReleaseStore::new();
-    store.set_record("alpha", ReleaseBackRecord::closed(&g_commit));
+    let fork_port = Arc::new(ScriptedPort::new([("alpha", fork.url())]));
+    let pub_port = Arc::new(ScriptedPort::new([("alpha", public.url())]));
+    let store = Arc::new(MemoryReleaseStore::new());
+    store.set_record("alpha", ReleaseBackRecord::closed(&old_pub));
 
     let id = test_identity();
     let fleet = vec!["alpha".to_string()];
@@ -3338,103 +3344,231 @@ async fn second_cutover_resumes_after_blocked_public_ref_and_rejects_unrelated_m
         legacy_archive: None,
     };
 
-    // Block ONLY `refs/heads/public` update in the bare fork repo.
+    // 1. Closed record stops ordinary release operations (`plan_dry_run` and `ensure_baseline`).
+    let err = plan_dry_run(fork_port.as_ref(), pub_port.as_ref(), store.as_ref(), &opts)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("is closed"), "{err}");
+    let err = ensure_baseline(
+        fork_port.as_ref(),
+        pub_port.as_ref(),
+        store.as_ref(),
+        "alpha",
+        "main",
+        None,
+        "closed-check",
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("is closed"), "{err}");
+
+    // Closed record with fork `public` at a third value X MUST alert and preserve X!
+    fork.set_public(&third_commit);
+    let err = write_baseline(
+        fork_port.as_ref(),
+        pub_port.as_ref(),
+        store.as_ref(),
+        "alpha",
+        "main",
+        &new_b,
+        "closed-third",
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("disagrees with closed record"), "{err}");
+    assert_eq!(fork.public_ref().as_deref(), Some(third_commit.as_str()));
+    fork.set_public(&old_pub);
+
+    // 2. Interrupt BEFORE ref write (block `refs/heads/public.lock`).
     let lock_file = fork.bare.join("refs/heads/public.lock");
     std::fs::write(&lock_file, b"blocked\n").unwrap();
     assert!(
         write_baseline(
-            &fork_port,
-            &pub_port,
-            &store,
+            fork_port.as_ref(),
+            pub_port.as_ref(),
+            store.as_ref(),
             "alpha",
             "main",
-            &g_commit,
+            &new_b,
             "attempt-1",
         )
         .await
         .is_err(),
         "blocked refs/heads/public update must fail"
     );
-    // Record persisted the pending move and old ref; `public` is still at `old_pub`.
     let (mid_rec, _) = store.load_record("alpha").await.unwrap().unwrap();
-    assert_eq!(mid_rec.baseline.as_deref(), Some(g_commit.as_str()));
+    assert_eq!(mid_rec.baseline.as_deref(), Some(new_b.as_str()));
     let pending = mid_rec
         .pending_public_move
         .as_ref()
         .expect("pending_public_move must be persisted");
     assert_eq!(pending.from.as_deref(), Some(old_pub.as_str()));
-    assert_eq!(pending.to, g_commit);
+    assert_eq!(pending.to, new_b);
     assert_eq!(fork.public_ref().as_deref(), Some(old_pub.as_str()));
 
-    // Dry-run release MUST refuse while the second cut-over move is unfinished.
-    let err = plan_dry_run(&fork_port, &pub_port, &store, &opts)
+    // Dry-run previews from B without mutating fork `public` or the record.
+    let preview = plan_dry_run(fork_port.as_ref(), pub_port.as_ref(), store.as_ref(), &opts)
         .await
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("unfinished fork public move"), "{err}");
+        .unwrap();
+    assert_eq!(preview.base_release, new_b);
+    assert_eq!(fork.public_ref().as_deref(), Some(old_pub.as_str()));
 
-    // Remove lock and retry the exact same command -> finishes cleanly!
+    // Remove lock and contend `write_baseline` retry against `ensure_baseline` (release-back /
+    // going-back): both serialize on the release lease, move G -> B once, and clear pending state!
     std::fs::remove_file(&lock_file).unwrap();
-    let done = write_baseline(
-        &fork_port,
-        &pub_port,
-        &store,
-        "alpha",
-        "main",
-        &g_commit,
-        "attempt-2",
-    )
-    .await
-    .unwrap();
-    assert_eq!(done.baseline.as_deref(), Some(g_commit.as_str()));
-    assert!(done.pending_public_move.is_none());
-    assert_eq!(fork.public_ref().as_deref(), Some(g_commit.as_str()));
+    let (res_step3, res_ensure) = tokio::join!(
+        write_baseline(
+            fork_port.as_ref(),
+            pub_port.as_ref(),
+            store.as_ref(),
+            "alpha",
+            "main",
+            &new_b,
+            "attempt-2",
+        ),
+        ensure_baseline(
+            fork_port.as_ref(),
+            pub_port.as_ref(),
+            store.as_ref(),
+            "alpha",
+            "main",
+            None,
+            "contending-release",
+        )
+    );
+    assert!(res_step3.unwrap().pending_public_move.is_none());
+    assert_eq!(res_ensure.unwrap().base_release, new_b);
+    assert_eq!(fork.public_ref().as_deref(), Some(new_b.as_str()));
     let (final_rec, _) = store.load_record("alpha").await.unwrap().unwrap();
     assert!(final_rec.pending_public_move.is_none());
 
-    // Now release-back dry-run succeeds from `g_commit` to `new_m`!
-    let plan = plan_dry_run(&fork_port, &pub_port, &store, &opts)
+    // Dry-run succeeds from `new_b` to `new_m`!
+    let plan = plan_dry_run(fork_port.as_ref(), pub_port.as_ref(), store.as_ref(), &opts)
         .await
         .unwrap();
-    assert_eq!(plan.base_release, g_commit);
+    assert_eq!(plan.base_release, new_b);
     assert_eq!(plan.fork_commit, new_m);
 
-    // Unrelated ref change while `pending_public_move` is set MUST stop without overwriting!
+    // 3. Interrupt AFTER ref write: `fork public` already at B while record still holds
+    //    `pending_public_move { from: Some(G), to: B }`. Both `ensure_baseline` and `write_baseline`
+    //    recognize completion and clear `pending_public_move`.
+    for mode in ["ensure_baseline", "write_baseline"] {
+        let mut after_ref = ReleaseBackRecord::from_baseline(&new_b);
+        after_ref.pending_public_move = Some(super::PendingPublicMove {
+            from: Some(old_pub.clone()),
+            to: new_b.clone(),
+        });
+        store.set_record("alpha", after_ref);
+        assert_eq!(fork.public_ref().as_deref(), Some(new_b.as_str()));
+        if mode == "ensure_baseline" {
+            let st = ensure_baseline(
+                fork_port.as_ref(),
+                pub_port.as_ref(),
+                store.as_ref(),
+                "alpha",
+                "main",
+                None,
+                "after-ref-ensure",
+            )
+            .await
+            .unwrap();
+            assert_eq!(st.base_release, new_b);
+        } else {
+            let rec = write_baseline(
+                fork_port.as_ref(),
+                pub_port.as_ref(),
+                store.as_ref(),
+                "alpha",
+                "main",
+                &new_b,
+                "after-ref-step3",
+            )
+            .await
+            .unwrap();
+            assert!(rec.pending_public_move.is_none());
+        }
+        assert!(
+            store
+                .load_record("alpha")
+                .await
+                .unwrap()
+                .unwrap()
+                .0
+                .pending_public_move
+                .is_none(),
+            "{mode}: must clear pending_public_move when public is already at B"
+        );
+        assert_eq!(fork.public_ref().as_deref(), Some(new_b.as_str()));
+    }
+
+    // 4. Third value X while `pending_public_move` is set: `write_baseline`, `ensure_baseline`,
+    //    and `plan_dry_run` ALL alert and preserve X and the record!
     fork.set_public(&old_pub);
-    store.set_record("alpha", ReleaseBackRecord::closed(&g_commit));
+    store.set_record("alpha", ReleaseBackRecord::closed(&old_pub));
     std::fs::write(&lock_file, b"blocked\n").unwrap();
     assert!(
         write_baseline(
-            &fork_port,
-            &pub_port,
-            &store,
+            fork_port.as_ref(),
+            pub_port.as_ref(),
+            store.as_ref(),
             "alpha",
             "main",
-            &g_commit,
+            &new_b,
             "attempt-3",
         )
         .await
         .is_err()
     );
     std::fs::remove_file(&lock_file).unwrap();
-    // Simulate an unrelated process moving `refs/heads/public` to `third_commit`.
     fork.set_public(&third_commit);
-    let err = write_baseline(
-        &fork_port,
-        &pub_port,
-        &store,
-        "alpha",
-        "main",
-        &g_commit,
-        "attempt-4",
-    )
-    .await
-    .unwrap_err()
-    .to_string();
-    assert!(
-        err.contains("disagrees with pending second cut-over expected ref"),
-        "{err}"
-    );
+
+    for (label, err) in [
+        (
+            "write_baseline",
+            write_baseline(
+                fork_port.as_ref(),
+                pub_port.as_ref(),
+                store.as_ref(),
+                "alpha",
+                "main",
+                &new_b,
+                "attempt-4",
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+        ),
+        (
+            "ensure_baseline",
+            ensure_baseline(
+                fork_port.as_ref(),
+                pub_port.as_ref(),
+                store.as_ref(),
+                "alpha",
+                "main",
+                None,
+                "attempt-4-ensure",
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+        ),
+        (
+            "plan_dry_run",
+            plan_dry_run(fork_port.as_ref(), pub_port.as_ref(), store.as_ref(), &opts)
+                .await
+                .unwrap_err()
+                .to_string(),
+        ),
+    ] {
+        assert!(
+            err.contains("disagrees with pending second cut-over expected ref"),
+            "{label}: {err}"
+        );
+    }
     assert_eq!(fork.public_ref().as_deref(), Some(third_commit.as_str()));
     assert!(
         store
@@ -3588,4 +3722,171 @@ async fn restore_rejects_invalid_release_parent_layouts_and_accepts_valid_squash
     assert_eq!(conf2.release_commit, tip2);
     assert_eq!(conf2.fork_commit, m1);
     assert_eq!(conf2.history, History::Full);
+}
+
+/// #835 comment 28633 (lost record at an old full release vs genuine current-epoch release):
+/// - Genuine current-epoch full release R1 (not an ancestor of fork main): losing the record
+///   recovers `ConfirmedRelease { release_commit: R1, fork_commit: m1, history: Full }` and starts
+///   the next manifest at `m1`.
+/// - Second cut-over at `B = R1` (fork imported from GitHub's `R1`, which still carries Epoch 1's
+///   `Fork-Commit: m1` trailer): losing the record before the first new release recovers baseline
+///   `B = P = R1` (NOT `M-prev = m1`), so equal tips have nothing outstanding (allowing going back
+///   without another release) and the first new release's manifest starts at `R1`, excluding `R1`
+///   and Epoch 1's PRs.
+#[tokio::test]
+async fn lost_record_at_old_full_release_vs_genuine_current_epoch_release() {
+    let fork1 = GitFixture::new("epoch1-fork");
+    let public = GitFixture::new("epoch-pub");
+    let store1 = MemoryReleaseStore::new();
+    fork1.commit_file("a.txt", "0\n", "epoch1 cutover");
+    seed_cutover_baseline("alpha", &fork1, &public, &store1);
+
+    let (m1, _) = fork1.merge_feature(
+        "epoch1-feat",
+        &[("a.txt", "1\n", "epoch1 change")],
+        "Merge pull request #1 from epoch1-feat",
+    );
+    let fork1_port = ScriptedPort::new([("alpha", fork1.url())]);
+    let pub_port = ScriptedPort::new([("alpha", public.url())]);
+    let id = test_identity();
+    let fleet = vec!["alpha".to_string()];
+    let repo_pins = BTreeMap::new();
+    let opts = PrepareOpts {
+        repo: "alpha",
+        history: History::Full,
+        identity: &id,
+        now: fixed_time(),
+        branch: "main",
+        fleet_repos: &fleet,
+        wrapper: "",
+        wrapper_pins: &[],
+        repo_pins: &repo_pins,
+        known_owners: &[],
+        legacy_archive: None,
+    };
+
+    // Epoch 1: genuine FULL release R1 carrying `Fork-Commit: m1` (R1 is NOT on fork1 main).
+    let r1_prep = prepare_release(&fork1_port, &pub_port, &store1, &opts)
+        .await
+        .unwrap();
+    let r1_sha = r1_prep.plan.release_commit.clone();
+    confirm_on_public(&r1_prep, &fork1, &public, &store1).await;
+    assert!(!fork1.is_ancestor(&r1_sha, &fork1.head()));
+
+    // 1. Recovery from genuine current-epoch release R1 after record loss:
+    let (m2, _) = fork1.merge_feature(
+        "epoch1-feat2",
+        &[("a.txt", "2\n", "epoch1 change 2")],
+        "Merge pull request #2 from epoch1-feat2",
+    );
+    store1.remove_record("alpha");
+    let st_epoch1 = ensure_baseline(
+        &fork1_port,
+        &pub_port,
+        &store1,
+        "alpha",
+        "main",
+        None,
+        "restore-epoch1",
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_epoch1.base_release, r1_sha);
+    assert_eq!(st_epoch1.base_fork_commit, m1);
+    let rec_epoch1 = store1.load_record("alpha").await.unwrap().unwrap().0;
+    let conf_epoch1 = rec_epoch1
+        .confirmed
+        .expect("genuine current-epoch release must rebuild ConfirmedRelease");
+    assert_eq!(conf_epoch1.release_commit, r1_sha);
+    assert_eq!(conf_epoch1.fork_commit, m1);
+    assert_eq!(conf_epoch1.history, History::Full);
+
+    let plan_epoch1 = plan_dry_run(&fork1_port, &pub_port, &store1, &opts)
+        .await
+        .unwrap();
+    assert_eq!(plan_epoch1.fork_commit, m2);
+    assert_eq!(plan_epoch1.manifest.entries.len(), 1);
+    assert_eq!(plan_epoch1.manifest.entries[0].pr, Some(2));
+
+    // 2. Epoch 2: went back at R1, then cut over AGAIN at B = R1 (fork2 imported from public = R1,
+    //    so R1 IS an ancestor of fork2 main while carrying Epoch 1's `Fork-Commit: m1` trailer!).
+    let fork2 = GitFixture::new("epoch2-fork");
+    fork2.seed_from(&public);
+    fork2.set_public(&r1_sha);
+    assert_eq!(fork2.head(), r1_sha);
+    assert!(fork2.is_ancestor(&r1_sha, &fork2.head()));
+
+    let fork2_port = ScriptedPort::new([("alpha", fork2.url())]);
+    let store2 = MemoryReleaseStore::new(); // Record lost before first new release!
+
+    // 2a. Equal tips (`fork2 main == public main == R1`): recovers B = P = R1 as baseline,
+    //     NOT `M-prev = m1`, so nothing is outstanding (going back needs no extra release).
+    let st_equal = ensure_baseline(
+        &fork2_port,
+        &pub_port,
+        &store2,
+        "alpha",
+        "main",
+        None,
+        "restore-epoch2-equal",
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_equal.base_release, r1_sha);
+    assert_eq!(st_equal.base_fork_commit, r1_sha);
+    assert_eq!(st_equal.baseline.as_deref(), Some(r1_sha.as_str()));
+    let rec_equal = store2.load_record("alpha").await.unwrap().unwrap().0;
+    assert_eq!(rec_equal.baseline.as_deref(), Some(r1_sha.as_str()));
+    assert_eq!(rec_equal.initial_public.as_deref(), Some(r1_sha.as_str()));
+    assert!(
+        rec_equal.confirmed.is_none(),
+        "second cut-over restore at old full release must recover baseline, not old confirmed release"
+    );
+
+    let err_equal = plan_dry_run(&fork2_port, &pub_port, &store2, &opts)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_equal.contains("nothing to release"),
+        "equal tips at B = R1 must have nothing outstanding: {err_equal}"
+    );
+
+    // 2b. Land a new Epoch 2 change (PR #20) on top of R1, lose the record again before the
+    //     first new release: dry-run recovers B = P = R1, starts manifest at R1, excludes old
+    //     release R1 and Epoch 1 PR #1, and lists ONLY PR #20!
+    let (m20, _) = fork2.merge_feature(
+        "epoch2-feat",
+        &[("c.txt", "epoch2\n", "epoch2 change")],
+        "Merge pull request #20 from epoch2-feat",
+    );
+    store2.remove_record("alpha");
+
+    let plan_epoch2 = plan_dry_run(&fork2_port, &pub_port, &store2, &opts)
+        .await
+        .unwrap();
+    assert_eq!(plan_epoch2.base_release, r1_sha);
+    assert_eq!(plan_epoch2.base_fork_commit, r1_sha);
+    assert_eq!(plan_epoch2.fork_commit, m20);
+    assert_eq!(plan_epoch2.manifest.from_fork_commit, r1_sha);
+    assert_eq!(plan_epoch2.manifest.entries.len(), 1);
+    assert_eq!(plan_epoch2.manifest.entries[0].pr, Some(20));
+    assert!(!plan_epoch2.message.contains("alpha!1:"));
+    assert!(plan_epoch2.message.contains("alpha!20:"));
+
+    // Persisted restore via `ensure_baseline` also writes baseline B = P = R1 (not ConfirmedRelease).
+    ensure_baseline(
+        &fork2_port,
+        &pub_port,
+        &store2,
+        "alpha",
+        "main",
+        None,
+        "restore-epoch2-ahead",
+    )
+    .await
+    .unwrap();
+    let rec_ahead = store2.load_record("alpha").await.unwrap().unwrap().0;
+    assert_eq!(rec_ahead.baseline.as_deref(), Some(r1_sha.as_str()));
+    assert!(rec_ahead.confirmed.is_none());
 }
