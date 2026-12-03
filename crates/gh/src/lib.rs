@@ -50,6 +50,7 @@ pub mod power;
 pub mod precheck;
 pub use intent::progress;
 pub mod release;
+pub mod release_back;
 mod repo_config;
 pub mod review_record;
 pub mod routing;
@@ -244,6 +245,14 @@ pub struct Settings {
     pub release: ReleaseWatch,
     pub release_timeout: Duration,
     pub tap: Tap,
+    /// Shared named-profile forge configuration (`[forge]`, #820/#839/#847).
+    pub forge: Option<hgl_ai_config::Forge>,
+    /// Working-repository forge destinations resolved via `#847` (`Config::resolve_forge_repos`).
+    pub forge_repos: BTreeMap<String, hgl_ai_config::ResolvedRepo>,
+    /// Independent public release destination resolved via `#847` (`Config::resolve_forge_profile`).
+    pub release_profile: Option<hgl_ai_config::ResolvedProfile>,
+    /// Release-back settings (`[release]`, #835/#839).
+    pub release_config: Option<hgl_ai_config::ReleaseConfig>,
     /// Runtime named in the first line of note bodies the controller sends (PROTO-11).
     pub controller_runtime: String,
     pub data_dir: PathBuf,
@@ -262,6 +271,19 @@ impl Settings {
     pub fn from_config(cfg: &Config) -> Result<Settings> {
         let g = &cfg.github;
         g.validate_repo_names().map_err(invalid)?;
+        if let Some(release) = &cfg.release {
+            release.validate().map_err(invalid)?;
+        }
+        let forge_repos = cfg
+            .resolve_forge_repos()
+            .map_err(|e| invalid(e.to_string()))?;
+        let release_profile = match cfg.release.as_ref().and_then(|r| r.profile.as_deref()) {
+            Some(id) => Some(
+                cfg.resolve_forge_profile(id)
+                    .map_err(|e| invalid(e.to_string()))?,
+            ),
+            None => None,
+        };
         hgl_ai_config::github::validate_gates(&g.gate, &g.spec_repos).map_err(invalid)?;
         let dur = |what: &str, s: &str| {
             parse_duration(s).ok_or_else(|| invalid(format!("{what}: duration {s:?}")))
@@ -367,6 +389,10 @@ impl Settings {
             release: g.release.clone(),
             release_timeout: dur("github.release.timeout", &g.release.timeout)?,
             tap: g.tap.clone(),
+            forge: cfg.forge.clone(),
+            forge_repos,
+            release_profile,
+            release_config: cfg.release.clone(),
             controller_runtime,
             data_dir: cfg.data_dir()?,
             api_retry: Duration::from_secs(2),
@@ -475,6 +501,11 @@ impl Settings {
         self.clone_url
             .replace("{owner}", &self.owner)
             .replace("{repo}", repo)
+    }
+
+    /// Configured clone URL template (`{owner}` and `{repo}` placeholders).
+    pub fn clone_url_template(&self) -> &str {
+        &self.clone_url
     }
 
     /// Repositories whose merges are followed by a pin update of the wrapper (ROLE-12),
