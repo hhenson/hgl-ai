@@ -2562,6 +2562,22 @@ pub async fn reconcile_repo(
     cfg: &ReconcileRepoConfig<'_>,
 ) -> std::result::Result<ReconcileReport, ReconcileError> {
     let lease = ForgeLease::acquire(bus, cfg.repo, "forge-reconcile").await?;
+    let res = reconcile_with_lease(sys, bus, http, &lease, numbering, cfg).await;
+    if let Err(ReconcileError::Stopped { reason, .. }) = &res {
+        let _ = set_reconcile_fence(bus, cfg.repo, reason).await;
+    }
+    lease.release().await;
+    res
+}
+
+async fn reconcile_with_lease(
+    sys: &dyn System,
+    bus: &Bus,
+    http: &dyn Http,
+    lease: &ForgeLease,
+    numbering: &dyn NumberingProvider,
+    cfg: &ReconcileRepoConfig<'_>,
+) -> std::result::Result<ReconcileReport, ReconcileError> {
     lease.confirm("set reconcile fence").await?;
     if staging::reconcile_fence(bus, cfg.repo).await?.is_none() {
         set_reconcile_fence(bus, cfg.repo, "reconcile in progress").await?;
@@ -2577,12 +2593,7 @@ pub async fn reconcile_repo(
         ensure_repo_unarchived(http, cfg).await?;
         bus.state_del(&ra_key).await?;
     }
-    let res = reconcile_locked(sys, bus, http, &lease, numbering, cfg).await;
-    if let Err(ReconcileError::Stopped { reason, .. }) = &res {
-        let _ = set_reconcile_fence(bus, cfg.repo, reason).await;
-    }
-    lease.release().await;
-    res
+    reconcile_locked(sys, bus, http, lease, numbering, cfg).await
 }
 
 async fn reconcile_locked(

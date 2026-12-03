@@ -221,8 +221,8 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             let lander_token = forge::read_token(&real, &forge::token_path(s, lander))
                 .map_err(super::server::lift)?;
             let admin_token = forge::admin_token(&real, &f).map_err(super::server::lift)?;
-            let client = api::Client::new(&f.url).map_err(anyhow::Error::msg)?;
-            let bus = hgl_ai_bus::Bus::connect_configured(&cfg, None).await?;
+            let client = api::Client::for_install(&f).map_err(anyhow::Error::msg)?;
+            let bus = hgl_ai_bus::Bus::connect(&cfg).await?;
             let numbering = forge::reconcile::default_numbering(&real, &f);
             let work_root = std::path::PathBuf::from(&s.data_dir).join("reconcile-work");
             real.mkdir(&work_root)?;
@@ -233,8 +233,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             let multi_repo = repos.len() > 1;
             let data_dir = std::path::PathBuf::from(&s.data_dir);
             for r in repos {
-                let forge_git_url =
-                    format!("{}/{}/{r}.git", f.url.trim_end_matches('/'), f.owner());
+                let forge_git_url = f.clone_url(&r);
                 let mirror_url = b.mirror_url_for(f.owner(), &r);
                 let public_url =
                     resolve_public_remote(public_remote.as_deref(), b, f.owner(), &r, multi_repo)

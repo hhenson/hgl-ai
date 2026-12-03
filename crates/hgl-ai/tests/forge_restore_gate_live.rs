@@ -7,7 +7,11 @@ use std::collections::BTreeMap;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use hgl_ai_bus::Bus;
 use hgl_ai_config::{Config, ForgeInstall, RepoGate};
@@ -204,6 +208,98 @@ impl Gh for GateBridgeGh {
     }
 }
 
+async fn spawn_split_route_proxy(
+    forge_port: u16,
+    fail_first_unarchive: Arc<AtomicBool>,
+    hit_web_prefix: Arc<AtomicBool>,
+) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let fail_first = Arc::clone(&fail_first_unarchive);
+            let hit_web = Arc::clone(&hit_web_prefix);
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 2048];
+                let header_end = loop {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    let n = match client.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.len() > 64 * 1024 {
+                        return;
+                    }
+                };
+                let head_str = String::from_utf8_lossy(&buf[..header_end]);
+                let mut lines = head_str.split("\r\n");
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.splitn(3, ' ');
+                let method = parts.next().unwrap_or("");
+                let target = parts.next().unwrap_or("");
+                let version = parts.next().unwrap_or("HTTP/1.1");
+
+                let rewritten_target = if method == "PATCH"
+                    && target == "/custom-api/v1/repos/fleet/one"
+                    && fail_first.swap(false, Ordering::SeqCst)
+                {
+                    let _ = client
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return;
+                } else if let Some(rest) = target.strip_prefix("/custom-api/v1") {
+                    format!("/api/v1{rest}")
+                } else if let Some(rest) = target.strip_prefix("/custom-git") {
+                    rest.to_string()
+                } else {
+                    if target.starts_with("/custom-web") {
+                        hit_web.store(true, Ordering::SeqCst);
+                    }
+                    let _ = client
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return;
+                };
+
+                let mut out_hdr = format!("{method} {rewritten_target} {version}\r\n");
+                for h in lines {
+                    if h.is_empty() {
+                        continue;
+                    }
+                    if h.to_ascii_lowercase().starts_with("connection:") {
+                        continue;
+                    }
+                    out_hdr.push_str(h);
+                    out_hdr.push_str("\r\n");
+                }
+                out_hdr.push_str("Connection: close\r\n\r\n");
+
+                let Ok(mut upstream) =
+                    tokio::net::TcpStream::connect(("127.0.0.1", forge_port)).await
+                else {
+                    return;
+                };
+                if upstream.write_all(out_hdr.as_bytes()).await.is_err() {
+                    return;
+                }
+                if header_end < buf.len() && upstream.write_all(&buf[header_end..]).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    });
+    port
+}
+
 #[tokio::test]
 async fn recovered_pr_is_blocked_by_real_gate_until_fresh_proto19_receipt() {
     let forgejo_bin = on_path("forgejo").expect("forgejo binary on PATH");
@@ -384,6 +480,9 @@ off_host_dir = "{dumps}"
     git(&work, None, &["push", &mirror_url, "HEAD:refs/heads/main"]);
 
     // Baseline backup BEFORE PR #1 is opened or reviewed.
+    bus.state_put("pre-restore-anchor", "present")
+        .await
+        .unwrap();
     backup::backup_at(&sys, &f, Some(&hub_store), chrono::Utc::now()).unwrap();
     let latest0: backup::LatestDump =
         serde_json::from_str(&read(&off_host_dumps.join("latest.json"))).unwrap();
@@ -468,30 +567,151 @@ off_host_dir = "{dumps}"
     forge_proc = start_forgejo(&forgejo_bin, &data, forge_port, &ini_path);
     let client = Client::new(&f.url).unwrap();
 
-    let numbering = reconcile::default_numbering(&sys, &f);
-    let rep = reconcile::reconcile_repo(
-        &sys,
-        &bus,
-        &client,
-        numbering.as_ref(),
-        &reconcile::ReconcileRepoConfig {
-            repo: "one",
-            owner: "fleet",
-            main_branch: "main",
-            forge_git_url: &forge_git_url,
-            lander_user: "lander",
-            lander_token: &lander_tok,
-            admin_token: &admin,
-            mirror_url: &mirror_url,
-            public_remote_url: None,
-            work_root: &work_root,
-            data_dir: Some(&data),
-            survivor: reconcile::SurvivingHost::PrimaryLost,
-            release_provider: reconcile::ReleaseProvider::Forge,
-        },
+    let fail_first_unarchive = Arc::new(AtomicBool::new(true));
+    let hit_web_prefix = Arc::new(AtomicBool::new(false));
+    let proxy_port = spawn_split_route_proxy(
+        forge_port,
+        Arc::clone(&fail_first_unarchive),
+        Arc::clone(&hit_web_prefix),
     )
-    .await
+    .await;
+
+    let hub_token_file = root.join("hub.token");
+    std::fs::write(&hub_token_file, "drilltok\n").unwrap();
+    std::fs::set_permissions(
+        &hub_token_file,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
     .unwrap();
+    let cli_cfg_path = root.join("cli-reconcile.toml");
+    let cli_cfg_toml = format!(
+        r#"host = "drill"
+[paths]
+work_root = "{cli_work}"
+data_dir = "{cli_data}"
+[hub]
+url = "nats://127.0.0.1:{nats_port}"
+token_file = "{hub_token}"
+[github]
+owner = "fleet"
+repos = ["one"]
+branch_prefix = "codex/"
+wrapper = "w"
+[forge]
+default_profile = "internal"
+[forge.profiles.internal]
+provider = "forgejo"
+owner = "fleet"
+web_base = "http://127.0.0.1:{proxy_port}/custom-web"
+api_base = "http://127.0.0.1:{proxy_port}/custom-api/v1"
+clone_url = "http://127.0.0.1:{proxy_port}/custom-git/{{owner}}/{{repo}}.git"
+[forge_install]
+profile = "internal"
+product = "forgejo"
+lts_line = "15"
+version = "15.0.12"
+owner = "fleet"
+repos = ["one"]
+binary = "{bin}"
+[forge_install.server]
+listen = "127.0.0.1:{forge_port}"
+run_user = "{me}"
+data_dir = "{data}"
+download_base = "https://releases.invalid/download"
+releases_url = "https://releases.invalid/api"
+admin_token_file = "{data}/admin.token"
+unit_dir = "{root}/units"
+service_manager = "{stub}"
+[[forge_install.user]]
+name = "lander"
+role = "lander"
+[[forge_install.user]]
+name = "bridge-a"
+role = "bridge"
+[forge_install.backup]
+mirror_url = "{root}/second-host/mirror/fleet/{{repo}}.git"
+off_host_dir = "{dumps}"
+"#,
+        cli_work = root.join("cli-work").display(),
+        cli_data = root.join("cli-data").display(),
+        hub_token = hub_token_file.display(),
+        bin = forgejo_bin.display(),
+        data = data.display(),
+        root = root.display(),
+        stub = stub.display(),
+        dumps = off_host_dumps.display(),
+    );
+    std::fs::write(&cli_cfg_path, &cli_cfg_toml).unwrap();
+
+    // Verify `hgl-ai state get` reads the restored anchor from the authenticated hub cleanly.
+    let hgl_ai_bin = env!("CARGO_BIN_EXE_hgl-ai");
+    let state_out = tokio::process::Command::new(hgl_ai_bin)
+        .args([
+            "--config",
+            &cli_cfg_path.display().to_string(),
+            "state",
+            "get",
+            "pre-restore-anchor",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        state_out.status.success(),
+        "state get failed: {}{}",
+        String::from_utf8_lossy(&state_out.stdout),
+        String::from_utf8_lossy(&state_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&state_out.stdout).trim(), "present");
+
+    // First CLI `hgl-ai forge reconcile` fails at `ensure_repo_unarchived` (injected 503 after acquiring lease):
+    let first_cli = tokio::process::Command::new(hgl_ai_bin)
+        .args([
+            "--config",
+            &cli_cfg_path.display().to_string(),
+            "--json",
+            "forge",
+            "reconcile",
+            "--repo",
+            "one",
+        ])
+        .output()
+        .await
+        .unwrap();
+    let first_err = String::from_utf8_lossy(&first_cli.stderr);
+    assert!(
+        !first_cli.status.success() && first_err.contains("503"),
+        "first CLI reconcile should fail at injected archive 503, got stdout={} stderr={first_err}",
+        String::from_utf8_lossy(&first_cli.stdout),
+    );
+
+    // Immediate retry (no wait!) must NOT collide with a leaked landing lease, must connect to the
+    // authenticated JetStream hub, and must use distinct `api_base` + `clone_url` (never `web_base`)!
+    let retry_cli = tokio::process::Command::new(hgl_ai_bin)
+        .args([
+            "--config",
+            &cli_cfg_path.display().to_string(),
+            "--json",
+            "forge",
+            "reconcile",
+            "--repo",
+            "one",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        retry_cli.status.success(),
+        "immediate CLI retry failed (exit {:?}):\nstdout: {}\nstderr: {}",
+        retry_cli.status.code(),
+        String::from_utf8_lossy(&retry_cli.stdout),
+        String::from_utf8_lossy(&retry_cli.stderr)
+    );
+    assert!(
+        !hit_web_prefix.load(Ordering::SeqCst),
+        "reconcile CLI hit web_base prefix instead of distinct api_base/clone_url"
+    );
+    let rep: reconcile::ReconcileReport = serde_json::from_slice(&retry_cli.stdout).unwrap();
     assert_eq!(rep.recovered_prs.len(), 1);
     let rec = &rep.recovered_prs[0];
     assert_eq!(rec.branch, "recovered/1");
