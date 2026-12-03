@@ -77,7 +77,9 @@ pub fn fetch_cache(home: &Path) -> PathBuf {
 
 /// The fetch cache's layout (hgl-ai#559 invariants A1, A5). Fetch-writable: `cargo/`,
 /// `npm/`, and one run's `runs/<random>/`. The supervisor's: the root, `runs/` itself,
-/// and `control/` (the npm global configuration, empty and read only to the fetch).
+/// `control/` (the npm global configuration, empty and read only to the fetch) and
+/// `sources/` (recipe source archives, extracted; no fetch child can write it,
+/// hgl-ai#636).
 #[derive(Debug, Clone)]
 pub struct FetchLayout {
     pub root: PathBuf,
@@ -85,6 +87,7 @@ pub struct FetchLayout {
     pub npm: PathBuf,
     pub runs: PathBuf,
     pub npm_globalconfig: PathBuf,
+    pub sources: PathBuf,
 }
 
 /// Create (or open) the fetch cache under `home` through handles: each directory made
@@ -107,7 +110,7 @@ pub fn fetch_layout(home: &Path) -> io::Result<FetchLayout> {
     };
     let parent_fd = openat(CWD, parent, dir, Mode::empty())?;
     let root_fd = made(&parent_fd, "seatbelt-fetch")?;
-    for name in ["cargo", "npm", "runs"] {
+    for name in ["cargo", "npm", "runs", "sources"] {
         made(&root_fd, name)?;
     }
     let control = made(&root_fd, "control")?;
@@ -124,6 +127,7 @@ pub fn fetch_layout(home: &Path) -> io::Result<FetchLayout> {
         npm: root.join("npm"),
         runs: root.join("runs"),
         npm_globalconfig: root.join("control/npm-globalconfig"),
+        sources: root.join("sources"),
         root,
     })
 }
@@ -192,12 +196,14 @@ pub fn remove_at(
     unlinkat(dir, name, AtFlags::REMOVEDIR)
 }
 
-/// A build step's view of the fetch cache (hgl-ai#559 A6): `cargo/` and `npm/` read
-/// only, nothing else of it (not `runs/`, which hold other builds' staged checkouts).
+/// A build step's view of the fetch cache (hgl-ai#559 A6): `cargo/`, `npm/` and
+/// `sources/` read only, nothing else of it (not `runs/`, which hold other builds'
+/// staged checkouts).
 /// The builder-step probe composes the same grants.
 pub fn grant_fetch_downloads(launch: &mut Launch, layout: &FetchLayout) -> io::Result<()> {
     launch.grant(&layout.cargo, false)?;
     launch.grant(&layout.npm, false)?;
+    launch.grant(&layout.sources, false)?;
     Ok(())
 }
 
@@ -225,6 +231,26 @@ pub fn fetch_launch(
         None,
     )?;
     compose_fetch(launch, home, layout, rustup_home)
+}
+
+/// The fetch profile for a recipe source's children (hgl-ai#636): the download, with
+/// `network`, and the extraction, without. Unlike [`fetch_launch`], it grants nothing of
+/// the fetch cache but `run_dir`: not `cargo/` or `npm/`, and not `sources/`, which
+/// only the supervisor writes. Call [`Launch::keep_scratch`] when done.
+pub fn source_launch(checkout: &Path, run_dir: &Path, network: bool) -> io::Result<Launch> {
+    Launch::new(
+        Role::Fetch,
+        if network {
+            Network::Fetch
+        } else {
+            Network::Local
+        },
+        Mode::MultiUser,
+        checkout,
+        run_dir,
+        run_dir,
+        None,
+    )
 }
 
 /// [`fetch_launch`]'s grants on a fetch-role `launch`.

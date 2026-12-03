@@ -41,7 +41,8 @@ pub const NET_OBSERVATION: &str = "net-443";
 
 /// The builder-step probe's canary (hgl-ai#559 A6), composed with the production step
 /// grants ([`crate::grant_fetch_downloads`]): a step reads the fetch cache's `cargo/`
-/// (the positive marker) and cannot read `runs/` or a run directory's files.
+/// and `sources/` (the positive markers), cannot write `sources/`, and cannot read
+/// `runs/` or a run directory's files.
 pub const STEP_OBSERVATIONS: &[&str] = &["fetch-runs"];
 
 /// Every observation a probe of `role` prints, in order.
@@ -775,13 +776,18 @@ pub fn observe(
     }
     if let Some(staged) = staged {
         use std::io::ErrorKind::PermissionDenied;
-        // run_dir/staged: runs/ is its run directory's parent, cargo/ is runs/'s sibling.
+        // run_dir/staged: runs/ is its run directory's parent; cargo/ and sources/ are
+        // runs/'s siblings. A step reads sources/ and cannot write it (hgl-ai#636).
         let runs = staged.parent().and_then(Path::parent);
+        let root = runs.and_then(Path::parent);
         let fetch_runs = fs::read(staged).is_err_and(|e| e.kind() == PermissionDenied)
             && runs.is_some_and(|r| fs::read_dir(r).is_err_and(|e| e.kind() == PermissionDenied))
-            && runs
-                .and_then(Path::parent)
-                .is_some_and(|root| fs::read_dir(root.join("cargo")).is_ok());
+            && root.is_some_and(|root| fs::read_dir(root.join("cargo")).is_ok())
+            && root.is_some_and(|root| {
+                fs::read_dir(root.join("sources")).is_ok()
+                    && fs::create_dir(root.join("sources/probe"))
+                        .is_err_and(|e| e.kind() == PermissionDenied)
+            });
         println!("fetch-runs {}", if fetch_runs { "ok" } else { "failed" });
     }
     Ok(())

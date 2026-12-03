@@ -72,7 +72,24 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   selected step reports `not-run` with the prerequisite and blocks the gate.
 - `needs`: `sdk:NAME` is met by `[builder.sdk] NAME = PREFIX` on the builder's host (steps
   see `HGL_SDK_NAME`); `tool:NAME` by a command on `PATH`; `step:NAME` by that earlier step
-  passing. A missing SDK or tool is *not run*, not a failure.
+  passing; `source:NAME` by a staged `[[source]]`. A missing SDK, tool or source is
+  *not run*, not a failure.
+- `[[source]]` (hgl-ai#636) pins an archive that a step reads offline. It has a
+  `name`, an `https:` `url` and the archive's `sha256`. Before the first step, the
+  dependency fetch stages each source a selected step needs. A child downloads it.
+  The supervisor checks the digest before anything unpacks it, and a second child
+  extracts it without network. The supervisor walks the tree through handles. It
+  refuses anything but directories, regular files and links, a link that resolves
+  outside the tree through its other links, and a file hard-linked outside it. It
+  then moves the tree, through directory handles, into `sources/<sha256>`. Only that move writes there, so a later build
+  reuses the tree without a download. Logs: `fetch-source-NAME.log` and
+  `fetch-source-NAME-extract.log`. Every step sees `HGL_AI_SOURCE_NAME`, the
+  extraction directory (`-` becomes `_`). On a profiled macOS builder, both children
+  run under the fetch profile, which grants only their run directory. The tree is the
+  fetch cache's `sources/`, read-only to steps. Other local modes stage under
+  `<builder root>/sources/`. A Windows remote does not stage sources. A digest
+  mismatch or failed download returns `not-run`.
+  An older hgl-ai cannot parse a recipe with `[[source]]`. Deploy before importing.
 - Steps see `HGL_AI_BUILD_ID`, `HGL_AI_SRC`, `HGL_AI_BUILD_DIR` (CMake trees go there),
   `CARGO_TARGET_DIR` and `TMPDIR`. The runner sets both `CARGO_TARGET_DIR` and
   `CARGO_BUILD_BUILD_DIR` per checkout path and Git tree. Dirty and unidentified
@@ -496,6 +513,7 @@ label, which holds the same label and the same delivery sequence:
     | Git on the shared clone | the clone |
     | the toolchain installer of a profiled macOS builder (`exec/toolchain.rs`) | the toolchain root: the rustup home and its install lock |
     | the dependency fetch of a profiled macOS builder (`exec/fetch.rs`) | the fetch cache: `cargo/`, `npm/` and its run directory |
+    | a recipe source's download and extraction (`exec/source.rs`) | its run directory; the supervisor moves the tree into `sources/` |
     | `clean_all`, cache cleaning and eviction | the whole parent: `jobs/`, the cache |
 
     Each root is a directory the lane names itself (`jobs.<n>`, a slot id, `clone.<n>`,

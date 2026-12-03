@@ -148,9 +148,10 @@ impl Local {
         &self,
         ws: &Workspace,
         cargo: Option<&CargoPaths>,
+        sources: &[crate::recipe::Source],
         log_dir: &Path,
         cancel: &Cancel,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<(String, String)>, String> {
         let home = hgl_ai_seatbelt::service_home().map_err(|e| e.to_string())?;
         let layout =
             hgl_ai_seatbelt::fetch_layout(&home).map_err(|e| format!("the fetch cache: {e}"))?;
@@ -227,7 +228,70 @@ impl Local {
         }
         super::fetch::prepare_shared(&paths, &mut runs, log_dir, &mut runner)?;
         let step_home = step_cargo_home(&hgl_ai_seatbelt::builder_cache(&home), cargo);
-        super::fetch::link_step_cargo_home(&step_home, &layout.cargo)
+        super::fetch::link_step_cargo_home(&step_home, &layout.cargo)?;
+        // Recipe sources (hgl-ai#636): each child under a fetch profile that grants
+        // only its run directory, the download with network and the extraction without.
+        let tools = super::source::Tools {
+            curl: "/usr/bin/curl".into(),
+            tar: "/usr/bin/tar".into(),
+            profiled: true,
+        };
+        let mut source_runner = |cmd: &Command, log: &Path, run: &Path, phase| {
+            let network = phase == super::source::Phase::Download;
+            let launched = hgl_ai_seatbelt::source_launch(&src, run, network)
+                .and_then(|launch| launch.wrap(cmd).map(|w| (launch, w)));
+            match launched {
+                Ok((launch, wrapped)) => {
+                    let r = run_capped_piped(&wrapped, fetch_cap(), log, cancel);
+                    launch.keep_scratch();
+                    r
+                }
+                Err(e) => StepRun {
+                    error: Some(format!("Seatbelt fetch: {e}")),
+                    ..StepRun::default()
+                },
+            }
+        };
+        super::source::stage(
+            sources,
+            &layout.sources,
+            &tools,
+            &mut runs,
+            log_dir,
+            cancel,
+            &mut source_runner,
+        )
+    }
+
+    /// Recipe sources (hgl-ai#636) where steps run unconfined: the same staging, its
+    /// children unconfined, under `<root>/sources/`.
+    fn plain_sources(
+        &self,
+        sources: &[crate::recipe::Source],
+        log_dir: &Path,
+        cancel: &Cancel,
+    ) -> Result<Vec<(String, String)>, String> {
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tools = super::source::Tools {
+            curl: find_on_path("curl").ok_or("sources: curl is not on PATH")?,
+            tar: find_on_path("tar").ok_or("sources: tar is not on PATH")?,
+            profiled: false,
+        };
+        let (trees, runs) = super::source::plain_dirs(&self.root)?;
+        let mut runner = |cmd: &Command, log: &Path, _: &Path, _| {
+            run_capped_piped(cmd, fetch_cap(), log, cancel)
+        };
+        super::source::stage(
+            sources,
+            &trees,
+            &tools,
+            &mut super::source::PlainRuns(runs),
+            log_dir,
+            cancel,
+            &mut runner,
+        )
     }
 }
 
@@ -676,17 +740,20 @@ cargo fetch --offline --locked --target "$host""#;
         &self,
         ws: &Workspace,
         cargo: Option<&CargoPaths>,
+        sources: &[crate::recipe::Source],
         log_dir: &Path,
         cancel: &Cancel,
-    ) -> Result<(), String> {
-        if self.platform != Platform::Macos {
-            return Ok(());
+    ) -> Result<Vec<(String, String)>, String> {
+        if self.platform == Platform::Macos {
+            match self.mac_mode(ws) {
+                Ok(MacStepMode::MultiUser) => {
+                    return self.profiled_fetch(ws, cargo, sources, log_dir, cancel);
+                }
+                Ok(_) => {}
+                Err(e) => return Err(format!("Seatbelt builder-step: {e}")),
+            }
         }
-        match self.mac_mode(ws) {
-            Ok(MacStepMode::MultiUser) => self.profiled_fetch(ws, cargo, log_dir, cancel),
-            Ok(_) => Ok(()),
-            Err(e) => Err(format!("Seatbelt builder-step: {e}")),
-        }
+        self.plain_sources(sources, log_dir, cancel)
     }
 
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {
