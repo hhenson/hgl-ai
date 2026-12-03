@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub mod builder;
 pub mod console;
 pub mod fleet;
+pub mod forge;
 pub mod github;
 pub mod turns;
 mod work_labels;
@@ -24,6 +25,9 @@ pub use console::{
     Person, SmtpTls, Unresolved, User,
 };
 pub use fleet::{Fleet, Preference};
+pub use forge::{
+    Forge, ForgeCredential, ForgeDatabase, ForgeRole, ForgeServer, ForgeUser, parse_version,
+};
 pub use github::{ImplementorPool, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap};
 pub use owner::{Owner, OwnerTimeZone};
 pub use turns::Turns;
@@ -139,6 +143,9 @@ pub struct Config {
     /// The Slack Q&A adapter (server side only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slack: Option<slack::Slack>,
+    /// The internal forge (docs/install-profiles.md, Forge; design §12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge: Option<forge::Forge>,
     /// On a hub host whose server side runs as its own OS user (the client's
     /// configuration): that user, for `server status` and `doctor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -974,6 +981,7 @@ impl Config {
             turns: Turns::default(),
             console: None,
             slack: None,
+            forge: None,
             server_user: None,
             builder: Builder::default(),
             bridge: Bridge::default(),
@@ -1259,6 +1267,9 @@ impl Config {
         }
         if let Some(s) = &self.slack {
             s.validate().map_err(ConfigError::Invalid)?;
+        }
+        if let Some(f) = &self.forge {
+            f.validate().map_err(ConfigError::Invalid)?;
         }
         builder::validate(&self.builder, &self.host).map_err(ConfigError::Invalid)?;
         for d in [

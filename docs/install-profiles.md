@@ -992,6 +992,119 @@ service when moving it to the separate account.
 configuration unless `--purge`. Both installers take `--dry-run`, and
 `--linger` to run `loginctl enable-linger` on Linux so services survive logout.
 
+## Forge (hub host)
+
+The fleet's internal forge (docs/design.md §12, FORGE-3 and FORGE-4; hgl-ai#820):
+Forgejo on the hub's hardware, on its LTS line, with no public address. The product is the
+design's suggestion and not yet the owner's decision, so the product, the address, the
+owner account and the download source are all `[forge]` configuration; nothing in the
+code names them. Linux only (a systemd service). Backup, restore and the import are
+separate (hgl-ai#826, #827).
+
+```toml
+[forge]
+product = "forgejo"
+lts_line = "15"
+version = "15.0.12"            # what `forge install` installs; `forge upgrade` moves it
+url = "https://forge.example"  # as clients see it (a TLS proxy in front is fine)
+owner = "fleet"                # the account that owns the repositories, and administers
+repos = ["hgl-ai"]
+binary = "/usr/local/bin/forgejo"
+
+[forge.server]                 # the forge's host only
+listen = "127.0.0.1:3000"      # not a public address
+run_user = "forgejo"
+data_dir = "/var/lib/forgejo"
+database = "sqlite3"
+download_base = "https://releases.example/download"      # <base>/v<version>/<asset>
+releases_url = "https://releases.example/api/releases"   # JSON array with `tag_name`
+admin_token_file = "/var/lib/forgejo/admin.token"
+
+[[forge.user]]                 # one per row of the table below
+name = "lander"
+role = "lander"
+[[forge.user]]
+name = "bridge-host1"
+role = "bridge"
+
+[forge.credential]             # on a host that holds a token: `doctor` checks it
+user = "bridge-host1"
+role = "bridge"
+file = "~/.config/hgl-ai/forge.token"
+```
+
+1. **Install** (root, on the forge's host). `sudo hgl-ai forge install` makes the
+   service user, downloads the release and checks its SHA-256 against the one published
+   beside it (nothing runs from where it was downloaded), generates the secrets once,
+   writes `app.ini` and the unit, migrates, starts, and makes the owner's administrator
+   account and its token (`admin_token_file`, mode 0600). A second run keeps the
+   secrets and the token. `--dry-run` lists every step and changes nothing.
+2. **Provision** (as `run_user`). `hgl-ai forge provision` makes each `[[forge.user]]`,
+   issues its token with its row's scopes into `<data_dir>/tokens/<name>` (mode 0600),
+   gives it its row's permission on each repository and protects the main branch. Copy
+   a bridge host's or the builders' token to that host by hand, to the file its
+   `[forge.credential]` names. A repository the import has not made yet is skipped; run
+   it again after the import. Each step looks first and acts only when the forge differs,
+   so a run stopped anywhere is finished by the next; two runs cannot overlap.
+3. **Check.** `hgl-ai doctor` reports as below. `forge upgrade --to X.Y.Z` stays on
+   the line: it dumps the data, stops the service, switches the binary, starts it, and
+   goes back to the old binary if the service does not come up. A new LTS line is the
+   owner's decision (`lts_line`).
+
+What each user's token holds (FORGE-4). Every token also reads its own user.
+
+| Role | Scopes | Repository permission | Moves `main` |
+| --- | --- | --- | --- |
+| `bridge` (one per bridge host), `coordinator`, `service` | `write:repository`, `write:issue` | write | no |
+| `builder` | `read:repository`, `read:issue` | read | no |
+| `lander` (exactly one) | `write:repository`, `write:issue` | write | yes |
+| `release` | `write:repository` | write | no |
+| the owner (`[forge] owner`) | all, in `admin_token_file` | administrator | by the lander's rule only |
+
+The protection of the main branch lets only the lander push or merge, with no team and
+no deploy key, and binds administrators too, so the owner's token is off the landing
+path.
+
+`doctor` fails when:
+
+- the service does not answer the owner's token, or runs another LTS line than `lts_line`;
+- its version is behind the latest of the line in `releases_url` (a warning when the
+  listing cannot be read);
+- the main branch is not protected for the lander alone, or a user is missing, is an
+  administrator without being the owner, or has another permission than its row;
+- a token is refused, belongs to another user, or has a right outside its row.
+
+The last check cannot read a token's scopes (the forge lists them only to the user's
+password), so it asks the forge: for each scope, one request that is refused for want of
+the scope, and otherwise rejected for its empty body before it changes anything. A
+refusal of a right the row grants, an acceptance of one it does not, and an answer that
+says nothing (a server error) each fail; a write that is accepted is reported as a
+possible change. The owner's token is never used for a probe.
+
+**API limits.** Nothing limits a fleet user's requests: `[quota]` (storage) is off, and
+the 15.0.12 binary has no setting for a request limit.
+
+**Database: SQLite, WAL.** `ci/forge-sqlite-bench.py DIR` measures write transactions
+(one issue, comment and action row each, `synchronous=FULL`, a full fsync per commit) in
+one and in several processes. On the development Mac, SQLite 3.54.1, one writer took
+235 per second (median 4.2 ms, p99 6.0 ms), four 229, sixteen 215. The fleet's load is
+tens of pull requests and hundreds of comments a day, under one write a minute. At
+one write a second (86,400 a day, about a hundred times that) SQLite would be at under
+half a percent of what it took. With sixteen writers saturating it, one waited up to 5.5 s: contention
+shows only at the saturation point, which the fleet is far from. This measures the
+engine on that Mac's disk, not the forge on the hub's: rerun the script on the hub's data
+filesystem before relying on the figure, and the integration tier measures the forge
+itself. Choose another database (`database = "postgres"`, whose connection settings
+are the owner's to add to `app.ini`) when the measured rate of the hub's own load
+approaches a tenth of the saturation figure.
+
+Not verified here: the forge's own command-line flags (`admin user create`,
+`generate-access-token --scopes --raw`, `dump --type --file`) are used as that CLI's
+documentation gives them and were found in the 15.0.12 binary's strings, not run (no
+Linux host); the probes' refusals and `422`s are what the forge's route middleware does
+by reading, not by a live run. The integration tier (`forge-integration`, needs a
+`forgejo` binary on `PATH`) runs both against a real forge.
+
 ## Console (hub host)
 
 The console (docs/owner.md) serves the owner over HTTPS at a stable name, as its

@@ -92,6 +92,8 @@ const PROBE: Duration = Duration::from_secs(20);
 mod codex;
 mod console;
 mod deps;
+mod forge;
+pub use forge::checks as forge_checks;
 mod host;
 mod macos;
 mod podman;
@@ -223,6 +225,12 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             None
         }
     };
+    if let Some(f) = cfg.as_ref().and_then(|c| c.forge.as_ref()) {
+        match crate::forge::api::Client::new(&f.url) {
+            Ok(client) => out.extend(forge::checks(sys, f, &client).await),
+            Err(e) => out.push(Check::fail("forge service", e, "check [forge] url")),
+        }
+    }
     let reinstall = cfg.as_ref().map_or_else(
         || "`hgl-ai client install`".to_string(),
         |c| {
