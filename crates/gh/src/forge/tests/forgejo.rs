@@ -906,6 +906,68 @@ async fn pr_diff_stats_are_git_default_counts_per_file() {
     );
 }
 
+/// r16 6011: a type change between a blob and a submodule counts the blob's lines on its
+/// side and one line for the pointer, as `git diff --numstat` does (blob(3) -> submodule
+/// 1/3, submodule -> blob(2) 2/1); a binary blob makes the whole entry binary (0/0).
+#[tokio::test]
+async fn type_changes_between_blob_and_submodule_count_the_blob() {
+    let run = |old_kind: &'static str,
+               new_kind: &'static str,
+               text: &'static [u8],
+               git: (u64, u64)| async move {
+        let entry = |kind: &str| {
+            if kind == "commit" {
+                ("x", "160000", "commit", sha('c'))
+            } else {
+                ("x", "100644", "blob", sha('b'))
+            }
+        };
+        let (o, n) = (entry(old_kind), entry(new_kind));
+        let mut p = pr(7, HEAD);
+        p["changed_files"] = json!(1);
+        // Forgejo's totals are Git's default; its per-file counts below are not used.
+        p["additions"] = json!(git.0);
+        p["deletions"] = json!(git.1);
+        let fx = forgejo(
+            script()
+                .ok(&format!("{R}/pulls/7"), &p.to_string())
+                .page(
+                    &range_url(MOVED_MAIN, HEAD),
+                    &json!([commit(HEAD, &[MAIN])]).to_string(),
+                    1,
+                    None,
+                )
+                .page(
+                    &format!("{R}/pulls/7/files?limit=50"),
+                    &json!([{"filename": "x", "status": "changed", "additions": 9, "deletions": 9}])
+                        .to_string(),
+                    1,
+                    None,
+                )
+                .ok(&tree_url(MAIN, 1, true), &tree(MAIN, 1, 1, &[(o.0, o.1, o.2, &o.3)]))
+                .ok(&tree_url(HEAD, 1, true), &tree(HEAD, 1, 1, &[(n.0, n.1, n.2, &n.3)]))
+                .ok(&format!("{R}/git/blobs/{}", sha('b')), &blob(&sha('b'), text)),
+        );
+        let got = fx.f.pull_diff_stats("alpha", 7, MOVED_MAIN, HEAD).await;
+        got.map(|f| (f[0].additions, f[0].deletions))
+    };
+    assert_eq!(
+        run("blob", "commit", b"a\nb\nc\n", (1, 3)).await.unwrap(),
+        (1, 3)
+    );
+    assert_eq!(
+        run("commit", "blob", b"p\nq\n", (2, 1)).await.unwrap(),
+        (2, 1)
+    );
+    assert_eq!(
+        run("blob", "commit", b"a\0b\nc\n", (0, 0)).await.unwrap(),
+        (0, 0)
+    );
+    // The earlier answer for this case (the pointer only, 1/0) does not add up to Git's
+    // totals: refused rather than accepted.
+    assert!(run("blob", "commit", b"a\nb\nc\n", (1, 0)).await.is_err());
+}
+
 /// Forgejo's Git does not apply `.gitattributes` (PR 812 on the live forge: it counted the
 /// lines of `-diff` bundles that Git reports as binary), so the `diff` attribute is applied
 /// here, and Forgejo's totals are used only where no attribute applies (r5 5891's controls).

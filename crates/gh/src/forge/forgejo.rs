@@ -1082,10 +1082,37 @@ impl ForgejoForge {
                 }
                 _ => {}
             }
-            let submodule =
-                |e: Option<&TreeEntry>| u64::from(e.is_some_and(|e| e.kind == "commit"));
-            if old.is_some_and(|e| e.kind == "commit") || new.is_some_and(|e| e.kind == "commit") {
-                (f.additions, f.deletions) = (submodule(new), submodule(old));
+            // A submodule pointer counts one line on its side. In a type change between a
+            // blob and a submodule, Git counts the blob's lines on its side as well, unless
+            // the blob is binary, which makes the whole entry binary (r16 6011).
+            let is_link = |e: Option<&TreeEntry>| e.is_some_and(|e| e.kind == "commit");
+            if is_link(old) || is_link(new) {
+                let mut blob_lines = 0;
+                if let Some(b) = [old, new]
+                    .into_iter()
+                    .flatten()
+                    .find(|e| e.kind != "commit")
+                {
+                    if b.kind != "blob" {
+                        return Err(resp(what, "a changed file is not a blob"));
+                    }
+                    if attr == DiffAttr::Binary {
+                        (f.additions, f.deletions) = (0, 0);
+                        continue;
+                    }
+                    let bytes = self.budgeted_blob(api, &b.sha, &mut budget).await?;
+                    if attr == DiffAttr::Unspecified && numstat::is_binary(&bytes) {
+                        (f.additions, f.deletions) = (0, 0);
+                        continue;
+                    }
+                    blob_lines = numstat::line_count(&bytes);
+                }
+                let side = |e: Option<&TreeEntry>| match e {
+                    Some(e) if e.kind == "commit" => 1,
+                    Some(_) => blob_lines,
+                    None => 0,
+                };
+                (f.additions, f.deletions) = (side(new), side(old));
                 continue;
             }
             if [old, new].into_iter().flatten().any(|e| e.kind != "blob") {
