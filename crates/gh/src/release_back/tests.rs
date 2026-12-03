@@ -5126,10 +5126,57 @@ async fn fork_identity_preserves_case_rejects_credentials_and_revalidates_claim_
             canonical_fork_identity(&file_url_dot).is_err(),
             "file:// URL containing dot segments must be rejected: {file_url_dot}"
         );
+
+        // Review 6024 P1 #2: POSIX `file://` URLs with literal or encoded backslashes MUST NOT
+        // alias nested directories (where `url` treats `\` as `/` while Git treats `\` literally).
+        let bs_repo = dir.path().join(r"a\b.git");
+        let nested_dir = dir.path().join("a");
+        let nested_repo = nested_dir.join("b.git");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        run_git(
+            dir.path(),
+            &["init", "--bare", "-q", bs_repo.to_str().unwrap()],
+        );
+        run_git(
+            dir.path(),
+            &["init", "--bare", "-q", nested_repo.to_str().unwrap()],
+        );
+        let id_bs_plain = canonical_fork_identity(bs_repo.to_str().unwrap()).unwrap();
+        let id_nested_plain = canonical_fork_identity(nested_repo.to_str().unwrap()).unwrap();
+        assert_ne!(
+            id_bs_plain, id_nested_plain,
+            "plain POSIX path with literal backslash must not alias nested directory"
+        );
+        hgl_ai_bus::validate_fork_binding(&id_bs_plain).unwrap();
+        assert!(
+            canonical_fork_identity(&format!("file://{}", bs_repo.display())).is_err(),
+            "file:// URL containing raw backslash must be rejected"
+        );
+        assert!(
+            canonical_fork_identity(&format!("FILE://{}", bs_repo.display())).is_err(),
+            "FILE:// URL containing raw backslash must be rejected"
+        );
+        assert!(
+            canonical_fork_identity(&format!("file://{}/a%5cb.git", dir.path().display())).is_err(),
+            "file:// URL containing %5c must be rejected"
+        );
+        assert!(
+            canonical_fork_identity(&format!("file://{}/a%5Cb.git", dir.path().display())).is_err(),
+            "file:// URL containing %5C must be rejected"
+        );
+        assert!(
+            canonical_fork_identity(&format!("file://{}/a%2fb.git", dir.path().display())).is_err(),
+            "file:// URL containing %2f must be rejected"
+        );
+        assert!(
+            canonical_fork_identity(&format!("file://{}/a%00b.git", dir.path().display())).is_err(),
+            "file:// URL containing %00 must be rejected"
+        );
     }
 
-    // Review 5985 P1 #1: SSH absolute (`host:/project/repo`) vs home-relative (`host:project/repo`)
-    // MUST produce distinct bindings, and legal `@` in SSH paths MUST be accepted by both validators.
+    // Review 5985 P1 #1 + Review 6024 P1 #1: SSH absolute (`host:/project/repo`) vs home-relative
+    // (`host:project/repo`), tilde equivalence matching Git `connect.c`, percent-encoding rejection
+    // in `ssh://`/`git://`, and legal `@` in SSH paths.
     let ssh_rel = canonical_fork_identity("forge.example.invalid:project/repo.git").unwrap();
     let ssh_abs = canonical_fork_identity("forge.example.invalid:/project/repo.git").unwrap();
     let ssh_url = canonical_fork_identity("ssh://forge.example.invalid/project/repo.git").unwrap();
@@ -5138,6 +5185,106 @@ async fn fork_identity_preserves_case_rejects_credentials_and_revalidates_claim_
         "home-relative host:project/repo must not alias absolute host:/project/repo"
     );
     assert_eq!(ssh_abs, ssh_url);
+
+    // Git `connect.c` strips leading `/` before `~` on both `ssh://` and scp, and `~/` aliases `$HOME`.
+    let ssh_tilde_user =
+        canonical_fork_identity("ssh://forge.example.invalid/~alice/repo.git").unwrap();
+    let scp_tilde_user = canonical_fork_identity("forge.example.invalid:~alice/repo.git").unwrap();
+    let scp_slash_tilde_user =
+        canonical_fork_identity("forge.example.invalid:/~alice/repo.git").unwrap();
+    assert_eq!(
+        ssh_tilde_user,
+        "ssh-rel://forge.example.invalid/~alice/repo.git"
+    );
+    assert_eq!(ssh_tilde_user, scp_tilde_user);
+    assert_eq!(ssh_tilde_user, scp_slash_tilde_user);
+
+    let ssh_home_rel =
+        canonical_fork_identity("ssh://forge.example.invalid/~/project/repo.git").unwrap();
+    let scp_home_rel = canonical_fork_identity("forge.example.invalid:~/project/repo.git").unwrap();
+    let scp_slash_home_rel =
+        canonical_fork_identity("forge.example.invalid:/~/project/repo.git").unwrap();
+    assert_eq!(ssh_home_rel, ssh_rel);
+    assert_eq!(scp_home_rel, ssh_rel);
+    assert_eq!(scp_slash_home_rel, ssh_rel);
+
+    // `$HOME/~alice/repo.git` (`~/~alice/...`) must NOT alias `~alice/repo.git`.
+    let ssh_home_nested_tilde =
+        canonical_fork_identity("ssh://forge.example.invalid/~/~alice/repo.git").unwrap();
+    let scp_home_nested_tilde =
+        canonical_fork_identity("forge.example.invalid:~/~alice/repo.git").unwrap();
+    let scp_slash_home_nested_tilde =
+        canonical_fork_identity("forge.example.invalid:/~/~alice/repo.git").unwrap();
+    assert_eq!(ssh_home_nested_tilde, scp_home_nested_tilde);
+    assert_eq!(ssh_home_nested_tilde, scp_slash_home_nested_tilde);
+    assert_ne!(ssh_home_nested_tilde, ssh_tilde_user);
+
+    // Bare tilde / bare `~user` paths without a repository are rejected.
+    for bare_tilde in [
+        "ssh://forge.example.invalid/~",
+        "ssh://forge.example.invalid/~/",
+        "forge.example.invalid:~",
+        "forge.example.invalid:~/",
+        "forge.example.invalid:/~",
+        "forge.example.invalid:/~/",
+        "ssh://forge.example.invalid/~alice",
+        "ssh://forge.example.invalid/~alice/",
+        "forge.example.invalid:~alice",
+        "forge.example.invalid:/~alice",
+    ] {
+        assert!(
+            canonical_fork_identity(bare_tilde).is_err(),
+            "bare tilde SSH path must be rejected: {bare_tilde}"
+        );
+    }
+
+    // Percent-encoded `ssh://` and `git://` URLs are rejected so URL-decoded `ssh://` cannot
+    // collide with literal scp paths or smuggle `%7e` (`~`).
+    for pct_url in [
+        "ssh://forge.example.invalid/dir%20a/repo.git",
+        "ssh://forge.example.invalid/%7ealice/repo.git",
+        "ssh://forge.example.invalid/%7E/repo.git",
+        "git://forge.example.invalid/dir%20a/repo.git",
+    ] {
+        assert!(
+            canonical_fork_identity(pct_url).is_err(),
+            "percent-encoded ssh/git URL must be rejected: {pct_url}"
+        );
+    }
+    let scp_literal_pct =
+        canonical_fork_identity("forge.example.invalid:/dir%20a/repo.git").unwrap();
+    let ssh_literal_space =
+        canonical_fork_identity("ssh://forge.example.invalid/dir a/repo.git").unwrap();
+    assert_ne!(scp_literal_pct, ssh_literal_space);
+
+    // End-to-end distinctness guard in `write_baseline`: `ssh://host/~alice/repo.git` and
+    // `host:~alice/repo.git` resolve to the same remote repo and MUST be refused before locking.
+    let same_fork_port = ScriptedPort::new([(
+        "tilde-same",
+        "ssh://forge.example.invalid/~alice/repo.git".to_string(),
+    )]);
+    let same_public_port = ScriptedPort::new([(
+        "tilde-same",
+        "forge.example.invalid:~alice/repo.git".to_string(),
+    )]);
+    let mem_store = MemoryReleaseStore::default();
+    let same_err = write_baseline(
+        &same_fork_port,
+        &same_public_port,
+        &mem_store,
+        "tilde-same",
+        "main",
+        "0123456789abcdef0123456789abcdef01234567",
+        "holder-1",
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        same_err.contains("must be distinct repositories"),
+        "expected distinct-repository error for ssh://~alice vs scp ~alice, got: {same_err}"
+    );
+
     let ssh_at_path =
         canonical_fork_identity("ssh://forge.example.invalid/org/team@v2/repo.git").unwrap();
     let scp_at_path =
