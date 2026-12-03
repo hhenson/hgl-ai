@@ -3,6 +3,7 @@
 //! exists and `ls-remote` while `<root>/remote-off` does. `<root>/on-diff`, when present,
 //! runs once at the step's `diff --cached --quiet`: another process acting mid-step.
 //! `<root>/ancestry-off` fails the next `merge-base` once.
+//! `<root>/at-<arg>` runs once before the step's next git with that argument.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
@@ -57,6 +58,9 @@ fn env() -> Env {
         &wrapper,
         format!(
             r#"#!/bin/sh
+for a in "$@"; do
+  if [ -f "{r}/at-$a" ]; then mv "{r}/at-$a" "{r}/at-$a.run"; sh "{r}/at-$a.run"; break; fi
+done
 for a in "$@"; do
   case "$a" in
     push) [ -f '{r}/push-off' ] && {{ echo 'fatal: unable to access origin' >&2; exit 128; }}
@@ -1427,4 +1431,216 @@ fn a_conflict_recreated_under_the_same_merge_is_left_alone() {
         .unwrap();
     assert_eq!(unmerged, "c.txt\n", "its unmerged index is kept");
     assert_eq!(e.record().pending.as_deref(), Some(made.as_str()));
+}
+
+impl Env {
+    /// Run `script` once before the step's next git with `arg`.
+    fn at(&self, arg: &str, script: &str) {
+        std::fs::write(self.root.join(format!("at-{arg}")), script).unwrap();
+    }
+    /// A shell line running git in the checkout as a user would.
+    fn user_git(&self, cmd: &str) -> String {
+        format!(
+            "env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE git -C '{}' -c user.name=u -c user.email=u@example.invalid {cmd}\n",
+            self.src().display()
+        )
+    }
+    fn branch_tip(&self) -> String {
+        self.rev(
+            &self.src(),
+            &format!("refs/heads/{}", self.file.local().unwrap()),
+        )
+    }
+}
+
+/// Review 16151 P1: a checkout switched to another branch as the step reads its head: the
+/// task branch's own tip is the one read, the side branch's commit is never pushed to the
+/// task branch, and its changes are not committed there.
+#[test]
+fn a_switched_checkout_lends_neither_its_commit_nor_its_changes() {
+    let e = env();
+    let own = commit(&e.git, &e.src(), "a.txt", "one\n", "agent commit");
+    let s_txt = e.src().join("s.txt");
+    e.at(
+        "update-ref",
+        &format!(
+            "{}echo side > '{}'\n{}{}",
+            e.user_git("checkout -q -b side"),
+            s_txt.display(),
+            e.user_git("add s.txt"),
+            e.user_git("commit -q -m side")
+        ),
+    );
+    match e.turn_end().unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains("no longer on the task branch"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.branch_tip(), own);
+    assert_eq!((e.origin(), e.pushes()), (None, 0));
+}
+
+/// Review 16151 P1: a same-commit switch with changes in the tree: the commit is refused
+/// and the side branch's index is not replaced.
+#[test]
+fn a_same_commit_switch_keeps_the_commit_out_of_the_other_index() {
+    let e = env();
+    e.write("b.txt", "two\n");
+    e.at("update-ref", &e.user_git("checkout -q -b side"));
+    let tip = e.branch_tip();
+    match e.turn_end().unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains("no longer on the task branch"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.branch_tip(), tip);
+    assert_eq!(e.status(), "?? b.txt\n", "nothing staged in side's index");
+    assert_eq!(e.record().committing, None);
+    assert_eq!(e.pushes(), 0);
+}
+
+/// Review 16151 P1: recovery does not install a journaled commit's index into a checkout
+/// switched (at the same commit) to another branch.
+#[test]
+fn recovery_keeps_the_index_of_a_switched_checkout() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    e.stopped_at(Until::Ref);
+    let made = e.head();
+    let index = e.git_dir().join("index");
+    let before = std::fs::read(&index).unwrap();
+    e.at("rev-parse", &e.user_git("checkout -q -b side"));
+    let done = e.turn_end().unwrap();
+    assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
+    let on = e.git.run(&e.src(), ["symbolic-ref", "HEAD"]).unwrap();
+    assert_eq!(on.trim(), "refs/heads/side");
+    assert_eq!(
+        std::fs::read(&index).unwrap(),
+        before,
+        "side's index was not replaced"
+    );
+}
+
+/// Review 16151 P1: a merge aborted between the commit's preparation and the branch move is
+/// not committed.
+#[test]
+fn an_aborted_merge_is_not_committed() {
+    let e = env();
+    let src = e.src();
+    e.write("c.txt", "base\n");
+    e.checkpoint("Base").unwrap();
+    e.git.run(&src, ["branch", "side"]).unwrap();
+    e.git.run(&src, ["checkout", "--quiet", "side"]).unwrap();
+    e.write("c.txt", "side\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "side"])
+        .unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    e.write("c.txt", "ours\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "ours"])
+        .unwrap();
+    let parent = e.head();
+    assert!(!e.git.output(&src, ["merge", "side"]).unwrap().ok);
+    e.write("c.txt", "both\n");
+    e.git.run(&src, ["add", "c.txt"]).unwrap();
+    let pushed = e.pushes();
+    e.at("commit-tree", &e.user_git("merge --abort"));
+    match e.turn_end().unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains("merge state changed"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.branch_tip(), parent);
+    assert!(!e.git_dir().join("MERGE_HEAD").exists());
+    assert_eq!(e.pushes(), pushed);
+}
+
+/// Review 16151 P2: a step killed holding its own `index.lock` (here, before installing the
+/// index) leaves that lock; the next step recovers it, and the commit is finished once.
+#[test]
+fn a_steps_own_abandoned_index_lock_is_recovered() {
+    let e = env();
+    let lock = e.git_dir().join("index.lock");
+    e.write("a.txt", "one\n");
+    e.stopped_at(Until::Locked);
+    let made = e.head();
+    assert!(lock.exists(), "left by the killed step");
+    let done = e.turn_end().unwrap();
+    assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
+    assert!(!lock.exists());
+    assert_eq!(e.status(), "");
+    let again = e.turn_end().unwrap();
+    assert_eq!((again.commit, again.pushed), (None, false));
+    assert_eq!(e.pushes(), 1);
+}
+
+/// Review 16151 P2: a merge made with `--autostash`: the commit's cleanup keeps the stashed
+/// edit (in the stash list, as `git merge --quit` keeps it), and a later autostashing merge
+/// runs.
+#[test]
+fn a_merge_autostash_is_kept_in_the_stash_list() {
+    let e = env();
+    let src = e.src();
+    e.write("c.txt", "base\n");
+    e.write("u.txt", "unrelated\n");
+    e.checkpoint("Base").unwrap();
+    e.git.run(&src, ["branch", "side"]).unwrap();
+    e.git.run(&src, ["checkout", "--quiet", "side"]).unwrap();
+    e.write("c.txt", "side\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "side"])
+        .unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    e.write("c.txt", "ours\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "ours"])
+        .unwrap();
+    e.write("u.txt", "the user's edit\n");
+    assert!(
+        !e.git
+            .output(&src, ["merge", "--autostash", "side"])
+            .unwrap()
+            .ok
+    );
+    assert!(e.git_dir().join("MERGE_AUTOSTASH").exists());
+    e.write("c.txt", "both\n");
+    e.git.run(&src, ["add", "c.txt"]).unwrap();
+    let done = e.checkpoint("Merge side").unwrap();
+    assert!(done.commit.is_some() && done.pushed);
+    assert!(!e.git_dir().join("MERGE_AUTOSTASH").exists());
+    let stashed = e
+        .git
+        .run(&src, ["stash", "show", "-p", "stash@{0}"])
+        .unwrap();
+    assert!(stashed.contains("+the user's edit"), "{stashed}");
+    // A later autostashing merge is not blocked.
+    e.git.run(&src, ["branch", "side2"]).unwrap();
+    e.write("u.txt", "another edit\n");
+    assert!(
+        e.git
+            .output(&src, ["merge", "--autostash", "side2"])
+            .unwrap()
+            .ok
+    );
+}
+
+/// Review 16151 P2: recovery keeps the journal until every ancestry lookup the record needs
+/// (against the owed and the pushed commit) succeeds.
+#[test]
+fn recovery_keeps_the_journal_until_its_ancestry_lookups_succeed() {
+    let e = env();
+    e.write("a.txt", "one\n");
+    let pushed = e.turn_end().unwrap().head;
+    e.write("b.txt", "two\n");
+    e.stopped_at(Until::Ref);
+    let made = e.head();
+    e.flag("ancestry-off", true);
+    assert!(e.trees.work_turn_end(&e.dir, &e.file, &rules()).is_err());
+    let rec = e.record();
+    assert_eq!(rec.committing.map(|j| j.commit), Some(made.clone()));
+    assert_eq!(rec.pushed.as_deref(), Some(pushed.as_str()));
+    let done = e.turn_end().unwrap();
+    assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
 }

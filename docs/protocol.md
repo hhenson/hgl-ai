@@ -475,26 +475,32 @@ standing Ready while it is retained.
      look like them are dropped. It uses the host's git identity (the fleet bot) and runs
      no hook: every git command of a step, the fetch of origin's head included, sets
      `core.hooksPath=/dev/null` and `core.fsmonitor=false`.
-  5. The head is read by pinning it (`refs/hgl-ai/head/<local>`, one ref update), and is
-     the only head the step uses. Before anything is staged it must hold the commit
+  5. The head is the task branch's own tip, read by pinning it (`refs/hgl-ai/head/<local>`
+     set from `refs/heads/<local>`, one ref update, never from HEAD), and is the only head
+     the step uses. Before anything is staged it must hold the commit
      `work.json` records as on origin (`pushed`) and the one owed (`pending`); else the
      step is blocked as rewritten history, naming the commit. Changes are staged and
      checked in a private index (named afresh each step; leftovers are removed under
      `work.lock`) and made into a commit object on that head, pinned
      (`refs/hgl-ai/owed/<local>`, kept until origin holds it) and journaled in `work.json`
-     (`committing`). Then, under git's `index.lock` taken exclusively by the step: no
-     unmerged entries and no merge but the commit's own, the branch moved by compare-and-
-     set from the head read, the commit's own merge state removed, and, when the index is
+     (`committing`). Then, under git's `index.lock` taken exclusively by the step: HEAD
+     still the task branch, no unmerged entries and no merge but the commit's own (exactly
+     its journaled merge heads, or none, whenever the branch is to move), the branch moved
+     by compare-and-set from the head read, the commit's own merge state removed (a
+     `MERGE_AUTOSTASH` saved to the stash list first, as `git merge --quit` saves it), and,
+     when the index is
      still the one it was made from (by SHA-256), the private index installed through the
      lock. A lock held by anyone else refuses the step; the step never removes an
      `index.lock` it did not take (a git waiting for its editor may own one with its
-     descriptor closed). Refused before the branch moved, nothing changed and the journal
+     descriptor closed). The step writes a mark into the lock it holds; one carrying the
+     mark was left by a dead step (steps are serialized by `work.lock`) and is removed. Refused before the branch moved, nothing changed and the journal
      goes. The journal is replaced by the debt only after the final ancestry check, in one
      write. The next step finishes a journaled commit first, the same way and under the
      same lock: on the branch, or at its parent with every path it changed as it left them
      in the tree, it is applied and finished; otherwise the branch is left. It is owed in
-     every case, and a HEAD lacking it is refused. An ancestry lookup that fails, or the
-     lock held by another git, fails the step and keeps the journal and the debt. No
+     every case, and a HEAD lacking it is refused. Every ancestry lookup the record needs
+     (against the owed and the pushed commit) runs before the journal goes; one that fails,
+     or the lock held by another git, fails the step and keeps the journal and the debt. No
      reflog is read. The patch is read with `--submodule=short`, and a gitlink's
      directory has no size; its file sections pair with `--name-status -z` entries (a
      typechange is two sections of one path), and counts that differ fail the step.

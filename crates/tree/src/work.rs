@@ -248,6 +248,9 @@ pub(crate) enum Until {
     /// After the branch moved, before the index and the debt are written.
     #[cfg(test)]
     Ref,
+    /// After the branch moved, holding the index lock, before the index is replaced.
+    #[cfg(test)]
+    Locked,
     /// After the index was replaced, before the debt is written.
     #[cfg(test)]
     Installed,
@@ -553,8 +556,17 @@ impl Trees {
         // ref update resolves HEAD and writes the pin), so a rewind and a gc meanwhile
         // cannot prune it; HEAD is not read again.
         let pin = format!("{HEAD_REF}/{local}");
-        self.git
-            .run(&src, args(&["update-ref", "--no-deref", &pin, "HEAD"]))?;
+        // The task branch's own tip, never HEAD: a checkout switched meanwhile (to another
+        // branch, even at the same commit) cannot lend its commit.
+        self.git.run(
+            &src,
+            args(&[
+                "update-ref",
+                "--no-deref",
+                &pin,
+                &format!("refs/heads/{local}"),
+            ]),
+        )?;
         let before = self.rev(&src, &pin)?;
         if let Some(why) = self.lacks_recorded(&src, &before, rec)? {
             return Ok(Err(Refused::Blocked(why)));
@@ -682,14 +694,26 @@ impl Trees {
         let Some(lock) = IndexLock::take(git_dir)? else {
             return Ok(Err("the index is locked by a running git".into()));
         };
+        // The checkout is still the task branch's: its index is the one to replace.
+        let on = self.git.output(src, ["symbolic-ref", "--quiet", "HEAD"])?;
+        if on.stdout.trim() != format!("refs/heads/{local}") {
+            return Ok(Err("HEAD is no longer on the task branch".into()));
+        }
         if self.has_unmerged(src)? {
             return Ok(Err("the index has unmerged entries".into()));
         }
-        if merge_heads(git_dir)?.is_some_and(|m| m != j.merged) {
+        let merge = merge_heads(git_dir)?;
+        if merge.as_ref().is_some_and(|m| *m != j.merged) {
             return Ok(Err("a merge other than the commit's is in progress".into()));
         }
-        let head = self.rev(src, "HEAD")?;
+        let head = self.rev(src, format!("refs/heads/{local}"))?;
         if head != j.commit {
+            // Moving the branch needs the commit's own merge state, exactly: a merge
+            // aborted meanwhile is not committed.
+            let expected = (!j.merged.is_empty()).then(|| j.merged.clone());
+            if merge != expected {
+                return Ok(Err("the merge state changed during the commit".into()));
+            }
             if head != j.parent {
                 return Ok(Err(format!(
                     "HEAD moved from {} during the commit",
@@ -723,9 +747,17 @@ impl Trees {
             return Err(TreeError::Invalid("stopped after the branch moved".into()));
         }
         if !j.merged.is_empty() && merge_heads(git_dir)?.as_ref() == Some(&j.merged) {
+            // As `git merge --quit`: an autostash goes to the stash list, then the state.
+            self.save_autostash(src, git_dir)?;
             for f in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"] {
                 let _ = std::fs::remove_file(git_dir.join(f));
             }
+        }
+        #[cfg(test)]
+        if until == Until::Locked {
+            // Killed holding its lock: the lock is left behind, as a dead process leaves it.
+            std::mem::forget(lock);
+            return Err(TreeError::Invalid("stopped holding the index lock".into()));
         }
         if file_hash(&git_dir.join("index"))? == j.index {
             let read = private_index(git_dir, "read");
@@ -776,10 +808,14 @@ impl Trees {
                 Err(_) => {}
             }
         }
+        // Every ancestry lookup the record needs succeeds before the journal goes.
         let replaces = match &rec.pending {
             None => true,
             Some(p) => self.holds(src, &j.commit, p)?,
         };
+        if let Some(p) = &rec.pushed {
+            self.holds(src, &j.commit, p)?;
+        }
         if !replaces {
             return Err(TreeError::Invalid(format!(
                 "the journaled commit {} lacks the owed {}",
@@ -951,6 +987,22 @@ impl Trees {
                 Ok(())
             }
         }
+    }
+
+    /// A merge's `MERGE_AUTOSTASH` saved to the stash list (as `git merge --quit` saves it),
+    /// then removed: the edit it holds is kept, and a later autostashing merge can run.
+    fn save_autostash(&self, src: &Path, git_dir: &Path) -> Result<()> {
+        let p = git_dir.join("MERGE_AUTOSTASH");
+        let oid = match crate::read_regular(&p) {
+            Ok(t) => t.trim().to_string(),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(TreeError::io(&p, e)),
+        };
+        hgl_ai_proto::check_head(&oid)
+            .map_err(|_| TreeError::Invalid("MERGE_AUTOSTASH holds an invalid commit".into()))?;
+        self.git
+            .run(src, args(&["stash", "store", "-m", "autostash", &oid]))?;
+        std::fs::remove_file(&p).map_err(|e| TreeError::io(&p, e))
     }
 
     /// Whether the tree's own index has unmerged entries.
@@ -1252,6 +1304,9 @@ impl Trees {
     }
 }
 
+/// What a step writes into the `index.lock` it holds; git's own start with `DIRC`.
+const LOCK_MARK: &[u8] = b"hgl-ai work step index lock\n";
+
 /// Git's `index.lock` of a checkout, taken by this step exclusively (`O_CREAT|O_EXCL`,
 /// as git takes it). Removed on drop unless installed; never one of anyone else's.
 struct IndexLock {
@@ -1262,9 +1317,19 @@ struct IndexLock {
 }
 
 impl IndexLock {
-    /// `None` when anyone else holds it.
+    /// `None` when anyone else holds it. One a step of this tree left (it carries
+    /// [`LOCK_MARK`]) is that dead step's: steps run one at a time under `work.lock`, which
+    /// the caller holds, so it is removed first. Any other is left as it is.
     fn take(git_dir: &Path) -> Result<Option<IndexLock>> {
+        use std::io::{Read as _, Write as _};
         let lock = git_dir.join("index.lock");
+        let mut head = [0u8; LOCK_MARK.len()];
+        if let Ok(mut f) = std::fs::File::open(&lock)
+            && f.read_exact(&mut head).is_ok()
+            && head == *LOCK_MARK
+        {
+            let _ = std::fs::remove_file(&lock);
+        }
         let mut o = std::fs::OpenOptions::new();
         o.write(true).create_new(true);
         #[cfg(unix)]
@@ -1273,12 +1338,16 @@ impl IndexLock {
             o.custom_flags(libc::O_NOFOLLOW);
         }
         match o.open(&lock) {
-            Ok(f) => Ok(Some(IndexLock {
-                index: git_dir.join("index"),
-                lock,
-                installed: false,
-                _file: f,
-            })),
+            Ok(mut f) => {
+                f.write_all(LOCK_MARK)
+                    .map_err(|e| TreeError::io(&lock, e))?;
+                Ok(Some(IndexLock {
+                    index: git_dir.join("index"),
+                    lock,
+                    installed: false,
+                    _file: f,
+                }))
+            }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(None),
             Err(e) => Err(TreeError::io(&lock, e)),
         }
