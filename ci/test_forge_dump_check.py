@@ -88,6 +88,8 @@ def run(argv):
     return code, json.loads(out.getvalue())
 
 
+TILDE = "~"  # the YAML null spelling, kept apart from the text around it
+
 GOOD = {"repo.yml": "name: r\n", "issue.yml": ISSUES, "pull_request.yml": PULLS, "comments/1.yml": COMMENTS_1,
         "reviews/3.yml": REVIEWS_3}
 
@@ -242,7 +244,7 @@ class FakeForge:
             return iter([{"number": n} for n, k in self.numbers.items()
                          if k == ("issue" if kind == "issues" else "pull request")])
         if path == "/issues/comments":
-            return iter([{"issue_url": f"http://x/api/v1/repos/o/r/issues/{n}"}
+            return iter([{"issue_url": f"http://forge.invalid/api/v1/repos/o/r/issues/{n}"}
                          for n, c in self.comments.items() for _ in range(c)])
         return iter([])
 
@@ -309,7 +311,7 @@ class DumpRoot(unittest.TestCase):
         for text, why in (("name:\n", "no usable repository name"),
                           ("name: # repository\n", "no usable repository name"),
                           ("name: [\n", "flow collection for `name`"),
-                          ('name: ""\n', "no usable repository name"), ("name: ~\n", "no usable repository name"),
+                          ('name: ""\n', "no usable repository name"), ("name: " + TILDE + "\n", "no usable repository name"),
                           ("name: |\n  text\n", "no usable repository name"),
                           ('name: r\ndescription: "cut off\n', "ends inside a quoted value"),
                           ("name: r\nowner: [a,\n", "flow collection for `owner`"),
@@ -368,7 +370,7 @@ class DumpRoot(unittest.TestCase):
                      "name: r\ntopics:\n  k: v\n  k2: w\nowner: o\n", "name: r\ntopics:\n- a\nowner: o\n",
                      "name: r\ndescription: | # c\n  t\n", "name: r\ndescription: |\n  # first content\n  more\n",
                      "name: r\ndescription: |\n  # first\n# a real comment after the block\nowner: o\n",
-                     "name: r\ntopics:\n  - k: a:b\n    k2: http://x/y\n", "name: r\ndescription: http://x/y\n",
+                     "name: r\ntopics:\n  - k: a:b\n    k2: http://forge.invalid/y\n", "name: r\ndescription: http://forge.invalid/y\n",
                      'name: r\ntopics:\n  - k: "a: b"\n'):
             with dump({**GOOD, "repo.yml": text}) as d:
                 code, out = run([d])

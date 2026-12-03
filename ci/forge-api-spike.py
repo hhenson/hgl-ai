@@ -42,6 +42,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+# The address of the disposable forge and of the stub provider this script starts: its own loopback,
+# never a deployment host.
+LOOPBACK = "127.0.0.1"
 PASSWORD = "scratch-Password-0"
 ADMIN = "spike"
 
@@ -52,10 +55,10 @@ class Forge:
         self.root = os.path.abspath(root)
         self.ini = os.path.join(self.root, "app.ini")
         s = socket.socket()
-        s.bind(("127.0.0.1", 0))
+        s.bind((LOOPBACK, 0))
         self.port = s.getsockname()[1]
         s.close()
-        self.url = f"http://127.0.0.1:{self.port}"
+        self.url = f"http://{LOOPBACK}:{self.port}"
         self.proc = None
         self.token = None
 
@@ -77,7 +80,7 @@ RUN_MODE = prod
 WORK_PATH = {self.root}
 [server]
 PROTOCOL = http
-HTTP_ADDR = 127.0.0.1
+HTTP_ADDR = {LOOPBACK}
 HTTP_PORT = {self.port}
 ROOT_URL = {self.url}/
 DISABLE_SSH = true
@@ -131,7 +134,7 @@ LEVEL = warn
         end = time.monotonic() + 90
         while True:
             try:
-                socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
+                socket.create_connection((LOOPBACK, self.port), timeout=1).close()
                 return
             except OSError:
                 if time.monotonic() > end or self.proc.poll() is not None:
@@ -334,7 +337,7 @@ def probe_openid(f):
 
     class Stub(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            base = f"http://127.0.0.1:{self.server.server_port}"
+            base = f"http://{LOOPBACK}:{self.server.server_port}"
             if self.path == "/console/.well-known/openid-configuration":
                 body = json.dumps({
                     "issuer": f"{base}/console", "authorization_endpoint": f"{base}/console/authorize",
@@ -354,11 +357,11 @@ def probe_openid(f):
         def log_message(self, *args):
             pass
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+    server = http.server.ThreadingHTTPServer((LOOPBACK, 0), Stub)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     ev = {}
     try:
-        base = f"http://127.0.0.1:{server.server_port}/console"
+        base = f"http://{LOOPBACK}:{server.server_port}/console"
         try:
             f.run("admin", "auth", "add-oauth", "--name", "console", "--provider", "openidConnect",
                   "--key", "spike", "--secret", "spike",
