@@ -3348,6 +3348,7 @@ mod tests {
         for (login, author_type, priority, original, resolved, disabled, blocked) in cases {
             s.review_bot = if disabled { String::new() } else { bot.clone() };
             let response = serde_json::json!({"data":{"repository":{"pullRequest":{"reviewThreads":{
+                "pageInfo":{"hasNextPage":false},
                 "nodes":[{"isResolved":resolved,"comments":{"nodes":[{
                     "author":{"login":login,"__typename":author_type},
                     "body":format!("**<sub><sub>![{priority} Badge](https://img.shields.io/badge/{priority}-orange?style=flat)</sub></sub> A finding**"),
@@ -4382,7 +4383,7 @@ mod tests {
             .on("git/ref/heads/main", &format!("{{\"object\":{{\"sha\":\"{MAIN}\"}}}}"))
             .on("check-runs", "{\"check_runs\":[]}")
             .on("/status?per_page", "{\"statuses\":[]}")
-            .on("graphql", "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"nodes\":[{\"isResolved\":true}]}}}}}")
+            .on("graphql", "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[{\"isResolved\":true}]}}}}}")
     }
 
     #[tokio::test]
@@ -4503,7 +4504,7 @@ mod tests {
             vec![]
         };
         let gh = first
-            .on("closingIssuesReferences", &serde_json::json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[{"number":980,"repository":{"nameWithOwner":settings().full("hgl-ai")}}]}}}}}).to_string())
+            .on("closingIssuesReferences", &serde_json::json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[{"number":980,"repository":{"nameWithOwner":settings().full("hgl-ai")}}]}}}}}).to_string())
             .on("/events?per_page=100", "[]")
             .on("issues/7/comments", &fixture("comments-clean.json"))
             .on("issues/7", &serde_json::json!({"number": 7, "labels": [], "pull_request": {}, "repository_url": format!("https://api.github.com/repos/{}", settings().full("hgl-ai"))}).to_string())

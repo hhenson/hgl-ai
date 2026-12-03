@@ -93,7 +93,7 @@ fn github_at(
         )
         .on(
             "reviewThreads",
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
         )
         .on("compare/", r#"{"ahead_by":0,"files":[]}"#)
         .on("check-runs", r#"{"check_runs":[]}"#)

@@ -206,10 +206,13 @@ pub struct Settings {
     pub landing_host_id: Option<String>,
     pub owner: String,
     /// Per-repository resolved working-forge profiles (`#847` contract).
-    /// When empty for a repo, [`Settings::resolved_repo`] derives legacy `[github]` values.
+    /// Populated at startup for every configured repository; swapped to `#847`'s
+    /// shared resolver once `#847` lands.
     pub resolved_repos: BTreeMap<String, forge::ResolvedRepo>,
-    /// Private role credential references kept separate from public repository metadata.
+    /// Private fleet-default role credential references.
     pub role_credential: forge::RoleCredential,
+    /// Optional per-repository private role credential overrides (keyed by lower-case repo).
+    pub repo_credentials: BTreeMap<String, forge::RoleCredential>,
     pub(crate) receipt_carry_url: String,
     clone_url: String,
     pub repos: Vec<String>,
@@ -304,16 +307,29 @@ impl Settings {
                 )));
             }
         }
+        let resolved_repos = g
+            .repos
+            .iter()
+            .map(|repo| {
+                let key = hgl_ai_proto::repo_key(repo);
+                let clone_url = g.clone_url_for(repo);
+                (
+                    key,
+                    forge::ResolvedRepo::from_legacy_github(&g.owner, repo, &clone_url),
+                )
+            })
+            .collect();
         Ok(Settings {
             host: cfg.host.clone(),
             landing_host_id: None,
             owner: g.owner.clone(),
-            resolved_repos: BTreeMap::new(),
+            resolved_repos,
             role_credential: forge::RoleCredential {
                 role: Some("controller".into()),
                 token_file: g.token_file.as_deref().map(PathBuf::from),
                 landing_token_file: g.merge_token_file.as_deref().map(PathBuf::from),
             },
+            repo_credentials: BTreeMap::new(),
             receipt_carry_url: g.clone_url_for(gate::RECEIPT_CARRY_REPO),
             clone_url: g.clone_url.clone(),
             repos: g.repos.clone(),
@@ -470,8 +486,12 @@ impl Settings {
     }
 
     /// The private role credential reference for `repo`.
-    pub fn role_credential_for(&self, _repo: &str) -> forge::RoleCredential {
-        self.role_credential.clone()
+    pub fn role_credential_for(&self, repo: &str) -> forge::RoleCredential {
+        let key = self.repo_name(repo);
+        self.repo_credentials
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| self.role_credential.clone())
     }
 
     /// The repository argument as a key for records, locks, pins and gate rules.

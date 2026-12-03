@@ -8,7 +8,9 @@ pub(crate) use git::push_owner_tag;
 mod publish;
 pub(crate) use execute::allowed_bump_author;
 pub use execute::{Execution, Report, execute};
+#[cfg(test)]
 pub(crate) use files::version_only;
+pub(crate) use files::version_only_at;
 mod version;
 
 use std::fmt::{self, Write as _};

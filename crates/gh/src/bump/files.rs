@@ -140,9 +140,22 @@ pub(super) async fn edits<G: Gh>(
 
 /// Only qualify an owner-created PR from the reserved branch with the exact generated
 /// tree delta against current main. A mode change, extra blob, or changed decoration fails.
+#[cfg(test)]
 pub(crate) async fn version_only<G: Gh>(
     gh: &G,
     full: &str,
+    repo: &str,
+    base: &str,
+    head: &str,
+    branch: &str,
+) -> Result<bool> {
+    version_only_at(gh, &format!("repos/{full}"), repo, base, head, branch).await
+}
+
+/// Same as [`version_only`], targeting the resolved repository API prefix `api`.
+pub(crate) async fn version_only_at<G: Gh>(
+    gh: &G,
+    api: &str,
     repo: &str,
     base: &str,
     head: &str,
@@ -160,19 +173,18 @@ pub(crate) async fn version_only<G: Gh>(
     if parent != base || !component(name) || !component(next) {
         return Ok(false);
     }
-    let api = format!("repos/{full}");
     let config =
-        release::Config::parse(repo, &file_contents(gh, &api, base, "release.toml").await?)?;
+        release::Config::parse(repo, &file_contents(gh, api, base, "release.toml").await?)?;
     let release::Entry::Sources(release) = config.select(repo, Some(name))? else {
         return Ok(false);
     };
     let first = &release.version.sources[0];
-    let current = first.read(&file_contents(gh, &api, base, first.path()).await?)?;
+    let current = first.read(&file_contents(gh, api, base, first.path()).await?)?;
     if !increasing(release.version.scheme, &current, next) {
         return Ok(false);
     }
-    let before = tree(gh, &api, base).await?;
-    let after = tree(gh, &api, head).await?;
+    let before = tree(gh, api, base).await?;
+    let after = tree(gh, api, head).await?;
     if before.keys().ne(after.keys()) {
         return Ok(false);
     }
@@ -193,8 +205,8 @@ pub(crate) async fn version_only<G: Gh>(
         return Ok(false);
     }
     for source in &release.version.sources {
-        let old = file_contents(gh, &api, base, source.path()).await?;
-        let new = file_contents(gh, &api, head, source.path()).await?;
+        let old = file_contents(gh, api, base, source.path()).await?;
+        let new = file_contents(gh, api, head, source.path()).await?;
         if source.rewrite(&old, &current, next)? != new {
             return Ok(false);
         }

@@ -196,7 +196,7 @@ impl Gh for Github<'_> {
                 json!({"login": if self.foreign_writer.load(Ordering::SeqCst) { SECRET } else { &self.settings.owner }})
             }
             (None, "graphql") => {
-                json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]},"reviewThreads":{"nodes":[]}}}}})
+                json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"pageInfo":{"hasNextPage":false},"nodes":[]},"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}})
             }
             (None, path) if path.starts_with("pulls?") => {
                 if fail(&mut writes, "branch-pushed") {

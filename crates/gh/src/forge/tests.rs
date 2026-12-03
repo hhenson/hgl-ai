@@ -8,7 +8,7 @@ use hgl_ai_bus::Bus;
 use serde_json::{Value, json};
 
 use crate::bot::Comment;
-use crate::exec::{Gh, LandingWrite, MergeRequest, Output, fake::FakeGh};
+use crate::exec::{self, Gh, LandingWrite, MergeRequest, Output, fake::FakeGh};
 use crate::forge::github::{COMPARE_FILE_LIMIT, GithubForge};
 use crate::forge::{
     self, ApprovalOutcome, ChangedFile, CheckRun, CommitMeta, Forge, ForgeProvider, IssueRef,
@@ -17,15 +17,20 @@ use crate::forge::{
     RoleCredential, TierIssue, TierPullSnapshot,
 };
 use crate::gate::{self, Kind, Opts};
+use crate::intent::{self, Lander};
 use crate::land::{self, LandOpts};
+use crate::lock::LandLock;
 use crate::merge::{self, Asked, Merge, PollSchedule, Stop, Submission};
+use crate::progress::{self, Progress};
 use crate::testutil::{fixture, settings, without_receipts};
+use crate::tier;
 use crate::{Error, Result};
 
 const HEAD: &str = "1f461fa77bba922fe81383df4c475feb58b7c233";
 const OTHER_HEAD: &str = "2222222222222222222222222222222222222222";
 const MAIN: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
 const MOVED_MAIN: &str = "3333333333333333333333333333333333333333";
+const MERGE_SHA: &str = "01e99ea5e46457bac035ca8a2699b6b6575b32ed";
 
 /// Strip `#[cfg(test)] mod tests { ... }` from a source file so static boundary tests
 /// check production code only.
@@ -57,6 +62,18 @@ fn tier_read_source() -> String {
         .find("async fn check_ready_hold")
         .expect("check_ready_hold present in tier.rs");
     format!("{}\n{}", &src[..start], &src[end..])
+}
+
+/// Write a temporary mode-0600 credential file for tests.
+fn write_secret_file(dir: &Path, name: &str, token: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, format!("{token}\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    path
 }
 
 /// Acceptance (#829): no moved module builds a `gh` argument list, GraphQL query, direct
@@ -162,10 +179,87 @@ fn forge_port_carries_no_github_only_notions() {
     }
 }
 
+/// Finding 3 (re-review): `ReadOnly` must preserve HTTP method enforcement and never
+/// misclassify a REST write ending in `/graphql` (or an unverified query) as read-only.
+#[test]
+fn read_only_enforces_http_method_and_verified_graphql_query() {
+    let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    // Genuine GraphQL queries on default and enterprise endpoints are allowed.
+    assert!(exec::is_read_only(&args(&[
+        "api",
+        "graphql",
+        "--include",
+        "-f",
+        "query=query ReviewThreads($owner: String!) { viewer { login } }",
+    ])));
+    assert!(exec::is_read_only(&args(&[
+        "api",
+        "https://ghe.example.test/enterprise/api/graphql",
+        "--include",
+        "-f",
+        "query=query { viewer { login } }",
+    ])));
+    assert!(exec::is_read_only(&args(&[
+        "api",
+        "graphql",
+        "-f",
+        "query={ viewer { login } }",
+    ])));
+    // Mutations, missing queries, --input, and REST write methods on /graphql paths are refused.
+    assert!(!exec::is_read_only(&args(&[
+        "api",
+        "graphql",
+        "-f",
+        "query=mutation { addComment { id } }",
+    ])));
+    assert!(!exec::is_read_only(&args(&[
+        "api",
+        "-X",
+        "DELETE",
+        "repos/org/repo/contents/graphql",
+    ])));
+    assert!(!exec::is_read_only(&args(&[
+        "api",
+        "-X",
+        "PUT",
+        "https://ghe.example.test/api/v3/repos/org/repo/contents/graphql",
+        "-f",
+        "content=abc",
+    ])));
+    assert!(!exec::is_read_only(&args(&[
+        "api",
+        "https://ghe.example.test/api/v3/repos/org/repo/graphql",
+        "-f",
+        "query=query { x }",
+    ])));
+    assert!(!exec::is_read_only(&args(&[
+        "api",
+        "-X",
+        "DELETE",
+        "https://ghe.example.test/enterprise/api/graphql",
+        "-f",
+        "query=query { x }",
+    ])));
+    assert!(!exec::is_read_only(&args(&[
+        "api",
+        "https://ghe.example.test/enterprise/api/graphql",
+        "-f",
+        "foo=bar",
+    ])));
+    assert!(!exec::is_read_only(&args(&[
+        "api",
+        "https://ghe.example.test/enterprise/api/graphql",
+        "--input",
+        "-",
+        "-f",
+        "query=query { x }",
+    ])));
+}
+
 /// Pure in-memory stub implementing [`Forge`] without touching [`Gh`] or JSON.
 struct StubForge {
     resolved: ResolvedRepo,
-    pr: Mutex<PullRequest>,
+    pr_res: Mutex<Result<PullRequest>>,
     main: Mutex<String>,
     commit_meta: Mutex<Result<Option<CommitMeta>>>,
     commit_parents: Mutex<Result<Vec<String>>>,
@@ -174,20 +268,25 @@ struct StubForge {
     compare_diff_stats_res: Mutex<Result<Vec<ChangedFile>>>,
     checks_res: Mutex<Result<Vec<CheckRun>>>,
     threads_res: Mutex<Result<Vec<ReviewThread>>>,
+    closing_issues_res: Mutex<Result<Vec<IssueRef>>>,
     pr_files_res: Mutex<Result<Vec<PrFile>>>,
     landing_pulls: Mutex<Vec<LandingPullSnapshot>>,
     landing_mains: Mutex<Vec<String>>,
+    submit_merge_res: Mutex<Result<Submission>>,
     poll_results: Mutex<Vec<Result<MergePoll>>>,
+    post_comment_res: Mutex<Result<()>>,
+    pr_files_calls: AtomicUsize,
     approved_calls: AtomicUsize,
     dismissed_calls: AtomicUsize,
     merge_calls: AtomicUsize,
     poll_calls: AtomicUsize,
+    write_calls: AtomicUsize,
 }
 
 impl StubForge {
-    fn open_pr(head: &str) -> PullRequest {
+    fn open_pr(number: u64, head: &str) -> PullRequest {
         PullRequest {
-            number: 7,
+            number,
             state: "open".into(),
             merged: false,
             mergeable_state: "CLEAN".into(),
@@ -199,15 +298,24 @@ impl StubForge {
             draft: false,
             title: "Test PR".into(),
             merge_commit: None,
-            url: "https://forge-a.example.test/prefix-a/org-alpha/alpha/pull/7".into(),
+            url: format!("https://forge-a.example.test/prefix-a/org-alpha/alpha/pull/{number}"),
             review_tier: None,
             merged_at: None,
         }
     }
 
-    fn snapshot(head: &str) -> LandingPullSnapshot {
+    fn merged_pr(number: u64, head: &str, merge_commit: &str) -> PullRequest {
+        PullRequest {
+            state: "closed".into(),
+            merged: true,
+            merge_commit: Some(merge_commit.into()),
+            ..Self::open_pr(number, head)
+        }
+    }
+
+    fn snapshot(number: u64, head: &str) -> LandingPullSnapshot {
         LandingPullSnapshot {
-            number: 7,
+            number,
             open: true,
             draft: false,
             base: "main".into(),
@@ -225,7 +333,7 @@ impl StubForge {
                 "https://forge-a.example.test/prefix-a/api/v3",
                 "https://forge-a.example.test/prefix-a/org-alpha/alpha.git",
             ),
-            pr: Mutex::new(Self::open_pr(HEAD)),
+            pr_res: Mutex::new(Ok(Self::open_pr(7, HEAD))),
             main: Mutex::new(MAIN.into()),
             commit_meta: Mutex::new(Ok(Some(CommitMeta {
                 sha: HEAD.into(),
@@ -256,17 +364,27 @@ impl StubForge {
                 commit_status: false,
             }])),
             threads_res: Mutex::new(Ok(Vec::new())),
+            closing_issues_res: Mutex::new(Ok(Vec::new())),
             pr_files_res: Mutex::new(Ok(vec![PrFile {
                 name: "crates/x/src/lib.rs".into(),
                 status: "modified".into(),
             }])),
-            landing_pulls: Mutex::new(vec![Self::snapshot(HEAD), Self::snapshot(HEAD)]),
+            landing_pulls: Mutex::new(vec![Self::snapshot(7, HEAD), Self::snapshot(7, HEAD)]),
             landing_mains: Mutex::new(vec![MAIN.into(), MAIN.into()]),
+            submit_merge_res: Mutex::new(Ok(Submission {
+                asked: Asked::Done(Merge::Merged {
+                    uuid: Some("stub-uuid-1".into()),
+                }),
+                failure: None,
+            })),
             poll_results: Mutex::new(Vec::new()),
+            post_comment_res: Mutex::new(Ok(())),
+            pr_files_calls: AtomicUsize::new(0),
             approved_calls: AtomicUsize::new(0),
             dismissed_calls: AtomicUsize::new(0),
             merge_calls: AtomicUsize::new(0),
             poll_calls: AtomicUsize::new(0),
+            write_calls: AtomicUsize::new(0),
         }
     }
 }
@@ -311,7 +429,10 @@ impl Forge for StubForge {
     }
 
     async fn fetch_pr(&self, _repo: &str, _number: u64) -> Result<PullRequest> {
-        Ok(self.pr.lock().unwrap().clone())
+        match &*self.pr_res.lock().unwrap() {
+            Ok(pr) => Ok(pr.clone()),
+            Err(e) => Err(clone_err(e)),
+        }
     }
 
     async fn main_head(&self, _repo: &str) -> Result<String> {
@@ -384,6 +505,7 @@ impl Forge for StubForge {
     }
 
     async fn pr_files(&self, _repo: &str, _number: u64) -> Result<Vec<PrFile>> {
+        self.pr_files_calls.fetch_add(1, Ordering::SeqCst);
         match &*self.pr_files_res.lock().unwrap() {
             Ok(v) => Ok(v.clone()),
             Err(e) => Err(clone_err(e)),
@@ -395,10 +517,21 @@ impl Forge for StubForge {
     }
 
     async fn open_pr_heads(&self, _repo: &str) -> Result<Vec<OpenPrHead>> {
-        Ok(vec![OpenPrHead {
-            number: 7,
-            head: self.pr.lock().unwrap().head.clone(),
-        }])
+        let head = self
+            .pr_res
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|p| p.head.clone())
+            .unwrap_or_else(|_| HEAD.into());
+        let number = self
+            .pr_res
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|p| p.number)
+            .unwrap_or(7);
+        Ok(vec![OpenPrHead { number, head }])
     }
 
     async fn unlanded_commits(
@@ -429,11 +562,17 @@ impl Forge for StubForge {
     }
 
     async fn closing_issues(&self, _repo: &str, _number: u64) -> Result<Vec<IssueRef>> {
-        Ok(Vec::new())
+        match &*self.closing_issues_res.lock().unwrap() {
+            Ok(v) => Ok(v.clone()),
+            Err(e) => Err(clone_err(e)),
+        }
     }
 
     async fn verified_closing_issues(&self, _repo: &str, _number: u64) -> Result<Vec<IssueRef>> {
-        Ok(Vec::new())
+        match &*self.closing_issues_res.lock().unwrap() {
+            Ok(v) => Ok(v.clone()),
+            Err(e) => Err(clone_err(e)),
+        }
     }
 
     async fn issue_labels(&self, _issue: &IssueRef) -> Result<Option<Vec<String>>> {
@@ -453,7 +592,13 @@ impl Forge for StubForge {
     }
 
     async fn tier_pull(&self, _repo: &str, _number: u64) -> Result<TierPullSnapshot> {
-        let pr = self.pr.lock().unwrap().clone();
+        let pr = self
+            .pr_res
+            .lock()
+            .unwrap()
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|_| Self::open_pr(7, HEAD));
         Ok(TierPullSnapshot {
             head_sha: pr.head.clone(),
             head_branch: pr.branch.clone(),
@@ -490,10 +635,15 @@ impl Forge for StubForge {
     }
 
     async fn post_comment(&self, _repo: &str, _number: u64, _body: &str) -> Result<()> {
-        Ok(())
+        self.write_calls.fetch_add(1, Ordering::SeqCst);
+        match &*self.post_comment_res.lock().unwrap() {
+            Ok(()) => Ok(()),
+            Err(e) => Err(clone_err(e)),
+        }
     }
 
     async fn update_branch(&self, _repo: &str, _number: u64, _expected_head: &str) -> Result<()> {
+        self.write_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -506,9 +656,16 @@ impl Forge for StubForge {
         if q.len() > 1 {
             Ok(q.remove(0))
         } else {
-            Ok(q.first()
-                .cloned()
-                .unwrap_or_else(|| Self::snapshot(&self.pr.lock().unwrap().head)))
+            Ok(q.first().cloned().unwrap_or_else(|| {
+                let pr = self
+                    .pr_res
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .cloned()
+                    .unwrap_or_else(|_| Self::open_pr(7, HEAD));
+                Self::snapshot(pr.number, &pr.head)
+            }))
         }
     }
 
@@ -529,6 +686,7 @@ impl Forge for StubForge {
 
     async fn approve_landing(&self, target: &LandingTarget) -> Result<ApprovalOutcome> {
         self.approved_calls.fetch_add(1, Ordering::SeqCst);
+        self.write_calls.fetch_add(1, Ordering::SeqCst);
         Ok(ApprovalOutcome::Approved(PullReview {
             id: 42,
             author: target.owner.clone(),
@@ -544,6 +702,7 @@ impl Forge for StubForge {
         review_id: u64,
     ) -> Result<Option<PullReview>> {
         self.dismissed_calls.fetch_add(1, Ordering::SeqCst);
+        self.write_calls.fetch_add(1, Ordering::SeqCst);
         Ok(Some(PullReview {
             id: review_id,
             author: target.owner.clone(),
@@ -555,12 +714,11 @@ impl Forge for StubForge {
 
     async fn submit_merge(&self, _target: &LandingTarget) -> Result<Submission> {
         self.merge_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(Submission {
-            asked: Asked::Done(Merge::Merged {
-                uuid: Some("stub-uuid-1".into()),
-            }),
-            failure: None,
-        })
+        self.write_calls.fetch_add(1, Ordering::SeqCst);
+        match &*self.submit_merge_res.lock().unwrap() {
+            Ok(s) => Ok(s.clone()),
+            Err(e) => Err(clone_err(e)),
+        }
     }
 
     async fn poll_merge(&self, _repo: &str, _number: u64, _request_id: &str) -> Result<MergePoll> {
@@ -590,7 +748,7 @@ mod conformance {
         main: &str,
         moved_head: &str,
     ) {
-        let s = without_receipts(settings(), &["alpha"]);
+        let s = without_receipts(settings(), &[target.repo.as_str()]);
         let pr = gate_forge
             .fetch_pr(&target.repo, target.number)
             .await
@@ -654,8 +812,8 @@ mod conformance {
         );
     }
 
-    /// Finding 1: malformed parents (two valid SHAs followed by a null entry) must never
-    /// satisfy `test_merge_matches` or decode cleanly.
+    /// Malformed parents (two valid SHAs followed by a null entry) must never satisfy
+    /// `test_merge_matches` or decode cleanly.
     pub(super) async fn assert_malformed_parent_refused<F: Forge>(
         forge: &F,
         repo: &str,
@@ -676,7 +834,7 @@ mod conformance {
         );
     }
 
-    /// Finding 2: a non-string `previous_filename` must never waive local builds.
+    /// A non-string `previous_filename` must never waive local builds.
     pub(super) async fn assert_malformed_previous_filename_keeps_builds<F: Forge>(
         forge: &F,
         repo: &str,
@@ -691,8 +849,8 @@ mod conformance {
         );
     }
 
-    /// Finding 3: incomplete/malformed gate evidence returns complete pages or an error,
-    /// never a silent partial pass.
+    /// Complete gate evidence: multi-page statuses are exhausted, null threads error,
+    /// capped comparisons return `IncompleteComparison`, and lagging PRs hit `TierComparisonLimit`.
     pub(super) async fn assert_complete_gate_evidence<
         FChecks: Forge,
         FThreads: Forge,
@@ -746,8 +904,66 @@ mod conformance {
         );
     }
 
-    /// Finding 4: an unsupported `poll_merge` stops immediately (one call, zero retries)
-    /// while preserving the operation name and submitted merge UUID.
+    /// Incomplete pages and missing pagination metadata must always error:
+    /// empty continuation page, short `total_count`, and missing `pageInfo` on threads/issues.
+    pub(super) async fn assert_incomplete_pages_rejected<
+        FEmptyCont: Forge,
+        FShortTotal: Forge,
+        FNoThreadPageInfo: Forge,
+        FNoIssuePageInfo: Forge,
+    >(
+        empty_cont_forge: &FEmptyCont,
+        short_total_forge: &FShortTotal,
+        no_thread_page_info_forge: &FNoThreadPageInfo,
+        no_issue_page_info_forge: &FNoIssuePageInfo,
+        repo: &str,
+    ) {
+        assert!(
+            empty_cont_forge.commit_checks(repo, HEAD).await.is_err(),
+            "empty continuation page on commit status must fail closed"
+        );
+        assert!(
+            short_total_forge.commit_checks(repo, HEAD).await.is_err(),
+            "status/check response shorter than total_count must fail closed"
+        );
+        assert!(
+            no_thread_page_info_forge
+                .review_threads(repo, 7)
+                .await
+                .is_err(),
+            "review_threads without pageInfo must fail closed"
+        );
+        assert!(
+            no_issue_page_info_forge
+                .closing_issues(repo, 7)
+                .await
+                .is_err(),
+            "closing_issues without pageInfo must fail closed"
+        );
+    }
+
+    /// Foreign-origin or out-of-prefix pagination continuations must error and stop before
+    /// issuing a second request.
+    pub(super) async fn assert_continuation_rejected<F: Forge>(
+        forge: &F,
+        repo: &str,
+        number: u64,
+        calls_made: impl Fn() -> usize,
+        label: &str,
+    ) {
+        assert!(
+            forge.pr_files(repo, number).await.is_err(),
+            "{label}: continuation must be rejected"
+        );
+        assert_eq!(
+            calls_made(),
+            1,
+            "{label}: must stop before a second request"
+        );
+    }
+
+    /// An unsupported `poll_merge` stops immediately (one call, zero retries) while
+    /// preserving the operation name and submitted merge UUID.
     pub(super) async fn assert_unsupported_poll_stops_immediately<F: Forge>(
         forge: &F,
         repo: &str,
@@ -775,6 +991,218 @@ mod conformance {
             }
             other => panic!("expected Pending with Stop::Unsupported(poll_merge), got {other:?}"),
         }
+    }
+
+    /// Provider-independent live JetStream conformance: an unsupported `fetch_pr` refuses
+    /// `merge_locked_with_forge` (x2) and `land_locked_with_forge` (x2) with zero writes and
+    /// emits exactly ONE deduplicated controller alert naming `fetch_pr`.
+    pub(super) async fn assert_unsupported_entry_refuses_and_alerts_once<F: Forge>(
+        forge: &F,
+        bus: &Bus,
+        s: &crate::Settings,
+        repo: &str,
+        number: u64,
+        writes_made: impl Fn() -> usize,
+    ) {
+        let dummy_gh = FakeGh::default();
+        let opts = LandOpts {
+            timeout: Duration::from_secs(5),
+            interval: Duration::from_millis(10),
+            sync_pins: false,
+            ..LandOpts::default()
+        };
+        let lock = LandLock::acquire(bus, repo, "conformance-entry", Duration::from_secs(5))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let err = land::merge_locked_with_forge(
+                forge, &dummy_gh, s, bus, repo, number, HEAD, &opts, &lock,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::Unsupported(ref op) if op == "fetch_pr"),
+                "merge_locked_with_forge must preserve Unsupported(fetch_pr): {err}"
+            );
+        }
+        for _ in 0..2 {
+            let err = land::land_locked_with_forge(
+                forge, &dummy_gh, s, bus, repo, number, HEAD, &opts, &lock, None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::Unsupported(ref op) if op == "fetch_pr"),
+                "land_locked_with_forge must preserve Unsupported(fetch_pr): {err}"
+            );
+        }
+        lock.release().await;
+        assert_eq!(writes_made(), 0, "must refuse before any forge write");
+        let (notes, _) = bus
+            .read_page(std::slice::from_ref(&s.controller), 1, 100)
+            .await
+            .unwrap();
+        let alerts: Vec<_> = notes
+            .iter()
+            .filter(|n| n.note.body.contains("fetch_pr") && n.note.issue == number)
+            .collect();
+        assert_eq!(
+            alerts.len(),
+            1,
+            "controller must receive exactly one deduplicated alert for fetch_pr: {notes:?}"
+        );
+    }
+
+    /// Provider-independent live JetStream conformance: an unsupported `poll_merge` after an
+    /// accepted merge stops on the first poll, retains the submitted merge intent in JetStream
+    /// for reconciliation, and emits exactly ONE deduplicated controller alert.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn assert_unsupported_poll_retains_intent_and_alerts_once<F: Forge>(
+        forge: &F,
+        bus: &Bus,
+        s: &crate::Settings,
+        repo: &str,
+        number: u64,
+        expected_uuid: &str,
+        polls_made: impl Fn() -> usize,
+    ) {
+        let dummy_gh = FakeGh::default();
+        let mut opts = LandOpts {
+            timeout: Duration::from_secs(5),
+            interval: Duration::from_millis(10),
+            sync_pins: false,
+            ..LandOpts::default()
+        };
+        opts.gate.merge_poll_ticks = Some(3);
+        let lock = LandLock::acquire(bus, repo, "conformance-poll", Duration::from_secs(5))
+            .await
+            .unwrap();
+        let err = land::merge_locked_with_forge(
+            forge, &dummy_gh, s, bus, repo, number, HEAD, &opts, &lock,
+        )
+        .await
+        .unwrap_err();
+        lock.release().await;
+        assert!(
+            matches!(err, Error::Unsupported(ref op) if op == "poll_merge"),
+            "unsupported poll must preserve Unsupported(poll_merge): {err}"
+        );
+        assert_eq!(
+            polls_made(),
+            1,
+            "unsupported poll must stop immediately instead of retrying 3 times"
+        );
+        let saved = progress::read(bus, repo, number)
+            .await
+            .unwrap()
+            .expect("submitted merge intent must be retained for reconciliation");
+        assert!(saved.sent, "submitted merge must stay marked sent");
+        assert_eq!(saved.uuid.as_deref(), Some(expected_uuid));
+
+        let (notes, _) = bus
+            .read_page(std::slice::from_ref(&s.controller), 1, 100)
+            .await
+            .unwrap();
+        let alerts: Vec<_> = notes
+            .iter()
+            .filter(|n| n.note.body.contains("poll_merge") && n.note.issue == number)
+            .collect();
+        assert_eq!(
+            alerts.len(),
+            1,
+            "controller must receive exactly one alert for poll_merge: {notes:?}"
+        );
+    }
+
+    /// Provider-independent live JetStream conformance: an unsupported post-merge operation
+    /// (`post_comment`) returns a resumable `Partial` outcome, keeps the merged record with
+    /// the outstanding comment step intact, and emits exactly ONE deduplicated alert across
+    /// repeated retries.
+    pub(super) async fn assert_unsupported_post_merge_preserves_partial_and_alerts_once<
+        F: Forge,
+    >(
+        forge: &F,
+        bus: &Bus,
+        s: &crate::Settings,
+        repo: &str,
+        number: u64,
+    ) {
+        let dummy_gh = FakeGh::default();
+        let opts = LandOpts {
+            timeout: Duration::from_secs(5),
+            interval: Duration::from_millis(10),
+            sync_pins: false,
+            notify: false,
+            comment: true,
+            ..LandOpts::default()
+        };
+        let lock = LandLock::acquire(bus, repo, "conformance-post-merge", Duration::from_secs(5))
+            .await
+            .unwrap();
+        // Seed a merged landing record where only COMMENT remains so after_merge calls post_comment.
+        let mut seeded = Progress::recorded(HEAD, Some(MERGE_SHA)).of(Lander::Controller);
+        seeded.branch = Some("codex/829-test".into());
+        seeded.mark(progress::LANDED_LOG);
+        seeded.mark(progress::MAIN);
+        seeded.mark(progress::CONFIG);
+        seeded.mark(progress::NOTES);
+        seeded.landed_body = Some(format!("[claude] Landed {repo}#{number} at {MERGE_SHA}\n"));
+        seeded.task = Some(number);
+        intent::change(
+            bus,
+            &lock,
+            repo,
+            number,
+            &intent::Change::Write(Box::new(seeded)),
+        )
+        .await
+        .unwrap();
+
+        for attempt in 0..2 {
+            let landing = land::merge_locked_with_forge(
+                forge, &dummy_gh, s, bus, repo, number, HEAD, &opts, &lock,
+            )
+            .await
+            .unwrap_or_else(|e| {
+                panic!("attempt {attempt}: post-merge unsupported must preserve Partial, got {e}")
+            });
+            assert_eq!(
+                landing.outcome.kind(),
+                Kind::Partial,
+                "post-merge unsupported must return Partial: {}",
+                landing.outcome.line
+            );
+            assert!(
+                landing.outcome.line.contains("post_comment"),
+                "Partial line must report post_comment: {}",
+                landing.outcome.line
+            );
+        }
+        lock.release().await;
+
+        let kept = progress::read(bus, repo, number)
+            .await
+            .unwrap()
+            .expect("merged record must stay intact for resume");
+        assert_eq!(kept.merge(), Some(MERGE_SHA));
+        assert!(
+            !kept.has(progress::COMMENT),
+            "outstanding comment step must remain unmarked"
+        );
+
+        let (notes, _) = bus
+            .read_page(std::slice::from_ref(&s.controller), 1, 100)
+            .await
+            .unwrap();
+        let alerts: Vec<_> = notes
+            .iter()
+            .filter(|n| n.note.body.contains("post_comment") && n.note.issue == number)
+            .collect();
+        assert_eq!(
+            alerts.len(),
+            1,
+            "controller must receive exactly one deduplicated alert for post_comment: {notes:?}"
+        );
     }
 }
 
@@ -822,10 +1250,12 @@ fn github_race_gh(owner: &str, repo: &str, second_head: &str, second_main: &str)
 async fn pc1_moved_head_refused_through_forge_port() {
     // 1. Run against pure in-memory StubForge (no Gh).
     let gate_stub = StubForge::ready();
-    *gate_stub.pr.lock().unwrap() = StubForge::open_pr(OTHER_HEAD);
+    *gate_stub.pr_res.lock().unwrap() = Ok(StubForge::open_pr(7, OTHER_HEAD));
     let race_stub = StubForge::ready();
-    *race_stub.landing_pulls.lock().unwrap() =
-        vec![StubForge::snapshot(HEAD), StubForge::snapshot(OTHER_HEAD)];
+    *race_stub.landing_pulls.lock().unwrap() = vec![
+        StubForge::snapshot(7, HEAD),
+        StubForge::snapshot(7, OTHER_HEAD),
+    ];
     let target = LandingTarget::from_full("org-alpha/alpha", 7, HEAD).unwrap();
     conformance::assert_pc1_moved_head_refused(&gate_stub, &race_stub, &target, MAIN, OTHER_HEAD)
         .await;
@@ -902,12 +1332,11 @@ async fn pc1_moved_base_refused_through_forge_port() {
     );
 }
 
-/// Finding 1 & Finding 2: exact parent evidence and malformed `previous_filename`
-/// verified via the shared conformance cases against both GithubForge and StubForge.
+/// Exact parent evidence and malformed `previous_filename` verified via the shared
+/// conformance cases against both GithubForge and StubForge.
 #[tokio::test]
 async fn conformance_exact_parents_and_malformed_previous_filename() {
     let test_merge_sha = "4".repeat(40);
-    // GithubForge with [main, head, null] parents and previous_filename: false
     let gh = FakeGh::default()
         .on(
             &format!("git/commits/{test_merge_sha}"),
@@ -935,7 +1364,6 @@ async fn conformance_exact_parents_and_malformed_previous_filename() {
     conformance::assert_malformed_previous_filename_keeps_builds(&github, "alpha", MAIN, HEAD)
         .await;
 
-    // StubForge running the exact same conformance assertions
     let stub = StubForge::ready();
     *stub.commit_meta.lock().unwrap() = Err(Error::Response {
         what: "git/commits".into(),
@@ -949,10 +1377,10 @@ async fn conformance_exact_parents_and_malformed_previous_filename() {
     conformance::assert_malformed_previous_filename_keeps_builds(&stub, "alpha", MAIN, HEAD).await;
 }
 
-/// Finding 3: complete gate evidence (paginated 101-context combined status, null
-/// reviewThreads.nodes, capped compare_files/compare_changes, tier 300-file limit in provider).
+/// Complete gate evidence + incomplete page/pagination rejection verified via shared
+/// conformance cases against both scripted GithubForge and StubForge.
 #[tokio::test]
-async fn conformance_complete_gate_evidence() {
+async fn conformance_complete_and_incomplete_gate_evidence() {
     // 1. Scripted GithubForge over FakeGh
     let page1_statuses: Vec<Value> = (1..=100)
         .map(|i| json!({"id": i, "context": format!("ctx-{i}"), "state": "success"}))
@@ -960,16 +1388,16 @@ async fn conformance_complete_gate_evidence() {
     let page2_statuses = vec![json!({"id": 101, "context": "ctx-101", "state": "failure"})];
     let page1_resp = format!(
         "HTTP/1.1 200 OK\r\nLink: <https://api.github.com/repos/org-alpha/alpha/commits/{HEAD}/status?per_page=100&page=2>; rel=\"next\"\r\n\r\n{}",
-        json!({"statuses": page1_statuses})
+        json!({"total_count": 101, "statuses": page1_statuses})
     );
     let page2_resp = format!(
         "HTTP/1.1 200 OK\r\n\r\n{}",
-        json!({"statuses": page2_statuses})
+        json!({"total_count": 101, "statuses": page2_statuses})
     );
     let gh_checks = FakeGh::default()
         .on(
             &format!("commits/{HEAD}/check-runs?per_page=100&filter=all"),
-            &json!({"check_runs": []}).to_string(),
+            &json!({"total_count": 0, "check_runs": []}).to_string(),
         )
         .once(&format!("commits/{HEAD}/status?per_page=100"), &page1_resp)
         .on(
@@ -978,8 +1406,7 @@ async fn conformance_complete_gate_evidence() {
         );
     let gh_threads = FakeGh::default().on(
         "reviewThreads",
-        &json!({"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": null}}}}})
-            .to_string(),
+        &json!({"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": false}, "nodes": null}}}}}).to_string(),
     );
     let many: Vec<Value> = (0..COMPARE_FILE_LIMIT)
         .map(|i| json!({"filename": format!("docs/{i}.md"), "status": "modified", "additions": 1, "deletions": 0}))
@@ -1001,7 +1428,53 @@ async fn conformance_complete_gate_evidence() {
     )
     .await;
 
-    // 2. StubForge running the exact same conformance case
+    // Incomplete pages (empty HTTP continuation body, short total_count, missing pageInfo)
+    let empty_cont_p1 = format!(
+        "HTTP/1.1 200 OK\r\nLink: <https://api.github.com/repos/org-alpha/alpha/commits/{HEAD}/status?per_page=100&page=2>; rel=\"next\"\r\n\r\n{}",
+        json!({"total_count": 2, "statuses": [{"id": 1, "context": "ctx-1", "state": "success"}]})
+    );
+    let empty_cont_p2 = "HTTP/1.1 200 OK\r\n\r\n";
+    let gh_empty_cont = FakeGh::default()
+        .on(
+            &format!("commits/{HEAD}/check-runs?per_page=100&filter=all"),
+            &json!({"check_runs": []}).to_string(),
+        )
+        .once(
+            &format!("commits/{HEAD}/status?per_page=100"),
+            &empty_cont_p1,
+        )
+        .on(
+            &format!("commits/{HEAD}/status?per_page=100&page=2"),
+            empty_cont_p2,
+        );
+    let gh_short_total = FakeGh::default()
+        .on(
+            &format!("commits/{HEAD}/check-runs?per_page=100&filter=all"),
+            &json!({"total_count": 2, "check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]}).to_string(),
+        )
+        .on(
+            &format!("commits/{HEAD}/status?per_page=100"),
+            &json!({"statuses": []}).to_string(),
+        );
+    let gh_no_thread_pi = FakeGh::default().on(
+        "reviewThreads",
+        &json!({"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}})
+            .to_string(),
+    );
+    let gh_no_issue_pi = FakeGh::default().on(
+        "closingIssuesReferences",
+        &json!({"data": {"repository": {"pullRequest": {"closingIssuesReferences": {"nodes": []}}}}}).to_string(),
+    );
+    conformance::assert_incomplete_pages_rejected(
+        &GithubForge::new(&gh_empty_cont, "org-alpha"),
+        &GithubForge::new(&gh_short_total, "org-alpha"),
+        &GithubForge::new(&gh_no_thread_pi, "org-alpha"),
+        &GithubForge::new(&gh_no_issue_pi, "org-alpha"),
+        "alpha",
+    )
+    .await;
+
+    // 2. StubForge running the exact same conformance cases
     let mut statuses: Vec<CheckRun> = (1..=100)
         .map(|i| CheckRun {
             id: i,
@@ -1028,14 +1501,105 @@ async fn conformance_complete_gate_evidence() {
     *stub.compare_changes_res.lock().unwrap() = Err(Error::IncompleteComparison("capped".into()));
     *stub.compare_diff_stats_res.lock().unwrap() = Err(Error::TierComparisonLimit);
     conformance::assert_complete_gate_evidence(&stub, &stub, &stub, &stub, &stub, "alpha").await;
+
+    let stub_incomplete = StubForge::ready();
+    *stub_incomplete.checks_res.lock().unwrap() = Err(Error::Response {
+        what: "commit status".into(),
+        msg: "empty response page".into(),
+    });
+    *stub_incomplete.threads_res.lock().unwrap() = Err(Error::Response {
+        what: "review threads".into(),
+        msg: "missing reviewThreads.pageInfo".into(),
+    });
+    *stub_incomplete.closing_issues_res.lock().unwrap() = Err(Error::Response {
+        what: "linked issues".into(),
+        msg: "missing closingIssuesReferences.pageInfo".into(),
+    });
+    conformance::assert_incomplete_pages_rejected(
+        &stub_incomplete,
+        &stub_incomplete,
+        &stub_incomplete,
+        &stub_incomplete,
+        "alpha",
+    )
+    .await;
 }
 
-/// Finding 5 & 6: two repositories with different owners, prefixed web/API bases, private
-/// role credential redaction and propagation, non-root `repository_url` parsing, and
-/// prefix-scoped continuation checks (rejecting foreign origins AND wrong prefixes before
-/// making a second call).
+/// Shared continuation conformance (foreign origin and out-of-prefix continuation) run
+/// unchanged against both scripted GithubForge and StubForge.
 #[tokio::test]
-async fn multi_owner_prefixed_profiles_continuation_scope_and_private_credentials() {
+async fn conformance_foreign_and_out_of_prefix_continuations_rejected() {
+    let resolved_b = ResolvedRepo::new(
+        "beta",
+        ForgeProvider::Github,
+        "org-beta",
+        "https://forge-b.example.test/enterprise",
+        "https://forge-b.example.test/enterprise/api/v3",
+        "https://forge-b.example.test/enterprise/org-beta/beta.git",
+    );
+
+    // Scripted GithubForge: foreign origin
+    let foreign_p1 = format!(
+        "HTTP/1.1 200 OK\r\nLink: <https://evil.example.test/enterprise/api/v3/repos/org-beta/beta/pulls/7/files?page=2>; rel=\"next\"\r\n\r\n{}",
+        json!([{"filename": "a.rs", "status": "modified"}])
+    );
+    let gh_foreign = FakeGh::default().on("pulls/7/files?per_page=100", &foreign_p1);
+    let f_foreign =
+        forge::for_resolved(&gh_foreign, resolved_b.clone(), RoleCredential::default()).unwrap();
+    conformance::assert_continuation_rejected(
+        &f_foreign,
+        "beta",
+        7,
+        || gh_foreign.calls().len(),
+        "github foreign origin",
+    )
+    .await;
+
+    // Scripted GithubForge: same host, wrong path prefix
+    let wrong_prefix_p1 = format!(
+        "HTTP/1.1 200 OK\r\nLink: <https://forge-b.example.test/other/api/v3/repos/org-beta/beta/pulls/7/files?page=2>; rel=\"next\"\r\n\r\n{}",
+        json!([{"filename": "a.rs", "status": "modified"}])
+    );
+    let gh_wrong_prefix = FakeGh::default().on("pulls/7/files?per_page=100", &wrong_prefix_p1);
+    let f_wrong_prefix =
+        forge::for_resolved(&gh_wrong_prefix, resolved_b, RoleCredential::default()).unwrap();
+    conformance::assert_continuation_rejected(
+        &f_wrong_prefix,
+        "beta",
+        7,
+        || gh_wrong_prefix.calls().len(),
+        "github wrong path prefix",
+    )
+    .await;
+
+    // StubForge running the exact same conformance assertion
+    let stub = StubForge::ready();
+    *stub.pr_files_res.lock().unwrap() = Err(Error::Response {
+        what: "pull request files".into(),
+        msg: "continuation outside configured API base".into(),
+    });
+    conformance::assert_continuation_rejected(
+        &stub,
+        "beta",
+        7,
+        || stub.pr_files_calls.load(Ordering::SeqCst),
+        "stub foreign continuation",
+    )
+    .await;
+}
+
+/// Finding 2 & 5: two repositories with distinct owners, prefixed web/API bases, and two
+/// distinct private mode-0600 role credentials exercised through real gate/tier entry points
+/// (including `release.toml` version-only bump verification targeting the configured host,
+/// never `github.com`).
+#[tokio::test]
+async fn two_profiles_distinct_credentials_and_prefixed_bump_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let tok_a = write_secret_file(dir.path(), "alpha.tok", "tok-alpha-read");
+    let tok_b = write_secret_file(dir.path(), "beta.tok", "tok-beta-read");
+    let merge_a = write_secret_file(dir.path(), "alpha-merge.tok", "tok-alpha-merge");
+    let merge_b = write_secret_file(dir.path(), "beta-merge.tok", "tok-beta-merge");
+
     let resolved_a = ResolvedRepo::new(
         "alpha",
         ForgeProvider::Github,
@@ -1060,23 +1624,35 @@ async fn multi_owner_prefixed_profiles_continuation_scope_and_private_credential
         "https://forge.example.test/forge/api/v1",
         "https://forge.example.test/forge/org-gamma/gamma.git",
     );
-    let cred = RoleCredential {
-        role: Some("lander".into()),
-        token_file: Some(PathBuf::from("/etc/secret/read.tok")),
-        landing_token_file: Some(PathBuf::from("/etc/secret/merge.tok")),
+    let cred_a = RoleCredential {
+        role: Some("coord-a".into()),
+        token_file: Some(tok_a),
+        landing_token_file: Some(merge_a),
     };
-    let debug_cred = format!("{cred:?}");
+    let cred_b = RoleCredential {
+        role: Some("coord-b".into()),
+        token_file: Some(tok_b),
+        landing_token_file: Some(merge_b.clone()),
+    };
+    let debug_cred = format!("{cred_b:?}");
     assert!(
-        !debug_cred.contains("/etc/secret") && !debug_cred.contains("merge.tok"),
+        !debug_cred.contains("beta.tok") && !debug_cred.contains("beta-merge.tok"),
         "RoleCredential Debug must redact token paths: {debug_cred}"
     );
 
     let mut s = settings();
+    // Production Settings::from_config populates resolved_repos for configured fleet repos.
+    assert!(
+        !s.resolved_repos.is_empty(),
+        "Settings::from_config must populate resolved_repos"
+    );
     s.resolved_repos.insert("alpha".into(), resolved_a.clone());
     s.resolved_repos.insert("beta".into(), resolved_b.clone());
     s.resolved_repos
         .insert("gamma".into(), resolved_forgejo.clone());
-    s.role_credential = cred.clone();
+    s.repo_credentials.insert("alpha".into(), cred_a.clone());
+    s.repo_credentials.insert("beta".into(), cred_b.clone());
+    s.note_authors.push("release-bot".into());
 
     assert_eq!(s.owner_for("alpha"), "org-alpha");
     assert_eq!(s.owner_for("beta"), "org-beta");
@@ -1088,9 +1664,11 @@ async fn multi_owner_prefixed_profiles_continuation_scope_and_private_credential
     let err = forge::for_repo(&empty_gh, &s, "gamma").err().unwrap();
     assert!(matches!(err, Error::Unsupported(ref msg) if msg.contains("forgejo")));
 
-    // Link builders use each repo's resolved web_base and owner (never pinned github.com).
+    // Distinct private credentials are loaded into git_read_token() per repository.
     let fa = forge::for_repo(&empty_gh, &s, "alpha").unwrap();
     let fb = forge::for_repo(&empty_gh, &s, "beta").unwrap();
+    assert_eq!(fa.git_read_token(), Some("tok-alpha-read"));
+    assert_eq!(fb.git_read_token(), Some("tok-beta-read"));
     assert_eq!(
         fa.commit_url("alpha", HEAD),
         format!("https://forge-a.example.test/prefix-a/org-alpha/alpha/commit/{HEAD}")
@@ -1114,20 +1692,106 @@ async fn multi_owner_prefixed_profiles_continuation_scope_and_private_credential
         "https://forge-b.example.test/enterprise/org-beta/beta/runs/55"
     );
 
-    // Non-root enterprise API base: tier_issue accepts repository_url under the prefixed API
-    // base and rejects a mismatched public/foreign API base.
+    // Real gate::fetch_pr on alpha uses alpha's prefixed API base AND alpha's private token.
+    let open_pr = fixture("pr-open.json");
+    let gh_a = FakeGh::default().on(
+        "https://forge-a.example.test/prefix-a/api/v3/repos/org-alpha/alpha/pulls/7",
+        &open_pr,
+    );
+    let pr_a = gate::fetch_pr(&gh_a, &s, "alpha", 7).await.unwrap();
+    assert_eq!(pr_a.number, 7);
+    let tokens_a = gh_a.recorded_tokens();
+    assert_eq!(tokens_a.len(), 1);
+    assert_eq!(tokens_a[0].1.as_deref(), Some("tok-alpha-read"));
+    assert!(
+        tokens_a[0]
+            .0
+            .contains("https://forge-a.example.test/prefix-a/api/v3/repos/org-alpha/alpha/pulls/7")
+    );
+
+    // Real tier::evaluate on beta (release-bump PR) reads PR, compare, closingIssues,
+    // release.toml, git/trees, and contents/VERSION at beta's prefixed enterprise host
+    // (NEVER github.com) AND with beta's distinct private token!
+    let encode_content = |text: &str| {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+        json!({"type": "file", "encoding": "base64", "content": encoded}).to_string()
+    };
+    let release_toml = "[[release]]\n[release.version]\nscheme='semver'\ntag='v{version}'\nsources=[{kind='file',path='VERSION'}]\n[release.trigger]\nkind='tag'\ntimeout='1m'\n";
+    let bump_branch = format!("release-bump/beta/1.2.4/{MAIN}");
+    let beta_pr = json!({
+        "number": 7,
+        "state": "open",
+        "draft": false,
+        "user": {"login": "release-bot"},
+        "head": {"sha": HEAD, "ref": bump_branch, "repo": {"full_name": "org-beta/beta"}},
+        "base": {"sha": MAIN, "ref": "main", "repo": {"full_name": "org-beta/beta"}},
+        "changed_files": 1,
+        "labels": []
+    })
+    .to_string();
+    let tree_json = |blob_sha: &str| {
+        json!({
+            "truncated": false,
+            "tree": [
+                {"path": "VERSION", "type": "blob", "mode": "100644", "sha": blob_sha},
+                {"path": "release.toml", "type": "blob", "mode": "100644", "sha": "8".repeat(40)}
+            ]
+        })
+        .to_string()
+    };
+    let beta_base = "https://forge-b.example.test/enterprise/api/v3/repos/org-beta/beta";
     let gh_b = FakeGh::default()
+        .on(&format!("{beta_base}/pulls/7"), &beta_pr)
+        .on(&format!("{beta_base}/issues/7/events?per_page=100"), "[]")
         .on(
-            "https://forge-b.example.test/enterprise/api/v3/repos/org-beta/beta/issues/12",
+            &format!("{beta_base}/compare/{MAIN}...{HEAD}?per_page=1"),
+            &json!({"files": [{"filename": "VERSION", "status": "modified", "additions": 1, "deletions": 1}]}).to_string(),
+        )
+        .on(
+            "https://forge-b.example.test/enterprise/api/graphql",
+            &json!({"data": {"repository": {"pullRequest": {"closingIssuesReferences": {"pageInfo": {"hasNextPage": false}, "nodes": []}}}}}).to_string(),
+        )
+        .on(&format!("{beta_base}/contents/release.toml?ref={MAIN}"), &encode_content(release_toml))
+        .on(&format!("{beta_base}/git/trees/{MAIN}?recursive=1"), &tree_json(&"a".repeat(40)))
+        .on(&format!("{beta_base}/git/trees/{HEAD}?recursive=1"), &tree_json(&"b".repeat(40)))
+        .on(&format!("{beta_base}/contents/VERSION?ref={MAIN}"), &encode_content("1.2.3\n"))
+        .on(&format!("{beta_base}/contents/VERSION?ref={HEAD}"), &encode_content("1.2.4\n"));
+    let assessed = tier::evaluate(&gh_b, &s, "beta", 7, HEAD).await.unwrap();
+    assert_eq!(
+        assessed.tier, 1,
+        "version-only bump on enterprise host qualifies as tier 1"
+    );
+    let tokens_b = gh_b.recorded_tokens();
+    assert!(
+        tokens_b
+            .iter()
+            .any(|(args, _)| args.contains("contents/release.toml")
+                && args.contains("--hostname forge-b.example.test")),
+        "release.toml read must target forge-b.example.test: {tokens_b:?}"
+    );
+    assert!(
+        tokens_b
+            .iter()
+            .all(|(args, tok)| !args.contains("github.com")
+                && tok.as_deref() == Some("tok-beta-read")),
+        "every beta call must avoid github.com and use tok-beta-read: {tokens_b:?}"
+    );
+
+    // Non-root enterprise API base: tier_issue accepts repository_url under prefixed API base
+    // and rejects a mismatched public/foreign API base.
+    let gh_issue = FakeGh::default()
+        .on(
+            &format!("{beta_base}/issues/12"),
             &json!({
                 "number": 12,
                 "labels": [{"name": "bug"}],
-                "repository_url": "https://forge-b.example.test/enterprise/api/v3/repos/org-beta/beta"
+                "repository_url": beta_base
             })
             .to_string(),
         )
         .on(
-            "https://forge-b.example.test/enterprise/api/v3/repos/org-beta/beta/issues/13",
+            &format!("{beta_base}/issues/13"),
             &json!({
                 "number": 13,
                 "labels": [],
@@ -1135,7 +1799,7 @@ async fn multi_owner_prefixed_profiles_continuation_scope_and_private_credential
             })
             .to_string(),
         );
-    let adapter_b = forge::for_repo(&gh_b, &s, "beta").unwrap();
+    let adapter_b = forge::for_repo(&gh_issue, &s, "beta").unwrap();
     let ok_issue = adapter_b
         .tier_issue(&IssueRef::new("org-beta/beta", 12))
         .await
@@ -1147,72 +1811,17 @@ async fn multi_owner_prefixed_profiles_continuation_scope_and_private_credential
         adapter_b
             .tier_issue(&IssueRef::new("org-beta/beta", 13))
             .await
-            .is_err(),
-        "issue repository_url outside configured enterprise api_base must fail"
-    );
-
-    // Valid two-page read under the prefixed API base succeeds.
-    let p1 = format!(
-        "HTTP/1.1 200 OK\r\nLink: <https://forge-b.example.test/enterprise/api/v3/repos/org-beta/beta/pulls/7/files?per_page=100&page=2>; rel=\"next\"\r\n\r\n{}",
-        json!([{"filename": "a.rs", "status": "modified"}])
-    );
-    let p2 = format!(
-        "HTTP/1.1 200 OK\r\n\r\n{}",
-        json!([{"filename": "b.rs", "status": "added"}])
-    );
-    let gh_pages = FakeGh::default()
-        .once(
-            "https://forge-b.example.test/enterprise/api/v3/repos/org-beta/beta/pulls/7/files?per_page=100",
-            &p1,
-        )
-        .on(
-            "https://forge-b.example.test/enterprise/api/v3/repos/org-beta/beta/pulls/7/files?per_page=100&page=2",
-            &p2,
-        );
-    let adapter_pages = forge::for_repo(&gh_pages, &s, "beta").unwrap();
-    let files = adapter_pages.pr_files("beta", 7).await.unwrap();
-    assert_eq!(files.len(), 2);
-    assert_eq!(gh_pages.calls().len(), 2);
-
-    // Foreign origin continuation stops before a second call.
-    let foreign_p1 = format!(
-        "HTTP/1.1 200 OK\r\nLink: <https://evil.example.test/enterprise/api/v3/repos/org-beta/beta/pulls/7/files?page=2>; rel=\"next\"\r\n\r\n{}",
-        json!([{"filename": "a.rs", "status": "modified"}])
-    );
-    let gh_foreign = FakeGh::default().on("pulls/7/files?per_page=100", &foreign_p1);
-    let adapter_foreign = forge::for_repo(&gh_foreign, &s, "beta").unwrap();
-    assert!(adapter_foreign.pr_files("beta", 7).await.is_err());
-    assert_eq!(
-        gh_foreign.calls().len(),
-        1,
-        "foreign continuation must stop before a second call"
-    );
-
-    // Same host with wrong path prefix stops before a second call.
-    let wrong_prefix_p1 = format!(
-        "HTTP/1.1 200 OK\r\nLink: <https://forge-b.example.test/other/api/v3/repos/org-beta/beta/pulls/7/files?page=2>; rel=\"next\"\r\n\r\n{}",
-        json!([{"filename": "a.rs", "status": "modified"}])
-    );
-    let gh_wrong_prefix = FakeGh::default().on("pulls/7/files?per_page=100", &wrong_prefix_p1);
-    let adapter_wrong_prefix = forge::for_repo(&gh_wrong_prefix, &s, "beta").unwrap();
-    assert!(adapter_wrong_prefix.pr_files("beta", 7).await.is_err());
-    assert_eq!(
-        gh_wrong_prefix.calls().len(),
-        1,
-        "out-of-prefix continuation must stop before a second call"
+            .is_err()
     );
 
     // MergeRequest constructed from resolved repo + private credential carries prefixed URL,
     // enterprise host, and private landing credential file.
-    let req = MergeRequest::with_resolved(&resolved_b, 7, HEAD, &cred).unwrap();
-    assert_eq!(
-        req.pull,
-        "https://forge-b.example.test/enterprise/api/v3/repos/org-beta/beta/pulls/7"
-    );
+    let req = MergeRequest::with_resolved(&resolved_b, 7, HEAD, &cred_b).unwrap();
+    assert_eq!(req.pull, format!("{beta_base}/pulls/7"));
     assert_eq!(req.hostname, "forge-b.example.test");
     assert_eq!(
         req.credential_file.as_deref(),
-        Some("/etc/secret/merge.tok")
+        Some(merge_b.to_str().unwrap())
     );
 }
 
@@ -1239,6 +1848,15 @@ impl InjectUnsupportedGh {
 
 impl Gh for InjectUnsupportedGh {
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
+        self.exec_with_token(args, stdin, None).await
+    }
+
+    async fn exec_with_token(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+        token: Option<&str>,
+    ) -> Result<Output> {
         let joined = args.join(" ");
         if joined.contains(&self.match_arg) {
             self.matched_calls.fetch_add(1, Ordering::SeqCst);
@@ -1247,7 +1865,7 @@ impl Gh for InjectUnsupportedGh {
         if args.iter().any(|a| a == "-X" || a == "--method") && !args.iter().any(|a| a == "GET") {
             self.write_calls.fetch_add(1, Ordering::SeqCst);
         }
-        self.inner.exec(args, stdin).await
+        self.inner.exec_with_token(args, stdin, token).await
     }
 
     async fn landing_write(&self, request: &MergeRequest, write: LandingWrite) -> Result<Output> {
@@ -1256,8 +1874,8 @@ impl Gh for InjectUnsupportedGh {
     }
 }
 
-/// Finding 4 (unit): unsupported `poll_merge` stops on the first tick across both
-/// StubForge and scripted GithubForge (zero retries, preserves op name and UUID).
+/// Unsupported `poll_merge` stops on the first tick across both StubForge and scripted
+/// GithubForge (zero retries, preserves op name and UUID).
 #[tokio::test]
 async fn conformance_unsupported_poll_stops_immediately() {
     let stub = StubForge::ready();
@@ -1279,69 +1897,81 @@ async fn conformance_unsupported_poll_stops_immediately() {
     );
 }
 
-/// Finding 4 (live isolated JetStream):
-/// 1. Inject `Unsupported("fetch_pr")` and call `merge_once` twice and `land` twice:
-///    all four refuse with `Error::Unsupported("fetch_pr")`, zero forge writes occur,
-///    and the controller receives exactly ONE deduplicated alert naming `fetch_pr`.
-/// 2. Inject `Unsupported("poll_merge")` after an accepted merge:
-///    `poll_merge` runs once (not three times), returns `Error::Unsupported("poll_merge")`,
-///    retains the submitted merge intent in JetStream for reconciliation, and emits
-///    exactly ONE controller alert naming `poll_merge`.
+/// Provider-independent live isolated JetStream conformance tests run unchanged against
+/// BOTH scripted `GithubForge` AND `StubForge`:
+/// 1. `Unsupported("fetch_pr")` refuses `merge_locked_with_forge` (x2) and
+///    `land_locked_with_forge` (x2), zero forge writes, 1 deduplicated alert.
+/// 2. `Unsupported("poll_merge")` after an accepted merge stops after 1 poll (not 3),
+///    retains submitted merge intent in JetStream, and emits 1 deduplicated alert.
+/// 3. `Unsupported("post_comment")` after merge preserves `Kind::Partial` and the merged
+///    resumable record (with `COMMENT` unmarked) and emits 1 deduplicated alert across retries.
 #[tokio::test]
-async fn unsupported_operation_refuses_and_alerts_once_in_jetstream() {
+async fn conformance_unsupported_refusals_and_alerts_in_jetstream() {
     let Some(h) = crate::live_tests::hub() else {
         return;
     };
     let bus: Bus = crate::live_tests::bus(&h).await;
     let s = without_receipts(settings(), &["alpha"]);
 
-    // Part 1: Unsupported("fetch_pr") across merge_once x2 and land x2.
-    let gh = InjectUnsupportedGh::new(FakeGh::default(), "pulls/7", "fetch_pr");
-    let opts = LandOpts {
-        timeout: Duration::from_secs(5),
-        interval: Duration::from_millis(10),
-        sync_pins: false,
-        ..LandOpts::default()
-    };
-    for _ in 0..2 {
-        let err = land::merge_once(&gh, &s, &bus, "alpha", 7, HEAD, &opts)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, Error::Unsupported(ref op) if op == "fetch_pr"),
-            "merge_once must preserve Unsupported(fetch_pr): {err}"
-        );
-    }
-    for _ in 0..2 {
-        let err = land::land(&gh, &s, &bus, "alpha", 7, HEAD, &opts)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, Error::Unsupported(ref op) if op == "fetch_pr"),
-            "land must preserve Unsupported(fetch_pr): {err}"
-        );
-    }
-    assert_eq!(
-        gh.write_calls.load(Ordering::SeqCst),
-        0,
-        "must refuse before any forge write"
-    );
-    let (notes, _) = bus
-        .read_page(std::slice::from_ref(&s.controller), 1, 100)
-        .await
-        .unwrap();
-    let fetch_alerts: Vec<_> = notes
-        .iter()
-        .filter(|n| n.note.body.contains("fetch_pr"))
-        .collect();
-    assert_eq!(
-        fetch_alerts.len(),
-        1,
-        "controller must receive exactly one deduplicated alert for fetch_pr: {notes:?}"
-    );
+    // --- 1. StubForge ---
+    let stub_entry = StubForge::ready();
+    *stub_entry.pr_res.lock().unwrap() = Err(Error::Unsupported("fetch_pr".into()));
+    conformance::assert_unsupported_entry_refuses_and_alerts_once(
+        &stub_entry,
+        &bus,
+        &s,
+        "alpha",
+        101,
+        || stub_entry.write_calls.load(Ordering::SeqCst),
+    )
+    .await;
 
-    // Part 2: Unsupported("poll_merge") after an accepted merge retains the submitted intent,
-    // stops on the first poll (not 3), and emits one controller alert naming poll_merge.
+    let stub_poll = StubForge::ready();
+    *stub_poll.pr_res.lock().unwrap() = Ok(StubForge::open_pr(102, HEAD));
+    *stub_poll.landing_pulls.lock().unwrap() = vec![
+        StubForge::snapshot(102, HEAD),
+        StubForge::snapshot(102, HEAD),
+    ];
+    *stub_poll.submit_merge_res.lock().unwrap() = Ok(Submission {
+        asked: Asked::Accepted {
+            uuid: "stub-poll-102".into(),
+            last: "pending".into(),
+        },
+        failure: None,
+    });
+    *stub_poll.poll_results.lock().unwrap() = vec![Err(Error::Unsupported("poll_merge".into()))];
+    conformance::assert_unsupported_poll_retains_intent_and_alerts_once(
+        &stub_poll,
+        &bus,
+        &s,
+        "alpha",
+        102,
+        "stub-poll-102",
+        || stub_poll.poll_calls.load(Ordering::SeqCst),
+    )
+    .await;
+
+    let stub_post = StubForge::ready();
+    *stub_post.pr_res.lock().unwrap() = Ok(StubForge::merged_pr(103, HEAD, MERGE_SHA));
+    *stub_post.post_comment_res.lock().unwrap() = Err(Error::Unsupported("post_comment".into()));
+    conformance::assert_unsupported_post_merge_preserves_partial_and_alerts_once(
+        &stub_post, &bus, &s, "alpha", 103,
+    )
+    .await;
+
+    // --- 2. Scripted GithubForge over FakeGh (running the exact same conformance functions) ---
+    let gh_entry = InjectUnsupportedGh::new(FakeGh::default(), "pulls/201", "fetch_pr");
+    let github_entry = forge::for_repo(&gh_entry, &s, "alpha").unwrap();
+    conformance::assert_unsupported_entry_refuses_and_alerts_once(
+        &github_entry,
+        &bus,
+        &s,
+        "alpha",
+        201,
+        || gh_entry.write_calls.load(Ordering::SeqCst),
+    )
+    .await;
+
     let open_pr = fixture("pr-open.json");
     let full = s.full("alpha");
     let approved = json!({
@@ -1349,22 +1979,22 @@ async fn unsupported_operation_refuses_and_alerts_once_in_jetstream() {
         "body": merge::APPROVAL_BODY, "user": {"login": s.owner}
     })
     .to_string();
-    let inner = FakeGh::default()
+    let inner_poll = FakeGh::default()
         .on(
-            &format!("repos/{full}/pulls/8 -H Accept: application/vnd.github.v3.diff"),
+            &format!("repos/{full}/pulls/202 -H Accept: application/vnd.github.v3.diff"),
             "+fn ok() {}\n",
         )
-        .on("pulls/8/files", &fixture("pr-files.json"))
-        .on("pulls/8/reviews?per_page=100", "[]")
-        .on(&format!("-X POST repos/{full}/pulls/8/reviews"), &approved)
+        .on("pulls/202/files", &fixture("pr-files.json"))
+        .on("pulls/202/reviews?per_page=100", "[]")
+        .on(&format!("-X POST repos/{full}/pulls/202/reviews"), &approved)
         .on(
-            &format!("-X PUT repos/{full}/pulls/8/merge-async"),
-            &json!({"status": "pending", "details": {"uuid": "poll-uuid-8"}}).to_string(),
+            &format!("-X PUT repos/{full}/pulls/202/merge-async"),
+            &json!({"status": "pending", "details": {"uuid": "gh-poll-202"}}).to_string(),
         )
-        .on("pulls/8/reviews/99", &approved)
+        .on("pulls/202/reviews/99", &approved)
         .on(
-            &format!("repos/{full}/pulls/8"),
-            &open_pr.replace("\"number\": 7", "\"number\": 8"),
+            &format!("repos/{full}/pulls/202"),
+            &open_pr.replace("\"number\": 7", "\"number\": 202"),
         )
         .on(
             &format!("repos/{full}/git/ref/heads/main"),
@@ -1372,7 +2002,7 @@ async fn unsupported_operation_refuses_and_alerts_once_in_jetstream() {
         )
         .on(
             "reviewThreads",
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
         )
         .on(
             &format!("compare/{HEAD}...{MAIN}"),
@@ -1387,41 +2017,40 @@ async fn unsupported_operation_refuses_and_alerts_once_in_jetstream() {
             &format!("commits/{HEAD}/status?per_page=100"),
             &json!({"statuses": []}).to_string(),
         );
-    let poll_gh = InjectUnsupportedGh::new(inner, "merge-async/poll-uuid-8", "poll_merge");
-    let mut poll_opts = opts.clone();
-    poll_opts.gate.merge_poll_ticks = Some(3);
-    let err = land::merge_once(&poll_gh, &s, &bus, "alpha", 8, HEAD, &poll_opts)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, Error::Unsupported(ref op) if op == "poll_merge"),
-        "unsupported poll must preserve Unsupported(poll_merge): {err}"
-    );
-    assert_eq!(
-        poll_gh.matched_calls.load(Ordering::SeqCst),
-        1,
-        "unsupported poll must stop immediately instead of retrying 3 times"
-    );
-    let saved = crate::progress::read(&bus, "alpha", 8)
-        .await
-        .unwrap()
-        .expect("submitted merge intent must be retained for reconciliation");
-    assert!(saved.sent, "submitted merge must stay marked sent");
-    assert_eq!(saved.uuid.as_deref(), Some("poll-uuid-8"));
+    let gh_poll = InjectUnsupportedGh::new(inner_poll, "merge-async/gh-poll-202", "poll_merge");
+    let github_poll = forge::for_repo(&gh_poll, &s, "alpha").unwrap();
+    conformance::assert_unsupported_poll_retains_intent_and_alerts_once(
+        &github_poll,
+        &bus,
+        &s,
+        "alpha",
+        202,
+        "gh-poll-202",
+        || gh_poll.matched_calls.load(Ordering::SeqCst),
+    )
+    .await;
 
-    let (notes_after, _) = bus
-        .read_page(std::slice::from_ref(&s.controller), 1, 100)
-        .await
-        .unwrap();
-    let poll_alerts: Vec<_> = notes_after
-        .iter()
-        .filter(|n| n.note.body.contains("poll_merge"))
-        .collect();
-    assert_eq!(
-        poll_alerts.len(),
-        1,
-        "controller must receive exactly one alert for poll_merge: {notes_after:?}"
+    let merged_pr = fixture("pr-merged.json").replace("\"number\": 7", "\"number\": 203");
+    let inner_post = FakeGh::default()
+        .on(&format!("repos/{full}/pulls/203"), &merged_pr)
+        .on(
+            &format!("repos/{full}/issues/203/comments?per_page=100"),
+            "[]",
+        );
+    let gh_post = InjectUnsupportedGh::new(
+        inner_post,
+        &format!("-X POST repos/{full}/issues/203/comments"),
+        "post_comment",
     );
+    let github_post = forge::for_repo(&gh_post, &s, "alpha").unwrap();
+    conformance::assert_unsupported_post_merge_preserves_partial_and_alerts_once(
+        &github_post,
+        &bus,
+        &s,
+        "alpha",
+        203,
+    )
+    .await;
 }
 
 #[tokio::test]

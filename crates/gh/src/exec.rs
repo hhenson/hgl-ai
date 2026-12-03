@@ -52,6 +52,17 @@ pub trait Gh: Sync {
         stdin: Option<Vec<u8>>,
     ) -> impl Future<Output = Result<Output>> + Send;
 
+    /// Run `gh` with an explicit private role credential override when `Some`,
+    /// falling back to the executor's own credential when `None`.
+    fn exec_with_token(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+        _token: Option<&str>,
+    ) -> impl Future<Output = Result<Output>> + Send {
+        self.exec(args, stdin)
+    }
+
     /// Only a runner with an explicit controller transport may approve or merge.
     fn landing_write(
         &self,
@@ -115,9 +126,20 @@ pub trait Gh: Sync {
         include_headers: bool,
         max: usize,
     ) -> impl Future<Output = Result<String>> + Send {
+        self.read_bounded_page_with_token(path, include_headers, max, None)
+    }
+
+    /// One bounded GET using an explicit private role credential override when `Some`.
+    fn read_bounded_page_with_token(
+        &self,
+        path: &str,
+        include_headers: bool,
+        max: usize,
+        token: Option<&str>,
+    ) -> impl Future<Output = Result<String>> + Send {
         async move {
             let out = self
-                .exec(read_args(path, include_headers), None)
+                .exec_with_token(read_args(path, include_headers), None, token)
                 .await
                 .map_err(crate::redacted_gh_error(
                     "could not read bounded GitHub response",
@@ -298,16 +320,37 @@ impl Gh for GhCli {
         include_headers: bool,
         max: usize,
     ) -> Result<String> {
+        self.read_bounded_page_with_token(path, include_headers, max, None)
+            .await
+    }
+
+    async fn read_bounded_page_with_token(
+        &self,
+        path: &str,
+        include_headers: bool,
+        max: usize,
+        token: Option<&str>,
+    ) -> Result<String> {
+        let scoped;
+        let cli = match token {
+            Some(tok) => {
+                let mut cloned = self.clone();
+                cloned.token = Some(tok.to_owned());
+                scoped = cloned;
+                &scoped
+            }
+            None => self,
+        };
         let args = read_args(path, include_headers);
         // The headers a conditional run asks for are not the caller's bytes.
-        let settled = match self.conditional_get(&args) {
+        let settled = match cli.conditional_get(&args) {
             Some(get) => {
-                self.conditional(&args, get, Some(max + HEADER_ALLOWANCE))
+                cli.conditional(&args, get, Some(max + HEADER_ALLOWANCE))
                     .await?
             }
             // Not a plain GET (an empty or multi-line path, GraphQL) or no fixed credential.
             None => {
-                let out = match self.run_bounded(&args, max).await {
+                let out = match cli.run_bounded(&args, max).await {
                     Ok(out) => out,
                     Err(e) => {
                         meter::record(&args, meter::Outcome::Failed);
@@ -328,6 +371,20 @@ impl Gh for GhCli {
             return Err(Error::ResponseTooLarge);
         }
         Ok(settled.stdout)
+    }
+
+    async fn exec_with_token(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+        token: Option<&str>,
+    ) -> Result<Output> {
+        if let Some(tok) = token {
+            let mut scoped = self.clone();
+            scoped.token = Some(tok.to_owned());
+            return scoped.exec(args, stdin).await;
+        }
+        self.exec(args, stdin).await
     }
 
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
@@ -516,6 +573,31 @@ impl GhCli {
 #[derive(Debug, Clone)]
 pub struct ReadOnly<G>(pub G);
 
+fn is_graphql_endpoint(endpoint: &str) -> bool {
+    if endpoint == "graphql" {
+        return true;
+    }
+    let Some(origin) = origin_of(endpoint) else {
+        return false;
+    };
+    let path = endpoint[origin.len()..]
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
+    !path.contains("/repos/") && (path == "/graphql" || path.ends_with("/api/graphql"))
+}
+
+fn is_read_only_graphql_query(args: &[&str]) -> bool {
+    let Some(query) = args.iter().find_map(|s| s.strip_prefix("query=")) else {
+        return false;
+    };
+    let trimmed = query.trim_start();
+    trimmed.starts_with("query ")
+        || trimmed.starts_with("query(")
+        || trimmed.starts_with("query{")
+        || trimmed.starts_with('{')
+}
+
 /// Whether these `gh` arguments only read.
 pub fn is_read_only(args: &[String]) -> bool {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -523,6 +605,7 @@ pub fn is_read_only(args: &[String]) -> bool {
         Some(&"api") => {
             let mut method = None;
             let mut has_fields = false;
+            let mut has_input = false;
             let mut i = 1;
             while i < a.len() {
                 match a[i] {
@@ -530,23 +613,30 @@ pub fn is_read_only(args: &[String]) -> bool {
                         method = a.get(i + 1).map(|m| m.to_ascii_uppercase());
                         i += 1;
                     }
-                    "-f" | "-F" | "--field" | "--raw-field" | "--input" => {
+                    "-f" | "-F" | "--field" | "--raw-field" => {
                         has_fields = true;
                         i += 1;
                     }
+                    "--input" => {
+                        has_fields = true;
+                        has_input = true;
+                        i += 1;
+                    }
                     s if s.starts_with("--method=") => method = Some(s[9..].to_ascii_uppercase()),
+                    s if s.starts_with("--input=") => {
+                        has_fields = true;
+                        has_input = true;
+                    }
                     _ => {}
                 }
                 i += 1;
             }
-            if a.get(1)
-                .is_some_and(|endpoint| *endpoint == "graphql" || endpoint.ends_with("/graphql"))
+            if matches!(method.as_deref(), None | Some("POST"))
+                && !has_input
+                && a.get(1)
+                    .is_some_and(|endpoint| is_graphql_endpoint(endpoint))
             {
-                let query = a
-                    .iter()
-                    .find_map(|s| s.strip_prefix("query="))
-                    .unwrap_or("");
-                return !query.trim_start().starts_with("mutation");
+                return is_read_only_graphql_query(&a);
             }
             match method.as_deref() {
                 Some("GET") => true,
@@ -574,14 +664,35 @@ impl<G: Gh> Gh for ReadOnly<G> {
         self.0.read_bounded_page(path, include_headers, max).await
     }
 
+    async fn read_bounded_page_with_token(
+        &self,
+        path: &str,
+        include_headers: bool,
+        max: usize,
+        token: Option<&str>,
+    ) -> Result<String> {
+        self.0
+            .read_bounded_page_with_token(path, include_headers, max, token)
+            .await
+    }
+
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
+        self.exec_with_token(args, stdin, None).await
+    }
+
+    async fn exec_with_token(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+        token: Option<&str>,
+    ) -> Result<Output> {
         if !is_read_only(&args) {
             return Err(Error::Invalid(format!(
                 "dry run: refused `gh {}`",
                 args.join(" ")
             )));
         }
-        self.0.exec(args, stdin).await
+        self.0.exec_with_token(args, stdin, token).await
     }
 }
 
@@ -1232,6 +1343,8 @@ pub(crate) mod fake {
         pub calls: Mutex<Vec<String>>,
         /// (joined arguments, standard input) of each run given one.
         pub inputs: Mutex<Vec<(String, String)>>,
+        /// (joined arguments, role token override) recorded for each run.
+        pub tokens: Mutex<Vec<(String, Option<String>)>>,
     }
 
     impl FakeGh {
@@ -1306,6 +1419,9 @@ pub(crate) mod fake {
         pub fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
         }
+        pub fn recorded_tokens(&self) -> Vec<(String, Option<String>)> {
+            self.tokens.lock().unwrap().clone()
+        }
     }
 
     impl Gh for FakeGh {
@@ -1315,8 +1431,21 @@ pub(crate) mod fake {
         }
 
         async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
+            self.exec_with_token(args, stdin, None).await
+        }
+
+        async fn exec_with_token(
+            &self,
+            args: Vec<String>,
+            stdin: Option<Vec<u8>>,
+            token: Option<&str>,
+        ) -> Result<Output> {
             let joined = args.join(" ");
             self.calls.lock().unwrap().push(joined.clone());
+            self.tokens
+                .lock()
+                .unwrap()
+                .push((joined.clone(), token.map(str::to_owned)));
             if let Some(i) = stdin {
                 let i = String::from_utf8_lossy(&i).into_owned();
                 self.inputs.lock().unwrap().push((joined.clone(), i));

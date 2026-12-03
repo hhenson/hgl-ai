@@ -80,7 +80,7 @@ async fn train_step_admits_listed_ready_before_unlisted_and_skips_nonready() {
     let gh = FakeGh::default()
         .on(
             "pullRequest(number:",
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
         )
         .on("api graphql", &batch)
         .on("pulls/7", &pr(7))
@@ -149,7 +149,7 @@ async fn coordinator_admits_unlisted_ready_on_next_page_after_clean_receipt() {
         .on("endCursor=page2", &page(json!([node]), false))
         .on(
             "pullRequest(number:",
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
         )
         .on("api graphql", &page(json!([]), true))
         .on("pulls/7", &pr.to_string())
@@ -281,7 +281,7 @@ async fn departed_follower_alerts_once_and_reuses_ready_when_predecessor_lands()
             FakeGh::default()
                 .on(
                     "pullRequest(number:",
-                    r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+                    r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
                 )
                 .on("api graphql", &batch(main).to_string())
                 .on("pulls/7", &pr.to_string())
@@ -430,7 +430,7 @@ async fn conflicting_train_pair() {
             FakeGh::default()
                 .on(
                     "pullRequest(number:",
-                    r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+                    r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
                 )
                 .on("api graphql", &batch)
                 .on("pulls/7", &pr(7, &r.head, "feature"))
@@ -682,7 +682,7 @@ async fn busy_author_front_handoff_yields_and_returns_to_its_position() {
             FakeGh::default()
                 .on(
                     "pullRequest(number:",
-                    r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+                    r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
                 )
                 .on("api graphql", &batch)
                 .on("/files?", "[]")
@@ -1132,13 +1132,13 @@ async fn train_rechecks_transient_departure(failure: crate::gate::GateFailure) {
         FakeGh::default()
         .on(
             "pullRequest(number: 7)",
-            &json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[
+            &json!({"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[
                 {"isResolved":!unresolved || recovered,"comments":{"nodes":[{"author":{"login":"reviewer","__typename":"User"}}]}}
             ]}}}}}).to_string(),
         )
                 .on(
                     "pullRequest(number: 8)",
-                    r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+                    r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
                 )
                 .on("api graphql", &batch.to_string())
                 .on("pulls/7/files", "[]")
@@ -1290,7 +1290,7 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
     let mut gh = FakeGh::default()
         .on(
             "pullRequest(number:",
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
         )
         .on(
             "git/ref/heads/main",
@@ -1590,7 +1590,7 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
     let gh = FakeGh::default()
         .on(
             "pullRequest(number:",
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
         )
         .on("api graphql", &batch.to_string())
         .on("pulls/7/files", "[]")
@@ -4792,7 +4792,7 @@ async fn dry_run_predicts_three_car_train_without_writes() {
         .on("git/commits/", r#"{"parents":[]}"#)
         .on(
             "reviewThreads",
-            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+            r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
         )
         .on("api graphql", &batch)
         .on("pulls/1", &pr(1, &one))
@@ -6115,7 +6115,7 @@ async fn stacked_pr_waits_for_predecessor_and_then_uses_its_delta_receipt() {
             )
             .on(
                 "reviewThreads",
-                r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+                r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
             )
             .on("check-runs", r#"{"check_runs":[]}"#)
             .on("/status?", r#"{"statuses":[]}"#)
@@ -6725,8 +6725,8 @@ async fn admission_defers_auto_land_block_and_pass_cache_deduplicates_without_sk
     };
     let owner_signoff =
         json!([{"user":{"login":"owner"},"state":"APPROVED","commit_id":r.head}]).to_string();
-    let no_threads = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#;
-    let one_unresolved = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"isResolved":false}]}}}}}"#;
+    let no_threads = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#;
+    let one_unresolved = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[{"isResolved":false}]}}}}}"#;
     let compare_for = |head: &str, files: serde_json::Value| {
         json!({
             "ahead_by": 1,

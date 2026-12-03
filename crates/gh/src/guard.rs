@@ -124,6 +124,19 @@ impl<G: Gh> Gh for Checked<'_, G> {
         self.gh.read_bounded_page(path, include_headers, max).await
     }
 
+    async fn read_bounded_page_with_token(
+        &self,
+        path: &str,
+        include_headers: bool,
+        max: usize,
+        token: Option<&str>,
+    ) -> Result<String> {
+        self.g.check("reading the landing target").await?;
+        self.gh
+            .read_bounded_page_with_token(path, include_headers, max, token)
+            .await
+    }
+
     async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
         let what: String = format!("`gh {}`", args.join(" "))
             .chars()
@@ -131,6 +144,20 @@ impl<G: Gh> Gh for Checked<'_, G> {
             .collect();
         self.g.check(&what).await?;
         self.gh.exec(args, stdin).await
+    }
+
+    async fn exec_with_token(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+        token: Option<&str>,
+    ) -> Result<Output> {
+        let what: String = format!("`gh {}`", args.join(" "))
+            .chars()
+            .take(120)
+            .collect();
+        self.g.check(&what).await?;
+        self.gh.exec_with_token(args, stdin, token).await
     }
 }
 

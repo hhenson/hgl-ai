@@ -58,7 +58,7 @@ fn front_github(
             .on("git/ref/heads/main", &main_json)
             .on(
                 "pullRequest(number:",
-                r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#,
+                r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#,
             )
             .on(
                 "api graphql",

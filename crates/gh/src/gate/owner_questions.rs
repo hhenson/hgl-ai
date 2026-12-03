@@ -318,7 +318,7 @@ mod tests {
             .on("pulls/7/reviews?", &json!([{"user":{"login":"hhenson"},"state":"APPROVED","commit_id":pr.head}]).to_string())
             .on("pulls/7", &rest.to_string())
             .on("git/ref/heads/main", &json!({"object":{"sha":MAIN}}).to_string())
-            .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#)
+            .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#)
             .on("compare/", r#"{"ahead_by":0,"files":[]}"#)
             .on("check-runs", r#"{"check_runs":[]}"#)
             .on("/status?per_page", r#"{"statuses":[]}"#)

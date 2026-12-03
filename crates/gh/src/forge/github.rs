@@ -272,11 +272,25 @@ fn parse_commit_statuses_pages(pages: &[Value]) -> Result<Vec<CheckRun>> {
     }
     let mut by: BTreeMap<String, CheckRun> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
+    let mut raw_count: u64 = 0;
+    let mut expected_total: Option<u64> = None;
     for page in pages {
+        if let Some(total) = page.get("total_count").filter(|v| !v.is_null()) {
+            let count = total
+                .as_u64()
+                .ok_or_else(|| resp("commit status", "malformed total_count"))?;
+            if expected_total
+                .replace(count)
+                .is_some_and(|prev| prev != count)
+            {
+                return Err(resp("commit status", "inconsistent total_count"));
+            }
+        }
         let statuses = page
             .get("statuses")
             .and_then(Value::as_array)
             .ok_or_else(|| resp("commit status", "missing statuses array"))?;
+        raw_count += statuses.len() as u64;
         for entry in statuses {
             let run = parse_commit_status_entry(entry)?;
             match by.get(&run.name) {
@@ -290,6 +304,9 @@ fn parse_commit_statuses_pages(pages: &[Value]) -> Result<Vec<CheckRun>> {
                 Some(_) => {}
             }
         }
+    }
+    if expected_total.is_some_and(|total| raw_count < total) {
+        return Err(resp("commit status", "incomplete status count"));
     }
     Ok(order
         .into_iter()
@@ -332,11 +349,25 @@ fn parse_latest_checks_pages(pages: &[Value]) -> Result<Vec<CheckRun>> {
         return Err(resp("check runs", "missing check-runs page"));
     }
     let mut by: BTreeMap<String, CheckRun> = BTreeMap::new();
+    let mut raw_count: u64 = 0;
+    let mut expected_total: Option<u64> = None;
     for page in pages {
+        if let Some(total) = page.get("total_count").filter(|v| !v.is_null()) {
+            let count = total
+                .as_u64()
+                .ok_or_else(|| resp("check runs", "malformed total_count"))?;
+            if expected_total
+                .replace(count)
+                .is_some_and(|prev| prev != count)
+            {
+                return Err(resp("check runs", "inconsistent total_count"));
+            }
+        }
         let runs = page
             .get("check_runs")
             .and_then(Value::as_array)
             .ok_or_else(|| resp("check runs", "missing check_runs array"))?;
+        raw_count += runs.len() as u64;
         for c in runs {
             let name = c
                 .get("name")
@@ -362,6 +393,9 @@ fn parse_latest_checks_pages(pages: &[Value]) -> Result<Vec<CheckRun>> {
                 by.insert(run.name.clone(), run);
             }
         }
+    }
+    if expected_total.is_some_and(|total| raw_count < total) {
+        return Err(resp("check runs", "incomplete check_runs count"));
     }
     Ok(by.into_values().collect())
 }
@@ -503,17 +537,19 @@ pub(crate) fn parse_review_threads_for(
             .pointer("/data/repository/pullRequest/reviewThreads")
             .filter(|v| v.is_object())
             .ok_or_else(|| resp("review threads", "missing reviewThreads object"))?;
-        if let Some(page_info) = container.get("pageInfo").filter(|v| !v.is_null()) {
-            let has_next = page_info
-                .get("hasNextPage")
-                .and_then(Value::as_bool)
-                .ok_or_else(|| resp("review threads", "malformed pageInfo.hasNextPage"))?;
-            if has_next && idx + 1 == pages.len() {
-                return Err(resp(
-                    "review threads",
-                    "incomplete review threads pagination",
-                ));
-            }
+        let page_info = container
+            .get("pageInfo")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| resp("review threads", "missing reviewThreads.pageInfo"))?;
+        let has_next = page_info
+            .get("hasNextPage")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| resp("review threads", "malformed pageInfo.hasNextPage"))?;
+        if has_next && idx + 1 == pages.len() {
+            return Err(resp(
+                "review threads",
+                "incomplete review threads pagination",
+            ));
         }
         let nodes = container
             .get("nodes")
@@ -606,11 +642,91 @@ fn parse_commit_parents(commit: &Value, what: &str) -> Result<Vec<String>> {
     Ok(parents)
 }
 
+/// Read a private role credential file without echoing its path or contents on failure.
+fn read_role_token(path: &std::path::Path) -> Result<String> {
+    let err = || Error::Auth("could not read forge role credential".into());
+    let path_str = path.to_str().ok_or_else(err)?;
+    let expanded = hgl_ai_config::expand(path_str).map_err(|_| err())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let meta = std::fs::metadata(&expanded).map_err(|_| err())?;
+        if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
+            return Err(err());
+        }
+    }
+    let raw = std::fs::read_to_string(&expanded).map_err(|_| err())?;
+    let trimmed = raw.trim();
+    if raw.len() > 4096 || trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(err());
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Executor view that attaches a repository's private role token to every non-privileged call.
+struct ScopedGh<'a, G> {
+    gh: &'a G,
+    token: Option<&'a str>,
+}
+
+impl<G: Gh> Gh for ScopedGh<'_, G> {
+    fn git_read_token(&self) -> Option<&str> {
+        self.token.or_else(|| self.gh.git_read_token())
+    }
+
+    async fn landing_write(
+        &self,
+        request: &MergeRequest,
+        write: LandingWrite,
+    ) -> Result<exec::Output> {
+        self.gh.landing_write(request, write).await
+    }
+
+    async fn read_bounded_page(
+        &self,
+        path: &str,
+        include_headers: bool,
+        max: usize,
+    ) -> Result<String> {
+        self.gh
+            .read_bounded_page_with_token(path, include_headers, max, self.token)
+            .await
+    }
+
+    async fn read_bounded_page_with_token(
+        &self,
+        path: &str,
+        include_headers: bool,
+        max: usize,
+        token: Option<&str>,
+    ) -> Result<String> {
+        self.gh
+            .read_bounded_page_with_token(path, include_headers, max, token.or(self.token))
+            .await
+    }
+
+    async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<exec::Output> {
+        self.gh.exec_with_token(args, stdin, self.token).await
+    }
+
+    async fn exec_with_token(
+        &self,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+        token: Option<&str>,
+    ) -> Result<exec::Output> {
+        self.gh
+            .exec_with_token(args, stdin, token.or(self.token))
+            .await
+    }
+}
+
 /// GitHub adapter over any [`Gh`] executor (real CLI, `ReadOnly`, `Checked`, or scripted `FakeGh`).
 pub struct GithubForge<'a, G> {
     gh: &'a G,
     resolved: ResolvedRepo,
     credential: RoleCredential,
+    read_token: Option<String>,
 }
 
 impl<'a, G> GithubForge<'a, G> {
@@ -626,6 +742,10 @@ impl<'a, G> GithubForge<'a, G> {
         if exec::origin_of(&resolved.api_base).is_none() {
             return Err(invalid("invalid resolved forge api_base"));
         }
+        let read_token = match &credential.token_file {
+            Some(path) => Some(read_role_token(path)?),
+            None => None,
+        };
         Ok(Self {
             gh,
             resolved: ResolvedRepo::new(
@@ -637,6 +757,7 @@ impl<'a, G> GithubForge<'a, G> {
                 resolved.clone_url,
             ),
             credential,
+            read_token,
         })
     }
 
@@ -647,6 +768,14 @@ impl<'a, G> GithubForge<'a, G> {
             gh,
             resolved: legacy_resolved_repo(owner, "repo", &clone_url),
             credential: RoleCredential::default(),
+            read_token: None,
+        }
+    }
+
+    fn scoped_gh(&self) -> ScopedGh<'_, G> {
+        ScopedGh {
+            gh: self.gh,
+            token: self.read_token.as_deref(),
         }
     }
 
@@ -702,10 +831,12 @@ impl<'a, G> GithubForge<'a, G> {
 
 impl<G: Gh> GithubForge<'_, G> {
     async fn get(&self, relative: &str) -> Result<Value> {
-        exec::get(self.gh, &self.endpoint(relative)).await
+        let scoped = self.scoped_gh();
+        exec::get(&scoped, &self.endpoint(relative)).await
     }
 
     async fn get_pages(&self, relative: &str) -> Result<Vec<Value>> {
+        let scoped = self.scoped_gh();
         let first = self.endpoint(relative);
         let api_base = self.api_base();
         let mut pages = Vec::new();
@@ -719,9 +850,13 @@ impl<G: Gh> GithubForge<'_, G> {
                     &format!("more than {} pages", exec::MAX_PAGES),
                 ));
             }
-            let t = exec::text(self.gh, vec!["api".into(), "--include".into(), p]).await?;
+            let t = exec::text(&scoped, vec!["api".into(), "--include".into(), p]).await?;
             let (headers, body) = exec::split_included(&t);
-            pages.extend(exec::parse_stream(relative, body)?);
+            let decoded = exec::parse_stream(relative, body)?;
+            if decoded.is_empty() {
+                return Err(resp(relative, "empty response page"));
+            }
+            pages.extend(decoded);
             next = headers.and_then(exec::next_link);
             if let Some(n) = &next
                 && !continuation_in_scope(api_base, n)
@@ -740,7 +875,12 @@ impl<G: Gh> GithubForge<'_, G> {
 
     async fn read_bounded(&self, relative: &str, max: usize) -> Result<String> {
         self.gh
-            .read_bounded_page(&self.endpoint(relative), false, max)
+            .read_bounded_page_with_token(
+                &self.endpoint(relative),
+                false,
+                max,
+                self.read_token.as_deref(),
+            )
             .await
     }
 
@@ -752,7 +892,7 @@ impl<G: Gh> GithubForge<'_, G> {
         for page_index in 0..exec::MAX_PAGES {
             let page = self
                 .gh
-                .read_bounded_page(&next, true, remaining)
+                .read_bounded_page_with_token(&next, true, remaining, self.read_token.as_deref())
                 .await
                 .map_err(|error| match error {
                     Error::BoundedReadNotFound if page_index > 0 => {
@@ -1038,7 +1178,9 @@ fn stop_of(e: &Error) -> Option<Stop> {
 
 impl<G: Gh> Forge for GithubForge<'_, G> {
     fn git_read_token(&self) -> Option<&str> {
-        self.gh.git_read_token()
+        self.read_token
+            .as_deref()
+            .or_else(|| self.gh.git_read_token())
     }
 
     fn commit_url(&self, repo: &str, head: &str) -> String {
@@ -1277,8 +1419,9 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
     }
 
     async fn pr_diff(&self, repo: &str, number: u64) -> Result<String> {
+        let scoped = self.scoped_gh();
         exec::get_raw(
-            self.gh,
+            &scoped,
             &self.endpoint(&format!("repos/{}/pulls/{number}", self.full(repo))),
             "application/vnd.github.v3.diff",
         )
@@ -1355,13 +1498,14 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
     }
 
     async fn review_threads(&self, repo: &str, number: u64) -> Result<Vec<ReviewThread>> {
+        let scoped = self.scoped_gh();
         let vars = [
             ("owner", self.owner().to_owned()),
             ("name", repo.to_owned()),
         ];
         let query = THREADS_QUERY.replace("NUMBER", &number.to_string());
         let pages =
-            exec::graphql_at(self.gh, &self.graphql_endpoint(), &query, &vars, true).await?;
+            exec::graphql_at(&scoped, &self.graphql_endpoint(), &query, &vars, true).await?;
         parse_review_threads_for(&pages, self.web_base(), &self.full(repo), number)
     }
 
@@ -1390,46 +1534,67 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
     }
 
     async fn closing_issues(&self, repo: &str, number: u64) -> Result<Vec<IssueRef>> {
+        let scoped = self.scoped_gh();
         let args = [
             ("owner", self.owner().to_owned()),
             ("name", repo.to_owned()),
         ];
         let query = CLOSING_ISSUES.replace("PR_NUMBER", &number.to_string());
         let pages =
-            exec::graphql_at(self.gh, &self.graphql_endpoint(), &query, &args, true).await?;
+            exec::graphql_at(&scoped, &self.graphql_endpoint(), &query, &args, true).await?;
+        if pages.is_empty() {
+            return Err(resp("linked issues", "missing GraphQL page"));
+        }
         let mut out = Vec::new();
-        for page in pages {
-            let issues = page
-                .pointer("/data/repository/pullRequest/closingIssuesReferences/nodes")
-                .unwrap_or(&Value::Null);
+        for (idx, page) in pages.iter().enumerate() {
+            let linked = page
+                .pointer("/data/repository/pullRequest/closingIssuesReferences")
+                .filter(|v| v.is_object())
+                .ok_or_else(|| resp("linked issues", "missing closingIssuesReferences object"))?;
+            let has_next = linked
+                .pointer("/pageInfo/hasNextPage")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| resp("linked issues", "missing closingIssuesReferences.pageInfo"))?;
+            if has_next && idx + 1 == pages.len() {
+                return Err(resp(
+                    "linked issues",
+                    "incomplete closing issues pagination",
+                ));
+            }
+            let issues = linked.get("nodes").unwrap_or(&Value::Null);
             out.extend(parse_linked_issues(issues)?);
         }
         Ok(out)
     }
 
     async fn verified_closing_issues(&self, repo: &str, number: u64) -> Result<Vec<IssueRef>> {
+        let scoped = self.scoped_gh();
         let args = [
             ("owner", self.owner().to_owned()),
             ("name", repo.to_owned()),
         ];
         let query = CLOSING_ISSUES.replace("PR_NUMBER", &number.to_string());
-        let pages = exec::graphql_at(self.gh, &self.graphql_endpoint(), &query, &args, true)
+        let pages = exec::graphql_at(&scoped, &self.graphql_endpoint(), &query, &args, true)
             .await
             .map_err(redacted_gh_error(
                 "reading closing issues for the owner gate",
             ))?;
+        if pages.is_empty() {
+            return Err(invalid("missing closing issues for the owner gate"));
+        }
         let mut out = Vec::new();
-        for page in pages {
+        for (idx, page) in pages.iter().enumerate() {
             let linked = page
                 .pointer("/data/repository/pullRequest/closingIssuesReferences")
+                .filter(|v| v.is_object())
                 .ok_or_else(|| invalid("missing closing issues for the owner gate"))?;
-            if linked
+            let has_next = linked
                 .pointer("/pageInfo/hasNextPage")
                 .and_then(Value::as_bool)
-                .is_none()
-            {
+                .ok_or_else(|| invalid("unreadable closing-issue pagination for the owner gate"))?;
+            if has_next && idx + 1 == pages.len() {
                 return Err(invalid(
-                    "unreadable closing-issue pagination for the owner gate",
+                    "incomplete closing-issue pagination for the owner gate",
                 ));
             }
             out.extend(
@@ -1561,7 +1726,9 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         head: &str,
         branch: &str,
     ) -> Result<bool> {
-        crate::bump::version_only(self.gh, &self.full(repo), repo, base, head, branch).await
+        let api = self.endpoint(&format!("repos/{}", self.full(repo)));
+        let scoped = self.scoped_gh();
+        crate::bump::version_only_at(&scoped, &api, repo, base, head, branch).await
     }
 
     async fn is_closed_issue(&self, repo: &str, number: u64) -> Result<bool> {
@@ -1587,21 +1754,23 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
     }
 
     async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
+        let scoped = self.scoped_gh();
         let path = self.endpoint(&format!(
             "repos/{}/issues/{number}/comments",
             self.full(repo)
         ));
-        exec::write(self.gh, "POST", &path, &[("body", body)]).await?;
+        exec::write(&scoped, "POST", &path, &[("body", body)]).await?;
         Ok(())
     }
 
     async fn update_branch(&self, repo: &str, number: u64, expected_head: &str) -> Result<()> {
+        let scoped = self.scoped_gh();
         let path = self.endpoint(&format!(
             "repos/{}/pulls/{number}/update-branch",
             self.full(repo)
         ));
         exec::write(
-            self.gh,
+            &scoped,
             "PUT",
             &path,
             &[("expected_head_sha", expected_head)],

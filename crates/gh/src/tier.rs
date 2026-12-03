@@ -827,6 +827,7 @@ mod tests {
             .on(
                 "closingIssuesReferences",
                 &json!({"data":{"repository":{"pullRequest":{"closingIssuesReferences":{
+                    "pageInfo": {"hasNextPage": false},
                     "nodes": nodes
                 }}}}}).to_string(),
             )

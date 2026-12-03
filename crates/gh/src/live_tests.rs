@@ -227,7 +227,7 @@ fn mergeable() -> FakeGh {
         )
         .on(
             "graphql",
-            "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"nodes\":[]}}}}}",
+            "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[]}}}}}",
         )
 }
 
@@ -406,7 +406,7 @@ fn entry_reads_gh(open: usize, after: impl FnOnce(FakeGh) -> FakeGh) -> FakeGh {
         .on("/status?per_page", "{\"statuses\":[]}")
         .on(
             "graphql",
-            "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"nodes\":[]}}}}}",
+            "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[]}}}}}",
         );
     for _ in 0..open {
         gh = gh.once("pulls/7", &fixture("pr-open.json"));
