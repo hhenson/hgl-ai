@@ -475,28 +475,34 @@ standing Ready while it is retained.
      look like them are dropped. It uses the host's git identity (the fleet bot) and runs
      no hook: every git command of a step, the fetch of origin's head included, sets
      `core.hooksPath=/dev/null` and `core.fsmonitor=false`.
-  5. The checkout is the step's: it takes git's own `index.lock` and `HEAD.lock`, and
-     holds them through the checks, the staging, the branch move and the index
-     installation, so no checkout, branch switch, merge, abort or staging of anyone else's
-     runs between them. Each lock is published whole, already carrying the step's mark
-     (written to a private file, hard-linked to the lock's path, which fails when the path
-     exists). A lock held by anyone else refuses the step; the step never removes a lock
-     without its mark (git owns it, even with its descriptor closed while it waits for an
-     editor). A marked one was left by a dead step (steps are serialized by `work.lock`)
-     and is removed. Under the locks:
-     - HEAD names the task branch (read from its file; else blocked, a journal kept).
+  5. The checkout is the step's: it takes git's own `index.lock` and holds it through the
+     checks, the staging, the branch move and the index installation, so no checkout,
+     merge, abort or staging of anyone else's can start. `HEAD.lock` is taken after the
+     staging: a checkout or abort already past its index write when the step began (about
+     to move HEAD, or to drop `MERGE_HEAD`) finishes while the step stages, and the step
+     then sees it. Each lock is published whole, already carrying the step's mark (written
+     to a private file, hard-linked to the lock's path, which fails when the path exists).
+     A lock held by anyone else refuses the step; the step never removes a lock without
+     its mark (git owns it, even with its descriptor closed while it waits for an editor).
+     A marked one was left by a dead step (steps are serialized by `work.lock`): every step
+     removes them first, before any early return, and so does the turn start, under
+     `work.lock`, before it refreshes the branch. In order:
      - The head is the task branch's own tip, pinned as it is read
        (`refs/hgl-ai/head/<local>` from `refs/heads/<local>`); it must hold the commits
        `work.json` records as on origin (`pushed`) and as owed (`pending`), else the step
        is blocked as rewritten history, naming the commit.
-     - The merge state is read once; changes are staged and checked in a private index
-       (named afresh each step; leftovers removed) and made into a commit object on the
-       head with that merge state's heads, pinned (`refs/hgl-ai/owed/<local>`, kept until
-       origin holds it) and journaled in `work.json` (`committing`).
+     - The merge state is read; changes are staged and checked in a private index (named
+       afresh each step; leftovers removed) and made into a commit object on the head with
+       that merge state's heads.
+     - Under `HEAD.lock`, taken now: HEAD names the task branch (read from its file) and
+       the merge state is still the one read, else nothing is written.
+     - The commit is pinned (`refs/hgl-ai/owed/<local>`, kept until origin holds it) and
+       journaled in `work.json` (`committing`).
      - The branch moves by compare-and-set from the head read, only with no unmerged
        entries and the merge state exactly the journaled one. `HEAD.lock` alone is let go
        for that update (git locks HEAD to log it) and taken again; HEAD no longer on the
-       task branch then, or its lock busy, fails the step with the journal kept.
+       task branch then, its lock busy, or the update failing with the branch still at the
+       parent (its ref locked for a moment), fails the step with the journal kept.
      - Then, with the merge state still the commit's and the index still the one it was
        made from (by SHA-256), the private index is renamed onto the index; then the
        commit's own merge state goes (a `MERGE_AUTOSTASH` saved to the stash list first, as
@@ -504,9 +510,10 @@ standing Ready while it is retained.
 
      Refused before the branch moved, nothing changed and the journal goes. The journal is
      replaced by the debt only after every ancestry check, in one write. The next step
-     finishes a journaled commit first, the same way and under the same locks: on the
-     branch, or at its parent with every path it changed as it left them in the tree, it
-     is applied and finished; otherwise the branch is left. It is owed in every case, and a
+     finishes a journaled commit first, the same way and under the same locks (HEAD
+     verified under `HEAD.lock` before anything is written): on the branch, or at its
+     parent with every path it changed as it left them in the tree, it is applied and
+     finished; otherwise the branch is left. It is owed in every case, and a
      HEAD lacking it is refused. Every ancestry lookup the record needs (against the owed
      and the pushed commit) runs before the journal goes; one that fails fails the step
      and keeps the journal and the debt. No reflog is read. The patch is read with

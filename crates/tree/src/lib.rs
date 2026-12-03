@@ -1452,7 +1452,10 @@ impl Trees {
         };
         let _guard = self.lock_clone(&f.repo)?;
         let src = dir.join("src");
-        // A git killed in an earlier turn may have left its lock behind.
+        // A dead bridge commit step's locks (PROTO-28), then a git killed in an earlier turn.
+        if let Err(e) = self.reclaim_step_locks(dir) {
+            tracing::warn!(dir = %dir.display(), "reclaiming a dead step's locks: {e}");
+        }
         clear_stale_index_lock(&src);
         let local = f.local().unwrap_or(branch);
         let on = self.git.output(&src, ["symbolic-ref", "--quiet", "HEAD"])?;

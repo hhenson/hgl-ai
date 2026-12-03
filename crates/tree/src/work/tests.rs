@@ -1478,17 +1478,19 @@ fn a_switched_checkout_lends_neither_its_commit_nor_its_changes() {
     assert_eq!(e.rev(&e.src(), &format!("{}^", done.head)), own);
     assert_eq!(e.branch_tip(), done.head);
     assert_eq!(e.status(), "");
-    // A switch that needs only HEAD (`symbolic-ref`) cannot run while the step stages.
+    // A switch that needs only HEAD (`symbolic-ref`) runs while the step stages; the step,
+    // verifying HEAD under `HEAD.lock` after the staging, writes nothing.
     e.write("c.txt", "three\n");
-    e.at(
-        "add",
-        &e.tried("symbolic-ref HEAD refs/heads/side", "tried-5"),
-    );
-    let done = e.checkpoint("C").unwrap();
-    e.failed_on_a_lock("tried-5");
-    assert_eq!(e.branch_tip(), done.head);
+    let tip = e.branch_tip();
+    e.at("add", &e.user_git("symbolic-ref HEAD refs/heads/side"));
+    match e.checkpoint("C").unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains("HEAD left the task branch"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.branch_tip(), tip, "nothing committed");
+    assert_eq!(e.record().committing, None);
     let on = e.git.run(&e.src(), ["symbolic-ref", "HEAD"]).unwrap();
-    assert_eq!(on.trim(), format!("refs/heads/{}", e.file.local().unwrap()));
+    assert_eq!(on.trim(), "refs/heads/side");
 }
 
 /// Review 16264 P1/P2: the one window where `HEAD.lock` is let go, the branch's
@@ -1735,4 +1737,176 @@ impl Env {
             "{name} failed otherwise: {err}"
         );
     }
+}
+
+/// Review 16438 P1: a checkout already past its index write when the step starts (its
+/// worktree and index are the other branch's; it is about to move HEAD) finishes while the
+/// step stages: the step sees HEAD left the task branch and writes nothing.
+#[test]
+fn a_checkout_in_flight_leaves_nothing_on_the_task_branch() {
+    let e = env();
+    let src = e.src();
+    e.git.run(&src, ["branch", "side"]).unwrap();
+    e.git.run(&src, ["checkout", "--quiet", "side"]).unwrap();
+    commit(&e.git, &src, "side.txt", "side\n", "side");
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    let tip = e.branch_tip();
+    // The checkout's first half: index and worktree are side's; HEAD not moved yet.
+    e.git
+        .run(&src, ["read-tree", "--reset", "-u", "side"])
+        .unwrap();
+    // Its second half, while the step stages.
+    e.at("add", &e.user_git("symbolic-ref HEAD refs/heads/side"));
+    match e.turn_end().unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains("HEAD left the task branch"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.branch_tip(), tip, "side's tree is not on the task branch");
+    assert_eq!((e.origin(), e.pushes()), (None, 0));
+    assert_eq!(e.record().committing, None);
+}
+
+/// Review 16438 P1: an abort already past its index reset when the step starts (the merge's
+/// changes gone from the tree, `MERGE_HEAD` not yet removed) finishes while the step stages:
+/// the step sees the merge state changed and publishes no merge.
+#[test]
+fn an_abort_in_flight_publishes_no_merge() {
+    let e = env();
+    let src = e.src();
+    e.write("c.txt", "base\n");
+    e.checkpoint("Base").unwrap();
+    e.git.run(&src, ["branch", "side"]).unwrap();
+    e.git.run(&src, ["checkout", "--quiet", "side"]).unwrap();
+    e.write("c.txt", "side\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "side"])
+        .unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    e.write("o.txt", "ours\n");
+    e.git.run(&src, ["add", "o.txt"]).unwrap();
+    e.git
+        .run(&src, ["commit", "--quiet", "-m", "ours"])
+        .unwrap();
+    let parent = e.head();
+    assert!(
+        e.git
+            .output(&src, ["merge", "--no-commit", "side"])
+            .unwrap()
+            .ok
+    );
+    let pushed = e.pushes();
+    // The abort's first half: index and worktree back at HEAD; MERGE_HEAD still there.
+    e.git
+        .run(&src, ["read-tree", "--reset", "-u", "HEAD"])
+        .unwrap();
+    assert!(e.git_dir().join("MERGE_HEAD").exists());
+    // Its second half, while the step stages.
+    let merge_head = e.git_dir().join("MERGE_HEAD");
+    e.at("add", &format!("rm -f '{}'\n", merge_head.display()));
+    match e.turn_end().unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains("merge state changed"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.branch_tip(), parent, "no merge published");
+    assert_eq!(e.pushes(), pushed);
+}
+
+impl Env {
+    /// The task branch's ref lock in the clone, as a git holding it would leave it.
+    fn branch_ref_lock(&self) -> PathBuf {
+        let p = self
+            .root
+            .join("work/clones/demo/refs/heads")
+            .join(format!("{}.lock", self.file.local().unwrap()));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        p
+    }
+}
+
+/// Review 16438 P2: the branch's ref locked for a moment by another git when a step moves
+/// it, from a replay or freshly: the journal is kept and the next step applies the exact
+/// commit.
+#[test]
+fn a_ref_lock_in_the_move_keeps_the_journal() {
+    let e = env();
+    let lock = e.branch_ref_lock();
+    // Replay: never applied, then the ref locked as the recovery moves the branch.
+    e.write("a.txt", "one\n");
+    e.stopped_at(Until::Journal);
+    let journaled = e.record().committing.unwrap().commit;
+    e.at("--create-reflog", &format!("touch '{}'\n", lock.display()));
+    let err = e
+        .trees
+        .work_turn_end(&e.dir, &e.file, &rules())
+        .unwrap_err();
+    assert!(err.to_string().contains("the journal is kept"), "{err}");
+    assert_eq!(
+        e.record().committing.map(|j| j.commit),
+        Some(journaled.clone())
+    );
+    std::fs::remove_file(&lock).unwrap();
+    let done = e.turn_end().unwrap();
+    assert_eq!(
+        (done.head.as_str(), done.pushed),
+        (journaled.as_str(), true)
+    );
+    // Fresh: the ref locked as the step moves the branch.
+    e.write("b.txt", "two\n");
+    e.at("--create-reflog", &format!("touch '{}'\n", lock.display()));
+    let err = e
+        .trees
+        .work_turn_end(&e.dir, &e.file, &rules())
+        .unwrap_err();
+    assert!(err.to_string().contains("the journal is kept"), "{err}");
+    let made = e.record().committing.unwrap().commit;
+    std::fs::remove_file(&lock).unwrap();
+    let done = e.turn_end().unwrap();
+    assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
+    assert_eq!(e.pushes(), 2);
+}
+
+/// Review 16438 P2: a dead step's locks are reclaimed under `work.lock` at both entry
+/// paths: a step that returns early (HEAD off the branch), and the turn start's refresh.
+#[test]
+fn a_dead_steps_locks_are_reclaimed_at_both_entries() {
+    let e = env();
+    let locks = [
+        e.git_dir().join("index.lock"),
+        e.git_dir().join("HEAD.lock"),
+    ];
+    // A step returning early, HEAD off the task branch.
+    e.write("a.txt", "one\n");
+    e.stopped_at(Until::Locked);
+    assert!(locks.iter().all(|l| is_marked(l)));
+    e.git.run(&e.src(), ["branch", "side"]).unwrap();
+    std::fs::write(e.git_dir().join("HEAD"), "ref: refs/heads/side\n").unwrap();
+    match e.turn_end().unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains("HEAD is on branch side"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        locks.iter().all(|l| !l.exists()),
+        "reclaimed before the early return"
+    );
+    // The turn start's refresh.
+    let local = e.file.local().unwrap().to_string();
+    e.git
+        .run(
+            &e.src(),
+            ["symbolic-ref", "HEAD", &format!("refs/heads/{local}")],
+        )
+        .unwrap();
+    e.write("b.txt", "two\n");
+    e.stopped_at(Until::Locked);
+    assert!(locks.iter().all(|l| is_marked(l)));
+    e.trees.refresh_branch(&e.dir, &e.file).unwrap();
+    assert!(
+        locks.iter().all(|l| !l.exists()),
+        "reclaimed by the refresh"
+    );
+    assert!(e.turn_end().unwrap().pushed);
 }

@@ -522,6 +522,8 @@ impl Trees {
         // The tree's `index.lock` is never removed here: a git waiting for its editor may own
         // it with its descriptor closed. The bridge clears a stale one between turns.
         clear_private_indexes(&git_dir);
+        // A dead step's locks (marked) go first, whatever this step does next.
+        reclaim_marked(&git_dir);
         if let Some(why) = self.off_branch(&src, local)? {
             return Ok(Err(Refused::Blocked(why)));
         }
@@ -532,26 +534,20 @@ impl Trees {
             rec.pending = None;
             rec.committing = None;
         }
-        // The checkout is the step's from here: git's own `index.lock` and `HEAD.lock` are
-        // held through the checks, the staging, the branch move and the index installation,
-        // so no checkout, branch switch, merge, abort or staging of anyone else's runs
-        // between them. Only `HEAD.lock` is let go, for the branch's compare-and-set (git
-        // locks HEAD to log it), and taken again before HEAD is trusted.
+        // The checkout is the step's from here: git's own `index.lock` is held through the
+        // checks, the staging, the branch move and the index installation, so no checkout,
+        // merge, abort or staging of anyone else's can start. One already past its index
+        // write (a checkout about to move HEAD, an abort about to drop `MERGE_HEAD`) finishes
+        // while the step stages: `HEAD.lock` is taken only after the staging, and HEAD and
+        // the merge state are verified then, before anything is written.
         let Some(mut locks) = CheckoutLocks::take(&git_dir)? else {
-            let why = "the index or HEAD is locked by a running git";
+            let why = "the index is locked by a running git";
             return if rec.committing.is_some() {
                 Err(TreeError::Invalid(format!("{why}; the journal is kept")))
             } else {
                 Ok(Err(Refused::Blocked(why.into())))
             };
         };
-        if !locks.on_branch(local)? {
-            // A journal stays: back on the branch, the next step resumes it.
-            return Ok(Err(Refused::Blocked(format!(
-                "HEAD is not on the tree's own branch {}",
-                single_line(local, MAX_LABEL)
-            ))));
-        }
         // A commit a stopped step journaled: finished, or found never applied.
         if let Some(j) = rec.committing.clone() {
             self.finish_journal(dir, &src, &git_dir, local, &j, rec, &mut locks)?;
@@ -614,6 +610,21 @@ impl Trees {
                 return Err(e);
             }
         };
+        // After the staging, under `HEAD.lock`: HEAD still the task branch and the merge
+        // state still the one staged with, or nothing is written.
+        let verified = if !locks.hold_head()? {
+            Some("HEAD is locked by a running git".to_string())
+        } else if !locks.on_branch(local)? {
+            Some("HEAD left the task branch during the step".to_string())
+        } else if merge_heads(&git_dir)? != merge {
+            Some("the merge state changed during the step".to_string())
+        } else {
+            None
+        };
+        if let Some(why) = verified {
+            let _ = std::fs::remove_file(&staged);
+            return Ok(Err(Refused::Blocked(why)));
+        }
         let commit = journal.as_ref().map(|j| j.commit.clone());
         let head = match &journal {
             None => {
@@ -747,6 +758,12 @@ impl Trees {
         if replay && !self.tree_holds(src, git_dir, j)? {
             return Ok(Err("the tree no longer holds the commit's changes".into()));
         }
+        // A replay staged without `HEAD.lock`: HEAD is verified now, under it.
+        if !locks.hold_head()? || !locks.on_branch(local)? {
+            return Err(TreeError::Invalid(
+                "HEAD is locked or off the task branch; the journal is kept".into(),
+            ));
+        }
         locks.release_head();
         let moved = self.git.output(
             src,
@@ -761,6 +778,13 @@ impl Trees {
             ]),
         )?;
         if !moved.ok {
+            // Still at the parent: the ref was locked for a moment, not moved. Kept.
+            if self.rev(src, format!("refs/heads/{local}"))? == j.parent {
+                return Err(TreeError::Invalid(format!(
+                    "the branch could not be moved ({}); the journal is kept",
+                    single_line(moved.stderr.trim(), 300)
+                )));
+            }
             return Ok(Err(format!(
                 "HEAD moved from {} during the commit",
                 j.parent
@@ -854,6 +878,11 @@ impl Trees {
         locks: &mut CheckoutLocks,
     ) -> Result<()> {
         let head = self.rev(src, format!("refs/heads/{local}"))?;
+        if head == j.commit && (!locks.hold_head()? || !locks.on_branch(local)?) {
+            return Err(TreeError::Invalid(
+                "HEAD is locked or off the task branch; the journal is kept".into(),
+            ));
+        }
         // On the branch already, or applied again now from its parent.
         let on_branch = head == j.commit
             || (head == j.parent
@@ -1310,6 +1339,19 @@ impl Trees {
         }))
     }
 
+    /// Reclaim a dead step's locks in the tree's checkout, under `work.lock` (the turn start
+    /// runs it before it refreshes the branch).
+    pub fn reclaim_step_locks(&self, dir: &Path) -> Result<()> {
+        if !dir.join(WORK_LOCK).exists() {
+            return Ok(());
+        }
+        let _lock = WorkLock::take(dir, LOCK_WAIT)?;
+        if let Some(git_dir) = self.git.checkout_git_dir(&dir.join("src"))? {
+            reclaim_marked(&git_dir);
+        }
+        Ok(())
+    }
+
     /// `hgl-ai work status`.
     pub fn work_status(&self, dir: &Path, file: &TaskFile) -> Result<Status> {
         let (Some(branch), false) = (file.branch.as_deref(), file.review) else {
@@ -1397,6 +1439,17 @@ impl Drop for MarkedLock {
     }
 }
 
+/// Remove the checkout's `index.lock` and `HEAD.lock` when a dead step left them (they
+/// carry the mark). The caller holds `work.lock`. Git's own are left.
+fn reclaim_marked(git_dir: &Path) {
+    for name in ["index.lock", "HEAD.lock"] {
+        let p = git_dir.join(name);
+        if is_marked(&p) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
 /// Whether the file at `p` is a lock a step published.
 fn is_marked(p: &Path) -> bool {
     use std::io::Read as _;
@@ -1415,19 +1468,25 @@ struct CheckoutLocks {
 }
 
 impl CheckoutLocks {
-    /// Both, or `None` (and neither) when anyone else holds either.
+    /// `index.lock`, or `None` when anyone else holds it. `HEAD.lock` comes later
+    /// ([`CheckoutLocks::hold_head`]).
     fn take(git_dir: &Path) -> Result<Option<CheckoutLocks>> {
         let Some(index) = MarkedLock::take(git_dir, "index.lock")? else {
-            return Ok(None);
-        };
-        let Some(head) = MarkedLock::take(git_dir, "HEAD.lock")? else {
             return Ok(None);
         };
         Ok(Some(CheckoutLocks {
             git_dir: git_dir.to_path_buf(),
             _index: index,
-            head: Some(head),
+            head: None,
         }))
+    }
+
+    /// Hold `HEAD.lock` (already held: nothing to do); `false` when anyone else holds it.
+    fn hold_head(&mut self) -> Result<bool> {
+        if self.head.is_some() {
+            return Ok(true);
+        }
+        self.retake_head()
     }
 
     /// Whether HEAD names the task branch, read from the file while `HEAD.lock` is ours.
