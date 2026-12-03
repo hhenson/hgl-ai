@@ -1,18 +1,22 @@
 use super::*;
 
-/// hgl-ai#728 phase 3: a captured seat's turn publishes one record with its trigger, the
-/// runtime's summary, the CLI audit's semantic action and the turn id as the processes'
-/// `HGL_AI_TURN` marker. The stream's guess at the same `hgl-ai` operation is dropped.
+/// hgl-ai#728 phase 3/4: a captured seat's turn publishes one record with its trigger,
+/// the runtime's summary and thinking, the CLI audit's semantic action and the turn id as
+/// the processes' `HGL_AI_TURN` marker. The stream's guess at the same `hgl-ai` operation
+/// is dropped, and thinking is redacted like every other free-text field.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_captured_turn_publishes_one_merged_record() {
     let mut h = harness();
     h.cfg.seats[0].role = Role::Architect;
     h.cfg.validate().unwrap();
+    let secret = "ghp_abcdefghijklmnopqrst";
+    let home = format!("/{}/{}", "home", "someone");
     h.script(
         "codex",
         &format!(
             "printf '%s' \"$HGL_AI_TURN\" > \"$HGL_AI_TASK_DIR/seen-turn\"\n\
              cat '{f}'\n\
+             echo '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"reasoning\",\"text\":\"weigh {secret} at {home}/notes\"}}}}'\n\
              echo '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"command_execution\",\"command\":\"cargo test -p hgl-ai-proto\",\"exit_code\":0}}}}'\n\
              echo '{{\"type\":\"item.completed\",\"item\":{{\"type\":\"command_execution\",\"command\":\"hgl-ai note send --to controller --kind note\",\"exit_code\":0}}}}'\n\
              echo '{{\"kind\":\"note\",\"at\":\"20261202T143205Z\",\"note_kind\":\"note\",\"to\":\"controller\",\"repo\":\"demo\",\"issue\":6}}' >> \"$HGL_AI_TASK_DIR/turn-audit.jsonl\"\n\
@@ -34,6 +38,12 @@ async fn a_captured_turn_publishes_one_merged_record() {
     assert_eq!(r.role, Role::Architect);
     assert_eq!(r.outcome, "clean");
     assert_eq!(r.summary.as_deref(), Some("OK"));
+    let thinking = r.thinking.as_ref().expect("the reasoning item is recorded");
+    assert_eq!(thinking.kind, "summary");
+    assert!(thinking.text.contains("weigh"), "{thinking:?}");
+    let json = serde_json::to_string(r).unwrap();
+    assert!(!json.contains(secret), "{json}");
+    assert!(!json.contains(&home), "{json}");
     assert_eq!(r.runbook, None, "only controller turns name a runbook");
     assert_eq!(r.trigger.len(), 1);
     assert_eq!(r.trigger[0].seq, id);
@@ -56,6 +66,28 @@ async fn a_captured_turn_publishes_one_merged_record() {
         "the audit wins over the stream's guess: {:?}",
         r.actions
     );
+    stop(tx, j).await;
+}
+
+/// A captured turn whose runtime exposed no thinking publishes the honest `none` state
+/// rather than omitting the field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_captured_turn_without_thinking_says_none() {
+    let mut h = harness();
+    h.cfg.seats[0].role = Role::Architect;
+    h.cfg.validate().unwrap();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let id = h.bus.push(
+        "w1",
+        note(Kind::Question, "w1", 6, "[claude] Question: why?"),
+    );
+    eventually("turn acked", || h.bus.events(id) == [Ev::Ack]).await;
+    let turns = h.bus.turns();
+    assert_eq!(turns.len(), 1, "{turns:?}");
+    let thinking = turns[0].thinking.as_ref().expect("thinking state");
+    assert_eq!(thinking.kind, "none");
+    assert!(thinking.text.is_empty());
     stop(tx, j).await;
 }
 
