@@ -75,8 +75,12 @@ fn validate_owner(field: &str, value: &str) -> std::result::Result<(), String> {
 }
 
 fn validate_http_base(field: &str, value: &str) -> std::result::Result<(), String> {
-    if value.trim() != value || normalize_base(value).is_empty() {
-        return Err(format!("{field} must be a non-empty normalized URL root"));
+    if value.chars().any(|c| c.is_control() || c.is_whitespace())
+        || normalize_base(value).is_empty()
+    {
+        return Err(format!(
+            "{field} must be a non-empty normalized URL root without whitespace or control characters"
+        ));
     }
     let url =
         url::Url::parse(value).map_err(|_| format!("{field} must be an absolute HTTP(S) URL"))?;
@@ -103,6 +107,10 @@ fn validate_clone_template(field: &str, value: &str) -> std::result::Result<(), 
     let lower = value.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
         validate_http_base(field, value)?;
+    } else if let Ok(url) = url::Url::parse(value)
+        && url.password().is_some()
+    {
+        return Err(format!("{field} must not contain a password"));
     }
     Ok(())
 }
@@ -306,12 +314,26 @@ impl Config {
         if !owner_explicit && !clone_explicit && !web_explicit {
             return Ok(());
         }
-        for repo in &self.github.repos {
-            let override_ = forge.repos.get(repo);
+        let selections: Vec<Option<&str>> = if self.github.repos.is_empty() {
+            if forge.default_profile.is_some() {
+                vec![None]
+            } else {
+                Vec::new()
+            }
+        } else {
+            self.github
+                .repos
+                .iter()
+                .map(|repo| Some(repo.as_str()))
+                .collect()
+        };
+        for selection in selections {
+            let override_ = selection.and_then(|repo| forge.repos.get(repo));
             let id = override_
                 .and_then(|o| o.profile.as_deref())
                 .or(forge.default_profile.as_deref())
                 .ok_or_else(|| {
+                    let repo = selection.expect("a missing default has no empty-inventory selection");
                     ConfigError::Invalid(format!(
                         "no forge profile configured for repository {repo:?}; set forge.default_profile or forge.repos.{repo}.profile"
                     ))
@@ -321,9 +343,10 @@ impl Config {
                 .get(id)
                 .ok_or_else(|| ConfigError::Invalid(format!("unknown forge profile {id:?}")))?;
             if owner_explicit {
-                let (owner, new_key) = match override_.and_then(|o| o.owner.as_deref()) {
-                    Some(owner) => (owner, format!("forge.repos.{repo}.owner")),
-                    None => (profile.owner.as_str(), format!("forge.profiles.{id}.owner")),
+                let (owner, new_key) = match (selection, override_.and_then(|o| o.owner.as_deref()))
+                {
+                    (Some(repo), Some(owner)) => (owner, format!("forge.repos.{repo}.owner")),
+                    _ => (profile.owner.as_str(), format!("forge.profiles.{id}.owner")),
                 };
                 if self.github.owner != owner {
                     return Err(ConfigError::Invalid(format!(
@@ -692,6 +715,53 @@ profile = "main"
     }
 
     #[test]
+    fn default_profile_conflicts_are_checked_with_an_empty_inventory() {
+        for (legacy, legacy_key, new_key) in [
+            ("owner = \"old-owner\"", "owner", "owner"),
+            (
+                "clone_url = \"https://old.example.test/{owner}/{repo}.git\"",
+                "clone_url",
+                "clone_url",
+            ),
+            (
+                "web_url = \"https://old.example.test/root\"",
+                "web_url",
+                "web_base",
+            ),
+        ] {
+            let cfg: Config = toml::from_str(&format!(
+                r#"
+host = "test"
+[github]
+repos = []
+branch_prefix = ""
+wrapper = "w"
+{legacy}
+[forge]
+default_profile = "main"
+[forge.profiles.main]
+provider = "forgejo"
+owner = "new-owner"
+web_base = "https://new.example.test/root"
+api_base = "https://new.example.test/root/api/v1"
+clone_url = "https://new.example.test/root/{{owner}}/{{repo}}.git"
+"#
+            ))
+            .unwrap();
+            for error in [
+                cfg.validate().unwrap_err().to_string(),
+                cfg.resolve_forge_profile("main").unwrap_err().to_string(),
+            ] {
+                assert!(error.contains(&format!("github.{legacy_key}")), "{error}");
+                assert!(
+                    error.contains(&format!("forge.profiles.main.{new_key}")),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn single_user_bot_differs_from_every_resolved_owner() {
         let mut cfg = Config::new("test");
         cfg.github.repos = vec!["alpha".into(), "beta".into()];
@@ -727,6 +797,14 @@ profile = "main"
         cfg.github.note_authors = vec!["separate-bot".into()];
         cfg.single_user = Some(crate::SingleUser {
             fleet_bot: "separate-bot".into(),
+            ..Default::default()
+        });
+        cfg.validate().unwrap();
+
+        let compiled_owner = crate::default_legacy_owner();
+        cfg.github.note_authors = vec![compiled_owner.clone()];
+        cfg.single_user = Some(crate::SingleUser {
+            fleet_bot: compiled_owner,
             ..Default::default()
         });
         cfg.validate().unwrap();
@@ -778,6 +856,11 @@ token_file = "secret"
             "https://user:secret@forge.example.test/api",
             "https://forge.example.test/api?token=secret",
             "https://forge.example.test/api#fragment",
+            "https://forge.example.test/api\r\nX-Hdr:1",
+            "https://forge.example.test/api\nv1",
+            "https://forge.example.test/api\tv1",
+            "https://forge.example.test/api\x1b[31m",
+            "https://forge.example.test/api v1",
         ] {
             let mut bad = profile.clone();
             bad.api_base = api_base.into();
@@ -785,9 +868,15 @@ token_file = "secret"
         }
         for (field, value) in [
             ("web_base", "https://user:secret@forge.example.test/root"),
+            ("web_base", "https://forge.example.test/root\0x"),
+            ("web_base", "https://forge.example.test/root x"),
             (
                 "clone_url",
                 "https://user:secret@forge.example.test/{owner}/{repo}.git",
+            ),
+            (
+                "clone_url",
+                "ssh://git:secret@forge.example.test/{owner}/{repo}.git",
             ),
             (
                 "clone_url",

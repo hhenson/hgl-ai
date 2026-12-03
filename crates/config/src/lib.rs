@@ -1200,7 +1200,11 @@ impl Config {
                 ));
             }
             let bot = &policy.fleet_bot;
-            let bot_is_owner = (!self.github.owner.is_empty()
+            let legacy_owner_selected = self.forge.is_none()
+                || self.github.legacy_presence.owner
+                || self.github.owner != default_legacy_owner();
+            let bot_is_owner = (legacy_owner_selected
+                && !self.github.owner.is_empty()
                 && bot.eq_ignore_ascii_case(&self.github.owner))
                 || self
                     .resolve_forge_repos()?
