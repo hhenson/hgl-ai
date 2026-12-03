@@ -381,11 +381,14 @@ label, which holds the same label and the same delivery sequence:
     committed, whatever becomes of `run.<id>`: that key is seat-writable and trimmed by
     retention, and is neither the source of a receipt nor the proof of one.
     - **Nothing final precedes it.** The final verdict is written after the owed
-      record, from it. A stop before the owed record leaves a `running` verdict and
-      run and no commitment: the successor abandons the run, and gate, run and receipt
-      agree on that. A stop after it leaves a commitment the successor completes, the
-      verdict first. The gate so never reads a `pass` that the run and the receipt
-      can then deny.
+      record, from it. A stop after the owed record leaves a commitment the successor
+      completes, the verdict first. A stop before it leaves a `running` verdict and
+      run and no commitment, and then one of two things, by the custody decision below:
+      on the same root, with the result saved on disk and custody held, the successor
+      commits that result itself (its own owed record, then verdict, run and
+      receipts); on a fresh root, or with custody not held, it abandons the run and
+      the receipt is that refusal. In each case the gate, the run and the receipt
+      agree, and the gate never reads a `pass` that the other two can then deny.
     - **Recovery completes owed records before any delivery is taken.** For each owed
       record of its label not yet `sent`, with the delivery still this builder's
       (`owns_delivery` at the stored sequence): write the verdict from the record
@@ -404,9 +407,16 @@ label, which holds the same label and the same delivery sequence:
       of the run, the lane reads the owed record, and a delivery whose sequence is the
       stored one is acknowledged and the record deleted. Nothing is built.
     - An owed record is completed only by recovery, or by the job flow holding the
-      delivery of the stored sequence. A delivery of another sequence never reads,
-      sends from or deletes it, also with the same id, head and builder: it meets a
-      final run and today's rules for one.
+      delivery of the stored sequence.
+    - **While an owed record exists, its id is taken.** A delivery of another
+      sequence with that id never claims, builds or writes a run, a verdict or an owed
+      record, whatever `run.<id>` shows or lacks, and it never sends from or deletes
+      the record. If it carries the stored job, field for field, it is the same
+      request delivered again: it is acknowledged as served, and no second receipt is
+      sent. If it carries another job (another `notify` included), it is terminated
+      as an id used for another request, as `claim` refuses one today, and gets no
+      receipt. The record stays for the delivery it names. Once that delivery is
+      acknowledged and the record deleted, today's rules for an id apply again.
     - Partial sending: every recipient is sent again under the delivery's receipt id.
       The stream drops a repeat inside its duplicate window (24 h); after it a recipient
       can get the same receipt twice.
@@ -494,6 +504,14 @@ label, which holds the same label and the same delivery sequence:
     and for steps, and the install lock lies inside that root, so a new root has a new
     lock over a new installation. A lane whose children could write a root it cannot
     replace (a rustup home it does not own) does not serve.
+  - **A new toolchain root is provisioned before the lane takes a job.** An empty
+    rustup home has no default, and a checkout without a pin is built with the
+    default (`ensure` installs only a pin). So the lane installs a default into each
+    new root and sets it there: `[builder] rust_default` when configured, else the
+    channel the host's own rustup home names as its default, read once and never
+    written. With neither, the lane does not serve, and says which is missing. The
+    default has the base components `ensure` adds to a pin. The builder record's tool
+    versions are read from the new root.
   - **Containers.** A child's descendants stay in its container when the child exits.
 
     | Executor | Container | Proves it empty |
@@ -584,9 +602,18 @@ label, which holds the same label and the same delivery sequence:
     its sequence.
   - *The gate, the run and the receipt agree.* A gate build stopped after the owed
     record and before the verdict: the successor writes `pass`, the final run and the
-    original receipt, all the committed result. Stopped before the owed record: the
-    verdict the gate reads was never final, the run is `abandoned` and the receipt is
-    that refusal. In neither is a `pass` readable while the run or receipt denies it.
+    original receipt, all the committed result. Stopped before the owed record, with
+    the result saved on disk: a successor on the same root holding custody writes its
+    own owed record, then `pass`, the final run and the receipt; a successor on a
+    fresh root, and one on the same root without custody, leaves no final verdict,
+    the run is `abandoned` and the receipt is that refusal. In none is a `pass`
+    readable while the run or receipt denies it.
+  - *A second delivery of the id while the first is owed.* Recovery marks A's record
+    `sent`, retention trims the run, and delivery B with the same id arrives before A
+    redelivers. With A's job: B is acknowledged, no step runs, no receipt is sent.
+    With another `notify`: B is terminated, no step runs, B's recipient gets nothing
+    and the record is unchanged. Then A arrives: acknowledged, the record deleted.
+    The step count is one throughout, and A's recipients have exactly their receipt.
   - A second request reusing the id, head and builder with another `notify`, arriving
     before the original redelivery: it gets no receipt from the owed record and does
     not delete it; the first request's recipients get theirs.
@@ -617,6 +644,11 @@ label, which holds the same label and the same delivery sequence:
     successor installs into another `toolchain.<n>` under that root's own lock, and
     its first step runs the toolchain of that root (`rustup which`), not the
     interrupted one. A rustup home the lane does not own: the lane does not serve.
+  - *An unpinned checkout on a fresh toolchain root*: a checkout with a `Cargo.lock`
+    and no `rust-toolchain` file, after a takeover replaced the root: the dependency
+    fetch resolves and the first step runs, both with the provisioned default
+    (`rustup default` in that root). With no configured default and none in the
+    host's rustup home: the lane does not start.
   - Remote, with a scripted remote in a directory: a paused proxy with a live child; a
     second proxy takes the remote before its first job, and the first proxy's cleanup
     and kill commands exit on the marker check. A lower marker created late changes
