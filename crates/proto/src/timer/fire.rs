@@ -34,7 +34,23 @@ pub const DETAIL_MAX: usize = 200;
 /// Slots counted in one catch-up.
 const SLOT_CAP: u32 = 100_000;
 
-pub type Gen = u64;
+/// A generation (TIMER-4): the bucket's creation time and the revision of the `def`
+/// write. Two buckets with the same write order never share one, and within a bucket
+/// revisions only rise. Compared and ordered whole.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub struct Gen {
+    pub created: Secs,
+    pub rev: u64,
+}
+
+impl std::fmt::Display for Gen {
+    /// The form in message ids: `<created>-<rev>`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}-{}", self.created, self.rev)
+    }
+}
 
 /// Who asked, and the id they chose: the key of the result.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -117,6 +133,9 @@ pub struct Marker {
 pub struct Def {
     pub r#gen: Gen,
     pub spec: Spec,
+    /// The instant the `put` was accepted: the schedule's cursor starts here, also
+    /// when `st` is written later by reconciliation (TIMER-6).
+    pub at: Secs,
     pub last_request: Option<Marker>,
 }
 
@@ -161,7 +180,8 @@ pub struct InFlight {
     pub admits: u32,
     /// A scheduled fire moves the schedule; a manual one does not.
     pub scheduled: bool,
-    /// A note's recipients, resolved once in the write that allocated the fire.
+    /// A note's recipients, resolved once in the write that allocated the fire. A
+    /// note with none is never in flight: it is settled `no-target` in that write.
     pub recipients: Vec<String>,
 }
 
@@ -256,13 +276,6 @@ impl Entry {
     }
 }
 
-/// A manual fire's request and the `seq` it was given (TIMER-4).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
-pub struct ManualFire {
-    pub key: ReqKey,
-    pub seq: u64,
-}
-
 /// `HGL_TIMERS/st.<user>.<name>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Hash)]
 pub struct St {
@@ -276,8 +289,11 @@ pub struct St {
     pub seq: u64,
     pub fire: Option<InFlight>,
     pub prev: Option<Prev>,
-    pub queued: Option<ReqKey>,
-    pub request: Option<ManualFire>,
+    /// A manual fire waiting for the one in flight; its answer is `queued`.
+    pub queued: Option<Marker>,
+    /// The last `fire`, `pause` or `resume`, written with the change it made: a
+    /// manual fire's marker carries the `seq` it was given (TIMER-4).
+    pub request: Option<Marker>,
     pub recent: Vec<Entry>,
     pub fails: u32,
     pub misses: u64,
@@ -321,6 +337,19 @@ impl St {
             _ => None,
         }
     }
+}
+
+/// Every marker the records hold: a command's answer kept beside its change. None is
+/// replaced or deleted before its answer exists (TIMER-4).
+pub(crate) fn markers(v: &View) -> Vec<Marker> {
+    let mut out: Vec<Marker> = Vec::new();
+    out.extend(v.def.as_ref().and_then(|d| d.last_request.clone()));
+    if let Some(s) = &v.st {
+        out.extend(s.marker().cloned());
+        out.extend(s.request.clone());
+        out.extend(s.queued.clone());
+    }
+    out
 }
 
 /// `HGL_TIMERS/win.<user>.<name>`.
@@ -469,8 +498,10 @@ pub struct Env {
 
 /// One timer's records as the generator reads them, and the results of requests
 /// about it. `seq` is the bucket stream's last sequence: a write takes the next one.
+/// `created` is the bucket's creation time, the first half of every generation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct View {
+    pub created: Secs,
     pub seq: u64,
     pub def: Option<Def>,
     pub st: Option<St>,
@@ -529,12 +560,29 @@ impl Publish {
     }
 }
 
+/// TIMER-14's alerts. A one-shot's `missed` and `unconfirmed` are raised again at
+/// each start while its outcome is listed, so a stop after the outcome's write loses
+/// none; their [`Alert::id`] names the fire, so the receiver keeps one per incident.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Alert {
-    Missed { seq: u64 },
-    Unconfirmed { seq: u64 },
+    Missed { r#gen: Gen, seq: u64 },
+    Unconfirmed { r#gen: Gen, seq: u64 },
     Failing { fails: u32 },
     Unarmed,
+}
+
+impl Alert {
+    /// The incident's id: the timer, the cause and the fire it started with.
+    pub fn id(&self, owner: &str, name: &str) -> String {
+        match self {
+            Alert::Missed { r#gen, seq } => format!("timer.{owner}.{name}.missed.g{gen}.{seq}"),
+            Alert::Unconfirmed { r#gen, seq } => {
+                format!("timer.{owner}.{name}.unconfirmed.g{gen}.{seq}")
+            }
+            Alert::Failing { .. } => format!("timer.{owner}.{name}.failing"),
+            Alert::Unarmed => format!("timer.{owner}.{name}.unarmed"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -608,7 +656,19 @@ impl Ctx<'_> {
         self.env.now
     }
 
+    /// One fenced write. A marker that the write replaces or deletes gets its answer
+    /// first (TIMER-4): no change loses the answer of the command it displaces.
     fn write(&mut self, w: Write) {
+        if !matches!(w, Write::Req { .. } | Write::PurgeReq { .. }) {
+            let mut next = self.v.clone();
+            apply(&mut next, &w);
+            let kept: Vec<ReqKey> = markers(&next).into_iter().map(|m| m.key).collect();
+            for m in markers(&self.v) {
+                if !kept.contains(&m.key) {
+                    self.answer_marker(&m);
+                }
+            }
+        }
         apply(&mut self.v, &w);
         self.out.push(Effect::Write(w));
     }
@@ -638,10 +698,29 @@ impl Ctx<'_> {
         }
     }
 
+    /// Every marker's answer that a stop may have lost.
+    fn answer_markers(&mut self) {
+        for m in markers(&self.v) {
+            self.answer_marker(&m);
+        }
+    }
+
+    fn delivery(&self) -> Option<&Delivery> {
+        self.v.def.as_ref().map(|d| &d.spec.delivery)
+    }
+
+    /// Whether the timer's delivery is a note. Recovery, admission and publication
+    /// decide by this, never by the recipient list.
+    fn is_note(&self) -> bool {
+        matches!(self.delivery(), Some(Delivery::Note { .. }))
+    }
+
     fn fire_msg(&self, st: &St, f: &InFlight) -> FireMsg {
-        let data = match self.v.def.as_ref().map(|d| &d.spec.delivery) {
+        // A call's opaque data, or the note's registered body: the same on every retry.
+        let data = match self.delivery() {
             Some(Delivery::Call { data }) => data.clone(),
-            _ => String::new(),
+            Some(Delivery::Note { body, .. }) => body.clone(),
+            None => String::new(),
         };
         FireMsg {
             owner: self.env.owner.clone(),
@@ -656,39 +735,27 @@ impl Ctx<'_> {
 
     fn publish(&mut self, st: &St, f: &InFlight) {
         let msg = self.fire_msg(st, f);
-        if f.recipients.is_empty() {
-            self.out.push(Effect::Publish(Publish::Fire(msg)));
-        } else {
+        if self.is_note() {
             for r in &f.recipients {
                 self.out.push(Effect::Publish(Publish::Note {
                     recipient: r.clone(),
                     fire: msg.clone(),
                 }));
             }
+        } else {
+            self.out.push(Effect::Publish(Publish::Fire(msg)));
         }
-    }
-
-    fn is_note(&self) -> bool {
-        matches!(
-            self.v.def.as_ref().map(|d| &d.spec.delivery),
-            Some(Delivery::Note { .. })
-        )
     }
 
     // ---- start, tick ------------------------------------------------------------
 
     fn start(&mut self, stream_lost: bool) {
         self.continue_removal();
+        // Before anything is taken from the intake (TIMER-4).
+        self.answer_markers();
         self.reconcile();
-        // Markers whose answer a stop may have lost (TIMER-4).
-        if let Some(m) = self.v.def.as_ref().and_then(|d| d.last_request.clone()) {
-            self.answer_marker(&m);
-        }
-        if let Some(m) = self.v.st.as_ref().and_then(|s| s.marker().cloned()) {
-            self.answer_marker(&m);
-        }
         self.recover(stream_lost);
-        self.window_level();
+        self.realert();
         self.tick();
     }
 
@@ -702,14 +769,18 @@ impl Ctx<'_> {
         if self.v.def.as_ref().is_none_or(|d| d.r#gen != st.r#gen) {
             return;
         }
-        if let Life::Finished { at } = st.life {
+        // What the clock ends comes first, a finished one-shot's displaced fire too.
+        self.settle_due();
+        self.after_owed();
+        self.window_level();
+        if let Some(Life::Finished { at }) = self.v.st.as_ref().map(|s| s.life.clone()) {
+            // A manual fire queued behind the last scheduled one still goes.
+            self.fire_due();
             if now >= at + FINISHED_KEEP {
                 self.remove(None);
             }
             return;
         }
-        self.settle_due();
-        self.after_owed();
         self.resume_due();
         self.fire_due();
         self.check_armed();
@@ -746,16 +817,17 @@ impl Ctx<'_> {
     }
 
     /// The `st` of a new generation, from the old one: an unclaimed fire is settled
-    /// `superseded` at once; a claimed one becomes `prev` (TIMER-10).
+    /// `superseded` at once; a claimed one becomes `prev` (TIMER-10). The cursor
+    /// starts at the `def`'s acceptance, so a slot that fell between the `def` write
+    /// and this one is caught up by TIMER-12, not lost.
     fn rebase(&self, old: Option<St>, def: &Def) -> St {
-        let now = self.now();
         let mut st = St {
             r#gen: def.r#gen,
             owner: self.env.owner.clone(),
             schedule: def.spec.schedule.to_string(),
             life: Life::Live,
             phase: Phase::Idle,
-            next: def.spec.schedule.first_next(now),
+            next: def.spec.schedule.first_next(def.at),
             seq: 0,
             fire: None,
             prev: None,
@@ -773,6 +845,10 @@ impl Ctx<'_> {
             st.misses = o.misses;
             st.stale_reports = o.stale_reports;
             st.prev = o.prev;
+            st.request = o.request;
+            // A queued manual fire is still owed its fire: the new generation has
+            // none in flight, so it goes at the next pass.
+            st.queued = o.queued;
             if let Some(f) = o.fire {
                 if f.claimed_at.is_some() {
                     st.prev = Some(Prev {
@@ -783,41 +859,44 @@ impl Ctx<'_> {
                         report_by: f.report_by(),
                     });
                 } else {
-                    st.push(Entry {
-                        r#gen: o.r#gen,
-                        seq: f.seq,
-                        due: f.due,
-                        fired_at: f.fired_at,
-                        status: Status::Superseded,
-                        timed_out: false,
-                        report: None,
-                        done_at: None,
-                        late: false,
-                        stream_seqs: Vec::new(),
-                    });
+                    st.push(superseded(o.r#gen, &f));
                 }
             }
         }
         st
     }
 
+    /// TIMER-8: `win` follows the whole level, `since` and `until` included, on every
+    /// pass and whatever happens to the boundary's callback. An edit away from a
+    /// window retires the earlier generation's level.
     fn window_level(&mut self) {
-        let (Some(def), Some(st)) = (self.v.def.clone(), self.v.st.clone()) else {
+        let Some(def) = self.v.def.clone() else {
             return;
         };
-        let Schedule::Window(w) = &def.spec.schedule else {
-            return;
-        };
-        if def.r#gen != st.r#gen || st.life != Life::Live {
+        let current = self
+            .v
+            .st
+            .as_ref()
+            .is_some_and(|s| s.r#gen == def.r#gen && !matches!(s.life, Life::Removing(_)));
+        if !current {
             return;
         }
-        let level = w.level(self.now());
-        let cur = self.v.win.as_ref();
-        if cur.is_none_or(|x| x.r#gen != def.r#gen || x.level.active != level.active) {
-            self.write(Write::Win(Win {
-                r#gen: def.r#gen,
-                level,
-            }));
+        match &def.spec.schedule {
+            Schedule::Window(w) => {
+                let level = w.level(self.now());
+                let cur = self.v.win.as_ref();
+                if cur.is_none_or(|x| x.r#gen != def.r#gen || x.level != level) {
+                    self.write(Write::Win(Win {
+                        r#gen: def.r#gen,
+                        level,
+                    }));
+                }
+            }
+            _ => {
+                if let Some(x) = self.v.win.clone() {
+                    self.write(Write::DeleteWin { r#gen: x.r#gen });
+                }
+            }
         }
     }
 
@@ -833,14 +912,16 @@ impl Ctx<'_> {
         if self.v.def.as_ref().is_none_or(|d| d.r#gen != st.r#gen) {
             return;
         }
-        if f.recipients.is_empty() && !self.is_note() {
-            if now >= f.deadline && f.report_by.is_none() {
-                // Set once; a second restart inside the window keeps it.
+        if !self.is_note() {
+            let claimed = f.claimed_at.is_some();
+            // Only a claimed call's result is awaited past its deadline; an unclaimed
+            // one is `timeout` at once, as without the outage. Set once: a second
+            // restart inside the window keeps it.
+            if claimed && now >= f.deadline && f.report_by.is_none() {
                 f.report_by = Some(f.deadline.max(now + REPORT_GRACE));
                 st.fire = Some(f.clone());
                 self.put_st(st.clone());
             }
-            let claimed = f.claimed_at.is_some();
             if (claimed && now < f.deadline && stream_lost) || (!claimed && now <= f.not_after) {
                 self.publish(&st, &f);
             }
@@ -850,6 +931,35 @@ impl Ctx<'_> {
         }
     }
 
+    /// TIMER-14: a one-shot's `missed` and `unconfirmed` again at each start while its
+    /// outcome is listed, with the same id, so a stop after the outcome's write and
+    /// before the alert loses no incident.
+    fn realert(&mut self) {
+        let (Some(st), Some(def)) = (self.v.st.as_ref(), self.v.def.as_ref()) else {
+            return;
+        };
+        if !def.spec.schedule.is_one_shot() || def.r#gen != st.r#gen {
+            return;
+        }
+        let alerts: Vec<Alert> = st
+            .recent
+            .iter()
+            .filter(|e| e.r#gen == st.r#gen)
+            .filter_map(|e| match e.status {
+                Status::Missed => Some(Alert::Missed {
+                    r#gen: e.r#gen,
+                    seq: e.seq,
+                }),
+                Status::Unconfirmed => Some(Alert::Unconfirmed {
+                    r#gen: e.r#gen,
+                    seq: e.seq,
+                }),
+                _ => None,
+            })
+            .collect();
+        self.out.extend(alerts.into_iter().map(Effect::Alert));
+    }
+
     /// Settles what the clock ends: a deadline or `report_by`, `not_after`, a `prev`.
     fn settle_due(&mut self) {
         let now = self.now();
@@ -857,18 +967,13 @@ impl Ctx<'_> {
             return;
         };
         if let Some(f) = &st.fire {
-            let note = !f.recipients.is_empty() || self.is_note();
-            if note {
+            if self.is_note() {
                 if st.phase == Phase::Firing && now > f.not_after {
                     self.settle(Status::Unconfirmed, None, false, Vec::new());
                 }
-            } else if f.claimed_at.is_some() {
-                if now >= f.report_by() {
-                    self.settle(Status::Timeout, None, true, Vec::new());
-                }
             } else if now >= f.report_by() {
                 self.settle(Status::Timeout, None, true, Vec::new());
-            } else if now > f.not_after {
+            } else if f.claimed_at.is_none() && now > f.not_after {
                 self.settle(Status::Expired, None, false, Vec::new());
             }
         }
@@ -909,11 +1014,27 @@ impl Ctx<'_> {
         let Some(f) = st.fire.take() else {
             return;
         };
+        let alerts = self.close(&mut st, &f, status, report, timed_out, stream_seqs);
+        self.put_st(st);
+        self.out.extend(alerts.into_iter().map(Effect::Alert));
+    }
+
+    /// Records `f`'s outcome in `st` and moves the schedule: the content of one write.
+    fn close(
+        &self,
+        st: &mut St,
+        f: &InFlight,
+        status: Status,
+        report: Option<Report>,
+        timed_out: bool,
+        stream_seqs: Vec<u64>,
+    ) -> Vec<Alert> {
         let Some(def) = self.v.def.clone() else {
-            return;
+            return Vec::new();
         };
         let now = self.now();
-        let status = match (status, def.spec.schedule.is_one_shot() && f.scheduled) {
+        let one_shot = def.spec.schedule.is_one_shot();
+        let status = match (status, one_shot && f.scheduled) {
             (Status::Expired, true) => Status::Missed,
             (s, _) => s,
         };
@@ -939,6 +1060,19 @@ impl Ctx<'_> {
         if matches!(status, Status::Fail | Status::Timeout) && st.fails == FAILING_AFTER {
             alerts.push(Alert::Failing { fails: st.fails });
         }
+        if one_shot {
+            match status {
+                Status::Missed => alerts.push(Alert::Missed {
+                    r#gen: st.r#gen,
+                    seq: f.seq,
+                }),
+                Status::Unconfirmed => alerts.push(Alert::Unconfirmed {
+                    r#gen: st.r#gen,
+                    seq: f.seq,
+                }),
+                _ => {}
+            }
+        }
         if f.scheduled {
             match &def.spec.schedule {
                 Schedule::After { period, first } => {
@@ -954,12 +1088,6 @@ impl Ctx<'_> {
                     if st.life == Life::Live {
                         st.life = Life::Finished { at: now };
                     }
-                    if status == Status::Missed {
-                        alerts.push(Alert::Missed { seq: f.seq });
-                    }
-                    if status == Status::Unconfirmed {
-                        alerts.push(Alert::Unconfirmed { seq: f.seq });
-                    }
                 }
                 Schedule::Every { .. } | Schedule::Cron(_) | Schedule::Window(_) => {}
             }
@@ -974,8 +1102,7 @@ impl Ctx<'_> {
             st.misses += u64::from(sched.slots_due(n, now, SLOT_CAP).0);
             st.next = sched.slot_after(now);
         }
-        self.put_st(st);
-        self.out.extend(alerts.into_iter().map(Effect::Alert));
+        alerts
     }
 
     /// A cancel waits for every owed outcome, then removal starts.
@@ -1023,18 +1150,23 @@ impl Ctx<'_> {
         let (Some(mut st), Some(def)) = (self.v.st.clone(), self.v.def.clone()) else {
             return;
         };
-        if st.life != Life::Live || st.fire.is_some() || st.paused_until.is_some() {
+        if st.fire.is_some() || st.paused_until.is_some() {
+            return;
+        }
+        // A finished one-shot fires only the manual fire queued behind its last one.
+        let finished = matches!(st.life, Life::Finished { .. });
+        if !(st.life == Life::Live || finished && st.queued.is_some()) {
             return;
         }
         let sched = &def.spec.schedule;
-        if let Some(key) = st.queued.take() {
+        if let Some(m) = st.queued.take() {
             // A queued manual fire goes in place of the catch-up.
             if let Some(n) = st.next.filter(|&n| n <= now && sched.is_slotted()) {
                 let (count, _) = sched.slots_due(n, now, SLOT_CAP);
                 st.misses += u64::from(count);
                 st.next = sched.slot_after(now);
             }
-            self.allocate(st, now, false, Some(key));
+            self.allocate(st, now, false, Some(m.key));
             return;
         }
         let Some(next) = st.next.filter(|&n| n <= now) else {
@@ -1063,8 +1195,9 @@ impl Ctx<'_> {
                         stream_seqs: Vec::new(),
                     });
                     st.life = Life::Finished { at: now };
+                    let r#gen = st.r#gen;
                     self.put_st(st);
-                    self.out.push(Effect::Alert(Alert::Missed { seq }));
+                    self.out.push(Effect::Alert(Alert::Missed { r#gen, seq }));
                 } else {
                     self.allocate(st, *at, true, None);
                 }
@@ -1116,29 +1249,27 @@ impl Ctx<'_> {
             recipients: recipients.clone(),
         };
         if let Some(key) = &manual {
-            st.request = Some(ManualFire {
+            st.request = Some(Marker {
                 key: key.clone(),
-                seq: f.seq,
+                answer: Answer::Fired { seq: f.seq },
+                at: now,
             });
-        }
-        st.phase = Phase::Firing;
-        st.fire = Some(f.clone());
-        if let (Schedule::Window(w), true) = (&def.spec.schedule, scheduled) {
-            self.write(Write::Win(Win {
-                r#gen: st.r#gen,
-                level: w.level(due),
-            }));
         }
         let note = matches!(def.spec.delivery, Delivery::Note { .. });
         if note && recipients.is_empty() {
-            // TIMER-3: none live is `no-target`; nothing is published.
+            // TIMER-3: none live is `no-target`, settled in the allocating write itself.
+            // Nothing is published and no fire is ever in flight, so no restart can
+            // find one to publish or to admit.
+            let alerts = self.close(&mut st, &f, Status::NoTarget, None, false, Vec::new());
             self.put_st(st);
             if let Some(key) = &manual {
                 self.answer(key, Answer::Fired { seq: f.seq });
             }
-            self.settle(Status::NoTarget, None, false, Vec::new());
+            self.out.extend(alerts.into_iter().map(Effect::Alert));
             return;
         }
+        st.phase = Phase::Firing;
+        st.fire = Some(f.clone());
         self.put_st(st.clone());
         if let Some(key) = &manual {
             self.answer(key, Answer::Fired { seq: f.seq });
@@ -1180,12 +1311,11 @@ impl Ctx<'_> {
         let Some(st) = self.v.st.clone() else {
             return;
         };
-        let current = st.r#gen == r#gen
+        let current = self.is_note()
+            && self.v.def.as_ref().is_some_and(|d| d.r#gen == r#gen)
+            && st.r#gen == r#gen
             && st.phase == Phase::Firing
-            && st
-                .fire
-                .as_ref()
-                .is_some_and(|f| f.seq == seq && !f.recipients.is_empty());
+            && st.fire.as_ref().is_some_and(|f| f.seq == seq);
         if !current {
             return;
         }
@@ -1206,18 +1336,7 @@ impl Ctx<'_> {
         }
         if let Some(f) = st.fire.take() {
             // Unclaimed: settled at once, so a paused registrant is refused.
-            st.push(Entry {
-                r#gen: st.r#gen,
-                seq: f.seq,
-                due: f.due,
-                fired_at: f.fired_at,
-                status: Status::Superseded,
-                timed_out: false,
-                report: None,
-                done_at: None,
-                late: false,
-                stream_seqs: Vec::new(),
-            });
+            st.push(superseded(st.r#gen, &f));
         }
         st.phase = Phase::Idle;
         st.next = None;
@@ -1227,7 +1346,8 @@ impl Ctx<'_> {
         self.continue_removal();
     }
 
-    /// Steps 2 to 5, from whatever a stop left (TIMER-4).
+    /// Steps 2 to 5, from whatever a stop left (TIMER-4). Each marker deleted with its
+    /// record is answered first by [`Ctx::write`].
     fn continue_removal(&mut self) {
         let Some(st) = self.v.st.clone() else {
             return;
@@ -1243,9 +1363,6 @@ impl Ctx<'_> {
             let mut level = w.level;
             level.until = Some(now);
             self.write(Write::Win(Win { r#gen, level }));
-        }
-        if let Some(m) = self.v.def.as_ref().and_then(|d| d.last_request.clone()) {
-            self.answer_marker(&m);
         }
         if self.v.def.as_ref().is_some_and(|d| d.r#gen == r#gen) {
             self.write(Write::DeleteDef { r#gen });
@@ -1268,17 +1385,14 @@ impl Ctx<'_> {
         }
         // A stop between `def` and `st` is repaired before anything is answered.
         self.reconcile();
-        if r.command.expires() && self.now() - r.signed_at > REQUEST_VALID {
-            self.answer(&r.key, Answer::Refused(Refusal::Expired));
+        // A command's own answer survives the change it made, and is given before any
+        // check of its age or its generation (TIMER-4).
+        if let Some(m) = markers(&self.v).into_iter().find(|m| m.key == r.key) {
+            self.answer(&r.key, m.answer);
             return;
         }
-        // A command's own answer survives the change it made.
-        let markers = [
-            self.v.def.as_ref().and_then(|d| d.last_request.clone()),
-            self.v.st.as_ref().and_then(|s| s.marker().cloned()),
-        ];
-        if let Some(m) = markers.into_iter().flatten().find(|m| m.key == r.key) {
-            self.answer(&r.key, m.answer);
+        if r.command.expires() && self.now() - r.signed_at > REQUEST_VALID {
+            self.answer(&r.key, Answer::Refused(Refusal::Expired));
             return;
         }
         match &r.command {
@@ -1351,16 +1465,21 @@ impl Ctx<'_> {
             self.answer(&r.key, Answer::Refused(Refusal::Busy));
             return;
         }
-        // The marker about to be replaced gets its answer first.
+        // The marker about to be replaced gets its answer before the generation is
+        // taken: the `def` write must be the very next one.
         if let Some(m) = def.as_ref().and_then(|d| d.last_request.clone()) {
             self.answer_marker(&m);
         }
         // The `def` write takes the next sequence: that is its generation.
-        let new_gen = self.v.seq + 1;
+        let new_gen = Gen {
+            created: self.v.created,
+            rev: self.v.seq + 1,
+        };
         let answer = Answer::Accepted { r#gen: new_gen };
         let def = Def {
             r#gen: new_gen,
             spec: spec.clone(),
+            at: self.now(),
             last_request: Some(Marker {
                 key: r.key.clone(),
                 answer: answer.clone(),
@@ -1368,6 +1487,7 @@ impl Ctx<'_> {
             }),
         };
         self.write(Write::Def(def.clone()));
+        debug_assert_eq!(self.v.seq, new_gen.rev);
         let st = self.rebase(st, &def);
         self.put_st(st);
         self.window_level();
@@ -1392,18 +1512,7 @@ impl Ctx<'_> {
             // Unclaimed: settled at once.
             st.fire = None;
             st.phase = Phase::Idle;
-            st.push(Entry {
-                r#gen,
-                seq: f.seq,
-                due: f.due,
-                fired_at: f.fired_at,
-                status: Status::Superseded,
-                timed_out: false,
-                report: None,
-                done_at: None,
-                late: false,
-                stream_seqs: Vec::new(),
-            });
+            st.push(superseded(r#gen, &f));
         }
         if st.owes() {
             let answer = Answer::Cancelling { r#gen };
@@ -1436,28 +1545,30 @@ impl Ctx<'_> {
                 return;
             }
         };
-        if let Some(m) = st.request.as_ref().filter(|m| m.key == r.key) {
-            let seq = m.seq;
-            self.answer(&r.key, Answer::Fired { seq });
+        if st.fire.is_some() {
+            // At most one queued; a second request joins it. A one-shot's too: it goes
+            // when the fire in flight ends, finished or not (TIMER-11).
+            if st.queued.is_none() {
+                st.queued = Some(Marker {
+                    key: r.key.clone(),
+                    answer: Answer::Queued,
+                    at: self.now(),
+                });
+                self.put_st(st);
+            }
+            self.answer(&r.key, Answer::Queued);
             return;
         }
         if matches!(st.life, Life::Finished { .. }) {
             self.answer(&r.key, Answer::Refused(Refusal::Fire));
             return;
         }
-        if st.fire.is_some() {
-            // At most one queued; a second request joins it.
-            if st.queued.is_none() {
-                st.queued = Some(r.key.clone());
-                self.put_st(st);
-            }
-            self.answer(&r.key, Answer::Queued);
-            return;
-        }
         let now = self.now();
         self.allocate(st, now, false, Some(r.key.clone()));
     }
 
+    /// `pause` and `resume`: the change and its marker in one write, so a repeat is
+    /// answered from it and never applied twice.
     fn pause(&mut self, r: &Request, r#gen: Gen, until: Option<Secs>) {
         let mut st = match self.current(r#gen) {
             Ok(s) => s,
@@ -1470,12 +1581,17 @@ impl Ctx<'_> {
         if until.is_none() {
             self.rearm_after_pause(&mut st);
         }
-        self.put_st(st);
         let answer = if until.is_some() {
             Answer::Paused
         } else {
             Answer::Resumed
         };
+        st.request = Some(Marker {
+            key: r.key.clone(),
+            answer: answer.clone(),
+            at: self.now(),
+        });
+        self.put_st(st);
         self.answer(&r.key, answer);
         self.fire_due();
     }
@@ -1492,11 +1608,13 @@ impl Ctx<'_> {
             return;
         };
         let live = matches!(st.life, Life::Live | Life::Finished { .. });
+        // Only a call is ever claimed: decided by the delivery, not by the fire.
+        let call = matches!(self.delivery(), Some(Delivery::Call { .. }));
+        let def_ok = call && self.v.def.as_ref().is_some_and(|d| d.r#gen == r#gen);
         let fire = st
             .fire
             .clone()
-            .filter(|f| st.r#gen == r#gen && f.seq == seq && f.recipients.is_empty());
-        let def_ok = self.v.def.as_ref().is_some_and(|d| d.r#gen == r#gen);
+            .filter(|f| st.r#gen == r#gen && f.seq == seq);
         let Some(mut f) = fire.filter(|_| live && def_ok) else {
             self.answer(&r.key, Answer::Refused(Refusal::Fire));
             return;
@@ -1602,6 +1720,22 @@ impl Ctx<'_> {
         st.stale_reports += 1;
         self.put_st(st);
         self.answer(&r.key, Answer::Refused(Refusal::Stale));
+    }
+}
+
+/// The entry of an unclaimed fire that a cancel, a removal or an edit ends at once.
+fn superseded(r#gen: Gen, f: &InFlight) -> Entry {
+    Entry {
+        r#gen,
+        seq: f.seq,
+        due: f.due,
+        fired_at: f.fired_at,
+        status: Status::Superseded,
+        timed_out: false,
+        report: None,
+        done_at: None,
+        late: false,
+        stream_seqs: Vec::new(),
     }
 }
 

@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use chrono::{
-    DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone,
-    Timelike, Utc,
+    DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, Offset,
+    TimeZone, Timelike, Utc,
 };
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
@@ -136,10 +136,15 @@ fn cron_field(s: &str, lo: u32, hi: u32, what: &str) -> Result<(u64, bool), Sche
         if a < lo || b > hi || a > b {
             return Err(bad());
         }
+        // `b <= hi < 64`, so each bit fits; a step past the range ends it, checked so
+        // that a step near `u32::MAX` cannot wrap in release or panic in debug.
         let mut v = a;
         while v <= b {
             bits |= 1 << v;
-            v += step.unwrap_or(1);
+            match v.checked_add(step.unwrap_or(1)) {
+                Some(n) => v = n,
+                None => break,
+            }
         }
     }
     Ok((bits, s == "*"))
@@ -219,6 +224,27 @@ impl Cron {
         }
         None
     }
+
+    /// The last firing instant at or before `t`, within eight years.
+    pub fn at_or_before(&self, t: Secs) -> Option<Secs> {
+        let mut date = utc(t).with_timezone(&self.tz).date_naive();
+        for _ in 0..SEARCH_DAYS {
+            if self.day_matches(date) {
+                for h in (0..24).rev().filter(|h| self.hours & (1 << h) != 0) {
+                    for m in (0..60).rev().filter(|m| self.minutes & (1 << m) != 0) {
+                        let at = date.and_time(NaiveTime::from_hms_opt(h, m, 0)?);
+                        // Descending wall-clock order is descending instant order for
+                        // first instants (see `next_after`).
+                        if let Some(x) = local_first(self.tz, at).filter(|&x| x <= t) {
+                            return Some(x);
+                        }
+                    }
+                }
+            }
+            date = date.pred_opt()?;
+        }
+        None
+    }
 }
 
 /// A day set and a time span within each of those days, in the window's zone.
@@ -257,7 +283,8 @@ impl Span {
                 h.parse().map_err(|_| bad(s))?,
                 m.parse().map_err(|_| bad(s))?,
             );
-            if m > 59 || h * 60 + m > 1440 {
+            // The operands are bounded before the arithmetic: `24 * 60 + 59` fits.
+            if h > 24 || m > 59 || h * 60 + m > 1440 {
                 return Err(bad(s));
             }
             Ok(h * 60 + m)
@@ -361,31 +388,70 @@ impl Window {
             .any(|s| s.on(d) && i64::from(s.start) * 60 <= tod && tod < i64::from(s.end) * 60)
     }
 
-    /// The instant a local `(date, minute)` begins; a skipped wall time begins when the
-    /// skip ends.
-    fn instant(&self, d: NaiveDate, minute: u16) -> Option<Secs> {
-        let midnight = d.and_hms_opt(0, 0, 0)?;
-        (0..=180).find_map(|extra| {
+    /// Every instant at which a local `(date, minute)` begins: both instants of a time
+    /// that a zone change repeats; for a skipped time, the instant the skip ends.
+    fn instants(&self, d: NaiveDate, minute: u16) -> Vec<Secs> {
+        let Some(midnight) = d.and_hms_opt(0, 0, 0) else {
+            return Vec::new();
+        };
+        for extra in 0..=180 {
             let at = midnight + Duration::minutes(i64::from(minute) + extra);
-            local_first(self.tz, at)
-        })
-    }
-
-    /// Every instant at which the level may change, from local `from` for `days` days.
-    fn candidates(&self, from: NaiveDate, days: i64) -> Vec<Secs> {
-        let mut out = Vec::new();
-        let mut d = from;
-        for _ in 0..days {
-            out.extend(self.instant(d, 0));
-            for s in self.spans.iter().filter(|s| s.on(d)) {
-                out.extend(self.instant(d, s.start));
-                out.extend(self.instant(d, s.end));
-            }
-            match d.succ_opt() {
-                Some(n) => d = n,
-                None => break,
+            match self.tz.from_local_datetime(&at) {
+                LocalResult::Single(x) => return vec![x.timestamp()],
+                LocalResult::Ambiguous(a, b) => return vec![a.timestamp(), b.timestamp()],
+                LocalResult::None => {}
             }
         }
+        Vec::new()
+    }
+
+    fn offset(&self, t: Secs) -> i32 {
+        utc(t)
+            .with_timezone(&self.tz)
+            .offset()
+            .fix()
+            .local_minus_utc()
+    }
+
+    /// The instants within local day `d` at which the zone's offset changes: the wall
+    /// clock jumps there, so the level may change though no span edge is crossed.
+    fn transitions(&self, d: NaiveDate) -> Vec<Secs> {
+        let first = |d: NaiveDate| self.instants(d, 0).first().copied();
+        let (Some(a), Some(b)) = (first(d), d.succ_opt().and_then(first)) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut lo = a;
+        while lo < b {
+            let hi = (lo + 1800).min(b);
+            if self.offset(lo) != self.offset(hi) {
+                // The first second with the new offset.
+                let (mut x, mut y) = (lo, hi);
+                while y - x > 1 {
+                    let m = x + (y - x) / 2;
+                    if self.offset(m) == self.offset(lo) {
+                        x = m;
+                    } else {
+                        y = m;
+                    }
+                }
+                out.push(y);
+            }
+            lo = hi;
+        }
+        out
+    }
+
+    /// Every instant of local day `d` at which the level may change, in order: its
+    /// midnight, each span edge on both sides of a repeated time, and each offset
+    /// change.
+    fn day_candidates(&self, d: NaiveDate) -> Vec<Secs> {
+        let mut out = self.instants(d, 0);
+        for s in self.spans.iter().filter(|s| s.on(d)) {
+            out.extend(self.instants(d, s.start));
+            out.extend(self.instants(d, s.end));
+        }
+        out.extend(self.transitions(d));
         out.sort_unstable();
         out.dedup();
         out
@@ -394,20 +460,36 @@ impl Window {
     /// The first instant after `t` at which the level differs from the level at `t`.
     pub fn next_boundary(&self, t: Secs) -> Option<Secs> {
         let now = self.active_at(t);
-        let from = utc(t).with_timezone(&self.tz).date_naive().pred_opt()?;
-        self.candidates(from, SEARCH_DAYS)
-            .into_iter()
-            .find(|&c| c > t && self.active_at(c) != now)
+        let mut d = utc(t).with_timezone(&self.tz).date_naive().pred_opt()?;
+        for _ in 0..SEARCH_DAYS {
+            if let Some(c) = self
+                .day_candidates(d)
+                .into_iter()
+                .find(|&c| c > t && self.active_at(c) != now)
+            {
+                return Some(c);
+            }
+            d = d.succ_opt()?;
+        }
+        None
     }
 
     /// The last instant at or before `t` at which the level became what it is at `t`.
     pub fn last_boundary(&self, t: Secs) -> Option<Secs> {
         let now = self.active_at(t);
-        let from = utc(t).with_timezone(&self.tz).date_naive() - Duration::days(SEARCH_DAYS - 2);
-        self.candidates(from, SEARCH_DAYS)
-            .into_iter()
-            .rev()
-            .find(|&c| c <= t && self.active_at(c) == now && self.active_at(c - 1) != now)
+        let mut d = utc(t).with_timezone(&self.tz).date_naive().succ_opt()?;
+        for _ in 0..SEARCH_DAYS {
+            if let Some(c) = self
+                .day_candidates(d)
+                .into_iter()
+                .rev()
+                .find(|&c| c <= t && self.active_at(c) == now && self.active_at(c - 1) != now)
+            {
+                return Some(c);
+            }
+            d = d.pred_opt()?;
+        }
+        None
     }
 
     pub fn level(&self, t: Secs) -> Level {
@@ -475,8 +557,22 @@ impl Schedule {
         }
     }
 
+    /// The newest slot at or before `t` of a slotted form.
+    pub fn slot_at_or_before(&self, t: Secs) -> Option<Secs> {
+        match self {
+            Schedule::Every { period, offset } => {
+                let p = (*period).max(1);
+                Some(offset + (t - offset).div_euclid(p) * p)
+            }
+            Schedule::Cron(c) => c.at_or_before(t),
+            Schedule::Window(w) => w.last_boundary(t),
+            Schedule::After { .. } | Schedule::At { .. } => None,
+        }
+    }
+
     /// Slots in `[from, now]` for a slotted form, from `from` (itself a slot): how many,
-    /// and the newest. Counting stops at `cap`.
+    /// and the newest. Counting stops at `cap`; the newest is the newest whatever the
+    /// cap, since a catch-up fires it and judges its grace by it (TIMER-12).
     pub fn slots_due(&self, from: Secs, now: Secs, cap: u32) -> (u32, Option<Secs>) {
         if from > now || !self.is_slotted() {
             return (0, None);
@@ -489,14 +585,18 @@ impl Schedule {
                 Some(from + n * p),
             );
         }
-        let (mut n, mut newest, mut s) = (0u32, None, from);
-        while s <= now && n < cap {
-            n += 1;
-            newest = Some(s);
-            match self.slot_after(s) {
-                Some(x) => s = x,
-                None => break,
+        let (mut n, mut newest, mut s) = (0u32, None, Some(from));
+        while let Some(x) = s.filter(|&x| x <= now) {
+            if n == cap {
+                // More slots than counted: the newest is found from `now` itself.
+                return (
+                    n,
+                    self.slot_at_or_before(now).filter(|&y| y >= x).or(newest),
+                );
             }
+            n += 1;
+            newest = Some(x);
+            s = self.slot_after(x);
         }
         (n, newest)
     }
@@ -823,5 +923,131 @@ mod tests {
         // Case-insensitive, as repository keys are; the same everywhere it is computed.
         assert_eq!(train_timer_name(&at59.to_uppercase()).unwrap(), names[1]);
         assert!(train_timer_name(".hidden").is_err());
+    }
+
+    /// Checks a window's level around `t`: `since <= t < until`, the level is the same
+    /// at every minute between, and differs just before `since` and at `until`.
+    fn check_level(w: &Window, t: Secs) {
+        let a = w.active_at(t);
+        let l = w.level(t);
+        assert_eq!(l.active, a);
+        let (since, until) = (l.since.unwrap(), l.until.unwrap());
+        assert!(since <= t && t < until, "{t}: {since}..{until}");
+        assert_ne!(w.active_at(until), a, "{t}: the level at until");
+        assert_ne!(w.active_at(since - 1), a, "{t}: the level before since");
+        let mut x = since;
+        while x < until {
+            assert_eq!(w.active_at(x), a, "{t}: {x} inside {since}..{until}");
+            x += 60;
+        }
+    }
+
+    /// Review r5 on #816: Europe/London 01:30-02:30 on 25 October 2026. The span opens
+    /// at 00:30 UTC (BST), closes at 01:00 UTC when the clock goes back to 01:00 GMT,
+    /// opens again at 01:30 UTC and closes at 02:30 UTC. Every zone change, both ways,
+    /// in three zones (one with a half-hour change), agrees with `active_at`.
+    #[test]
+    fn window_boundaries_on_both_sides_of_a_clock_rollback() {
+        let span = || vec![Span::parse("*", "01:30", "02:30").unwrap()];
+        let w = Window::new("Europe/London", span(), BTreeSet::new()).unwrap();
+        let steps = [
+            ("2026-10-24T23:00:00Z", "2026-10-25T00:30:00Z"),
+            ("2026-10-25T00:30:00Z", "2026-10-25T01:00:00Z"),
+            ("2026-10-25T01:00:00Z", "2026-10-25T01:30:00Z"),
+            ("2026-10-25T01:30:00Z", "2026-10-25T02:30:00Z"),
+        ];
+        for (from, to) in steps {
+            assert_eq!(w.next_boundary(t(from)), Some(t(to)), "after {from}");
+        }
+        assert_eq!(
+            w.last_boundary(t("2026-10-25T01:15:00Z")),
+            Some(t("2026-10-25T01:00:00Z"))
+        );
+        assert_eq!(
+            w.level(t("2026-10-25T00:45:00Z")),
+            Level {
+                active: true,
+                since: Some(t("2026-10-25T00:30:00Z")),
+                until: Some(t("2026-10-25T01:00:00Z")),
+            }
+        );
+        for (zone, days) in [
+            ("Europe/London", ["2026-03-29", "2026-10-25"]),
+            ("America/New_York", ["2026-03-08", "2026-11-01"]),
+            ("Australia/Lord_Howe", ["2026-04-05", "2026-10-04"]),
+        ] {
+            let w = Window::new(zone, span(), BTreeSet::new()).unwrap();
+            for day in days {
+                let mid = t(&format!("{day}T00:00:00Z"));
+                let mut x = mid - 86_400;
+                while x < mid + 86_400 {
+                    check_level(&w, x);
+                    x += 900;
+                }
+            }
+        }
+    }
+
+    /// Review r5 on #816: past the count cap the newest slot is still the newest due,
+    /// not the last one counted.
+    #[test]
+    fn slots_due_keeps_the_newest_slot_past_the_cap() {
+        let hourly = Schedule::Cron(Cron::new("0 * * * *", "UTC").unwrap());
+        let from = t("2026-12-07T00:00:00Z");
+        assert_eq!(
+            hourly.slots_due(from, t("2026-12-07T05:00:00Z"), 2),
+            (2, Some(t("2026-12-07T05:00:00Z")))
+        );
+        assert_eq!(
+            hourly.slots_due(from, t("2026-12-07T05:30:00Z"), 2),
+            (2, Some(t("2026-12-07T05:00:00Z")))
+        );
+        assert_eq!(
+            hourly.slots_due(from, t("2026-12-07T05:30:00Z"), 100),
+            (6, Some(t("2026-12-07T05:00:00Z")))
+        );
+        let s = Schedule::Window(peak());
+        assert_eq!(
+            s.slots_due(t("2026-12-07T01:00:00Z"), t("2026-12-07T08:00:00Z"), 1),
+            (1, Some(t("2026-12-07T06:00:00Z")))
+        );
+        let every = Schedule::Every {
+            period: 60,
+            offset: 0,
+        };
+        assert_eq!(
+            every.slots_due(60, 60 * 200_000, 100_000),
+            (100_000, Some(60 * 200_000))
+        );
+        // The cron search back, across a skipped and a repeated local time.
+        let c = Cron::new("30 1 * * *", "Europe/London").unwrap();
+        assert_eq!(
+            c.at_or_before(t("2026-03-30T00:00:00Z")),
+            Some(t("2026-03-28T01:30:00Z"))
+        );
+        assert_eq!(
+            c.at_or_before(t("2026-10-25T02:00:00Z")),
+            Some(t("2026-10-25T00:30:00Z")),
+            "the repeat is not a slot"
+        );
+    }
+
+    /// Review r5 on #816: parser operands are bounded before any arithmetic, in debug
+    /// and release alike.
+    #[test]
+    fn parser_arithmetic_is_checked() {
+        let c = Cron::new("5/4294967295 * * * *", "UTC").unwrap();
+        assert_eq!(
+            c.next_after(t("2026-12-07T00:00:00Z")),
+            Some(t("2026-12-07T00:05:00Z"))
+        );
+        assert!(Cron::new("59/4294967295 23 * * *", "UTC").is_ok());
+        assert!(Cron::new("4294967295/1 * * * *", "UTC").is_err());
+        assert!(Cron::new("* * * * 0-4294967295", "UTC").is_err());
+        for bad in ["9999:00", "65535:59", "1093:00", "25:00", "24:01"] {
+            assert!(Span::parse("*", bad, "24:00").is_err(), "{bad}");
+            assert!(Span::parse("*", "00:00", bad).is_err(), "{bad}");
+        }
+        assert_eq!(Span::parse("*", "00:00", "24:00").unwrap().end, 1440);
     }
 }
