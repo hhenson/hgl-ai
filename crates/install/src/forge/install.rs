@@ -712,7 +712,7 @@ fn unit_config_path(unit_text: &str) -> Option<String> {
         return None;
     }
     let mut section = String::new();
-    let mut command: Option<String> = None;
+    let mut commands: Vec<String> = Vec::new();
     for l in logical.iter().map(|l| l.trim()) {
         if l.is_empty() || l.starts_with(['#', ';']) {
             continue;
@@ -728,10 +728,17 @@ fn unit_config_path(unit_text: &str) -> Option<String> {
             && key.trim() == "ExecStart"
         {
             let v = value.trim();
-            command = (!v.is_empty()).then(|| v.to_string());
+            if v.is_empty() {
+                commands.clear();
+            } else {
+                commands.push(v.to_string());
+            }
         }
     }
-    let command = command?;
+    // A service runs one start command. A list of several (a repeated assignment with no reset
+    // between) is a unit the manager would not load as a service, and which of them is the
+    // forge cannot be established.
+    let [command] = <[String; 1]>::try_from(commands).ok()?;
     let prefix_end = command
         .find(|c: char| !"@-:+!".contains(c))
         .unwrap_or(command.len());
@@ -791,11 +798,15 @@ fn unit_state(sys: &dyn System, f: &ForgeInstall, s: &ForgeServer) -> Result<Uni
     }
     // `{ path=... ; argv[]=/x web --config /y ; ignore_errors=no ; ... }`
     let exec = show("ExecStart")?;
-    let argv = exec
-        .split_once("argv[]=")
-        .map(|(_, rest)| rest.split(" ; ").next().unwrap_or_default().to_string())
-        .unwrap_or_default();
-    let config = config_arg(&argv.split_whitespace().collect::<Vec<_>>());
+    // Every command of the list, not the first: more than one cannot be established.
+    let mut argvs = exec
+        .split("argv[]=")
+        .skip(1)
+        .map(|rest| rest.split(" ; ").next().unwrap_or_default().to_string());
+    let config = match (argvs.next(), argvs.next()) {
+        (Some(argv), None) => config_arg(&argv.split_whitespace().collect::<Vec<_>>()),
+        _ => None,
+    };
     let pid = show("MainPID")?.parse::<u32>().unwrap_or(0);
     let running = if pid > 0 {
         let o = sys
@@ -2629,6 +2640,34 @@ unit_dir = "{d}/units"
     }
 
     #[test]
+    fn a_loaded_unit_with_more_than_one_start_command_is_not_adopted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, _, _) = populated(dir.path());
+        let ours = format!("{}/data/custom/conf/app.ini", dir.path().display());
+        // The manager lists every command; the first is ours, a second runs something else.
+        for second in [
+            "/y web --config /etc/other.ini",
+            &format!("/x web --config {ours}"),
+        ] {
+            let sys = host_opts(
+                dir.path(),
+                b"binary",
+                sha(b"binary", "15.0.12"),
+                HostOpts {
+                    service_uid: Some(4242),
+                    unit_exec: Some(format!(
+                        "/x web --config {ours} ; ignore_errors=no ; }}\nExecStart={{ path=/y ; argv[]={second}"
+                    )),
+                    ..HostOpts::default()
+                },
+            );
+            let e = install(&sys, &f).unwrap_err().to_string();
+            assert!(e.contains("--config"), "{second}: {e}");
+            assert!(sys.runs().is_empty(), "{:?}", sys.runs());
+        }
+    }
+
+    #[test]
     fn a_dangling_staged_unit_is_an_unreadable_unit_not_an_absent_one() {
         let dir = tempfile::tempdir().unwrap();
         let f = forge(dir.path());
@@ -2822,6 +2861,13 @@ unit_dir = "{d}/units"
             cfg(&svc("ExecStart=/x web --config \"/a b/app.ini\"")),
             Some("/a b/app.ini".into())
         );
+        // Two commands with no reset between are a list; which is the forge cannot be said.
+        assert_eq!(
+            cfg(&svc(
+                "ExecStart=/x web --config /a/app.ini\nExecStart=/y web --config /a/app.ini"
+            )),
+            None
+        );
         assert_eq!(
             cfg(&svc("ExecStart=/x --config /a/1.ini --config /a/2.ini")),
             Some("/a/2.ini".into())
@@ -2885,7 +2931,7 @@ unit_dir = "{d}/units"
         );
         assert_eq!(
             cfg(&svc(
-                "ExecStart=/x --config /a/app.ini \\ \nExecStart=/x --config /b/app.ini"
+                "ExecStart=/x --config /a/app.ini \\ \nExecStart=\nExecStart=/x --config /b/app.ini"
             )),
             Some("/b/app.ini".into()),
             "a backslash that is followed by a space continues nothing: the next line is its own"
