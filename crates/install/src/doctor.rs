@@ -233,11 +233,19 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             None
         }
     };
-    if let Some(f) = cfg.as_ref().and_then(|c| c.forge_install_resolved()) {
-        match crate::forge::api::Client::new(&f.url) {
+    match cfg.as_ref().map(|c| c.resolve_forge_install()) {
+        Some(Ok(Some(f))) => match crate::forge::api::Client::new(&f.url) {
             Ok(client) => out.extend(forge::checks(sys, &f, &client).await),
-            Err(e) => out.push(Check::fail("forge service", e, "check [forge] url")),
-        }
+            Err(e) => out.push(Check::fail("forge service", e, "check [forge_install] url")),
+        },
+        // A [forge_install] that does not resolve against the shared [forge] profiles is a
+        // failure to report, not a forge to skip.
+        Some(Err(e)) => out.push(Check::fail(
+            "forge install",
+            e.to_string(),
+            "check [forge_install] profile against [forge.profiles]",
+        )),
+        _ => {}
     }
     let reinstall = cfg.as_ref().map_or_else(
         || "`hgl-ai client install`".to_string(),
@@ -1372,9 +1380,18 @@ fn landing_train_check(sys: &dyn System, repo: &str) -> Check {
 fn github_defaults_check(text: &str, cfg: &Config) -> Check {
     let parsed = text.parse::<toml::Value>().ok();
     let github = parsed.as_ref().and_then(|v| v.get("github"));
+    let default_forge_profile = cfg.forge.as_ref().and_then(|forge| {
+        forge
+            .default_profile
+            .as_deref()
+            .and_then(|id| forge.profiles.get(id))
+    });
     let mut missing: Vec<&str> = ["owner", "repos", "wrapper", "gate", "pins", "pin_branch"]
         .into_iter()
-        .filter(|key| github.and_then(|g| g.get(key)).is_none())
+        .filter(|key| {
+            github.and_then(|g| g.get(key)).is_none()
+                && (*key != "owner" || default_forge_profile.is_none())
+        })
         .collect();
     if (cfg.github.repos.iter().any(|r| r == "hgl-ai") || cfg.github.gate.contains_key("hgl-ai"))
         && github
@@ -1391,7 +1408,7 @@ fn github_defaults_check(text: &str, cfg: &Config) -> Check {
         Check::warn(
             "github defaults",
             format!("compiled defaults in use: {}", missing.join(", ")),
-            "set these [github] keys explicitly; see examples/hgl-github.toml for the HGL fleet",
+            "set these [github] keys explicitly, or owner in the default forge profile; see examples/hgl-github.toml for the HGL fleet",
         )
     }
 }
@@ -1584,6 +1601,12 @@ mod tests {
         );
         let cfg: Config = toml::from_str(&example).unwrap();
         assert_eq!(github_defaults_check(&example, &cfg).level, Level::Ok);
+
+        let no_default = example.replace("default_profile = \"github\"\n", "");
+        let cfg: Config = toml::from_str(&no_default).unwrap();
+        let check = github_defaults_check(&no_default, &cfg);
+        assert_eq!(check.level, Level::Warn);
+        assert!(check.detail.contains("owner"));
 
         let missing_tier = example.replace("tier3_paths = [", "other_paths = [");
         let check = github_defaults_check(&missing_tier, &cfg);

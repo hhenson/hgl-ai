@@ -115,30 +115,33 @@ fn public_segment(value: &str) -> Option<&str> {
     safe.then_some(value)
 }
 
-/// The page's public link metadata from the legacy `[github]` settings: every configured
-/// repository gets the same owner and web root, sanitized to what the page may link to.
-/// The shared `[forge]` resolver replaces this projection; the session shape stays the
-/// same.
-fn public_links(github: &hgl_ai_config::Github) -> std::collections::BTreeMap<String, ForgeLink> {
-    let web_base = public_web_base(&github.web_url);
-    let owner = public_segment(&github.owner);
-    github
-        .repos
-        .iter()
-        .map(|repo| {
-            let link = match (owner, public_segment(repo)) {
+/// The page's public link metadata from the shared resolver. The session shape stays
+/// `<repo> -> {owner, web_base}`; provider, API and clone settings never leave the server.
+fn public_links(
+    config: &hgl_ai_config::Config,
+) -> Result<std::collections::BTreeMap<String, ForgeLink>, ApiError> {
+    let resolved = config.resolve_forge_repos().map_err(|_| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "invalid forge configuration",
+        )
+    })?;
+    Ok(resolved
+        .into_iter()
+        .map(|(repo, profile)| {
+            let link = match (public_segment(&profile.owner), public_segment(&repo)) {
                 (Some(owner), Some(_)) => ForgeLink {
                     owner: owner.to_owned(),
-                    web_base: web_base.clone(),
+                    web_base: public_web_base(&profile.web_base),
                 },
                 _ => ForgeLink {
                     owner: String::new(),
                     web_base: String::new(),
                 },
             };
-            (repo.clone(), link)
+            (repo, link)
         })
-        .collect()
+        .collect())
 }
 
 /// `GET /api/session`
@@ -173,7 +176,7 @@ pub async fn session_info(
         stale_after_secs: app.cfg.stale_after().as_secs(),
         hosts_ttl_secs: hgl_ai_bus::HOSTS_TTL.as_secs(),
         github_repos: app.cfg.github.repos.clone(),
-        forge_links: public_links(&app.cfg.github),
+        forge_links: public_links(&app.cfg)?,
         work_labels: app.cfg.github.work_labels.clone(),
         timezone: app.cfg.owner.timezone.name(),
     }))
@@ -262,12 +265,14 @@ mod tests {
         web_url: &str,
         repos: &[&str],
     ) -> std::collections::BTreeMap<String, ForgeLink> {
-        public_links(&hgl_ai_config::Github {
+        let mut config = hgl_ai_config::Config::new("test");
+        config.github = hgl_ai_config::Github {
             owner: owner.into(),
             web_url: web_url.into(),
             repos: repos.iter().map(|r| (*r).to_string()).collect(),
             ..hgl_ai_config::Github::default()
-        })
+        };
+        public_links(&config).unwrap()
     }
 
     #[test]

@@ -1022,16 +1022,22 @@ separate (hgl-ai#826, #827).
 This section's `[forge_install]` is private to the install: how this host installs,
 provisions and checks the forge, and which token it holds. The shared `[forge]` profiles
 (endpoints, owners and the per-repository selection; hgl-ai#839, #847) are not defined here.
-`ForgeInstall::resolve` is the one place that reads them for the install; until that
-resolver lands it takes the owner and repositories from `[github] owner, repos` (this
-section may name its own) and the address from `url`.
+`profile` names the `[forge.profiles.<id>]` this installation serves (a Forgejo profile): its
+owner and `web_base` are this forge's owner and address, and its repositories are those of
+`[github] repos` that resolve to it (`forge.repos.<repo>.profile`), or the subset `repos`
+names. A repository of that profile with another owner is refused: one installation, one
+owner. `url`, when given, is the address the install and its checks use instead of the
+profile's `web_base`. With no `[forge]` table (the legacy fleet), `owner`, `url` and
+`[github] repos` are what remain. A `[forge]` table with no `profile` here, or a `profile`
+with no `[forge]`, or a GitHub profile, is refused.
 
 ```toml
 [forge_install]
 product = "forgejo"
 lts_line = "15"
 version = "15.0.12"            # what `forge install` installs; `forge upgrade` moves it
-url = "https://forge.example"  # as clients see it (a TLS proxy in front is fine)
+profile = "local"              # the [forge.profiles.local] this installation serves
+url = "http://127.0.0.1:3000"  # optional: the address the install uses (default: its web_base)
 binary = "/usr/local/bin/forgejo"   # a link `forge install` makes to the release in bin_dir
 code_owner = "owner-login"     # optional: the repository code owner (CODEOWNERS)
 seat_access = "interim"        # or "confined", after cut-over (FORGE-19)
