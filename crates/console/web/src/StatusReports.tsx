@@ -1,8 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
-import { useEffect } from "react";
+import { createContext, useContext, useEffect } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { getReports } from "./api";
+import { forgeRepoRoots, forgeUrl, type ForgeLinks } from "./forge";
 import { Stamp } from "./OwnerTime";
 
 const elements = ["h1", "h2", "h3", "h4", "h5", "h6", "p", "br", "ul", "ol", "li",
@@ -14,17 +15,19 @@ const cells: Components = {
   td: ({ children }) => <td>{children}</td>,
 };
 
-function githubUrl(value: string): string | undefined {
-  try {
-    const url = new URL(value);
-    if (url.origin === "https://github.com" && url.protocol === "https:" && !url.username && !url.password) return url.href;
-  } catch { /* Relative and malformed destinations have no href. */ }
-  return undefined;
-}
+/** Resolved public per-repository link metadata: owner text links only under its roots. */
+export const ForgeLinksContext = createContext<ForgeLinks | undefined>(undefined);
 
 export function OwnerMarkdown({ children }: { children: string }) {
+  const roots = forgeRepoRoots(useContext(ForgeLinksContext));
   return (
-    <Markdown remarkPlugins={[remarkGfm]} allowedElements={elements} components={cells} unwrapDisallowed urlTransform={githubUrl}>
+    <Markdown
+      remarkPlugins={[remarkGfm]}
+      allowedElements={elements}
+      components={cells}
+      unwrapDisallowed
+      urlTransform={(value) => forgeUrl(value, roots)}
+    >
       {children}
     </Markdown>
   );

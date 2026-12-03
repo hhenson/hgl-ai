@@ -408,6 +408,18 @@ impl ScopedKv<'_> {
             .await
     }
 
+    /// Compare-and-set purge of `key` and all of its prior historical revisions in the KV
+    /// stream via NATS subject rollup (`KV-Operation: PURGE`, `Nats-Rollup: sub`),
+    /// asserting `expected_last_subject_sequence == revision` so a displaced writer cannot
+    /// purge a reused slot.
+    pub(crate) async fn purge_at(&self, key: &str, revision: u64) -> Result<u64> {
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert("KV-Operation", "PURGE");
+        headers.insert("Nats-Rollup", "sub");
+        self.update(key, Publish::build().headers(headers), revision)
+            .await
+    }
+
     pub(crate) async fn update(&self, key: &str, publish: Publish, revision: u64) -> Result<u64> {
         let kv_subject = format!("$KV.{}.{key}", self.bucket);
         let subject = if self.api == LEGACY_API {
@@ -522,7 +534,7 @@ impl ScopedKv<'_> {
     }
 }
 
-fn is_put(m: &StreamMessage) -> bool {
+pub(crate) fn is_put(m: &StreamMessage) -> bool {
     !m.headers
         .get("KV-Operation")
         .is_some_and(|op| matches!(op.as_str(), "DEL" | "PURGE"))

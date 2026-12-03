@@ -3,6 +3,7 @@
 // becomes, per table, one transaction of the rows that changed (by row id).
 
 import { diffRows, isEmpty, type Row, type Transaction } from "./diff";
+import type { ForgeLinks } from "./forge";
 import { parseBacklog } from "./parse";
 import { type Bucket, type Context, derive, emptyRaw, notes, type Raw, type Source, type TabNote, TABLES, TABS } from "./tables";
 
@@ -158,9 +159,9 @@ export class Store {
     return parseBacklog(this.raw.HGL_STATE.get("backlog") ?? "").open;
   }
 
-  /** `[github] owner`, once the console has said. */
-  githubOwner(): string | undefined {
-    return this.ctx.githubOwner;
+  /** Resolved public per-repository link metadata, once the console has said. */
+  forgeLinks(): ForgeLinks | undefined {
+    return this.ctx.forgeLinks;
   }
 
   /** A table's rows now. */
