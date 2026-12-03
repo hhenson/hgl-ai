@@ -388,32 +388,58 @@ fn verify_pid_is_store_nats_server(proc_root: &Path, pid: u32, store: &Path) -> 
     Ok(())
 }
 
-fn proc_exited(proc_pid: &Path) -> bool {
-    if matches!(
-        std::fs::metadata(proc_pid),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound
-    ) {
-        return true;
-    }
-    let Ok(status) = std::fs::read_to_string(proc_pid.join("status")) else {
-        return false;
-    };
-    let mut state: Option<char> = None;
-    let mut threads: Option<u64> = None;
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("State:") {
-            if state.is_some() {
-                return false;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcStatus {
+    Reaped,
+    DeadSingleThread,
+    Live,
+    Ambiguous,
+}
+
+fn parse_proc_status(proc_pid: &Path) -> ProcStatus {
+    match std::fs::read_to_string(proc_pid.join("status")) {
+        Ok(status) => {
+            let mut state: Option<char> = None;
+            let mut threads: Option<u64> = None;
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("State:") {
+                    if state.is_some() {
+                        return ProcStatus::Ambiguous;
+                    }
+                    state = rest.trim_start().chars().next();
+                } else if let Some(rest) = line.strip_prefix("Threads:") {
+                    if threads.is_some() {
+                        return ProcStatus::Ambiguous;
+                    }
+                    threads = rest.trim().parse::<u64>().ok();
+                }
             }
-            state = rest.trim_start().chars().next();
-        } else if let Some(rest) = line.strip_prefix("Threads:") {
-            if threads.is_some() {
-                return false;
+            match (state, threads) {
+                (Some('Z' | 'X'), Some(1)) => ProcStatus::DeadSingleThread,
+                (Some('Z' | 'X'), _) => ProcStatus::Ambiguous,
+                (Some(_), Some(_)) => ProcStatus::Live,
+                _ => ProcStatus::Ambiguous,
             }
-            threads = rest.trim().parse::<u64>().ok();
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if matches!(
+                std::fs::metadata(proc_pid),
+                Err(me) if me.kind() == std::io::ErrorKind::NotFound
+            ) {
+                ProcStatus::Reaped
+            } else {
+                ProcStatus::Ambiguous
+            }
+        }
+        Err(_) => ProcStatus::Ambiguous,
     }
-    matches!(state, Some('Z' | 'X')) && threads == Some(1)
+}
+
+fn proc_exited(proc_pid: &Path) -> bool {
+    matches!(
+        parse_proc_status(proc_pid),
+        ProcStatus::Reaped | ProcStatus::DeadSingleThread
+    )
 }
 
 fn proc_disjoint_foreign(
@@ -520,6 +546,7 @@ fn verify_cold_store_via_proc(
         let fd_dir = entry.path().join("fd");
         match std::fs::read_dir(&fd_dir) {
             Ok(fds) => {
+                let mut matched_fd = false;
                 for fd_res in fds {
                     let fd = match fd_res {
                         Ok(f) => f,
@@ -539,6 +566,7 @@ fn verify_cold_store_via_proc(
                     match std::fs::read_link(fd.path()) {
                         Ok(target) if target.starts_with(&canon_store) => {
                             active.push(pid);
+                            matched_fd = true;
                             break;
                         }
                         Ok(_) => {}
@@ -551,6 +579,21 @@ fn verify_cold_store_via_proc(
                         }
                         Err(_) => {}
                     }
+                }
+                // A privileged reader can enumerate an empty fd dir on a zombie leader while a
+                // surviving sibling thread still holds the store open (`Z/2` or ambiguous status).
+                if !matched_fd
+                    && nats
+                    && !proc_disjoint_foreign(
+                        &entry.path(),
+                        &canon_store,
+                        configured_sd.as_deref(),
+                        canon_configured.as_deref(),
+                        self_uid,
+                    )
+                    && parse_proc_status(&entry.path()) == ProcStatus::Ambiguous
+                {
+                    active.push(pid);
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1926,5 +1969,47 @@ hub_store_dir = "{d}/hub-store"
         }
         let _ =
             std::fs::set_permissions(p_inacc.join("fd"), std::fs::Permissions::from_mode(0o700));
+        std::fs::remove_dir_all(&p_inacc).unwrap();
+
+        // Readable but empty leader fd dir (e.g. privileged reader) must still reject a zombie
+        // leader with a surviving sibling thread (`Z/2`) or ambiguous status, while accepting `Z/1`.
+        let p_zleader = proc_root.join("4246");
+        std::fs::create_dir_all(p_zleader.join("fd")).unwrap();
+        std::fs::create_dir_all(p_zleader.join("task/4247/fd")).unwrap();
+        std::fs::write(p_zleader.join("comm"), b"nats-server\n").unwrap();
+        std::fs::write(p_zleader.join("cmdline"), b"").unwrap();
+        symlink(
+            store.join("jetstream.lck"),
+            p_zleader.join("task/4247/fd/3"),
+        )
+        .unwrap();
+        std::fs::write(
+            p_zleader.join("task/4247/status"),
+            b"Name:\tnats-server\nState:\tS (sleeping)\nThreads:\t2\n",
+        )
+        .unwrap();
+        std::fs::write(
+            p_zleader.join("status"),
+            b"Name:\tnats-server\nState:\tZ (zombie)\nThreads:\t2\n",
+        )
+        .unwrap();
+        let z2_err = verify_cold_store_via_proc(&proc_root, &store, None).unwrap_err();
+        assert!(z2_err.to_string().contains("4246"), "{z2_err}");
+
+        std::fs::write(
+            p_zleader.join("status"),
+            b"Name:\tnats-server\nState:\tZ (zombie)\n",
+        )
+        .unwrap();
+        let z_ambig_err = verify_cold_store_via_proc(&proc_root, &store, None).unwrap_err();
+        assert!(z_ambig_err.to_string().contains("4246"), "{z_ambig_err}");
+
+        std::fs::remove_dir_all(p_zleader.join("task")).unwrap();
+        std::fs::write(
+            p_zleader.join("status"),
+            b"Name:\tnats-server\nState:\tZ (zombie)\nThreads:\t1\n",
+        )
+        .unwrap();
+        verify_cold_store_via_proc(&proc_root, &store, None).unwrap();
     }
 }
