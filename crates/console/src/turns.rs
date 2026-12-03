@@ -111,6 +111,7 @@ impl Filter {
         hits.extend(r.summary.clone());
         hits.extend(r.error.clone());
         hits.extend(r.effort.clone());
+        hits.extend(r.thinking.iter().map(|t| t.text.clone()));
         hits.extend(r.trigger.iter().map(|t| t.preview.clone()));
         for a in &r.actions {
             match a {
@@ -237,7 +238,7 @@ pub async fn detail(State(app): AppState, h: HeaderMap, Path(id): Path<String>) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hgl_ai_proto::turns::{RECORD_VERSION, TurnAction, TurnTarget, TurnTrigger};
+    use hgl_ai_proto::turns::{RECORD_VERSION, TurnAction, TurnTarget, TurnThinking, TurnTrigger};
     use hgl_ai_proto::{Family, Kind, Role, Runtime, Seat};
 
     fn record(id: &str, seat: &str, outcome: &str) -> TurnRecord {
@@ -294,6 +295,12 @@ mod tests {
             argv: "cargo test -p hgl-ai-console".into(),
             exit: Some(0),
         });
+        r.thinking = Some(TurnThinking {
+            kind: "summary".into(),
+            runtime: Runtime::Claude,
+            text: "checked the retention window".into(),
+            truncated: false,
+        });
         let keep = |seat: &str, role: &str, outcome: &str, task: &str, q: &str| {
             Filter::new(&TurnSearch {
                 seat: seat.into(),
@@ -313,7 +320,13 @@ mod tests {
         assert!(keep("", "", "clean", "", ""));
         assert!(keep("", "", "", "hgl-ai#728", ""));
         assert!(!keep("", "", "", "hgl-ai#729", ""));
-        for q in ["reviewed", "cargo test", "review the head", "opus"] {
+        for q in [
+            "reviewed",
+            "cargo test",
+            "review the head",
+            "opus",
+            "retention window",
+        ] {
             assert!(keep("", "", "", "", q), "{q}");
         }
         assert!(!keep("", "", "", "", "landed"));
@@ -341,13 +354,56 @@ mod tests {
             "clean",
         );
         r.summary = Some(format!("token=ghp_abcdefghijklmnop and {home}"));
+        r.thinking = Some(TurnThinking {
+            kind: "summary".into(),
+            runtime: Runtime::Claude,
+            text: format!(
+                "used ghp_abcdefghijklmnop under `{home}/my dir` and `/srv/private/my secret dir`; \
+                 `cargo run --dir /srv/command/file`? and `cp \"/srv/quoted file\" /srv/out`!"
+            ),
+            truncated: false,
+        });
         let payload = serde_json::to_vec(&r).unwrap();
         let subject = r.subject();
         let served = read(&payload, &subject, "20261202T150000Z").unwrap();
         let text = serde_json::to_string(&served).unwrap();
         assert!(!text.contains("ghp_") && !text.contains(&home), "{text}");
+        assert!(!text.contains("/srv/private"), "{text}");
+        assert!(
+            !text.contains("secret dir") && !text.contains("my dir"),
+            "{text}"
+        );
+        assert!(!text.contains("/srv/command/file"), "{text}");
+        assert!(!text.contains("/srv/quoted file"), "{text}");
+        assert!(!text.contains("/srv/out"), "{text}");
+        let thinking = served.thinking.as_ref().unwrap();
+        assert!(thinking.text.contains("[redacted]"), "{text}");
+        assert_eq!(
+            thinking.text.matches("[path]").count(),
+            5,
+            "quoted paths and command arguments are masked: {text}"
+        );
+        assert!(
+            thinking.text.contains("`cargo run --dir [path]`?"),
+            "{text}"
+        );
+        assert!(thinking.text.contains("`cp \"[path]\" [path]`!"), "{text}");
         assert!(read(&payload, "hgl.turns.record.other", "20261202T150000Z").is_none());
         assert!(read(b"not json", &subject, "20261202T150000Z").is_none());
+    }
+
+    /// The wire omits empty vectors; the web API client restores them before a view
+    /// reads `actions` or `trigger` (hgl-ai#728 r6).
+    #[test]
+    fn empty_trigger_and_action_arrays_are_omitted_from_the_wire() {
+        let r = record(
+            "20261202T143100Z-build-1-architect-1-1",
+            "architect",
+            "clean",
+        );
+        let json = serde_json::to_value(&r).unwrap();
+        assert!(json.get("trigger").is_none(), "{json}");
+        assert!(json.get("actions").is_none(), "{json}");
     }
 
     #[test]

@@ -4,9 +4,9 @@
 //!
 //! The record is assembled from allowlisted fields only: the notes that triggered the
 //! turn, the actions it took (notes, GitHub operations, commands, decisions and status
-//! posts), the runtime's closing summary, and the bridge's own outcome. Every free-text
-//! field is redacted and bounded here, and the whole record is kept under
-//! [`RECORD_MAX`]; the console redacts again before it serves one.
+//! posts), the runtime's closing summary and thinking text, and the bridge's own
+//! outcome. Every free-text field is redacted and bounded here, and the whole record is
+//! kept under [`RECORD_MAX`]; the console redacts again before it serves one.
 
 use std::time::Duration;
 
@@ -39,7 +39,7 @@ pub const ACTION_MAX: usize = 128;
 pub const ACTION_TEXT_MAX: usize = 512;
 /// The runtime's closing summary.
 pub const SUMMARY_MAX: usize = 8 << 10;
-/// A thinking summary (phase 4; this build never captures one).
+/// A runtime's thinking text or summary (phase 4).
 pub const THINKING_MAX: usize = 16 << 10;
 /// A turn's error message.
 pub const ERROR_MAX: usize = 512;
@@ -141,8 +141,10 @@ impl TurnAction {
     }
 }
 
-/// The runtime's thinking summary (phase 4). `kind` is `summary`, `full` or `none`; this
-/// phase publishes no thinking.
+/// The runtime's thinking summary (hgl-ai#728 phase 4). `kind` is `summary` (the
+/// runtime's own summary), `full` (thinking text the runtime exposed) or `none` (the
+/// runtime exposed nothing this turn, which the console names). `text` is model output:
+/// it is redacted and bounded like every other free-text field and shown as plain text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnThinking {
     pub kind: String,
@@ -240,7 +242,9 @@ impl TurnRecord {
         }
         if let Some(thinking) = &mut self.thinking {
             thinking.kind = sanitize_field(&thinking.kind, task_dir, 16);
-            thinking.text = sanitize_text(&thinking.text, task_dir, THINKING_MAX);
+            let (text, clipped) = sanitize_text_bounded(&thinking.text, task_dir, THINKING_MAX);
+            thinking.text = text;
+            thinking.truncated |= clipped;
         }
         // The key is a constant, never free text; keep only the v1 key.
         if self
@@ -310,6 +314,14 @@ impl TurnRecord {
         {
             return Err("turn record: invalid runbook reference".into());
         }
+        if let Some(thinking) = &self.thinking {
+            if !matches!(thinking.kind.as_str(), "summary" | "full" | "none") {
+                return Err("turn record: invalid thinking kind".into());
+            }
+            if thinking.text.len() > THINKING_MAX {
+                return Err("turn record: thinking is too long".into());
+            }
+        }
         Ok(())
     }
 }
@@ -370,7 +382,9 @@ fn stamp_or(at: &mut String, now: &str) {
 /// One line: task directory to `$TASK`, credentials and home paths redacted, other
 /// absolute paths to `[path]`, control characters escaped, bounded.
 pub fn sanitize_field(s: &str, task_dir: Option<&str>, max: usize) -> String {
-    let s = mask_paths(&redact(&replace_task_dir(s, task_dir)));
+    // Paths before credentials: a quoted path with spaces must be one value for the
+    // path matcher, and masking it whole can only hide more.
+    let s = redact(&mask_paths(&replace_task_dir(s, task_dir)));
     let s = if is_plain(&s) { s } else { escape(&s) };
     clip(s, max)
 }
@@ -378,9 +392,17 @@ pub fn sanitize_field(s: &str, task_dir: Option<&str>, max: usize) -> String {
 /// Several lines: ANSI and control characters stripped but newlines kept, everything else
 /// as [`sanitize_field`] and bounded.
 pub fn sanitize_text(s: &str, task_dir: Option<&str>, max: usize) -> String {
+    sanitize_text_bounded(s, task_dir, max).0
+}
+
+/// [`sanitize_text`] and whether the bound cut the text. The turn record uses the flag to
+/// mark a truncated thinking summary; redaction runs first, so the flag is about the
+/// rendered text.
+fn sanitize_text_bounded(s: &str, task_dir: Option<&str>, max: usize) -> (String, bool) {
     let s = strip_controls(s);
-    let s = mask_paths(&redact(&replace_task_dir(&s, task_dir)));
-    clip(s, max)
+    let s = redact(&mask_paths(&replace_task_dir(&s, task_dir)));
+    let clipped = s.len() > max;
+    (clip(s, max), clipped)
 }
 
 fn replace_task_dir(s: &str, task_dir: Option<&str>) -> String {
@@ -390,54 +412,125 @@ fn replace_task_dir(s: &str, task_dir: Option<&str>) -> String {
     }
 }
 
-/// Whitespace-delimited absolute paths and file URIs become `[path]`; punctuation around
-/// a token and a leading `--key=` stay for readability.
+/// Punctuation that can surround a word, outside its quote delimiters.
+const WORD_LEAD: [char; 4] = ['(', '[', '{', '<'];
+const WORD_TAIL: [char; 7] = [')', ']', '}', '>', ',', ';', '.'];
+
+/// Rescanning nested delimiters stays bounded: past this depth the remainder is masked
+/// instead of parsed. Legitimate spans nest at most once per delimiter kind.
+const MASK_DEPTH_MAX: usize = 8;
+
+/// Absolute paths and file URIs become `[path]`; punctuation around a token and a
+/// leading `--key=` stay for readability. A quoted span (backticks included) keeps the
+/// spaces inside it, so a path with spaces is masked whole, never by its suffix. A span
+/// that is not itself one path (a command in inline code) is masked word by word inside.
 fn mask_paths(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for chunk in s.split_inclusive(char::is_whitespace) {
-        let ws: usize = chunk
-            .chars()
-            .rev()
-            .take_while(|c| c.is_whitespace())
-            .map(char::len_utf8)
-            .sum();
-        let (word, space) = chunk.split_at(chunk.len() - ws);
-        push_word(&mut out, word);
-        out.push_str(space);
-    }
+    mask_into(&mut out, s);
     out
 }
 
-fn push_word(out: &mut String, word: &str) {
-    let lead = word.len()
-        - word
-            .trim_start_matches(['(', '[', '{', '\'', '"', '<'])
-            .len();
+fn mask_into(out: &mut String, s: &str) {
+    mask_into_depth(out, s, 0);
+}
+
+fn mask_into_depth(out: &mut String, s: &str, depth: usize) {
+    if depth > MASK_DEPTH_MAX {
+        out.push_str("[path]");
+        return;
+    }
+    let mut word_start = 0;
+    let mut quote: Option<char> = None;
+    for (i, c) in s.char_indices() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None if matches!(c, '"' | '\'' | '`') && opens_span(s, i) => quote = Some(c),
+            None if c.is_whitespace() => {
+                mask_word(out, &s[word_start..i], depth);
+                out.push(c);
+                word_start = i + c.len_utf8();
+            }
+            None => {}
+        }
+    }
+    if word_start < s.len() {
+        mask_word(out, &s[word_start..], depth);
+    }
+}
+
+/// Whether the quote at `i` starts a span rather than sitting inside a word, as an
+/// apostrophe in `don't` does.
+fn opens_span(s: &str, i: usize) -> bool {
+    s[..i].chars().next_back().is_none_or(|previous| {
+        previous.is_whitespace() || matches!(previous, '=' | '(' | '[' | '{' | ',' | ';' | ':')
+    })
+}
+
+fn mask_word(out: &mut String, word: &str, depth: usize) {
+    let lead = word.len() - word.trim_start_matches(WORD_LEAD).len();
     let all = &word[lead..];
-    let tail = all.len()
-        - all
-            .trim_end_matches([')', ']', '}', '\'', '"', '>', ',', ';', '.'])
-            .len();
+    let tail = all.len() - all.trim_end_matches(WORD_TAIL).len();
     let core = &all[..all.len() - tail];
+    out.push_str(&word[..lead]);
     let (prefix, value) = match core.split_once('=') {
         Some((key, value)) if key.starts_with('-') => (&core[..key.len() + 1], value),
         _ => ("", core),
     };
-    let absolute = value.starts_with('/')
+    out.push_str(prefix);
+    mask_value(out, value, depth);
+    out.push_str(&all[all.len() - tail..]);
+}
+
+fn mask_value(out: &mut String, mut value: &str, depth: usize) {
+    // Closed spans are found by delimiter, not by the last character, so prose
+    // punctuation after the closing quote stays outside the span. Adjacent spans are a
+    // loop, not recursion.
+    loop {
+        let Some(open) = value.chars().next() else {
+            return;
+        };
+        if !matches!(open, '"' | '\'' | '`') {
+            break;
+        }
+        let rest = &value[open.len_utf8()..];
+        let Some(close) = rest.find(open) else {
+            // Unterminated: keep the delimiter and mask what it would quote.
+            out.push(open);
+            mask_into_depth(out, rest, depth.saturating_add(1));
+            return;
+        };
+        let inner = &rest[..close];
+        out.push(open);
+        if is_absolute(inner) {
+            out.push_str("[path]");
+        } else {
+            mask_into_depth(out, inner, depth.saturating_add(1));
+        }
+        out.push(open);
+        value = &rest[close + open.len_utf8()..];
+        if value.is_empty() {
+            return;
+        }
+    }
+    if is_absolute(value) {
+        out.push_str("[path]");
+    } else {
+        out.push_str(value);
+    }
+}
+
+fn is_absolute(value: &str) -> bool {
+    value.starts_with('/')
         || value.starts_with("~/")
         || value.starts_with("file:")
         || (value.len() > 2
             && value.as_bytes()[1] == b':'
             && matches!(value.as_bytes()[2], b'\\' | b'/')
-            && value.as_bytes()[0].is_ascii_alphabetic());
-    if absolute {
-        out.push_str(&word[..lead]);
-        out.push_str(prefix);
-        out.push_str("[path]");
-        out.push_str(&all[all.len() - tail..]);
-    } else {
-        out.push_str(word);
-    }
+            && value.as_bytes()[0].is_ascii_alphabetic())
 }
 
 fn strip_controls(s: &str) -> String {
@@ -608,6 +701,114 @@ mod tests {
         let once = r.clone();
         r.sanitize(Some("/work/w1/r-1"), "20261202T144000Z");
         assert_eq!(r, once);
+    }
+
+    #[test]
+    fn thinking_is_redacted_bounded_and_marked_when_cut() {
+        let secret = "ghp_abcdefghijklmnopqrst";
+        let home = format!("/{}/{}", "home", "someone");
+        let mut r = record();
+        r.thinking = Some(TurnThinking {
+            kind: "summary".into(),
+            runtime: Runtime::Claude,
+            text: format!(
+                "token={secret}\n{home}/notes\n`/srv/private/my secret dir`\n\x1b[31mred\x1b[0m"
+            ),
+            truncated: false,
+        });
+        r.sanitize(Some("/work/w1/r-1"), "20261202T144000Z");
+        let t = r.thinking.as_ref().unwrap();
+        assert!(!t.text.contains(secret), "{t:?}");
+        assert!(!t.text.contains(&home), "{t:?}");
+        assert!(!t.text.contains("/srv/private"), "{t:?}");
+        assert!(!t.text.contains("secret dir"), "no suffix survives: {t:?}");
+        assert!(t.text.contains("`[path]`"), "inline code is masked: {t:?}");
+        assert!(!t.text.contains('\u{1b}'), "{t:?}");
+        assert!(!t.truncated);
+        r.validate().unwrap();
+
+        let mut r = record();
+        r.thinking = Some(TurnThinking {
+            kind: "summary".into(),
+            runtime: Runtime::Codex,
+            text: "x".repeat(THINKING_MAX + 1),
+            truncated: false,
+        });
+        r.sanitize(None, "20261202T144000Z");
+        let t = r.thinking.as_ref().unwrap();
+        assert!(t.truncated, "cut thinking is marked");
+        assert!(t.text.len() <= THINKING_MAX, "{}", t.text.len());
+
+        // Only the three kinds are published; an outsized text is refused.
+        let mut r = record();
+        r.thinking = Some(TurnThinking {
+            kind: "chain".into(),
+            runtime: Runtime::Claude,
+            text: String::new(),
+            truncated: false,
+        });
+        assert!(r.validate().is_err());
+        let mut r = record();
+        r.thinking = Some(TurnThinking {
+            kind: "full".into(),
+            runtime: Runtime::Claude,
+            text: "x".repeat(THINKING_MAX + 1),
+            truncated: true,
+        });
+        assert!(r.validate().is_err());
+    }
+
+    /// A path with spaces is one logical value inside quotes: mask it whole, never just
+    /// the first whitespace-delimited part.
+    #[test]
+    fn quoted_paths_with_spaces_are_masked_whole() {
+        let home = format!("/{}/{}/My Documents", "home", "someone");
+        let text = format!(
+            "see `{home}`? and `--dir=\"/srv/other file\"`!; `plain words` and `don't` stay"
+        );
+        let s = sanitize_text(&text, None, 4096);
+        assert!(!s.contains(&home) && !s.contains("Documents"), "{s}");
+        assert!(!s.contains("/srv/other file"), "{s}");
+        assert!(s.contains("`[path]`?"), "{s}");
+        assert!(s.contains("`--dir=\"[path]\"`!"), "{s}");
+        assert!(s.contains("`plain words`"), "{s}");
+        assert!(s.contains("don't"), "an apostrophe is not a span: {s}");
+    }
+
+    /// A command in a Markdown code span is masked word by word, including a quoted
+    /// argument with spaces; a span that is one path stays masked whole.
+    #[test]
+    fn commands_in_inline_code_have_their_paths_masked() {
+        // Prose punctuation after the closing delimiter must not hide the span.
+        let text = "run `cargo test -- --dir /srv/private/file --out=/srv/keyed/file`? and \
+                    `cp \"/srv/my file\" /srv/out`!";
+        let s = sanitize_text(text, None, 4096);
+        assert!(!s.contains("/srv/private/file"), "{s}");
+        assert!(!s.contains("/srv/keyed/file"), "{s}");
+        assert!(!s.contains("/srv/my file"), "{s}");
+        assert!(!s.contains("/srv/out"), "{s}");
+        assert!(
+            s.contains("`cargo test -- --dir [path] --out=[path]`?"),
+            "{s}"
+        );
+        assert!(s.contains("`cp \"[path]\" [path]`!"), "{s}");
+    }
+
+    /// Deepest nesting the three delimiter kinds allow, then a long run of adjacent
+    /// spans: the bounded scan still masks every path.
+    #[test]
+    fn nested_delimiters_are_bounded_and_masked() {
+        let mut text = format!("\"`'{}'`\"", "/srv/private/nested");
+        for _ in 0..2000 {
+            text.push_str(" `a b`?");
+        }
+        let s = sanitize_text(&text, None, 1 << 20);
+        assert!(
+            !s.contains("/srv/private/nested"),
+            "{}",
+            &s[..s.len().min(120)]
+        );
+        assert!(s.contains("[path]"), "{}", &s[..s.len().min(120)]);
     }
 
     #[test]

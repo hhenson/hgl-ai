@@ -1,6 +1,7 @@
-//! The turn record a captured turn publishes at its end (hgl-ai#728 phase 3): the
-//! triggers, the actions (from the runtime stream, the CLI audit and the bridge), the
-//! closing summary, the outcome and the runbook revision.
+//! The turn record a captured turn publishes at its end (hgl-ai#728): the triggers, the
+//! actions (from the runtime stream, the CLI audit and the bridge), the closing summary,
+//! the thinking summary the runtime exposed (phase 4), the outcome and the runbook
+//! revision.
 //!
 //! Every field is allowlisted, redacted and bounded before it is published; the console
 //! redacts again before it serves one. A publish failure is logged and never fails the
@@ -14,7 +15,7 @@ use hgl_ai_config::{Config, Resolved, SeatConfig, native_family};
 use hgl_ai_proto::Note;
 use hgl_ai_proto::turns::{
     ACTION_MAX, RECORD_VERSION, TRIGGER_MAX, TurnAction, TurnRecord, TurnRunbook, TurnTarget,
-    TurnTrigger,
+    TurnThinking, TurnTrigger,
 };
 
 use crate::adapter::capture::Captured;
@@ -137,6 +138,25 @@ impl Draft {
     }
 
     pub fn set_captured(&mut self, captured: Captured) {
+        if self.capture {
+            // Every captured turn says what it had: the runtime's thinking text, or the
+            // honest `none` the console shows as not exposed.
+            let thinking = match &captured.thinking {
+                Some(t) => TurnThinking {
+                    kind: t.kind.to_string(),
+                    runtime: self.record.runtime,
+                    text: t.text.clone(),
+                    truncated: t.truncated,
+                },
+                None => TurnThinking {
+                    kind: "none".into(),
+                    runtime: self.record.runtime,
+                    text: String::new(),
+                    truncated: false,
+                },
+            };
+            self.record.thinking = Some(thinking);
+        }
         self.captured = captured;
         self.record.summary.clone_from(&self.captured.summary);
         self.record.actions.clone_from(&self.captured.actions);

@@ -1,7 +1,8 @@
-// Agent activity (hgl-ai#728 phase 3): completed controller, architect and triage turns
-// from `HGL_TURNS`, newest first, filtered by seat, outcome, task and text; one turn's
-// trigger, actions, summary and runbook revision on its own page. Thinking summaries are
-// phase 4 and are never shown here.
+// Agent activity (hgl-ai#728): completed controller, architect and triage turns from
+// `HGL_TURNS`, newest first, filtered by seat, outcome, task and text; one turn's
+// trigger, actions, summary, thinking summary and runbook revision on its own page.
+// Thinking is the runtime's own text, shown as plain text in a collapsed panel; a
+// runtime that exposes none says so.
 
 import type { ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -99,6 +100,11 @@ function modelLine(r: TurnRecord): string {
   return `${r.runtime} · ${r.model}${effort}`;
 }
 
+function hasThinking(r: TurnRecord): boolean {
+  // A summary cut at the capture bound can hold no text; it is still a summary.
+  return r.thinking !== undefined && r.thinking.kind !== "none";
+}
+
 function Row({ record, session }: { record: TurnRecord; session?: Session }) {
   return (
     <li className="turn-row">
@@ -107,6 +113,7 @@ function Row({ record, session }: { record: TurnRecord; session?: Session }) {
         <Badge tone="accent">{record.seat}</Badge>
         <span className="meta">{record.role} · {modelLine(record)}</span>
         <Badge tone={outcomeTone(record.outcome)}>{record.outcome}</Badge>
+        {hasThinking(record) ? <Badge>thinking</Badge> : null}
         <Target record={record} session={session} />
         <span className="meta turn-duration">{turnDuration(record.duration_ms)}</span>
       </p>
@@ -296,6 +303,66 @@ function ActionRow({ action, session }: { action: TurnAction; session?: Session 
   );
 }
 
+/** The record's byte count, as the design's "1.8 KB" provenance. */
+export function thinkingSize(text: string): string {
+  const bytes = new TextEncoder().encode(text).length;
+  return bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+function Thinking({ record }: { record: TurnRecord }) {
+  const t = record.thinking;
+  return (
+    <section className="card" aria-labelledby="turn-thinking">
+      <div className="card-heading"><h2 id="turn-thinking">Thinking</h2></div>
+      {t && t.kind !== "none" ? (
+        <details className="turn-thinking">
+          <summary>
+            <span className="turn-thinking-title">Thinking summary</span>
+            <span className="meta">
+              {t.kind === "full" ? "runtime-provided thinking" : "runtime-provided summary"}
+              {t.text ? ` · ${thinkingSize(t.text)}` : ""}
+              {t.truncated ? " · truncated" : ""}
+            </span>
+          </summary>
+          <div className="turn-thinking-body">
+            <p className="meta">
+              {modelLine(record)} ·{" "}
+              {t.kind === "full"
+                ? "thinking text the runtime exposed, not a verified transcript"
+                : "runtime-provided summary, not the full chain of thought"}
+            </p>
+            {t.text ? (
+              <>
+                <button
+                  type="button"
+                  className="btn-quiet"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(t.text);
+                  }}
+                >
+                  Copy text
+                </button>
+                <pre className="turn-thinking-text">{t.text}</pre>
+              </>
+            ) : null}
+            {t.truncated ? (
+              <p className="meta">
+                {t.text
+                  ? `The record kept ${thinkingSize(t.text)}; the runtime exposed more.`
+                  : "The runtime's text was cut at the 16 KiB bound before a complete value could be kept, so no text is stored."}
+              </p>
+            ) : !t.text ? (
+              <p className="meta">The runtime exposed no thinking text.</p>
+            ) : null}
+          </div>
+        </details>
+      ) : (
+        <p className="empty">Not exposed by this runtime.</p>
+      )}
+    </section>
+  );
+}
+
 export function TurnDetail({ id, session }: { id: string; session?: Session }) {
   const query = useQuery({
     queryKey: ["turn", id],
@@ -379,6 +446,8 @@ export function TurnDetail({ id, session }: { id: string; session?: Session }) {
               </>
             ) : null}
           </section>
+
+          <Thinking record={r} />
         </>
       ) : null}
     </>

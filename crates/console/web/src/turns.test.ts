@@ -2,9 +2,15 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
-import type { Session, TurnPage, TurnRecord } from "./api";
+import {
+  normalizeTurn,
+  type Session,
+  type TurnPage,
+  type TurnRecord,
+  type TurnRecordWire,
+} from "./api";
 import { OwnerTimeZone } from "./OwnerTime";
-import { TurnDetail, turnDuration, Turns, targetText } from "./Turns";
+import { TurnDetail, turnDuration, Turns, targetText, thinkingSize } from "./Turns";
 
 const session: Session = {
   user: "HPH", csrf: "csrf-test", open_questions: null,
@@ -39,6 +45,12 @@ const record: TurnRecord = {
     { kind: "status", at: "20261202T143500Z" },
   ],
   summary: "Landed #712; asked the architect to look.",
+  thinking: {
+    kind: "summary",
+    runtime: "claude",
+    text: "Weighed the two landings; the second had the cleaner receipt.",
+    truncated: false,
+  },
   runbook: { key: "controller.runbook", revision: 7 },
 };
 
@@ -94,6 +106,7 @@ it("lists turns newest first with their seat, outcome, task and summary", () => 
   expect(html).toContain(">failed</span>");
   expect(html).toContain("exit 1");
   expect(html).toContain("1 trigger · 5 actions");
+  expect(html).toContain("thinking");
   expect(html).toContain("1–50 of 120");
   expect(html).toContain('href="/turns?page=1"');
 });
@@ -117,7 +130,7 @@ it("reports the scan limit only when the window held more records", () => {
   expect(html).toContain("older matches may be missing");
 });
 
-it("shows one turn's trigger, actions, summary and runbook revision", () => {
+it("shows one turn's trigger, actions, summary, thinking and runbook revision", () => {
   const html = renderTurn(record);
   expect(html).toContain("controller turn");
   expect(html).toContain("Use a stream, not a bucket");
@@ -130,7 +143,101 @@ it("shows one turn's trigger, actions, summary and runbook revision", () => {
   expect(html).toContain("Landed #712");
   expect(html).toContain("Revision 7");
   expect(html).toContain('href="/runbook#r7"');
-  expect(html).not.toContain("Thinking");
+  // Thinking is collapsed until opened, and names its provenance.
+  expect(html).toContain('<details class="turn-thinking">');
+  expect(html).not.toContain("<details class=\"turn-thinking\" open");
+  expect(html).toContain("Thinking summary");
+  expect(html).toContain("runtime-provided summary, not the full chain of thought");
+  expect(html).toContain("Weighed the two landings");
+  expect(html).toContain("Copy text");
+  expect(html).not.toContain("the runtime exposed more");
+});
+
+it("names a runtime that exposed no thinking and marks truncated text", () => {
+  const none = renderTurn({
+    ...record,
+    thinking: { kind: "none", runtime: "kimi", text: "", truncated: false },
+  });
+  expect(none).toContain("Not exposed by this runtime.");
+  expect(none).not.toContain('<details class="turn-thinking">');
+  // An older phase-3 record has no thinking field at all: same honest state.
+  expect(renderTurn({ ...record, thinking: undefined })).toContain(
+    "Not exposed by this runtime.",
+  );
+
+  const cut = renderTurn({
+    ...record,
+    thinking: { kind: "full", runtime: "claude", text: "x".repeat(2048), truncated: true },
+  });
+  expect(cut).toContain("runtime-provided thinking");
+  expect(cut).toContain("truncated");
+  expect(cut).toContain("the runtime exposed more");
+  expect(cut).toContain("2.0 KB");
+});
+
+it("renders a turn whose wire form omits empty actions and triggers", () => {
+  // Rust omits empty vectors; the API boundary restores the arrays both views read.
+  const wire: TurnRecordWire = { ...record, trigger: undefined, actions: undefined };
+  const normalized = normalizeTurn(wire);
+  expect(normalized.trigger).toEqual([]);
+  expect(normalized.actions).toEqual([]);
+
+  const list = renderTurns("", {
+    ...page,
+    total: 1,
+    pages: 1,
+    entries: [normalized],
+  });
+  expect(list).toContain("0 triggers · 0 actions");
+  expect(list).toContain("thinking");
+
+  const detail = renderTurn(normalized);
+  expect(detail).toContain("No trigger recorded.");
+  expect(detail).toContain("No action recorded.");
+  expect(detail).toContain("Thinking summary");
+  expect(detail).toContain("Weighed the two landings");
+});
+
+it("keeps the thinking badge and explains a truncated summary with no text", () => {
+  // Serialized record: omitted vectors, empty text, truncated summary.
+  const wire: TurnRecordWire = {
+    ...record,
+    trigger: undefined,
+    actions: undefined,
+    thinking: { kind: "summary", runtime: "claude", text: "", truncated: true },
+  };
+  const normalized = normalizeTurn(wire);
+  const list = renderTurns("", {
+    ...page,
+    total: 1,
+    pages: 1,
+    entries: [normalized],
+  });
+  expect(list).toContain("thinking");
+
+  const detail = renderTurn(normalized);
+  expect(detail).toContain("Thinking summary");
+  expect(detail).toContain("truncated");
+  expect(detail).toContain("no text is stored");
+  expect(detail).not.toContain("Not exposed by this runtime.");
+  expect(detail).not.toContain("Copy text");
+});
+
+it("renders thinking as text, never as markup", () => {
+  const html = renderTurn({
+    ...record,
+    thinking: {
+      kind: "summary",
+      runtime: "claude",
+      text: "<b>not bold</b>\n<script>alert(1)</script>",
+      truncated: false,
+    },
+  });
+  expect(html).toContain("&lt;b&gt;not bold&lt;/b&gt;");
+  expect(html).not.toContain("<b>not bold</b>");
+  expect(html).not.toContain("<script>alert(1)</script>");
+  expect(thinkingSize("abc")).toBe("3 B");
+  expect(thinkingSize("x".repeat(2048))).toBe("2.0 KB");
 });
 
 it("names the inbox and renders the built-in runbook", () => {
