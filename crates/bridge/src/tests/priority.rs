@@ -324,6 +324,11 @@ pub(super) struct LiveHub {
 }
 
 impl LiveHub {
+    #[cfg(feature = "integration-tests")]
+    pub(super) fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     pub(super) fn start() -> Option<Self> {
         let Some(bin) = std::env::split_paths(&std::env::var_os("PATH")?)
             .map(|p| p.join("nats-server"))
