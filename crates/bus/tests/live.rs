@@ -275,6 +275,13 @@ struct SlowAckState {
     held: Vec<(String, Duration)>,
     /// Answers held back and then passed on.
     late: usize,
+    /// Optional outbound publish gate: hold one PUB/HPUB on `subject` before forwarding
+    /// to the server, signalling `intercepted` and waiting on `release`.
+    outbound_gate: Option<(
+        String,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
 }
 
 impl SlowAck {
@@ -308,6 +315,21 @@ impl SlowAck {
         self.state.lock().unwrap().armed = Some((subject, delay));
     }
 
+    /// Pause the next outbound PUB/HPUB frame to `subject` right before forwarding it to
+    /// the hub. Returns `(intercepted_rx, release_tx)`.
+    fn hold_next_outbound(
+        &self,
+        subject: String,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (intercepted_tx, intercepted_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        self.state.lock().unwrap().outbound_gate = Some((subject, intercepted_tx, release_rx));
+        (intercepted_rx, release_tx)
+    }
+
     fn late(&self) -> usize {
         self.state.lock().unwrap().late
     }
@@ -325,6 +347,7 @@ impl SlowAck {
             async move {
                 let mut cr = BufReader::new(cr);
                 while let Some((frame, words)) = read_frame(&mut cr).await {
+                    let mut release = None;
                     if matches!(words[0].as_str(), "PUB" | "HPUB") && words.len() >= 4 {
                         let mut s = st.lock().unwrap();
                         if let Some((subject, delay)) = s.armed.take() {
@@ -334,6 +357,17 @@ impl SlowAck {
                                 s.armed = Some((subject, delay));
                             }
                         }
+                        if let Some((subject, intercepted, rel)) = s.outbound_gate.take() {
+                            if words[1] == subject {
+                                let _ = intercepted.send(());
+                                release = Some(rel);
+                            } else {
+                                s.outbound_gate = Some((subject, intercepted, rel));
+                            }
+                        }
+                    }
+                    if let Some(rel) = release {
+                        let _ = rel.await;
                     }
                     if sw.write_all(&frame).await.is_err() {
                         break;

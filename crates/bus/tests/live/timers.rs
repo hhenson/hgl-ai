@@ -435,7 +435,7 @@ async fn delayed_former_holder_cannot_install_epoch_or_hijack_recreated_buckets(
         let mut store_b = store_b.unwrap();
         store_b.put(&b, "st.u.t1", br#"{"by":"b"}"#).await.unwrap();
 
-        let late = TimerStore::from_lease(&a, raw_lease_a, "gen-a").await;
+        let late = TimerStore::from_lease(&a, raw_lease_a).await;
         assert!(matches!(late, Err(BusError::LeaseLost { .. })), "{late:?}");
         assert_eq!(b.timers_epoch().await.unwrap().unwrap().holder, "gen-b");
         assert_eq!(
@@ -586,6 +586,383 @@ async fn unanswered_fenced_write_stops_the_holder(layout: Layout) {
     assert!(store.release().await.unwrap());
 }
 
+/// Finding 1 (P1): a stale purge or delayed epoch install paused after its identity reads
+/// cannot land in a recreated `KV_HGL_TIMERS` stream even at an equal sequence number; the
+/// successor's stored data and subsequent writes remain intact.
+async fn recreated_stream_rejects_in_flight_purge_and_delayed_epoch_preserving_successor_data(
+    layout: Layout,
+) {
+    // Part A: in-flight stale purge expecting sequence 2 after B recreates HGL_TIMERS,
+    // installs its epoch at 1, and writes its request at 2.
+    {
+        let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
+            return;
+        };
+        let proxy = SlowAck::start(&hub.url).await;
+        let a = hub.connect_at(&proxy.url, HubRole::Admin).await;
+        let b = hub.as_role(HubRole::Admin).await;
+
+        let mut store_a = TimerStore::try_acquire(&a, "gen-a").await.unwrap();
+        let seq_a = store_a
+            .put(&a, "req.u.r1", br#"{"owner":"a"}"#)
+            .await
+            .unwrap();
+        assert_eq!(seq_a, 2);
+
+        // Hold A's purge HPUB right after A finishes its pre-publish identity checks.
+        let (intercepted, release) = proxy.hold_next_outbound(format!("$KV.{KV_TIMERS}.req.u.r1"));
+        let a_purge = tokio::spawn(async move {
+            let res = store_a
+                .purge_req_with_ttl(&a, "req.u.r1", Duration::from_secs(1))
+                .await;
+            (store_a, res)
+        });
+        tokio::time::timeout(Duration::from_secs(10), intercepted)
+            .await
+            .expect("A sent purge HPUB")
+            .unwrap();
+
+        // While A's purge is paused in flight: wait for A's lease to expire, recreate
+        // HGL_TIMERS, let B install its epoch at seq 1, and write B's request at seq 2.
+        let js = hub.raw().await;
+        js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
+        js.create_stream(bucket_config()).await.unwrap();
+        let mut store_b = None;
+        within(
+            15,
+            "B acquires after A's lease expires",
+            async || match TimerStore::try_acquire(&b, "gen-b").await {
+                Ok(s) => {
+                    store_b = Some(s);
+                    true
+                }
+                Err(BusError::Held { .. }) => false,
+                Err(e) => panic!("{e}"),
+            },
+        )
+        .await;
+        let mut store_b = store_b.unwrap();
+        let seq_b = store_b
+            .put(&b, "req.u.r1", br#"{"owner":"b"}"#)
+            .await
+            .unwrap();
+        assert_eq!(seq_b, 2, "equal sequence in recreated stream");
+
+        // Release A's paused purge HPUB.
+        release.send(()).unwrap();
+        let (store_a, res_a) = a_purge.await.unwrap();
+        assert!(
+            matches!(res_a, Err(BusError::LeaseLost { .. })),
+            "A must fail with LeaseLost: {res_a:?}"
+        );
+        assert!(store_a.is_stopped());
+
+        // Regression check on successor's stored data and next write.
+        let b_entry = direct
+            .timers_get("req.u.r1")
+            .await
+            .unwrap()
+            .expect("B's request must not be erased by A's stale purge");
+        assert_eq!(b_entry.value, br#"{"owner":"b"}"#);
+        assert_eq!(b_entry.revision, 2);
+        let b_next = store_b
+            .put(&b, "st.u.after", br#"{"ok":true}"#)
+            .await
+            .expect("B's next write must not be fenced");
+        assert_eq!(b_next, 3);
+        assert!(store_b.release().await.unwrap());
+    }
+
+    // Part B: delayed epoch install expecting sequence 1 after B recreates HGL_TIMERS and
+    // installs its epoch at sequence 1.
+    {
+        let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
+            return;
+        };
+        // Seed old stream with an epoch at seq 1 so A's epoch install expects seq 1.
+        let seed = TimerStore::try_acquire(&direct, "seed").await.unwrap();
+        assert_eq!(seed.token(), Some(1));
+        assert!(seed.release().await.unwrap());
+
+        let proxy = SlowAck::start(&hub.url).await;
+        let a = hub.connect_at(&proxy.url, HubRole::Admin).await;
+        let b = hub.as_role(HubRole::Admin).await;
+
+        let lease_a = a
+            .lock_acquire(TIMER_GENERATOR_LEASE, "gen-a")
+            .await
+            .unwrap();
+        let (intercepted, release) =
+            proxy.hold_next_outbound(format!("$KV.{KV_TIMERS}.{TIMER_EPOCH_KEY}"));
+        let a_install = tokio::spawn(async move { TimerStore::from_lease(&a, lease_a).await });
+        tokio::time::timeout(Duration::from_secs(10), intercepted)
+            .await
+            .expect("A sent epoch HPUB")
+            .unwrap();
+
+        // While A's epoch install is paused in flight: recreate HGL_TIMERS, wait for A's
+        // 1 s lease to expire, and let B install its epoch at sequence 1.
+        let js = hub.raw().await;
+        js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
+        js.create_stream(bucket_config()).await.unwrap();
+        let mut store_b = None;
+        within(
+            15,
+            "B acquires in recreated stream",
+            async || match TimerStore::try_acquire(&b, "gen-b").await {
+                Ok(s) => {
+                    store_b = Some(s);
+                    true
+                }
+                Err(BusError::Held { .. }) => false,
+                Err(e) => panic!("{e}"),
+            },
+        )
+        .await;
+        let mut store_b = store_b.unwrap();
+        assert_eq!(store_b.token(), Some(1));
+
+        // Release A's delayed epoch HPUB.
+        release.send(()).unwrap();
+        let res_a = a_install.await.unwrap();
+        assert!(
+            matches!(res_a, Err(BusError::LeaseLost { .. })),
+            "delayed epoch install must fail with LeaseLost: {res_a:?}"
+        );
+
+        // B's epoch and subsequent write are completely untouched.
+        let ep = direct.timers_epoch().await.unwrap().unwrap();
+        assert_eq!(ep.holder, "gen-b");
+        assert_eq!(direct.timers_last_sequence().await.unwrap(), 1);
+        let b_next = store_b
+            .put(&b, "st.u.after-epoch", br#"{"ok":true}"#)
+            .await
+            .expect("B's next write must succeed");
+        assert_eq!(b_next, 2);
+        assert!(store_b.release().await.unwrap());
+    }
+}
+
+/// Finding 2 (P1): a delayed lease-refresh reply during epoch install cannot hand out a
+/// writer for a lost lease, and an unanswered `refresh()` returning `Unreachable` prevents
+/// writes under a successor's lease before the successor installs its epoch.
+async fn delayed_or_unanswered_refresh_cannot_yield_writer_or_write_under_successor_lease(
+    layout: Layout,
+) {
+    // Part A: delayed refresh reply during epoch install while B takes timer.generator.
+    {
+        let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
+            return;
+        };
+        let proxy = SlowAck::start(&hub.url).await;
+        let a = hub.connect_at(&proxy.url, HubRole::Admin).await;
+        let b = hub.as_role(HubRole::Admin).await;
+
+        let lease_a = a
+            .lock_acquire(TIMER_GENERATOR_LEASE, "gen-a")
+            .await
+            .unwrap();
+        // Delay A's lease-refresh PubAck past the 1 s max_age (still under the 5 s timeout).
+        proxy.delay_next_subject(
+            format!("$KV.{KV_LOCKS}.{TIMER_GENERATOR_LEASE}"),
+            Duration::from_millis(1600),
+        );
+        let a_install = tokio::spawn(async move { TimerStore::from_lease(&a, lease_a).await });
+
+        // Wait for A's 1 s lease to expire and have B acquire timer.generator WITHOUT
+        // installing B's epoch yet.
+        let mut lease_b = None;
+        within(
+            15,
+            "B acquires timer.generator during A's delayed refresh",
+            async || match b.lock_acquire(TIMER_GENERATOR_LEASE, "gen-b").await {
+                Ok(l) => {
+                    lease_b = Some(l);
+                    true
+                }
+                Err(BusError::Held { .. }) => false,
+                Err(e) => panic!("{e}"),
+            },
+        )
+        .await;
+        let lease_b = lease_b.unwrap();
+
+        let res_a = a_install.await.unwrap();
+        assert!(
+            matches!(res_a, Err(BusError::LeaseLost { .. })),
+            "from_lease must not return a writer for a lost lease: {res_a:?}"
+        );
+
+        // B installs its epoch and writes normally.
+        let mut store_b = TimerStore::from_lease(&b, lease_b).await.unwrap();
+        store_b.put(&b, "def.u.t1", br#"{"by":"b"}"#).await.unwrap();
+        store_b.put(&b, "st.u.t1", br#"{"by":"b"}"#).await.unwrap();
+        assert_eq!(
+            direct.timers_epoch().await.unwrap().unwrap().holder,
+            "gen-b"
+        );
+        assert!(store_b.release().await.unwrap());
+    }
+
+    // Part B: unanswered refresh returning Unreachable leaves A unable to write under B's
+    // lease even before B installs its epoch.
+    {
+        let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
+            return;
+        };
+        let proxy = SlowAck::start(&hub.url).await;
+        let a = hub.connect_at(&proxy.url, HubRole::Admin).await;
+        let b = hub.as_role(HubRole::Admin).await;
+
+        let mut store_a = TimerStore::try_acquire(&a, "gen-a").await.unwrap();
+        // Hold refresh reply past the 5 s timeout so refresh() returns Unreachable.
+        proxy.delay_next_subject(
+            format!("$KV.{KV_LOCKS}.{TIMER_GENERATOR_LEASE}"),
+            Duration::from_secs(7),
+        );
+        let refresh_err = store_a.refresh().await.unwrap_err();
+        assert!(
+            matches!(refresh_err, BusError::Unreachable { .. }),
+            "{refresh_err:?}"
+        );
+
+        // B takes timer.generator (has not installed its epoch yet).
+        let mut lease_b = None;
+        within(
+            15,
+            "B acquires timer.generator after A's unanswered refresh",
+            async || match b.lock_acquire(TIMER_GENERATOR_LEASE, "gen-b").await {
+                Ok(l) => {
+                    lease_b = Some(l);
+                    true
+                }
+                Err(BusError::Held { .. }) => false,
+                Err(e) => panic!("{e}"),
+            },
+        )
+        .await;
+        let lease_b = lease_b.unwrap();
+
+        // A must reconfirm ownership and fail with LeaseLost without writing to HGL_TIMERS.
+        let put_err = store_a
+            .put(&a, "st.u.under-b", br#"{"stale":true}"#)
+            .await
+            .unwrap_err();
+        assert!(matches!(put_err, BusError::LeaseLost { .. }), "{put_err:?}");
+        assert!(store_a.is_stopped());
+        assert_eq!(direct.timers_get("st.u.under-b").await.unwrap(), None);
+
+        // B installs its epoch and writes normally.
+        let mut store_b = TimerStore::from_lease(&b, lease_b).await.unwrap();
+        store_b.put(&b, "st.u.b", br#"{"by":"b"}"#).await.unwrap();
+        assert!(store_b.release().await.unwrap());
+    }
+}
+
+/// Finding 3 (P2): `from_lease` binds the destination bus to the lease's hub before
+/// touching `HGL_TIMERS` and derives the epoch holder from the lease record.
+async fn from_lease_binds_destination_hub_and_derives_holder_from_lease(layout: Layout) {
+    let Some((_hub_a, bus_a)) = setup_timers_hub(layout, Duration::from_secs(30)).await else {
+        return;
+    };
+    let Some((_hub_b, bus_b)) = setup_timers_hub(layout, Duration::from_secs(30)).await else {
+        return;
+    };
+
+    let mut store_b = TimerStore::try_acquire(&bus_b, "gen-b").await.unwrap();
+    assert_eq!(store_b.holder(), store_b.lease_record().holder);
+    let b_seq = store_b
+        .put(&bus_b, "st.u.b", br#"{"by":"b"}"#)
+        .await
+        .unwrap();
+    let epoch_before = bus_b.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap();
+
+    // Valid lease from hub A passed with bus B must fail without touching hub B.
+    let lease_a = bus_a
+        .lock_acquire(TIMER_GENERATOR_LEASE, "gen-a")
+        .await
+        .unwrap();
+    let cross = TimerStore::from_lease(&bus_b, lease_a).await;
+    assert!(
+        matches!(cross, Err(BusError::LeaseLost { .. })),
+        "{cross:?}"
+    );
+
+    // Hub B's epoch, stored data, and active generator are completely untouched.
+    let epoch_after = bus_b.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap();
+    assert_eq!(epoch_after.revision, epoch_before.revision);
+    assert_eq!(epoch_after.value, epoch_before.value);
+    assert_eq!(bus_b.timers_last_sequence().await.unwrap(), b_seq);
+    let b_next = store_b
+        .put(&bus_b, "st.u.b2", br#"{"by":"b2"}"#)
+        .await
+        .expect("hub B's active generator must not be fenced");
+    assert_eq!(b_next, b_seq + 1);
+    assert!(store_b.release().await.unwrap());
+}
+
+/// Finding 4 (P2): generic `delete` rejects `req.*` keys so no permanent TTL-less purge
+/// marker can be written for a request result (TIMER-22).
+async fn delete_rejects_req_keys_without_leaving_permanent_marker(layout: Layout) {
+    let Some((_hub, bus)) = setup_timers_hub(layout, Duration::from_secs(30)).await else {
+        return;
+    };
+    let mut store = TimerStore::try_acquire(&bus, "gen-a").await.unwrap();
+    store
+        .put(&bus, "req.alice.r1", br#"{"ok":true}"#)
+        .await
+        .unwrap();
+    let err = store.delete(&bus, "req.alice.r1").await.unwrap_err();
+    assert!(matches!(err, BusError::Nats(_)), "{err:?}");
+    assert!(!store.is_stopped(), "local validation must not stop holder");
+    assert_eq!(
+        bus.timers_get("req.alice.r1").await.unwrap().unwrap().value,
+        br#"{"ok":true}"#
+    );
+    store
+        .purge_req_with_ttl(&bus, "req.alice.r1", Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(bus.timers_get("req.alice.r1").await.unwrap(), None);
+    assert!(store.release().await.unwrap());
+}
+
+/// Finding 5 (P2): direct-get timeouts on epoch and probe reads preserve
+/// `BusError::Unreachable` (exit 10) instead of collapsing into `BusError::Nats`.
+async fn epoch_and_probe_read_timeouts_preserve_unreachable(layout: Layout) {
+    let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(30)).await else {
+        return;
+    };
+    let proxy = SlowAck::start(&hub.url).await;
+    let bus = hub.connect_at(&proxy.url, HubRole::Admin).await;
+
+    // Timeout reading `epoch` during acquisition (async-nats client request_timeout is 10 s).
+    proxy.delay_next_subject(
+        format!("$JS.API.DIRECT.GET.KV_{KV_TIMERS}.$KV.{KV_TIMERS}.{TIMER_EPOCH_KEY}"),
+        Duration::from_secs(12),
+    );
+    let err = TimerStore::try_acquire(&bus, "gen-timeout")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, BusError::Unreachable { .. }),
+        "epoch read timeout must be Unreachable: {err:?}"
+    );
+    // Acquisition released the lease on failure.
+    assert_eq!(direct.lock_get(TIMER_GENERATOR_LEASE).await.unwrap(), None);
+
+    // Timeout reading `epoch.p` during stream fence check.
+    proxy.delay_next_subject(
+        format!("$JS.API.DIRECT.GET.KV_{KV_TIMERS}.$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"),
+        Duration::from_secs(12),
+    );
+    let probe_err = bus.timers_fence_check().await.unwrap_err();
+    assert!(
+        matches!(probe_err, BusError::Unreachable { .. }),
+        "probe read timeout must be Unreachable: {probe_err:?}"
+    );
+}
+
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
     stalled_holder_is_fenced_on_st_and_first_def_and_stops,
     writes_succeed_after_32_purge_markers_expire_at_the_tip_and_req_leaves_no_history,
@@ -593,4 +970,9 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     delayed_former_holder_cannot_install_epoch_or_hijack_recreated_buckets,
     timers_fence_check_fails_closed_and_rechecks_after_reconnect,
     unanswered_fenced_write_stops_the_holder,
+    recreated_stream_rejects_in_flight_purge_and_delayed_epoch_preserving_successor_data,
+    delayed_or_unanswered_refresh_cannot_yield_writer_or_write_under_successor_lease,
+    from_lease_binds_destination_hub_and_derives_holder_from_lease,
+    delete_rejects_req_keys_without_leaving_permanent_marker,
+    epoch_and_probe_read_timeouts_preserve_unreachable,
 } }

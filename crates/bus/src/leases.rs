@@ -135,21 +135,18 @@ impl Bus {
         stream_identity(store, &self.url).await
     }
 
-    /// How long a lease in `HGL_LOCKS` lives without a refresh: the bucket's `max_age`.
+    /// How long a lease in `HGL_LOCKS` lives without a refresh: the bucket's `max_age`,
+    /// read fresh from `STREAM.INFO` (preserving `Unreachable` on timeout).
     pub async fn locks_max_age(&self) -> Result<Duration> {
         let store = self.store(&self.locks, KV_LOCKS).await?;
-        let status = store
-            .status()
-            .await
-            .map_err(|e| nats(&format!("reading bucket {KV_LOCKS}"), e))?;
-        Ok(status.info.config.max_age)
+        stream_max_age(store, &self.url).await
     }
 
     /// Who holds the lease `name` now, if anyone.
     pub async fn lock_get(&self, name: &str) -> Result<Option<LockRecord>> {
         check_kv_key(name)?;
         let store = self.store(&self.locks, KV_LOCKS).await?;
-        Ok(live_entry(store, name).await?.map(|e| {
+        Ok(live_entry_at(store, &self.url, name).await?.map(|e| {
             serde_json::from_slice(&e.value).unwrap_or_else(|_| LockRecord {
                 holder: "another holder".into(),
                 acquired_at: "an unknown time".into(),
@@ -251,6 +248,20 @@ impl Bus {
 /// The creation time (nanoseconds) and newest stream sequence of a bucket's stream, read
 /// fresh (never from `Store::status`'s cached info).
 pub(crate) async fn stream_state(store: &kv::Store, url: &str) -> Result<(i128, u64)> {
+    let info = fresh_stream_info(store, url).await?;
+    Ok((
+        info.created.unix_timestamp_nanos(),
+        info.state.last_sequence,
+    ))
+}
+
+/// The `max_age` of a bucket's stream, read fresh (preserving `Unreachable` on timeout).
+pub(crate) async fn stream_max_age(store: &kv::Store, url: &str) -> Result<Duration> {
+    let info = fresh_stream_info(store, url).await?;
+    Ok(info.config.max_age)
+}
+
+async fn fresh_stream_info(store: &kv::Store, url: &str) -> Result<stream::Info> {
     use async_nats::jetstream::context::RequestErrorKind;
 
     // A request, not `Store::status`, which answers from the info cached at open.
@@ -262,10 +273,7 @@ pub(crate) async fn stream_state(store: &kv::Store, url: &str) -> Result<(i128, 
         },
         _ => nats(&format!("reading bucket {}", store.name), e),
     })?;
-    Ok((
-        info.created.unix_timestamp_nanos(),
-        info.state.last_sequence,
-    ))
+    Ok(info.clone())
 }
 
 /// The creation time of a bucket's stream, read fresh ([`Bus::locks_identity`]).
@@ -371,11 +379,13 @@ impl Lease {
     /// The key's latest revision when it is later than ours and still holds our record
     /// (a write of ours whose answer we never saw).
     async fn own_later_revision(&self) -> Result<Option<u64>> {
-        let ours = live_entry(&self.store, &self.name).await?.filter(|e| {
-            e.revision > self.revision
-                && serde_json::from_slice::<LockRecord>(&e.value).ok().as_ref()
-                    == Some(&self.record)
-        });
+        let ours = live_entry_at(&self.store, &self.url, &self.name)
+            .await?
+            .filter(|e| {
+                e.revision > self.revision
+                    && serde_json::from_slice::<LockRecord>(&e.value).ok().as_ref()
+                        == Some(&self.record)
+            });
         Ok(ours.map(|e| e.revision))
     }
 

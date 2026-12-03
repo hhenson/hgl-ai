@@ -3,11 +3,13 @@
 //!
 //! The timer generator is the sole writer of `HGL_TIMERS` (`def`, `st`, `win`, `req`, `act`,
 //! `hb`). Taking the `timer.generator` lease in `HGL_LOCKS` installs an epoch key in
-//! `HGL_TIMERS`; every subsequent write, delete, and TTL-limited `req` purge asserts the
-//! stream-level `Nats-Expected-Last-Sequence` for `KV_HGL_TIMERS` (never the per-subject
-//! filter form, which regresses when purge markers expire at the tip). A refused or
-//! unanswered write leaves the fence token cleared so the holder stops and writes nothing
-//! further.
+//! `HGL_TIMERS`; every subsequent write, delete, and TTL-limited `req` purge asserts both
+//! the stream-level `Nats-Expected-Last-Sequence` and `Nats-Expected-Last-Msg-Id` for
+//! `KV_HGL_TIMERS` (never the per-subject filter form, which regresses when purge markers
+//! expire at the tip). Chaining incarnation-bound `Nats-Msg-Id` values fences the bucket
+//! incarnation at commit time even if `KV_HGL_TIMERS` is recreated at an equal sequence.
+//! A refused or unanswered write clears the fence token so the holder stops and writes
+//! nothing further.
 //!
 //! Purge headers for `req.<requester>.<request_id>` (TIMER-22):
 //! - `KV-Operation: PURGE`
@@ -17,17 +19,19 @@
 //!   expires it leaves no subject, no history, and no follow-up marker, while the stream's
 //!   `last_sequence` stays at the purge's sequence)
 //! - `Nats-Expected-Last-Sequence: <token>`
+//! - `Nats-Expected-Last-Msg-Id: <last_msg_id>`
+//! - `Nats-Msg-Id: <next_msg_id>`
 
 use std::time::{Duration, Instant};
 
 use async_nats::jetstream::{kv, stream};
 use hgl_ai_proto::LockRecord;
 
-use crate::fence::{FenceEpoch, KvWrite, format_nats_ttl};
+use crate::fence::{FenceEpoch, KvWrite, format_nats_ttl, stream_msg_id};
 use crate::leases::{stream_identity, stream_state};
 use crate::{
     Bus, BusError, Lease, MAX_VALUE_BYTES, Result, check_kv_key, check_value_size, kv_read,
-    live_entry,
+    live_entry_at,
 };
 
 /// The timer generator's KV bucket (`docs/design.md` §10.3).
@@ -90,11 +94,25 @@ fn is_internal_key(key: &str) -> bool {
     key == TIMER_EPOCH_KEY || key == TIMER_PROBE_KEY
 }
 
+fn is_req_namespace(key: &str) -> bool {
+    key == "req" || key.starts_with("req.")
+}
+
 fn check_record_key(key: &str) -> Result<()> {
     check_kv_key(key)?;
     if is_internal_key(key) {
         return Err(BusError::Nats(format!(
             "{KV_TIMERS}/{key} is reserved for the generator fence"
+        )));
+    }
+    Ok(())
+}
+
+fn check_deletable_key(key: &str) -> Result<()> {
+    check_record_key(key)?;
+    if is_req_namespace(key) {
+        return Err(BusError::Nats(format!(
+            "{KV_TIMERS}/{key}: use purge_req to remove req.* keys with a marker TTL (TIMER-22)"
         )));
     }
     Ok(())
@@ -130,11 +148,12 @@ impl Bus {
         stream_state(store, &self.url).await.map(|(_, seq)| seq)
     }
 
-    /// Read a live key from `HGL_TIMERS` by direct get (creates no consumer).
+    /// Read a live key from `HGL_TIMERS` by direct get (creates no consumer), preserving
+    /// [`BusError::Unreachable`] on timeout.
     pub async fn timers_get(&self, key: &str) -> Result<Option<TimerEntry>> {
         check_kv_key(key)?;
         let store = self.timers_store().await?;
-        match live_entry(store, key).await? {
+        match live_entry_at(store, &self.url, key).await? {
             Some(e) => {
                 check_value_size(key, e.value.len())?;
                 Ok(Some(TimerEntry {
@@ -178,9 +197,9 @@ impl Bus {
     }
 
     /// Verify that the connected hub server enforces stream-level
-    /// `Nats-Expected-Last-Sequence` on `KV_HGL_TIMERS`. Fails closed with
-    /// [`BusError::FenceUnsupported`] when a deliberately stale write is accepted or the
-    /// server version is below [`crate::FENCE_MIN_SERVER`].
+    /// `Nats-Expected-Last-Sequence` and `Nats-Expected-Last-Msg-Id` on `KV_HGL_TIMERS`.
+    /// Fails closed with [`BusError::FenceUnsupported`] when a deliberately stale write is
+    /// accepted or the server version is below [`crate::FENCE_MIN_SERVER`].
     pub async fn timers_fence_check(&self) -> Result<()> {
         let store = self.timers_store().await?;
         self.stream_fence_check(store, KV_TIMERS, TIMER_PROBE_KEY)
@@ -192,18 +211,23 @@ impl Bus {
 /// and the `HGL_TIMERS` epoch (TIMER-18, TIMER-22).
 ///
 /// Every write, delete, and TTL-limited `req` purge asserts the stream-level
-/// `Nats-Expected-Last-Sequence` of `KV_HGL_TIMERS` and advances the token on commit.
-/// Once any write is refused ([`BusError::Fenced`]), gets no answer
-/// ([`BusError::Unreachable`]), or observes a changed bucket identity or lost lease
+/// `Nats-Expected-Last-Sequence` and `Nats-Expected-Last-Msg-Id` of `KV_HGL_TIMERS` and
+/// advances both on commit. Once any write is refused ([`BusError::Fenced`]), gets no
+/// answer ([`BusError::Unreachable`]), or observes a changed bucket identity or lost lease
 /// ([`BusError::LeaseLost`]), the handle stops (`is_stopped() == true`) and refuses every
-/// subsequent write without contacting the store.
+/// subsequent write without contacting the store. If a [`TimerStore::refresh`] call fails
+/// without confirming ownership (e.g., [`BusError::Unreachable`]), subsequent writes
+/// reconfirm ownership before publishing.
 pub struct TimerStore {
     lease: Lease,
     locks_identity: i128,
     timers_identity: i128,
+    locks_max_age: Duration,
     generation: u64,
     epoch: FenceEpoch,
     token: Option<u64>,
+    last_msg_id: Option<String>,
+    lease_confirmed: bool,
 }
 
 impl std::fmt::Debug for TimerStore {
@@ -214,6 +238,7 @@ impl std::fmt::Debug for TimerStore {
             .field("locks_identity", &self.locks_identity)
             .field("timers_identity", &self.timers_identity)
             .field("token", &self.token)
+            .field("lease_confirmed", &self.lease_confirmed)
             .finish()
     }
 }
@@ -223,7 +248,7 @@ impl TimerStore {
     /// Fails with [`BusError::Held`] when another generator currently holds the lease.
     pub async fn try_acquire(bus: &Bus, holder: &str) -> Result<Self> {
         let lease = bus.lock_acquire(TIMER_GENERATOR_LEASE, holder).await?;
-        Self::from_lease(bus, lease, holder).await
+        Self::from_lease(bus, lease).await
     }
 
     /// Acquire [`TIMER_GENERATOR_LEASE`] and install the `HGL_TIMERS` epoch, waiting up to
@@ -261,9 +286,11 @@ impl TimerStore {
     }
 
     /// Install the `HGL_TIMERS` epoch for an already-acquired [`TIMER_GENERATOR_LEASE`]
-    /// lease. If epoch installation fails, the lease is released (only if still ours)
-    /// before returning the error.
-    pub async fn from_lease(bus: &Bus, mut lease: Lease, holder: &str) -> Result<Self> {
+    /// lease. The epoch's holder is derived from `lease.record().holder`, and `bus` must
+    /// point to the same `HGL_LOCKS` bucket holding `lease` before anything is written to
+    /// `HGL_TIMERS`. If epoch installation fails, the lease is released (only if still
+    /// ours) before returning the error.
+    pub async fn from_lease(bus: &Bus, mut lease: Lease) -> Result<Self> {
         if lease.name() != TIMER_GENERATOR_LEASE {
             let name = lease.name().to_string();
             let _ = lease.release().await;
@@ -285,20 +312,22 @@ impl TimerStore {
                 TIMER_EPOCH_KEY,
                 TIMER_PROBE_KEY,
                 &mut lease,
-                holder,
             )
             .await
         {
-            Ok((token, timers_identity, epoch)) => {
+            Ok(installed) => {
                 let locks_identity = lease.identity();
                 let generation = lease.generation();
                 Ok(Self {
                     lease,
                     locks_identity,
-                    timers_identity,
+                    timers_identity: installed.bucket_identity,
+                    locks_max_age: installed.locks_max_age,
                     generation,
-                    epoch,
-                    token: Some(token),
+                    epoch: installed.epoch,
+                    token: Some(installed.seq),
+                    last_msg_id: Some(installed.msg_id),
+                    lease_confirmed: true,
                 })
             }
             Err(e) => {
@@ -346,16 +375,27 @@ impl TimerStore {
     }
 
     /// Refresh the underlying `timer.generator` lease in `HGL_LOCKS`. Fails with
-    /// [`BusError::LeaseLost`] if the handle has already stopped or if the lease expired,
-    /// was taken, or `HGL_LOCKS` was recreated (and stops the handle on `LeaseLost`).
+    /// [`BusError::LeaseLost`] if the handle has already stopped, if the lease expired or
+    /// was taken, if `HGL_LOCKS` was recreated, or if the refresh reply outlived the
+    /// lease's `max_age`. An unanswered refresh (`Unreachable`) clears the confirmed flag
+    /// so no write can proceed until ownership is confirmed again.
     pub async fn refresh(&mut self) -> Result<()> {
         if self.is_stopped() {
             return Err(self.lost());
         }
+        self.lease_confirmed = false;
+        let started = Instant::now();
         match self.lease.refresh().await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if self.locks_max_age > Duration::ZERO && started.elapsed() >= self.locks_max_age {
+                    self.stop();
+                    return Err(self.lost());
+                }
+                self.lease_confirmed = true;
+                Ok(())
+            }
             Err(e @ BusError::LeaseLost { .. }) => {
-                self.token = None;
+                self.stop();
                 Err(e)
             }
             Err(e) => Err(e),
@@ -364,7 +404,7 @@ impl TimerStore {
 
     /// Stop this handle and release the `timer.generator` lease if it is still ours.
     pub async fn release(mut self) -> Result<bool> {
-        self.token = None;
+        self.stop();
         self.lease.release().await
     }
 
@@ -376,10 +416,11 @@ impl TimerStore {
         self.fenced_write(bus, key, KvWrite::Put(value)).await
     }
 
-    /// Fenced delete (purge without marker TTL) of `key` in `HGL_TIMERS` (`def`, `st`,
-    /// `win`, etc.). Returns the committed stream sequence.
+    /// Fenced delete (purge without marker TTL) of a non-`req` key in `HGL_TIMERS` (`def`,
+    /// `st`, `win`, etc.). Rejects `req.*` keys: use [`TimerStore::purge_req`] so `req`
+    /// markers always carry a TTL (TIMER-22). Returns the committed stream sequence.
     pub async fn delete(&mut self, bus: &Bus, key: &str) -> Result<u64> {
-        check_record_key(key)?;
+        check_deletable_key(key)?;
         self.fenced_write(bus, key, KvWrite::Purge { marker_ttl: None })
             .await
     }
@@ -409,10 +450,17 @@ impl TimerStore {
         let Some(token) = self.token else {
             return Err(self.lost());
         };
+        let Some(expected_last_msg_id) = self.last_msg_id.clone() else {
+            self.stop();
+            return Err(self.lost());
+        };
+        if !self.lease_confirmed {
+            self.refresh().await?;
+        }
         if bus.locks_identity().await? != self.locks_identity
             || bus.timers_identity().await? != self.timers_identity
         {
-            self.token = None;
+            self.stop();
             return Err(self.lost());
         }
         // Zero network calls on the server already checked; re-verifies after a reconnect
@@ -420,17 +468,45 @@ impl TimerStore {
         bus.timers_fence_check().await?;
         // Clear the token before publishing: a refusal or an unanswered write leaves this
         // holder stopped, so no later write can proceed with an unknown or stale token.
-        self.token = None;
-        let next = bus
-            .stream_fenced_write(KV_TIMERS, key, write, token)
-            .await?;
+        self.stop();
+        let next_msg_id = stream_msg_id(self.timers_identity, self.generation, token + 1);
+        let next = match bus
+            .stream_fenced_write(
+                KV_TIMERS,
+                key,
+                write,
+                token,
+                Some(expected_last_msg_id.as_str()),
+                Some(next_msg_id.as_str()),
+            )
+            .await
+        {
+            Ok(seq) => seq,
+            Err(e @ BusError::Fenced { .. }) => {
+                if matches!(bus.locks_identity().await, Ok(id) if id != self.locks_identity)
+                    || matches!(bus.timers_identity().await, Ok(id) if id != self.timers_identity)
+                {
+                    return Err(self.lost());
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         if bus.locks_identity().await? != self.locks_identity
             || bus.timers_identity().await? != self.timers_identity
         {
             return Err(self.lost());
         }
         self.token = Some(next);
+        self.last_msg_id = Some(next_msg_id);
+        self.lease_confirmed = true;
         Ok(next)
+    }
+
+    fn stop(&mut self) {
+        self.token = None;
+        self.last_msg_id = None;
+        self.lease_confirmed = false;
     }
 
     fn lost(&self) -> BusError {
@@ -461,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn record_and_req_key_validation() {
+    fn record_deletable_and_req_key_validation() {
         for ok in [
             "def.coord.train-hgl-ai",
             "st.coord.train-hgl-ai",
@@ -474,6 +550,18 @@ mod tests {
         }
         for bad in ["epoch", "epoch.p", "", ".a", "a.", "a..b", "a*", "a>"] {
             assert!(check_record_key(bad).is_err(), "{bad}");
+        }
+        // Generic delete accepts non-req keys and rejects req.* keys (TIMER-22).
+        for ok in [
+            "def.coord.train-hgl-ai",
+            "st.coord.train-hgl-ai",
+            "win.coord.deepseek-peak",
+            "hb",
+        ] {
+            assert!(check_deletable_key(ok).is_ok(), "{ok}");
+        }
+        for bad in ["req", "req.alice", "req.alice.r1", "epoch", "epoch.p"] {
+            assert!(check_deletable_key(bad).is_err(), "{bad}");
         }
         assert!(check_req_key("req.alice.r1").is_ok());
         assert!(check_req_key("req.alice.r1.part").is_ok());

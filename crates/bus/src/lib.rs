@@ -1109,6 +1109,31 @@ async fn live_entry(store: &kv::Store, key: &str) -> Result<Option<kv::Entry>> {
     Ok(entry.filter(|e| e.operation == kv::Operation::Put))
 }
 
+/// Like [`live_entry`], preserving [`BusError::Unreachable`] when the direct get times out.
+pub(crate) async fn live_entry_at(
+    store: &kv::Store,
+    url: &str,
+    key: &str,
+) -> Result<Option<kv::Entry>> {
+    let entry = entry_at(store, url, key).await?;
+    Ok(entry.filter(|e| e.operation == kv::Operation::Put))
+}
+
+/// Raw latest KV entry of `key` (including delete/purge markers), preserving
+/// [`BusError::Unreachable`] when the direct get times out.
+pub(crate) async fn entry_at(store: &kv::Store, url: &str, key: &str) -> Result<Option<kv::Entry>> {
+    store.entry(key).await.map_err(|e| {
+        if e.kind() == kv::EntryErrorKind::TimedOut {
+            BusError::Unreachable {
+                url: url.to_owned(),
+                reason: format!("reading {}/{key}: {e}", store.name),
+            }
+        } else {
+            nats(&format!("reading {}/{key}", store.name), e)
+        }
+    })
+}
+
 async fn put_json<T: Serialize>(store: &kv::Store, key: &str, rec: &T) -> Result<()> {
     check_kv_key(key)?;
     let value = serde_json::to_vec(rec).map_err(|e| nats(&format!("encoding {key}"), e))?;
