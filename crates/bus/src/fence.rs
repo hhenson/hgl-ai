@@ -25,7 +25,6 @@ use async_nats::jetstream::context::{PublishErrorKind, RequestErrorKind};
 use async_nats::jetstream::kv;
 use async_nats::jetstream::stream::DirectGetErrorKind;
 use async_nats::{HeaderMap, HeaderValue, header};
-use futures::StreamExt;
 use hgl_ai_proto::{KV_STATE, check_state_key, utc_now_stamp};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -216,43 +215,87 @@ async fn raw_tip_at(store: &kv::Store, url: &str, seq: u64) -> Result<Option<(St
     }
 }
 
-/// List stream subjects matching `filter` for `expected_bucket_id`, comparing
-/// `InfoWithSubjects.info.created` against `expected_bucket_id` BEFORE polling the subject
-/// iterator (so a replacement stream with a non-empty first page never triggers an
-/// offset-1 follow-up `STREAM.INFO`) and re-checking after each page. Returns `Ok(None)`
-/// when replacement is observed, preserving [`BusError::Unreachable`] on timeout or
-/// no-responders.
+#[derive(Serialize)]
+struct FilteredStreamInfoRequest<'a> {
+    offset: usize,
+    deleted_details: bool,
+    subjects_filter: &'a str,
+}
+
+#[derive(Deserialize)]
+struct FilteredStreamInfoState {
+    #[serde(default)]
+    subjects: Option<std::collections::HashMap<String, usize>>,
+}
+
+#[derive(Deserialize)]
+struct FilteredStreamInfoPage {
+    created: String,
+    state: FilteredStreamInfoState,
+    #[serde(default)]
+    total: Option<usize>,
+}
+
+fn parse_rfc3339_nanos(text: &str) -> std::result::Result<i128, chrono::ParseError> {
+    let dt = chrono::DateTime::parse_from_rfc3339(text)?;
+    Ok(i128::from(dt.timestamp()) * 1_000_000_000 + i128::from(dt.timestamp_subsec_nanos()))
+}
+
+/// Paginate `STREAM.INFO.<stream>` with `subjects_filter`, comparing `created` from **each
+/// actual reply page** against `expected_bucket_id` before accepting its subjects or
+/// end-of-list (avoiding `async-nats 0.42`'s `InfoWithSubjects::poll_next`, which leaves
+/// `self.info` stuck on page 0). Returns `Ok(None)` immediately on any page whose creation
+/// identity differs from `expected_bucket_id` (zero follow-up requests), preserving
+/// [`BusError::Unreachable`] on timeout or no-responders.
 async fn stream_subjects_for_bucket_at(
+    js: &async_nats::jetstream::Context,
     store: &kv::Store,
     url: &str,
     filter: &str,
     expected_bucket_id: i128,
 ) -> Result<Option<Vec<String>>> {
-    let map_err = |e: async_nats::jetstream::context::RequestError| match e.kind() {
-        RequestErrorKind::TimedOut | RequestErrorKind::NoResponders => BusError::Unreachable {
-            url: url.to_owned(),
-            reason: format!("reading bucket {} subjects ({filter}): {e}", store.name),
-        },
-        _ => nats(&format!("reading bucket {} subjects", store.name), e),
-    };
-    let mut stream = store
-        .stream
-        .info_with_subjects(filter)
-        .await
-        .map_err(map_err)?;
-    if stream.info.created.unix_timestamp_nanos() != expected_bucket_id {
-        return Ok(None);
-    }
+    let subject = format!("STREAM.INFO.{}", store.stream_name);
+    let mut offset = 0usize;
     let mut out = Vec::new();
-    while let Some(item) = stream.next().await {
-        let (subject, _) = item.map_err(map_err)?;
-        if stream.info.created.unix_timestamp_nanos() != expected_bucket_id {
+    loop {
+        let payload = FilteredStreamInfoRequest {
+            offset,
+            deleted_details: false,
+            subjects_filter: filter,
+        };
+        let resp: async_nats::jetstream::response::Response<FilteredStreamInfoPage> = js
+            .request(subject.clone(), &payload)
+            .await
+            .map_err(|e| match e.kind() {
+                RequestErrorKind::TimedOut | RequestErrorKind::NoResponders => {
+                    BusError::Unreachable {
+                        url: url.to_owned(),
+                        reason: format!("reading bucket {} subjects ({filter}): {e}", store.name),
+                    }
+                }
+                _ => nats(&format!("reading bucket {} subjects", store.name), e),
+            })?;
+        let page = match resp {
+            async_nats::jetstream::response::Response::Ok(page) => page,
+            async_nats::jetstream::response::Response::Err { error } => {
+                return Err(nats(
+                    &format!("reading bucket {} subjects", store.name),
+                    error,
+                ));
+            }
+        };
+        let observed_id = parse_rfc3339_nanos(&page.created)
+            .map_err(|e| nats(&format!("parsing bucket {} created time", store.name), e))?;
+        if observed_id != expected_bucket_id {
             return Ok(None);
         }
-        out.push(subject);
-    }
-    if stream.info.created.unix_timestamp_nanos() != expected_bucket_id {
-        return Ok(None);
+        let subjects = page.state.subjects.unwrap_or_default();
+        let count = subjects.len();
+        out.extend(subjects.into_keys());
+        offset += count;
+        if count == 0 || page.total.is_some_and(|total| total <= offset) {
+            break;
+        }
     }
     out.sort();
     out.dedup();
@@ -272,10 +315,11 @@ enum AnchorLookup {
 
 /// Look up the committed incarnation anchor for `bucket_id`
 /// (`$KV.<bucket>.inc.<bucket_id>.<nonce>`), comparing the stream creation time returned
-/// in the first filtered `STREAM.INFO` reply against `bucket_id` before polling any
-/// pagination iterator so replacement is propagated immediately with zero follow-up
-/// `STREAM.INFO` requests.
+/// in every filtered `STREAM.INFO` page against `bucket_id` before accepting subjects or
+/// end-of-list so replacement on page 0 or between pages is propagated immediately with
+/// zero follow-up `STREAM.INFO` requests.
 async fn find_incarnation_anchor_entry(
+    js: &async_nats::jetstream::Context,
     store: &kv::Store,
     url: &str,
     bucket: &str,
@@ -283,6 +327,7 @@ async fn find_incarnation_anchor_entry(
 ) -> Result<AnchorLookup> {
     let prefix = format!("$KV.{bucket}.");
     let Some(subjects) = stream_subjects_for_bucket_at(
+        js,
         store,
         url,
         &format!("$KV.{bucket}.inc.{bucket_id}.*"),
@@ -319,12 +364,13 @@ async fn find_incarnation_anchor_entry(
 /// Find the committed incarnation anchor `(subject, revision)` for `bucket_id`
 /// (`$KV.<bucket>.inc.<bucket_id>.<nonce>`), if present.
 async fn find_incarnation_anchor(
+    js: &async_nats::jetstream::Context,
     store: &kv::Store,
     url: &str,
     bucket: &str,
     bucket_id: i128,
 ) -> Result<AnchorLookup> {
-    find_incarnation_anchor_entry(store, url, bucket, bucket_id).await
+    find_incarnation_anchor_entry(js, store, url, bucket, bucket_id).await
 }
 
 fn check_server_version(version: &str) -> Result<()> {
@@ -816,7 +862,7 @@ impl Bus {
                 )));
             }
             let (dest_key, dest_rev, dest_payload) = match find_incarnation_anchor_entry(
-                store, &self.url, bucket, cur_id,
+                &self.js, store, &self.url, bucket, cur_id,
             )
             .await
             .map_err(StreamFenceCheckError::Other)?
@@ -1063,7 +1109,8 @@ impl Bus {
             let inc_entry = if last_seq == 0 {
                 None
             } else {
-                match find_incarnation_anchor(store, &self.url, bucket, bucket_id).await? {
+                match find_incarnation_anchor(&self.js, store, &self.url, bucket, bucket_id).await?
+                {
                     AnchorLookup::Found {
                         subject, revision, ..
                     } => Some((subject, revision)),
@@ -1284,5 +1331,14 @@ mod tests {
         assert!(k1.starts_with("inc.123."));
         assert!(k2.starts_with("inc.123."));
         assert_ne!(k1, k2);
+    }
+
+    #[test]
+    fn rfc3339_nanos_matches_offset_datetime() {
+        let parsed = parse_rfc3339_nanos("2026-12-03T12:34:56.789123456Z").unwrap();
+        let expected = time::OffsetDateTime::from_unix_timestamp_nanos(parsed).unwrap();
+        assert_eq!(parsed, expected.unix_timestamp_nanos());
+        assert_eq!(expected.year(), 2026);
+        assert_eq!(expected.nanosecond(), 789_123_456);
     }
 }

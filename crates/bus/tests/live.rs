@@ -291,6 +291,10 @@ struct SlowAckState {
     /// Optional header filter: strip matching header name (case-insensitive) from outbound
     /// HPUB frames addressed to `subject`.
     strip_header: Option<(String, String)>,
+    /// Rewrite the JSON `"total"` field on the reply to the `skip`-th outbound publish on
+    /// `subject` (forcing multi-page pagination on live `STREAM.INFO` responses).
+    armed_rewrite_total: Option<(String, usize, usize)>,
+    pending_rewrite_total: Vec<(String, usize)>,
 }
 
 impl SlowAck {
@@ -408,6 +412,12 @@ impl SlowAck {
         self.state.lock().unwrap().strip_header = Some((subject_prefix, header_name));
     }
 
+    /// Rewrite the JSON `"total"` field on the hub's reply to the `skip`-th (0-indexed)
+    /// outbound publish on `subject`.
+    fn rewrite_nth_reply_total(&self, subject: String, skip: usize, new_total: usize) {
+        self.state.lock().unwrap().armed_rewrite_total = Some((subject, skip, new_total));
+    }
+
     fn delayed(&self) -> usize {
         self.state.lock().unwrap().delayed
     }
@@ -450,6 +460,18 @@ impl SlowAck {
                                 s.armed = Some((subject, skip, delay));
                             }
                         }
+                        if let Some((subject, mut skip, new_total)) = s.armed_rewrite_total.take() {
+                            if words[1] == subject {
+                                if skip == 0 {
+                                    s.pending_rewrite_total.push((words[2].clone(), new_total));
+                                } else {
+                                    skip -= 1;
+                                    s.armed_rewrite_total = Some((subject, skip, new_total));
+                                }
+                            } else {
+                                s.armed_rewrite_total = Some((subject, skip, new_total));
+                            }
+                        }
                         if let Some(mut gate) = s.outbound_gate.take() {
                             let matched = if gate.is_prefix {
                                 words[1].starts_with(&gate.pattern)
@@ -481,7 +503,19 @@ impl SlowAck {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let down = async move {
             let mut sr = BufReader::new(sr);
-            while let Some((frame, words)) = read_frame(&mut sr).await {
+            while let Some((mut frame, words)) = read_frame(&mut sr).await {
+                if words[0] == "MSG" {
+                    let rewrite = {
+                        let mut s = st.lock().unwrap();
+                        s.pending_rewrite_total
+                            .iter()
+                            .position(|(r, _)| *r == words[1])
+                            .map(|i| s.pending_rewrite_total.remove(i).1)
+                    };
+                    if let Some(new_total) = rewrite {
+                        frame = rewrite_msg_json_total(&frame, new_total);
+                    }
+                }
                 let held = matches!(words[0].as_str(), "MSG" | "HMSG")
                     .then(|| {
                         let mut s = st.lock().unwrap();
@@ -540,6 +574,40 @@ async fn read_frame(
     let mut words = words;
     words[0] = op;
     Some((frame, words))
+}
+
+/// Rewrite the JSON `"total"` field in a NATS `MSG` frame, updating the payload byte
+/// length on the control line.
+fn rewrite_msg_json_total(frame: &[u8], new_total: usize) -> Vec<u8> {
+    let Some(line_end) = frame.windows(2).position(|w| w == b"\r\n") else {
+        return frame.to_vec();
+    };
+    let header_line = String::from_utf8_lossy(&frame[..line_end]);
+    let parts: Vec<&str> = header_line.split_whitespace().collect();
+    if parts.len() < 4 || parts[0] != "MSG" {
+        return frame.to_vec();
+    }
+    let body_start = line_end + 2;
+    let body_end = frame.len().saturating_sub(2);
+    let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&frame[body_start..body_end])
+    else {
+        return frame.to_vec();
+    };
+    if let Some(obj) = json.as_object_mut() {
+        obj.insert("total".to_string(), serde_json::json!(new_total));
+    }
+    let Ok(new_body) = serde_json::to_vec(&json) else {
+        return frame.to_vec();
+    };
+    let mut out = format!(
+        "{} {}\r\n",
+        parts[..parts.len() - 1].join(" "),
+        new_body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(&new_body);
+    out.extend_from_slice(b"\r\n");
+    out
 }
 
 /// Remove a header line (case-insensitive name) from a NATS `HPUB` frame, updating its

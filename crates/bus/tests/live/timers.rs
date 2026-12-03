@@ -2726,6 +2726,246 @@ async fn filtered_anchor_lookup_replacement_and_timeout_handling(layout: Layout)
         assert_eq!(next_b, expected_tip + 1);
         assert!(store_b.release().await.unwrap());
     }
+
+    // Path 4 moved to `between_page_replacement_during_filtered_anchor_lookup_returns_lease_lost`.
+}
+
+/// r5 review 5839 (P2 `fence.rs:249`): bucket replacement BETWEEN filtered `STREAM.INFO`
+/// pages (page 0 from `id1` reports `total: 2`, triggering an offset-1 page 1 request
+/// answered by replacement bucket `id2`). Both pre-publish `from_lease` and uncached
+/// `TimerStore::fenced_write` must check `page.created` on the actual offset-1 reply and
+/// return `LeaseLost` immediately with zero follow-up `STREAM.INFO` requests, clearing the
+/// old writer token and leaving B able to write.
+async fn between_page_replacement_during_filtered_anchor_lookup_returns_lease_lost(layout: Layout) {
+    async fn anchor_rev(hub: &Hub, bucket_id: i128) -> (String, u64) {
+        let js = hub.raw().await;
+        let stream = js.get_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
+        let subjects: Vec<String> = stream
+            .info_with_subjects(format!("$KV.{KV_TIMERS}.inc.{bucket_id}.*"))
+            .await
+            .unwrap()
+            .map(|r| r.unwrap().0)
+            .collect()
+            .await;
+        assert_eq!(
+            subjects.len(),
+            1,
+            "expected 1 anchor for {bucket_id}: {subjects:?}"
+        );
+        let key = subjects[0]
+            .strip_prefix(&format!("$KV.{KV_TIMERS}."))
+            .unwrap()
+            .to_string();
+        let kv = js.get_key_value(KV_TIMERS).await.unwrap();
+        let entry = kv.entry(&key).await.unwrap().unwrap();
+        (key, entry.revision)
+    }
+
+    {
+        // 4A: Pre-publish lookup in `install_stream_epoch` (`from_lease`).
+        let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
+            return;
+        };
+        let seed = TimerStore::try_acquire(&direct, "seed").await.unwrap();
+        let old_id = direct.timers_identity().await.unwrap();
+        assert_eq!(direct.timers_last_sequence().await.unwrap(), 2);
+        assert!(seed.release().await.unwrap());
+
+        let proxy = SlowAck::start(&hub.url).await;
+        let a = hub.connect_at(&proxy.url, HubRole::Admin).await;
+        let b = hub.as_role(HubRole::Admin).await;
+        assert_eq!(a.timers_identity().await.unwrap(), old_id);
+
+        let lease_a = a
+            .lock_acquire(TIMER_GENERATOR_LEASE, "gen-a")
+            .await
+            .unwrap();
+        // skip 0: `install_stream_epoch` `stream_state`;
+        // skip 1: pre-publish `find_incarnation_anchor` page 0 (rewrite total -> 2);
+        // skip 2: pre-publish `find_incarnation_anchor` page 1 (`offset: 1`, held).
+        proxy.rewrite_nth_reply_total(format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"), 1, 2);
+        let (page1_seen, page1_release) =
+            proxy.hold_nth_outbound(format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"), 2);
+        let a_install = tokio::spawn(async move { TimerStore::from_lease(&a, lease_a).await });
+        tokio::time::timeout(Duration::from_secs(10), page1_seen)
+            .await
+            .expect("A sent offset-1 filtered STREAM.INFO after page 0 from id1")
+            .unwrap();
+
+        let js = hub.raw().await;
+        js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
+        js.create_stream(bucket_config()).await.unwrap();
+        let mut store_b = None;
+        within(
+            15,
+            "B acquires on replacement bucket between filtered pages",
+            async || match TimerStore::try_acquire(&b, "gen-b").await {
+                Ok(s) => {
+                    store_b = Some(s);
+                    true
+                }
+                Err(BusError::Held { .. }) => false,
+                Err(e) => panic!("{e}"),
+            },
+        )
+        .await;
+        let mut store_b = store_b.unwrap();
+        let id2 = store_b.timers_identity();
+        assert_eq!(store_b.token(), Some(2));
+        let (anchor_key_b, anchor_rev_before) = anchor_rev(&hub, id2).await;
+        assert_eq!(anchor_rev_before, 1);
+        let epoch_b_before = direct.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap();
+
+        // Delay any follow-up `STREAM.INFO` after the paused offset-1 request past 10 s.
+        proxy.delay_next_subject(
+            format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
+            Duration::from_secs(12),
+        );
+
+        page1_release.send(()).unwrap();
+        let res_a = tokio::time::timeout(Duration::from_secs(5), a_install)
+            .await
+            .expect("between-page replacement in from_lease must return LeaseLost immediately")
+            .unwrap();
+        assert!(
+            matches!(res_a, Err(BusError::LeaseLost { .. })),
+            "between-page replacement in from_lease must return LeaseLost: {res_a:?}"
+        );
+        assert_eq!(
+            proxy.delayed(),
+            0,
+            "no follow-up STREAM.INFO should be issued after offset-1 page observed replacement"
+        );
+
+        let (anchor_key_after, anchor_rev_after) = anchor_rev(&hub, id2).await;
+        assert_eq!(anchor_key_after, anchor_key_b);
+        assert_eq!(anchor_rev_after, anchor_rev_before);
+        assert_eq!(direct.timers_last_sequence().await.unwrap(), 2);
+        assert_eq!(direct.timers_get(TIMER_PROBE_KEY).await.unwrap(), None);
+        assert_eq!(
+            direct.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap(),
+            epoch_b_before
+        );
+        let next_b = store_b
+            .put(&b, "st.u.after-between-pages-from-lease", br#"{"ok":true}"#)
+            .await
+            .expect("successor B's next write must succeed");
+        assert_eq!(next_b, 3);
+        assert!(store_b.release().await.unwrap());
+    }
+
+    {
+        // 4B: Probe 2 inside uncached `TimerStore::fenced_write`, replacement between page 0
+        // and offset-1 page 1.
+        let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
+            return;
+        };
+        let a_init = hub.as_role(HubRole::Admin).await;
+        let b = hub.as_role(HubRole::Admin).await;
+        let mut store_a = TimerStore::try_acquire(&a_init, "gen-a").await.unwrap();
+
+        let proxy = SlowAck::start(&hub.url).await;
+        let a_uncached = hub.connect_at(&proxy.url, HubRole::Admin).await;
+
+        let (before_filter_seen, before_filter_release) = proxy.hold_nth_outbound(
+            format!("$JS.API.DIRECT.GET.KV_{KV_TIMERS}.$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"),
+            1,
+        );
+        let a_write = tokio::spawn(async move {
+            let res = store_a
+                .put(
+                    &a_uncached,
+                    "st.u.stale-between-pages",
+                    br#"{"stale":true}"#,
+                )
+                .await;
+            (store_a, res)
+        });
+        tokio::time::timeout(Duration::from_secs(10), before_filter_seen)
+            .await
+            .expect("A reached Probe 2 right before filtered lookup in fenced_write")
+            .unwrap();
+
+        // Still on `id1`: rewrite page 0's `total` -> 2 and hold page 1 (`offset: 1`).
+        proxy.rewrite_nth_reply_total(format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"), 0, 2);
+        let (page1_seen, page1_release) =
+            proxy.hold_nth_outbound(format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"), 1);
+        before_filter_release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), page1_seen)
+            .await
+            .expect("A sent offset-1 filtered STREAM.INFO after page 0 from id1")
+            .unwrap();
+
+        let js = hub.raw().await;
+        js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
+        js.create_stream(bucket_config()).await.unwrap();
+        let mut store_b = None;
+        within(
+            15,
+            "B acquires on replacement bucket between filtered pages in fenced_write",
+            async || match TimerStore::try_acquire(&b, "gen-b").await {
+                Ok(s) => {
+                    store_b = Some(s);
+                    true
+                }
+                Err(BusError::Held { .. }) => false,
+                Err(e) => panic!("{e}"),
+            },
+        )
+        .await;
+        let mut store_b = store_b.unwrap();
+        let id2 = store_b.timers_identity();
+        assert_eq!(store_b.token(), Some(2));
+        let (anchor_key_b, anchor_rev_before) = anchor_rev(&hub, id2).await;
+        assert_eq!(anchor_rev_before, 1);
+        let epoch_b_before = direct.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap();
+
+        proxy.delay_next_subject(
+            format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
+            Duration::from_secs(12),
+        );
+
+        page1_release.send(()).unwrap();
+        let (store_a, res_a) = tokio::time::timeout(Duration::from_secs(5), a_write)
+            .await
+            .expect("between-page replacement in fenced_write must return LeaseLost immediately")
+            .unwrap();
+        assert!(
+            matches!(res_a, Err(BusError::LeaseLost { .. })),
+            "between-page replacement in fenced_write must return LeaseLost: {res_a:?}"
+        );
+        assert!(store_a.is_stopped());
+        assert_eq!(store_a.token(), None);
+        assert_eq!(
+            proxy.delayed(),
+            0,
+            "no follow-up STREAM.INFO should be issued after offset-1 page observed replacement"
+        );
+
+        let (anchor_key_after, anchor_rev_after) = anchor_rev(&hub, id2).await;
+        assert_eq!(anchor_key_after, anchor_key_b);
+        assert_eq!(anchor_rev_after, anchor_rev_before);
+        assert_eq!(direct.timers_last_sequence().await.unwrap(), 2);
+        assert_eq!(direct.timers_get(TIMER_PROBE_KEY).await.unwrap(), None);
+        assert_eq!(
+            direct.timers_get("st.u.stale-between-pages").await.unwrap(),
+            None
+        );
+        assert_eq!(
+            direct.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap(),
+            epoch_b_before
+        );
+        let next_b = store_b
+            .put(
+                &b,
+                "st.u.after-between-pages-fenced-write",
+                br#"{"ok":true}"#,
+            )
+            .await
+            .expect("successor B's next write must succeed");
+        assert_eq!(next_b, 3);
+        assert!(store_b.release().await.unwrap());
+    }
 }
 
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
@@ -2750,4 +2990,5 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     delayed_capability_probes_cannot_advance_replacement_stream_or_fence_successor,
     entry_boundary_replacement_before_fence_check_preserves_successor,
     filtered_anchor_lookup_replacement_and_timeout_handling,
+    between_page_replacement_during_filtered_anchor_lookup_returns_lease_lost,
 } }
