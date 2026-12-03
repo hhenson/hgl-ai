@@ -325,7 +325,18 @@ class DumpRoot(unittest.TestCase):
                           ("name: r\ndescription: >>\n", "malformed block header"),
                           ("name: r\ntopics:\n  - &x a\n", "anchor, alias, tag"),
                           ("name: r\ntopics:\n  - 'open\n", "ends inside a quoted value"),
-                          ("name: r\ntopics:\n  stray line\n", "neither a list entry")):
+                          ("name: r\ntopics:\n  stray line\n", "neither a list entry"),
+                          ("name: r\ntopics:\n  - a\n  k: v\n", "mixes list entries and mapping keys"),
+                          ("name: r\ntopics:\n  k: v\n  - a\n", "mixes mapping keys and list entries"),
+                          ("name: r\ntopics:\n  - a\n    - nested\n", "inconsistent indentation"),
+                          ('name: r\ntopics:\n  - "bad \\q"\n', "invalid escape"),
+                          ('name: r\ndescription: "x \\q y"\n', "invalid escape"),
+                          ('name: r\ndescription: "a\n  b \\q c"\n', "invalid escape"),
+                          ('name: r\ndescription: "\\x4"\n', "invalid escape"),
+                          ("name: r\ndescription: |4\n  two spaces\n", "indented 2 where 4 is required"),
+                          ("name: r\ndescription: |\n    four\n  two\n", "indented 2 where 4 is required"),
+                          ("name: r\ndescription: |\nflush\n", "not `key: value`"),
+                          ("name: r\ndescription: |\n\ttab\n", "tab in its indentation")):
             with dump({**GOOD, "repo.yml": text}) as d:
                 code, out = run([d])
             self.assertEqual(code, 1, text)
@@ -338,7 +349,13 @@ class DumpRoot(unittest.TestCase):
                      "name: r\ntopics:\n- a\n- b\n",
                      "name: 'null'\n", 'name: "null"\n', "name: 'Null'\n", "name: '~'\n",
                      "name: r\ndescription: |-\n  t\n", "name: r\ndescription: >2+ # c\n  t\n",
-                     "name: r\ntopics:\n  - a\n  - 'b c'\n  - k: v\n  -\n"):
+                     "name: r\ntopics:\n  - a\n  - 'b c'\n  - k: v\n  -\n",
+                     "name: r\ntopics:\n  - k: v\n    k2: w\n  - b\n",
+                     "name: r\ndescription: |4\n    four\n     five\n",
+                     "name: r\ndescription: |\n  two\n   three\n  two\n\nafter: x\n",
+                     'name: r\ndescription: "tab\\there \\u00e9 \\x41 \\" \\\\ \\/"\n',
+                     'name: r\ndescription: "a \\\n  b"\n',
+                     "name: r\ntopics:\n  k: v\n  k2: w\nowner: o\n", "name: r\ntopics:\n- a\nowner: o\n"):
             with dump({**GOOD, "repo.yml": text}) as d:
                 code, out = run([d])
             self.assertEqual(code, 0, (text, out))

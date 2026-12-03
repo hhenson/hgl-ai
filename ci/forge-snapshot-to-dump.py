@@ -347,8 +347,10 @@ for rc in review_comments:
     by_review.setdefault(rc.get("pull_request_review_id"), []).append(rc)
 STATE = {"APPROVED": "APPROVED", "CHANGES_REQUESTED": "CHANGES_REQUESTED", "COMMENTED": "COMMENTED", "DISMISSED": "COMMENTED"}
 reviews = {}
-short = []  # pull requests whose reviews are not what their row declares, and why
+short = []  # what is not consistent in the reviews' inputs, row by row: nothing is written if any
 seen_rows = set()
+claimed = {}  # review id -> the pull request whose row holds it: one parent per id across the dump
+pending_ids = set()  # reviews not submitted yet: genuinely not imported
 for r in reviews_gql:
     n = r["number"]
     if n in seen_rows:
@@ -360,12 +362,13 @@ for r in reviews_gql:
         nodes = [{"databaseId": x["id"], "author": {"login": (x.get("user") or {}).get("login")}, "state": x["state"],
                   "body": x.get("body"), "submittedAt": x.get("submitted_at"), "commit": {"oid": x.get("commit_id")}} for x in full_reviews[n]]
     # The bulk query takes the first 100 reviews of a pull request and declares the total. What is
-    # written must be that set: every review has an id and appears once, the full list (taken for a
-    # pull request of more than 100) holds every review the bulk page had, and the distinct ids are at
-    # least the declared total. Anything else is an incomplete or inconsistent export, and must not
-    # replace a dump that has the reviews.
+    # written must be that set: every review has an id and appears once in its row and in the whole
+    # dump, the full list (taken for a pull request of more than 100) holds every review the bulk
+    # page had, and the distinct ids are exactly the declared total. Anything else is an incomplete
+    # or inconsistent export, and must not replace a dump that has the reviews.
     declared = (r.get("reviews") or {}).get("totalCount")
     rids = [v.get("databaseId") for v in nodes]
+    ok = False
     if None in rids:
         short.append(f"#{n} (a review without an id)")
     elif len(set(rids)) != len(rids):
@@ -378,8 +381,25 @@ for r in reviews_gql:
         short.append(f"#{n} (no totalCount)")
     elif len(rids) < declared:
         short.append(f"#{n} ({len(rids)} of {declared})")
+    elif len(rids) > declared:
+        short.append(f"#{n} ({len(rids)} reviews against a declared {declared}; take the snapshot again)")
+    else:
+        ok = True
+    if not ok:
+        continue
+    for i in rids:
+        if claimed.setdefault(i, n) != n:
+            short.append(f"#{n} (review id {i} is also in #{claimed[i]})")
     for v in nodes:
-        if v.get("state") not in STATE or not v.get("submittedAt"):
+        state = v.get("state")
+        if state == "PENDING":
+            pending_ids.add(v["databaseId"])  # not submitted: not part of the pull request's history
+            continue
+        if state not in STATE:
+            short.append(f"#{n} (review {v['databaseId']} has the state {str(state)[:20]!r})")
+            continue
+        if not v.get("submittedAt"):
+            short.append(f"#{n} (review {v['databaseId']} is {state} but has no submission time)")
             continue
         rid, rname = who((v.get("author") or {}).get("login"))
         rcs = []
@@ -394,11 +414,35 @@ for r in reviews_gql:
         reviews.setdefault(n, []).append({"id": v["databaseId"], "issue_index": n, "reviewer_id": rid, "reviewer_name": rname,
                                           "official": False, "commit_id": (v.get("commit") or {}).get("oid") or "",
                                           "content": v.get("body") or "", "created_at": ts(v["submittedAt"]),
-                                          "state": STATE[v["state"]], "comments": rcs})
+                                          "state": STATE[state], "comments": rcs})
+
+# Every inline comment names its review (and the pull request) in the primary listing: each must belong
+# to a review that is written, to a pull request the snapshot lacks (reported as dropped), or to a review
+# not yet submitted. One that names a review no row has, or another pull request's, is an inconsistent
+# export; without this a comment whose review was lost would vanish with it.
+pending_comments = 0
+absent_comments = {}  # pull request number -> inline comments of a pull request the snapshot lacks
+for rc in review_comments:
+    rev = rc.get("pull_request_review_id")
+    tail = (rc.get("pull_request_url") or "").rstrip("/").rsplit("/", 1)[-1]
+    url_pr = int(tail) if tail.isdigit() else None
+    parent = claimed.get(rev)
+    if url_pr is not None and url_pr not in pulls and parent is None:
+        absent_comments[url_pr] = absent_comments.get(url_pr, 0) + 1
+    elif url_pr is not None and url_pr not in pulls and parent == url_pr:
+        pass  # a review of a pull request the snapshot lacks: reported with its group below
+    elif rev is None:
+        short.append(f"inline comment {rc.get('id')} has no review id")
+    elif parent is None:
+        short.append(f"inline comment {rc.get('id')} names review {rev}, which no row has")
+    elif url_pr is not None and url_pr != parent:
+        short.append(f"inline comment {rc.get('id')} names review {rev} of #{parent} but pull request #{url_pr}")
+    elif rev in pending_ids:
+        pending_comments += 1
 
 if short:
-    refuse(f"reviews.jsonl is incomplete or inconsistent for {len(short)} pull request(s): "
-           f"{', '.join(short[:8])}{', ...' if len(short) > 8 else ''}; see reviews-pr-N-full.json. Nothing was changed")
+    refuse(f"the reviews are incomplete or inconsistent in {len(short)} place(s): "
+           f"{'; '.join(short[:8])}{'; ...' if len(short) > 8 else ''}; see reviews-pr-N-full.json. Nothing was changed")
 
 # ---- write: into the staging directory of OUT's private work area, published only when complete
 STAGE = os.path.join(WORK, "staging")
@@ -492,4 +536,6 @@ print(json.dumps({"repo": REPO, "issues": len(issues), "pulls": len(pulls), "com
                   "orphan_comments": orphans, "orphan_issue_numbers": sorted(orphan_issues),
                   "reviews": written_reviews, "review_comments": written_review_comments,
                   "dropped_review_groups": {str(n): {"reviews": v[0], "review_comments": v[1]} for n, v in sorted(dropped.items())},
+                  "pending_reviews": len(pending_ids), "pending_inline_comments": pending_comments,
+                  "dropped_inline_comments": {str(n): c for n, c in sorted(absent_comments.items())},
                   "labels": len(labels), "milestones": len(milestones), "prs_without_patch": nopatch}))

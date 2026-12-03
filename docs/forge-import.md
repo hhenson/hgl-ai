@@ -37,7 +37,16 @@ query takes the first 100 reviews of a pull request and declares the total, so a
 review ids are fewer than its `totalCount` (after `reviews-pr-N-full.json`, taken for a pull
 request of more than 100, replaces the row's list) is refused too, naming the pull request. What
 is written is that set: every review has an id and appears once, the full list holds every review
-the bulk page had (a substituted id is a lost review), and a pull request has one row.
+the bulk page had (a substituted id is a lost review), and a pull request has one row. The set is
+reconciled with the rest of the input before anything is published: the distinct ids equal the
+declared total (more is refused as well as fewer: take the snapshot again), a review id belongs to
+one pull request in the whole dump, and a review is imported only if it is complete: a state the
+importer knows with a submission time (a `PENDING` review is not submitted, is not imported and is
+counted as `pending_reviews`; a submitted one with no time is refused). Every inline comment of an
+imported pull request must name a review that is written or pending, and its own pull request; one
+naming a review no row has (a review lost from the full list), or none, is refused, so its comment
+cannot vanish with it. Comments of a pull request the snapshot lacks are listed in
+`dropped_inline_comments`.
 
 Everything a conversion sets aside lives in one private work area named for the exact output,
 `.NAME.fsd` beside `NAME` (holding `lock`, `staging/` and `previous/`); no other path is matched,
@@ -60,7 +69,11 @@ scalar `name` (a comment, a null spelling, a block or a collection is not a name
 ` # comment` is not part of a value; a quoted name is any text, so a repository called `null` is
 `name: 'null'`), or that uses what the check does not read (a flow collection other than `[]` and
 `{}`, an anchor, alias or tag, a malformed block header, text after a closed quote, a quote left
-open). Block lists under an empty key are read entry by entry by the same rules. Or whose `issue.yml` or `pull_request.yml` is empty or not a list. An explicit
+open, an invalid escape in a double-quoted value, block-scalar lines indented less than the header
+or the first line sets, a tab in the indentation). A block list or block mapping under an empty
+key is read entry by entry by the same rules, with the entries of one indentation and never mixed
+(a list entry may be `- key: value` with more pairs of its own). The check also refuses a
+directory whose `issue.yml` or `pull_request.yml` is empty or not a list. An explicit
 `[]` is an empty collection (a repository's files, a parent's comments or reviews file); a
 zero-byte file is not a document.
 

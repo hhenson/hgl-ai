@@ -99,6 +99,7 @@ def snapshot(root):
     put("issue-comments.json", [comment(10, 1, "one"), comment(11, 1, BULLETS), comment(12, 9, "orphan")])
     rc = lambda cid, body: {"id": cid, "pull_request_review_id": 50, "user": user("carol", 8), "body": body,
                             "path": "a.txt", "diff_hunk": "@@ -1 +1,2 @@\n-    gone\n- id: 4\n+two",
+                            "pull_request_url": "https://api.example/repos/o/r/pulls/2",
                             "position": 1, "line": 2, "commit_id": head, "created_at": t, "updated_at": t}
     put("review-comments.json", [rc(100, BULLETS), rc(101, "x: y\n  - z\n")])
     review = lambda rid, state: {"databaseId": rid, "author": {"login": "carol"}, "state": state, "body": BULLETS,
@@ -233,7 +234,8 @@ class Converter(unittest.TestCase):
                     node(70, "COMMENTED"), node(71, "APPROVED")]}}) + "\n")
             with open(os.path.join(src, "review-comments.json")) as f:
                 rcs = json.load(f)
-            rcs.append({**rcs[0], "id": 102, "pull_request_review_id": 70})
+            rcs.append({**rcs[0], "id": 102, "pull_request_review_id": 70,
+                        "pull_request_url": "https://api.example/repos/o/r/pulls/99"})
             with open(os.path.join(src, "review-comments.json"), "w") as f:
                 json.dump(rcs, f)
             out = os.path.join(root, "dump")
@@ -662,6 +664,135 @@ class Converter(unittest.TestCase):
                 self.assertEqual(run.returncode, 0, (repo, run.stderr))
                 code, result = check_main([out])
                 self.assertEqual(code, 0, (repo, result))
+
+    def set_inline_comments(self, src, entries):
+        """Replace the inline-comment listing: entries of (id, review id, pull request number or None)."""
+        t = "2026-11-01T10:00:00Z"
+        template = {"user": user("carol", 8), "body": "c", "path": "a.txt", "diff_hunk": "@@ -1 +1,2 @@", "position": 1,
+                    "line": 2, "commit_id": "0" * 40, "created_at": t, "updated_at": t}
+        listing = []
+        for cid, review, pr in entries:
+            c = {**template, "id": cid, "pull_request_review_id": review}
+            if pr is None:
+                c.pop("pull_request_url", None)
+            else:
+                c["pull_request_url"] = f"https://api.example/repos/o/r/pulls/{pr}"
+            listing.append(c)
+        with open(os.path.join(src, "review-comments.json"), "w") as f:
+            json.dump(listing, f)
+
+    def test_an_inline_comment_whose_review_was_lost_is_not_dropped_silently(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            out = os.path.join(root, "dump")
+            self.many_reviews(src, 101, 100, full=101)
+            self.set_inline_comments(src, [(500, 1100, 2), (501, 1100, 2)])
+            run = self.run_converter(src, out)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            summary = json.loads(run.stdout.strip().splitlines()[-1])
+            self.assertEqual((summary["reviews"], summary["review_comments"]), (101, 2))
+            before = self.tree(out)
+            # The 101st review's id replaced in the full list only: both comments still name the old one.
+            full_path = os.path.join(src, "reviews-pr-2-full.json")
+            with open(full_path) as f:
+                full = json.load(f)
+            full[100]["id"] = 9999
+            with open(full_path, "w") as f:
+                json.dump(full, f)
+            run = self.run_converter(src, out)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("inline comment 500 names review 1100, which no row has", run.stderr)
+            self.assertEqual(self.tree(out), before)
+
+    def test_inline_comments_must_name_a_review_and_its_own_pull_request(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            out = os.path.join(root, "dump")
+            for entries, why in (([(500, None, 2)], "has no review id"),
+                                 ([(500, 4242, 2)], "names review 4242, which no row has"),
+                                 ([(500, 50, 7)], "names review 50 of #2 but pull request #7")):
+                self.set_inline_comments(src, entries)
+                run = self.run_converter(src, out)
+                self.assertNotEqual(run.returncode, 0, why)
+                self.assertIn(why, run.stderr)
+                self.assertFalse(os.path.exists(out), why)
+            # Comments of a pull request the snapshot lacks altogether are reported, not refused.
+            self.set_inline_comments(src, [(500, 50, 2), (501, 8888, 41), (502, 8889, 41)])
+            run = self.run_converter(src, out)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            summary = json.loads(run.stdout.strip().splitlines()[-1])
+            self.assertEqual(summary["dropped_inline_comments"], {"41": 2})
+            self.assertEqual(summary["review_comments"], 1)
+
+    def test_a_submitted_review_without_its_time_is_refused_and_a_pending_one_is_not_imported(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            out = os.path.join(root, "dump")
+            self.many_reviews(src, 101, 100, full=101)
+            self.set_inline_comments(src, [(500, 1100, 2), (501, 1100, 2)])
+            self.assertEqual(self.run_converter(src, out).returncode, 0)
+            before = self.tree(out)
+            full_path = os.path.join(src, "reviews-pr-2-full.json")
+            with open(full_path) as f:
+                good = json.load(f)
+            # Submitted, but no submission time: an incomplete record, not a pending review.
+            broken = json.loads(json.dumps(good))
+            broken[100]["submitted_at"] = None
+            with open(full_path, "w") as f:
+                json.dump(broken, f)
+            run = self.run_converter(src, out)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("review 1100 is COMMENTED but has no submission time", run.stderr)
+            self.assertEqual(self.tree(out), before)
+            # A state the importer does not know.
+            odd = json.loads(json.dumps(good))
+            odd[100]["state"] = "WEIRD"
+            with open(full_path, "w") as f:
+                json.dump(odd, f)
+            run = self.run_converter(src, out)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("review 1100 has the state 'WEIRD'", run.stderr)
+            # Genuinely pending: not imported, with its inline comments, and said so.
+            pending = json.loads(json.dumps(good))
+            pending[100]["state"] = "PENDING"
+            pending[100]["submitted_at"] = None
+            with open(full_path, "w") as f:
+                json.dump(pending, f)
+            run = self.run_converter(src, out)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            summary = json.loads(run.stdout.strip().splitlines()[-1])
+            self.assertEqual((summary["reviews"], summary["review_comments"]), (100, 0))
+            self.assertEqual((summary["pending_reviews"], summary["pending_inline_comments"]), (1, 2))
+            code, result = check_main([out])
+            self.assertEqual((code, result["counts"]["reviews"]), (0, 100))
+
+    def test_the_review_set_matches_the_declared_count_and_one_parent_per_review_id(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            out = os.path.join(root, "dump")
+            self.many_reviews(src, 101, 100, full=101)
+            self.assertEqual(self.run_converter(src, out).returncode, 0)
+            before = self.tree(out)
+            # 102 distinct ids against a declared 101.
+            self.many_reviews(src, 101, 100, full=102)
+            run = self.run_converter(src, out)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("#2 (102 reviews against a declared 101", run.stderr)
+            self.assertEqual(self.tree(out), before)
+            # One review id claimed by two existing pull requests.
+            self.many_reviews(src, 3, 3)
+            with open(os.path.join(src, "pulls.json")) as f:
+                pulls = json.load(f)
+            with open(os.path.join(src, "pulls.json"), "w") as f:
+                json.dump(pulls + [{**pulls[0], "number": 8}], f)
+            with open(os.path.join(src, "reviews.jsonl")) as f:
+                row = json.loads(f.read())
+            with open(os.path.join(src, "reviews.jsonl"), "w") as f:
+                f.write(json.dumps(row) + "\n" + json.dumps({**row, "number": 8}) + "\n")
+            run = self.run_converter(src, out)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("review id 1000 is also in #2", run.stderr)
+            self.assertEqual(self.tree(out), before)
 
     def test_a_directory_that_is_not_a_snapshot_is_refused(self):
         with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as elsewhere:

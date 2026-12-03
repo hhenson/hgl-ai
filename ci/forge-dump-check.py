@@ -177,6 +177,31 @@ def document_kind(path):
 
 
 BLOCK_HEADER = re.compile(r"^[|>](?:[1-9][+-]?|[+-][1-9]?)?\s*(?:#.*)?$")
+SIMPLE_ESCAPES = set('0abtnvfre "/\\N_LP\t')
+
+
+def bad_escape(text):
+    """The first invalid backslash escape in the text of a double-quoted value, or None. A backslash
+    at the very end is a line continuation inside a multi-line value."""
+    i = 0
+    while i < len(text):
+        if text[i] != "\\":
+            i += 1
+            continue
+        if i + 1 >= len(text):
+            return None
+        c = text[i + 1]
+        if c in "xuU":
+            n = {"x": 2, "u": 4, "U": 8}[c]
+            digits = text[i + 2:i + 2 + n]
+            if len(digits) != n or any(d not in "0123456789abcdefABCDEF" for d in digits):
+                return text[i:i + 2 + n]
+            i += 2 + n
+        elif c in SIMPLE_ESCAPES:
+            i += 2
+        else:
+            return text[i:i + 2]
+    return None
 
 
 def read_inline(key, raw):
@@ -185,6 +210,10 @@ def read_inline(key, raw):
     raw = raw.strip()
     if raw[:1] in ("'", '"'):
         end = quote_end(raw, raw[0], 1)
+        if raw[0] == '"':
+            bad = bad_escape(raw[1:end] if end >= 0 else raw[1:])
+            if bad:
+                return f"has the invalid escape {bad!r} in a double-quoted value for `{key}`"
         if end < 0:
             return ("quoted", "", raw[0])  # continues on the next lines
         rest = raw[end + 1:].strip()
@@ -215,22 +244,32 @@ def metadata_problem(text):
 
     Reads a deliberate subset of YAML and refuses what it does not read, rather than guessing. The
     document is a mapping of `key: value` lines. A value is a quoted string (closed, possibly over
-    several lines, with at most a comment after it), a plain scalar (an inline ` # comment` is not
-    part of it), `[]`, `{}`, a block scalar (`|` or `>` with an optional indentation and chomping
-    indicator, and its indented lines), or empty (null), under which a block list of such values
-    (or of `key: value` pairs) may follow, each read by the same rules. Any other flow collection,
-    an anchor, alias or tag, a malformed block header, text after a closed quote, or a stray line is
-    unsupported and named. The mapping must have a `name` that is a nonempty scalar: quoted (any
-    text, so a repository literally called `null` is `name: 'null'`) or plain and not a null
-    spelling; not a comment, a block or a collection.
+    several lines, with valid escapes if double-quoted, and at most a comment after it), a plain
+    scalar (an inline ` # comment` is not part of it), `[]`, `{}`, a block scalar (`|` or `>` with an
+    optional indentation and chomping indicator, its lines indented as the header says: more than
+    the key, to the stated width, and no less than the first), or empty (null), under which a block
+    list or a block mapping of such values may follow at one indentation, never mixed; a list entry
+    may be `- key: value` and continue with more pairs of its own. Any other flow collection, an
+    anchor, alias or tag, a malformed block header, text after a closed quote, an invalid escape, or
+    a stray line is unsupported and named. The mapping must have a `name` that is a nonempty
+    scalar: quoted (any text, so a repository literally called `null` is `name: 'null'`) or plain and
+    not a null spelling; not a comment, a block or a collection.
     """
     name = None  # (kind, text) of the last `name:`
     open_quote = None
-    nested = None  # after a null-valued key: "null" (entries follow); after a block scalar header: "block"
+    quote_kind = None
+    nested = None  # after a null-valued key: "null" (children follow); after a block scalar header: "block"
     top = ""
+    block_width = None  # the indentation indicator of the open block scalar header, if any
+    block_indent = None  # the indentation its first content line set
+    child_indent = shape = entry_pairs = None  # the children under a null-valued key
     for line in text.split("\n"):
         if open_quote:
             end = quote_end(line, open_quote, 0)
+            if quote_kind == '"':
+                bad = bad_escape(line[:end] if end >= 0 else line)
+                if bad:
+                    return f"has the invalid escape {bad!r} in a double-quoted value"
             if end >= 0:
                 rest = line[end + 1:].strip()
                 if rest and not rest.startswith("#"):
@@ -239,17 +278,43 @@ def metadata_problem(text):
             continue
         if not line.strip() or line.lstrip().startswith("#"):
             continue
-        indented = line[0] in " \t"
-        if nested == "block" and indented:
-            continue  # the content of a block scalar is free text
+        ind = len(line) - len(line.lstrip(" "))
         body = line.strip()
-        if indented or (nested == "null" and (body.startswith("- ") or body == "-")):
-            if nested != "null":
-                return "has an indented line that belongs to no key"
-            if body.startswith("- ") or body == "-":
-                entry = body[1:].strip()
-                m = KEY.match(entry)
-                res = read_inline(m.group(1) if m else top, (m.group(2) or "") if m else entry) if entry else ("null", "", None)
+        if line[0] == "\t" or (ind < len(line) and line[ind] == "\t"):
+            return "has a tab in its indentation"
+        if nested == "block":
+            if ind == 0:
+                nested = None  # the block ended: this is the next key
+            else:
+                width = block_width if block_width is not None else block_indent
+                if width is None:
+                    block_indent = ind  # the first content line sets the indentation
+                elif ind < width:
+                    return f"has a block scalar line indented {ind} where {width} is required"
+                continue
+        entry = body.startswith("- ") or body == "-"
+        if nested == "null" and ind == 0 and not entry:
+            nested = None  # a top-level key ends the children
+        if nested == "null":
+            if child_indent is None:
+                child_indent, shape = ind, ("list" if entry else "map")
+            if entry_pairs is not None and ind == entry_pairs and not entry:
+                # another pair of the mapping that the previous `- key: value` entry opened
+                m = KEY.match(body)
+                if not m:
+                    return f"has a line that is not `key: value` in a list entry under `{top}`: {body[:40]!r}"
+                res = read_inline(m.group(1), m.group(2) or "")
+            elif ind != child_indent:
+                return f"has inconsistent indentation under `{top}`"
+            elif shape == "list" and not entry:
+                return f"mixes list entries and mapping keys under `{top}`"
+            elif shape == "map" and entry:
+                return f"mixes mapping keys and list entries under `{top}`"
+            elif entry:
+                item = body[1:].strip()
+                m = KEY.match(item) if item else None
+                entry_pairs = ind + 2 if m else None
+                res = read_inline(m.group(1), m.group(2) or "") if m else read_inline(top, item) if item else ("null", "", None)
             else:
                 m = KEY.match(body)
                 if not m:
@@ -258,10 +323,13 @@ def metadata_problem(text):
             if isinstance(res, str):
                 return res
             if res[0] == "block":
-                return f"uses a block scalar inside the list under `{top}`, which this check does not read"
+                return f"uses a block scalar inside the collection under `{top}`, which this check does not read"
             open_quote = res[2]
+            quote_kind = open_quote
             continue
-        nested = None
+        if ind > 0:
+            return "has an indented line that belongs to no key"
+        nested = child_indent = shape = entry_pairs = None
         m = KEY.match(line)
         if not m:
             return f"has a line that is not `key: value`: {line[:40]!r}"
@@ -270,8 +338,13 @@ def metadata_problem(text):
         if isinstance(res, str):
             return res
         kind, value, open_quote = res
-        if kind in ("null", "block"):
-            nested = kind
+        quote_kind = open_quote
+        if kind == "block":
+            nested, block_indent = "block", None
+            digit = re.search(r"[1-9]", (m.group(2) or "").split()[0])
+            block_width = int(digit.group()) if digit else None
+        elif kind == "null":
+            nested = "null"
         if key == "name":
             name = (kind, value)
     if open_quote:
