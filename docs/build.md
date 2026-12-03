@@ -296,6 +296,183 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   startup cleanup of `jobs/` leaves alone, and takes turns with the builder on the
   shared clone (a host lock, beside the remote's control socket for a proxy).
 
+## 2b. Builder ownership (hgl-ai#766)
+
+Status: proposed, not implemented. Rules BUILD-16 to BUILD-20.
+
+**What exists (at 34e12cd0).** `HGL_LOCKS/builder.<label>` and a host `flock` admit one
+serving process (BUILD-6). A job moved to another builder is fenced by its delivery
+(`moved.build.<id>`, `owns_delivery`). Nothing fences a second process of the *same*
+label, which holds the same label and the same delivery sequence:
+
+- `run_put_claimed` reads the run's revision, checks `owns_delivery`, then writes at that
+  revision. A holder that stalls after the read and resumes after another process took
+  the lease writes over the successor's record: its loop reads the new revision and the
+  check still passes. Verdict writes have the same shape.
+- A stalled service cannot stop its children. Their records are in memory only
+  (`orphans` in `exec/ssh.rs`; the process group in `crates/cap`), so a later process
+  cleans `jobs/` and the Cargo cache under a child it cannot see. That child and the
+  next job share a stable checkout path and a cache slot.
+- A successor reaches a predecessor's files in two cases only: the next process on the
+  same host (the `flock` is free, so the predecessor is dead), and a second proxy host
+  serving the same remote.
+
+- **BUILD-16 — Storage epoch.** A builder owns its storage from the write of an epoch,
+  not from the lease.
+  - After the lease and before any other write or executor command, the process writes
+    `run.e.<label>` in `HGL_BUILD` and `verdict.e.<label>` in `HGL_VERDICTS`: JSON
+    `{"holder","at","generation","locks"}`, the lease's creating revision and the
+    identity of its `HGL_LOCKS`, as the landing epoch has (`docs/protocol.md` §8). Both
+    names lie inside the builder's present write subjects, so no hub permission changes.
+    Every scan of `run.` and `verdict.` skips them, `trim` and the purge included.
+  - Each install is a BUILD-17 write: read the snapshot, read the epoch, stop on a later
+    generation of the same `locks`, confirm the lease, write. A delayed former holder so
+    cannot install after a later one.
+  - Then one deliberately stale write (asserting the sequence before its epoch) must be
+    refused with 10071. Otherwise the lane does not serve.
+  - A missing epoch, or one that is not this process's, is a lost lease (BUILD-18).
+  - A write the store accepted before the successor's epoch belongs to the old holder's
+    time. The successor reads builder state only after both epochs are in.
+- **BUILD-17 — Fenced writes.** Every builder write and delete of `run.<id>` and of a
+  verdict key is one optimistic step over its bucket.
+  1. Read the bucket stream's last sequence `N`.
+  2. Read the epoch; it must be this process's.
+  3. Read the key and what else the decision needs (the handoff for `owns_delivery`).
+  4. Publish with `Nats-Expected-Last-Sequence: N`.
+
+  - The store refuses the write (10071) when anything was written to the bucket after
+    `N`: a successor's epoch, a cancel, a handoff, another builder's run. Refused, the
+    process starts again at 1, at most 16 times, then reports a transient error. A write
+    with no answer starts again as well; the key shows whether it landed.
+  - The sequence of an accepted write may serve as the next `N`: nothing lies between.
+    One writer per bucket in a process, so its slots do not refuse each other.
+  - This replaces the per-key revision check for builder writes. One publish carries one
+    expected-sequence header, so the key's revision and an epoch cannot both be asserted;
+    the stream's sequence asserts both, with everything read after `N`. Requesters, the
+    canceller and the handoff keep their per-key writes. Cancel against start stays one
+    winner: whichever lands first refuses the other.
+  - The stream form, as TIMER-18 chose: a delete at the tip never takes the stream's
+    last sequence back.
+  - A final run stays final: a builder write never replaces a final `run.<id>`. A
+    result saved on disk is written only over a run that is not final. Over a final run
+    that is that same result it only sends the receipts still owed (today's redelivery
+    case); over any other final run it is dropped.
+  - A job's first step runs only after its `running` write was accepted. A verdict, the
+    final run and the receipts follow in today's order; a receipt is sent only after the
+    final run was accepted, and restates it.
+  - Not fenced, with the reason:
+
+    | Write | Why |
+    | --- | --- |
+    | Receipts | sent only after the accepted final run; one id per delivery |
+    | `trim`, and the purge of an ended pull request's verdicts | true whoever does them: retention, and GitHub's answer |
+    | `HGL_HOSTS/builder.<label>` and the power record | unchanged here. The record is rewritten each heartbeat and the inbox is the label's, so a stale one moves no job |
+    | The legacy verdict copy in `HGL_STATE` | written after the accepted write in `HGL_VERDICTS`; a stale non-final copy can delay the gate until its `until`. Ends with the verdict cutover |
+    | Foreground `build run` | no lane and no lease; its id is its own |
+
+  - Two buckets are two epochs, not one instant. A former holder can have a final
+    verdict accepted in `HGL_VERDICTS` and its final run refused in `HGL_BUILD`. That
+    verdict is the result of a build no successor touched (BUILD-19), so it stands.
+  - Limit: a seat's hub user may write `run.>` today, so it can write an epoch and stop
+    a builder. It can already overwrite any run. Per-process identity is hgl-ai#16.
+- **BUILD-18 — After a lost lease.** The lease is lost when a refresh says so, when none
+  was confirmed for half of `max_age` (both exist), or when a BUILD-17 step finds the
+  epoch not its own (new).
+  - The lane stops. It writes nothing more to the hub: no run, verdict or receipt, and
+    no "queued again" record. It does not ack, nak or extend its deliveries; `ack_wait`
+    returns them.
+  - It kills each child and waits for it to be gone:
+
+    | Lane | The service is running | The service is paused | The service is dead |
+    | --- | --- | --- | --- |
+    | Local | kills each step's session, then removes its job directories and cache leases (it still holds the `flock`) | the child runs on, with no time limit. The successor is on another host and shares nothing with it. On resume: the first column | the next process on this host kills the recorded sessions before it cleans (BUILD-19) |
+    | Remote | kills its recorded trees through a guarded command (BUILD-19), then closes its sessions. A remote with a newer owner refuses the command | the successor's takeover kills the trees before its first job. With no successor on that remote: as local | the same takeover |
+
+  - A build that outlived the lease gives no result: its run write is refused, and a
+    result saved on disk later meets another final run (the successor's `abandoned`)
+    and is dropped (BUILD-17).
+  - Decision, no dead-man timer in the child. An unsupervised child shares nothing a
+    successor uses, and its results are refused. A self-limiting step wrapper (killed when
+    the service stops renewing it) would bound its CPU time. It costs a second
+    supervisor on each executor, Windows included, and is not needed for correctness.
+- **BUILD-19 — Executor ownership.** The executor is where children run and job files
+  live: the work root of a local lane, the remote `work_dir` of a proxy lane. No command
+  of a former holder changes it after a successor owns it, and a successor uses it only
+  once the former holder's children are gone.
+  - **Local.** The `flock` is the owner. Each step starts as a session leader
+    (`CapCommand::new_session`; slice 4 turns it on for builder steps). Before `exec` the child writes `procs/<session id>` beside the lane's
+    lock, with the step's nonce; the same nonce is in its environment. A normal step end
+    removes the record. At start, before `clean_all`, the process kills every recorded
+    session whose members it can identify (session id, and the nonce where the platform
+    shows a process's environment), waits until none is left, then removes the records.
+    A recorded session with a live member it cannot identify is never signalled: the
+    lane does not serve, and says so.
+  - **Remote.** Ownership is the highest marker `owner/<locks>.<generation>` under
+    `work_dir`, made by exclusive create at takeover. A late former holder's marker is
+    lower and changes nothing.
+    - Every remote command of the builder (checkout, step, cleanup, cache, kill) first
+      writes `procs/<pid>` with its marker and start time, then reads the highest marker,
+      and exits unless it is its own.
+    - Takeover: create the marker, then kill every recorded tree of a lower marker,
+      repeating until no recorded process is alive, then clean.
+    - Order makes it safe without a remote lock. A command records before it checks; a
+      takeover creates before it lists. A command that passed its check was recorded
+      before the marker, so the takeover sees and kills it. One that checks after exits.
+    - `build shell` (BUILD-14) is not a builder command: it is not recorded and not
+      killed.
+  - Startup order: lease, epochs (BUILD-16), executor takeover, recovery of abandoned
+    runs, cleanup, then jobs.
+- **BUILD-20 — Tests.** Scripted time in unit tests; real processes and lease expiry in
+  the path-gated integration tier (hgl-ai#305).
+  - **The acceptance case** (live NATS JetStream, real processes, `locks_max_age` of
+    seconds). Builder P serves label L and runs job J with a live child. `SIGSTOP` P. The
+    lease expires. S, on another work root and host id, takes L: its epochs are written,
+    `run.J` becomes `not-run`, abandoned, and the redelivered J gets that refusal as its
+    receipt. P's child is still alive. `SIGCONT` P. Then: P's next write of `run.J` is
+    refused; `run.J`'s history has no value of P after S's epoch; P wrote no verdict and
+    sent no receipt, ack or nak; P's child is gone; P exits with the lost lease.
+  - The same at the store, scripted (live NATS JetStream): the successor's epoch lands
+    between a holder's reads and its write, with the run's revision unchanged; the write
+    is refused. So is a late epoch install, a delete, and a verdict write.
+  - Cancel against start, and handoff against a progress write: one winner each.
+  - An unrelated write refuses the holder once; it reads again and writes.
+  - A result saved by a former holder is not published over the successor's final run.
+  - Remote, with a scripted remote in a directory: a paused proxy with a live tree; a
+    second proxy takes the remote, kills the tree before its first job, and the first
+    proxy's cleanup and kill commands exit on the marker check. A lower marker created
+    late changes nothing. A command that checks just before the marker is killed by the
+    takeover.
+  - Local: a killed service leaves a child; the next start kills it before `clean_all`.
+    A recorded session id reused by an unrelated process is not signalled.
+
+**Evidence.** A spike on a local nats-server 2.15.3 over the raw protocol, on a stream
+with a KV bucket's limits, not on the hub: the stalled holder's write, late epoch and
+purge are refused with 10071 while the run's revision is unchanged; cancel and start
+give one winner; an unrelated write refuses once; purging a marker at the tip leaves the
+last sequence unchanged. An epoch on a subject filter that leaves out the written key
+also works, but takes the one header the key's revision needs.
+
+**Slices**, in an order that keeps `main` working. None touches `crates/bridge`.
+
+1. `crates/bus`: the fenced step for `HGL_BUILD` and `HGL_VERDICTS` (snapshot, epoch
+   check, asserted publish, the stale-write check) and the epoch install bound to the
+   lease. Live tests at the store. No caller yet.
+2. `crates/build`: epochs at lane start; run writes through slice 1; a final run stays
+   final; BUILD-18's stop (no hub write, no ack or nak). The acceptance case, local.
+3. `crates/build`: verdict writes through slice 1.
+4. `crates/build/src/exec/local.rs`, `crates/cap`: child records and the kill at start.
+5. `crates/build/src/exec/ssh.rs`: owner markers, guarded commands, the takeover.
+6. Docs: `docs/protocol.md` §8 (the epoch keys), BUILD-6, and the builder row of
+   `docs/design.md` §10.5.
+
+Slices 2 and 3 need 1. Slices 4 and 5 are independent of 1 to 3. hgl-ai#766 closes with
+slice 6.
+
+**Not covered.** Delivering a scheduled build to a builder (the pinned commit of `main`,
+the job id, the inbox proof, the inbox loop's checks: the comment on hgl-ai#766) needs
+its own design. After this one, a builder `call` whose action touches only the executor
+and its own run record has a fence at both.
+
 ## 3. The merge queue
 
 - **BUILD-8 — Queue.** An approved pull request (`approved` at its exact head) joins the
