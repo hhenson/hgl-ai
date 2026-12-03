@@ -92,6 +92,8 @@ const PROBE: Duration = Duration::from_secs(20);
 mod codex;
 mod console;
 mod deps;
+mod forge;
+pub use forge::checks as forge_checks;
 mod host;
 mod macos;
 mod podman;
@@ -223,6 +225,20 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             None
         }
     };
+    match cfg.as_ref().map(|c| c.resolve_forge_install()) {
+        Some(Ok(Some(f))) => match crate::forge::api::Client::for_install(&f) {
+            Ok(client) => out.extend(forge::checks(sys, &f, &client).await),
+            Err(e) => out.push(Check::fail("forge service", e, "check [forge_install] url")),
+        },
+        // A [forge_install] that does not resolve against the shared [forge] profiles is a
+        // failure to report, not a forge to skip.
+        Some(Err(e)) => out.push(Check::fail(
+            "forge install",
+            e.to_string(),
+            "check [forge_install] profile against [forge.profiles]",
+        )),
+        _ => {}
+    }
     let reinstall = cfg.as_ref().map_or_else(
         || "`hgl-ai client install`".to_string(),
         |c| {

@@ -1,0 +1,43 @@
+ 184/2803 Test #1244: spawn recovery: a configured component that no stage hosts is still reported as not wired ......................   Passed    0.02 sec
+          Start 1176: container: a changing CompoundScalar field still ticks each change
+ 737/2803 Test #1691: std operators: structural REF unbind publishes only previously visible removals ................................***Failed    0.03 sec
+Filters: "std operators: structural REF unbind publishes only previously visible removals"
+Randomness seeded to: 1365365625
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+hgraph_unit_tests is a Catch2 v3.6.0 host application.
+Run with -? for options
+
+-------------------------------------------------------------------------------
+std operators: structural REF unbind publishes only previously visible removals
+-------------------------------------------------------------------------------
+/work/hgraph/src/tests/cpp/test_std_operators.cpp:5338
+...............................................................................
+
+/work/hgraph/src/tests/cpp/test_std_operators.cpp:5358: FAILED:
+explicitly with message:
+  output mismatch (2 elements):
+    actual:   [{removed: {}, modified: {}}, none]
+    expected: [none, none]
+    > index 0: actual = {removed: {}, modified: {}}, expected = none
+
+===============================================================================
+test cases: 1 | 1 failed
+assertions: 4 | 3 passed | 1 failed
+
+
+          Start  666: service wiring: implementation candidates materialize only on demand
+ 738/2803 Test #2704: json operators: from_json converts compact JSON arrays into fixed TSL storage ..................................   Passed    0.03 sec
+ 739/2803 Test #1267: map_: a declared key argument may be unused by the compiled child ..............................................   Passed    0.03 sec
+2803/2803 Test   #15: hgraph_persistence.tests .......................................................................................   Passed   77.00 sec
+
+99% tests passed, 1 tests failed out of 2803
+
+Label Time Summary:
+debugger    =   3.42 sec*proc (1 test)
+
+Total Test time (real) =  77.85 sec
+
+The following tests FAILED:
+	1691 - std operators: structural REF unbind publishes only previously visible removals (Failed)
+Errors while running CTest
