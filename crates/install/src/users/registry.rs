@@ -9,6 +9,10 @@ pub enum Role {
     Seat,
     /// The delegated landing service: a seat's rights and active repository configuration writes.
     Lander,
+    /// A controller process's own credential on a shared host (hgl-ai#866): a seat's rights
+    /// and review recipe imports, never the active gate recipe. Distinct from
+    /// `ControllerBridge`, which owns only release decisions.
+    Controller,
     /// The coordinator service: a seat's rights and `HGL_METRICS`.
     Coord,
     /// A builder service (`builder run`, docs/build.md BUILD-15): a seat's rights and the
@@ -41,9 +45,10 @@ pub enum Role {
 }
 
 impl Role {
-    pub const ALL: [Role; 13] = [
+    pub const ALL: [Role; 14] = [
         Role::Seat,
         Role::Lander,
+        Role::Controller,
         Role::Coord,
         Role::Builder,
         Role::Console,
@@ -61,6 +66,7 @@ impl Role {
         match self {
             Role::Seat => "seat",
             Role::Lander => "lander",
+            Role::Controller => "controller",
             Role::Coord => "coord",
             Role::Builder => "builder",
             Role::Console => "console",
@@ -90,7 +96,7 @@ impl FromStr for Role {
             .find(|r| r.as_str() == s)
             .ok_or_else(|| {
                 format!(
-                    "unknown hub role {s:?}: seat, lander, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck, controller-bridge or admin"
+                    "unknown hub role {s:?}: seat, lander, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck, controller, controller-bridge or admin"
                 )
             })
     }

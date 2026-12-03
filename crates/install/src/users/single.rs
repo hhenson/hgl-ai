@@ -174,7 +174,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
     ];
     let mut deny = Vec::new();
     match role {
-        Role::Seat | Role::Lander | Role::Coord | Role::Builder => {
+        Role::Seat | Role::Lander | Role::Controller | Role::Coord | Role::Builder => {
             allow.push(format!("$KV.{KV_SCREEN}.intake.>"));
             allow.push(format!("{SUBJECT_PREFIX}.*"));
             allow.push(format!("{CONSOLE_PREFIX}.>"));
@@ -190,8 +190,12 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             if role == Role::Lander {
                 allow.extend([
                     format!("$KV.{KV_BUILD}.recipe.>"),
+                    format!("$KV.{KV_BUILD}.review-recipe.>"),
                     format!("$KV.{KV_BUILD}.release.>"),
                 ]);
+            }
+            if role == Role::Controller {
+                allow.push(format!("$KV.{KV_BUILD}.review-recipe.>"));
             }
             if role == Role::Builder {
                 allow.push(format!("$KV.{KV_VERDICTS}.>"));
