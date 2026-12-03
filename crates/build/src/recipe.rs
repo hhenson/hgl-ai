@@ -19,6 +19,11 @@
 //! needs = ["sdk:hgraph", "tool:cmake", "step:build"]
 //! artifacts = ["$HGL_AI_BUILD_DIR/ctest.xml"]
 //! patterns = { error = ['^ERROR: (?P<message>.*)'], warning = [] }   # parser `lines`
+//!
+//! [[source]]                                # a pinned archive steps read offline
+//! name = "date"                             # needs = ["source:date"]
+//! url = "https://archive.example/date-3.0.4.tar.gz"
+//! sha256 = "56e05531ee8994124eeb498d0e6a5e1c3b9d4fccbecdf555fe266631368fb55f"
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,6 +54,66 @@ pub struct Recipe {
     pub env: BTreeMap<String, String>,
     #[serde(rename = "step")]
     pub steps: Vec<Step>,
+    /// Pinned archives the dependency fetch stages for steps that need them.
+    #[serde(default, rename = "source", skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<Source>,
+}
+
+/// A source archive (`[[source]]`, hgl-ai#636): fetched by the builder before the
+/// steps, checked against `sha256`, extracted, and given read-only to every step as
+/// `HGL_AI_SOURCE_<NAME>` (the directory the archive was extracted into).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    pub name: String,
+    /// `https:` only; redirects must stay on `https:`.
+    pub url: String,
+    /// The archive's SHA-256, 64 lowercase hex digits.
+    pub sha256: String,
+}
+
+/// The longest source URL a recipe may give.
+pub const SOURCE_URL_MAX: usize = 2048;
+
+impl Source {
+    fn validate(&self) -> Result<(), RecipeError> {
+        let at = |m: &str| Err(RecipeError::Invalid(format!("source {:?}: {m}", self.name)));
+        if !source_name_ok(&self.name) {
+            return at("name: use [a-z0-9_-], at most 40");
+        }
+        let host = self.url.strip_prefix("https://").unwrap_or_default();
+        if host.is_empty()
+            || host.starts_with('/')
+            || self.url.len() > SOURCE_URL_MAX
+            || !self.url.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return at("url: an https: URL of visible ASCII");
+        }
+        if self.sha256.len() != 64
+            || !self
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return at("sha256: 64 lowercase hex digits");
+        }
+        Ok(())
+    }
+}
+
+fn source_name_ok(n: &str) -> bool {
+    n.len() <= 40
+        && n.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && n.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c))
+}
+
+/// The environment variable a staged source is given in: `HGL_AI_SOURCE_<NAME>`.
+pub fn source_var(name: &str) -> String {
+    format!(
+        "HGL_AI_SOURCE_{}",
+        name.to_ascii_uppercase().replace('-', "_")
+    )
 }
 
 /// A step's command: one for every platform, or one per platform with `default` for
@@ -130,6 +195,8 @@ pub enum Need {
     Tool(String),
     /// `step:NAME` (or a bare name): an earlier step that must pass when it runs.
     Step(String),
+    /// `source:NAME`: a `[[source]]` of the recipe, staged by the dependency fetch.
+    Source(String),
 }
 
 impl Need {
@@ -147,8 +214,9 @@ impl Need {
             "sdk" => Ok(Need::Sdk(name.into())),
             "tool" => Ok(Need::Tool(name.into())),
             "step" => Ok(Need::Step(name.into())),
+            "source" => Ok(Need::Source(name.into())),
             _ => Err(RecipeError::Invalid(format!(
-                "need {s:?}: use sdk:, tool: or step:"
+                "need {s:?}: use sdk:, tool:, step: or source:"
             ))),
         }
     }
@@ -160,6 +228,7 @@ impl std::fmt::Display for Need {
             Need::Sdk(n) => write!(f, "sdk:{n}"),
             Need::Tool(n) => write!(f, "tool:{n}"),
             Need::Step(n) => write!(f, "step:{n}"),
+            Need::Source(n) => write!(f, "source:{n}"),
         }
     }
 }
@@ -248,6 +317,13 @@ impl Recipe {
         if self.steps.is_empty() {
             return bad("no steps".into());
         }
+        let mut vars = BTreeSet::new();
+        for src in &self.sources {
+            src.validate()?;
+            if !vars.insert(source_var(&src.name)) {
+                return bad(format!("source {:?} appears twice", src.name));
+            }
+        }
         for k in self.env.keys() {
             if !env_name_ok(k) {
                 return bad(format!("env name {k:?}"));
@@ -303,10 +379,14 @@ impl Recipe {
                 return Err(at(&format!("time {t:?}: use 90s, 40m, 2h")));
             }
             for n in &s.needs {
-                if let Need::Step(dep) = Need::parse(n)?
-                    && !seen.contains(&dep)
-                {
-                    return Err(at(&format!("needs step {dep}, which is not before it")));
+                match Need::parse(n)? {
+                    Need::Step(dep) if !seen.contains(&dep) => {
+                        return Err(at(&format!("needs step {dep}, which is not before it")));
+                    }
+                    Need::Source(src) if !self.sources.iter().any(|x| x.name == src) => {
+                        return Err(at(&format!("needs source {src}, which is not declared")));
+                    }
+                    _ => {}
                 }
             }
             for a in &s.artifacts {
@@ -470,6 +550,67 @@ time = "40m"
         ];
         for (text, want) in bad {
             let e = Recipe::parse(text).unwrap_err().to_string();
+            assert!(e.contains(want), "{text}: {e}");
+        }
+    }
+
+    const SUM: &str = "56e05531ee8994124eeb498d0e6a5e1c3b9d4fccbecdf555fe266631368fb55f";
+
+    fn with_source(name: &str, url: &str, sha256: &str, need: &str) -> String {
+        format!(
+            "repo = \"x\"\n[[source]]\nname = \"{name}\"\nurl = \"{url}\"\nsha256 = \"{sha256}\"\n\
+             [[step]]\nname = \"a\"\nrun = \"x\"\nneeds = [\"source:{need}\"]\n"
+        )
+    }
+
+    /// hgl-ai#636: a `[[source]]` is pinned by digest, fetched over https: only, and
+    /// named by the steps that need it.
+    #[test]
+    fn sources() {
+        let url = "https://archive.example/date-3.0.4.tar.gz";
+        let r = Recipe::parse(&with_source("date", url, SUM, "date")).unwrap();
+        assert_eq!(r.sources[0].url, url);
+        assert_eq!(r.steps[0].needs(), [Need::Source("date".into())]);
+        assert_eq!(Need::Source("date".into()).to_string(), "source:date");
+        assert_eq!(source_var("catch-2_x"), "HGL_AI_SOURCE_CATCH_2_X");
+        // Round trip: stored recipes keep their sources.
+        let again: Recipe = toml::from_str(&toml::to_string(&r).unwrap()).unwrap();
+        assert_eq!(again, r);
+        let bad = [
+            (with_source("date", "http://x/a.tgz", SUM, "date"), "url"),
+            (with_source("date", "https://", SUM, "date"), "url"),
+            (with_source("date", "https:///a.tgz", SUM, "date"), "url"),
+            (with_source("date", "https://x/a b.tgz", SUM, "date"), "url"),
+            (
+                with_source("date", "file:///etc/passwd", SUM, "date"),
+                "url",
+            ),
+            (
+                with_source("date", url, &SUM.to_uppercase(), "date"),
+                "sha256",
+            ),
+            (with_source("date", url, &SUM[1..], "date"), "sha256"),
+            (with_source("Date", url, SUM, "Date"), "name"),
+            (with_source("-date", url, SUM, "-date"), "name"),
+            (with_source("date", url, SUM, "time"), "not declared"),
+            (
+                format!(
+                    "repo = \"x\"\n[[source]]\nname = \"a-b\"\nurl = \"{url}\"\nsha256 = \"{SUM}\"\n\
+                     [[source]]\nname = \"a_b\"\nurl = \"{url}\"\nsha256 = \"{SUM}\"\n\
+                     [[step]]\nname = \"a\"\nrun = \"x\"\n"
+                ),
+                "twice",
+            ),
+            (
+                format!(
+                    "repo = \"x\"\n[[source]]\nname = \"a\"\nurl = \"{url}\"\nsha256 = \"{SUM}\"\nstrip = 1\n\
+                     [[step]]\nname = \"a\"\nrun = \"x\"\n"
+                ),
+                "unknown field",
+            ),
+        ];
+        for (text, want) in bad {
+            let e = Recipe::parse(&text).unwrap_err().to_string();
             assert!(e.contains(want), "{text}: {e}");
         }
     }
