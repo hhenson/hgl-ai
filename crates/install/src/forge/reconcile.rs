@@ -2532,26 +2532,11 @@ async fn ensure_landing_acked(
             )
         });
 
-    let default_controller = hgl_ai_config::Github::default().controller;
     let sender_name = cfg
         .controller_seat
         .filter(|s| Seat::new((*s).to_string()).is_ok())
         .map(str::to_string)
-        .or_else(|| {
-            landing_val
-                .as_ref()
-                .and_then(|v| {
-                    v.get("sender")
-                        .or_else(|| {
-                            v.get("by")
-                                .filter(|b| b.as_str() != Some(default_controller.as_str()))
-                        })
-                        .and_then(Value::as_str)
-                })
-                .filter(|s| Seat::new((*s).to_string()).is_ok())
-                .map(str::to_string)
-        })
-        .unwrap_or(default_controller);
+        .unwrap_or_else(|| hgl_ai_config::Github::default().controller);
     let sender = Seat::new(sender_name).map_err(|e| other(e.to_string()))?;
     let mut n = Note::new(sender, Seat::broadcast(), Kind::Landed, body);
     n.created_at = created_at;
