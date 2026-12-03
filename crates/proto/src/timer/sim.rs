@@ -1,0 +1,2367 @@
+//! A scripted world around [`step`]: the bucket with its fence (TIMER-18), the
+//! memory stream with its deliveries, the notes stream, registrants and a client, on
+//! scripted time. The named cases of docs/design.md §10.9 drive it by hand; the
+//! explorer runs every order of its events up to a bound. Every write, publish and
+//! start is checked against TIMER-10's guarantees as it happens, and every explored
+//! state is drained and checked for one recorded outcome per fire.
+
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::hash::{Hash, Hasher};
+
+use super::fire::*;
+use super::schedule::{Schedule, Secs};
+
+const OWNER: &str = "train";
+const NAME: &str = "train-hgl-ai";
+const CTRL: &str = "controller-timer";
+const T0: Secs = 1_000_000;
+const MAX_RUN: Secs = 100;
+const NOT_AFTER: Secs = 40;
+
+fn call_spec(period: Secs) -> Spec {
+    Spec {
+        schedule: Schedule::After { period, first: 30 },
+        delivery: Delivery::Call {
+            data: "step hgl-ai".into(),
+        },
+        max_run: MAX_RUN,
+        not_after: NOT_AFTER,
+        misfire: Misfire::Once,
+        grace: 600,
+    }
+}
+
+fn ok() -> Report {
+    Report {
+        outcome: Outcome::Ok,
+        exit: Some(0),
+        ms: 5,
+        detail: "landed".into(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Msg {
+    fire: FireMsg,
+    /// The registrant token holding this delivery, until it is acknowledged.
+    holder: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Job {
+    Pulled,
+    Claiming { key: ReqKey, first_sent: Secs },
+    Running { admission: ReqKey },
+    Reporting { key: ReqKey },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Reg {
+    token: u64,
+    job: Option<(FireMsg, Job)>,
+}
+
+/// A generator that lost its lease while stalled, with the records it last read.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Stale {
+    view: View,
+    chain: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Who {
+    Current,
+    Stale,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Run {
+    Done,
+    Stopped,
+    Fenced,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct World {
+    now: Secs,
+    store: View,
+    gen_up: bool,
+    stale: Option<Stale>,
+    intake: Vec<Request>,
+    stream: Vec<Msg>,
+    notes: BTreeMap<String, u64>,
+    pending_ack: Option<(Gen, u64, Vec<u64>)>,
+    /// The last is the holder of `timer.reg.<owner>`; an earlier one is paused.
+    regs: Vec<Reg>,
+    next_token: u64,
+    next_id: u32,
+    client_last: Option<Request>,
+    seats: Vec<(String, String)>,
+    // What happened, for the checks.
+    actions: Vec<(Gen, u64, ReqKey)>,
+    admitted: BTreeMap<ReqKey, (Gen, u64, Secs)>,
+    allocated: BTreeSet<(Gen, u64)>,
+    outcomes: BTreeMap<(Gen, u64), Status>,
+    /// Fires an admission write was made for.
+    claimed: BTreeSet<(Gen, u64)>,
+    /// Client requests sent: each is answered.
+    asked: BTreeMap<ReqKey, Request>,
+    alerts: Vec<Alert>,
+    refused_writes: u32,
+}
+
+impl World {
+    fn new(spec: Spec) -> World {
+        let mut w = World {
+            now: T0,
+            store: View::default(),
+            gen_up: true,
+            stale: None,
+            intake: Vec::new(),
+            stream: Vec::new(),
+            notes: BTreeMap::new(),
+            pending_ack: None,
+            regs: vec![Reg {
+                token: 1,
+                job: None,
+            }],
+            next_token: 2,
+            next_id: 0,
+            client_last: None,
+            seats: vec![
+                ("controller".into(), "controller".into()),
+                ("triage".into(), "triage".into()),
+            ],
+            actions: Vec::new(),
+            admitted: BTreeMap::new(),
+            allocated: BTreeSet::new(),
+            outcomes: BTreeMap::new(),
+            claimed: BTreeSet::new(),
+            asked: BTreeMap::new(),
+            alerts: Vec::new(),
+            refused_writes: 0,
+        };
+        w.client(Command::Put { r#gen: None, spec });
+        w.intake_all();
+        w
+    }
+
+    fn st(&self) -> &St {
+        self.store.st.as_ref().expect("st")
+    }
+
+    fn cur_gen(&self) -> Gen {
+        self.store.def.as_ref().map_or(0, |d| d.r#gen)
+    }
+
+    fn fire(&self) -> Option<&InFlight> {
+        self.store.st.as_ref().and_then(|s| s.fire.as_ref())
+    }
+
+    fn holder(&self) -> u64 {
+        self.regs.last().expect("a registrant").token
+    }
+
+    fn env(&self) -> Env {
+        Env {
+            now: self.now,
+            owner: OWNER.into(),
+            name: NAME.into(),
+            reg_lease: Some(self.holder()),
+            seats: self.seats.clone(),
+        }
+    }
+
+    fn key(&mut self, requester: &str) -> ReqKey {
+        self.next_id += 1;
+        ReqKey {
+            requester: requester.into(),
+            id: format!("r{}", self.next_id),
+        }
+    }
+
+    // ---- the generator ------------------------------------------------------------
+
+    fn writes_of(&self, who: Who, ev: &Event) -> usize {
+        let view = match who {
+            Who::Current => &self.store,
+            Who::Stale => &self.stale.as_ref().expect("stale").view,
+        };
+        step(view, &self.env(), ev)
+            .iter()
+            .filter(|e| matches!(e, Effect::Write(_)))
+            .count()
+    }
+
+    /// Carries out one event's effects in order, stopping after write `stop_after`.
+    fn run(&mut self, who: Who, ev: &Event, stop_after: Option<usize>) -> Run {
+        let (view, mut chain) = match who {
+            Who::Current => {
+                assert!(self.gen_up, "the generator is down");
+                (self.store.clone(), self.store.seq)
+            }
+            Who::Stale => {
+                let s = self.stale.as_ref().expect("stale");
+                (s.view.clone(), s.chain)
+            }
+        };
+        if stop_after == Some(0) {
+            self.stop(who);
+            return Run::Stopped;
+        }
+        let effects = step(&view, &self.env(), ev);
+        let mut writes = 0;
+        let mut acks: Option<(Gen, u64, Vec<u64>)> = None;
+        for e in effects {
+            match e {
+                Effect::Write(w) => {
+                    if self.store.seq != chain {
+                        // TIMER-18: refused; the holder stops.
+                        assert_eq!(who, Who::Stale, "the holder in office was fenced");
+                        self.refused_writes += 1;
+                        self.stale = None;
+                        return Run::Fenced;
+                    }
+                    self.check_write(&w, ev);
+                    apply(&mut self.store, &w);
+                    chain = self.store.seq;
+                    self.after_write(&w);
+                    writes += 1;
+                    if stop_after == Some(writes) {
+                        self.stop(who);
+                        return Run::Stopped;
+                    }
+                }
+                Effect::Publish(p) => self.publish(p, &mut acks),
+                Effect::Alert(a) => self.alerts.push(a),
+            }
+        }
+        if who == Who::Stale {
+            // Nothing written: it read stale records and changed nothing.
+            self.stale = None;
+        }
+        if acks.is_some() {
+            self.pending_ack = acks;
+        }
+        if who == Who::Current
+            && let Some(st) = &self.store.st
+        {
+            assert!(armed(st), "TIMER-6: unarmed after {ev:?}: {st:?}");
+        }
+        Run::Done
+    }
+
+    fn stop(&mut self, who: Who) {
+        match who {
+            Who::Current => {
+                self.gen_up = false;
+                self.pending_ack = None;
+            }
+            Who::Stale => self.stale = None,
+        }
+    }
+
+    fn publish(&mut self, p: Publish, acks: &mut Option<(Gen, u64, Vec<u64>)>) {
+        let f = match &p {
+            Publish::Fire(f) | Publish::Note { fire: f, .. } => f.clone(),
+        };
+        // TIMER-10: a fire comes only from a registered timer at its current
+        // generation, and only the fire `st` holds.
+        let st = self.store.st.as_ref().expect("publish without st");
+        assert_eq!(self.cur_gen(), f.r#gen, "publish of an old generation");
+        assert_eq!(st.r#gen, f.r#gen);
+        assert_eq!(
+            st.fire.as_ref().map(|x| x.seq),
+            Some(f.seq),
+            "publish of a fire st does not hold"
+        );
+        assert!(self.allocated.contains(&(f.r#gen, f.seq)));
+        let held = st.fire.as_ref().expect("fire");
+        if held.recipients.is_empty() {
+            // Published, or again, only while a claim could be admitted.
+            if held.claimed_at.is_some() {
+                assert!(self.now < held.deadline, "republished past the deadline");
+            } else {
+                assert!(self.now <= held.not_after, "republished past not_after");
+            }
+        } else {
+            assert!(
+                self.now <= held.not_after,
+                "a note published past not_after"
+            );
+        }
+        match p {
+            Publish::Fire(f) => {
+                // The memory stream drops a message id it still holds.
+                if !self.stream.iter().any(|m| m.fire.msg_id() == f.msg_id()) {
+                    self.stream.push(Msg {
+                        fire: f,
+                        holder: None,
+                    });
+                }
+            }
+            Publish::Note { recipient, fire } => {
+                let id = format!("{}.{recipient}", fire.msg_id());
+                assert_eq!(
+                    Publish::Note {
+                        recipient,
+                        fire: fire.clone()
+                    }
+                    .msg_id(),
+                    id
+                );
+                // HGL_NOTES: the 24 h dedup window answers a duplicate with the original.
+                let n = self.notes.len() as u64 + 1;
+                let seq = *self.notes.entry(id).or_insert(n);
+                let a = acks.get_or_insert((fire.r#gen, fire.seq, Vec::new()));
+                a.2.push(seq);
+            }
+        }
+    }
+
+    /// Checks before a write is applied.
+    fn check_write(&mut self, w: &Write, ev: &Event) {
+        match w {
+            Write::Req { key, result } => {
+                assert!(
+                    !self.store.req.contains_key(key),
+                    "a result was rewritten: {key:?}"
+                );
+                if let Answer::Admitted { r#gen, seq, .. } = &result.answer {
+                    let deadline = self.st().fire.as_ref().map_or(0, |f| f.deadline);
+                    self.admitted.insert(key.clone(), (*r#gen, *seq, deadline));
+                    // Admission only of the fire st holds, unsettled, before its deadline.
+                    let st = self.st();
+                    let f = st.fire.as_ref().expect("admitted without a fire");
+                    assert_eq!((st.r#gen, f.seq), (*r#gen, *seq));
+                    assert!(self.now < f.deadline, "admitted at or past the deadline");
+                    assert!(f.claimed_at.is_some());
+                    assert!(
+                        !self.outcomes.contains_key(&(*r#gen, *seq)),
+                        "admitted after settlement"
+                    );
+                    assert!(matches!(st.life, Life::Live | Life::Finished { .. }));
+                }
+            }
+            Write::DeleteSt { r#gen } => {
+                if let Some(st) = self.store.st.as_ref().filter(|s| s.r#gen == *r#gen) {
+                    assert!(
+                        !st.owes() && st.fire.is_none(),
+                        "removal of an st that owes: {st:?}"
+                    );
+                    assert!(matches!(st.life, Life::Removing(_)));
+                }
+            }
+            Write::St(new) => {
+                if let Some(nf) = &new.fire {
+                    let old = self
+                        .store
+                        .st
+                        .as_ref()
+                        .and_then(|o| o.fire.as_ref().filter(|_| o.r#gen == new.r#gen))
+                        .filter(|of| of.seq == nf.seq);
+                    if let Some(of) = old {
+                        assert_eq!(of.deadline, nf.deadline, "the deadline moved");
+                        if of.report_by.is_some() {
+                            assert_eq!(of.report_by, nf.report_by, "report_by set twice");
+                        }
+                        if nf.admits > of.admits {
+                            // An admission: a claim by the owner under the current lease.
+                            let Event::Request(Request {
+                                signer,
+                                command: Command::Claim { lease, .. },
+                                ..
+                            }) = ev
+                            else {
+                                panic!("an admission without a claim: {ev:?}");
+                            };
+                            assert_eq!(signer, OWNER);
+                            assert_eq!(*lease, self.holder(), "admitted under a former lease");
+                            assert!(self.now < nf.deadline);
+                            if of.claimed_at.is_none() {
+                                assert!(self.now <= nf.not_after, "a first claim past not_after");
+                            }
+                        }
+                    }
+                }
+                if let Some(old) = self.store.st.as_ref() {
+                    let manual = new.fire.as_ref().filter(|f| {
+                        !f.scheduled && old.fire.as_ref().map(|o| o.seq) != Some(f.seq)
+                    });
+                    if manual.is_some() && old.r#gen == new.r#gen && old.queued.is_none() {
+                        assert_eq!(old.next, new.next, "a manual fire moved the schedule");
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn after_write(&mut self, w: &Write) {
+        match w {
+            Write::St(st) => {
+                if let Some(f) = &st.fire {
+                    let id = (st.r#gen, f.seq);
+                    if f.claimed_at.is_some() {
+                        self.claimed.insert(id);
+                    }
+                    if !self.allocated.contains(&id) {
+                        if let Some(last) = self.allocated.iter().next_back() {
+                            assert!(
+                                id > *last,
+                                "TIMER-7: order by gen then seq: {id:?} after {last:?}"
+                            );
+                        }
+                        self.allocated.insert(id);
+                    }
+                }
+                let mut seen = BTreeSet::new();
+                for e in &st.recent {
+                    let id = (e.r#gen, e.seq);
+                    assert!(seen.insert(id), "two entries for one fire: {id:?}");
+                    assert!(
+                        self.allocated.contains(&id) || e.status == Status::Missed,
+                        "an outcome for a fire never issued: {id:?}"
+                    );
+                    // An admitted fire ends by its result or its deadline, never as one
+                    // that nobody claimed.
+                    let unclaimed_end = matches!(e.status, Status::Expired | Status::Missed)
+                        || (e.status == Status::Superseded && !e.timed_out && e.report.is_none());
+                    assert!(
+                        !(unclaimed_end && self.claimed.contains(&id)),
+                        "an admitted fire settled as unclaimed: {e:?}"
+                    );
+                    match self.outcomes.get(&id) {
+                        None => {
+                            self.outcomes.insert(id, e.status);
+                        }
+                        Some(s) if *s == e.status => {}
+                        // Only a late `done` changes an entry, and only a timeout's.
+                        Some(Status::Timeout) if e.late && e.done_at.is_some() => {
+                            self.outcomes.insert(id, e.status);
+                        }
+                        Some(s) => panic!("{id:?} settled twice: {s:?} then {:?}", e.status),
+                    }
+                }
+                assert!(
+                    st.fire
+                        .as_ref()
+                        .is_none_or(|f| !self.outcomes.contains_key(&(st.r#gen, f.seq))),
+                    "a settled fire is in flight again"
+                );
+            }
+            Write::DeleteSt { .. } => {
+                // Every fire was settled before its st went.
+                for id in &self.allocated {
+                    assert!(
+                        self.outcomes.contains_key(id),
+                        "removed with {id:?} unsettled"
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn tick(&mut self) -> Run {
+        self.run(Who::Current, &Event::Tick, None)
+    }
+
+    fn start(&mut self, stream_lost: bool) -> Run {
+        self.gen_up = true;
+        self.run(Who::Current, &Event::Start { stream_lost }, None)
+    }
+
+    /// Handles the oldest request; it stays in the intake when the generator stops.
+    fn intake(&mut self, stop_after: Option<usize>) -> Run {
+        let r = self.intake[0].clone();
+        let out = self.run(Who::Current, &Event::Request(r), stop_after);
+        if out == Run::Done {
+            self.intake.remove(0);
+        }
+        out
+    }
+
+    fn intake_all(&mut self) {
+        while !self.intake.is_empty() && self.gen_up {
+            self.intake(None);
+        }
+    }
+
+    fn ack_notes(&mut self) -> Run {
+        let (g, seq, seqs) = self.pending_ack.take().expect("acks");
+        self.run(
+            Who::Current,
+            &Event::NotesAcked {
+                r#gen: g,
+                seq,
+                stream_seqs: seqs,
+            },
+            None,
+        )
+    }
+
+    /// A new generator takes the lease: its epoch write moves the bucket's sequence.
+    /// The former one keeps what it read and may resume.
+    fn takeover(&mut self) {
+        self.stale = Some(Stale {
+            view: self.store.clone(),
+            chain: self.store.seq,
+        });
+        self.store.seq += 1;
+        self.gen_up = true;
+        self.pending_ack = None;
+    }
+
+    fn hub_restart(&mut self) -> Run {
+        self.stream.clear();
+        self.intake.clear();
+        self.pending_ack = None;
+        self.start(true)
+    }
+
+    // ---- the client ----------------------------------------------------------------
+
+    fn client(&mut self, command: Command) -> ReqKey {
+        let key = self.key(CTRL);
+        let r = Request {
+            key: key.clone(),
+            signer: CTRL.into(),
+            signed_at: self.now,
+            command,
+        };
+        self.client_last = Some(r.clone());
+        self.asked.insert(key.clone(), r.clone());
+        self.intake.push(r);
+        key
+    }
+
+    fn client_repeat(&mut self) {
+        let r = self.client_last.clone().expect("a request");
+        self.intake.push(r);
+    }
+
+    fn answer(&self, key: &ReqKey) -> Option<Answer> {
+        self.store.req.get(key).map(|r| r.answer.clone())
+    }
+
+    // ---- registrants -----------------------------------------------------------------
+
+    fn reg_pull(&mut self) -> bool {
+        let token = self.holder();
+        let i = self.regs.len() - 1;
+        if self.regs[i].job.is_some() {
+            return false;
+        }
+        let Some(m) = self.stream.iter_mut().find(|m| m.holder.is_none()) else {
+            return false;
+        };
+        m.holder = Some(token);
+        self.regs[i].job = Some((m.fire.clone(), Job::Pulled));
+        true
+    }
+
+    fn reg_claim(&mut self, i: usize) {
+        let (fire, job) = self.regs[i].job.clone().expect("job");
+        assert_eq!(job, Job::Pulled);
+        let key = self.key(OWNER);
+        self.intake.push(Request {
+            key: key.clone(),
+            signer: OWNER.into(),
+            signed_at: self.now,
+            command: Command::Claim {
+                r#gen: fire.r#gen,
+                seq: fire.seq,
+                lease: self.regs[i].token,
+            },
+        });
+        self.regs[i].job = Some((
+            fire,
+            Job::Claiming {
+                key,
+                first_sent: self.now,
+            },
+        ));
+    }
+
+    /// Reads the answer to its claim or `done`, if there is one, and acts on it.
+    fn reg_read(&mut self, i: usize) -> bool {
+        let Some((fire, job)) = self.regs[i].job.clone() else {
+            return false;
+        };
+        let token = self.regs[i].token;
+        match job {
+            Job::Claiming { key, first_sent } => {
+                let Some(a) = self.answer(&key) else {
+                    return false;
+                };
+                match a {
+                    Answer::Admitted { start_within, .. } => {
+                        if self.now - first_sent < start_within {
+                            self.start_action(&fire, &key);
+                            self.regs[i].job = Some((fire, Job::Running { admission: key }));
+                        } else {
+                            // Read too late: no start; a new claim decides again.
+                            self.regs[i].job = Some((fire, Job::Pulled));
+                        }
+                    }
+                    Answer::Refused(Refusal::Holder) => {
+                        // Handed back for the successor.
+                        self.release(&fire, token, false);
+                        self.regs[i].job = None;
+                    }
+                    _ => {
+                        self.release(&fire, token, true);
+                        self.regs[i].job = None;
+                    }
+                }
+                true
+            }
+            Job::Reporting { key } => {
+                let Some(a) = self.answer(&key) else {
+                    return false;
+                };
+                // A recorded result is answered from its entry, never as stale.
+                let recorded = self.store.st.as_ref().is_some_and(|s| {
+                    s.recent
+                        .iter()
+                        .any(|e| (e.r#gen, e.seq) == (fire.r#gen, fire.seq) && e.done_at.is_some())
+                });
+                assert!(
+                    !(recorded && a == Answer::Refused(Refusal::Stale)),
+                    "a recorded done answered stale"
+                );
+                assert!(
+                    matches!(
+                        a,
+                        Answer::Recorded
+                            | Answer::RecordedLate
+                            | Answer::RecordedSuperseded
+                            | Answer::Refused(Refusal::Stale)
+                    ),
+                    "a done got {a:?}"
+                );
+                self.release(&fire, token, true);
+                self.regs[i].job = None;
+                true
+            }
+            Job::Pulled | Job::Running { .. } => false,
+        }
+    }
+
+    fn start_action(&mut self, fire: &FireMsg, admission: &ReqKey) {
+        let (g, seq, deadline) = *self.admitted_entry(admission);
+        assert_eq!((g, seq), (fire.r#gen, fire.seq));
+        // The start is decided before the deadline, without a shared clock.
+        assert!(
+            self.now < deadline,
+            "a start decided at or past the deadline"
+        );
+        assert!(
+            self.actions.iter().all(|(_, _, k)| k != admission),
+            "one admission started two actions"
+        );
+        self.actions.push((g, seq, admission.clone()));
+    }
+
+    fn admitted_entry(&self, key: &ReqKey) -> &(Gen, u64, Secs) {
+        self.admitted.get(key).expect("admitted by the generator")
+    }
+
+    fn release(&mut self, fire: &FireMsg, token: u64, ack: bool) {
+        let id = fire.msg_id();
+        if ack {
+            self.stream
+                .retain(|m| !(m.fire.msg_id() == id && m.holder == Some(token)));
+        } else {
+            for m in self.stream.iter_mut().filter(|m| m.fire.msg_id() == id) {
+                if m.holder == Some(token) {
+                    m.holder = None;
+                }
+            }
+        }
+    }
+
+    fn reg_finish(&mut self, i: usize, report: Report) {
+        let (fire, job) = self.regs[i].job.clone().expect("job");
+        assert!(matches!(job, Job::Running { .. }));
+        let key = self.key(OWNER);
+        self.intake.push(Request {
+            key: key.clone(),
+            signer: OWNER.into(),
+            signed_at: self.now,
+            command: Command::Done {
+                r#gen: fire.r#gen,
+                seq: fire.seq,
+                report,
+            },
+        });
+        self.regs[i].job = Some((fire, Job::Reporting { key }));
+    }
+
+    /// Sends its outstanding request again: the same id while it may still be used.
+    fn reg_repeat(&mut self, i: usize) -> bool {
+        let Some((fire, job)) = self.regs[i].job.clone() else {
+            return false;
+        };
+        let key = match job {
+            Job::Claiming { key, first_sent } => {
+                if self.now - first_sent >= START_WITHIN {
+                    self.regs[i].job = Some((fire, Job::Pulled));
+                    return true;
+                }
+                key
+            }
+            Job::Reporting { key } => key,
+            _ => return false,
+        };
+        let r = self.sent(&key).expect("a request sent before");
+        self.intake.push(r);
+        true
+    }
+
+    fn sent(&self, key: &ReqKey) -> Option<Request> {
+        // Rebuilt from the job: the registrant keeps its request.
+        let (fire, _) = self
+            .regs
+            .iter()
+            .filter_map(|r| r.job.as_ref())
+            .find(|(_, j)| matches!(j, Job::Claiming { key: k, .. } | Job::Reporting { key: k } if k == key))?;
+        let reg = self
+            .regs
+            .iter()
+            .find(|r| r.job.as_ref().is_some_and(|(f, _)| f == fire))?;
+        let command = match &reg.job.as_ref()?.1 {
+            Job::Claiming { .. } => Command::Claim {
+                r#gen: fire.r#gen,
+                seq: fire.seq,
+                lease: reg.token,
+            },
+            _ => Command::Done {
+                r#gen: fire.r#gen,
+                seq: fire.seq,
+                report: ok(),
+            },
+        };
+        Some(Request {
+            key: key.clone(),
+            signer: OWNER.into(),
+            signed_at: self.now,
+            command,
+        })
+    }
+
+    /// The lease holder stops (or is paused): a successor takes `timer.reg.<owner>`.
+    fn reg_stop(&mut self) {
+        if self.regs.len() == 2 {
+            self.regs.remove(0);
+        }
+        let token = self.next_token;
+        self.next_token += 1;
+        self.regs.push(Reg { token, job: None });
+    }
+
+    /// `ack_wait` passed for a delivery no live holder runs.
+    fn redeliver(&mut self) -> bool {
+        let cur = self.holder();
+        let mut any = false;
+        for m in self.stream.iter_mut() {
+            if m.holder.is_some_and(|h| h != cur) {
+                m.holder = None;
+                any = true;
+            }
+        }
+        any
+    }
+
+    fn advance_to(&mut self, t: Secs) {
+        assert!(t >= self.now);
+        self.now = t;
+    }
+
+    /// Instants at which something the timer decides by changes.
+    fn instants(&self) -> Vec<Secs> {
+        let mut v = Vec::new();
+        if let Some(st) = &self.store.st {
+            v.extend(st.next);
+            if let Some(f) = &st.fire {
+                v.extend([f.not_after + 1, f.deadline, f.report_by()]);
+            }
+            if let Some(p) = &st.prev {
+                v.push(p.report_by);
+            }
+        }
+        for r in &self.regs {
+            if let Some((_, Job::Claiming { first_sent, .. })) = &r.job {
+                v.push(first_sent + START_WITHIN);
+            }
+        }
+        v.retain(|&t| t > self.now);
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    // ---- drain and final checks ----------------------------------------------------
+
+    /// Lets every party run correctly to quiescence: paused processes never resume.
+    fn drain(&mut self) {
+        self.stale = None;
+        while self.regs.len() > 1 {
+            self.regs.remove(0);
+        }
+        self.redeliver();
+        let fires_before = self.allocated.clone();
+        for _ in 0..300 {
+            if !self.gen_up {
+                self.start(false);
+                continue;
+            }
+            if self.pending_ack.is_some() {
+                self.ack_notes();
+                continue;
+            }
+            if !self.intake.is_empty() {
+                self.intake(None);
+                continue;
+            }
+            // A client sends the same request id again when no result came (TIMER-4).
+            let lost = self
+                .asked
+                .iter()
+                .find(|(k, _)| !self.store.req.contains_key(*k));
+            if let Some((_, r)) = lost {
+                self.intake.push(r.clone());
+                continue;
+            }
+            let i = self.regs.len() - 1;
+            if self.reg_read(i) {
+                continue;
+            }
+            match self.regs[i].job.clone() {
+                Some((_, Job::Pulled)) => {
+                    self.reg_claim(i);
+                    continue;
+                }
+                Some((_, Job::Running { .. })) => {
+                    self.reg_finish(i, ok());
+                    continue;
+                }
+                Some(_) => {
+                    if self.reg_repeat(i) {
+                        continue;
+                    }
+                }
+                None => {
+                    if self.reg_pull() {
+                        continue;
+                    }
+                }
+            }
+            self.tick();
+            let settled = fires_before.iter().all(|id| self.outcomes.contains_key(id));
+            let quiet = self
+                .store
+                .st
+                .as_ref()
+                .is_none_or(|s| s.fire.is_none() && s.prev.is_none())
+                && self.regs[i].job.is_none()
+                && self.intake.is_empty();
+            if settled && quiet {
+                return;
+            }
+            // Wait: for a repeat interval of a pending request, else the next instant.
+            let pending = self.regs[i].job.is_some();
+            let next = self.instants().into_iter().next();
+            match (pending, next) {
+                (true, Some(t)) => self.advance_to(t.min(self.now + 20)),
+                (true, None) => self.advance_to(self.now + 20),
+                (false, Some(t)) => self.advance_to(t),
+                (false, None) => return,
+            }
+        }
+        panic!("no quiescence: {self:#?}");
+    }
+
+    /// TIMER-10's guarantees at quiescence.
+    fn check_final(&self) {
+        for id in &self.allocated {
+            assert!(
+                self.outcomes.contains_key(id),
+                "fire {id:?} has no recorded outcome"
+            );
+        }
+        for (g, seq, _) in &self.actions {
+            assert!(self.outcomes.contains_key(&(*g, *seq)));
+            assert!(
+                self.allocated.contains(&(*g, *seq)),
+                "an action without a fire"
+            );
+        }
+        // Every client request is answered (none of these runs reach the purge).
+        if self.now < T0 + RESULT_KEEP {
+            for k in self.asked.keys() {
+                assert!(self.store.req.contains_key(k), "{k:?} never answered");
+            }
+        }
+        // A repeat only by a fresh admission; never more starts than admissions.
+        let mut per_fire: BTreeMap<(Gen, u64), usize> = BTreeMap::new();
+        for (g, seq, _) in &self.actions {
+            *per_fire.entry((*g, *seq)).or_default() += 1;
+        }
+        for (id, n) in per_fire {
+            let admits = self
+                .admitted
+                .values()
+                .filter(|(g, s, _)| (*g, *s) == id)
+                .count();
+            assert!(n <= admits, "{id:?}: {n} actions for {admits} admissions");
+        }
+        if let Some(st) = &self.store.st {
+            assert!(armed(st), "unarmed at rest: {st:?}");
+            if st.life == Life::Live && st.paused_until.is_none() {
+                assert!(st.next.is_some() || st.fire.is_some(), "TIMER-6");
+            }
+        }
+    }
+}
+
+// ---- the explorer ----------------------------------------------------------------------
+
+/// Events of the bound, each used at most once on a path (TIMER-10's list in §10.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Once {
+    Cancel,
+    Edit,
+    Recreate,
+    ManualFire,
+    ClientRepeat,
+    RegRepeat,
+    RegStop,
+    Redeliver,
+    Takeover,
+    StaleResume,
+    HubRestart,
+    GenStop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Move {
+    Tick(Option<usize>),
+    Intake(Option<usize>),
+    Start(Option<usize>),
+    AckNotes,
+    Advance(Secs),
+    Pull,
+    Claim(usize),
+    Read(usize),
+    Finish(usize),
+    Repeat(usize),
+    Cancel,
+    Edit,
+    Recreate,
+    ManualFire,
+    ClientRepeat,
+    RegStop,
+    Redeliver,
+    Takeover,
+    StaleTick,
+    StaleIntake,
+    HubRestart,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Node {
+    w: World,
+    used: BTreeSet<Once>,
+}
+
+struct Bound {
+    depth: usize,
+    once: BTreeSet<Once>,
+}
+
+fn stop_variants(n: usize, can_stop: bool) -> Vec<Option<usize>> {
+    let mut v = vec![None];
+    if can_stop {
+        v.extend((0..=n).map(Some));
+    }
+    v
+}
+
+fn moves(n: &Node, b: &Bound) -> Vec<(Move, Option<Once>)> {
+    let w = &n.w;
+    let can = |o: Once| b.once.contains(&o) && !n.used.contains(&o);
+    let mut out: Vec<(Move, Option<Once>)> = Vec::new();
+    let stop = |k: Option<usize>| {
+        if k.is_some() {
+            Some(Once::GenStop)
+        } else {
+            None
+        }
+    };
+    if w.gen_up {
+        let k = w.writes_of(Who::Current, &Event::Tick);
+        for s in stop_variants(k, can(Once::GenStop)) {
+            out.push((Move::Tick(s), stop(s)));
+        }
+        if let Some(r) = w.intake.first() {
+            let k = w.writes_of(Who::Current, &Event::Request(r.clone()));
+            for s in stop_variants(k, can(Once::GenStop)) {
+                out.push((Move::Intake(s), stop(s)));
+            }
+        }
+        if w.pending_ack.is_some() {
+            out.push((Move::AckNotes, None));
+        }
+    } else {
+        let k = w.writes_of(Who::Current, &Event::Start { stream_lost: false });
+        for s in stop_variants(k, false) {
+            out.push((Move::Start(s), None));
+        }
+    }
+    for t in w.instants().into_iter().take(3) {
+        out.push((Move::Advance(t), None));
+    }
+    let last = w.regs.len() - 1;
+    if w.regs[last].job.is_none() && w.stream.iter().any(|m| m.holder.is_none()) {
+        out.push((Move::Pull, None));
+    }
+    for (i, r) in w.regs.iter().enumerate() {
+        match &r.job {
+            Some((_, Job::Pulled)) => out.push((Move::Claim(i), None)),
+            Some((_, Job::Claiming { key, .. })) => {
+                if w.store.req.contains_key(key) {
+                    out.push((Move::Read(i), None));
+                }
+                if can(Once::RegRepeat) {
+                    out.push((Move::Repeat(i), Some(Once::RegRepeat)));
+                }
+            }
+            Some((_, Job::Running { .. })) => out.push((Move::Finish(i), None)),
+            Some((_, Job::Reporting { key })) => {
+                if w.store.req.contains_key(key) {
+                    out.push((Move::Read(i), None));
+                }
+                if can(Once::RegRepeat) {
+                    out.push((Move::Repeat(i), Some(Once::RegRepeat)));
+                }
+            }
+            None => {}
+        }
+    }
+    let has_def = w.store.def.is_some();
+    if w.gen_up {
+        if can(Once::Cancel) && has_def {
+            out.push((Move::Cancel, Some(Once::Cancel)));
+        }
+        if can(Once::Edit) && has_def {
+            out.push((Move::Edit, Some(Once::Edit)));
+        }
+        if can(Once::Recreate) && !has_def {
+            out.push((Move::Recreate, Some(Once::Recreate)));
+        }
+        if can(Once::ManualFire) && has_def {
+            out.push((Move::ManualFire, Some(Once::ManualFire)));
+        }
+        if can(Once::ClientRepeat) && w.client_last.is_some() {
+            out.push((Move::ClientRepeat, Some(Once::ClientRepeat)));
+        }
+        if can(Once::Takeover) && w.stale.is_none() {
+            out.push((Move::Takeover, Some(Once::Takeover)));
+        }
+        if can(Once::HubRestart) {
+            out.push((Move::HubRestart, Some(Once::HubRestart)));
+        }
+    }
+    if w.stale.is_some() && can(Once::StaleResume) {
+        out.push((Move::StaleTick, Some(Once::StaleResume)));
+        if !w.intake.is_empty() {
+            out.push((Move::StaleIntake, Some(Once::StaleResume)));
+        }
+    }
+    if can(Once::RegStop) {
+        out.push((Move::RegStop, Some(Once::RegStop)));
+    }
+    if can(Once::Redeliver)
+        && w.stream
+            .iter()
+            .any(|m| m.holder.is_some_and(|h| h != w.holder()))
+    {
+        out.push((Move::Redeliver, Some(Once::Redeliver)));
+    }
+    out
+}
+
+fn apply_move(w: &mut World, m: &Move) {
+    match m {
+        Move::Tick(s) => {
+            w.run(Who::Current, &Event::Tick, *s);
+        }
+        Move::Intake(s) => {
+            w.intake(*s);
+        }
+        Move::Start(_) => {
+            w.start(false);
+        }
+        Move::AckNotes => {
+            w.ack_notes();
+        }
+        Move::Advance(t) => w.advance_to(*t),
+        Move::Pull => {
+            w.reg_pull();
+        }
+        Move::Claim(i) => w.reg_claim(*i),
+        Move::Read(i) => {
+            w.reg_read(*i);
+        }
+        Move::Finish(i) => w.reg_finish(*i, ok()),
+        Move::Repeat(i) => {
+            w.reg_repeat(*i);
+        }
+        Move::Cancel => {
+            let g = w.cur_gen();
+            w.client(Command::Cancel { r#gen: g });
+        }
+        Move::Edit => {
+            let g = w.cur_gen();
+            w.client(Command::Put {
+                r#gen: Some(g),
+                spec: call_spec(240),
+            });
+        }
+        Move::Recreate => {
+            w.client(Command::Put {
+                r#gen: None,
+                spec: call_spec(180),
+            });
+        }
+        Move::ManualFire => {
+            let g = w.cur_gen();
+            w.client(Command::Fire { r#gen: g });
+        }
+        Move::ClientRepeat => w.client_repeat(),
+        Move::RegStop => w.reg_stop(),
+        Move::Redeliver => {
+            w.redeliver();
+        }
+        Move::Takeover => w.takeover(),
+        Move::StaleTick => {
+            w.run(Who::Stale, &Event::Tick, None);
+        }
+        Move::StaleIntake => {
+            let r = w.intake[0].clone();
+            w.run(Who::Stale, &Event::Request(r), None);
+        }
+        Move::HubRestart => {
+            w.hub_restart();
+        }
+    }
+}
+
+/// Breadth first, so each state is first reached by a shortest path; every state
+/// reached is checked, then drained and checked again.
+fn explore(start: World, b: &Bound) -> (usize, BTreeMap<String, usize>) {
+    let root = Node {
+        w: start,
+        used: BTreeSet::new(),
+    };
+    let mut seen: HashSet<u64> = HashSet::new();
+    let digest = |n: &Node| {
+        let mut h = DefaultHasher::new();
+        n.hash(&mut h);
+        h.finish()
+    };
+    seen.insert(digest(&root));
+    let mut layer = vec![(root, Vec::<Move>::new())];
+    let mut states = 0usize;
+    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+    for _ in 0..b.depth {
+        let mut next = Vec::new();
+        for (n, path) in &layer {
+            for (m, once) in moves(n, b) {
+                let mut c = n.clone();
+                if let Some(o) = once {
+                    c.used.insert(o);
+                }
+                let name = format!("{m:?}");
+                let kind = name.split('(').next().unwrap_or("").to_string();
+                *kinds.entry(kind).or_default() += 1;
+                let mut p = path.clone();
+                p.push(m.clone());
+                let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    apply_move(&mut c.w, &m);
+                    let fresh = seen.insert(digest(&c));
+                    if fresh {
+                        let mut d = c.w.clone();
+                        d.drain();
+                        d.check_final();
+                    }
+                    fresh
+                }));
+                match checked {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(e) => {
+                        eprintln!("failing path from the start state: {p:?}");
+                        std::panic::resume_unwind(e);
+                    }
+                }
+                states += 1;
+                next.push((c, p));
+            }
+        }
+        layer = next;
+    }
+    (states, kinds)
+}
+
+fn bound(depth: usize, once: &[Once]) -> Bound {
+    Bound {
+        depth,
+        once: once.iter().copied().collect(),
+    }
+}
+
+/// A call timer, fired and pulled: the start of most cases.
+fn fired() -> World {
+    let mut w = World::new(call_spec(180));
+    let next = w.st().next.expect("armed at registration");
+    w.advance_to(next);
+    w.tick();
+    assert!(w.fire().is_some());
+    w
+}
+
+/// The events of §10.9's list, in groups of four or five; every order of each group,
+/// interleaved with every progress move, up to the group's depth.
+const CALL_GROUPS: &[(&[Once], usize)] = {
+    use Once::*;
+    &[
+        (&[GenStop, RegStop, Redeliver, RegRepeat, ClientRepeat], 11),
+        (&[Cancel, Edit, GenStop, RegRepeat], 11),
+        (&[Cancel, Recreate, RegStop, Redeliver], 11),
+        (&[Takeover, StaleResume, GenStop, Cancel], 11),
+        (&[ManualFire, ClientRepeat, GenStop, Edit], 10),
+        (&[HubRestart, RegStop, Redeliver, Cancel], 10),
+    ]
+};
+
+const NOTE_ONCE: &[Once] = {
+    use Once::*;
+    &[GenStop, Cancel, Edit, ManualFire, HubRestart, ClientRepeat]
+};
+
+/// Runs every group `shallower` steps short of its depth; returns the states checked.
+fn explore_calls(shallower: usize) -> usize {
+    let mut total = 0;
+    for (once, depth) in CALL_GROUPS {
+        let (n, kinds) = explore(fired(), &bound(depth - shallower, once));
+        for k in ["Tick", "Intake", "Advance", "Claim", "Read", "Finish"] {
+            assert!(kinds.contains_key(k), "{once:?} never took {k}");
+        }
+        total += n;
+    }
+    total
+}
+
+fn explore_notes(depth: usize) -> usize {
+    let spec = Spec {
+        delivery: Delivery::Note {
+            to: NoteTarget::Role("controller".into()),
+            body: "check the blocked seat".into(),
+        },
+        ..call_spec(600)
+    };
+    let mut w = World::new(spec);
+    let next = w.st().next.unwrap();
+    w.advance_to(next);
+    explore(w, &bound(depth, NOTE_ONCE)).0
+}
+
+/// The unit tier's bound: a few seconds unoptimised.
+#[test]
+fn explore_every_order_of_a_calls_events() {
+    let n = explore_calls(3);
+    assert!(n > 5_000, "{n}");
+}
+
+#[test]
+fn explore_every_order_of_a_notes_events() {
+    let n = explore_notes(7);
+    assert!(n > 200, "{n}");
+}
+
+/// The full bound: about two million states, a minute or two with `--release`.
+#[test]
+#[ignore = "deep bound: cargo test -p hgl-ai-proto --release -- --ignored explore_deep"]
+fn explore_deep() {
+    let n = explore_calls(0);
+    assert!(n > 1_000_000, "{n}");
+    let n = explore_notes(10);
+    assert!(n > 1_000, "{n}");
+}
+
+// ---- the named cases of §10.9 -------------------------------------------------------------
+
+fn pull_claim_read(w: &mut World) -> ReqKey {
+    assert!(w.reg_pull(), "nothing to pull");
+    let i = w.regs.len() - 1;
+    w.reg_claim(i);
+    w.intake_all();
+    let key = match &w.regs[i].job {
+        Some((_, Job::Claiming { key, .. })) => key.clone(),
+        j => panic!("{j:?}"),
+    };
+    w.reg_read(i);
+    key
+}
+
+fn last_job(w: &World) -> Option<&Job> {
+    w.regs.last().unwrap().job.as_ref().map(|(_, j)| j)
+}
+
+fn entry(w: &World, seq: u64) -> Entry {
+    w.st()
+        .recent
+        .iter()
+        .find(|e| e.seq == seq)
+        .cloned()
+        .expect("entry")
+}
+
+/// PC-10: a stop after each write of every step, on the generator, then a restart:
+/// one action per fire, or a repeat only by a fresh admission.
+#[test]
+fn stop_between_each_pair_of_steps_then_restart() {
+    // Around the publish: the allocation write, the publish, `running`.
+    let base = {
+        let mut w = World::new(call_spec(180));
+        let next = w.st().next.unwrap();
+        w.advance_to(next);
+        w
+    };
+    let k = base.writes_of(Who::Current, &Event::Tick);
+    assert!(k >= 2);
+    for stop in 0..=k {
+        let mut w = base.clone();
+        w.run(Who::Current, &Event::Tick, Some(stop));
+        w.start(false);
+        assert_eq!(
+            w.allocated.len(),
+            1,
+            "stop {stop}: one fire, never a second slot"
+        );
+        assert_eq!(w.stream.len(), 1, "stop {stop}: published once by id");
+        w.drain();
+        w.check_final();
+        assert_eq!(w.actions.len(), 1, "stop {stop}");
+    }
+    // Around the admission write: before it, and after it before the answer.
+    for stop in [0, 1] {
+        let mut w = fired();
+        assert!(w.reg_pull());
+        w.reg_claim(0);
+        w.intake(Some(stop));
+        assert!(w.answer(&w.intake[0].key).is_none());
+        w.start(false);
+        w.intake_all();
+        w.reg_read(0);
+        assert!(
+            matches!(last_job(&w), Some(Job::Running { .. })),
+            "stop {stop}"
+        );
+        assert_eq!(w.fire().unwrap().admits, stop as u32 + 1);
+        w.drain();
+        w.check_final();
+        assert_eq!(w.actions.len(), 1);
+    }
+    // Around the `done` record: before it, and after it before the answer.
+    for stop in [0, 1] {
+        let mut w = fired();
+        pull_claim_read(&mut w);
+        w.reg_finish(0, ok());
+        w.intake(Some(stop));
+        w.start(false);
+        w.intake_all();
+        assert!(w.reg_read(0));
+        assert_eq!(entry(&w, 1).status, Status::Ok);
+        assert_eq!(w.actions.len(), 1);
+    }
+    // On the registrant: stopped after `admitted`, before or during the action.
+    let mut w = fired();
+    pull_claim_read(&mut w);
+    w.reg_stop();
+    w.redeliver();
+    pull_claim_read(&mut w);
+    assert_eq!(
+        w.actions.len(),
+        2,
+        "redelivered before the deadline: it runs again"
+    );
+    w.drain();
+    w.check_final();
+}
+
+/// A stop between `def` and `st`, then a restart or the retried `put`.
+#[test]
+fn stop_between_def_and_st_then_restart_or_retried_put() {
+    for retry in [false, true] {
+        let mut w = World::new(call_spec(180));
+        let g0 = w.cur_gen();
+        let k = w.client(Command::Put {
+            r#gen: Some(g0),
+            spec: call_spec(240),
+        });
+        w.intake(Some(1));
+        assert!(w.st().r#gen < w.cur_gen(), "def written, st not");
+        w.gen_up = true;
+        if retry {
+            w.intake_all();
+        } else {
+            w.start(false);
+        }
+        assert_eq!(w.st().r#gen, w.cur_gen());
+        assert!(w.st().next.is_some(), "st has a next");
+        w.intake_all();
+        assert_eq!(w.answer(&k), Some(Answer::Accepted { r#gen: w.cur_gen() }));
+    }
+}
+
+/// A retried `fire` with one request id allocates one `seq`.
+#[test]
+fn retried_fire_with_one_request_id_allocates_one_seq() {
+    let mut w = World::new(call_spec(180));
+    let g = w.cur_gen();
+    let k = w.client(Command::Fire { r#gen: g });
+    let n = w.writes_of(Who::Current, &Event::Request(w.intake[0].clone()));
+    for stop in 1..=n {
+        let mut x = w.clone();
+        x.intake(Some(stop));
+        x.start(false);
+        x.client_repeat();
+        x.intake_all();
+        assert_eq!(x.allocated.len(), 1, "stop {stop}");
+        assert_eq!(x.answer(&k), Some(Answer::Fired { seq: 1 }));
+    }
+}
+
+/// A changed schedule while a fire runs: the old result is `superseded`.
+#[test]
+fn changed_schedule_while_a_fire_runs_old_result_superseded() {
+    let mut w = fired();
+    pull_claim_read(&mut w);
+    let g0 = w.cur_gen();
+    let k = w.client(Command::Put {
+        r#gen: Some(g0),
+        spec: call_spec(240),
+    });
+    w.intake_all();
+    let g1 = w.cur_gen();
+    assert_eq!(w.answer(&k), Some(Answer::Accepted { r#gen: g1 }));
+    assert!(g1 > g0);
+    assert_eq!(w.st().prev.as_ref().map(|p| p.seq), Some(1));
+    assert!(w.st().next.is_some(), "the new gen takes next at once");
+    // Another edit while the result is owed is `busy`.
+    let k2 = w.client(Command::Put {
+        r#gen: Some(g1),
+        spec: call_spec(300),
+    });
+    w.intake_all();
+    assert_eq!(w.answer(&k2), Some(Answer::Refused(Refusal::Busy)));
+    w.reg_finish(0, ok());
+    w.intake_all();
+    w.reg_read(0);
+    let e = entry(&w, 1);
+    assert_eq!((e.r#gen, e.status), (g0, Status::Superseded));
+    assert_eq!(e.report.map(|r| r.outcome), Some(Outcome::Ok));
+    assert!(w.st().prev.is_none());
+    // An unclaimed fire is settled at once.
+    let mut w = fired();
+    let g0 = w.cur_gen();
+    w.client(Command::Put {
+        r#gen: Some(g0),
+        spec: call_spec(240),
+    });
+    w.intake_all();
+    assert_eq!(entry(&w, 1).status, Status::Superseded);
+    assert!(w.st().prev.is_none());
+    w.drain();
+    w.check_final();
+    assert!(w.actions.is_empty());
+}
+
+/// PC-11: two generators on one timer: one fire. A holder that confirms its lease,
+/// stalls and resumes after a successor's epoch has its `st` write refused; its late
+/// publish never happens, and the registrant drops a copy it already had.
+#[test]
+fn two_generators_one_fire_stalled_holder_refused() {
+    let mut w = World::new(call_spec(180));
+    let next = w.st().next.unwrap();
+    w.advance_to(next);
+    w.takeover();
+    w.tick();
+    assert_eq!(w.allocated.len(), 1);
+    assert_eq!(w.run(Who::Stale, &Event::Tick, None), Run::Fenced);
+    assert_eq!(w.refused_writes, 1);
+    assert_eq!(w.allocated.len(), 1, "one fire");
+    assert_eq!(w.stream.len(), 1);
+    w.drain();
+    w.check_final();
+    assert_eq!(w.actions.len(), 1);
+}
+
+/// TIMER-18: a holder that stalls before its first `def` write and resumes after a
+/// takeover has that write refused, and the successor arms nothing from it.
+#[test]
+fn stalled_holder_def_write_refused_successor_arms_nothing() {
+    let mut w = World::new(call_spec(180));
+    w.client(Command::Put {
+        r#gen: Some(w.cur_gen()),
+        spec: call_spec(240),
+    });
+    let before = w.store.def.clone();
+    w.takeover();
+    let r = w.intake[0].clone();
+    assert_eq!(w.run(Who::Stale, &Event::Request(r), None), Run::Fenced);
+    assert_eq!(w.store.def, before, "nothing of the stale put landed");
+    w.intake.clear();
+    w.start(false);
+    assert_eq!(w.store.def, before);
+    assert_eq!(w.st().r#gen, before.unwrap().r#gen);
+}
+
+/// Overlap: a slow call across two slots of an `every` timer gives one catch-up fire
+/// and one miss under `once`, none under `skip`; a manual fire meanwhile is queued
+/// once; a result after its `timeout` is `late`.
+#[test]
+fn overlap_catch_up_once_skip_queued_manual_and_late_result() {
+    for misfire in [Misfire::Once, Misfire::Skip] {
+        let spec = Spec {
+            schedule: Schedule::Every {
+                period: 40,
+                offset: 0,
+            },
+            misfire,
+            ..call_spec(0)
+        };
+        let mut w = World::new(spec);
+        let s1 = w.st().next.unwrap();
+        w.advance_to(s1);
+        w.tick();
+        pull_claim_read(&mut w);
+        // Two slots come due while it runs.
+        w.advance_to(s1 + 80);
+        w.tick();
+        assert_eq!(w.allocated.len(), 1, "one fire in flight");
+        w.reg_finish(0, ok());
+        w.intake_all();
+        w.reg_read(0);
+        match misfire {
+            Misfire::Once => {
+                assert_eq!(w.allocated.len(), 2, "one catch-up");
+                assert_eq!(w.st().misses, 1);
+                assert_eq!(w.fire().unwrap().due, s1 + 80, "for the newest slot");
+            }
+            Misfire::Skip => {
+                assert_eq!(w.allocated.len(), 1, "none");
+                assert_eq!(w.st().misses, 2);
+            }
+        }
+        assert_eq!(w.st().next, Some(s1 + 120));
+    }
+    // A manual fire while one runs is queued, once, and goes in place of the catch-up.
+    let mut w = fired();
+    pull_claim_read(&mut w);
+    let g = w.cur_gen();
+    let a = w.client(Command::Fire { r#gen: g });
+    let b = w.client(Command::Fire { r#gen: g });
+    w.intake_all();
+    assert_eq!(w.answer(&a), Some(Answer::Queued));
+    assert_eq!(w.answer(&b), Some(Answer::Queued));
+    w.reg_finish(0, ok());
+    w.intake_all();
+    assert_eq!(w.allocated.len(), 2, "queued once");
+    assert!(!w.fire().unwrap().scheduled);
+    // A result after its timeout is `late`.
+    let mut w = fired();
+    pull_claim_read(&mut w);
+    let deadline = w.fire().unwrap().deadline;
+    w.advance_to(deadline);
+    w.tick();
+    assert_eq!(entry(&w, 1).status, Status::Timeout);
+    w.reg_finish(0, ok());
+    w.intake_all();
+    w.reg_read(0);
+    let e = entry(&w, 1);
+    assert!(e.late && e.status == Status::Ok);
+}
+
+fn note_world(to: NoteTarget, schedule: Schedule) -> World {
+    let spec = Spec {
+        schedule,
+        delivery: Delivery::Note {
+            to,
+            body: "look at the ready queue".into(),
+        },
+        ..call_spec(600)
+    };
+    World::new(spec)
+}
+
+/// A note's id and time: manual and `after` fires; two timers, one text, one seat,
+/// one second: two notes; a role's recipients are the same on a retry after a
+/// partial fan-out.
+#[test]
+fn note_id_and_time_and_role_recipients_on_retry() {
+    let mut w = note_world(
+        NoteTarget::Role("triage".into()),
+        Schedule::After {
+            period: 600,
+            first: 30,
+        },
+    );
+    let g = w.cur_gen();
+    w.client(Command::Fire { r#gen: g });
+    w.intake_all();
+    let f = w.fire().unwrap().clone();
+    assert_eq!(
+        f.due, w.now,
+        "a manual fire's due is the instant of its write"
+    );
+    assert!(
+        crate::parse_stamp(&crate::utc_stamp(
+            chrono::DateTime::from_timestamp(f.due, 0).unwrap()
+        ))
+        .is_some()
+    );
+    assert_eq!(f.recipients, vec!["triage".to_string()]);
+    w.ack_notes();
+    assert_eq!(entry(&w, 1).status, Status::Published);
+    let next = w.st().next.unwrap();
+    w.advance_to(next);
+    // A partial fan-out: the hosts change before the retry; the recorded set is kept.
+    w.seats.push(("triage-2".into(), "triage".into()));
+    let k = w.writes_of(Who::Current, &Event::Tick);
+    w.run(Who::Current, &Event::Tick, Some(k));
+    let recorded = w.fire().unwrap().recipients.clone();
+    w.seats.push(("triage-3".into(), "triage".into()));
+    w.gen_up = false;
+    w.start(false);
+    w.ack_notes();
+    let e = entry(&w, 2);
+    assert_eq!(e.stream_seqs.len(), recorded.len(), "same set on the retry");
+    // Two timers with one text to one seat in one second are two notes.
+    let a = FireMsg {
+        owner: "console".into(),
+        name: "status".into(),
+        r#gen: 1,
+        seq: 1,
+        due: T0,
+        not_after: T0 + 40,
+        data: String::new(),
+    };
+    let b = FireMsg {
+        name: "status-2".into(),
+        ..a.clone()
+    };
+    let ida = Publish::Note {
+        recipient: "controller".into(),
+        fire: a,
+    }
+    .msg_id();
+    let idb = Publish::Note {
+        recipient: "controller".into(),
+        fire: b,
+    }
+    .msg_id();
+    assert_ne!(ida, idb);
+    assert_eq!(ida, "timer.console.status.g1.1.controller");
+}
+
+/// TIMER-21: a note timer is `idle` with `published` and the note's sequence once
+/// the hub acknowledged the publish, with no `timeout`; two ticks are two fires.
+#[test]
+fn note_published_with_sequence_and_two_ticks_are_two_fires() {
+    let mut w = note_world(
+        NoteTarget::Seat("controller".into()),
+        Schedule::Every {
+            period: 300,
+            offset: 0,
+        },
+    );
+    for i in 1..=2u64 {
+        let next = w.st().next.unwrap();
+        w.advance_to(next);
+        w.tick();
+        assert_eq!(w.st().phase, Phase::Firing);
+        w.ack_notes();
+        assert_eq!(w.st().phase, Phase::Idle);
+        let e = entry(&w, i);
+        assert_eq!(e.status, Status::Published);
+        assert_eq!(e.stream_seqs, vec![i]);
+    }
+    let far = w.now + 10 * MAX_RUN;
+    w.advance_to(far);
+    w.tick();
+    assert!(w.st().recent.iter().all(|e| e.status != Status::Timeout));
+}
+
+/// Note recovery, with the original message id each time.
+#[test]
+fn note_recovery_keeps_the_original_message_id() {
+    let base = {
+        let mut w = note_world(
+            NoteTarget::Seat("controller".into()),
+            Schedule::After {
+                period: 600,
+                first: 30,
+            },
+        );
+        let next = w.st().next.unwrap();
+        w.advance_to(next);
+        w
+    };
+    // Stopped in `firing` before any publish, restarted inside `not_after`: once.
+    let mut w = base.clone();
+    w.run(Who::Current, &Event::Tick, Some(1));
+    assert!(w.notes.is_empty());
+    w.start(false);
+    w.ack_notes();
+    assert_eq!(w.notes.len(), 1);
+    assert_eq!(entry(&w, 1).status, Status::Published);
+    // Stopped after the publish: the republish is a duplicate; still one note.
+    let mut w = base.clone();
+    w.tick();
+    w.pending_ack = None;
+    w.gen_up = false;
+    w.start(false);
+    w.ack_notes();
+    assert_eq!(w.notes.len(), 1);
+    assert_eq!(
+        entry(&w, 1).stream_seqs,
+        vec![1],
+        "answered with the original"
+    );
+    // Restarted past `not_after`: nothing published, `unconfirmed`.
+    let mut w = base;
+    w.run(Who::Current, &Event::Tick, Some(1));
+    let na = w.fire().unwrap().not_after;
+    w.advance_to(na + 1);
+    w.start(false);
+    assert!(w.notes.is_empty());
+    assert_eq!(entry(&w, 1).status, Status::Unconfirmed);
+    assert!(w.st().next.is_some(), "after re-arms on unconfirmed");
+}
+
+/// Recovery with the registrant alive across a generator restart: a claimed call
+/// past `not_after` and inside `max_run` stays `running` and its result is recorded;
+/// a one-shot that ends `missed` or `timeout` is listed for 24 h.
+#[test]
+fn recovery_keeps_a_claimed_call_and_lists_one_shots_for_a_day() {
+    let mut w = fired();
+    pull_claim_read(&mut w);
+    w.gen_up = false;
+    let na = w.fire().unwrap().not_after;
+    w.advance_to(na + 5);
+    w.start(false);
+    assert_eq!(w.st().phase, Phase::Running);
+    w.reg_finish(0, ok());
+    w.intake_all();
+    w.reg_read(0);
+    assert_eq!(entry(&w, 1).status, Status::Ok);
+
+    for timeout in [false, true] {
+        let at = T0 + 100;
+        let spec = Spec {
+            schedule: Schedule::At { at },
+            ..call_spec(0)
+        };
+        let mut w = World::new(spec);
+        w.advance_to(at);
+        w.tick();
+        if timeout {
+            pull_claim_read(&mut w);
+            let d = w.fire().unwrap().deadline;
+            w.advance_to(d);
+        } else {
+            let na = w.fire().unwrap().not_after;
+            w.advance_to(na + 1);
+        }
+        w.tick();
+        let status = if timeout {
+            Status::Timeout
+        } else {
+            Status::Missed
+        };
+        assert_eq!(entry(&w, 1).status, status);
+        assert!(matches!(w.st().life, Life::Finished { .. }));
+        if !timeout {
+            assert!(w.alerts.contains(&Alert::Missed { seq: 1 }));
+        }
+        let t = w.now;
+        w.advance_to(t + FINISHED_KEEP - 1);
+        w.tick();
+        assert!(w.store.st.is_some(), "listed for 24 h");
+        w.advance_to(t + FINISHED_KEEP);
+        w.tick();
+        assert!(
+            w.store.st.is_none() && w.store.def.is_none(),
+            "then removed"
+        );
+    }
+}
+
+/// A fire first delivered after its `not_after` starts no work.
+#[test]
+fn a_fire_first_delivered_after_not_after_starts_no_work() {
+    let mut w = fired();
+    let na = w.fire().unwrap().not_after;
+    w.advance_to(na + 1);
+    assert!(w.reg_pull());
+    w.reg_claim(0);
+    w.intake_all();
+    w.reg_read(0);
+    assert!(w.actions.is_empty());
+    assert!(last_job(&w).is_none(), "acknowledged, nothing done");
+}
+
+/// A name cancelled and registered again: a `claim` or `done` for its earlier `gen`
+/// is refused and the first call of the new one runs.
+#[test]
+fn a_name_cancelled_and_registered_again_refuses_the_old_generation() {
+    let mut w = fired();
+    let g0 = w.cur_gen();
+    assert!(w.reg_pull());
+    let c = w.client(Command::Cancel { r#gen: g0 });
+    w.intake_all();
+    assert_eq!(w.answer(&c), Some(Answer::Accepted { r#gen: g0 }));
+    assert!(w.store.def.is_none() && w.store.st.is_none());
+    w.client(Command::Put {
+        r#gen: None,
+        spec: call_spec(180),
+    });
+    w.intake_all();
+    let g1 = w.cur_gen();
+    assert!(g1 > g0, "a gen is never used twice");
+    // The old claim is refused; an old `done` is stale.
+    w.reg_claim(0);
+    w.intake_all();
+    w.reg_read(0);
+    assert!(w.actions.is_empty());
+    let k = w.key(OWNER);
+    w.intake.push(Request {
+        key: k.clone(),
+        signer: OWNER.into(),
+        signed_at: w.now,
+        command: Command::Done {
+            r#gen: g0,
+            seq: 1,
+            report: ok(),
+        },
+    });
+    w.intake_all();
+    assert_eq!(w.answer(&k), Some(Answer::Refused(Refusal::Stale)));
+    let next = w.st().next.unwrap();
+    w.advance_to(next);
+    w.tick();
+    pull_claim_read(&mut w);
+    assert_eq!(w.actions.len(), 1);
+    assert_eq!(w.actions[0].0, g1);
+    // An old cancel repeated after its result was purged is expired, never decided.
+    w.advance_to(T0 + RESULT_KEEP + 1000);
+    w.tick();
+    assert!(w.answer(&c).is_none(), "purged");
+    w.client_last = Some(Request {
+        key: c.clone(),
+        signer: CTRL.into(),
+        signed_at: T0,
+        command: Command::Cancel { r#gen: g0 },
+    });
+    w.client_repeat();
+    w.intake_all();
+    assert_eq!(w.answer(&c), Some(Answer::Refused(Refusal::Expired)));
+    assert!(w.store.def.is_some());
+}
+
+/// The paused registrant: it pulls a fire and pauses; the fire is cancelled (or
+/// times out, or expires) and the timer removed; it resumes and claims: refused, no
+/// action. The same with a republished copy in the stream.
+#[test]
+fn the_paused_registrant_is_refused_after_cancel_timeout_or_expiry() {
+    for how in ["cancel", "timeout", "expire", "copy"] {
+        let mut w = fired();
+        assert!(w.reg_pull());
+        match how {
+            "cancel" | "copy" => {
+                let g = w.cur_gen();
+                w.client(Command::Cancel { r#gen: g });
+                w.intake_all();
+                assert!(w.store.st.is_none(), "removed");
+                if how == "copy" {
+                    w.client(Command::Put {
+                        r#gen: None,
+                        spec: call_spec(180),
+                    });
+                    w.intake_all();
+                    w.hub_restart();
+                }
+            }
+            "timeout" => {
+                let d = w.fire().unwrap().deadline;
+                w.advance_to(d);
+                w.tick();
+            }
+            _ => {
+                let na = w.fire().unwrap().not_after;
+                w.advance_to(na + 1);
+                w.tick();
+            }
+        }
+        w.reg_claim(0);
+        w.intake_all();
+        w.reg_read(0);
+        assert!(w.actions.is_empty(), "{how}");
+        w.drain();
+        w.check_final();
+    }
+}
+
+/// The other order: admitted first, the action runs once, the cancel takes effect at
+/// its `done`; and a `done` sent just before a cancel is recorded `ok`.
+#[test]
+fn claim_before_cancel_runs_once_and_cancel_waits_for_done() {
+    for done_first in [false, true] {
+        let mut w = fired();
+        pull_claim_read(&mut w);
+        let g = w.cur_gen();
+        if done_first {
+            w.reg_finish(0, ok());
+        }
+        let c = w.client(Command::Cancel { r#gen: g });
+        w.intake_all();
+        if !done_first {
+            assert_eq!(w.answer(&c), Some(Answer::Cancelling { r#gen: g }));
+            assert!(matches!(w.st().life, Life::Cancelling(_)));
+            w.reg_finish(0, ok());
+            w.intake_all();
+        }
+        assert_eq!(
+            w.outcomes.get(&(g, 1)),
+            Some(&Status::Ok),
+            "not cancelled unstarted"
+        );
+        assert!(w.store.st.is_none(), "removed after the result");
+        assert_eq!(w.actions.len(), 1);
+        w.reg_read(0);
+        assert!(last_job(&w).is_none());
+    }
+}
+
+/// A started call that stops: redelivered before the deadline it runs again; after
+/// the timeout and before the next fire it is refused; an action still running reports
+/// late and its entry reads `ok`, `late`.
+#[test]
+fn a_started_call_that_stops_runs_again_only_before_the_deadline() {
+    let mut w = fired();
+    pull_claim_read(&mut w);
+    w.reg_stop();
+    w.redeliver();
+    pull_claim_read(&mut w);
+    assert_eq!(w.actions.len(), 2);
+    let mut w = fired();
+    pull_claim_read(&mut w);
+    w.reg_stop();
+    let d = w.fire().unwrap().deadline;
+    w.advance_to(d);
+    w.tick();
+    w.redeliver();
+    pull_claim_read(&mut w);
+    assert_eq!(w.actions.len(), 1, "refused after the timeout");
+    // The first, still running, reports late.
+    w.reg_finish(0, ok());
+    w.intake_all();
+    w.reg_read(0);
+    let e = entry(&w, 1);
+    assert_eq!((e.status, e.late), (Status::Ok, true));
+}
+
+/// A late `done` of an older fire after the next fire was issued is filed in the
+/// older entry, and the next fire is claimed and run once.
+#[test]
+fn a_late_done_of_an_older_fire_is_filed_in_its_entry() {
+    let mut w = fired();
+    pull_claim_read(&mut w);
+    let d = w.fire().unwrap().deadline;
+    w.advance_to(d);
+    w.tick();
+    let next = w.st().next.unwrap();
+    w.advance_to(next);
+    w.tick();
+    assert_eq!(w.fire().unwrap().seq, 2);
+    w.reg_finish(0, ok());
+    w.intake_all();
+    w.reg_read(0);
+    assert!(entry(&w, 1).late);
+    assert_eq!(w.fire().unwrap().seq, 2, "the next fire stands");
+    pull_claim_read(&mut w);
+    w.reg_finish(0, ok());
+    w.intake_all();
+    assert_eq!(w.actions.iter().filter(|a| a.1 == 2).count(), 1);
+    assert_eq!(entry(&w, 2).status, Status::Ok);
+}
+
+/// A `claim` or `done` signed by another user, or for another `gen` or `seq`: refused.
+/// No answer to a `claim`: no action.
+#[test]
+fn a_claim_or_done_from_another_user_or_fire_is_refused() {
+    let mut w = fired();
+    let g = w.cur_gen();
+    let lease = w.holder();
+    let cases = [
+        (
+            "someone",
+            Command::Claim {
+                r#gen: g,
+                seq: 1,
+                lease,
+            },
+            Refusal::Signer,
+        ),
+        (
+            "someone",
+            Command::Done {
+                r#gen: g,
+                seq: 1,
+                report: ok(),
+            },
+            Refusal::Signer,
+        ),
+        (
+            OWNER,
+            Command::Claim {
+                r#gen: g + 1,
+                seq: 1,
+                lease,
+            },
+            Refusal::Fire,
+        ),
+        (
+            OWNER,
+            Command::Claim {
+                r#gen: g,
+                seq: 2,
+                lease,
+            },
+            Refusal::Fire,
+        ),
+        (
+            OWNER,
+            Command::Claim {
+                r#gen: g,
+                seq: 1,
+                lease: lease + 9,
+            },
+            Refusal::Holder,
+        ),
+        (
+            OWNER,
+            Command::Done {
+                r#gen: g,
+                seq: 1,
+                report: ok(),
+            },
+            Refusal::Stale,
+        ),
+        (
+            OWNER,
+            Command::Done {
+                r#gen: g,
+                seq: 7,
+                report: ok(),
+            },
+            Refusal::Stale,
+        ),
+    ];
+    for (signer, command, refusal) in cases {
+        let k = w.key(signer);
+        w.intake.push(Request {
+            key: k.clone(),
+            signer: signer.into(),
+            signed_at: w.now,
+            command,
+        });
+        w.intake_all();
+        assert_eq!(w.answer(&k), Some(Answer::Refused(refusal)));
+    }
+    assert!(w.fire().unwrap().claimed_at.is_none());
+    // No answer: the claim is lost on its way; nothing starts.
+    assert!(w.reg_pull());
+    w.reg_claim(0);
+    w.intake.clear();
+    assert!(!w.reg_read(0));
+    assert!(w.actions.is_empty());
+}
+
+/// The generator stops after the admission write and before its answer: the
+/// repeated claim is admitted once more and one action runs.
+#[test]
+fn generator_stop_after_admission_before_answer() {
+    let mut w = fired();
+    assert!(w.reg_pull());
+    w.reg_claim(0);
+    w.intake(Some(1));
+    assert_eq!(w.fire().unwrap().admits, 1);
+    w.start(false);
+    w.intake_all();
+    w.reg_read(0);
+    assert_eq!(w.fire().unwrap().admits, 2);
+    w.drain();
+    w.check_final();
+    assert_eq!(w.actions.len(), 1);
+}
+
+/// A former lease holder resumes after a takeover and receives a `claim`: its `st`
+/// write is refused and it sends no answer.
+#[test]
+fn a_former_holder_receives_a_claim_refused_and_silent() {
+    let mut w = fired();
+    assert!(w.reg_pull());
+    w.reg_claim(0);
+    w.takeover();
+    let r = w.intake[0].clone();
+    assert_eq!(
+        w.run(Who::Stale, &Event::Request(r.clone()), None),
+        Run::Fenced
+    );
+    assert!(w.answer(&r.key).is_none(), "no answer");
+    assert!(w.fire().unwrap().claimed_at.is_none());
+    w.intake_all();
+    w.reg_read(0);
+    assert_eq!(w.actions.len(), 1, "the holder in office admits it");
+}
+
+/// Permission to start: an `admitted` answer first read after `start_within`, and
+/// one read after the fire timed out, start nothing and lead to a new claim, which is
+/// refused once the fire is settled. A suspended host is the same: the clock the
+/// registrant measures by counts the suspension.
+#[test]
+fn an_admission_read_too_late_starts_nothing() {
+    for after_timeout in [false, true] {
+        let mut w = fired();
+        assert!(w.reg_pull());
+        w.reg_claim(0);
+        w.intake_all();
+        let t = if after_timeout {
+            w.fire().unwrap().deadline
+        } else {
+            w.now + START_WITHIN
+        };
+        // Suspended (or slow) between sending and reading.
+        w.advance_to(t);
+        w.tick();
+        w.reg_read(0);
+        assert!(w.actions.is_empty());
+        assert_eq!(last_job(&w), Some(&Job::Pulled), "claims again");
+        w.reg_claim(0);
+        w.intake_all();
+        w.reg_read(0);
+        if after_timeout {
+            assert!(w.actions.is_empty(), "refused once settled");
+            assert!(last_job(&w).is_none());
+        } else {
+            assert_eq!(w.actions.len(), 1, "a fresh admission inside the deadline");
+        }
+        w.drain();
+        w.check_final();
+    }
+}
+
+/// An admission near the deadline permits a start only until the deadline: its
+/// `start_within` is what was left, not 30 s.
+#[test]
+fn an_admission_near_the_deadline_permits_a_start_only_until_it() {
+    let mut w = fired();
+    pull_claim_read(&mut w);
+    w.reg_stop();
+    let d = w.fire().unwrap().deadline;
+    w.advance_to(d - 10);
+    w.redeliver();
+    assert!(w.reg_pull());
+    w.reg_claim(1);
+    w.intake_all();
+    let Some((_, Job::Claiming { key, .. })) = w.regs[1].job.clone() else {
+        panic!("claiming");
+    };
+    let Some(Answer::Admitted { start_within, .. }) = w.answer(&key) else {
+        panic!("admitted");
+    };
+    assert_eq!(start_within, 10);
+    w.advance_to(d);
+    w.reg_read(1);
+    assert_eq!(w.actions.len(), 1, "read at the deadline: no second start");
+}
+
+/// Recovery: a deadline that fell while the generator was away is awaited until
+/// 150 s after it became ready, set once; a second restart does not extend it.
+#[test]
+fn report_by_is_set_once_across_restarts() {
+    let mut w = fired();
+    pull_claim_read(&mut w);
+    let d = w.fire().unwrap().deadline;
+    w.gen_up = false;
+    w.advance_to(d + 50);
+    w.start(false);
+    assert_eq!(w.fire().unwrap().report_by, Some(d + 50 + REPORT_GRACE));
+    assert_eq!(w.fire().unwrap().deadline, d, "never moved");
+    w.gen_up = false;
+    w.advance_to(d + 100);
+    w.start(false);
+    assert_eq!(w.fire().unwrap().report_by, Some(d + 50 + REPORT_GRACE));
+    // No claim is admitted past the original deadline; the result is still heard.
+    w.reg_finish(0, ok());
+    w.intake_all();
+    assert_eq!(entry(&w, 1).status, Status::Ok);
+    assert!(!entry(&w, 1).late, "handled before the timeout write");
+}
+
+/// TIMER-6 as a property: every accepted registration has a `next`.
+#[test]
+fn every_accepted_registration_has_a_next() {
+    use super::schedule::{Cron, Span, Window};
+    let schedules = vec![
+        Schedule::Every {
+            period: 60,
+            offset: 0,
+        },
+        Schedule::Every {
+            period: 3600,
+            offset: 900,
+        },
+        Schedule::After {
+            period: 180,
+            first: 30,
+        },
+        Schedule::At { at: T0 + 10 },
+        Schedule::Cron(Cron::new("0 9 * * 1-5", "Europe/London").unwrap()),
+        Schedule::Window(
+            Window::new(
+                "UTC",
+                vec![Span::parse("mon-fri", "01:00", "04:00").unwrap()],
+                Default::default(),
+            )
+            .unwrap(),
+        ),
+    ];
+    for s in schedules {
+        let mut w = World::new(Spec {
+            schedule: s.clone(),
+            ..call_spec(0)
+        });
+        assert!(w.st().next.is_some(), "{s}");
+        assert!(armed(w.st()));
+        // And through an edit to every other form.
+        let g = w.cur_gen();
+        w.client(Command::Put {
+            r#gen: Some(g),
+            spec: Spec {
+                schedule: Schedule::After {
+                    period: 90,
+                    first: 5,
+                },
+                ..call_spec(0)
+            },
+        });
+        w.intake_all();
+        assert!(w.st().next.is_some());
+    }
+    // A schedule without a next is refused, not accepted unarmed.
+    let never = Schedule::Cron(Cron::new("0 0 30 2 *", "UTC").unwrap());
+    let mut w = World::new(call_spec(180));
+    let k = w.client(Command::Put {
+        r#gen: None,
+        spec: Spec {
+            schedule: never,
+            ..call_spec(0)
+        },
+    });
+    w.intake_all();
+    assert!(matches!(
+        w.answer(&k),
+        Some(Answer::Refused(Refusal::Invalid(_)))
+    ));
+    let k = w.client(Command::Put {
+        r#gen: None,
+        spec: Spec {
+            not_after: MAX_RUN + 1,
+            ..call_spec(180)
+        },
+    });
+    w.intake_all();
+    assert!(matches!(
+        w.answer(&k),
+        Some(Answer::Refused(Refusal::Invalid(_)))
+    ));
+}
+
+/// A command's own answer survives the change it made: the `put` that installed B is
+/// not told `stale`; another request id that targets A is.
+#[test]
+fn a_repeated_command_is_answered_from_its_marker() {
+    let mut w = World::new(call_spec(180));
+    let a = w.cur_gen();
+    let k = w.client(Command::Put {
+        r#gen: Some(a),
+        spec: call_spec(240),
+    });
+    // Stopped after `def` and `st`, before the result.
+    w.intake(Some(2));
+    let b = w.cur_gen();
+    w.start(false);
+    assert_eq!(
+        w.answer(&k),
+        Some(Answer::Accepted { r#gen: b }),
+        "written at start"
+    );
+    w.client_repeat();
+    w.intake_all();
+    assert_eq!(w.answer(&k), Some(Answer::Accepted { r#gen: b }));
+    let k2 = w.client(Command::Cancel { r#gen: a });
+    w.intake_all();
+    assert_eq!(w.answer(&k2), Some(Answer::Refused(Refusal::Stale)));
+    // A removal stopped between its steps finishes at start, with the cancel's answer.
+    let c = w.client(Command::Cancel { r#gen: b });
+    let n = w.writes_of(Who::Current, &Event::Request(w.intake[0].clone()));
+    for stop in 1..n {
+        let mut x = w.clone();
+        x.intake(Some(stop));
+        x.start(false);
+        assert!(x.store.st.is_none() && x.store.def.is_none(), "stop {stop}");
+        assert_eq!(
+            x.answer(&c),
+            Some(Answer::Accepted { r#gen: b }),
+            "stop {stop}"
+        );
+    }
+}
+
+#[test]
+fn records_round_trip_as_json() {
+    let mut w = fired();
+    pull_claim_read(&mut w);
+    let st = w.st().clone();
+    let json = serde_json::to_string(&st).unwrap();
+    assert!(json.contains("\"gen\":"), "{json}");
+    assert_eq!(serde_json::from_str::<St>(&json).unwrap(), st);
+    let def = w.store.def.clone().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Def>(&serde_json::to_string(&def).unwrap()).unwrap(),
+        def
+    );
+    let msg = w.stream[0].fire.clone();
+    assert_eq!(
+        msg.msg_id(),
+        format!("timer.{OWNER}.{NAME}.g{}.1", w.cur_gen())
+    );
+}

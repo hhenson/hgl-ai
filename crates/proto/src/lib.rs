@@ -14,6 +14,7 @@ pub mod redact;
 pub mod routing;
 pub mod runbook;
 pub mod screen;
+pub mod timer;
 pub mod usage;
 pub use usage::{
     KV_USAGE, ProviderTurnUsage, QuotaRefusal, STREAM_USAGE, USAGE_PREFIX, UsageBucket, UsageLabel,

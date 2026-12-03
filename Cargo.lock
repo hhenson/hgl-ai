@@ -1566,6 +1566,7 @@ name = "hgl-ai-proto"
 version = "2026.12.3"
 dependencies = [
  "chrono",
+ "chrono-tz",
  "hex",
  "regex",
  "serde",
