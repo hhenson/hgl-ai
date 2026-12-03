@@ -23,6 +23,7 @@ pub mod slack;
 pub mod state;
 pub mod tree;
 pub mod usage;
+pub mod work;
 
 use std::path::PathBuf;
 

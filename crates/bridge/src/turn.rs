@@ -1039,6 +1039,31 @@ impl<B: BusApi> Bridge<B> {
             .as_ref()
             .and_then(|f| f.sessions.get(&session_key))
             .cloned();
+        // An implementor tree whose branch the bridge commits (PROTO-28): the turn stamp is
+        // recorded first, and what the last step held opens the prompt.
+        let work = match (&job.target, file.as_ref()) {
+            (Target::Tree { review: false, .. }, Some(_))
+                if self.cfg.bridge.work.bridge_commits() =>
+            {
+                let stamp = hgl_ai_tree::work::Stamp {
+                    seat: name.to_string(),
+                    family: r.family.to_string(),
+                    model: r.model.clone(),
+                };
+                let (trees, d) = (self.trees.clone(), dir.clone());
+                match tokio::task::spawn_blocking(move || trees.work_begin(&d, stamp)).await {
+                    Ok(Ok(rec)) => Some(rec),
+                    Ok(Err(e)) => {
+                        return Outcome::PrepFailed(format!(
+                            "recording the turn stamp: {}",
+                            single_line(&e.to_string(), 512)
+                        ));
+                    }
+                    Err(e) => return Outcome::PrepFailed(single_line(&e.to_string(), 512)),
+                }
+            }
+            _ => None,
+        };
         let tick_items: Vec<_> = job.tick_notes.iter().map(|(s, d, n)| (*s, *d, n)).collect();
         let items: Vec<prompt::Item> = job.notes.iter().map(|(s, d, n)| (*s, *d, n)).collect();
         let controller = self.cfg.controller().ok();
@@ -1079,6 +1104,9 @@ impl<B: BusApi> Bridge<B> {
                 hold: job.hold.as_deref(),
                 mode: job.mode.as_deref(),
                 author_checklist: author_checklist.as_deref(),
+                work: work.as_ref().map(|w| prompt::Work {
+                    held: w.held.as_deref(),
+                }),
                 controller_runbook: runbook.as_ref().map(|r| r.text.as_str()),
                 status_post_secs: runbook.as_ref().and_then(|r| r.status_post_secs),
             },
@@ -1114,6 +1142,12 @@ impl<B: BusApi> Bridge<B> {
             ("HGL_AI_ROLE", seat.cfg.role.as_str().into()),
         ];
         spec.env.extend(env.into_iter().map(|(k, v)| (k.into(), v)));
+        // The bridge's PID namespace: a commit step the turn runs checks it runs there
+        // (PROTO-28).
+        if let Some(ns) = hgl_ai_tree::work::own_pid_ns() {
+            spec.env
+                .push((hgl_ai_tree::work::PIDNS_ENV.into(), ns.into()));
+        }
         if let Some(revision) = runbook.as_ref().map(|r| r.revision) {
             // The revision this turn runs under, for its turn record (hgl-ai#728).
             spec.env.push((
@@ -1308,6 +1342,19 @@ impl<B: BusApi> Bridge<B> {
                 }
             }
         }
+        // Turn end (PROTO-28): what the turn left is committed and pushed, under the turn
+        // lock still held. Not for a turn stopped by an ending note or a shutdown, nor while
+        // a process of the turn may still write to the tree.
+        if work.is_some()
+            && run.reaped
+            && matches!(
+                run.ended,
+                Ended::Exited(_) | Ended::TimedOut | Ended::MemoryCap
+            )
+            && let Some(f) = file.as_ref()
+        {
+            self.work_turn_end(&name, &dir, f).await;
+        }
         if let (Some(id), Target::Tree { .. }) = (&parsed.session_id, &job.target)
             && let Err(e) = save_session(&dir, &session_key, id)
         {
@@ -1401,6 +1448,34 @@ impl<B: BusApi> Bridge<B> {
                     Outcome::Failed(message.trim().to_string())
                 }
             }
+        }
+    }
+}
+
+impl<B: BusApi> Bridge<B> {
+    /// Commit and push what a turn left; the outcome goes to `work.json` and the log.
+    async fn work_turn_end(&self, seat: &Seat, dir: &Path, file: &hgl_ai_tree::TaskFile) {
+        let rules = match hgl_ai_tree::work::Rules::new(&self.cfg) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(%seat, "turn end: no commit: {e}");
+                return;
+            }
+        };
+        let (trees, d, f) = (self.trees.clone(), dir.to_path_buf(), file.clone());
+        match tokio::task::spawn_blocking(move || trees.work_turn_end(&d, &f, &rules)).await {
+            Ok(Ok(Ok(done))) => {
+                if done.commit.is_some() || done.pushed {
+                    tracing::info!(%seat, task = %file.task(), head = %done.head, commit = ?done.commit, pushed = done.pushed, "turn end: committed and pushed");
+                }
+            }
+            Ok(Ok(Err(refused))) => {
+                tracing::warn!(%seat, task = %file.task(), "turn end: {refused}");
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(%seat, task = %file.task(), "turn end: {}", single_line(&e.to_string(), 512))
+            }
+            Err(e) => tracing::warn!(%seat, task = %file.task(), "turn end: {e}"),
         }
     }
 }

@@ -368,8 +368,8 @@ standing Ready while it is retained.
   itself until it ends. It removes a tree only when all of these hold, in this order:
   1. The locked directory is the tree's own path and its `task.json` the listed one (seat,
      task, `seq`, `created_at`). Beside `src`, only the bridge's own entries, each of its
-     type: files `task.json`, `turn.lock`; directories `tmp/`, `build/`, `log/`,
-     `prompts/`, `build-logs/`.
+     type: files `task.json`, `turn.lock`, `work.json`, `work.lock` (PROTO-28); directories
+     `tmp/`, `build/`, `log/`, `prompts/`, `build-logs/`.
   2. No merge, rebase, cherry-pick, revert or bisect in progress; `start` a full commit id.
      An implementor tree's `HEAD` differs from `task.json`'s `start` (the task made
      commits); a review tree's is `start` (the commit it was made at).
@@ -458,6 +458,95 @@ standing Ready while it is retained.
   4. The dry run uses the same selection and lock and removes nothing. The report lists
      one `would remove <task> <path> <bytes> <reason>` per path, one `skip <path>
      <reason>` per refusal, then the totals; paths are relative to `work_root`.
+- **PROTO-28 — The bridge commits and pushes the task branch (hgl-ai#497, #498).**
+  `[bridge] work`: `agent` (the default: the agent commits and pushes, as before),
+  `assist` or `bridge`. In `assist` and `bridge`, for an implementor tree:
+  1. At turn start the bridge writes the turn's seat, family and model to `work.json`.
+     A prompt opens with what the last step held, if anything.
+  2. `hgl-ai work checkpoint --message-file F`, run in the turn, commits every change in
+     `src/` (`git add --all`; ignore rules apply) with the agent's message and pushes.
+     `hgl-ai work status` prints the branch, HEAD, origin's head, an operation in
+     progress, the changed files, a push owed and what was held.
+  3. When the agent exits, ended by itself, the time limit or the memory cap, with every
+     process of the turn gone, the bridge commits what is left under the turn lock. The
+     subject is `wip: <repo>#<issue> turn end (<seat>)`. A clean tree gets no commit. A
+     turn stopped by an ending note or a shutdown gets no step.
+  4. Every step takes `work.lock`, then reads the head. A commit carries the trailers
+     `Hgl-Ai-Seat`, `Hgl-Ai-Model` and `Hgl-Ai-Task`; lines of the agent's message that
+     look like them are dropped. It uses the host's git identity (the fleet bot) and runs
+     no hook: every git command of a step, the fetch of origin's head included, sets
+     `core.hooksPath=/dev/null` and `core.fsmonitor=false`.
+  5. The checkout is the step's: it takes git's own `index.lock` and holds it through the
+     checks, the staging, the branch move and the index installation, so no checkout,
+     merge, abort or staging of anyone else's can start. `HEAD.lock` is taken after the
+     staging: a checkout or abort already past its index write when the step began (about
+     to move HEAD, or to drop `MERGE_HEAD`) finishes while the step stages, and the step
+     then sees it. Each lock is published whole, already carrying the step's mark (written
+     to a private file, hard-linked to the lock's path, which fails when the path exists).
+     A lock held by anyone else refuses the step; the step never removes a lock without
+     its mark (git owns it, even with its descriptor closed while it waits for an editor).
+     A marked one was left by a dead step (steps are serialized by `work.lock`): every step
+     removes them first, before any early return, and so does the turn start, under
+     `work.lock`, before it refreshes the branch. In order:
+     - The head is the task branch's own tip, pinned as it is read
+       (`refs/hgl-ai/head/<local>` from `refs/heads/<local>`); it must hold the commits
+       `work.json` records as on origin (`pushed`) and as owed (`pending`), else the step
+       is blocked as rewritten history, naming the commit.
+     - The merge state is read; changes are staged and checked in a private index (named
+       afresh each step; leftovers removed) and made into a commit object on the head with
+       that merge state's heads.
+     - Under `HEAD.lock`, taken now: HEAD names the task branch (read from its file), the
+       merge state is still the one read, and no git process runs in the checkout (its
+       working directory inside it: `/proc` on Linux, `lsof` elsewhere; a listing that
+       cannot be read counts as one). Else nothing is written: the locks go, so a writer
+       still running (a checkout or abort past its index write) can finish, and the step
+       is deferred to the next one. A recovery defers the same way, keeping the journal.
+       On Linux every process of the checkout is visible only from the bridge's PID
+       namespace or above (agents' processes run in it or below it); the bridge gives it
+       to each turn as `HGL_AI_PIDNS`. A step in any other namespace (a command sandboxed
+       in one of its own, as Codex runs each) or given none defers the same way: the
+       bridge's step at turn end, which runs in that namespace, makes the decision.
+     - The commit is pinned (`refs/hgl-ai/owed/<local>`, kept until origin holds it) and
+       journaled in `work.json` (`committing`).
+     - The branch moves by compare-and-set from the head read, only with no unmerged
+       entries and the merge state exactly the journaled one. `HEAD.lock` alone is let go
+       for that update (git locks HEAD to log it) and taken again; HEAD no longer on the
+       task branch then, its lock busy, or the update failing with the branch still at the
+       parent (its ref locked for a moment), fails the step with the journal kept.
+     - Then, with the merge state still the commit's and the index still the one it was
+       made from (by SHA-256), the private index is renamed onto the index; then the
+       commit's own merge state goes (a `MERGE_AUTOSTASH` saved to the stash list first, as
+       `git merge --quit` saves it).
+
+     Refused before the branch moved, nothing changed and the journal goes. The journal is
+     replaced by the debt only after every ancestry check, in one write. The next step
+     finishes a journaled commit first, the same way and under the same locks (HEAD
+     verified under `HEAD.lock` before anything is written): on the branch, or at its
+     parent with every path it changed as it left them in the tree, it is applied and
+     finished; otherwise the branch is left. It is owed in every case, and a
+     HEAD lacking it is refused. Every ancestry lookup the record needs (against the owed
+     and the pushed commit) runs before the journal goes; one that fails fails the step
+     and keeps the journal and the debt. No reflog is read. The patch is read with
+     `--submodule=short`, and a gitlink's directory has no size; its file sections pair
+     with `--name-status -z` entries (a typechange is two sections of one path), and
+     counts that differ fail the step. Refused, with the files or lines named (bounded,
+     escaped): an empty message; unmerged paths; conflict markers, of each path's
+     `conflict-marker-size`, in a merge's resolution; a file or added line `[github]
+     hygiene_files`/`hygiene_lines` matches; a file over `[bridge] max_file_bytes`
+     (default 5 MB). HEAD detached or on another branch, or a rebase, cherry-pick, revert
+     or bisect in progress, is blocked. At turn end the tree stays as it is, and
+     `work.json` `held` records why for the next prompt.
+  6. A commit the agent made on the tree's branch is adopted and pushed. A push is
+     `git push origin <head>:refs/heads/<branch>`, never forced, made only when origin's
+     branch lacks HEAD. HEAD is written as owed (`pending`) after the commit and before
+     origin is read, replacing only a debt it holds, and cleared once origin holds it. A
+     step stopped between the two finds origin holding the commit and
+     pushes nothing again; one stopped before the push pushes once. A branch pushed by the
+     turn itself is not pushed again.
+  7. Origin's branch with commits HEAD lacks refuses the push: the commit stays local and
+     `held` names both commits; the commit stays owed. Each step's outcome replaces
+     `held`. `pushed` and `pending` belong to one branch (`work.json` `branch`); a tree on
+     another branch starts them anew.
 
 ## 6. Seats and failover
 
