@@ -512,6 +512,11 @@ pub struct Github {
     /// Clone URL template; `{owner}` and `{repo}` are replaced.
     #[serde(default = "default_clone_url")]
     pub clone_url: String,
+    /// The forge's web root: issue, pull request and commit links are built under it.
+    /// Empty means the console links nothing. `examples/hgl-github.toml` records today's
+    /// value.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub web_url: String,
     /// The coordinator's GitHub token, mode 0600. Use Issues: write for automatic Ready tier
     /// labels and sendbacks. Without this file, use `gh`'s own sign-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -639,6 +644,7 @@ impl Default for Github {
             release: github::release(),
             tap: github::tap(),
             clone_url: default_clone_url(),
+            web_url: String::new(),
             token_file: None,
             merge_token_file: None,
             landing_via_sudo: false,
@@ -1794,6 +1800,20 @@ model = "deepseek-flash[1m]"
     }
 
     #[test]
+    fn web_url_is_absent_unless_configured() {
+        let g: Github = toml::from_str(
+            "owner = \"acme\"\nrepos = []\nbranch_prefix = \"codex/\"\nwrapper = \"w\"\n",
+        )
+        .unwrap();
+        assert_eq!(g.web_url, "");
+        let g: Github = toml::from_str(
+            "owner = \"acme\"\nrepos = []\nbranch_prefix = \"codex/\"\nwrapper = \"w\"\nweb_url = \"https://forge.invalid/root\"\n",
+        )
+        .unwrap();
+        assert_eq!(g.web_url, "https://forge.invalid/root");
+    }
+
+    #[test]
     fn mixed_case_repository_names_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -1923,6 +1943,7 @@ anchor = "x"
         cfg.validate().unwrap();
         let mut expected = Github {
             spec_repos: vec!["hgl_spec".into(), "hgl_core".into()],
+            web_url: "https://github.com".into(),
             ..Github::default()
         };
         expected.gate.get_mut("hgl-ai").unwrap().tier3_paths =

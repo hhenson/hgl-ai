@@ -1076,27 +1076,49 @@ fn explicit_review_step_runs_despite_unrelated_pr_paths() {
     let head = git(&src, &["rev-parse", "HEAD"]);
     let file = hub.dir.0.join("review.toml");
     std::fs::write(&file, "run = fixture-sensitive-data").unwrap();
-    let bad = hub.run(&[
-        "build",
-        "recipe",
-        "import",
-        "--review",
-        file.to_str().unwrap(),
-    ]);
+    let bad = hub
+        .cmd(&[
+            "build",
+            "recipe",
+            "import",
+            "--review",
+            file.to_str().unwrap(),
+        ])
+        .env("HGL_AI_SEAT", "w11")
+        .output()
+        .unwrap();
     assert!(!bad.status.success());
+    assert!(
+        text(&bad).contains("invalid review recipe"),
+        "{}",
+        text(&bad)
+    );
     assert!(!text(&bad).contains("fixture-sensitive-data"));
     std::fs::write(
         &file,
         "repo='demo'\n[[step]]\nname='new-step'\npaths=['tests/**']\nrun='true'\n",
     )
     .unwrap();
-    let o = hub.run(&[
-        "build",
-        "recipe",
-        "import",
-        "--review",
-        file.to_str().unwrap(),
-    ]);
+    // A review import records its seat: the host name is no substitute (hgl-ai#866).
+    let review_import = |seat: Option<&str>, file: &std::path::Path| {
+        let mut c = hub.cmd(&[
+            "build",
+            "recipe",
+            "import",
+            "--review",
+            file.to_str().unwrap(),
+        ]);
+        if let Some(seat) = seat {
+            c.env("HGL_AI_SEAT", seat);
+        }
+        c.output().unwrap()
+    };
+    let unattributed = review_import(None, &file);
+    assert!(!unattributed.status.success());
+    assert!(text(&unattributed).contains("HGL_AI_SEAT"));
+    let invalid = review_import(Some("Not A Seat"), &file);
+    assert!(!invalid.status.success());
+    let o = review_import(Some("w11"), &file);
     assert!(o.status.success(), "{}", text(&o));
     let output = String::from_utf8(o.stdout).unwrap();
     let rev: u64 = output
@@ -1105,6 +1127,54 @@ fn explicit_review_step_runs_despite_unrelated_pr_paths() {
         .unwrap()
         .parse()
         .unwrap();
+    let show = |rev: u64| {
+        let shown = hub.run(&[
+            "--json",
+            "build",
+            "recipe",
+            "show",
+            "demo",
+            "--rev",
+            &rev.to_string(),
+        ]);
+        assert!(shown.status.success(), "{}", text(&shown));
+        serde_json::from_slice::<serde_json::Value>(&shown.stdout).unwrap()
+    };
+    let shown = show(rev);
+    assert_eq!(shown["imported_by"], "w11", "{shown}");
+    assert!(shown["text"].as_str().unwrap().contains("new-step"));
+    // A leading byte-order mark still leaves a revision that reads back (hgl-ai#866).
+    let bom = hub.dir.0.join("bom.toml");
+    std::fs::write(
+        &bom,
+        "\u{feff}repo='demo'\n[[step]]\nname='bom-step'\nrun='true'\n",
+    )
+    .unwrap();
+    let o = review_import(Some("controller"), &bom);
+    assert!(o.status.success(), "{}", text(&o));
+    let bom_rev: u64 = String::from_utf8(o.stdout)
+        .unwrap()
+        .trim()
+        .strip_prefix("review-recipe.demo revision ")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let shown = show(bom_rev);
+    assert_eq!(shown["imported_by"], "controller", "{shown}");
+    assert!(shown["text"].as_str().unwrap().contains("bom-step"));
+    // An active import of a file that starts with the marker records no importer.
+    let active = hub.dir.0.join("active.toml");
+    std::fs::write(
+        &active,
+        "# imported-by: prior\nrepo='marked'\n[[step]]\nname='t'\nrun='true'\n",
+    )
+    .unwrap();
+    let o = hub.run(&["build", "recipe", "import", active.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", text(&o));
+    let shown = hub.run(&["--json", "build", "recipe", "show", "marked"]);
+    assert!(shown.status.success(), "{}", text(&shown));
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert!(shown["imported_by"].is_null(), "{shown}");
     let o = hub
         .cmd(&[
             "--json",
