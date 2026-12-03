@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Count and number check of a Forgejo dump, offline (design §12.8 step 3, hgl-ai#827).
+
+Reads a repository dump in Forgejo's restore format (`issue.yml`, `pull_request.yml`,
+`comments/N.yml`, `reviews/N.yml`) and checks, with GitHub unreachable:
+
+  * every issue and pull-request number is a positive integer, used once (GitHub numbers
+    both kinds from one counter, so the two files share one number space);
+  * the numbers missing between 1 and the highest are listed (deleted or transferred on
+    GitHub: they are the "unresolved numbers" of the slice-0 record);
+  * a comment file names an issue or pull request of the dump (else an orphan: counted
+    and listed); a review file names a pull request;
+  * the totals equal the expected ones (`--expect`, JSON), and, with `--forge`, the live
+    forge holds exactly the same numbers and per-number comment counts.
+
+Prints one JSON object: `ok`, `counts`, `problems`. Exit 0 when ok, 1 on any problem,
+2 on a usage or read error. Standard library only (the dump's YAML is read by a scanner
+of the subset the Go encoder writes, since PyYAML is not a given on a builder); the
+forge is read only (GET), with a token read from a file and never printed.
+
+    python3 -I ci/forge-dump-check.py DUMP [--expect FILE.json]
+        [--forge URL --repo OWNER/NAME --token-file FILE [--reviews]]
+
+The expected file holds any of: issues, pull_requests, comments, reviews,
+review_comments, orphan_comments, max_number, missing_numbers (each an integer).
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+KEY = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*):(?:\s+(.*))?$")
+
+
+def scalar(text):
+    """A plain or one-line quoted scalar; anything else (block, flow) is kept as written."""
+    if text is None:
+        return None
+    t = text.strip()
+    if len(t) >= 2 and t[0] == t[-1] and t[0] in "'\"" and "\n" not in t:
+        return t[1:-1]
+    return t
+
+
+def scan(path):
+    """The items of a dump file: a list of dicts of each item's top-level scalar fields, plus
+    `#n:<key>` = how many entries a block list under that key holds (labels, comments).
+
+    The Go encoder writes a list of maps: `- key: v` at column 0, further keys at column 2,
+    a block scalar's lines deeper than that. A nested list counts only lines at the indent of
+    its first entry, so a bullet inside a block scalar is not an entry.
+    """
+    items = []
+    cur = None
+    key = None  # the open key of `cur` whose value is a nested block, if any
+    seq_indent = None
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().split("\n")
+    except OSError as e:
+        raise ValueError(f"{path}: {e}")
+    for raw in lines:
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        body = raw[indent:]
+        if indent == 0 and body.startswith("- "):
+            cur = {}
+            items.append(cur)
+            key = None
+            body = body[2:]
+            indent = 2
+        elif indent == 0:
+            if body.strip() in ("[]", "---", "..."):
+                continue
+            raise ValueError(f"{path}: unexpected top-level line {body[:40]!r}")
+        if cur is None:
+            raise ValueError(f"{path}: a line before the first item")
+        if indent == 2 and key is not None and body.startswith("- "):
+            # The older encoder writes a nested list at its key's own indent.
+            cur[f"#n:{key}"] = cur.get(f"#n:{key}", 0) + 1
+        elif indent == 2:
+            m = KEY.match(body)
+            if not m:
+                raise ValueError(f"{path}: not a key at column 2: {body[:40]!r}")
+            k, v = m.group(1), m.group(2)
+            key, seq_indent = None, None
+            if v is None or v == "":
+                key = k
+                cur[k] = None
+            else:
+                cur[k] = scalar(v)
+                if v.strip() == "[]":
+                    cur[f"#n:{k}"] = 0
+        elif key is not None and body.startswith("- "):
+            if seq_indent is None:
+                seq_indent = indent
+            if indent == seq_indent:
+                cur[f"#n:{key}"] = cur.get(f"#n:{key}", 0) + 1
+    return items
+
+
+def number(item, where, problems):
+    try:
+        n = int(item["number"])
+    except (KeyError, TypeError, ValueError):
+        problems.append(f"{where}: an item without an integer number")
+        return None
+    if n < 1:
+        problems.append(f"{where}: number {n} is not positive")
+        return None
+    return n
+
+
+def read_dump(root, problems):
+    def load(name):
+        p = os.path.join(root, name)
+        return scan(p) if os.path.isfile(p) else []
+
+    issues = load("issue.yml")
+    pulls = load("pull_request.yml")
+    numbers = {}
+    for kind, items in (("issue", issues), ("pull request", pulls)):
+        for it in items:
+            n = number(it, f"{kind} file", problems)
+            if n is None:
+                continue
+            if n in numbers:
+                problems.append(f"number {n} is used by a {numbers[n]} and a {kind}")
+            numbers[n] = kind
+    pr_numbers = {n for n, k in numbers.items() if k == "pull request"}
+
+    comments = {}  # number -> count
+    orphans = {}
+    cdir = os.path.join(root, "comments")
+    for name in sorted(os.listdir(cdir)) if os.path.isdir(cdir) else []:
+        m = re.fullmatch(r"(\d+)\.yml", name)
+        if not m:
+            problems.append(f"comments/{name}: not named <number>.yml")
+            continue
+        n = int(m.group(1))
+        items = scan(os.path.join(cdir, name))
+        for it in items:
+            idx = it.get("issue_index")
+            if idx is not None and str(idx) != str(n):
+                problems.append(f"comments/{name}: a comment says issue_index {idx}")
+        (comments if n in numbers else orphans)[n] = len(items)
+
+    reviews = {}
+    review_comments = 0
+    rdir = os.path.join(root, "reviews")
+    for name in sorted(os.listdir(rdir)) if os.path.isdir(rdir) else []:
+        m = re.fullmatch(r"(\d+)\.yml", name)
+        if not m:
+            problems.append(f"reviews/{name}: not named <number>.yml")
+            continue
+        n = int(m.group(1))
+        items = scan(os.path.join(rdir, name))
+        if n not in pr_numbers:
+            problems.append(f"reviews/{name}: no pull request {n} in the dump")
+        reviews[n] = len(items)
+        review_comments += sum(it.get("#n:comments", 0) for it in items)
+    return numbers, comments, orphans, reviews, review_comments
+
+
+def read_json(path):
+    with open(path) as f:
+        return json.load(f)
+
+
+def missing(numbers):
+    top = max(numbers) if numbers else 0
+    return [n for n in range(1, top + 1) if n not in numbers]
+
+
+# --- the live forge, read only ------------------------------------------------------------
+
+
+class Forge:
+    def __init__(self, url, repo, token):
+        self.base = url.rstrip("/") + "/api/v1/repos/" + repo
+        self.token = token
+
+    def pages(self, path, **query):
+        page = 1
+        while True:
+            q = urllib.parse.urlencode({**query, "limit": 50, "page": page})
+            req = urllib.request.Request(
+                f"{self.base}{path}?{q}", headers={"Authorization": f"token {self.token}"}
+            )
+            with urllib.request.urlopen(req, timeout=60) as r:
+                batch = json.loads(r.read())
+            yield from batch
+            if len(batch) < 50:
+                return
+            page += 1
+
+
+def compare_forge(forge, numbers, comments, reviews, with_reviews, problems):
+    live = {}
+    for kind, typ in (("issue", "issues"), ("pull request", "pulls")):
+        for it in forge.pages("/issues", state="all", type=typ):
+            live[it["number"]] = kind
+    for n in sorted(set(numbers) - set(live)):
+        problems.append(f"forge: number {n} of the dump is missing")
+    for n in sorted(set(live) - set(numbers)):
+        problems.append(f"forge: number {n} is not in the dump")
+    for n in sorted(set(numbers) & set(live)):
+        if numbers[n] != live[n]:
+            problems.append(f"forge: number {n} is a {live[n]}, the dump has a {numbers[n]}")
+    per = {}
+    for c in forge.pages("/issues/comments"):
+        n = int(c["issue_url"].rstrip("/").rsplit("/", 1)[1])
+        per[n] = per.get(n, 0) + 1
+    for n in sorted(set(per) | set(comments)):
+        if per.get(n, 0) != comments.get(n, 0):
+            problems.append(f"forge: #{n} has {per.get(n, 0)} comments, the dump {comments.get(n, 0)}")
+    if with_reviews:
+        for n in sorted(k for k, v in numbers.items() if v == "pull request"):
+            got = sum(1 for _ in forge.pages(f"/pulls/{n}/reviews"))
+            if got != reviews.get(n, 0):
+                problems.append(f"forge: #{n} has {got} reviews, the dump {reviews.get(n, 0)}")
+    return {"forge_numbers": len(live), "forge_comments": sum(per.values())}
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("dump")
+    ap.add_argument("--expect")
+    ap.add_argument("--forge")
+    ap.add_argument("--repo")
+    ap.add_argument("--token-file")
+    ap.add_argument("--reviews", action="store_true")
+    a = ap.parse_args(argv)
+    problems = []
+    try:
+        if not os.path.isdir(a.dump):
+            raise ValueError(f"{a.dump}: not a directory")
+        numbers, comments, orphans, reviews, review_comments = read_dump(a.dump, problems)
+        counts = {
+            "issues": sum(1 for k in numbers.values() if k == "issue"),
+            "pull_requests": sum(1 for k in numbers.values() if k == "pull request"),
+            "comments": sum(comments.values()),
+            "orphan_comments": sum(orphans.values()),
+            "reviews": sum(reviews.values()),
+            "review_comments": review_comments,
+            "max_number": max(numbers) if numbers else 0,
+            "missing_numbers": len(missing(numbers)),
+        }
+        if a.expect:
+            want = read_json(a.expect)
+            for k, v in want.items():
+                if k not in counts:
+                    problems.append(f"expected file: unknown count {k!r}")
+                elif counts[k] != v:
+                    problems.append(f"{k}: the dump has {counts[k]}, expected {v}")
+        if orphans:
+            problems.append(f"orphan comment files (no such number in the dump): {sorted(orphans)}")
+        if a.forge:
+            if not (a.repo and a.token_file):
+                raise ValueError("--forge needs --repo and --token-file")
+            with open(a.token_file) as f:
+                token = f.read().strip()
+            counts.update(compare_forge(Forge(a.forge, a.repo, token), numbers, comments,
+                                        reviews, a.reviews, problems))
+    except (ValueError, OSError, urllib.error.URLError, json.JSONDecodeError) as e:
+        print(json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"[:300]}))
+        return 2
+    # Orphans are reported as a problem unless the expected file counts them: the slice-0
+    # record has one, and an expectation of `orphan_comments: 1` is how a known one passes.
+    if orphans and a.expect and "orphan_comments" in read_json(a.expect):
+        problems = [p for p in problems if not p.startswith("orphan comment files")]
+    print(json.dumps({"ok": not problems, "counts": counts,
+                      "missing_numbers": missing(numbers)[:200], "problems": problems[:200]}))
+    return 0 if not problems else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
