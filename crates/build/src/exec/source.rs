@@ -267,7 +267,8 @@ pub(crate) fn check_listing(text: &str, limits: &Limits) -> Result<(), String> {
             continue;
         }
         let bad = |why: &str| Err(format!("the archive's listing, line {}: {why}", i + 1));
-        let t: Vec<&str> = line.split_whitespace().collect();
+        let spans = leading_fields(line, 8);
+        let t: Vec<&str> = spans.iter().map(|&(a, b)| &line[a..b]).collect();
         // GNU: mode owner/group size date time name; bsdtar: mode links owner group
         // size month day year-or-time name.
         let (size, name_at) = match t.get(1) {
@@ -276,7 +277,7 @@ pub(crate) fn check_listing(text: &str, limits: &Limits) -> Result<(), String> {
             None => return bad("not a listing line"),
         };
         let mode = t[0];
-        if mode.len() != 10 || t.len() <= name_at {
+        if mode.len() != 10 || t.len() < name_at {
             return bad("not a listing line");
         }
         if !matches!(mode.as_bytes()[0], b'-' | b'd' | b'l' | b'h') {
@@ -285,7 +286,12 @@ pub(crate) fn check_listing(text: &str, limits: &Limits) -> Result<(), String> {
         let Some(size) = size.and_then(|s| s.parse::<u64>().ok()) else {
             return bad("no size");
         };
-        let text = t[name_at..].join(" ");
+        // Both tars print one space after the time, then the name exactly (escaped,
+        // in the C locale): no whitespace in it is collapsed (hgl-ai#863 review 5914).
+        let text = match line[spans[name_at - 1].1..].strip_prefix(' ') {
+            Some(text) if !text.is_empty() => text,
+            _ => return bad("not a listing line"),
+        };
         // Only a link's line shows a target, after its one separator. A second one
         // leaves the name ambiguous; an ordinary name is taken whole.
         let sep = match mode.as_bytes()[0] {
@@ -294,7 +300,7 @@ pub(crate) fn check_listing(text: &str, limits: &Limits) -> Result<(), String> {
             _ => None,
         };
         let name = match sep.map(|sep| (sep, text.split_once(sep))) {
-            None => text.as_str(),
+            None => text,
             Some((sep, Some((name, target)))) if !target.contains(sep) => name,
             Some((sep, _)) => {
                 return bad(&format!("a link line without exactly one {:?}", sep.trim()));
@@ -325,6 +331,30 @@ pub(crate) fn check_listing(text: &str, limits: &Limits) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The byte spans of the first `n` whitespace-separated fields of `line`.
+fn leading_fields(line: &str, n: usize) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = None;
+    for (i, c) in line.char_indices() {
+        match (c.is_ascii_whitespace(), start) {
+            (false, None) => start = Some(i),
+            (true, Some(s)) => {
+                spans.push((s, i));
+                start = None;
+                if spans.len() == n {
+                    return spans;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        spans.push((s, line.len()));
+    }
+    spans.truncate(n);
+    spans
 }
 
 /// What a tree entry is, by its path relative to the tree.
@@ -783,6 +813,12 @@ pub(crate) struct Claim {
 /// (builds that ended, an earlier layout). Two builds sharing `base` never share or
 /// remove each other's.
 pub(crate) fn claim(base: &Path) -> Result<Claim, String> {
+    claim_with(base, &mut || {})
+}
+
+/// [`claim`], running `created` between making a directory and opening it: the
+/// window another build's prune can remove it in.
+fn claim_with(base: &Path, created: &mut dyn FnMut()) -> Result<Claim, String> {
     use rustix::fs::{AtFlags, FlockOperation, Mode, flock, fstat, openat, statat};
     std::fs::create_dir_all(base).map_err(|e| format!("{}: {e}", base.display()))?;
     let bfd = open_dir(base)?;
@@ -798,8 +834,14 @@ pub(crate) fn claim(base: &Path) -> Result<Claim, String> {
             .and_then(|n| n.to_str())
             .ok_or("a source directory without a name")?
             .to_owned();
-        let hold = openat(&bfd, name.as_str(), DIR, Mode::empty())
-            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        created();
+        let hold = match openat(&bfd, name.as_str(), DIR, Mode::empty()) {
+            Ok(hold) => hold,
+            // Another build's prune removed it before it was locked (hgl-ai#863
+            // review 5914): make another.
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        };
         match flock(&hold, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => {}
             // A build pruning `base` holds it, to remove it.
@@ -1108,6 +1150,57 @@ mod tests {
         let mut found: Vec<_> = entries(&base).iter().map(|n| base.join(n)).collect();
         found.sort();
         assert_eq!(found, live);
+    }
+
+    /// hgl-ai#863 review 5914: another build's whole claim, its prune included, runs
+    /// between this claim making its directory and opening it. That prune removes the
+    /// unlocked new directory; this claim makes another and holds it, and the other
+    /// build's directory stays.
+    #[test]
+    fn a_claim_survives_a_prune_before_it_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("hgl-ai-sources");
+        let mut other = None;
+        let mut attempts = 0;
+        let mine = claim_with(&base, &mut || {
+            attempts += 1;
+            if other.is_none() {
+                other = Some(claim(&base).unwrap());
+            }
+        })
+        .unwrap();
+        let other = other.unwrap();
+        assert_eq!(attempts, 2);
+        assert!(mine.runs.is_dir() && other.runs.is_dir());
+        assert_ne!(mine.dir, other.dir);
+        assert_eq!(entries(&base).len(), 2);
+    }
+
+    /// hgl-ai#863 review 5914: an ended build's tree with read-only directories (a
+    /// mode-0555 directory with a README, a 0000 one) is removed by the next claim.
+    #[test]
+    fn an_ended_builds_read_only_tree_is_reclaimed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("hgl-ai-sources");
+        let ended = claim(&base).unwrap();
+        let ro = ended.dir.join("tree/docs");
+        let shut = ended.dir.join("tree/shut");
+        for d in [&ro, &shut] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("README"), "").unwrap();
+        }
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(ended.dir.join("tree"), fs::Permissions::from_mode(0o555)).unwrap();
+        let gone = ended.dir.clone();
+        drop(ended);
+        let next = claim(&base).unwrap();
+        assert!(!gone.exists());
+        assert_eq!(
+            entries(&base),
+            [next.dir.file_name().unwrap().to_str().unwrap()]
+        );
     }
 
     /// The claimed directory a staged tree is in.
@@ -1425,6 +1518,31 @@ mod tests {
         ]
         .concat();
         check_listing(&listed, &three).unwrap();
+        // #863 review 5914: names are exact. Two that differ only in their spaces are
+        // two entries, and a leading space is part of the name.
+        let gnu_file = |name: &str| format!("-rw-r--r-- root/root 1 2025-05-28 12:00 {name}\n");
+        let spaced = [gnu_file("a b"), gnu_file("a  b"), gnu_file(" a b")].concat();
+        let two = Limits {
+            entries: 2,
+            ..three
+        };
+        let e = check_listing(&spaced, &two).unwrap_err();
+        assert!(e.contains("line 3: more than 2 entries"), "{e}");
+        check_listing(&spaced, &three).unwrap();
+        let e = check_listing(
+            &[bsd("-rw-r--r--", 1, "a b"), bsd("-rw-r--r--", 1, "a   b")].concat(),
+            &Limits {
+                entries: 1,
+                ..three
+            },
+        )
+        .unwrap_err();
+        assert!(e.contains("line 2: more than 1 entries"), "{e}");
+        assert!(
+            check_listing("-rw-r--r-- root/root 1 2025-05-28 12:00\n", &LIMITS)
+                .unwrap_err()
+                .contains("not a listing line")
+        );
         // An ordinary name is taken whole: a separator in it does not shorten it.
         let e = check_listing(&bsd("-rw-r--r--", 1, "x -> y/z/w"), &small).unwrap_err();
         assert!(e.contains("deeper than 2"), "{e}");
@@ -1614,6 +1732,10 @@ mod tests {
             made.join("date-3.0.4/include/again.h"),
         )
         .unwrap();
+        // Names that differ only in their spaces (#863 review 5914).
+        for name in ["a b", "a  b", " lead"] {
+            fs::write(made.join("date-3.0.4").join(name), name).unwrap();
+        }
         let archive = f.dir.path().join("date.tar.gz");
         let st = Command::new("tar")
             .arg("-czf")
@@ -1668,6 +1790,25 @@ mod tests {
             "// date\n"
         );
         assert!(tree.join("date-3.0.4/include/again.h").is_file());
+        assert_eq!(
+            fs::read_to_string(tree.join("date-3.0.4/a  b")).unwrap(),
+            "a  b"
+        );
+
+        // This tar's own listing counts every entry exactly: the top directory,
+        // include/, two headers, the link and the three spaced names.
+        let out = Command::new(&tools.tar)
+            .env("LC_ALL", "C")
+            .args(["-t", "-v", "-f"])
+            .arg(&archive)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let listing = String::from_utf8(out.stdout).unwrap();
+        let at = |entries| Limits { entries, ..LIMITS };
+        check_listing(&listing, &at(8)).unwrap();
+        let e = check_listing(&listing, &at(7)).unwrap_err();
+        assert!(e.contains("more than 7 entries"), "{e}\n{listing}");
         assert!(entries(&c.runs).is_empty());
     }
 }

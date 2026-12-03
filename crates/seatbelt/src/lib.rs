@@ -169,14 +169,16 @@ const REMOVE_OPEN: usize = 32;
 /// Remove `name` in `dir` and everything below it, through directory handles only:
 /// no path is resolved, no link followed, so nothing outside `dir` is reached. Any
 /// depth is removed (hgl-ai#863): a directory [`REMOVE_OPEN`] levels down is moved up
-/// into `name` and removed on a later pass, so the handles held stay bounded.
+/// into `name` and removed on a later pass, so the handles held stay bounded. A
+/// directory its owner cannot list, enter or change gets those rights first
+/// (hgl-ai#863 review 5914): the remover owns what it removes.
 pub fn remove_at(dir: &impl std::os::fd::AsFd, name: &std::ffi::CStr) -> rustix::io::Result<()> {
     use rustix::fs::{AtFlags, FileType, statat, unlinkat};
     let st = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
     if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
         return unlinkat(dir, name, AtFlags::empty());
     }
-    let top = open_subdir(dir, name)?;
+    let top = open_owned(dir, name, st.st_mode)?;
     let mut moved = 0usize;
     loop {
         let names = dir_names(&top)?;
@@ -201,6 +203,30 @@ fn open_subdir(
         OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
+}
+
+/// Open directory `name` in `dir` (statted with `mode`) with its owner able to list,
+/// enter and change it, as removing its entries needs. Rights are only added: through
+/// the handle, or by name when the directory cannot be opened at all.
+fn open_owned(
+    dir: &impl std::os::fd::AsFd,
+    name: &std::ffi::CStr,
+    mode: rustix::fs::RawMode,
+) -> rustix::io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{AtFlags, Mode, chmodat, fchmod, fstat};
+    let owner = |mode: rustix::fs::RawMode| Mode::from_raw_mode(mode & 0o7777) | Mode::RWXU;
+    let fd = match open_subdir(dir, name) {
+        Err(rustix::io::Errno::ACCESS) => {
+            chmodat(dir, name, owner(mode), AtFlags::empty())?;
+            open_subdir(dir, name)?
+        }
+        r => r?,
+    };
+    let st = fstat(&fd)?;
+    if st.st_mode & 0o700 != 0o700 {
+        fchmod(&fd, owner(st.st_mode))?;
+    }
+    Ok(fd)
 }
 
 fn dir_names(dir: &impl std::os::fd::AsFd) -> rustix::io::Result<Vec<std::ffi::CString>> {
@@ -230,7 +256,10 @@ fn clear(
     if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
         return unlinkat(dir, name, AtFlags::empty());
     }
+    // Moving a directory to another parent can need write access to it, too.
+    let sub = open_owned(dir, name, st.st_mode)?;
     if depth >= REMOVE_OPEN {
+        drop(sub);
         loop {
             *moved += 1;
             let to = std::ffi::CString::new(format!(".hgl-ai-removing-{moved}"))
@@ -242,7 +271,6 @@ fn clear(
             }
         }
     }
-    let sub = open_subdir(dir, name)?;
     for n in dir_names(&sub)? {
         clear(top, &sub, &n, depth + 1, moved)?;
     }
@@ -1509,5 +1537,47 @@ mod tests {
         remove_at(&dir, c"tree").unwrap();
         assert!(!root.path().join("tree").exists());
         assert!(outside.join("kept").is_file());
+    }
+
+    /// hgl-ai#863 review 5914: directories their owner cannot change (0555), list or
+    /// enter (0000), at any depth, are removed with their contents. A link to such a
+    /// directory outside is not followed, and the outside keeps its mode.
+    #[test]
+    fn remove_at_removes_read_only_directories() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let tree = root.path().join("tree");
+        let shut = tree.join("shut");
+        std::fs::create_dir_all(&shut).unwrap();
+        std::fs::write(shut.join("file"), "").unwrap();
+        let mut deep = tree.join("deep");
+        let mut chain = Vec::new();
+        for i in 0..2 * REMOVE_OPEN {
+            deep.push(format!("d{i}"));
+            chain.push(deep.clone());
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("README"), "").unwrap();
+        std::fs::write(tree.join("README"), "").unwrap();
+        symlink(&outside, tree.join("link")).unwrap();
+        for d in chain.iter().rev() {
+            mode(d, 0o555);
+        }
+        mode(&shut, 0o000);
+        mode(&outside, 0o555);
+        mode(&tree, 0o555);
+        let dir = std::fs::File::open(root.path()).unwrap();
+        remove_at(&dir, c"tree").unwrap();
+        assert!(!tree.exists());
+        assert_eq!(
+            std::fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        mode(&outside, 0o755);
     }
 }
