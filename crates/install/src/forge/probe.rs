@@ -34,11 +34,13 @@ pub struct Outcome {
 /// for anything else: the address is of a kind this probe cannot test.
 pub fn host_port(url: &str) -> Option<(String, u16)> {
     let Some((scheme, rest)) = url.split_once("://") else {
-        // `[user@]host:path`: no scheme, a host, a colon, a path; not a path or a drive.
+        // `[user@]host:path`: no scheme, a host, a colon, a path; not a path or a drive, and not
+        // a remote-helper address (`<transport>::<address>`), whose destination is the helper's.
         let (host, path) = url.split_once(':')?;
         let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
         let plain = !host.is_empty()
             && !path.is_empty()
+            && !path.starts_with(':')
             && host
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
@@ -66,6 +68,17 @@ pub fn host_port(url: &str) -> Option<(String, u16)> {
     }
 }
 
+/// The URL Git would use for `url` in this context: its `url.<base>.insteadOf` rewrites applied
+/// (`git ls-remote --get-url`). `None` when Git does not say, so the destination is not known.
+fn effective_git_url(sys: &dyn System, url: &str) -> Option<String> {
+    let o = sys
+        .query(&Cmd::new("git").args(["ls-remote", "--get-url"]).arg(url))
+        .ok()?;
+    let line = o.stdout.trim();
+    (o.ok() && !o.stdout_invalid && !line.is_empty() && !line.contains('\n'))
+        .then(|| line.to_string())
+}
+
 /// The probe's output for this process's own context.
 pub async fn run(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> String {
     let file = f.credential.as_ref().map(|c| sys.env().expand(&c.file));
@@ -77,13 +90,18 @@ pub async fn run(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> String 
     // The web, the API and each repository's Git route (HTTP or SSH) are separate addresses; a
     // connection to any one of them is a route (a confined turn must have none). An address of a
     // kind that cannot be tested leaves the answer unknown unless another connects.
-    let mut endpoints = vec![f.service_url().to_string(), f.api_url()];
-    endpoints.extend(f.repos.iter().map(|r| f.clone_url(r)));
-    endpoints.dedup();
+    // A Git address is measured where Git would go: this context's own URL rewrites applied,
+    // and when Git does not say, or the destination is a remote helper's, it is unknown.
+    let mut endpoints = vec![Some(f.service_url().to_string()), Some(f.api_url())];
+    endpoints.extend(
+        f.repos
+            .iter()
+            .map(|r| effective_git_url(sys, &f.clone_url(r))),
+    );
     let mut unknown = false;
     let mut connected = false;
     for u in &endpoints {
-        match host_port(u) {
+        match u.as_deref().and_then(host_port) {
             Some((host, port)) => connected |= sys.port_open(&host, port),
             None => unknown = true,
         }
@@ -165,6 +183,7 @@ pub fn parse(stdout: &str) -> Option<Outcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::Output;
 
     #[test]
     fn the_forges_host_and_port_come_from_its_address() {
@@ -201,6 +220,9 @@ mod tests {
             host_port("https://u:p@f.example/x"),
             Some(("f.example".into(), 443))
         );
+        // A remote helper's address is the helper's, not an SSH host.
+        assert_eq!(host_port("ext::ssh git@x.example/g/one.git"), None);
+        assert_eq!(host_port("foo::bar"), None);
         assert_eq!(host_port("ftp://x"), None);
         assert_eq!(host_port("/srv/git/one.git"), None);
         assert_eq!(host_port("nonsense"), None);
@@ -252,6 +274,14 @@ binary = "/usr/local/bin/forgejo"
         use crate::forge::api::fake::Scripted;
         let dir = tempfile::tempdir().unwrap();
         let sys = crate::sys::fake::Fake::new(dir.path(), crate::Os::Linux);
+        // Git expands a URL to itself unless the host rewrites it.
+        sys.on(|c| {
+            if c.line().contains("ls-remote --get-url") {
+                Output::success(format!("{}\n", c.args.last().unwrap()))
+            } else {
+                Output::success("")
+            }
+        });
         // The address accepts a connection; TLS and the HTTP exchange then fail.
         let broken = Scripted::new(|_| Err("request failed".into()));
         sys.ports_open.set(true);
@@ -298,6 +328,49 @@ binary = "/usr/local/bin/forgejo"
         // ... unless another endpoint connects, which is a route.
         *sys.only_hosts.borrow_mut() = Some(vec!["api.example".to_string()]);
         assert!(run(&sys, &f, &broken).await.contains("route ok"));
+        // This context's URL rewrites decide where Git goes: the address measured is the
+        // rewritten one, so a closed mirror is closed however open the original is.
+        sys.on(|c| {
+            if c.line().contains("ls-remote --get-url") {
+                Output::success("https://mirror.example/fleet/one.git\n")
+            } else {
+                Output::success("")
+            }
+        });
+        f.clone_urls = [(
+            "one".to_string(),
+            "https://git.example/fleet/one.git".to_string(),
+        )]
+        .into();
+        *sys.only_hosts.borrow_mut() = Some(vec!["git.example".to_string()]);
+        let out = run(&sys, &f, &broken).await;
+        assert!(
+            out.contains("route FAIL"),
+            "the original is not where Git goes: {out}"
+        );
+        *sys.only_hosts.borrow_mut() = Some(vec!["mirror.example".to_string()]);
+        assert!(run(&sys, &f, &broken).await.contains("route ok"));
+        // A remote-helper address, and a URL Git will not expand, have no known destination.
+        for effective in ["ext::ssh git@x.example/g/one.git\n", ""] {
+            sys.on(move |c| {
+                if c.line().contains("ls-remote --get-url") {
+                    Output::success(effective)
+                } else {
+                    Output::success("")
+                }
+            });
+            *sys.only_hosts.borrow_mut() = Some(vec!["elsewhere.example".to_string()]);
+            let out = run(&sys, &f, &broken).await;
+            assert!(out.contains("route UNKNOWN"), "{effective:?}: {out}");
+        }
+        sys.on(|c| {
+            if c.line().contains("ls-remote --get-url") {
+                Output::failure(128, "fatal")
+            } else {
+                Output::success("")
+            }
+        });
+        assert!(run(&sys, &f, &broken).await.contains("route UNKNOWN"));
         // The connection was made to the forge's own host and port, not to a proxy's.
         assert!(sys.queries().iter().all(|q| !q.contains("curl")));
     }
