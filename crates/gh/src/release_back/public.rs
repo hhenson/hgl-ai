@@ -4,7 +4,7 @@
 //! on an item, an item's state, and to post or delete a comment. Providers own transport,
 //! pagination and authentication; an entry a provider cannot meet is [`Error::Unsupported`].
 
-use hgl_ai_config::{ForgeProvider, ResolvedForge};
+use hgl_ai_config::{ForgeProvider, ResolvedRepo};
 use serde_json::Value;
 
 use super::checks::{JobResult, WorkflowRun};
@@ -75,14 +75,11 @@ pub struct HttpPublicProvider {
 }
 
 impl HttpPublicProvider {
-    pub fn new(resolved: &ResolvedForge, token: Option<String>) -> Result<Self> {
+    pub fn new(resolved: &ResolvedRepo, token: Option<String>) -> Result<Self> {
+        let configured = (!resolved.api_base.is_empty()).then_some(resolved.api_base.as_str());
         let api_base = match resolved.provider {
-            ForgeProvider::Github => {
-                require_github_api_base(resolved.api_base.as_deref(), &resolved.profile_id)?
-            }
-            ForgeProvider::Forgejo => resolved
-                .api_base
-                .as_deref()
+            ForgeProvider::Github => require_github_api_base(configured, &resolved.profile_id)?,
+            ForgeProvider::Forgejo => configured
                 .map(|b| b.trim().trim_end_matches('/').to_string())
                 .ok_or_else(|| {
                     invalid(format!(
@@ -431,7 +428,3 @@ impl ReleasePublicPort for ProfileRoutingPort {
         Box::pin(async move { self.public_provider(repo)?.item_state(repo, number).await })
     }
 }
-
-#[cfg(test)]
-#[path = "public_tests.rs"]
-mod tests;

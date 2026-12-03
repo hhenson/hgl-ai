@@ -2,25 +2,26 @@
 
 use std::sync::{Arc, Mutex};
 
-use hgl_ai_config::{ForgeProvider, ResolvedForge};
+use hgl_ai_config::{ForgeProvider, ResolvedRepo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use super::{HttpPublicProvider, ReleasePublicPort};
+use super::super::public::{HttpPublicProvider, ReleasePublicPort};
 use crate::Error;
 
 const R: &str = "1111111111111111111111111111111111111111";
 const OTHER: &str = "2222222222222222222222222222222222222222";
 const SECRET: &str = "test-public-secret";
 
-fn resolved(provider: ForgeProvider, api_base: String) -> ResolvedForge {
-    ResolvedForge {
+fn resolved(provider: ForgeProvider, api_base: String) -> ResolvedRepo {
+    ResolvedRepo {
+        repo: "alpha".into(),
         profile_id: "public".into(),
         provider,
         owner: "acme".into(),
-        web_base: None,
-        api_base: Some(api_base),
-        clone_url: None,
+        web_base: String::new(),
+        api_base,
+        clone_url: String::new(),
         legacy_github: false,
     }
 }

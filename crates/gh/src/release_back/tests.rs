@@ -27,6 +27,7 @@ use crate::{Result, Settings};
 
 mod live_scratch;
 mod promote;
+mod public;
 
 fn fixed_time() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 3, 10, 0, 0).unwrap()

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use base64::Engine as _;
-use hgl_ai_config::{ForgeProvider, ReleaseCheck, ResolvedForge};
+use hgl_ai_config::{ForgeProvider, ReleaseCheck, ResolvedRepo};
 
 use super::super::git::{GitAuth, GitEndpoint, ReleaseWorkspace};
 use super::super::port::{
@@ -196,13 +196,14 @@ async fn one_release_pass_against_the_scratch_repository() {
     )]);
     let public_port = PublicPort(release);
     let api = HttpPublicProvider::new(
-        &ResolvedForge {
+        &ResolvedRepo {
+            repo: s.repo.clone(),
             profile_id: "scratch".into(),
             provider: ForgeProvider::Github,
             owner: s.owner.clone(),
-            web_base: None,
-            api_base: Some(s.api.clone()),
-            clone_url: None,
+            web_base: String::new(),
+            api_base: s.api.clone(),
+            clone_url: String::new(),
             legacy_github: false,
         },
         Some(s.coord_token.clone()),

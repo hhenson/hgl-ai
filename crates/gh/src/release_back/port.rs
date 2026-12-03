@@ -1129,7 +1129,7 @@ impl ProfileRoutingPort {
     /// reads and replies, `release_back::public`). FORGE-10: the release identity's credential
     /// (`[release.credentials]`, used for Git pushes) is never used here, and there is no
     /// fallback to it: without `[release] api_token_file` the call fails closed.
-    pub(crate) fn api_target(&self, repo: &str) -> Result<(ResolvedForge, String)> {
+    pub(crate) fn api_target(&self, repo: &str) -> Result<(ResolvedRepo, String)> {
         let resolved = self.resolve_target(&repo_key(repo))?;
         let file = self
             .settings
