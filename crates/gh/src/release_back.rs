@@ -653,6 +653,13 @@ pub async fn prepare_release(
     );
 
     let tree = ws.tree_of(&fork_commit).await?;
+    if opts.history == History::Full && base_release == fork_commit {
+        return Err(invalid(format!(
+            "FORGE-6: cannot build a two-parent full release when public main ({}) already equals target fork commit ({})",
+            short(&base_release),
+            short(&fork_commit)
+        )));
+    }
     let parents: Vec<String> = match opts.history {
         History::Full => vec![base_release.clone(), fork_commit.clone()],
         History::Squash => vec![base_release.clone()],
@@ -716,6 +723,34 @@ pub async fn prepare_release(
     })
 }
 
+/// Atomically execute an epoch-fenced fork `refs/heads/public` push under `lease`.
+async fn push_fork_public_fenced(
+    ws: &ReleaseWorkspace,
+    fork_ep: &GitEndpoint,
+    commit: &str,
+    expected_old: &str,
+    lease: &store::ReleaseLease,
+    active_epoch: &mut String,
+) -> Result<()> {
+    let owner = lease.identity()?;
+    lease.confirm("updating fork public branch").await?;
+    let next_epoch = ws
+        .push_ref_fenced(
+            fork_ep,
+            commit,
+            "refs/heads/public",
+            expected_old,
+            &owner,
+            active_epoch,
+        )
+        .await?;
+    *active_epoch = next_epoch;
+    lease
+        .confirm("confirming fork public branch update")
+        .await?;
+    Ok(())
+}
+
 /// Cut-over step 3: write the initial release baseline `B`, set initial `P = B`, and set fork
 /// `refs/heads/public` to `B` under the per-repository release lease (§12.8).
 ///
@@ -763,6 +798,14 @@ pub async fn write_baseline(
                     "fork repository for {repo_k} has no {branch} branch"
                 ))
             })?;
+
+        // Install our ownership epoch on the fork BEFORE reading `refs/heads/public` or
+        // `HGL_BUILD/release-back.<repo>` so any in-flight push from a displaced holder is
+        // atomically fenced even on a fresh repository.
+        lease.confirm("installing fork release epoch").await?;
+        let owner = lease.identity()?;
+        let mut active_epoch = ws.install_fork_epoch(&fork_ep, &owner, &fork_main).await?;
+
         let fork_public = ws
             .fetch_branch(&fork_ep, "public", "refs/remotes/fork/public")
             .await?;
@@ -796,12 +839,19 @@ pub async fn write_baseline(
                         short(commit)
                     )));
                 }
-                lease.confirm("writing baseline record").await?;
-                store.save_record(&repo_k, &target_record, 0).await?;
+                store
+                    .save_record_fenced(&repo_k, &target_record, 0, &lease)
+                    .await?;
                 if fork_public.is_none() {
-                    lease.confirm("creating fork public branch").await?;
-                    ws.push_ref(&fork_ep, commit, "refs/heads/public", Some(""))
-                        .await?;
+                    push_fork_public_fenced(
+                        &ws,
+                        &fork_ep,
+                        commit,
+                        "",
+                        &lease,
+                        &mut active_epoch,
+                    )
+                    .await?;
                 }
                 Ok(target_record)
             }
@@ -823,10 +873,9 @@ pub async fn write_baseline(
                     )));
                 }
                 if fork_public.as_deref() == Some(commit) {
-                    lease
-                        .confirm("writing second cut-over baseline record")
+                    store
+                        .save_record_fenced(&repo_k, &target_record, rev, &lease)
                         .await?;
-                    store.save_record(&repo_k, &target_record, rev).await?;
                     return Ok(target_record);
                 }
                 let mut pending_record = target_record.clone();
@@ -834,20 +883,22 @@ pub async fn write_baseline(
                     from: fork_public.clone(),
                     to: commit.to_string(),
                 });
-                lease
-                    .confirm("persisting pending second cut-over baseline")
+                let next_rev = store
+                    .save_record_fenced(&repo_k, &pending_record, rev, &lease)
                     .await?;
-                let next_rev = store.save_record(&repo_k, &pending_record, rev).await?;
                 let expected_old = fork_public.as_deref().unwrap_or("");
-                lease
-                    .confirm("moving fork public branch for second cut-over")
+                push_fork_public_fenced(
+                    &ws,
+                    &fork_ep,
+                    commit,
+                    expected_old,
+                    &lease,
+                    &mut active_epoch,
+                )
+                .await?;
+                store
+                    .save_record_fenced(&repo_k, &target_record, next_rev, &lease)
                     .await?;
-                ws.push_ref(&fork_ep, commit, "refs/heads/public", Some(expected_old))
-                    .await?;
-                lease
-                    .confirm("clearing pending second cut-over move")
-                    .await?;
-                store.save_record(&repo_k, &target_record, next_rev).await?;
                 Ok(target_record)
             }
             Some((rec, rev))
@@ -861,23 +912,25 @@ pub async fn write_baseline(
                     .expect("checked is_some above");
                 if fork_public.as_deref() == Some(commit) {
                     // Ref move already landed before the previous attempt stopped; clear pending flag.
-                    lease
-                        .confirm("clearing completed second cut-over move")
+                    store
+                        .save_record_fenced(&repo_k, &target_record, rev, &lease)
                         .await?;
-                    store.save_record(&repo_k, &target_record, rev).await?;
                     return Ok(target_record);
                 }
                 if fork_public == pending.from {
                     let expected_old = pending.from.as_deref().unwrap_or("");
-                    lease
-                        .confirm("resuming fork public branch move for second cut-over")
+                    push_fork_public_fenced(
+                        &ws,
+                        &fork_ep,
+                        commit,
+                        expected_old,
+                        &lease,
+                        &mut active_epoch,
+                    )
+                    .await?;
+                    store
+                        .save_record_fenced(&repo_k, &target_record, rev, &lease)
                         .await?;
-                    ws.push_ref(&fork_ep, commit, "refs/heads/public", Some(expected_old))
-                        .await?;
-                    lease
-                        .confirm("clearing resumed second cut-over move")
-                        .await?;
-                    store.save_record(&repo_k, &target_record, rev).await?;
                     return Ok(target_record);
                 }
                 let observed = fork_public
@@ -909,13 +962,20 @@ pub async fn write_baseline(
                     )));
                 }
                 if rec.initial_public.is_none() {
-                    lease.confirm("filling baseline initial_public").await?;
-                    store.save_record(&repo_k, &target_record, rev).await?;
+                    store
+                        .save_record_fenced(&repo_k, &target_record, rev, &lease)
+                        .await?;
                 }
                 if fork_public.is_none() {
-                    lease.confirm("creating fork public branch").await?;
-                    ws.push_ref(&fork_ep, commit, "refs/heads/public", Some(""))
-                        .await?;
+                    push_fork_public_fenced(
+                        &ws,
+                        &fork_ep,
+                        commit,
+                        "",
+                        &lease,
+                        &mut active_epoch,
+                    )
+                    .await?;
                 }
                 Ok(target_record)
             }
@@ -929,12 +989,19 @@ pub async fn write_baseline(
                         short(commit)
                     )));
                 }
-                lease.confirm("writing baseline record").await?;
-                store.save_record(&repo_k, &target_record, rev).await?;
+                store
+                    .save_record_fenced(&repo_k, &target_record, rev, &lease)
+                    .await?;
                 if fork_public.is_none() {
-                    lease.confirm("creating fork public branch").await?;
-                    ws.push_ref(&fork_ep, commit, "refs/heads/public", Some(""))
-                        .await?;
+                    push_fork_public_fenced(
+                        &ws,
+                        &fork_ep,
+                        commit,
+                        "",
+                        &lease,
+                        &mut active_epoch,
+                    )
+                    .await?;
                 }
                 Ok(target_record)
             }
@@ -952,7 +1019,7 @@ pub async fn write_baseline(
 /// Make sure of a repository's baseline under the per-repository release lease according to
 /// §12.8's seven-row table (used at the start of release-back and going-back).
 ///
-/// Persists any owed create-only record write and/or create-only fork `refs/heads/public` push,
+/// Persists any owed create-only record write and/or fenced fork `refs/heads/public` push,
 /// stopping with an error and writing nothing on any mismatch or missing baseline evidence.
 pub async fn ensure_baseline(
     fork_port: &dyn ReleaseForgePort,
@@ -1018,6 +1085,14 @@ pub(crate) async fn ensure_baseline_held(
                     "fork repository for {repo_k} has no {branch} branch"
                 ))
             })?;
+
+        // Install our ownership epoch on the fork BEFORE reading `refs/heads/public` or
+        // `HGL_BUILD/release-back.<repo>` so any in-flight push from a displaced holder is
+        // atomically fenced even on a fresh repository.
+        lease.confirm("installing fork release epoch").await?;
+        let owner = lease.identity()?;
+        let mut active_epoch = ws.install_fork_epoch(&fork_ep, &owner, &fork_main).await?;
+
         let fork_public = ws
             .fetch_branch(&fork_ep, "public", "refs/remotes/fork/public")
             .await?;
@@ -1036,24 +1111,25 @@ pub(crate) async fn ensure_baseline_held(
 
         let mut cur_rev = state.expected_revision;
         if let Some(rec) = &state.write_record {
-            lease.confirm("writing baseline record").await?;
-            cur_rev = store.save_record(&repo_k, rec, cur_rev).await?;
+            cur_rev = store
+                .save_record_fenced(&repo_k, rec, cur_rev, &lease)
+                .await?;
         }
         if let Some((expected_old, pub_commit)) = &state.update_public {
-            lease.confirm("updating fork public branch").await?;
-            ws.push_ref(
+            push_fork_public_fenced(
+                &ws,
                 &fork_ep,
                 pub_commit,
-                "refs/heads/public",
-                Some(expected_old.as_str()),
+                expected_old.as_str(),
+                &lease,
+                &mut active_epoch,
             )
             .await?;
         }
         if let Some(clear_rec) = &state.clear_pending_record {
-            lease
-                .confirm("clearing pending second cut-over move")
+            store
+                .save_record_fenced(&repo_k, clear_rec, cur_rev, &lease)
                 .await?;
-            store.save_record(&repo_k, clear_rec, cur_rev).await?;
         }
         Ok(state)
     }
@@ -1298,7 +1374,7 @@ async fn evaluate_baseline(
         }
         let parents = ws.parents_of(public_main).await?;
         let history = match parents.as_slice() {
-            [p] if p != &from_trailer => History::Squash,
+            [_p] => History::Squash,
             [p, m] if m == &from_trailer && p != m => History::Full,
             _ => {
                 return Err(invalid(format!(

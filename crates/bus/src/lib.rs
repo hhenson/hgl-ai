@@ -87,7 +87,9 @@ pub use builder::{
     BuilderBucket, BuilderDecision, BuilderEntry, BuilderEpoch, BuilderOwner, BuilderPrev,
     BuilderSnapshot, BuilderStore,
 };
+mod release_fence;
 use hgl_ai_proto::build::KV_VERDICTS;
+pub use release_fence::{ReleaseEpoch, ReleaseFence, release_epoch_key, release_lease_key};
 
 #[derive(Debug, thiserror::Error)]
 pub enum BusError {
