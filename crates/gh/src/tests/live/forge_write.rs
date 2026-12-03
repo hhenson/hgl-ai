@@ -6,7 +6,7 @@
 use super::*;
 use crate::exec::{Gh, Output};
 use crate::forge::write::conformance::{BRANCH_HEAD, Fact, HEAD, MERGE_BRANCH, NUMBER, REPO, sha};
-use crate::forge::write::tests::{GithubRun, OWNER};
+use crate::forge::write::tests::{FLEET_USER, GithubRun};
 use crate::forge::{
     BranchMerge, Fence, ForgeWrite, Gitlink, GitlinkCommit, Guarded, NewIssue, NewPullRequest,
     ReviewVerdict, github::GithubForge,
@@ -122,7 +122,7 @@ async fn a_hold_stops_every_write_entry_before_it_reaches_the_forge() {
         .await
         .unwrap();
     let gh = FakeGh::default();
-    let forge = GithubForge::new(&gh, OWNER);
+    let forge = GithubForge::new(&gh, FLEET_USER);
     let guarded = Guarded::new(&forge, Guard::new(Some(&b), None));
     let results = every_write(&guarded).await;
     assert!(
@@ -216,7 +216,7 @@ async fn a_hold_raised_between_an_entrys_read_and_its_write_stops_the_write() {
             bus: &b,
             after,
         };
-        let forge = GithubForge::new(&gh, OWNER);
+        let forge = GithubForge::new(&gh, FLEET_USER);
         let bus_guard = Guard::new(Some(&b), None);
         let (wrapper, supplied) = if caller_only {
             (Guard::new(None, None), Fence::new(bus_guard))
@@ -293,7 +293,7 @@ async fn a_hold_that_rises_while_the_commit_is_fetched_stops_the_push() {
         bus: &b,
         after: "never",
     };
-    let forge = GithubForge::new(&gh, OWNER);
+    let forge = GithubForge::new(&gh, FLEET_USER);
     let guarded = Guarded::new(&forge, Guard::new(Some(&b), None));
     let result = guarded
         .merge_into_branch(

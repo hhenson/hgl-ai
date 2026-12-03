@@ -185,11 +185,11 @@ fn gitlinks() -> GitlinkCommit {
         message: "Pin the compiler".into(),
         gitlinks: vec![
             Gitlink {
-                path: "hgl-compiler".into(),
+                path: "libs/alpha".into(),
                 commit: sha('c'),
             },
             Gitlink {
-                path: "hgl_spec".into(),
+                path: "libs/beta".into(),
                 commit: sha('5'),
             },
         ],

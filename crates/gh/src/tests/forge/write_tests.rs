@@ -16,7 +16,7 @@ use crate::forge::github::GithubForge;
 use crate::forge::{ForgeProvider, ResolvedRepo};
 use crate::testutil::fixture;
 
-pub(crate) const OWNER: &str = "hhenson";
+pub(crate) const FLEET_USER: &str = "hhenson";
 
 fn pr(head: &str) -> String {
     let mut v: Value = serde_json::from_str(&fixture("pr-open.json")).unwrap();
@@ -31,7 +31,7 @@ fn threads(resolved: bool, comments: &[u64]) -> String {
             json!({
                 "id": format!("T{id}"),
                 "isResolved": resolved,
-                "comments": {"nodes": [{"url": format!("https://github.com/{OWNER}/{REPO}/pull/{NUMBER}#discussion_r{id}")}]},
+                "comments": {"nodes": [{"url": format!("{}/{FLEET_USER}/{REPO}/pull/{NUMBER}#discussion_r{id}", crate::exec::GITHUB_WEB_BASE)}]},
             })
         })
         .collect();
@@ -44,7 +44,7 @@ fn threads(resolved: bool, comments: &[u64]) -> String {
 
 /// What the branch holds before a publication, as the scripted forge answers.
 fn branch(gh: FakeGh, held: Option<(&str, &str, &str)>, made: &str, fast_forward: bool) -> FakeGh {
-    let w = format!("{OWNER}/{REPO}");
+    let w = format!("{FLEET_USER}/{REPO}");
     let gh = gh
         .on(
             &format!("{w}/git/commits/{MAIN}"),
@@ -118,7 +118,7 @@ impl Merging {
     }
 
     fn script(self, gh: FakeGh) -> FakeGh {
-        let w = format!("{OWNER}/{REPO}");
+        let w = format!("{FLEET_USER}/{REPO}");
         let dest = format!("git/ref/heads/{MERGE_BRANCH}");
         let tip = |sha: &str| json!({"object": {"sha": sha}}).to_string();
         let gh = gh
@@ -173,7 +173,7 @@ fn marked(number: u64, pull: bool, author: &str, quoted: bool) -> Value {
 
 /// The listing a retry reads, the writer's identity, and what creating answers.
 fn issues(gh: FakeGh, listed: Value, created: Option<Value>) -> FakeGh {
-    let w = format!("{OWNER}/{REPO}");
+    let w = format!("{FLEET_USER}/{REPO}");
     let gh = gh
         .on("issues?state=all", &listed.to_string())
         .on("api user", &json!({"login": WRITER}).to_string());
@@ -199,7 +199,7 @@ fn checks(runs: Value, statuses: Value) -> FakeGh {
 
 /// The scripted forge a fact stands for.
 pub(crate) fn scripted(fact: &Fact) -> FakeGh {
-    let w = format!("{OWNER}/{REPO}");
+    let w = format!("{FLEET_USER}/{REPO}");
     let gh = FakeGh::default();
     let thread_gh = |gh: FakeGh, resolved: bool, ids: &[u64], head: &str| {
         gh.on(
@@ -215,7 +215,7 @@ pub(crate) fn scripted(fact: &Fact) -> FakeGh {
         .on(&format!("{w}/pulls/{NUMBER}"), &pr(head))
     };
     let review = |commit: &str, state: &str| {
-        json!({"id": 900, "user": {"login": OWNER}, "state": state, "commit_id": commit, "body": "x"})
+        json!({"id": 900, "user": {"login": FLEET_USER}, "state": state, "commit_id": commit, "body": "x"})
             .to_string()
     };
     match fact {
@@ -453,7 +453,7 @@ impl Run for GithubRun {
     type F<'a> = GithubForge<'a, FakeGh>;
 
     fn forge(&self) -> Self::F<'_> {
-        GithubForge::new(&self.gh, OWNER)
+        GithubForge::new(&self.gh, FLEET_USER)
     }
 
     fn writes(&self) -> usize {
@@ -523,11 +523,11 @@ fn pin_commit() -> GitlinkCommit {
         message: "Pin the compiler".into(),
         gitlinks: vec![
             super::Gitlink {
-                path: "hgl-compiler".into(),
+                path: "libs/alpha".into(),
                 commit: sha('c'),
             },
             super::Gitlink {
-                path: "hgl_spec".into(),
+                path: "libs/beta".into(),
                 commit: sha('5'),
             },
         ],
@@ -543,11 +543,9 @@ async fn comments_travel_as_data_on_standard_input() {
     run.forge().post_comment(REPO, NUMBER, body).await.unwrap();
     let gh = &run.gh;
     let sent = sent(gh);
-    assert!(
-        sent[0]
-            .0
-            .contains(&format!("repos/{OWNER}/{REPO}/issues/{NUMBER}/comments"))
-    );
+    assert!(sent[0].0.contains(&format!(
+        "repos/{FLEET_USER}/{REPO}/issues/{NUMBER}/comments"
+    )));
     assert_eq!(sent[0].1, json!({"body": body}));
     assert!(gh.calls().iter().all(|c| !c.contains("line one")));
 }
@@ -560,12 +558,14 @@ async fn labels_pull_requests_and_renames_go_where_the_provider_puts_them() {
     forge.remove_label(REPO, 7, "tier-1").await.unwrap();
     forge.rename_label(REPO, "codex", "Up next").await.unwrap();
     let calls = run.gh.calls();
-    assert!(calls[0].contains(&format!("-X POST repos/{OWNER}/{REPO}/issues/7/labels")));
+    assert!(calls[0].contains(&format!(
+        "-X POST repos/{FLEET_USER}/{REPO}/issues/7/labels"
+    )));
     assert_eq!(sent(&run.gh)[0].1, json!({"labels": ["tier-2"]}));
     assert!(calls[1].contains(&format!(
-        "-X DELETE repos/{OWNER}/{REPO}/issues/7/labels/tier-1"
+        "-X DELETE repos/{FLEET_USER}/{REPO}/issues/7/labels/tier-1"
     )));
-    assert!(calls[2].contains(&format!("-X PATCH repos/{OWNER}/{REPO}/labels/codex")));
+    assert!(calls[2].contains(&format!("-X PATCH repos/{FLEET_USER}/{REPO}/labels/codex")));
     assert!(calls[2].ends_with("-f new_name=Up next"));
 }
 
@@ -612,7 +612,7 @@ async fn a_new_branch_gets_one_commit_on_main_that_sets_only_the_gitlinks() {
     assert_eq!(tree["base_tree"], sha('b'));
     assert_eq!(
         tree["tree"][1],
-        json!({"path": "hgl_spec", "mode": "160000", "type": "commit", "sha": sha('5')})
+        json!({"path": "libs/beta", "mode": "160000", "type": "commit", "sha": sha('5')})
     );
     assert_eq!(
         by("git/commits"),
@@ -655,7 +655,7 @@ async fn a_branch_made_earlier_is_reused_only_when_it_is_the_commit_wanted() {
         (json!([{"sha": sha('8')}]), sha('d'), false),
         (json!([{"sha": MAIN}, {"sha": sha('8')}]), sha('d'), false),
     ] {
-        let w = format!("{OWNER}/{REPO}");
+        let w = format!("{FLEET_USER}/{REPO}");
         let gh = branch(FakeGh::default(), None, &sha('e'), true);
         gh.rules
             .lock()
@@ -670,7 +670,7 @@ async fn a_branch_made_earlier_is_reused_only_when_it_is_the_commit_wanted() {
                 &format!("{w}/git/commits/{tip}"),
                 &json!({"parents": parents, "tree": {"sha": tree}}).to_string(),
             );
-        let published = GithubForge::new(&gh, OWNER)
+        let published = GithubForge::new(&gh, FLEET_USER)
             .publish_gitlink_commit(REPO, &pin_commit(), &none())
             .await
             .unwrap();
@@ -688,7 +688,7 @@ async fn a_failure_reading_the_branch_stops_the_publication_before_any_ref_write
         .retain(|r| !r.0.contains("git/ref/heads/"));
     let gh = gh.fail("git/ref/heads/", "gh: Server Error (HTTP 502)");
     assert!(
-        GithubForge::new(&gh, OWNER)
+        GithubForge::new(&gh, FLEET_USER)
             .publish_gitlink_commit(REPO, &pin_commit(), &none())
             .await
             .is_err()
@@ -763,7 +763,7 @@ async fn a_merge_is_made_on_the_operations_own_branch_and_the_destination_update
         ..Merging::clean(&sha('e'))
     }
     .script(FakeGh::default());
-    let e = GithubForge::new(&gh, OWNER)
+    let e = GithubForge::new(&gh, FLEET_USER)
         .merge_into_branch(REPO, &merge, &none())
         .await
         .unwrap_err();
@@ -779,7 +779,7 @@ async fn a_leftover_branch_of_this_operation_is_adopted_and_removed_after_the_up
         ..Merging::clean(&sha('e'))
     }
     .script(FakeGh::default());
-    let outcome = GithubForge::new(&gh, OWNER)
+    let outcome = GithubForge::new(&gh, FLEET_USER)
         .merge_into_branch(
             REPO,
             &BranchMerge {
@@ -901,10 +901,10 @@ fn writers_with_unmoved_reads_refuse_a_repository_on_another_forge() {
         ResolvedRepo::new(
             REPO,
             ForgeProvider::Github,
-            OWNER,
-            "https://ghe.example/web",
-            "https://ghe.example/service/v3",
-            "https://ghe.example/web/hhenson/alpha.git",
+            FLEET_USER,
+            "https://ghe.example",
+            "https://ghe.example/api/v3",
+            format!("https://ghe.example/{FLEET_USER}/alpha.git"),
         ),
     );
     let e = require_default_profile(&s, REPO, "train").unwrap_err();
@@ -922,10 +922,10 @@ async fn a_pin_sync_with_a_repository_on_another_forge_is_refused_before_any_rea
             ResolvedRepo::new(
                 repo,
                 ForgeProvider::Github,
-                OWNER,
-                "https://ghe.example/web",
-                "https://ghe.example/service/v3",
-                format!("https://ghe.example/web/{OWNER}/{repo}.git"),
+                FLEET_USER,
+                "https://ghe.example",
+                "https://ghe.example/api/v3",
+                format!("https://ghe.example/{FLEET_USER}/{repo}.git"),
             ),
         );
     };
@@ -947,6 +947,49 @@ async fn a_pin_sync_with_a_repository_on_another_forge_is_refused_before_any_rea
         );
         assert!(gh.calls().is_empty(), "{which}: {:?}", gh.calls());
     }
+}
+
+/// A branch update goes to the HTTPS remote of the profile's own origin, owner and
+/// repository, as a release tag push does, and to no other.
+#[test]
+fn a_branch_update_goes_only_to_the_profiles_own_repository() {
+    let gh = FakeGh::default();
+    let default = GithubForge::new(&gh, FLEET_USER);
+    assert_eq!(
+        default.git_url(REPO).unwrap(),
+        format!("{}/{FLEET_USER}/{REPO}.git", crate::exec::GITHUB_WEB_BASE)
+    );
+    let resolved = |web: &str, api: &str| {
+        GithubForge::from_resolved(
+            &gh,
+            ResolvedRepo::new(
+                REPO,
+                ForgeProvider::Github,
+                FLEET_USER,
+                web,
+                api,
+                String::new(),
+            ),
+            crate::forge::RoleCredential::default(),
+        )
+        .unwrap()
+    };
+    let ghe = resolved("https://ghe.example", "https://ghe.example/api/v3");
+    assert_eq!(
+        ghe.git_url(REPO).unwrap(),
+        format!("https://ghe.example/{FLEET_USER}/{REPO}.git")
+    );
+    // Not HTTPS, or a web base on another origin than the API's: refused.
+    assert!(
+        resolved("http://ghe.example", "https://ghe.example/api/v3")
+            .git_url(REPO)
+            .is_err()
+    );
+    assert!(
+        resolved("https://other.example", "https://ghe.example/api/v3")
+            .git_url(REPO)
+            .is_err()
+    );
 }
 
 // ---- the boundary

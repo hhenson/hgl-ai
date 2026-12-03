@@ -4,7 +4,6 @@ mod config;
 mod execute;
 mod files;
 mod git;
-#[cfg(test)]
 pub(crate) use git::resolved_git_url;
 pub(crate) use git::{push_owner_tag, update_branch_if};
 mod publish;

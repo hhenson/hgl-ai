@@ -731,5 +731,5 @@ impl<F: ForgeWrite> ForgeWrite for Guarded<'_, F> {
 #[cfg(test)]
 pub(crate) mod conformance;
 #[cfg(test)]
-#[path = "write_tests.rs"]
+#[path = "../tests/forge/write_tests.rs"]
 pub(crate) mod tests;
