@@ -183,6 +183,63 @@ async fn install_and_reinstall_keep_the_host_power_policy() {
 }
 
 #[tokio::test]
+async fn install_stages_named_forge_profiles_through_both_config_writers() {
+    for explicit_legacy in [false, true] {
+        let f = Fixture::new();
+        let mut source = crate::load_config(&f.sys, f.sys.env()).unwrap().unwrap();
+        source.github.repos = vec!["hgl-compiler".into()];
+        let clone_url = "https://forge.example.test/root/{owner}/{repo}.git";
+        source.forge = Some(hgl_ai_config::Forge {
+            default_profile: Some("internal".into()),
+            profiles: std::collections::BTreeMap::from([(
+                "internal".into(),
+                hgl_ai_config::ForgeProfile {
+                    provider: hgl_ai_config::ForgeProvider::Forgejo,
+                    owner: "acme".into(),
+                    web_base: "https://forge.example.test/root".into(),
+                    api_base: "https://forge.example.test/root/api/v1".into(),
+                    clone_url: clone_url.into(),
+                },
+            )]),
+            repos: std::collections::BTreeMap::new(),
+        });
+        if explicit_legacy {
+            source.github.owner = "acme".into();
+            source.github.clone_url = clone_url.into();
+            source.github.web_url = "https://forge.example.test/root".into();
+        } else {
+            source.github.owner = hgl_ai_config::default_legacy_owner();
+            source.github.clone_url = hgl_ai_config::default_clone_url();
+            source.github.web_url.clear();
+            source.github.legacy_presence = Default::default();
+        }
+        crate::save_config(&f.sys, f.sys.env(), &source).unwrap();
+        crate::load_config(&f.sys, f.sys.env()).unwrap().unwrap();
+
+        f.install(false).await.unwrap();
+        let path = state(&f.sys).join("config.toml");
+        let staged = Config::load(&path).unwrap();
+        let resolved = staged.resolve_forge_repo("hgl-compiler").unwrap();
+        assert_eq!(resolved.owner, "acme");
+        assert_eq!(
+            resolved.clone_url,
+            "https://forge.example.test/root/acme/hgl-compiler.git"
+        );
+        let text = fs::read_to_string(&path).unwrap();
+        if explicit_legacy {
+            assert!(text.contains("owner = \"acme\""));
+            assert!(
+                text.contains("clone_url = \"https://forge.example.test/root/{owner}/{repo}.git\"")
+            );
+            assert_eq!(staged.github.web_url, "https://forge.example.test/root");
+        } else {
+            assert!(!text.contains("owner = \"hhenson\""));
+            assert!(!text.contains("clone_url = \"https://github.com/{owner}/{repo}.git\""));
+        }
+    }
+}
+
+#[tokio::test]
 async fn single_user_refuses_competing_install_unavailable_profile_and_personal_login() {
     let f = Fixture::new();
     let held = f.sys.macos_client_install_lock().unwrap();

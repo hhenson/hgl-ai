@@ -51,9 +51,10 @@ pub(crate) async fn filtered_keys(
     Ok(out)
 }
 
-// Deployed single-account NKey grants can predate KV pulls. Stream-info and get
-// already suffice to list keys on those hubs.
-async fn keys_by_subject(
+// Deployed single-account NKey grants can predate KV pulls, and roles such as `timer`
+// list `HGL_TIMERS` without making a consumer (TIMER-19). Stream-info and direct get
+// suffice to list keys without creating any consumer.
+pub(crate) async fn keys_by_subject(
     store: &kv::Store,
     filter: &str,
     keep: impl Fn(&str) -> bool,
