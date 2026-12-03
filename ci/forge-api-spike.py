@@ -389,40 +389,49 @@ def probe_openid(f):
     return "unverified", ev
 
 
-def probe_rate(f, seconds, writers):
+def probe_rate(f, seconds, writers, clock=time.monotonic):
     user = ADMIN
     must(f.api("POST", "/user/repos", {"name": "rate", "auto_init": True}), 201)
     issue = must(f.api("POST", f"/repos/{user}/rate/issues", {"title": "t"}), 201)["number"]
     cases = []
     for w in writers:
-        lat, errors, codes = [], [0], {}
+        lat, codes, failed = [], {}, []
         lock = threading.Lock()
-        end = time.monotonic() + seconds
+        end = clock() + seconds
 
         def work():
-            while time.monotonic() < end:
-                t0 = time.monotonic()
-                status, _ = f.api("POST", f"/repos/{user}/rate/issues/{issue}/comments", {"body": "c" * 400})
-                dt = time.monotonic() - t0
+            # A worker that cannot make its request (a lost connection, a timeout) is recorded
+            # and fails the case: Thread.join would not carry its exception back.
+            try:
+                while clock() < end:
+                    t0 = clock()
+                    status, _ = f.api("POST", f"/repos/{user}/rate/issues/{issue}/comments", {"body": "c" * 400})
+                    dt = clock() - t0
+                    with lock:
+                        lat.append(dt)
+                        codes[status] = codes.get(status, 0) + 1
+            except Exception as e:
                 with lock:
-                    lat.append(dt)
-                    codes[status] = codes.get(status, 0) + 1
-                    if status != 201:
-                        errors[0] += 1
+                    failed.append(f"{type(e).__name__}: {str(e)[:120]}")
 
-        t0 = time.monotonic()
+        t0 = clock()
         ts = [threading.Thread(target=work) for _ in range(w)]
         [t.start() for t in ts]
         [t.join() for t in ts]
-        wall = time.monotonic() - t0
+        wall = max(clock() - t0, 1e-9)
         lat.sort()
-        cases.append({"writers": w, "writes": len(lat), "per_second": round(len(lat) / wall, 1),
-                      "p50_ms": round(lat[len(lat) // 2] * 1000, 1),
-                      "p99_ms": round(lat[min(len(lat) - 1, int(len(lat) * 0.99))] * 1000, 1),
-                      "errors": errors[0], "status": codes})
-    # The fleet's volume: about 80 pull requests and several hundred comments a day.
+        errors = sum(n for s, n in codes.items() if s != 201)
+        case = {"writers": w, "writes": len(lat), "per_second": round(len(lat) / wall, 1),
+                "errors": errors, "failed_workers": failed, "status": codes}
+        if lat:
+            case["p50_ms"] = round(lat[len(lat) // 2] * 1000, 1)
+            case["p99_ms"] = round(lat[min(len(lat) - 1, int(len(lat) * 0.99))] * 1000, 1)
+        cases.append(case)
+    # The fleet's volume: about 80 pull requests and several hundred comments a day. A case counts
+    # only if every worker ran to the end of the interval, made no failed request, and wrote.
     need_per_second = 1000 / 86400
-    ok = all(c["errors"] == 0 and c["per_second"] > 100 * need_per_second for c in cases)
+    ok = all(c["errors"] == 0 and not c["failed_workers"] and c["writes"] > 0
+             and c["per_second"] > 100 * need_per_second for c in cases)
     return ("verified" if ok else "failed"), {
         "cases": cases, "fleet_volume_per_second": round(need_per_second, 4),
         "scope": "loopback, scratch SQLite WAL on this host's disk, the API's own writes"}

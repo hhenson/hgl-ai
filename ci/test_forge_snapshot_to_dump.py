@@ -154,26 +154,96 @@ class Converter(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("comments: the dump has 3, expected 4", result["problems"])
 
-    def test_an_output_directory_is_replaced_only_if_it_is_an_earlier_dump(self):
+    def run_converter(self, src, out):
+        return subprocess.run([sys.executable, os.path.join(HERE, "forge-snapshot-to-dump.py"), src, out,
+                               "owner", "r"], capture_output=True, text=True, env={**os.environ, **GIT_ENV})
+
+    def test_a_directory_that_merely_has_a_repo_yml_is_not_replaced(self):
         with tempfile.TemporaryDirectory() as root:
             src = snapshot(root)
-            exe = [sys.executable, os.path.join(HERE, "forge-snapshot-to-dump.py")]
-            env = {**os.environ, **GIT_ENV}
-            keep = os.path.join(root, "keep")
+            keep = os.path.join(root, "someone-elses-project")
             os.makedirs(keep)
-            with open(os.path.join(keep, "mine.txt"), "w") as f:
-                f.write("not a dump")
-            run = subprocess.run([*exe, src, keep, "owner", "r"], capture_output=True, text=True, env=env)
+            for name in ("repo.yml", "mine.txt"):
+                with open(os.path.join(keep, name), "w") as f:
+                    f.write("not a dump of this tool")
+            run = self.run_converter(src, keep)
             self.assertNotEqual(run.returncode, 0)
-            self.assertIn("not a dump this tool made", run.stderr)
-            self.assertTrue(os.path.isfile(os.path.join(keep, "mine.txt")))
-            run = subprocess.run([*exe, src, root, "owner", "r"], capture_output=True, text=True, env=env)
-            self.assertNotEqual(run.returncode, 0)
-            self.assertTrue(os.path.isdir(src))
-            out = os.path.join(root, "dump")  # twice: the second run replaces the first
+            self.assertIn("not a finished dump of this tool", run.stderr)
+            self.assertEqual(sorted(os.listdir(keep)), ["mine.txt", "repo.yml"])
+
+    def test_an_output_that_overlaps_the_snapshot_or_its_mirror_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            link = os.path.join(root, "link")
+            os.symlink(src, link)
+            before = sorted(os.listdir(src))
+            for out in (root,                                  # holds the snapshot
+                        src,                                    # is the snapshot
+                        os.path.join(src, "new-inside"),        # a new path inside the snapshot
+                        os.path.join(src, "git"),               # is the mirror
+                        os.path.join(src, "git", "new-inside"), # inside the mirror
+                        link):                                  # a link to the snapshot
+                run = self.run_converter(src, out)
+                self.assertNotEqual(run.returncode, 0, out)
+                self.assertTrue(os.path.isdir(os.path.join(src, "git")), out)
+                self.assertEqual(sorted(os.listdir(src)), before, out)
+            self.assertFalse(os.path.exists(os.path.join(src, "new-inside")))
+
+    def test_a_second_run_replaces_the_first_and_leaves_nothing_beside_it(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            out = os.path.join(root, "dump")
             for _ in range(2):
-                run = subprocess.run([*exe, src, out, "owner", "r"], capture_output=True, text=True, env=env)
+                run = self.run_converter(src, out)
                 self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertTrue(os.path.isfile(os.path.join(out, ".forge-snapshot-to-dump")))
+            self.assertEqual(sorted(n for n in os.listdir(root) if n.startswith("dump")), ["dump"])
+
+    def test_a_failed_run_keeps_the_last_complete_dump(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            out = os.path.join(root, "dump")
+            self.assertEqual(self.run_converter(src, out).returncode, 0)
+            with open(os.path.join(out, "issue.yml")) as f:
+                first = f.read()
+            head = os.path.join(src, "git", "HEAD")
+            os.chmod(head, 0)  # the mirror copy fails part way
+            try:
+                run = self.run_converter(src, out)
+            finally:
+                os.chmod(head, 0o644)
+            self.assertNotEqual(run.returncode, 0)
+            with open(os.path.join(out, "issue.yml")) as f:
+                self.assertEqual(f.read(), first)
+            self.assertTrue(os.path.isfile(os.path.join(out, "git", "HEAD")))
+            self.assertTrue(os.path.isfile(os.path.join(out, "patches", "2.patch")))
+            self.assertEqual(sorted(n for n in os.listdir(root) if n.startswith("dump")), ["dump"])
+            code, result = check_main([out])
+            self.assertEqual(code, 0, result)
+
+    def test_reviews_of_a_pull_request_the_snapshot_lacks_are_reported_not_counted(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            t = "2026-11-01T10:00:00Z"
+            with open(os.path.join(src, "reviews.jsonl"), "a") as f:
+                node = lambda rid, state: {"databaseId": rid, "author": {"login": "carol"}, "state": state,
+                                           "body": "b", "submittedAt": t, "commit": {"oid": "0" * 40}}
+                f.write(json.dumps({"number": 99, "reviews": {"totalCount": 2, "nodes": [
+                    node(70, "COMMENTED"), node(71, "APPROVED")]}}) + "\n")
+            with open(os.path.join(src, "review-comments.json")) as f:
+                rcs = json.load(f)
+            rcs.append({**rcs[0], "id": 102, "pull_request_review_id": 70})
+            with open(os.path.join(src, "review-comments.json"), "w") as f:
+                json.dump(rcs, f)
+            out = os.path.join(root, "dump")
+            run = self.run_converter(src, out)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            summary = json.loads(run.stdout.strip().splitlines()[-1])
+            self.assertEqual((summary["reviews"], summary["review_comments"]), (2, 2))
+            self.assertEqual(summary["dropped_review_groups"], {"99": {"reviews": 2, "review_comments": 1}})
+            self.assertFalse(os.path.exists(os.path.join(out, "reviews", "99.yml")))
+            code, result = check_main([out])
+            self.assertEqual((result["counts"]["reviews"], result["counts"]["review_comments"]), (2, 2))
 
     def test_a_directory_that_is_not_a_snapshot_is_refused(self):
         with tempfile.TemporaryDirectory() as root:

@@ -174,6 +174,11 @@ def read_dump(root, problems):
         p = os.path.join(root, name)
         return scan(p) if os.path.isfile(p) else []
 
+    # A dump has these three files, however few items they hold (`[]` is an empty repository); a
+    # directory without them is not a dump, and its absent collections must not read as empty.
+    for name in ("repo.yml", "issue.yml", "pull_request.yml"):
+        if not os.path.isfile(os.path.join(root, name)):
+            problems.append(f"{root}: not a dump: {name} is missing")
     issues = load("issue.yml")
     pulls = load("pull_request.yml")
     numbers = {}

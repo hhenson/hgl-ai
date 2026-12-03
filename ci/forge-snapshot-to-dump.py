@@ -10,10 +10,15 @@ Prints one JSON line of counts; check the dump with ci/forge-dump-check.py. Load
 
 Usage: forge-snapshot-to-dump.py SNAPSHOT_REPO_DIR OUT_DIR OWNER REPO
 
+OUT_DIR is built beside itself and swapped in only when complete: a failed run leaves an earlier
+dump as it was. It is replaced only if it holds the mark this tool writes last (`.forge-snapshot-to-dump`),
+and never if it overlaps the snapshot or its mirror in either direction. A dump made before the mark
+existed is removed by hand first.
+
 Taken from the operator's converter of 2026-12-03 (wip/operator-forge-import-tooling, 2e11d089),
 the one that loaded the forge; changed only to check its arguments and inputs, and to name the
 orphan comments' issue numbers."""
-import datetime as dt, json, os, shutil, subprocess, sys
+import datetime as dt, json, os, shutil, subprocess, sys, tempfile
 
 try:
     import yaml
@@ -25,6 +30,49 @@ if len(sys.argv) != 5:
 SRC, OUT, OWNER, REPO = sys.argv[1:5]
 if not os.path.isdir(os.path.join(SRC, "git")):
     sys.exit(f"forge-snapshot-to-dump: {SRC} has no git/ mirror: not a snapshot directory")
+
+
+MARK = ".forge-snapshot-to-dump"  # present in a dump this tool finished; its content is checked
+MARK_TOOL = "forge-snapshot-to-dump"
+
+
+def refuse(why):
+    sys.exit(f"forge-snapshot-to-dump: {why}")
+
+
+def check_output():
+    """Where the dump goes, decided before anything is created or removed.
+
+    The output must be a new path, or the finished dump of an earlier run (it holds the mark this
+    tool writes last); it must not be, hold or sit inside the snapshot or its mirror, in either
+    direction, through links. Returns the resolved path.
+    """
+    parent = os.path.realpath(os.path.dirname(os.path.abspath(OUT)) or ".")
+    if not os.path.isdir(parent):
+        refuse(f"the directory {parent} for {OUT} does not exist")
+    if os.path.islink(OUT):
+        refuse(f"{OUT} is a link; not replacing it")
+    out = os.path.join(parent, os.path.basename(os.path.abspath(OUT)))
+    if os.path.basename(out) in ("", ".", ".."):
+        refuse(f"{OUT} does not name a directory")
+    for name, other in (("the snapshot", os.path.realpath(SRC)), ("its mirror", os.path.realpath(os.path.join(SRC, "git")))):
+        if out == other or out.startswith(other + os.sep) or other.startswith(out + os.sep):
+            refuse(f"{OUT} overlaps {name}; nothing was changed")
+    if os.path.isdir(out) and not os.path.islink(out) and not os.listdir(out):
+        return out  # an empty directory holds nothing to lose
+    if os.path.lexists(out):
+        mark = os.path.join(out, MARK)
+        try:
+            with open(mark) as f:
+                owned = (not os.path.islink(mark)) and json.load(f).get("tool") == MARK_TOOL
+        except (OSError, ValueError, AttributeError):
+            owned = False
+        if not owned:
+            refuse(f"{OUT} exists and is not a finished dump of this tool (no {MARK}); not replacing it")
+    return out
+
+
+OUT_REAL = check_output()
 
 
 class TS(str):
@@ -190,63 +238,89 @@ for r in reviews_gql:
                                           "content": v.get("body") or "", "created_at": ts(v["submittedAt"]),
                                           "state": STATE[v["state"]], "comments": rcs})
 
-# ---- write
-if os.path.exists(OUT):
-    # A run is repeatable: it replaces the dump an earlier run made, and nothing else. Anything
-    # that is not such a dump, or holds or is the snapshot, is left alone.
-    out, src = os.path.realpath(OUT), os.path.realpath(SRC)
-    if not os.path.isfile(os.path.join(OUT, "repo.yml")) and os.listdir(OUT):
-        sys.exit(f"forge-snapshot-to-dump: {OUT} exists and is not a dump this tool made (no repo.yml); not replacing it")
-    if src == out or src.startswith(out + os.sep):
-        sys.exit(f"forge-snapshot-to-dump: {OUT} is or holds the snapshot; not replacing it")
-    shutil.rmtree(OUT)
-os.makedirs(os.path.join(OUT, "comments"))
-os.makedirs(os.path.join(OUT, "reviews"))
+# ---- write: into a staging directory beside OUT, published only when complete
+STAGE = tempfile.mkdtemp(prefix=os.path.basename(OUT_REAL) + ".staging-", dir=os.path.dirname(OUT_REAL))
 
 
 def dump(path, obj):
-    with open(os.path.join(OUT, path), "w") as f:
+    with open(os.path.join(STAGE, path), "w") as f:
         yaml.safe_dump(obj, f, sort_keys=False, allow_unicode=True, width=1 << 20)
 
 
-dump("repo.yml", {"assets": False, "clone_addr": f"https://github.com/{OWNER}/{REPO}", "comments": True, "description": "",
-                  "is_private": True, "issues": True, "labels": True, "milestones": True, "name": REPO,
-                  "original_url": f"https://github.com/{OWNER}/{REPO}", "owner": OWNER, "pulls": True, "releases": False,
-                  "service_type": 2, "website": "", "wiki": False})
-dump("label.yml", sorted(labels.values(), key=lambda l: l["name"]))
-dump("milestone.yml", list(milestones.values()))
-dump("issue.yml", [issues[k] for k in sorted(issues)])
-dump("pull_request.yml", [pulls[k] for k in sorted(pulls)])
-per = {}
-for c in comments.values():
-    per.setdefault(c["issue_index"], []).append(c)
-known = set(issues) | set(pulls)
-orphans = 0
-orphan_issues = []
-for n, cs in per.items():
-    if n not in known:
-        orphans += len(cs)
-        orphan_issues.append(n)
-        continue
-    dump(f"comments/{n}.yml", sorted(cs, key=lambda c: (c["created"] or "", c["index"])))
-for n, rs in reviews.items():
-    if n in pulls:
-        dump(f"reviews/{n}.yml", sorted(rs, key=lambda r: r["created_at"] or ""))
-shutil.copytree(os.path.join(SRC, "git"), os.path.join(OUT, "git"), symlinks=True)
-# Forgejo stores each PR's patch; generate it from the mirror (base...head), empty when a commit is missing.
-os.makedirs(os.path.join(OUT, "patches"))
-gitdir = os.path.join(OUT, "git")
-nopatch = 0
-for n, pr in pulls.items():
-    head, base = pr["head"]["sha"], pr["base"]["sha"] or pr["base"]["ref"]
-    r = subprocess.run(["git", "--git-dir", gitdir, "diff", "--binary", f"{base}...{head}"], capture_output=True)
-    if r.returncode != 0:
-        nopatch += 1
-    with open(os.path.join(OUT, "patches", f"{n}.patch"), "wb") as f:
-        f.write(r.stdout if r.returncode == 0 else b"")
-    pr["patch_url"] = f"patches/{n}.patch"
-dump("pull_request.yml", [pulls[k] for k in sorted(pulls)])
+def publish():
+    """Replace OUT by STAGE, keeping the previous dump until the replacement is in place."""
+    check_output()  # again: what stands there now is what is replaced
+    backup = None
+    if os.path.lexists(OUT_REAL):
+        backup = OUT_REAL + ".previous-" + os.path.basename(STAGE).rsplit("-", 1)[-1]
+        os.rename(OUT_REAL, backup)
+    try:
+        os.rename(STAGE, OUT_REAL)
+    except OSError:
+        if backup:
+            os.rename(backup, OUT_REAL)
+        raise
+    if backup:
+        shutil.rmtree(backup)
+
+
+try:
+    os.makedirs(os.path.join(STAGE, "comments"))
+    os.makedirs(os.path.join(STAGE, "reviews"))
+    dump("repo.yml", {"assets": False, "clone_addr": f"https://github.com/{OWNER}/{REPO}", "comments": True, "description": "",
+                      "is_private": True, "issues": True, "labels": True, "milestones": True, "name": REPO,
+                      "original_url": f"https://github.com/{OWNER}/{REPO}", "owner": OWNER, "pulls": True, "releases": False,
+                      "service_type": 2, "website": "", "wiki": False})
+    dump("label.yml", sorted(labels.values(), key=lambda l: l["name"]))
+    dump("milestone.yml", list(milestones.values()))
+    dump("issue.yml", [issues[k] for k in sorted(issues)])
+    dump("pull_request.yml", [pulls[k] for k in sorted(pulls)])
+    per = {}
+    for c in comments.values():
+        per.setdefault(c["issue_index"], []).append(c)
+    known = set(issues) | set(pulls)
+    orphans = 0
+    orphan_issues = []
+    for n, cs in per.items():
+        if n not in known:
+            orphans += len(cs)
+            orphan_issues.append(n)
+            continue
+        dump(f"comments/{n}.yml", sorted(cs, key=lambda c: (c["created"] or "", c["index"])))
+    # Only what is written is counted; reviews of a pull request the snapshot lacks are dropped and
+    # named, so the totals are the dump's.
+    written_reviews = written_review_comments = 0
+    dropped = {}
+    for n, rs in reviews.items():
+        if n in pulls:
+            dump(f"reviews/{n}.yml", sorted(rs, key=lambda r: r["created_at"] or ""))
+            written_reviews += len(rs)
+            written_review_comments += sum(len(r["comments"]) for r in rs)
+        else:
+            dropped[n] = [len(rs), sum(len(r["comments"]) for r in rs)]
+    shutil.copytree(os.path.join(SRC, "git"), os.path.join(STAGE, "git"), symlinks=True)
+    # Forgejo stores each PR's patch; generate it from the mirror (base...head), empty when a commit is missing.
+    os.makedirs(os.path.join(STAGE, "patches"))
+    gitdir = os.path.join(STAGE, "git")
+    nopatch = 0
+    for n, pr in pulls.items():
+        head, base = pr["head"]["sha"], pr["base"]["sha"] or pr["base"]["ref"]
+        r = subprocess.run(["git", "--git-dir", gitdir, "diff", "--binary", f"{base}...{head}"], capture_output=True)
+        if r.returncode != 0:
+            nopatch += 1
+        with open(os.path.join(STAGE, "patches", f"{n}.patch"), "wb") as f:
+            f.write(r.stdout if r.returncode == 0 else b"")
+        pr["patch_url"] = f"patches/{n}.patch"
+    dump("pull_request.yml", [pulls[k] for k in sorted(pulls)])
+    # The mark of ownership, written last: a directory without it is never replaced.
+    with open(os.path.join(STAGE, MARK), "w") as f:
+        json.dump({"tool": MARK_TOOL, "repo": REPO, "owner": OWNER}, f)
+    publish()
+except BaseException:
+    shutil.rmtree(STAGE, ignore_errors=True)
+    raise
 print(json.dumps({"repo": REPO, "issues": len(issues), "pulls": len(pulls), "comments": len(comments) - orphans,
-                  "orphan_comments": orphans, "orphan_issue_numbers": sorted(orphan_issues), "reviews": sum(len(v) for v in reviews.values()),
-                  "review_comments": sum(len(r["comments"]) for v in reviews.values() for r in v),
+                  "orphan_comments": orphans, "orphan_issue_numbers": sorted(orphan_issues),
+                  "reviews": written_reviews, "review_comments": written_review_comments,
+                  "dropped_review_groups": {str(n): {"reviews": v[0], "review_comments": v[1]} for n, v in sorted(dropped.items())},
                   "labels": len(labels), "milestones": len(milestones), "prs_without_patch": nopatch}))

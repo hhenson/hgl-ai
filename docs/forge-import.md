@@ -15,10 +15,18 @@ an import, and **probes** of the forge's API. Neither stands in for the other.
 python3 ci/forge-snapshot-to-dump.py SNAPSHOT/REPO DUMP/REPO OWNER REPO     # prints one JSON line of counts
 forgejo restore-repo --repo_dir DUMP/REPO --owner_name OWNER --repo_name REPO \
     --units issues,labels,milestones,comments,pull_requests
-python3 -I ci/forge-dump-check.py DUMP --expect expect.json [--forge URL --repo O/R --token-file F [--reviews]]
-python3 -I ci/forge-dump-check.py DUMP --per-file | --lines reviews/N.yml     # to compare with another reader
+python3 -I ci/forge-dump-check.py DUMP/REPO --expect expect.json [--forge URL --repo O/R --token-file F [--reviews]]
+python3 -I ci/forge-dump-check.py DUMP/REPO --per-file | --lines reviews/N.yml     # to compare with another reader
 python3 -I ci/forge-api-spike.py NEWDIR [--strict]
 ```
+
+The converter builds `DUMP/REPO` beside itself and swaps it in only when complete, so a failed
+run leaves an earlier dump as it was. It replaces an existing directory only if that holds the
+mark the tool writes last (`.forge-snapshot-to-dump`), and never one that overlaps the snapshot
+or its mirror; a dump made before the mark existed is removed by hand first. Its counts are what
+it wrote: reviews of a pull request the snapshot lacks are listed under `dropped_review_groups`.
+The check refuses a directory with no `repo.yml`, `issue.yml` or `pull_request.yml` (an empty
+repository's files hold `[]`).
 
 Exit of the check: 0 pass, 1 problems (JSON), 2 unreadable. The spike exits 0 once its
 probes ran, so read its last line: `{"probe":"summary","results":{...}}` gives each probe
@@ -61,7 +69,7 @@ host. Nothing here says anything about the fleet's own forge.
 
 | Probe | Question | Rule | First run | Second run (results of build `-fa9269`) |
 | --- | --- | --- | --- | --- |
-| `resolved` | can a review comment's resolved state be read, and set, by the API | FORGE-5 | `failed`: the script's CSRF parse broke | **unverified** (build `-fa9269`: the browser step stopped before any mutation, this release's login page names no CSRF token). Third run, `7c861fba`, build `20261203-150359-60b7c8`: **read verified, set by the API not shown.** `resolver` was `null`; four API write attempts answered 405, 405, 405 and 422 (a 405 is no such path; the 422 is the generic comment edit rejecting a body it does not know), none a resolve operation and none changed the state. The conversation was then resolved through the web route as a signed-in user (no CSRF token needed; the request carries its origin), and the API read `resolver` back as that user. So the state is readable by the API and settable only through the web page |
+| `resolved` | can a review comment's resolved state be read, and set, by the API | FORGE-5 | `failed`: the script's CSRF parse broke | **unverified** (build `-fa9269`: the browser step stopped before any mutation, this release's login page names no CSRF token). Third run, `7c861fba`, build `20261203-150359-60b7c8`: **read verified, set by the API not shown.** `resolver` was `null`; four API write attempts answered 405, 405, 405 and 422 (a 405 is no such path; the 422 is the generic comment edit rejecting a body it does not know), none a resolve operation and none changed the state. The conversation was then resolved through the web route as a signed-in user (no CSRF token needed; the request carries its origin), and the API read `resolver` back as that user. What this shows: a state changed through the web page is read back by the API. What it does not show: that no API route can set it. The four attempts and the schema found none, which leaves setting by the API **unverified** (not shown), not disproved |
 | `counter` | can the issue counter be raised by a supported means; is a number reused after a delete | FORGE-15 | `failed`: script defect (`restore-repo` form) | **verified.** After #3 was deleted the next issue was #4 (no reuse); after `restore-repo` of a dump holding #500, the next issue was #501 (raised) |
 | `openid` | does the forge take an OpenID Connect source, and start the flow | FORGE-14 | `unverified`: an unreachable discovery URL is refused when the source is added | **unverified.** Forge side shown: source added, offered on the login page, 307 to the provider's authorize URL with `client_id`, `redirect_uri`, `response_type`, `scope`, `state` (no `nonce`, no PKCE parameters). No id_token was issued, so no sign-in completed, and the console has no provider endpoint |
 | `rate` | API writes a second and errors at 1, 4, 16 writers | §12.11 | `verified`: 175, 159, 39 a second | **verified.** 113, 190, 41 writes a second, no errors, p99 126, 132, 1222 ms; about 0.012 a second is needed |

@@ -1,4 +1,5 @@
-"""Tests of ci/forge-dump-check.py on synthetic dumps (fixtures, not the real archive).
+"""Tests of ci/forge-dump-check.py on synthetic dumps, and of the rate probe of
+ci/forge-api-spike.py on a fake forge (fixtures, not the real archive or a real forge).
 
     python3 -I -m unittest discover -s ci -p 'test_forge_dump_check.py'
 """
@@ -9,6 +10,7 @@ import io
 import json
 import os
 import tempfile
+import threading
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -86,7 +88,7 @@ def run(argv):
     return code, json.loads(out.getvalue())
 
 
-GOOD = {"issue.yml": ISSUES, "pull_request.yml": PULLS, "comments/1.yml": COMMENTS_1,
+GOOD = {"repo.yml": "name: r\n", "issue.yml": ISSUES, "pull_request.yml": PULLS, "comments/1.yml": COMMENTS_1,
         "reviews/3.yml": REVIEWS_3}
 
 
@@ -262,6 +264,92 @@ class LiveForge(unittest.TestCase):
         self.assertIn("forge: number 4 is not in the dump", problems)
         self.assertIn("forge: number 3 is a issue, the dump has a pull request", problems)
         self.assertIn("forge: #1 has 1 comments, the dump 2", problems)
+
+
+class DumpRoot(unittest.TestCase):
+    def test_a_directory_that_is_not_a_dump_is_not_ok(self):
+        with tempfile.TemporaryDirectory() as d:
+            code, out = run([d])
+        self.assertEqual(code, 1)
+        self.assertFalse(out["ok"])
+        self.assertTrue(any("not a dump: issue.yml is missing" in p for p in out["problems"]), out)
+
+    def test_a_dump_missing_one_file_is_named(self):
+        files = {k: v for k, v in GOOD.items() if k != "pull_request.yml"}
+        with dump(files) as d:
+            code, out = run([d])
+        self.assertEqual(code, 1)
+        self.assertTrue(any("pull_request.yml is missing" in p for p in out["problems"]), out)
+
+    def test_an_empty_repository_is_a_dump(self):
+        with dump({"repo.yml": "name: r\n", "issue.yml": "[]\n", "pull_request.yml": "[]\n"}) as d:
+            code, out = run([d])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["counts"]["issues"], 0)
+
+
+def load_spike():
+    spec = importlib.util.spec_from_file_location("spike", os.path.join(HERE, "forge-api-spike.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class RateFakeForge:
+    """A forge whose comment writes answer 201, or lose the connection after `ok_each` writes a worker."""
+
+    def __init__(self, ok_each=None, status=201):
+        self.ok_each, self.status = ok_each, status
+        self.local = threading.local()
+
+    def api(self, method, path, body=None):
+        if path == "/user/repos":
+            return 201, {}
+        if path.endswith("/issues"):
+            return 201, {"number": 1}
+        n = getattr(self.local, "n", 0)
+        self.local.n = n + 1
+        if self.ok_each is not None and n >= self.ok_each:
+            raise ConnectionResetError("connection lost")
+        return self.status, {}
+
+
+def scripted_clock(step=0.1):
+    """A clock that moves a step at each reading, so no real time passes in these tests."""
+    lock, now = threading.Lock(), [0.0]
+
+    def clock():
+        with lock:
+            now[0] += step
+            return now[0]
+
+    return clock
+
+
+class RateProbe(unittest.TestCase):
+    def test_workers_that_run_the_interval_with_201s_are_verified(self):
+        result, ev = load_spike().probe_rate(RateFakeForge(), 1, [2], clock=scripted_clock())
+        self.assertEqual(result, "verified", ev)
+        self.assertEqual(ev["cases"][0]["failed_workers"], [])
+
+    def test_workers_that_lose_their_connection_fail_the_probe(self):
+        # Each of two writers succeeds once and is then cut off: it stopped early, which the
+        # old accounting read as zero errors.
+        result, ev = load_spike().probe_rate(RateFakeForge(ok_each=1), 1, [2], clock=scripted_clock())
+        self.assertEqual(result, "failed", ev)
+        case = ev["cases"][0]
+        self.assertEqual(len(case["failed_workers"]), 2)
+        self.assertEqual(case["writes"], 2)
+
+    def test_a_non_201_answer_fails_the_probe(self):
+        result, ev = load_spike().probe_rate(RateFakeForge(status=500), 1, [1], clock=scripted_clock())
+        self.assertEqual(result, "failed", ev)
+        self.assertGreater(ev["cases"][0]["errors"], 0)
+
+    def test_no_writes_at_all_fail_the_probe(self):
+        result, ev = load_spike().probe_rate(RateFakeForge(ok_each=0), 1, [1], clock=scripted_clock())
+        self.assertEqual(result, "failed", ev)
+        self.assertEqual(ev["cases"][0]["writes"], 0)
 
 
 if __name__ == "__main__":
