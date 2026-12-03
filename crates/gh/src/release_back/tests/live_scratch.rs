@@ -90,6 +90,10 @@ impl ReleaseAlerts for PrintAlerts {
         eprintln!("alert {repo}: {body}");
         Box::pin(async { Ok(()) })
     }
+
+    fn evidence_window(&self) -> std::time::Duration {
+        hgl_ai_bus::NOTES_MAX_AGE
+    }
 }
 
 /// FORGE-4 / FORGE-10: a token minted for the coordinator cannot update `main` or a candidate.

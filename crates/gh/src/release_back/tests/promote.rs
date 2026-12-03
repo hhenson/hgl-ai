@@ -231,6 +231,11 @@ impl ReleaseAlerts for Alerts {
             .push((id.to_string(), body.to_string()));
         Box::pin(async { Ok(()) })
     }
+
+    /// The fixture keeps evidence for a day (the hub keeps notes for 14).
+    fn evidence_window(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(24 * 60 * 60)
+    }
 }
 
 /// A store that stops the process at one write: before it lands, or just after (PC-10).
@@ -1420,13 +1425,15 @@ async fn a_reclosed_item_waits_a_day_from_its_latest_closure() {
     assert_eq!(h.api.marked(PUBLIC_ISSUE).len(), 1);
 }
 
-/// Review 5956 (live NATS JetStream): an alert replayed under its identity after the hub's
-/// deduplication window has expired is found among the retained notes and not sent again.
+/// Review 5956 (live NATS JetStream, integration tier: recipe step `release-back-integration`):
+/// an alert replayed under its identity after the hub's deduplication window has expired is
+/// found among the retained notes and not sent again. Real time; a missing server fails.
+#[cfg(feature = "integration-tests")]
 #[tokio::test]
 async fn live_alert_replay_after_the_duplicate_window_sends_one_note() {
     use super::super::promote::BusAlerts;
     let Some(hub) = crate::live_tests::hub() else {
-        return;
+        panic!("nats-server is not on PATH; the release-back integration tier needs it");
     };
     let bus = hgl_ai_bus::Bus::connect_url(hub.url_for_test(), None)
         .await
@@ -1460,4 +1467,58 @@ async fn live_alert_replay_after_the_duplicate_window_sends_one_note() {
         .filter(|(_, msg)| msg.as_deref() == Some(id))
         .count();
     assert_eq!(sent, 1);
+}
+
+/// Review 5976: the sweep leaves nested branches under the candidate prefix alone; only a ref
+/// whose whole suffix is an attempt id is a candidate.
+#[tokio::test]
+async fn the_sweep_preserves_nested_branches_under_the_candidate_prefix() {
+    let h = Harness::new();
+    let nested = "refs/heads/release/candidate-tools/docs";
+    run_git(&h.public.bare, &["update-ref", nested, &h.p]);
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.green(&id, &r);
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Released { .. }
+    ));
+    assert_eq!(ref_of(&h.public, nested).as_deref(), Some(h.p.as_str()));
+    assert_eq!(
+        h.candidate(&id),
+        None,
+        "the attempt's own candidate is cleaned up"
+    );
+}
+
+/// Review 5976: an owed alert that outlived the sink's delivery evidence is not replayed under
+/// its identity; one distinct notice says its delivery cannot be confirmed.
+#[tokio::test]
+async fn an_owed_alert_past_its_evidence_is_resolved_by_one_labelled_notice() {
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.add_run(
+        ".github/workflows/ci.yml",
+        "push",
+        &candidate_branch(&id),
+        &r,
+        "failure",
+    );
+    // failed (1), the owed alert (2), sent, then its delivery record (3) stops.
+    h.store.arm(3, false);
+    assert!(h.pass().await.is_err());
+    assert_eq!(h.alerts.deliveries(), 1);
+    // The service stays down past the evidence window (a day in this fixture).
+    h.advance(24 * 60 + 1);
+    let _ = h.pass().await.unwrap();
+    let sent = h.alerts.0.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[1].0, format!("{}.unconfirmed", sent[0].0));
+    assert!(sent[1].1.contains("cannot be confirmed"), "{}", sent[1].1);
+    assert!(h.record().await.alerts_owed.is_empty());
+    // A further pass sends nothing more.
+    h.advance(1);
+    let _ = h.pass().await.unwrap();
+    assert_eq!(h.alerts.deliveries(), 2);
 }

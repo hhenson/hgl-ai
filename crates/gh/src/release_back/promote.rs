@@ -85,6 +85,9 @@ pub struct OwedAlert {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<String>,
     pub body: String,
+    /// When the alert was first stored as owed (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owed_at: Option<String>,
 }
 
 /// A confirmed version tag handed to FORGE-12 and FORGE-17 (slice 4c consumes and removes it).
@@ -109,6 +112,11 @@ impl TagHandoff {
 /// same `id` again must not raise a second alert (the hub deduplicates by message id).
 pub trait ReleaseAlerts: Send + Sync {
     fn alert<'a>(&'a self, repo: &'a str, id: &'a str, body: &'a str) -> BoxFuture<'a, Result<()>>;
+
+    /// How long the sink keeps the evidence that an identity was delivered. An owed alert
+    /// older than this is never replayed under its identity (a repeat could not be told
+    /// apart); it is resolved by a distinct notice that says delivery is unconfirmed.
+    fn evidence_window(&self) -> Duration;
 }
 
 /// Alerts sent as notes to the controller.
@@ -118,6 +126,11 @@ pub struct BusAlerts<'a> {
 }
 
 impl ReleaseAlerts for BusAlerts<'_> {
+    /// The hub keeps notes for `NOTES_MAX_AGE`; a day of margin covers a pass in progress.
+    fn evidence_window(&self) -> Duration {
+        hgl_ai_bus::NOTES_MAX_AGE.saturating_sub(DAY)
+    }
+
     fn alert<'a>(&'a self, repo: &'a str, id: &'a str, body: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let mut note = Note::new(
@@ -202,6 +215,7 @@ struct Pass<'a> {
     repo: String,
     rec: ReleaseBackRecord,
     rev: u64,
+    now: DateTime<Utc>,
 }
 
 impl Pass<'_> {
@@ -245,6 +259,7 @@ impl Pass<'_> {
             key: key.to_string(),
             attempt: Some(attempt),
             body: clean(body),
+            owed_at: None,
         };
         self.deliver(owed).await
     }
@@ -259,20 +274,43 @@ impl Pass<'_> {
             key: key.to_string(),
             attempt: None,
             body: clean(body),
+            owed_at: None,
         };
         self.deliver(owed).await
     }
 
     /// Store the alert as owed, send it under its stable identity, then record it delivered.
     /// A stop before the send leaves it owed (sent by the next pass); a stop after the send and
-    /// before the record write resends the same identity, which the hub deduplicates.
-    async fn deliver(&mut self, owed: OwedAlert) -> Result<()> {
-        if !self.rec.alerts_owed.iter().any(|o| o.id == owed.id) {
-            self.rec.alerts_owed.push(owed.clone());
-            self.save("storing an owed alert").await?;
+    /// before the record write resends the same identity, which the sink recognises while it
+    /// holds the evidence. An owed alert older than that evidence is not replayed: a distinct,
+    /// labelled notice says its delivery cannot be confirmed (review 5976).
+    async fn deliver(&mut self, mut owed: OwedAlert) -> Result<()> {
+        match self.rec.alerts_owed.iter().find(|o| o.id == owed.id) {
+            Some(stored) => owed = stored.clone(),
+            None => {
+                owed.owed_at = Some(self.now.to_rfc3339());
+                self.rec.alerts_owed.push(owed.clone());
+                self.save("storing an owed alert").await?;
+            }
         }
+        let outlived = match owed.owed_at.as_deref() {
+            Some(t) => since(t, self.now)? >= self.alerts.evidence_window(),
+            None => true,
+        };
+        let (id, body) = if outlived {
+            (
+                format!("{}.unconfirmed", owed.id),
+                format!(
+                    "delivery of this alert, owed since {}, cannot be confirmed: the hub no longer holds the evidence, so it may repeat an earlier note. {}",
+                    owed.owed_at.as_deref().unwrap_or("an unknown time"),
+                    owed.body
+                ),
+            )
+        } else {
+            (owed.id.clone(), owed.body.clone())
+        };
         let repo = self.repo.clone();
-        self.alerts.alert(&repo, &owed.id, &owed.body).await?;
+        self.alerts.alert(&repo, &id, &clean(&body)).await?;
         self.rec.alerts_owed.retain(|o| o.id != owed.id);
         match (&owed.attempt, self.rec.attempt.as_mut()) {
             (Some(id), Some(a)) if *id == a.id => {
@@ -469,6 +507,7 @@ async fn pass_held(
         repo: repo.to_string(),
         rec,
         rev,
+        now,
     };
     let mut remotes = Remotes {
         fork: fork_port.git_endpoint(repo)?,
@@ -846,10 +885,12 @@ async fn sweep_candidates(pass: &mut Pass<'_>, remotes: &mut Remotes<'_>) -> Res
         .remote_refs(&public, "refs/heads/release/candidate-*")
         .await?;
     for (name, sha) in found {
-        // ls-remote patterns match a ref's tail; only the candidate namespace itself counts.
-        if !name.starts_with("refs/heads/release/candidate-")
-            || active.as_deref() == Some(name.as_str())
-        {
+        // Only a ref whose whole suffix is an attempt id is a candidate: ls-remote's wildcard
+        // also matches nested names such as `release/candidate-tools/docs`, which are left alone.
+        let is_candidate = name
+            .strip_prefix("refs/heads/release/candidate-")
+            .is_some_and(|id| check_attempt_id(id).is_ok());
+        if !is_candidate || active.as_deref() == Some(name.as_str()) {
             continue;
         }
         pass.lease.confirm("deleting a closed candidate").await?;
