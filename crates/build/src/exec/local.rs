@@ -22,6 +22,9 @@ pub struct Local {
     sdk: BTreeMap<String, String>,
     git: Git,
     require_seatbelt: bool,
+    /// The source directories claimed for live builds, by build directory
+    /// (hgl-ai#636): each lock is held until the build's cleanup, or its process ends.
+    source_holds: std::sync::Mutex<Vec<(String, std::os::fd::OwnedFd)>>,
 }
 
 impl Local {
@@ -32,6 +35,7 @@ impl Local {
             sdk,
             git,
             require_seatbelt: false,
+            source_holds: Default::default(),
         }
     }
 
@@ -235,6 +239,7 @@ impl Local {
             curl: "/usr/bin/curl".into(),
             tar: "/usr/bin/tar".into(),
             profiled: true,
+            limits: super::source::LIMITS,
         };
         let mut source_runner = |cmd: &Command, log: &Path, run: &Path, phase| {
             let network = phase == super::source::Phase::Download;
@@ -265,8 +270,8 @@ impl Local {
 
     /// Recipe sources (hgl-ai#636) where steps run unconfined: the same staging, its
     /// children unconfined. A step could change a shared tree, so the verified archives
-    /// are cached under `<root>/sources/` and each build extracts its own copy into
-    /// `<build>/hgl-ai-sources/`.
+    /// are cached under `<root>/sources/` and each build extracts its own copy into a
+    /// directory it claims in `<build>/hgl-ai-sources/`, kept until its cleanup.
     fn plain_sources(
         &self,
         ws: &Workspace,
@@ -281,25 +286,31 @@ impl Local {
             curl: find_on_path("curl").ok_or("sources: curl is not on PATH")?,
             tar: find_on_path("tar").ok_or("sources: tar is not on PATH")?,
             profiled: false,
+            limits: super::source::LIMITS,
         };
-        let (archives, runs) = super::source::plain_dirs(&self.root)?;
-        let out = Path::new(&ws.build).join("hgl-ai-sources");
-        super::source::fresh_dir(&out)?;
+        let archives = super::source::archive_dir(&self.root)?;
+        // This build's own directory, beside any other build sharing the build directory.
+        let claim = super::source::claim(&Path::new(&ws.build).join("hgl-ai-sources"))?;
         let mut runner = |cmd: &Command, log: &Path, _: &Path, _| {
             run_capped_piped(cmd, fetch_cap(), log, cancel)
         };
-        super::source::stage(
+        let staged = super::source::stage(
             sources,
             &super::source::Store::PerBuild {
                 archives: &archives,
-                out: &out,
+                out: &claim.dir,
             },
             &tools,
-            &mut super::source::PlainRuns(runs),
+            &mut super::source::PlainRuns(claim.runs.clone()),
             log_dir,
             cancel,
             &mut runner,
-        )
+        )?;
+        self.source_holds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((ws.build.clone(), claim.hold));
+        Ok(staged)
     }
 }
 
@@ -881,6 +892,10 @@ cargo fetch --offline --locked --target "$host""#;
     }
 
     fn cleanup(&self, ws: &Workspace) -> Result<(), HostError> {
+        self.source_holds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(build, _)| *build != ws.build);
         remove_job(self, ws)
     }
 

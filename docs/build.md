@@ -81,15 +81,17 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   - The archive is downloaded, or comes from this host's cache. The supervisor checks
     its digest before anything parses it.
   - A list child (the same `tar`, no network) lists it. Before extraction, the
-    supervisor refuses entry types other than file, directory, link or hard link, and
-    names that are absolute or climb with `..`. It also refuses more than 200,000
-    entries, 4 GiB or 32 path components.
+    supervisor refuses entry types other than file, directory, link or hard link,
+    names that are absolute or climb with `..`, and a link line without exactly one
+    separator between name and target. It also refuses more than 200,000 entries
+    (counting the parent directories tar creates), 4 GiB or 32 path components.
   - An extract child unpacks it, without network.
   - The supervisor walks the tree through handles. It refuses anything but
     directories, regular files and links, and a file hard-linked outside the tree. It
     also refuses a link that does not resolve to an entry of the tree, following the
-    tree's own links. Every component must match an entry byte for byte, so another
-    spelling that APFS would accept (case, Unicode form) fails closed.
+    tree's own links, or that looks up through a file (`file/.`). Every component
+    must match an entry byte for byte, so another spelling that APFS would accept
+    (case, Unicode form) fails closed. A refused tree is removed at any depth.
   - The supervisor then moves the tree through directory handles into its store.
 
   Every step sees `HGL_AI_SOURCE_NAME` (`-` becomes `_`). Logs:
@@ -102,7 +104,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   - Other local modes: steps can write what the builder can, so no tree is shared.
     The verified archive is cached in `<builder root>/sources/archives/`, checked again
     on every use, and fetched again when it no longer matches. Each build extracts its
-    own tree into `$HGL_AI_BUILD_DIR/hgl-ai-sources/<sha256>`.
+    own tree into a directory it claims, `$HGL_AI_BUILD_DIR/hgl-ai-sources/b-*/<sha256>`,
+    staged on that filesystem. Builds sharing a build directory keep their own; a
+    later build removes those of builds that ended.
   - A Windows remote does not stage sources.
 
   A digest mismatch, a refused archive or a failed download returns `not-run`.

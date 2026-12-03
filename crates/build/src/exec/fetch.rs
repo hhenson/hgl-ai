@@ -764,7 +764,7 @@ fn set_aside(dir: &Fd, name: &str) -> Result<(), String> {
         .map_err(|e| format!("the step Cargo home: moving {name} aside: {e}"))?;
     tracing::warn!("the step Cargo home's {name} was not the fetch cache's; replaced");
     let aside = std::ffi::CString::new(aside).expect("no NUL in a generated name");
-    if let Err(e) = hgl_ai_seatbelt::remove_at(dir, &aside, 0) {
+    if let Err(e) = hgl_ai_seatbelt::remove_at(dir, &aside) {
         tracing::warn!("the step Cargo home: removing the replaced {name}: {e}");
     }
     Ok(())

@@ -160,40 +160,91 @@ pub fn remove_run_dir(layout: &FetchLayout, run_dir: &Path) -> io::Result<()> {
         Mode::empty(),
     )?;
     let name = std::ffi::CString::new(name).map_err(io::Error::other)?;
-    Ok(remove_at(&runs, &name, 0)?)
+    Ok(remove_at(&runs, &name)?)
 }
 
+/// Directory levels [`remove_at`] holds open at once.
+const REMOVE_OPEN: usize = 32;
+
 /// Remove `name` in `dir` and everything below it, through directory handles only:
-/// no path is resolved, no link followed, so nothing outside `dir` is reached.
-pub fn remove_at(
-    dir: &impl std::os::fd::AsFd,
-    name: &std::ffi::CStr,
-    depth: usize,
-) -> rustix::io::Result<()> {
-    use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat, unlinkat};
+/// no path is resolved, no link followed, so nothing outside `dir` is reached. Any
+/// depth is removed (hgl-ai#863): a directory [`REMOVE_OPEN`] levels down is moved up
+/// into `name` and removed on a later pass, so the handles held stay bounded.
+pub fn remove_at(dir: &impl std::os::fd::AsFd, name: &std::ffi::CStr) -> rustix::io::Result<()> {
+    use rustix::fs::{AtFlags, FileType, statat, unlinkat};
     let st = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
     if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
         return unlinkat(dir, name, AtFlags::empty());
     }
-    if depth > 64 {
-        return Err(rustix::io::Errno::LOOP);
+    let top = open_subdir(dir, name)?;
+    let mut moved = 0usize;
+    loop {
+        let names = dir_names(&top)?;
+        if names.is_empty() {
+            break;
+        }
+        for n in names {
+            clear(&top, &top, &n, 1, &mut moved)?;
+        }
     }
-    let sub = openat(
+    unlinkat(dir, name, AtFlags::REMOVEDIR)
+}
+
+fn open_subdir(
+    dir: &impl std::os::fd::AsFd,
+    name: &std::ffi::CStr,
+) -> rustix::io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, openat};
+    openat(
         dir,
         name,
         OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
-    )?;
+    )
+}
+
+fn dir_names(dir: &impl std::os::fd::AsFd) -> rustix::io::Result<Vec<std::ffi::CString>> {
     let mut names = Vec::new();
-    for entry in rustix::fs::Dir::read_from(&sub)? {
+    for entry in rustix::fs::Dir::read_from(dir)? {
         let entry = entry?;
         let n = entry.file_name();
         if n != c"." && n != c".." {
             names.push(n.to_owned());
         }
     }
-    for n in names {
-        remove_at(&sub, &n, depth + 1)?;
+    Ok(names)
+}
+
+/// Remove `name` in `dir`, `depth` levels below `top`. A directory at
+/// [`REMOVE_OPEN`] levels is moved into `top` instead, for the next pass.
+fn clear(
+    top: &std::os::fd::OwnedFd,
+    dir: &impl std::os::fd::AsFd,
+    name: &std::ffi::CStr,
+    depth: usize,
+    moved: &mut usize,
+) -> rustix::io::Result<()> {
+    use rustix::fs::{AtFlags, FileType, renameat, statat, unlinkat};
+    use rustix::io::Errno;
+    let st = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+        return unlinkat(dir, name, AtFlags::empty());
+    }
+    if depth >= REMOVE_OPEN {
+        loop {
+            *moved += 1;
+            let to = std::ffi::CString::new(format!(".hgl-ai-removing-{moved}"))
+                .expect("no NUL in a generated name");
+            match renameat(dir, name, top, &to) {
+                // The name is an entry still to be removed: take the next.
+                Err(Errno::EXIST | Errno::NOTEMPTY | Errno::NOTDIR) => continue,
+                r => return r,
+            }
+        }
+    }
+    let sub = open_subdir(dir, name)?;
+    for n in dir_names(&sub)? {
+        clear(top, &sub, &n, depth + 1, moved)?;
     }
     unlinkat(dir, name, AtFlags::REMOVEDIR)
 }
@@ -1434,5 +1485,29 @@ mod tests {
             assert_eq!(text.contains(part!("net-none")), !network);
             assert!(!text.contains(part!("net-local")));
         }
+    }
+
+    /// hgl-ai#863 review: a tree of any depth is removed, with its links not followed
+    /// and a name the remover would move a directory to already taken.
+    #[test]
+    fn remove_at_removes_any_depth() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept"), "").unwrap();
+        let mut d = root.path().join("tree");
+        for i in 0..5 * REMOVE_OPEN {
+            d.push(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("file"), "x").unwrap();
+        symlink(&outside, d.join("link")).unwrap();
+        std::fs::write(root.path().join("tree/.hgl-ai-removing-1"), "").unwrap();
+        std::fs::create_dir(root.path().join("tree/.hgl-ai-removing-2")).unwrap();
+        std::fs::write(root.path().join("tree/.hgl-ai-removing-2/f"), "").unwrap();
+        let dir = std::fs::File::open(root.path()).unwrap();
+        remove_at(&dir, c"tree").unwrap();
+        assert!(!root.path().join("tree").exists());
+        assert!(outside.join("kept").is_file());
     }
 }
