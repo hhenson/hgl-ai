@@ -238,7 +238,7 @@ impl Local {
         };
         let mut source_runner = |cmd: &Command, log: &Path, run: &Path, phase| {
             let network = phase == super::source::Phase::Download;
-            let launched = hgl_ai_seatbelt::source_launch(&src, run, network)
+            let launched = hgl_ai_seatbelt::source_launch(run, network)
                 .and_then(|launch| launch.wrap(cmd).map(|w| (launch, w)));
             match launched {
                 Ok((launch, wrapped)) => {
@@ -254,7 +254,7 @@ impl Local {
         };
         super::source::stage(
             sources,
-            &layout.sources,
+            &super::source::Store::Shared(&layout.sources),
             &tools,
             &mut runs,
             log_dir,
@@ -264,9 +264,12 @@ impl Local {
     }
 
     /// Recipe sources (hgl-ai#636) where steps run unconfined: the same staging, its
-    /// children unconfined, under `<root>/sources/`.
+    /// children unconfined. A step could change a shared tree, so the verified archives
+    /// are cached under `<root>/sources/` and each build extracts its own copy into
+    /// `<build>/hgl-ai-sources/`.
     fn plain_sources(
         &self,
+        ws: &Workspace,
         sources: &[crate::recipe::Source],
         log_dir: &Path,
         cancel: &Cancel,
@@ -279,13 +282,18 @@ impl Local {
             tar: find_on_path("tar").ok_or("sources: tar is not on PATH")?,
             profiled: false,
         };
-        let (trees, runs) = super::source::plain_dirs(&self.root)?;
+        let (archives, runs) = super::source::plain_dirs(&self.root)?;
+        let out = Path::new(&ws.build).join("hgl-ai-sources");
+        super::source::fresh_dir(&out)?;
         let mut runner = |cmd: &Command, log: &Path, _: &Path, _| {
             run_capped_piped(cmd, fetch_cap(), log, cancel)
         };
         super::source::stage(
             sources,
-            &trees,
+            &super::source::Store::PerBuild {
+                archives: &archives,
+                out: &out,
+            },
             &tools,
             &mut super::source::PlainRuns(runs),
             log_dir,
@@ -753,7 +761,7 @@ cargo fetch --offline --locked --target "$host""#;
                 Err(e) => return Err(format!("Seatbelt builder-step: {e}")),
             }
         }
-        self.plain_sources(sources, log_dir, cancel)
+        self.plain_sources(ws, sources, log_dir, cancel)
     }
 
     fn run_step(&self, ws: &Workspace, step: &StepSpec, log: &Path, cancel: &Cancel) -> StepRun {

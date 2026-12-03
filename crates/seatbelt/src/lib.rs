@@ -43,6 +43,8 @@ pub enum Network {
     Proxy(u16),
     /// The dependency fetch: HTTPS and HTTP to any host, and DNS.
     Fetch,
+    /// No network at all, loopback included (a recipe source's extraction).
+    None,
 }
 
 impl Role {
@@ -234,23 +236,28 @@ pub fn fetch_launch(
 }
 
 /// The fetch profile for a recipe source's children (hgl-ai#636): the download, with
-/// `network`, and the extraction, without. Unlike [`fetch_launch`], it grants nothing of
-/// the fetch cache but `run_dir`: not `cargo/` or `npm/`, and not `sources/`, which
-/// only the supervisor writes. Call [`Launch::keep_scratch`] when done.
-pub fn source_launch(checkout: &Path, run_dir: &Path, network: bool) -> io::Result<Launch> {
+/// `network` (HTTPS and DNS), and the listing and extraction, with none
+/// ([`Network::None`]). The run directory is the work root and the only writable
+/// root: no child gets the checkout, `cargo/`, `npm/` or `sources/` (only the
+/// supervisor writes it). Call [`Launch::keep_scratch`] when done.
+pub fn source_launch(run_dir: &Path, network: bool) -> io::Result<Launch> {
     Launch::new(
         Role::Fetch,
-        if network {
-            Network::Fetch
-        } else {
-            Network::Local
-        },
+        source_network(network),
         Mode::MultiUser,
-        checkout,
+        run_dir,
         run_dir,
         run_dir,
         None,
     )
+}
+
+fn source_network(network: bool) -> Network {
+    if network {
+        Network::Fetch
+    } else {
+        Network::None
+    }
 }
 
 /// [`fetch_launch`]'s grants on a fetch-role `launch`.
@@ -481,6 +488,7 @@ impl Launch {
                     Network::Local => part!("net-local"),
                     Network::Proxy(_) => part!("net-proxy"),
                     Network::Fetch => part!("net-fetch"),
+                    Network::None => part!("net-none"),
                 },
                 part!("deny-last")
             ),
@@ -1380,6 +1388,51 @@ mod tests {
                 .unwrap();
             assert_eq!(status.success(), !refuse);
             assert_eq!(marker.exists(), !refuse);
+        }
+    }
+
+    /// hgl-ai#636 review: a recipe source's children get their run directory as the work
+    /// root and nothing else of the host. The listing and extraction have no network,
+    /// loopback included; the download has the fetch's.
+    #[test]
+    fn a_source_child_gets_only_its_run_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run_dir = tmp.path().join("runs/run-x");
+        for d in [
+            &run_dir,
+            &tmp.path().join("darwin-tmp"),
+            &tmp.path().join("darwin-cache"),
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        for network in [false, true] {
+            // As source_launch composes it, past the service-account check.
+            let run = Launch::prepare(
+                Role::Fetch,
+                source_network(network),
+                Mode::MultiUser,
+                &run_dir,
+                &run_dir,
+                &run_dir,
+                None,
+                &tmp.path().join("darwin-tmp"),
+                &tmp.path().join("darwin-cache"),
+            )
+            .unwrap();
+            let canonical = run_dir.canonicalize().unwrap();
+            for (k, v) in &run.params {
+                if k.starts_with("ROOT") {
+                    panic!("{network}: a grant beyond the run directory: {v:?}");
+                }
+                if k == "WORK" || k == "CACHE" {
+                    assert_eq!(PathBuf::from(v), canonical, "{k}");
+                }
+            }
+            let text = format!("{}\n{}", run.profile, run.final_rules);
+            assert!(text.contains(part!("role-fetch")));
+            assert_eq!(text.contains(part!("net-fetch")), network);
+            assert_eq!(text.contains(part!("net-none")), !network);
+            assert!(!text.contains(part!("net-local")));
         }
     }
 }

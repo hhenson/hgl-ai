@@ -441,8 +441,9 @@ fn stage_of(src: &Path) -> Result<Stage, String> {
 
 /// Whether `name` is a fetch log's name in a build's log directory, as [`plan`],
 /// [`run`], [`prepare_shared`] and the source staging name them: `fetch-cargo`,
-/// `fetch-npm-N` (each also with `-offline`), `fetch-prepare` and `fetch-source-NAME`
-/// (also with `-extract`), then `.log` (hgl-ai#611: `build log` reads them).
+/// `fetch-npm-N` (each also with `-offline`), `fetch-prepare`, and a source's
+/// `fetch-download-NAME` and `fetch-extract-NAME`, then `.log` (hgl-ai#611: `build log`
+/// reads them).
 pub(crate) fn is_fetch_log(name: &str) -> bool {
     let Some(stem) = name
         .strip_prefix("fetch-")
@@ -453,8 +454,10 @@ pub(crate) fn is_fetch_log(name: &str) -> bool {
     if stem == "prepare" {
         return true;
     }
-    if let Some(source) = stem.strip_prefix("source-") {
-        let source = source.strip_suffix("-extract").unwrap_or(source);
+    if let Some(source) = stem
+        .strip_prefix("download-")
+        .or_else(|| stem.strip_prefix("extract-"))
+    {
         return !source.is_empty()
             && source.len() <= 40
             && source
