@@ -47,12 +47,7 @@ async fn a_train_landed_record_owing_pins_is_discharged_and_the_front_moves_on()
         .await
         .unwrap();
     lock.release().await;
-    let revision = b
-        .state_get("train.hgl-compiler")
-        .await
-        .unwrap()
-        .unwrap()
-        .revision;
+    let revision = snap.revision();
     let front: crate::train::Front = serde_json::from_value(serde_json::json!({
         "repo": "hgl-compiler",
         "pr": 7,

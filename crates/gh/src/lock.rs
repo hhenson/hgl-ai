@@ -73,6 +73,8 @@ struct Fence {
 const EPOCH: &str = "e";
 /// The last token of [`probe_key`], as short.
 const PROBE: &str = "p";
+/// The last token of [`train_key`], as short.
+const TRAIN: &str = "t";
 /// Attempts at installing the epoch while other holders' installs conflict.
 const EPOCH_ATTEMPTS: u32 = 8;
 
@@ -84,6 +86,11 @@ pub fn epoch_key(repo: &str) -> String {
 /// `landing.<repo>.p`: the scratch key of the hub's fence check ([`Bus::fence_check`]).
 pub fn probe_key(repo: &str) -> String {
     format!("landing.{repo}.{PROBE}")
+}
+
+/// `landing.<repo>.t`: the repository's durable train state, under the landing fence.
+pub fn train_key(repo: &str) -> String {
+    format!("landing.{repo}.{TRAIN}")
 }
 
 /// The lease generation an epoch value names (0: none, or not an epoch this writes).
@@ -397,6 +404,12 @@ impl LandLock {
     /// refused too. The hub's fence is checked again first when the connection is on
     /// another server than the one it passed on.
     pub async fn record_write(&self, bus: &Bus, key: &str, value: Option<&str>) -> Result<()> {
+        self.record_write_seq(bus, key, value).await.map(|_| ())
+    }
+
+    /// [`LandLock::record_write`], returning the committed stream sequence (the key's new
+    /// KV revision and this holder's next fence token).
+    pub async fn record_write_seq(&self, bus: &Bus, key: &str, value: Option<&str>) -> Result<u64> {
         let Some(f) = &self.fence else {
             return Err(Error::Invalid(format!(
                 "{key}: {} is not a landing lock; a landing record is written only under one",
@@ -413,6 +426,43 @@ impl LandLock {
                 self.name
             )));
         }
+        self.fenced_put(bus, f, key, value, true).await
+    }
+
+    /// Write `value` to `key` outside `landing.<repo>.`, asserting this holder's current
+    /// landing fence token (`Nats-Expected-Last-Subject-Sequence-Subject` over
+    /// `landing.<repo>.*`) without advancing the token. Used for the `train.<repo>` console
+    /// mirror after committing `landing.<repo>.t`, so a superseded holder cannot overwrite
+    /// the mirror either.
+    pub async fn write_under_fence(&self, bus: &Bus, key: &str, value: &str) -> Result<()> {
+        let Some(f) = &self.fence else {
+            return Err(Error::Invalid(format!(
+                "{key}: {} is not a landing lock; a fenced write runs only under one",
+                self.name
+            )));
+        };
+        let under_filter = key
+            .strip_prefix(&f.prefix)
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('.'));
+        if under_filter {
+            return Err(Error::Invalid(format!(
+                "{key} is under {}; use record_write so the fence token advances",
+                f.prefix
+            )));
+        }
+        self.fenced_put(bus, f, key, Some(value), false)
+            .await
+            .map(|_| ())
+    }
+
+    async fn fenced_put(
+        &self,
+        bus: &Bus,
+        f: &Fence,
+        key: &str,
+        value: Option<&str>,
+        advance_token: bool,
+    ) -> Result<u64> {
         // On the server the check passed on (a refused probe writes nothing), before the
         // token is taken: a failed check leaves it.
         bus.fence_check(&f.filter, &f.probe).await?;
@@ -441,8 +491,9 @@ impl LandLock {
                 if bus.locks_identity().await? != f.identity {
                     return Err(other(&format!("(after writing {key})")));
                 }
-                *f.token.lock().expect("the token lock") = Some(next);
-                Ok(())
+                *f.token.lock().expect("the token lock") =
+                    Some(if advance_token { next } else { token });
+                Ok(next)
             }
             Err(e @ BusError::Fenced { .. }) => {
                 // The fence moved for good: leave the token unknown, nothing more written.
@@ -546,6 +597,7 @@ mod tests {
                 longest = n;
                 check_state_key(&epoch_key(&repo)).unwrap();
                 check_state_key(&probe_key(&repo)).unwrap();
+                check_state_key(&train_key(&repo)).unwrap();
             }
         }
         assert_eq!(longest, 54);
