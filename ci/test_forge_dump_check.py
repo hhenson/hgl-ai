@@ -302,8 +302,33 @@ class DumpRoot(unittest.TestCase):
         with dump(files) as d:
             code, out = run([d])
         self.assertEqual(code, 1)
-        self.assertTrue(any("comments/1.yml: no comments" in p for p in out["problems"]), out)
-        self.assertTrue(any("reviews/3.yml: no reviews" in p for p in out["problems"]), out)
+        self.assertTrue(any("comments/1.yml: not a document" in p for p in out["problems"]), out)
+        self.assertTrue(any("reviews/3.yml: not a document" in p for p in out["problems"]), out)
+
+    def test_truncated_or_unusable_repository_metadata_is_not_a_dump(self):
+        for text, why in (("name:\n", "no usable repository name"), ("name: [\n", "unterminated value for `name`"),
+                          ('name: ""\n', "no usable repository name"), ("name: ~\n", "no usable repository name"),
+                          ('name: r\ndescription: "cut off\n', "ends inside a quoted value"),
+                          ("name: r\nowner: [a,\n", "unterminated value for `owner`"),
+                          ("name: |\n  text\n", "no usable repository name")):
+            with dump({**GOOD, "repo.yml": text}) as d:
+                code, out = run([d])
+            self.assertEqual(code, 1, text)
+            self.assertTrue(any(why in p for p in out["problems"]), (text, out))
+
+    def test_ordinary_repository_metadata_is_accepted(self):
+        for text in ("name: r\n", 'name: "my repo"\nowner: o\ndescription: "a, b: c"\n', "name: r\ntopics: []\n"):
+            with dump({**GOOD, "repo.yml": text}) as d:
+                code, out = run([d])
+            self.assertEqual(code, 0, (text, out))
+
+    def test_explicit_empty_per_parent_collections_are_documents(self):
+        files = {**GOOD, "comments/3.yml": "[]\n", "reviews/3.yml": "[]\n"}
+        with dump(files) as d:
+            code, out = run([d])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["counts"]["reviews"], 0)
+        self.assertEqual(out["counts"]["comments"], 2)  # comments/1.yml only
 
     def test_an_empty_repository_is_a_dump(self):
         with dump({"repo.yml": "name: r\n", "issue.yml": "[]\n", "pull_request.yml": "[]\n"}) as d:

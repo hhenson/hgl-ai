@@ -13,6 +13,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -287,20 +288,23 @@ class Converter(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertEqual(json.loads(run.stdout.strip().splitlines()[-1])["issues"], 2)
 
+    def interrupt_swap(self, root, name="dump"):
+        """Leave the state a kill between the two renames leaves: no dump at the path, the last
+        complete one set aside in the output's private work area, a half-built staging directory."""
+        work = os.path.join(root, f".{name}.fsd")
+        os.makedirs(work, exist_ok=True)
+        os.rename(os.path.join(root, name), os.path.join(work, "previous"))
+        os.makedirs(os.path.join(work, "staging", "comments"))
+        return work
+
     def test_an_interrupted_swap_is_put_right_by_the_next_run(self):
-        # The state a kill leaves between the two renames: the last complete dump aside, no dump at
-        # the path, and a staging directory of the dead run.
         with tempfile.TemporaryDirectory() as root:
             src = snapshot(root)
             out = os.path.join(root, "dump")
             self.assertEqual(self.run_converter(src, out).returncode, 0)
             with open(os.path.join(out, "issue.yml")) as f:
                 first = f.read()
-            os.rename(out, os.path.join(root, "dump.previous-abc12345"))
-            stale = os.path.join(root, "dump.staging-dead0000")
-            os.makedirs(stale)
-            with open(os.path.join(stale, ".staging-of-forge-snapshot-to-dump"), "w") as f:
-                f.write("{}")
+            work = self.interrupt_swap(root)
             # A run that then fails (an incomplete snapshot) still puts the dump back first.
             os.rename(os.path.join(src, "issues.json"), os.path.join(root, "moved-aside"))
             run = self.run_converter(src, out)
@@ -308,35 +312,70 @@ class Converter(unittest.TestCase):
             self.assertIn("put back the dump", run.stderr)
             with open(os.path.join(out, "issue.yml")) as f:
                 self.assertEqual(f.read(), first)
-            self.assertEqual(self.siblings(root), ["dump"])
+            self.assertFalse(os.path.exists(os.path.join(work, "previous")))
+            self.assertFalse(os.path.exists(os.path.join(work, "staging")))
             # And a run that succeeds leaves no leftover of the interruption.
             os.rename(os.path.join(root, "moved-aside"), os.path.join(src, "issues.json"))
-            os.rename(out, os.path.join(root, "dump.previous-abc12345"))
-            os.makedirs(stale)
-            with open(os.path.join(stale, ".staging-of-forge-snapshot-to-dump"), "w") as f:
-                f.write("{}")
+            self.interrupt_swap(root)
             self.assertEqual(self.run_converter(src, out).returncode, 0)
-            self.assertEqual(self.siblings(root), ["dump"])
+            self.assertEqual(sorted(os.listdir(work)), ["lock"])
             code, result = check_main([out])
             self.assertEqual(code, 0, result)
 
-    def test_a_directory_that_only_looks_like_a_leftover_is_not_removed(self):
+    def test_the_interrupted_dump_is_put_back_even_when_the_source_mirror_is_unavailable(self):
         with tempfile.TemporaryDirectory() as root:
             src = snapshot(root)
             out = os.path.join(root, "dump")
-            theirs = os.path.join(root, "dump.previous-mine")
-            os.makedirs(theirs)
-            with open(os.path.join(theirs, "keep.txt"), "w") as f:
-                f.write("someone's")
             self.assertEqual(self.run_converter(src, out).returncode, 0)
-            self.assertTrue(os.path.isfile(os.path.join(theirs, "keep.txt")))
+            with open(os.path.join(out, "issue.yml")) as f:
+                first = f.read()
+            self.interrupt_swap(root)
+            shutil.rmtree(os.path.join(src, "git"))
+            run = self.run_converter(src, out)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("not a snapshot directory", run.stderr)
+            with open(os.path.join(out, "issue.yml")) as f:
+                self.assertEqual(f.read(), first)
+            # No snapshot directory at all: the dump is still put back.
+            self.interrupt_swap(root)
+            run = self.run_converter(os.path.join(root, "no-such-snapshot"), out)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertTrue(os.path.isfile(os.path.join(out, "issue.yml")))
+
+    def test_recovery_never_touches_another_output_even_one_named_like_a_leftover(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            names = ("alpha", "alpha.staging-api", "alpha.previous-1", "alpha.fsd")
+            for name in names:
+                self.assertEqual(self.run_converter(src, os.path.join(root, name)).returncode, 0, name)
+            before = {n: self.tree(os.path.join(root, n)) for n in names}
+            # alpha is interrupted and then converted again; the others are published dumps of
+            # their own, with the same generic mark.
+            self.interrupt_swap(root, "alpha")
+            self.assertEqual(self.run_converter(src, os.path.join(root, "alpha")).returncode, 0)
+            for name in names:
+                self.assertEqual(self.tree(os.path.join(root, name)), before[name], name)
+            # And an output with the name of a work area is refused.
+            run = self.run_converter(src, os.path.join(root, ".alpha.fsd"))
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("work area", run.stderr)
+
+    def tree(self, path):
+        found = {}
+        for dirpath, _, files in os.walk(path):
+            for name in files:
+                full = os.path.join(dirpath, name)
+                with open(full, "rb") as f:
+                    found[os.path.relpath(full, path)] = f.read()
+        return found
 
     def test_two_conversions_into_one_output_are_refused(self):
         import fcntl
         with tempfile.TemporaryDirectory() as root:
             src = snapshot(root)
             out = os.path.join(root, "dump")
-            fd = os.open(os.path.join(root, ".dump.lock"), os.O_CREAT | os.O_RDWR)
+            os.makedirs(os.path.join(root, ".dump.fsd"))
+            fd = os.open(os.path.join(root, ".dump.fsd", "lock"), os.O_CREAT | os.O_RDWR)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 run = self.run_converter(src, out)
@@ -346,10 +385,67 @@ class Converter(unittest.TestCase):
             self.assertIn("another conversion", run.stderr)
             self.assertFalse(os.path.exists(out))
 
-    def test_a_directory_that_is_not_a_snapshot_is_refused(self):
+    def test_two_outputs_do_not_contend(self):
+        import fcntl
         with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            os.makedirs(os.path.join(root, ".dump.fsd"))
+            fd = os.open(os.path.join(root, ".dump.fsd", "lock"), os.O_CREAT | os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                run = self.run_converter(src, os.path.join(root, "other"))
+            finally:
+                os.close(fd)
+            self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_an_emptied_review_stream_does_not_replace_a_dump_that_has_reviews(self):
+        # The exporter creates reviews.jsonl before its first request and stops at a failed page:
+        # an empty stream beside a listed pull request is an interrupted export.
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            out = os.path.join(root, "dump")
+            self.assertEqual(self.run_converter(src, out).returncode, 0)
+            before = self.tree(out)
+            with open(os.path.join(src, "reviews.jsonl"), "w"):
+                pass
+            run = self.run_converter(src, out)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("reviews.jsonl has no row for 1 of the 1 pull requests", run.stderr)
+            self.assertEqual(self.tree(out), before)
+            # A stream that stops part way is refused the same: PR #2 is listed, its row is missing.
+            with open(os.path.join(src, "reviews.jsonl"), "w") as f:
+                f.write(json.dumps({"number": 77, "reviews": {"totalCount": 0, "nodes": []}}) + "\n")
+            self.assertNotEqual(self.run_converter(src, out).returncode, 0)
+            self.assertEqual(self.tree(out), before)
+
+    def test_a_snapshot_with_no_pull_requests_may_have_an_empty_review_stream(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            for name, value in (("pulls.json", "[]"), ("review-comments.json", "[]"), ("reviews.jsonl", "")):
+                with open(os.path.join(src, name), "w") as f:
+                    f.write(value)
+            out = os.path.join(root, "dump")
+            run = self.run_converter(src, out)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            summary = json.loads(run.stdout.strip().splitlines()[-1])
+            self.assertEqual((summary["reviews"], summary["review_comments"]), (0, 0))
+            code, result = check_main([out])
+            self.assertEqual(code, 0, result)
+
+    def test_a_pull_request_with_no_reviews_needs_only_its_row(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            with open(os.path.join(src, "reviews.jsonl"), "w") as f:
+                f.write(json.dumps({"number": 2, "reviews": {"totalCount": 0, "nodes": []}}) + "\n")
+            with open(os.path.join(src, "review-comments.json"), "w") as f:
+                f.write("[]")
+            run = self.run_converter(src, os.path.join(root, "dump"))
+            self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_a_directory_that_is_not_a_snapshot_is_refused(self):
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as elsewhere:
             run = subprocess.run([sys.executable, os.path.join(HERE, "forge-snapshot-to-dump.py"), root,
-                                  os.path.join(root, "o"), "owner", "r"], capture_output=True, text=True)
+                                  os.path.join(elsewhere, "o"), "owner", "r"], capture_output=True, text=True)
             self.assertNotEqual(run.returncode, 0)
             self.assertIn("not a snapshot directory", run.stderr)
 

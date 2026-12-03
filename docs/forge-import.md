@@ -29,17 +29,24 @@ it wrote: reviews of a pull request the snapshot lacks are listed under `dropped
 It needs the exporter's primary listings (`issues.json`, `pulls.json`, `issue-comments.json`,
 `review-comments.json`, `reviews.jsonl`, all written even for an empty repository) and refuses a
 snapshot without one, or with one that is not valid JSON, before touching the output; the
-`missing-*` supplements and `reviews-pr-N-full.json` stay optional. One conversion into an output
-runs at a time (a lock beside it). **Recovery contract:** the swap renames the old dump to
-`DUMP/REPO.previous-ID` and the new one into place; a kill between the two leaves no dump at the
-path and the last complete one at `.previous-ID`. A reader that finds no dump but a marked
-`.previous-ID` sibling is looking at an interrupted swap. The next run of the tool, whatever it
-then does (even refusing), puts that dump back first, and removes marked leftovers and the
-staging directories of dead runs.
+`missing-*` supplements and `reviews-pr-N-full.json` stay optional. The exporter writes
+`reviews.jsonl` one row per visible pull request and stops at a failed page, so the converter also
+requires a row for every pull request in `pulls.json` (an empty stream is right only when none is
+listed): an emptied or cut-off stream is an interrupted export and replaces nothing.
 
-The check refuses a directory whose `repo.yml` is not a mapping naming the repository, or whose
-`issue.yml` or `pull_request.yml` is empty or not a list (an empty repository's files hold `[]`;
-a zero-byte file is not an empty collection), and names a comments or reviews file with nothing in it.
+Everything a conversion sets aside lives in one private work area named for the exact output,
+`.NAME.fsd` beside `NAME` (holding `lock`, `staging/` and `previous/`); no other path is matched,
+so a sibling output, whatever its name, is never touched, and one conversion into an output runs
+at a time. **Recovery contract:** the swap renames the old dump to `.NAME.fsd/previous` and the new
+one into place; a kill between the two leaves no dump at `NAME` and the last complete one in
+`.NAME.fsd/previous`. A reader that finds no dump but a marked `.NAME.fsd/previous` is looking at
+an interrupted swap. The next run of the tool puts that dump back first, before it looks at the
+snapshot, so a run that then refuses or cannot read the mirror still leaves the dump in place.
+
+The check refuses a directory whose `repo.yml` is not a mapping with a nonempty scalar `name` and
+no cut-off value, or whose `issue.yml` or `pull_request.yml` is empty or not a list. An explicit
+`[]` is an empty collection (a repository's files, a parent's comments or reviews file); a
+zero-byte file is not a document.
 
 Exit of the check: 0 pass, 1 problems (JSON), 2 unreadable. The spike exits 0 once its
 probes ran, so read its last line: `{"probe":"summary","results":{...}}` gives each probe

@@ -176,6 +176,41 @@ def document_kind(path):
     return "empty"
 
 
+def metadata_problem(text):
+    """Why a repository metadata mapping is not usable, or None.
+
+    It must name the repository with a nonempty scalar at its top level (`name: x`, a quoted one
+    closed on its line or later), and no scalar in it may be cut off: an opened quote or flow
+    sequence that never closes, as at the end of a truncated file.
+    """
+    lines = text.split("\n")
+    name = None
+    open_quote = None
+    for line in lines:
+        if open_quote:
+            if quote_end(line, open_quote, 0) >= 0:
+                open_quote = None
+            continue
+        m = KEY.match(line)
+        if not m:
+            continue
+        key, value = m.group(1), (m.group(2) or "").strip()
+        if value[:1] in ("'", '"'):
+            if quote_end(value, value[0], 1) < 0:
+                open_quote = value[0]
+        elif value[:1] in ("[", "{") and value not in ("[]", "{}") and value[-1:] not in ("]", "}"):
+            return f"has an unterminated value for `{key}`"
+        if key == "name":
+            name = value
+    if open_quote:
+        return "ends inside a quoted value"
+    if name is None:
+        return "names no repository (no `name:`)"
+    if name in ("", "~", "null", "''", '""') or name[:1] in ("[", "{", "|", ">", "&", "*", "!", "%", "@", "`"):
+        return "has no usable repository name"
+    return None
+
+
 def number(item, where, problems):
     try:
         n = int(item["number"])
@@ -208,8 +243,10 @@ def read_dump(root, problems):
             unreadable.add(name)
             problems.append(f"{root}: not a dump: {name} is {'empty' if kind == 'empty' else 'not a ' + want}"
                             f" (a {want} document is expected; `[]` is an empty collection)")
-        elif want == "mapping" and not re.search(r"^name:", open_text(path), re.M):
-            problems.append(f"{root}: not a dump: {name} names no repository (no `name:`)")
+        elif want == "mapping":
+            why = metadata_problem(open_text(path))
+            if why:
+                problems.append(f"{root}: not a dump: {name} {why}")
     issues = load("issue.yml")
     pulls = load("pull_request.yml")
     numbers = {}
@@ -232,9 +269,11 @@ def read_dump(root, problems):
             problems.append(f"comments/{name}: not named <number>.yml")
             continue
         n = int(m.group(1))
-        items = scan(os.path.join(cdir, name))
-        if not items:
-            problems.append(f"comments/{name}: no comments in it (a file that holds none is not written)")
+        path = os.path.join(cdir, name)
+        if document_kind(path) != "list":  # an explicit `[]` holds none and is a document
+            problems.append(f"comments/{name}: not a document (empty, or not a list; `[]` is an empty collection)")
+            continue
+        items = scan(path)
         for it in items:
             idx = it.get("issue_index")
             if idx is not None and str(idx) != str(n):
@@ -250,9 +289,11 @@ def read_dump(root, problems):
             problems.append(f"reviews/{name}: not named <number>.yml")
             continue
         n = int(m.group(1))
-        items = scan(os.path.join(rdir, name))
-        if not items:
-            problems.append(f"reviews/{name}: no reviews in it (a file that holds none is not written)")
+        path = os.path.join(rdir, name)
+        if document_kind(path) != "list":
+            problems.append(f"reviews/{name}: not a document (empty, or not a list; `[]` is an empty collection)")
+            continue
+        items = scan(path)
         if n not in pr_numbers:
             problems.append(f"reviews/{name}: no pull request {n} in the dump")
         reviews[n] = len(items)

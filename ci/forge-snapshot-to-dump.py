@@ -10,15 +10,18 @@ Prints one JSON line of counts; check the dump with ci/forge-dump-check.py. Load
 
 Usage: forge-snapshot-to-dump.py SNAPSHOT_REPO_DIR OUT_DIR OWNER REPO
 
-OUT_DIR is built beside itself and swapped in only when complete: a failed run leaves an earlier
-dump as it was. It is replaced only if it holds the mark this tool writes last (`.forge-snapshot-to-dump`),
-and never if it overlaps the snapshot or its mirror in either direction. A dump made before the mark
-existed is removed by hand first.
+OUT_DIR is built in a private work area beside it (`.NAME.fsd`, named for this exact output) and
+swapped in only when complete: a failed run leaves an earlier dump as it was, and a run killed
+mid-swap is put right by the next one (see docs/forge-import.md for the contract). OUT_DIR is
+replaced only if it holds the mark this tool writes last (`.forge-snapshot-to-dump`), and never if
+it overlaps the snapshot or its mirror in either direction. A dump made before the mark existed is
+removed by hand first. The exporter's primary listings must all be there, and reviews.jsonl must
+have a row for every pull request in pulls.json, or nothing is changed.
 
 Taken from the operator's converter of 2026-12-03 (wip/operator-forge-import-tooling, 2e11d089),
 the one that loaded the forge; changed only to check its arguments and inputs, and to name the
 orphan comments' issue numbers."""
-import datetime as dt, fcntl, glob, json, os, shutil, subprocess, sys, tempfile
+import datetime as dt, fcntl, json, os, shutil, subprocess, sys
 
 try:
     import yaml
@@ -28,41 +31,14 @@ except ImportError:
 if len(sys.argv) != 5:
     sys.exit(__doc__.split("Usage: ")[1].split("\n")[0])
 SRC, OUT, OWNER, REPO = sys.argv[1:5]
-if not os.path.isdir(os.path.join(SRC, "git")):
-    sys.exit(f"forge-snapshot-to-dump: {SRC} has no git/ mirror: not a snapshot directory")
-
 
 MARK = ".forge-snapshot-to-dump"  # present in a dump this tool finished; its content is checked
 MARK_TOOL = "forge-snapshot-to-dump"
+WORK_SUFFIX = ".fsd"  # the private work area of the output NAME is `.NAME.fsd`, beside it
 
 
 def refuse(why):
     sys.exit(f"forge-snapshot-to-dump: {why}")
-
-
-def check_output():
-    """Where the dump goes, decided before anything is created or removed.
-
-    The output must be a new path, or the finished dump of an earlier run (it holds the mark this
-    tool writes last); it must not be, hold or sit inside the snapshot or its mirror, in either
-    direction, through links. Returns the resolved path.
-    """
-    parent = os.path.realpath(os.path.dirname(os.path.abspath(OUT)) or ".")
-    if not os.path.isdir(parent):
-        refuse(f"the directory {parent} for {OUT} does not exist")
-    if os.path.islink(OUT):
-        refuse(f"{OUT} is a link; not replacing it")
-    out = os.path.join(parent, os.path.basename(os.path.abspath(OUT)))
-    if os.path.basename(out) in ("", ".", ".."):
-        refuse(f"{OUT} does not name a directory")
-    for name, other in (("the snapshot", os.path.realpath(SRC)), ("its mirror", os.path.realpath(os.path.join(SRC, "git")))):
-        if out == other or out.startswith(other + os.sep) or other.startswith(out + os.sep):
-            refuse(f"{OUT} overlaps {name}; nothing was changed")
-    if os.path.isdir(out) and not os.path.islink(out) and not os.listdir(out):
-        return out  # an empty directory holds nothing to lose
-    if os.path.lexists(out) and not marked(out):
-        refuse(f"{OUT} exists and is not a finished dump of this tool (no {MARK}); not replacing it")
-    return out
 
 
 def marked(path):
@@ -77,43 +53,76 @@ def marked(path):
         return False
 
 
-STAGING_MARK = ".staging-of-forge-snapshot-to-dump"
+def check_output():
+    """Where the dump goes, decided before anything is created or removed.
+
+    The output must be a new path, or the finished dump of an earlier run (it holds the mark this
+    tool writes last); it must not be, hold or sit inside the snapshot or its mirror, in either
+    direction, through links (the paths are resolved, so the snapshot need not exist yet).
+    Returns the resolved path.
+    """
+    parent = os.path.realpath(os.path.dirname(os.path.abspath(OUT)) or ".")
+    if not os.path.isdir(parent):
+        refuse(f"the directory {parent} for {OUT} does not exist")
+    if os.path.islink(OUT):
+        refuse(f"{OUT} is a link; not replacing it")
+    out = os.path.join(parent, os.path.basename(os.path.abspath(OUT)))
+    base = os.path.basename(out)
+    if base in ("", ".", ".."):
+        refuse(f"{OUT} does not name a directory")
+    if base.startswith(".") and base.endswith(WORK_SUFFIX):
+        refuse(f"{OUT} has the name of a work area of this tool")
+    for name, other in (("the snapshot", os.path.realpath(SRC)), ("its mirror", os.path.realpath(os.path.join(SRC, "git")))):
+        if out == other or out.startswith(other + os.sep) or other.startswith(out + os.sep):
+            refuse(f"{OUT} overlaps {name}; nothing was changed")
+    if os.path.isdir(out) and not os.path.islink(out) and not os.listdir(out):
+        return out  # an empty directory holds nothing to lose
+    if os.path.lexists(out) and not marked(out):
+        refuse(f"{OUT} exists and is not a finished dump of this tool (no {MARK}); not replacing it")
+    return out
+
+
+def work_area(out):
+    parent, base = os.path.split(out)
+    return os.path.join(parent, "." + base + WORK_SUFFIX)
 
 
 def lock_and_recover(out):
     """One conversion of an output at a time, and the state an interrupted one left, put right.
 
-    Publication renames the old dump aside and the new one into place; a kill between the two
-    leaves no dump at `out` and the last complete one at `out.previous-*`. The contract: a reader
-    that finds no dump but a marked `.previous-*` sibling is looking at an interrupted swap, and
-    the next run of this tool (any run, even one that then refuses or fails) puts that dump back
-    first. Marked leftovers beside a dump, and staging directories this tool made, are removed.
-    Returns the lock's descriptor, to be kept open.
+    Everything a conversion sets aside lives in one private directory named for the exact output
+    (`.NAME.fsd`, holding `lock`, `staging/` and `previous/`): no other path is ever matched, so a
+    sibling output, even one named like `NAME.staging-x`, is never touched. Publication renames
+    the old dump to `previous/` and the new one into place; a kill between the two leaves no dump
+    at `out` and the last complete one in `previous/`. The contract: a reader that finds no dump
+    but a marked `.NAME.fsd/previous` is looking at an interrupted swap, and the next run of this
+    tool (any run, even one that then refuses or fails, and before it looks at the snapshot) puts
+    that dump back first. Returns the lock's descriptor, to be kept open.
     """
-    parent, base = os.path.split(out)
-    fd = os.open(os.path.join(parent, "." + base + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    work = work_area(out)
+    os.makedirs(work, mode=0o700, exist_ok=True)
+    fd = os.open(os.path.join(work, "lock"), os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         refuse(f"another conversion into {OUT} is running")
-    backups = [p for p in glob.glob(glob.escape(out) + ".previous-*") if os.path.isdir(p) and marked(p)]
-    if not os.path.lexists(out) and backups:
-        newest = max(backups, key=os.path.getmtime)
-        os.rename(newest, out)
-        backups.remove(newest)
-        print(f"forge-snapshot-to-dump: put back the dump at {OUT} that an interrupted run had set aside", file=sys.stderr)
-    if marked(out) or not os.path.lexists(out):
-        for p in backups:
-            shutil.rmtree(p, ignore_errors=True)
-    for p in glob.glob(glob.escape(out) + ".staging-*"):
-        if os.path.isdir(p) and not os.path.islink(p) and (
-                os.path.isfile(os.path.join(p, STAGING_MARK)) or marked(p)):
-            shutil.rmtree(p, ignore_errors=True)
+    previous, staging = os.path.join(work, "previous"), os.path.join(work, "staging")
+    if os.path.isdir(previous) and marked(previous):
+        if not os.path.lexists(out):
+            os.rename(previous, out)
+            print(f"forge-snapshot-to-dump: put back the dump at {OUT} that an interrupted run had set aside", file=sys.stderr)
+        elif marked(out):
+            shutil.rmtree(previous, ignore_errors=True)  # left over after a swap that finished
+    if os.path.lexists(staging):
+        shutil.rmtree(staging, ignore_errors=True)
     return fd
 
 
 OUT_REAL = check_output()
 LOCK = lock_and_recover(OUT_REAL)
+WORK = work_area(OUT_REAL)
+if not os.path.isdir(os.path.join(SRC, "git")):
+    refuse(f"{SRC} has no git/ mirror: not a snapshot directory")
 
 
 class TS(str):
@@ -153,6 +162,15 @@ gql = load("missing-issues-gql.json", [])
 comments_rest = load("issue-comments.json", [], True) + load("missing-issue-comments.json", [])
 review_comments = load("review-comments.json", [], True)
 reviews_gql = load("reviews.jsonl", [], True)
+# The exporter writes reviews.jsonl one row per visible pull request and stops at a failed page, so
+# a stream that does not cover the primary listing is an interrupted export, not a repository with
+# no reviews. With no pull request listed, an empty stream is right. Hidden pull requests (the
+# GraphQL supplement) are not in the listing and need no row.
+_covered = {r.get("number") for r in reviews_gql}
+_lacking = sorted(p["number"] for p in pulls_rest if p["number"] not in _covered)
+if _lacking:
+    refuse(f"reviews.jsonl has no row for {len(_lacking)} of the {len(pulls_rest)} pull requests in pulls.json "
+           f"(#{', #'.join(map(str, _lacking[:8]))}{', ...' if len(_lacking) > 8 else ''}): an interrupted export; nothing was changed")
 full_reviews = {}
 for fn in os.listdir(SRC):
     if fn.startswith("reviews-pr-") and fn.endswith("-full.json"):
@@ -287,10 +305,9 @@ for r in reviews_gql:
                                           "content": v.get("body") or "", "created_at": ts(v["submittedAt"]),
                                           "state": STATE[v["state"]], "comments": rcs})
 
-# ---- write: into a staging directory beside OUT, published only when complete
-STAGE = tempfile.mkdtemp(prefix=os.path.basename(OUT_REAL) + ".staging-", dir=os.path.dirname(OUT_REAL))
-with open(os.path.join(STAGE, STAGING_MARK), "w") as _f:
-    _f.write(json.dumps({"tool": MARK_TOOL}))
+# ---- write: into the staging directory of OUT's private work area, published only when complete
+STAGE = os.path.join(WORK, "staging")
+os.makedirs(STAGE)
 
 
 def dump(path, obj):
@@ -303,7 +320,8 @@ def publish():
     check_output()  # again: what stands there now is what is replaced
     backup = None
     if os.path.lexists(OUT_REAL):
-        backup = OUT_REAL + ".previous-" + os.path.basename(STAGE).rsplit("-", 1)[-1]
+        backup = os.path.join(WORK, "previous")
+        shutil.rmtree(backup, ignore_errors=True)  # none is expected: recovery cleared it under the lock
         os.rename(OUT_REAL, backup)
     try:
         os.rename(STAGE, OUT_REAL)
@@ -366,7 +384,6 @@ try:
     # The mark of ownership, written last: a directory without it is never replaced.
     with open(os.path.join(STAGE, MARK), "w") as f:
         json.dump({"tool": MARK_TOOL, "repo": REPO, "owner": OWNER}, f)
-    os.unlink(os.path.join(STAGE, STAGING_MARK))  # the finished dump carries only its own mark
     publish()
 except BaseException:
     shutil.rmtree(STAGE, ignore_errors=True)
