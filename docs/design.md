@@ -162,6 +162,7 @@ repos = ["hgl-compiler", "hgl_spec", "hgl_core", "hgl-project", "homebrew-hgraph
 branch_prefix = "codex/"
 wrapper = "hgl-project"
 clone_url = "https://github.com/{owner}/{repo}.git"   # default
+web_url = "https://github.com"         # the forge's web root: issue, pull request and commit links
 controller = "controller"              # default; the seat that gets the bridge's and coordinator's notes
 queue_priority = ["hgl-compiler"]      # optional: these repositories first in the backlog's queue
 # note_authors = ["<fleet login>"]     # logins whose Ready/Approved/Sent back/Blocked/Landed comments

@@ -2,6 +2,8 @@
 # retain host-specific settings. Explicit empty lists/maps disable a feature.
 [github]
 owner = "hhenson"
+# The forge's web root: issue, pull request and commit links are built under it.
+web_url = "https://github.com"
 repos = ["hgl-compiler", "hgl_spec", "hgl_core", "hgl-project", "homebrew-hgraph"]
 branch_prefix = "codex/"
 wrapper = "hgl-project"

@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { useEffect } from "react";
+import { createContext, useContext, useEffect } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { getReports } from "./api";
@@ -14,17 +14,41 @@ const cells: Components = {
   td: ({ children }) => <td>{children}</td>,
 };
 
-function githubUrl(value: string): string | undefined {
+/** `[github] web_url`: owner text links only to the configured forge. */
+export const ForgeWeb = createContext<string | undefined>(undefined);
+
+function forgeRoot(web: string | undefined): URL | null {
+  if (!web) return null;
+  try {
+    const url = new URL(web);
+    if ((url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password) return url;
+  } catch { /* A malformed base allows no link. */ }
+  return null;
+}
+
+/** `value` when it is an http(s) URL under the forge's root, else no href. */
+function forgeUrl(value: string, root: URL | null): string | undefined {
+  if (!root) return undefined;
   try {
     const url = new URL(value);
-    if (url.origin === "https://github.com" && url.protocol === "https:" && !url.username && !url.password) return url.href;
+    if (url.protocol !== root.protocol || url.origin !== root.origin || url.username || url.password) return undefined;
+    const base = root.pathname.replace(/\/+$/, "");
+    if (base && url.pathname !== base && !url.pathname.startsWith(`${base}/`)) return undefined;
+    return url.href;
   } catch { /* Relative and malformed destinations have no href. */ }
   return undefined;
 }
 
 export function OwnerMarkdown({ children }: { children: string }) {
+  const root = forgeRoot(useContext(ForgeWeb));
   return (
-    <Markdown remarkPlugins={[remarkGfm]} allowedElements={elements} components={cells} unwrapDisallowed urlTransform={githubUrl}>
+    <Markdown
+      remarkPlugins={[remarkGfm]}
+      allowedElements={elements}
+      components={cells}
+      unwrapDisallowed
+      urlTransform={(value) => forgeUrl(value, root)}
+    >
       {children}
     </Markdown>
   );

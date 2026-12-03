@@ -15,6 +15,9 @@ export interface Session {
   github_owner?: string;
   /** `[github] repos`: the page shows a landing only of one of these. */
   github_repos?: string[];
+  /** `[github] web_url`: the forge's web root for issue, pull request and commit links;
+   *  empty or absent: no links. */
+  github_web_url?: string;
   work_labels?: Record<string, Partial<Record<"ready" | "priority" | "blocked" | "claimed" | "pr-ready", string>>>;
 }
 

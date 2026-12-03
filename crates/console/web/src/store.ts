@@ -163,6 +163,11 @@ export class Store {
     return this.ctx.githubOwner;
   }
 
+  /** `[github] web_url`, once the console has said. */
+  githubWebUrl(): string | undefined {
+    return this.ctx.githubWebUrl;
+  }
+
   /** A table's rows now. */
   rows(table: string): Row[] {
     return this.rows_[table] ?? [];

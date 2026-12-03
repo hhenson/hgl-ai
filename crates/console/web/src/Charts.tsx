@@ -89,6 +89,7 @@ export function BacklogBars({ store }: { store: Store }) {
   const labels = store.rows("labels");
   const open = store.openByRepo();
   const owner = store.githubOwner();
+  const web = store.githubWebUrl();
   if (!labels.length && !open.size) return <p className="meta mt-3">No backlog reading yet.</p>;
   const repos = [...new Set([...open.keys(), ...labels.map((l) => String(l.repo))])].sort();
   const max = Math.max(1, ...labels.map((l) => Number(l.open)));
@@ -98,7 +99,7 @@ export function BacklogBars({ store }: { store: Store }) {
       <div className="bars">
         {repos.map((repo) => {
           const rows = labels.filter((l) => l.repo === repo).sort((a, b) => Number(b.open) - Number(a.open));
-          const base = github(owner).issue(repo, "");
+          const base = github(owner, web).issue(repo, "");
           return (
             <section key={repo} className="bar-group" aria-label={`${repo}: open issues by label`}>
               <p className="m-0 mb-1 font-semibold">

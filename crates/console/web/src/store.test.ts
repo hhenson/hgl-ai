@@ -22,11 +22,11 @@ const tree = (seat: string, issue: number, review = false, last = "-\t-\t-\t-") 
 describe("Store", () => {
   it("links a task's issue and pull request separately", () => {
     const html = renderToStaticMarkup(createElement(LinkedText, {
-      text: "alpha #552", url: "https://github.com/o/alpha/issues/552",
-      secondary: "PR #554", secondaryUrl: "https://github.com/o/alpha/pull/554",
+      text: "alpha #552", url: "https://forge.example/o/alpha/issues/552",
+      secondary: "PR #554", secondaryUrl: "https://forge.example/o/alpha/pull/554",
     }));
-    expect(html).toContain('href="https://github.com/o/alpha/issues/552"');
-    expect(html).toContain('href="https://github.com/o/alpha/pull/554"');
+    expect(html).toContain('href="https://forge.example/o/alpha/issues/552"');
+    expect(html).toContain('href="https://forge.example/o/alpha/pull/554"');
     expect(html).toContain("alpha #552");
     expect(html).toContain("PR #554");
     expect(html).toContain("→");
@@ -42,28 +42,28 @@ describe("Store", () => {
     }));
     s.put("HGL_STATE", "tasks", tree("r1", 12, true));
     s.put("HGL_STATE", "prs", "# taskpr\talpha\t7\t12\n");
-    s.setContext({ githubOwner: "o" });
+    s.setContext({ githubOwner: "o", githubWebUrl: "https://forge.example" });
     s.flush();
     expect(s.rows("hosts")[0]).toMatchObject({
-      doing: "alpha #7 (review)", doing_url: "https://github.com/o/alpha/issues/7",
-      doing_pr: "PR #12", doing_pr_url: "https://github.com/o/alpha/pull/12",
+      doing: "alpha #7 (review)", doing_url: "https://forge.example/o/alpha/issues/7",
+      doing_pr: "PR #12", doing_pr_url: "https://forge.example/o/alpha/pull/12",
     });
     expect(s.rows("tasks")[0]).toMatchObject({
-      task: "alpha #7", task_url: "https://github.com/o/alpha/issues/7",
-      task_pr: "PR #12", task_pr_url: "https://github.com/o/alpha/pull/12",
+      task: "alpha #7", task_url: "https://forge.example/o/alpha/issues/7",
+      task_pr: "PR #12", task_pr_url: "https://forge.example/o/alpha/pull/12",
     });
   });
 
   it("shows idle implementors and unassigned issues from coordinator snapshots", () => {
     const { s } = store();
-    s.setContext({ githubOwner: "o", workLabels: { alpha: { ready: "Up next" } } });
+    s.setContext({ githubOwner: "o", githubWebUrl: "https://forge.example", workLabels: { alpha: { ready: "Up next" } } });
     s.put("HGL_STATE", "backlog", "# unassigned alpha 12\n# unassigned bad/repo 13\nalpha\t14\tcodex\t20261128T080000Z\tClaimable\n");
     s.put("HGL_STATE", "dispatch.idle", JSON.stringify({
       seats: { w2: { since: "20261128T090000Z" }, "bad/seat": { since: "20261128T080000Z" }, w3: { since: 42 } },
     }));
     s.flush();
     expect(s.rows("unassigned")).toEqual([
-      { id: "alpha#12", issue: "alpha #12", issue_url: "https://github.com/o/alpha/issues/12" },
+      { id: "alpha#12", issue: "alpha #12", issue_url: "https://forge.example/o/alpha/issues/12" },
     ]);
     expect(s.rows("queue")).toMatchObject([{ id: "alpha#14", class: "Up next" }]);
     expect(s.rows("idle_implementors")).toEqual([{ id: "w2", seat: "w2", since: "20261128T090000Z" }]);
@@ -94,7 +94,7 @@ describe("Store", () => {
       car(7, 3, { state: "held", preference: 1, receipt: "r1 (gpt): clean" }) +
       car(3, 1, { repo: "beta", car: true, state: "would merge" }) +
       "# taskpr\talpha\t552\t9\n# car\tnot json\n# car\t{\"repo\":\"bad/repo\",\"pr\":1}\n");
-    s.setContext({ githubOwner: "o" });
+    s.setContext({ githubOwner: "o", githubWebUrl: "https://forge.example" });
     s.flush();
     // Each repository's own order, and the cars told from those waiting to enter.
     expect(s.rows("scheduled").map((r) => [r.pr, r.position, r.rides, r.state, r.eta])).toEqual([
@@ -106,7 +106,7 @@ describe("Store", () => {
     const sorted = columnDefs(SCHEDULED, [], "UTC").filter((c) => c.sort).map((c) => [c.field, c.sort, c.sortIndex]);
     expect(sorted).toEqual([["repo", "asc", 0], ["position", "asc", 1]]);
     expect(s.rows("scheduled")[0]).toMatchObject({
-      pr_url: "https://github.com/o/alpha/issues/552", task_pr: "PR #9", task_pr_url: "https://github.com/o/alpha/pull/9",
+      pr_url: "https://forge.example/o/alpha/issues/552", task_pr: "PR #9", task_pr_url: "https://forge.example/o/alpha/pull/9",
     });
     const taskFilter = columnDefs(SCHEDULED, [], "UTC").find((c) => c.field === "pr")!.filterValueGetter;
     if (typeof taskFilter !== "function") throw new Error("task column has no filter text");
@@ -250,7 +250,7 @@ describe("Store", () => {
 
   it("shows a train's published step without a snapshot refresh, marked with each source's age", () => {
     const { s } = store();
-    s.setContext({ githubOwner: "o", githubRepos: ["alpha"] });
+    s.setContext({ githubOwner: "o", githubWebUrl: "https://forge.example", githubRepos: ["alpha"] });
     const head = "a".repeat(40);
     const row = (state: string) => ({
       repo: "alpha", pr: 7, position: 1, car: true, head, state, since: "20261128T095800Z",
@@ -284,7 +284,7 @@ describe("Store", () => {
 
   it("removes a train's car as soon as landed.log names it", () => {
     const { s } = store();
-    s.setContext({ githubOwner: "o", githubRepos: ["alpha"] });
+    s.setContext({ githubOwner: "o", githubWebUrl: "https://forge.example", githubRepos: ["alpha"] });
     const head = "a".repeat(40);
     s.put("HGL_STATE", "train.alpha", JSON.stringify({
       cars: [{ pr: 7, head }], pending: null, left: [],
@@ -366,16 +366,16 @@ describe("Store", () => {
     s.put("HGL_STATE", "prs", "# read 20261128T095500Z\nalpha\t12\t2222\topen\tfindings\t1\tfail\tx\n# pr\talpha\t12\t2\t3\n# taskpr\talpha\t7\t12\n");
     s.put("HGL_STATE", "landed.log", "20261127T040000Z alpha #5 0123abcd\n");
     s.put("HGL_STATE", "backlog", "# read 20261128T094500Z\n# priority beta\nalpha\t9\tcodex\t20261101T000000Z\tNine\nalpha\t7\tcodex\t20261101T000000Z\tNine\n");
-    s.setContext({ githubOwner: "o", githubRepos: ["alpha", "beta"] });
+    s.setContext({ githubOwner: "o", githubWebUrl: "https://forge.example", githubRepos: ["alpha", "beta"] });
     s.flush();
     expect(s.rows("hosts").find((r) => r.seat === "w1")?.runtime).toBe("claude@example");
     expect(s.rows("hosts").map((r) => [r.seat, r.doing, r.doing_url, r.since])).toEqual([
-      ["w1", "alpha #7", "https://github.com/o/alpha/issues/7", "20261128T094000Z"],
+      ["w1", "alpha #7", "https://forge.example/o/alpha/issues/7", "20261128T094000Z"],
       ["w2", "idle", null, null],
       ["r1", "inbox: notes outside a task", null, "20261128T095900Z"],
     ]);
     expect(s.rows("hosts").map((r) => [r.doing_pr, r.doing_pr_url])).toEqual([
-      ["PR #12", "https://github.com/o/alpha/pull/12"], [null, null], [null, null],
+      ["PR #12", "https://forge.example/o/alpha/pull/12"], [null, null], [null, null],
     ]);
     expect(s.rows("hosts").map((r) => r.effort)).toEqual(["high", null, null]);
     const tasks = Object.fromEntries(s.rows("tasks").map((r) => [r.id, [r.task, r.stage, r.turn]]));
@@ -389,23 +389,24 @@ describe("Store", () => {
       "lab1.w2.alpha-9": ["alpha #9", "in progress", "idle"],
     });
     expect(s.rows("tasks").find((r) => r.id === "lab1.w1.alpha-7")).toMatchObject({
-      task: "alpha #7", task_url: "https://github.com/o/alpha/issues/7",
-      task_pr: "PR #12", task_pr_url: "https://github.com/o/alpha/pull/12",
+      task: "alpha #7", task_url: "https://forge.example/o/alpha/issues/7",
+      task_pr: "PR #12", task_pr_url: "https://forge.example/o/alpha/pull/12",
     });
     expect(s.rows("tasks").find((r) => r.id === "lab1.w2.alpha-9")).toMatchObject({ task_pr: null, task_pr_url: null });
     // The queue's title (as on main) reaches no other table.
     for (const t of ["hosts", "tasks", "prs", "landings"]) expect(JSON.stringify(s.rows(t))).not.toContain("Nine");
     expect(s.rows("prs")[0]).toMatchObject({
-      pr: "alpha #12", pr_url: "https://github.com/o/alpha/pull/12", bot: "⚠ findings", checks: "✗ 2 of 3", head: "2222",
+      pr: "alpha #12", pr_url: "https://forge.example/o/alpha/pull/12", bot: "⚠ findings", checks: "✗ 2 of 3", head: "2222",
     });
     expect(s.rows("landings")[0]).toMatchObject({
-      pr: "alpha #5", pr_url: "https://github.com/o/alpha/pull/5",
-      merge: "0123abcd", merge_url: "https://github.com/o/alpha/commit/0123abcd",
+      pr: "alpha #5", pr_url: "https://forge.example/o/alpha/pull/5",
+      merge: "0123abcd", merge_url: "https://forge.example/o/alpha/commit/0123abcd",
     });
-    expect(s.rows("queue")[0]).toMatchObject({ issue: "alpha #9", issue_url: "https://github.com/o/alpha/issues/9", class: "ready", title: "Nine" });
+    expect(s.rows("queue")[0]).toMatchObject({ issue: "alpha #9", issue_url: "https://forge.example/o/alpha/issues/9", class: "ready", title: "Nine" });
     expect(s.getMeta().notes.queue.prefix).toContain("Within each class, beta comes first, followed by the other repositories. Ties go to the oldest issue.");
     expect(s.openByRepo().size).toBe(0);
     expect(s.githubOwner()).toBe("o");
+    expect(s.githubWebUrl()).toBe("https://forge.example");
   });
 
   it("derives every table with unique ids", () => {

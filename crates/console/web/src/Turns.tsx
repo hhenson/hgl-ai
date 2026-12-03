@@ -15,6 +15,7 @@ import {
 } from "./api";
 import { Link, navigate } from "./navigation";
 import { Stamp } from "./OwnerTime";
+import { github } from "./tables";
 import { Badge, PageHeader, type BadgeTone } from "./ui";
 
 const PAGE = 50;
@@ -77,13 +78,11 @@ export function targetText(r: Pick<TurnRecord, "target">): string {
 
 function RepoIssue({ repo, issue, session }: { repo: string; issue: number; session?: Session }) {
   const label = `${repo}#${issue}`;
-  const owner = session?.github_owner;
-  const known =
-    owner !== undefined &&
-    (session?.github_repos ?? []).some((r) => r.toLowerCase() === repo.toLowerCase());
-  if (!issue || !known) return <span className="turn-issue">{label}</span>;
+  const known = (session?.github_repos ?? []).some((r) => r.toLowerCase() === repo.toLowerCase());
+  const href = issue ? github(session?.github_owner, session?.github_web_url).issue(repo, issue) : null;
+  if (!href || !known) return <span className="turn-issue">{label}</span>;
   return (
-    <a className="turn-issue" href={`https://github.com/${owner}/${repo}/issues/${issue}`}>
+    <a className="turn-issue" href={href}>
       {label} <span aria-hidden="true">↗</span>
     </a>
   );

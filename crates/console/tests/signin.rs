@@ -148,6 +148,24 @@ async fn github_then_passkey_then_sign_out_and_in() {
 }
 
 #[tokio::test]
+async fn session_supplies_the_configured_forge_web_base() {
+    let (pem, public) = apple_key();
+    let p = Providers::start(public).await;
+    let mut h = Harness::new(&p, &pem);
+    // Fixture configuration, never a live forge: the page builds its links from these.
+    h.cfg.github.owner = "acme".into();
+    h.cfg.github.repos = vec!["widgets".into()];
+    h.cfg.github.web_url = "https://forge.invalid/root".into();
+    let app = Arc::new(App::new(h.cfg.clone()).unwrap());
+    let base = serve(app).await;
+    let (mut b, _key) = signed_in(&base).await;
+    let info: serde_json::Value = b.get("/api/session").await.json().await.unwrap();
+    assert_eq!(info["github_owner"], "acme");
+    assert_eq!(info["github_repos"], serde_json::json!(["widgets"]));
+    assert_eq!(info["github_web_url"], "https://forge.invalid/root");
+}
+
+#[tokio::test]
 async fn refusals() {
     let (_p, _h, base) = setup().await;
 
