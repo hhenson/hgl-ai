@@ -1573,7 +1573,6 @@ impl Forge for ForgejoForge<'_> {
                 // FORGE-5: the provider's record, never the forge's `resolver`.
                 resolved: self.thread_resolved(repo, number, c.id).await?,
                 first_comment: Some(ReviewThreadComment {
-                    id: Some(c.id),
                     author: str_at(first, "/user/login"),
                     author_is_bot: false,
                     body: str_at(first, "/body").unwrap_or_default(),

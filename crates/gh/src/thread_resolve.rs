@@ -1,6 +1,9 @@
 //! `thread resolve` above the port (FORGE-5): who may resolve a review thread. The
 //! thread's opener, the owner or the controller may; any other seat is refused before the
-//! forge is written to. The port entry ([`ForgeWrite::resolve_thread`]) does the rest.
+//! forge is written to. Then it replies on the thread
+//! ([`ForgeWrite::reply_to_review_thread`]) and resolves it
+//! ([`ForgeWrite::resolve_review_thread`]), both at the exact head. A provider that keeps
+//! its own records (Forgejo) finds its earlier reply on a retry instead of posting again.
 //!
 //! The asker comes authenticated from the caller (the bridge that started the turn, or the
 //! owner's console). The opener is read from the forge: a thread the owner's login opened
@@ -13,7 +16,8 @@ use std::sync::LazyLock;
 use hgl_ai_proto::Seat;
 use regex::Regex;
 
-use crate::forge::{ForgeWrite, ReviewThreadComment, ThreadResolution, ThreadResolveOutcome};
+use crate::forge::{ForgeWrite, ReviewThreadComment, ThreadReply, ThreadResolution};
+use crate::guard::Guard;
 use crate::{Error, Result, Settings};
 
 /// Who asks to resolve a thread, as authenticated by the caller.
@@ -67,36 +71,60 @@ pub fn may_resolve(s: &Settings, asker: &Asker, opener: &Opener) -> bool {
     }
 }
 
-/// Resolve thread `resolution.thread` of `repo#number` for `asker`, replying on it. A seat
-/// that is not the thread's opener (nor the controller) is refused with nothing written.
+/// One `thread resolve`: the thread (its opening comment's link) of pull request `number`,
+/// judged at `head`, and the reply to leave on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub number: u64,
+    pub thread: String,
+    pub head: String,
+    pub reply: String,
+}
+
+/// Resolve a thread for `asker`, replying on it first. A seat that is not the thread's
+/// opener (nor the controller) is refused with nothing written; a thread already resolved
+/// gets no reply.
 pub async fn resolve<F: ForgeWrite>(
     forge: &F,
     s: &Settings,
     repo: &str,
     asker: &Asker,
-    resolution: &ThreadResolution,
-) -> Result<ThreadResolveOutcome> {
-    let threads = forge.review_threads(repo, resolution.number).await?;
-    let Some(first) = threads
-        .iter()
-        .filter_map(|t| t.first_comment.as_ref())
-        .find(|c| c.id == Some(resolution.thread))
-    else {
-        return Ok(ThreadResolveOutcome::NoSuchThread);
+    request: &Request,
+    fence: &Guard<'_>,
+) -> Result<ThreadResolution> {
+    let threads = forge.review_threads(repo, request.number).await?;
+    let Some((resolved, first)) = threads.iter().find_map(|t| {
+        t.first_comment
+            .as_ref()
+            .filter(|c| c.discussion_url.as_deref() == Some(request.thread.as_str()))
+            .map(|c| (t.resolved, c))
+    }) else {
+        return Ok(ThreadResolution::NotFound);
     };
     if !may_resolve(s, asker, &opener(s, first)) {
         return Err(Error::Invalid(format!(
-            "{repo}#{}: only the thread's opener, the owner or the controller may resolve thread {}; nothing written",
-            resolution.number, resolution.thread
+            "{repo}#{}: only the thread's opener, the owner or the controller may resolve this thread; nothing written",
+            request.number
         )));
+    }
+    if resolved {
+        return Ok(ThreadResolution::AlreadyResolved);
     }
     let who = match asker {
         Asker::Owner => "the owner".to_owned(),
         Asker::Seat(seat) => format!("`{seat}`"),
     };
-    let reply = ThreadResolution {
-        reply: format!("Resolved by {who}.\n\n{}", resolution.reply.trim()),
-        ..resolution.clone()
-    };
-    forge.resolve_thread(repo, &reply).await
+    let body = format!("Resolved by {who}.\n\n{}", request.reply.trim());
+    let (n, head, thread) = (request.number, &request.head, &request.thread);
+    match forge
+        .reply_to_review_thread(repo, n, head, thread, &body, fence)
+        .await?
+    {
+        ThreadReply::Posted(_) => {}
+        ThreadReply::HeadMoved { head } => return Ok(ThreadResolution::HeadMoved { head }),
+        ThreadReply::NotFound => return Ok(ThreadResolution::NotFound),
+    }
+    forge
+        .resolve_review_thread(repo, n, head, thread, fence)
+        .await
 }

@@ -285,8 +285,6 @@ pub struct ReviewThread {
 /// The opening comment of a review thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewThreadComment {
-    /// The comment's numeric ID on the forge: the thread's key for [`ForgeWrite::resolve_thread`].
-    pub id: Option<u64>,
     pub author: Option<String>,
     pub author_is_bot: bool,
     pub body: String,

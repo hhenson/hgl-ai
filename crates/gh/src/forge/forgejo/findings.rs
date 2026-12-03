@@ -23,11 +23,12 @@ pub struct FindingRecord {
     pub repo: String,
     pub pr: u64,
     pub thread: u64,
-    /// Marks the resolution reply this record's resolve posts, so a retry finds it. Known
-    /// only to the hub's record, so no forge user can plant it.
+    /// A secret the provider mixes into the marker of each reply it posts on the thread, so a
+    /// retry finds its own reply. Known only to the hub's record, so no forge user can plant
+    /// a marker.
     pub marker: String,
-    /// How many resolves have claimed the thread before replying: a revision-checked step,
-    /// so of two that start together only one posts.
+    /// How many replies have claimed the thread before posting: a revision-checked step, so
+    /// of two identical replies that start together only one posts.
     #[serde(default)]
     pub claims: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -39,8 +40,6 @@ pub struct FindingRecord {
 pub struct Resolved {
     /// The pull request head it was resolved at.
     pub head: String,
-    /// The reply's comment ID.
-    pub reply: u64,
 }
 
 /// The thread a record belongs to.
@@ -96,9 +95,12 @@ impl ThreadKey {
     }
 }
 
-/// The reply marker line for `record`.
-pub fn marker_line(record: &FindingRecord) -> String {
-    format!("<!-- hgl-ai resolve {} -->", record.marker)
+/// The marker line of reply `body` on the thread `record` keeps: the same for a retry of the
+/// same reply, unknowable without the record.
+pub fn reply_marker(record: &FindingRecord, body: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(format!("{}\n{body}", record.marker));
+    format!("<!-- hgl-ai reply {} -->", &hex::encode(h.finalize())[..32])
 }
 
 /// Where the records are kept: the hub's state bucket, or memory in tests.

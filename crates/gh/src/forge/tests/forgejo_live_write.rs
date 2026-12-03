@@ -19,9 +19,11 @@ use crate::forge::forgejo::ForgejoForge;
 use crate::forge::forgejo::findings::memory::Memory;
 use crate::forge::forgejo::transport::{Http, Method, Transport};
 use crate::forge::{
-    BranchMerge, ForgeWrite, NewPullRequest, ThreadResolution, ThreadResolveOutcome,
+    BranchMerge, ForgeWrite, NewIssue, NewPullRequest, ReviewSubmission, ReviewVerdict,
+    ThreadResolution,
 };
-use crate::thread_resolve::{self, Asker};
+use crate::guard::Guard;
+use crate::thread_resolve::{self, Asker, Request};
 
 struct Running(Child);
 impl Drop for Running {
@@ -282,7 +284,8 @@ async fn live_forgejo_writes_and_thread_resolve() {
     let n = forge
         .open_pull_request("alpha", &open("feature", false))
         .await
-        .unwrap();
+        .unwrap()
+        .number;
     forge
         .retitle_pull_request("alpha", n, "Renamed")
         .await
@@ -292,7 +295,8 @@ async fn live_forgejo_writes_and_thread_resolve() {
     let d = forge
         .open_pull_request("alpha", &open("draft", true))
         .await
-        .unwrap();
+        .unwrap()
+        .number;
     assert!(forge.fetch_pr("alpha", d).await.unwrap().draft);
     forge
         .retitle_pull_request("alpha", d, "Still a draft")
@@ -352,17 +356,27 @@ async fn live_forgejo_writes_and_thread_resolve() {
     let threads = forge.review_threads("alpha", n).await.unwrap();
     assert_eq!(threads.len(), 1);
     assert!(!threads[0].resolved);
-    let thread = threads[0].first_comment.as_ref().unwrap().id.unwrap();
-    let ask = |head: &str| ThreadResolution {
+    let thread = threads[0]
+        .first_comment
+        .as_ref()
+        .unwrap()
+        .discussion_url
+        .clone()
+        .unwrap();
+    let fence = Guard::new(None, None);
+    let ask = |head: &str| Request {
         number: n,
-        thread,
+        thread: thread.clone(),
         head: head.into(),
         reply: "Fixed.".into(),
     };
     let other = "1".repeat(40);
     assert_eq!(
-        forge.resolve_thread("alpha", &ask(&other)).await.unwrap(),
-        ThreadResolveOutcome::HeadMoved { head: head.clone() }
+        forge
+            .resolve_review_thread("alpha", n, &other, &thread, &fence)
+            .await
+            .unwrap(),
+        ThreadResolution::HeadMoved { head: head.clone() }
     );
     let mut s: Settings = crate::testutil::settings();
     s.owner = "someone-else".into();
@@ -373,7 +387,8 @@ async fn live_forgejo_writes_and_thread_resolve() {
             &s,
             "alpha",
             &Asker::Seat(Seat::new("w5").unwrap()),
-            &ask(&head)
+            &ask(&head),
+            &fence,
         )
         .await
         .is_err()
@@ -384,18 +399,22 @@ async fn live_forgejo_writes_and_thread_resolve() {
             &s,
             "alpha",
             &Asker::Seat(Seat::new("r5").unwrap()),
-            &ask(&head)
+            &ask(&head),
+            &fence,
         )
         .await
         .unwrap(),
-        ThreadResolveOutcome::Resolved
+        ThreadResolution::Resolved
     );
     let threads = forge.review_threads("alpha", n).await.unwrap();
     assert_eq!(threads.len(), 1, "the reply joined the thread: {threads:?}");
     assert!(threads[0].resolved);
     assert_eq!(
-        forge.resolve_thread("alpha", &ask(&head)).await.unwrap(),
-        ThreadResolveOutcome::AlreadyResolved
+        forge
+            .resolve_review_thread("alpha", n, &head, &thread, &fence)
+            .await
+            .unwrap(),
+        ThreadResolution::AlreadyResolved
     );
     // Exactly the opening comment and one reply, on the same file and line.
     let reviews = get(&http, &api, &token, &format!("{r}/pulls/{n}/reviews")).await;
@@ -436,11 +455,41 @@ async fn live_forgejo_writes_and_thread_resolve() {
     // No Git data writes on this forge.
     let merge = BranchMerge {
         branch: "feature".into(),
+        expected_head: head.clone(),
         commit: head.clone(),
         message: "m".into(),
     };
     assert!(matches!(
-        forge.merge_into_branch("alpha", &merge).await,
+        forge.merge_into_branch("alpha", &merge, &fence).await,
         Err(Error::Unsupported(_))
     ));
+
+    // A review at the exact head, recorded on that commit.
+    match forge
+        .submit_review("alpha", n, &head, ReviewVerdict::Comment, "noted", &fence)
+        .await
+        .unwrap()
+    {
+        ReviewSubmission::Submitted(r) => assert_eq!(r.commit.as_deref(), Some(head.as_str())),
+        other => panic!("{other:?}"),
+    }
+
+    // An issue once per operation key: the retry finds it.
+    let issue = NewIssue {
+        key: "q833/live".into(),
+        first_attempt: chrono::Utc::now(),
+        title: "Follow up".into(),
+        body: "body".into(),
+        labels: vec!["ready".into()],
+    };
+    let made = forge.create_issue("alpha", &issue, &fence).await.unwrap();
+    assert!(made.created);
+    let again = forge.create_issue("alpha", &issue, &fence).await.unwrap();
+    assert_eq!((again.number, again.created), (made.number, false));
+    let labels = forge
+        .issue_labels(&IssueRef::new("fleet/alpha", made.number))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(labels, ["ready"]);
 }

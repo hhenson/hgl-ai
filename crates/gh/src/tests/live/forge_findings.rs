@@ -41,10 +41,7 @@ async fn finding_records_open_once_and_close_once_in_a_live_hub() {
         None
     );
     // Closed once; a restarted process reads it closed.
-    claimed.resolved = Some(Resolved {
-        head: HEAD.into(),
-        reply: 9,
-    });
+    claimed.resolved = Some(Resolved { head: HEAD.into() });
     assert!(
         findings::replace(&a, &t, &claimed, rev2)
             .await
@@ -54,7 +51,7 @@ async fn finding_records_open_once_and_close_once_in_a_live_hub() {
     drop(a);
     let c = bus(&h).await;
     let (back, _) = findings::read(&c, &t).await.unwrap().unwrap();
-    assert_eq!(back.resolved.unwrap().reply, 9);
+    assert_eq!(back.resolved.unwrap().head, HEAD);
     // Another thread's record is another key.
     assert_ne!(key(102).key(), t.key());
     assert!(findings::read(&c, &key(102)).await.unwrap().is_none());
