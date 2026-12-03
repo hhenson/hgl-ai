@@ -4,6 +4,7 @@ use std::path::Path;
 
 use hgl_ai_build::parse::{Outcome, Parsed, Reports, parse};
 use hgl_ai_build::recipe::{ParserKind, Patterns};
+use hgl_ai_build::summary::Collect;
 
 fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(format!(
@@ -283,6 +284,106 @@ fn ctest() {
     );
     assert!(at(&log, p.tests[1].start, p.tests[1].end).contains("3 == 4"));
     assert_eq!(p.tests[2].message, "Exception: SegFault");
+}
+
+/// hgl-ai#861: every name in hgraph's CTest runs has spaces, so taking the name as one
+/// word left the rest to the status and counted 760 passing tests as failures. The
+/// excerpts are captured from `hgl-ai build 20261203-102040-645a6c` (`test`,
+/// `asan-test`), whose summaries say 2,802 and 2,801 passed.
+#[test]
+fn ctest_names_with_spaces_are_counted_by_their_status() {
+    let (test, _) = run(ParserKind::Ctest, "ctest-spaces.txt");
+    let (asan, _) = run(ParserKind::Ctest, "ctest-spaces-asan.txt");
+    assert_eq!(test.tests.len(), 7, "every captured result line is a test");
+    assert_eq!(asan.tests.len(), 4);
+    for (step, p) in [("test", &test), ("asan-test", &asan)] {
+        let failed: Vec<_> = p
+            .tests
+            .iter()
+            .filter(|t| t.outcome != Outcome::Pass)
+            .collect();
+        assert!(failed.is_empty(), "{step}: {failed:?}");
+    }
+    assert!(test.tests.iter().any(|t| t.name
+        == "CHECK_OUTPUT also compares against an existing vector"
+        && t.outcome == Outcome::Pass));
+    assert!(test.tests.iter().any(|t| t.name
+        == "type arguments: the more specific carried pattern wins at equal inputs"
+        && t.outcome == Outcome::Pass));
+    assert!(asan.tests.iter().any(|t| t.name
+        == "table type ops: registering operators does not strand a pre-reset override"
+        && t.outcome == Outcome::Pass));
+}
+
+/// hgl-ai#861: the mixed-result capture (`hgl-ai build 20261203-151509-1cebac`) keeps
+/// its one real failure — test #1691 — and none of the passing tests beside it.
+#[test]
+fn ctest_mixed_result_keeps_the_real_failure() {
+    let (p, log) = run(ParserKind::Ctest, "ctest-mixed.txt");
+    assert_eq!(p.tests.len(), 5);
+    let failed: Vec<_> = p
+        .tests
+        .iter()
+        .filter(|t| t.outcome == Outcome::Fail)
+        .collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(
+        failed[0].name,
+        "std operators: structural REF unbind publishes only previously visible removals"
+    );
+    assert_eq!(
+        failed[0].message,
+        "Failed: /work/hgraph/src/tests/cpp/test_std_operators.cpp:5358: FAILED:"
+    );
+    assert!(
+        at(&log, failed[0].start, failed[0].end).contains("expected: [none, none]"),
+        "the failing test's output is kept"
+    );
+    assert!(p.tests.iter().any(|t| t.name
+        == "spawn recovery: a configured component that no stage hosts is still reported as not wired"
+        && t.outcome == Outcome::Pass));
+}
+
+/// hgl-ai#861: collecting the captured steps as the driver does keeps the passing and
+/// skipped counts; only the false failures go. `pytest-excerpt.xml` is the first three
+/// cases of the wheel-test step's captured pytest.xml report.
+#[test]
+fn captured_steps_keep_passed_and_skipped_counts() {
+    use hgl_ai_proto::build::{BUILD_VERSION, Summary};
+
+    let mut c = Collect::default();
+    let (test, _) = run(ParserKind::Ctest, "ctest-spaces.txt");
+    let (asan, _) = run(ParserKind::Ctest, "ctest-spaces-asan.txt");
+    c.add("test", test);
+    c.add("asan-test", asan);
+    let xml = fixture("pytest-excerpt.xml");
+    let pytest = parse(
+        ParserKind::Junit,
+        b"",
+        None,
+        &Reports {
+            files: vec![("artifacts/wheel-test/pytest.xml".into(), &xml[..])],
+        },
+    );
+    c.add("wheel-test", pytest);
+    let mut s: Summary = serde_json::from_value(serde_json::json!({
+        "v": BUILD_VERSION,
+        "id": "20261203-102040-645a6c",
+        "repo": "hgraph",
+        "host": "lab1",
+        "platform": "linux",
+        "executor": "local",
+        "status": "pass",
+        "started_at": "now",
+        "log_dir": "",
+        "steps": [],
+    }))
+    .unwrap();
+    c.fill(&mut s);
+    assert_eq!(s.tests.passed, 13, "7 + 4 CTest, 2 pytest");
+    assert_eq!(s.tests.failed, 0);
+    assert_eq!(s.tests.skipped, 1, "pytest's skip is kept");
+    assert!(s.tests.failures.is_empty());
 }
 
 #[test]
