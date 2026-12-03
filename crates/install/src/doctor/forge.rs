@@ -57,6 +57,24 @@ fn probe_cmd(sys: &dyn System) -> Cmd {
         .timeout(std::time::Duration::from_secs(90))
 }
 
+/// The probe runs with this process's user, home and Git configuration. It speaks for the
+/// bridge only when the caller is the user the credential belongs to: a privileged doctor can
+/// read what the bridge cannot, and one run from another account has another Git configuration.
+fn caller_mismatch(sys: &dyn System, credential: &std::path::Path) -> Option<String> {
+    let me: Option<u32> = sys
+        .query(&Cmd::new("id").arg("-u"))
+        .ok()
+        .and_then(|o| o.stdout.trim().parse().ok());
+    let owner = sys.owner_uid(credential).ok();
+    match (me, owner) {
+        (Some(m), Some(o)) if m == o => None,
+        (Some(m), Some(o)) => Some(format!(
+            "doctor runs as uid {m}, the credential belongs to uid {o}: the probe would not be the bridge's"
+        )),
+        _ => Some("cannot tell who runs doctor and who owns the credential".to_string()),
+    }
+}
+
 /// One context's probe: its outcome, or why there is none.
 fn run_probe(sys: &dyn System, prefix: &[String]) -> Result<Outcome, String> {
     let mut cmd = probe_cmd(sys);
@@ -72,12 +90,22 @@ fn run_probe(sys: &dyn System, prefix: &[String]) -> Result<Outcome, String> {
 /// FORGE-19: the bridge always; the seat's context by the host's mode. In the interim a turn
 /// fetches, so a turn that cannot fails the host. After cut-over a turn has no route and no
 /// credential: that is healthy when the bridge's probe passes, and a turn that can read the
-/// credential fails the host.
+/// credential, fetch, or read the port fails the host. A confined host with no way to run a
+/// turn proves nothing and fails.
 fn context_checks(sys: &dyn System, f: &ForgeInstall) -> Vec<Check> {
     let mut out = Vec::new();
+    if let Some(c) = &f.credential
+        && let Some(why) = caller_mismatch(sys, &sys.env().expand(&c.file))
+    {
+        out.push(Check::fail(
+            "forge bridge context identity",
+            why,
+            "run `hgl-ai doctor` as the bridge's own user: `sudo -u <user> env HOME=<its home> hgl-ai doctor`",
+        ));
+    }
     let bridge = run_probe(sys, &[]);
     let bridge_ok = match &bridge {
-        Ok(o) if o.credential_readable && o.fetch_ok && o.port_ok => {
+        Ok(o) if o.credential_readable && o.token_valid && o.fetch_ok && o.port_ok => {
             out.push(Check::ok(
                 "forge bridge context",
                 "the bridge reads its credential, fetches a repository and reads the port",
@@ -87,7 +115,9 @@ fn context_checks(sys: &dyn System, f: &ForgeInstall) -> Vec<Check> {
         Ok(o) => {
             let mut bad = Vec::new();
             if !o.credential_readable {
-                bad.push("cannot read its credential");
+                bad.push("cannot read its credential file");
+            } else if !o.token_valid {
+                bad.push("reads a credential file that holds no acceptable token (mode 0600, one plain word)");
             }
             if !o.fetch_ok {
                 bad.push("cannot fetch a fleet repository");
@@ -136,16 +166,30 @@ fn context_checks(sys: &dyn System, f: &ForgeInstall) -> Vec<Check> {
             format!("interim: the turn's probe did not run: {e}"),
             "check [forge_install] seat_launcher",
         ),
-        (SeatAccess::Confined, None) => Check::warn(
+        (SeatAccess::Confined, None) => Check::fail(
             "forge seat context",
-            "cannot show that a turn has no credential: no seat_launcher",
-            "set [forge_install] seat_launcher",
+            "confined: nothing shows that a turn has no credential and no route: no seat_launcher",
+            "set [forge_install] seat_launcher to the command that runs a turn",
         ),
-        (SeatAccess::Confined, Some(Ok(o))) if o.credential_readable => Check::fail(
-            "forge seat context",
-            "confined: a turn can read the forge credential",
-            "remove the credential from the turn's reach (FORGE-4): the bridge alone holds it",
-        ),
+        (SeatAccess::Confined, Some(Ok(o)))
+            if o.credential_readable || o.fetch_ok || o.port_ok =>
+        {
+            let mut has = Vec::new();
+            if o.credential_readable {
+                has.push("read the forge credential");
+            }
+            if o.fetch_ok {
+                has.push("fetch a fleet repository");
+            }
+            if o.port_ok {
+                has.push("read the forge's port");
+            }
+            Check::fail(
+                "forge seat context",
+                format!("confined: a turn can {}", has.join(", ")),
+                "take the credential, the Git configuration and the route from the turn (FORGE-4, FORGE-18): the bridge alone has them",
+            )
+        }
         (SeatAccess::Confined, Some(Ok(_))) if bridge_ok => Check::ok(
             "forge seat context",
             "confined: a turn has no credential, and the bridge's probe passes",
@@ -239,6 +283,16 @@ async fn hub_checks(sys: &dyn System, f: &ForgeInstall, http: &dyn Http, out: &m
             ));
         }
     }
+    // The authoritative record of every token's scopes, whoever holds it.
+    out.push(match crate::forge::scopes::check(sys, f) {
+        Ok(detail) => Check::ok("forge token scopes", detail),
+        Err(detail) => Check::fail(
+            "forge token scopes",
+            detail,
+            "delete the token on the forge and issue its user a new one with `hgl-ai forge provision`; \
+             the check reads the forge's SQLite database and needs `sqlite3` and read access to it",
+        ),
+    });
 }
 
 async fn version_check(
@@ -661,6 +715,12 @@ role = "builder"
             sys.write(&dir.join(file), format!("{token}\n").as_bytes(), 0o600)
                 .unwrap();
         }
+        sys.write(
+            &dir.join("custom/conf/app.ini"),
+            b"[database]\nDB_TYPE = sqlite3\nPATH = data/forge.db\n",
+            0o640,
+        )
+        .unwrap();
         sys
     }
 
@@ -886,8 +946,13 @@ role = "builder"
         let sys = setup(dir);
         sys.write(&dir.join("cred/forge.token"), b"tbridge\n", 0o600)
             .unwrap();
+        let me = std::os::unix::fs::MetadataExt::uid(
+            &std::fs::metadata(dir.join("cred/forge.token")).unwrap(),
+        );
         sys.on(move |c| {
-            if c.program == "/usr/bin/env" {
+            if c.line() == "id -u" {
+                crate::sys::Output::success(format!("{me}\n"))
+            } else if c.program == "/usr/bin/env" {
                 crate::sys::Output::success(seat)
             } else {
                 crate::sys::Output::success(bridge)
@@ -896,8 +961,8 @@ role = "builder"
         sys
     }
 
-    const ALL_OK: &str = "credential readable\nfetch ok\nport ok\n";
-    const NO_ROUTE: &str = "credential unreadable\nfetch FAIL\nport FAIL\n";
+    const ALL_OK: &str = "credential readable\ntoken ok\nfetch ok\nport ok\n";
+    const NO_ROUTE: &str = "credential unreadable\ntoken invalid\nfetch FAIL\nport FAIL\n";
 
     async fn contexts(sys: &Fake, f: &ForgeInstall) -> Vec<Check> {
         checks(sys, f, &world().http())
@@ -945,7 +1010,7 @@ role = "builder"
         let sys = host(
             dir.path(),
             ALL_OK,
-            "credential readable\nfetch FAIL\nport FAIL\n",
+            "credential readable\ntoken ok\nfetch FAIL\nport FAIL\n",
         );
         let c = contexts(&sys, &f).await;
         let seat = by_name(&c, "forge seat context");
@@ -963,7 +1028,7 @@ role = "builder"
             let f = client(dir.path(), access);
             let sys = host(
                 dir.path(),
-                "credential unreadable\nfetch ok\nport FAIL\n",
+                "credential unreadable\ntoken invalid\nfetch ok\nport FAIL\n",
                 NO_ROUTE,
             );
             let c = contexts(&sys, &f).await;
@@ -992,9 +1057,9 @@ role = "builder"
     }
 
     #[tokio::test]
-    async fn without_a_launcher_interim_fails_and_confined_warns() {
+    async fn without_a_launcher_neither_mode_can_show_its_turn_and_both_fail() {
         let dir = tempfile::tempdir().unwrap();
-        for (access, level) in [("interim", Level::Fail), ("confined", Level::Warn)] {
+        for (access, level) in [("interim", Level::Fail), ("confined", Level::Fail)] {
             let mut f = client(dir.path(), access);
             f.seat_launcher.clear();
             let sys = host(dir.path(), ALL_OK, ALL_OK);
@@ -1121,5 +1186,153 @@ role = "builder"
         f.code_owner = Some("fleet".into());
         let out = checks(&sys, &f, &world().http()).await;
         assert_eq!(by_name(&out, "forge code owner one").level, Level::Ok);
+    }
+
+    #[tokio::test]
+    async fn the_hub_fails_a_token_the_forge_records_with_more_than_its_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        let rows = "lander\u{1f}a\u{1f}read:user,write:repository,write:issue\n\
+                    builder-a\u{1f}b\u{1f}read:repository,read:misc\n";
+        sys.on(move |c| {
+            if c.program == "sqlite3" {
+                crate::sys::Output::success(rows)
+            } else {
+                crate::sys::Output::success("")
+            }
+        });
+        let out = checks(&sys, &forge(dir.path()), &world().http()).await;
+        let c = by_name(&out, "forge token scopes");
+        assert_eq!(c.level, Level::Fail);
+        assert!(
+            c.detail.contains("builder-a") && c.detail.contains("read:misc"),
+            "{c:?}"
+        );
+        // The probes alone saw nothing wrong: only the record shows a scope no request can.
+        assert_eq!(by_name(&out, "forge token builder-a").level, Level::Ok);
+    }
+
+    #[tokio::test]
+    async fn the_hub_fails_when_it_cannot_establish_the_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        sys.on(|_| crate::sys::Output::failure(127, "sqlite3: not found"));
+        let out = checks(&sys, &forge(dir.path()), &world().http()).await;
+        let c = by_name(&out, "forge token scopes");
+        assert_eq!(c.level, Level::Fail, "{c:?}");
+    }
+
+    #[tokio::test]
+    async fn after_cutover_a_turn_that_can_still_fetch_or_reach_the_port_fails_the_host() {
+        for turn in [
+            "credential unreadable\ntoken invalid\nfetch ok\nport FAIL\n",
+            "credential unreadable\ntoken invalid\nfetch FAIL\nport ok\n",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let f = client(dir.path(), "confined");
+            let sys = host(dir.path(), ALL_OK, turn);
+            let c = contexts(&sys, &f).await;
+            let seat = by_name(&c, "forge seat context");
+            assert_eq!(seat.level, Level::Fail, "{turn}: {seat:?}");
+            assert!(
+                seat.detail.contains("can fetch") || seat.detail.contains("port"),
+                "{seat:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_credential_file_that_exists_but_holds_no_acceptable_token_is_not_called_unreadable()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let f = client(dir.path(), "interim");
+        let sys = host(
+            dir.path(),
+            "credential readable\ntoken invalid\nfetch ok\nport FAIL\n",
+            ALL_OK,
+        );
+        let c = contexts(&sys, &f).await;
+        let b = by_name(&c, "forge bridge context");
+        assert_eq!(b.level, Level::Fail);
+        assert!(b.detail.contains("holds no acceptable token"), "{b:?}");
+        assert!(
+            !b.detail.contains("cannot read its credential file"),
+            "{b:?}"
+        );
+        // And a confined turn that can open the file fails, valid token or not.
+        let f = client(dir.path(), "confined");
+        let sys = host(
+            dir.path(),
+            ALL_OK,
+            "credential readable\ntoken invalid\nfetch FAIL\nport FAIL\n",
+        );
+        let c = contexts(&sys, &f).await;
+        assert_eq!(by_name(&c, "forge seat context").level, Level::Fail);
+    }
+
+    #[tokio::test]
+    async fn a_doctor_run_by_another_user_than_the_credentials_owner_is_not_the_bridge() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = client(dir.path(), "interim");
+        let sys = host(dir.path(), ALL_OK, ALL_OK);
+        // The same files, a different caller (a privileged doctor reads what the bridge may not).
+        sys.on(|c| {
+            if c.line() == "id -u" {
+                crate::sys::Output::success("0\n")
+            } else {
+                crate::sys::Output::success(ALL_OK)
+            }
+        });
+        let c = contexts(&sys, &f).await;
+        let id = by_name(&c, "forge bridge context identity");
+        assert_eq!(id.level, Level::Fail);
+        assert!(id.detail.contains("doctor runs as uid 0"), "{id:?}");
+    }
+
+    /// The forge's address and credential are the provider's, never a skill's or a prompt's:
+    /// no credential path, no install key, no API path, no product host.
+    #[test]
+    fn no_skill_or_prompt_names_the_forge_by_address() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut stack = vec![root.join("skill"), root.join("crates/bridge/src")];
+        let mut seen_any = false;
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                let (Some(name), Ok(text)) = (
+                    p.file_name().and_then(|n| n.to_str()),
+                    std::fs::read_to_string(&p),
+                ) else {
+                    continue;
+                };
+                let is_prompt = name.contains("prompt") || p.starts_with(root.join("skill"));
+                if !is_prompt {
+                    continue;
+                }
+                seen_any = true;
+                for needle in [
+                    "/api/v1",
+                    "forgejo",
+                    "gitea",
+                    ".ts.net/forge",
+                    "forge.token",
+                    "forge_install",
+                ] {
+                    assert!(
+                        !text.to_lowercase().contains(needle),
+                        "{} names {needle:?}",
+                        p.display()
+                    );
+                }
+            }
+        }
+        assert!(seen_any, "the guard found no skill or prompt to check");
     }
 }

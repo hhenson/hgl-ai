@@ -15,18 +15,19 @@ use crate::sys::{Cmd, System};
 /// What one context can do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Outcome {
+    /// The credential file can be opened by this context. Said of a file, whatever it holds.
     pub credential_readable: bool,
+    /// What it holds is a token the install would accept (its mode and its form).
+    pub token_valid: bool,
     pub fetch_ok: bool,
     pub port_ok: bool,
 }
 
 /// The probe's output for this process's own context.
 pub async fn run(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> String {
-    let token = f
-        .credential
-        .as_ref()
-        .and_then(|c| read_token(sys, &sys.env().expand(&c.file)).ok());
-    let credential = token.is_some();
+    let file = f.credential.as_ref().map(|c| sys.env().expand(&c.file));
+    let credential = file.as_deref().is_some_and(|p| sys.can_read(p));
+    let token = file.as_deref().and_then(|p| read_token(sys, p).ok());
     let repo = f.repos.first().map(String::as_str).unwrap_or_default();
     // One fetch: the repository's head by Git, with the host's own configuration.
     let fetch = sys
@@ -55,8 +56,9 @@ pub async fn run(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> String 
         if ok { yes } else { no }
     }
     format!(
-        "credential {}\nfetch {}\nport {}\n",
+        "credential {}\ntoken {}\nfetch {}\nport {}\n",
         word(credential, "readable", "unreadable"),
+        word(token.is_some(), "ok", "invalid"),
         word(fetch, "ok", "FAIL"),
         word(port, "ok", "FAIL"),
     )
@@ -65,12 +67,15 @@ pub async fn run(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> String 
 /// Read a probe's output back. Anything else is not an outcome.
 pub fn parse(stdout: &str) -> Option<Outcome> {
     let mut credential = None;
+    let mut token = None;
     let mut fetch = None;
     let mut port = None;
     for l in stdout.lines() {
         match l.trim() {
             "credential readable" => credential = Some(true),
             "credential unreadable" => credential = Some(false),
+            "token ok" => token = Some(true),
+            "token invalid" => token = Some(false),
             "fetch ok" => fetch = Some(true),
             "fetch FAIL" => fetch = Some(false),
             "port ok" => port = Some(true),
@@ -80,6 +85,7 @@ pub fn parse(stdout: &str) -> Option<Outcome> {
     }
     Some(Outcome {
         credential_readable: credential?,
+        token_valid: token?,
         fetch_ok: fetch?,
         port_ok: port?,
     })
@@ -91,16 +97,18 @@ mod tests {
 
     #[test]
     fn the_probes_lines_read_back_and_nothing_else_does() {
-        let o = parse("credential readable\nfetch ok\nport FAIL\n").unwrap();
+        let o = parse("credential readable\ntoken invalid\nfetch ok\nport FAIL\n").unwrap();
         assert_eq!(
             o,
             Outcome {
                 credential_readable: true,
+                token_valid: false,
                 fetch_ok: true,
                 port_ok: false
             }
         );
-        assert!(parse("credential readable\nfetch ok\n").is_none());
+        assert!(parse("credential readable\nfetch ok\nport ok\n").is_none());
+        assert!(parse("credential readable\ntoken ok\nfetch ok\n").is_none());
         assert!(parse("").is_none());
         assert!(parse("sudo: a password is required\n").is_none());
     }

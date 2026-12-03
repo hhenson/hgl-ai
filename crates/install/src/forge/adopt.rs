@@ -61,29 +61,30 @@ impl Ini {
     }
 }
 
-/// Directories outside `data_dir` that the file has the service write to (a custom database,
-/// repository root, log or index path): the unit must let it write them.
-pub fn writable_paths(text: &str, s: &ForgeServer) -> Vec<String> {
-    let ini = Ini::parse(text);
+const PATH_KEYS: [(&str, &str, bool); 10] = [
+    ("database", "PATH", true),
+    ("repository", "ROOT", false),
+    ("server", "APP_DATA_PATH", false),
+    ("log", "ROOT_PATH", false),
+    ("lfs", "PATH", false),
+    ("attachment", "PATH", false),
+    ("indexer", "ISSUE_INDEXER_PATH", false),
+    ("indexer", "REPO_INDEXER_PATH", false),
+    ("picture", "AVATAR_UPLOAD_PATH", false),
+    ("picture", "REPOSITORY_AVATAR_UPLOAD_PATH", false),
+];
+
+/// Directories the file has the service write to that are outside `data_dir`, as
+/// `(section.key, directory)`.
+fn external_paths(ini: &Ini, s: &ForgeServer) -> Vec<(String, String)> {
     let data = s.data_dir.trim_end_matches('/');
-    let mut out = Vec::new();
-    for (section, key, file) in [
-        ("database", "PATH", true),
-        ("repository", "ROOT", false),
-        ("server", "APP_DATA_PATH", false),
-        ("log", "ROOT_PATH", false),
-        ("lfs", "PATH", false),
-        ("attachment", "PATH", false),
-        ("indexer", "ISSUE_INDEXER_PATH", false),
-        ("indexer", "REPO_INDEXER_PATH", false),
-        ("picture", "AVATAR_UPLOAD_PATH", false),
-        ("picture", "REPOSITORY_AVATAR_UPLOAD_PATH", false),
-    ] {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (section, key, file) in PATH_KEYS {
         let Some(v) = ini.get(section, key) else {
             continue;
         };
         let mut p = std::path::PathBuf::from(v);
-        if !p.is_absolute() || v.contains([' ', '\n']) {
+        if !p.is_absolute() {
             continue;
         }
         if file {
@@ -91,11 +92,27 @@ pub fn writable_paths(text: &str, s: &ForgeServer) -> Vec<String> {
         }
         let p = p.display().to_string();
         let under_data = p == data || p.starts_with(&format!("{data}/"));
-        if !under_data && !out.contains(&p) {
-            out.push(p);
+        if !under_data && !out.iter().any(|(_, q)| *q == p) {
+            out.push((format!("[{section}] {key}"), p));
         }
     }
     out
+}
+
+/// A path the unit can list in `ReadWritePaths`, which separates by whitespace.
+fn listable(p: &str) -> bool {
+    !p.is_empty()
+        && !p.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '%' | '$'))
+}
+
+/// Directories outside `data_dir` that the file has the service write to (a custom database,
+/// repository root, log or index path): the unit must let it write them.
+pub fn writable_paths(text: &str, s: &ForgeServer) -> Vec<String> {
+    external_paths(&Ini::parse(text), s)
+        .into_iter()
+        .map(|(_, p)| p)
+        .filter(|p| listable(p))
+        .collect()
 }
 
 /// What differs between the file and the configuration: empty when the file may be adopted.
@@ -126,6 +143,13 @@ pub fn problems(text: &str, f: &ForgeInstall, s: &ForgeServer) -> Vec<String> {
         ForgeDatabase::Postgres => "postgres",
     };
     want("DB_TYPE", ini.get("database", "DB_TYPE"), db);
+    for (what, path) in external_paths(&ini, s) {
+        if !listable(&path) {
+            p.push(format!(
+                "{what} is {path:?}: a path with whitespace or quoting cannot be listed in the unit's ReadWritePaths, so the service could not write it; move it"
+            ));
+        }
+    }
     for (section, key) in [
         ("security", "SECRET_KEY"),
         ("security", "INTERNAL_TOKEN"),
@@ -274,5 +298,19 @@ admin_token_file = "/var/lib/forgejo/admin.token"
         assert_eq!(ini.get("", "A"), Some("x"));
         assert_eq!(ini.get("server", "ROOT_URL"), Some("https://h/"));
         assert_eq!(ini.get("server", "HTTP_PORT"), Some("1"));
+    }
+
+    #[test]
+    fn an_external_path_the_unit_cannot_list_is_refused_not_dropped() {
+        let f = forge();
+        let s = f.server.as_ref().unwrap();
+        let text = rendered().replace("ROOT = /var/lib/forgejo/repos", "ROOT = /srv/my git");
+        let p = problems(&text, &f, s);
+        assert!(
+            p.iter()
+                .any(|l| l.contains("[repository] ROOT") && l.contains("ReadWritePaths")),
+            "{p:?}"
+        );
+        assert!(writable_paths(&text, s).iter().all(|d| !d.contains(' ')));
     }
 }

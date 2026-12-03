@@ -174,7 +174,8 @@ pub const PROBES: &[Probe] = &[
         body: Some("{}"),
         allowed: REJECTED,
     },
-    // Notification thread 0 does not exist; a package nobody made is not found.
+    // Notification thread 0 does not exist, so nothing changes. No package probe: a delete
+    // of a package that exists would succeed, and a probe must never change anything.
     Probe {
         scope: "write:notification",
         method: "PATCH",
@@ -182,18 +183,13 @@ pub const PROBES: &[Probe] = &[
         body: Some("{}"),
         allowed: ABSENT,
     },
-    Probe {
-        scope: "write:package",
-        method: "DELETE",
-        path: "/packages/{owner}/generic/hgl-ai-doctor-probe/0",
-        body: None,
-        allowed: ABSENT,
-    },
 ];
 
 /// Scopes the forge has that no request here can show safely: a token with one is not seen.
 /// The install issues none of them.
 pub const UNPROBED: &[&str] = &[
+    "read:admin",
+    "write:package",
     "read:misc",
     "write:misc",
     "read:activitypub",
@@ -331,7 +327,10 @@ mod tests {
         assert_eq!(classify(&write, 404), Seen::Unclear);
         assert_eq!(classify(&write, 429), Seen::Unclear);
         // Where an absent target is the allowed answer, it is.
-        let absent = PROBES.iter().find(|p| p.scope == "write:package").unwrap();
+        let absent = PROBES
+            .iter()
+            .find(|p| p.scope == "write:notification")
+            .unwrap();
         assert_eq!(classify(absent, 404), Seen::Allowed);
         assert_eq!(classify(absent, 204), Seen::Changed);
     }
@@ -354,12 +353,25 @@ mod tests {
                 let scope = format!("{level}:{c}");
                 let probed = PROBES.iter().any(|p| p.scope == scope);
                 let listed = UNPROBED.contains(&scope.as_str());
-                // read:user is the identity check; `write:` implies `read:`.
-                let implied =
-                    level == "read" && PROBES.iter().any(|p| p.scope == format!("write:{c}"));
+                // read:user is the identity check; no scope counts as covered by another.
                 assert!(
-                    probed || listed || implied || scope == "read:user",
+                    probed || listed || scope == "read:user",
                     "{scope} is neither probed nor listed"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_probe_can_change_anything_whatever_the_token_holds() {
+        // A DELETE would succeed on a thing that exists; the only writes are rejected for an
+        // empty body or aimed at a thing that cannot exist.
+        for p in PROBES {
+            assert_ne!(p.method, "DELETE", "{p:?}");
+            if p.is_write() {
+                assert!(
+                    p.path.ends_with("/threads/0") || p.body == Some("{}"),
+                    "{p:?}"
                 );
             }
         }

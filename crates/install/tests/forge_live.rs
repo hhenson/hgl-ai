@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use hgl_ai_config::{ForgeCredential, ForgeInstall, ForgeRole};
 use hgl_ai_install::doctor::{Check, Level, forge_checks};
 use hgl_ai_install::forge::api::{Boxed, Client, Http, Reply, Req, Target};
-use hgl_ai_install::forge::{adopt, product_cmd, provision, render};
+use hgl_ai_install::forge::{adopt, install, product_cmd, provision, render, scopes};
 use hgl_ai_install::{Env, RealSystem, System};
 
 struct Running(Child);
@@ -113,9 +113,14 @@ fn read(p: &Path) -> String {
 /// The failures, but for the context checks: they run this executable as `hgl-ai forge probe`,
 /// which the test harness is not.
 fn failures(checks: &[Check]) -> Vec<String> {
+    failures_except(checks, "context")
+}
+
+/// [`failures`], also leaving out the checks whose name contains `skip`.
+fn failures_except(checks: &[Check], skip: &str) -> Vec<String> {
     checks
         .iter()
-        .filter(|c| c.level == Level::Fail && !c.name.contains("context"))
+        .filter(|c| c.level == Level::Fail && !c.name.contains("context") && !c.name.contains(skip))
         .map(Check::line)
         .collect()
 }
@@ -150,6 +155,7 @@ data_dir = "{data}"
 download_base = "https://releases.invalid/download"
 releases_url = "https://releases.invalid/api"
 admin_token_file = "{data}/admin.token"
+unit_dir = "{root}/units"
 [[user]]
 name = "lander"
 role = "lander"
@@ -162,6 +168,7 @@ role = "builder"
 "#,
         bin = bin.display(),
         data = data.display(),
+        root = root.display(),
     ))
     .unwrap();
     f.validate().unwrap();
@@ -306,6 +313,8 @@ role = "builder"
         push(&lander, "HEAD:refs/heads/main"),
         "the lander's token moves main"
     );
+    let (_, pushed) = git(&work, root, None, &["rev-parse", "HEAD"]);
+    let pushed = pushed.trim().to_string();
 
     // doctor on the provisioned forge.
     let version = client.send(Req::get("/version", &admin)).await.unwrap();
@@ -334,6 +343,16 @@ role = "builder"
         "{behind:#?}"
     );
 
+    // The forge's own record of every token's scopes (the authoritative check): clean now.
+    let recorded = scopes::recorded_tokens(&sys, s).unwrap();
+    assert!(
+        recorded
+            .iter()
+            .any(|t| t.user == "bridge-a" && !t.scopes.is_empty()),
+        "the token table is read as the check expects: {recorded:?}"
+    );
+    scopes::check(&sys, &f).unwrap();
+
     // A token with a right outside its row (a bridge token that can make organisations).
     let over = token(
         &sys,
@@ -353,6 +372,12 @@ role = "builder"
         role: ForgeRole::Bridge,
         file: over_file.display().to_string(),
     });
+    // The record shows it too, whoever holds the token.
+    let e = scopes::check(&sys, &f).unwrap_err();
+    assert!(
+        e.contains("bridge-a") && e.contains("write:organization"),
+        "{e}"
+    );
     let c = forge_checks(&sys, &held, &http).await;
     let bad = failures(&c);
     assert!(
@@ -381,20 +406,27 @@ role = "builder"
     assert!(tamper.ok(), "{}", tamper.body);
     let c = forge_checks(&sys, &f, &http).await;
     assert!(
-        failures(&c)
+        failures_except(&c, "forge token scopes")
             .iter()
             .any(|l| l.contains("forge protection one")),
         "{c:#?}"
     );
     provision::provision(&sys, &f, &client).await.unwrap();
     let c = forge_checks(&sys, &f, &http).await;
-    assert!(failures(&c).is_empty(), "{c:#?}");
+    assert!(
+        failures_except(&c, "forge token scopes").is_empty(),
+        "{c:#?}"
+    );
 
     // Adoption through a restart: the file the forge runs from is accepted as it is, and the
     // restarted forge still has its repository, its users and its protection.
     drop(server);
     let text = std::fs::read_to_string(render::ini_path(s)).unwrap();
     assert_eq!(text, ini, "nothing rewrote app.ini");
+    assert!(
+        install::adoption_check(&sys, &f).unwrap(),
+        "the installer adopts this forge"
+    );
     assert_eq!(adopt::problems(&text, &f, s), Vec::<String>::new());
     let _again = start_server();
     // Listening is not serving: wait until the restarted forge answers a request (transport
@@ -420,8 +452,22 @@ role = "builder"
         .await
         .unwrap();
     assert_eq!(rule.status, 200, "the protection survived the restart");
+    // The populated repository, through Git as well as its API record.
+    let after = root.join("after");
+    let (ok, o) = git(root, root, Some(&builder), &["clone", &url, "after"]);
+    assert!(ok, "a clone after the restart: {o}");
+    assert_eq!(
+        std::fs::read_to_string(after.join("f.txt")).unwrap(),
+        "x",
+        "the pushed file survived the restart"
+    );
+    let (_, head) = git(&after, root, None, &["rev-parse", "HEAD"]);
+    assert_eq!(head.trim(), pushed, "main is the commit the lander pushed");
     let c = forge_checks(&sys, &f, &http).await;
-    assert!(failures(&c).is_empty(), "{c:#?}");
+    assert!(
+        failures_except(&c, "forge token scopes").is_empty(),
+        "{c:#?}"
+    );
     assert!(
         std::fs::read_dir(&db).unwrap().count() > 0 && db.join("forge.db").exists(),
         "the custom database is the one in use"

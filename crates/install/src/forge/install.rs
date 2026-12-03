@@ -81,35 +81,124 @@ fn service_uid(sys: &dyn System, s: &ForgeServer) -> Option<u32> {
         .and_then(|o| o.stdout.trim().parse().ok())
 }
 
-/// Nothing the service runs may sit under a directory the service owns or can write: neither
-/// `bin_dir` nor the directory that holds the binary's link, nor any existing parent of
-/// either, belongs to the service user, and those two are not group- or world-writable.
-fn executables_are_roots(sys: &dyn System, f: &ForgeInstall, s: &ForgeServer) -> Result<()> {
-    let uid = service_uid(sys, s);
-    let bin = bin_dir(f, s);
-    let link_dir = Path::new(&f.binary)
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
-    for dir in [&bin, &link_dir] {
-        for p in dir.ancestors().filter(|p| sys.exists(p)) {
-            if uid.is_some_and(|u| sys.owner_uid(p).is_ok_and(|o| o == u)) {
-                return Err(other(format!(
-                    "{} belongs to {}: the service could replace what it runs; \
-                     move bin_dir and binary under root-owned directories",
-                    p.display(),
-                    s.run_user
-                )));
-            }
+/// Who may own the directories above what the service runs, and where the walk stops.
+#[derive(Clone)]
+struct Trust {
+    uid: u32,
+    floor: Option<PathBuf>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's stand-in for root: the user that made its directories, and the directory
+    /// above which nothing is looked at.
+    static TEST_TRUST: std::cell::RefCell<Option<Trust>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn set_test_trust(uid: u32, floor: &Path) {
+    TEST_TRUST.with(|t| {
+        *t.borrow_mut() = Some(Trust {
+            uid,
+            floor: Some(floor.to_path_buf()),
+        });
+    });
+}
+
+fn trust() -> Trust {
+    #[cfg(test)]
+    if let Some(t) = TEST_TRUST.with(|t| t.borrow().clone()) {
+        return t;
+    }
+    Trust {
+        uid: 0,
+        floor: None,
+    }
+}
+
+/// `p` with its links resolved: the nearest existing parent through `readlink -f`, the rest
+/// as written.
+fn resolved(sys: &dyn System, p: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut cur = p;
+    loop {
+        if sys.exists(cur) {
+            let real = sys
+                .query(&Cmd::new("readlink").args(["-f", &cur.display().to_string()]))
+                .ok()
+                .map(|o| PathBuf::from(o.stdout.trim()))
+                .filter(|r| r.is_absolute())
+                .unwrap_or_else(|| cur.to_path_buf());
+            return rest.iter().rev().fold(real, |acc, c| acc.join(c));
         }
-        if sys.exists(dir) && sys.mode(dir).map_err(io_at(dir))? & 0o022 != 0 {
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
+/// Everything from the root down to `dir` (links resolved) that exists is root's and cannot be
+/// written by group or others: whoever can write a directory can replace what it holds, and a
+/// directory's owner can replace the directory. Metadata that cannot be read fails.
+fn chain_is_root_controlled(sys: &dyn System, dir: &Path, s: &ForgeServer) -> Result<()> {
+    let trust = trust();
+    let service = service_uid(sys, s);
+    for p in resolved(sys, dir).ancestors() {
+        if trust.floor.as_deref().is_some_and(|f| !p.starts_with(f)) || !sys.exists(p) {
+            continue;
+        }
+        let owner = sys.owner_uid(p).map_err(|e| {
+            other(format!(
+                "cannot read the owner of {}: {}",
+                p.display(),
+                e.kind()
+            ))
+        })?;
+        if service == Some(owner) {
+            return Err(other(format!(
+                "{} belongs to {}: the service could replace what it runs; \
+                 move bin_dir and binary under root-owned directories",
+                p.display(),
+                s.run_user
+            )));
+        }
+        if owner != trust.uid {
+            return Err(other(format!(
+                "{} belongs to uid {owner}, not root: its owner could replace what it holds",
+                p.display()
+            )));
+        }
+        let mode = sys.mode(p).map_err(|e| {
+            other(format!(
+                "cannot read the mode of {}: {}",
+                p.display(),
+                e.kind()
+            ))
+        })?;
+        if mode & 0o022 != 0 {
             return Err(other(format!(
                 "{} is group- or world-writable; `chmod go-w` it",
-                dir.display()
+                p.display()
             )));
         }
     }
     Ok(())
+}
+
+/// Nothing the service runs may sit under a directory anyone but root controls: `bin_dir` (the
+/// releases and their recorded hashes) and the directory that holds the binary's link, with
+/// every parent of either.
+fn executables_are_roots(sys: &dyn System, f: &ForgeInstall, s: &ForgeServer) -> Result<()> {
+    let link_dir = Path::new(&f.binary)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    chain_is_root_controlled(sys, &bin_dir(f, s), s)?;
+    chain_is_root_controlled(sys, &link_dir, s)
 }
 
 /// Download `version` into its own empty directory, check it against the published hash and
@@ -214,7 +303,7 @@ fn preserve_current(
     let Some(cur) = current_binary(sys, f) else {
         return Ok(None);
     };
-    if cur.starts_with(bin_dir(f, s)) {
+    if cur.starts_with(resolved(sys, &bin_dir(f, s))) {
         return Ok(Some(cur));
     }
     let keep = bin_dir(f, s).join(format!("{}-previous", f.product));
@@ -310,6 +399,105 @@ fn wait_listening(sys: &dyn System, s: &ForgeServer) -> Result<()> {
     )))
 }
 
+/// The marker that says the running service has not been restarted onto the files on disk: it
+/// is written before the binary link or the unit changes and removed once the restarted
+/// service answers as the release, so a run stopped between the two is finished by the next.
+fn restart_marker(f: &ForgeInstall, s: &ForgeServer) -> PathBuf {
+    bin_dir(f, s).join(".restart-pending")
+}
+
+/// `--config <path>` of an existing unit's `ExecStart`.
+fn unit_config_path(unit_text: &str) -> Option<String> {
+    let line = unit_text
+        .lines()
+        .find(|l| l.trim_start().starts_with("ExecStart="))?;
+    let mut words = line.split_whitespace();
+    while let Some(w) = words.next() {
+        if matches!(w, "--config" | "-c") {
+            return words.next().map(str::to_string);
+        }
+        if let Some(v) = w.strip_prefix("--config=") {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+/// What the install checks before its first write. Returns whether it adopts a forge that
+/// already runs (its `app.ini` exists). Refuses when the file differs from the configuration,
+/// when an installed unit runs from another configuration file, or when a unit is installed and
+/// its `app.ini` is missing, so a forge that exists is never taken for a fresh install.
+pub fn adoption_check(sys: &dyn System, f: &ForgeInstall) -> Result<bool> {
+    let s = f
+        .server
+        .as_ref()
+        .ok_or_else(|| other("no [forge_install.server] in the configuration"))?;
+    let ini = PathBuf::from(render::ini_path(s));
+    let adopting = sys.exists(&ini);
+    if let Ok(unit) = sys.read_to_string(&render::unit_path(f, s))
+        && let Some(runs_from) = unit_config_path(&unit)
+    {
+        if runs_from != render::ini_path(s) {
+            return Err(other(format!(
+                "the installed {} runs from {runs_from}, not {}; the install will not start a second forge \
+                 beside it. Point [forge_install.server] data_dir at that forge, or remove its unit",
+                render::unit_name(f),
+                ini.display()
+            )));
+        }
+        if !adopting {
+            return Err(other(format!(
+                "the installed {} names {} and that file is missing; this is not a fresh install",
+                render::unit_name(f),
+                ini.display()
+            )));
+        }
+    }
+    if adopting {
+        let text = sys.read_to_string(&ini).map_err(io_at(&ini))?;
+        let differs = adopt::problems(&text, f, s);
+        if !differs.is_empty() {
+            return Err(other(format!(
+                "{} exists and is not what [forge_install] describes; the install never rewrites it. \
+                 Change the configuration or the file: {}",
+                ini.display(),
+                differs.join("; ")
+            )));
+        }
+    }
+    Ok(adopting)
+}
+
+/// The service's main process runs `expected`: the identity of the executable, not whether a
+/// port accepts.
+fn verify_running(sys: &dyn System, unit: &str, expected: &Path) -> Result<()> {
+    if sys.dry_run() {
+        return Ok(());
+    }
+    let pid = sys
+        .query(&Cmd::new("systemctl").args(["show", "-p", "MainPID", "--value", unit]))
+        .ok()
+        .and_then(|o| o.stdout.trim().parse::<u32>().ok())
+        .filter(|p| *p > 0)
+        .ok_or_else(|| other(format!("{unit} has no running main process")))?;
+    let real = |p: &str| {
+        sys.query(&Cmd::new("readlink").args(["-f", p]))
+            .ok()
+            .map(|o| o.stdout.trim().to_string())
+            .filter(|t| !t.is_empty())
+    };
+    let running = real(&format!("/proc/{pid}/exe"));
+    let want = real(&expected.display().to_string());
+    match (running, want) {
+        (Some(r), Some(w)) if r == w => Ok(()),
+        (r, w) => Err(other(format!(
+            "{unit} runs {}, not {}",
+            r.unwrap_or_else(|| "an unreadable executable".into()),
+            w.unwrap_or_else(|| expected.display().to_string())
+        ))),
+    }
+}
+
 /// Install the forge, or adopt the one that runs. Returns the lines to report.
 pub fn install(sys: &dyn System, f: &ForgeInstall) -> Result<Vec<String>> {
     let s = f
@@ -324,19 +512,7 @@ pub fn install(sys: &dyn System, f: &ForgeInstall) -> Result<Vec<String>> {
     root_required(sys)?;
     // Everything that can refuse does so before the first write.
     let ini = PathBuf::from(render::ini_path(s));
-    let adopting = sys.exists(&ini);
-    if adopting {
-        let text = sys.read_to_string(&ini).map_err(io_at(&ini))?;
-        let differs = adopt::problems(&text, f, s);
-        if !differs.is_empty() {
-            return Err(other(format!(
-                "{} exists and is not what [forge_install] describes; the install never rewrites it. \
-                 Change the configuration or the file: {}",
-                ini.display(),
-                differs.join("; ")
-            )));
-        }
-    }
+    let adopting = adoption_check(sys, f)?;
     executables_are_roots(sys, f, s)?;
     let mut out = Vec::new();
     let data = Path::new(&s.data_dir);
@@ -382,7 +558,26 @@ pub fn install(sys: &dyn System, f: &ForgeInstall) -> Result<Vec<String>> {
     sys.chmod(&bin, 0o755).map_err(io_at(&bin))?;
     let release = fetch_release(sys, f, s, &f.version)?;
     let before = preserve_current(sys, f, s)?;
-    let relinked = before.as_deref() != Some(release.as_path());
+    let relinked = before.as_deref() != Some(resolved(sys, &release).as_path());
+    let unit = render::unit_path(f, s);
+    let also = if adopting {
+        adopt::writable_paths(&sys.read_to_string(&ini).map_err(io_at(&ini))?, s)
+    } else {
+        Vec::new()
+    };
+    let unit_text = render::systemd_unit(f, s, &also);
+    let unit_changed = sys.read_to_string(&unit).ok().as_deref() != Some(unit_text.as_str());
+    // A forge that runs keeps the binary and the unit it started with until it is restarted: the
+    // marker is written first, so a run stopped after the files changed still restarts it.
+    let marker = restart_marker(f, s);
+    if adopting && (relinked || unit_changed) {
+        sys.write(
+            &marker,
+            b"restart the service onto the installed files\n",
+            0o644,
+        )
+        .map_err(io_at(&marker))?;
+    }
     if relinked {
         link_binary(sys, f, &release)?;
     }
@@ -393,14 +588,6 @@ pub fn install(sys: &dyn System, f: &ForgeInstall) -> Result<Vec<String>> {
             .map_err(io_at(&ini))?;
         chown(sys, s, &ini, false)?;
     }
-    let unit = render::unit_path(f, s);
-    let also = if adopting {
-        adopt::writable_paths(&sys.read_to_string(&ini).map_err(io_at(&ini))?, s)
-    } else {
-        Vec::new()
-    };
-    let unit_text = render::systemd_unit(f, s, &also);
-    let unit_changed = sys.read_to_string(&unit).ok().as_deref() != Some(unit_text.as_str());
     if unit_changed {
         sys.write(&unit, unit_text.as_bytes(), 0o644)
             .map_err(io_at(&unit))?;
@@ -410,11 +597,14 @@ pub fn install(sys: &dyn System, f: &ForgeInstall) -> Result<Vec<String>> {
     run_ok(sys, &Cmd::new("systemctl").arg("daemon-reload"))?;
     let name = render::unit_name(f);
     run_ok(sys, &Cmd::new("systemctl").args(["enable", "--now", &name]))?;
-    if adopting && (relinked || unit_changed) {
-        // A running service keeps the binary and the unit it started with.
+    if sys.exists(&marker) {
         run_ok(sys, &Cmd::new("systemctl").args(["restart", &name]))?;
     }
     wait_listening(sys, s)?;
+    verify_running(sys, &name, &release)?;
+    if sys.exists(&marker) {
+        sys.remove_file(&marker).map_err(io_at(&marker))?;
+    }
     out.push(format!("{} is running on {}", f.product, s.listen));
     out.extend(owner_account(sys, f, s)?);
     out.push(format!(
@@ -436,6 +626,10 @@ fn nonce() -> String {
 fn owner_account(sys: &dyn System, f: &ForgeInstall, s: &ForgeServer) -> Result<Vec<String>> {
     let file = PathBuf::from(&s.admin_token_file);
     if sys.exists(&file) {
+        // A run stopped between writing the file (root's, 0600) and handing it to the service
+        // user left it unreadable by provisioning: the hand-over is repeated every time.
+        sys.chmod(&file, 0o600).map_err(io_at(&file))?;
+        chown(sys, s, &file, false)?;
         return Ok(vec![format!("owner token: {} present", file.display())]);
     }
     if sys.dry_run() {
@@ -534,7 +728,9 @@ pub fn upgrade_allowed(f: &ForgeInstall, to: &str) -> Result<()> {
     Ok(())
 }
 
-/// Switch to `release` and start the service; `Ok` only when it answers.
+/// Switch to `release` and restart the service; `Ok` only when it answers and the process that
+/// answers is that executable. A restart, not a start: a process the previous attempt left
+/// running is replaced, not kept.
 fn switch_and_start(
     sys: &dyn System,
     f: &ForgeInstall,
@@ -543,8 +739,9 @@ fn switch_and_start(
     unit: &str,
 ) -> Result<()> {
     link_binary(sys, f, release)?;
-    run_ok(sys, &Cmd::new("systemctl").args(["start", unit]))?;
-    wait_listening(sys, s)
+    run_ok(sys, &Cmd::new("systemctl").args(["restart", unit]))?;
+    wait_listening(sys, s)?;
+    verify_running(sys, unit, release)
 }
 
 /// Upgrade to `to`: fetch and verify it, keep what runs now where a rollback can find it, dump
@@ -660,12 +857,94 @@ unit_dir = "{d}/units"
 
     /// A host that answers `id -u` as root, has no service user yet unless `service_uid` says
     /// which it is, and downloads `body` whose hash is published as `hash`.
+    /// A directory with the modes the install demands, whatever the caller's umask.
+    fn mkdir755(p: &Path) {
+        std::fs::create_dir_all(p).unwrap();
+        std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+
+    /// Whoever made `dir` stands for root in a test: the install trusts the directories it owns.
+    fn trust_the_test_user(dir: &Path) -> u32 {
+        // The fixture root's mode is the test's to set, not the caller's umask's.
+        std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(dir).unwrap());
+        set_test_trust(uid, dir);
+        uid
+    }
+
+    #[derive(Default)]
+    struct HostOpts {
+        service_uid: Option<u32>,
+        /// The first command whose line contains this fails.
+        fail: Option<&'static str>,
+        /// What the service manager's main process runs, whatever is linked.
+        running: Option<PathBuf>,
+    }
+
     fn host_with(dir: &Path, body: &'static [u8], hash: String, service_uid: Option<u32>) -> Fake {
+        host_opts(
+            dir,
+            body,
+            hash,
+            HostOpts {
+                service_uid,
+                ..HostOpts::default()
+            },
+        )
+    }
+
+    /// [`host_with`], where the first command whose line contains `fail` fails.
+    fn host_failing(
+        dir: &Path,
+        body: &'static [u8],
+        hash: String,
+        service_uid: Option<u32>,
+        fail: Option<&'static str>,
+    ) -> Fake {
+        host_opts(
+            dir,
+            body,
+            hash,
+            HostOpts {
+                service_uid,
+                fail,
+                ..HostOpts::default()
+            },
+        )
+    }
+
+    fn host_opts(dir: &Path, body: &'static [u8], hash: String, o: HostOpts) -> Fake {
+        let HostOpts {
+            service_uid,
+            fail,
+            running,
+        } = o;
         let sys = Fake::new(dir, Os::Linux);
-        std::fs::create_dir_all(dir.join("links")).unwrap();
+        trust_the_test_user(dir);
+        mkdir755(&dir.join("links"));
         let root = dir.to_path_buf();
+        let tripped = std::cell::Cell::new(false);
+        let linked = std::cell::RefCell::new(String::new());
         sys.on(move |c| {
             let line = c.line();
+            if fail.is_some_and(|pat| line.contains(pat)) && !tripped.replace(true) {
+                return Output::failure(1, "boom");
+            }
+            if line.starts_with("ln -sfn") {
+                *linked.borrow_mut() = c.args[1].clone();
+            }
+            if line.starts_with("systemctl show") {
+                return Output::success("777\n");
+            }
+            if line == "readlink -f /proc/777/exe" {
+                let running = running
+                    .as_ref()
+                    .map_or_else(|| linked.borrow().clone(), |p| p.display().to_string());
+                return match std::fs::canonicalize(running) {
+                    Ok(p) => Output::success(format!("{}\n", p.display())),
+                    Err(_) => Output::success(""),
+                };
+            }
             if line == "id -u" {
                 return Output::success("0\n");
             }
@@ -877,7 +1156,7 @@ unit_dir = "{d}/units"
         assert!(
             runs.iter()
                 .filter(|r| r.contains("forgejo:forgejo"))
-                .all(|r| r.ends_with("/data/tokens")),
+                .all(|r| r.ends_with("/data/tokens") || r.ends_with("/data/admin.token")),
             "only tokens is the service's to take over: {runs:#?}"
         );
         assert!(
@@ -938,7 +1217,7 @@ unit_dir = "{d}/units"
         let f = forge(dir.path());
         let sys = host_with(dir.path(), b"binary", sha(b"binary", "15.0.12"), Some(4242));
         let bin = dir.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
+        mkdir755(&bin);
         std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o777))
             .unwrap();
         let e = install(&sys, &f).unwrap_err().to_string();
@@ -1023,24 +1302,51 @@ unit_dir = "{d}/units"
     }
 
     /// An installed 15.0.12 that an upgrade to 15.0.13 starts from; commands whose line contains
-    /// `fail` fail (only the first one with `fail_once`).
-    fn upgradable(dir: &Path, fail: &'static str, fail_once: bool) -> (ForgeInstall, Fake) {
+    /// `fail` fail (only the first one with `fail_once`). With `stuck`, the process the service
+    /// manager reports runs the new binary whatever is linked: a new process that was left running.
+    fn upgradable(
+        dir: &Path,
+        fail: &'static str,
+        fail_once: bool,
+        stuck: bool,
+    ) -> (ForgeInstall, Fake) {
         let f = forge(dir);
         let body: &'static [u8] = b"newer";
         let old = dir.join("bin/forgejo-15.0.12");
-        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        mkdir755(&dir.join("bin"));
         std::fs::write(&old, b"old").unwrap();
         let sys = Fake::new(dir, Os::Linux);
-        std::fs::create_dir_all(dir.join("links")).unwrap();
+        trust_the_test_user(dir);
+        mkdir755(&dir.join("links"));
         std::fs::write(dir.join("links/forgejo"), b"link").unwrap();
         let root = dir.to_path_buf();
         let hash = sha(body, "15.0.13");
         let tripped = std::cell::Cell::new(false);
-        let old_s = std::fs::canonicalize(&old).unwrap().display().to_string();
+        let new_s = dir.join("bin/forgejo-15.0.13").display().to_string();
+        let linked =
+            std::cell::RefCell::new(std::fs::canonicalize(&old).unwrap().display().to_string());
+        let old_s = linked.borrow().clone();
         sys.on(move |c| {
             let line = c.line();
             if !fail.is_empty() && line.contains(fail) && !(fail_once && tripped.replace(true)) {
                 return Output::failure(1, "boom");
+            }
+            if line.starts_with("ln -sfn") {
+                *linked.borrow_mut() = c.args[1].clone();
+            }
+            if line.starts_with("systemctl show") {
+                return Output::success("777\n");
+            }
+            if line == "readlink -f /proc/777/exe" {
+                let running = if stuck {
+                    new_s.clone()
+                } else {
+                    linked.borrow().clone()
+                };
+                return match std::fs::canonicalize(&running) {
+                    Ok(p) => Output::success(format!("{}\n", p.display())),
+                    Err(_) => Output::success(""),
+                };
             }
             if line == "id -u" {
                 return Output::success("0\n");
@@ -1052,7 +1358,14 @@ unit_dir = "{d}/units"
                 return Output::success("x86_64\n");
             }
             if line.starts_with("readlink") {
-                return Output::success(format!("{old_s}\n"));
+                let arg = c.args.last().unwrap();
+                if arg.ends_with("links/forgejo") {
+                    return Output::success(format!("{old_s}\n"));
+                }
+                return match std::fs::canonicalize(arg) {
+                    Ok(p) => Output::success(format!("{}\n", p.display())),
+                    Err(_) => Output::success(""),
+                };
             }
             if line.starts_with("curl") {
                 let to = c.args[c.args.iter().position(|a| a == "--output").unwrap() + 1].clone();
@@ -1072,14 +1385,14 @@ unit_dir = "{d}/units"
     #[test]
     fn an_upgrade_dumps_stops_switches_and_starts_in_that_order() {
         let dir = tempfile::tempdir().unwrap();
-        let (f, sys) = upgradable(dir.path(), "", false);
+        let (f, sys) = upgradable(dir.path(), "", false, false);
         let out = upgrade(&sys, &f, "15.0.13").unwrap();
         let runs = sys.runs();
         let at = |needle: &str| runs.iter().position(|r| r.contains(needle)).unwrap();
         assert!(at("curl") < at(" dump "));
         assert!(at(" dump ") < at("systemctl stop forgejo.service"));
         assert!(at("systemctl stop") < at("mv -T"));
-        assert!(at("mv -T") < at("systemctl start forgejo.service"));
+        assert!(at("mv -T") < at("systemctl restart forgejo.service"));
         assert!(
             out.iter()
                 .any(|l| l.contains("[forge_install] version = \"15.0.13\""))
@@ -1091,7 +1404,7 @@ unit_dir = "{d}/units"
     fn a_failure_after_the_stop_goes_back_and_says_it_was_verified() {
         let dir = tempfile::tempdir().unwrap();
         // The first switch to the new binary fails; the rollback's succeeds.
-        let (f, sys) = upgradable(dir.path(), "mv -T", true);
+        let (f, sys) = upgradable(dir.path(), "mv -T", true, false);
         let e = upgrade(&sys, &f, "15.0.13").unwrap_err().to_string();
         assert!(e.contains("previous binary is back and answers"), "{e}");
         let runs = sys.runs();
@@ -1106,7 +1419,7 @@ unit_dir = "{d}/units"
             "the old binary is linked back: {runs:#?}"
         );
         assert!(
-            runs.last().unwrap().contains("systemctl start"),
+            runs.last().unwrap().contains("systemctl restart"),
             "{runs:#?}"
         );
     }
@@ -1114,8 +1427,8 @@ unit_dir = "{d}/units"
     #[test]
     fn a_rollback_that_fails_is_reported_as_failed_not_as_done() {
         let dir = tempfile::tempdir().unwrap();
-        // Every start fails: the new service does not come up and neither does the old.
-        let (f, sys) = upgradable(dir.path(), "systemctl start", false);
+        // Every restart fails: the new service does not come up and neither does the old.
+        let (f, sys) = upgradable(dir.path(), "systemctl restart", false, false);
         let e = upgrade(&sys, &f, "15.0.13").unwrap_err().to_string();
         assert!(e.contains("ROLLBACK FAILED"), "{e}");
         assert!(!e.contains("is back and answers"), "{e}");
@@ -1124,11 +1437,213 @@ unit_dir = "{d}/units"
     #[test]
     fn an_upgrade_with_nothing_to_go_back_to_stops_before_stopping_the_service() {
         let dir = tempfile::tempdir().unwrap();
-        let (f, sys) = upgradable(dir.path(), "", false);
+        let (f, sys) = upgradable(dir.path(), "", false, false);
         std::fs::remove_file(dir.path().join("links/forgejo")).unwrap();
         let e = upgrade(&sys, &f, "15.0.13").unwrap_err().to_string();
         assert!(e.contains("no installed forgejo to go back to"), "{e}");
         assert!(sys.runs().iter().all(|r| !r.contains("systemctl stop")));
+    }
+
+    #[test]
+    fn a_writable_higher_ancestor_of_the_releases_is_refused_before_any_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = forge(dir.path());
+        // bin_dir is two levels below a directory that others can write.
+        let open = dir.path().join("open");
+        mkdir755(&open);
+        std::fs::set_permissions(&open, std::os::unix::fs::PermissionsExt::from_mode(0o777))
+            .unwrap();
+        mkdir755(&open.join("deep"));
+        f.server.as_mut().unwrap().bin_dir = Some(open.join("deep/bin").display().to_string());
+        let sys = host_with(dir.path(), b"binary", sha(b"binary", "15.0.12"), Some(4242));
+        let e = install(&sys, &f).unwrap_err().to_string();
+        assert!(e.contains("open is group- or world-writable"), "{e}");
+        assert!(sys.runs().is_empty(), "{:?}", sys.runs());
+    }
+
+    #[test]
+    fn an_ancestor_owned_by_another_account_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let sys = host_with(dir.path(), b"binary", sha(b"binary", "15.0.12"), Some(4242));
+        // Root, for this test, is somebody else than the user that made the directories.
+        let me = trust_the_test_user(dir.path());
+        set_test_trust(me + 1, dir.path());
+        let e = install(&sys, &f).unwrap_err().to_string();
+        assert!(e.contains("not root"), "{e}");
+        assert!(sys.runs().is_empty());
+    }
+
+    #[test]
+    fn the_binary_is_looked_at_through_its_links() {
+        let dir = tempfile::tempdir().unwrap();
+        // The binary's directory is a link to a directory others can write.
+        let open = dir.path().join("open");
+        mkdir755(&open);
+        std::fs::set_permissions(&open, std::os::unix::fs::PermissionsExt::from_mode(0o777))
+            .unwrap();
+        std::fs::remove_dir(dir.path().join("links")).ok();
+        let mut f = forge(dir.path());
+        let sys = host_with(dir.path(), b"binary", sha(b"binary", "15.0.12"), Some(4242));
+        std::fs::remove_dir(dir.path().join("links")).unwrap();
+        std::os::unix::fs::symlink(&open, dir.path().join("links")).unwrap();
+        f.binary = dir.path().join("links/forgejo").display().to_string();
+        let e = install(&sys, &f).unwrap_err().to_string();
+        assert!(e.contains("group- or world-writable"), "{e}");
+    }
+
+    #[test]
+    fn a_retry_with_nothing_left_to_change_still_restarts_a_running_forge_onto_the_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, _, _) = populated(dir.path());
+        // The first run changes the link and the unit, then stops before the restart.
+        let sys = host_failing(
+            dir.path(),
+            b"binary",
+            sha(b"binary", "15.0.12"),
+            None,
+            Some("systemctl daemon-reload"),
+        );
+        install(&sys, &f).unwrap_err();
+        let marker = dir.path().join("bin/.restart-pending");
+        assert!(
+            marker.exists(),
+            "the pending restart is recorded before anything changes"
+        );
+        assert!(
+            sys.runs().iter().all(|r| !r.contains("systemctl restart")),
+            "{:?}",
+            sys.runs()
+        );
+        // The retry finds the link and the unit as wanted. Only the marker says what is owed.
+        let release = dir.path().join("bin/forgejo-15.0.12");
+        std::fs::remove_file(dir.path().join("links/forgejo")).unwrap();
+        std::os::unix::fs::symlink(&release, dir.path().join("links/forgejo")).unwrap();
+        let sys = host_opts(
+            dir.path(),
+            b"binary",
+            sha(b"binary", "15.0.12"),
+            HostOpts {
+                service_uid: Some(4242),
+                running: Some(release.clone()),
+                ..HostOpts::default()
+            },
+        );
+        install(&sys, &f).unwrap();
+        let runs = sys.runs();
+        assert!(
+            runs.iter().all(|r| !r.starts_with("ln -sfn")),
+            "nothing to relink: {runs:#?}"
+        );
+        assert!(
+            runs.iter()
+                .any(|r| r == "systemctl restart forgejo.service"),
+            "{runs:#?}"
+        );
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_restart_that_leaves_another_executable_running_is_not_reported_as_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, _, _) = populated(dir.path());
+        // The service manager reports a main process that runs something else than the release.
+        let other = dir.path().join("links/other");
+        std::fs::write(&other, b"x").unwrap();
+        let sys = host_opts(
+            dir.path(),
+            b"binary",
+            sha(b"binary", "15.0.12"),
+            HostOpts {
+                service_uid: Some(4242),
+                running: Some(other),
+                ..HostOpts::default()
+            },
+        );
+        let e = install(&sys, &f).unwrap_err().to_string();
+        assert!(
+            e.contains("runs ") && e.contains("links/other") && e.contains("not "),
+            "{e}"
+        );
+        assert!(
+            dir.path().join("bin/.restart-pending").exists(),
+            "the owed restart stays owed"
+        );
+    }
+
+    #[test]
+    fn a_forge_running_from_another_configuration_file_is_not_started_a_second_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
+        let unit = dir.path().join("units/forgejo.service");
+        std::fs::create_dir_all(dir.path().join("units")).unwrap();
+        std::fs::write(
+            &unit,
+            "[Service]\nExecStart=/usr/local/bin/forgejo web --config /etc/forgejo/app.ini\n",
+        )
+        .unwrap();
+        let e = install(&sys, &f).unwrap_err().to_string();
+        assert!(e.contains("runs from /etc/forgejo/app.ini"), "{e}");
+        assert!(sys.runs().is_empty());
+        // The same unit with its app.ini missing is not a fresh install either.
+        std::fs::write(
+            &unit,
+            format!(
+                "[Service]\nExecStart=/x web --config {}/data/custom/conf/app.ini\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+        let e = install(&sys, &f).unwrap_err().to_string();
+        assert!(e.contains("not a fresh install"), "{e}");
+        assert!(sys.runs().is_empty());
+    }
+
+    #[test]
+    fn an_owner_token_file_left_by_an_interrupted_run_is_handed_over_on_the_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        // The token file is written (root's, 0600); the hand-over to the service user fails.
+        let sys = host_failing(
+            dir.path(),
+            b"binary",
+            sha(b"binary", "15.0.12"),
+            None,
+            Some("/data/admin.token"),
+        );
+        install(&sys, &f).unwrap_err();
+        let token = dir.path().join("data/admin.token");
+        assert!(
+            token.exists(),
+            "the file was written before the hand-over failed"
+        );
+        assert_eq!(sys.mode(&token).unwrap(), 0o600);
+        let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
+        install(&sys, &f).unwrap();
+        let runs = sys.runs();
+        assert!(
+            runs.iter().any(
+                |r| r.starts_with("chown forgejo:forgejo ") && r.ends_with("/data/admin.token")
+            ),
+            "the retry hands the file over: {runs:#?}"
+        );
+        assert!(runs.iter().all(|r| !r.contains("generate-access-token")));
+    }
+
+    #[test]
+    fn a_new_process_left_running_means_the_rollback_is_reported_as_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        // The switch fails; the process the manager reports is the new binary even after the
+        // restart onto the old one.
+        let (f, sys) = upgradable(dir.path(), "mv -T", true, true);
+        let e = upgrade(&sys, &f, "15.0.13").unwrap_err().to_string();
+        assert!(e.contains("ROLLBACK FAILED"), "{e}");
+        assert!(
+            e.contains("forgejo-15.0.13"),
+            "the error names what still runs: {e}"
+        );
+        assert!(!e.contains("is back and answers"), "{e}");
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub mod probe;
 pub mod provision;
 pub mod render;
 pub mod rights;
+pub mod scopes;
 pub mod verify;
 
 /// The forge's own command line, for the host's service account: `--config` and
