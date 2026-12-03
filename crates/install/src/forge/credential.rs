@@ -1304,6 +1304,79 @@ file = "{d}/cred/forge.token"
         assert!(via_link.exists());
     }
 
+    #[test]
+    fn one_directory_reached_by_two_names_is_one_entry_and_a_hard_link_is_not() {
+        let same = |_: &Path, _: &Path| Ok(true);
+        let never = |_: &Path, _: &Path| Ok(false);
+        let (a, b) = (
+            Path::new("/srv/forge/cred/f.git-include"),
+            Path::new("/var/lib/forgejo/cred/f.git-include"),
+        );
+        // A bind mount: two names for one directory, one final name.
+        assert!(crate::sys::same_entry_by(a, b, &same).unwrap());
+        // Not one directory: two files.
+        assert!(!crate::sys::same_entry_by(a, b, &never).unwrap());
+        // Another final name in the same directory is a hard link, however the parents compare.
+        let linked = Path::new("/srv/forge/cred/second-name.git-include");
+        assert!(!crate::sys::same_entry_by(a, linked, &same).unwrap());
+        assert!(crate::sys::same_entry_by(a, a, &never).unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_destination_reached_through_a_bind_mounted_parent_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let file = dir.path().join("cred/forge.token");
+        std::fs::create_dir_all(dir.path().join("cred")).unwrap();
+        // The same directory under a second name (two real directories stand in for a bind mount
+        // the System is told about).
+        let mount = dir.path().join("mounted");
+        std::fs::create_dir_all(&mount).unwrap();
+        let named = mount.join("forge.token.git-include");
+        std::fs::write(
+            &named,
+            format!(
+                "{INCLUDE_HEADER}; holds no token.\n[credential \"https://old.example\"]\n\thelper = \"!f() {{ cat '{}'; }}; f\"\n",
+                file.display()
+            ),
+        )
+        .unwrap();
+        let http = forge_of(ForgeRole::Bridge, "", "bridge-a");
+        // Not the same directory: an earlier include of ours, retired.
+        let sys = Fake::new(dir.path(), crate::Os::Linux);
+        lists(&sys, format!("{}\n", named.display()));
+        install_credential(&sys, &f, &http, "tok", &att("tok"))
+            .await
+            .unwrap();
+        assert!(!named.exists());
+        // The same directory by another name: the active include, kept and not registered twice.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&named, "x").unwrap();
+        let sys = Fake::new(dir.path(), crate::Os::Linux);
+        sys.same_dirs
+            .borrow_mut()
+            .push((dir.path().join("cred"), mount.clone()));
+        lists(&sys, format!("{}\n", named.display()));
+        let out = install_credential(&sys, &f, &http, "tok", &att("tok"))
+            .await
+            .unwrap();
+        assert!(
+            named.exists(),
+            "the entry just written was retired: {out:?}"
+        );
+        assert!(
+            sys.runs()
+                .iter()
+                .all(|r| !r.contains("--unset-all") && !r.contains("--add")),
+            "{:?}",
+            sys.runs()
+        );
+        assert!(
+            out.iter().any(|l| l.contains("already included")),
+            "{out:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_relative_include_is_read_where_the_file_that_lists_it_is() {
         let dir = tempfile::tempdir().unwrap();

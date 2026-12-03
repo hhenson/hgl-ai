@@ -1220,7 +1220,8 @@ off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
    home directory and a relative path is relative to the configuration file that lists it
    (`git config --show-origin`), not the working directory; one whose file is not known, or
    `~user/`, stops the install. A path that follows the destination through its atomic
-   replacement (`dir/./name`, a symbolic link) is the destination and is kept; a separate hard
+   replacement (`dir/./name`, a symbolic link, the same directory under another name such as a
+   bind mount, with the same final name) is the destination and is kept; a separate hard
    link to it is the same file only until the replacement, so it is retired like any earlier
    include. The Git value that was listed is the one unset. A section is retired for its token
    only when a `helper` value, parsed as Git parses it (quotes, escapes, comments), reads the
@@ -1299,8 +1300,9 @@ that context (its `url.<base>.insteadOf` rewrites applied, read with `git ls-rem
 takes it (`HostName` and `Port`, read with `ssh -G` in that context, given the port, the target and
 the remote command Git gives ssh, `git-upload-pack '<path>'`, so a `Match` on the command reads
 as it will in the fetch); one Git does not
-expand, a remote-helper address (`<transport>::<address>`), an ssh:// address with a `%` (Git decodes it before it splits it)
-or a `/~user` path, a replaced ssh program (`GIT_SSH`, `GIT_SSH_COMMAND`, `core.sshCommand`), a jump host or proxy command, or an
+expand, a remote-helper address (`<transport>::<address>`), an ssh:// address with a `%` (Git decodes only an ssh:// URL, before it splits it)
+or a `/~user` path (an scp-style address is read as it stands, `host:/~user/x` being
+`~user/x`; an scp-style address is always SSH, never taken at its literal host), a replaced ssh program (`GIT_SSH`, `GIT_SSH_COMMAND`, `core.sshCommand`), a jump host or proxy command, or an
 `ssh -G` that does not answer, has no known destination. An address of a kind the probe cannot test, with nothing else
 connecting, is "route UNKNOWN", which fails a confined host as well. A skill or a prompt names no forge address and no credential path; a test scans `skill/` and
 the bridge's prompts for the install's keys, the credential's file names, the API path and

@@ -72,7 +72,8 @@ pub fn host_port(url: &str) -> Option<(String, u16)> {
 /// when Git would read it differently from this: Git percent-decodes an `ssh://` URL before it
 /// splits it, so one with a `%` is not read here, and a `/~user` path is Git's to expand.
 fn ssh_parts(url: &str) -> Option<(Option<&str>, String, Option<u16>, &str)> {
-    if url.contains('%') {
+    // Git percent-decodes an `ssh://` URL and nothing else: the scp form is read as it stands.
+    if url.starts_with("ssh://") && url.contains('%') {
         return None;
     }
     let (authority, scp, path) = match url.split_once("://") {
@@ -83,7 +84,14 @@ fn ssh_parts(url: &str) -> Option<(Option<&str>, String, Option<u16>, &str)> {
         Some(_) => return None,
         None => {
             let (a, p) = url.split_once(':')?;
-            (a, true, p)
+            // `host:/~user/x` is `~user/x` to the remote shell.
+            (
+                a,
+                true,
+                p.strip_prefix('/')
+                    .filter(|r| r.starts_with('~'))
+                    .unwrap_or(p),
+            )
         }
     };
     if path.is_empty() || path.starts_with("/~") {
@@ -180,7 +188,9 @@ fn ssh_destination(sys: &dyn System, url: &str) -> Option<(String, u16)> {
 /// `git://` address is its own; an SSH one is wherever SSH's configuration takes it.
 fn destination(sys: &dyn System, url: &str) -> Option<(String, u16)> {
     let own = host_port(url)?;
-    if ssh_parts(url).is_some() || url.starts_with("ssh://") {
+    // An scp-style address is SSH, and is never taken at its literal host: when the destination
+    // cannot be established it is unknown.
+    if url.starts_with("ssh://") || !url.contains("://") {
         return ssh_destination(sys, url);
     }
     Some(own)
@@ -574,6 +584,55 @@ binary = "/usr/local/bin/forgejo"
                 }
             });
             *sys.only_hosts.borrow_mut() = Some(vec!["real.example".to_string()]);
+            let out = run(&sys, &f, &broken).await;
+            assert!(out.contains("route UNKNOWN"), "{url}: {out}");
+        }
+        // scp-style is SSH wherever ssh_parts declines it: never measured at its literal host.
+        // Git reads `%` in it literally and strips the slash of `/~user`; a host ssh would take
+        // for an option, and one whose configuration cannot be read, are unknown.
+        for (url, remote) in [
+            (
+                "forge-alias:repos%2Fone/two.git",
+                "git-upload-pack 'repos%2Fone/two.git'",
+            ),
+            (
+                "git@forge-alias:/~user/one.git",
+                "git-upload-pack '~user/one.git'",
+            ),
+        ] {
+            f.clone_urls = [("one".to_string(), url.to_string())].into();
+            sys.on(move |c| {
+                if c.line().contains("ls-remote --get-url") {
+                    Output::success(format!("{}\n", c.args.last().unwrap()))
+                } else if c.line().starts_with("ssh -G") {
+                    assert!(c.line().ends_with(remote), "{}", c.line());
+                    Output::success("hostname real.example\nport 2222\n")
+                } else {
+                    Output::success("")
+                }
+            });
+            *sys.only_hosts.borrow_mut() = Some(vec!["forge-alias".to_string()]);
+            let out = run(&sys, &f, &broken).await;
+            assert!(
+                out.contains("route FAIL"),
+                "{url}: the alias is not where ssh goes: {out}"
+            );
+            *sys.only_hosts.borrow_mut() = Some(vec!["real.example".to_string()]);
+            assert!(run(&sys, &f, &broken).await.contains("route ok"), "{url}");
+        }
+        for url in ["-x.example:one.git", "forge-alias:", "git@forge-alias:/~"] {
+            f.clone_urls = [("one".to_string(), url.to_string())].into();
+            sys.on(|c| {
+                if c.line().contains("ls-remote --get-url") {
+                    Output::success(format!("{}\n", c.args.last().unwrap()))
+                } else if c.line().starts_with("ssh -G") {
+                    Output::failure(255, "ssh: bad address")
+                } else {
+                    Output::success("")
+                }
+            });
+            *sys.only_hosts.borrow_mut() =
+                Some(vec!["forge-alias".to_string(), "-x.example".to_string()]);
             let out = run(&sys, &f, &broken).await;
             assert!(out.contains("route UNKNOWN"), "{url}: {out}");
         }
