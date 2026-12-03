@@ -384,10 +384,10 @@ impl SlowAck {
         (intercepted_rx, release_tx)
     }
 
-    /// Strip `header_name` from outbound HPUB frames to `subject` (simulating a server that
-    /// ignores that header).
-    fn strip_outbound_header(&self, subject: String, header_name: String) {
-        self.state.lock().unwrap().strip_header = Some((subject, header_name));
+    /// Strip `header_name` from outbound HPUB frames whose subject starts with `subject_prefix`
+    /// (simulating a server that ignores that header).
+    fn strip_outbound_header(&self, subject_prefix: String, header_name: String) {
+        self.state.lock().unwrap().strip_header = Some((subject_prefix, header_name));
     }
 
     fn delayed(&self) -> usize {
@@ -415,8 +415,8 @@ impl SlowAck {
                     if matches!(words[0].as_str(), "PUB" | "HPUB") && words.len() >= 4 {
                         let mut s = st.lock().unwrap();
                         if words[0] == "HPUB"
-                            && let Some((ref subject, ref header_name)) = s.strip_header
-                            && words[1] == *subject
+                            && let Some((ref subject_prefix, ref header_name)) = s.strip_header
+                            && words[1].starts_with(subject_prefix)
                         {
                             frame = strip_hpub_header(&frame, header_name);
                         }

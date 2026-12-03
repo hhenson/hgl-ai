@@ -1265,9 +1265,10 @@ async fn fence_check_requires_10070_on_msg_id_probe_and_fails_closed_on_races(la
     let proxy = SlowAck::start(&hub.url).await;
     let bus = hub.connect_at(&proxy.url, HubRole::Admin).await;
 
-    // Hold Probe 3's HPUB (skip 0 = Probe 1, skip 1 = Probe 2, skip 2 = Probe 3 attempt 1).
+    // Hold Probe 3's HPUB (skip 0 = Probe 1 on `epoch.p`; Probe 2 targets `epoch`;
+    // skip 1 = Probe 3 attempt 1 on `epoch.p`).
     // Advance the stream on ALL 4 retry attempts of Probe 3 so every attempt gets 10071.
-    let mut hold = Some(proxy.hold_nth_outbound(format!("$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"), 2));
+    let mut hold = Some(proxy.hold_nth_outbound(format!("$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"), 1));
     let check_task = tokio::spawn(async move {
         let r = bus.timers_fence_check().await;
         (bus, r)
@@ -1549,12 +1550,12 @@ async fn empty_bucket_probe_rejects_cleanly_with_no_cleanup_and_interrupted_prob
     }
 }
 
-/// r5 round 3 Findings 3 & 4 (P2): Probe 2 uses distinguishable revisions for destination
-/// (`epoch.p`) and selected subject (`$KV.HGL_TIMERS.>` when `cur_own == 0`, or a fresh
-/// absent subject when `cur_own > 0`). A healthy connection passes; a proxy stripping
-/// `Nats-Expected-Last-Subject-Sequence-Subject` (simulating a server that ignores the
-/// selector) causes Probe 2 to be accepted and fail closed WITHOUT emitting any cleanup
-/// write that could fence a successor.
+/// r5 round 3 Findings 3 & 4 (P2): Probe 2 asserts a live destination's nonzero revision
+/// (`epoch` when `epoch.p` is absent, or `epoch.p` when present) against a fresh random
+/// absent selector (`inc.probe.<nonce>`). A healthy connection passes without advancing the
+/// stream; a proxy stripping `Nats-Expected-Last-Subject-Sequence-Subject` (simulating a
+/// server that ignores the selector) causes Probe 2 to be accepted and fail closed WITHOUT
+/// emitting any cleanup write or corrupting `epoch`.
 async fn incarnation_capability_probe_distinguishes_subject_selector_from_destination(
     layout: Layout,
 ) {
@@ -1565,19 +1566,20 @@ async fn incarnation_capability_probe_distinguishes_subject_selector_from_destin
     let seq_before = direct.timers_last_sequence().await.unwrap();
     assert_eq!(seq_before, 2);
 
-    // Control 1 (healthy server honoring the subject selector): passes cleanly without
-    // advancing the stream.
+    // Control 1 (healthy server honoring the subject selector, `cur_own == 0`): passes
+    // cleanly without advancing the stream.
     let proxy_ok = SlowAck::start(&hub.url).await;
     let bus_ok = hub.connect_at(&proxy_ok.url, HubRole::Admin).await;
     bus_ok.timers_fence_check().await.unwrap();
     assert_eq!(direct.timers_last_sequence().await.unwrap(), seq_before);
 
-    // Control 2 (strip `Nats-Expected-Last-Subject-Sequence-Subject` on `epoch.p`): the
-    // server falls back to checking `epoch.p`'s own revision (0 == 0), accepts Probe 2,
-    // and `timers_fence_check()` fails closed WITHOUT emitting any cleanup purge!
+    // Control 2 (strip `Nats-Expected-Last-Subject-Sequence-Subject` across HGL_TIMERS):
+    // the server falls back to checking `epoch`'s own revision (2 == 2), accepts Probe 2,
+    // and `timers_fence_check()` fails closed WITHOUT emitting any cleanup purge or
+    // corrupting `epoch`'s payload.
     let proxy_bad = SlowAck::start(&hub.url).await;
     proxy_bad.strip_outbound_header(
-        format!("$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"),
+        format!("$KV.{KV_TIMERS}."),
         "Nats-Expected-Last-Subject-Sequence-Subject".into(),
     );
     let bus_bad = hub.connect_at(&proxy_bad.url, HubRole::Admin).await;
@@ -1592,17 +1594,41 @@ async fn incarnation_capability_probe_distinguishes_subject_selector_from_destin
         seq_before + 1,
         "unexpectedly accepted probe must emit zero cleanup writes"
     );
+    assert_eq!(
+        direct.timers_epoch().await.unwrap().unwrap().holder,
+        "seed",
+        "unexpectedly accepted Probe 2 must not corrupt epoch"
+    );
 
-    // Control 3 (`cur_own > 0`: `epoch.p` now exists at rev 3): healthy server passes
+    // Control 3 (`cur_own > 0`: pre-existing `epoch.p` at rev 4): healthy server passes
     // without advancing the stream, and stripping the selector STILL fails closed!
+    let js = hub.raw().await;
+    let id = direct.timers_identity().await.unwrap();
+    let mut h = async_nats::HeaderMap::new();
+    h.insert(
+        async_nats::header::NATS_MESSAGE_ID,
+        async_nats::HeaderValue::from(format!("hgl.probe.{id}.preexisting")),
+    );
+    js.publish_with_headers(
+        format!("$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"),
+        h,
+        b"fence probe".as_slice().into(),
+    )
+    .await
+    .unwrap()
+    .await
+    .unwrap();
+    let seq_with_probe = direct.timers_last_sequence().await.unwrap();
+    assert_eq!(seq_with_probe, seq_before + 2);
+
     let proxy_ok2 = SlowAck::start(&hub.url).await;
     let bus_ok2 = hub.connect_at(&proxy_ok2.url, HubRole::Admin).await;
     bus_ok2.timers_fence_check().await.unwrap();
-    assert_eq!(direct.timers_last_sequence().await.unwrap(), seq_before + 1);
+    assert_eq!(direct.timers_last_sequence().await.unwrap(), seq_with_probe);
 
     let proxy_bad2 = SlowAck::start(&hub.url).await;
     proxy_bad2.strip_outbound_header(
-        format!("$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"),
+        format!("$KV.{KV_TIMERS}."),
         "Nats-Expected-Last-Subject-Sequence-Subject".into(),
     );
     let bus_bad2 = hub.connect_at(&proxy_bad2.url, HubRole::Admin).await;
@@ -1613,23 +1639,26 @@ async fn incarnation_capability_probe_distinguishes_subject_selector_from_destin
     );
     assert_eq!(
         direct.timers_last_sequence().await.unwrap(),
-        seq_before + 2,
+        seq_with_probe + 1,
         "unexpectedly accepted probe with cur_own > 0 must emit zero cleanup writes"
     );
 
     assert!(seed.release().await.unwrap());
 }
 
-/// r5 review 5580 (P2 `fence.rs:731`): delayed capability probes (Probe 2 when `cur_own == 0`
-/// and `cur_own > 0`, both direct and during `from_lease`, plus Probe 1 against an empty
-/// replacement bucket) cannot append `epoch.p` to a replacement bucket whose tip matches,
-/// and the successor's next fenced write succeeds.
+/// r5 reviews 5580 & 5594 (P2 `fence.rs`): delayed capability probes (Probe 2 when
+/// `cur_own == 0` and `cur_own > 0`, both direct and during `from_lease`, plus Probe 1 and
+/// Probe 3) are side-effect-free across ALL replacement stream states:
+/// - active successor at matching nonzero tip (verifying successor's next write succeeds),
+/// - empty purged replacement retaining the matching nonzero tip (`messages == 0`,
+///   `last_sequence == cur_tip`), and
+/// - fresh empty replacement at tip 0.
 async fn delayed_capability_probes_cannot_advance_replacement_stream_or_fence_successor(
     layout: Layout,
 ) {
-    // Part A: delayed Probe 2 (`cur_own == 0`, direct `timers_fence_check`) hits a
+    // Part A: delayed Probe 2 (`cur_own == 0`, direct `timers_fence_check`) hits an active
     // replacement bucket where successor B installed inc (1) + epoch (2) at the exact same
-    // tip (2). Must NOT append `epoch.p` and B's next write must succeed.
+    // tip (2). Must NOT advance the stream and B's next write must succeed.
     {
         let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(30)).await else {
             return;
@@ -1642,9 +1671,9 @@ async fn delayed_capability_probes_cannot_advance_replacement_stream_or_fence_su
         let a = hub.connect_at(&proxy.url, HubRole::Admin).await;
         let b = hub.as_role(HubRole::Admin).await;
 
-        // Hold Probe 2's HPUB (skip 0 = Probe 1, skip 1 = Probe 2).
+        // Hold Probe 2's HPUB (targets `epoch` when `epoch.p` has rev 0).
         let (probe2_seen, probe2_release) =
-            proxy.hold_nth_outbound(format!("$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"), 1);
+            proxy.hold_next_outbound(format!("$KV.{KV_TIMERS}.{TIMER_EPOCH_KEY}"));
         let a_check = tokio::spawn(async move { a.timers_fence_check().await });
         tokio::time::timeout(Duration::from_secs(10), probe2_seen)
             .await
@@ -1662,7 +1691,7 @@ async fn delayed_capability_probes_cannot_advance_replacement_stream_or_fence_su
         probe2_release.send(()).unwrap();
         a_check.await.unwrap().unwrap();
 
-        // Replacement stream was never advanced by `epoch.p`, and B's next write succeeds.
+        // Replacement stream was never advanced, and B's next write succeeds.
         assert_eq!(direct.timers_get(TIMER_PROBE_KEY).await.unwrap(), None);
         assert_eq!(direct.timers_last_sequence().await.unwrap(), 2);
         assert_eq!(
@@ -1677,9 +1706,9 @@ async fn delayed_capability_probes_cannot_advance_replacement_stream_or_fence_su
         assert!(store_b.release().await.unwrap());
     }
 
-    // Part B: delayed Probe 2 inside `TimerStore::from_lease` (`cur_own == 0`) hits a
-    // replacement bucket at equal tip (2). A fails with LeaseLost, `epoch.p` is absent,
-    // and successor B's next write succeeds.
+    // Part B: delayed Probe 2 inside `TimerStore::from_lease` (`cur_own == 0`) hits an
+    // active replacement bucket at equal tip (2). A fails with LeaseLost, `epoch.p` is
+    // absent, and successor B's next write succeeds.
     {
         let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
             return;
@@ -1692,9 +1721,9 @@ async fn delayed_capability_probes_cannot_advance_replacement_stream_or_fence_su
             .lock_acquire(TIMER_GENERATOR_LEASE, "gen-a")
             .await
             .unwrap();
-        // Hold Probe 2's HPUB (skip 0 = Probe 1, skip 1 = Probe 2) during `from_lease`.
+        // Hold Probe 2's HPUB on `epoch` (skip 0 = A's epoch install, skip 1 = Probe 2).
         let (probe2_seen, probe2_release) =
-            proxy.hold_nth_outbound(format!("$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"), 1);
+            proxy.hold_nth_outbound(format!("$KV.{KV_TIMERS}.{TIMER_EPOCH_KEY}"), 1);
         let a_install = tokio::spawn(async move { TimerStore::from_lease(&a, lease_a).await });
         tokio::time::timeout(Duration::from_secs(10), probe2_seen)
             .await
@@ -1743,8 +1772,104 @@ async fn delayed_capability_probes_cannot_advance_replacement_stream_or_fence_su
         assert!(store_b.release().await.unwrap());
     }
 
-    // Part C: delayed Probe 1 (against an empty replacement bucket at seq 0) AND delayed
-    // Probe 2 when `cur_own > 0` (against a replacement bucket at matching tip 3) leave
+    // Part C (r5 review 5594): empty purged replacement retaining the exact same nonzero
+    // tip (`messages == 0`, `last_sequence == 2`). Both delayed Probe 2 and delayed Probe 3
+    // must be completely side-effect-free: zero stored messages, unchanged `last_sequence`,
+    // and no persistent `epoch` or `epoch.p` entry.
+    {
+        let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(30)).await else {
+            return;
+        };
+        let seed = TimerStore::try_acquire(&direct, "seed").await.unwrap();
+        assert_eq!(direct.timers_last_sequence().await.unwrap(), 2);
+        assert!(seed.release().await.unwrap());
+
+        // C1: delayed Probe 2 against an empty purged replacement at matching tip 2.
+        let proxy = SlowAck::start(&hub.url).await;
+        let a = hub.connect_at(&proxy.url, HubRole::Admin).await;
+        let (probe2_seen, probe2_release) =
+            proxy.hold_next_outbound(format!("$KV.{KV_TIMERS}.{TIMER_EPOCH_KEY}"));
+        let a_check = tokio::spawn(async move { a.timers_fence_check().await });
+        tokio::time::timeout(Duration::from_secs(10), probe2_seen)
+            .await
+            .expect("A sent Probe 2 HPUB")
+            .unwrap();
+
+        let js = hub.raw().await;
+        js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
+        let mut replacement = js.create_stream(bucket_config()).await.unwrap();
+        let kv = js.get_key_value(KV_TIMERS).await.unwrap();
+        kv.put("k1", b"v1".as_slice().into()).await.unwrap();
+        kv.put("k2", b"v2".as_slice().into()).await.unwrap();
+        replacement.purge().await.unwrap();
+        let before = replacement.info().await.unwrap();
+        assert_eq!(before.state.messages, 0);
+        assert_eq!(before.state.last_sequence, 2);
+
+        probe2_release.send(()).unwrap();
+        let res_a = a_check.await.unwrap();
+        assert!(
+            matches!(res_a, Err(BusError::FenceUnsupported(_))),
+            "empty purged replacement must fail closed: {res_a:?}"
+        );
+        let after = replacement.info().await.unwrap();
+        assert_eq!(
+            after.state.messages, 0,
+            "delayed Probe 2 must leave zero messages in empty purged replacement"
+        );
+        assert_eq!(
+            after.state.last_sequence, 2,
+            "delayed Probe 2 must not advance empty purged replacement sequence"
+        );
+        assert_eq!(direct.timers_get(TIMER_PROBE_KEY).await.unwrap(), None);
+        assert_eq!(direct.timers_get(TIMER_EPOCH_KEY).await.unwrap(), None);
+        assert!(direct.timers_keys("").await.unwrap().is_empty());
+
+        // C2: delayed Probe 3 against an empty purged replacement at matching tip 2.
+        js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
+        js.create_stream(bucket_config()).await.unwrap();
+        let seed2 = TimerStore::try_acquire(&direct, "seed2").await.unwrap();
+        assert_eq!(direct.timers_last_sequence().await.unwrap(), 2);
+        assert!(seed2.release().await.unwrap());
+
+        let proxy3 = SlowAck::start(&hub.url).await;
+        let a3 = hub.connect_at(&proxy3.url, HubRole::Admin).await;
+        // Skip 0 = Probe 1 on `epoch.p`; skip 1 = Probe 3 on `epoch.p`.
+        let (probe3_seen, probe3_release) =
+            proxy3.hold_nth_outbound(format!("$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"), 1);
+        let a3_check = tokio::spawn(async move { a3.timers_fence_check().await });
+        tokio::time::timeout(Duration::from_secs(10), probe3_seen)
+            .await
+            .expect("A3 sent Probe 3 HPUB")
+            .unwrap();
+
+        js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
+        let mut replacement3 = js.create_stream(bucket_config()).await.unwrap();
+        let kv3 = js.get_key_value(KV_TIMERS).await.unwrap();
+        kv3.put("k1", b"v1".as_slice().into()).await.unwrap();
+        kv3.put("k2", b"v2".as_slice().into()).await.unwrap();
+        replacement3.purge().await.unwrap();
+        let before3 = replacement3.info().await.unwrap();
+        assert_eq!(before3.state.messages, 0);
+        assert_eq!(before3.state.last_sequence, 2);
+
+        probe3_release.send(()).unwrap();
+        let _ = a3_check.await.unwrap();
+        let after3 = replacement3.info().await.unwrap();
+        assert_eq!(
+            after3.state.messages, 0,
+            "delayed Probe 3 must leave zero messages in empty purged replacement"
+        );
+        assert_eq!(
+            after3.state.last_sequence, 2,
+            "delayed Probe 3 must not advance empty purged replacement sequence"
+        );
+        assert_eq!(direct.timers_get(TIMER_PROBE_KEY).await.unwrap(), None);
+        assert!(direct.timers_keys("").await.unwrap().is_empty());
+    }
+
+    // Part D: delayed Probe 1 (against an empty replacement bucket at seq 0) AND delayed
+    // Probe 2 when `cur_own > 0` (against an active successor at matching tip 3) leave
     // the replacement bucket untouched and the successor unfenced.
     {
         let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(30)).await else {
@@ -1754,7 +1879,7 @@ async fn delayed_capability_probes_cannot_advance_replacement_stream_or_fence_su
         assert_eq!(direct.timers_last_sequence().await.unwrap(), 2);
         assert!(seed.release().await.unwrap());
 
-        // C1: delayed Probe 1 against an empty replacement bucket (tip == 0).
+        // D1: delayed Probe 1 against an empty replacement bucket (tip == 0).
         let proxy1 = SlowAck::start(&hub.url).await;
         let a1 = hub.connect_at(&proxy1.url, HubRole::Admin).await;
         let b = hub.as_role(HubRole::Admin).await;
@@ -1780,13 +1905,14 @@ async fn delayed_capability_probes_cannot_advance_replacement_stream_or_fence_su
         assert_eq!(direct.timers_get(TIMER_PROBE_KEY).await.unwrap(), None);
         assert_eq!(direct.timers_last_sequence().await.unwrap(), 0);
 
-        // C2: `cur_own > 0` (pre-existing `epoch.p` at seq 1, inc at 2, epoch at 3); hold
-        // Probe 2 while recreating HGL_TIMERS and bringing successor B to matching tip 3.
-        let id_c2 = direct.timers_identity().await.unwrap();
+        // D2: `cur_own > 0` (pre-existing `epoch.p` at seq 1, inc at 2, epoch at 3); hold
+        // Probe 2 (targets `epoch.p` when `cur_own > 0`, skip 1 after Probe 1) while
+        // recreating HGL_TIMERS and bringing successor B to matching tip 3.
+        let id_d2 = direct.timers_identity().await.unwrap();
         let mut h = async_nats::HeaderMap::new();
         h.insert(
             async_nats::header::NATS_MESSAGE_ID,
-            async_nats::HeaderValue::from(format!("hgl.probe.{id_c2}.preexisting")),
+            async_nats::HeaderValue::from(format!("hgl.probe.{id_d2}.preexisting")),
         );
         js.publish_with_headers(
             format!("$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"),

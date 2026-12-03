@@ -255,6 +255,65 @@ async fn find_incarnation_anchor(
     Ok(None)
 }
 
+/// Find a live key `(key, revision, value)` in `store` with `revision >= 1` to serve as
+/// Probe 2's destination subject:
+/// 1. Prefer `probe_key` when it already exists (`own >= 1`, using the scratch payload),
+/// 2. Otherwise prefer `epoch_key` when live (preserving its existing bytes),
+/// 3. Otherwise any live key in the bucket (preferring non-`inc.` keys, preserving bytes).
+///
+/// Because `revision >= 1` is strictly nonzero, asserting `revision` against a fresh random
+/// absent selector subject (`$KV.<bucket>.inc.probe.<nonce>`, whose revision is `0` in every
+/// incarnation) is rejected unconditionally on any healthy stream—including an active
+/// replacement bucket or an empty purged replacement retaining the same nonzero tip—while
+/// a server ignoring `Nats-Expected-Last-Subject-Sequence-Subject` checks the destination's
+/// own revision (`revision == revision`) and accepts.
+async fn find_selector_probe_target(
+    store: &kv::Store,
+    url: &str,
+    bucket: &str,
+    probe_key: &str,
+    epoch_key: &str,
+    own: u64,
+) -> Result<Option<(String, u64, Vec<u8>)>> {
+    if own > 0 {
+        return Ok(Some((probe_key.to_string(), own, b"fence probe".to_vec())));
+    }
+    if let Some(entry) = live_entry_at(store, url, epoch_key).await?
+        && entry.revision > 0
+    {
+        return Ok(Some((
+            epoch_key.to_string(),
+            entry.revision,
+            entry.value.to_vec(),
+        )));
+    }
+    let prefix = format!("$KV.{bucket}.");
+    let subjects = stream_subjects_at(store, url, &format!("{prefix}>")).await?;
+    let mut fallback: Option<(String, u64, Vec<u8>)> = None;
+    for subject in subjects {
+        let Some(key) = subject.strip_prefix(&prefix) else {
+            continue;
+        };
+        if key == probe_key || key == epoch_key {
+            continue;
+        }
+        let Some(entry) = live_entry_at(store, url, key).await? else {
+            continue;
+        };
+        if entry.revision == 0 {
+            continue;
+        }
+        let candidate = (key.to_string(), entry.revision, entry.value.to_vec());
+        if key != "inc" && !key.starts_with("inc.") {
+            return Ok(Some(candidate));
+        }
+        if fallback.is_none() {
+            fallback = Some(candidate);
+        }
+    }
+    Ok(fallback)
+}
+
 fn check_server_version(version: &str) -> Result<()> {
     if fence_supported(version) {
         return Ok(());
@@ -587,12 +646,14 @@ impl Bus {
     /// 1. `Nats-Expected-Last-Sequence` (10071, asserting an unreachable sequence so a
     ///    delayed probe can never commit on an empty or replacement stream),
     /// 2. `Nats-Expected-Last-Subject-Sequence-Subject` combined with a matching
-    ///    `Nats-Expected-Last-Sequence`, asserting `probe_key`'s own revision `cur_own`
-    ///    against a replacement-safe selector (`$KV.<bucket>.>` when `cur_own == 0`, whose
-    ///    last sequence is `>= 1` in any non-empty incarnation; a fresh random absent
-    ///    subject when `cur_own > 0`, whose last sequence is `0` in every incarnation). A
-    ///    healthy server refuses with 10071 without advancing either the current or any
-    ///    replacement stream; a server ignoring the selector checks `probe_key` and accepts.
+    ///    `Nats-Expected-Last-Sequence`, publishing to a live destination key at nonzero
+    ///    revision `dest_rev >= 1` (`probe_key` if present, else `epoch_key` or another live
+    ///    key with its existing bytes) while asserting `dest_rev` on a fresh random absent
+    ///    selector (`$KV.<bucket>.inc.probe.<nonce>`, whose revision is `0` in every
+    ///    incarnation). A healthy server refuses with 10071 without mutating the current
+    ///    stream, an active replacement stream, or an empty purged replacement retaining
+    ///    the same nonzero tip; a server ignoring the selector checks the destination key
+    ///    (`dest_rev == dest_rev`) and accepts.
     /// 3. `Nats-Expected-Last-Msg-Id` combined with a matching `Nats-Expected-Last-Sequence`
     ///    (strictly 10070 `WrongLastMessageId`, retrying or failing closed on 10071).
     ///
@@ -607,8 +668,10 @@ impl Bus {
         store: &kv::Store,
         bucket: &str,
         probe_key: &str,
+        epoch_key: &str,
     ) -> Result<()> {
         check_kv_key(probe_key)?;
+        check_kv_key(epoch_key)?;
         let info = self.client.server_info();
         if self
             .stream_fence_checked
@@ -667,15 +730,13 @@ impl Bus {
             )));
         }
 
-        // Probe 2: matching stream sequence + replacement-safe selector expecting
-        // `probe_key`'s own revision `cur_own`.
-        // - When `cur_own == 0`, select `$KV.<bucket>.>`: in both the current stream and
-        //   any replacement bucket that has a successor's anchor/epoch, `$KV.<bucket>.>`
-        //   has last sequence >= 1 != 0 (and an empty replacement bucket fails `token >= 1`).
-        // - When `cur_own > 0`, select a fresh random absent subject: its last sequence is
-        //   0 != `cur_own` in every incarnation.
-        // A server honoring the selector refuses with 10071 without mutating either stream;
-        // a server ignoring the selector checks `probe_key` (`cur_own == cur_own`) and accepts.
+        // Probe 2: matching stream sequence + nonzero subject revision (`dest_rev >= 1`)
+        // asserted on a fresh random absent selector (`$KV.<bucket>.inc.probe.<nonce>`).
+        // Because the selector has revision 0 in EVERY stream incarnation (current, active
+        // replacement, empty replacement, or empty purged replacement retaining the same
+        // nonzero tip), `0 != dest_rev` refuses unconditionally on a healthy server without
+        // advancing any stream; a server ignoring the selector checks `dest_key`
+        // (`dest_rev == dest_rev`) and accepts.
         let mut incarnation_proved = false;
         for _ in 0..FENCE_CHECK_ATTEMPTS {
             let (cur_id, cur_tip, cur_messages) =
@@ -691,21 +752,25 @@ impl Bus {
                     "{bucket} has no live key to prove subject-selector fencing"
                 )));
             }
-            let selected_subj = if cur_own == 0 {
-                format!("$KV.{bucket}.>")
-            } else {
-                format!("$KV.{bucket}.inc.probe.{}", crate::lease_token())
+            let Some((dest_key, dest_rev, dest_payload)) =
+                find_selector_probe_target(store, &self.url, bucket, probe_key, epoch_key, cur_own)
+                    .await?
+            else {
+                return Err(BusError::FenceUnsupported(format!(
+                    "{bucket} has no live key to prove subject-selector fencing"
+                )));
             };
+            let selected_subj = format!("$KV.{bucket}.inc.probe.{}", crate::lease_token());
             let probe2_id = format!("hgl.probe.{cur_id}.{}", crate::lease_token());
             match self
                 .publish_fenced_kv_raw(
                     bucket,
-                    probe_key,
-                    KvWrite::Put(b"fence probe"),
+                    &dest_key,
+                    KvWrite::Put(&dest_payload),
                     FenceCondition::Stream {
                         stream: &store.stream_name,
                         token: cur_tip,
-                        incarnation: Some((&selected_subj, cur_own)),
+                        incarnation: Some((&selected_subj, dest_rev)),
                         expected_last_msg_id: None,
                     },
                     Some(&probe2_id),
@@ -714,7 +779,7 @@ impl Bus {
             {
                 Err(PublishFencedError::WrongLastSequence) => {
                     if stream_state(store, &self.url).await? == (cur_id, cur_tip)
-                        && last_revision(store, &self.url, probe_key).await? == cur_own
+                        && last_revision(store, &self.url, &dest_key).await? == dest_rev
                     {
                         incarnation_proved = true;
                         break;
@@ -723,12 +788,12 @@ impl Bus {
                 }
                 Err(PublishFencedError::WrongLastMessageId) => {
                     return Err(BusError::FenceUnsupported(format!(
-                        "unexpected wrong-last-message-id during incarnation probe on {bucket}/{probe_key}"
+                        "unexpected wrong-last-message-id during incarnation probe on {bucket}/{dest_key}"
                     )));
                 }
                 Ok(_) => {
                     return Err(BusError::FenceUnsupported(format!(
-                        "a mismatched incarnation-subject write to {bucket}/{probe_key} was accepted"
+                        "a mismatched incarnation-subject write to {bucket}/{dest_key} was accepted"
                     )));
                 }
                 Err(PublishFencedError::Other(e)) => return Err(e),
@@ -994,7 +1059,8 @@ impl Bus {
                             name: lease.name().to_string(),
                         });
                     }
-                    self.stream_fence_check(store, bucket, probe_key).await?;
+                    self.stream_fence_check(store, bucket, probe_key, epoch_key)
+                        .await?;
                     // Reconfirm lease ownership and verify the stream tip while staying
                     // strictly inside the confirmation deadline through the final read.
                     let confirmed_until = self.confirm_lease_on_bus(lease, locks_max_age).await?;
