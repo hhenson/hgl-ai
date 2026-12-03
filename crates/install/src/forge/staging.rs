@@ -9,21 +9,190 @@
 
 use std::future::Future;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use hgl_ai_bus::Bus;
-use hgl_ai_proto::{check_head, repo_key};
+use hgl_ai_bus::{Bus, BusError, Lease};
+use hgl_ai_proto::{check_head, check_state_key, land_lock_key, repo_key};
 use serde_json::json;
+use tokio::sync::{Mutex, oneshot};
+use tokio::task::JoinHandle;
 
 use crate::forge::api::{Http, Req};
+use crate::forge::backup::restore_marker_path;
 use crate::sys::{Cmd, System};
 use crate::{Error, Result, other};
 
 pub const LANDING_REF_PREFIX: &str = "refs/landing/";
 pub const RECOVERED_BRANCH_PREFIX: &str = "recovered/";
 
+struct LeaseShared {
+    lease: Mutex<Option<Lease>>,
+    lost: AtomicBool,
+}
+
+/// Exclusive per-repository landing/reconcile lease (`HGL_LOCKS/lock.land.<repo>`) with
+/// background renewal and explicit pre-step [`ForgeLease::confirm`] verification.
+pub struct ForgeLease {
+    name: String,
+    shared: Arc<LeaseShared>,
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl ForgeLease {
+    /// Acquire `HGL_LOCKS/lock.land.<repo>` and spawn periodic renewal inside `locks_max_age`.
+    pub async fn acquire(bus: &Bus, repo: &str, holder: &str) -> Result<Self> {
+        let name = land_lock_key(repo);
+        check_state_key(&name).map_err(|e| other(e.to_string()))?;
+        let max_age = bus.locks_max_age().await?;
+        let every = (max_age / 3).clamp(Duration::from_millis(25), Duration::from_secs(60));
+        let lease = bus
+            .lock_acquire(&name, holder)
+            .await
+            .map_err(|e| other(format!("landing lock {name} unavailable: {e}")))?;
+        let shared = Arc::new(LeaseShared {
+            lease: Mutex::new(Some(lease)),
+            lost: AtomicBool::new(false),
+        });
+        let (stop, mut stopped) = oneshot::channel();
+        let bg = shared.clone();
+        let bg_name = name.clone();
+        let task = tokio::spawn(async move {
+            let mut lost = false;
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    _ = tokio::time::sleep(every), if !lost => {
+                        let mut guard = bg.lease.lock().await;
+                        if let Some(l) = guard.as_mut() {
+                            match l.refresh().await {
+                                Ok(()) => {}
+                                Err(BusError::LeaseLost { .. }) => {
+                                    bg.lost.store(true, Ordering::SeqCst);
+                                    *guard = None;
+                                    lost = true;
+                                }
+                                Err(e) => {
+                                    eprintln!("warning: refreshing {bg_name}: {e}");
+                                }
+                            }
+                        } else {
+                            lost = true;
+                        }
+                    }
+                }
+            }
+            if let Some(l) = bg.lease.lock().await.take()
+                && !bg.lost.load(Ordering::SeqCst)
+            {
+                let _ = l.release().await;
+            }
+        });
+        Ok(Self {
+            name,
+            shared,
+            stop: Some(stop),
+            task: Some(task),
+        })
+    }
+
+    /// Refresh and prove the lease is still ours right before executing `step`.
+    pub async fn confirm(&self, step: &str) -> Result<()> {
+        if self.shared.lost.load(Ordering::SeqCst) {
+            return Err(other(format!(
+                "landing lock {} lost before {step}",
+                self.name
+            )));
+        }
+        let mut guard = self.shared.lease.lock().await;
+        let Some(lease) = guard.as_mut() else {
+            self.shared.lost.store(true, Ordering::SeqCst);
+            return Err(other(format!(
+                "landing lock {} lost before {step}",
+                self.name
+            )));
+        };
+        match lease.refresh().await {
+            Ok(()) => Ok(()),
+            Err(BusError::LeaseLost { .. }) => {
+                self.shared.lost.store(true, Ordering::SeqCst);
+                *guard = None;
+                Err(other(format!(
+                    "landing lock {} expired or taken before {step}",
+                    self.name
+                )))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Stop background renewal and release the lease if still ours.
+    pub async fn release(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for ForgeLease {
+    fn drop(&mut self) {
+        self.stop.take();
+    }
+}
+
 /// `HGL_STATE/forge.reconcile.<repo>`: present after a restore until the reconcile pass ends.
 pub fn reconcile_fence_key(repo: &str) -> String {
     format!("forge.reconcile.{}", repo_key(repo))
+}
+
+/// `HGL_STATE/forge.max_number.<repo>`: monotonic high-water numbering floor in hub state.
+pub fn max_number_key(repo: &str) -> String {
+    format!("forge.max_number.{}", repo_key(repo))
+}
+
+/// Read the durable numbering high-water mark for `repo` (0 if unset).
+pub async fn read_max_number(bus: &Bus, repo: &str) -> Result<u64> {
+    let key = max_number_key(repo);
+    Ok(bus
+        .state_get(&key)
+        .await?
+        .and_then(|e| e.value.trim().parse::<u64>().ok())
+        .unwrap_or(0))
+}
+
+/// Monotonically raise `HGL_STATE/forge.max_number.<repo>` to at least `floor`.
+pub async fn bump_max_number(bus: &Bus, repo: &str, floor: u64) -> Result<u64> {
+    let key = max_number_key(repo);
+    check_state_key(&key).map_err(|e| other(e.to_string()))?;
+    for _ in 0..8 {
+        match bus.state_get(&key).await? {
+            Some(cur) => {
+                let cur_n = cur.value.trim().parse::<u64>().unwrap_or(0);
+                if cur_n >= floor {
+                    return Ok(cur_n);
+                }
+                match bus
+                    .state_update(&key, &floor.to_string(), cur.revision)
+                    .await
+                {
+                    Ok(_) => return Ok(floor),
+                    Err(BusError::Conflict { .. }) => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            None => match bus.state_create(&key, &floor.to_string()).await {
+                Ok(_) => return Ok(floor),
+                Err(BusError::Conflict { .. }) => continue,
+                Err(e) => return Err(e.into()),
+            },
+        }
+    }
+    Err(other(format!("conflict updating {key} to {floor}")))
 }
 
 /// Mark `repo` as awaiting reconciliation (nothing may land until cleared).
@@ -44,6 +213,30 @@ pub async fn reconcile_fence(bus: &Bus, repo: &str) -> Result<Option<String>> {
         .state_get(&reconcile_fence_key(repo))
         .await?
         .map(|e| e.value))
+}
+
+/// Fail closed when `repo` has an active reconcile fence (or pre-reconcile restore marker on disk).
+pub async fn assert_reconciled_at(
+    sys: &dyn System,
+    bus: &Bus,
+    repo: &str,
+    data_dir: Option<&Path>,
+) -> Result<()> {
+    if let Some(dir) = data_dir {
+        let marker = restore_marker_path(dir, repo);
+        if sys.exists(&marker) {
+            return Err(other(format!(
+                "landing refused for {repo}: restore marker {} is awaiting `forge reconcile`",
+                marker.display()
+            )));
+        }
+    }
+    if let Some(why) = reconcile_fence(bus, repo).await? {
+        return Err(other(format!(
+            "landing refused for {repo}: reconcile pass has not finished ({why})"
+        )));
+    }
+    Ok(())
 }
 
 /// Fail closed when `repo` has an active reconcile fence (FORGE-15: nothing lands before the pass ends).
@@ -350,15 +543,18 @@ pub struct StageTarget<'a> {
     pub mirror_url: &'a str,
     pub merge_sha: &'a str,
     pub work_dir: &'a Path,
+    pub data_dir: Option<&'a Path>,
 }
 
 /// FORGE-15 landing order (called by slice 3c):
-/// 1. Check `assert_reconciled(bus, repo)` (nothing lands before reconcile finishes).
-/// 2. Push `merge_sha` to `mirror_url` as `refs/landing/<change>`.
-/// 3. Push `merge_sha` to `forge_git_url` `refs/heads/<main_branch>` and mark PR landed.
-/// 4. Push `merge_sha` to `mirror_url` `refs/heads/<main_branch>`.
-/// 5. Run `acknowledge` (writes `landed.log` and sends `landed`).
-/// 6. Delete `refs/landing/<change>` only after `acknowledge` succeeds.
+/// 1. Acquire `HGL_LOCKS/lock.land.<repo>` and check restore marker + `forge.reconcile.<repo>`.
+/// 2. Confirm lease + fence right before each step:
+///    - Record `forge.max_number.<repo>` >= `pr`.
+///    - Push `merge_sha` to `mirror_url` as `refs/landing/<change>`.
+///    - Push `merge_sha` to `forge_git_url` `refs/heads/<main_branch>` and mark PR landed.
+///    - Push `merge_sha` to `mirror_url` `refs/heads/<main_branch>`.
+///    - Run `acknowledge` (writes `landed.log` and sends `landed`).
+///    - Delete `refs/landing/<change>` only after `acknowledge` succeeds.
 pub async fn stage_and_land<F, Fut>(
     sys: &dyn System,
     bus: &Bus,
@@ -370,30 +566,53 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<()>>,
 {
-    assert_reconciled(bus, t.repo).await?;
-    push_staged_ref(sys, t.work_dir, t.mirror_url, t.merge_sha, t.change)?;
-    push_forge_main(
-        sys,
-        t.work_dir,
-        t.forge_git_url,
-        Some((t.lander_user, t.lander_token)),
-        t.merge_sha,
-        t.main_branch,
-    )?;
-    mark_pr_landed(
-        http,
-        t.owner,
-        t.repo,
-        t.pr,
-        t.merge_sha,
-        t.lander_token,
-        t.admin_token,
-    )
-    .await?;
-    push_mirror_main(sys, t.work_dir, t.mirror_url, t.merge_sha, t.main_branch)?;
-    acknowledge().await?;
-    delete_staged_ref(sys, t.work_dir, t.mirror_url, t.change)?;
-    Ok(())
+    let lease = ForgeLease::acquire(bus, t.repo, "forge-lander").await?;
+    let guard = |step: &'static str| async {
+        lease.confirm(step).await?;
+        assert_reconciled_at(sys, bus, t.repo, t.data_dir).await
+    };
+    let res: Result<()> = async {
+        guard("record max number").await?;
+        bump_max_number(bus, t.repo, t.pr).await?;
+
+        guard("push staged ref").await?;
+        push_staged_ref(sys, t.work_dir, t.mirror_url, t.merge_sha, t.change)?;
+
+        guard("push forge main").await?;
+        push_forge_main(
+            sys,
+            t.work_dir,
+            t.forge_git_url,
+            Some((t.lander_user, t.lander_token)),
+            t.merge_sha,
+            t.main_branch,
+        )?;
+
+        guard("mark PR landed").await?;
+        mark_pr_landed(
+            http,
+            t.owner,
+            t.repo,
+            t.pr,
+            t.merge_sha,
+            t.lander_token,
+            t.admin_token,
+        )
+        .await?;
+
+        guard("push mirror main").await?;
+        push_mirror_main(sys, t.work_dir, t.mirror_url, t.merge_sha, t.main_branch)?;
+
+        guard("acknowledge landing").await?;
+        acknowledge().await?;
+
+        guard("delete staged ref").await?;
+        delete_staged_ref(sys, t.work_dir, t.mirror_url, t.change)?;
+        Ok(())
+    }
+    .await;
+    lease.release().await;
+    res
 }
 
 #[cfg(test)]

@@ -3,7 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use hgl_ai_config::{ForgeDatabase, ForgeInstall, ForgeServer};
+use hgl_ai_config::{ForgeBackup, ForgeDatabase, ForgeInstall, ForgeServer};
+use hgl_ai_proto::repo_key;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -16,6 +17,11 @@ use crate::sys::{Cmd, System};
 use crate::{Result, io_at, other, run_ok};
 
 pub const LATEST_FILE: &str = "latest.json";
+
+/// Path under `data_dir` holding a pre-reconcile restore fence for `repo`.
+pub fn restore_marker_path(data_dir: &Path, repo: &str) -> PathBuf {
+    data_dir.join(format!("reconcile-pending.{}", repo_key(repo)))
+}
 
 /// Metadata of the newest confirmed off-host backup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,13 +58,17 @@ fn sha256_file(sys: &dyn System, p: &Path) -> Result<String> {
 }
 
 fn copy_to_off_host(sys: &dyn System, src: &Path, off_host_dir: &str, name: &str) -> Result<()> {
+    sys.chmod(src, 0o600).map_err(io_at(src))?;
     if off_host_dir.starts_with('/') {
         let dir = Path::new(off_host_dir);
         sys.mkdir(dir).map_err(io_at(dir))?;
+        sys.chmod(dir, 0o700).map_err(io_at(dir))?;
         let tmp = dir.join(format!(".tmp.{name}"));
         let dst = dir.join(name);
         sys.copy_file(src, &tmp).map_err(io_at(&tmp))?;
+        sys.chmod(&tmp, 0o600).map_err(io_at(&tmp))?;
         sys.rename(&tmp, &dst).map_err(io_at(&dst))?;
+        sys.chmod(&dst, 0o600).map_err(io_at(&dst))?;
     } else {
         let dest = format!("{}/{}", off_host_dir.trim_end_matches('/'), name);
         run_ok(
@@ -67,6 +77,35 @@ fn copy_to_off_host(sys: &dyn System, src: &Path, off_host_dir: &str, name: &str
         )?;
     }
     Ok(())
+}
+
+fn tar_store_retry(sys: &dyn System, archive: &Path, store: &Path) -> Result<()> {
+    // GNU tar exits 1 when a JetStream file changes mid-read; retry briefly for a quiet snapshot.
+    for attempt in 0..5 {
+        let out = sys
+            .query(&Cmd::new("tar").args([
+                "-czf",
+                &archive.display().to_string(),
+                "-C",
+                &store.display().to_string(),
+                ".",
+            ]))
+            .map_err(|e| other(format!("cannot run tar: {}", e.kind())))?;
+        if out.ok() {
+            return Ok(());
+        }
+        if out.code == Some(1) && attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            continue;
+        }
+        return Err(other(format!(
+            "tar -czf {} from {} failed: {}",
+            archive.display(),
+            store.display(),
+            out.detail()
+        )));
+    }
+    unreachable!("retry loop returns on last attempt")
 }
 
 /// Run the hourly forge database dump (and hub store snapshot if configured on this host) and copy
@@ -97,6 +136,7 @@ pub fn backup_at(
     let dump_dir = b.dump_dir_for(s);
     let staging = dump_dir.join(".staging");
     sys.mkdir(&dump_dir).map_err(io_at(&dump_dir))?;
+    sys.chmod(&dump_dir, 0o700).map_err(io_at(&dump_dir))?;
     let lock_path = dump_dir.join("backup.lock");
     let _lock = sys.lock_exclusive(&lock_path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::WouldBlock {
@@ -111,7 +151,6 @@ pub fn backup_at(
     let hub_store = hub_store_override
         .map(Path::to_path_buf)
         .or_else(|| b.hub_store_dir.as_ref().map(PathBuf::from));
-    let include_hub = hub_store.as_deref().is_some_and(|p| sys.exists(p));
 
     if sys.dry_run() {
         let mut out = vec![format!(
@@ -120,7 +159,7 @@ pub fn backup_at(
             dump_dir.display(),
             b.off_host_dir
         )];
-        if let Some(store) = hub_store.as_deref().filter(|_| include_hub) {
+        if let Some(store) = hub_store.as_deref().filter(|p| sys.exists(p)) {
             out.push(format!(
                 "would copy hub store {} to {}/{hub_name} and {}",
                 store.display(),
@@ -131,8 +170,18 @@ pub fn backup_at(
         return Ok(out);
     }
 
+    if let Some(store) = &hub_store
+        && !sys.exists(store)
+    {
+        return Err(other(format!(
+            "configured hub_store_dir {} does not exist",
+            store.display()
+        )));
+    }
+
     sys.remove_dir_all(&staging).map_err(io_at(&staging))?;
     sys.mkdir(&staging).map_err(io_at(&staging))?;
+    sys.chmod(&staging, 0o700).map_err(io_at(&staging))?;
 
     let staged_forge = staging.join(&forge_name);
     match s.database {
@@ -150,11 +199,14 @@ pub fn backup_at(
                     .arg(db_path.display().to_string())
                     .arg(backup_sql),
             )?;
+            sys.chmod(&staged_db, 0o600).map_err(io_at(&staged_db))?;
             let mut tar_items = vec!["forge.db".to_string()];
             let ini = PathBuf::from(ini_path(s));
             if sys.exists(&ini) {
-                sys.copy_file(&ini, &staging.join("app.ini"))
-                    .map_err(io_at(&staging.join("app.ini")))?;
+                let staged_ini = staging.join("app.ini");
+                sys.copy_file(&ini, &staged_ini)
+                    .map_err(io_at(&staged_ini))?;
+                sys.chmod(&staged_ini, 0o600).map_err(io_at(&staged_ini))?;
                 tar_items.push("app.ini".to_string());
             }
             run_ok(
@@ -200,9 +252,13 @@ pub fn backup_at(
         }
     }
 
+    sys.chmod(&staged_forge, 0o600)
+        .map_err(io_at(&staged_forge))?;
     let forge_sha = sha256_file(sys, &staged_forge)?;
     let local_forge = dump_dir.join(&forge_name);
     sys.rename(&staged_forge, &local_forge)
+        .map_err(io_at(&local_forge))?;
+    sys.chmod(&local_forge, 0o600)
         .map_err(io_at(&local_forge))?;
     copy_to_off_host(sys, &local_forge, &b.off_host_dir, &forge_name)?;
 
@@ -212,23 +268,15 @@ pub fn backup_at(
         b.off_host_dir
     )];
 
-    let (hub_dump_name, hub_sha) = if include_hub {
-        let store = hub_store.as_deref().expect("checked");
+    let (hub_dump_name, hub_sha) = if let Some(store) = hub_store.as_deref() {
         let staged_hub = staging.join(&hub_name);
-        run_ok(
-            sys,
-            &Cmd::new("tar").args([
-                "-czf",
-                &staged_hub.display().to_string(),
-                "-C",
-                &store.display().to_string(),
-                ".",
-            ]),
-        )?;
+        tar_store_retry(sys, &staged_hub, store)?;
+        sys.chmod(&staged_hub, 0o600).map_err(io_at(&staged_hub))?;
         let sha = sha256_file(sys, &staged_hub)?;
         let local_hub = dump_dir.join(&hub_name);
         sys.rename(&staged_hub, &local_hub)
             .map_err(io_at(&local_hub))?;
+        sys.chmod(&local_hub, 0o600).map_err(io_at(&local_hub))?;
         copy_to_off_host(sys, &local_hub, &b.off_host_dir, &hub_name)?;
         out.push(format!(
             "hub store: {hub_name} ({}) -> {}",
@@ -251,10 +299,15 @@ pub fn backup_at(
     };
     let latest_bytes = serde_json::to_vec_pretty(&latest)
         .map_err(|e| other(format!("serializing latest.json: {e}")))?;
+    let staged_latest = staging.join(LATEST_FILE);
+    sys.write(&staged_latest, &latest_bytes, 0o600)
+        .map_err(io_at(&staged_latest))?;
+    copy_to_off_host(sys, &staged_latest, &b.off_host_dir, LATEST_FILE)?;
     let latest_path = dump_dir.join(LATEST_FILE);
-    sys.write(&latest_path, &latest_bytes, 0o644)
+    sys.rename(&staged_latest, &latest_path)
         .map_err(io_at(&latest_path))?;
-    copy_to_off_host(sys, &latest_path, &b.off_host_dir, LATEST_FILE)?;
+    sys.chmod(&latest_path, 0o600)
+        .map_err(io_at(&latest_path))?;
 
     let _ = sys.remove_dir_all(&staging);
     Ok(out)
@@ -279,12 +332,21 @@ pub fn restore_from_dump(
         ));
     }
     let db_path = database_file(sys, s).map_err(other)?;
+    let data_dir = Path::new(s.data_dir.trim_end_matches('/'));
+    sys.mkdir(data_dir).map_err(io_at(data_dir))?;
+    // Hold the landing fence before overwriting DB or hub state; reconcile clears each marker.
+    for repo in &f.repos {
+        let marker = restore_marker_path(data_dir, repo);
+        sys.write(&marker, b"reconcile pending after restore\n", 0o600)
+            .map_err(io_at(&marker))?;
+    }
     let work = db_path
         .parent()
-        .unwrap_or_else(|| Path::new(&s.data_dir))
+        .unwrap_or(data_dir)
         .join(".restore-staging");
     sys.remove_dir_all(&work).map_err(io_at(&work))?;
     sys.mkdir(&work).map_err(io_at(&work))?;
+    sys.chmod(&work, 0o700).map_err(io_at(&work))?;
 
     run_ok(
         sys,
@@ -354,79 +416,198 @@ pub fn restore_from_dump(
     Ok(out)
 }
 
-/// `doctor` check for `[forge_install.backup]` (FORGE-15): fails when the newest dump is missing,
-/// unreadable, inconsistent, or older than `[forge_install.backup] max_dump_age_secs` (default 2h).
-pub fn doctor_check(
+fn safe_archive_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+fn parse_remote_target(off_host_dir: &str) -> Option<(&str, &str)> {
+    let (host, dir) = off_host_dir.rsplit_once(':')?;
+    if host.is_empty() || dir.is_empty() {
+        return None;
+    }
+    Some((host, dir.trim_end_matches('/')))
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn verify_local_archive(
     sys: &dyn System,
-    f: &ForgeInstall,
-    s: &ForgeServer,
+    dir: &Path,
+    label: &str,
+    file: &str,
+    expected_sha: &str,
+    manifest_src: &str,
+    fix: &str,
+) -> std::result::Result<(), Check> {
+    if !safe_archive_name(file) {
+        return Err(Check::fail(
+            "forge backup",
+            format!("invalid off-host {label} name {file:?} in {manifest_src}"),
+            fix,
+        ));
+    }
+    let path = dir.join(file);
+    if !sys.exists(&path) {
+        return Err(Check::fail(
+            "forge backup",
+            format!("newest {label} {} is missing off-host", path.display()),
+            fix,
+        ));
+    }
+    match sha256_file(sys, &path) {
+        Ok(got) if got == expected_sha => Ok(()),
+        Ok(_) => Err(Check::fail(
+            "forge backup",
+            format!(
+                "off-host {label} {} digest differs from {manifest_src}",
+                path.display(),
+            ),
+            fix,
+        )),
+        Err(e) => Err(Check::fail(
+            "forge backup",
+            format!("cannot read off-host {label} {}: {e}", path.display()),
+            fix,
+        )),
+    }
+}
+
+fn doctor_check_remote(
+    sys: &dyn System,
+    b: &ForgeBackup,
+    host: &str,
+    remote_dir: &str,
     now: DateTime<Utc>,
+    fix: &str,
 ) -> Check {
-    let Some(b) = &f.backup else {
-        return Check::ok("forge backup", "not configured");
-    };
-    let dump_dir = b.dump_dir_for(s);
-    let latest_path = dump_dir.join(LATEST_FILE);
-    let fix = "`hgl-ai forge backup` and verify the hourly backup timer";
-    let text = match sys.read_to_string(&latest_path) {
-        Ok(t) => t,
+    let manifest_ref = format!("{host}:{remote_dir}/{LATEST_FILE}");
+    let read_cmd = format!("cat {}", sh_quote(&format!("{remote_dir}/{LATEST_FILE}")));
+    let out = match sys.query(&Cmd::new("ssh").args(["-o", "BatchMode=yes", host, &read_cmd])) {
+        Ok(o) if o.ok() => o.stdout,
+        Ok(o) => {
+            return Check::fail(
+                "forge backup",
+                format!("cannot read {manifest_ref}: {}", o.detail()),
+                fix,
+            );
+        }
         Err(e) => {
             return Check::fail(
                 "forge backup",
-                format!("cannot read {}: {}", latest_path.display(), e.kind()),
+                format!("cannot read {manifest_ref}: {}", e.kind()),
                 fix,
             );
         }
     };
-    let latest: LatestDump = match serde_json::from_str(&text) {
+    let latest: LatestDump = match serde_json::from_str(&out) {
         Ok(l) => l,
         Err(e) => {
             return Check::fail(
                 "forge backup",
-                format!("unreadable {}: {e}", latest_path.display()),
+                format!("unreadable {manifest_ref}: {e}"),
                 fix,
             );
         }
     };
-    let local_dump = dump_dir.join(&latest.forge_dump);
-    if !sys.exists(&local_dump) {
+    if !safe_archive_name(&latest.forge_dump) {
         return Check::fail(
             "forge backup",
-            format!("newest dump {} is missing locally", local_dump.display()),
+            format!(
+                "invalid dump name {:?} in {manifest_ref}",
+                latest.forge_dump
+            ),
             fix,
         );
     }
-    if b.off_host_dir.starts_with('/') {
-        let off_dump = Path::new(&b.off_host_dir).join(&latest.forge_dump);
-        if !sys.exists(&off_dump) {
+    if b.hub_store_dir.is_some()
+        && (latest.hub_store.is_none() || latest.hub_store_sha256.is_none())
+    {
+        return Check::fail(
+            "forge backup",
+            format!("off-host {manifest_ref} omits configured hub store archive"),
+            fix,
+        );
+    }
+    let mut checks = vec![(
+        "dump",
+        format!("{remote_dir}/{}", latest.forge_dump),
+        latest.forge_dump_sha256.as_str(),
+    )];
+    if let (Some(hub_file), Some(hub_sha)) = (&latest.hub_store, &latest.hub_store_sha256) {
+        if !safe_archive_name(hub_file) {
             return Check::fail(
                 "forge backup",
-                format!("newest dump {} is missing off-host", off_dump.display()),
+                format!("invalid hub archive name {hub_file:?} in {manifest_ref}"),
                 fix,
             );
         }
-        match sha256_file(sys, &off_dump) {
-            Ok(got) if got == latest.forge_dump_sha256 => {}
-            Ok(_) => {
+        checks.push((
+            "hub store archive",
+            format!("{remote_dir}/{hub_file}"),
+            hub_sha.as_str(),
+        ));
+    }
+    let sha_args: Vec<String> = checks.iter().map(|(_, p, _)| sh_quote(p)).collect();
+    let sha_cmd = format!("sha256sum {}", sha_args.join(" "));
+    let sha_out = match sys.query(&Cmd::new("ssh").args(["-o", "BatchMode=yes", host, &sha_cmd])) {
+        Ok(o) if o.ok() => o.stdout,
+        Ok(o) => {
+            return Check::fail(
+                "forge backup",
+                format!("off-host archive check on {host} failed: {}", o.detail()),
+                fix,
+            );
+        }
+        Err(e) => {
+            return Check::fail(
+                "forge backup",
+                format!("cannot verify off-host archives on {host}: {}", e.kind()),
+                fix,
+            );
+        }
+    };
+    let mut digests = std::collections::BTreeMap::new();
+    for line in sha_out.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(digest), Some(path)) = (parts.next(), parts.next()) {
+            digests.insert(path.to_string(), digest.to_string());
+        }
+    }
+    for (label, path, expected) in &checks {
+        match digests.get(path) {
+            Some(got) if got.eq_ignore_ascii_case(expected) => {}
+            Some(_) => {
                 return Check::fail(
                     "forge backup",
-                    format!(
-                        "off-host dump {} digest differs from {}",
-                        off_dump.display(),
-                        latest_path.display()
-                    ),
+                    format!("off-host {label} {host}:{path} digest differs from {manifest_ref}"),
                     fix,
                 );
             }
-            Err(e) => {
+            None => {
                 return Check::fail(
                     "forge backup",
-                    format!("cannot read off-host dump {}: {e}", off_dump.display()),
+                    format!("newest {label} {host}:{path} is missing off-host"),
                     fix,
                 );
             }
         }
     }
+    check_manifest_age(b, &latest, now, fix)
+}
+
+fn check_manifest_age(
+    b: &ForgeBackup,
+    latest: &LatestDump,
+    now: DateTime<Utc>,
+    fix: &str,
+) -> Check {
     let now_secs = now.timestamp();
     if latest.unix_secs > now_secs + 300 {
         return Check::fail(
@@ -456,6 +637,95 @@ pub fn doctor_check(
             latest.forge_dump, b.off_host_dir
         ),
     )
+}
+
+/// `doctor` check for `[forge_install.backup]` (FORGE-15): fails when the newest off-host dump
+/// (or configured hub store archive) is missing, unreadable, inconsistent, or older than
+/// `[forge_install.backup] max_dump_age_secs` (default 2h).
+pub fn doctor_check(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    _s: &ForgeServer,
+    now: DateTime<Utc>,
+) -> Check {
+    let Some(b) = &f.backup else {
+        return Check::ok("forge backup", "not configured");
+    };
+    let fix = "`hgl-ai forge backup` and verify the hourly backup timer";
+    if !b.off_host_dir.starts_with('/') {
+        let Some((host, remote_dir)) = parse_remote_target(&b.off_host_dir) else {
+            return Check::fail(
+                "forge backup",
+                format!("unsupported off_host_dir {:?}", b.off_host_dir),
+                fix,
+            );
+        };
+        return doctor_check_remote(sys, b, host, remote_dir, now, fix);
+    }
+    let off_dir = Path::new(&b.off_host_dir);
+    let off_latest = off_dir.join(LATEST_FILE);
+    let manifest_src = off_latest.display().to_string();
+    let text = match sys.read_to_string(&off_latest) {
+        Ok(t) => t,
+        Err(e) => {
+            return Check::fail(
+                "forge backup",
+                format!("cannot read {manifest_src}: {}", e.kind()),
+                fix,
+            );
+        }
+    };
+    let latest: LatestDump = match serde_json::from_str(&text) {
+        Ok(l) => l,
+        Err(e) => {
+            return Check::fail(
+                "forge backup",
+                format!("unreadable {manifest_src}: {e}"),
+                fix,
+            );
+        }
+    };
+    if let Err(fail) = verify_local_archive(
+        sys,
+        off_dir,
+        "dump",
+        &latest.forge_dump,
+        &latest.forge_dump_sha256,
+        &manifest_src,
+        fix,
+    ) {
+        return fail;
+    }
+    if b.hub_store_dir.is_some()
+        && (latest.hub_store.is_none() || latest.hub_store_sha256.is_none())
+    {
+        return Check::fail(
+            "forge backup",
+            format!("off-host {manifest_src} omits configured hub store archive"),
+            fix,
+        );
+    }
+    if let Some(hub_file) = &latest.hub_store {
+        let Some(hub_sha) = &latest.hub_store_sha256 else {
+            return Check::fail(
+                "forge backup",
+                format!("off-host {manifest_src} omits digest for {hub_file}"),
+                fix,
+            );
+        };
+        if let Err(fail) = verify_local_archive(
+            sys,
+            off_dir,
+            "hub store archive",
+            hub_file,
+            hub_sha,
+            &manifest_src,
+            fix,
+        ) {
+            return fail;
+        }
+    }
+    check_manifest_age(b, &latest, now, fix)
 }
 
 pub fn backup_unit_names(f: &ForgeInstall) -> (String, String) {
@@ -594,7 +864,7 @@ hub_store_dir = "{d}/hub-store"
         sys.on(|c| {
             if c.program == "sqlite3" {
                 // Create the staged forge.db expected by tar.
-                let arg = &c.args[1];
+                let arg = c.args.last().map(String::as_str).unwrap_or("");
                 if let Some(rest) = arg.strip_prefix(".backup '")
                     && let Some(path) = rest.strip_suffix('\'')
                 {
@@ -634,6 +904,25 @@ hub_store_dir = "{d}/hub-store"
                 .exists()
         );
         assert!(dir.path().join("second-host/dumps/latest.json").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for rel in [
+                "forge/backup/forge-dump-20261203T100000Z.tar.gz",
+                "forge/backup/hub-store-20261203T100000Z.tar.gz",
+                "forge/backup/latest.json",
+                "second-host/dumps/forge-dump-20261203T100000Z.tar.gz",
+                "second-host/dumps/hub-store-20261203T100000Z.tar.gz",
+                "second-host/dumps/latest.json",
+            ] {
+                let mode = std::fs::metadata(dir.path().join(rel))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, "{rel} mode={mode:o}");
+            }
+        }
 
         // Within 2 hours -> ok.
         let ok = doctor_check(&sys, &f, s, t0 + chrono::Duration::minutes(119));
@@ -646,6 +935,81 @@ hub_store_dir = "{d}/hub-store"
     }
 
     #[test]
+    fn off_host_manifest_commits_before_local_and_hub_mismatch_fails_doctor() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge_with_backup(dir.path(), Some("backup@second:/srv/dumps"));
+        let s = f.server.as_ref().unwrap();
+        let sys = Fake::new(dir.path(), crate::Os::Linux);
+        sys.write(
+            &dir.path().join("forge/custom/conf/app.ini"),
+            b"[database]\nDB_TYPE = sqlite3\nPATH = data/forge.db\n",
+            0o640,
+        )
+        .unwrap();
+        sys.write(&dir.path().join("forge/data/forge.db"), b"db", 0o640)
+            .unwrap();
+        sys.write(&dir.path().join("hub-store/marker"), b"hub", 0o600)
+            .unwrap();
+        sys.on(|c| {
+            if c.program == "sqlite3" {
+                let arg = c.args.last().map(String::as_str).unwrap_or("");
+                if let Some(rest) = arg.strip_prefix(".backup '")
+                    && let Some(path) = rest.strip_suffix('\'')
+                {
+                    std::fs::write(path, b"sqlite-snapshot").unwrap();
+                }
+                Output::success("")
+            } else if c.program == "tar" && c.args.first().map(String::as_str) == Some("-czf") {
+                std::fs::write(&c.args[1], b"tar-gz-bytes").unwrap();
+                Output::success("")
+            } else if c.program == "scp"
+                && c.args.last().is_some_and(|a| a.ends_with("/latest.json"))
+            {
+                Output::failure(1, "scp latest.json failed")
+            } else {
+                Output::success("")
+            }
+        });
+
+        let t0 = Utc::now();
+        assert!(backup_at(&sys, &f, None, t0).is_err());
+        assert!(!dir.path().join("forge/backup/latest.json").exists());
+
+        // Remote doctor check inspects off-host manifest and archives over ssh.
+        let dump_sha = hex::encode(Sha256::digest(b"dump"));
+        let hub_sha = hex::encode(Sha256::digest(b"hub"));
+        let manifest = serde_json::to_string(&LatestDump {
+            stamp: "20261203T100000Z".into(),
+            unix_secs: t0.timestamp(),
+            forge_dump: "forge-dump-1.tar.gz".into(),
+            forge_dump_sha256: dump_sha.clone(),
+            hub_store: Some("hub-store-1.tar.gz".into()),
+            hub_store_sha256: Some(hub_sha),
+            off_host_dir: "backup@second:/srv/dumps".into(),
+        })
+        .unwrap();
+        let manifest_bad = manifest.clone();
+        sys.on(move |c| {
+            if c.program == "ssh" {
+                let cmd = c.args.last().map(String::as_str).unwrap_or("");
+                if cmd.starts_with("cat ") {
+                    Output::success(&manifest_bad)
+                } else {
+                    Output::success(format!(
+                        "{dump_sha}  /srv/dumps/forge-dump-1.tar.gz\n{dead}  /srv/dumps/hub-store-1.tar.gz\n",
+                        dead = "0".repeat(64)
+                    ))
+                }
+            } else {
+                Output::success("")
+            }
+        });
+        let c = doctor_check(&sys, &f, s, t0);
+        assert_eq!(c.level, Level::Fail, "{c:?}");
+        assert!(c.detail.contains("hub store archive"), "{c:?}");
+    }
+
+    #[test]
     fn doctor_fails_when_latest_dump_is_missing_corrupt_or_off_host_mismatch() {
         let dir = tempfile::tempdir().unwrap();
         let f = forge_with_backup(dir.path(), None);
@@ -653,29 +1017,29 @@ hub_store_dir = "{d}/hub-store"
         let sys = Fake::new(dir.path(), crate::Os::Linux);
         let now = Utc::now();
 
-        // Missing latest.json.
-        let c = doctor_check(&sys, &f, s, now);
-        assert_eq!(c.level, Level::Fail, "{c:?}");
-
-        // Corrupt latest.json.
-        sys.write(&dir.path().join("forge/backup/latest.json"), b"{bad", 0o644)
+        // Missing off-host latest.json (even if local exists).
+        sys.write(&dir.path().join("forge/backup/latest.json"), b"{}", 0o600)
             .unwrap();
         let c = doctor_check(&sys, &f, s, now);
         assert_eq!(c.level, Level::Fail, "{c:?}");
 
-        // Valid latest.json, tampered off-host dump.
+        // Corrupt off-host latest.json.
+        sys.write(
+            &dir.path().join("second-host/dumps/latest.json"),
+            b"{bad",
+            0o600,
+        )
+        .unwrap();
+        let c = doctor_check(&sys, &f, s, now);
+        assert_eq!(c.level, Level::Fail, "{c:?}");
+
+        // Valid off-host latest.json, tampered off-host dump.
         let dump_bytes = b"good-dump";
         let sha = hex::encode(Sha256::digest(dump_bytes));
         sys.write(
-            &dir.path().join("forge/backup/forge-dump-1.tar.gz"),
-            dump_bytes,
-            0o644,
-        )
-        .unwrap();
-        sys.write(
             &dir.path().join("second-host/dumps/forge-dump-1.tar.gz"),
             b"tampered",
-            0o644,
+            0o600,
         )
         .unwrap();
         let latest = LatestDump {
@@ -688,9 +1052,9 @@ hub_store_dir = "{d}/hub-store"
             off_host_dir: dir.path().join("second-host/dumps").display().to_string(),
         };
         sys.write(
-            &dir.path().join("forge/backup/latest.json"),
+            &dir.path().join("second-host/dumps/latest.json"),
             serde_json::to_vec(&latest).unwrap().as_slice(),
-            0o644,
+            0o600,
         )
         .unwrap();
         let c = doctor_check(&sys, &f, s, now);

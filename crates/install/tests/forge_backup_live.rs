@@ -12,6 +12,7 @@
 #![cfg(feature = "integration-tests")]
 
 use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -23,7 +24,7 @@ use hgl_ai_install::doctor::{self, Level};
 use hgl_ai_install::forge::api::{Boxed, Client, Http, Reply, Req, Target};
 use hgl_ai_install::forge::{backup, product_cmd, provision, reconcile, render, staging};
 use hgl_ai_install::{Env, RealSystem, System, nats};
-use hgl_ai_proto::{Family, Seat, TaskKey, TreeRecord};
+use hgl_ai_proto::{Family, Kind, Note, STREAM_NOTES, Seat, TaskKey, TreeRecord};
 
 struct Running(Child);
 impl Drop for Running {
@@ -59,6 +60,31 @@ impl Http for Wrapped {
             return Box::pin(async move { Ok(Reply { status: 200, body }) });
         }
         self.inner.send(req)
+    }
+}
+
+struct FenceAfterMarkPr<'a> {
+    inner: &'a Client,
+    bus: &'a Bus,
+    repo: &'a str,
+}
+
+impl Http for FenceAfterMarkPr<'_> {
+    fn send(&self, req: Req) -> Boxed<'_, Result<Reply, String>> {
+        let is_merge = req.method == "POST"
+            && matches!(&req.target, Target::Api(p) if p.contains("/pulls/") && p.ends_with("/merge"));
+        Box::pin(async move {
+            let res = self.inner.send(req).await;
+            if is_merge {
+                let _ = staging::set_reconcile_fence(
+                    self.bus,
+                    self.repo,
+                    "reconcile started while landing paused after mark_pr_landed",
+                )
+                .await;
+            }
+            res
+        })
     }
 }
 
@@ -460,15 +486,42 @@ max_dump_age_secs = 7200
         listing: format!(r#"[{{"tag_name":"v{running_ver}"}}]"#),
     };
 
-    // ---- 1. Backup & doctor 2-hour age check ----
+    // ---- 1. Backup & doctor 2-hour age check + 0o600 permissions + off-host hub integrity ----
     let t0 = DateTime::parse_from_rfc3339("2026-12-03T10:00:00Z")
         .unwrap()
         .with_timezone(&Utc);
     backup::backup_at(&sys, &f, Some(&hub_store), t0).unwrap();
+    let latest0: backup::LatestDump =
+        serde_json::from_str(&read(&off_host_dumps.join("latest.json"))).unwrap();
+    for p in [
+        off_host_dumps.join("latest.json"),
+        off_host_dumps.join(&latest0.forge_dump),
+        off_host_dumps.join(latest0.hub_store.as_deref().unwrap()),
+    ] {
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "off-host {} mode={mode:o}", p.display());
+    }
     let ok_checks =
         doctor::forge_checks_at(&sys, &f, &http_doc, t0 + chrono::Duration::minutes(90)).await;
     let backup_ok = ok_checks.iter().find(|c| c.name == "forge backup").unwrap();
     assert_eq!(backup_ok.level, Level::Ok, "{backup_ok:?}");
+    // Deleting off-host hub archive must fail `doctor` even though local copy still exists!
+    let off_hub0 = off_host_dumps.join(latest0.hub_store.as_deref().unwrap());
+    let saved_hub0 = std::fs::read(&off_hub0).unwrap();
+    std::fs::remove_file(&off_hub0).unwrap();
+    let missing_hub =
+        doctor::forge_checks_at(&sys, &f, &http_doc, t0 + chrono::Duration::minutes(90)).await;
+    let hub_c = missing_hub
+        .iter()
+        .find(|c| c.name == "forge backup")
+        .unwrap();
+    assert_eq!(hub_c.level, Level::Fail, "{hub_c:?}");
+    std::fs::write(&off_hub0, saved_hub0).unwrap();
+    std::fs::set_permissions(
+        &off_hub0,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
     let stale_checks =
         doctor::forge_checks_at(&sys, &f, &http_doc, t0 + chrono::Duration::minutes(121)).await;
     let backup_stale = stale_checks
@@ -519,15 +572,16 @@ max_dump_age_secs = 7200
         Some(&hub_store),
     )
     .unwrap();
+    assert!(
+        backup::restore_marker_path(&data, "one").exists(),
+        "restore_from_dump writes pre-reconcile restore marker"
+    );
     nats_proc = start_nats(&nats_bin, &nats_conf, &hub_store, nats_port);
     let bus = connect_bus(nats_port).await;
-    staging::set_reconcile_fence(&bus, "one", "restored after crash before main")
-        .await
-        .unwrap();
     forge_proc = start_forgejo(&forgejo_bin, &data, forge_port, &ini_path);
     let client = Client::new(&f.url).unwrap();
 
-    // Nothing lands before the reconcile pass ends.
+    // Nothing lands while the disk restore marker (or hub fence) is present!
     let refused = staging::stage_and_land(
         &sys,
         &bus,
@@ -545,6 +599,7 @@ max_dump_age_secs = 7200
             mirror_url: &mirror_url,
             merge_sha: &m1,
             work_dir: &work,
+            data_dir: Some(&data),
         },
         || async { Ok(()) },
     )
@@ -552,6 +607,9 @@ max_dump_age_secs = 7200
     .unwrap_err()
     .to_string();
     assert!(refused.contains("reconcile"), "{refused}");
+    staging::set_reconcile_fence(&bus, "one", "restored after crash before main")
+        .await
+        .unwrap();
 
     let numbering = reconcile::default_numbering(&sys, &f);
     let rep1 = reconcile::reconcile_repo(
@@ -570,10 +628,12 @@ max_dump_age_secs = 7200
             mirror_url: &mirror_url,
             public_remote_url: Some(&github_remote.display().to_string()),
             work_root: &work_root,
+            data_dir: Some(&data),
         },
     )
     .await
     .unwrap();
+    assert!(!backup::restore_marker_path(&data, "one").exists());
     assert_eq!(rep1.main_sha, c0);
     assert_eq!(rep1.kept_staged_refs, vec!["1"]);
     assert_eq!(
@@ -599,6 +659,7 @@ max_dump_age_secs = 7200
             mirror_url: &mirror_url,
             merge_sha: &m1,
             work_dir: &work,
+            data_dir: Some(&data),
         },
         || async {
             bus.append_line("landed.log", &format!("20261203T101500Z one #{pr1} {m1}"))
@@ -690,6 +751,7 @@ max_dump_age_secs = 7200
             mirror_url: &mirror_url,
             public_remote_url: Some(&github_remote.display().to_string()),
             work_root: &work_root,
+            data_dir: Some(&data),
         },
     )
     .await
@@ -700,6 +762,154 @@ max_dump_age_secs = 7200
     let pr2_after = get_pr(&client, &admin, "fleet", "one", pr2).await;
     assert_eq!(pr2_after["state"], "closed");
     assert_eq!(pr2_after["merged"], true);
+    let landed_log = bus.state_get("landed.log").await.unwrap().unwrap().value;
+    assert!(
+        landed_log.contains(&format!("one #{pr2} {m2}")),
+        "reconcile resumed landed.log: {landed_log}"
+    );
+    let pr2_landed_notes = bus
+        .history(STREAM_NOTES, "hgl.notes.>", DateTime::UNIX_EPOCH, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|m| serde_json::from_slice::<Note>(&m.payload).ok())
+        .filter(|n| n.kind == Kind::Landed && n.repo.as_deref() == Some("one") && n.pr == Some(pr2))
+        .count();
+    assert_eq!(pr2_landed_notes, 1, "resumed landed note once");
+
+    // ---- 3b. Paused landing fenced mid-flight + protected forge main reset + closed-merged recovery + closed recovered/<change> retire ----
+    let _h2b = make_commit(&work, "feat-2b", "f2b.txt", "twob\n", "feat 2b paused");
+    git(
+        &work,
+        Some(&bridge_tok),
+        &["push", &forge_git_url, "feat-2b"],
+    );
+    let pr2b = open_pr(
+        &client,
+        &bridge_tok,
+        "fleet",
+        "one",
+        "feat 2b",
+        "feat-2b",
+        "main",
+    )
+    .await;
+    let m2b = make_merge(&work, &m2, "feat-2b", "Merge PR #2b");
+    let fence_hook = FenceAfterMarkPr {
+        inner: &client,
+        bus: &bus,
+        repo: "one",
+    };
+    let paused_err = staging::stage_and_land(
+        &sys,
+        &bus,
+        &fence_hook,
+        &staging::StageTarget {
+            repo: "one",
+            owner: "fleet",
+            pr: pr2b,
+            change: &staging::pr_change_id(pr2b),
+            main_branch: "main",
+            forge_git_url: &forge_git_url,
+            lander_user: "lander",
+            lander_token: &lander_tok,
+            admin_token: Some(&admin),
+            mirror_url: &mirror_url,
+            merge_sha: &m2b,
+            work_dir: &work,
+            data_dir: Some(&data),
+        },
+        || async { Ok(()) },
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(paused_err.contains("reconcile"), "{paused_err}");
+    // Mirror main must STILL be m2 while forge main moved to m2b and pr2b was marked merged!
+    let mirror_refs = git(&work, None, &["ls-remote", &mirror_url, "refs/heads/main"]);
+    assert!(mirror_refs.starts_with(&m2), "{mirror_refs}");
+
+    // Reconcile resets protected forge main back to m2 without breaking branch protection AND
+    // recovers closed-merged pr2b as `recovered/<pr2b>`.
+    let rep2b = reconcile::reconcile_repo(
+        &sys,
+        &bus,
+        &client,
+        numbering.as_ref(),
+        &reconcile::ReconcileRepoConfig {
+            repo: "one",
+            owner: "fleet",
+            main_branch: "main",
+            forge_git_url: &forge_git_url,
+            lander_user: "lander",
+            lander_token: &lander_tok,
+            admin_token: &admin,
+            mirror_url: &mirror_url,
+            public_remote_url: Some(&github_remote.display().to_string()),
+            work_root: &work_root,
+            data_dir: Some(&data),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep2b.main_sha, m2);
+    let forge_refs = git(
+        &work,
+        Some(&lander_tok),
+        &["ls-remote", &forge_git_url, "refs/heads/main"],
+    );
+    assert!(forge_refs.starts_with(&m2), "{forge_refs}");
+    let prot_check = client
+        .send(Req::get("/repos/fleet/one/branch_protections/main", &admin))
+        .await
+        .unwrap();
+    assert_eq!(
+        prot_check.status, 200,
+        "main protection preserved after rollback"
+    );
+    assert_eq!(rep2b.recovered_prs.len(), 1, "{rep2b:?}");
+    let rec2b_num = rep2b.recovered_prs[0].pr;
+    // Close the recovered PR intentionally without merging -> next reconcile retires refs/landing/<pr2b>!
+    let close_rec = client
+        .send(Req::with(
+            "PATCH",
+            format!("/repos/fleet/one/pulls/{rec2b_num}"),
+            &admin,
+            r#"{"state":"closed"}"#,
+        ))
+        .await
+        .unwrap();
+    assert!(close_rec.ok(), "{}", close_rec.status);
+    let rep2b_retire = reconcile::reconcile_repo(
+        &sys,
+        &bus,
+        &client,
+        numbering.as_ref(),
+        &reconcile::ReconcileRepoConfig {
+            repo: "one",
+            owner: "fleet",
+            main_branch: "main",
+            forge_git_url: &forge_git_url,
+            lander_user: "lander",
+            lander_token: &lander_tok,
+            admin_token: &admin,
+            mirror_url: &mirror_url,
+            public_remote_url: Some(&github_remote.display().to_string()),
+            work_root: &work_root,
+            data_dir: Some(&data),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        rep2b_retire
+            .deleted_staged_refs
+            .contains(&staging::pr_change_id(pr2b)),
+        "{rep2b_retire:?}"
+    );
+    assert!(rep2b_retire.recovered_prs.is_empty(), "{rep2b_retire:?}");
+    // Reset local `work` branch tip to m2 for subsequent commits.
+    git(&work, None, &["checkout", "-B", "main", &m2]);
 
     // ---- 4. PR & receipt newer than BOTH copies with its merge staged (orphan recovery) ----
     let t3 = t0 + chrono::Duration::minutes(30);
@@ -723,10 +933,26 @@ max_dump_age_secs = 7200
         "main",
     )
     .await;
-    assert_eq!(pr3, 3);
+    assert!(pr3 > rec2b_num, "got pr3={pr3}");
     bus.state_put(
         "prs",
         &format!("one\t{pr3}\t{h3}\topen\tok\t0\tpass\t20261203T103100Z\n"),
+    )
+    .await
+    .unwrap();
+    let mut pr3_receipt = Note::new(
+        Seat::new("builder-a").unwrap(),
+        Seat::new("controller").unwrap(),
+        Kind::Receipt,
+        "build receipt for PR #3",
+    );
+    pr3_receipt.repo = Some("one".into());
+    pr3_receipt.issue = pr3;
+    pr3_receipt.head = Some(h3.clone());
+    bus.send(&pr3_receipt).await.unwrap();
+    bus.verdict_put(
+        &hgl_ai_proto::build::verdict_key("one", pr3, "linux", &h3, &m2, 1),
+        "pass",
     )
     .await
     .unwrap();
@@ -773,6 +999,7 @@ max_dump_age_secs = 7200
             mirror_url: &mirror_url,
             public_remote_url: Some(&github_remote.display().to_string()),
             work_root: &work_root,
+            data_dir: Some(&data),
         },
     )
     .await
@@ -780,12 +1007,19 @@ max_dump_age_secs = 7200
     assert_eq!(rep3.main_sha, m2, "orphan was not landed unreviewed");
     assert_eq!(rep3.recovered_prs.len(), 1, "{rep3:?}");
     let rec = &rep3.recovered_prs[0];
-    assert_eq!(rec.branch, "recovered/3");
+    assert_eq!(rec.branch, format!("recovered/{pr3}"));
     assert_eq!(rec.head, h3);
-    assert!(rec.pr > 3, "numbered above staged PR #3: {}", rec.pr);
+    assert!(rec.pr > pr3, "numbered above staged PR #{pr3}: {}", rec.pr);
     let rec_pr = get_pr(&client, &admin, "fleet", "one", rec.pr).await;
     assert_eq!(rec_pr["state"], "open");
     assert!(rec_pr["title"].as_str().unwrap().contains("[recovered]"));
+    assert!(
+        bus.verdict_keys(&hgl_ai_proto::build::verdict_prefix("one", rec.pr))
+            .await
+            .unwrap()
+            .is_empty(),
+        "recovered PR starts with no prior build verdicts and requires fresh gate review"
+    );
 
     // PC-10 restart: re-running reconcile while recovered PR is still open must NOT open a second PR.
     let rep3_again = reconcile::reconcile_repo(
@@ -804,6 +1038,7 @@ max_dump_age_secs = 7200
             mirror_url: &mirror_url,
             public_remote_url: Some(&github_remote.display().to_string()),
             work_root: &work_root,
+            data_dir: Some(&data),
         },
     )
     .await
@@ -830,6 +1065,7 @@ max_dump_age_secs = 7200
             mirror_url: &mirror_url,
             merge_sha: &m3_rec,
             work_dir: &work,
+            data_dir: Some(&data),
         },
         || async {
             bus.append_line(
@@ -843,7 +1079,7 @@ max_dump_age_secs = 7200
     .await
     .unwrap();
 
-    // ---- 5. Landing, merged PR, issue newer than dump + numbering + GitHub release newer than dump ----
+    // ---- 5. Landing, merged PR, issue newer than dump + lost open PR branch + verdict/receipt floor + GitHub release ----
     let _h4b = make_commit(&work, "feat-4b", "f4b.txt", "four-b\n", "feat 4b");
     git(
         &work,
@@ -861,12 +1097,60 @@ max_dump_age_secs = 7200
     )
     .await;
 
+    git(&work, None, &["checkout", "-B", "main", &m3_rec]);
+    let h4c = make_commit(
+        &work,
+        "feat-4c",
+        "f4c.txt",
+        "four-c\n",
+        "feat 4c lost branch",
+    );
+    git(
+        &work,
+        Some(&bridge_tok),
+        &["push", &forge_git_url, "feat-4c"],
+    );
+    let pr4c = open_pr(
+        &client,
+        &bridge_tok,
+        "fleet",
+        "one",
+        "feat 4c",
+        "feat-4c",
+        "main",
+    )
+    .await;
+
+    // Exercise live backup while concurrent JetStream state writes occur.
+    bus.state_put("pre-t4-anchor", "present").await.unwrap();
+    let bus_conc = connect_bus(nats_port).await;
+    let writer = tokio::spawn(async move {
+        for i in 0..12 {
+            bus_conc
+                .state_put("concurrent-probe", &format!("tick-{i}"))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    });
     let t4 = t0 + chrono::Duration::minutes(40);
-    backup::backup_at(&sys, &f, Some(&hub_store), t4).unwrap();
+    let f_clone = f.clone();
+    let hub_clone = hub_store.clone();
+    let cfg_path = root.join("config.toml");
+    tokio::task::spawn_blocking(move || {
+        let sys_bg = RealSystem::new(Env::from_process(cfg_path).unwrap());
+        backup::backup_at(&sys_bg, &f_clone, Some(&hub_clone), t4).unwrap();
+    })
+    .await
+    .unwrap();
+    writer.await.unwrap();
     let latest4: backup::LatestDump =
         serde_json::from_str(&read(&off_host_dumps.join("latest.json"))).unwrap();
 
-    // After T4: PR #4b (open in T4 dump) lands, PR #5 opens & lands, issue #6 opens, GitHub releases.
+    // After T4: PR #4b (open in T4 dump) lands, PR #4c is staged on mirror (not landed), PR #5 opens & lands, issue opens, GitHub releases.
+    let m4c = make_merge(&work, &m3_rec, "feat-4c", "Merge PR #4c staged");
+    staging::push_staged_ref(&sys, &work, &mirror_url, &m4c, &staging::pr_change_id(pr4c)).unwrap();
+    git(&work, None, &["checkout", "-B", "main", &m3_rec]);
     let m4b = make_merge(&work, &m3_rec, "feat-4b", "Merge PR #4b");
     staging::stage_and_land(
         &sys,
@@ -885,6 +1169,7 @@ max_dump_age_secs = 7200
             mirror_url: &mirror_url,
             merge_sha: &m4b,
             work_dir: &work,
+            data_dir: Some(&data),
         },
         || async {
             bus.append_line("landed.log", &format!("20261203T104100Z one #{pr4b} {m4b}"))
@@ -929,6 +1214,7 @@ max_dump_age_secs = 7200
             mirror_url: &mirror_url,
             merge_sha: &m5,
             work_dir: &work,
+            data_dir: Some(&data),
         },
         || async {
             bus.append_line("landed.log", &format!("20261203T104200Z one #{pr5} {m5}"))
@@ -950,7 +1236,7 @@ max_dump_age_secs = 7200
         .unwrap();
     assert_eq!(issue6_r.status, 201);
     let issue6 = issue6_r.json().unwrap()["number"].as_u64().unwrap();
-    assert_eq!(issue6, 7);
+    assert_eq!(issue6, pr5 + 1);
     bus.state_put(
         "backlog",
         &format!("# read 20261203T104300Z\none\t{issue6}\tready\t20261203T104300Z\tissue 6\n"),
@@ -979,6 +1265,48 @@ max_dump_age_secs = 7200
     .await
     .unwrap();
 
+    // Durable hub floor records higher than DB/backlog/trees: HGL_VERDICTS, STREAM_NOTES Receipt, HGL_ENDED, HGL_THREADS.
+    let verdict_only_pr = issue6 + 2;
+    let receipt_only_issue = issue6 + 3;
+    let ended_only_issue = issue6 + 4;
+    let thread_only_issue = issue6 + 5;
+    bus.verdict_put(
+        &hgl_ai_proto::build::verdict_key("one", verdict_only_pr, "linux", &"1".repeat(40), &m5, 1),
+        "pass",
+    )
+    .await
+    .unwrap();
+    let mut receipt = Note::new(
+        Seat::new("builder-a").unwrap(),
+        Seat::new("controller").unwrap(),
+        Kind::Receipt,
+        "build receipt after dump",
+    );
+    receipt.repo = Some("one".into());
+    receipt.issue = receipt_only_issue;
+    receipt.head = Some("2".repeat(40));
+    bus.send(&receipt).await.unwrap();
+    bus.ended_put(
+        &Seat::new("w19").unwrap(),
+        &TaskKey {
+            repo: "one".into(),
+            issue: ended_only_issue,
+        },
+        200,
+    )
+    .await
+    .unwrap();
+    bus.thread_put(
+        "thread-floor-check",
+        &serde_json::json!({
+            "id": "thread-floor-check",
+            "issue": format!("one#{thread_only_issue}"),
+        }),
+        0,
+    )
+    .await
+    .unwrap();
+
     // GitHub release newer than the dump: full-history release commit G1 = merge [c0, m5] with Fork-Commit trailer.
     let g1 = make_merge(&work, &c0, &m5, &format!("Release 1\n\nFork-Commit: {m5}"));
     git(
@@ -993,7 +1321,7 @@ max_dump_age_secs = 7200
     // Also wipe `release-back.one` to verify lost-record rebuild + public catch-up together!
     bus.build_del("release-back.one").await.unwrap();
 
-    // Lose forge DB back to T4 (keeping the newer hub store and second host's main = M5).
+    // Lose forge DB back to T4, AND delete `refs/heads/feat-4c` on Forgejo to simulate lost PR branch!
     drop(forge_proc);
     backup::restore_from_dump(
         &sys,
@@ -1003,6 +1331,16 @@ max_dump_age_secs = 7200
         None,
     )
     .unwrap();
+    git(
+        &data.join("repos/fleet/one.git"),
+        None,
+        &["update-ref", "-d", "refs/heads/feat-4c"],
+    );
+    git(
+        &data.join("repos/fleet/one.git"),
+        None,
+        &["update-ref", "-d", &format!("refs/pull/{pr4c}/head")],
+    );
     staging::set_reconcile_fence(&bus, "one", "restored forge DB to T4")
         .await
         .unwrap();
@@ -1010,6 +1348,39 @@ max_dump_age_secs = 7200
     let client = Client::new(&f.url).unwrap();
 
     let numbering = reconcile::default_numbering(&sys, &f);
+    // Missing `public_remote_url` while `public` exists must STOP reconcile with fence held!
+    let missing_pub_err = reconcile::reconcile_repo(
+        &sys,
+        &bus,
+        &client,
+        numbering.as_ref(),
+        &reconcile::ReconcileRepoConfig {
+            repo: "one",
+            owner: "fleet",
+            main_branch: "main",
+            forge_git_url: &forge_git_url,
+            lander_user: "lander",
+            lander_token: &lander_tok,
+            admin_token: &admin,
+            mirror_url: &mirror_url,
+            public_remote_url: None,
+            work_root: &work_root,
+            data_dir: Some(&data),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(missing_pub_err, reconcile::ReconcileError::Stopped { ref reason, .. } if reason.contains("public_remote_url")),
+        "{missing_pub_err:?}"
+    );
+    assert!(
+        staging::reconcile_fence(&bus, "one")
+            .await
+            .unwrap()
+            .is_some()
+    );
+
     let rep4 = reconcile::reconcile_repo(
         &sys,
         &bus,
@@ -1026,6 +1397,7 @@ max_dump_age_secs = 7200
             mirror_url: &mirror_url,
             public_remote_url: Some(&github_remote.display().to_string()),
             work_root: &work_root,
+            data_dir: Some(&data),
         },
     )
     .await
@@ -1034,11 +1406,40 @@ max_dump_age_secs = 7200
     assert_eq!(rep4.main_sha, m5);
     assert_eq!(rep4.public_sha.as_deref(), Some(g1.as_str()));
     assert!(rep4.closed_landed_prs.contains(&pr4b), "{rep4:?}");
-    assert!(rep4.deleted_staged_refs.contains(&"3".to_string()));
-    assert_eq!(rep4.max_recorded_number, issue6);
+    assert!(rep4.deleted_staged_refs.contains(&pr3.to_string()));
+    assert!(
+        rep4.kept_staged_refs.contains(&pr4c.to_string()),
+        "{rep4:?}"
+    );
+    let reconstructed_4c = git(
+        &work,
+        Some(&lander_tok),
+        &["ls-remote", &forge_git_url, "refs/heads/feat-4c"],
+    );
+    assert!(
+        reconstructed_4c.starts_with(&h4c),
+        "open PR branch reconstructed from M^2: {reconstructed_4c}"
+    );
+    git(
+        &work,
+        Some(&bridge_tok),
+        &[
+            "fetch",
+            &forge_git_url,
+            "+refs/heads/feat-4c:refs/remotes/reconstructed/feat-4c",
+        ],
+    );
+    let pr4c_meta = get_pr(&client, &admin, "fleet", "one", pr4c).await;
+    assert_eq!(pr4c_meta["state"], "open");
+    assert_eq!(pr4c_meta["head"]["sha"].as_str(), Some(h4c.as_str()));
+    assert_eq!(rep4.max_recorded_number, thread_only_issue);
     let missing_nums: Vec<u64> = rep4.missing_from_db.iter().map(|m| m.number).collect();
     assert!(missing_nums.contains(&pr5), "{rep4:?}");
     assert!(missing_nums.contains(&issue6), "{rep4:?}");
+    assert!(missing_nums.contains(&verdict_only_pr), "{rep4:?}");
+    assert!(missing_nums.contains(&receipt_only_issue), "{rep4:?}");
+    assert!(missing_nums.contains(&ended_only_issue), "{rep4:?}");
+    assert!(missing_nums.contains(&thread_only_issue), "{rep4:?}");
 
     // Verify release-back.one was reconciled from GitHub's G1.
     let rb_entry = bus.build_get("release-back.one").await.unwrap().unwrap();
@@ -1050,7 +1451,7 @@ max_dump_age_secs = 7200
     assert_eq!(rb["confirmed"]["fork_commit"].as_str(), Some(m5.as_str()));
     assert_eq!(rb["confirmed"]["history"].as_str(), Some("full"));
 
-    // Verify next issue opened on Forgejo gets number > issue6 (specifically 8)!
+    // Verify next issue opened on Forgejo gets number > thread_only_issue!
     let issue_next = client
         .send(Req::with(
             "POST",
@@ -1063,8 +1464,8 @@ max_dump_age_secs = 7200
     assert_eq!(issue_next.status, 201);
     let next_num = issue_next.json().unwrap()["number"].as_u64().unwrap();
     assert!(
-        next_num > issue6,
-        "next issue must be > {issue6}, got {next_num}"
+        next_num > thread_only_issue,
+        "next issue must be > {thread_only_issue}, got {next_num}"
     );
 
     // ---- 6. `cannot satisfy` stops the pass and keeps the fence ----
@@ -1088,6 +1489,7 @@ max_dump_age_secs = 7200
             mirror_url: &mirror_url,
             public_remote_url: Some(&github_remote.display().to_string()),
             work_root: &work_root,
+            data_dir: Some(&data),
         },
     )
     .await
@@ -1128,6 +1530,7 @@ max_dump_age_secs = 7200
             mirror_url: &mirror_url,
             public_remote_url: Some(&github_remote.display().to_string()),
             work_root: &work_root,
+            data_dir: Some(&data),
         },
     )
     .await
@@ -1143,6 +1546,39 @@ max_dump_age_secs = 7200
             .is_some()
     );
 
+    // ---- 8. Verify restored hub store from concurrent T4 backup is readable in NATS ----
     drop(forge_proc);
+    drop(nats_proc);
+    backup::restore_from_dump(
+        &sys,
+        &f,
+        &off_host_dumps.join(&latest4.forge_dump),
+        latest4
+            .hub_store
+            .as_deref()
+            .map(|n| off_host_dumps.join(n))
+            .as_deref(),
+        Some(&hub_store),
+    )
+    .unwrap();
+    nats_proc = start_nats(&nats_bin, &nats_conf, &hub_store, nats_port);
+    let restored_bus = connect_bus(nats_port).await;
+    assert_eq!(
+        restored_bus
+            .state_get("pre-t4-anchor")
+            .await
+            .unwrap()
+            .map(|e| e.value)
+            .as_deref(),
+        Some("present")
+    );
+    if let Some(conc_entry) = restored_bus.state_get("concurrent-probe").await.unwrap() {
+        assert!(conc_entry.value.starts_with("tick-"), "{conc_entry:?}");
+    }
+    restored_bus
+        .state_put("post-restore-write", "ok")
+        .await
+        .unwrap();
+
     drop(nats_proc);
 }

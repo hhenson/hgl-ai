@@ -1479,6 +1479,7 @@ role = "builder"
         let mut f = forge(dir.path());
         f.backup = Some(hgl_ai_config::ForgeBackup {
             mirror_url: format!("{}/mirrors/{{repo}}.git", dir.path().display()),
+            public_url: None,
             off_host_dir: dir.path().join("second-host").display().to_string(),
             dump_dir: Some(dir.path().join("backup").display().to_string()),
             hub_store_dir: None,
@@ -1512,9 +1513,9 @@ role = "builder"
             off_host_dir: dir.path().join("second-host").display().to_string(),
         };
         sys.write(
-            &dir.path().join("backup/latest.json"),
+            &dir.path().join("second-host/latest.json"),
             serde_json::to_vec(&latest).unwrap().as_slice(),
-            0o644,
+            0o600,
         )
         .unwrap();
 

@@ -207,10 +207,15 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 Some(r) => vec![r],
                 None => f.repos.clone(),
             };
+            let multi_repo = repos.len() > 1;
+            let data_dir = std::path::PathBuf::from(&s.data_dir);
             for r in repos {
                 let forge_git_url =
                     format!("{}/{}/{r}.git", f.url.trim_end_matches('/'), f.owner());
                 let mirror_url = b.mirror_url_for(f.owner(), &r);
+                let public_url =
+                    resolve_public_remote(public_remote.as_deref(), b, f.owner(), &r, multi_repo)
+                        .map_err(anyhow::Error::msg)?;
                 let report = forge::reconcile::reconcile_repo(
                     &real,
                     &bus,
@@ -225,8 +230,9 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         lander_token: &lander_token,
                         admin_token: &admin_token,
                         mirror_url: &mirror_url,
-                        public_remote_url: public_remote.as_deref(),
+                        public_remote_url: public_url.as_deref(),
                         work_root: &work_root,
+                        data_dir: Some(&data_dir),
                     },
                 )
                 .await?;
@@ -249,4 +255,55 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         }
     }
     Ok(EXIT_OK)
+}
+
+fn resolve_public_remote(
+    cli_public: Option<&str>,
+    b: &hgl_ai_config::ForgeBackup,
+    owner: &str,
+    repo: &str,
+    multi_repo: bool,
+) -> std::result::Result<Option<String>, String> {
+    if let Some(cli) = cli_public {
+        if cli.contains("{repo}") || cli.contains("{owner}") {
+            return Ok(Some(cli.replace("{owner}", owner).replace("{repo}", repo)));
+        }
+        if multi_repo {
+            return Err(
+                "`--public-remote` without `{repo}` cannot apply to multiple repositories; pass `--repo <name>` or configure `[forge_install.backup] public_url`".into(),
+            );
+        }
+        return Ok(Some(cli.to_string()));
+    }
+    Ok(b.public_url_for(owner, repo))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_remote_resolves_per_repo_template_and_rejects_fixed_multi_repo() {
+        let b = hgl_ai_config::ForgeBackup {
+            mirror_url: "/srv/mirror/{repo}.git".into(),
+            public_url: Some("ssh://git@public/{owner}/{repo}.git".into()),
+            off_host_dir: "/srv/dumps".into(),
+            dump_dir: None,
+            hub_store_dir: None,
+            max_dump_age_secs: 7200,
+        };
+        assert_eq!(
+            resolve_public_remote(None, &b, "fleet", "one", true).unwrap(),
+            Some("ssh://git@public/fleet/one.git".into())
+        );
+        assert_eq!(
+            resolve_public_remote(Some("/srv/pub/{repo}.git"), &b, "fleet", "two", true).unwrap(),
+            Some("/srv/pub/two.git".into())
+        );
+        assert!(resolve_public_remote(Some("/srv/pub/one.git"), &b, "fleet", "one", true).is_err());
+        assert_eq!(
+            resolve_public_remote(Some("/srv/pub/one.git"), &b, "fleet", "one", false).unwrap(),
+            Some("/srv/pub/one.git".into())
+        );
+    }
 }

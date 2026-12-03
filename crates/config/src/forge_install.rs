@@ -156,6 +156,11 @@ pub struct ForgeBackup {
     /// (for example `ssh://backup@second/srv/forge-backup/{repo}.git` or a local bare
     /// repository path `/srv/backup/{repo}.git`). Supports `{owner}` and `{repo}`.
     pub mirror_url: String,
+    /// Optional public Git remote URL template synced on release (`release-back.<repo>`,
+    /// for example `git@github.com:fleet/{repo}.git` or `/srv/public/{repo}.git`).
+    /// Supports `{owner}` and `{repo}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
     /// Where dumps (and the hub store copy when on this host) are sent on the second host:
     /// a local directory path (`/path`) or a remote target (`user@host:/path`).
     pub off_host_dir: String,
@@ -176,6 +181,13 @@ impl ForgeBackup {
         self.mirror_url
             .replace("{owner}", owner)
             .replace("{repo}", repo)
+    }
+
+    /// The optional public remote URL for `owner/repo` (`public_url` with `{owner}` and `{repo}` filled in).
+    pub fn public_url_for(&self, owner: &str, repo: &str) -> Option<String> {
+        self.public_url
+            .as_deref()
+            .map(|u| u.replace("{owner}", owner).replace("{repo}", repo))
     }
 
     /// Local directory where dumps and `latest.json` are staged.
@@ -431,16 +443,26 @@ impl ForgeInstall {
                     || s.chars().any(|c| c.is_control() || c.is_whitespace())
                     || s.contains("/../")
             };
-            if has_bad_chars(&b.mirror_url)
-                || !b.mirror_url.contains("{repo}")
-                || b.mirror_url.split_once("://").is_some_and(|(_, rest)| {
-                    rest.split('/').next().is_some_and(|a| {
-                        a.contains('@') && a.split('@').next().is_some_and(|u| u.contains(':'))
+            let bad_remote_template = |s: &str| {
+                has_bad_chars(s)
+                    || !s.contains("{repo}")
+                    || s.split_once("://").is_some_and(|(_, rest)| {
+                        rest.split('/').next().is_some_and(|a| {
+                            a.contains('@') && a.split('@').next().is_some_and(|u| u.contains(':'))
+                        })
                     })
-                })
-            {
+            };
+            if bad_remote_template(&b.mirror_url) {
                 return bad(
                     "backup.mirror_url",
+                    "expected a template containing {repo} with no whitespace, /../ or embedded password",
+                );
+            }
+            if let Some(p) = &b.public_url
+                && bad_remote_template(p)
+            {
+                return bad(
+                    "backup.public_url",
                     "expected a template containing {repo} with no whitespace, /../ or embedded password",
                 );
             }
@@ -643,6 +665,7 @@ role = "bridge"
         let mut f = sample();
         f.backup = Some(ForgeBackup {
             mirror_url: "ssh://backup@second/srv/backup/{owner}/{repo}.git".into(),
+            public_url: Some("ssh://git@public/{owner}/{repo}.git".into()),
             off_host_dir: "backup@second:/srv/dumps".into(),
             dump_dir: Some("/var/lib/forgejo/backup".into()),
             hub_store_dir: Some("/var/lib/hgl-ai/nats".into()),
@@ -655,6 +678,10 @@ role = "bridge"
             "ssh://backup@second/srv/backup/fleet/hgl-ai.git"
         );
         assert_eq!(
+            b.public_url_for("fleet", "hgl-ai").as_deref(),
+            Some("ssh://git@public/fleet/hgl-ai.git")
+        );
+        assert_eq!(
             b.dump_dir_for(f.server.as_ref().unwrap()),
             std::path::PathBuf::from("/var/lib/forgejo/backup")
         );
@@ -662,6 +689,10 @@ role = "bridge"
         let mut bad = f.clone();
         bad.backup.as_mut().unwrap().mirror_url = "https://user:pw@second/{repo}.git".into();
         assert!(bad.validate().unwrap_err().contains("backup.mirror_url"));
+
+        let mut bad = f.clone();
+        bad.backup.as_mut().unwrap().public_url = Some("/srv/public/fixed.git".into());
+        assert!(bad.validate().unwrap_err().contains("backup.public_url"));
 
         let mut bad = f.clone();
         bad.backup.as_mut().unwrap().mirror_url = "/srv/backup/fixed.git".into();

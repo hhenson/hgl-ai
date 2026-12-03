@@ -3,17 +3,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use chrono::{DateTime, Utc};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::{ForgeDatabase, ForgeInstall, ForgeServer};
-use hgl_ai_proto::{TreeRecord, check_head, land_lock_key, repo_key};
+use hgl_ai_proto::{
+    Kind, Note, STREAM_NOTES, Seat, TreeRecord, check_branch, check_head, repo_key,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::forge::api::{Http, Req};
+use crate::forge::backup::restore_marker_path;
 use crate::forge::scopes::database_file;
 use crate::forge::staging::{
-    self, clear_reconcile_fence, delete_staged_ref, list_staged_refs, mark_pr_landed,
-    parse_pr_from_change, query_git, recovered_branch, run_git, set_reconcile_fence,
+    self, ForgeLease, bump_max_number, clear_reconcile_fence, delete_staged_ref, list_staged_refs,
+    mark_pr_landed, parse_pr_from_change, query_git, read_max_number, recovered_branch, run_git,
+    set_reconcile_fence,
 };
 use crate::sys::{Cmd, System};
 use crate::{Result, other};
@@ -270,6 +275,8 @@ pub struct ReconcileRepoConfig<'a> {
     /// Optional public remote (GitHub `main`) for reconciling `public` and the release record.
     pub public_remote_url: Option<&'a str>,
     pub work_root: &'a Path,
+    /// Forge server data directory, used to clear `<data_dir>/reconcile-pending.<repo>` on clean pass.
+    pub data_dir: Option<&'a Path>,
 }
 
 #[derive(Debug, Default)]
@@ -402,7 +409,28 @@ pub(crate) fn parse_landed_log_into(repo: &str, text: &str, rec: &mut RecordedSt
     }
 }
 
-/// Parse hub state buckets (`HGL_STATE`, `HGL_TREES`, `HGL_BUILD/intake.*`) for `repo`.
+pub(crate) fn parse_verdict_key_pr(repo: &str, rk: &str, key: &str) -> Option<u64> {
+    let rest = key
+        .strip_prefix(&format!("verdict.{repo}."))
+        .or_else(|| key.strip_prefix(&format!("verdict.{rk}.")))?;
+    let num_str = rest.split('.').next()?;
+    num_str.parse::<u64>().ok()
+}
+
+pub(crate) fn parse_ended_key_issue(repo: &str, key: &str) -> Option<u64> {
+    let (_, after_seat) = key.split_once('.')?;
+    let rest = after_seat.strip_prefix(&format!("{repo}-"))?;
+    rest.parse::<u64>().ok()
+}
+
+pub(crate) fn parse_thread_issue(repo: &str, value: &Value) -> Option<u64> {
+    let s = value.get("issue").and_then(Value::as_str)?;
+    let rest = s.strip_prefix(&format!("{repo}#"))?;
+    rest.parse::<u64>().ok()
+}
+
+/// Parse durable hub buckets (`HGL_STATE`, `HGL_TREES`, `HGL_BUILD`, `HGL_VERDICTS`,
+/// `HGL_ENDED`, `HGL_THREADS`, `HGL_NOTES`) for `repo`.
 pub async fn collect_recorded_state(
     bus: &Bus,
     repo: &str,
@@ -423,6 +451,11 @@ pub async fn collect_recorded_state(
 
     if let Some(landed) = bus.state_get("landed.log").await? {
         parse_landed_log_into(repo, &landed.value, &mut rec);
+    }
+
+    let max_n = read_max_number(bus, repo).await?;
+    if max_n > 0 {
+        rec.add_num(max_n, "HGL_STATE/forge.max_number");
     }
 
     let mut landing_prefixes = vec![format!("landing.{repo}.")];
@@ -469,13 +502,61 @@ pub async fn collect_recorded_state(
 
     let intake_prefix = format!("intake.{rk}.");
     for key in bus.build_keys(&intake_prefix).await? {
+        let src = format!("HGL_BUILD/{key}");
+        if let Some(suffix) = key.strip_prefix(&intake_prefix)
+            && let Ok(n) = suffix.parse::<u64>()
+        {
+            rec.add_num(n, &src);
+        }
         if let Some(entry) = bus.build_get(&key).await?
             && let Ok(v) = serde_json::from_slice::<Value>(&entry.value)
             && let Some(n) = v.get("forge_number").and_then(Value::as_u64)
         {
-            rec.add_num(n, &format!("HGL_BUILD/{key}"));
+            rec.add_num(n, &src);
         }
     }
+
+    let mut verdict_prefixes = vec![format!("verdict.{repo}.")];
+    let rk_verdict = format!("verdict.{rk}.");
+    if !verdict_prefixes.contains(&rk_verdict) {
+        verdict_prefixes.push(rk_verdict);
+    }
+    for prefix in verdict_prefixes {
+        for key in bus.verdict_keys(&prefix).await? {
+            if let Some(pr) = parse_verdict_key_pr(repo, &rk, &key) {
+                rec.add_num(pr, &format!("HGL_VERDICTS/{key}"));
+            }
+        }
+    }
+
+    for key in bus.ended_keys("").await? {
+        if let Some(issue) = parse_ended_key_issue(repo, &key) {
+            rec.add_num(issue, &format!("HGL_ENDED/{key}"));
+        }
+    }
+
+    for t in bus.threads_strict::<Value>().await? {
+        if let Some(n) = parse_thread_issue(repo, &t) {
+            let id = t.get("id").and_then(Value::as_str).unwrap_or("thread");
+            rec.add_num(n, &format!("HGL_THREADS/{id}"));
+        }
+    }
+
+    let _ = bus
+        .history_find(STREAM_NOTES, "hgl.notes.>", DateTime::UNIX_EPOCH, |m| {
+            if let Ok(n) = serde_json::from_slice::<Note>(&m.payload)
+                && n.repo.as_deref() == Some(repo)
+            {
+                if n.issue > 0 {
+                    rec.add_num(n.issue, "HGL_NOTES");
+                }
+                if let Some(pr) = n.pr {
+                    rec.add_num(pr, "HGL_NOTES");
+                }
+            }
+            false
+        })
+        .await?;
 
     Ok(rec)
 }
@@ -485,6 +566,7 @@ struct ForgePull {
     number: u64,
     head_sha: String,
     head_ref: String,
+    merged: bool,
 }
 
 async fn paginate_pulls(
@@ -520,11 +602,24 @@ async fn paginate_pulls(
                 .as_u64()
                 .ok_or_else(|| other(format!("GET {path}: pull missing number")))?;
             let head_sha = item["head"]["sha"].as_str().unwrap_or_default().to_string();
-            let head_ref = item["head"]["ref"].as_str().unwrap_or_default().to_string();
+            let raw_ref = item["head"]["ref"].as_str().unwrap_or_default();
+            let head_label = item["head"]["label"].as_str().unwrap_or_default();
+            // Forgejo returns `refs/pull/<n>/head` for `head.ref` when the source branch ref
+            // is absent from Git; recover the branch name from `head.label` in that case.
+            let head_ref = if !raw_ref.is_empty() && !raw_ref.starts_with("refs/") {
+                raw_ref.to_string()
+            } else {
+                head_label
+                    .split_once(':')
+                    .map_or(head_label, |(_, b)| b)
+                    .to_string()
+            };
+            let merged = item["merged"].as_bool().unwrap_or(false);
             out.push(ForgePull {
                 number,
                 head_sha,
                 head_ref,
+                merged,
             });
         }
         if count < 50 {
@@ -790,6 +885,19 @@ async fn reconcile_public_and_release_record(
     let record_empty =
         record.baseline.is_none() && record.confirmed.is_none() && record.closed_at.is_none();
 
+    if cfg.public_remote_url.is_none() && (forge_public.is_some() || !record_empty) {
+        return Err(ReconcileError::Stopped {
+            reason: format!(
+                "public_remote_url is required to reconcile public branch / release-back for {}",
+                cfg.repo
+            ),
+            controller_lines: vec![format!(
+                "reconcile stopped ({}): missing public remote URL for existing public/release-back state",
+                cfg.repo
+            )],
+        });
+    }
+
     let mut target_commit: Option<String> = None;
     if let Some(g) = &gh_main {
         if let Some(p) = &forge_public
@@ -899,13 +1007,375 @@ async fn reconcile_public_and_release_record(
     Ok(forge_public)
 }
 
+fn protection_state_key(repo: &str) -> String {
+    format!("forge.protection.{}", repo_key(repo))
+}
+
+fn sanitize_protection_for_create(mut v: Value, main_branch: &str) -> Value {
+    if let Some(obj) = v.as_object_mut() {
+        obj.remove("created_at");
+        obj.remove("updated_at");
+        let empty_or_missing = |key: &str, obj: &serde_json::Map<String, Value>| {
+            obj.get(key)
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+        };
+        if empty_or_missing("rule_name", obj) {
+            obj.insert("rule_name".into(), json!(main_branch));
+        }
+        if empty_or_missing("branch_name", obj) {
+            obj.insert("branch_name".into(), json!(main_branch));
+        }
+    }
+    v
+}
+
+async fn find_main_protection(
+    http: &dyn Http,
+    owner: &str,
+    repo: &str,
+    main_branch: &str,
+    admin_token: &str,
+) -> Result<Option<(String, Value)>> {
+    let base = format!("/repos/{owner}/{repo}/branch_protections");
+    let direct_path = format!("{base}/{main_branch}");
+    let direct = http
+        .send(Req::get(&direct_path, admin_token))
+        .await
+        .map_err(|e| other(format!("GET {direct_path}: {e}")))?;
+    if direct.ok() {
+        let v = direct
+            .json()
+            .ok_or_else(|| other(format!("GET {direct_path}: invalid JSON")))?;
+        let name = v["rule_name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(main_branch)
+            .to_string();
+        return Ok(Some((name, v)));
+    }
+    if direct.status != 404 {
+        return Err(other(format!(
+            "GET {direct_path}: the forge answered {}",
+            direct.status
+        )));
+    }
+    let list = http
+        .send(Req::get(&base, admin_token))
+        .await
+        .map_err(|e| other(format!("GET {base}: {e}")))?;
+    if list.status == 404 {
+        return Ok(None);
+    }
+    if !list.ok() {
+        return Err(other(format!(
+            "GET {base}: the forge answered {}",
+            list.status
+        )));
+    }
+    let Some(arr) = list.json().and_then(|v| v.as_array().cloned()) else {
+        return Ok(None);
+    };
+    for v in arr {
+        let matches_branch = v["branch_name"].as_str() == Some(main_branch)
+            || v["rule_name"].as_str() == Some(main_branch);
+        if matches_branch {
+            let name = v["rule_name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(main_branch)
+                .to_string();
+            return Ok(Some((name, v)));
+        }
+    }
+    Ok(None)
+}
+
+async fn restore_saved_protection(
+    bus: &Bus,
+    http: &dyn Http,
+    cfg: &ReconcileRepoConfig<'_>,
+) -> Result<()> {
+    let prot_key = protection_state_key(cfg.repo);
+    let Some(entry) = bus.state_get(&prot_key).await? else {
+        return Ok(());
+    };
+    let saved: Value = serde_json::from_str(&entry.value)
+        .map_err(|e| other(format!("unreadable HGL_STATE/{prot_key}: {e}")))?;
+    let rule_name = saved["rule_name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(cfg.main_branch);
+    let base = format!("/repos/{}/{}/branch_protections", cfg.owner, cfg.repo);
+    let check = http
+        .send(Req::get(format!("{base}/{rule_name}"), cfg.admin_token))
+        .await
+        .map_err(|e| other(format!("GET {base}/{rule_name}: {e}")))?;
+    if check.status == 404 {
+        let body = sanitize_protection_for_create(saved.clone(), cfg.main_branch).to_string();
+        let post = http
+            .send(Req::with("POST", &base, cfg.admin_token, &body))
+            .await
+            .map_err(|e| other(format!("POST {base}: {e}")))?;
+        if !post.ok() {
+            return Err(other(format!(
+                "POST {base}: the forge answered {} restoring branch protection",
+                post.status
+            )));
+        }
+    } else if !check.ok() {
+        return Err(other(format!(
+            "GET {base}/{rule_name}: the forge answered {}",
+            check.status
+        )));
+    }
+    bus.state_del(&prot_key).await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reset_forge_main_to_mirror(
+    sys: &dyn System,
+    bus: &Bus,
+    http: &dyn Http,
+    lease: &ForgeLease,
+    git_dir: &Path,
+    cfg: &ReconcileRepoConfig<'_>,
+    forge_main: Option<&str>,
+    mirror_main: &str,
+) -> Result<()> {
+    restore_saved_protection(bus, http, cfg).await?;
+    if forge_main == Some(mirror_main) {
+        return Ok(());
+    }
+    let fast_forward = match forge_main {
+        None => true,
+        Some(f) => git_is_ancestor(sys, git_dir, f, mirror_main),
+    };
+    lease.confirm("reset forge main").await?;
+    let spec = format!("{mirror_main}:refs/heads/{}", cfg.main_branch);
+    if fast_forward {
+        run_git(
+            sys,
+            git_dir,
+            Some((cfg.lander_user, cfg.lander_token)),
+            &["push", cfg.forge_git_url, &spec],
+        )?;
+        return Ok(());
+    }
+
+    let base = format!("/repos/{}/{}/branch_protections", cfg.owner, cfg.repo);
+    let existing =
+        find_main_protection(http, cfg.owner, cfg.repo, cfg.main_branch, cfg.admin_token).await?;
+    if let Some((rule_name, rule_val)) = &existing {
+        let prot_key = protection_state_key(cfg.repo);
+        let payload = sanitize_protection_for_create(rule_val.clone(), cfg.main_branch).to_string();
+        bus.state_put(&prot_key, &payload).await?;
+        let del_path = format!("{base}/{rule_name}");
+        let del = http
+            .send(Req::with("DELETE", &del_path, cfg.admin_token, ""))
+            .await
+            .map_err(|e| other(format!("DELETE {del_path}: {e}")))?;
+        if !del.ok() && del.status != 404 {
+            return Err(other(format!(
+                "DELETE {del_path}: the forge answered {}",
+                del.status
+            )));
+        }
+    }
+
+    lease.confirm("force-push forge main").await?;
+    let push_res = run_git(
+        sys,
+        git_dir,
+        Some((cfg.lander_user, cfg.lander_token)),
+        &["push", "--force", cfg.forge_git_url, &spec],
+    );
+    let restore_res = restore_saved_protection(bus, http, cfg).await;
+    push_res?;
+    restore_res?;
+    Ok(())
+}
+
+fn commit_utc_stamp(sys: &dyn System, git_dir: &Path, sha: &str) -> String {
+    if let Ok(out) = query_git(sys, git_dir, None, &["show", "-s", "--format=%ct", sha])
+        && let Ok(secs) = out.trim().parse::<i64>()
+        && let Some(dt) = DateTime::from_timestamp(secs, 0)
+    {
+        return dt.format("%Y%m%dT%H%M%SZ").to_string();
+    }
+    Utc::now().format("%Y%m%dT%H%M%SZ").to_string()
+}
+
+fn landed_log_has(log: &str, repo: &str, pr: u64, merge_sha: &str) -> bool {
+    let pr_tag = format!("#{pr}");
+    log.lines().any(|line| {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        cols.len() >= 4 && cols[1] == repo && cols[2] == pr_tag && cols[3] == merge_sha
+    })
+}
+
+async fn append_landed_log_once(
+    bus: &Bus,
+    repo: &str,
+    pr: u64,
+    merge_sha: &str,
+    line: &str,
+) -> Result<()> {
+    for _ in 0..8 {
+        match bus.state_get("landed.log").await? {
+            Some(entry) => {
+                if landed_log_has(&entry.value, repo, pr, merge_sha) {
+                    return Ok(());
+                }
+                let mut next = entry.value.clone();
+                if !next.is_empty() && !next.ends_with('\n') {
+                    next.push('\n');
+                }
+                next.push_str(line);
+                next.push('\n');
+                match bus.state_update("landed.log", &next, entry.revision).await {
+                    Ok(_) => return Ok(()),
+                    Err(hgl_ai_bus::BusError::Conflict { .. }) => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            None => {
+                let mut next = line.to_string();
+                next.push('\n');
+                match bus.state_create("landed.log", &next).await {
+                    Ok(_) => return Ok(()),
+                    Err(hgl_ai_bus::BusError::Conflict { .. }) => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+    }
+    Err(other("conflict updating HGL_STATE/landed.log"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ensure_landing_acked(
+    sys: &dyn System,
+    bus: &Bus,
+    git_dir: &Path,
+    cfg: &ReconcileRepoConfig<'_>,
+    change: &str,
+    merge_sha: &str,
+    explicit_pr: Option<u64>,
+    open_prs: &[ForgePull],
+    closed_prs: &[ForgePull],
+) -> Result<()> {
+    let Some(pr) = explicit_pr.or_else(|| parse_pr_from_change(change)) else {
+        return Ok(());
+    };
+    let stamp = commit_utc_stamp(sys, git_dir, merge_sha);
+    let line = format!("{stamp} {} #{pr} {merge_sha}", cfg.repo);
+    append_landed_log_once(bus, cfg.repo, pr, merge_sha, &line).await?;
+
+    let rk = repo_key(cfg.repo);
+    let mut landing_val: Option<Value> = None;
+    for key in [
+        format!("landing.{}.{pr}", cfg.repo),
+        format!("landing.{rk}.{pr}"),
+    ] {
+        if let Some(entry) = bus.state_get(&key).await?
+            && let Ok(v) = serde_json::from_str::<Value>(&entry.value)
+        {
+            landing_val = Some(v);
+            break;
+        }
+    }
+
+    let already_noted = bus
+        .history_find(STREAM_NOTES, "hgl.notes.>", DateTime::UNIX_EPOCH, |m| {
+            let Ok(n) = serde_json::from_slice::<Note>(&m.payload) else {
+                return false;
+            };
+            n.kind == Kind::Landed
+                && n.repo.as_deref() == Some(cfg.repo)
+                && (n.pr == Some(pr) || n.issue == pr)
+                && n.base.as_deref() == Some(merge_sha)
+        })
+        .await?
+        .is_some();
+    if already_noted {
+        return Ok(());
+    }
+
+    let parents = git_parents(sys, git_dir, merge_sha).unwrap_or_default();
+    let pr_meta = open_prs
+        .iter()
+        .chain(closed_prs.iter())
+        .find(|p| p.number == pr);
+    let head = landing_val
+        .as_ref()
+        .and_then(|v| v.get("head").and_then(Value::as_str))
+        .filter(|h| check_head(h).is_ok())
+        .map(str::to_string)
+        .or_else(|| parents.get(1).filter(|h| check_head(h).is_ok()).cloned())
+        .or_else(|| {
+            pr_meta
+                .map(|p| p.head_sha.as_str())
+                .filter(|h| check_head(h).is_ok())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| merge_sha.to_string());
+    let branch = landing_val
+        .as_ref()
+        .and_then(|v| v.get("branch").and_then(Value::as_str))
+        .map(str::to_string)
+        .or_else(|| pr_meta.map(|p| p.head_ref.clone()))
+        .filter(|b| !b.is_empty() && check_branch(b).is_ok());
+    let task = landing_val
+        .as_ref()
+        .and_then(|v| v.get("task").and_then(Value::as_u64))
+        .filter(|&n| n > 0)
+        .unwrap_or(pr);
+    let created_at = landing_val
+        .as_ref()
+        .and_then(|v| v.get("notes_at").and_then(Value::as_str))
+        .filter(|s| hgl_ai_proto::check_stamp(s).is_ok())
+        .map(str::to_string)
+        .unwrap_or(stamp);
+    let body = landing_val
+        .as_ref()
+        .and_then(|v| v.get("landed_body").and_then(Value::as_str))
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "Landed {} #{pr} ({merge_sha}) during post-restore reconcile.",
+                cfg.repo
+            )
+        });
+
+    let sender = Seat::new("controller").map_err(|e| other(e.to_string()))?;
+    let mut n = Note::new(sender, Seat::broadcast(), Kind::Landed, body);
+    n.created_at = created_at;
+    n.repo = Some(cfg.repo.to_string());
+    n.issue = task;
+    n.pr = Some(pr);
+    n.base = Some(merge_sha.to_string());
+    if check_head(&head).is_ok() {
+        n.head = Some(head);
+    }
+    n.branch = branch;
+    n.validate().map_err(|e| other(e.to_string()))?;
+    bus.send(&n).await?;
+    Ok(())
+}
+
 /// Run the FORGE-15 post-restore reconcile pass for one repository.
 ///
-/// Acquires the repository landing lock, ensures the reconcile fence stays active until clean
-/// completion, raises/checks issue numbering BEFORE opening anything, reconciles `main`,
-/// verifies recorded landings, closes open PRs whose head is in `main`, reconciles `public` and
-/// the release record, takes up staged `refs/landing/*` refs (keeping open ones, recovering
-/// orphans as `recovered/<change>`), and lists missing hub-recorded items for the controller.
+/// Acquires the repository landing lock, keeps the reconcile fence (and disk restore marker)
+/// active until clean completion, confirms the lease before every mutating step, raises/checks
+/// issue numbering BEFORE opening anything, reconciles `main` (temporarily lifting branch
+/// protection across force-pushes), verifies recorded landings, closes open PRs whose head is in
+/// `main`, resumes acknowledgement idempotently before retiring staged refs, reconciles `public`
+/// and the release record, takes up staged `refs/landing/*` refs (reconstructing open PR branches,
+/// retiring closed unmerged `recovered/` branches, recovering orphans as `recovered/<change>`),
+/// and lists missing hub-recorded items for the controller.
 pub async fn reconcile_repo(
     sys: &dyn System,
     bus: &Bus,
@@ -913,16 +1383,16 @@ pub async fn reconcile_repo(
     numbering: &dyn NumberingProvider,
     cfg: &ReconcileRepoConfig<'_>,
 ) -> std::result::Result<ReconcileReport, ReconcileError> {
-    let lock_name = land_lock_key(cfg.repo);
-    let lease = bus.lock_acquire(&lock_name, "forge-reconcile").await?;
+    let lease = ForgeLease::acquire(bus, cfg.repo, "forge-reconcile").await?;
+    lease.confirm("set reconcile fence").await?;
     if staging::reconcile_fence(bus, cfg.repo).await?.is_none() {
         set_reconcile_fence(bus, cfg.repo, "reconcile in progress").await?;
     }
-    let res = reconcile_locked(sys, bus, http, numbering, cfg).await;
+    let res = reconcile_locked(sys, bus, http, &lease, numbering, cfg).await;
     if let Err(ReconcileError::Stopped { reason, .. }) = &res {
         let _ = set_reconcile_fence(bus, cfg.repo, reason).await;
     }
-    let _ = lease.release().await;
+    lease.release().await;
     res
 }
 
@@ -930,6 +1400,7 @@ async fn reconcile_locked(
     sys: &dyn System,
     bus: &Bus,
     http: &dyn Http,
+    lease: &ForgeLease,
     numbering: &dyn NumberingProvider,
     cfg: &ReconcileRepoConfig<'_>,
 ) -> std::result::Result<ReconcileReport, ReconcileError> {
@@ -958,6 +1429,8 @@ async fn reconcile_locked(
     }
 
     // Numbering FIRST: before opening anything, ensure no issue/PR number <= max_recorded is issued.
+    lease.confirm("ensure numbering floor").await?;
+    bump_max_number(bus, cfg.repo, max_recorded).await?;
     if let Err(e) = numbering.ensure_min_number(cfg.owner, cfg.repo, max_recorded) {
         return match e {
             NumberingError::CannotSatisfy(why) => Err(ReconcileError::Stopped {
@@ -1010,22 +1483,46 @@ async fn reconcile_locked(
             )],
         })?;
 
-    // 1. Set forge `main` to the second host's `main`.
+    let forge_public = git_ref_sha(sys, &git_dir, "refs/remotes/forge/public");
+    if cfg.public_remote_url.is_none() {
+        let rel_key = format!("release-back.{}", repo_key(cfg.repo));
+        let rel_exists = match bus.build_get(&rel_key).await? {
+            Some(entry) => {
+                let rec: ReleaseBackRecord = serde_json::from_slice(&entry.value)
+                    .map_err(|e| other(format!("unreadable HGL_BUILD/{rel_key}: {e}")))?;
+                rec.baseline.is_some() || rec.confirmed.is_some() || rec.closed_at.is_some()
+            }
+            None => false,
+        };
+        if forge_public.is_some() || rel_exists {
+            return Err(ReconcileError::Stopped {
+                reason: format!(
+                    "public_remote_url is required to reconcile public branch / release-back for {}",
+                    cfg.repo
+                ),
+                controller_lines: vec![format!(
+                    "reconcile stopped ({}): missing public remote URL for existing public/release-back state",
+                    cfg.repo
+                )],
+            });
+        }
+    }
+
+    // 1. Set forge `main` to the second host's `main` (temporarily lifting branch protection
+    // only when non-fast-forward rollback is needed, preserving its exact policy across crashes).
     let forge_main_ref = format!("refs/remotes/forge/{}", cfg.main_branch);
     let forge_main = git_ref_sha(sys, &git_dir, &forge_main_ref);
-    if forge_main.as_deref() != Some(mirror_main.as_str()) {
-        run_git(
-            sys,
-            &git_dir,
-            Some((cfg.lander_user, cfg.lander_token)),
-            &[
-                "push",
-                "--force",
-                cfg.forge_git_url,
-                &format!("{mirror_main}:refs/heads/{}", cfg.main_branch),
-            ],
-        )?;
-    }
+    reset_forge_main_to_mirror(
+        sys,
+        bus,
+        http,
+        lease,
+        &git_dir,
+        cfg,
+        forge_main.as_deref(),
+        &mirror_main,
+    )
+    .await?;
 
     // 2. Verify every landing the hub recorded has its commit in Git `main`.
     for (pr, sha, src) in &recorded.landed_commits {
@@ -1042,7 +1539,7 @@ async fn reconcile_locked(
         }
     }
 
-    // 3. Close any open PR on the forge whose head is in `main`, and delete its staged ref.
+    // 3. Close any open PR on the forge whose head is in `main`, resume ack, and delete staged ref.
     let mut open_prs = paginate_pulls(http, cfg.owner, cfg.repo, "open", cfg.admin_token).await?;
     let closed_prs = paginate_pulls(http, cfg.owner, cfg.repo, "closed", cfg.admin_token).await?;
     let mut closed_landed_prs = Vec::new();
@@ -1051,6 +1548,7 @@ async fn reconcile_locked(
     for pr in &open_prs {
         if git_is_ancestor(sys, &git_dir, &pr.head_sha, &mirror_main) {
             let merge_sha = find_merge_for_head(sys, &git_dir, &pr.head_sha, &mirror_main)?;
+            lease.confirm("close landed PR").await?;
             mark_pr_landed(
                 http,
                 cfg.owner,
@@ -1062,8 +1560,27 @@ async fn reconcile_locked(
             )
             .await?;
             closed_landed_prs.push(pr.number);
-            for (change, _) in &staged_refs {
+            for (change, staged_merge) in &staged_refs {
                 if parse_pr_from_change(change) == Some(pr.number) {
+                    let ack_merge = if git_is_ancestor(sys, &git_dir, staged_merge, &mirror_main) {
+                        staged_merge.as_str()
+                    } else {
+                        merge_sha.as_str()
+                    };
+                    lease.confirm("ack landed PR").await?;
+                    ensure_landing_acked(
+                        sys,
+                        bus,
+                        &git_dir,
+                        cfg,
+                        change,
+                        ack_merge,
+                        Some(pr.number),
+                        &open_prs,
+                        &closed_prs,
+                    )
+                    .await?;
+                    lease.confirm("delete closed PR staged ref").await?;
                     delete_staged_ref(sys, &git_dir, cfg.mirror_url, change)?;
                     deleted_staged_refs.insert(change.clone());
                 }
@@ -1073,6 +1590,7 @@ async fn reconcile_locked(
     open_prs.retain(|p| !closed_landed_prs.contains(&p.number));
 
     // 4. Reconcile `public` and the release record against GitHub's `main`.
+    lease.confirm("reconcile public").await?;
     let forge_public = git_ref_sha(sys, &git_dir, "refs/remotes/forge/public");
     let public_sha =
         reconcile_public_and_release_record(sys, bus, &git_dir, cfg, &mirror_main, forge_public)
@@ -1088,6 +1606,20 @@ async fn reconcile_locked(
             continue;
         }
         if git_is_ancestor(sys, &git_dir, merge_sha, &mirror_main) {
+            lease.confirm("ack landed staged ref").await?;
+            ensure_landing_acked(
+                sys,
+                bus,
+                &git_dir,
+                cfg,
+                change,
+                merge_sha,
+                None,
+                &open_prs,
+                &closed_prs,
+            )
+            .await?;
+            lease.confirm("delete landed staged ref").await?;
             delete_staged_ref(sys, &git_dir, cfg.mirror_url, change)?;
             deleted_staged_refs.insert(change.clone());
             continue;
@@ -1095,26 +1627,66 @@ async fn reconcile_locked(
         let parents = git_parents(sys, &git_dir, merge_sha)?;
         if parents.len() >= 2 && git_is_ancestor(sys, &git_dir, &parents[1], &mirror_main) {
             // The change's head already landed on main (for example via a recovered PR).
+            let actual_merge = find_merge_for_head(sys, &git_dir, &parents[1], &mirror_main)?;
+            lease.confirm("ack landed head staged ref").await?;
+            ensure_landing_acked(
+                sys,
+                bus,
+                &git_dir,
+                cfg,
+                change,
+                &actual_merge,
+                None,
+                &open_prs,
+                &closed_prs,
+            )
+            .await?;
+            lease.confirm("delete landed head staged ref").await?;
             delete_staged_ref(sys, &git_dir, cfg.mirror_url, change)?;
             deleted_staged_refs.insert(change.clone());
             continue;
         }
         let staged_pr = parse_pr_from_change(change);
         if let Some(pr_num) = staged_pr {
-            if open_prs.iter().any(|p| p.number == pr_num) {
-                // Restored store still names this open PR: keep staged ref and let it pass the gate again.
+            if let Some(open_pr) = open_prs.iter().find(|p| p.number == pr_num) {
+                // Restored store still names this open PR: ensure its source branch on the forge
+                // matches the staged merge's second parent so it stays buildable and mergeable.
+                if parents.len() >= 2 && !open_pr.head_ref.is_empty() {
+                    let remote_head = git_ref_sha(
+                        sys,
+                        &git_dir,
+                        &format!("refs/remotes/forge/{}", open_pr.head_ref),
+                    );
+                    if remote_head.as_deref() != Some(parents[1].as_str()) {
+                        lease.confirm("reconstruct open PR source branch").await?;
+                        run_git(
+                            sys,
+                            &git_dir,
+                            Some((cfg.lander_user, cfg.lander_token)),
+                            &[
+                                "push",
+                                "--force",
+                                cfg.forge_git_url,
+                                &format!("{}:refs/heads/{}", parents[1], open_pr.head_ref),
+                            ],
+                        )?;
+                    }
+                }
                 kept_staged_refs.push(change.clone());
                 continue;
             }
-            if closed_prs.iter().any(|p| p.number == pr_num) {
+            if let Some(closed_pr) = closed_prs.iter().find(|p| p.number == pr_num)
+                && !closed_pr.merged
+            {
                 // Change closed without landing: delete staged ref.
+                lease.confirm("delete closed unmerged staged ref").await?;
                 delete_staged_ref(sys, &git_dir, cfg.mirror_url, change)?;
                 deleted_staged_refs.insert(change.clone());
                 continue;
             }
+            // If `closed_pr.merged == true`, it was marked merged before `mirror_main` moved:
+            // fall through to `recovered/<change>` recovery rather than silently dropping it.
         }
-        // Neither open nor closed PR exists in the restored database for this staged merge:
-        // push merge's second parent as `recovered/<change>` and open a recovered PR.
         if parents.len() < 2 {
             return Err(ReconcileError::Stopped {
                 reason: format!(
@@ -1128,6 +1700,18 @@ async fn reconcile_locked(
         }
         let head_sha = parents[1].clone();
         let rec_branch = recovered_branch(change)?;
+        if let Some(closed_rec) = closed_prs
+            .iter()
+            .find(|p| p.head_ref == rec_branch && !p.merged)
+        {
+            // Operator or gate closed the recovered PR without landing it: retire staged ref.
+            let _ = closed_rec;
+            lease.confirm("retire closed recovered staged ref").await?;
+            delete_staged_ref(sys, &git_dir, cfg.mirror_url, change)?;
+            deleted_staged_refs.insert(change.clone());
+            continue;
+        }
+        lease.confirm("push recovered branch").await?;
         run_git(
             sys,
             &git_dir,
@@ -1172,6 +1756,7 @@ async fn reconcile_locked(
                 "body": body,
             })
             .to_string();
+            lease.confirm("create recovered PR").await?;
             let r = http
                 .send(Req::with("POST", &create_path, cfg.admin_token, &payload))
                 .await
@@ -1197,6 +1782,8 @@ async fn reconcile_locked(
                     )],
                 });
             }
+            max_recorded = max_recorded.max(num);
+            bump_max_number(bus, cfg.repo, max_recorded).await?;
             num
         };
 
@@ -1246,8 +1833,13 @@ async fn reconcile_locked(
         }
     }
 
-    // Pass finished cleanly: lift the reconcile fence so landing can resume.
+    // Pass finished cleanly: confirm lease, lift the reconcile fence and restore marker.
+    lease.confirm("clear reconcile fence").await?;
     clear_reconcile_fence(bus, cfg.repo).await?;
+    if let Some(dir) = cfg.data_dir {
+        let marker = restore_marker_path(dir, cfg.repo);
+        let _ = sys.remove_file(&marker);
+    }
 
     Ok(ReconcileReport {
         repo: cfg.repo.to_string(),
@@ -1380,5 +1972,38 @@ admin_token_file = "{d}/admin.token"
             rec.landed_commits,
             vec![(Some(19), sha1, "HGL_STATE/landed.log".to_string())]
         );
+    }
+
+    #[test]
+    fn durable_bucket_key_parsers_extract_numbers() {
+        let rk = repo_key("fleet.app");
+        assert_eq!(
+            parse_verdict_key_pr("fleet.app", &rk, "verdict.fleet.app.41.linux.abcd"),
+            Some(41)
+        );
+        assert_eq!(
+            parse_verdict_key_pr("fleet.app", &rk, &format!("verdict.{rk}.42.linux.abcd")),
+            Some(42)
+        );
+        assert_eq!(
+            parse_verdict_key_pr("fleet.app", &rk, "verdict.other.99.linux.abcd"),
+            None
+        );
+        assert_eq!(parse_ended_key_issue("one", "w19.one-53"), Some(53));
+        assert_eq!(parse_ended_key_issue("one", "w19.two-99"), None);
+        assert_eq!(
+            parse_thread_issue("one", &json!({"id": "t1", "issue": "one#61"})),
+            Some(61)
+        );
+        assert_eq!(
+            parse_thread_issue("one", &json!({"id": "t2", "issue": "other#62"})),
+            None
+        );
+        assert!(landed_log_has(
+            &format!("20261203T100000Z one #7 {} title\n", "a".repeat(40)),
+            "one",
+            7,
+            &"a".repeat(40)
+        ));
     }
 }

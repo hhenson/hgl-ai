@@ -1063,6 +1063,7 @@ file = "~/.config/hgl-ai/forge.token"
 
 [forge_install.backup]         # off-host backup, landing staging and reconcile (FORGE-15)
 mirror_url = "ssh://backup@second-host/srv/forge-backup/{repo}.git"
+# public_url = "git@github.com:{owner}/{repo}.git"
 off_host_dir = "backup@second-host:/srv/forge-backup/dumps"
 # dump_dir = "/var/lib/forgejo/backup"
 # hub_store_dir = "/var/lib/hgl-ai/nats"
