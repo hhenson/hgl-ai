@@ -705,10 +705,9 @@ pub fn for_resolved<'a, G: Gh>(
                 gh, resolved, credential,
             )?))
         }
-        ForgeProvider::Forgejo => Err(Error::Unsupported(format!(
-            "provider:forgejo (repository {:?})",
-            resolved.repo
-        ))),
+        ForgeProvider::Forgejo => Ok(Adapter::Forgejo(forgejo::ForgejoForge::from_resolved(
+            resolved, credential,
+        )?)),
     }
 }
 
@@ -902,6 +901,7 @@ impl<G: Gh> Forge for Adapter<'_, G> {
     ) -> Result<Vec<DiffFileStat>> {
         match self {
             Self::Github(f) => f.pull_diff_stats(repo, number, base, head).await,
+            Self::Forgejo(f) => f.pull_diff_stats(repo, number, base, head).await,
         }
     }
 
@@ -1065,6 +1065,7 @@ impl<G: Gh> Forge for Adapter<'_, G> {
     ) -> Result<bool> {
         match self {
             Self::Github(f) => f.landing_merge_ready(repo, pr, main, head).await,
+            Self::Forgejo(f) => f.landing_merge_ready(repo, pr, main, head).await,
         }
     }
 
@@ -1077,6 +1078,7 @@ impl<G: Gh> Forge for Adapter<'_, G> {
     ) -> Result<(Submission, LandingAttempt)> {
         match self {
             Self::Github(f) => f.merge_at_head(target, main, guard, checks).await,
+            Self::Forgejo(f) => f.merge_at_head(target, main, guard, checks).await,
         }
     }
 
@@ -1089,6 +1091,7 @@ impl<G: Gh> Forge for Adapter<'_, G> {
     ) -> Result<()> {
         match self {
             Self::Github(f) => f.finish_landing(target, guard, attempt, result).await,
+            Self::Forgejo(f) => f.finish_landing(target, guard, attempt, result).await,
         }
     }
 
