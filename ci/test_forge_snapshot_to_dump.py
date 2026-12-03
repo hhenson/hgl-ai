@@ -154,6 +154,27 @@ class Converter(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("comments: the dump has 3, expected 4", result["problems"])
 
+    def test_an_output_directory_is_replaced_only_if_it_is_an_earlier_dump(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            exe = [sys.executable, os.path.join(HERE, "forge-snapshot-to-dump.py")]
+            env = {**os.environ, **GIT_ENV}
+            keep = os.path.join(root, "keep")
+            os.makedirs(keep)
+            with open(os.path.join(keep, "mine.txt"), "w") as f:
+                f.write("not a dump")
+            run = subprocess.run([*exe, src, keep, "owner", "r"], capture_output=True, text=True, env=env)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("not a dump this tool made", run.stderr)
+            self.assertTrue(os.path.isfile(os.path.join(keep, "mine.txt")))
+            run = subprocess.run([*exe, src, root, "owner", "r"], capture_output=True, text=True, env=env)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertTrue(os.path.isdir(src))
+            out = os.path.join(root, "dump")  # twice: the second run replaces the first
+            for _ in range(2):
+                run = subprocess.run([*exe, src, out, "owner", "r"], capture_output=True, text=True, env=env)
+                self.assertEqual(run.returncode, 0, run.stderr)
+
     def test_a_directory_that_is_not_a_snapshot_is_refused(self):
         with tempfile.TemporaryDirectory() as root:
             run = subprocess.run([sys.executable, os.path.join(HERE, "forge-snapshot-to-dump.py"), root,

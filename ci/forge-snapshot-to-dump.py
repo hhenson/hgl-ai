@@ -192,6 +192,13 @@ for r in reviews_gql:
 
 # ---- write
 if os.path.exists(OUT):
+    # A run is repeatable: it replaces the dump an earlier run made, and nothing else. Anything
+    # that is not such a dump, or holds or is the snapshot, is left alone.
+    out, src = os.path.realpath(OUT), os.path.realpath(SRC)
+    if not os.path.isfile(os.path.join(OUT, "repo.yml")) and os.listdir(OUT):
+        sys.exit(f"forge-snapshot-to-dump: {OUT} exists and is not a dump this tool made (no repo.yml); not replacing it")
+    if src == out or src.startswith(out + os.sep):
+        sys.exit(f"forge-snapshot-to-dump: {OUT} is or holds the snapshot; not replacing it")
     shutil.rmtree(OUT)
 os.makedirs(os.path.join(OUT, "comments"))
 os.makedirs(os.path.join(OUT, "reviews"))
