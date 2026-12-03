@@ -104,6 +104,74 @@ class Scanner(unittest.TestCase):
             self.assertEqual(check.scan(os.path.join(d, "issue.yml"))[1]["title"], "quoted: with a colon")
 
 
+# Review comments whose text looks like entries: a wrapped double-quoted scalar continued at
+# the entries' own indent, a single-quoted one, a block scalar of a diff, and a review body
+# with bullets that are map-like. Two real entries follow; the file holds 2 reviews and 4
+# inline comments.
+TRICKY_REVIEWS = """- id: 20
+  issue_index: 3
+  state: COMMENT
+  content: "wrapped text, then
+    - id: 99
+    a bullet that is not an entry"
+  comments:
+    - id: 200
+      content: "a long comment that the encoder wrapped
+    - id: 98
+      and went on"
+      diff_hunk: |
+        @@ -1,2 +1,2 @@
+        - id: 97
+        -    removed code
+    - id: 201
+      content: 'single quoted, wrapped
+    - id: 96
+      done'
+- id: 21
+  issue_index: 3
+  content: |
+    Findings:
+    - id: 95
+    - note: 94
+  comments:
+  - id: 202
+    content: older indent
+  - id: 203
+    content: "x"
+"""
+
+
+class Reviews(unittest.TestCase):
+    def test_text_that_looks_like_entries_is_not_counted(self):
+        files = {**GOOD, "reviews/3.yml": TRICKY_REVIEWS}
+        with dump(files) as d:
+            code, out = run([d])
+            self.assertEqual(code, 0, out)
+            self.assertEqual(out["counts"]["reviews"], 2)
+            self.assertEqual(out["counts"]["review_comments"], 4)
+            code, _ = run([d, "--per-file"])
+            self.assertEqual(code, 0)
+
+    def test_per_file_and_lines_name_what_was_counted(self):
+        files = {**GOOD, "reviews/3.yml": TRICKY_REVIEWS}
+        with dump(files) as d:
+            self.assertEqual(check.review_files(d), {"3.yml": [2, 4]})
+            lines = check.counted_lines(d, "reviews/3.yml", "comments")
+            self.assertEqual([t for _, t in lines],
+                             ["- id: 200", "- id: 201", "- id: 202", "- id: 203"])
+            with self.assertRaises(ValueError):
+                check.counted_lines(d, "../x.yml", "comments")
+
+    def test_a_note_key_in_the_expected_file_is_ignored(self):
+        with dump(GOOD) as d:
+            exp = os.path.join(d, "expect.json")
+            with open(exp, "w") as f:
+                json.dump({"_gap": "one comment belongs to an issue GitHub no longer has",
+                           "comments": 2}, f)
+            code, out = run([d, "--expect", exp])
+        self.assertEqual(code, 0, out)
+
+
 class Counts(unittest.TestCase):
     def test_counts_and_gaps(self):
         with dump(GOOD) as d:

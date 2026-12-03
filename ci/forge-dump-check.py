@@ -35,6 +35,9 @@ import urllib.parse
 import urllib.request
 
 KEY = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*):(?:\s+(.*))?$")
+# An entry of a nested list is a map: `- key: ...`. A bullet of prose does not look like one
+# often, and a bullet inside a scalar is skipped before it is looked at.
+ENTRY = re.compile(r"^- ([A-Za-z_][A-Za-z0-9_]*):(?:\s+(.*))?$")
 
 
 def scalar(text):
@@ -59,16 +62,31 @@ def scan(path):
     cur = None
     key = None  # the open key of `cur` whose value is a nested block, if any
     seq_indent = None
+    quote = None  # inside a quoted scalar that continues over several lines
+    skip_above = None  # inside a block scalar: the indent of its key
     try:
         with open(path, encoding="utf-8") as f:
             lines = f.read().split("\n")
     except OSError as e:
         raise ValueError(f"{path}: {e}")
-    for raw in lines:
-        if not raw.strip() or raw.lstrip().startswith("#"):
+    for lineno, raw in enumerate(lines, 1):
+        if quote:
+            # A wrapped quoted scalar may continue at any indent and begin with `- `.
+            end = quote_end(raw, quote, 0)
+            if end >= 0:
+                quote = None
+            continue
+        if not raw.strip():
             continue
         indent = len(raw) - len(raw.lstrip(" "))
+        if skip_above is not None:
+            if indent > skip_above:
+                continue
+            skip_above = None
+        if raw.lstrip().startswith("#"):
+            continue
         body = raw[indent:]
+        quote, skip_above = opens_scalar(body, indent)
         if indent == 0 and body.startswith("- "):
             cur = {}
             items.append(cur)
@@ -81,9 +99,10 @@ def scan(path):
             raise ValueError(f"{path}: unexpected top-level line {body[:40]!r}")
         if cur is None:
             raise ValueError(f"{path}: a line before the first item")
-        if indent == 2 and key is not None and body.startswith("- "):
+        if indent == 2 and key is not None and ENTRY.match(body):
             # The older encoder writes a nested list at its key's own indent.
             cur[f"#n:{key}"] = cur.get(f"#n:{key}", 0) + 1
+            cur.setdefault(f"#l:{key}", []).append((lineno, body[:60]))
         elif indent == 2:
             m = KEY.match(body)
             if not m:
@@ -97,12 +116,45 @@ def scan(path):
                 cur[k] = scalar(v)
                 if v.strip() == "[]":
                     cur[f"#n:{k}"] = 0
-        elif key is not None and body.startswith("- "):
+        elif key is not None and ENTRY.match(body):
             if seq_indent is None:
                 seq_indent = indent
             if indent == seq_indent:
                 cur[f"#n:{key}"] = cur.get(f"#n:{key}", 0) + 1
+                cur.setdefault(f"#l:{key}", []).append((lineno, body[:60]))
     return items
+
+
+def quote_end(s, q, start):
+    """The index of the quote that closes a `q`-quoted scalar from `start` on, else -1."""
+    i = start
+    while i < len(s):
+        c = s[i]
+        if q == '"' and c == "\\":
+            i += 2
+            continue
+        if c == q:
+            if q == "'" and s[i + 1 : i + 2] == "'":
+                i += 2
+                continue
+            return i
+        i += 1
+    return -1
+
+
+def opens_scalar(body, indent):
+    """(quote, skip_above) for a line that starts a scalar spanning further lines: a quote
+    left open, or a block scalar (`|`, `>`) whose content is every deeper line."""
+    m = ENTRY.match(body) or KEY.match(body)
+    if not m:
+        return None, None
+    value = body.split(":", 1)[1].strip()
+    key_indent = indent + (2 if body.startswith("- ") else 0)
+    if value[:1] in ("|", ">"):
+        return None, key_indent
+    if value[:1] in ("'", '"') and quote_end(value, value[0], 1) < 0:
+        return value[0], None
+    return None, None
 
 
 def number(item, where, problems):
@@ -173,6 +225,26 @@ def read_json(path):
         return json.load(f)
 
 
+def review_files(root):
+    """Per review file, `[reviews, inline comments]`, to compare with another reader's counts."""
+    rdir = os.path.join(root, "reviews")
+    out = {}
+    for name in sorted(os.listdir(rdir)) if os.path.isdir(rdir) else []:
+        items = scan(os.path.join(rdir, name))
+        out[name] = [len(items), sum(it.get("#n:comments", 0) for it in items)]
+    return out
+
+
+def counted_lines(root, name, key):
+    """The lines of one dump file that `scan` counted as entries of `key`: (line, text)."""
+    if os.path.isabs(name) or ".." in name.split("/"):
+        raise ValueError(f"{name}: a path inside the dump only")
+    found = []
+    for it in scan(os.path.join(root, name)):
+        found.extend(it.get(f"#l:{key}", []))
+    return found
+
+
 def missing(numbers):
     top = max(numbers) if numbers else 0
     return [n for n in range(1, top + 1) if n not in numbers]
@@ -236,11 +308,22 @@ def main(argv):
     ap.add_argument("--repo")
     ap.add_argument("--token-file")
     ap.add_argument("--reviews", action="store_true")
+    ap.add_argument("--per-file", action="store_true",
+                    help="print [reviews, inline comments] of each reviews/ file and stop")
+    ap.add_argument("--lines", metavar="FILE",
+                    help="print the lines of FILE (e.g. reviews/761.yml) counted as inline "
+                         "comments, with their line numbers, and stop")
     a = ap.parse_args(argv)
     problems = []
     try:
         if not os.path.isdir(a.dump):
             raise ValueError(f"{a.dump}: not a directory")
+        if a.per_file:
+            print(json.dumps(review_files(a.dump)))
+            return 0
+        if a.lines:
+            print(json.dumps(counted_lines(a.dump, a.lines, "comments")))
+            return 0
         numbers, comments, orphans, reviews, review_comments = read_dump(a.dump, problems)
         counts = {
             "issues": sum(1 for k in numbers.values() if k == "issue"),
@@ -255,6 +338,8 @@ def main(argv):
         if a.expect:
             want = read_json(a.expect)
             for k, v in want.items():
+                if k.startswith("_"):
+                    continue  # a note for the reader, e.g. a known gap and its cause
                 if k not in counts:
                     problems.append(f"expected file: unknown count {k!r}")
                 elif counts[k] != v:
