@@ -2977,7 +2977,7 @@ far heavier service and another API). Forgejo is suggested (§12.10 A).
   | Token | Held by | Can |
   | --- | --- | --- |
   | bridge host | that host's bridge, as §11 places the GitHub credential (hgl-ai#755, decisions A and C) | push task branches; open and comment on pull requests and issues. Never `main` |
-  | coordinator | the coordinator's user on the hub | read; for intake (FORGE-11) push `intake/*` branches and open their pull requests |
+  | coordinator | the coordinator's user on the hub | read; for intake (FORGE-11) create issues, push `intake/*` branches and open their pull requests |
   | §11's services that write for the controller, triage and the architect | each its own user on the hub | the catalogue's operations for those roles. Never `main` |
   | builder | each builder | read |
   | lander, release | their own users on the hub, as the lander's is today, with the gate's configuration owned by root as now | move `main`; write `public` and release refs |
@@ -3020,8 +3020,11 @@ far heavier service and another API). Forgejo is suggested (§12.10 A).
   The commit is made directly from the tree, not by a merge, so it cannot conflict and
   the two modes can alternate. A full release after a squash also carries the commits
   the squash left out. `public` is written by nothing else.
-- **FORGE-16 — The changelog** (*proposed*). The release record keeps the fork commit
-  of the last confirmed release, M-prev. The release commit's message lists each change
+- **FORGE-16 — The changelog** (*proposed*). Every release commit names the fork commit
+  it released in a `Fork-Commit` trailer. M-prev, the fork commit of the last confirmed
+  release, is read from the trailer of GitHub's `main`; the release record holds a copy
+  that must agree. So a hub restored from an older copy still finds the predecessor of
+  a squash made since. The release commit's message lists each change
   between M-prev and M: the first-parent merges of the fork's `main` in that range,
   after checking that M-prev is an ancestor of M. Walking from the last release commit
   instead would list a squashed release's changes twice. Each change is joined to its
@@ -3102,6 +3105,12 @@ far heavier service and another API). Forgejo is suggested (§12.10 A).
   | Actions | on `release/candidate-*`, `main` and tags |
   | The fleet's own issues and pull requests | on the forge only. Existing ones are migrated and then left read-only on GitHub |
 
+  Intake is one write per outside item, made once. The coordinator stores an intake
+  record keyed by the origin (`gh:<repo>#<n>`), then creates the forge issue, or the
+  branch and pull request, with the origin as a marker in its body, reads it back,
+  checks the marker, and stores the forge number in the record. A restart with the
+  record unfinished looks the marker up on the forge before creating anything. The
+  reply on GitHub is sent only after the number is stored.
   Outside text is untrusted (PC-4, PC-12) and is never read as a Ready or another
   decision. Replies (taken in, released, declined) come from the fleet's GitHub App
   (§12.10 E), a few a day. Fork commit messages name a fork change in a form GitHub
@@ -3118,10 +3127,17 @@ far heavier service and another API). Forgejo is suggested (§12.10 A).
   - The release workflow's concurrency group is the tag alone, without the event name
     and without cancelling, so a run started by the push and one started by hand for
     the same tag never overlap.
-  - Its publishing jobs keep what `ci/publish-release.sh` does today: assets already
-    in the draft with matching digests are kept, missing ones are added, and a
-    conflicting digest fails the run with an alert and changes nothing. A draft holding
-    part of the assets is therefore finished by the next run or a re-run of the job.
+  - The archives are built once per tag. The build's run id is stored in the
+    publication intent, and every later publishing job, a re-run or a manual start,
+    takes the archives and sidecars from that run's artifacts and builds nothing: a
+    second build of one tag can give another digest. When that run's artifacts are
+    gone, a new build is allowed only while the draft holds no asset; otherwise the
+    run fails and the owner decides whether to discard the draft.
+  - Its publishing jobs keep what `ci/publish-release.sh` does today, in this order:
+    first every asset already in the draft, archive or sidecar, is compared with the
+    originals, and one conflict fails the run with an alert before anything is
+    uploaded; then the missing ones are added. A draft holding part of the assets is
+    therefore finished by the next run or a re-run of the job.
   - A tag at R with no run cannot be pushed again. The workflow gains a manual start
     on the tag's ref that carries the intent's id and refuses a tag whose commit is not
     the recorded R. Before a dispatch, and on every recovery, the runs of that workflow
@@ -3162,7 +3178,7 @@ confirmed release, M the fork commit to release, R the release commit.
    GitHub's `main` is P. Choose M (FORGE-17 for a version; else the fork's `main`).
 2. Check FORGE-8. Build the manifest (FORGE-16).
 3. Store the attempt: its id, P, M, M's tree, the history, the tag if any.
-4. Make R (tree of M; parents by the history; the attempt's id in its message) and
+4. Make R (tree of M; parents by the history; the attempt's id and M in its message) and
    store it in the attempt. Keep it on the forge under `refs/release/<attempt>`;
    `public` does not move.
 5. Push R to GitHub as `release/candidate-<attempt>`; judge its checks (FORGE-9).
@@ -3246,14 +3262,14 @@ integration tier (hgl-ai#305).
 | FORGE-6 | full, squash, full again: each release commit's tree equals the fork's; after the third every fork commit is reachable from `public`; a fork change that would conflict in a merge still releases |
 | FORGE-8 | a pin to a commit that is not public refuses the release; a squash of a pinned repository is refused |
 | FORGE-9 | a failed, a skipped and an absent required job each leave GitHub's `main` unmoved and alert once; two attempts with the same parents, tree and manifest have different commits; a green run at R from another ref, and a same-named job of another workflow, do not release; a title containing `[skip ci]` still gets its run; the fourth attempt in a day waits |
-| FORGE-16 | a squash release after `landed.log` has rolled over lists every change with its title and the right public issue numbers; squash, then another release: no change, `Fixes` line or reply of the first is repeated |
+| FORGE-16 | a squash release after `landed.log` has rolled over lists every change with its title and the right public issue numbers; squash, then another release: no change, `Fixes` line or reply of the first is repeated; a squash released after the hub's last copy, then the hub restored: M-prev comes from the trailer on GitHub's `main` and the next release lists nothing twice; a record that disagrees with the trailer alerts |
 | FORGE-17 | a change lands after the version change and before its release, in both histories: the tag's tree is the version commit's, and the runs and assets are verified at the release commit; a daily release does not pass the unreleased version commit; a version whose check fails every time is superseded by the owner, a seat's request to supersede is refused, the next version releases and the first is never tagged |
-| FORGE-12 | a tag at R with no run: the dispatch publishes; a dispatch whose request was lost and one whose answer was lost, each with the run invisible at first, end with one set of assets and no failed release; a run by push and one by hand for one tag do not overlap; a draft holding only the first archive is finished by the next run and by a re-run of the failed job; a draft with a conflicting digest fails, alerts and is unchanged; a dispatch for a tag whose commit is not R publishes nothing |
+| FORGE-12 | a tag at R with no run: the dispatch publishes; a dispatch whose request was lost and one whose answer was lost, each with the run invisible at first, end with one set of assets and no failed release; a run by push and one by hand for one tag do not overlap; a draft holding only the first archive is finished by the next run and by a re-run of the failed job; a draft with a conflicting digest fails, alerts and is unchanged; a dispatch for a tag whose commit is not R publishes nothing; a draft holding only the first archive, resumed by a manual start: the originals of the recorded build run are used and the digests match; with that run's artifacts gone and the draft not empty, the run fails and builds nothing; a draft with a conflicting sidecar and a missing archive fails before the archive is uploaded |
 | FORGE-10 | the four rulesets as installed (integration): a second writer cannot create, update or delete `main`, a tag or `release/candidate-*`; the release identity deletes its candidate and cannot force or delete `main`, or move or create a tag; with a deploy key, two write keys fail `doctor`, one write key with another fingerprint fails `doctor`, and during a rotation the old key is refused before the new one works |
 | FORGE-18 | a build of a change that pins a fork commit absent from GitHub passes, and passes with GitHub unreachable |
 | FORGE-14 | a request to the forge with a forged sign-in header from a local process is not signed in |
 | §12.6 | stopped after each step, a restart finishes once (PC-10); two releases race for one lease (PC-11); a failed candidate, then a corrected one on the same P, releases; stopped in `promoting` with the update lost, the restart sends it again and it lands; stopped in `promoting` with the update arrived, the restart sends nothing; stopped after `confirmed` and after each owed step, the rest are done once and a reply already posted is not repeated; a GitHub `main` that is neither P nor R is not forced; `public` never names a commit GitHub's `main` lacks |
-| FORGE-11 | an outside comment starting `Ready:` decides nothing; a secret in outside text is masked (PC-4) |
+| FORGE-11 | an outside comment starting `Ready:` decides nothing; a secret in outside text is masked (PC-4); a standalone outside issue is taken in as one forge issue whose marker and stored number agree; stopped after the forge issue was made and before its number was stored, the restart makes no second issue and sends one reply; two rounds race one outside issue (PC-11) |
 | FORGE-13 | with every GitHub call failing, a change goes from assign to landed |
 
 ### 12.10 Decisions (owner)
