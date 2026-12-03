@@ -15,9 +15,10 @@ pub(super) fn rows() -> Vec<Row> {
             ..row(keys(KV_BUILD, "recipe.>"), [No; 9])
         },
         // Review recipes are stored under their own key and never replace the active gate
-        // recipe (`recipe.>`), so the lander may import them as well (hgl-ai#866).
+        // recipe (`recipe.>`), so the lander and the controller may import them (hgl-ai#866).
         Row {
             lander: W,
+            controller: W,
             ..row(keys(KV_BUILD, "review-recipe.>"), [No; 9])
         },
         Row {

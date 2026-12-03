@@ -123,7 +123,7 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   may omit it.
   Shared summaries omit host-local log paths; local status files retain them.
   Exit status 0 pass, 1 fail, 3 not run. Build ids are `YYYYMMDD-HHMMSS-xxxxxx` (UTC).
-  To review a proposed step before changing the gate, an admin or the lander inspects
+  To review a proposed step before changing the gate, an admin, the lander or the controller inspects
   its commands and runs `hgl-ai build recipe import --review FILE`. This returns a
   revision in `review-recipe.<repo>`, whose first line records the importing seat
   (`# imported-by: SEAT`). From the review checkout, run

@@ -87,6 +87,7 @@ impl Hub {
         for (name, role) in [
             ("build-1", Role::Seat),
             ("hub-lander", Role::Lander),
+            ("hub-controller", Role::Controller),
             ("hub-coord", Role::Coord),
             ("lab1-builder", Role::Builder),
             ("console", Role::Console),
@@ -309,6 +310,8 @@ async fn active_configuration_writes_require_the_lander_or_admin() {
         admin.provision().await.unwrap();
         let lander = hub.bus("hub-lander").await;
         let seat = hub.bus("build-1").await;
+        let controller = hub.bus("hub-controller").await;
+        let bridge = hub.bus("controller-bridge").await;
         for key in ["recipe.alpha", "release.alpha"] {
             let first = lander.build_update(key, b"initial", 0).await.unwrap();
             let second = lander.build_update(key, b"updated", first).await.unwrap();
@@ -317,21 +320,59 @@ async fn active_configuration_writes_require_the_lander_or_admin() {
                 Err(hgl_ai_bus::BusError::Conflict { .. })
             ));
             assert!(seat.build_update(key, b"seat", second).await.is_err());
+            // The controller's review grant never reaches the active configuration.
+            for who in [&controller, &bridge] {
+                assert!(who.build_update(key, b"other", second).await.is_err());
+                assert!(who.build_del(key).await.is_err());
+            }
             assert_eq!(
                 admin.build_get(key).await.unwrap().unwrap().value,
                 b"updated"
             );
         }
-        // A review import is the lander's too (hgl-ai#866); a seat's is refused and the
-        // active gate recipe is untouched by either.
-        lander
-            .build_put("review-recipe.alpha", b"review")
-            .await
-            .unwrap();
-        assert!(
-            seat.build_put("review-recipe.alpha", b"unreviewed")
+        // A review import is the lander's and the controller's (hgl-ai#866). A seat's, the
+        // controller bridge's and the other roles' are refused, and the active gate recipe
+        // is untouched by any of them.
+        for (who, text) in [
+            (&lander, &b"by lander"[..]),
+            (&controller, b"by controller"),
+        ] {
+            who.build_put("review-recipe.alpha", text).await.unwrap();
+        }
+        for (who, name) in [
+            (&seat, "seat"),
+            (&bridge, "controller-bridge"),
+            (&hub.bus("hub-coord").await, "coord"),
+            (&hub.bus("lab1-builder").await, "builder"),
+        ] {
+            assert!(
+                who.build_put("review-recipe.alpha", b"unreviewed")
+                    .await
+                    .is_err(),
+                "accounts {accounts}: {name} wrote a review recipe"
+            );
+        }
+        assert_eq!(
+            admin
+                .build_get("review-recipe.alpha")
                 .await
-                .is_err()
+                .unwrap()
+                .unwrap()
+                .value,
+            b"by controller"
+        );
+        // Everyone still reads review recipes by revision.
+        let rev = admin
+            .build_get("review-recipe.alpha")
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+        assert!(
+            seat.build_get_revision("review-recipe.alpha", rev)
+                .await
+                .unwrap()
+                .is_some()
         );
         assert_eq!(
             admin

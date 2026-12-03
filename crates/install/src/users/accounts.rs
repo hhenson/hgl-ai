@@ -21,6 +21,7 @@ impl Role {
         match self {
             Role::Seat => "SEAT",
             Role::Lander => "LANDER",
+            Role::Controller => "CONTROLLER",
             Role::Coord => "COORD",
             Role::Builder => "BUILDER",
             Role::Console => "CONSOLE",
