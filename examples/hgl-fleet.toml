@@ -39,3 +39,24 @@ models = ["gemini-4-neon", "gpt-6.2-astra"]
 [[fleet.prefer]]
 work = "cross-cutting refactors (analyser, IR)"
 models = ["claude-opus-5-5", "gpt-6.2-astra"]
+
+# Reviewer choice by hand (controller runbook, hgl-ai#809); never the author's family.
+[[fleet.prefer]]
+work = "review: hgl_spec PRs"
+models = ["gpt-6.2-astra"]
+note = "high effort; land only with an architect sign-off receipt and no open owner question"
+
+[[fleet.prefer]]
+work = "review: Kimi-authored code"
+models = ["gemini-4-neon", "gemini-4-carbon"]
+note = "Carbon only for very complicated reviews"
+
+[[fleet.prefer]]
+work = "review: substantive work"
+models = ["gpt-6.2-astra"]
+note = "review bot off: reviewer seats are the review; old bot threads go to hgl-ai#756"
+
+[[fleet.prefer]]
+work = "review: routine changes and merge checks"
+models = ["kimi-code/k3.1-pro"]
+note = "prefer DeepSeek off-peak (hgl-ai#545)"

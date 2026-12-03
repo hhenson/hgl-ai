@@ -628,6 +628,10 @@ mod tests {
         assert_eq!(c.fleet.track[0].through, Some(6));
         assert_eq!(c.fleet.prefer[0].class, Some(TaskClass::Simple));
         assert_eq!(c.fleet.owner_only, default_owner_only());
+        // The runbook's reviewer choice reads the `review:` rows; the cut must keep them.
+        let policy = render(&c);
+        assert!(policy.contains("review: hgl_spec PRs"), "{policy}");
+        assert!(policy.contains("hgl-ai#756"), "{policy}");
     }
 
     #[test]
