@@ -3687,6 +3687,511 @@ flow="workflow-pr"
     }
 }
 
+/// Resumed journal records must revalidate tap authorization and rendered templates BEFORE
+/// creating a PR, landing a PR, setting `tag_intent`, or pushing a release tag.
+#[tokio::test]
+async fn bump_resume_revalidates_changed_tap_target_before_publication() {
+    use base64::Engine as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let Some(h) = crate::live_tests::hub() else {
+        return;
+    };
+    let bus: Bus = crate::live_tests::bus(&h).await;
+
+    let release_toml = r#"[[release]]
+[release.version]
+scheme="semver"
+tag="v{version}"
+sources=[{kind="file",path="VERSION"}]
+[release.trigger]
+kind="tag"
+workflows=["Ship"]
+timeout="10m"
+[[release.target]]
+name="archive"
+kind="github-release"
+assets=["beta-{version}.zip"]
+checksums="sha256"
+[[release.target]]
+name="tap"
+kind="homebrew-tap"
+repo="tap-other"
+formula="beta"
+flow="workflow-pr"
+"#;
+    let rev = crate::release::import_config(&bus, "beta", release_toml, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let cfg_parsed = crate::release::Config::parse("beta", release_toml).unwrap();
+    let crate::release::Entry::Sources(release) = cfg_parsed.select("beta", None).unwrap() else {
+        panic!("expected release sources");
+    };
+
+    let b64 = |text: &str| base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    let content_blob = |text: &str| {
+        json!({
+            "type": "file",
+            "encoding": "base64",
+            "content": b64(text),
+        })
+        .to_string()
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let log_path = dir.path().join("resume-bump.log");
+    let main_sha_path = dir.path().join("main-sha.txt");
+    let release_json_path = dir.path().join("release.json");
+    let version_json_path = dir.path().join("version.json");
+    let base_tmpl_path = dir.path().join("base-tmpl.json");
+    let merged_tmpl_path = dir.path().join("merged-tmpl.json");
+    let pull_json_path = dir.path().join("pull.json");
+
+    let merged_sha = "4444444444444444444444444444444444444444";
+    let tree_sha = "3333333333333333333333333333333333333333";
+    let valid_tmpl = "url \"{{url:beta-1.2.4.zip}}\"\nsha256 \"{{sha256:beta-1.2.4.zip}}\"\n";
+
+    std::fs::write(&main_sha_path, MAIN).unwrap();
+    std::fs::write(&release_json_path, content_blob(release_toml)).unwrap();
+    std::fs::write(&version_json_path, content_blob("1.2.3\n")).unwrap();
+    std::fs::write(&base_tmpl_path, content_blob(valid_tmpl)).unwrap();
+    std::fs::write(&merged_tmpl_path, content_blob(valid_tmpl)).unwrap();
+
+    let branch = format!("release-bump/beta/1.2.4/{MAIN}");
+    let open_pull_json = json!({
+        "number": 7,
+        "state": "open",
+        "merged": false,
+        "mergeable": true,
+        "mergeable_state": "clean",
+        "draft": false,
+        "title": "Release 1.2.4",
+        "html_url": "https://forge-ent.example.test/service/ent-owner/beta/pull/7",
+        "user": {"login": "fleet-bot"},
+        "head": {
+            "sha": HEAD,
+            "ref": branch,
+            "repo": {"full_name": "ent-owner/beta"}
+        },
+        "base": {
+            "sha": MAIN,
+            "ref": "main",
+            "repo": {"full_name": "ent-owner/beta"}
+        },
+        "merge_commit_sha": null,
+        "labels": [{"name": "tier-1"}]
+    })
+    .to_string();
+    std::fs::write(&pull_json_path, &open_pull_json).unwrap();
+
+    let draft = dir.path().join("gh.draft");
+    let program = dir.path().join("gh");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "{log}"
+hdr() {{
+  printf 'HTTP/2 200\r\ncontent-type: application/json\r\n\r\n'
+}}
+MAIN_SHA="$(cat "{main_sha}")"
+case "$*" in
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/user")
+    hdr
+    if [ "${{GH_ENTERPRISE_TOKEN:-}}" = "release-ent-owner-tok" ]; then
+      printf '{{"login":"ent-owner"}}'
+    else
+      printf '{{"login":"fleet-bot"}}'
+    fi
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/git/ref/heads/main")
+    hdr
+    printf '{{"object":{{"sha":"%s"}}}}' "$MAIN_SHA"
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/contents/VERSION?ref="*)
+    hdr
+    cat "{version_json}"
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/contents/release.toml?ref="*)
+    hdr
+    cat "{release_json}"
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/contents/packaging/beta.rb.tmpl?ref={main}")
+    hdr
+    cat "{base_tmpl}"
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/contents/packaging/beta.rb.tmpl?ref={merged}")
+    hdr
+    cat "{merged_tmpl}"
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/tags?per_page=100")
+    hdr
+    printf '[]'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/issues?state=open&labels=release-blocker&per_page=1")
+    hdr
+    printf '[]'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/actions/workflows?per_page=100")
+    hdr
+    printf '{{"workflows":[{{"id":1,"name":"Ship","state":"active"}}]}}'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/actions/workflows/1/runs?"*)
+    hdr
+    printf '{{"workflow_runs":[]}}'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/git/trees/{main}?recursive=1")
+    hdr
+    printf '{{"truncated":false,"tree":[{{"path":"VERSION","mode":"100644","type":"blob","sha":"{tree}"}}]}}'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/git/commits/{main}")
+    hdr
+    printf '{{"tree":{{"sha":"{tree}"}}}}'
+    ;;
+  *"--hostname forge-ent.example.test"*"-X POST"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/git/trees"*)
+    cat >/dev/null
+    printf '{{"sha":"{tree}"}}'
+    ;;
+  *"--hostname forge-ent.example.test"*"-X POST"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/git/commits"*)
+    cat >/dev/null
+    printf '{{"sha":"{head}"}}'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/git/ref/heads/release-bump/"*)
+    hdr
+    printf '{{"object":{{"sha":"{head}"}}}}'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/git/ref/tags/v1.2.4")
+    echo "gh: Not Found (HTTP 404)" >&2
+    exit 1
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/pulls?state=all"*)
+    hdr
+    printf '['
+    cat "{pull_json}"
+    printf ']'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/pulls/7")
+    hdr
+    cat "{pull_json}"
+    ;;
+  *)
+    echo "unexpected gh invocation: $*" >&2
+    exit 1
+    ;;
+esac
+"#,
+        log = log_path.display(),
+        main_sha = main_sha_path.display(),
+        main = MAIN,
+        merged = merged_sha,
+        head = HEAD,
+        tree = tree_sha,
+        version_json = version_json_path.display(),
+        release_json = release_json_path.display(),
+        base_tmpl = base_tmpl_path.display(),
+        merged_tmpl = merged_tmpl_path.display(),
+        pull_json = pull_json_path.display(),
+    );
+    std::fs::write(&draft, script).unwrap();
+    assert!(
+        std::process::Command::new("cp")
+            .args([&draft, &program])
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut s = settings();
+    s.owner = "ent-owner".into();
+    s.note_authors = vec!["fleet-bot".into()];
+    s.review_bot = String::new();
+    s.repos = vec!["beta".into(), "tap-other".into()];
+    let ent_source = ResolvedRepo::new(
+        "beta",
+        ForgeProvider::Github,
+        "ent-owner",
+        "https://forge-ent.example.test/service",
+        "https://forge-ent.example.test/service/v3",
+        "https://forge-ent.example.test/service/ent-owner/beta.git",
+    );
+    let ent_tap = ResolvedRepo::new(
+        "tap-other",
+        ForgeProvider::Github,
+        "ent-owner",
+        "https://forge-ent.example.test/service",
+        "https://forge-ent.example.test/service/v3",
+        "https://forge-ent.example.test/service/ent-owner/tap-other.git",
+    );
+    s.resolved_repos.insert("beta".into(), ent_source);
+    s.resolved_repos.insert("tap-other".into(), ent_tap.clone());
+
+    let base_cli = exec::GhCli {
+        launch: exec::GhLaunch::Release,
+        program: program.display().to_string(),
+        timeout: Duration::from_secs(10),
+        scrub_env: vec![
+            "GH_TOKEN".into(),
+            "GH_ENTERPRISE_TOKEN".into(),
+            "GITHUB_TOKEN".into(),
+            "GITHUB_ENTERPRISE_TOKEN".into(),
+            "GH_HOST".into(),
+        ],
+        ..exec::GhCli::default()
+    };
+    let ent_owner_gh = base_cli
+        .clone()
+        .with_host_token("forge-ent.example.test", "release-ent-owner-tok");
+    let ent_fleet_gh = base_cli
+        .clone()
+        .with_host_token("forge-ent.example.test", "release-ent-fleet-tok");
+
+    // Stage A: Create a real unfinished journal record with a valid same-host tap, then stop
+    // before landing the bump PR.
+    let err = crate::bump::execute(
+        &ent_owner_gh,
+        &ent_fleet_gh,
+        &s,
+        &bus,
+        crate::bump::Execution {
+            plan: crate::bump::PlanOpts {
+                repo: "beta",
+                release,
+                revision: rev,
+                today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+                part: None,
+                merge: None,
+            },
+            interval: Duration::from_millis(10),
+        },
+        async |_, _| Err(Error::Invalid("stop before landing".into())),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("stop before landing"),
+        "expected initial run to journal and stop in land callback, got: {err}"
+    );
+    let journal_entry = bus.build_get("bump.beta").await.unwrap().unwrap();
+    let journal_val: Value = serde_json::from_slice(&journal_entry.value).unwrap();
+    assert_eq!(journal_val["done"], false);
+    assert_eq!(journal_val["pr"], 7);
+    assert_eq!(journal_val["tag_intent"], false);
+
+    let mut empty_web_tap = ent_tap.clone();
+    empty_web_tap.web_base.clear();
+    let bad_taps: [(&str, ResolvedRepo, bool); 3] = [
+        (
+            "Forgejo tap",
+            ResolvedRepo::new(
+                "tap-other",
+                ForgeProvider::Forgejo,
+                "fj-owner",
+                "https://forgejo.example.test/forge",
+                "https://forgejo.example.test/forge/api/v1",
+                "https://forgejo.example.test/forge/fj-owner/tap-other.git",
+            ),
+            true,
+        ),
+        (
+            "cross-host GitHub tap",
+            ResolvedRepo::new(
+                "tap-other",
+                ForgeProvider::Github,
+                "other-owner",
+                "https://forge-other.example.test/service",
+                "https://forge-other.example.test/service/v3",
+                "https://forge-other.example.test/service/other-owner/tap-other.git",
+            ),
+            true,
+        ),
+        ("empty tap web_base", empty_web_tap, false),
+    ];
+
+    for (label, tap_resolved, expect_unsupported) in &bad_taps {
+        let mut s_mut = s.clone();
+        s_mut
+            .resolved_repos
+            .insert("tap-other".into(), tap_resolved.clone());
+        std::fs::write(&log_path, "").unwrap();
+        let land_calls = AtomicUsize::new(0);
+        let err = crate::bump::execute(
+            &ent_owner_gh,
+            &ent_fleet_gh,
+            &s_mut,
+            &bus,
+            crate::bump::Execution {
+                plan: crate::bump::PlanOpts {
+                    repo: "beta",
+                    release,
+                    revision: rev,
+                    today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+                    part: None,
+                    merge: None,
+                },
+                interval: Duration::from_millis(10),
+            },
+            async |_, _| {
+                land_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            },
+        )
+        .await
+        .unwrap_err();
+        if *expect_unsupported {
+            assert!(
+                matches!(err, Error::Unsupported(_)),
+                "pre-landing resume ({label}) must fail with Unsupported, got: {err}"
+            );
+        } else {
+            assert!(
+                matches!(err, Error::Invalid(_)) && err.to_string().contains("web_base"),
+                "pre-landing resume ({label}) must fail with web_base error, got: {err}"
+            );
+        }
+        assert_eq!(
+            land_calls.load(Ordering::SeqCst),
+            0,
+            "pre-landing resume ({label}) must reject before landing PR"
+        );
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            !log.contains("-X POST") && !log.contains("-X PUT"),
+            "pre-landing resume ({label}) must perform zero writes:\n{log}"
+        );
+    }
+
+    // Stage B: Advance the unfinished journal to post-landing / pre-tag (`landed: Some(merged)`,
+    // `tag_intent: false`, `tagged: false`) and verify changed tap profiles AND a broken landed
+    // template are rejected before setting `tag_intent` or pushing any tag.
+    let mut landed_record = journal_val;
+    landed_record["landed"] = json!(merged_sha);
+    bus.build_update(
+        "bump.beta",
+        &serde_json::to_vec(&landed_record).unwrap(),
+        journal_entry.revision,
+    )
+    .await
+    .unwrap();
+    std::fs::write(&main_sha_path, merged_sha).unwrap();
+    let merged_pull_json = json!({
+        "number": 7,
+        "state": "closed",
+        "merged": true,
+        "merged_at": "2026-12-03T17:00:00Z",
+        "mergeable": true,
+        "mergeable_state": "clean",
+        "draft": false,
+        "title": "Release 1.2.4",
+        "html_url": "https://forge-ent.example.test/service/ent-owner/beta/pull/7",
+        "user": {"login": "fleet-bot"},
+        "head": {
+            "sha": HEAD,
+            "ref": branch,
+            "repo": {"full_name": "ent-owner/beta"}
+        },
+        "base": {
+            "sha": MAIN,
+            "ref": "main",
+            "repo": {"full_name": "ent-owner/beta"}
+        },
+        "merge_commit_sha": merged_sha,
+        "labels": [{"name": "tier-1"}]
+    })
+    .to_string();
+    std::fs::write(&pull_json_path, &merged_pull_json).unwrap();
+
+    for (label, tap_resolved, expect_unsupported) in &bad_taps {
+        let mut s_mut = s.clone();
+        s_mut
+            .resolved_repos
+            .insert("tap-other".into(), tap_resolved.clone());
+        std::fs::write(&log_path, "").unwrap();
+        let err = crate::bump::execute(
+            &ent_owner_gh,
+            &ent_fleet_gh,
+            &s_mut,
+            &bus,
+            crate::bump::Execution {
+                plan: crate::bump::PlanOpts {
+                    repo: "beta",
+                    release,
+                    revision: rev,
+                    today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+                    part: None,
+                    merge: None,
+                },
+                interval: Duration::from_millis(10),
+            },
+            async |_, _| Ok(true),
+        )
+        .await
+        .unwrap_err();
+        if *expect_unsupported {
+            assert!(
+                matches!(err, Error::Unsupported(_)),
+                "pre-tag resume ({label}) must fail with Unsupported, got: {err}"
+            );
+        } else {
+            assert!(
+                matches!(err, Error::Invalid(_)) && err.to_string().contains("web_base"),
+                "pre-tag resume ({label}) must fail with web_base error, got: {err}"
+            );
+        }
+        let after: Value =
+            serde_json::from_slice(&bus.build_get("bump.beta").await.unwrap().unwrap().value)
+                .unwrap();
+        assert_eq!(
+            after["tag_intent"], false,
+            "pre-tag resume ({label}) must fail before recording tag_intent"
+        );
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            !log.contains("-X POST") && !log.contains("-X PUT"),
+            "pre-tag resume ({label}) must perform zero writes:\n{log}"
+        );
+    }
+
+    // Even with a valid same-host tap, a template regression on the landed commit must be
+    // rejected before recording `tag_intent` or pushing a tag.
+    std::fs::write(
+        &merged_tmpl_path,
+        content_blob("url \"{{url:beta-1.2.4.zip}}\"\nsha256 \"{{sha256:beta-1.2.4.zip}}\"\n{{unresolved}}\n"),
+    )
+    .unwrap();
+    std::fs::write(&log_path, "").unwrap();
+    let err = crate::bump::execute(
+        &ent_owner_gh,
+        &ent_fleet_gh,
+        &s,
+        &bus,
+        crate::bump::Execution {
+            plan: crate::bump::PlanOpts {
+                repo: "beta",
+                release,
+                revision: rev,
+                today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+                part: None,
+                merge: None,
+            },
+            interval: Duration::from_millis(10),
+        },
+        async |_, _| Ok(true),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Invalid(_)) && err.to_string().contains("unresolved"),
+        "broken landed template on resume must fail closed before tag push, got: {err}"
+    );
+    let after: Value =
+        serde_json::from_slice(&bus.build_get("bump.beta").await.unwrap().unwrap().value).unwrap();
+    assert_eq!(after["tag_intent"], false);
+    assert_eq!(after["tagged"], false);
+}
+
 /// Shared `#847` resolver integration: `Settings::from_config` consumes
 /// `Config::resolve_forge_repos()`, preserves `profile_id` and `legacy_github`, maps legacy
 /// empty `api_base`/`web_base` through GitHub defaults, and allows named profiles with empty
