@@ -1,18 +1,19 @@
-//! Merging a pull request at its exact head, through the one path that serves every pull
-//! request (#21): `PUT pulls/N/merge-async` with the head's `sha`, a merge commit, a direct
-//! merge subject to repository rules, then
-//! `GET merge-async/{uuid}` until it reports `merged` or `failed`. It is the API GitHub
-//! requires for a stacked pull request; for one, it also merges the open pull requests
-//! below it. The gate requires a base of `main` and checks open PRs for unlanded commits. Whether the pull
-//! request merged is read back from it by the caller.
+//! Merging a pull request at its exact head through the forge port (FORGE-2).
+//!
+//! The gate requires a base of `main` and checks open PRs for unlanded commits. Whether
+//! the pull request merged is read back from the forge by the caller.
 
 use std::time::Duration;
 
-use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use crate::exec::{self, Gh, LandingWrite, MergeRequest};
-use crate::{Error, Result};
+use crate::exec::Gh;
+use crate::forge::{
+    self, ApprovalOutcome, Forge, Guarded, LandingPullSnapshot, LandingTarget, MergePoll,
+    PullReview, ReviewState, github::GithubForge,
+};
+use crate::guard::Guard;
+use crate::{Error, Result, Settings};
 
 /// How often an accepted merge is asked about.
 pub const POLL_EVERY: Duration = Duration::from_secs(3);
@@ -121,7 +122,8 @@ pub enum Asked {
 }
 
 /// The merge request's answer and any failure it reported before polling.
-pub(crate) struct Submission {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Submission {
     pub asked: Asked,
     pub failure: Option<String>,
 }
@@ -135,43 +137,10 @@ impl Submission {
     }
 }
 
-/// A direct merge at the reviewed commit, subject to repository rules.
-pub fn body(head: &str) -> Value {
-    json!({
-        "sha": head,
-        "merge_method": "merge",
-        "merge_action": "direct_merge",
-    })
-}
+/// A direct merge payload at the reviewed commit, subject to repository rules.
+pub use crate::forge::github::merge_body as body;
 
-fn status(v: &Value) -> String {
-    v.get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase()
-}
-
-fn detail<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
-    v.get("details")
-        .and_then(|d| d.get(k))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-}
-
-fn request_id(v: &Value) -> Option<&str> {
-    detail(v, "uuid")
-        .filter(|id| id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-}
-
-fn safe_status(v: &Value) -> &'static str {
-    match status(v).as_str() {
-        "pending" => "pending",
-        "failed" => "failed",
-        _ => "unknown status",
-    }
-}
-
-/// At most [`SHOWN`] characters of a text GitHub sent, for a line.
+/// At most [`SHOWN`] characters of a text the forge sent, for a line.
 fn bounded(t: &str) -> String {
     match t.char_indices().nth(SHOWN) {
         Some((i, _)) => format!("{}...", &t[..i]),
@@ -195,75 +164,14 @@ pub(crate) fn is_displayable_failure(text: &str) -> bool {
         && hgl_ai_proto::redact::is_plain(text)
 }
 
-fn failure_reason(v: &Value) -> String {
-    let code = ["reason_code", "code", "error_code", "reason"]
-        .into_iter()
-        .find_map(|key| match &v["details"][key] {
-            Value::String(s) if !s.trim().is_empty() => {
-                Some(hgl_ai_proto::redact::single_line(s.trim(), 48))
-            }
-            Value::Number(n) => Some(n.to_string()),
-            _ => None,
-        });
-    let message = detail(v, "message")
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let mut why = FAILED.to_owned();
-    if let Some(code) = code {
-        why.push_str(&format!(" [{code}]"));
-    }
-    if let Some(message) = message {
-        why.push_str(": ");
-        why.push_str(&hgl_ai_proto::redact::single_line(
-            message,
-            SHOWN - why.len(),
-        ));
-    }
-    why
+fn approved(review: &PullReview, target: &LandingTarget) -> bool {
+    review.state == ReviewState::Approved
+        && review.commit.as_deref() == Some(target.head.as_str())
+        && by_owner(review, target)
 }
 
-/// A final answer for the request `uuid`, or `None` while it is `pending` or its status
-/// is not one this knows (kept: GitHub may still merge it). `enqueued` is no failure: a
-/// queued request may still merge; it is not polled further (WAIT). `failed` with no id to
-/// tie it to an accepted request retires nothing.
-fn terminal(v: &Value, uuid: Option<&str>, polled: bool) -> Option<Merge> {
-    let pending = |why: String| Merge::Pending {
-        uuid: uuid.map(String::from),
-        why,
-        stop: None,
-    };
-    match status(v).as_str() {
-        "merged" => Some(Merge::Merged {
-            uuid: uuid.map(String::from),
-        }),
-        "failed" => {
-            let why = failure_reason(v);
-            Some(match uuid {
-                Some(u) => Merge::Failed {
-                    uuid: u.to_string(),
-                    why,
-                    polled,
-                },
-                None => pending(format!("{why}, with no id to tie it to the request")),
-            })
-        }
-        "enqueued" => Some(pending(
-            "added to a merge queue, not merged directly; it may still merge".into(),
-        )),
-        _ => None,
-    }
-}
-
-fn approved(review: &Value, request: &MergeRequest) -> bool {
-    review["state"] == "APPROVED"
-        && review["commit_id"] == request.head
-        && by_owner(review, request)
-}
-
-fn by_owner(review: &Value, request: &MergeRequest) -> bool {
-    review["user"]["login"]
-        .as_str()
-        .is_some_and(|login| login.eq_ignore_ascii_case(&request.owner))
+fn by_owner(review: &PullReview, target: &LandingTarget) -> bool {
+    review.author.eq_ignore_ascii_case(&target.owner)
 }
 
 pub(crate) const APPROVAL_BODY: &str = "Approved by the hgl-ai landing gate.";
@@ -275,91 +183,58 @@ enum OwnerReview {
     Approved(Option<u64>),
 }
 
-/// The bot reads every review page on retry. Only the owner's latest decisive review
-/// can satisfy the approval step. GitHub supplies the login and commit ID.
-async fn owner_review<G: Gh>(gh: &G, request: &MergeRequest) -> Result<OwnerReview> {
-    let latest = latest_owner_review(gh, request).await?;
+/// Only the owner's latest decisive review can satisfy the approval step.
+async fn owner_review<F: Forge>(forge: &F, target: &LandingTarget) -> Result<OwnerReview> {
+    let latest = forge.latest_owner_review(target).await?;
     Ok(match latest.as_ref() {
-        Some(r) if r["state"] == "CHANGES_REQUESTED" => OwnerReview::ChangesRequested,
-        Some(r) if approved(r, request) => {
-            OwnerReview::Approved(r["id"].as_u64().filter(|_| r["body"] == APPROVAL_BODY))
+        Some(r) if r.state == ReviewState::ChangesRequested => OwnerReview::ChangesRequested,
+        Some(r) if approved(r, target) => {
+            OwnerReview::Approved((r.id > 0 && r.body == APPROVAL_BODY).then_some(r.id))
         }
         _ => OwnerReview::Needed,
     })
 }
 
 /// An explicit owner review at this head satisfies the architect sign-off gate.
-pub(crate) async fn owner_signoff<G: Gh>(gh: &G, request: &MergeRequest) -> Result<bool> {
-    Ok(latest_owner_review(gh, request)
+pub(crate) async fn owner_signoff<F: Forge>(forge: &F, target: &LandingTarget) -> Result<bool> {
+    Ok(forge
+        .latest_owner_review(target)
         .await?
-        .is_some_and(|review| approved(&review, request) && review["body"] != APPROVAL_BODY))
+        .is_some_and(|review| approved(&review, target) && review.body != APPROVAL_BODY))
 }
 
-async fn latest_owner_review<G: Gh>(gh: &G, request: &MergeRequest) -> Result<Option<Value>> {
-    let text = gh
-        .read_bounded(
-            &format!("{}/reviews?per_page=100", request.pull),
-            true,
-            8 * 1024 * 1024,
-        )
-        .await?;
-    let pages = exec::parse_stream("approval reviews", &text)?;
-    if pages.is_empty() || !pages.iter().all(Value::is_array) {
-        return Err(crate::invalid("unreadable approval reviews"));
-    }
-    Ok(exec::flatten(pages).into_iter().rev().find(|r| {
-        by_owner(r, request)
-            && matches!(
-                r["state"].as_str(),
-                Some("APPROVED" | "DISMISSED" | "CHANGES_REQUESTED")
-            )
-    }))
-}
-
-async fn read_target<G: Gh>(
-    gh: &G,
-    target: &MergeRequest,
+async fn read_target<F: Forge>(
+    forge: &F,
+    target: &LandingTarget,
     lock: Option<&crate::lock::LandLock>,
     approval_id: Option<u64>,
-) -> Result<Value> {
-    let current = gh.read_bounded(&target.pull, false, 512 * 1024).await?;
-    let pr: Value =
-        serde_json::from_str(&current).map_err(|_| crate::invalid("unreadable landing target"))?;
-    if pr["number"] == target.number
-        && pr["head"]["sha"]
-            .as_str()
-            .is_some_and(|sha| hgl_ai_proto::check_head(sha).is_ok() && sha != target.head)
+) -> Result<LandingPullSnapshot> {
+    let pr = forge.landing_pull(target).await?;
+    if pr.number == target.number
+        && hgl_ai_proto::check_head(&pr.head).is_ok()
+        && pr.head != target.head
         && let Some(id) = approval_id
     {
-        dismiss(gh, target, lock, id).await?;
+        dismiss(forge, target, lock, id).await?;
     }
     Ok(pr)
 }
 
 /// Read the repository's live main ref for landing dispatch and the last check before writes.
 pub async fn current_main<G: Gh>(gh: &G, full: &str) -> Result<String> {
-    let reference = gh
-        .read_bounded(
-            &format!("repos/{full}/git/ref/heads/main"),
-            false,
-            64 * 1024,
-        )
-        .await?;
-    let reference: Value = serde_json::from_str(&reference)
-        .map_err(|_| crate::invalid("unreadable main reference"))?;
-    reference
-        .pointer("/object/sha")
-        .and_then(Value::as_str)
-        .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
-        .map(str::to_owned)
-        .ok_or_else(|| crate::invalid("unreadable main reference"))
+    forge::github::current_main(gh, full).await
 }
 
-/// The PR read starts GitHub's test merge calculation. After a predecessor lands,
-/// that read can still report a successful test merge from before main advanced.
-pub(crate) async fn test_merge_matches<G: Gh>(
-    gh: &G,
-    full: &str,
+/// Read the repository's live main ref through the repository's configured forge adapter.
+pub async fn current_main_for<G: Gh>(gh: &G, s: &Settings, repo: &str) -> Result<String> {
+    let forge = forge::for_repo(gh, s, repo)?;
+    forge.landing_main_head(repo).await
+}
+
+/// Observe whether the forge's speculative test merge commit matches the exact `(main, head)` pair.
+pub(crate) async fn test_merge_matches<F: Forge>(
+    forge: &F,
+    repo: &str,
     test_merge: Option<&str>,
     main: &str,
     head: &str,
@@ -368,28 +243,18 @@ pub(crate) async fn test_merge_matches<G: Gh>(
         return Ok(false);
     };
     hgl_ai_proto::check_head(test_merge)?;
-    let commit = match gh
-        .read_bounded(
-            &format!("repos/{full}/git/commits/{test_merge}"),
-            false,
-            256 * 1024,
-        )
-        .await
-    {
-        Err(Error::BoundedReadNotFound) => return Ok(false),
-        other => other?,
+    let Some(commit) = forge.commit_meta(repo, test_merge).await? else {
+        return Ok(false);
     };
-    let commit: Value =
-        serde_json::from_str(&commit).map_err(|_| crate::invalid("unreadable test merge"))?;
     Ok(matches!(
-        commit["parents"].as_array().map(Vec::as_slice),
-        Some([base, topic]) if base["sha"] == main && topic["sha"] == head
+        commit.parents.as_slice(),
+        [base, topic] if base == main && topic == head
     ))
 }
 
-async fn confirm_target<G: Gh>(
-    gh: &G,
-    target: &MergeRequest,
+async fn confirm_target<F: Forge>(
+    forge: &F,
+    target: &LandingTarget,
     main: &str,
     bus: Option<&hgl_ai_bus::Bus>,
     lock: Option<&crate::lock::LandLock>,
@@ -403,19 +268,19 @@ async fn confirm_target<G: Gh>(
             before: "confirming the landing target".into(),
         });
     }
-    let pr = read_target(gh, target, lock, approval_id).await?;
-    if pr["number"] != target.number
-        || pr["state"] != "open"
-        || pr["draft"] != false
-        || pr["base"]["ref"] != "main"
-        || pr["head"]["sha"] != target.head
+    let pr = read_target(forge, target, lock, approval_id).await?;
+    if pr.number != target.number
+        || !pr.open
+        || pr.draft
+        || pr.base != "main"
+        || pr.head != target.head
     {
         return Err(crate::invalid(
             "pull request or main changed after the gate",
         ));
     }
     // The PR's cached base.sha can lag main in both directions.
-    if current_main(gh, &target.full).await? != main {
+    if forge.landing_main_head(&target.repo).await? != main {
         return Err(crate::invalid(
             "pull request or main changed after the gate",
         ));
@@ -426,25 +291,22 @@ async fn confirm_target<G: Gh>(
     Ok(())
 }
 
-async fn dismiss<G: Gh>(
-    gh: &G,
-    target: &MergeRequest,
+async fn dismiss<F: Forge>(
+    forge: &F,
+    target: &LandingTarget,
     lock: Option<&crate::lock::LandLock>,
     id: u64,
 ) -> Result<()> {
-    // Stale-review dismissal may already have happened on GitHub.
-    let path = format!("{}/reviews/{id}", target.pull);
-    let review = gh.read_bounded(&path, false, 256 * 1024).await?;
-    let r: Value =
-        serde_json::from_str(&review).map_err(|_| crate::invalid("unreadable stale approval"))?;
-    if r["id"] != id
+    // Stale-review dismissal may already have happened on the forge.
+    let r = forge.read_review(target, id).await?;
+    if r.id != id
         || !by_owner(&r, target)
-        || r["commit_id"] != target.head
-        || r["body"] != APPROVAL_BODY
+        || r.commit.as_deref() != Some(target.head.as_str())
+        || r.body != APPROVAL_BODY
     {
         return Err(crate::invalid("could not confirm stale landing approval"));
     }
-    if r["state"] == "DISMISSED" {
+    if r.state == ReviewState::Dismissed {
         return Ok(());
     }
     if !approved(&r, target) {
@@ -453,19 +315,20 @@ async fn dismiss<G: Gh>(
     if let Some(lock) = lock {
         lock.confirm("dismissing stale landing approval").await?;
     }
-    let out = gh.landing_write(target, LandingWrite::Dismiss(id)).await?;
-    let dismissed = |r: &Value| {
-        r["id"] == id
+    let dismissed = |r: &PullReview| {
+        r.id == id
             && by_owner(r, target)
-            && r["commit_id"] == target.head
-            && r["state"] == "DISMISSED"
+            && r.commit.as_deref() == Some(target.head.as_str())
+            && r.state == ReviewState::Dismissed
     };
-    if out.ok && serde_json::from_str(&out.stdout).is_ok_and(|r| dismissed(&r)) {
+    if let Some(review) = forge.dismiss_landing_approval(target, id).await?
+        && dismissed(&review)
+    {
         return Ok(());
     }
-    // A concurrent GitHub dismissal or a lost reply is resolved by read-back.
-    let readback = gh.read_bounded(&path, false, 256 * 1024).await?;
-    if !serde_json::from_str(&readback).is_ok_and(|r| dismissed(&r)) {
+    // A concurrent forge dismissal or a lost reply is resolved by read-back.
+    let readback = forge.read_review(target, id).await?;
+    if !dismissed(&readback) {
         return Err(crate::invalid(
             "could not confirm dismissal of stale landing approval",
         ));
@@ -473,32 +336,16 @@ async fn dismiss<G: Gh>(
     Ok(())
 }
 
-fn refusal(out: &exec::Output, message: &str) -> Result<Merge> {
-    if exec::is_rate_limit_text(&out.stderr) || exec::is_rate_limit_text(&out.stdout) {
-        return Err(Error::RateLimited("controller landing request".into()));
-    }
-    if exec::is_auth_text(&out.stderr) || exec::is_auth_text(&out.stdout) {
-        return Err(Error::Auth(
-            "merge needs the merge token (see docs/install-profiles.md#auto-land-owner-setup)"
-                .into(),
-        ));
-    }
-    Ok(Merge::Refused {
-        why: message.into(),
-        stop: None,
-    })
-}
-
 /// Run under the landing lock after the gate has passed at this head and main.
-pub(crate) async fn approved_request<G: Gh>(
-    gh: &G,
-    request: &MergeRequest,
+pub(crate) async fn approved_request<F: Forge>(
+    forge: &F,
+    target: &LandingTarget,
     main: &str,
     bus: Option<&hgl_ai_bus::Bus>,
     lock: Option<&crate::lock::LandLock>,
-    automatic: Option<(&crate::Settings, &str, Option<u64>)>,
+    automatic: Option<(&Settings, &str, Option<u64>)>,
 ) -> Result<(Submission, Option<u64>)> {
-    let approval_id = match owner_review(gh, request).await? {
+    let approval_id = match owner_review(forge, target).await? {
         OwnerReview::ChangesRequested => {
             return Ok((
                 Submission::new(Asked::Done(Merge::Refused {
@@ -510,46 +357,42 @@ pub(crate) async fn approved_request<G: Gh>(
         }
         OwnerReview::Approved(id) => id,
         OwnerReview::Needed => {
-            confirm_target(gh, request, main, bus, lock, None).await?;
-            let out = gh.landing_write(request, LandingWrite::Approve).await?;
-            if !out.ok {
-                return Ok((
-                    Submission::new(Asked::Done(refusal(
-                        &out,
-                        "GitHub refused the landing approval",
-                    )?)),
-                    None,
-                ));
+            confirm_target(forge, target, main, bus, lock, None).await?;
+            match forge.approve_landing(target).await? {
+                ApprovalOutcome::Refused { why } => {
+                    return Ok((
+                        Submission::new(Asked::Done(Merge::Refused { why, stop: None })),
+                        None,
+                    ));
+                }
+                ApprovalOutcome::Approved(review) => {
+                    if !approved(&review, target) {
+                        return Err(crate::invalid(
+                            "GitHub did not confirm the owner's approval at the requested head",
+                        ));
+                    }
+                    if review.id == 0 {
+                        return Err(crate::invalid("missing landing approval ID"));
+                    }
+                    Some(review.id)
+                }
             }
-            let review = serde_json::from_str(&out.stdout)
-                .map_err(|_| crate::invalid("unreadable landing approval"))?;
-            if !approved(&review, request) {
-                return Err(crate::invalid(
-                    "GitHub did not confirm the owner's approval at the requested head",
-                ));
-            }
-            Some(
-                review["id"]
-                    .as_u64()
-                    .filter(|id| *id > 0)
-                    .ok_or_else(|| crate::invalid("missing landing approval ID"))?,
-            )
         }
     };
     // A predecessor can open or move after the original gate, including during approval.
-    let checked = crate::guard::Checked::new(gh, crate::guard::Guard::new(bus, lock));
+    let checked = Guarded::new(forge, Guard::new(bus, lock));
     if let Some(pr) = Box::pin(crate::gate::stack::predecessor(
         &checked,
-        &request.full,
-        request.number,
-        &request.head,
+        &target.repo,
+        target.number,
+        &target.head,
         main,
         None,
     ))
     .await?
     {
         if let Some(id) = approval_id {
-            dismiss(&checked, request, lock, id).await?;
+            dismiss(&checked, target, lock, id).await?;
         }
         return Ok((
             Submission::new(Asked::Done(Merge::Refused {
@@ -559,25 +402,25 @@ pub(crate) async fn approved_request<G: Gh>(
             None,
         ));
     }
-    confirm_target(gh, request, main, bus, lock, approval_id).await?;
+    confirm_target(forge, target, main, bus, lock, approval_id).await?;
     if let Some((settings, repo, closes)) = automatic {
-        let checked = crate::guard::Checked::new(gh, crate::guard::Guard::new(bus, lock));
+        let checked = Guarded::new(forge, Guard::new(bus, lock));
         let eligible = async {
-            if current_main(&checked, &request.full).await? != main {
+            if checked.landing_main_head(repo).await? != main {
                 return Ok(false);
             }
-            let clear = crate::tier::auto_land_block(
+            let clear = crate::tier::auto_land_block_with_forge(
                 &checked,
                 settings,
                 repo,
-                request.number,
-                &request.head,
+                target.number,
+                &target.head,
                 bus,
                 closes,
             )
             .await?
             .is_none();
-            Ok::<_, Error>(clear && current_main(&checked, &request.full).await? == main)
+            Ok::<_, Error>(clear && checked.landing_main_head(repo).await? == main)
         }
         .await;
         if !matches!(eligible, Ok(true)) {
@@ -595,13 +438,13 @@ pub(crate) async fn approved_request<G: Gh>(
             ));
         }
     }
-    let asked = submit(gh, request).await?;
+    let asked = forge.submit_merge(target).await?;
     Ok((asked, approval_id))
 }
 
-pub(crate) async fn retire_stale_approval<G: Gh>(
-    gh: &G,
-    request: &MergeRequest,
+pub(crate) async fn retire_stale_approval<F: Forge>(
+    forge: &F,
+    target: &LandingTarget,
     lock: Option<&crate::lock::LandLock>,
     approval_id: Option<u64>,
     result: &Merge,
@@ -609,190 +452,9 @@ pub(crate) async fn retire_stale_approval<G: Gh>(
     if !matches!(result, Merge::Merged { .. })
         && let Some(id) = approval_id
     {
-        read_target(gh, request, lock, Some(id)).await?;
+        read_target(forge, target, lock, Some(id)).await?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-pub(crate) async fn approve_and_merge<G: Gh>(
-    gh: &G,
-    target: &MergeRequest,
-    main: &str,
-    bus: Option<&hgl_ai_bus::Bus>,
-    lock: Option<&crate::lock::LandLock>,
-    deadline: Instant,
-    every: Duration,
-) -> Result<Merge> {
-    let (asked, id) = approved_request(gh, target, main, bus, lock, None).await?;
-    let result = match asked.asked {
-        Asked::Done(m) => m,
-        Asked::Accepted { uuid, last } => {
-            poll(
-                gh,
-                bus,
-                &target.full,
-                target.number,
-                &uuid,
-                last,
-                deadline,
-                every,
-            )
-            .await
-        }
-    };
-    retire_stale_approval(gh, target, lock, id, &result).await?;
-    Ok(result)
-}
-
-/// Merge `full` (`owner/name`) #`number` at `head`, polling every `every` until `deadline`:
-/// [`submit`], then [`poll`] with no hold read. Never an error: what the request came to,
-/// for the intent ([`Merge`]).
-#[cfg(test)]
-async fn merge<G: Gh>(
-    gh: &G,
-    full: &str,
-    number: u64,
-    head: &str,
-    deadline: Instant,
-    every: Duration,
-) -> Merge {
-    match submit(gh, &MergeRequest::new(full, number, head).unwrap())
-        .await
-        .map(|s| s.asked)
-    {
-        Ok(Asked::Done(m)) => m,
-        Ok(Asked::Accepted { uuid, last }) => {
-            poll(gh, None, full, number, &uuid, last, deadline, every).await
-        }
-        Err(e) => Merge::NoAnswer {
-            why: bounded(&e.to_string()),
-            stop: None,
-        },
-    }
-}
-
-/// The merge request itself, `PUT pulls/N/merge-async`. A refusal is GitHub's answer to it
-/// with HTTP 4xx, the status as `gh` reports GitHub's (not a status quoted in a message);
-/// only HTTP 409 naming our own pending request (this head, a merge commit) is adopted, and
-/// only as pending: what else its body says is not that request's result, which only its
-/// poll gives. Through the controller transport: `Err` when the lease or the hold stops it
-/// before it is sent; nothing is sent then.
-async fn submit<G: Gh>(gh: &G, target: &MergeRequest) -> Result<Submission> {
-    let head = target.head.as_str();
-    let done = |m| Ok(Submission::new(Asked::Done(m)));
-    let out = match gh.landing_write(target, LandingWrite::Merge).await {
-        Ok(out) => out,
-        // Stopped by the check before the call: not sent.
-        // Or the guard's hub read failed: not sent either.
-        Err(e) if crate::guard::not_github(&e) || matches!(e, Error::Auth(_)) => return Err(e),
-        // `gh` did not start, or gave no answer in time: the request may have left.
-        Err(e) => {
-            return done(Merge::NoAnswer {
-                why: "controller merge request got no answer".into(),
-                stop: Stop::of(&e),
-            });
-        }
-    };
-    let answer: Option<Value> = serde_json::from_str(out.stdout.trim()).ok();
-    let code = (!out.ok).then(|| http_status(&out.stderr)).flatten();
-    let answered_4xx = code.is_some_and(|c| (400..500).contains(&c));
-    let v = match answer {
-        Some(v) if out.ok => v,
-        // HTTP 409: a merge request is already pending; its uuid and options are the body.
-        Some(v) if code == Some(409) && detail(&v, "uuid").is_some() => {
-            let sha = detail(&v, "expected_head_sha").unwrap_or("");
-            let method = detail(&v, "merge_method").unwrap_or("");
-            if sha != head
-                || method != "merge"
-                || detail(&v, "merge_action") != Some("direct_merge")
-                || v["details"].get("bypass_rules").is_some_and(|v| v != false)
-            {
-                return done(Merge::Refused {
-                    why: "another merge request is pending with different landing options".into(),
-                    stop: None,
-                });
-            }
-            // Ours, pending: polled for its result, never decided from this body.
-            let Some(id) = request_id(&v).map(String::from) else {
-                return done(Merge::Pending {
-                    uuid: None,
-                    why: "already pending with no details.uuid suitable for polling".into(),
-                    stop: None,
-                });
-            };
-            return Ok(Submission::new(Asked::Accepted {
-                uuid: id,
-                last: "pending (already requested)".into(),
-            }));
-        }
-        _ if !out.ok => {
-            let why = code
-                .map(|c| format!("controller merge request: HTTP {c}"))
-                .unwrap_or_else(|| "controller merge request failed".into());
-            let stop = match refusal(&out, &why) {
-                Err(e) => Stop::of(&e),
-                _ if code == Some(429) => Some(Stop::RateLimited(why.clone())),
-                _ => None,
-            };
-            return done(if answered_4xx {
-                Merge::Refused { why, stop }
-            } else {
-                // EOF, a timeout, 5xx, no status or an unclear one: the request may be in.
-                Merge::NoAnswer { why, stop }
-            });
-        }
-        // Accepted (a success) without an answer to read: GitHub may be merging it.
-        _ => {
-            return done(Merge::Pending {
-                uuid: None,
-                why: "accepted, the answer is not JSON".into(),
-                stop: None,
-            });
-        }
-    };
-    let id = request_id(&v).map(String::from);
-    if out.ok && status(&v).is_empty() {
-        return done(Merge::Pending {
-            uuid: id,
-            why: "accepted with no status".into(),
-            stop: None,
-        });
-    }
-    // A success that says `failed` with an id: the request was accepted as that id, and
-    // only a poll of it says it failed (row 6; row 2 is a 4xx only: r5's finding 8 on #257).
-    if status(&v) == "failed" {
-        let why = failure_reason(&v);
-        let asked = match id {
-            Some(uuid) => Asked::Accepted {
-                uuid,
-                last: why.clone(),
-            },
-            None => Asked::Done(Merge::Pending {
-                uuid: None,
-                why: format!("{why}, with no id to tie it to the request"),
-                stop: None,
-            }),
-        };
-        return Ok(Submission {
-            asked,
-            failure: Some(why),
-        });
-    }
-    if let Some(end) = terminal(&v, id.as_deref(), false) {
-        return done(end);
-    }
-    let Some(id) = id else {
-        return done(Merge::Pending {
-            uuid: None,
-            why: "accepted with no details.uuid suitable for polling".into(),
-            stop: None,
-        });
-    };
-    Ok(Submission::new(Asked::Accepted {
-        uuid: id,
-        last: safe_status(&v).into(),
-    }))
 }
 
 /// Ask about the accepted request `id` every `every` until `deadline`. With the hub, the
@@ -809,10 +471,18 @@ pub async fn poll<G: Gh>(
     deadline: Instant,
     every: Duration,
 ) -> Merge {
+    let Some((owner, repo)) = full.split_once('/') else {
+        return Merge::Pending {
+            uuid: Some(id.to_string()),
+            why: "invalid merge target repository".into(),
+            stop: None,
+        };
+    };
+    let forge = GithubForge::new(gh, owner);
     poll_on(
-        gh,
+        &forge,
         bus,
-        full,
+        repo,
         number,
         id,
         last,
@@ -857,16 +527,16 @@ impl PollSchedule {
     }
 }
 
-pub(crate) async fn poll_on<G: Gh>(
-    gh: &G,
+pub(crate) async fn poll_on<F: Forge>(
+    forge: &F,
     bus: Option<&hgl_ai_bus::Bus>,
-    full: &str,
+    repo: &str,
     number: u64,
     id: &str,
     mut last: String,
     mut schedule: PollSchedule,
 ) -> Merge {
-    let poll = format!("repos/{full}/pulls/{number}/merge-async/{id}");
+    let poll = format!("{repo} #{number} merge ({id})");
     let pending = |why: String, stop: Option<Stop>| Merge::Pending {
         uuid: Some(id.to_string()),
         why,
@@ -891,11 +561,9 @@ pub(crate) async fn poll_on<G: Gh>(
                 }
             }
         }
-        match exec::get(gh, &poll).await {
-            Ok(v) => match terminal(&v, Some(id), true) {
-                Some(done) => return done,
-                None => last = safe_status(&v).into(),
-            },
+        match forge.poll_merge(repo, number, id).await {
+            Ok(MergePoll::Done(done)) => return done,
+            Ok(MergePoll::InProgress { status }) => last = status,
             // Stopped before the call: not asked. A hold is HOLD; a lost lease leaves the
             // request as it is, for its next holder.
             Err(Error::Held { until, .. }) => {
@@ -921,7 +589,7 @@ pub(crate) async fn poll_on<G: Gh>(
             }
             // A 5xx, a timeout, an unreadable answer: asked again.
             Err(e) => {
-                last = exec::http_status(&e.to_string())
+                last = http_status(&e.to_string())
                     .map(|c| format!("status unreadable (HTTP {c})"))
                     .unwrap_or_else(|| "status unreadable".into())
             }
@@ -931,10 +599,88 @@ pub(crate) async fn poll_on<G: Gh>(
 }
 
 #[cfg(test)]
+pub(crate) use tests::{approve_and_merge, approve_and_merge_with_forge};
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::Output;
-    use crate::exec::fake::FakeGh;
+    use crate::exec::{MergeRequest, Output, fake::FakeGh};
+    use crate::forge::github::merge_failure_reason as failure_reason;
+    use serde_json::{Value, json};
+
+    pub(crate) async fn approve_and_merge<G: Gh>(
+        gh: &G,
+        target: &MergeRequest,
+        main: &str,
+        bus: Option<&hgl_ai_bus::Bus>,
+        lock: Option<&crate::lock::LandLock>,
+        deadline: Instant,
+        every: Duration,
+    ) -> Result<Merge> {
+        let target = LandingTarget::from_full(&target.full, target.number, &target.head)?;
+        let forge = GithubForge::new(gh, &target.owner);
+        approve_and_merge_with_forge(&forge, &target, main, bus, lock, deadline, every).await
+    }
+
+    pub(crate) async fn approve_and_merge_with_forge<F: Forge>(
+        forge: &F,
+        target: &LandingTarget,
+        main: &str,
+        bus: Option<&hgl_ai_bus::Bus>,
+        lock: Option<&crate::lock::LandLock>,
+        deadline: Instant,
+        every: Duration,
+    ) -> Result<Merge> {
+        let (asked, id) = approved_request(forge, target, main, bus, lock, None).await?;
+        let result = match asked.asked {
+            Asked::Done(m) => m,
+            Asked::Accepted { uuid, last } => {
+                poll_on(
+                    forge,
+                    bus,
+                    &target.repo,
+                    target.number,
+                    &uuid,
+                    last,
+                    PollSchedule::Until { deadline, every },
+                )
+                .await
+            }
+        };
+        retire_stale_approval(forge, target, lock, id, &result).await?;
+        Ok(result)
+    }
+
+    async fn merge<G: Gh>(
+        gh: &G,
+        full: &str,
+        number: u64,
+        head: &str,
+        deadline: Instant,
+        every: Duration,
+    ) -> Merge {
+        let target = LandingTarget::from_full(full, number, head).unwrap();
+        let forge = GithubForge::new(gh, &target.owner);
+        match forge.submit_merge(&target).await.map(|s| s.asked) {
+            Ok(Asked::Done(m)) => m,
+            Ok(Asked::Accepted { uuid, last }) => {
+                poll_on(
+                    &forge,
+                    None,
+                    &target.repo,
+                    number,
+                    &uuid,
+                    last,
+                    PollSchedule::Until { deadline, every },
+                )
+                .await
+            }
+            Err(e) => Merge::NoAnswer {
+                why: bounded(&e.to_string()),
+                stop: None,
+            },
+        }
+    }
 
     const HEAD: &str = "1f461fa77bba922fe81383df4c475feb58b7c233";
     const OTHER: &str = "2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a";
@@ -1146,10 +892,11 @@ mod tests {
             json!([approval]),
             json!([{"state":"DISMISSED","user":{"login":"o"},"commit_id":HEAD}])
         );
+        let gh = FakeGh::default().on("/reviews?", &pages);
+        let forge = GithubForge::new(&gh, "o");
+        let landing_target = LandingTarget::from_full("o/r", 7, HEAD).unwrap();
         assert_eq!(
-            owner_review(&FakeGh::default().on("/reviews?", &pages), &target)
-                .await
-                .unwrap(),
+            owner_review(&forge, &landing_target).await.unwrap(),
             OwnerReview::Needed
         );
         let gh = FakeGh::default().on(
@@ -1171,7 +918,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_predecessor_opened_since_the_gate_prevents_merge_dispatch() {
-        let target = MergeRequest::new("o/r", 7, HEAD).unwrap();
+        let target = LandingTarget::from_full("o/r", 7, HEAD).unwrap();
         let peer = "c".repeat(40);
         let gh = FakeGh::default()
             .on(
@@ -1186,7 +933,8 @@ mod tests {
                 &format!("compare/{OTHER}...{HEAD}"),
                 &json!({"ahead_by":2,"commits":[{"sha":peer},{"sha":HEAD}]}).to_string(),
             );
-        let (submission, _) = approved_request(&gh, &target, OTHER, None, None, None)
+        let forge = GithubForge::new(&gh, "o");
+        let (submission, _) = approved_request(&forge, &target, OTHER, None, None, None)
             .await
             .unwrap();
         assert!(
@@ -1197,7 +945,7 @@ mod tests {
 
     #[tokio::test]
     async fn owner_signoff_requires_a_current_explicit_owner_approval() {
-        let target = MergeRequest::new("o/r", 7, HEAD).unwrap();
+        let target = LandingTarget::from_full("o/r", 7, HEAD).unwrap();
         for (login, commit, body, accepted) in [
             ("o", HEAD, "agreed", true),
             ("other", HEAD, "agreed", false),
@@ -1208,7 +956,8 @@ mod tests {
                 "/reviews?",
                 &json!([{"user":{"login":login},"commit_id":commit,"state":"APPROVED","body":body}]).to_string(),
             );
-            assert_eq!(owner_signoff(&gh, &target).await.unwrap(), accepted);
+            let forge = GithubForge::new(&gh, "o");
+            assert_eq!(owner_signoff(&forge, &target).await.unwrap(), accepted);
         }
     }
 
@@ -1228,6 +977,7 @@ mod tests {
         assert!(matches!(result, Merge::Refused { .. }));
         assert_eq!(calls(&gh, "-X"), 0);
 
+        let landing_target = LandingTarget::from_full("o/r", 7, HEAD).unwrap();
         for (state, commit, want) in [
             ("DISMISSED", OTHER, OwnerReview::Needed),
             ("APPROVED", OTHER, OwnerReview::Needed),
@@ -1235,7 +985,8 @@ mod tests {
         ] {
             reviews.push(json!({"user":{"login":"o"}, "commit_id":commit, "state":state}));
             let gh = FakeGh::default().on("/reviews?", &json!(reviews).to_string());
-            assert_eq!(owner_review(&gh, &target).await.unwrap(), want);
+            let forge = GithubForge::new(&gh, "o");
+            assert_eq!(owner_review(&forge, &landing_target).await.unwrap(), want);
             reviews.pop();
         }
     }

@@ -33,6 +33,7 @@ pub mod candidates;
 pub mod coord;
 pub mod disk_watch;
 pub mod exec;
+pub mod forge;
 pub mod gate;
 pub mod guard;
 mod intake;
@@ -66,7 +67,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use hgl_ai_config::{
-    Config, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap, WorkLabels, parse_duration,
+    Config, ForgeKind, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap, WorkLabels, parse_duration,
 };
 use hgl_ai_proto::Seat;
 use regex::Regex;
@@ -102,6 +103,9 @@ pub enum Error {
     Response { what: String, msg: String },
     #[error("{0}")]
     Invalid(String),
+    /// A configured forge adapter or forge operation is not supported.
+    #[error("unsupported forge operation: {0}")]
+    Unsupported(String),
     /// Classified train failure whose text is static and safe to display (hgl-ai#762).
     #[error("{0}")]
     Train(train::ClassifiedError),
@@ -132,7 +136,7 @@ pub(crate) fn invalid(msg: impl Into<String>) -> Error {
 // Keep quota and authentication failures actionable without publishing raw diagnostics.
 pub(crate) fn redacted_gh_error(context: &'static str) -> impl FnOnce(Error) -> Error {
     move |error| match error {
-        e if guard::not_github(&e) || matches!(e, Error::Locked(_)) => e,
+        e if guard::not_github(&e) || matches!(e, Error::Locked(_) | Error::Unsupported(_)) => e,
         Error::RateLimited(_) => Error::RateLimited(context.into()),
         Error::Auth(_) => Error::Auth(context.into()),
         _ => invalid(context),
@@ -191,6 +195,7 @@ pub struct Settings {
     /// Local installation identity recorded by landing commands for stale recovery.
     pub landing_host_id: Option<String>,
     pub owner: String,
+    pub forge: ForgeKind,
     pub(crate) receipt_carry_url: String,
     clone_url: String,
     pub repos: Vec<String>,
@@ -289,6 +294,7 @@ impl Settings {
             host: cfg.host.clone(),
             landing_host_id: None,
             owner: g.owner.clone(),
+            forge: g.forge,
             receipt_carry_url: g.clone_url_for(gate::RECEIPT_CARRY_REPO),
             clone_url: g.clone_url.clone(),
             repos: g.repos.clone(),
@@ -413,6 +419,14 @@ impl Settings {
             }
         }
         out
+    }
+
+    /// The configured forge adapter for `repo` (FORGE-2), defaulting to `github`.
+    pub fn forge_adapter(&self, repo: &str) -> ForgeKind {
+        self.gates
+            .get(&self.repo_name(repo))
+            .and_then(|gate| gate.forge)
+            .unwrap_or(self.forge)
     }
 
     /// The repository argument as a key for records, locks, pins and gate rules.

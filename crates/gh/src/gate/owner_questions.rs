@@ -2,12 +2,10 @@ use std::collections::BTreeSet;
 
 use hgl_ai_bus::Bus;
 use hgl_ai_owner::{Thread, ThreadKind, ThreadState};
-use serde::Deserialize;
-use serde_json::Value;
 
 use super::Pr;
-use crate::exec::{self, Gh};
-use crate::{Error, Result, Settings, authors, invalid, redacted_gh_error, state, tier};
+use crate::forge::{Forge, IssueRef};
+use crate::{Result, Settings, authors, invalid, redacted_gh_error, state};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OwnerQuestion {
@@ -24,13 +22,8 @@ impl OwnerQuestion {
     }
 }
 
-#[derive(Deserialize)]
-struct Label {
-    name: String,
-}
-
-pub(super) async fn check<G: Gh>(
-    gh: &G,
+pub(super) async fn check<F: Forge>(
+    forge: &F,
     s: &Settings,
     bus: Option<&Bus>,
     repo: &str,
@@ -38,31 +31,10 @@ pub(super) async fn check<G: Gh>(
     labels: &[String],
     closes: Option<u64>,
 ) -> Result<Option<OwnerQuestion>> {
-    let pages = tier::closing_issue_pages(gh, s, repo, pr.number)
-        .await
-        .map_err(redacted_gh_error(
-            "reading closing issues for the owner gate",
-        ))?;
     let full = s.full(repo).to_ascii_lowercase();
     let mut scope = BTreeSet::from([(full.clone(), pr.number)]);
-    for page in pages {
-        let linked = page
-            .pointer("/data/repository/pullRequest/closingIssuesReferences")
-            .ok_or_else(|| invalid("missing closing issues for the owner gate"))?;
-        if linked
-            .pointer("/pageInfo/hasNextPage")
-            .and_then(Value::as_bool)
-            .is_none()
-        {
-            return Err(invalid(
-                "unreadable closing-issue pagination for the owner gate",
-            ));
-        }
-        scope.extend(
-            tier::linked_issues(linked.get("nodes").unwrap_or(&Value::Null)).map_err(
-                redacted_gh_error("reading closing issues for the owner gate"),
-            )?,
-        );
+    for issue in forge.verified_closing_issues(repo, pr.number).await? {
+        scope.insert((issue.full_repo, issue.number));
     }
 
     let bus = bus.ok_or_else(|| invalid("no hub connection to read owner questions"))?;
@@ -98,11 +70,19 @@ pub(super) async fn check<G: Gh>(
             ));
         }
         if !labels.is_empty() {
-            match has_question_label(gh, full, *number, labels).await {
-                Ok(true) => return Ok(Some(OwnerQuestion::Label)),
-                Ok(false) => (),
-                // A branch guess can lack a GitHub issue but still have a hub question.
-                Err(Error::BoundedReadNotFound) if branch_only.as_ref() == Some(issue) => (),
+            let issue_ref = IssueRef::new(full, *number);
+            match forge.issue_labels(&issue_ref).await {
+                Ok(Some(found)) => {
+                    if found
+                        .iter()
+                        .any(|found| labels.iter().any(|name| found.eq_ignore_ascii_case(name)))
+                    {
+                        return Ok(Some(OwnerQuestion::Label));
+                    }
+                }
+                // A branch guess can lack a forge issue but still have a hub question.
+                Ok(None) if branch_only.as_ref() == Some(issue) => (),
+                Ok(None) => return Err(invalid("reading owner-question labels")),
                 Err(error) => {
                     return Err(redacted_gh_error("reading owner-question labels")(error));
                 }
@@ -121,33 +101,6 @@ fn valid_issue_repo(full: &str) -> bool {
         hgl_ai_proto::build::check_repo(owner).is_ok()
             && hgl_ai_proto::build::check_repo(repo).is_ok()
     })
-}
-
-async fn has_question_label<G: Gh>(
-    gh: &G,
-    full: &str,
-    number: u64,
-    labels: &[String],
-) -> Result<bool> {
-    let path = format!("repos/{full}/issues/{number}/labels?per_page=100");
-    let text = gh.read_bounded(&path, true, 1024 * 1024).await?;
-    let pages = exec::parse_stream("owner-question labels", &text)
-        .map_err(redacted_gh_error("reading owner-question labels"))?;
-    if pages.is_empty() {
-        return Err(invalid("missing owner-question labels page"));
-    }
-    for page in pages {
-        let found = serde_json::from_value::<Vec<Label>>(page)
-            .map_err(|_| invalid("unreadable owner-question labels"))?;
-        if found.iter().any(|label| {
-            labels
-                .iter()
-                .any(|name| label.name.eq_ignore_ascii_case(name))
-        }) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn is_open_question(thread: &Thread, s: &Settings, scope: &BTreeSet<(String, u64)>) -> bool {
@@ -178,6 +131,7 @@ mod tests {
 
     use super::*;
     use crate::exec::fake::FakeGh;
+    use crate::forge::github::GithubForge;
     use crate::gate::{self, Kind, Opts};
     use crate::live_tests::{bus, hub};
     use crate::testutil::{json as fixture, settings, without_receipts};
@@ -216,9 +170,11 @@ mod tests {
             (NEEDS_OWNER, "[]", "needs-owner"),
             ("[]", custom, "ask-owner"),
         ] {
+            let gh = github(pr_labels, issue_labels).on("issues/980/labels?", "[]");
+            let forge = GithubForge::new(&gh, &s.owner);
             assert_eq!(
                 check(
-                    &github(pr_labels, issue_labels).on("issues/980/labels?", "[]"),
+                    &forge,
                     &s,
                     Some(&bus),
                     REPO,
@@ -259,8 +215,9 @@ mod tests {
             .unwrap();
         let labels = s.gate_rules(REPO).owner_question_labels;
         let closes = Some(21);
+        let forge = GithubForge::new(&gh, &s.owner);
         let owner_question = async || {
-            check(&gh, &s, Some(&bus), REPO, &pr, &labels, closes)
+            check(&forge, &s, Some(&bus), REPO, &pr, &labels, closes)
                 .await
                 .unwrap()
         };
@@ -291,7 +248,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            check(&gh, &s, Some(&bus), REPO, &pr, &labels, closes)
+            check(&forge, &s, Some(&bus), REPO, &pr, &labels, closes)
                 .await
                 .is_err()
         );
@@ -305,8 +262,9 @@ mod tests {
         let pr = pr();
         let labels = s.gate_rules(REPO).owner_question_labels;
         let check_missing = async |gh: &FakeGh, bus, closes| {
+            let forge = GithubForge::new(gh, &s.owner);
             assert!(
-                check(gh, &s, bus, REPO, &pr, &labels, closes)
+                check(&forge, &s, bus, REPO, &pr, &labels, closes)
                     .await
                     .is_err()
             );
@@ -316,18 +274,12 @@ mod tests {
             head_repo: None,
             ..pr.clone()
         };
+        let gh = github("[]", "[]");
+        let forge = GithubForge::new(&gh, &s.owner);
         assert!(
-            check(
-                &github("[]", "[]"),
-                &s,
-                Some(&bus),
-                REPO,
-                &unknown_source,
-                &labels,
-                None
-            )
-            .await
-            .is_err()
+            check(&forge, &s, Some(&bus), REPO, &unknown_source, &labels, None)
+                .await
+                .is_err()
         );
         let next = "https://api.github.com/repos/hhenson/alpha/issues/980/labels?page=2";
         for (gh, closes) in [

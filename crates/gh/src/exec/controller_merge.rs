@@ -12,8 +12,11 @@ use crate::{Error, Result};
 /// command-line options or an arbitrary request body.
 pub struct MergeRequest {
     pub(crate) pull: String,
+    #[cfg(test)]
     pub(crate) full: String,
+    #[cfg(test)]
     pub(crate) number: u64,
+    #[cfg(all(test, feature = "integration-tests"))]
     pub(crate) owner: String,
     pub(crate) head: String,
 }
@@ -37,10 +40,13 @@ impl MergeRequest {
             return Err(crate::invalid("invalid pull request merge target"));
         }
         Ok(Self {
+            #[cfg(test)]
             number,
+            #[cfg(test)]
             full: full.to_owned(),
-            pull: format!("repos/{full}/pulls/{number}"),
+            #[cfg(all(test, feature = "integration-tests"))]
             owner: owner.to_owned(),
+            pull: format!("repos/{full}/pulls/{number}"),
             head: head.to_owned(),
         })
     }

@@ -1,0 +1,1047 @@
+//! The forge port (docs/design.md §12, FORGE-2).
+//!
+//! Defines one typed, functional interface for what the gate and the lander ask of a forge:
+//! pull requests and refs, changed files and diffs, tier and owner-question evidence, review
+//! threads, checks, comments, branch updates, and exact-head landing writes.
+//!
+//! Callers depend only on [`Forge`] and its domain types; adapters own REST/GraphQL
+//! transport, pagination, headers, and URL construction. No GitHub-only notions (node IDs,
+//! GraphQL cursors, transport flags) cross this boundary.
+
+pub mod github;
+
+use std::collections::BTreeSet;
+use std::future::Future;
+
+use chrono::{DateTime, Utc};
+use hgl_ai_config::ForgeKind;
+
+use crate::bot::Comment;
+use crate::exec::Gh;
+use crate::guard::Guard;
+use crate::merge::{Merge, Submission};
+use crate::{Error, Result, Settings};
+
+/// The pull request fields the gate and lander read.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PullRequest {
+    pub number: u64,
+    pub state: String,
+    pub merged: bool,
+    /// Upper-case mergeability state (`CLEAN`, `UNSTABLE`, `DIRTY`, `BLOCKED`, `BEHIND`, `UNKNOWN`, ...).
+    pub mergeable_state: String,
+    /// `None` while the forge has not computed mergeability yet.
+    pub mergeable: Option<bool>,
+    pub head: String,
+    pub branch: String,
+    pub head_repo: Option<String>,
+    pub base: String,
+    pub draft: bool,
+    pub title: String,
+    pub merge_commit: Option<String>,
+    pub url: String,
+    pub(crate) review_tier: Option<u8>,
+    pub(crate) merged_at: Option<DateTime<Utc>>,
+}
+
+impl PullRequest {
+    pub(crate) fn head_is_on(&self, full_repo: &str) -> bool {
+        self.head_repo
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case(full_repo))
+    }
+}
+
+/// The latest run of one check or commit status at a commit (by name; a re-run has a higher id).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckRun {
+    pub id: u64,
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub(crate) commit_status: bool,
+}
+
+impl CheckRun {
+    /// Completed with a conclusion that does not hold a merge back.
+    pub fn passed(&self) -> bool {
+        self.status == "completed"
+            && matches!(
+                self.conclusion.as_deref(),
+                Some("success" | "neutral" | "skipped")
+            )
+    }
+
+    pub fn failed(&self) -> bool {
+        matches!(
+            self.conclusion.as_deref(),
+            Some("failure" | "error" | "cancelled" | "timed_out")
+        )
+    }
+
+    pub fn is_commit_status(&self) -> bool {
+        self.commit_status
+    }
+}
+
+/// Files of a comparison; a list truncated by the forge has `whole == false`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FileList {
+    pub files: Vec<String>,
+    pub whole: bool,
+}
+
+/// One changed file of a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrFile {
+    pub name: String,
+    pub status: String,
+}
+
+/// One changed file in a commit comparison, including rename source and line counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedFile {
+    pub path: String,
+    pub previous_path: Option<String>,
+    pub status: String,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
+impl ChangedFile {
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.path.as_str()).chain(self.previous_path.as_deref())
+    }
+}
+
+/// Result of a bounded commit comparison used to check path-only rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedFiles {
+    pub files: Vec<ChangedFile>,
+    /// False when the forge truncated or size-capped the comparison.
+    pub complete: bool,
+}
+
+/// Commit metadata returned by a bounded commit read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitMeta {
+    pub sha: String,
+    pub tree: Option<String>,
+    pub parents: Vec<String>,
+}
+
+/// An open pull request's number and current head commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenPrHead {
+    pub number: u64,
+    pub head: String,
+}
+
+/// An issue identified by its repository (`owner/repo`, lower case) and number.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IssueRef {
+    pub full_repo: String,
+    pub number: u64,
+}
+
+impl IssueRef {
+    pub fn new(full_repo: impl Into<String>, number: u64) -> Self {
+        Self {
+            full_repo: full_repo.into().to_ascii_lowercase(),
+            number,
+        }
+    }
+}
+
+/// Issue metadata read for review-tier classification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TierIssue {
+    pub full_repo: String,
+    pub number: u64,
+    pub labels: Vec<String>,
+    pub is_pull_request: bool,
+}
+
+/// Whether a label history event added or removed a label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LabelAction {
+    Added,
+    Removed,
+}
+
+/// One label history entry on an issue or pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelHistoryEntry {
+    pub id: u64,
+    pub action: LabelAction,
+    pub label: String,
+    pub actor: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+/// Pull request snapshot carrying all fields needed for review-tier and auto-land checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TierPullSnapshot {
+    pub head_sha: String,
+    pub head_branch: String,
+    pub head_repo: Option<String>,
+    pub base_sha: String,
+    pub base_branch: String,
+    pub base_repo: String,
+    pub changed_files: usize,
+    pub labels: Vec<String>,
+    pub author: Option<String>,
+    pub number: Option<u64>,
+    pub open: Option<bool>,
+    pub draft: Option<bool>,
+    /// Full landing pull request when the snapshot carries all landing-gate fields.
+    pub landing_pr: Option<PullRequest>,
+}
+
+/// One review thread on a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewThread {
+    pub resolved: bool,
+    pub first_comment: Option<ReviewThreadComment>,
+}
+
+/// The opening comment of a review thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewThreadComment {
+    pub author: Option<String>,
+    pub author_is_bot: bool,
+    pub body: String,
+    pub commit: Option<String>,
+    /// Safe link to this discussion comment constructed by the adapter, if available.
+    pub discussion_url: Option<String>,
+}
+
+/// Validated exact-head target for landing writes (approval, dismissal, merge).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandingTarget {
+    pub repo: String,
+    pub full: String,
+    pub owner: String,
+    pub number: u64,
+    pub head: String,
+}
+
+impl LandingTarget {
+    /// Construct a validated target from `owner/repo`, pull request number, and exact 40-hex head.
+    pub fn from_full(full: &str, number: u64, head: &str) -> Result<Self> {
+        let (owner, repo) = full
+            .split_once('/')
+            .ok_or_else(|| crate::invalid("invalid pull request merge target"))?;
+        let valid = [owner, repo]
+            .iter()
+            .all(|s| hgl_ai_proto::build::check_repo(s).is_ok());
+        if !valid || number == 0 || hgl_ai_proto::check_head(head).is_err() {
+            return Err(crate::invalid("invalid pull request merge target"));
+        }
+        Ok(Self {
+            repo: repo.to_owned(),
+            full: full.to_owned(),
+            owner: owner.to_owned(),
+            number,
+            head: head.to_owned(),
+        })
+    }
+
+    /// Construct a validated target for `repo` under `settings.owner`.
+    pub fn new(settings: &Settings, repo: &str, number: u64, head: &str) -> Result<Self> {
+        Self::from_full(&settings.full(repo), number, head)
+    }
+}
+
+/// Bounded pull request snapshot read right before an exact-head landing write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandingPullSnapshot {
+    pub number: u64,
+    pub open: bool,
+    pub draft: bool,
+    pub base: String,
+    pub head: String,
+}
+
+/// Decisive state of a pull request review relevant to landing approval or sign-off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewState {
+    Approved,
+    ChangesRequested,
+    Dismissed,
+    Other,
+}
+
+/// One pull request review returned by the forge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullReview {
+    pub id: u64,
+    pub author: String,
+    pub state: ReviewState,
+    pub commit: Option<String>,
+    pub body: String,
+}
+
+/// Result of submitting a landing approval at an exact head.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalOutcome {
+    Approved(PullReview),
+    Refused { why: String },
+}
+
+/// One poll result for an in-flight asynchronous merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergePoll {
+    Done(Merge),
+    InProgress { status: String },
+}
+
+/// Functional forge port for the merge gate and the lander (FORGE-2).
+pub trait Forge: Sync {
+    /// Optional token for authenticated read-only Git fetches (receipt carry, build trees).
+    fn git_read_token(&self) -> Option<&str> {
+        None
+    }
+
+    /// Web URL of a commit on this forge.
+    fn commit_url(&self, repo: &str, head: &str) -> String;
+
+    /// Web URL of a check run or commit status on this forge.
+    fn check_url(&self, repo: &str, head: &str, check: &CheckRun) -> String;
+
+    /// Web URL of a pull request's files view on this forge.
+    fn pr_files_url(&self, repo: &str, number: u64) -> String;
+
+    /// Read a pull request and verify it matches `number`.
+    fn fetch_pr(&self, repo: &str, number: u64)
+    -> impl Future<Output = Result<PullRequest>> + Send;
+
+    /// Current commit SHA of `main`.
+    fn main_head(&self, repo: &str) -> impl Future<Output = Result<String>> + Send;
+
+    /// Current commit SHA of `main`, or `Ok(None)` when the repository has no `main` branch.
+    fn main_head_if_present(
+        &self,
+        repo: &str,
+    ) -> impl Future<Output = Result<Option<String>>> + Send;
+
+    /// Bounded read of `main` used right before landing writes and dispatch.
+    fn landing_main_head(&self, repo: &str) -> impl Future<Output = Result<String>> + Send;
+
+    /// Parent commit SHAs of `sha`.
+    fn commit_parents(
+        &self,
+        repo: &str,
+        sha: &str,
+    ) -> impl Future<Output = Result<Vec<String>>> + Send;
+
+    /// Bounded read of a commit's metadata (`sha`, `tree`, `parents`), or `Ok(None)` if absent.
+    fn commit_meta(
+        &self,
+        repo: &str,
+        sha: &str,
+    ) -> impl Future<Output = Result<Option<CommitMeta>>> + Send;
+
+    /// How many commits `base` has that `head` does not.
+    fn commits_behind(
+        &self,
+        repo: &str,
+        head: &str,
+        base: &str,
+    ) -> impl Future<Output = Result<u64>> + Send;
+
+    /// Changed file paths between `base` and `head`, noting whether the list is complete.
+    fn compare_files(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> impl Future<Output = Result<FileList>> + Send;
+
+    /// Bounded comparison of changed files (with statuses and rename sources) between `base` and `head`.
+    fn compare_changes(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> impl Future<Output = Result<ChangedFiles>> + Send;
+
+    /// Detailed comparison file stats (paths, statuses, additions, deletions) for tier classification.
+    fn compare_diff_stats(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> impl Future<Output = Result<Vec<ChangedFile>>> + Send;
+
+    /// Changed files of pull request `number`.
+    fn pr_files(&self, repo: &str, number: u64)
+    -> impl Future<Output = Result<Vec<PrFile>>> + Send;
+
+    /// Unified diff of pull request `number`.
+    fn pr_diff(&self, repo: &str, number: u64) -> impl Future<Output = Result<String>> + Send;
+
+    /// Open pull requests in `repo` with their numbers and current head SHAs.
+    fn open_pr_heads(&self, repo: &str) -> impl Future<Output = Result<Vec<OpenPrHead>>> + Send;
+
+    /// All commits reachable from `head` and absent from `base`.
+    fn unlanded_commits(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> impl Future<Output = Result<BTreeSet<String>>> + Send;
+
+    /// Whether `ancestor` is an ancestor of (or identical to) `descendant`.
+    fn is_ancestor(
+        &self,
+        repo: &str,
+        ancestor: &str,
+        descendant: &str,
+    ) -> impl Future<Output = Result<bool>> + Send;
+
+    /// All review threads on pull request `number`.
+    fn review_threads(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> impl Future<Output = Result<Vec<ReviewThread>>> + Send;
+
+    /// All check runs and commit statuses at `head`.
+    fn commit_checks(
+        &self,
+        repo: &str,
+        head: &str,
+    ) -> impl Future<Output = Result<Vec<CheckRun>>> + Send;
+
+    /// Issues referenced as closed by pull request `number` (for tier classification).
+    fn closing_issues(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> impl Future<Output = Result<Vec<IssueRef>>> + Send;
+
+    /// Issues referenced as closed by pull request `number`, failing closed if completeness
+    /// cannot be verified (for the owner-question gate).
+    fn verified_closing_issues(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> impl Future<Output = Result<Vec<IssueRef>>> + Send;
+
+    /// Complete label names of `issue`, or `Ok(None)` when the issue does not exist.
+    fn issue_labels(
+        &self,
+        issue: &IssueRef,
+    ) -> impl Future<Output = Result<Option<Vec<String>>>> + Send;
+
+    /// Issue details for tier classification, or `Ok(None)` when the issue does not exist.
+    fn tier_issue(
+        &self,
+        issue: &IssueRef,
+    ) -> impl Future<Output = Result<Option<TierIssue>>> + Send;
+
+    /// Label addition/removal history for `label` on `issue`.
+    fn label_history(
+        &self,
+        issue: &IssueRef,
+        label: &str,
+    ) -> impl Future<Output = Result<Vec<LabelHistoryEntry>>> + Send;
+
+    /// Pull request snapshot carrying all tier-evidence fields.
+    fn tier_pull(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> impl Future<Output = Result<TierPullSnapshot>> + Send;
+
+    /// Whether a release-bump pull request changes only its configured version sources.
+    fn is_version_only_bump(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+        branch: &str,
+    ) -> impl Future<Output = Result<bool>> + Send;
+
+    /// Whether `number` in `repo` is a closed issue (and not a pull request).
+    fn is_closed_issue(&self, repo: &str, number: u64)
+    -> impl Future<Output = Result<bool>> + Send;
+
+    /// Comments on issue or pull request `number`.
+    fn issue_comments(
+        &self,
+        repo: &str,
+        number: u64,
+    ) -> impl Future<Output = Result<Vec<Comment>>> + Send;
+
+    /// Post a comment on issue or pull request `number`.
+    fn post_comment(
+        &self,
+        repo: &str,
+        number: u64,
+        body: &str,
+    ) -> impl Future<Output = Result<()>> + Send;
+
+    /// Ask the forge to merge the base branch into pull request `number` at `expected_head`.
+    fn update_branch(
+        &self,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+    ) -> impl Future<Output = Result<()>> + Send;
+
+    /// The repository owner's latest decisive review on `target`, if any.
+    fn latest_owner_review(
+        &self,
+        target: &LandingTarget,
+    ) -> impl Future<Output = Result<Option<PullReview>>> + Send;
+
+    /// Bounded snapshot of `target`'s pull request right before a landing write.
+    fn landing_pull(
+        &self,
+        target: &LandingTarget,
+    ) -> impl Future<Output = Result<LandingPullSnapshot>> + Send;
+
+    /// Bounded read of a single pull request review by ID.
+    fn read_review(
+        &self,
+        target: &LandingTarget,
+        review_id: u64,
+    ) -> impl Future<Output = Result<PullReview>> + Send;
+
+    /// Submit the landing gate's approval on `target` at its exact head.
+    fn approve_landing(
+        &self,
+        target: &LandingTarget,
+    ) -> impl Future<Output = Result<ApprovalOutcome>> + Send;
+
+    /// Dismiss a stale landing approval on `target`; returns the confirmed review if immediate.
+    fn dismiss_landing_approval(
+        &self,
+        target: &LandingTarget,
+        review_id: u64,
+    ) -> impl Future<Output = Result<Option<PullReview>>> + Send;
+
+    /// Submit a merge of `target` at its exact head.
+    fn submit_merge(
+        &self,
+        target: &LandingTarget,
+    ) -> impl Future<Output = Result<Submission>> + Send;
+
+    /// Poll an accepted asynchronous merge request.
+    fn poll_merge(
+        &self,
+        repo: &str,
+        number: u64,
+        request_id: &str,
+    ) -> impl Future<Output = Result<MergePoll>> + Send;
+}
+
+/// The configured forge adapter for a repository (FORGE-2).
+pub enum Adapter<'a, G> {
+    Github(github::GithubForge<'a, G>),
+}
+
+/// Resolve the configured forge adapter for `repo` (default `github`).
+pub fn for_repo<'a, G: Gh>(
+    gh: &'a G,
+    settings: &'a Settings,
+    repo: &str,
+) -> Result<Adapter<'a, G>> {
+    match settings.forge_adapter(repo) {
+        ForgeKind::Github => Ok(Adapter::Github(github::GithubForge::new(
+            gh,
+            &settings.owner,
+        ))),
+        ForgeKind::Forgejo => Err(Error::Unsupported(format!(
+            "repository {repo:?} is configured for forge adapter \"forgejo\", which is not implemented yet"
+        ))),
+    }
+}
+
+impl<G: Gh> Forge for Adapter<'_, G> {
+    fn git_read_token(&self) -> Option<&str> {
+        match self {
+            Self::Github(f) => f.git_read_token(),
+        }
+    }
+
+    fn commit_url(&self, repo: &str, head: &str) -> String {
+        match self {
+            Self::Github(f) => f.commit_url(repo, head),
+        }
+    }
+
+    fn check_url(&self, repo: &str, head: &str, check: &CheckRun) -> String {
+        match self {
+            Self::Github(f) => f.check_url(repo, head, check),
+        }
+    }
+
+    fn pr_files_url(&self, repo: &str, number: u64) -> String {
+        match self {
+            Self::Github(f) => f.pr_files_url(repo, number),
+        }
+    }
+
+    async fn fetch_pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
+        match self {
+            Self::Github(f) => f.fetch_pr(repo, number).await,
+        }
+    }
+
+    async fn main_head(&self, repo: &str) -> Result<String> {
+        match self {
+            Self::Github(f) => f.main_head(repo).await,
+        }
+    }
+
+    async fn main_head_if_present(&self, repo: &str) -> Result<Option<String>> {
+        match self {
+            Self::Github(f) => f.main_head_if_present(repo).await,
+        }
+    }
+
+    async fn landing_main_head(&self, repo: &str) -> Result<String> {
+        match self {
+            Self::Github(f) => f.landing_main_head(repo).await,
+        }
+    }
+
+    async fn commit_parents(&self, repo: &str, sha: &str) -> Result<Vec<String>> {
+        match self {
+            Self::Github(f) => f.commit_parents(repo, sha).await,
+        }
+    }
+
+    async fn commit_meta(&self, repo: &str, sha: &str) -> Result<Option<CommitMeta>> {
+        match self {
+            Self::Github(f) => f.commit_meta(repo, sha).await,
+        }
+    }
+
+    async fn commits_behind(&self, repo: &str, head: &str, base: &str) -> Result<u64> {
+        match self {
+            Self::Github(f) => f.commits_behind(repo, head, base).await,
+        }
+    }
+
+    async fn compare_files(&self, repo: &str, base: &str, head: &str) -> Result<FileList> {
+        match self {
+            Self::Github(f) => f.compare_files(repo, base, head).await,
+        }
+    }
+
+    async fn compare_changes(&self, repo: &str, base: &str, head: &str) -> Result<ChangedFiles> {
+        match self {
+            Self::Github(f) => f.compare_changes(repo, base, head).await,
+        }
+    }
+
+    async fn compare_diff_stats(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<ChangedFile>> {
+        match self {
+            Self::Github(f) => f.compare_diff_stats(repo, base, head).await,
+        }
+    }
+
+    async fn pr_files(&self, repo: &str, number: u64) -> Result<Vec<PrFile>> {
+        match self {
+            Self::Github(f) => f.pr_files(repo, number).await,
+        }
+    }
+
+    async fn pr_diff(&self, repo: &str, number: u64) -> Result<String> {
+        match self {
+            Self::Github(f) => f.pr_diff(repo, number).await,
+        }
+    }
+
+    async fn open_pr_heads(&self, repo: &str) -> Result<Vec<OpenPrHead>> {
+        match self {
+            Self::Github(f) => f.open_pr_heads(repo).await,
+        }
+    }
+
+    async fn unlanded_commits(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<BTreeSet<String>> {
+        match self {
+            Self::Github(f) => f.unlanded_commits(repo, base, head).await,
+        }
+    }
+
+    async fn is_ancestor(&self, repo: &str, ancestor: &str, descendant: &str) -> Result<bool> {
+        match self {
+            Self::Github(f) => f.is_ancestor(repo, ancestor, descendant).await,
+        }
+    }
+
+    async fn review_threads(&self, repo: &str, number: u64) -> Result<Vec<ReviewThread>> {
+        match self {
+            Self::Github(f) => f.review_threads(repo, number).await,
+        }
+    }
+
+    async fn commit_checks(&self, repo: &str, head: &str) -> Result<Vec<CheckRun>> {
+        match self {
+            Self::Github(f) => f.commit_checks(repo, head).await,
+        }
+    }
+
+    async fn closing_issues(&self, repo: &str, number: u64) -> Result<Vec<IssueRef>> {
+        match self {
+            Self::Github(f) => f.closing_issues(repo, number).await,
+        }
+    }
+
+    async fn verified_closing_issues(&self, repo: &str, number: u64) -> Result<Vec<IssueRef>> {
+        match self {
+            Self::Github(f) => f.verified_closing_issues(repo, number).await,
+        }
+    }
+
+    async fn issue_labels(&self, issue: &IssueRef) -> Result<Option<Vec<String>>> {
+        match self {
+            Self::Github(f) => f.issue_labels(issue).await,
+        }
+    }
+
+    async fn tier_issue(&self, issue: &IssueRef) -> Result<Option<TierIssue>> {
+        match self {
+            Self::Github(f) => f.tier_issue(issue).await,
+        }
+    }
+
+    async fn label_history(&self, issue: &IssueRef, label: &str) -> Result<Vec<LabelHistoryEntry>> {
+        match self {
+            Self::Github(f) => f.label_history(issue, label).await,
+        }
+    }
+
+    async fn tier_pull(&self, repo: &str, number: u64) -> Result<TierPullSnapshot> {
+        match self {
+            Self::Github(f) => f.tier_pull(repo, number).await,
+        }
+    }
+
+    async fn is_version_only_bump(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+        branch: &str,
+    ) -> Result<bool> {
+        match self {
+            Self::Github(f) => f.is_version_only_bump(repo, base, head, branch).await,
+        }
+    }
+
+    async fn is_closed_issue(&self, repo: &str, number: u64) -> Result<bool> {
+        match self {
+            Self::Github(f) => f.is_closed_issue(repo, number).await,
+        }
+    }
+
+    async fn issue_comments(&self, repo: &str, number: u64) -> Result<Vec<Comment>> {
+        match self {
+            Self::Github(f) => f.issue_comments(repo, number).await,
+        }
+    }
+
+    async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
+        match self {
+            Self::Github(f) => f.post_comment(repo, number, body).await,
+        }
+    }
+
+    async fn update_branch(&self, repo: &str, number: u64, expected_head: &str) -> Result<()> {
+        match self {
+            Self::Github(f) => f.update_branch(repo, number, expected_head).await,
+        }
+    }
+
+    async fn latest_owner_review(&self, target: &LandingTarget) -> Result<Option<PullReview>> {
+        match self {
+            Self::Github(f) => f.latest_owner_review(target).await,
+        }
+    }
+
+    async fn landing_pull(&self, target: &LandingTarget) -> Result<LandingPullSnapshot> {
+        match self {
+            Self::Github(f) => f.landing_pull(target).await,
+        }
+    }
+
+    async fn read_review(&self, target: &LandingTarget, review_id: u64) -> Result<PullReview> {
+        match self {
+            Self::Github(f) => f.read_review(target, review_id).await,
+        }
+    }
+
+    async fn approve_landing(&self, target: &LandingTarget) -> Result<ApprovalOutcome> {
+        match self {
+            Self::Github(f) => f.approve_landing(target).await,
+        }
+    }
+
+    async fn dismiss_landing_approval(
+        &self,
+        target: &LandingTarget,
+        review_id: u64,
+    ) -> Result<Option<PullReview>> {
+        match self {
+            Self::Github(f) => f.dismiss_landing_approval(target, review_id).await,
+        }
+    }
+
+    async fn submit_merge(&self, target: &LandingTarget) -> Result<Submission> {
+        match self {
+            Self::Github(f) => f.submit_merge(target).await,
+        }
+    }
+
+    async fn poll_merge(&self, repo: &str, number: u64, request_id: &str) -> Result<MergePoll> {
+        match self {
+            Self::Github(f) => f.poll_merge(repo, number, request_id).await,
+        }
+    }
+}
+
+/// Wraps any [`Forge`] so that the landing guard checks the lease and hold before every call.
+pub struct Guarded<'a, F> {
+    forge: &'a F,
+    guard: Guard<'a>,
+}
+
+impl<'a, F> Guarded<'a, F> {
+    pub fn new(forge: &'a F, guard: Guard<'a>) -> Self {
+        Self { forge, guard }
+    }
+}
+
+impl<F: Forge> Forge for Guarded<'_, F> {
+    fn git_read_token(&self) -> Option<&str> {
+        self.forge.git_read_token()
+    }
+
+    fn commit_url(&self, repo: &str, head: &str) -> String {
+        self.forge.commit_url(repo, head)
+    }
+
+    fn check_url(&self, repo: &str, head: &str, check: &CheckRun) -> String {
+        self.forge.check_url(repo, head, check)
+    }
+
+    fn pr_files_url(&self, repo: &str, number: u64) -> String {
+        self.forge.pr_files_url(repo, number)
+    }
+
+    async fn fetch_pr(&self, repo: &str, number: u64) -> Result<PullRequest> {
+        self.guard.check("reading pull request").await?;
+        self.forge.fetch_pr(repo, number).await
+    }
+
+    async fn main_head(&self, repo: &str) -> Result<String> {
+        self.guard.check("reading main head").await?;
+        self.forge.main_head(repo).await
+    }
+
+    async fn main_head_if_present(&self, repo: &str) -> Result<Option<String>> {
+        self.guard.check("reading main head").await?;
+        self.forge.main_head_if_present(repo).await
+    }
+
+    async fn landing_main_head(&self, repo: &str) -> Result<String> {
+        self.guard.check("reading the landing target").await?;
+        self.forge.landing_main_head(repo).await
+    }
+
+    async fn commit_parents(&self, repo: &str, sha: &str) -> Result<Vec<String>> {
+        self.guard.check("reading commit parents").await?;
+        self.forge.commit_parents(repo, sha).await
+    }
+
+    async fn commit_meta(&self, repo: &str, sha: &str) -> Result<Option<CommitMeta>> {
+        self.guard.check("reading the landing target").await?;
+        self.forge.commit_meta(repo, sha).await
+    }
+
+    async fn commits_behind(&self, repo: &str, head: &str, base: &str) -> Result<u64> {
+        self.guard.check("comparing commits").await?;
+        self.forge.commits_behind(repo, head, base).await
+    }
+
+    async fn compare_files(&self, repo: &str, base: &str, head: &str) -> Result<FileList> {
+        self.guard.check("comparing changed files").await?;
+        self.forge.compare_files(repo, base, head).await
+    }
+
+    async fn compare_changes(&self, repo: &str, base: &str, head: &str) -> Result<ChangedFiles> {
+        self.guard.check("comparing changed files").await?;
+        self.forge.compare_changes(repo, base, head).await
+    }
+
+    async fn compare_diff_stats(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<ChangedFile>> {
+        self.guard.check("comparing diff stats").await?;
+        self.forge.compare_diff_stats(repo, base, head).await
+    }
+
+    async fn pr_files(&self, repo: &str, number: u64) -> Result<Vec<PrFile>> {
+        self.guard.check("reading pull request files").await?;
+        self.forge.pr_files(repo, number).await
+    }
+
+    async fn pr_diff(&self, repo: &str, number: u64) -> Result<String> {
+        self.guard.check("reading pull request diff").await?;
+        self.forge.pr_diff(repo, number).await
+    }
+
+    async fn open_pr_heads(&self, repo: &str) -> Result<Vec<OpenPrHead>> {
+        self.guard.check("reading open pull requests").await?;
+        self.forge.open_pr_heads(repo).await
+    }
+
+    async fn unlanded_commits(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+    ) -> Result<BTreeSet<String>> {
+        self.guard.check("reading unlanded commits").await?;
+        self.forge.unlanded_commits(repo, base, head).await
+    }
+
+    async fn is_ancestor(&self, repo: &str, ancestor: &str, descendant: &str) -> Result<bool> {
+        self.guard.check("checking commit ancestry").await?;
+        self.forge.is_ancestor(repo, ancestor, descendant).await
+    }
+
+    async fn review_threads(&self, repo: &str, number: u64) -> Result<Vec<ReviewThread>> {
+        self.guard.check("reading review threads").await?;
+        self.forge.review_threads(repo, number).await
+    }
+
+    async fn commit_checks(&self, repo: &str, head: &str) -> Result<Vec<CheckRun>> {
+        self.guard.check("reading commit checks").await?;
+        self.forge.commit_checks(repo, head).await
+    }
+
+    async fn closing_issues(&self, repo: &str, number: u64) -> Result<Vec<IssueRef>> {
+        self.guard.check("reading closing issues").await?;
+        self.forge.closing_issues(repo, number).await
+    }
+
+    async fn verified_closing_issues(&self, repo: &str, number: u64) -> Result<Vec<IssueRef>> {
+        self.guard.check("reading closing issues").await?;
+        self.forge.verified_closing_issues(repo, number).await
+    }
+
+    async fn issue_labels(&self, issue: &IssueRef) -> Result<Option<Vec<String>>> {
+        self.guard.check("reading issue labels").await?;
+        self.forge.issue_labels(issue).await
+    }
+
+    async fn tier_issue(&self, issue: &IssueRef) -> Result<Option<TierIssue>> {
+        self.guard.check("reading issue details").await?;
+        self.forge.tier_issue(issue).await
+    }
+
+    async fn label_history(&self, issue: &IssueRef, label: &str) -> Result<Vec<LabelHistoryEntry>> {
+        self.guard.check("reading issue label history").await?;
+        self.forge.label_history(issue, label).await
+    }
+
+    async fn tier_pull(&self, repo: &str, number: u64) -> Result<TierPullSnapshot> {
+        self.guard.check("reading pull request for tier").await?;
+        self.forge.tier_pull(repo, number).await
+    }
+
+    async fn is_version_only_bump(
+        &self,
+        repo: &str,
+        base: &str,
+        head: &str,
+        branch: &str,
+    ) -> Result<bool> {
+        self.guard.check("checking release bump changes").await?;
+        self.forge
+            .is_version_only_bump(repo, base, head, branch)
+            .await
+    }
+
+    async fn is_closed_issue(&self, repo: &str, number: u64) -> Result<bool> {
+        self.guard.check("reading issue state").await?;
+        self.forge.is_closed_issue(repo, number).await
+    }
+
+    async fn issue_comments(&self, repo: &str, number: u64) -> Result<Vec<Comment>> {
+        self.guard.check("reading issue comments").await?;
+        self.forge.issue_comments(repo, number).await
+    }
+
+    async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
+        self.guard.check("posting comment").await?;
+        self.forge.post_comment(repo, number, body).await
+    }
+
+    async fn update_branch(&self, repo: &str, number: u64, expected_head: &str) -> Result<()> {
+        self.guard.check("updating pull request branch").await?;
+        self.forge.update_branch(repo, number, expected_head).await
+    }
+
+    async fn latest_owner_review(&self, target: &LandingTarget) -> Result<Option<PullReview>> {
+        self.guard.check("reading the landing target").await?;
+        self.forge.latest_owner_review(target).await
+    }
+
+    async fn landing_pull(&self, target: &LandingTarget) -> Result<LandingPullSnapshot> {
+        self.guard.check("reading the landing target").await?;
+        self.forge.landing_pull(target).await
+    }
+
+    async fn read_review(&self, target: &LandingTarget, review_id: u64) -> Result<PullReview> {
+        self.guard.check("reading the landing target").await?;
+        self.forge.read_review(target, review_id).await
+    }
+
+    async fn approve_landing(&self, target: &LandingTarget) -> Result<ApprovalOutcome> {
+        self.guard.check("writing the gated landing").await?;
+        self.forge.approve_landing(target).await
+    }
+
+    async fn dismiss_landing_approval(
+        &self,
+        target: &LandingTarget,
+        review_id: u64,
+    ) -> Result<Option<PullReview>> {
+        self.guard.check("writing the gated landing").await?;
+        self.forge.dismiss_landing_approval(target, review_id).await
+    }
+
+    async fn submit_merge(&self, target: &LandingTarget) -> Result<Submission> {
+        self.guard.check("writing the gated landing").await?;
+        self.forge.submit_merge(target).await
+    }
+
+    async fn poll_merge(&self, repo: &str, number: u64, request_id: &str) -> Result<MergePoll> {
+        self.guard.check("polling merge status").await?;
+        self.forge.poll_merge(repo, number, request_id).await
+    }
+}
+
+#[cfg(test)]
+mod tests;

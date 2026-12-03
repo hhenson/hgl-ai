@@ -144,5 +144,5 @@ pub fn stopped(e: &Error) -> bool {
 /// turns GitHub's failures into a verdict propagates these instead (r5's F12 at b8b0ef2b on
 /// #257).
 pub fn not_github(e: &Error) -> bool {
-    stopped(e) || matches!(e, Error::Bus(_))
+    stopped(e) || matches!(e, Error::Bus(_) | Error::Unsupported(_))
 }

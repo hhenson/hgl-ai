@@ -3,11 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::{Family, ReceiptKind, Verdict};
 
-use super::{
-    Facts, SeenReceipt, carry, compare_files, moved_in, parents, read_receipts,
-    review_thread_pages, unresolved_threads,
-};
-use crate::exec::{self, Gh, MergeRequest};
+use super::{Facts, SeenReceipt, carry, moved_in, read_receipts, unresolved_threads};
+use crate::forge::{Forge, LandingTarget};
 use crate::{GateRules, Result, Settings, merge, state};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,8 +25,8 @@ impl Signoff {
     }
 }
 
-pub(super) async fn check<G: Gh>(
-    gh: &G,
+pub(super) async fn check<F: Forge>(
+    forge: &F,
     s: &Settings,
     bus: Option<&Bus>,
     repo: &str,
@@ -54,9 +51,8 @@ pub(super) async fn check<G: Gh>(
         return Ok(Signoff::Architect(families));
     }
 
-    let full = s.full(repo);
-    let target = MergeRequest::new(&full, pr.number, &pr.head)?;
-    if merge::owner_signoff(gh, &target).await? {
+    let target = LandingTarget::new(s, repo, pr.number, &pr.head)?;
+    if merge::owner_signoff(forge, &target).await? {
         return Ok(Signoff::Owner);
     }
     if signoffs.is_empty() {
@@ -64,7 +60,7 @@ pub(super) async fn check<G: Gh>(
     }
     let parent_count = match &f.parents {
         Some(parents) => parents.len(),
-        None => parents(gh, &full, &pr.head).await?.len(),
+        None => forge.commit_parents(repo, &pr.head).await?.len(),
     };
     if parent_count != 2 {
         return Ok(Signoff::Missing);
@@ -80,7 +76,7 @@ pub(super) async fn check<G: Gh>(
         &pr.head,
         &[main],
         &verdicts,
-        gh.git_read_token(),
+        forge.git_read_token(),
         carry::Policy::Signoff,
     )
     .await;
@@ -96,10 +92,8 @@ pub(super) async fn check<G: Gh>(
     let threads = match &f.threads {
         Some(threads) => threads,
         None => {
-            read_threads = unresolved_threads(
-                &review_thread_pages(gh, s, repo, pr.number).await?,
-                &s.review_bot,
-            );
+            read_threads =
+                unresolved_threads(&forge.review_threads(repo, pr.number).await?, &s.review_bot);
             &read_threads
         }
     };
@@ -107,12 +101,8 @@ pub(super) async fn check<G: Gh>(
         return Ok(Signoff::Missing);
     }
     if repo != super::RECEIPT_CARRY_REPO {
-        let mine = compare_files(
-            &exec::get(gh, &format!("repos/{full}/compare/{main}...{signed}")).await?,
-        )?;
-        let theirs = compare_files(
-            &exec::get(gh, &format!("repos/{full}/compare/{signed}...{main}")).await?,
-        )?;
+        let mine = forge.compare_files(repo, main, signed).await?;
+        let theirs = forge.compare_files(repo, signed, main).await?;
         if moved_in(&mine, &theirs, &rules.global_paths).is_some() {
             return Ok(Signoff::Missing);
         }
