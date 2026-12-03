@@ -440,6 +440,33 @@ mod tests {
                 assert!(row.of(Role::Lander).writes() && row.of(Role::Seat).reads());
             }
         }
+        // Review recipes (hgl-ai#866): the lander may write them, no seat-credential role
+        // may, and the active gate recipe stays the lander's alone as before. Every role
+        // keeps its read of the whole bucket.
+        for want in ["recipe.>", "review-recipe.>"] {
+            let row = access_table()
+                .into_iter()
+                .find(|r| matches!(&r.target, Target::Keys { bucket, keys } if bucket == "HGL_BUILD" && keys == want))
+                .unwrap_or_else(|| panic!("no row for {want}"));
+            for role in ACCOUNT_ROLES.into_iter().filter(|r| *r != Role::Lander) {
+                assert!(!row.of(role).writes(), "{role:?} writes {want}");
+            }
+            assert!(row.of(Role::Lander).writes(), "lander writes {want}");
+        }
+        for role in [Role::Seat, Role::Coord, Role::Builder] {
+            let p = permissions(role).unwrap();
+            assert!(
+                !p.publish_allow.iter().any(|a| a.contains("review-recipe")),
+                "{role:?}"
+            );
+        }
+        assert!(
+            permissions(Role::Lander)
+                .unwrap()
+                .publish_allow
+                .iter()
+                .any(|a| a == "$KV.HGL_BUILD.review-recipe.>")
+        );
         let console = permissions(Role::Console).unwrap();
         for s in [
             "hgl.owner.thread.*",
@@ -883,6 +910,7 @@ mod tests {
             [
                 "$KV.HGL_BUILD.recipe.>".into(),
                 "$KV.HGL_BUILD.release.>".into(),
+                "$KV.HGL_BUILD.review-recipe.>".into(),
             ],
         );
         // The lander alone publishes the controller's runbook (hgl-ai#721).

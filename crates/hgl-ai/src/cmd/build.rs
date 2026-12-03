@@ -1422,7 +1422,7 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
             if ctx.json {
                 println!(
                     "{}",
-                    serde_json::json!({ "repo": repo, "key": s.key, "revision": s.revision, "text": s.text })
+                    serde_json::json!({ "repo": repo, "key": s.key, "revision": s.revision, "imported_by": store::imported_by(&s.text), "text": s.text })
                 );
             } else {
                 eprintln!("# {} revision {}", s.key, s.revision);
@@ -1448,7 +1448,9 @@ async fn recipe(ctx: &Ctx, a: RecipeArgs) -> anyhow::Result<i32> {
                 "the recipe",
                 hgl_ai_bus::MAX_VALUE_BYTES,
             )?;
-            let (repo, rev) = store::recipe_import(&bus, &text, repo.as_deref(), review).await?;
+            let importer = if review { Some(sender(&cfg)?) } else { None };
+            let (repo, rev) =
+                store::recipe_import(&bus, &text, repo.as_deref(), importer.as_ref()).await?;
             let kind = if review { "review-recipe" } else { "recipe" };
             println!("{kind}.{repo} revision {rev}");
         }

@@ -321,11 +321,25 @@ async fn active_configuration_writes_require_the_lander_or_admin() {
                 b"updated"
             );
         }
+        // A review import is the lander's too (hgl-ai#866); a seat's is refused and the
+        // active gate recipe is untouched by either.
+        lander
+            .build_put("review-recipe.alpha", b"review")
+            .await
+            .unwrap();
         assert!(
-            lander
-                .build_put("review-recipe.alpha", b"unreviewed")
+            seat.build_put("review-recipe.alpha", b"unreviewed")
                 .await
                 .is_err()
+        );
+        assert_eq!(
+            admin
+                .build_get("recipe.alpha")
+                .await
+                .unwrap()
+                .unwrap()
+                .value,
+            b"updated"
         );
         admin
             .build_put("review-recipe.alpha", b"review")

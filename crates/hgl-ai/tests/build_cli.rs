@@ -1105,6 +1105,23 @@ fn explicit_review_step_runs_despite_unrelated_pr_paths() {
         .unwrap()
         .parse()
         .unwrap();
+    // The revision records the importing seat (hgl-ai#866).
+    let shown = hub.run(&[
+        "--json",
+        "build",
+        "recipe",
+        "show",
+        "demo",
+        "--rev",
+        &rev.to_string(),
+    ]);
+    assert!(shown.status.success(), "{}", text(&shown));
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert!(
+        shown["imported_by"].as_str().is_some_and(|s| !s.is_empty()),
+        "{shown}"
+    );
+    assert!(shown["text"].as_str().unwrap().contains("new-step"));
     let o = hub
         .cmd(&[
             "--json",

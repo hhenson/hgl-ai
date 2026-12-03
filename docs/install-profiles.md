@@ -106,7 +106,8 @@ the Ready head, timestamp and failure reason. The coordinator retries on later r
    `/usr/local/libexec/hgl-approve-and-merge`, root-owned, mode 0755.
    Keep both installation paths and the helper's PATH writable only by root.
 2. Give the lander a dedicated hub user with the `lander` role. This role adds
-   writes to active `HGL_BUILD/recipe.*` and `HGL_BUILD/release.*` to the
+   writes to active `HGL_BUILD/recipe.*` and `HGL_BUILD/release.*`, and to
+   review imports `HGL_BUILD/review-recipe.*`, to the
    existing landing permissions. Register it with
    `hgl-ai server user add LANDER_LABEL --role lander` on the hub and install
    its credential for the helper. Refresh the hub configuration before
@@ -445,6 +446,7 @@ hgl-ai server user ...`).
 | Role | May publish |
 | --- | --- |
 | `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `hgl.turns.record.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_SCREEN/intake.>`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
+| `lander` | a seat's, and the active `HGL_BUILD/recipe.*` and `release.*`, the review imports `HGL_BUILD/review-recipe.*`, and the controller's runbook |
 | `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, and judgement requests in `HGL_PRECHECK_REQUESTS` |
 | `builder` | a seat's, and the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15) |
 | `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log`; reads `HGL_TURNS` |
@@ -455,6 +457,17 @@ hgl-ai server user ...`).
 | `precheck` | lists and reads `HGL_PRECHECK_REQUESTS` and creates claims and replies in `HGL_PRECHECK_RUNS` |
 | `viewer` | nothing by subject (replies are not enforced until hgl-ai#141): reads and watches `HGL_HOSTS`, `HGL_METRICS`, `HGL_BUILD`, `HGL_USAGE`, and of `HGL_STATE` only `prs`, `backlog`, `landed.log`, `tasks`, `mode`, `hold`, `power`, `dispatch.idle` and the one-token `train.*` (each repository's train state; the console's page, docs/owner.md §3); consumers only in the filtered create form; subscribes to `_INBOX_VIEWER.>` only; no other stream or bucket, no consumer delete (docs/design.md §9) |
 | `admin` | everything (`hgl-ai init`, `server install`, `build recipe import`) |
+
+Review recipe imports (`build recipe import --review`) are written by the `lander`
+and `admin` roles only; no seat credential may write them. After upgrading to the
+release that adds this grant, the operator re-provisions the lander: refresh the
+hub configuration so the lander's user carries `HGL_BUILD/review-recipe.*`. The
+lander's credential and registration stay as they are. An
+import stores the recipe after the same validation as the active recipe and puts
+`# imported-by: <seat>` on its first line, so each revision names the importing seat
+(`build recipe show --rev REV` prints it; `--json` gives `imported_by`). The seat is
+the caller's `HGL_AI_SEAT`, so it identifies the writer by the caller's own claim,
+not by the hub's authentication. A review revision never changes the active gate recipe.
 
 The console keeps session state in `HGL_CONSOLE`. The Slack adapter reads its own
 delivery state, its durable `HGL_OWNER` feeds and opening events by sequence.

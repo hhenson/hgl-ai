@@ -186,6 +186,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
             if role == Role::Lander {
                 allow.extend([
                     format!("$KV.{KV_BUILD}.recipe.>"),
+                    format!("$KV.{KV_BUILD}.review-recipe.>"),
                     format!("$KV.{KV_BUILD}.release.>"),
                 ]);
             }
