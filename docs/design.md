@@ -3070,10 +3070,11 @@ far heavier service and another API). Forgejo is the owner's choice (§12.10 A).
   it released in a `Fork-Commit` trailer. M-prev, the fork commit of the last confirmed
   release, is read from the trailer of GitHub's `main`; the release record holds a copy
   that must agree. So a hub restored from an older copy still finds the predecessor of
-  a squash made since. The first release after a cut-over finds no trailer: the tip of
-  GitHub's `main` is then the imported commit, which the fork's `main` contains, and
-  M-prev is that commit itself. A tip with no trailer that the fork's `main` does not
-  contain is an alert and nothing is released. The release commit's message lists each change
+  a squash made since. The first release after a cut-over finds no trailer: the tip
+  of GitHub's `main` must then be the import commit that the cut-over recorded
+  (§12.8, step 3), which the fork's `main` contains, and M-prev is that commit. Any
+  other tip with no trailer, one the fork happens to contain included, is an alert
+  and nothing is released. The release commit's message lists each change
   between M-prev and M: the first-parent merges of the fork's `main` in that range,
   after checking that M-prev is an ancestor of M. Walking from the last release commit
   instead would list a squashed release's changes twice. Each change is joined to its
@@ -3186,18 +3187,22 @@ far heavier service and another API). Forgejo is the owner's choice (§12.10 A).
     its next pass.
   - Settling ends the retries, not the cleaning. GitHub promises no bound between a
     request and its write becoming visible, so the original can appear after a
-    complete scan. Every pass that reads the item applies the same rule to its
-    marker again, while the item is open and for a day after it closes: keep the
-    oldest, remove the others, correct the record and the reply. A twin that
-    appears later than that is left; nothing here can promise more.
+    complete scan. While the item is open, every pass that reads it applies the same
+    rule to its marker again: keep the oldest, remove the others, correct the record
+    and the reply. When the item closes, the record stores one final scan as owed,
+    due a day after the close. It stays owed, with no age limit, until a complete
+    scan that began at or after that time has run; a coordinator down across the
+    day runs it on its next pass. A twin that appears after the final scan is left;
+    nothing here can promise more.
   - The forge issue or pull request made at intake is settled first, the same way: a
     later twin is closed naming the kept one, and the record takes the kept number.
     Then the reply: when the kept reply names another number than the record now
     holds, it is edited to name the record's. The contributor is never left with a
     reply that points at a closed twin.
   - The replies of §12.6 are settled the same way.
-  The guarantee is one open item and one reply naming it after the next complete
-  pass that follows the last write to appear, not one request.
+  The guarantee is one open item and one reply naming it after a complete scan of
+  that item made once the last write is visible, the final scan at the latest. It
+  is not one request.
 
   Outside code runs on no builder and becomes no forge branch until the owner
   approves it at an exact head. Builders are not sandboxed from the private network.
@@ -3408,7 +3413,8 @@ A repository's cut-over, in order:
    from here.
 3. Final import, by Forgejo's importer where it can read every item, else from an
    archive taken as slice 0's was and loaded with GitHub unreachable, so a throttled
-   or revoked token does not stop it. Reconcile: the forge's `main` is GitHub's commit;
+   or revoked token does not stop it. Reconcile: the forge's `main` is GitHub's commit,
+   which is stored in the release record as the import commit;
    every open pull
    request has GitHub's head; task records and trees point at the forge. Receipts and
    verdicts are keyed by commit and stay valid.
@@ -3421,10 +3427,16 @@ fork's `main` (FORGE-6), so the two tips are not compared as commits.
 
 1. Fence the active writer on the forge: protection admits nobody, interim lander
    included.
-2. Read F, the forge's `main`; G, GitHub's `main`; and the release record.
+2. Take the repository's release lease and finish any attempt the record holds open,
+   by §12.6's recovery table: a `promoting` attempt is sent again or confirmed, and a
+   `confirmed` one has its owed steps done, `public` included. An attempt that
+   cannot be finished stops here. Then, still under the lease, read F, the forge's
+   `main`; G, GitHub's `main`; and the release record.
 3. Find M-G, the fork commit that G released, as FORGE-16 does:
-   - G has no `Fork-Commit` trailer: it is the imported commit and M-G is G. It must
-     be contained in F.
+   - G has no `Fork-Commit` trailer: G must be the import commit stored in the
+     release record, with no confirmed release recorded and `public` at it. M-G is
+     G. Containment in F is not enough: a later fork commit copied to GitHub would
+     pass it.
    - G has the trailer: G must be the record's confirmed R and equal `public`; M-G
      is its trailer, must be the record's M and must be F or an ancestor of F; G's
      tree must equal M-G's.
@@ -3457,7 +3469,7 @@ integration tier (hgl-ai#305).
 | FORGE-6 | full, squash, full again: each release commit's tree equals the fork's; after the third every fork commit is reachable from `public`; a fork change that would conflict in a merge still releases |
 | FORGE-8 | a pin to a commit that is not public refuses the release; releasing in pin order, a squash of hgl_spec, whose tree has no pins, is refused while hgl-compiler's fork `main` pins an hgl_spec commit that is not public, and allowed once every pin is public; an incomplete read of the pins refuses; a pin to a commit an earlier squash left out refuses the pinning repository's release until a full release of the pinned one |
 | FORGE-9 | a failed, a skipped and an absent required job each leave GitHub's `main` unmoved and alert once; two attempts with the same parents, tree and manifest have different commits; a green run at R from another ref, and a same-named job of another workflow, do not release; a title containing `[skip ci]` still gets its run; the fourth attempt in a day waits |
-| FORGE-16 | a squash release after `landed.log` has rolled over lists every change with its title and the right public issue numbers; squash, then another release: no change, `Fixes` line or reply of the first is repeated; a squash released after the hub's last copy, then the hub restored: M-prev comes from the trailer on GitHub's `main` and the next release lists nothing twice; a record that disagrees with the trailer alerts; the first release after a cut-over, from the imported tip with no trailer, lists exactly the changes landed on the forge; a later tip with no trailer that the fork does not contain alerts and releases nothing |
+| FORGE-16 | a squash release after `landed.log` has rolled over lists every change with its title and the right public issue numbers; squash, then another release: no change, `Fixes` line or reply of the first is repeated; a squash released after the hub's last copy, then the hub restored: M-prev comes from the trailer on GitHub's `main` and the next release lists nothing twice; a record that disagrees with the trailer alerts; the first release after a cut-over, from the recorded import commit with no trailer, lists exactly the changes landed on the forge; a trailerless tip that is a later fork commit, not the recorded import commit, alerts and releases nothing; a later tip with no trailer that the fork does not contain alerts and releases nothing |
 | FORGE-17 | a change lands after the version change and before its release, in both histories: the tag's tree is the version commit's, and the runs and assets are verified at the release commit; a daily release does not pass the unreleased version commit; a version whose check fails every time is superseded by the owner, a seat's request to supersede is refused, the next version releases and the first is never tagged |
 | FORGE-12 | a tag at R with no run: the dispatch publishes; a dispatch whose request was lost and one whose answer was lost, each with the run invisible at first, end with one set of assets and no failed release; a run by push and one by hand for one tag do not overlap; a draft holding only the first archive is finished by the next run and by a re-run of the failed job; a draft with a conflicting digest fails, alerts and is unchanged; a dispatch for a tag whose commit is not R publishes nothing; a draft holding only the first archive, resumed by a manual start: the originals of the recorded build run are used and the digests match; with that run's artifacts gone and the draft not empty, the run fails and builds nothing; a draft with a conflicting sidecar and a missing archive fails before the archive is uploaded; a draft with a starter and a conflicting sidecar: the preflight fails and both assets are untouched; two manual starts queued before either run is visible, with no build run recorded: the second adopts the first's build and the release has one set of assets with matching digests; a run on a published release ends green and changes nothing in the release; the tap's formula pull request, bottle run and landing pass on the GitHub provider with the bot's token absent, and `TAP_TOKEN` is not read; a run stopped after publication and before the tap job, then started by hand: the release is untouched and the tap pull request is opened once with the verified formula; with that pull request present, open or merged, a further run opens none; a run after the bottle run pushed its verified stanza to the open pull request, and again after that pull request merged, ends green, opens none and alerts nothing; a stanza whose digests do not verify, a changed formula commit, and any other difference each fail and alert |
 | FORGE-10 | the four rulesets as installed (integration): a second writer and the fleet App's token cannot create, update or delete `main`, a tag or `release/candidate-*`; the release App deletes its candidate and cannot force or delete `main`, or move or create a tag; a bypass list that is not exactly the release App fails `doctor` |
@@ -3465,9 +3477,9 @@ integration tier (hgl-ai#305).
 | FORGE-19 | in the interim mode, `doctor` fails on a host whose seat sandbox cannot fetch; after cut-over, a host whose turn has no route and no credential and whose bridge's probe passes is healthy, and one whose turn can read the credential fails; in both modes a bridge that cannot read the credential fails (integration, per platform); a test asserts that no skill or prompt names a forge address or a credential path |
 | FORGE-14 | a request to the forge with a forged sign-in header from a local process is not signed in |
 | §12.6 | stopped after each step, a restart finishes once (PC-10); two releases race for one lease (PC-11); a failed candidate, then a corrected one on the same P, releases; stopped in `promoting` with the update lost, the restart sends it again and it lands; stopped in `promoting` with the update arrived, the restart sends nothing; stopped after `confirmed` and after each owed step, the rest are done once and a reply already posted is not repeated; a GitHub `main` that is neither P nor R is not forced; `public` never names a commit GitHub's `main` lacks |
-| FORGE-11 | an outside comment starting `Ready:` decides nothing; a secret in outside text is masked (PC-4); a standalone outside issue is taken in as one forge issue whose marker and stored number agree; stopped after the forge issue was made and before its number was stored, the restart makes no second issue and sends one reply; two rounds race one outside issue (PC-11); the taken-in reply (PC-10): stopped before the request reached GitHub, and stopped after it was posted with the answer lost, each end with one reply naming the stored forge number; the first request held until after the recovery read: both replies arrive, the next pass deletes the newer and the record names the older; the same with the coordinator down from just after the retry for two days of scripted time, and with the first scan cut short: the send stays unsettled and the next complete pass leaves one reply, for the taken-in reply and for a release reply of §12.6; the first create of the forge issue held until after the recovery read, so the retry's issue is acknowledged and named in the reply while the older one commits: the pass ends with one open issue and one public reply naming that issue; a late original: request at 0 with a limit of 10, retry at 11 visible at 12, a complete scan at 22 that settles, the original visible at 30: the next pass that reads the item leaves one reply, for both reply kinds and for the forge issue, and no further request is sent after settling; an approved outside pull request `gh:<repo>#17` gets the branch `intake/gh/<repo>/17`, which Git accepts as a ref, and an origin outside the configured repositories makes none; an outside pull request that is not approved makes no branch and starts no build; approved at one head and then pushed, nothing of the new head is built until it is approved, and its approval voids the verdicts; a replay that conflicts makes no pull request and marks the issue |
+| FORGE-11 | an outside comment starting `Ready:` decides nothing; a secret in outside text is masked (PC-4); a standalone outside issue is taken in as one forge issue whose marker and stored number agree; stopped after the forge issue was made and before its number was stored, the restart makes no second issue and sends one reply; two rounds race one outside issue (PC-11); the taken-in reply (PC-10): stopped before the request reached GitHub, and stopped after it was posted with the answer lost, each end with one reply naming the stored forge number; the first request held until after the recovery read: both replies arrive, the next pass deletes the newer and the record names the older; the same with the coordinator down from just after the retry for two days of scripted time, and with the first scan cut short: the send stays unsettled and the next complete pass leaves one reply, for the taken-in reply and for a release reply of §12.6; the first create of the forge issue held until after the recovery read, so the retry's issue is acknowledged and named in the reply while the older one commits: the pass ends with one open issue and one public reply naming that issue; a late original: request at 0 with a limit of 10, retry at 11 visible at 12, a complete scan at 22 that settles, the original visible at 30: the next pass that reads the item leaves one reply, for both reply kinds and for the forge issue, and no further request is sent after settling; the post-close boundary: settled at 22, the item closed at 25, the original visible at 30, the coordinator down from 26 for two days: the owed final scan runs on the first pass back and leaves one, for the forge issue, the taken-in reply and a release reply; a final scan cut short stays owed; an original that appears after the final scan is left and nothing claims otherwise; an approved outside pull request `gh:<repo>#17` gets the branch `intake/gh/<repo>/17`, which Git accepts as a ref, and an origin outside the configured repositories makes none; an outside pull request that is not approved makes no branch and starts no build; approved at one head and then pushed, nothing of the new head is built until it is approved, and its approval voids the verdicts; a replay that conflicts makes no pull request and marks the issue |
 | FORGE-13 | with every GitHub call failing, a change goes from assign to landed |
-| §12.8 | a merge by the interim lander after the import and before the provider's first landing: going back is refused until a full-history release back is confirmed at the forge's tip, and GitHub's `main` then contains that merge; stopped after that confirmation and restarted: the recorded pair is recognised, nothing alerts and GitHub reopens; the same after a squash release: nothing alerts, going back still waits, a squash for it is refused, and a full release at the same fork commit completes it; an earlier release back and then a further fork landing: the outstanding changes are released in full first; with the import commit on both sides going back reopens and switches; a GitHub `main` that is neither the import commit in the fork nor the recorded release, a trailer that disagrees with the record, and a tree that differs from its fork commit's each alert and reopen nothing; at no step can both a GitHub writer and a forge writer land; the operator's merge after the provider's lander is admitted is refused |
+| §12.8 | a merge by the interim lander after the import and before the provider's first landing: going back is refused until a full-history release back is confirmed at the forge's tip, and GitHub's `main` then contains that merge; stopped after that confirmation and restarted: the recorded pair is recognised, nothing alerts and GitHub reopens; the same after a squash release: nothing alerts, going back still waits, a squash for it is refused, and a full release at the same fork commit completes it; an earlier release back and then a further fork landing: the outstanding changes are released in full first; with the import commit on both sides going back reopens and switches; a GitHub `main` that is neither the import commit in the fork nor the recorded release, a trailer that disagrees with the record, and a tree that differs from its fork commit's each alert and reopen nothing; a post-import fork commit copied to GitHub's `main` with no trailer, `public` still at the import commit, alerts although the fork contains it; a release stopped after the promotion reached GitHub with the record still `promoting`, and one stopped after `confirmed` was stored with `public` still at P: going back first finishes the attempt under the release lease, then classifies, and neither alerts; a release and a going back race for the lease and one waits; at no step can both a GitHub writer and a forge writer land; the operator's merge after the provider's lander is admitted is refused |
 
 ### 12.10 Decisions (owner)
 
