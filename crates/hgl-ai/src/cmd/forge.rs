@@ -50,6 +50,24 @@ enum Sub {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Hourly database dump (and hub store copy if on this host) to the second host (FORGE-15).
+    Backup {
+        /// Install and enable the hourly systemd backup timer instead of running a dump now.
+        #[arg(long)]
+        install_timer: bool,
+        /// Print what would change; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Run the FORGE-15 post-restore reconciliation pass for one or all configured repositories.
+    Reconcile {
+        /// Repository name (default: every repository in `[forge_install]`).
+        #[arg(long)]
+        repo: Option<String>,
+        /// Optional public remote URL (GitHub `main`) for reconciling `public` and the release record.
+        #[arg(long)]
+        public_remote: Option<String>,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -133,6 +151,100 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     f.version = to;
                 }
                 install::save_config(sys, sys.env(), &cfg).map_err(super::server::lift)?;
+            }
+        }
+        Sub::Backup {
+            install_timer,
+            dry_run,
+        } => {
+            let sys: &dyn System = if dry_run { &dry } else { &real };
+            let cfg = install::load_config(sys, sys.env())
+                .map_err(super::server::lift)?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("no configuration at {}", sys.env().config_path.display())
+                })?;
+            let f = cfg.forge_install_resolved().ok_or_else(|| {
+                anyhow::anyhow!("no [forge_install] in {}", sys.env().config_path.display())
+            })?;
+            let lines = if install_timer {
+                forge::backup::install_timer(sys, &f).map_err(super::server::lift)?
+            } else {
+                let hub_store = cfg.server.as_ref().map(|s| sys.env().expand(&s.store_dir));
+                forge::backup::backup(sys, &f, hub_store.as_deref()).map_err(super::server::lift)?
+            };
+            for line in lines {
+                println!("{line}");
+            }
+        }
+        Sub::Reconcile {
+            repo,
+            public_remote,
+        } => {
+            let cfg = ctx.load_config()?;
+            let f = cfg.forge_install_resolved().ok_or_else(|| {
+                anyhow::anyhow!("no [forge_install] in {}", real.env().config_path.display())
+            })?;
+            let s = f
+                .server
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("no [forge_install.server] on this host"))?;
+            let b = f
+                .backup
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("no [forge_install.backup] on this host"))?;
+            let lander = f
+                .lander()
+                .ok_or_else(|| anyhow::anyhow!("[forge_install] names no lander user"))?;
+            let lander_token = forge::read_token(&real, &forge::token_path(s, lander))
+                .map_err(super::server::lift)?;
+            let admin_token = forge::admin_token(&real, &f).map_err(super::server::lift)?;
+            let client = api::Client::new(&f.url).map_err(anyhow::Error::msg)?;
+            let bus = hgl_ai_bus::Bus::connect_configured(&cfg, None).await?;
+            let numbering = forge::reconcile::default_numbering(&real, &f);
+            let work_root = std::path::PathBuf::from(&s.data_dir).join("reconcile-work");
+            real.mkdir(&work_root)?;
+            let repos: Vec<String> = match repo {
+                Some(r) => vec![r],
+                None => f.repos.clone(),
+            };
+            for r in repos {
+                let forge_git_url =
+                    format!("{}/{}/{r}.git", f.url.trim_end_matches('/'), f.owner());
+                let mirror_url = b.mirror_url_for(f.owner(), &r);
+                let report = forge::reconcile::reconcile_repo(
+                    &real,
+                    &bus,
+                    &client,
+                    numbering.as_ref(),
+                    &forge::reconcile::ReconcileRepoConfig {
+                        repo: &r,
+                        owner: f.owner(),
+                        main_branch: &f.main_branch,
+                        forge_git_url: &forge_git_url,
+                        lander_user: lander,
+                        lander_token: &lander_token,
+                        admin_token: &admin_token,
+                        mirror_url: &mirror_url,
+                        public_remote_url: public_remote.as_deref(),
+                        work_root: &work_root,
+                    },
+                )
+                .await?;
+                if ctx.json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    println!(
+                        "reconciled {}: main={} closed_prs={} recovered={} missing={}",
+                        report.repo,
+                        &report.main_sha[..8],
+                        report.closed_landed_prs.len(),
+                        report.recovered_prs.len(),
+                        report.missing_from_db.len()
+                    );
+                    for line in &report.controller_lines {
+                        println!("  controller: {line}");
+                    }
+                }
             }
         }
     }

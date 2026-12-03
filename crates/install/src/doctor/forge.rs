@@ -18,9 +18,19 @@ use hgl_ai_config::SeatAccess;
 /// token, and the contexts that consume it (FORGE-19). A host that configures the forge and has
 /// neither a service nor a credential fails: it checks nothing and uses nothing.
 pub async fn checks(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> Vec<Check> {
+    checks_at(sys, f, http, chrono::Utc::now()).await
+}
+
+/// [`checks`] evaluated at an explicit UTC timestamp (for deterministic dump-age tests).
+pub async fn checks_at(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    http: &dyn Http,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<Check> {
     let mut out = Vec::new();
     if f.server.is_some() {
-        hub_checks(sys, f, http, &mut out).await;
+        hub_checks(sys, f, http, now, &mut out).await;
     }
     match &f.credential {
         Some(c) => {
@@ -213,7 +223,13 @@ fn context_checks(sys: &dyn System, f: &ForgeInstall) -> Vec<Check> {
     out
 }
 
-async fn hub_checks(sys: &dyn System, f: &ForgeInstall, http: &dyn Http, out: &mut Vec<Check>) {
+async fn hub_checks(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    http: &dyn Http,
+    now: chrono::DateTime<chrono::Utc>,
+    out: &mut Vec<Check>,
+) {
     let Some(s) = &f.server else { return };
     let admin = match admin_token(sys, f) {
         Ok(t) => t,
@@ -298,6 +314,9 @@ async fn hub_checks(sys: &dyn System, f: &ForgeInstall, http: &dyn Http, out: &m
              the check reads the forge's SQLite database and needs `sqlite3` and read access to it",
         ),
     });
+    if f.backup.is_some() {
+        out.push(crate::forge::backup::doctor_check(sys, f, s, now));
+    }
 }
 
 async fn version_check(
@@ -1449,5 +1468,74 @@ role = "builder"
         let out = checks(&sys, &forge(dir.path()), &world().http()).await;
         let c = by_name(&out, "forge token bridge-a");
         assert!(c.detail.contains("another token"), "{c:?}");
+    }
+
+    #[tokio::test]
+    async fn doctor_fails_when_the_newest_dump_is_older_than_two_hours() {
+        use sha2::{Digest as _, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        let mut f = forge(dir.path());
+        f.backup = Some(hgl_ai_config::ForgeBackup {
+            mirror_url: format!("{}/mirrors/{{repo}}.git", dir.path().display()),
+            off_host_dir: dir.path().join("second-host").display().to_string(),
+            dump_dir: Some(dir.path().join("backup").display().to_string()),
+            hub_store_dir: None,
+            max_dump_age_secs: 7200,
+        });
+        let dump_bytes = b"forge-dump-archive";
+        let sha = hex::encode(Sha256::digest(dump_bytes));
+        sys.write(
+            &dir.path().join("backup/forge-dump-20261203T100000Z.tar.gz"),
+            dump_bytes,
+            0o644,
+        )
+        .unwrap();
+        sys.write(
+            &dir.path()
+                .join("second-host/forge-dump-20261203T100000Z.tar.gz"),
+            dump_bytes,
+            0o644,
+        )
+        .unwrap();
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-03T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let latest = crate::forge::backup::LatestDump {
+            stamp: "20261203T100000Z".into(),
+            unix_secs: t0.timestamp(),
+            forge_dump: "forge-dump-20261203T100000Z.tar.gz".into(),
+            forge_dump_sha256: sha,
+            hub_store: None,
+            hub_store_sha256: None,
+            off_host_dir: dir.path().join("second-host").display().to_string(),
+        };
+        sys.write(
+            &dir.path().join("backup/latest.json"),
+            serde_json::to_vec(&latest).unwrap().as_slice(),
+            0o644,
+        )
+        .unwrap();
+
+        let fresh = checks_at(
+            &sys,
+            &f,
+            &world().http(),
+            t0 + chrono::Duration::minutes(90),
+        )
+        .await;
+        assert_eq!(by_name(&fresh, "forge backup").level, Level::Ok);
+
+        let stale = checks_at(
+            &sys,
+            &f,
+            &world().http(),
+            t0 + chrono::Duration::minutes(121),
+        )
+        .await;
+        let c = by_name(&stale, "forge backup");
+        assert_eq!(c.level, Level::Fail, "{c:?}");
+        assert!(c.detail.contains("121m old"), "{c:?}");
     }
 }

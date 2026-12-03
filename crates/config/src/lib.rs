@@ -26,8 +26,8 @@ pub use console::{
 };
 pub use fleet::{Fleet, Preference};
 pub use forge_install::{
-    ForgeCredential, ForgeDatabase, ForgeInstall, ForgeRole, ForgeServer, ForgeUser, SeatAccess,
-    parse_version,
+    ForgeBackup, ForgeCredential, ForgeDatabase, ForgeInstall, ForgeRole, ForgeServer, ForgeUser,
+    SeatAccess, parse_version,
 };
 pub use github::{ImplementorPool, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap};
 pub use owner::{Owner, OwnerTimeZone};

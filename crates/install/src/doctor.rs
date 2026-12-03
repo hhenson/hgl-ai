@@ -59,13 +59,21 @@ impl Check {
             fix,
         }
     }
-    fn ok(name: impl Into<String>, detail: impl Into<String>) -> Self {
+    pub(crate) fn ok(name: impl Into<String>, detail: impl Into<String>) -> Self {
         Check::new(name, Level::Ok, detail, None)
     }
-    fn warn(name: impl Into<String>, detail: impl Into<String>, fix: impl Into<String>) -> Self {
+    pub(crate) fn warn(
+        name: impl Into<String>,
+        detail: impl Into<String>,
+        fix: impl Into<String>,
+    ) -> Self {
         Check::new(name, Level::Warn, detail, Some(fix.into()))
     }
-    fn fail(name: impl Into<String>, detail: impl Into<String>, fix: impl Into<String>) -> Self {
+    pub(crate) fn fail(
+        name: impl Into<String>,
+        detail: impl Into<String>,
+        fix: impl Into<String>,
+    ) -> Self {
         Check::new(name, Level::Fail, detail, Some(fix.into()))
     }
     pub fn line(&self) -> String {
@@ -93,7 +101,7 @@ mod codex;
 mod console;
 mod deps;
 mod forge;
-pub use forge::checks as forge_checks;
+pub use forge::{checks as forge_checks, checks_at as forge_checks_at};
 mod host;
 mod macos;
 mod podman;
