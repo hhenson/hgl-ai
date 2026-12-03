@@ -22,6 +22,7 @@
 //!
 //! Writes and landing (slices 3b and 3c) return [`Error::Unsupported`] with the entry's name.
 
+mod numstat;
 pub mod transport;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,6 +47,7 @@ use super::{
     PullRequest, PullReview, ResolvedRepo, ReviewState, ReviewThread, ReviewThreadComment,
     RoleCredential, TierIssue, TierPullSnapshot,
 };
+use numstat::DiffAttr;
 use transport::{Accept, Reply, Transport};
 
 /// Items asked for per page (Forgejo's default `MAX_RESPONSE_ITEMS`).
@@ -62,12 +64,11 @@ const MAX_DIFF: usize = 64 << 20;
 const MAX_BOUNDARY: usize = 16;
 /// Most issues a pull request may reference before its closing set is refused.
 const MAX_REFERENCES: usize = 64;
-/// Bounds for counting lines from blobs (architect ruling Q1): changed files, total and
-/// per-file blob bytes, and line-diff cells per file.
+/// Bounds for counting lines from blobs (architect ruling Q1): changed files, and total and
+/// per-file blob bytes.
 const MAX_STATS_FILES: usize = 100;
 const MAX_STATS_BYTES: usize = 16 << 20;
 const MAX_BLOB: usize = 4 << 20;
-const MAX_DIFF_CELLS: usize = 16_000_000;
 
 fn resp(what: &str, msg: &str) -> Error {
     Error::Response {
@@ -343,44 +344,36 @@ fn recorded_action(events: &[Value], full_repo: &str, number: u64) -> Result<Opt
     Ok(last.map(|(_, closes)| closes))
 }
 
-/// Whether Git treats a file as binary: a NUL byte in its first 8000 bytes.
-fn is_binary(bytes: &[u8]) -> bool {
-    bytes[..bytes.len().min(8000)].contains(&0)
-}
-
-/// Lines added and deleted by a minimal line diff of `old` to `new` (a line keeps its
-/// newline, so a changed last-line ending counts as Git counts it); `None` past
-/// `max_cells` comparisons after the common prefix and suffix.
-fn line_counts(old: &[u8], new: &[u8], max_cells: usize) -> Option<(u64, u64)> {
-    let a: Vec<&[u8]> = old.split_inclusive(|c| *c == b'\n').collect();
-    let b: Vec<&[u8]> = new.split_inclusive(|c| *c == b'\n').collect();
-    let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-    let (a, b) = (&a[pre..], &b[pre..]);
-    let suf = a
-        .iter()
-        .rev()
-        .zip(b.iter().rev())
-        .take_while(|(x, y)| x == y)
-        .count();
-    let (a, b) = (&a[..a.len() - suf], &b[..b.len() - suf]);
-    if a.len().checked_mul(b.len())? > max_cells {
-        return None;
+/// Every path that differs between two file listings, with its entry on each side.
+fn diff_trees(
+    before: &BTreeMap<String, TreeEntry>,
+    after: &BTreeMap<String, TreeEntry>,
+) -> Vec<TreeChange> {
+    let paths: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    let mut out = Vec::new();
+    for path in paths {
+        let (old, new) = (before.get(path), after.get(path));
+        let status = match (old, new) {
+            (Some(a), Some(b)) if a.sha != b.sha || a.kind != b.kind => "modified",
+            (Some(a), Some(b)) if a.mode != b.mode => "changed",
+            (Some(_), Some(_)) => continue,
+            (None, Some(_)) => "added",
+            (Some(_), None) => "removed",
+            (None, None) => continue,
+        };
+        out.push(TreeChange {
+            file: ChangedFile {
+                path: path.clone(),
+                previous_path: None,
+                status: status.into(),
+                additions: 0,
+                deletions: 0,
+            },
+            old: old.cloned(),
+            new: new.cloned(),
+        });
     }
-    // Longest common subsequence, one row at a time.
-    let mut prev = vec![0u32; b.len() + 1];
-    let mut cur = vec![0u32; b.len() + 1];
-    for x in a {
-        for (j, y) in b.iter().enumerate() {
-            cur[j + 1] = if x == y {
-                prev[j] + 1
-            } else {
-                cur[j].max(prev[j + 1])
-            };
-        }
-        std::mem::swap(&mut prev, &mut cur);
-    }
-    let common = prev[b.len()] as usize;
-    Some(((b.len() - common) as u64, (a.len() - common) as u64))
+    out
 }
 
 /// One path of a tree diff, with its entry on each side.
@@ -850,31 +843,7 @@ impl ForgejoForge {
         }
         let before = self.files_at(api, from).await?;
         let after = self.files_at(api, to).await?;
-        let paths: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
-        let mut out = Vec::new();
-        for path in paths {
-            let (old, new) = (before.get(path), after.get(path));
-            let status = match (old, new) {
-                (Some(a), Some(b)) if a.sha != b.sha || a.kind != b.kind => "modified",
-                (Some(a), Some(b)) if a.mode != b.mode => "changed",
-                (Some(_), Some(_)) => continue,
-                (None, Some(_)) => "added",
-                (Some(_), None) => "removed",
-                (None, None) => continue,
-            };
-            out.push(TreeChange {
-                file: ChangedFile {
-                    path: path.clone(),
-                    previous_path: None,
-                    status: status.into(),
-                    additions: 0,
-                    deletions: 0,
-                },
-                old: old.cloned(),
-                new: new.cloned(),
-            });
-        }
-        Ok(out)
+        Ok(diff_trees(&before, &after))
     }
 
     /// One blob's bytes, its identity and size checked, within `max` bytes.
@@ -921,19 +890,32 @@ impl ForgejoForge {
 
     /// Architect ruling Q1 on #832: line counts for a comparison no open pull request
     /// answers, from the merge-base tree diff and each changed file's two blobs, counted
-    /// as Git does (minimal line diff; binary files count nothing; a submodule pointer one
-    /// line). Past the file, byte or work budget the comparison is incomplete.
+    /// as Git's default diff counts them (see [`numstat`]): the `diff` attribute of both
+    /// trees applied, binary files count nothing, a submodule pointer one line. Where a
+    /// count cannot be shown equal to Git's, or past the file, byte or work budget, the
+    /// comparison is incomplete (r5 5891).
     async fn bounded_stats(
         &self,
         api: &str,
         merge_base: &str,
         head: &str,
     ) -> Result<Vec<ChangedFile>> {
-        let changes = self.tree_diff(api, merge_base, head).await?;
+        if merge_base == head {
+            return Ok(Vec::new());
+        }
+        let before = self.files_at(api, merge_base).await?;
+        let after = self.files_at(api, head).await?;
+        let changes = diff_trees(&before, &after);
         if changes.len() > MAX_STATS_FILES {
             return Err(incomplete("too many changed files to count their lines"));
         }
         let mut budget = MAX_STATS_BYTES;
+        let dirs: BTreeSet<String> = changes
+            .iter()
+            .flat_map(|c| numstat::attribute_dirs(&c.file.path))
+            .collect();
+        let attrs_before = self.attributes(api, &before, &dirs, &mut budget).await?;
+        let attrs_after = self.attributes(api, &after, &dirs, &mut budget).await?;
         let mut out = Vec::with_capacity(changes.len());
         for TreeChange { mut file, old, new } in changes {
             let blob_of = |e: &Option<TreeEntry>| {
@@ -946,27 +928,36 @@ impl ForgejoForge {
             let (old_sha, new_sha) = (blob_of(&old), blob_of(&new));
             let (mut adds, mut dels) = (0, 0);
             if old_sha != new_sha {
+                let attr = match (attrs_before.diff(&file.path), attrs_after.diff(&file.path)) {
+                    (a, b) if a == b && a != DiffAttr::Unknown => a,
+                    _ => {
+                        return Err(incomplete(
+                            "a changed file's diff attribute cannot be reproduced",
+                        ));
+                    }
+                };
                 let mut read = Vec::with_capacity(2);
                 for sha in [&old_sha, &new_sha] {
                     read.push(match sha {
-                        Some(sha) => {
-                            let bytes = self.blob(api, sha, budget.min(MAX_BLOB)).await?;
-                            budget = budget.checked_sub(bytes.len()).ok_or_else(|| {
-                                incomplete("changed files are over the byte budget")
-                            })?;
-                            Some(bytes)
-                        }
+                        Some(sha) => Some(self.budgeted_blob(api, sha, &mut budget).await?),
                         None => None,
                     });
                 }
-                let (before, after) = (read[0].as_deref(), read[1].as_deref());
-                if !before.is_some_and(is_binary) && !after.is_some_and(is_binary) {
-                    (adds, dels) = line_counts(
-                        before.unwrap_or_default(),
-                        after.unwrap_or_default(),
-                        MAX_DIFF_CELLS,
+                let (x, y) = (read[0].as_deref(), read[1].as_deref());
+                let binary = match attr {
+                    DiffAttr::Binary => true,
+                    DiffAttr::Text => false,
+                    _ => x.is_some_and(numstat::is_binary) || y.is_some_and(numstat::is_binary),
+                };
+                if !binary {
+                    (adds, dels) = numstat::git_line_counts(
+                        x.unwrap_or_default(),
+                        y.unwrap_or_default(),
+                        numstat::MAX_DIFF_CELLS,
                     )
-                    .ok_or_else(|| incomplete("a changed file is over the line diff budget"))?;
+                    .ok_or_else(|| {
+                        incomplete("a changed file's line counts cannot be shown equal to Git's")
+                    })?;
                 }
             }
             // A submodule pointer counts as one line on its side, as in Git.
@@ -975,6 +966,39 @@ impl ForgejoForge {
             out.push(file);
         }
         Ok(out)
+    }
+
+    /// A blob read within, and charged to, the remaining byte budget.
+    async fn budgeted_blob(&self, api: &str, sha: &str, budget: &mut usize) -> Result<Vec<u8>> {
+        let bytes = self.blob(api, sha, (*budget).min(MAX_BLOB)).await?;
+        *budget = budget
+            .checked_sub(bytes.len())
+            .ok_or_else(|| incomplete("changed files are over the byte budget"))?;
+        Ok(bytes)
+    }
+
+    /// The `.gitattributes` of `dirs` in one tree; one that is not a regular file is kept
+    /// as unknown.
+    async fn attributes(
+        &self,
+        api: &str,
+        tree: &BTreeMap<String, TreeEntry>,
+        dirs: &BTreeSet<String>,
+        budget: &mut usize,
+    ) -> Result<numstat::Attributes> {
+        let mut attrs = numstat::Attributes::default();
+        for dir in dirs {
+            let Some(e) = tree.get(&format!("{dir}.gitattributes")) else {
+                continue;
+            };
+            if e.kind == "blob" && matches!(e.mode.as_str(), "100644" | "100755") {
+                let bytes = self.budgeted_blob(api, &e.sha, budget).await?;
+                attrs.add(dir, Some(&bytes));
+            } else {
+                attrs.add(dir, None);
+            }
+        }
+        Ok(attrs)
     }
 
     async fn pr_value(&self, repo: &str, number: u64, max: usize) -> Result<Value> {

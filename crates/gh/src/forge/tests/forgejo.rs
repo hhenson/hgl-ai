@@ -897,6 +897,158 @@ async fn diff_stats_without_a_matching_pull_request_count_blobs() {
     ));
 }
 
+/// r5 5891: the blob fallback gives Git's default counts or refuses, and applies the
+/// path's `diff` attribute from both trees. These are r5's three controls.
+#[tokio::test]
+async fn blob_counts_follow_git_default_diff_and_diff_attributes() {
+    // One changed file `path` (old blob `o`, new blob `n`, either absent) beside a
+    // `.gitattributes` with `attrs_before` / `attrs_after` (None: no file), compared with
+    // no matching open pull request.
+    async fn stats(
+        path: &str,
+        old: Option<&[u8]>,
+        new: Option<&[u8]>,
+        attrs_before: Option<&str>,
+        attrs_after: Option<&str>,
+    ) -> Result<Vec<ChangedFile>> {
+        let (o, n, ga) = (sha('a'), sha('b'), sha('c'));
+        // An unchanged `.gitattributes` keeps its blob.
+        let gb = if attrs_before == attrs_after {
+            ga.clone()
+        } else {
+            sha('d')
+        };
+        let listing = |at: &str, file: Option<&String>, attrs: Option<&String>| {
+            let mut e: Vec<(&str, &str, &str, &str)> = Vec::new();
+            if let Some(id) = attrs {
+                e.push((".gitattributes", "100644", "blob", id));
+            }
+            if let Some(id) = file {
+                e.push((path, "100644", "blob", id));
+            }
+            tree(at, 1, e.len(), &e)
+        };
+        let mut s = script()
+            .page(
+                &range_url(MOVED_MAIN, HEAD),
+                &json!([commit(HEAD, &[MAIN])]).to_string(),
+                1,
+                None,
+            )
+            .page(&format!("{R}/pulls?state=open&limit=50"), "[]", 0, None)
+            .ok(
+                &tree_url(MAIN, 1, true),
+                &listing(MAIN, old.map(|_| &o), attrs_before.map(|_| &ga)),
+            )
+            .ok(
+                &tree_url(HEAD, 1, true),
+                &listing(HEAD, new.map(|_| &n), attrs_after.map(|_| &gb)),
+            );
+        for (id, bytes) in [
+            (&o, old),
+            (&n, new),
+            (&ga, attrs_before.map(str::as_bytes)),
+            (&gb, attrs_after.map(str::as_bytes)),
+        ] {
+            if let Some(bytes) = bytes {
+                s = s.ok(&format!("{R}/git/blobs/{id}"), &blob(id, bytes));
+            }
+        }
+        let files = forgejo(s)
+            .f
+            .compare_diff_stats("alpha", MOVED_MAIN, HEAD, None)
+            .await?;
+        Ok(files.into_iter().filter(|f| f.path == path).collect())
+    }
+    let lines = |n: usize, tag: &str| (0..n).map(|i| format!("{tag}{i}\n")).collect::<String>();
+
+    // Control 1: repeated lines where Git's default diff (33/9) is not minimal (32/8):
+    // Git's own discards are reproduced, so the count is Git's.
+    let old = "old\n".repeat(4) + "common\n" + &"old\n".repeat(4);
+    let new = "new\n".to_owned() + &"common\n".repeat(4) + "new\n" + &lines(27, "extra");
+    let got = stats(
+        "src/a.rs",
+        Some(old.as_bytes()),
+        Some(new.as_bytes()),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!((got[0].additions, got[0].deletions), (33, 9));
+    // A kept-line edit of 256 or more cannot be shown equal to Git's: refused.
+    let up = lines(200, "l");
+    let down: String = (0..200).rev().map(|i| format!("l{i}\n")).collect();
+    let got = stats(
+        "src/b.rs",
+        Some(up.as_bytes()),
+        Some(down.as_bytes()),
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        matches!(got, Err(Error::IncompleteComparison(_))),
+        "{got:?}"
+    );
+
+    // Control 2: `source.dat diff` makes an added NUL-containing file text: 41 lines.
+    let dat = "\0".to_owned() + &lines(41, "row");
+    let attrs = "source.dat diff\n";
+    let got = stats(
+        "source.dat",
+        None,
+        Some(dat.as_bytes()),
+        Some(attrs),
+        Some(attrs),
+    )
+    .await
+    .unwrap();
+    assert_eq!((got[0].additions, got[0].deletions), (41, 0));
+
+    // Control 3: this repository's `crates/console/web/dist/** ... -diff` makes a bundle
+    // binary: replacing 41 text lines counts nothing.
+    let dist = "crates/console/web/dist/** linguist-generated -diff\n";
+    let got = stats(
+        "crates/console/web/dist/assets/index.js",
+        Some(lines(41, "a").as_bytes()),
+        Some(lines(41, "b").as_bytes()),
+        Some(dist),
+        Some(dist),
+    )
+    .await
+    .unwrap();
+    assert_eq!((got[0].additions, got[0].deletions), (0, 0));
+
+    // The attribute differs between the two trees: which one the forge applies is not known.
+    let got = stats(
+        "source.dat",
+        Some(b"a\n"),
+        Some(b"b\n"),
+        Some("source.dat -diff\n"),
+        Some("source.dat diff\n"),
+    )
+    .await;
+    assert!(
+        matches!(got, Err(Error::IncompleteComparison(_))),
+        "{got:?}"
+    );
+    // A diff driver cannot be reproduced.
+    let driver = "*.rs diff=rust\n";
+    let got = stats(
+        "a.rs",
+        Some(b"a\n"),
+        Some(b"b\n"),
+        Some(driver),
+        Some(driver),
+    )
+    .await;
+    assert!(
+        matches!(got, Err(Error::IncompleteComparison(_))),
+        "{got:?}"
+    );
+}
+
 #[tokio::test]
 async fn issues_labels_history_and_closing_references() {
     let issue = json!({

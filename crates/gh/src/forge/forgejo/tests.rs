@@ -108,21 +108,3 @@ fn file_statuses_use_the_port_vocabulary() {
         assert_eq!(file_status(forgejo), port);
     }
 }
-
-#[test]
-fn line_counts_match_git_numstat() {
-    let n = |a: &str, b: &str| line_counts(a.as_bytes(), b.as_bytes(), 1 << 20).unwrap();
-    assert_eq!(n("a\nb\nc\n", "a\nB\nc\n"), (1, 1));
-    assert_eq!(n("a\nb", "a\nb\n"), (1, 1));
-    assert_eq!(n("", "x\ny\n"), (2, 0));
-    assert_eq!(n("x\ny\n", ""), (0, 2));
-    assert_eq!(n("a\nb\nc\nd\n", "b\nc\nd\na\n"), (1, 1));
-    assert_eq!(n("same\n", "same\n"), (0, 0));
-    // Past the cell budget after trimming the common prefix and suffix: not counted.
-    let many = |c: char| (0..2000).map(|i| format!("{c}{i}\n")).collect::<String>();
-    assert_eq!(
-        line_counts(many('a').as_bytes(), many('b').as_bytes(), 1_000_000),
-        None
-    );
-    assert!(is_binary(b"ab\0c") && !is_binary(b"abc"));
-}
