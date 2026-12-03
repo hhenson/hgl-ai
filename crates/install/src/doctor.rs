@@ -408,11 +408,18 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                         InboxCheckResult::Clear => Check::ok(name, format!("clear at {at}")),
                         InboxCheckResult::Overdue(note) => Check::warn(
                             name,
-                            format!(
-                                "overdue at {at}. Oldest unread note #{} queued at {}",
-                                note.seq,
-                                hgl_ai_proto::utc_stamp(note.published_at)
-                            ),
+                            if note.known {
+                                format!(
+                                    "overdue at {at}. Oldest unread note #{} queued at {}",
+                                    note.seq,
+                                    hgl_ai_proto::utc_stamp(note.published_at)
+                                )
+                            } else {
+                                format!(
+                                    "overdue at {at}. A note unread since at least {}",
+                                    hgl_ai_proto::utc_stamp(note.published_at)
+                                )
+                            },
                             "check the controller inbox watcher",
                         ),
                         InboxCheckResult::Unavailable => {
@@ -3355,6 +3362,7 @@ mod tests {
                 task: None,
                 review: false,
                 started_at: String::new(),
+                runbook: None,
             }),
         });
         let detail = bridge_running_detail(&f, &[old], "example");
@@ -3659,6 +3667,7 @@ mod tests {
             result: InboxCheckResult::Overdue(hgl_ai_bus::InboxNote {
                 seq: 42,
                 published_at,
+                known: true,
             }),
         });
         let overdue = row(run(&f, &hub).await);

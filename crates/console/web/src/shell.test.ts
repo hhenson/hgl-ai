@@ -28,7 +28,7 @@ it("gives every page the shell landmarks, the skip link and the account", () => 
   expect(html).toContain('aria-controls="sidebar"');
   expect(html).toContain('aria-expanded="false"');
   expect(html).toContain('aria-label="Theme"');
-  for (const href of ['href="/"', 'href="/status"', 'href="/questions"', 'href="/conversations"', 'href="/telemetry"']) {
+  for (const href of ['href="/"', 'href="/status"', 'href="/questions"', 'href="/conversations"', 'href="/decisions"', 'href="/runbook"', 'href="/telemetry"']) {
     expect(html).toContain(href);
   }
 });
@@ -46,6 +46,8 @@ it("marks the current page and shows the open-question count", () => {
 it("names the breadcrumb section and page", () => {
   expect(routeInfo("/")).toEqual({ section: "Overview", title: "Overview" });
   expect(routeInfo("/status")).toEqual({ section: "Owner", title: "Status" });
+  expect(routeInfo("/decisions")).toEqual({ section: "Operations", title: "Controller log" });
+  expect(routeInfo("/runbook")).toEqual({ section: "Operations", title: "Runbook" });
   expect(routeInfo("/telemetry")).toEqual({ section: "Operations", title: "Telemetry" });
   expect(routeInfo("/t/c-0123abcd")).toEqual({ section: "Owner", title: "Thread" });
   expect(routeInfo("/nope")).toEqual({ section: "Console", title: "Not found" });

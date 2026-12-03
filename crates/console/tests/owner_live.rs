@@ -313,8 +313,119 @@ async fn ask_answer_converse_and_refuse_forgery() {
     assert_eq!(reports[0]["seq"], report_seq.to_string());
     assert_eq!(reports[0]["sender"], "claude");
     assert_eq!(reports[0]["body"], "**Landed** hgl-compiler#980.");
-    let decisions: Vec<String> = b.get("/api/decisions").await.json().await.unwrap();
-    assert!(decisions.iter().any(|line| line.contains(&id)));
+    // The controller log parses existing lines: the owner's answer names its thread and
+    // handle, and a judgement belongs to the configured controller seat.
+    owner::decision_append(&seat_bus, "20261202T140000Z claude: a judgement of claude")
+        .await
+        .unwrap();
+    owner::decision_append(&seat_bus, "20261202T140100Z doc2: another seat")
+        .await
+        .unwrap();
+    let decisions: Value = b.get("/api/decisions").await.json().await.unwrap();
+    let entries = decisions["entries"].as_array().unwrap();
+    assert!(
+        entries.iter().any(|e| e["source"] == "owner"
+            && e["thread"] == id
+            && e["author"] == "This Dude"
+            && e["issue"] == "hgl-compiler#980"),
+        "{decisions}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["source"] == "controller" && e["body"] == "a judgement of claude"),
+        "{decisions}"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["source"] == "other" && e["body"] == "another seat"),
+        "{decisions}"
+    );
+    let owner_only: Value = b
+        .get("/api/decisions?source=owner")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        owner_only["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["source"] == "owner"),
+        "{owner_only}"
+    );
+    assert_eq!(b.get("/api/decisions?source=nobody").await.status(), 400);
+    let one: Value = b
+        .get("/api/decisions?limit=1&page=0")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(one["limit"], 1);
+    assert_eq!(one["pages"], one["total"], "{one}");
+    assert_eq!(one["entries"].as_array().unwrap().len(), 1, "{one}");
+    assert!(one["entries"][0]["ordinal"].is_number(), "{one}");
+
+    // The Runbook page's API reads the current document and its history as the console's
+    // hub user, redacted and in revision order.
+    let doc = |revision: u64, text: &str| {
+        json!({
+            "v": 1, "revision": revision, "author": "controller",
+            "date": "20261202T140000Z", "source": "hgl-ai@abc skill/controller-runbook.md",
+            "reason": "a reason", "text": text, "status_post_secs": 10_800,
+        })
+        .to_string()
+    };
+    admin
+        .state_put(
+            "controller.runbook.r1",
+            &doc(1, "# Runbook\n\ntoken=synthetic-secret\n"),
+        )
+        .await
+        .unwrap();
+    admin
+        .state_put(
+            "controller.runbook.r2",
+            &doc(2, "# Runbook 2\n\ntoken=synthetic-secret\n"),
+        )
+        .await
+        .unwrap();
+    admin
+        .state_put(
+            "controller.runbook",
+            &doc(2, "# Runbook 2\n\ntoken=synthetic-secret\n"),
+        )
+        .await
+        .unwrap();
+    let runbook: Value = b.get("/api/runbook").await.json().await.unwrap();
+    assert_eq!(runbook["current"]["revision"], 2, "{runbook}");
+    assert_eq!(runbook["current"]["status_post_secs"], 10_800);
+    assert!(
+        !runbook.to_string().contains("synthetic-secret"),
+        "a credential reached the page: {runbook}"
+    );
+    assert_eq!(runbook["history"][0]["revision"], 2, "{runbook}");
+    assert_eq!(runbook["history"][1]["revision"], 1, "{runbook}");
+    assert!(
+        runbook["history"][0].get("text").is_none(),
+        "history carries metadata only"
+    );
+    let first: Value = b.get("/api/runbook/1").await.json().await.unwrap();
+    assert_eq!(first["key"], "controller.runbook.r1");
+    assert!(
+        first["text"].as_str().unwrap().contains("[redacted]"),
+        "{first}"
+    );
+    for missing in [
+        "/api/runbook/0",
+        "/api/runbook/9",
+        "/api/runbook/01",
+        "/api/runbook/x",
+    ] {
+        assert_eq!(b.get(missing).await.status(), 404, "{missing}");
+    }
 
     // The page's API counts open questions by priority, read as the console's user.
     let mut snap = serde_json::Value::Null;
@@ -550,4 +661,96 @@ async fn run_restores_sessions_before_the_first_request() {
         "the first request with the saved cookie succeeds"
     );
     server.abort();
+}
+
+/// hgl-ai#728 phase 3: a bridge's seat user publishes one turn record and the console's
+/// hub user reads it; the telemetry viewer may neither publish nor read `HGL_TURNS`.
+#[tokio::test]
+async fn a_turn_record_is_read_by_the_console_only() {
+    use hgl_ai_proto::turns::{
+        RECORD_VERSION, TurnAction, TurnRecord, TurnRunbook, TurnTarget, TurnTrigger,
+    };
+    use hgl_ai_proto::{Family, Kind, Role, Runtime, Seat};
+
+    let Some(hub) = start_hub() else { return };
+    let admin = Bus::connect_with(&hub.url, Some(hub.creds["hub-admin"].clone()))
+        .await
+        .unwrap();
+    admin.provision().await.unwrap();
+    let seat = Bus::connect_with(&hub.url, Some(hub.creds["hub"].clone()))
+        .await
+        .unwrap();
+    let console = Bus::connect_with(&hub.url, Some(hub.creds["console"].clone()))
+        .await
+        .unwrap();
+    let viewer = Bus::connect_with(&hub.url, Some(hub.creds["viewer"].clone()))
+        .await
+        .unwrap();
+
+    let controller = Seat::new("controller").unwrap();
+    let record = TurnRecord {
+        v: RECORD_VERSION,
+        id: "20261202T143100Z-build-1-controller-4242-7".into(),
+        host: "build-1".into(),
+        seat: controller.clone(),
+        role: Role::Controller,
+        runtime: Runtime::Claude,
+        family: Family::Claude,
+        model: "claude-opus-5-5".into(),
+        effort: Some("high".into()),
+        target: TurnTarget::Tree {
+            repo: "hgl-ai".into(),
+            issue: 728,
+            review: false,
+        },
+        started_at: "20261202T143100Z".into(),
+        ended_at: "20261202T143512Z".into(),
+        duration_ms: 252_000,
+        outcome: "clean".into(),
+        trigger: vec![TurnTrigger {
+            seq: 1,
+            delivery: 1,
+            kind: Kind::Answer,
+            from: Seat::owner(),
+            to: controller,
+            repo: Some("hgl-ai".into()),
+            issue: 728,
+            at: "20261202T143050Z".into(),
+            preview: "Use a stream".into(),
+        }],
+        actions: vec![TurnAction::Command {
+            at: "20261202T143300Z".into(),
+            argv: "cargo test -p hgl-ai-console".into(),
+            exit: Some(0),
+        }],
+        summary: Some("Landed #712.".into()),
+        error: None,
+        thinking: None,
+        runbook: Some(TurnRunbook::new(0)),
+        files_changed: 0,
+    };
+    let seq = seat.turn_put(&record).await.unwrap();
+    assert!(seq > 0);
+
+    let since = chrono::Utc::now() - chrono::Duration::hours(1);
+    let msgs = console
+        .history(hgl_ai_proto::STREAM_TURNS, "hgl.turns.record.>", since, 10)
+        .await
+        .unwrap();
+    assert_eq!(msgs.len(), 1);
+    let served: TurnRecord = serde_json::from_slice(&msgs[0].payload).unwrap();
+    assert_eq!(served, record);
+    assert_eq!(msgs[0].subject, record.subject());
+
+    assert!(
+        viewer
+            .history(hgl_ai_proto::STREAM_TURNS, "hgl.turns.record.>", since, 10)
+            .await
+            .is_err(),
+        "the viewer reads no turn records"
+    );
+    assert!(
+        viewer.turn_put(&record).await.is_err(),
+        "the viewer publishes no turn records"
+    );
 }

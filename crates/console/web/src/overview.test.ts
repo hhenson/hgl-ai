@@ -26,11 +26,22 @@ function render(data: {
   );
 }
 
+const decisions = {
+  total: 2,
+  page: 0,
+  pages: 1,
+  limit: 3,
+  entries: [
+    { ordinal: 1, at: "20261201T030000Z", source: "owner" as const, author: "HPH", thread: "q-00000001", issue: "hgl-ai#721", body: "newer" },
+    { ordinal: 0, at: "20261130T020000Z", source: "controller" as const, author: "controller", body: "older" },
+  ],
+};
+
 it("shows what needs the owner, with links to the full pages", () => {
   const html = render({
     questions: { open: [question], done: [] },
     reports: [{ seq: "7", at: "20261130T020000Z", sender: "controller", body: "**Landed** #712" }],
-    decisions: ["20261130T020000Z controller: older", "20261201T030000Z q-00000001 hgl-ai#721 HPH (owner): newer"],
+    decisions,
   });
   expect(html).toContain("Overview");
   expect(html).toContain("Which runbook?");
@@ -38,13 +49,17 @@ it("shows what needs the owner, with links to the full pages", () => {
   expect(html).toContain("P1");
   expect(html).toContain("Open questions");
   expect(html).toContain("<strong>Landed</strong>");
-  expect(html).toContain('href="/status#decisions"');
-  // The log's tail is shown newest first.
-  expect(html.indexOf("newer")).toBeLessThan(html.indexOf("controller: older"));
+  expect(html).toContain('href="/decisions"');
+  // The log's tail arrives newest first.
+  expect(html.indexOf("newer")).toBeLessThan(html.indexOf("older"));
 });
 
 it("has empty states before any data arrives", () => {
-  const html = render({ questions: { open: [], done: [] }, reports: [], decisions: [] });
+  const html = render({
+    questions: { open: [], done: [] },
+    reports: [],
+    decisions: { total: 0, page: 0, pages: 0, limit: 3, entries: [] },
+  });
   expect(html).toContain("No open question.");
   expect(html).toContain("No status report in the last 30 days.");
   expect(html).toContain("No decision recorded yet.");

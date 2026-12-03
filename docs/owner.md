@@ -178,10 +178,32 @@ on unix a file open to group or others is refused.
 ## 3. Telemetry
 
 The signed-in SPA serves an overview at `/`, status reports at `/status`, questions at
-`/questions`, conversations at `/conversations` and individual threads at `/t/<id>`. It
-reads reports, decisions and threads through the console's JSON API. Starting a
+`/questions`, conversations at `/conversations`, individual threads at `/t/<id>`, the
+controller log at `/decisions` and the runbook at `/runbook`. It reads reports,
+decisions, the runbook and threads through the console's JSON API. Starting a
 conversation, answering, messaging and closing send JSON with the session's CSRF token.
 The console publishes the event under the signed-in owner's identity.
+
+The controller log (`/decisions`) lists `decisions.log` newest first, parsed into its
+source (an owner ruling, the configured controller's judgement, or other), author,
+thread and issue. The source, date, issue and text filters are in the URL; it shows 50
+rows at a time, two lines each until expanded. An owner ruling links to its thread, and
+a `repo#number` token links to GitHub. It reads `GET /api/decisions`. The runbook page
+(`/runbook`) shows the controller's current runbook and fleet policy
+(`HGL_STATE/controller.runbook`) and each kept revision (`controller.runbook.r<N>`)
+with a diff from the one before it; it reads `GET /api/runbook` and
+`GET /api/runbook/<revision>`. Both pages are read-only, behind sign-in, and every
+field is redacted and bounded before display. The lander writes the runbook with
+`hgl-ai runbook publish` (hgl-ai#721); the page never edits it.
+
+Agent activity (`/turns`) lists the completed controller, architect and triage turns
+from the `HGL_TURNS` stream, newest first: the seat, runtime and model, task, duration,
+outcome and closing summary, filtered by seat, outcome, task and text in the URL. A
+turn's page (`/turns/<id>`) shows its trigger notes, its actions (notes, GitHub writes,
+commands, judgements and status posts), its summary and error, and the runbook revision
+it ran under. Reading is the console hub user's only; every field is redacted again
+before it is served. `[turns] seats` adds seats to the three captured roles. Thinking
+summaries are not captured yet.
 
 Every page shares one shell: a sidebar with the owner sections and the operations
 sections, a breadcrumb bar, and the signed-in user's account. The theme follows the OS

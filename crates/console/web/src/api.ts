@@ -76,7 +76,130 @@ export const getQuestions = () => request<{ open: ThreadSummary[]; done: ThreadS
 export const getConversations = (filters: string) =>
   request<{ count: number; threads: ThreadSummary[] }>(`/api/conversations?${filters}`);
 export const getThread = (id: string) => request<ThreadDetail>(`/api/threads/${encodeURIComponent(id)}`);
-export const getDecisions = () => request<string[]>("/api/decisions");
+
+export interface DecisionEntry {
+  ordinal: number;
+  at?: string;
+  source: "owner" | "controller" | "other";
+  author?: string;
+  user?: string;
+  thread?: string;
+  issue?: string;
+  body: string;
+}
+
+export interface DecisionPage {
+  total: number;
+  page: number;
+  pages: number;
+  limit: number;
+  entries: DecisionEntry[];
+}
+
+/** The controller log's tail, newest first: filters and paging are the server's. */
+export function getDecisions(query: Record<string, string | number> = {}) {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== "" && value !== undefined) params.set(key, String(value));
+  }
+  const q = params.toString();
+  return request<DecisionPage>(`/api/decisions${q ? `?${q}` : ""}`);
+}
+
+export interface RunbookMeta {
+  key: string;
+  revision: number;
+  author: string;
+  date: string;
+  source: string;
+  reason: string;
+  status_post_secs?: number;
+}
+
+export interface RunbookDoc extends RunbookMeta {
+  text: string;
+  truncated: boolean;
+}
+
+export interface RunbookPage {
+  current: RunbookDoc | null;
+  history: RunbookMeta[];
+  error?: string | null;
+}
+
+export const getRunbook = () => request<RunbookPage>("/api/runbook");
+export const getRunbookRevision = (revision: number) => request<RunbookDoc>(`/api/runbook/${revision}`);
+
+export interface TurnTrigger {
+  seq: number;
+  delivery: number;
+  kind: string;
+  from: string;
+  to: string;
+  repo?: string;
+  issue?: number;
+  at: string;
+  preview: string;
+}
+
+export type TurnAction =
+  | { kind: "note"; at: string; note_kind: string; to: string; repo?: string; issue?: number; head?: string }
+  | { kind: "github"; at: string; op: string; repo?: string; issue?: number; head?: string }
+  | { kind: "command"; at: string; argv: string; exit?: number }
+  | { kind: "decision"; at: string; text: string }
+  | { kind: "status"; at: string };
+
+export type TurnTarget =
+  | { kind: "inbox" }
+  | { kind: "tree"; repo: string; issue: number; review: boolean };
+
+export interface TurnRecord {
+  v: number;
+  id: string;
+  host: string;
+  seat: string;
+  role: string;
+  runtime: string;
+  family: string;
+  model: string;
+  effort?: string;
+  target: TurnTarget;
+  started_at: string;
+  ended_at: string;
+  duration_ms: number;
+  outcome: string;
+  trigger: TurnTrigger[];
+  actions: TurnAction[];
+  summary?: string;
+  error?: string;
+  runbook?: { key: string; revision: number };
+  files_changed?: number;
+}
+
+export interface TurnPage {
+  total: number;
+  page: number;
+  pages: number;
+  limit: number;
+  window: string;
+  /** The window held more records than the server scanned (`scan_limit`). */
+  truncated: boolean;
+  /** The most records one request scans; older ones may be omitted. */
+  scan_limit: number;
+  entries: TurnRecord[];
+}
+
+/** Completed turns in the selected window, newest first: filters and paging are the server's. */
+export function getTurns(query: Record<string, string | number> = {}) {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== "" && value !== undefined) params.set(key, String(value));
+  }
+  const q = params.toString();
+  return request<TurnPage>(`/api/turns${q ? `?${q}` : ""}`);
+}
+
+export const getTurn = (id: string) => request<TurnRecord>(`/api/turns/${encodeURIComponent(id)}`);
 
 export function postOwner(path: string, csrf: string, fields: Record<string, string>) {
   return request<{ id: string; filed: boolean }>(path, {

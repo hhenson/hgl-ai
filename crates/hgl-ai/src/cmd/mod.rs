@@ -2,6 +2,7 @@
 //! 3 a gate not satisfied, 10 hub unreachable.
 
 pub mod agent;
+mod audit;
 pub mod bridge;
 pub mod build;
 pub mod builder;

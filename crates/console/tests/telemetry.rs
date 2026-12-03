@@ -66,6 +66,8 @@ async fn the_page_and_its_files_are_the_consoles_own() {
         "/api/viewer",
         "/api/reports",
         "/api/decisions",
+        "/api/runbook",
+        "/api/runbook/1",
         "/api/questions",
         "/api/conversations",
         "/api/threads/c-00000001",
@@ -89,6 +91,8 @@ async fn the_page_and_its_files_are_the_consoles_own() {
         "/questions",
         "/conversations?q=design",
         "/t/c-00000001",
+        "/decisions",
+        "/runbook",
     ] {
         assert_eq!(anon.get(route).await.status(), 303);
         assert_eq!(b.get(route).await.text().await.unwrap(), html, "{route}");

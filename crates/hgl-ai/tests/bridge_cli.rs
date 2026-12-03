@@ -120,9 +120,11 @@ fn fake_gh(bin: &Path) {
     std::fs::write(
         &gh,
         r###"#!/bin/sh
-case "$1 $2" in
-  'api repos/'*'/pulls') echo '[]';;
-  'api repos/'*'/issues/'*) printf '{"number":%s,"state":"open"}\n' "${2##*/}";;
+# A plain GET: the runner may add `--include` and `-H`; the path is last.
+for path; do :; done
+case "$1 $path" in
+  'api repos/'*'/pulls'|'api repos/'*'/pulls?'*) echo '[]';;
+  'api repos/'*'/issues/'*) printf '{"number":%s,"state":"open"}\n' "${path##*/}";;
   *) exit 1;;
 esac
 "###,

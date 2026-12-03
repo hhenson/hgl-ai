@@ -1,8 +1,11 @@
 import { lazy, Suspense, useEffect } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { getSession, SessionExpired } from "./api";
+import { Decisions } from "./Decisions";
 import { Conversations, Questions, Status, ThreadPage } from "./OwnerPages";
 import { Overview } from "./Overview";
+import { Runbook } from "./Runbook";
+import { TurnDetail, Turns } from "./Turns";
 import { OwnerDrafts } from "./OwnerDrafts";
 import { OwnerTimeZone } from "./OwnerTime";
 import { Link, usePage } from "./navigation";
@@ -51,10 +54,21 @@ export function App({ store }: { store: Store }) {
       case "/conversations":
         content = <Conversations search={search} csrf={signedIn.csrf} />;
         break;
+      case "/decisions":
+        content = <Decisions search={search} session={signedIn} />;
+        break;
+      case "/runbook":
+        content = <Runbook />;
+        break;
+      case "/turns":
+        content = <Turns search={search} session={signedIn} />;
+        break;
       default:
-        content = path.startsWith("/t/")
-          ? <ThreadPage key={path} id={path.slice(3)} csrf={signedIn.csrf} />
-          : <><p>This page does not exist.</p><p><Link href="/">Go to the overview</Link>.</p></>;
+        content = path.startsWith("/turns/")
+          ? <TurnDetail key={path} id={decodeURIComponent(path.slice("/turns/".length))} session={signedIn} />
+          : path.startsWith("/t/")
+            ? <ThreadPage key={path} id={path.slice(3)} csrf={signedIn.csrf} />
+            : <><p>This page does not exist.</p><p><Link href="/">Go to the overview</Link>.</p></>;
     }
   }
 

@@ -44,9 +44,11 @@
 pub mod cred;
 mod feed;
 mod fence;
+mod inbox_wait;
 mod kv_read;
 mod screen;
 mod startup;
+mod turns;
 mod usage;
 
 use std::path::Path;
@@ -56,6 +58,7 @@ use std::time::{Duration, Instant};
 pub use cred::{Credential, parse_credential, read_credential};
 pub use feed::{Feed, StreamMsg};
 pub use fence::{FENCE_MIN_SERVER, fence_supported, server_version};
+pub use inbox_wait::{CHECK_BUDGET, InboxHeld, MAX_LISTED, inbox_held_key};
 pub use screen::{ScreenAnswer, ScreenRuleEntry};
 pub use usage::UsagePut;
 
@@ -67,8 +70,8 @@ use hgl_ai_proto::{
     BROADCAST, CONSOLE_PREFIX, EndedRecord, HUB_API_PREFIX, HostRecord, KV_CANARY, KV_CONSOLE,
     KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_PRECHECK, KV_PRECHECK_REQUESTS, KV_PRECHECK_RUNS,
     KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES, KV_USAGE, LockRecord, Note, OWNER_PREFIX,
-    STREAM_NOTES, STREAM_OWNER, STREAM_USAGE, SUBJECT_PREFIX, Seat, TaskKey, TreeRecord,
-    USAGE_PREFIX, ended_key, utc_now_stamp,
+    STREAM_NOTES, STREAM_OWNER, STREAM_TURNS, STREAM_USAGE, SUBJECT_PREFIX, Seat, TaskKey,
+    TreeRecord, USAGE_PREFIX, ended_key, utc_now_stamp,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -204,6 +207,18 @@ pub struct StreamNote {
 pub struct InboxNote {
     pub seq: u64,
     pub published_at: chrono::DateTime<chrono::Utc>,
+    /// Whether this note is known to be unread, as of `published_at`. Otherwise it only
+    /// bounds the wait: some unread note has waited at least since `published_at`.
+    #[serde(default = "known", skip_serializing_if = "is_known")]
+    pub known: bool,
+}
+
+fn known() -> bool {
+    true
+}
+
+fn is_known(known: &bool) -> bool {
+    *known
 }
 
 /// Latest observation recorded by the coordinator's controller inbox watchdog.

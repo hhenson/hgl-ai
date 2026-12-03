@@ -16,12 +16,16 @@ const ROUTES: Record<string, RouteInfo> = {
   "/status": { section: "Owner", title: "Status" },
   "/questions": { section: "Owner", title: "Questions" },
   "/conversations": { section: "Owner", title: "Conversations" },
+  "/decisions": { section: "Operations", title: "Controller log" },
+  "/runbook": { section: "Operations", title: "Runbook" },
+  "/turns": { section: "Operations", title: "Agent activity" },
   "/telemetry": { section: "Operations", title: "Telemetry" },
 };
 
 /** The topbar's section and page name for a path. */
 export function routeInfo(path: string): RouteInfo {
   if (path.startsWith("/t/")) return { section: "Owner", title: "Thread" };
+  if (path.startsWith("/turns/")) return { section: "Operations", title: "Agent turn" };
   return ROUTES[path] ?? { section: "Console", title: "Not found" };
 }
 
@@ -125,7 +129,15 @@ export function Shell({ path, user, csrf, openCount, children }: {
         { href: "/conversations", label: "Conversations" },
       ],
     },
-    { title: "Operations", items: [{ href: "/telemetry", label: "Telemetry" }] },
+    {
+      title: "Operations",
+      items: [
+        { href: "/decisions", label: "Controller log" },
+        { href: "/turns", label: "Agent activity" },
+        { href: "/runbook", label: "Runbook" },
+        { href: "/telemetry", label: "Telemetry" },
+      ],
+    },
   ];
 
   return (

@@ -384,7 +384,8 @@ async fn order_edits_move_waiting_cars_in_status_and_the_published_pipeline() {
         }))
         .unwrap(),
     );
-    b.state_put("train.alpha", &serde_json::to_string(&pending).unwrap())
+    let train_key = train::key("alpha").unwrap();
+    b.state_put(&train_key, &serde_json::to_string(&pending).unwrap())
         .await
         .unwrap();
     train::edit_order(&gh, &s, &b, "alpha", OrderEdit::Set(vec![670, 674, 614]))
@@ -393,7 +394,7 @@ async fn order_edits_move_waiting_cars_in_status_and_the_published_pipeline() {
     check([614, 674, 670, 645]).await;
     let mut settled = train::read(&b, "alpha").await.unwrap().train;
     settled.pending = None;
-    b.state_put("train.alpha", &serde_json::to_string(&settled).unwrap())
+    b.state_put(&train_key, &serde_json::to_string(&settled).unwrap())
         .await
         .unwrap();
     // A front landing holds its slot until its durable progress is retired.

@@ -147,6 +147,10 @@ pub struct SeatTurn {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub review: bool,
     pub started_at: String,
+    /// The runbook revision this turn runs under (hgl-ai#721); absent on other roles and
+    /// from older bridges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runbook: Option<crate::turns::TurnRunbook>,
 }
 
 /// A bridge process's heartbeat metadata. Older bridges advertise only the host.

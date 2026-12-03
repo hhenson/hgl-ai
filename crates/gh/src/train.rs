@@ -1,9 +1,12 @@
-//! Durable state for the landing train. Mutations are serialized by the landing lock
-//! and use the revision read with the state; a stale writer must start over.
+//! Durable state for the landing train. Mutations are serialized by the landing lock,
+//! fenced by the landing epoch (`HGL_STATE/landing.<repo>.t`, mirrored under the same
+//! fence to `HGL_STATE/train.<repo>` for the console), and checked against the revision
+//! read with the state; a stale or superseded writer must start over.
 
 pub(crate) mod ahead;
 mod front;
 pub mod history;
+mod pass_cache;
 pub(crate) use front::can_land_open;
 pub use front::{Front, land_front};
 
@@ -369,12 +372,33 @@ impl Left {
 pub struct Snapshot {
     pub train: Train,
     revision: u64,
+    /// True when the snapshot was read from the pre-fence legacy key `train.<repo>`
+    /// because `landing.<repo>.t` has never been written yet.
+    legacy: bool,
     coordinator: bool,
 }
 
-fn key(repo: &str) -> Result<String> {
+impl Snapshot {
+    /// The KV revision of the authoritative train state this snapshot was read or written at.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
+/// Authoritative fenced train-state key (`landing.<repo>.t`).
+pub fn key(repo: &str) -> Result<String> {
     hgl_ai_proto::build::check_repo(repo)?;
-    Ok(format!("train.{repo}"))
+    let k = crate::lock::train_key(repo);
+    hgl_ai_proto::check_state_key(&k)?;
+    Ok(k)
+}
+
+/// Legacy and console-mirror train-state key (`train.<repo>`).
+pub fn legacy_key(repo: &str) -> Result<String> {
+    hgl_ai_proto::build::check_repo(repo)?;
+    let k = format!("train.{repo}");
+    hgl_ai_proto::check_state_key(&k)?;
+    Ok(k)
 }
 
 /// The owner-maintained order is also used by the interim landing driver.
@@ -582,10 +606,55 @@ pub(crate) fn prioritize(candidates: &mut [crate::candidates::Candidate], order:
 }
 
 pub async fn read(bus: &Bus, repo: &str) -> Result<Snapshot> {
-    let Some(entry) = bus.state_get(&key(repo)?).await? else {
+    Box::pin(read_inner(bus, repo)).await
+}
+
+async fn read_inner(bus: &Bus, repo: &str) -> Result<Snapshot> {
+    let fenced = key(repo)?;
+    let (entry, rev) = match bus.state_last(&fenced).await {
+        Ok(last) => last,
+        Err(hgl_ai_bus::BusError::Undecodable { .. }) => {
+            return Err(Error::Invalid(
+                "unreadable train state; refusing to overwrite it".into(),
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(entry) = entry {
+        let train = serde_json::from_str(&entry.value).map_err(|_| {
+            Error::Invalid("unreadable train state; refusing to overwrite it".into())
+        })?;
+        return Ok(Snapshot {
+            train,
+            revision: entry.revision,
+            legacy: false,
+            coordinator: false,
+        });
+    }
+    if rev != 0 {
+        // `landing.<repo>.t` existed and was deleted/purged: do not resurrect legacy `train.<repo>`.
+        return Ok(Snapshot {
+            train: Train::default(),
+            revision: rev,
+            legacy: false,
+            coordinator: false,
+        });
+    }
+    let legacy = legacy_key(repo)?;
+    let entry = match bus.state_get(&legacy).await {
+        Ok(entry) => entry,
+        Err(hgl_ai_bus::BusError::Undecodable { .. }) => {
+            return Err(Error::Invalid(
+                "unreadable train state; refusing to overwrite it".into(),
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let Some(entry) = entry else {
         return Ok(Snapshot {
             train: Train::default(),
             revision: 0,
+            legacy: false,
             coordinator: false,
         });
     };
@@ -594,6 +663,7 @@ pub async fn read(bus: &Bus, repo: &str) -> Result<Snapshot> {
     Ok(Snapshot {
         train,
         revision: entry.revision,
+        legacy: true,
         coordinator: false,
     })
 }
@@ -753,25 +823,123 @@ async fn publish_view<G: crate::exec::Gh>(
     snapshot.train.view = Some(view);
     sync_view(&mut snapshot.train, repo, &hgl_ai_proto::utc_now_stamp());
     if snapshot.train.view == before {
+        // Repair a missing or lagging console mirror (`train.<repo>`) if a prior pass
+        // stopped between committing `landing.<repo>.t` and mirroring it.
+        if !snapshot.legacy && snapshot.revision != 0 {
+            let mirror = legacy_key(repo)?;
+            let value = serde_json::to_string(&snapshot.train)
+                .map_err(|_| Error::Invalid("cannot encode train state".into()))?;
+            let current = match bus.state_get(&mirror).await {
+                Ok(entry) => entry.map(|e| e.value),
+                Err(hgl_ai_bus::BusError::Undecodable { .. }) => None,
+                Err(e) => return Err(e.into()),
+            };
+            if current.as_deref() != Some(value.as_str()) {
+                lock.write_under_fence(bus, &mirror, &value).await?;
+            }
+        }
         return Ok(());
     }
     write(bus, repo, lock, snapshot).await
 }
 
-/// Write only while the repository's landing lock is held and still current.
-pub async fn write(bus: &Bus, repo: &str, lock: &LandLock, snapshot: &mut Snapshot) -> Result<()> {
+async fn check_snapshot_current(
+    bus: &Bus,
+    fenced: &str,
+    legacy: &str,
+    snapshot: &Snapshot,
+) -> Result<()> {
+    let (cur, cur_rev) = bus.state_last(fenced).await?;
+    if snapshot.legacy {
+        if cur_rev != 0 {
+            return Err(hgl_ai_bus::BusError::Conflict {
+                key: fenced.to_string(),
+                expected: 0,
+            }
+            .into());
+        }
+        let (_, legacy_rev) = bus.state_last(legacy).await?;
+        if legacy_rev != snapshot.revision {
+            return Err(hgl_ai_bus::BusError::Conflict {
+                key: legacy.to_string(),
+                expected: snapshot.revision,
+            }
+            .into());
+        }
+        return Ok(());
+    }
+    if cur_rev != snapshot.revision {
+        return Err(hgl_ai_bus::BusError::Conflict {
+            key: fenced.to_string(),
+            expected: snapshot.revision,
+        }
+        .into());
+    }
+    if cur_rev == 0 && cur.is_none() {
+        let (legacy_entry, _) = bus.state_last(legacy).await?;
+        if legacy_entry.is_some() {
+            return Err(hgl_ai_bus::BusError::Conflict {
+                key: legacy.to_string(),
+                expected: 0,
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn prepare_write(
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    snapshot: &mut Snapshot,
+) -> Result<(String, String, String)> {
     let expected = hgl_ai_proto::land_lock_key(repo);
     if lock.name() != expected {
         return Err(Error::Invalid("wrong landing lock for train".into()));
     }
+    let fenced = key(repo)?;
+    let legacy = legacy_key(repo)?;
     lock.confirm("train state write").await?;
+    check_snapshot_current(bus, &fenced, &legacy, snapshot).await?;
     sync_view(&mut snapshot.train, repo, &hgl_ai_proto::utc_now_stamp());
     let value = serde_json::to_string(&snapshot.train)
         .map_err(|_| Error::Invalid("cannot encode train state".into()))?;
-    snapshot.revision = bus
-        .state_update(&key(repo)?, &value, snapshot.revision)
-        .await?;
+    Ok((fenced, legacy, value))
+}
+
+pub(crate) async fn commit_fenced_write(
+    bus: &Bus,
+    lock: &LandLock,
+    snapshot: &mut Snapshot,
+    fenced: &str,
+    value: &str,
+) -> Result<()> {
+    let next = lock.record_write_seq(bus, fenced, Some(value)).await?;
+    snapshot.revision = next;
+    snapshot.legacy = false;
     Ok(())
+}
+
+pub(crate) async fn mirror_fenced_write(
+    bus: &Bus,
+    lock: &LandLock,
+    legacy: &str,
+    value: &str,
+) -> Result<()> {
+    lock.write_under_fence(bus, legacy, value).await
+}
+
+/// Write only while the repository's landing lock is held and its fence is still current.
+/// Commits `landing.<repo>.t` under the `landing.<repo>.*` fence and mirrors to
+/// `train.<repo>` under the same fence for the console.
+pub async fn write(bus: &Bus, repo: &str, lock: &LandLock, snapshot: &mut Snapshot) -> Result<()> {
+    Box::pin(async move {
+        let (fenced, legacy, value) = prepare_write(bus, repo, lock, snapshot).await?;
+        commit_fenced_write(bus, lock, snapshot, &fenced, &value).await?;
+        mirror_fenced_write(bus, lock, &legacy, &value).await
+    })
+    .await
 }
 
 /// Adapter for the gate's admission verdict; its implementation must evaluate the
@@ -949,6 +1117,21 @@ impl<G: crate::exec::Gh> GateAdapter<'_, G> {
         candidate: &crate::candidates::Candidate,
         base: &str,
     ) -> Result<Option<crate::gate::Outcome>> {
+        let position = BuildPosition {
+            base,
+            url: self.url,
+            prefix: None,
+            synthetic: false,
+        };
+        // Run the read-only gate before auto_land_block so unresolved/unreviewed
+        // candidates never pay tier/risk-high label/event reads, and never request
+        // builds until auto_land_block has cleared.
+        let outcome =
+            Box::pin(self.evaluate_position(candidate.number, &candidate.head, position, None))
+                .await?;
+        if !admits(&outcome) {
+            return Ok(None);
+        }
         if !matches!(
             crate::tier::auto_land_block(
                 self.gh,
@@ -964,9 +1147,20 @@ impl<G: crate::exec::Gh> GateAdapter<'_, G> {
         ) {
             return Ok(None);
         }
-        let outcome = self
-            .evaluate(candidate.number, &candidate.head, base)
-            .await?;
+        let outcome = if outcome.waiting_for_verdict
+            && self.builds.is_some()
+            && !read(self.bus, self.repo)
+                .await?
+                .train
+                .cars
+                .first()
+                .is_some_and(|car| car.pr != candidate.number)
+        {
+            self.evaluate(candidate.number, &candidate.head, base)
+                .await?
+        } else {
+            outcome
+        };
         Ok(admits(&outcome).then_some(outcome))
     }
 }
@@ -1249,6 +1443,7 @@ async fn admit_candidates<G: crate::exec::Gh, A: Admission>(
     }
     let mut added = Vec::new();
     let mut dry_run_tail: Option<&str> = None;
+    let mut main_sha: Option<String> = None;
     for candidate in candidates.iter().filter(|c| c.repo == repo) {
         if !ready_after_departure(&snapshot.train.left, candidate)
             || snapshot.train.cars.iter().any(|c| c.pr == candidate.number)
@@ -1264,7 +1459,14 @@ async fn admit_candidates<G: crate::exec::Gh, A: Admission>(
         if pr.state != "open" || pr.draft || pr.merged || pr.head != candidate.head {
             continue;
         }
-        let main = crate::gate::main_head(gh, settings, repo).await?;
+        let main = match &main_sha {
+            Some(sha) => sha.clone(),
+            None => {
+                let sha = crate::gate::main_head(gh, settings, repo).await?;
+                main_sha = Some(sha.clone());
+                sha
+            }
+        };
         let request = yielded_for(&snapshot.train.left, candidate.number);
         if request.is_some_and(|request| {
             request.from == candidate.head && (request.delegated || request.base == main)
@@ -4341,6 +4543,8 @@ pub async fn step<G: crate::exec::Gh>(
     dry_run: bool,
     builds: Option<&crate::gate::GateBuilds>,
 ) -> Result<Pass> {
+    let cached = pass_cache::PassCacheGh::new(gh);
+    let gh = &cached;
     let mut pass = Box::pin(step_pass(
         gh, settings, bus, repo, url, dry_run, builds, false,
     ))
@@ -4369,6 +4573,8 @@ pub async fn step_coordinator<G: crate::exec::Gh>(
     url: &str,
     builds: Option<&crate::gate::GateBuilds>,
 ) -> Result<Pass> {
+    let cached = pass_cache::PassCacheGh::new(gh);
+    let gh = &cached;
     // Keep the full train pass off the coordinator worker's stack.
     Box::pin(step_pass(gh, settings, bus, repo, url, false, builds, true))
         .instrument(tracing::info_span!(target: "hgl_ai_gh::budget", "train_step", repo))
@@ -4425,11 +4631,15 @@ async fn step_pass<G: crate::exec::Gh>(
             "train deferred while GitHub is on hold".into(),
         ));
     }
-    // Only skip a no-op. A pending write, departed car or order edit still needs reconciliation.
+    // Only skip a no-op. A pending write, departed car, or order edit still needs
+    // reconciliation, except a worker pass with only non-yielded departed cars on an idle repo.
     let snapshot = read(bus, repo).await?;
     if snapshot.train.pending.is_none()
         && snapshot.train.cars.is_empty()
-        && snapshot.train.left.is_empty()
+        && (snapshot.train.left.is_empty()
+            || (!coordinator
+                && !dry_run
+                && !snapshot.train.left.iter().any(|l| l.yielded.is_some())))
         && preferred_order(bus, repo).await?.is_empty()
         && bus
             .state_get(crate::state::KEY_PRS)
@@ -5983,6 +6193,9 @@ mod tests {
     #[test]
     fn invalid_repository_cannot_form_a_key() {
         assert!(key("a/b").is_err());
-        assert_eq!(key("hgl-ai").unwrap(), "train.hgl-ai");
+        assert!(legacy_key("a/b").is_err());
+        assert!(key(&"r".repeat(55)).is_err());
+        assert_eq!(key("hgl-ai").unwrap(), "landing.hgl-ai.t");
+        assert_eq!(legacy_key("hgl-ai").unwrap(), "train.hgl-ai");
     }
 }
