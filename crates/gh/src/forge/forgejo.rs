@@ -10,12 +10,14 @@
 //! - Comparisons (`compare_files`, `compare_changes`) are computed from the merge base (the
 //!   unique best common ancestor, found from `commits?sha=HEAD&not=BASE`) and two complete
 //!   recursive tree listings. Renames appear as a removal and an addition; line counts are
-//!   not part of the answer. `compare_diff_stats` needs line counts and cannot be satisfied.
+//!   not part of the answer.
 //! - Review threads are the conversations of the pull request's code comments (one per file
 //!   and line). Their resolution is the provider's own record (FORGE-5, slice 3b); until it
 //!   exists every thread is reported unresolved.
-//! - Closing issues are the references Forgejo itself closes on merge: closing keywords in
-//!   the pull request's description.
+//! - Closing issues are those Forgejo itself closes on merge: the last close or reopen
+//!   action it recorded from the pull request on each referenced issue's timeline.
+//! - Line counts (`compare_diff_stats`) come from an open pull request's own diff with the
+//!   same head and merge base; with none, the entry cannot be satisfied.
 //!
 //! Writes and landing (slices 3b and 3c) return [`Error::Unsupported`] with the entry's name.
 
@@ -57,6 +59,8 @@ const MAX_LIST: usize = 64 << 20;
 const MAX_DIFF: usize = 64 << 20;
 /// Most boundary commits examined when finding a merge base.
 const MAX_BOUNDARY: usize = 16;
+/// Most issues a pull request may reference before its closing set is refused.
+const MAX_REFERENCES: usize = 64;
 
 fn resp(what: &str, msg: &str) -> Error {
     Error::Response {
@@ -246,45 +250,77 @@ fn parse_review(v: &Value) -> Result<PullReview> {
     })
 }
 
-/// The closing references Forgejo acts on when a pull request merges: a closing keyword,
-/// an optional colon, then `#N` or `owner/repo#N`.
-static CLOSING: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(?:^|[\s(\[])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?[ \t]+(?:([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+))?#([0-9]+)(?:$|[\s.,;:!?)\]])",
-    )
-    .unwrap()
+/// Every issue a text could reference in any form Forgejo parses (`#N`, `!N`,
+/// `owner/repo#N`, a link to an issue or pull request): a superset of Forgejo's own
+/// references, so no reference Forgejo recorded is missed. Forgejo's record decides which
+/// of them close (see [`ForgejoForge::closing`]).
+static REFERENCE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+))?[#!]([0-9]+)").unwrap());
+static LINK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:issues|pulls)/([0-9]+)").unwrap()
 });
 
-fn closing_refs(full_repo: &str, body: &str) -> Vec<IssueRef> {
-    let mut out: Vec<IssueRef> = Vec::new();
-    // Each match consumes its trailing separator; scan again from that separator so
-    // `Fixes #1 fixes #2` finds both.
-    let mut at = 0;
-    while let Some(c) = CLOSING.captures_at(body, at) {
-        let whole = c.get(0).unwrap();
-        at = c.get(3).unwrap().end();
-        let Ok(number) = c[3].parse::<u64>() else {
-            continue;
+fn reference_candidates(full_repo: &str, text: &str, out: &mut BTreeSet<IssueRef>) {
+    let mut add = |owner: Option<&str>, name: Option<&str>, number: &str| {
+        let Ok(number) = number.parse::<u64>() else {
+            return;
         };
-        let repo = match (c.get(1), c.get(2)) {
-            (Some(owner), Some(name))
-                if hgl_ai_proto::build::check_repo(owner.as_str()).is_ok()
-                    && hgl_ai_proto::build::check_repo(name.as_str()).is_ok() =>
+        let repo = match (owner, name) {
+            (Some(o), Some(n))
+                if hgl_ai_proto::build::check_repo(o).is_ok()
+                    && hgl_ai_proto::build::check_repo(n).is_ok() =>
             {
-                format!("{}/{}", owner.as_str(), name.as_str())
+                format!("{o}/{n}")
             }
-            (None, None) => full_repo.to_owned(),
+            _ => full_repo.to_owned(),
+        };
+        if number != 0 {
+            out.insert(IssueRef::new(repo, number));
+        }
+    };
+    for c in REFERENCE.captures_iter(text) {
+        // `owner/repo#N` and, in case the prefix is not a repository, `#N` in this one.
+        add(
+            c.get(1).map(|m| m.as_str()),
+            c.get(2).map(|m| m.as_str()),
+            &c[3],
+        );
+        add(None, None, &c[3]);
+    }
+    for c in LINK.captures_iter(text) {
+        add(Some(&c[1]), Some(&c[2]), &c[3]);
+    }
+}
+
+/// The last cross-reference action recorded on an issue's timeline by pull request
+/// `full_repo#number`: `Some(true)` closes, `Some(false)` reopens, `None` neither.
+fn recorded_action(events: &[Value], full_repo: &str, number: u64) -> Result<Option<bool>> {
+    let mut last: Option<(u64, bool)> = None;
+    for e in events {
+        let closes = match e.get("ref_action").and_then(Value::as_str) {
+            Some("closes") => true,
+            Some("reopens") => false,
             _ => continue,
         };
-        let issue = IssueRef::new(repo, number);
-        if number != 0 && !out.contains(&issue) {
-            out.push(issue);
+        let Some(by) = e.get("ref_issue").filter(|v| v.is_object()) else {
+            continue;
+        };
+        let same_repo = by
+            .pointer("/repository/full_name")
+            .and_then(Value::as_str)
+            .is_some_and(|r| r.eq_ignore_ascii_case(full_repo));
+        if !same_repo || by.get("number").and_then(Value::as_u64) != Some(number) {
+            continue;
         }
-        if at <= whole.start() {
-            break;
+        let id = e
+            .get("id")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| resp("issue timeline", "reference without an id"))?;
+        if last.is_none_or(|(prev, _)| id > prev) {
+            last = Some((id, closes));
         }
     }
-    out
+    Ok(last.map(|(_, closes)| closes))
 }
 
 /// One entry of a tree listing.
@@ -409,7 +445,8 @@ impl ForgejoForge {
         format!("{}/{}", self.api_base(), relative.trim_start_matches('/'))
     }
 
-    /// One authenticated read. `Ok(None)` is HTTP 404. Errors carry no reply body.
+    /// One authenticated read. `Ok(None)` is HTTP 404; any status but 200 and 404 is an
+    /// error (a partial 206 included). Errors carry no reply body.
     async fn fetch(
         &self,
         url: &str,
@@ -423,7 +460,7 @@ impl ForgejoForge {
             .ok_or_else(|| Error::Auth("no forge read credential for this repository".into()))?;
         let reply = self.transport.get(url, accept, Some(token), max).await?;
         match reply.status {
-            200..=299 => Ok(Some(reply)),
+            200 => Ok(Some(reply)),
             404 => Ok(None),
             401 | 403 => Err(Error::Auth(format!(
                 "the forge refused the read credential for {what} (HTTP {})",
@@ -455,6 +492,13 @@ impl ForgejoForge {
     /// A complete paged list: every page read, `X-Total-Count` present and consistent, the
     /// item count equal to it, no item ID repeated, and every continuation inside the API base.
     async fn list(&self, what: &str, relative: &str) -> Result<Vec<Value>> {
+        self.list_opt(what, relative)
+            .await?
+            .ok_or_else(|| not_found(what))
+    }
+
+    /// As [`Self::list`]; `Ok(None)` when the first page is HTTP 404.
+    async fn list_opt(&self, what: &str, relative: &str) -> Result<Option<Vec<Value>>> {
         let sep = if relative.contains('?') { '&' } else { '?' };
         let mut next = Some(self.url(&format!("{relative}{sep}limit={PAGE_LIMIT}")));
         let mut items = Vec::new();
@@ -467,16 +511,12 @@ impl ForgejoForge {
             if pages > exec::MAX_PAGES {
                 return Err(resp(what, "too many pages"));
             }
-            let reply = self
-                .fetch(&url, Accept::Json, MAX_JSON, what)
-                .await?
-                .ok_or_else(|| {
-                    if pages == 1 {
-                        not_found(what)
-                    } else {
-                        resp(what, "a continuation page is missing")
-                    }
-                })?;
+            let Some(reply) = self.fetch(&url, Accept::Json, MAX_JSON, what).await? else {
+                if pages == 1 {
+                    return Ok(None);
+                }
+                return Err(resp(what, "a continuation page is missing"));
+            };
             bytes = bytes.saturating_add(reply.body.len());
             if bytes > MAX_LIST {
                 return Err(Error::ResponseTooLarge);
@@ -526,7 +566,7 @@ impl ForgejoForge {
                 "incomplete list (fewer items than X-Total-Count)",
             ));
         }
-        Ok(items)
+        Ok(Some(items))
     }
 
     /// Commits reachable from `from` and not from `not`: their count, or `None` when either
@@ -541,12 +581,23 @@ impl ForgejoForge {
         else {
             return Ok(None);
         };
-        reply
+        let count = reply
             .total_count
             .as_deref()
             .and_then(|t| t.trim().parse::<usize>().ok())
-            .map(Some)
-            .ok_or_else(|| resp("commit count", "no X-Total-Count"))
+            .ok_or_else(|| resp("commit count", "no X-Total-Count"))?;
+        // The limit-one page must agree with the count: empty for zero, one commit
+        // reachable from `from` otherwise.
+        let page = match serde_json::from_str::<Value>(&reply.body) {
+            Ok(Value::Array(page)) => page,
+            _ => return Err(resp("commit count", "page is not a JSON array")),
+        };
+        match (count, page.as_slice()) {
+            (0, []) => {}
+            (n, [c]) if n > 0 && sha_at(c, "/sha").is_some() => {}
+            _ => return Err(resp("commit count", "count and page disagree")),
+        }
+        Ok(Some(count))
     }
 
     /// Every commit reachable from `head` and not from `base`, as `sha -> parents`.
@@ -620,6 +671,7 @@ impl ForgejoForge {
     async fn tree(&self, api: &str, sha: &str, recursive: bool) -> Result<Option<Vec<TreeEntry>>> {
         let what = "tree";
         let mut entries = Vec::new();
+        let mut paths = BTreeSet::new();
         let mut total: Option<usize> = None;
         for page in 1..=exec::MAX_PAGES {
             let url = self.url(&format!(
@@ -671,6 +723,10 @@ impl ForgejoForge {
                 };
                 if hgl_ai_proto::check_head(&entry.sha).is_err() {
                     return Err(resp(what, "malformed tree entry"));
+                }
+                // A path seen twice (a page repeated or shifted) is not a complete listing.
+                if !paths.insert(entry.path.clone()) {
+                    return Err(incomplete("a tree path repeats"));
                 }
                 entries.push(entry);
             }
@@ -741,17 +797,190 @@ impl ForgejoForge {
             .await
     }
 
-    async fn closing(&self, repo: &str, number: u64) -> Result<Vec<IssueRef>> {
+    /// The issues pull request `number` closes when merged, as Forgejo itself resolves them:
+    /// for each issue its title, description, comments or code comments could reference,
+    /// the last close or reopen action Forgejo recorded from this pull request on that
+    /// issue's timeline (Forgejo has already applied its permission rule there). More
+    /// candidates than [`MAX_REFERENCES`] cannot be shown complete: `entry` is refused.
+    async fn closing(&self, repo: &str, number: u64, entry: &str) -> Result<Vec<IssueRef>> {
+        let what = "linked issues";
+        let api = self.repo_api(repo)?;
+        let full = self.full(repo).to_ascii_lowercase();
         let pr = self.pr_value(repo, number, MAX_JSON).await?;
         if pr.get("number").and_then(Value::as_u64) != Some(number) {
-            return Err(resp("linked issues", "read a different pull request"));
+            return Err(resp(what, "read a different pull request"));
         }
-        let body = match pr.get("body") {
-            Some(Value::String(body)) => body.as_str(),
-            Some(Value::Null) => "",
-            _ => return Err(resp("linked issues", "no pull request body")),
+        let text = |v: &Value, k: &str| match v.get(k) {
+            Some(Value::String(s)) => Ok(s.clone()),
+            Some(Value::Null) => Ok(String::new()),
+            _ => Err(resp(what, "a referencing text is missing")),
         };
-        Ok(closing_refs(&self.full(repo).to_ascii_lowercase(), body))
+        let mut texts = vec![text(&pr, "title")?, text(&pr, "body")?];
+        for c in self
+            .list("issue comments", &format!("{api}/issues/{number}/comments"))
+            .await?
+        {
+            texts.push(text(&c, "body")?);
+        }
+        for c in self.code_comments(&api, number).await? {
+            texts.push(text(&c, "body")?);
+        }
+        let mut candidates = BTreeSet::new();
+        for t in &texts {
+            reference_candidates(&full, t, &mut candidates);
+        }
+        candidates.remove(&IssueRef::new(full.clone(), number));
+        if candidates.len() > MAX_REFERENCES {
+            return Err(Error::Unsupported(entry.into()));
+        }
+        let mut out = Vec::new();
+        for issue in candidates {
+            let issue_api = Self::issue_api(&issue)?;
+            let Some(events) = self
+                .list_opt(
+                    "issue timeline",
+                    &format!("{issue_api}/issues/{}/timeline", issue.number),
+                )
+                .await?
+            else {
+                continue;
+            };
+            if recorded_action(&events, &full, number)? == Some(true) {
+                out.push(issue);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every code comment of pull request `number`, complete: each review's comments
+    /// read and counted, and no comment ID repeated within or across reviews.
+    async fn code_comments(&self, api: &str, number: u64) -> Result<Vec<Value>> {
+        let what = "review threads";
+        let reviews = self
+            .list(what, &format!("{api}/pulls/{number}/reviews"))
+            .await?;
+        let mut ids = BTreeSet::new();
+        let mut out = Vec::new();
+        for review in &reviews {
+            let id = review
+                .get("id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| resp(what, "review without an id"))?;
+            let count = review
+                .get("comments_count")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| resp(what, "review without comments_count"))?;
+            if count == 0 {
+                continue;
+            }
+            let comments = match self
+                .get(
+                    what,
+                    &format!("{api}/pulls/{number}/reviews/{id}/comments"),
+                    MAX_JSON,
+                )
+                .await?
+            {
+                Value::Array(list) => list,
+                _ => return Err(resp(what, "missing review comments array")),
+            };
+            if comments.len() as u64 != count {
+                return Err(resp(what, "review comments differ from comments_count"));
+            }
+            for c in comments {
+                let cid = c
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| resp(what, "review comment without an id"))?;
+                if !ids.insert(cid) {
+                    return Err(resp(what, "a review comment repeats"));
+                }
+                out.push(c);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The pull request's head, base and merge base, each a 40-hex commit.
+    fn pr_commits(what: &str, pr: &Value) -> Result<[String; 3]> {
+        let get = |p: &str| {
+            sha_at(pr, p)
+                .map(str::to_owned)
+                .ok_or_else(|| resp(what, "no head, base or merge base of 40 hex"))
+        };
+        Ok([get("/head/sha")?, get("/base/sha")?, get("/merge_base")?])
+    }
+
+    /// The complete changed files of pull request `number`, bound to one head, base and
+    /// merge base read before and after the pages, every filename once, and their number
+    /// equal to the pull request's `changed_files`. With `counts`, the line counts must
+    /// also sum to the pull request's `additions` and `deletions`.
+    async fn pr_file_list(
+        &self,
+        repo: &str,
+        number: u64,
+        counts: bool,
+    ) -> Result<([String; 3], Vec<ChangedFile>)> {
+        let what = "pull request files";
+        let api = self.repo_api(repo)?;
+        let before = self.pr_value(repo, number, MAX_JSON).await?;
+        let commits = Self::pr_commits(what, &before)?;
+        let list = self
+            .list(what, &format!("{api}/pulls/{number}/files"))
+            .await?;
+        let mut names = BTreeSet::new();
+        let mut files = Vec::with_capacity(list.len());
+        for f in &list {
+            let path = str_at(f, "/filename")
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| resp(what, "missing filename"))?;
+            if !names.insert(path.clone()) {
+                return Err(resp(what, "a filename repeats"));
+            }
+            let status = str_at(f, "/status").ok_or_else(|| resp(what, "missing status"))?;
+            let previous_path = match f.get("previous_filename") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if s.is_empty() => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => return Err(resp(what, "malformed previous_filename")),
+            };
+            let lines = |k: &str| match f.get(k) {
+                Some(v) => v.as_u64().ok_or_else(|| resp(what, "malformed line count")),
+                None if !counts => Ok(0),
+                None => Err(resp(what, "missing line count")),
+            };
+            files.push(ChangedFile {
+                path,
+                previous_path,
+                status: file_status(&status),
+                additions: lines("additions")?,
+                deletions: lines("deletions")?,
+            });
+        }
+        let after = self.pr_value(repo, number, MAX_JSON).await?;
+        if Self::pr_commits(what, &after)? != commits {
+            return Err(resp(
+                what,
+                "the pull request moved while its files were read",
+            ));
+        }
+        let total = |k: &str| after.get(k).and_then(Value::as_u64);
+        if total("changed_files") != Some(files.len() as u64) {
+            return Err(resp(
+                what,
+                "file count differs from the pull request's changed_files",
+            ));
+        }
+        if counts
+            && (total("additions") != Some(files.iter().map(|f| f.additions).sum())
+                || total("deletions") != Some(files.iter().map(|f| f.deletions).sum()))
+        {
+            return Err(resp(
+                what,
+                "line counts differ from the pull request's totals",
+            ));
+        }
+        Ok((commits, files))
     }
 
     async fn branch_head(&self, repo: &str, max: usize) -> Result<Option<String>> {
@@ -767,15 +996,23 @@ impl ForgejoForge {
             .ok_or_else(|| resp("main branch", "no commit.id of 40 hex"))
     }
 
+    /// The commit `sha`, or `None` when absent; a reply naming another commit is an error.
     async fn commit(&self, repo: &str, sha: &str) -> Result<Option<Value>> {
         check_sha("commit", sha)?;
         let api = self.repo_api(repo)?;
-        self.get_opt(
-            "commit",
-            &format!("{api}/git/commits/{sha}?stat=false&verification=false&files=false"),
-            MAX_JSON,
-        )
-        .await
+        let commit = self
+            .get_opt(
+                "commit",
+                &format!("{api}/git/commits/{sha}?stat=false&verification=false&files=false"),
+                MAX_JSON,
+            )
+            .await?;
+        if let Some(c) = &commit
+            && sha_at(c, "/sha") != Some(sha)
+        {
+            return Err(resp("git/commits", "reply names a different commit"));
+        }
+        Ok(commit)
     }
 }
 
@@ -953,42 +1190,51 @@ impl Forge for ForgejoForge {
         self.changes(repo, base, head).await
     }
 
+    /// Line counts exist only in a pull request's own diff: answered from an open pull
+    /// request at `head` whose merge base is that of `base` and `head` (the same
+    /// comparison), with its counts checked against its totals; otherwise not satisfied.
     async fn compare_diff_stats(
         &self,
-        _repo: &str,
-        _base: &str,
-        _head: &str,
+        repo: &str,
+        base: &str,
+        head: &str,
         _expected_files: Option<usize>,
     ) -> Result<Vec<ChangedFile>> {
+        check_sha("comparison", base)?;
+        check_sha("comparison", head)?;
+        let api = self.repo_api(repo)?;
+        let merge_base = self.merge_base(&api, base, head).await?;
+        let open = self
+            .list("open PRs", &format!("{api}/pulls?state=open"))
+            .await?;
+        for pr in &open {
+            if sha_at(pr, "/head/sha") != Some(head)
+                || sha_at(pr, "/merge_base") != Some(merge_base.as_str())
+            {
+                continue;
+            }
+            let number = pr
+                .get("number")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| resp("open PRs", "invalid number"))?;
+            let ([at, _, from], files) = self.pr_file_list(repo, number, true).await?;
+            if at != head || from != merge_base {
+                return Err(resp("comparison", "the pull request moved"));
+            }
+            return Ok(files);
+        }
         Err(Error::Unsupported("compare_diff_stats".into()))
     }
 
     async fn pr_files(&self, repo: &str, number: u64) -> Result<Vec<PrFile>> {
-        let api = self.repo_api(repo)?;
-        let list = self
-            .list("pull request files", &format!("{api}/pulls/{number}/files"))
-            .await?;
-        let mut files = Vec::with_capacity(list.len());
-        for f in &list {
-            let name = str_at(f, "/filename")
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| resp("pull request files", "missing filename"))?;
-            let status =
-                str_at(f, "/status").ok_or_else(|| resp("pull request files", "missing status"))?;
-            files.push(PrFile {
-                name,
-                status: file_status(&status),
-            });
-        }
-        // The files list is the server's diff; check it against the pull request's own count.
-        let pr = self.pr_value(repo, number, MAX_JSON).await?;
-        if pr.get("changed_files").and_then(Value::as_u64) != Some(files.len() as u64) {
-            return Err(resp(
-                "pull request files",
-                "file count differs from the pull request's changed_files",
-            ));
-        }
-        Ok(files)
+        let (_, files) = self.pr_file_list(repo, number, false).await?;
+        Ok(files
+            .into_iter()
+            .map(|f| PrFile {
+                name: f.path,
+                status: f.status,
+            })
+            .collect())
     }
 
     async fn pr_diff(&self, repo: &str, number: u64) -> Result<String> {
@@ -1045,56 +1291,20 @@ impl Forge for ForgejoForge {
 
     async fn review_threads(&self, repo: &str, number: u64) -> Result<Vec<ReviewThread>> {
         let api = self.repo_api(repo)?;
-        let reviews = self
-            .list("review threads", &format!("{api}/pulls/{number}/reviews"))
-            .await?;
         // (path, signed line) -> comments of that conversation.
         let mut conversations: BTreeMap<(String, i64), Vec<Value>> = BTreeMap::new();
-        for review in &reviews {
-            let id = review
-                .get("id")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| resp("review threads", "review without an id"))?;
-            let count = review
-                .get("comments_count")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| resp("review threads", "review without comments_count"))?;
-            if count == 0 {
-                continue;
-            }
-            let comments = match self
-                .get(
-                    "review threads",
-                    &format!("{api}/pulls/{number}/reviews/{id}/comments"),
-                    MAX_JSON,
-                )
-                .await?
-            {
-                Value::Array(list) => list,
-                _ => return Err(resp("review threads", "missing review comments array")),
+        for c in self.code_comments(&api, number).await? {
+            let path = str_at(&c, "/path")
+                .filter(|p| !p.is_empty())
+                .ok_or_else(|| resp("review threads", "review comment without a path"))?;
+            let line = |k: &str| {
+                c.get(k)
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| resp("review threads", "review comment without a line"))
             };
-            if comments.len() as u64 != count {
-                return Err(resp(
-                    "review threads",
-                    "review comments differ from comments_count",
-                ));
-            }
-            for c in comments {
-                let path = str_at(&c, "/path")
-                    .filter(|p| !p.is_empty())
-                    .ok_or_else(|| resp("review threads", "review comment without a path"))?;
-                let line = |k: &str| {
-                    c.get(k)
-                        .and_then(Value::as_u64)
-                        .ok_or_else(|| resp("review threads", "review comment without a line"))
-                };
-                let (new, old) = (line("position")?, line("original_position")?);
-                let signed = if new > 0 { new as i64 } else { -(old as i64) };
-                if c.get("id").and_then(Value::as_u64).is_none() {
-                    return Err(resp("review threads", "review comment without an id"));
-                }
-                conversations.entry((path, signed)).or_default().push(c);
-            }
+            let (new, old) = (line("position")?, line("original_position")?);
+            let signed = if new > 0 { new as i64 } else { -(old as i64) };
+            conversations.entry((path, signed)).or_default().push(c);
         }
         let pr_url = format!(
             "{}/{}/pulls/{number}/files",
@@ -1176,11 +1386,11 @@ impl Forge for ForgejoForge {
     }
 
     async fn closing_issues(&self, repo: &str, number: u64) -> Result<Vec<IssueRef>> {
-        self.closing(repo, number).await
+        self.closing(repo, number, "closing_issues").await
     }
 
     async fn verified_closing_issues(&self, repo: &str, number: u64) -> Result<Vec<IssueRef>> {
-        self.closing(repo, number)
+        self.closing(repo, number, "verified_closing_issues")
             .await
             .map_err(crate::redacted_gh_error(
                 "reading closing issues for the owner gate",

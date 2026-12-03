@@ -40,31 +40,50 @@ fn tree_ids_match_git() {
 }
 
 #[test]
-fn closing_references_follow_forgejo_keywords() {
-    let refs = |body: &str| closing_refs("o/r", body);
+fn reference_candidates_cover_every_form_forgejo_parses() {
+    let refs = |text: &str| {
+        let mut out = BTreeSet::new();
+        reference_candidates("o/r", text, &mut out);
+        out.into_iter().collect::<Vec<_>>()
+    };
     assert_eq!(
-        refs("closes #1\nFIXED: #2 (resolve #3)"),
+        refs("closes#1, see !2 and Other/Repo#9: https://forge.test/x/o2/r2/pulls/3"),
         [
             IssueRef::new("o/r", 1),
             IssueRef::new("o/r", 2),
-            IssueRef::new("o/r", 3)
+            IssueRef::new("o/r", 9),
+            IssueRef::new("o2/r2", 3),
+            IssueRef::new("other/repo", 9),
         ]
     );
+    // A prefix that is not a repository still yields this repository's number.
+    assert_eq!(refs("../x#4"), [IssueRef::new("o/r", 4)]);
+    assert!(refs("#0 none here").is_empty());
+}
+
+#[test]
+fn the_last_recorded_action_from_this_pull_request_decides() {
+    let x = |id: u64, action: &str, repo: &str, n: u64| {
+        serde_json::json!({"id": id, "ref_action": action,
+            "ref_issue": {"number": n, "repository": {"full_name": repo}}})
+    };
+    let got = |events: Vec<Value>| recorded_action(&events, "o/r", 7).unwrap();
+    assert_eq!(got(vec![x(1, "closes", "O/R", 7)]), Some(true));
     assert_eq!(
-        refs("Fixes Other/Repo#9."),
-        [IssueRef::new("other/repo", 9)]
+        got(vec![x(2, "reopens", "o/r", 7), x(1, "closes", "o/r", 7)]),
+        Some(false)
     );
-    for none in [
-        "refs #1",
-        "closes#1",
-        "preclose #1",
-        "closes #1a",
-        "closes #0",
-        "closes ../x#1",
-        "",
-    ] {
-        assert!(refs(none).is_empty(), "{none:?}");
-    }
+    assert_eq!(
+        got(vec![x(1, "closes", "o/r", 8), x(2, "closes", "x/r", 7)]),
+        None
+    );
+    assert_eq!(
+        got(vec![x(1, "none", "o/r", 7), x(2, "neutered", "o/r", 7)]),
+        None
+    );
+    let no_id = vec![serde_json::json!({"ref_action": "closes",
+        "ref_issue": {"number": 7, "repository": {"full_name": "o/r"}}})];
+    assert!(recorded_action(&no_id, "o/r", 7).is_err());
 }
 
 #[test]
