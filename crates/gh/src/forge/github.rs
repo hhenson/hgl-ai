@@ -101,6 +101,16 @@ pub(crate) fn issue_url(resolved: &ResolvedRepo, number: u64) -> String {
     )
 }
 
+/// Git uses the `gh` credential (the API writer's) only for GitHub's HTTPS URL of the
+/// repository on the default API; SSH and other hosts use an identity of their own.
+pub(crate) fn git_push_uses_api_principal(resolved: &ResolvedRepo, url: &str) -> bool {
+    resolved.is_default_github_api()
+        && url
+            .strip_prefix(&format!("{DEFAULT_WEB_BASE}/"))
+            .map(|path| path.strip_suffix(".git").unwrap_or(path))
+            .is_some_and(|path| path.eq_ignore_ascii_case(&resolved.full_name()))
+}
+
 /// Web URL of a pull request on GitHub.
 pub(crate) fn pr_url(resolved: &ResolvedRepo, number: u64) -> String {
     format!(

@@ -78,6 +78,15 @@ impl ResolvedRepo {
     pub(crate) fn is_default_github_api(&self) -> bool {
         github::is_default_api_base(&self.api_base)
     }
+
+    /// Whether a Git push to `url` reaches this repository under the same credential as the
+    /// forge API writes.
+    pub(crate) fn git_push_uses_api_principal(&self, url: &str) -> bool {
+        match self.provider {
+            ForgeProvider::Github => github::git_push_uses_api_principal(self, url),
+            ForgeProvider::Forgejo => false,
+        }
+    }
 }
 
 /// Private, role-scoped credential references supplied separately from public repo metadata.

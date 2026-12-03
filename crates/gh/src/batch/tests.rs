@@ -856,4 +856,34 @@ async fn batch_checks_the_account_that_writes() {
     };
     assert!(service.github_writer().await.is_err());
     assert!(gh.calls().is_empty());
+
+    // r6 5984 finding 2: the Git push must reach this repository with the API writer's
+    // credential; an SSH or other-repository destination is refused before any request.
+    s.resolved_repos.remove(REPO);
+    for url in [
+        format!("git@github.com:{}.git", s.full(REPO)),
+        "https://github.com/someone/else.git".to_string(),
+        format!("https://git.example.test/{}.git", s.full(REPO)),
+    ] {
+        s.clone_url = url.clone();
+        let gh =
+            crate::exec::fake::FakeGh::default().on("user", &json!({"login": writer}).to_string());
+        let service = Service {
+            gh: &gh,
+            settings: &s,
+            bus: &bus,
+            repo: REPO,
+        };
+        assert!(service.github_writer().await.is_err(), "{url}");
+        assert!(gh.calls().is_empty(), "{url}");
+    }
+    s.clone_url = format!("https://github.com/{}.git", s.full(REPO));
+    let gh = crate::exec::fake::FakeGh::default().on("user", &json!({"login": writer}).to_string());
+    let service = Service {
+        gh: &gh,
+        settings: &s,
+        bus: &bus,
+        repo: REPO,
+    };
+    service.github_writer().await.unwrap();
 }

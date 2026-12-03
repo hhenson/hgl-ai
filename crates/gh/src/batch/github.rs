@@ -26,6 +26,18 @@ impl<G: Gh> Service<'_, G> {
                 "batch writes reach only the default GitHub API; this repository resolves elsewhere",
             ));
         }
+        // The branch push goes through Git: only GitHub's HTTPS URL of this repository uses
+        // the same `gh` credential as the API writes. A local path (a rehearsal or fixture
+        // repository) has no forge principal. Any other destination, SSH included, is refused
+        // before publication.
+        let url = self.settings.clone_url_for(self.repo);
+        let same_repo = resolved.git_push_uses_api_principal(&url);
+        let local = url.starts_with('/') && !url.contains("..");
+        if !same_repo && !local {
+            return Err(invalid(
+                "batch publication pushes only to this repository's GitHub HTTPS URL, where Git uses the API writer's credential",
+            ));
+        }
         crate::forge::for_resolved(
             Some(self.gh),
             resolved,
