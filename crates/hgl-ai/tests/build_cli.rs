@@ -1908,6 +1908,113 @@ printf '%s\n%s\n' "$TMPDIR" "$CARGO_TARGET_DIR"'''
     assert!(Path::new(target).ends_with("target"));
 }
 
+/// hgl-ai#843: a confined seat submits a recipe build. The seat profile passes the
+/// configuration, the configuration directory's handle (the shared client-relabel
+/// lock) and the hub credential; a file in the configuration directory without its
+/// own grant stays unreadable, and the run's summary reaches the hub.
+#[test]
+fn seat_submits_a_recipe_build_under_its_profile() {
+    if !cfg!(target_os = "macos") {
+        eprintln!("skipped: the seat profile runs under sandbox-exec on macOS");
+        return;
+    }
+    use hgl_ai_seatbelt::{Launch, Mode, Network, Role};
+    let Some(hub) = Hub::start("seat-build") else {
+        return;
+    };
+    let o = hub.run(&["init"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let dir = &hub.dir.0;
+    let task = dir.join("work/w1/demo-1");
+    let src = task.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("main.c"), "int main(void) { return 0; }\n").unwrap();
+    git(&src, &["init", "-q"]);
+    git(&src, &["add", "."]);
+    git(&src, &["commit", "-qm", "fixture"]);
+    // A sibling of the configuration, in the same directory, with no grant.
+    let secret = dir.join("secret.token");
+    std::fs::write(&secret, "fixture\n").unwrap();
+    let recipe = dir.join("recipe.toml");
+    std::fs::write(
+        &recipe,
+        format!(
+            "repo = \"demo\"\nenv = {{ SECRET = {} }}\n[[step]]\nname = \"submit\"\nrun = '''\nset -eu\nif cat \"$SECRET\" >/dev/null 2>&1; then\n  echo \"read an un-granted file\" >&2; exit 1\nfi\nprintf submitted\n'''\n",
+            toml::Value::String(secret.display().to_string())
+        ),
+    )
+    .unwrap();
+    // The seat launch, as the bridge composes it (crates/bridge/src/seatbelt.rs): the
+    // configuration and its directory handle, the hub credential, the toolchain, and
+    // the task directory as the work grant.
+    let mode = if hgl_ai_seatbelt::is_console_developer().unwrap() {
+        Mode::SingleUser
+    } else {
+        Mode::MultiUser
+    };
+    let cache = dir.join("seat-cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let port = hgl_ai_config::Config::load(&hub.config)
+        .unwrap()
+        .hub
+        .url
+        .parse::<async_nats::ServerAddr>()
+        .unwrap()
+        .port();
+    let mut run = Launch::new(
+        Role::Seat,
+        Network::Seat(port),
+        mode,
+        &task,
+        &cache,
+        dir,
+        None,
+    )
+    .unwrap();
+    run.grant_program(Path::new(env!("CARGO_BIN_EXE_hgl-ai")))
+        .unwrap();
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.clone());
+    run.toolchain(&home).unwrap();
+    let config = run.grant(&hub.config, false).unwrap();
+    run.set_env("HGL_AI_CONFIG", config);
+    run.grant_dir_open(hub.config.parent().unwrap()).unwrap();
+    let token = run.grant(&dir.join("hub.token"), false).unwrap();
+    run.set_env("HGL_AI_HUB_CREDENTIAL", token);
+    run.set_env("CARGO_HOME", cache.join("cargo"));
+    let mut cmd = run
+        .command(Path::new(env!("CARGO_BIN_EXE_hgl-ai")))
+        .unwrap();
+    cmd.args(["--json", "build", "run", "demo", "--recipe"])
+        .arg(&recipe)
+        .current_dir(&task)
+        .env("HGL_AI_TASK_DIR", &task)
+        .env("HGL_AI_SEAT", "w1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("HGL_AI_TURN")
+        .env_remove("HGL_AI_LOG");
+    let o = cmd.output().unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    let s: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(s["status"], "pass", "{}", text(&o));
+    assert_eq!(s["requester"], "w1");
+    let id = s["id"].as_str().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(task.join("build-logs").join(id).join("submit.log"))
+            .unwrap()
+            .trim(),
+        "submitted"
+    );
+    // The summary reached the hub through the seat's own credential.
+    let o = hub.run(&["--json", "build", "status", id]);
+    assert!(o.status.success(), "{}", text(&o));
+    let s: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(s["status"], "pass");
+    assert_eq!(s["requester"], "w1");
+}
+
 #[test]
 fn build_watch_wrapper_omits_a_blank_watermark() {
     use std::os::unix::fs::PermissionsExt;
