@@ -475,33 +475,33 @@ standing Ready while it is retained.
      look like them are dropped. It uses the host's git identity (the fleet bot) and runs
      no hook: every git command of a step, the fetch of origin's head included, sets
      `core.hooksPath=/dev/null` and `core.fsmonitor=false`.
-  5. Before anything is staged, HEAD must hold the commit `work.json` records as on
-     origin (`pushed`) and the one owed to it (`pending`); else the step is blocked as
-     rewritten history, naming the commit. Changes are staged and checked in a copy of the
-     index (a lock on it no running process holds is removed) and made into a commit
-     object on that head. The commit is journaled in `work.json` (`committing`), then the
-     branch moves to it by compare-and-set on the head read (`update-ref --create-reflog`;
-     a branch moved meanwhile refuses it), then the copy replaces the index. A refusal, or
-     a step stopped before the branch moved, leaves the tree's index as it was. The next
-     step finishes a journaled commit first, and owes it in every case; an ancestry lookup
-     that fails fails the step and keeps the journal and the debt. `refs/hgl-ai/owed/<local>`
-     keeps the journaled or owed commit reachable until origin holds it. Unmerged entries
-     in the index are someone else's merge, even one naming the same heads: then neither
-     the branch, the merge nor the index is touched. Otherwise, on the branch: its own merge
-     (`MERGE_HEAD` naming exactly its merge heads, journaled) is ended, and its own index
-     (unchanged since, by SHA-256, journaled) becomes the commit's, compared and replaced
-     under git's `index.lock` taken exclusively (held by anyone else: left); a merge or
-     index of anyone else's is left. At its parent, with no merge but its own in progress
-     and every path it changed as it left them in the tree, the exact commit is applied by
-     compare-and-set. Otherwise the branch is left, and a HEAD lacking the commit is refused.
-     No reflog is read. The patch is read with `--submodule=short`, and a gitlink's
-     directory has no size. Its file sections pair with `--name-status -z` entries (a
-     typechange is two sections of one path); counts that differ fail the step. The commit made, or with none the head read, is the exact commit recorded and
-     pushed; HEAD is not read again. Refused, with
-     the files or lines named (bounded, escaped): an empty message; unmerged paths;
-     conflict markers, of each path's `conflict-marker-size`, in a merge's resolution; a
-     file or added line `[github] hygiene_files`/`hygiene_lines` matches; a file over
-     `[bridge] max_file_bytes` (default 5 MB). HEAD detached or on another branch, or a
+  5. The head is read by pinning it (`refs/hgl-ai/head/<local>`, one ref update), and is
+     the only head the step uses. Before anything is staged it must hold the commit
+     `work.json` records as on origin (`pushed`) and the one owed (`pending`); else the
+     step is blocked as rewritten history, naming the commit. Changes are staged and
+     checked in a private index (named afresh each step; leftovers are removed under
+     `work.lock`) and made into a commit object on that head, pinned
+     (`refs/hgl-ai/owed/<local>`, kept until origin holds it) and journaled in `work.json`
+     (`committing`). Then, under git's `index.lock` taken exclusively by the step: no
+     unmerged entries and no merge but the commit's own, the branch moved by compare-and-
+     set from the head read, the commit's own merge state removed, and, when the index is
+     still the one it was made from (by SHA-256), the private index installed through the
+     lock. A lock held by anyone else refuses the step; the step never removes an
+     `index.lock` it did not take (a git waiting for its editor may own one with its
+     descriptor closed). Refused before the branch moved, nothing changed and the journal
+     goes. The journal is replaced by the debt only after the final ancestry check, in one
+     write. The next step finishes a journaled commit first, the same way and under the
+     same lock: on the branch, or at its parent with every path it changed as it left them
+     in the tree, it is applied and finished; otherwise the branch is left. It is owed in
+     every case, and a HEAD lacking it is refused. An ancestry lookup that fails, or the
+     lock held by another git, fails the step and keeps the journal and the debt. No
+     reflog is read. The patch is read with `--submodule=short`, and a gitlink's
+     directory has no size; its file sections pair with `--name-status -z` entries (a
+     typechange is two sections of one path), and counts that differ fail the step.
+     Refused, with the files or lines named (bounded, escaped): an empty message;
+     unmerged paths; conflict markers, of each path's `conflict-marker-size`, in a
+     merge's resolution; a file or added line `[github] hygiene_files`/`hygiene_lines`
+     matches; a file over `[bridge] max_file_bytes` (default 5 MB). HEAD detached or on another branch, or a
      rebase, cherry-pick, revert or bisect in progress, is blocked. At turn end the tree
      stays as it is, and `work.json` `held` records why for the next prompt.
   6. A commit the agent made on the tree's branch is adopted and pushed. A push is

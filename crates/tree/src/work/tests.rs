@@ -982,11 +982,10 @@ fn a_head_moved_mid_step_is_never_the_one_recorded_or_pushed() {
         .unwrap();
     e.write("b.txt", "two\n");
     e.on_diff(&e.move_branch(&e.file.start));
-    assert!(
-        e.trees
-            .work_checkpoint(&e.dir, &e.file, "B", &rules())
-            .is_err()
-    );
+    match e.checkpoint("B").unwrap_err() {
+        Refused::Blocked(why) => assert!(why.starts_with("HEAD moved"), "{why}"),
+        other => panic!("{other:?}"),
+    }
     assert_eq!(e.head(), e.file.start, "only the other process moved it");
     let rec = e.record();
     assert_eq!(
@@ -1000,23 +999,28 @@ fn a_head_moved_mid_step_is_never_the_one_recorded_or_pushed() {
 /// running process holds is not taken.
 #[test]
 fn a_stale_staging_index_lock_is_recovered() {
+    // Review 15895 P2: private index files and locks a stopped step left, even one still
+    // open, neither block a later step nor are reused: each step names its own afresh.
     let e = env();
-    let lock = e.git_dir().join("hgl-ai-work.index.lock");
-    let held = std::fs::File::create(&lock).unwrap();
+    let stale = [
+        "hgl-ai-work.index.lock",
+        "hgl-ai-work.read.index.lock",
+        "hgl-ai-work.read.index",
+    ];
+    for name in stale {
+        std::fs::write(e.git_dir().join(name), "left by a killed step").unwrap();
+    }
+    let held = std::fs::File::open(e.git_dir().join(stale[0])).unwrap();
     e.write("a.txt", "one\n");
-    assert!(
-        e.trees
-            .work_checkpoint(&e.dir, &e.file, "A", &rules())
-            .is_err()
-    );
-    assert!(lock.exists(), "held open: left");
-    // Released, and old enough to count as stale where no process listing is available.
-    held.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))
-        .unwrap();
+    e.stopped_at(Until::Ref);
+    std::fs::write(e.git_dir().join(stale[1]), "left by a killed read-tree").unwrap();
+    let done = e.turn_end().unwrap();
+    assert!(done.pushed);
+    assert_eq!(e.status(), "", "the recovery installed the commit's index");
     drop(held);
-    let done = e.checkpoint("A").unwrap();
-    assert!(done.commit.is_some() && done.pushed);
-    assert!(!lock.exists());
+    for name in stale {
+        assert!(!e.git_dir().join(name).exists(), "{name} removed");
+    }
 }
 
 /// Review 15402 P2: the marker size of a path with a space (its patch header ends in a tab).
@@ -1205,28 +1209,154 @@ fn the_index_is_installed_only_under_its_lock() {
     let e = env();
     let index = e.git_dir().join("index");
     let lock = e.git_dir().join("index.lock");
-    // Recovery path: stopped before the index; someone holds the lock while staging.
+    // Review 15895 P1: a git that owns the lock with its descriptor closed (waiting for its
+    // editor): the lock is never removed, in either installation path.
+    let owned = |what: &str| std::fs::write(&lock, what).unwrap();
+    // Recovery path: stopped after the branch moved; the journal is kept, nothing changed.
     e.write("a.txt", "one\n");
     e.stopped_at(Until::Ref);
-    let held = std::fs::File::create(&lock).unwrap();
+    let made = e.head();
+    owned("a git waiting for its editor");
     let before = std::fs::read(&index).unwrap();
-    e.turn_end().unwrap();
+    let err = e
+        .trees
+        .work_turn_end(&e.dir, &e.file, &rules())
+        .unwrap_err();
+    assert!(err.to_string().contains("the journal is kept"), "{err}");
     assert_eq!(std::fs::read(&index).unwrap(), before, "left while locked");
-    assert!(lock.exists());
-    drop(held);
+    assert_eq!(
+        std::fs::read_to_string(&lock).unwrap(),
+        "a git waiting for its editor"
+    );
+    assert_eq!(e.record().committing.map(|j| j.commit), Some(made.clone()));
+    assert_eq!(e.pushes(), 0);
     std::fs::remove_file(&lock).unwrap();
-    // Normal path: a commit made while the lock is held leaves the index too.
+    assert!(
+        e.turn_end().unwrap().pushed,
+        "released: the journal is finished"
+    );
+    assert_eq!(e.status(), "");
+    // Normal path: the branch does not move while the lock is someone else's.
     e.write("b.txt", "two\n");
-    let held = std::fs::File::create(&lock).unwrap();
-    let before = std::fs::read(&index).unwrap();
-    let done = e.checkpoint("B").unwrap();
-    assert!(done.commit.is_some());
-    assert_eq!(std::fs::read(&index).unwrap(), before, "left while locked");
-    drop(held);
+    owned("another writer");
+    let head = e.head();
+    match e.checkpoint("B").unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains("index is locked"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.head(), head, "not committed");
+    assert_eq!(std::fs::read_to_string(&lock).unwrap(), "another writer");
+    assert_eq!(e.record().committing, None);
     std::fs::remove_file(&lock).unwrap();
-    // Unlocked again: a later step that commits installs its index.
-    e.write("c.txt", "three\n");
-    e.checkpoint("C").unwrap();
+    assert!(e.checkpoint("B").unwrap().commit.is_some());
+    assert_eq!(e.status(), "");
+}
+
+/// Review 15895 P1: the journal stays through the final ancestry check: when that check
+/// fails after the commit is installed, the commit stays journaled and pinned, and survives
+/// a rewind and `gc --prune=now` until it is the recorded debt.
+#[test]
+fn the_journal_stays_through_the_final_ancestry_check() {
+    let e = env();
+    e.flag("push-off", true);
+    e.write("a.txt", "one\n");
+    let owed = match e.turn_end().unwrap_err() {
+        Refused::Push { local, .. } => local,
+        other => panic!("{other:?}"),
+    };
+    e.write("b.txt", "two\n");
+    e.flag("ancestry-off", true);
+    assert!(
+        e.trees
+            .work_checkpoint(&e.dir, &e.file, "B", &rules())
+            .is_err()
+    );
+    let made = e.head();
+    assert_ne!(made, owed);
+    let rec = e.record();
+    assert_eq!(rec.committing.map(|j| j.commit), Some(made.clone()));
+    assert_eq!(rec.pending.as_deref(), Some(owed.as_str()));
+    assert_eq!(e.owed_ref().as_deref(), Some(made.as_str()));
+    e.git
+        .run(&e.src(), ["reset", "--quiet", "--hard", &owed])
+        .unwrap();
+    e.git
+        .run(&e.src(), ["reflog", "expire", "--expire=now", "--all"])
+        .unwrap();
+    e.git
+        .run(&e.src(), ["gc", "--quiet", "--prune=now"])
+        .unwrap();
+    let object = format!("{made}^{{commit}}");
+    assert!(
+        e.git
+            .output(&e.src(), ["cat-file", "-e", &object])
+            .unwrap()
+            .ok
+    );
+    match e.turn_end().unwrap_err() {
+        Refused::Blocked(why) => assert!(why.contains(&made), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(e.record().pending.as_deref(), Some(made.as_str()));
+}
+
+/// Review 15895 P1: the head a step adopts is pinned as it is read: a rewind and a gc
+/// during the step cannot prune it before it is owed and pushed.
+#[test]
+fn an_adopted_commit_is_pinned_as_it_is_read() {
+    let e = env();
+    let own = commit(&e.git, &e.src(), "a.txt", "one\n", "agent commit");
+    e.on_diff(&format!(
+        "{}env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE git -C '{src}' reflog expire --expire=now --all\nenv -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE git -C '{src}' gc --quiet --prune=now\n",
+        e.move_branch(&e.file.start),
+        src = e.src().display()
+    ));
+    let done = e.turn_end().unwrap();
+    assert_eq!((done.head.as_str(), done.pushed), (own.as_str(), true));
+    assert_eq!(e.origin().as_deref(), Some(own.as_str()));
+}
+
+/// Review 15895 P1: a merge started while a recovery holds the index (here, during its
+/// check that the tree holds the commit) cannot begin, so the replay and its cleanup do not
+/// race it.
+#[test]
+fn a_merge_cannot_start_while_a_recovery_holds_the_index() {
+    let e = env();
+    let src = e.src();
+    e.write("c.txt", "base\n");
+    e.checkpoint("Base").unwrap();
+    e.git.run(&src, ["branch", "side"]).unwrap();
+    e.git.run(&src, ["checkout", "--quiet", "side"]).unwrap();
+    e.write("c.txt", "side\n");
+    e.git
+        .run(&src, ["commit", "--quiet", "-am", "side"])
+        .unwrap();
+    e.git
+        .run(&src, ["checkout", "--quiet", e.file.local().unwrap()])
+        .unwrap();
+    let parent = e.head();
+    e.write("c.txt", "ours\n");
+    e.stopped_at(Until::Ref);
+    let made = e.head();
+    e.git
+        .run(&src, ["reset", "--quiet", "--soft", &parent])
+        .unwrap();
+    let tried = e.root.join("merge-exit");
+    e.on_diff(&format!(
+        "env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_WORK_TREE git -C '{}' merge side >/dev/null 2>'{}.err'; echo $? > '{}'\n",
+        src.display(),
+        tried.display(),
+        tried.display()
+    ));
+    let done = e.turn_end().unwrap();
+    let err = std::fs::read_to_string(tried.with_extension("err")).unwrap();
+    assert_ne!(std::fs::read_to_string(&tried).unwrap().trim(), "0");
+    assert!(
+        err.contains("index.lock': File exists"),
+        "the merge could not take the index lock: {err}"
+    );
+    assert!(!e.git_dir().join("MERGE_HEAD").exists());
+    assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
     assert_eq!(e.status(), "");
 }
 

@@ -22,12 +22,12 @@ use crate::{Result, TaskFile, TreeError, Trees};
 
 /// The work record beside `task.json`.
 pub const WORK_FILE: &str = "work.json";
-/// The index a recovery builds from a commit's tree before installing it.
-const READ_INDEX: &str = "hgl-ai-work.read.index";
+/// The name prefix of a step's private index files in the checkout's git directory.
+const PRIVATE_PREFIX: &str = "hgl-ai-work.";
+/// The ref that pins the head a step read, per local branch.
+pub const HEAD_REF: &str = "refs/hgl-ai/head";
 /// The ref that keeps an owed or journaled commit reachable, per local branch.
 pub const OWED_REF: &str = "refs/hgl-ai/owed";
-/// The copy of the index a step stages and checks in, in the checkout's git directory.
-const STAGED_INDEX: &str = "hgl-ai-work.index";
 /// The lock every commit and push of the tree is made under.
 pub const WORK_LOCK: &str = "work.lock";
 /// The trailers a bridge commit carries. Lines of the agent's message that look like them
@@ -516,7 +516,9 @@ impl Trees {
         let Some(git_dir) = self.git.checkout_git_dir(&src)? else {
             return Err(TreeError::Invalid("the tree has no checkout".into()));
         };
-        crate::clear_stale_index_lock(&src);
+        // The tree's `index.lock` is never removed here: a git waiting for its editor may own
+        // it with its descriptor closed. The bridge clears a stale one between turns.
+        clear_private_indexes(&git_dir);
         if let Some(why) = self.off_branch(&src, local)? {
             return Ok(Err(Refused::Blocked(why)));
         }
@@ -547,8 +549,13 @@ impl Trees {
         if !unmerged.is_empty() {
             return Ok(Err(Refused::Conflict(unmerged)));
         }
-        // The head every later check and the commit are made on; HEAD is not read again.
-        let before = self.rev(&src, "HEAD")?;
+        // The head every later check and the commit are made on, pinned as it is read (one
+        // ref update resolves HEAD and writes the pin), so a rewind and a gc meanwhile
+        // cannot prune it; HEAD is not read again.
+        let pin = format!("{HEAD_REF}/{local}");
+        self.git
+            .run(&src, args(&["update-ref", "--no-deref", &pin, "HEAD"]))?;
+        let before = self.rev(&src, &pin)?;
         if let Some(why) = self.lacks_recorded(&src, &before, rec)? {
             return Ok(Err(Refused::Blocked(why)));
         }
@@ -561,8 +568,8 @@ impl Trees {
             Ok(m) => m,
             Err(r) => return Ok(Err(r)),
         };
-        let staged = git_dir.join(STAGED_INDEX);
-        let prepared = self.prepare_commit(&src, &git_dir, &before, merging, &msg, rules);
+        let staged = private_index(&git_dir, "staged");
+        let prepared = self.prepare_commit(&src, &git_dir, &staged, &before, merging, &msg, rules);
         let journal = match prepared {
             Ok(Ok(Some(j))) => Some(j),
             Ok(Ok(None)) => None,
@@ -576,65 +583,51 @@ impl Trees {
             }
         };
         let commit = journal.as_ref().map(|j| j.commit.clone());
-        let head = match journal {
+        let head = match &journal {
             None => {
                 let _ = std::fs::remove_file(&staged);
                 before
             }
             Some(j) => {
-                let c = &j.commit;
-                // Journaled before the branch moves (PC-10): a step stopped from here on
-                // finds it, and the ref keeps it reachable until it is paid.
-                self.keep(&src, local, Some(c))?;
+                // Pinned and journaled before the branch moves (PC-10): a step stopped from
+                // here on finds it, and the pin keeps it reachable until it is paid.
+                self.keep(&src, local, Some(&j.commit))?;
                 rec.committing = Some(j.clone());
                 write_work(dir, rec)?;
                 #[cfg(test)]
                 if until == Until::Journal {
                     return Err(TreeError::Invalid("stopped after the journal".into()));
                 }
-                // Compare-and-set on the head read above: a HEAD moved meanwhile refuses it.
-                let moved = self.git.output(
-                    &src,
-                    args(&[
-                        "update-ref",
-                        "--create-reflog",
-                        "-m",
-                        "hgl-ai work: commit",
-                        &format!("refs/heads/{local}"),
-                        c,
-                        &before,
-                    ]),
-                )?;
-                if !moved.ok {
-                    let _ = std::fs::remove_file(&staged);
-                    rec.committing = None;
-                    write_work(dir, rec)?;
-                    return Err(TreeError::Invalid(format!(
-                        "HEAD moved from {before} during the commit; nothing committed"
-                    )));
+                let applied = self.apply(&src, &git_dir, local, j, Some(&staged), true, until);
+                let _ = std::fs::remove_file(&staged);
+                match applied? {
+                    Ok(()) => {}
+                    Err(why) => {
+                        // Never applied: the branch did not move. The changes are still in
+                        // the tree; the journal and its pin go.
+                        rec.committing = None;
+                        write_work(dir, rec)?;
+                        return Ok(Err(Refused::Blocked(why)));
+                    }
                 }
-                #[cfg(test)]
-                if until == Until::Ref {
-                    return Err(TreeError::Invalid("stopped after the branch moved".into()));
-                }
-                self.finish_commit(&src, &git_dir, &j, Some(&staged))?;
-                #[cfg(test)]
-                if until == Until::Installed {
-                    return Err(TreeError::Invalid("stopped after the index".into()));
-                }
-                rec.committing = None;
-                c.clone()
+                j.commit.clone()
             }
         };
-        // The exact commit selected must hold what was pushed and what is owed.
+        // The exact commit selected must hold what was pushed and what is owed. The journal
+        // stays until the debt replaces it: a check that fails leaves both.
         if let Some(why) = self.lacks_recorded(&src, &head, rec)? {
             return Ok(Err(Refused::Blocked(why)));
         }
-        // Owed before any remote I/O (PC-10).
+        // Pinned, then owed, before any remote I/O (PC-10).
         if rec.pushed.as_deref() != Some(head.as_str()) {
+            self.keep(&src, local, Some(&head))?;
             rec.pending = Some(head.clone());
+        } else {
+            rec.pending = None;
         }
+        rec.committing = None;
         write_work(dir, rec)?;
+        let _ = self.git.output(&src, args(&["update-ref", "-d", &pin]));
         if until != Until::Push {
             return Ok(Ok(Done {
                 commit,
@@ -666,11 +659,104 @@ impl Trees {
         Ok(None)
     }
 
-    /// Finish a journaled commit; it is owed in every case. On the branch: its own merge
-    /// state and its own index are finished. At its parent, with no merge but its own in
-    /// progress and every path it changed still as it left them in the tree: the exact
-    /// commit is applied (it never was, or was undone keeping its changes). Otherwise the
-    /// branch is left, and a HEAD lacking the commit is then refused as rewritten history.
+    /// Move the branch to `j` and finish it, all under git's `index.lock`, taken
+    /// exclusively first, so no merge, checkout or staging runs between the checks and the
+    /// writes. Refused (`Ok(Err)`, nothing changed) when the lock is anyone else's, the
+    /// index has unmerged entries, a merge not `j`'s is in progress, or the branch is no
+    /// longer at `j`'s parent (`fresh`: the step that made `j`; else a recovery, which also
+    /// needs every path `j` changed to be in the tree as `j` left it). Then: compare-and-set
+    /// of the branch, `j`'s own merge state removed, and its own index (unchanged since, by
+    /// digest) replaced by `staged` or `j`'s tree.
+    #[allow(clippy::too_many_arguments)]
+    fn apply(
+        &self,
+        src: &Path,
+        git_dir: &Path,
+        local: &str,
+        j: &Journal,
+        staged: Option<&Path>,
+        fresh: bool,
+        until: Until,
+    ) -> Result<std::result::Result<(), String>> {
+        let _ = until;
+        let Some(lock) = IndexLock::take(git_dir)? else {
+            return Ok(Err("the index is locked by a running git".into()));
+        };
+        if self.has_unmerged(src)? {
+            return Ok(Err("the index has unmerged entries".into()));
+        }
+        if merge_heads(git_dir)?.is_some_and(|m| m != j.merged) {
+            return Ok(Err("a merge other than the commit's is in progress".into()));
+        }
+        let head = self.rev(src, "HEAD")?;
+        if head != j.commit {
+            if head != j.parent {
+                return Ok(Err(format!(
+                    "HEAD moved from {} during the commit",
+                    j.parent
+                )));
+            }
+            if !fresh && !self.tree_holds(src, git_dir, j)? {
+                return Ok(Err("the tree no longer holds the commit's changes".into()));
+            }
+            let moved = self.git.output(
+                src,
+                args(&[
+                    "update-ref",
+                    "--create-reflog",
+                    "-m",
+                    "hgl-ai work: commit",
+                    &format!("refs/heads/{local}"),
+                    &j.commit,
+                    &j.parent,
+                ]),
+            )?;
+            if !moved.ok {
+                return Ok(Err(format!(
+                    "HEAD moved from {} during the commit",
+                    j.parent
+                )));
+            }
+        }
+        #[cfg(test)]
+        if until == Until::Ref {
+            return Err(TreeError::Invalid("stopped after the branch moved".into()));
+        }
+        if !j.merged.is_empty() && merge_heads(git_dir)?.as_ref() == Some(&j.merged) {
+            for f in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"] {
+                let _ = std::fs::remove_file(git_dir.join(f));
+            }
+        }
+        if file_hash(&git_dir.join("index"))? == j.index {
+            let read = private_index(git_dir, "read");
+            let new = match staged {
+                Some(s) => s.to_path_buf(),
+                None => {
+                    self.git.run_env(
+                        src,
+                        args(&["read-tree", &j.commit]),
+                        &[("GIT_INDEX_FILE", read.as_os_str())],
+                    )?;
+                    read.clone()
+                }
+            };
+            let installed = lock.install(&new);
+            let _ = std::fs::remove_file(&read);
+            installed?;
+        }
+        #[cfg(test)]
+        if until == Until::Installed {
+            return Err(TreeError::Invalid("stopped after the index".into()));
+        }
+        Ok(Ok(()))
+    }
+
+    /// Finish a journaled commit; it is owed in every case but one: refused while HEAD is
+    /// still at its parent (never applied, its changes gone or a merge of someone else's
+    /// in the way) it stays owed too, and a HEAD lacking it is then refused as rewritten
+    /// history. On the branch, or applied now ([`Trees::apply`]), its merge state and index
+    /// are finished. A lock busy with another git, or an ancestry lookup that fails, fails
+    /// the step and keeps the journal for the next one.
     fn finish_journal(
         &self,
         dir: &Path,
@@ -681,50 +767,34 @@ impl Trees {
         rec: &mut WorkRecord,
     ) -> Result<()> {
         let head = self.rev(src, "HEAD")?;
-        if head == j.commit {
-            self.finish_commit(src, git_dir, j, None)?;
-        } else if head == j.parent
-            && merge_heads(git_dir)?.is_none_or(|m| m == j.merged)
-            && !self.has_unmerged(src)?
-            && self.tree_holds(src, git_dir, j)?
-        {
-            let moved = self.git.output(
-                src,
-                args(&[
-                    "update-ref",
-                    "--create-reflog",
-                    "-m",
-                    "hgl-ai work: commit (recovered)",
-                    &format!("refs/heads/{local}"),
-                    &j.commit,
-                    &j.parent,
-                ]),
-            )?;
-            if moved.ok {
-                self.finish_commit(src, git_dir, j, None)?;
+        if head == j.commit || head == j.parent {
+            match self.apply(src, git_dir, local, j, None, false, Until::Push)? {
+                Ok(()) => {}
+                Err(why) if why.starts_with("the index is locked") => {
+                    return Err(TreeError::Invalid(format!("{why}; the journal is kept")));
+                }
+                Err(_) => {}
             }
         }
-        // A lookup that fails keeps the journal: the step fails, and the next one retries.
         let replaces = match &rec.pending {
             None => true,
             Some(p) => self.holds(src, &j.commit, p)?,
         };
-        if replaces {
-            rec.pending = Some(j.commit.clone());
-        } else {
-            // It lacks what is owed: both stay, and the step refuses the history.
+        if !replaces {
             return Err(TreeError::Invalid(format!(
                 "the journaled commit {} lacks the owed {}",
                 j.commit,
                 rec.pending.as_deref().unwrap_or_default()
             )));
         }
+        self.keep(src, local, Some(&j.commit))?;
+        rec.pending = Some(j.commit.clone());
         rec.committing = None;
         write_work(dir, rec)
     }
 
-    /// Whether every path `j` changed is in the tree as `j` left it (staged in a copy of
-    /// the index from the worktree).
+    /// Whether every path `j` changed is in the tree as `j` left it (staged in a private
+    /// index from the worktree).
     fn tree_holds(&self, src: &Path, git_dir: &Path, j: &Journal) -> Result<bool> {
         let changed = self.git.run_bytes_env(
             src,
@@ -742,7 +812,8 @@ impl Trees {
         let paths: Vec<&[u8]> = crate::nul_paths(&changed)
             .filter(|p| !p.is_empty())
             .collect();
-        let staged = self.staging_copy(git_dir)?;
+        let staged = private_index(git_dir, "holds");
+        staging_copy(git_dir, &staged)?;
         let env = [
             ("GIT_INDEX_FILE", staged.as_os_str()),
             ("GIT_LITERAL_PATHSPECS", OsStr::new("1")),
@@ -772,62 +843,6 @@ impl Trees {
         out
     }
 
-    /// After the branch moved to `j`: its own merge state goes, and its own index (the one
-    /// it was made from, unchanged since) becomes the commit's: `staged`, the copy it was
-    /// made from, or else the commit's tree. Unmerged entries in the index are a merge of
-    /// someone else's, even one naming the same heads: then nothing is touched.
-    fn finish_commit(
-        &self,
-        src: &Path,
-        git_dir: &Path,
-        j: &Journal,
-        staged: Option<&Path>,
-    ) -> Result<()> {
-        if self.has_unmerged(src)? {
-            if let Some(s) = staged {
-                let _ = std::fs::remove_file(s);
-            }
-            return Ok(());
-        }
-        if !j.merged.is_empty() && merge_heads(git_dir)?.as_ref() == Some(&j.merged) {
-            self.git.run(src, args(&["merge", "--quit"]))?;
-        }
-        let new = match staged {
-            Some(s) => s.to_path_buf(),
-            None => {
-                let tmp = git_dir.join(READ_INDEX);
-                let _ = std::fs::remove_file(&tmp);
-                self.git.run_env(
-                    src,
-                    args(&["read-tree", &j.commit]),
-                    &[("GIT_INDEX_FILE", tmp.as_os_str())],
-                )?;
-                tmp
-            }
-        };
-        let installed = install_index(src, git_dir, &new, j.index.as_deref());
-        let _ = std::fs::remove_file(&new);
-        installed.map(|_| ())
-    }
-
-    /// The copy of the index a step stages in, made anew; a lock on it no running process
-    /// holds is removed (only steps use it, under the work lock this step holds).
-    fn staging_copy(&self, git_dir: &Path) -> Result<PathBuf> {
-        let index = git_dir.join("index");
-        let staged = git_dir.join(STAGED_INDEX);
-        let lock = git_dir.join(format!("{STAGED_INDEX}.lock"));
-        if lock.exists() && !crate::clear_stale_lock(&lock) {
-            return Err(TreeError::Invalid(
-                "the staging index is locked by a running git".into(),
-            ));
-        }
-        let _ = std::fs::remove_file(&staged);
-        if index.is_file() {
-            std::fs::copy(&index, &staged).map_err(|e| TreeError::io(&staged, e))?;
-        }
-        Ok(staged)
-    }
-
     /// Why HEAD is not on the tree's own branch, if it is not.
     fn off_branch(&self, src: &Path, local: &str) -> Result<Option<String>> {
         let on = self.git.output(src, ["symbolic-ref", "--quiet", "HEAD"])?;
@@ -846,20 +861,22 @@ impl Trees {
         })
     }
 
-    /// Stage every change in a copy of the index ([`STAGED_INDEX`]), check it, and make the
+    /// Stage every change in `staged`, a private copy of the index, check it, and make the
     /// commit object on `before` without moving any ref. `Ok(None)`: nothing to commit. The
-    /// tree's own index is not touched; the copy is left for [`Trees::finish_commit`].
+    /// tree's own index is not touched; the copy is left for [`Trees::apply`].
+    #[allow(clippy::too_many_arguments)]
     fn prepare_commit(
         &self,
         src: &Path,
         git_dir: &Path,
+        staged: &Path,
         before: &str,
         merging: bool,
         msg: &str,
         rules: &Rules,
     ) -> Result<std::result::Result<Option<Journal>, Refused>> {
         let index_hash = file_hash(&git_dir.join("index"))?;
-        let staged = self.staging_copy(git_dir)?;
+        staging_copy(git_dir, staged)?;
         let env = [("GIT_INDEX_FILE", staged.as_os_str())];
         self.git.run_env(src, args(&["add", "--all"]), &env)?;
         let changed = !self
@@ -1235,39 +1252,91 @@ impl Trees {
     }
 }
 
-/// Install `new` as the index under git's own `index.lock`, only while the index is still
-/// the one `expected` hashes: the lock is taken first (exclusively, as git does), then the
-/// index compared, then `new` renamed onto the lock and the lock onto the index. A lock
-/// held by anyone else, or an index changed since, leaves it. `Ok(true)`: installed.
-fn install_index(src: &Path, git_dir: &Path, new: &Path, expected: Option<&str>) -> Result<bool> {
-    let index = git_dir.join("index");
-    let lock = git_dir.join("index.lock");
-    crate::clear_stale_index_lock(src);
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.custom_flags(libc::O_NOFOLLOW);
-    }
-    let held = match o.open(&lock) {
-        Ok(f) => f,
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
-        Err(e) => return Err(TreeError::io(&lock, e)),
-    };
-    let done = (|| -> Result<bool> {
-        if file_hash(&index)?.as_deref() != expected {
-            return Ok(false);
+/// Git's `index.lock` of a checkout, taken by this step exclusively (`O_CREAT|O_EXCL`,
+/// as git takes it). Removed on drop unless installed; never one of anyone else's.
+struct IndexLock {
+    lock: PathBuf,
+    index: PathBuf,
+    installed: bool,
+    _file: std::fs::File,
+}
+
+impl IndexLock {
+    /// `None` when anyone else holds it.
+    fn take(git_dir: &Path) -> Result<Option<IndexLock>> {
+        let lock = git_dir.join("index.lock");
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.custom_flags(libc::O_NOFOLLOW);
         }
-        std::fs::rename(new, &lock).map_err(|e| TreeError::io(&lock, e))?;
-        std::fs::rename(&lock, &index).map_err(|e| TreeError::io(&index, e))?;
-        Ok(true)
-    })();
-    drop(held);
-    if !matches!(done, Ok(true)) {
-        let _ = std::fs::remove_file(&lock);
+        match o.open(&lock) {
+            Ok(f) => Ok(Some(IndexLock {
+                index: git_dir.join("index"),
+                lock,
+                installed: false,
+                _file: f,
+            })),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(None),
+            Err(e) => Err(TreeError::io(&lock, e)),
+        }
     }
-    done
+
+    /// `new` onto the lock, then the lock onto the index, as git commits a lock.
+    fn install(mut self, new: &Path) -> Result<()> {
+        std::fs::rename(new, &self.lock).map_err(|e| TreeError::io(&self.lock, e))?;
+        std::fs::rename(&self.lock, &self.index).map_err(|e| TreeError::io(&self.index, e))?;
+        self.installed = true;
+        Ok(())
+    }
+}
+
+impl Drop for IndexLock {
+    fn drop(&mut self) {
+        if !self.installed {
+            let _ = std::fs::remove_file(&self.lock);
+        }
+    }
+}
+
+/// A private index file of this step, named afresh.
+fn private_index(git_dir: &Path, tag: &str) -> PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    git_dir.join(format!(
+        "{PRIVATE_PREFIX}{tag}.{}.{n}.index",
+        std::process::id()
+    ))
+}
+
+/// Remove private index files (and their locks) left by stopped steps: only steps use
+/// them, under the work lock the caller holds, and each step names its own afresh.
+fn clear_private_indexes(git_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(git_dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(PRIVATE_PREFIX)
+            && (name.ends_with(".index") || name.ends_with(".index.lock"))
+            && e.file_type().is_ok_and(|t| t.is_file())
+        {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// `to`, a private index, as a copy of the tree's index.
+fn staging_copy(git_dir: &Path, to: &Path) -> Result<()> {
+    let index = git_dir.join("index");
+    let _ = std::fs::remove_file(to);
+    if index.is_file() {
+        std::fs::copy(&index, to).map_err(|e| TreeError::io(to, e))?;
+    }
+    Ok(())
 }
 
 /// The commits `MERGE_HEAD` names; `None` with no merge in progress.
