@@ -662,3 +662,95 @@ async fn run_restores_sessions_before_the_first_request() {
     );
     server.abort();
 }
+
+/// hgl-ai#728 phase 3: a bridge's seat user publishes one turn record and the console's
+/// hub user reads it; the telemetry viewer may neither publish nor read `HGL_TURNS`.
+#[tokio::test]
+async fn a_turn_record_is_read_by_the_console_only() {
+    use hgl_ai_proto::turns::{
+        RECORD_VERSION, TurnAction, TurnRecord, TurnRunbook, TurnTarget, TurnTrigger,
+    };
+    use hgl_ai_proto::{Family, Kind, Role, Runtime, Seat};
+
+    let Some(hub) = start_hub() else { return };
+    let admin = Bus::connect_with(&hub.url, Some(hub.creds["hub-admin"].clone()))
+        .await
+        .unwrap();
+    admin.provision().await.unwrap();
+    let seat = Bus::connect_with(&hub.url, Some(hub.creds["hub"].clone()))
+        .await
+        .unwrap();
+    let console = Bus::connect_with(&hub.url, Some(hub.creds["console"].clone()))
+        .await
+        .unwrap();
+    let viewer = Bus::connect_with(&hub.url, Some(hub.creds["viewer"].clone()))
+        .await
+        .unwrap();
+
+    let controller = Seat::new("controller").unwrap();
+    let record = TurnRecord {
+        v: RECORD_VERSION,
+        id: "20261202T143100Z-build-1-controller-4242-7".into(),
+        host: "build-1".into(),
+        seat: controller.clone(),
+        role: Role::Controller,
+        runtime: Runtime::Claude,
+        family: Family::Claude,
+        model: "claude-opus-5-5".into(),
+        effort: Some("high".into()),
+        target: TurnTarget::Tree {
+            repo: "hgl-ai".into(),
+            issue: 728,
+            review: false,
+        },
+        started_at: "20261202T143100Z".into(),
+        ended_at: "20261202T143512Z".into(),
+        duration_ms: 252_000,
+        outcome: "clean".into(),
+        trigger: vec![TurnTrigger {
+            seq: 1,
+            delivery: 1,
+            kind: Kind::Answer,
+            from: Seat::owner(),
+            to: controller,
+            repo: Some("hgl-ai".into()),
+            issue: 728,
+            at: "20261202T143050Z".into(),
+            preview: "Use a stream".into(),
+        }],
+        actions: vec![TurnAction::Command {
+            at: "20261202T143300Z".into(),
+            argv: "cargo test -p hgl-ai-console".into(),
+            exit: Some(0),
+        }],
+        summary: Some("Landed #712.".into()),
+        error: None,
+        thinking: None,
+        runbook: Some(TurnRunbook::new(0)),
+        files_changed: 0,
+    };
+    let seq = seat.turn_put(&record).await.unwrap();
+    assert!(seq > 0);
+
+    let since = chrono::Utc::now() - chrono::Duration::hours(1);
+    let msgs = console
+        .history(hgl_ai_proto::STREAM_TURNS, "hgl.turns.record.>", since, 10)
+        .await
+        .unwrap();
+    assert_eq!(msgs.len(), 1);
+    let served: TurnRecord = serde_json::from_slice(&msgs[0].payload).unwrap();
+    assert_eq!(served, record);
+    assert_eq!(msgs[0].subject, record.subject());
+
+    assert!(
+        viewer
+            .history(hgl_ai_proto::STREAM_TURNS, "hgl.turns.record.>", since, 10)
+            .await
+            .is_err(),
+        "the viewer reads no turn records"
+    );
+    assert!(
+        viewer.turn_put(&record).await.is_err(),
+        "the viewer publishes no turn records"
+    );
+}

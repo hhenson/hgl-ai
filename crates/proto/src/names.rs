@@ -28,6 +28,9 @@ pub const BROADCAST: &str = "all";
 /// The owner channel (docs/owner.md §4): status reports, thread events, no age limit.
 pub const STREAM_OWNER: &str = "HGL_OWNER";
 
+/// One immutable record per completed turn (hgl-ai#728), read by the console.
+pub const STREAM_TURNS: &str = "HGL_TURNS";
+
 /// One record per owner thread; only the console writes it.
 pub const KV_THREADS: &str = "HGL_THREADS";
 

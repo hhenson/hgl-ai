@@ -1382,7 +1382,7 @@ mod tests {
         assert_eq!(edit("HGL_AI_HUB_CREDENTIAL"), Some(None));
     }
 
-    /// A value of `HGL_AI_TURN` unique per process and per call, as `Bridge::next_marker`
+    /// A value of `HGL_AI_TURN` unique per process and per call, as `Bridge::next_turn_id`
     /// makes: `reap` kills every process carrying a turn's marker, so a fixed one lets two
     /// test runs on one host kill each other's children (hgl-ai#77, hgl-ai#72).
     fn marker(name: &str) -> String {

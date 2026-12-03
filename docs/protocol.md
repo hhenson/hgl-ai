@@ -103,6 +103,7 @@ before hub users takes one shared token until it moves.
 | Locks | KV `HGL_LOCKS` | file storage, history 1, `max_age` 5 min |
 | Ended | KV `HGL_ENDED` | file storage, history 1, `max_age` 15 d |
 | Usage | KV `HGL_USAGE`; stream `HGL_USAGE_LOG`, subjects `hgl.usage.>` | KV file storage, history 1; stream file storage, `max_age` 35 d, dedup window 24 h (§10) |
+| Turns | stream `HGL_TURNS`, subjects `hgl.turns.record.>` | file storage, `max_age` 14 d, `max_bytes` 256 MiB, discard old, dedup window 24 h: one immutable JSON record per completed controller, architect or triage turn (§11) |
 | Builds | KV `HGL_BUILD` | file storage, history 64: `recipe.<repo>` (TOML), `run.<id>` (summary JSON; newest 1000 kept) |
 | Canary | KV `HGL_CANARY` | file storage, history 1, no age limit, no rollup, purge or delete. No role writes it; every role reads it. `doctor` (`hub boundary`) tries a write there outside its role's rights and reports one that arrives |
 
@@ -1078,3 +1079,24 @@ turn usage events carry the provider, family, model, and
 reported input and output token counts on the usage stream. Provider family
 names follow `[a-z][a-z0-9-]{0,22}`; older hosts must be upgraded before a new
 family appears in records.
+
+## 11. Turn records
+
+A bridge publishes one immutable record per completed turn of a controller, architect
+or triage seat (and of any seat `[turns] seats` adds) to `hgl.turns.record.<turn-id>`;
+the console's hub user alone reads `HGL_TURNS`. The turn id is
+`<UTC>-<host>-<seat>-<pid>-<n>`; it is also the `HGL_AI_TURN` marker of the turn's
+processes. A record has `v` 1, `id`, `host`, `seat`, `role`, `runtime`, `family`,
+`model`, optional `effort`, `target` (`{"kind":"inbox"}` or
+`{"kind":"tree","repo","issue","review"}`), `started_at`, `ended_at`, `duration_ms`,
+`outcome` (`clean`, `quota`, `failed`, `blocked`, `prep-failed`, `cannot-start`,
+`stopped`, `shutdown`, `busy`), `trigger` (at most 32: `seq`, `delivery`, `kind`,
+`from`, `to`, optional `repo`, `issue`, `at`, one-line `preview`), `actions` (at most
+128: `note`, `github`, `command`, `decision` or `status`, each with `at`), optional
+`summary` (8 KiB), `error` (512 B) and `thinking`, optional `runbook`
+(`{"key":"controller.runbook","revision":N}`, revision 0 the built-in fallback, absent
+before prompt construction), and `files_changed`. Writers redact every free-text
+field (credentials, home paths, the turn directory as `$TASK`, other absolute paths as
+`[path]`), bound the whole record to 64 KiB and publish it at the turn's end; a
+publish failure never fails the turn. The console redacts again before serving.
+Thinking capture (runtime summaries with provenance) is a later phase.

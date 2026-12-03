@@ -861,6 +861,7 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
         "hgl.owner.thread.seed",
         "hgl.usage.seed",
         "hgl.routing.event.alpha.7",
+        "hgl.turns.record.seed",
     ] {
         for _ in 0..2 {
             js.publish(s, "seed".into()).await.unwrap().await.unwrap();
