@@ -494,10 +494,7 @@ mod tests {
         }
         for role in Role::ALL.into_iter().filter(|r| *r != Role::Admin) {
             let p = permissions(role).unwrap();
-            let covers = |k: &str| {
-                let want = format!("$KV.HGL_BUILD.{k}");
-                p.publish_allow.iter().any(|a| *a == want)
-            };
+            let covers = |k: &str| p.publish_allow.contains(&format!("$KV.HGL_BUILD.{k}"));
             assert_eq!(
                 covers("review-recipe.>"),
                 matches!(role, Role::Lander | Role::Controller),

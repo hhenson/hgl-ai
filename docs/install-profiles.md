@@ -481,11 +481,14 @@ Re-provisioning after upgrading to the release with this grant (operator, on the
    `HGL_AI_HUB_CREDENTIAL` to it for that user. Without it the controller's import
    is refused as before.
 
-An import stores the recipe only after the same validation as the active recipe and
-puts `# imported-by: <seat>` on its first line, so each revision names the importing
-seat (`build recipe show --rev REV` prints it; `--json` gives `imported_by`). The seat
-is the caller's `HGL_AI_SEAT`: the caller's own claim, not the hub's authentication of
-the credential.
+A review import validates the exact text it stores. That text is the recipe, without a
+leading byte-order mark, under `# imported-by: <seat>` on its first line, so each
+revision names the importing seat (`build recipe show --rev REV` prints it; `--json`
+gives `imported_by` for review revisions only). The import requires `HGL_AI_SEAT` to
+hold a valid seat name and refuses without it; there is no fallback to the host name,
+because seats share a host. An operator running the import by hand sets it
+(`HGL_AI_SEAT=operator hgl-ai build recipe import --review FILE`). The seat is the
+caller's own claim, not the hub's authentication of the credential.
 
 The console keeps session state in `HGL_CONSOLE`. The Slack adapter reads its own
 delivery state, its durable `HGL_OWNER` feeds and opening events by sequence.

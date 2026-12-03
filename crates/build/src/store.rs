@@ -48,8 +48,10 @@ pub fn missing_recipe(repo: &str, rev: Option<u64>) -> String {
     }
 }
 
+const REVIEW_PREFIX: &str = "review-recipe.";
+
 fn review_recipe_key(repo: &str) -> String {
-    format!("review-recipe.{repo}")
+    format!("{REVIEW_PREFIX}{repo}")
 }
 
 /// Without a revision, only the active recipe is eligible. Explicit revisions
@@ -103,15 +105,40 @@ pub fn imported_by(text: &str) -> Option<&str> {
     Seat::new(seat).is_ok().then_some(seat)
 }
 
+impl Stored {
+    /// The importing seat of a review revision. An active recipe records none, so a file
+    /// that starts with the marker never claims one.
+    pub fn imported_by(&self) -> Option<&str> {
+        self.key
+            .starts_with(REVIEW_PREFIX)
+            .then(|| imported_by(&self.text))
+            .flatten()
+    }
+}
+
+/// The text a review import stores: the importing seat, then the recipe without a leading
+/// byte-order mark or an earlier record (an exported review recipe imported again).
+fn review_blob(text: &str, seat: &Seat) -> String {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let body = if imported_by(text).is_some() {
+        text.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        text
+    };
+    format!("{IMPORTED_BY}{}\n{body}", seat.as_str())
+}
+
 /// A review import (`review` names the importing seat) is addressable by revision
-/// without replacing the gate recipe.
+/// without replacing the gate recipe. A review blob is validated as the exact text that
+/// is stored.
 pub async fn recipe_import(
     bus: &Bus,
     text: &str,
     repo: Option<&str>,
     review: Option<&Seat>,
 ) -> Result<(String, u64), StoreError> {
-    let r = Recipe::parse(text).map_err(|e| {
+    let blob = review.map(|seat| review_blob(text, seat));
+    let r = Recipe::parse(blob.as_deref().unwrap_or(text)).map_err(|e| {
         if review.is_some() {
             // TOML errors can contain entire lines from the proposed recipe.
             StoreError::Other(
@@ -132,20 +159,13 @@ pub async fn recipe_import(
             r.repo
         )));
     }
-    let Some(seat) = review else {
-        let rev = bus.build_put(&recipe_key(&r.repo), text.as_bytes()).await?;
-        return Ok((r.repo, rev));
+    let rev = match blob {
+        Some(blob) => {
+            bus.build_put(&review_recipe_key(&r.repo), blob.as_bytes())
+                .await?
+        }
+        None => bus.build_put(&recipe_key(&r.repo), text.as_bytes()).await?,
     };
-    // A record in the input (an exported review recipe imported again) never survives.
-    let body = if imported_by(text).is_some() {
-        text.split_once('\n').map_or("", |(_, rest)| rest)
-    } else {
-        text
-    };
-    let blob = format!("{IMPORTED_BY}{}\n{body}", seat.as_str());
-    let rev = bus
-        .build_put(&review_recipe_key(&r.repo), blob.as_bytes())
-        .await?;
     Ok((r.repo, rev))
 }
 
@@ -925,6 +945,37 @@ pub fn parse_receipt(n: &Note, id: &str) -> Result<Summary, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_review_blob_parses_as_stored_and_never_keeps_a_foreign_record() {
+        let seat = Seat::new("w11").unwrap();
+        let recipe = "repo = 'x'\n[[step]]\nname = 't'\nrun = 'true'\n";
+        for input in [
+            recipe.to_string(),
+            format!("\u{feff}{recipe}"),
+            format!("# imported-by: other\n{recipe}"),
+            format!("\u{feff}# imported-by: other\n{recipe}"),
+        ] {
+            let blob = review_blob(&input, &seat);
+            assert_eq!(blob, format!("# imported-by: w11\n{recipe}"));
+            assert!(Recipe::parse(&blob).is_ok());
+            assert_eq!(imported_by(&blob), Some("w11"));
+        }
+    }
+
+    #[test]
+    fn only_a_review_revision_claims_an_importer() {
+        let recipe = "# imported-by: prior\nrepo = 'x'\n[[step]]\nname = 't'\nrun = 'true'\n";
+        let stored = |key: &str| Stored {
+            key: key.into(),
+            text: recipe.into(),
+            recipe: Recipe::parse(recipe).unwrap(),
+            revision: 1,
+            created: 0,
+        };
+        assert_eq!(stored("review-recipe.x").imported_by(), Some("prior"));
+        assert_eq!(stored("recipe.x").imported_by(), None);
+    }
 
     #[test]
     fn imported_by_reads_only_a_valid_first_line_record() {
