@@ -336,7 +336,17 @@ class DumpRoot(unittest.TestCase):
                           ("name: r\ndescription: |4\n  two spaces\n", "indented 2 where 4 is required"),
                           ("name: r\ndescription: |\n    four\n  two\n", "indented 2 where 4 is required"),
                           ("name: r\ndescription: |\nflush\n", "not `key: value`"),
-                          ("name: r\ndescription: |\n\ttab\n", "tab in its indentation")):
+                          ("name: r\ndescription: |\n\ttab\n", "tab in its indentation"),
+                          ("name: r\ndescription: |# c\n  t\n", "malformed block header"),
+                          ("name: r\ndescription: >2-# c\n    t\n", "malformed block header"),
+                          ("name: r\ntopics:\n  - k: a: b\n", "colon followed by a space"),
+                          ("name: r\ntopics:\n  - k: v\n    k2: x: y\n", "colon followed by a space"),
+                          ("name: r\ndescription: a: b\n", "colon followed by a space"),
+                          ("name: r\ndescription: ends:\n", "colon followed by a space"),
+                          ("name: r\ndescription: |\n  # first content\n less\n", "indented 1 where 2 is required"),
+                          ("name: r\ndescription: |\n    # first content\n  less\n", "indented 2 where 4 is required"),
+                          ("name: r\ndescription: , x\n", "reserves"),
+                          ("name: r\ndescription: - x\n", "reserves")):
             with dump({**GOOD, "repo.yml": text}) as d:
                 code, out = run([d])
             self.assertEqual(code, 1, text)
@@ -355,7 +365,11 @@ class DumpRoot(unittest.TestCase):
                      "name: r\ndescription: |\n  two\n   three\n  two\n\nafter: x\n",
                      'name: r\ndescription: "tab\\there \\u00e9 \\x41 \\" \\\\ \\/"\n',
                      'name: r\ndescription: "a \\\n  b"\n',
-                     "name: r\ntopics:\n  k: v\n  k2: w\nowner: o\n", "name: r\ntopics:\n- a\nowner: o\n"):
+                     "name: r\ntopics:\n  k: v\n  k2: w\nowner: o\n", "name: r\ntopics:\n- a\nowner: o\n",
+                     "name: r\ndescription: | # c\n  t\n", "name: r\ndescription: |\n  # first content\n  more\n",
+                     "name: r\ndescription: |\n  # first\n# a real comment after the block\nowner: o\n",
+                     "name: r\ntopics:\n  - k: a:b\n    k2: http://x/y\n", "name: r\ndescription: http://x/y\n",
+                     'name: r\ntopics:\n  - k: "a: b"\n'):
             with dump({**GOOD, "repo.yml": text}) as d:
                 code, out = run([d])
             self.assertEqual(code, 0, (text, out))

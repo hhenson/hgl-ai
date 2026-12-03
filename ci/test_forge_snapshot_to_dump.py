@@ -794,6 +794,51 @@ class Converter(unittest.TestCase):
             self.assertIn("review id 1000 is also in #2", run.stderr)
             self.assertEqual(self.tree(out), before)
 
+    def test_the_bulk_page_and_the_full_list_must_agree_on_each_reviews_submission(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            out = os.path.join(root, "dump")
+            self.many_reviews(src, 101, 100, full=101)
+            self.set_inline_comments(src, [(500, 1000, 2)])
+            run = self.run_converter(src, out)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            summary = json.loads(run.stdout.strip().splitlines()[-1])
+            self.assertEqual((summary["reviews"], summary["review_comments"]), (101, 1))
+            before = self.tree(out)
+            full_path = os.path.join(src, "reviews-pr-2-full.json")
+            with open(full_path) as f:
+                good = json.load(f)
+            for label, change in (("pending in the full list", {"state": "PENDING", "submitted_at": None}),
+                                  ("pending with its time kept", {"state": "PENDING"}),
+                                  ("its time dropped", {"submitted_at": None}),
+                                  ("another state", {"state": "APPROVED"}),
+                                  ("another time", {"submitted_at": "2026-11-02T10:00:00Z"})):
+                changed = json.loads(json.dumps(good))
+                changed[0].update(change)
+                with open(full_path, "w") as f:
+                    json.dump(changed, f)
+                run = self.run_converter(src, out)
+                self.assertNotEqual(run.returncode, 0, label)
+                self.assertIn("review 1000:", run.stderr, label)
+                self.assertEqual(self.tree(out), before, label)
+            # The same review in both, the same way: fine.
+            with open(full_path, "w") as f:
+                json.dump(good, f)
+            self.assertEqual(self.run_converter(src, out).returncode, 0)
+
+    def test_a_pending_review_with_a_submission_time_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            self.many_reviews(src, 3, 3)
+            with open(os.path.join(src, "reviews.jsonl")) as f:
+                row = json.loads(f.read())
+            row["reviews"]["nodes"][1]["state"] = "PENDING"  # its submittedAt is still set
+            with open(os.path.join(src, "reviews.jsonl"), "w") as f:
+                f.write(json.dumps(row) + "\n")
+            run = self.run_converter(src, os.path.join(root, "dump"))
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("is PENDING but has a submission time", run.stderr)
+
     def test_a_directory_that_is_not_a_snapshot_is_refused(self):
         with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as elsewhere:
             run = subprocess.run([sys.executable, os.path.join(HERE, "forge-snapshot-to-dump.py"), root,

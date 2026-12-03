@@ -46,7 +46,10 @@ counted as `pending_reviews`; a submitted one with no time is refused). Every in
 imported pull request must name a review that is written or pending, and its own pull request; one
 naming a review no row has (a review lost from the full list), or none, is refused, so its comment
 cannot vanish with it. Comments of a pull request the snapshot lacks are listed in
-`dropped_inline_comments`.
+`dropped_inline_comments`. Where the bulk page and the full list both describe a review, they must
+agree on its state and on whether and when it was submitted; a full list that calls a submitted
+review `PENDING` or drops its time contradicts the bulk page, and is refused rather than letting it
+drop the review and its inline comments. A `PENDING` review that has a submission time is refused.
 
 Everything a conversion sets aside lives in one private work area named for the exact output,
 `.NAME.fsd` beside `NAME` (holding `lock`, `staging/` and `previous/`); no other path is matched,
@@ -70,7 +73,9 @@ scalar `name` (a comment, a null spelling, a block or a collection is not a name
 `name: 'null'`), or that uses what the check does not read (a flow collection other than `[]` and
 `{}`, an anchor, alias or tag, a malformed block header, text after a closed quote, a quote left
 open, an invalid escape in a double-quoted value, block-scalar lines indented less than the header
-or the first line sets, a tab in the indentation). A block list or block mapping under an empty
+or the first line sets, a tab in the indentation, a block header with a comment not set off by a
+space, a plain value holding a colon followed by a space or ending in a colon, or one starting with
+a character YAML reserves; an indented `#` line is block content, not a comment). A block list or block mapping under an empty
 key is read entry by entry by the same rules, with the entries of one indentation and never mixed
 (a list entry may be `- key: value` with more pairs of its own). The check also refuses a
 directory whose `issue.yml` or `pull_request.yml` is empty or not a list. An explicit

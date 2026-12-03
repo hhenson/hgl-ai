@@ -176,7 +176,7 @@ def document_kind(path):
     return "empty"
 
 
-BLOCK_HEADER = re.compile(r"^[|>](?:[1-9][+-]?|[+-][1-9]?)?\s*(?:#.*)?$")
+BLOCK_HEADER = re.compile(r"^[|>](?:[1-9][+-]?|[+-][1-9]?)?(?:\s+#.*)?\s*$")
 SIMPLE_ESCAPES = set('0abtnvfre "/\\N_LP\t')
 
 
@@ -236,6 +236,10 @@ def read_inline(key, raw):
         return f"uses a flow collection for `{key}`, which this check does not read (write it in block form)"
     if value[0] in "&*!%@`":
         return f"uses an anchor, alias, tag or directive for `{key}`, which this check does not read"
+    if re.search(r":(\s|$)", value):
+        return f"has a colon followed by a space (or ending the value) inside a plain value for `{key}`; quote it"
+    if value[0] in ",]}" or re.match(r"[-?:](\s|$)", value):
+        return f"starts a plain value for `{key}` with a character YAML reserves; quote it"
     return ("plain", value, None)
 
 
@@ -276,9 +280,12 @@ def metadata_problem(text):
                     return "has text after a closing quote"
                 open_quote = None
             continue
-        if not line.strip() or line.lstrip().startswith("#"):
+        if not line.strip():
             continue
         ind = len(line) - len(line.lstrip(" "))
+        # A line that looks like a comment is content when it is indented inside a block scalar.
+        if line.lstrip().startswith("#") and not (nested == "block" and ind > 0):
+            continue
         body = line.strip()
         if line[0] == "\t" or (ind < len(line) and line[ind] == "\t"):
             return "has a tab in its indentation"

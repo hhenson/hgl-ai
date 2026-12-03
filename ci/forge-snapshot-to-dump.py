@@ -385,6 +385,26 @@ for r in reviews_gql:
         short.append(f"#{n} ({len(rids)} reviews against a declared {declared}; take the snapshot again)")
     else:
         ok = True
+    if ok and n in full_reviews:
+        # Two sources describe the same reviews: they must agree on each one's state and on whether and
+        # when it was submitted. A full list that calls a submitted review pending (or drops its time)
+        # would silently drop the review and its inline comments.
+        by_id = {v["databaseId"]: v for v in bulk}
+        for v in nodes:
+            b = by_id.get(v["databaseId"])
+            if b is None:
+                continue
+            same = b.get("state") == v.get("state") and bool(b.get("submittedAt")) == bool(v.get("submittedAt"))
+            if same and b.get("submittedAt"):
+                try:
+                    same = ts(b["submittedAt"]) == ts(v["submittedAt"])
+                except ValueError:
+                    same = False
+            if not same:
+                short.append(f"#{n} (review {v['databaseId']}: the bulk page says {b.get('state')} "
+                             f"{'submitted' if b.get('submittedAt') else 'not submitted'}, the full list says {v.get('state')} "
+                             f"{'submitted' if v.get('submittedAt') else 'not submitted'})")
+                ok = False
     if not ok:
         continue
     for i in rids:
@@ -393,6 +413,9 @@ for r in reviews_gql:
     for v in nodes:
         state = v.get("state")
         if state == "PENDING":
+            if v.get("submittedAt"):
+                short.append(f"#{n} (review {v['databaseId']} is PENDING but has a submission time)")
+                continue
             pending_ids.add(v["databaseId"])  # not submitted: not part of the pull request's history
             continue
         if state not in STATE:
