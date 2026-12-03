@@ -1022,16 +1022,22 @@ separate (hgl-ai#826, #827).
 This section's `[forge_install]` is private to the install: how this host installs,
 provisions and checks the forge, and which token it holds. The shared `[forge]` profiles
 (endpoints, owners and the per-repository selection; hgl-ai#839, #847) are not defined here.
-`ForgeInstall::resolve` is the one place that reads them for the install; until that
-resolver lands it takes the owner and repositories from `[github] owner, repos` (this
-section may name its own) and the address from `url`.
+`profile` names the `[forge.profiles.<id>]` this installation serves (a Forgejo profile): its
+owner and `web_base` are this forge's owner and address, and its repositories are those of
+`[github] repos` that resolve to it (`forge.repos.<repo>.profile`), or the subset `repos`
+names. A repository of that profile with another owner is refused: one installation, one
+owner. `url`, when given, is the address the install and its checks use instead of the
+profile's `web_base`. With no `[forge]` table (the legacy fleet), `owner`, `url` and
+`[github] repos` are what remain. A `[forge]` table with no `profile` here, or a `profile`
+with no `[forge]`, or a GitHub profile, is refused.
 
 ```toml
 [forge_install]
 product = "forgejo"
 lts_line = "15"
 version = "15.0.12"            # what `forge install` installs; `forge upgrade` moves it
-url = "https://forge.example"  # as clients see it (a TLS proxy in front is fine)
+profile = "local"              # the [forge.profiles.local] this installation serves
+url = "http://127.0.0.1:3000"  # optional: the address the install uses (default: its web_base)
 binary = "/usr/local/bin/forgejo"   # a link `forge install` makes to the release in bin_dir
 code_owner = "owner-login"     # optional: the repository code owner (CODEOWNERS)
 seat_access = "interim"        # or "confined", after cut-over (FORGE-19)
@@ -1078,8 +1084,12 @@ file = "~/.config/hgl-ai/forge.token"
    can replace its entries, and a service-owned parent is named as such. The install refuses before it writes anything
    otherwise, and also when metadata or a link cannot be read, or when the binary that runs now
    has a path no command line can carry (not valid UTF-8): it is refused, never altered. One
-   install or upgrade runs at a time per host: the lock is taken before the install decides
-   whether the host is fresh or adopted, so a second installer sees what the first made.
+   install or upgrade runs at a time per unit and per INI: two lock files in `unit_dir` (root's,
+   under checked parents; their names come from the unit and the INI path, not from
+   `bin_dir`) are taken before the install decides whether the host is fresh or adopted, so a
+   second installer, whatever its release directory, sees what the first made. Nothing that
+   already exists (the release directory, `unit_dir`) is changed until the locks are held and
+   the preflight has passed; a directory the install itself creates is made 0755.
    `--dry-run` lists every step.
    - **Adoption.** A forge that already runs has an `app.ini` the install never rewrites.
      It checks that the file says what `[forge_install]` says (run user, work path, address,
@@ -1096,7 +1106,11 @@ file = "~/.config/hgl-ai/forge.token"
      answer is not a unit that is absent: the install refuses. The running process must have been
      started with the same `--config`. The files on disk with their drop-ins (`systemctl cat`,
      which a reload would load) must say it too: a pending drop-in that changes the profile is
-     refused before any write, and nothing staged is written over. The
+     refused before any write, and nothing staged is written over. The effective command is read
+     as systemd reads a unit: only `[Service]`, white space around `=`, continuation lines, comment
+     lines, the `@-:+!` prefixes, quoting, a reset by an empty `ExecStart=`; a command that
+     cannot be read with certainty (a `%` specifier or `$` variable in the path, unbalanced
+     quotes) is refused. The
      binary that runs now is copied once to `bin_dir` as `<product>-previous`, which is the
      rollback target.
    - **Restart owed.** Before the link or the unit of a running forge changes, a marker

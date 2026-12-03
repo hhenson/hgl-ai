@@ -1,10 +1,11 @@
 //! `[forge_install]`: how this host installs, provisions and checks the internal forge
 //! (docs/design.md §12, FORGE-3, FORGE-4, FORGE-19). It is private to the install: the
 //! shared `[forge]` profiles (endpoints, owners, per-repository selection; hgl-ai#839,
-//! #847) are not defined here. `ForgeInstall::resolve` is the one place that reads them
-//! on the install's behalf; until the shared resolver lands it reads the fleet inventory
-//! (`[github] owner, repos`) and this section's own `url`. Every name, address and path
-//! is configuration; nothing here names a product's host, a repository owner or a user.
+//! #847) are not defined here. `Config::resolve_forge_install` is the one place that reads
+//! them on the install's behalf: `profile` names the working profile this installation
+//! serves, and the owner, the address and the repositories come from it and the fleet
+//! inventory. Every name, address and path is configuration; nothing here names a
+//! product's host, a repository owner or a user.
 
 use std::str::FromStr;
 
@@ -158,6 +159,15 @@ impl ForgeServer {
     }
 }
 
+/// What the shared resolver gives an installation (or the fleet inventory, with no `[forge]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstallTarget {
+    pub owner: String,
+    pub web_base: String,
+    /// The repositories this installation may serve.
+    pub repos: Vec<String>,
+}
+
 /// `[forge_install]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -169,8 +179,15 @@ pub struct ForgeInstall {
     pub lts_line: String,
     /// The installed version, such as `15.0.12`.
     pub version: String,
-    /// The forge's base URL, as clients and the service's own links see it. Replaced by the
-    /// selected profile's `web_base` when the shared resolver lands.
+    /// The shared `[forge]` profile this installation serves: its owner, its `web_base` and
+    /// its repositories (those of `[github] repos` that resolve to it) are this forge's.
+    /// Absent: no `[forge]` is in use and `owner`, `url` and `[github] repos` are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// The forge's base URL, as clients and the service's own links see it. Absent with a
+    /// `profile`: the profile's `web_base`. Given: it wins (the address the install and its
+    /// checks use, which may differ from the public link base).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
     /// The account that owns the repositories; absent: `[github] owner`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -268,11 +285,20 @@ impl ForgeInstall {
             Some(_) => return bad("version", "is not on the lts_line"),
             None => return bad("version", "expected MAJOR.MINOR.PATCH"),
         }
-        if !plain_url(&self.url) {
+        if self.url.is_empty() && self.profile.is_none() {
+            return bad(
+                "url",
+                "set url, or profile (its web_base is then the address)",
+            );
+        }
+        if !self.url.is_empty() && !plain_url(&self.url) {
             return bad(
                 "url",
                 "expected http(s)://host[:port][/path] with no credentials",
             );
+        }
+        if self.profile.as_deref().is_some_and(|p| p.trim().is_empty()) {
+            return bad("profile", "name a [forge.profiles.<id>]");
         }
         if self.owner.as_deref().is_some_and(|o| !name_ok(o)) {
             return bad("owner", "use [a-z0-9._-]");
@@ -382,28 +408,35 @@ impl ForgeInstall {
         Ok(())
     }
 
-    /// This installation with the owner and repositories the fleet inventory gives when this
-    /// section names none. The one seam to the shared resolver (hgl-ai#847): it will take the
-    /// selected profile's owner and the configured repositories instead.
-    pub fn resolve(
-        &self,
-        fleet_owner: &str,
-        fleet_repos: &[String],
-    ) -> Result<ForgeInstall, String> {
+    /// This installation with what the shared resolver (or, with no `[forge]`, the fleet inventory)
+    /// gives it: the owner when this section names none, the address when `url` is empty, and
+    /// the repositories when it names none (or the subset of them it names).
+    pub fn resolve(&self, t: &InstallTarget) -> Result<ForgeInstall, String> {
         let mut r = self.clone();
-        if r.owner.is_none() && !fleet_owner.is_empty() {
-            r.owner = Some(fleet_owner.to_string());
+        if r.owner.is_none() && !t.owner.is_empty() {
+            r.owner = Some(t.owner.clone());
+        }
+        if r.url.is_empty() {
+            r.url = t.web_base.clone();
+        }
+        if r.url.is_empty() || !plain_url(&r.url) {
+            return Err(
+                "[forge_install] has no usable address: set url, or serve a profile with a web_base"
+                    .into(),
+            );
         }
         if r.repos.is_empty() {
-            r.repos = fleet_repos.to_vec();
+            r.repos = t.repos.clone();
+        } else if let Some(not_served) = r.repos.iter().find(|x| !t.repos.contains(x)) {
+            return Err(format!(
+                "[forge_install] repos: {not_served} is not a repository this installation serves"
+            ));
         }
         if r.owner.is_none() {
-            return Err("[forge_install] has no owner and the fleet inventory names none".into());
+            return Err("[forge_install] has no owner and the profile names none".into());
         }
         if r.repos.is_empty() {
-            return Err(
-                "[forge_install] names no repositories and the fleet inventory has none".into(),
-            );
+            return Err("[forge_install] serves no repositories".into());
         }
         let mut seen = std::collections::BTreeSet::new();
         for repo in &r.repos {
@@ -469,7 +502,12 @@ role = "bridge"
     fn a_complete_profile_validates() {
         let f = sample();
         f.validate().unwrap();
-        let r = f.resolve("", &[]).unwrap();
+        let r = f
+            .resolve(&InstallTarget {
+                repos: vec!["one".into(), "two".into()],
+                ..InstallTarget::default()
+            })
+            .unwrap();
         assert_eq!(r.owner(), "fleet");
         assert_eq!(f.lander(), Some("lander"));
         assert_eq!(f.main_branch, "main");
@@ -477,20 +515,60 @@ role = "bridge"
     }
 
     #[test]
-    fn the_fleet_inventory_fills_what_this_section_leaves_out() {
+    fn the_target_fills_what_this_section_leaves_out_and_bounds_what_it_names() {
+        let target = InstallTarget {
+            owner: "inv-owner".into(),
+            web_base: "https://forge.example/base".into(),
+            repos: vec!["a".into(), "b".into()],
+        };
         let mut f = sample();
         f.owner = None;
         f.repos.clear();
-        let r = f.resolve("inv-owner", &["a".into(), "b".into()]).unwrap();
+        f.url.clear();
+        f.profile = Some("local".into());
+        let r = f.resolve(&target).unwrap();
         assert_eq!(
-            (r.owner(), r.repos.as_slice()),
-            ("inv-owner", &["a".to_string(), "b".to_string()][..])
+            (r.owner(), r.repos.as_slice(), r.url.as_str()),
+            (
+                "inv-owner",
+                &["a".to_string(), "b".to_string()][..],
+                "https://forge.example/base"
+            )
         );
-        assert!(f.resolve("", &["a".into()]).is_err(), "no owner anywhere");
-        assert!(f.resolve("o", &[]).is_err(), "no repositories anywhere");
+        // A subset of what the target serves may be named; anything else may not.
+        f.repos = vec!["b".into()];
+        assert_eq!(f.resolve(&target).unwrap().repos, vec!["b".to_string()]);
+        f.repos = vec!["zzz".into()];
+        assert!(f.resolve(&target).is_err());
+        // No owner, no address and no repositories anywhere are each an error.
+        f.repos.clear();
+        let none = InstallTarget::default();
+        assert!(f.resolve(&none).is_err());
+        let mut no_owner = target.clone();
+        no_owner.owner.clear();
+        assert!(f.resolve(&no_owner).unwrap_err().contains("no owner"));
+        let mut no_url = target.clone();
+        no_url.web_base.clear();
+        assert!(
+            f.resolve(&no_url)
+                .unwrap_err()
+                .contains("no usable address")
+        );
+        let mut no_repos = target.clone();
+        no_repos.repos.clear();
+        assert!(
+            f.resolve(&no_repos)
+                .unwrap_err()
+                .contains("no repositories")
+        );
         // This section's own values win.
-        let own = sample().resolve("inv-owner", &["zzz".into()]).unwrap();
-        assert_eq!((own.owner(), own.repos.len()), ("fleet", 2));
+        let mut own = sample();
+        own.repos = vec!["a".into()];
+        let r = own.resolve(&target).unwrap();
+        assert_eq!(
+            (r.owner(), r.url.as_str()),
+            ("fleet", "https://forge.example/forge")
+        );
     }
 
     #[test]
@@ -521,7 +599,14 @@ role = "bridge"
         assert!(f.validate().unwrap_err().contains("one lander"));
         let mut f = sample();
         f.repos.push("one".into());
-        assert!(f.resolve("", &[]).unwrap_err().contains("repos"));
+        assert!(
+            f.resolve(&InstallTarget {
+                repos: vec!["two".into()],
+                ..InstallTarget::default()
+            })
+            .unwrap_err()
+            .contains("not a repository this installation serves")
+        );
         let mut f = sample();
         f.server.as_mut().unwrap().bin_dir = Some("/var/lib/forgejo/bin".into());
         assert!(f.validate().unwrap_err().contains("bin_dir"));
@@ -545,5 +630,149 @@ role = "bridge"
             assert_eq!(r.as_str().parse::<ForgeRole>().unwrap(), r);
         }
         assert!("root".parse::<ForgeRole>().is_err());
+    }
+
+    /// A configuration with the shared `[forge]` profiles (#847) and this install section.
+    fn with_forge(install: &str, repos_tables: &str) -> crate::Config {
+        let forge: crate::Forge = toml::from_str(&format!(
+            r#"
+default_profile = "public"
+
+[profiles.public]
+provider = "github"
+owner = "someone"
+web_base = "https://public.example"
+api_base = "https://api.public.example"
+clone_url = "https://public.example/{{owner}}/{{repo}}.git"
+
+[profiles.local]
+provider = "forgejo"
+owner = "fleet"
+web_base = "https://forge.example/forge"
+api_base = "https://forge.example/forge/api/v1"
+clone_url = "https://forge.example/forge/{{owner}}/{{repo}}.git"
+
+{}
+"#,
+            repos_tables.replace("[forge.repos.", "[repos.")
+        ))
+        .unwrap();
+        let install: ForgeInstall = toml::from_str(&format!(
+            r#"
+product = "forgejo"
+lts_line = "15"
+version = "15.0.12"
+binary = "/usr/local/bin/forgejo"
+{install}
+"#
+        ))
+        .unwrap();
+        let mut c = crate::Config::new("h");
+        c.github.repos = vec!["one".into(), "two".into(), "three".into()];
+        // The legacy keys, where explicit, must say what the default profile says.
+        c.github.owner = "someone".into();
+        c.github.clone_url = "https://public.example/{owner}/{repo}.git".into();
+        c.github.web_url = "https://public.example".into();
+        c.forge = Some(forge);
+        c.forge_install = Some(install);
+        c
+    }
+
+    #[test]
+    fn the_install_serves_the_profile_it_names_and_the_repositories_that_resolve_to_it() {
+        let c = with_forge(
+            "profile = \"local\"",
+            "[repos.one]\nprofile = \"local\"\n[repos.three]\nprofile = \"local\"\n",
+        );
+        let r = c.resolve_forge_install().unwrap().unwrap();
+        // The owner and the address are the profile's; the repositories are the ones it serves.
+        assert_eq!(r.owner(), "fleet");
+        assert_eq!(r.url, "https://forge.example/forge");
+        assert_eq!(r.repos, vec!["one".to_string(), "three".to_string()]);
+        // A subset may be named; a repository another profile serves may not.
+        let c = with_forge(
+            "profile = \"local\"\nrepos = [\"one\"]",
+            "[repos.one]\nprofile = \"local\"\n",
+        );
+        assert_eq!(
+            c.resolve_forge_install().unwrap().unwrap().repos,
+            vec!["one".to_string()]
+        );
+        let c = with_forge(
+            "profile = \"local\"\nrepos = [\"two\"]",
+            "[repos.one]\nprofile = \"local\"\n",
+        );
+        assert!(c.resolve_forge_install().is_err());
+        // An address of its own wins over the profile's web_base.
+        let c = with_forge(
+            "profile = \"local\"\nurl = \"http://127.0.0.1:3000\"",
+            "[repos.one]\nprofile = \"local\"\n",
+        );
+        assert_eq!(
+            c.resolve_forge_install().unwrap().unwrap().url,
+            "http://127.0.0.1:3000"
+        );
+    }
+
+    #[test]
+    fn a_profile_that_cannot_be_the_installed_forge_is_refused() {
+        // A GitHub profile is not something to install.
+        let c = with_forge("profile = \"public\"", "");
+        assert!(
+            c.resolve_forge_install()
+                .unwrap_err()
+                .to_string()
+                .contains("makes a Forgejo")
+        );
+        // A repository whose owner differs from the profile's: one installation, one owner.
+        let c = with_forge(
+            "profile = \"local\"",
+            "[repos.one]\nprofile = \"local\"\nowner = \"other\"\n",
+        );
+        assert!(
+            c.resolve_forge_install()
+                .unwrap_err()
+                .to_string()
+                .contains("one installation serves one owner")
+        );
+        // An unknown profile; a profile where there is no [forge]; [forge] with no profile named.
+        assert!(
+            with_forge("profile = \"nope\"", "")
+                .resolve_forge_install()
+                .is_err()
+        );
+        let c = with_forge("url = \"https://forge.example\"", "");
+        assert!(
+            c.resolve_forge_install()
+                .unwrap_err()
+                .to_string()
+                .contains("set forge_install.profile")
+        );
+        let mut legacy = with_forge("profile = \"local\"", "");
+        legacy.forge = None;
+        assert!(
+            legacy
+                .resolve_forge_install()
+                .unwrap_err()
+                .to_string()
+                .contains("needs a [forge] table")
+        );
+    }
+
+    #[test]
+    fn with_no_forge_table_the_legacy_inventory_is_the_target() {
+        let mut c = with_forge("url = \"https://forge.example\"", "");
+        c.forge = None;
+        c.github.owner = "legacy-owner".into();
+        let r = c.resolve_forge_install().unwrap().unwrap();
+        assert_eq!(r.owner(), "legacy-owner");
+        assert_eq!(r.repos.len(), 3);
+        assert_eq!(r.url, "https://forge.example");
+        assert!(Config_has_none().resolve_forge_install().unwrap().is_none());
+    }
+
+    #[allow(non_snake_case)]
+    fn Config_has_none() -> crate::Config {
+        crate::Config::new("h")
     }
 }

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub mod builder;
 pub mod console;
 pub mod fleet;
+pub mod forge;
 pub mod forge_install;
 pub mod github;
 pub mod turns;
@@ -25,9 +26,12 @@ pub use console::{
     Person, SmtpTls, Unresolved, User,
 };
 pub use fleet::{Fleet, Preference};
+pub use forge::{
+    Forge, ForgeProfile, ForgeProvider, ForgeRepoOverride, ResolvedProfile, ResolvedRepo,
+};
 pub use forge_install::{
-    ForgeCredential, ForgeDatabase, ForgeInstall, ForgeRole, ForgeServer, ForgeUser, SeatAccess,
-    parse_version,
+    ForgeCredential, ForgeDatabase, ForgeInstall, ForgeRole, ForgeServer, ForgeUser, InstallTarget,
+    SeatAccess, parse_version,
 };
 pub use github::{ImplementorPool, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap};
 pub use owner::{Owner, OwnerTimeZone};
@@ -113,8 +117,11 @@ pub struct Config {
     pub limits: Limits,
     #[serde(default, skip_serializing_if = "Power::is_default")]
     pub power: Power,
-    #[serde(default)]
+    #[serde(default = "deserialized_github_defaults")]
     pub github: Github,
+    /// Named forge destinations and per-repository selection. Absent retains legacy `[github]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forge: Option<Forge>,
     #[serde(default, skip_serializing_if = "Precheck::is_default")]
     pub precheck: Precheck,
     #[serde(default = "default_models")]
@@ -409,6 +416,8 @@ impl Default for Limits {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Github {
+    /// Legacy fleet owner. Empty when migrated to `[forge]`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub owner: String,
     pub repos: Vec<String>,
     pub branch_prefix: String,
@@ -511,12 +520,11 @@ pub struct Github {
     pub release: ReleaseWatch,
     #[serde(default = "github::tap", skip_serializing_if = "github::is_tap")]
     pub tap: Tap,
-    /// Clone URL template; `{owner}` and `{repo}` are replaced.
-    #[serde(default = "default_clone_url")]
+    /// Legacy clone URL template; `{owner}` and `{repo}` are replaced.
+    /// Empty when migrated to `[forge]`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub clone_url: String,
-    /// The forge's web root: issue, pull request and commit links are built under it.
-    /// Empty means the console links nothing. `examples/hgl-github.toml` records today's
-    /// value.
+    /// Legacy forge web root. Empty when migrated to `[forge]` or when console links are disabled.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub web_url: String,
     /// The coordinator's GitHub token, mode 0600. Use Issues: write for automatic Ready tier
@@ -533,6 +541,14 @@ pub struct Github {
 
 pub fn default_clone_url() -> String {
     "https://github.com/{owner}/{repo}.git".into()
+}
+
+fn deserialized_github_defaults() -> Github {
+    Github {
+        owner: String::new(),
+        clone_url: String::new(),
+        ..Github::default()
+    }
 }
 
 impl Github {
@@ -968,12 +984,65 @@ fn toml_str(s: &str) -> String {
 }
 
 impl Config {
-    /// `[forge_install]` with the owner and repositories resolved (the seam to the shared
-    /// resolver, hgl-ai#847); `None` when this host installs no forge.
+    /// `[forge_install]` resolved against the shared forge profiles (hgl-ai#847): the profile it
+    /// serves gives the owner and the address, and the repositories are those of `[github] repos`
+    /// that resolve to that profile (all of them with no `[forge]`, as the legacy inventory).
+    /// `Ok(None)` when this host installs no forge.
+    pub fn resolve_forge_install(&self) -> Result<Option<forge_install::ForgeInstall>> {
+        let Some(f) = &self.forge_install else {
+            return Ok(None);
+        };
+        let target = match (&f.profile, &self.forge) {
+            (Some(id), Some(_)) => {
+                let p = self.resolve_forge_profile(id)?;
+                if p.provider != forge::ForgeProvider::Forgejo {
+                    return Err(ConfigError::Invalid(format!(
+                        "forge_install.profile: {id} is a {} profile; the install makes a Forgejo",
+                        p.provider.as_str()
+                    )));
+                }
+                let mut repos = Vec::new();
+                for repo in &self.github.repos {
+                    let r = self.resolve_forge_repo(repo)?;
+                    if r.profile_id != *id {
+                        continue;
+                    }
+                    if r.owner != p.owner {
+                        return Err(ConfigError::Invalid(format!(
+                            "forge.repos.{repo}: owner {} differs from profile {id}'s {}; one installation serves one owner",
+                            r.owner, p.owner
+                        )));
+                    }
+                    repos.push(repo.clone());
+                }
+                forge_install::InstallTarget {
+                    owner: p.owner,
+                    web_base: p.web_base,
+                    repos,
+                }
+            }
+            (Some(id), None) => {
+                return Err(ConfigError::Invalid(format!(
+                    "forge_install.profile {id} needs a [forge] table"
+                )));
+            }
+            (None, Some(_)) => {
+                return Err(ConfigError::Invalid(
+                    "[forge] is configured: set forge_install.profile to the profile this installation serves".into(),
+                ));
+            }
+            (None, None) => forge_install::InstallTarget {
+                owner: self.github.owner.clone(),
+                web_base: String::new(),
+                repos: self.github.repos.clone(),
+            },
+        };
+        f.resolve(&target).map(Some).map_err(ConfigError::Invalid)
+    }
+
+    /// [`Config::resolve_forge_install`], or `None` when there is none or it does not resolve.
     pub fn forge_install_resolved(&self) -> Option<forge_install::ForgeInstall> {
-        self.forge_install
-            .as_ref()
-            .and_then(|f| f.resolve(&self.github.owner, &self.github.repos).ok())
+        self.resolve_forge_install().ok().flatten()
     }
 
     /// A fresh configuration for `host` with defaults everywhere else.
@@ -986,6 +1055,7 @@ impl Config {
             limits: Limits::default(),
             power: Power::default(),
             github: Github::default(),
+            forge: None,
             precheck: Precheck::default(),
             models: default_models(),
             profile: BTreeMap::new(),
@@ -1264,6 +1334,7 @@ impl Config {
         self.github
             .validate_repo_names()
             .map_err(ConfigError::Invalid)?;
+        self.validate_forge()?;
         github::validate_pins(&self.github.pins).map_err(ConfigError::Invalid)?;
         github::validate_gates(&self.github.gate, &self.github.spec_repos)
             .map_err(ConfigError::Invalid)?;
@@ -1287,8 +1358,7 @@ impl Config {
         }
         if let Some(f) = &self.forge_install {
             f.validate().map_err(ConfigError::Invalid)?;
-            f.resolve(&self.github.owner, &self.github.repos)
-                .map_err(ConfigError::Invalid)?;
+            self.resolve_forge_install()?;
         }
         builder::validate(&self.builder, &self.host).map_err(ConfigError::Invalid)?;
         for d in [
@@ -1771,15 +1841,13 @@ model = "deepseek-flash[1m]"
     }
 
     #[test]
-    fn clone_url_default_and_template() {
+    fn clone_url_legacy_default_and_template() {
         let g: Github = toml::from_str(
             "owner = \"hhenson\"\nrepos = []\nbranch_prefix = \"codex/\"\nwrapper = \"w\"\n",
         )
         .unwrap();
-        assert_eq!(
-            g.clone_url_for("hgl_spec"),
-            "https://github.com/hhenson/hgl_spec.git"
-        );
+        assert_eq!(g.clone_url, "");
+        assert_eq!(g.clone_url_for("hgl_spec"), "");
         let g = Github {
             clone_url: "/srv/git/{repo}.git".into(),
             ..Github::default()
@@ -1869,7 +1937,7 @@ model = "deepseek-flash[1m]"
     fn github_service_keys() {
         // Defaults fill in, and migration-sensitive defaults survive a save.
         let c: Config = toml::from_str("host = \"h\"\n").unwrap();
-        assert_eq!(c.github, Github::default());
+        assert_eq!(c.github, deserialized_github_defaults());
         assert_eq!(c.controller_inbox_overdue(), Duration::from_secs(20 * 60));
         assert_eq!(c.github.review_bot, "chatgpt-codex-connector");
         assert_eq!(c.github.gate["hgl-compiler"].verdicts.len(), 3);
@@ -1931,8 +1999,7 @@ anchor = "x"
         cfg.validate().unwrap();
         let mut expected = Github {
             spec_repos: vec!["hgl_spec".into(), "hgl_core".into()],
-            web_url: "https://github.com".into(),
-            ..Github::default()
+            ..deserialized_github_defaults()
         };
         expected.gate.get_mut("hgl-ai").unwrap().tier3_paths =
             Some(github::default_tier3_paths("hgl-ai"));

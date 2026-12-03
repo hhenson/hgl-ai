@@ -65,9 +65,12 @@ enum CredentialCmd {
 }
 
 fn forge_config(sys: &dyn System) -> anyhow::Result<hgl_ai_config::ForgeInstall> {
-    install::load_config(sys, sys.env())
+    let cfg = install::load_config(sys, sys.env())
         .map_err(super::server::lift)?
-        .and_then(|c| c.forge_install_resolved())
+        .ok_or_else(|| {
+            anyhow::anyhow!("no configuration in {}", sys.env().config_path.display())
+        })?;
+    cfg.resolve_forge_install()?
         .ok_or_else(|| anyhow::anyhow!("no [forge_install] in {}", sys.env().config_path.display()))
 }
 
