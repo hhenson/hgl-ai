@@ -159,6 +159,16 @@ fn occurrences<'a>(lines: &[&'a [u8]]) -> HashMap<&'a [u8], usize> {
     n
 }
 
+/// Longest attribute pattern matched here, in bytes and in `/`-separated components; a
+/// longer one is treated as unknown (r16 6011).
+const MAX_PATTERN_BYTES: usize = 256;
+const MAX_PATTERN_PARTS: usize = 32;
+
+/// Lines of a text blob as Git counts them (a last line without a newline counts).
+pub(super) fn line_count(bytes: &[u8]) -> u64 {
+    bytes.split_inclusive(|c| *c == b'\n').count() as u64
+}
+
 /// What the `diff` attribute makes of a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DiffAttr {
@@ -257,7 +267,12 @@ fn parse(text: &str) -> Vec<Line> {
         let Some(value) = value else {
             continue;
         };
-        if value == DiffAttr::Unknown || pattern.starts_with('!') || pattern.contains(['[', '\\']) {
+        if value == DiffAttr::Unknown
+            || pattern.starts_with('!')
+            || pattern.contains(['[', '\\'])
+            || pattern.len() > MAX_PATTERN_BYTES
+            || pattern.split('/').count() > MAX_PATTERN_PARTS
+        {
             out.push(Line::Unknown);
         } else if !pattern.ends_with('/') {
             // A directory-only pattern never matches a file.
@@ -269,7 +284,8 @@ fn parse(text: &str) -> Vec<Line> {
 
 /// Git's attribute pattern match of `pattern` against `rel` (relative to the file's dir):
 /// with a slash it is anchored and matched by component (`**` spans directories); without
-/// one it matches the base name.
+/// one it matches the base name. Both matchers are iterative and quadratic at most, with
+/// patterns bounded at parse time ([`MAX_PATTERN_BYTES`], [`MAX_PATTERN_PARTS`]).
 fn matches(pattern: &str, rel: &str) -> bool {
     // Any slash (a leading one included) anchors the pattern to the file's directory.
     let anchored = pattern.contains('/');
@@ -285,27 +301,51 @@ fn matches(pattern: &str, rel: &str) -> bool {
     components(&p, &s)
 }
 
+/// Pattern components against path components: `**` matches zero or more components,
+/// a trailing `**` everything inside (at least one). `ok[j]` is whether `p[i..]` matches
+/// `s[j..]`, computed from the last pattern component back.
 fn components(p: &[&str], s: &[&str]) -> bool {
-    match p.split_first() {
-        None => s.is_empty(),
-        // A trailing `/**` matches everything inside: at least one component.
-        Some((&"**", [])) => !s.is_empty(),
-        // `**/` matches zero or more directories.
-        Some((&"**", rest)) => (0..=s.len()).any(|i| components(rest, &s[i..])),
-        Some((first, rest)) => s.split_first().is_some_and(|(c, more)| {
-            component(first.as_bytes(), c.as_bytes()) && components(rest, more)
-        }),
+    let mut ok = vec![false; s.len() + 1];
+    ok[s.len()] = true;
+    for (i, part) in p.iter().enumerate().rev() {
+        let mut next = vec![false; s.len() + 1];
+        for j in (0..=s.len()).rev() {
+            next[j] = match *part {
+                "**" if i + 1 == p.len() => j < s.len(),
+                "**" => ok[j] || (j < s.len() && next[j + 1]),
+                part => j < s.len() && ok[j + 1] && component(part.as_bytes(), s[j].as_bytes()),
+            };
+        }
+        ok = next;
     }
+    ok[0]
 }
 
-/// `*` and `?` within one path component.
+/// `*` and `?` within one path component; `reach[j]` is whether the pattern so far
+/// matches the first `j` bytes of `s`.
 fn component(p: &[u8], s: &[u8]) -> bool {
-    match p.split_first() {
-        None => s.is_empty(),
-        Some((b'*', rest)) => (0..=s.len()).any(|i| component(rest, &s[i..])),
-        Some((b'?', rest)) => !s.is_empty() && component(rest, &s[1..]),
-        Some((c, rest)) => s.first() == Some(c) && component(rest, &s[1..]),
+    let mut reach = vec![false; s.len() + 1];
+    reach[0] = true;
+    for &c in p {
+        let mut next = vec![false; s.len() + 1];
+        match c {
+            b'*' => {
+                let mut any = false;
+                for j in 0..=s.len() {
+                    any |= reach[j];
+                    next[j] = any;
+                }
+            }
+            b'?' => next[1..].copy_from_slice(&reach[..s.len()]),
+            c => {
+                for j in 1..=s.len() {
+                    next[j] = reach[j - 1] && s[j - 1] == c;
+                }
+            }
+        }
+        reach = next;
     }
+    reach[s.len()]
 }
 
 #[cfg(test)]
@@ -428,6 +468,36 @@ mod tests {
         odd.add("", None);
         assert_eq!(odd.diff("a.rs"), DiffAttr::Unknown);
         assert_eq!(attribute_dirs("a/b/c.rs"), ["", "a/", "a/b/"]);
+    }
+
+    /// r16 6011: matching is iterative and bounded. Patterns that made the recursive
+    /// matcher exponential in time or deep in stack finish at once, and longer ones are
+    /// unknown rather than matched.
+    #[test]
+    fn attribute_matching_is_bounded() {
+        let name = "a".repeat(200);
+        let stars = "*a".repeat(40) + "*b";
+        assert!(!component(stars.as_bytes(), name.as_bytes()));
+        assert!(component(b"*a*a*a*", name.as_bytes()));
+        let deep = vec!["**"; 31].join("/") + "/z";
+        let path = vec!["d"; 300].join("/") + "/z";
+        assert!(matches(&deep, &path));
+        assert!(!matches(&deep, &(vec!["d"; 300].join("/") + "/y")));
+        let with = |pattern: &str| attrs(&[("", &format!("{pattern} -diff\n"))]).diff("a/b.rs");
+        assert_eq!(with(&("*".repeat(256))), DiffAttr::Binary);
+        assert_eq!(with(&("*".repeat(257))), DiffAttr::Unknown);
+        assert_eq!(
+            with(&(vec!["**"; 32].join("/") + "/b.rs")),
+            DiffAttr::Unknown
+        );
+        assert_eq!(
+            with(&(vec!["**"; 30].join("/") + "/b.rs")),
+            DiffAttr::Binary
+        );
+        assert_eq!(
+            (line_count(b""), line_count(b"a\nb"), line_count(b"a\n")),
+            (0, 2, 1)
+        );
     }
 
     /// Integration tier (real `git`): wherever a count is given it equals
