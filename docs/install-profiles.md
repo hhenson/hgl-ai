@@ -537,7 +537,39 @@ defer = [{ id = "routed-ready", kind = "ready", source = "routed" }]
 
 The bridge holds deferred originals on the durable inbox until a successful
 console tick turn. Restarting or moving the seat replays outstanding deliveries.
-The inbox watchdog measures unacknowledged time, including time awaiting a tick.
+For the inbox watchdog, the bridge keeps a record in `HGL_STATE/inbox.held.<seat>`.
+It lists held deliveries and owed ones (queued, deferred or running). The bridge
+acks or terminates a delivery only after a confirmed write has dropped it from
+the record. Until then the delivery waits where no turn can start it; a stop before the
+ack replays it after the restart. The record only dates watchdog alerts and
+never decides what happens to a delivery. A dead letter, or the notice for notes
+that cannot start, is sent once the notes are terminated. Before a tick's acks, the record moves the batch to settling,
+which is owed from the tick's publish time. If that write fails, nothing is acked
+and the tick returns. An ack whose confirmation is lost stays settling. A later
+handle of a note whose ack was confirmed is not held again while handles fetched
+before the ack can still arrive. A write that fails may still have committed, so
+the next write repeats it in full. A restarted bridge writes and removes nothing
+until it has read the previous record. It then treats the previous holds as
+settling, and keeps each adopted entry until its own delivery is handled, held
+again or six hours pass. The record lists at most the 1,024 oldest owed
+deliveries. If a record left near the KV limit cannot take the adoption, its
+adopted dates move to the latest of them, so none moves earlier. Settling sequences are stored as gaps under
+one timestamp, so a restarted bridge can always rewrite a full record. The bridge
+stops holding notes when the record nears the KV value limit.
+
+JetStream reports how many deliveries are unacknowledged, but not which. The
+watchdog subtracts held deliveries from that count. An owed delivery in the
+record is a known unread note. Otherwise the watchdog dates the remaining count
+from the latest unheld notes that could account for it, or, if its listing is
+cut short, from the newest note or settling time. An overdue alert may come late,
+but never early. It names a note only when that note is known to be unread;
+otherwise it reports only how long a note has waited. If the record (or its
+deletion) changes during every read, the check fails instead of guessing. Owed
+deliveries are read before the listing. The whole check has a time budget, and
+when it runs out the evidence already found stands. If the budget leaves pending
+work undated, the check is unavailable rather than clear. A stopped controller leaves
+its next tick unread, and that tick raises the alert.
+
 The host credential writes delivery evidence under `HGL_SCREEN/intake.>`.
 `screen log` shows delivery and shadow decisions for the same sequence.
 `screen log --turns [--since SEQ]` counts controller runs by trigger. A coalesced

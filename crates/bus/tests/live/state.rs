@@ -573,16 +573,43 @@ async fn the_fence_refuses_a_former_holder(layout: Layout) {
         .fenced_write("landing.alpha.7", Some("sent"), &filter, t1)
         .await
         .unwrap();
+    // A fenced write outside the filter (e.g. the `train.<repo>` console mirror) asserts
+    // the filter's sequence without advancing it, and is refused once a successor's epoch lands.
+    let mirror = bus
+        .fenced_write("train.alpha", Some("v1"), &filter, t2)
+        .await
+        .unwrap();
+    assert!(mirror > t2);
+    // The filter's newest sequence is still `t2`, so a follow-up write under it passes.
+    let t2b = bus
+        .fenced_write("landing.alpha.t", Some("v1"), &filter, t2)
+        .await
+        .unwrap();
+    assert!(t2b > mirror);
     // A second holder's epoch.
     let second = bus.state_put("landing.alpha.e", "second").await.unwrap();
     for (what, key, value) in [
         ("update", "landing.alpha.7", Some("stale")),
         ("create", "landing.alpha.8", Some("stale")),
         ("purge", "landing.alpha.7", None),
+        ("train", "landing.alpha.t", Some("stale")),
+        ("mirror", "train.alpha", Some("stale")),
     ] {
-        let r = bus.fenced_write(key, value, &filter, t2).await;
+        let r = bus.fenced_write(key, value, &filter, t2b).await;
         assert!(matches!(r, Err(BusError::Fenced { .. })), "{what}: {r:?}");
     }
+    assert_eq!(
+        bus.state_get("landing.alpha.t")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        "v1"
+    );
+    assert_eq!(
+        bus.state_get("train.alpha").await.unwrap().unwrap().value,
+        "v1"
+    );
     assert_eq!(
         bus.state_get("landing.alpha.7")
             .await

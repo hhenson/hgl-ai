@@ -612,7 +612,7 @@ standing Ready while it is retained.
 | `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). `# taskpr REPO ISSUE PR` associates a task with the same-repository open PR on its implementor tree's current branch. With a train, then `# pipeline <UTC>` and `# car <JSON>` lines (below). A complete scan may add `# train-idle<TAB>REPO` to defer empty train discovery for five minutes. Stale after 15 min. |
 | `authors.<repo>.<number>` | coordinator under its routing lock | Append-only authorship for a pull request or issue number: sorted `task ISSUE` and `family FAMILY` lines (optionally first-writer seat and model after the family). CAS union only; no head, narrowing, replacement or deletion. |
 | `coord.gate.<repo>` | acting train passes | JSON array, at most 64: the gate's last result per pull request (head, base, word, retry, approved, building, one-line reason and line, redacted and bounded). Written under the landing lock; the `# car` lines are made from it. |
-| `train.<repo>` | acting train passes | JSON `{"cars","pending","left","view"}`: the durable train (cars in landing order, the pending merge/reset/sendback operation, departures with their reason) and `view.rows`, the console's rows as the last pass published them (the same JSON as a `# car` line). Rewritten under the landing lock on every state it shows: an admission, a merge request, a leave, or a computed step (waiting for build, would merge). `train.order.<repo>` is the separate preferred order beside it. |
+| `train.<repo>` | acting train passes | Console mirror (and legacy migration source) of `landing.<repo>.t`, written under the same landing fence so the `viewer` user's `train.*` watch stays current without letting a superseded holder overwrite it. `train.order.<repo>` is the separate preferred order beside it. |
 | `coord.routing` | coordinator service | Note cursor, pending review route and controller digest. The coordinator saves progress under `lock.coord.routing`. |
 | `landed.log` | controller | `<UTC> <repo> #<pr> <merge sha>` per merge, followed by a tab and the review record JSON. Readers also accept older four-field rows. |
 | `hold` | coordinator, controller | The coordinator alerts the controller and holds until reset at 20% of the GraphQL limit or the configured point floor, whichever is higher. Defer every call that can wait. |
@@ -624,6 +624,7 @@ standing Ready while it is retained.
 | `controller.runbook`, `controller.runbook.r<N>` | `hgl-ai runbook publish`, as the lander only | The controller's runbook and fleet policy, one versioned JSON document (docs/owner.md §5); `.r<N>` keeps each revision. |
 | `landing.<repo>.<pr>` | `gh land`, `gh merge-if-clean` | JSON `{"head","merge","done","by","sent","uuid","last_failure","retired","branch","pins","notes_at","landed_body","config_revisions","hosted_advisory","task","updated_at"}`: what a landing has done. Written under the landing lock from right before the merge call, every write fenced (below), by the intent's state table only (crates/gh/src/intent.rs); deleted when every step is done. An optional `hosted_advisory` keeps the gate's report for the landed note. A failed request records its UUID and sanitized reason in `last_failure`. A confirmed failure retires the matching intent with `retired: true` at the same key, readable until the next attempt. |
 | `landing.<repo>.batch-<n>` | `gh batch` | Review batch main, tip, member heads and tasks, draft PR, drop history and pending operation. The largest allocated number is the repository's counter. The landing lock fences writes. |
+| `landing.<repo>.t` | acting train passes | JSON `{"cars","pending","left","view"}`: the durable train (cars in landing order, the pending merge/reset/sendback operation, departures with their reason) and `view.rows`, the console's rows as the last pass published them (the same JSON as a `# car` line). Written under the landing lock and fenced by the landing epoch (hgl-ai#765), then mirrored under the same fence to `train.<repo>`. Readers fall back to `train.<repo>` only while `landing.<repo>.t` has never been written. |
 | `landing.<repo>.e` | the landing lock | The epoch: JSON `{"holder","at","generation","locks"}`, written when the lock is taken; its sequence is the holder's fence token. Never a record; scans skip it. |
 | `landing.<repo>.p` | the landing lock | The fence check's probe. Never written on a hub that fences. |
 | `botreq.<digest>` | owner bot worker | An explicit exact-head bot request intent. The owner worker uses it for recovery and removes it after recording the request. |
@@ -726,10 +727,12 @@ included. The epoch also names the lease's generation (the `HGL_LOCKS` revision 
 created it). Each attempt to install it reads it, then confirms the lease ours, then writes
 by a compare-and-set at the revision read; a later generation in the same bucket stops the
 landing. So a delayed former holder cannot install its epoch after a later holder's. Every
-write and delete of a `landing.<repo>.<pr>` record publishes with
+write and delete of a `landing.<repo>.<pr>`, `landing.<repo>.batch-<n>` or `landing.<repo>.t`
+record publishes with
 `Nats-Expected-Last-Subject-Sequence: <token>` and
 `Nats-Expected-Last-Subject-Sequence-Subject: $KV.HGL_STATE.landing.<repo>.*`, and its
-sequence is the next token. The filter is one token, so a repository `alpha.docs` is not
+sequence is the next token. The `train.<repo>` console mirror publishes with the same fence
+headers (without advancing `<token>`, as it sits outside `landing.<repo>.*`). The filter is one token, so a repository `alpha.docs` is not
 under `alpha`'s. The store refuses the write (error 10071) once any other write under it
 came first: a later holder's epoch, or a manual `state put` or `state del`. A refused write
 stops the landing (`LeaseLost`) and is never retried. A write that gets no answer is the
@@ -741,7 +744,7 @@ write to `landing.<repo>.p` is refused; taking the lock, or the write, fails whe
 check does. It is a precondition of landings that the hub never goes below 2.11.7 while
 one runs. Hold landings and wait for active landings to finish before recreating or
 replacing hub stores. `hgl-ai doctor` fails a hub below the floor (`hub version`). The
-epoch and probe keys fit wherever a record key does. `landed.log` and `main` are global
+epoch, probe and train keys fit wherever a record key does. `landed.log` and `main` are global
 keys, not fenced. `landed.log` gains a line (from a confirmed merge) and
 is trimmed in one compare-and-set, with nothing written when the line is there. `main` is
 written at the revision read before GitHub was read (a deleted key's included). The hold
