@@ -81,7 +81,12 @@ impl ReleaseForgePort for PublicPort {
 struct PrintAlerts;
 
 impl ReleaseAlerts for PrintAlerts {
-    fn alert<'a>(&'a self, repo: &'a str, body: &'a str) -> BoxFuture<'a, Result<()>> {
+    fn alert<'a>(
+        &'a self,
+        repo: &'a str,
+        _id: &'a str,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
         eprintln!("alert {repo}: {body}");
         Box::pin(async { Ok(()) })
     }
@@ -196,7 +201,7 @@ async fn one_release_pass_against_the_scratch_repository() {
             clone_url: None,
             legacy_github: false,
         },
-        Some(s.release_token.clone()),
+        Some(s.coord_token.clone()),
     )
     .unwrap();
     let id = test_identity();

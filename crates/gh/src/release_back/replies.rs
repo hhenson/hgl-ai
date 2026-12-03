@@ -108,7 +108,12 @@ pub async fn reconcile(
     let mark = marker(repo, reply.number, &reply.kind);
 
     if reply.settled {
-        // Settling ended the retries, not the cleaning.
+        // Settling ended the retries, not the cleaning. The item's state is read every pass:
+        // one reopened before its final scan goes back to the open-item scans.
+        let state = port.item_state(repo, reply.number).await?;
+        if state.open {
+            reply.closed_at = None;
+        }
         if let Some(closed) = &reply.closed_at {
             if now < after(closed, FINAL_SCAN_AFTER)? {
                 return Ok(ReplyNext::Wait);
@@ -117,7 +122,6 @@ pub async fn reconcile(
             keep_oldest(port, lease, repo, author, &mark, reply).await?;
             return Ok(ReplyNext::Done);
         }
-        let state = port.item_state(repo, reply.number).await?;
         keep_oldest(port, lease, repo, author, &mark, reply).await?;
         if !state.open {
             reply.closed_at = Some(

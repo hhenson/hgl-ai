@@ -72,6 +72,9 @@ pub fn judge(
     release_commit: &str,
     since_push: Duration,
 ) -> CheckVerdict {
+    if checks.is_empty() {
+        return CheckVerdict::Failed(vec!["no required checks are configured".into()]);
+    }
     let mut pending = Vec::new();
     let mut failed = Vec::new();
     for check in checks {
@@ -86,8 +89,18 @@ pub fn judge(
                     && same_workflow(&check.workflow, &r.workflow_path)
             })
             .max_by_key(|r| r.id);
-        let job = counted.and_then(|r| r.jobs.iter().find(|j| j.name == check.job));
-        match job {
+        let named: Vec<&JobResult> = counted
+            .map(|r| r.jobs.iter().filter(|j| j.name == check.job).collect())
+            .unwrap_or_default();
+        if named.len() > 1 {
+            // Two jobs answer to one name: which one is required is ambiguous, so refuse.
+            failed.push(format!(
+                "{label} ambiguous ({} jobs of that name)",
+                named.len()
+            ));
+            continue;
+        }
+        match named.first().copied() {
             None if since_push >= ABSENT_AFTER => failed.push(format!("{label} absent")),
             None => pending.push(format!("{label} not yet run")),
             Some(j) if j.status != "completed" => pending.push(format!("{label} {}", j.status)),
@@ -320,5 +333,38 @@ mod tests {
             ),
         ];
         assert_eq!(judge(&checks, &rerun, &branch, R, t), CheckVerdict::Passed);
+    }
+
+    #[test]
+    fn ambiguous_job_names_and_no_requirements_never_pass() {
+        let branch = candidate_branch("a3");
+        let checks = [check("ci.yml", "test")];
+        let t = Duration::from_secs(10);
+        let twins = [run(
+            1,
+            ".github/workflows/ci.yml",
+            "push",
+            &branch,
+            R,
+            &[
+                ("test", "completed", Some("success")),
+                ("test", "completed", Some("skipped")),
+            ],
+        )];
+        assert!(
+            matches!(judge(&checks, &twins, &branch, R, t), CheckVerdict::Failed(v) if v[0].contains("ambiguous"))
+        );
+        let good = [run(
+            1,
+            ".github/workflows/ci.yml",
+            "push",
+            &branch,
+            R,
+            &[("test", "completed", Some("success"))],
+        )];
+        assert!(matches!(
+            judge(&[], &good, &branch, R, t),
+            CheckVerdict::Failed(_)
+        ));
     }
 }

@@ -1101,15 +1101,23 @@ impl ProfileRoutingPort {
         }
     }
 
-    /// The resolved API target and private token for `repo` on this side (slice 4b's
-    /// public reads and replies, `release_back::public`).
-    pub(crate) fn api_target(&self, repo: &str) -> Result<(ResolvedForge, Option<String>)> {
+    /// The resolved public API target and the fleet App's token for `repo` (slice 4b's check
+    /// reads and replies, `release_back::public`). FORGE-10: the release identity's credential
+    /// (`[release.credentials]`, used for Git pushes) is never used here, and there is no
+    /// fallback to it: without `[release] api_token_file` the call fails closed.
+    pub(crate) fn api_target(&self, repo: &str) -> Result<(ResolvedForge, String)> {
         let resolved = self.resolve_target(&repo_key(repo))?;
-        let token = self
-            .credential_file_for(&resolved)
-            .map(read_token_file)
-            .transpose()?;
-        Ok((resolved, token))
+        let file = self
+            .settings
+            .release_config
+            .as_ref()
+            .and_then(|r| r.api_token_file.as_deref())
+            .ok_or_else(|| {
+                Error::Auth(
+                    "configure [release] api_token_file (the fleet App's token) for public check reads and replies".into(),
+                )
+            })?;
+        Ok((resolved, read_token_file(file)?))
     }
 
     fn credential_file_for(&self, resolved: &ResolvedForge) -> Option<&str> {

@@ -389,7 +389,7 @@ impl ReleasePublicPort for HttpPublicProvider {
 impl ProfileRoutingPort {
     fn public_provider(&self, repo: &str) -> Result<HttpPublicProvider> {
         let (resolved, token) = self.api_target(repo)?;
-        HttpPublicProvider::new(&resolved, token)
+        HttpPublicProvider::new(&resolved, Some(token))
     }
 }
 

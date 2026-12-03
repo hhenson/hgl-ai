@@ -76,6 +76,35 @@ pub struct FailedAttempt {
     pub reason: String,
 }
 
+/// An alert stored before it is sent (write-ahead), with its durable identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwedAlert {
+    pub id: String,
+    pub key: String,
+    /// The attempt the alert belongs to; `None` for a record-level alert.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<String>,
+    pub body: String,
+}
+
+/// A candidate branch an attempt's cleanup deleted. A delayed create from a displaced holder
+/// could bring it back; every pass deletes it again while it names this R, for a day.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosedCandidate {
+    pub attempt: String,
+    pub release_commit: String,
+    pub closed_at: String,
+}
+
+impl ClosedCandidate {
+    pub fn validate(&self) -> Result<()> {
+        check_attempt_id(&self.attempt)?;
+        hgl_ai_proto::check_head(&self.release_commit)?;
+        replies::parse_time(&self.closed_at)?;
+        Ok(())
+    }
+}
+
 /// A confirmed version tag handed to FORGE-12 and FORGE-17 (slice 4c consumes and removes it).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TagHandoff {
@@ -94,9 +123,10 @@ impl TagHandoff {
     }
 }
 
-/// Where alerts go (the controller). One call per alert; callers make each alert once.
+/// Where alerts go (the controller). `id` is the alert's durable identity: delivering the
+/// same `id` again must not raise a second alert (the hub deduplicates by message id).
 pub trait ReleaseAlerts: Send + Sync {
-    fn alert<'a>(&'a self, repo: &'a str, body: &'a str) -> BoxFuture<'a, Result<()>>;
+    fn alert<'a>(&'a self, repo: &'a str, id: &'a str, body: &'a str) -> BoxFuture<'a, Result<()>>;
 }
 
 /// Alerts sent as notes to the controller.
@@ -106,7 +136,7 @@ pub struct BusAlerts<'a> {
 }
 
 impl ReleaseAlerts for BusAlerts<'_> {
-    fn alert<'a>(&'a self, repo: &'a str, body: &'a str) -> BoxFuture<'a, Result<()>> {
+    fn alert<'a>(&'a self, repo: &'a str, id: &'a str, body: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let mut note = Note::new(
                 self.settings.coord_seat.clone(),
@@ -115,7 +145,8 @@ impl ReleaseAlerts for BusAlerts<'_> {
                 format!("[release-back] Alert: {repo}: {body}"),
             );
             note.repo = Some(repo.to_string());
-            self.bus.send(&note).await?;
+            // A stable `Nats-Msg-Id`: a resend after a stop is deduplicated by the hub.
+            self.bus.send_with_id(&note, id).await?;
             Ok(())
         })
     }
@@ -207,25 +238,73 @@ impl Pass<'_> {
             .expect("pass works on a stored attempt")
     }
 
-    /// Alert once per `key` on the attempt; the key is stored after the alert is sent.
+    /// The durable identity of one alert: delivering it again raises no second alert.
+    fn alert_id(&self, scope: &str, key: &str) -> String {
+        format!("release-back.{}.{scope}.{key}", self.repo)
+    }
+
+    /// Alert once per `key` on the attempt.
     async fn alert_once(&mut self, key: &str, body: &str) -> Result<()> {
         if self.attempt().alerted.iter().any(|k| k == key) {
             return Ok(());
         }
-        let repo = self.repo.clone();
-        self.alerts.alert(&repo, &clean(body)).await?;
-        self.attempt_mut().alerted.push(key.to_string());
-        self.save("recording a release alert").await
+        let attempt = self.attempt().id.clone();
+        let owed = OwedAlert {
+            id: self.alert_id(&attempt, key),
+            key: key.to_string(),
+            attempt: Some(attempt),
+            body: clean(body),
+        };
+        self.deliver(owed).await
     }
 
+    /// Alert once per `key` on the record (FORGE-9's hold).
     async fn alert_record_once(&mut self, key: &str, body: &str) -> Result<()> {
         if self.rec.alerted.iter().any(|k| k == key) {
             return Ok(());
         }
+        let owed = OwedAlert {
+            id: self.alert_id("record", key),
+            key: key.to_string(),
+            attempt: None,
+            body: clean(body),
+        };
+        self.deliver(owed).await
+    }
+
+    /// Store the alert as owed, send it under its stable identity, then record it delivered.
+    /// A stop before the send leaves it owed (sent by the next pass); a stop after the send and
+    /// before the record write resends the same identity, which the hub deduplicates.
+    async fn deliver(&mut self, owed: OwedAlert) -> Result<()> {
+        if !self.rec.alerts_owed.iter().any(|o| o.id == owed.id) {
+            self.rec.alerts_owed.push(owed.clone());
+            self.save("storing an owed alert").await?;
+        }
         let repo = self.repo.clone();
-        self.alerts.alert(&repo, &clean(body)).await?;
-        self.rec.alerted.push(key.to_string());
-        self.save("recording a release alert").await
+        self.alerts.alert(&repo, &owed.id, &owed.body).await?;
+        self.rec.alerts_owed.retain(|o| o.id != owed.id);
+        match (&owed.attempt, self.rec.attempt.as_mut()) {
+            (Some(id), Some(a)) if *id == a.id => {
+                if !a.alerted.contains(&owed.key) {
+                    a.alerted.push(owed.key.clone());
+                }
+            }
+            (Some(_), _) => {}
+            (None, _) => {
+                if !self.rec.alerted.contains(&owed.key) {
+                    self.rec.alerted.push(owed.key.clone());
+                }
+            }
+        }
+        self.save("recording a delivered alert").await
+    }
+
+    /// Send every alert a stopped pass left owed.
+    async fn flush_owed_alerts(&mut self) -> Result<()> {
+        for owed in self.rec.alerts_owed.clone() {
+            self.deliver(owed).await?;
+        }
+        Ok(())
     }
 
     /// Stop for a public `main` that is neither P nor R: alert once, push nothing.
@@ -278,11 +357,16 @@ impl Remotes<'_> {
         expected_old: &str,
     ) -> Result<()> {
         let owner = lease.identity()?;
+        // Installed on the fork when the lease was taken, before ownership took effect (#857).
+        let epoch = lease.fork_epoch().ok_or_else(|| {
+            Error::LeaseLost("release lease lacks a pre-installed fork release epoch".into())
+        })?;
         let fork = self.fork.clone();
         let ws = self.ws().await?;
-        let epoch = ws.install_fork_epoch(&fork, &owner, commit).await?;
-        ws.push_ref_fenced(&fork, commit, target_ref, expected_old, &owner, &epoch)
+        let next = ws
+            .push_ref_fenced(&fork, commit, target_ref, expected_old, &owner, &epoch)
             .await?;
+        lease.set_fork_epoch(next);
         Ok(())
     }
 
@@ -354,7 +438,11 @@ pub async fn release_pass(
 ) -> Result<PassOutcome> {
     crate::bump::check_repo(opts.prepare.repo)?;
     let repo = repo_key(opts.prepare.repo);
-    let lease = acquire_release_lease_waiting(store, &repo, opts.holder, LEASE_WAIT).await?;
+    // Taking the lease fences the hub record and the fork before ownership takes effect (#857).
+    let fork_ep = fork_port.git_endpoint(&repo)?;
+    let lease =
+        acquire_release_lease_waiting(store, &repo, opts.holder, Some(&fork_ep), LEASE_WAIT)
+            .await?;
     let out = pass_held(
         &lease,
         fork_port,
@@ -397,6 +485,8 @@ async fn pass_held(
         ws: None,
         opts,
     };
+    pass.flush_owed_alerts().await?;
+    reconcile_closed_candidates(&mut pass, &mut remotes, now).await?;
 
     let outcome = if pass.rec.attempt.is_some() {
         drive(&mut pass, &mut remotes, public_api, now).await?
@@ -519,6 +609,7 @@ async fn start_attempt(
         failure: None,
         alerted: Vec::new(),
         owed: None,
+        checks: opts.checks.to_vec(),
     });
     pass.save("storing the release attempt").await?;
     remotes.ws = Some(prepared.workspace);
@@ -625,8 +716,14 @@ async fn drive(
                     }
                     Err(e) => return Err(e),
                 };
-                let checks = remotes.opts.checks;
-                match checks::judge(checks, &runs, &branch, &r, since(&seen, now)?) {
+                // The jobs stored with the attempt decide, never the configuration of the moment.
+                if a.checks.is_empty() {
+                    return Err(invalid(format!(
+                        "FORGE-9: attempt {} stores no required checks; refusing to judge its candidate",
+                        a.id
+                    )));
+                }
+                match checks::judge(&a.checks, &runs, &branch, &r, since(&seen, now)?) {
                     CheckVerdict::Pending(left) => {
                         return Ok(PassOutcome::Waiting(clean(&format!(
                             "attempt {} candidate checks pending: {}",
@@ -699,13 +796,47 @@ async fn drive(
                 pass.save("storing confirmed").await?;
             }
             AttemptState::Confirmed => {
-                return finish_owed(pass, remotes, &a, &p, &r).await;
+                return finish_owed(pass, remotes, &a, &p, &r, now).await;
             }
             AttemptState::Failed => {
                 return close_failed(pass, remotes, &a, &r, now).await;
             }
         }
     }
+}
+
+/// Delete a cleaned-up candidate that came back at its R (a displaced holder's delayed
+/// create-only push), and forget closed candidates after a day.
+async fn reconcile_closed_candidates(
+    pass: &mut Pass<'_>,
+    remotes: &mut Remotes<'_>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    if pass.rec.closed_candidates.is_empty() {
+        return Ok(());
+    }
+    let public = remotes.public.clone();
+    let mut keep = Vec::new();
+    for c in pass.rec.closed_candidates.clone() {
+        let full = format!("refs/heads/{}", checks::candidate_branch(&c.attempt));
+        let current = remotes.ws().await?.remote_ref(&public, &full).await?;
+        if current.as_deref() == Some(c.release_commit.as_str()) {
+            pass.lease.confirm("deleting a recreated candidate").await?;
+            remotes
+                .ws()
+                .await?
+                .delete_ref(&public, &full, &c.release_commit)
+                .await?;
+        }
+        if since(&c.closed_at, now)? < DAY {
+            keep.push(c);
+        }
+    }
+    if keep.len() != pass.rec.closed_candidates.len() {
+        pass.rec.closed_candidates = keep;
+        pass.save("forgetting old closed candidates").await?;
+    }
+    Ok(())
 }
 
 /// Step 7's owed steps, each done once and stored.
@@ -715,26 +846,16 @@ async fn finish_owed(
     a: &ReleaseAttempt,
     p: &str,
     r: &str,
+    now: DateTime<Utc>,
 ) -> Result<PassOutcome> {
     let owed = a.owed.clone().unwrap_or_default();
+    // The table's row for `confirmed` is main at R exactly; anything else stops before each
+    // owed step, so `public` never names a commit the public `main` lacks.
+    let main = remotes.public_main().await?;
+    if main.as_deref() != Some(r) {
+        return pass.foreign_main(main.as_deref()).await;
+    }
     if !owed.public_moved {
-        // `public` never names a commit the public `main` lacks.
-        let main = remotes.public_main().await?;
-        let contains = match main.as_deref() {
-            Some(m) if m == r => true,
-            Some(_) => {
-                let public = remotes.public.clone();
-                let branch = remotes.opts.prepare.branch;
-                let ws = remotes.ws().await?;
-                ws.fetch_branch(&public, branch, "refs/remotes/public/main")
-                    .await?;
-                ws.commit_exists(r).await? && ws.is_ancestor(r, "refs/remotes/public/main").await?
-            }
-            None => false,
-        };
-        if !contains {
-            return pass.foreign_main(main.as_deref()).await;
-        }
         let fork = remotes.fork.clone();
         let current = remotes
             .ws()
@@ -767,6 +888,11 @@ async fn finish_owed(
     }
     if !owed.candidate_deleted {
         delete_candidate(pass, remotes, a, r).await?;
+        pass.rec.closed_candidates.push(ClosedCandidate {
+            attempt: a.id.clone(),
+            release_commit: r.to_string(),
+            closed_at: now.to_rfc3339(),
+        });
         pass.attempt_mut()
             .owed
             .get_or_insert_default()
@@ -853,6 +979,11 @@ async fn close_failed(
     r: &str,
     now: DateTime<Utc>,
 ) -> Result<PassOutcome> {
+    // The table: a failed attempt is cleaned up only while main is still P.
+    let main = remotes.public_main().await?;
+    if main.as_deref() != Some(a.base_release.as_str()) {
+        return pass.foreign_main(main.as_deref()).await;
+    }
     let reason = a.failure.clone().unwrap_or_else(|| "failed".into());
     pass.alert_once(
         "failed",
@@ -864,6 +995,11 @@ async fn close_failed(
     )
     .await?;
     delete_candidate(pass, remotes, a, r).await?;
+    pass.rec.closed_candidates.push(ClosedCandidate {
+        attempt: a.id.clone(),
+        release_commit: r.to_string(),
+        closed_at: now.to_rfc3339(),
+    });
     pass.rec.failures.push(FailedAttempt {
         id: a.id.clone(),
         at: now.to_rfc3339(),

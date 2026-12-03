@@ -12,7 +12,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hgl_ai_config::{CommitIdentity, ReleaseCheck};
 
 use super::super::checks::{JobResult, WorkflowRun, candidate_branch};
-use super::super::git::RELEASE_EPOCH_REF;
+use super::super::git::{GitEndpoint, RELEASE_EPOCH_REF};
 use super::super::port::BoxFuture;
 use super::super::promote::{PassOpts, PassOutcome, ReleaseAlerts, fork_release_ref, release_pass};
 use super::super::public::{ItemState, PublicComment, ReleasePublicPort};
@@ -196,18 +196,39 @@ impl ReleasePublicPort for ScriptedPublic {
     }
 }
 
+/// Alerts as the hub keeps them: one per message id (deliveries counted separately).
 #[derive(Default)]
-struct Alerts(Mutex<Vec<String>>);
+struct Alerts(Mutex<Vec<(String, String)>>);
 
 impl Alerts {
+    /// Distinct alerts the controller sees.
     fn count(&self) -> usize {
+        let ids: std::collections::BTreeSet<String> = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.len()
+    }
+
+    fn deliveries(&self) -> usize {
         self.0.lock().unwrap().len()
     }
 }
 
 impl ReleaseAlerts for Alerts {
-    fn alert<'a>(&'a self, _repo: &'a str, body: &'a str) -> BoxFuture<'a, Result<()>> {
-        self.0.lock().unwrap().push(body.to_string());
+    fn alert<'a>(
+        &'a self,
+        _repo: &'a str,
+        id: &'a str,
+        body: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((id.to_string(), body.to_string()));
         Box::pin(async { Ok(()) })
     }
 }
@@ -296,8 +317,9 @@ impl ReleaseStore for CrashStore {
         &'a self,
         repo: &'a str,
         holder: &'a str,
+        fork_ep: Option<&'a GitEndpoint>,
     ) -> BoxFuture<'a, Result<ReleaseLease>> {
-        self.inner.acquire_release_lease(repo, holder)
+        self.inner.acquire_release_lease(repo, holder, fork_ep)
     }
 
     fn load_bump<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<Option<BumpBinding>>> {
@@ -1027,4 +1049,268 @@ async fn squash_then_record_loss_then_full_through_the_candidate_path() {
         "the full release restores reachability"
     );
     assert_eq!(h.alerts.count(), 0);
+}
+
+/// FORGE-10 (review of #878): the release identity's credential pushes; the public API (check
+/// runs, replies) uses the fleet App's token, with no fallback to the release credential.
+#[test]
+fn release_git_and_public_api_use_separate_credentials() {
+    use hgl_ai_config::{Config, Forge, ForgeProfile, ForgeProvider, ReleaseConfig};
+    use super::super::port::ReleaseForgePort as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let release_tok = dir.path().join("release.tok");
+    let fleet_tok = dir.path().join("fleet.tok");
+    std::fs::write(&release_tok, "release-app-secret\n").unwrap();
+    std::fs::write(&fleet_tok, "fleet-app-secret\n").unwrap();
+
+    let build = |api_token_file: Option<String>| {
+        let mut cfg = Config::new("test-host");
+        cfg.github.repos = vec!["alpha".into()];
+        cfg.forge = Some(Forge {
+            default_profile: Some("public".into()),
+            profiles: BTreeMap::from([(
+                "public".into(),
+                ForgeProfile {
+                    provider: ForgeProvider::Github,
+                    owner: Some("acme-public".into()),
+                    web_base: Some("https://public.example.invalid".into()),
+                    api_base: Some("https://api.public.example.invalid".into()),
+                    clone_url: Some("https://public.example.invalid/{owner}/{repo}.git".into()),
+                },
+            )]),
+            repos: BTreeMap::new(),
+        });
+        cfg.release = Some(ReleaseConfig {
+            profile: Some("public".into()),
+            identity: Some(test_identity()),
+            credentials: BTreeMap::from([(
+                "public".into(),
+                release_tok.to_str().unwrap().to_string(),
+            )]),
+            reply_author: Some(REPLY_AUTHOR.into()),
+            api_token_file,
+            repos: BTreeMap::new(),
+        });
+        cfg.validate().unwrap();
+        let settings = crate::Settings::from_config(&cfg).unwrap();
+        super::super::port::providers_from_settings(&settings, None, None)
+    };
+
+    let providers = build(Some(fleet_tok.to_str().unwrap().to_string()));
+    let git = providers.public.git_endpoint("alpha").unwrap();
+    let super::super::git::GitAuth::HttpAuthHeader(header) = git.auth else {
+        panic!("release pushes are authenticated");
+    };
+    let decoded = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        header.trim_start_matches("Basic "),
+    )
+    .unwrap();
+    assert_eq!(
+        String::from_utf8(decoded).unwrap(),
+        "x-access-token:release-app-secret"
+    );
+    let (_, api_token) = providers.public.api_target("alpha").unwrap();
+    assert_eq!(api_token, "fleet-app-secret");
+
+    let without = build(None);
+    let err = without.public.api_target("alpha").unwrap_err();
+    assert!(matches!(err, Error::Auth(_)), "{err}");
+    assert!(!err.to_string().contains("secret"));
+}
+
+/// Review of #878: the required jobs are stored with the attempt, so a restart with the
+/// repository's checks missing from configuration does not promote without a counted job.
+#[tokio::test]
+async fn a_restart_judges_the_checks_stored_with_the_attempt() {
+    let mut h = Harness::new();
+    h.pass().await.unwrap();
+    assert_eq!(h.record().await.attempt.unwrap().checks, h.checks);
+    h.checks.clear();
+    h.advance(5);
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Waiting(_)));
+    assert_eq!(h.public_main(), h.p);
+    assert_eq!(h.attempt().await.2, AttemptState::Checking);
+}
+
+/// Review of #878: recovery stops on a foreign main before cleaning up a failed attempt, and a
+/// confirmed attempt needs main at R exactly, before and after `public` moved.
+#[tokio::test]
+async fn foreign_main_stops_failed_cleanup_and_confirmed_steps() {
+    // Failed, stored, then main moved elsewhere: the candidate is kept and nothing closes.
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.add_run(
+        ".github/workflows/ci.yml",
+        "push",
+        &candidate_branch(&id),
+        &r,
+        "failure",
+    );
+    h.store.arm(1, true); // stop right after `failed` is stored
+    assert!(h.pass().await.is_err());
+    assert_eq!(h.attempt().await.2, AttemptState::Failed);
+    let foreign = h.public.commit_file("other.txt", "x\n", "outside push");
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Stopped(_)));
+    assert_eq!(
+        h.candidate(&id).as_deref(),
+        Some(r.as_str()),
+        "candidate kept"
+    );
+    assert_eq!(h.attempt().await.2, AttemptState::Failed);
+    assert_eq!(h.public_main(), foreign);
+
+    // Confirmed, then main moved to a descendant of R: `public` does not move.
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.green(&id, &r);
+    h.store.arm(2, true); // promoting, confirmed: stop after confirmed lands
+    assert!(h.pass().await.is_err());
+    let tree = format!("{r}^{{tree}}");
+    let later = run_git(
+        &h.public.bare,
+        &["commit-tree", &tree, "-p", &r, "-m", "after R"],
+    );
+    run_git(
+        &h.public.bare,
+        &["update-ref", "refs/heads/main", &later, &r],
+    );
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Stopped(_)));
+    assert_eq!(h.fork_public().as_deref(), Some(h.p.as_str()));
+
+    // Confirmed with `public` already moved, then main rewound: the later steps stop too.
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.green(&id, &r);
+    h.store.arm(3, true); // promoting, confirmed, public moved: stop after it lands
+    assert!(h.pass().await.is_err());
+    assert_eq!(h.fork_public().as_deref(), Some(r.as_str()));
+    run_git(&h.public.bare, &["update-ref", "refs/heads/main", &h.p, &r]);
+    assert!(matches!(h.pass().await.unwrap(), PassOutcome::Stopped(_)));
+    assert_eq!(
+        h.candidate(&id).as_deref(),
+        Some(r.as_str()),
+        "no cleanup on a foreign main"
+    );
+    assert_eq!(h.alerts.count(), 1);
+}
+
+/// Review of #878: a stop after the alert was delivered and before it was recorded resends it
+/// under the same identity, so the controller sees one alert.
+#[tokio::test]
+async fn an_alert_delivered_before_a_stop_is_not_raised_twice() {
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.add_run(
+        ".github/workflows/ci.yml",
+        "push",
+        &candidate_branch(&id),
+        &r,
+        "failure",
+    );
+    // failed (1), the owed alert (2), sent, then its delivery record (3) stops.
+    h.store.arm(3, false);
+    assert!(h.pass().await.is_err());
+    assert_eq!(h.alerts.deliveries(), 1);
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Failed { .. }
+    ));
+    assert_eq!(h.alerts.deliveries(), 2, "resent under its identity");
+    assert_eq!(h.alerts.count(), 1, "one alert");
+    assert!(h.record().await.alerts_owed.is_empty());
+
+    // Stopped before the send: the next pass sends the owed alert.
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.add_run(
+        ".github/workflows/ci.yml",
+        "push",
+        &candidate_branch(&id),
+        &r,
+        "failure",
+    );
+    h.store.arm(3, true);
+    let _ = h.pass().await;
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Failed { .. }
+    ));
+    assert_eq!(h.alerts.count(), 1);
+}
+
+/// Review of #878: a closed item reopened before its final scan goes back to open-item scans.
+#[tokio::test]
+async fn a_reopened_item_is_scanned_again_and_not_dropped() {
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.green(&id, &r);
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Released { .. }
+    ));
+    h.advance(5);
+    h.pass().await.unwrap();
+    h.api
+        .closed
+        .lock()
+        .unwrap()
+        .insert(PUBLIC_ISSUE, h.advance(1).to_rfc3339());
+    h.pass().await.unwrap();
+    assert!(h.record().await.replies[0].closed_at.is_some());
+    h.api.closed.lock().unwrap().remove(&PUBLIC_ISSUE);
+    h.advance(1);
+    h.pass().await.unwrap();
+    assert!(h.record().await.replies[0].closed_at.is_none(), "reopened");
+    h.advance(24 * 60 + 5);
+    h.pass().await.unwrap();
+    assert_eq!(
+        h.record().await.replies.len(),
+        1,
+        "kept while the item is open"
+    );
+    // A twin that appears while it is open is still removed.
+    let body = h.api.marked(PUBLIC_ISSUE)[0].body.clone();
+    h.api.add_comment(
+        PUBLIC_ISSUE,
+        REPLY_AUTHOR,
+        &body,
+        &h.advance(1).to_rfc3339(),
+    );
+    h.pass().await.unwrap();
+    assert_eq!(h.api.marked(PUBLIC_ISSUE).len(), 1);
+}
+
+/// Review of #878: a displaced holder's delayed create-only push that brings a cleaned-up
+/// candidate back is deleted again by the next pass.
+#[tokio::test]
+async fn a_recreated_candidate_is_deleted_again() {
+    let h = Harness::new();
+    h.pass().await.unwrap();
+    let (id, r, _) = h.attempt().await;
+    h.api.add_run(
+        ".github/workflows/ci.yml",
+        "push",
+        &candidate_branch(&id),
+        &r,
+        "failure",
+    );
+    assert!(matches!(
+        h.pass().await.unwrap(),
+        PassOutcome::Failed { .. }
+    ));
+    assert_eq!(h.candidate(&id), None);
+    let branch = format!("refs/heads/{}", candidate_branch(&id));
+    run_git(&h.public.bare, &["update-ref", &branch, &r]);
+    h.advance(1);
+    h.pass().await.unwrap();
+    assert_eq!(h.candidate(&id), None, "deleted again");
+    assert_eq!(h.public_main(), h.p);
 }

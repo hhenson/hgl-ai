@@ -115,6 +115,10 @@ pub struct ReleaseConfig {
     /// comments are read for a reply marker, so outside text cannot stand in for a reply.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_author: Option<String>,
+    /// Token file of the fleet App for the public API: check runs and replies (FORGE-10).
+    /// Kept apart from `credentials`, whose release identity only pushes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_token_file: Option<String>,
     /// Per-repository release-back overrides (`[release.repos.<repo>]`).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub repos: BTreeMap<String, ReleaseRepoConfig>,
@@ -135,6 +139,13 @@ impl ReleaseConfig {
                 || login.chars().any(|c| c.is_control() || c.is_whitespace()))
         {
             return Err("release.reply_author must be a login without whitespace".into());
+        }
+        if let Some(file) = &self.api_token_file
+            && (file.trim().is_empty() || file.chars().any(char::is_control))
+        {
+            return Err(
+                "release.api_token_file must be non-empty without control characters".into(),
+            );
         }
         for (profile, file) in &self.credentials {
             if profile.trim().is_empty() || profile.chars().any(char::is_control) {
