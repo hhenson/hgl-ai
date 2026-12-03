@@ -1729,18 +1729,25 @@ pub fn render_message(
 /// lease bindings and fork-vs-public distinctness checks.
 ///
 /// - Rejects embedded URL credentials/userinfo, query parameters, fragments, and ambiguous
-///   relative or traversal paths BEFORE mutating any lock or epoch.
-/// - Preserves repository path case and `.git` suffixes so distinct repositories (such as
-///   `Alpha.git`, `alpha.git`, and `alpha`) never alias to the same binding.
+///   relative or dot-segment URLs BEFORE mutating any lock or epoch.
+/// - Preserves exact repository path case, `.git` suffixes, significant local whitespace,
+///   and SSH absolute (`ssh://` prefix) vs home-relative (`ssh-rel://` prefix) path roots.
+/// - Validates the resulting identifier with [`hgl_ai_bus::validate_fork_binding`] so both
+///   the fork Git boundary and the durable `HGL_BUILD` boundary enforce the exact same rule
+///   before advancing either epoch.
 pub(crate) fn canonical_fork_identity(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+    if raw.is_empty() || raw.chars().any(char::is_control) {
         return Err(invalid(
             "FORGE-16: repository endpoint must be non-empty without control characters",
         ));
     }
-    if let Some(scheme_end) = trimmed.find("://") {
-        let parsed = reqwest::Url::parse(trimmed)
+    let canonical = if let Some(scheme_end) = raw.find("://") {
+        if raw.trim() != raw {
+            return Err(invalid(
+                "FORGE-16: repository URL must not have leading or trailing whitespace",
+            ));
+        }
+        let parsed = reqwest::Url::parse(raw)
             .map_err(|_| invalid("FORGE-16: repository endpoint is not a valid URL"))?;
         if !parsed.username().is_empty() || parsed.password().is_some() {
             return Err(invalid(
@@ -1754,25 +1761,33 @@ pub(crate) fn canonical_fork_identity(raw: &str) -> Result<String> {
         }
         match parsed.scheme() {
             "file" => {
-                if let Some(host) = parsed.host_str()
-                    && !host.is_empty()
-                    && !host.eq_ignore_ascii_case("localhost")
+                if parsed.host_str().is_some_and(|h| !h.is_empty()) {
+                    return Err(invalid(
+                        "FORGE-16: file:// repository endpoint must reference a local path without a host",
+                    ));
+                }
+                // Inspect the raw `file://` path BEFORE `Url::parse` lexically collapses `.` / `..`
+                // segments (which diverges from POSIX symlink + `..` resolution used by Git).
+                let raw_path = &raw[scheme_end + 3..];
+                if !raw_path.starts_with('/')
+                    || raw_path.contains("//")
+                    || has_raw_or_encoded_dot_segment(raw_path)
                 {
                     return Err(invalid(
-                        "FORGE-16: file:// repository endpoint must reference a local path",
+                        "FORGE-16: file:// repository URL must not contain dot segments or empty segments",
                     ));
                 }
                 let path = parsed
                     .to_file_path()
                     .map_err(|_| invalid("FORGE-16: invalid file:// repository endpoint path"))?;
-                canonical_local_path(&path)
+                canonical_local_path(&path)?
             }
             scheme @ ("http" | "https" | "ssh" | "git") => {
                 let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
                     return Err(invalid("FORGE-16: repository URL must include a host"));
                 };
-                // Inspect raw path before `url::Url` normalizes `.` or `..` segments away.
-                let after_scheme = &trimmed[scheme_end + 3..];
+                // Inspect raw path before `Url::parse` collapses `.` or `..` segments away.
+                let after_scheme = &raw[scheme_end + 3..];
                 let raw_path = after_scheme
                     .find('/')
                     .map(|i| &after_scheme[i..])
@@ -1781,7 +1796,7 @@ pub(crate) fn canonical_fork_identity(raw: &str) -> Result<String> {
                     || raw_path == "/"
                     || raw_path.contains('\\')
                     || raw_path.contains("//")
-                    || raw_path.split('/').any(|seg| seg == "." || seg == "..")
+                    || has_raw_or_encoded_dot_segment(raw_path)
                 {
                     return Err(invalid(
                         "FORGE-16: repository URL has an empty or ambiguous repository path",
@@ -1794,41 +1809,78 @@ pub(crate) fn canonical_fork_identity(raw: &str) -> Result<String> {
                     ));
                 }
                 let port_suffix = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
-                Ok(format!(
+                format!(
                     "{scheme}://{}{port_suffix}{path}",
                     host.to_ascii_lowercase()
-                ))
+                )
             }
-            _ => Err(invalid(
-                "FORGE-16: unsupported repository endpoint URL scheme",
-            )),
+            _ => {
+                return Err(invalid(
+                    "FORGE-16: unsupported repository endpoint URL scheme",
+                ));
+            }
         }
-    } else if !trimmed.starts_with('/') && !trimmed.starts_with('.') && trimmed.contains(':') {
-        if trimmed.contains('@') || trimmed.contains('?') || trimmed.contains('#') {
+    } else if !raw.starts_with('/') && !raw.starts_with('.') && raw.contains(':') {
+        if raw.trim() != raw {
             return Err(invalid(
-                "FORGE-16: remote repository address must not embed credentials, userinfo, query, or fragment",
+                "FORGE-16: remote repository address must not have leading or trailing whitespace",
             ));
         }
-        let Some((host, raw_path)) = trimmed.split_once(':') else {
+        let Some((host, raw_path)) = raw.split_once(':') else {
             return Err(invalid("FORGE-16: invalid remote repository address"));
         };
-        let path = raw_path.trim_end_matches('/');
         if host.is_empty()
-            || path.is_empty()
+            || host.contains('@')
+            || host.contains('?')
+            || host.contains('#')
             || host.chars().any(char::is_whitespace)
-            || path.contains('\\')
-            || path.contains("//")
-            || path.split('/').any(|seg| seg == "." || seg == "..")
+        {
+            return Err(invalid(
+                "FORGE-16: remote repository host must be non-empty without credentials or userinfo",
+            ));
+        }
+        if raw_path.is_empty()
+            || raw_path == "/"
+            || raw_path.contains('?')
+            || raw_path.contains('#')
+            || raw_path.contains('\\')
+            || raw_path.contains("//")
+            || raw_path.split('/').any(|seg| seg == "." || seg == "..")
         {
             return Err(invalid(
                 "FORGE-16: remote repository address has an empty or ambiguous path",
             ));
         }
-        let path = path.strip_prefix('/').unwrap_or(path);
-        Ok(format!("ssh://{}/{path}", host.to_ascii_lowercase()))
+        let path = raw_path.trim_end_matches('/');
+        if path.is_empty() {
+            return Err(invalid(
+                "FORGE-16: remote repository address has an empty path",
+            ));
+        }
+        // Preserve SSH absolute (`ssh://` prefix) vs home-relative (`ssh-rel://` prefix) roots.
+        if path.starts_with('/') {
+            format!("ssh://{}{path}", host.to_ascii_lowercase())
+        } else {
+            format!("ssh-rel://{}/{path}", host.to_ascii_lowercase())
+        }
     } else {
-        canonical_local_path(std::path::Path::new(trimmed))
-    }
+        // Plain local filesystem path: preserve significant leading/trailing whitespace verbatim
+        // so the binding matches the exact directory Git opens.
+        canonical_local_path(std::path::Path::new(raw))?
+    };
+
+    hgl_ai_bus::validate_fork_binding(&canonical).map_err(|_| {
+        invalid("FORGE-16: repository endpoint failed canonical binding validation")
+    })?;
+    Ok(canonical)
+}
+
+fn has_raw_or_encoded_dot_segment(path: &str) -> bool {
+    path.split('/').any(|seg| {
+        let lower = seg.to_ascii_lowercase();
+        let decoded = lower.replace("%2e", ".");
+        decoded == "." || decoded == ".."
+    })
 }
 
 fn canonical_local_path(path: &std::path::Path) -> Result<String> {

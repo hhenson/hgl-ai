@@ -49,6 +49,7 @@ mod inbox_wait;
 mod kv_read;
 mod screen;
 mod startup;
+pub mod timers;
 mod turns;
 mod usage;
 
@@ -58,7 +59,7 @@ use std::time::{Duration, Instant};
 
 pub use cred::{Credential, parse_credential, read_credential};
 pub use feed::{Feed, StreamMsg};
-pub use fence::{FENCE_MIN_SERVER, fence_supported, server_version};
+pub use fence::{FENCE_MIN_SERVER, FenceEpoch, fence_supported, server_version};
 pub use inbox_release::{
     InboxRelease, NoticeReason, PendingNotice, PendingNoticeMeta, RELEASE_ADMIT_LIMIT,
     RELEASE_FENCE_LIMIT, RELEASE_VALUE_LIMIT, ReleaseDecision, ReleaseEntry, ReleaseFence,
@@ -98,7 +99,7 @@ mod release_fence;
 use hgl_ai_proto::build::KV_VERDICTS;
 pub use release_fence::{
     ReleaseBackEpoch, ReleaseBackFence, release_back_claim_key, release_back_epoch_key,
-    release_back_lease_key,
+    release_back_lease_key, validate_fork_binding,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -352,9 +353,13 @@ pub struct Bus {
     slack: OnceCell<Box<kv::Store>>,
     usage: OnceCell<Box<kv::Store>>,
     build: OnceCell<Box<kv::Store>>,
-    /// The id of the server [`Bus::fence_check`] last passed on; a fenced write is made
-    /// only while the connection is on it (a reconnect may land on another server).
+    timers: OnceCell<Box<kv::Store>>,
+    /// The id of the server [`Bus::fence_check`] last passed on; a subject-fenced write is
+    /// made only while the connection is on it (a reconnect may land on another server).
     fence_checked: Mutex<Option<String>>,
+    /// The id of the server a stream-level fence check (`Nats-Expected-Last-Sequence`) last
+    /// passed on; checked again after reconnecting to another server.
+    stream_fence_checked: Mutex<Option<String>>,
 }
 
 mod connect;
@@ -474,6 +479,7 @@ impl Bus {
             scoped_api: OnceCell::new(),
             state: OnceCell::new(),
             fence_checked: Mutex::new(None),
+            stream_fence_checked: Mutex::new(None),
             verdicts: OnceCell::new(),
             hosts: OnceCell::new(),
             trees: OnceCell::new(),
@@ -485,6 +491,7 @@ impl Bus {
             slack: OnceCell::new(),
             usage: OnceCell::new(),
             build: OnceCell::new(),
+            timers: OnceCell::new(),
         };
         // A legacy user may be refused the probe, and an admin in HUB has no import.
         let imported = jetstream::with_prefix(bus.client.clone(), HUB_API_PREFIX);
@@ -860,7 +867,16 @@ impl Bus {
                         .get_key_value(bucket)
                         .await
                         .map(Box::new)
-                        .map_err(|e| missing(&format!("bucket {bucket}"), e))
+                        .map_err(|e| {
+                            if is_unreachable_kv_open(&e) {
+                                BusError::Unreachable {
+                                    url: self.url.clone(),
+                                    reason: format!("opening bucket {bucket}: {e}"),
+                                }
+                            } else {
+                                missing(&format!("bucket {bucket}"), e)
+                            }
+                        })
                 },
             )
             .await
@@ -868,6 +884,23 @@ impl Bus {
         .await
         .map(Box::as_ref)
     }
+}
+
+/// Whether opening a KV bucket failed because the hub request timed out or had no
+/// responders (exit 10 `Unreachable`), rather than because the bucket is absent.
+fn is_unreachable_kv_open(err: &jetstream::context::KeyValueError) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(req) = e.downcast_ref::<jetstream::context::RequestError>() {
+            return matches!(
+                req.kind(),
+                jetstream::context::RequestErrorKind::TimedOut
+                    | jetstream::context::RequestErrorKind::NoResponders
+            );
+        }
+        cur = e.source();
+    }
+    false
 }
 
 /// A seat's durable inbox consumer (`inbox-<seat>`).
@@ -1111,7 +1144,8 @@ pub struct Lease {
     name: String,
     record: LockRecord,
     value: bytes::Bytes,
-    /// The revision that created this lease, unchanged by refreshes.
+    /// The revision that created (or took over) this lease in `HGL_LOCKS`: never changes
+    /// across refreshes, so a later holder's generation in the same bucket is strictly greater.
     generation: u64,
     /// The revision of the lease's last write, refreshes included.
     revision: u64,
@@ -1158,6 +1192,31 @@ async fn live_entry(store: &kv::Store, key: &str) -> Result<Option<kv::Entry>> {
         .await
         .map_err(|e| nats(&format!("reading {key}"), e))?;
     Ok(entry.filter(|e| e.operation == kv::Operation::Put))
+}
+
+/// Like [`live_entry`], preserving [`BusError::Unreachable`] when the direct get times out.
+pub(crate) async fn live_entry_at(
+    store: &kv::Store,
+    url: &str,
+    key: &str,
+) -> Result<Option<kv::Entry>> {
+    let entry = entry_at(store, url, key).await?;
+    Ok(entry.filter(|e| e.operation == kv::Operation::Put))
+}
+
+/// Raw latest KV entry of `key` (including delete/purge markers), preserving
+/// [`BusError::Unreachable`] when the direct get times out.
+pub(crate) async fn entry_at(store: &kv::Store, url: &str, key: &str) -> Result<Option<kv::Entry>> {
+    store.entry(key).await.map_err(|e| {
+        if e.kind() == kv::EntryErrorKind::TimedOut {
+            BusError::Unreachable {
+                url: url.to_owned(),
+                reason: format!("reading {}/{key}: {e}", store.name),
+            }
+        } else {
+            nats(&format!("reading {}/{key}", store.name), e)
+        }
+    })
 }
 
 async fn put_json<T: Serialize>(store: &kv::Store, key: &str, rec: &T) -> Result<()> {

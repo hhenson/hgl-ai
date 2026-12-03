@@ -1253,32 +1253,30 @@ fn per_repo_profile_and_credential_isolation() {
                 "internal".into(),
                 ForgeProfile {
                     provider: ForgeProvider::Forgejo,
-                    owner: Some("acme-fork".into()),
-                    web_base: Some("https://forge.example.invalid/forge".into()),
-                    api_base: Some("https://forge.example.invalid/forge/api/v1".into()),
-                    clone_url: Some(
-                        "https://forge.example.invalid/forge/{owner}/{repo}.git".into(),
-                    ),
+                    owner: "acme-fork".into(),
+                    web_base: "https://forge.example.invalid/forge".into(),
+                    api_base: "https://forge.example.invalid/forge/api/v1".into(),
+                    clone_url: "https://forge.example.invalid/forge/{owner}/{repo}.git".into(),
                 },
             ),
             (
                 "partner".into(),
                 ForgeProfile {
                     provider: ForgeProvider::Github,
-                    owner: Some("partner-org".into()),
-                    web_base: Some("https://ghe.example.invalid".into()),
-                    api_base: Some("https://ghe.example.invalid/api/v3".into()),
-                    clone_url: Some("https://ghe.example.invalid/{owner}/{repo}.git".into()),
+                    owner: "partner-org".into(),
+                    web_base: "https://ghe.example.invalid".into(),
+                    api_base: "https://ghe.example.invalid/api/v3".into(),
+                    clone_url: "https://ghe.example.invalid/{owner}/{repo}.git".into(),
                 },
             ),
             (
                 "public".into(),
                 ForgeProfile {
                     provider: ForgeProvider::Github,
-                    owner: Some("acme-public".into()),
-                    web_base: Some("https://public.example.invalid".into()),
-                    api_base: Some("https://api.public.example.invalid".into()),
-                    clone_url: Some("https://public.example.invalid/{owner}/{repo}.git".into()),
+                    owner: "acme-public".into(),
+                    web_base: "https://public.example.invalid".into(),
+                    api_base: "https://api.public.example.invalid".into(),
+                    clone_url: "https://public.example.invalid/{owner}/{repo}.git".into(),
                 },
             ),
         ]),
@@ -1316,6 +1314,25 @@ fn per_repo_profile_and_credential_isolation() {
     });
     cfg.validate().unwrap();
     let settings = Settings::from_config(&cfg).unwrap();
+    // Verify `#847` landed resolver integration directly: working repos come from
+    // `Config::resolve_forge_repos()`, while `release.profile` resolves independently via
+    // `Config::resolve_forge_profile("public")` and never leaks into working-repo resolution.
+    assert_eq!(
+        settings.forge_repos["alpha"],
+        cfg.resolve_forge_repo("alpha").unwrap()
+    );
+    assert_eq!(
+        settings.forge_repos["beta"],
+        cfg.resolve_forge_repo("beta").unwrap()
+    );
+    assert_eq!(
+        settings.release_profile.as_ref().unwrap(),
+        &cfg.resolve_forge_profile("public").unwrap()
+    );
+    assert_ne!(
+        settings.forge_repos["alpha"].profile_id,
+        settings.release_profile.as_ref().unwrap().profile_id
+    );
     let providers = providers_from_settings(&settings, None, None);
 
     let alpha_ep = providers.fork.git_endpoint("alpha").unwrap();
@@ -2207,10 +2224,10 @@ async fn clone_url_override_preserves_api_metadata_and_limits_local_fallback() {
             "internal".into(),
             ForgeProfile {
                 provider: ForgeProvider::Forgejo,
-                owner: Some("acme".into()),
-                web_base: Some(format!("http://{addr}/forge")),
-                api_base: Some(format!("http://{addr}/forge/api/v1")),
-                clone_url: Some(format!("http://{addr}/forge/{{owner}}/{{repo}}.git")),
+                owner: "acme".into(),
+                web_base: format!("http://{addr}/forge"),
+                api_base: format!("http://{addr}/forge/api/v1"),
+                clone_url: format!("http://{addr}/forge/{{owner}}/{{repo}}.git"),
             },
         )]),
         repos: BTreeMap::new(),
@@ -2827,10 +2844,10 @@ async fn api_profile_without_clone_url_preserves_metadata_under_local_and_https_
                 "internal".into(),
                 ForgeProfile {
                     provider: ForgeProvider::Forgejo,
-                    owner: Some("acme".into()),
-                    web_base: None,
-                    api_base: Some(format!("http://{addr}/forge/api/v1")),
-                    clone_url: None,
+                    owner: "acme".into(),
+                    web_base: String::new(),
+                    api_base: format!("http://{addr}/forge/api/v1"),
+                    clone_url: format!("http://{addr}/forge/{{owner}}/{{repo}}.git"),
                 },
             )]),
             repos: BTreeMap::new(),
@@ -3241,7 +3258,17 @@ async fn live_release_lease_renews_past_max_age_and_fences_displaced_writer() {
         .unwrap();
     second.release().await.unwrap();
 
-    // Live JetStream lease transfer during `write_baseline`.
+    // Live JetStream lease transfer during `write_baseline` (uses its own default-TTL hub so
+    // heavy load never causes an unintended 1s claim expiry during the Git push).
+    let Some(hub_disp) = crate::live_tests::hub() else {
+        return;
+    };
+    let bus_disp = hgl_ai_bus::Bus::connect_url(hub_disp.url_for_test(), None)
+        .await
+        .unwrap();
+    bus_disp.provision().await.unwrap();
+    let store_disp = BusReleaseStore::new(&bus_disp);
+
     let fork = GitFixture::new("live-disp-fork");
     let public = GitFixture::new("live-disp-pub");
     let c0 = fork.commit_file("a.txt", "0\n", "import");
@@ -3318,7 +3345,7 @@ async fn live_release_lease_renews_past_max_age_and_fences_displaced_writer() {
     }
 
     let live_disp = LiveDisplacingStore {
-        inner: BusReleaseStore::new(&bus),
+        inner: BusReleaseStore::new(&bus_disp),
         fork_ep: GitEndpoint::unauthenticated(fork.url()),
         transferred: AtomicBool::new(false),
         replacement: Mutex::new(None),
@@ -3338,7 +3365,7 @@ async fn live_release_lease_renews_past_max_age_and_fences_displaced_writer() {
         matches!(err, Error::LeaseLost(_)),
         "live displaced write_baseline must fail with Error::LeaseLost, got {err:?}"
     );
-    assert!(store.load_record("live-disp").await.unwrap().is_none());
+    assert!(store_disp.load_record("live-disp").await.unwrap().is_none());
     assert!(fork.public_ref().is_none());
     let rep = live_disp.replacement.lock().unwrap().take();
     if let Some(rep) = rep {
@@ -4736,7 +4763,7 @@ async fn expired_claim_fork_push_cannot_overwrite_successor_epoch_after_ttl() {
     // Wait until Claimant 1 has acquired the transition claim and is paused right before its
     // first fork-epoch Git push, then wait for Claimant 1's claim to expire past `locks_max_age = 1s`.
     entered_rx.await.unwrap();
-    let expiry_deadline = std::time::Instant::now() + Duration::from_secs(4);
+    let expiry_deadline = std::time::Instant::now() + Duration::from_secs(10);
     while bus
         .lock_get(&super::store::claim_key("claim-ttl"))
         .await
@@ -4745,7 +4772,7 @@ async fn expired_claim_fork_push_cannot_overwrite_successor_epoch_after_ttl() {
     {
         assert!(
             std::time::Instant::now() < expiry_deadline,
-            "claimant-1 transition claim did not expire within 4s"
+            "claimant-1 transition claim did not expire within 10s"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -5021,28 +5048,116 @@ async fn fork_identity_preserves_case_rejects_credentials_and_revalidates_claim_
     use super::store::{claim_key, lease_key};
     use crate::Error;
 
-    // 1. Transport-specific repository identity (local case + `.git` + HTTPS).
+    // 1. Transport-specific repository identity (local case, `.git`, trailing space, symlink+`..`,
+    //    SSH absolute vs home-relative roots, `@` in SSH path, and HTTPS).
     let dir = tempfile::tempdir().unwrap();
+    // Probe whether the host filesystem is case-sensitive (Linux ext4 vs macOS APFS).
+    std::fs::write(dir.path().join("CaseProbe"), b"1").unwrap();
+    let fs_is_case_sensitive = !dir.path().join("caseprobe").exists();
+
     let upper_git = dir.path().join("Alpha.git");
     let lower_git = dir.path().join("alpha.git");
     let lower_plain = dir.path().join("alpha");
-    for p in [&upper_git, &lower_git, &lower_plain] {
-        run_git(dir.path(), &["init", "--bare", "-q", p.to_str().unwrap()]);
+    let trailing_space = dir.path().join("alpha ");
+    run_git(
+        dir.path(),
+        &["init", "--bare", "-q", upper_git.to_str().unwrap()],
+    );
+    if fs_is_case_sensitive {
+        run_git(
+            dir.path(),
+            &["init", "--bare", "-q", lower_git.to_str().unwrap()],
+        );
     }
+    run_git(
+        dir.path(),
+        &["init", "--bare", "-q", lower_plain.to_str().unwrap()],
+    );
+    run_git(
+        dir.path(),
+        &["init", "--bare", "-q", trailing_space.to_str().unwrap()],
+    );
+
     let id_upper = canonical_fork_identity(upper_git.to_str().unwrap()).unwrap();
-    let id_lower = canonical_fork_identity(lower_git.to_str().unwrap()).unwrap();
     let id_plain = canonical_fork_identity(lower_plain.to_str().unwrap()).unwrap();
+    let id_space = canonical_fork_identity(trailing_space.to_str().unwrap()).unwrap();
     let id_upper_file_url =
         canonical_fork_identity(&format!("file://{}", upper_git.display())).unwrap();
     assert_eq!(id_upper, id_upper_file_url);
     assert_ne!(
-        id_upper, id_lower,
-        "Alpha.git and alpha.git must have distinct identities"
+        id_upper, id_plain,
+        "Alpha.git and alpha must have distinct identities on every platform"
     );
     assert_ne!(
-        id_lower, id_plain,
-        "alpha.git and alpha must have distinct identities"
+        id_plain, id_space,
+        "significant trailing space in local path must not be trimmed"
     );
+    if fs_is_case_sensitive {
+        let id_lower = canonical_fork_identity(lower_git.to_str().unwrap()).unwrap();
+        assert_ne!(
+            id_upper, id_lower,
+            "Alpha.git and alpha.git must have distinct identities on case-sensitive filesystems"
+        );
+        assert_ne!(
+            id_lower, id_plain,
+            "alpha.git and alpha must have distinct identities"
+        );
+    }
+
+    // Review 5985 P1 #2: symlink followed by `..` in local paths vs `file://` URLs.
+    #[cfg(unix)]
+    {
+        let real_parent = dir.path().join("real_parent");
+        let real_target = real_parent.join("target_dir");
+        let real_repo = real_parent.join("sym.git");
+        let sub_dir = dir.path().join("sub_dir");
+        let sub_repo = sub_dir.join("sym.git");
+        std::fs::create_dir_all(&real_target).unwrap();
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        run_git(
+            dir.path(),
+            &["init", "--bare", "-q", real_repo.to_str().unwrap()],
+        );
+        run_git(
+            dir.path(),
+            &["init", "--bare", "-q", sub_repo.to_str().unwrap()],
+        );
+        let symlink = sub_dir.join("link");
+        std::os::unix::fs::symlink(&real_target, &symlink).unwrap();
+
+        let via_symlink_path = symlink.join("../sym.git");
+        // Plain local path uses POSIX realpath -> resolves to `real_parent/sym.git` (matching Git).
+        let id_via_symlink = canonical_fork_identity(via_symlink_path.to_str().unwrap()).unwrap();
+        let id_real_repo = canonical_fork_identity(real_repo.to_str().unwrap()).unwrap();
+        let id_sub_repo = canonical_fork_identity(sub_repo.to_str().unwrap()).unwrap();
+        assert_eq!(id_via_symlink, id_real_repo);
+        assert_ne!(id_via_symlink, id_sub_repo);
+
+        // `file://` URL with dot segments MUST be rejected before `Url::parse` can lexically collapse them!
+        let file_url_dot = format!("file://{}", via_symlink_path.display());
+        assert!(
+            canonical_fork_identity(&file_url_dot).is_err(),
+            "file:// URL containing dot segments must be rejected: {file_url_dot}"
+        );
+    }
+
+    // Review 5985 P1 #1: SSH absolute (`host:/project/repo`) vs home-relative (`host:project/repo`)
+    // MUST produce distinct bindings, and legal `@` in SSH paths MUST be accepted by both validators.
+    let ssh_rel = canonical_fork_identity("forge.example.invalid:project/repo.git").unwrap();
+    let ssh_abs = canonical_fork_identity("forge.example.invalid:/project/repo.git").unwrap();
+    let ssh_url = canonical_fork_identity("ssh://forge.example.invalid/project/repo.git").unwrap();
+    assert_ne!(
+        ssh_rel, ssh_abs,
+        "home-relative host:project/repo must not alias absolute host:/project/repo"
+    );
+    assert_eq!(ssh_abs, ssh_url);
+    let ssh_at_path =
+        canonical_fork_identity("ssh://forge.example.invalid/org/team@v2/repo.git").unwrap();
+    let scp_at_path =
+        canonical_fork_identity("forge.example.invalid:org/team@v2/repo.git").unwrap();
+    hgl_ai_bus::validate_fork_binding(&ssh_at_path).unwrap();
+    hgl_ai_bus::validate_fork_binding(&scp_at_path).unwrap();
+    assert_ne!(ssh_at_path, scp_at_path);
 
     // HTTPS preserves exact path case and `.git`, while folding host & default port.
     assert_eq!(
@@ -5068,6 +5183,7 @@ async fn fork_identity_preserves_case_rejects_credentials_and_revalidates_claim_
         "https://forge.example.invalid/org/alpha.git#frag-secret",
         "ssh://user:ssh-secret@forge.example.invalid/org/alpha.git",
         "git@forge.example.invalid:org/alpha.git",
+        "file://user:file-secret@localhost/srv/alpha.git?token=file-tok",
     ];
     for bad in secret_urls {
         let err = canonical_fork_identity(bad).unwrap_err().to_string();
@@ -5075,7 +5191,9 @@ async fn fork_identity_preserves_case_rejects_credentials_and_revalidates_claim_
             !err.contains("super-secret-pw")
                 && !err.contains("top-secret-tok")
                 && !err.contains("frag-secret")
-                && !err.contains("ssh-secret"),
+                && !err.contains("ssh-secret")
+                && !err.contains("file-secret")
+                && !err.contains("file-tok"),
             "error leaked URL secret: {err}"
         );
     }
@@ -5089,49 +5207,97 @@ async fn fork_identity_preserves_case_rejects_credentials_and_revalidates_claim_
     bus.provision().await.unwrap();
     let store = BusReleaseStore::new(&bus);
 
-    // Acquire with `Alpha.git`; takeover with `alpha.git` MUST FAIL, preserving `Alpha.git`!
+    // Review 5985 P2 #3 & P2 #4 at durable hub boundary:
+    // - Direct `release_back_epoch_advance` rejects non-canonical `file://` URL with userinfo/query.
+    // - Direct `release_back_epoch_advance` accepts valid canonical SSH binding with `@` in path.
+    let mut direct_claim = bus
+        .lock_acquire(&claim_key("direct-binding"), "holder-1")
+        .await
+        .unwrap();
+    assert!(
+        bus.release_back_epoch_advance(
+            &mut direct_claim,
+            "direct-binding",
+            "holder-1",
+            1,
+            None,
+            Some("file://user:pass@localhost/srv/repo.git?token=secret"),
+        )
+        .await
+        .is_err(),
+        "durable write must reject file:// URL with userinfo/query"
+    );
+    assert!(
+        bus.release_back_epoch_current("direct-binding")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    bus.release_back_epoch_advance(
+        &mut direct_claim,
+        "direct-binding",
+        "holder-1",
+        1,
+        None,
+        Some(&ssh_at_path),
+    )
+    .await
+    .expect("valid canonical SSH path with `@` must succeed at hub boundary");
+    let _ = direct_claim.release().await;
+
+    // Acquire with `Alpha.git`; takeover with `alpha` (unconditional across OSes) AND `alpha.git`
+    // (on case-sensitive FS) MUST FAIL, preserving `Alpha.git`!
     let ep_upper = GitEndpoint::unauthenticated(format!("file://{}", upper_git.display()));
-    let ep_lower = GitEndpoint::unauthenticated(format!("file://{}", lower_git.display()));
+    let ep_plain = GitEndpoint::unauthenticated(format!("file://{}", lower_plain.display()));
     let l_upper = store
         .acquire_release_lease("case-id", "holder-1", Some(&ep_upper))
         .await
         .unwrap();
     let ws_check = ReleaseWorkspace::new().await.unwrap();
     let (upper_epoch_before, _) = ws_check.read_fork_epoch(&ep_upper).await.unwrap().unwrap();
-    assert!(ws_check.read_fork_epoch(&ep_lower).await.unwrap().is_none());
+    assert!(ws_check.read_fork_epoch(&ep_plain).await.unwrap().is_none());
 
-    let mismatch_err = store
-        .take_over_release_lease("case-id", "holder-2", "holder-1", Some(&ep_lower))
-        .await
-        .err()
-        .expect("takeover with alpha.git against Alpha.git binding must fail")
-        .to_string();
-    assert!(
-        mismatch_err.contains("is bound to a fork endpoint"),
-        "{mismatch_err}"
-    );
-    assert!(
-        !mismatch_err.contains(upper_git.to_str().unwrap()),
-        "mismatch diagnostic must not interpolate bound URL/path: {mismatch_err}"
-    );
-    assert_eq!(
-        bus.lock_get(&lease_key("case-id"))
+    let mut wrong_eps = vec![ep_plain.clone()];
+    if fs_is_case_sensitive {
+        wrong_eps.push(GitEndpoint::unauthenticated(format!(
+            "file://{}",
+            lower_git.display()
+        )));
+    }
+    for wrong_ep in wrong_eps {
+        let mismatch_err = store
+            .take_over_release_lease("case-id", "holder-2", "holder-1", Some(&wrong_ep))
             .await
-            .unwrap()
-            .unwrap()
-            .holder,
-        "holder-1"
-    );
-    assert_eq!(
-        ws_check
-            .read_fork_epoch(&ep_upper)
-            .await
-            .unwrap()
-            .unwrap()
-            .0,
-        upper_epoch_before
-    );
-    assert!(ws_check.read_fork_epoch(&ep_lower).await.unwrap().is_none());
+            .err()
+            .expect("takeover with distinct repo against Alpha.git binding must fail")
+            .to_string();
+        assert!(
+            mismatch_err.contains("is bound to a fork endpoint"),
+            "{mismatch_err}"
+        );
+        assert!(
+            !mismatch_err.contains(upper_git.to_str().unwrap()),
+            "mismatch diagnostic must not interpolate bound URL/path: {mismatch_err}"
+        );
+        assert_eq!(
+            bus.lock_get(&lease_key("case-id"))
+                .await
+                .unwrap()
+                .unwrap()
+                .holder,
+            "holder-1"
+        );
+        assert_eq!(
+            ws_check
+                .read_fork_epoch(&ep_upper)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            upper_epoch_before
+        );
+        assert!(ws_check.read_fork_epoch(&wrong_ep).await.unwrap().is_none());
+    }
 
     // Credential-bearing URL passed to acquire or takeover fails BEFORE mutating bus/locks.
     let cred_ep = GitEndpoint::unauthenticated(

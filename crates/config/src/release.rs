@@ -84,10 +84,20 @@ fn reject_credential_or_query_url(field: &str, name: &str, value: &str) -> Resul
                 "{field}.{name} must not contain a URL query or fragment"
             ));
         }
-    } else if trimmed.contains('@') && trimmed.contains(':') && !trimmed.starts_with('/') {
-        return Err(format!(
-            "{field}.{name} must not embed credentials or userinfo in the remote address"
-        ));
+    } else if !trimmed.starts_with('/')
+        && !trimmed.starts_with('.')
+        && let Some((authority, path)) = trimmed.split_once(':')
+    {
+        if authority.contains('@') {
+            return Err(format!(
+                "{field}.{name} must not embed credentials or userinfo in the remote address"
+            ));
+        }
+        if path.contains('?') || path.contains('#') {
+            return Err(format!(
+                "{field}.{name} must not contain a URL query or fragment"
+            ));
+        }
     }
     Ok(())
 }

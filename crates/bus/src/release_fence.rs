@@ -179,7 +179,7 @@ impl Bus {
         Fut: std::future::Future<Output = ()>,
     {
         if let Some(u) = fork_url {
-            validate_credential_free_fork_binding(u)?;
+            validate_fork_binding(u)?;
         }
         let repo_k = repo_key(repo);
         let expected_claim = release_back_claim_key(&repo_k);
@@ -434,19 +434,73 @@ async fn read_entry(bus: &Bus, store: &kv::Store, key: &str) -> Result<Option<En
     }))
 }
 
-fn validate_credential_free_fork_binding(binding: &str) -> Result<()> {
-    if binding.trim().is_empty() || binding.chars().any(char::is_control) {
+/// Validate a canonical, credential-free fork repository binding identifier before persisting
+/// it in `HGL_BUILD/release-back-epoch.<repo>` (and called identically before advancing any
+/// fork Git epoch so both boundaries enforce the exact same contract).
+///
+/// Accepted canonical formats:
+/// - `file:/<abs-path>` (exact canonical local filesystem path; rejects `file://...` URLs,
+///   control characters, and `.`/`..` path segments).
+/// - `<scheme>://<host>[:<port>]/<path>` where `<scheme>` is `http`, `https`, `ssh`, `ssh-rel`,
+///   or `git`. Authority rejects `@` (userinfo/credentials), `?`, `#`, whitespace, and control
+///   characters; path rejects `?`, `#`, `\`, `//`, control characters, and `.`/`..` segments
+///   while allowing legal `@` characters in repository path segments.
+pub fn validate_fork_binding(binding: &str) -> Result<()> {
+    if binding.is_empty() || binding.chars().any(char::is_control) {
         return Err(BusError::Nats(
             "fork binding identifier must be non-empty without control characters".into(),
         ));
     }
-    if binding.starts_with("file:") {
+    if let Some(local_path) = binding.strip_prefix("file:") {
+        if !local_path.starts_with('/') || local_path.starts_with("//") {
+            return Err(BusError::Nats(
+                "local fork binding must be canonical `file:/<abs-path>` (not a `file://` URL)"
+                    .into(),
+            ));
+        }
+        if local_path.split('/').any(|seg| seg == "." || seg == "..") {
+            return Err(BusError::Nats(
+                "local fork binding must not contain '.' or '..' path segments".into(),
+            ));
+        }
         return Ok(());
     }
-    if binding.contains('@') || binding.contains('?') || binding.contains('#') {
+    let Some((scheme, rest)) = binding.split_once("://") else {
         return Err(BusError::Nats(
-            "fork binding identifier must be credential-free without userinfo, query, or fragment"
-                .into(),
+            "fork binding identifier must use a canonical transport prefix".into(),
+        ));
+    };
+    if !matches!(scheme, "http" | "https" | "ssh" | "ssh-rel" | "git") {
+        return Err(BusError::Nats(
+            "fork binding identifier uses an unsupported transport scheme".into(),
+        ));
+    }
+    let Some(slash_idx) = rest.find('/') else {
+        return Err(BusError::Nats(
+            "fork binding identifier must include a repository path".into(),
+        ));
+    };
+    let authority = &rest[..slash_idx];
+    let path = &rest[slash_idx..];
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.chars().any(char::is_whitespace)
+    {
+        return Err(BusError::Nats(
+            "fork binding authority must be non-empty and credential-free".into(),
+        ));
+    }
+    if path == "/"
+        || path.contains('?')
+        || path.contains('#')
+        || path.contains('\\')
+        || path.contains("//")
+        || path.split('/').any(|seg| seg == "." || seg == "..")
+    {
+        return Err(BusError::Nats(
+            "fork binding path must be non-empty without query, fragment, or dot segments".into(),
         ));
     }
     Ok(())
@@ -513,6 +567,39 @@ mod tests {
             check_kv_key(&ek).expect("epoch key must be a valid KV key");
             check_kv_key(&rk).expect("record key must be a valid KV key");
             check_kv_key(&ck).expect("claim key must be a valid KV key");
+        }
+    }
+
+    #[test]
+    fn fork_binding_validator_enforces_canonical_file_and_authority_vs_path() {
+        // Valid canonical bindings (including `@` in SSH/HTTPS paths and trailing space in local path).
+        for ok in [
+            "file:/srv/bare/Alpha.git",
+            "file:/srv/bare/repo ",
+            "https://forge.example.invalid/org/repo@2.git",
+            "ssh://forge.example.invalid/org/team@v2/repo.git",
+            "ssh-rel://forge.example.invalid/org/team@v2/repo.git",
+            "git://forge.example.invalid/org/repo.git",
+        ] {
+            validate_fork_binding(ok).unwrap_or_else(|e| panic!("expected {ok:?} ok, got {e}"));
+        }
+        // Invalid bindings (file:// URLs with userinfo/query, credentials in authority, dot segments).
+        for bad in [
+            "",
+            "file://user:pass@localhost/srv/repo.git?token=secret",
+            "file:///srv/repo.git",
+            "file:/srv/../repo.git",
+            "https://user:pass@forge.example.invalid/org/repo.git",
+            "ssh://user@forge.example.invalid/org/repo.git",
+            "https://forge.example.invalid/org/repo.git?token=secret",
+            "https://forge.example.invalid/org/repo.git#frag",
+            "https://forge.example.invalid/org/../repo.git",
+            "ftp://forge.example.invalid/org/repo.git",
+        ] {
+            assert!(
+                validate_fork_binding(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
         }
     }
 }
