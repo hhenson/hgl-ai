@@ -1356,9 +1356,18 @@ fn landing_train_check(sys: &dyn System, repo: &str) -> Check {
 fn github_defaults_check(text: &str, cfg: &Config) -> Check {
     let parsed = text.parse::<toml::Value>().ok();
     let github = parsed.as_ref().and_then(|v| v.get("github"));
+    let default_forge_profile = cfg.forge.as_ref().and_then(|forge| {
+        forge
+            .default_profile
+            .as_deref()
+            .and_then(|id| forge.profiles.get(id))
+    });
     let mut missing: Vec<&str> = ["owner", "repos", "wrapper", "gate", "pins", "pin_branch"]
         .into_iter()
-        .filter(|key| github.and_then(|g| g.get(key)).is_none())
+        .filter(|key| {
+            github.and_then(|g| g.get(key)).is_none()
+                && (*key != "owner" || default_forge_profile.is_none())
+        })
         .collect();
     if (cfg.github.repos.iter().any(|r| r == "hgl-ai") || cfg.github.gate.contains_key("hgl-ai"))
         && github
@@ -1375,7 +1384,7 @@ fn github_defaults_check(text: &str, cfg: &Config) -> Check {
         Check::warn(
             "github defaults",
             format!("compiled defaults in use: {}", missing.join(", ")),
-            "set these [github] keys explicitly; see examples/hgl-github.toml for the HGL fleet",
+            "set these [github] keys explicitly, or owner in the default forge profile; see examples/hgl-github.toml for the HGL fleet",
         )
     }
 }
@@ -1568,6 +1577,12 @@ mod tests {
         );
         let cfg: Config = toml::from_str(&example).unwrap();
         assert_eq!(github_defaults_check(&example, &cfg).level, Level::Ok);
+
+        let no_default = example.replace("default_profile = \"github\"\n", "");
+        let cfg: Config = toml::from_str(&no_default).unwrap();
+        let check = github_defaults_check(&no_default, &cfg);
+        assert_eq!(check.level, Level::Warn);
+        assert!(check.detail.contains("owner"));
 
         let missing_tier = example.replace("tier3_paths = [", "other_paths = [");
         let check = github_defaults_check(&missing_tier, &cfg);
