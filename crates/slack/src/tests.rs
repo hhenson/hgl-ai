@@ -30,6 +30,8 @@ fn settings() -> Slack {
         status_channel: None,
         user: "UOWNER".into(),
         handle: "The Owner".into(),
+        api_base: "https://api.example.test".into(),
+        permalink_origins: vec![".example.test".into()],
     }
 }
 
@@ -322,7 +324,7 @@ impl FakeSlack {
                 let channel = &query["channel"];
                 assert!(["CQA", "CDESIGN"].contains(&channel.as_str()));
                 let ts = query["message_ts"].replace('.', "");
-                Json(json!({"ok":true, "permalink": format!("https://qa.slack.com/archives/{channel}/p{ts}") }))
+                Json(json!({"ok":true, "permalink": format!("https://qa.example.test/archives/{channel}/p{ts}") }))
             }))
             .route(
                 "/auth.test",
@@ -409,7 +411,13 @@ impl FakeSlack {
             Seat::new("seat").unwrap(),
             "https://console.example.com".into(),
             OwnerTimeZone::default(),
-            Web::new(self.base.clone(), "xapp-test".into(), "xoxb-test".into()).unwrap(),
+            Web::new(
+                self.base.clone(),
+                vec![".example.test".into()],
+                "xapp-test".into(),
+                "xoxb-test".into(),
+            )
+            .unwrap(),
         )
         .await
         .unwrap()
@@ -1139,7 +1147,13 @@ async fn slack_and_console_share_owner_actions_once() {
 #[tokio::test]
 async fn startup_error_chain_keeps_only_safe_slack_error_codes() {
     let fake = FakeSlack::start().await;
-    let web = Web::new(fake.base.clone(), "xapp-test".into(), "xoxb-test".into()).unwrap();
+    let web = Web::new(
+        fake.base.clone(),
+        vec![".example.test".into()],
+        "xapp-test".into(),
+        "xoxb-test".into(),
+    )
+    .unwrap();
     for (response, expected) in [
         ("missing_scope", "missing_scope"),
         ("not_in_channel", "not_in_channel"),
@@ -1234,7 +1248,13 @@ async fn startup_retry_logs_and_persists_error_then_clears_it() {
     let slack = hub.bus("slack").await;
     let seat = hub.bus("seat").await;
     let fake = FakeSlack::start().await;
-    let web = Web::new(fake.base.clone(), "xapp-test".into(), "xoxb-test".into()).unwrap();
+    let web = Web::new(
+        fake.base.clone(),
+        vec![".example.test".into()],
+        "xapp-test".into(),
+        "xoxb-test".into(),
+    )
+    .unwrap();
     {
         let mut posts = fake.state.posts.lock().unwrap();
         posts.history_error = Some("missing_scope".into());
@@ -1305,7 +1325,13 @@ async fn startup_retry_logs_and_persists_error_then_clears_it() {
 async fn rate_limit_cools_down_a_method_for_every_caller() {
     let fake = FakeSlack::start().await;
     fake.state.posts.lock().unwrap().rate_limit_open = Some(90);
-    let web = Web::new(fake.base.clone(), "xapp-test".into(), "xoxb-test".into()).unwrap();
+    let web = Web::new(
+        fake.base.clone(),
+        vec![".example.test".into()],
+        "xapp-test".into(),
+        "xoxb-test".into(),
+    )
+    .unwrap();
     let Err(first) = web.socket().await else {
         panic!("Slack should have rejected the request");
     };
@@ -1455,7 +1481,7 @@ async fn switch_between_slack_and_console_on_one_conversation() {
         .await
         .unwrap();
     let permalink = format!(
-        "https://qa.slack.com/archives/CQA/p{}",
+        "https://qa.example.test/archives/CQA/p{}",
         root_ts.replace('.', "")
     );
     assert_eq!(detail["slack"], permalink);
@@ -1565,7 +1591,7 @@ async fn switch_between_slack_and_console_on_one_conversation() {
     assert_eq!(
         detail["slack"],
         format!(
-            "https://qa.slack.com/archives/CDESIGN/p{}",
+            "https://qa.example.test/archives/CDESIGN/p{}",
             native_ts.replace('.', "")
         )
     );

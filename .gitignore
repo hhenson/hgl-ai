@@ -5,5 +5,7 @@ build/
 *.db-wal
 target/
 !/crates/build/
+
+# Python bytecode from ci guard runs
 __pycache__/
 *.pyc

@@ -562,6 +562,14 @@ mod tests {
 
     fn fixtures() -> (Config, Vec<HostRecord>) {
         let mut cfg = Config::new("test");
+        cfg.models = BTreeMap::from([(
+            Family::Gpt,
+            TierModels {
+                frontier: "gpt-test-frontier".into(),
+                balanced: "gpt-test-balanced".into(),
+                fast: "gpt-test-fast".into(),
+            },
+        )]);
         cfg.github.implementor_pool.seats = ["frontier", "balanced", "excluded", "reviewer"]
             .into_iter()
             .map(|s| Seat::new(s).unwrap())
@@ -571,10 +579,10 @@ mod tests {
         let host: HostRecord = serde_json::from_value(json!({
             "host": "test", "memcap_gb": 1, "work_root_free_gb": 1, "updated_at": "now",
             "seats": [
-                {"seat":"frontier", "role":"implementor", "runtime":"codex", "family":"gpt", "model":"gpt-6.2-astra"},
-                {"seat":"balanced", "role":"implementor", "runtime":"codex", "family":"gpt", "model":"gpt-6.2-sol"},
-                {"seat":"excluded", "role":"implementor", "runtime":"codex", "family":"gpt", "model":"gpt-6.2-sol"},
-                {"seat":"reviewer", "role":"reviewer", "runtime":"codex", "family":"gpt", "model":"gpt-6.2-sol"}
+                {"seat":"frontier", "role":"implementor", "runtime":"codex", "family":"gpt", "model":"gpt-test-frontier"},
+                {"seat":"balanced", "role":"implementor", "runtime":"codex", "family":"gpt", "model":"gpt-test-balanced"},
+                {"seat":"excluded", "role":"implementor", "runtime":"codex", "family":"gpt", "model":"gpt-test-balanced"},
+                {"seat":"reviewer", "role":"reviewer", "runtime":"codex", "family":"gpt", "model":"gpt-test-balanced"}
             ]
         })).unwrap();
         (cfg, vec![host])
@@ -705,7 +713,7 @@ mod tests {
                 "reason": "no eligible free seat",
                 "candidates": [
                     {"seat":"frontier", "excluded_by":"in_turn"},
-                    {"seat":"balanced", "family":"gpt", "model":"gpt-6.2-sol", "excluded_by":"task_limit"},
+                    {"seat":"balanced", "family":"gpt", "model":"gpt-test-balanced", "excluded_by":"task_limit"},
                     {"seat":"excluded", "excluded_by":"configured_exclusion"},
                     {"seat":"reviewer", "excluded_by":"wrong_role"},
                     {"seat":"offline", "excluded_by":"no_live_record"},
@@ -813,7 +821,7 @@ mod tests {
     #[test]
     fn configured_model_alias_can_be_preferred() {
         let (mut cfg, mut hosts) = fixtures();
-        hosts[0].seats[1].model = "gpt-6.1-terra".into();
+        hosts[0].seats[1].model = "gpt-test-terra".into();
         assert_eq!(
             selected(&cfg, &hosts, &[]).seat.unwrap().as_str(),
             "frontier"
@@ -821,7 +829,7 @@ mod tests {
         cfg.github
             .implementor_pool
             .balanced_models
-            .push("gpt-6.1-terra".into());
+            .push("gpt-test-terra".into());
         assert_eq!(
             selected(&cfg, &hosts, &[]).seat.unwrap().as_str(),
             "balanced"
@@ -832,12 +840,12 @@ mod tests {
     #[test]
     fn eligible_candidates_carry_their_live_family_and_model() {
         let (cfg, mut hosts) = fixtures();
-        hosts[0].seats[1].model = "gpt-6.1-terra".into();
+        hosts[0].seats[1].model = "gpt-test-terra".into();
         let json = serde_json::to_value(selected(&cfg, &hosts, &[])).unwrap();
         let candidates = json["candidates"].as_array().unwrap();
         let by_seat = |s: &str| candidates.iter().find(|c| c["seat"] == s).unwrap();
-        assert_eq!(by_seat("frontier")["model"], "gpt-6.2-astra");
-        assert_eq!(by_seat("balanced")["model"], "gpt-6.1-terra");
+        assert_eq!(by_seat("frontier")["model"], "gpt-test-frontier");
+        assert_eq!(by_seat("balanced")["model"], "gpt-test-terra");
         assert_eq!(by_seat("balanced")["family"], "gpt");
         assert!(by_seat("balanced")["excluded_by"].is_null());
         assert!(

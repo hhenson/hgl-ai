@@ -21,6 +21,8 @@ const METADATA_TYPE: &str = "hgl_ai_question_event";
 pub struct Web {
     client: Client,
     base: String,
+    /// Trusted workspace permalink origins from `[slack] permalink_origins`.
+    origins: Vec<String>,
     app: String,
     bot: String,
     limited: Arc<Mutex<HashMap<&'static str, Instant>>>,
@@ -84,7 +86,7 @@ struct Page {
 }
 
 impl Web {
-    pub fn new(base: String, app: String, bot: String) -> Result<Self> {
+    pub fn new(base: String, origins: Vec<String>, app: String, bot: String) -> Result<Self> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         Ok(Self {
             client: Client::builder()
@@ -92,6 +94,7 @@ impl Web {
                 .timeout(TIMEOUT)
                 .build()?,
             base,
+            origins,
             app,
             bot,
             limited: Arc::default(),
@@ -321,7 +324,7 @@ impl Web {
             )
             .await?;
         ensure!(
-            hgl_ai_config::slack::valid_permalink(&link.permalink),
+            hgl_ai_config::slack::valid_permalink(&link.permalink, &self.origins),
             "Slack returned an invalid permalink"
         );
         Ok(link.permalink)
