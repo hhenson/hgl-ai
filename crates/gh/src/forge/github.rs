@@ -834,27 +834,28 @@ impl<G: Gh> Gh for ScopedGh<'_, G> {
 /// round across the configured repositories, under the coordinator's reserve.
 pub(crate) struct GithubFleet<'a, G> {
     gh: &'a G,
-    settings: &'a crate::Settings,
+    /// The settings with only the GitHub-served repositories.
+    settings: crate::Settings,
 }
 
 impl<'a, G> GithubFleet<'a, G> {
-    pub(crate) fn new(gh: &'a G, settings: &'a crate::Settings) -> Self {
+    pub(crate) fn new(gh: &'a G, settings: crate::Settings) -> Self {
         Self { gh, settings }
     }
 }
 
 impl<G: Gh> super::FleetReads for GithubFleet<'_, G> {
     async fn open_pull_requests(&self) -> Result<super::Round> {
-        let batch = round::read_batch(self.gh, self.settings).await?;
+        let batch = round::read_batch(self.gh, &self.settings).await?;
         round::parse_round(&batch, &self.settings.repos)
     }
 
     async fn backlog(&self, now: DateTime<Utc>) -> Result<crate::backlog::Reading> {
-        backlog::read(self.gh, self.settings, now).await
+        backlog::read(self.gh, &self.settings, now).await
     }
 
     async fn changed_since(&self, from: DateTime<Utc>) -> Result<crate::intake::Reading> {
-        intake::read(self.gh, self.settings, from).await
+        intake::read(self.gh, &self.settings, from).await
     }
 
     async fn check_access(&self) -> Result<()> {

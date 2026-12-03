@@ -295,6 +295,72 @@ fn an_unmetered_allowance_never_holds() {
     );
 }
 
+/// FORGE-2, FORGE-12: one fleet serves repositories on GitHub and Forgejo. Each provider reads
+/// its own subset; while a provider has no fleet reader, the entry is `cannot satisfy` for
+/// the fleet before any read, naming the provider and its repositories.
+#[tokio::test]
+async fn a_mixed_fleet_partitions_by_provider() {
+    let mut s = settings(&["alpha", "beta", "gamma"]);
+    let mut beta = s.resolved_repo("beta");
+    beta.provider = ForgeProvider::Forgejo;
+    s.resolved_repos.insert("beta".into(), beta);
+    let gh = FakeGh::default();
+    let fleet = forge::for_fleet(&gh, &s).unwrap();
+    for refused in [
+        fleet.open_pull_requests().await.err(),
+        fleet.backlog(chrono::Utc::now()).await.err(),
+        fleet.changed_since(chrono::Utc::now()).await.err(),
+        fleet.check_access().await.err(),
+    ] {
+        let refused = refused.expect("cannot satisfy");
+        assert!(
+            matches!(&refused, Error::Unsupported(why) if why.starts_with("provider:forgejo") && why.contains("beta") && !why.contains("alpha")),
+            "{refused}"
+        );
+    }
+    assert!(gh.calls().is_empty(), "{:?}", gh.calls());
+}
+
+/// Providers' rounds come back as one, in the configured order of the repositories, with
+/// the metered allowance.
+#[test]
+fn rounds_reassemble_in_configured_order() {
+    use crate::forge::{RepoRound, Round, merge_rounds};
+    use crate::table::RateLimit;
+    let order: Vec<String> = ["alpha", "beta", "gamma", "delta"]
+        .map(String::from)
+        .to_vec();
+    let repo = |name: &str| RepoRound {
+        repo: name.into(),
+        ..RepoRound::default()
+    };
+    let metered = RateLimit {
+        limit: 5000,
+        cost: 3,
+        remaining: 4000,
+        reset_at: "2100-01-01T00:00:00Z".into(),
+    };
+    let merged = merge_rounds(
+        &order,
+        vec![
+            Round {
+                repos: vec![repo("gamma")],
+                missing: vec!["delta".into()],
+                allowance: RateLimit::unmetered(),
+            },
+            Round {
+                repos: vec![repo("beta"), repo("alpha")],
+                missing: Vec::new(),
+                allowance: metered.clone(),
+            },
+        ],
+    );
+    let names: Vec<&str> = merged.repos.iter().map(|r| r.repo.as_str()).collect();
+    assert_eq!(names, ["alpha", "beta", "gamma"]);
+    assert_eq!(merged.missing, ["delta"]);
+    assert_eq!(merged.allowance, metered);
+}
+
 /// The fleet's batched read serves one owner on one API; any other repository is refused.
 #[test]
 fn a_fleet_across_owners_is_refused() {

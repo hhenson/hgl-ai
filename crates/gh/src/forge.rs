@@ -553,62 +553,151 @@ pub(crate) trait FleetReads: Sync {
     fn read_resume_at(&self) -> impl Future<Output = Option<DateTime<Utc>>> + Send;
 }
 
-/// The fleet's configured forge for the fleet-wide reads.
-pub(crate) enum Fleet<'a, G> {
-    Github(github::GithubFleet<'a, G>),
+/// The fleet's readers, one per provider serving some of its repositories (FORGE-2,
+/// FORGE-12): each provider reads its own subset its own way, and the answers are put back
+/// in the configured order of the repositories.
+pub(crate) struct Fleet<'a, G> {
+    /// The configured repositories, in order.
+    order: Vec<String>,
+    /// The GitHub-served repositories, read in one batch; `None` when there are none.
+    github: Option<github::GithubFleet<'a, G>>,
+    /// Repositories on a provider with no fleet reader in this build.
+    unserved: Vec<(ForgeProvider, String)>,
 }
 
-/// Construct the fleet's reader. Every configured repository must be served by one provider.
+/// Construct the fleet's readers, partitioning the repositories by their provider.
 pub(crate) fn for_fleet<'a, G: Gh>(gh: &'a G, settings: &'a Settings) -> Result<Fleet<'a, G>> {
-    let foreign: Vec<_> = settings
-        .repos
-        .iter()
-        .filter(|repo| {
-            // One batched read serves the fleet: one provider, owner and API.
-            let resolved = settings.resolved_repo(repo);
-            resolved.provider != ForgeProvider::Github
-                || !resolved.owner.eq_ignore_ascii_case(&settings.owner)
-                || !resolved.is_default_github_api()
-        })
-        .cloned()
-        .collect();
+    let mut github_repos = Vec::new();
+    let mut unserved = Vec::new();
+    let mut foreign = Vec::new();
+    for repo in &settings.repos {
+        let resolved = settings.resolved_repo(repo);
+        match resolved.provider {
+            // GitHub's batch serves one owner on one API.
+            ForgeProvider::Github
+                if resolved.owner.eq_ignore_ascii_case(&settings.owner)
+                    && resolved.is_default_github_api() =>
+            {
+                github_repos.push(repo.clone())
+            }
+            ForgeProvider::Github => foreign.push(repo.clone()),
+            provider => unserved.push((provider, repo.clone())),
+        }
+    }
     if !foreign.is_empty() {
         return Err(Error::Unsupported(format!(
-            "fleet reads across providers, owners or APIs ({})",
+            "fleet reads across GitHub owners or APIs ({})",
             foreign.join(", ")
         )));
     }
-    Ok(Fleet::Github(github::GithubFleet::new(gh, settings)))
+    let github = (!github_repos.is_empty()).then(|| {
+        let mut subset = settings.clone();
+        subset.repos = github_repos;
+        github::GithubFleet::new(gh, subset)
+    });
+    Ok(Fleet {
+        order: settings.repos.clone(),
+        github,
+        unserved,
+    })
+}
+
+impl<G> Fleet<'_, G> {
+    /// `cannot satisfy` when a repository's provider has no fleet reader, before any read.
+    fn served(&self, entry: &str) -> Result<()> {
+        match self.unserved.first() {
+            None => Ok(()),
+            Some((provider, _)) => Err(Error::Unsupported(format!(
+                "provider:{} {entry} ({})",
+                match provider {
+                    ForgeProvider::Github => "github",
+                    ForgeProvider::Forgejo => "forgejo",
+                },
+                self.unserved
+                    .iter()
+                    .map(|(_, repo)| repo.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        }
+    }
+
+    fn index(&self, repo: &str) -> usize {
+        self.order
+            .iter()
+            .position(|r| r == repo)
+            .unwrap_or(self.order.len())
+    }
+}
+
+/// Providers' rounds as one, in the configured order. The allowance is the first metered
+/// one reported (only GitHub meters reads today).
+pub(crate) fn merge_rounds(order: &[String], parts: Vec<Round>) -> Round {
+    let index = |repo: &str| order.iter().position(|r| r == repo).unwrap_or(order.len());
+    let mut allowance = None;
+    let mut repos = Vec::new();
+    let mut missing = Vec::new();
+    for part in parts {
+        if allowance.is_none() && part.allowance != crate::table::RateLimit::unmetered() {
+            allowance = Some(part.allowance);
+        }
+        repos.extend(part.repos);
+        missing.extend(part.missing);
+    }
+    repos.sort_by_key(|r| index(&r.repo));
+    missing.sort_by_key(|r| index(r));
+    Round {
+        repos,
+        missing,
+        allowance: allowance.unwrap_or_else(crate::table::RateLimit::unmetered),
+    }
 }
 
 impl<G: Gh> FleetReads for Fleet<'_, G> {
     async fn open_pull_requests(&self) -> Result<Round> {
-        match self {
-            Self::Github(f) => f.open_pull_requests().await,
+        self.served("open_pull_requests")?;
+        let mut parts = Vec::new();
+        if let Some(github) = &self.github {
+            parts.push(github.open_pull_requests().await?);
         }
+        Ok(merge_rounds(&self.order, parts))
     }
 
     async fn backlog(&self, now: DateTime<Utc>) -> Result<crate::backlog::Reading> {
-        match self {
-            Self::Github(f) => f.backlog(now).await,
+        self.served("backlog")?;
+        match &self.github {
+            Some(github) => {
+                let mut reading = github.backlog(now).await?;
+                reading.samples.sort_by_key(|s| self.index(&s.repo));
+                Ok(reading)
+            }
+            None => Err(Error::Unsupported("backlog of no repository".into())),
         }
     }
 
     async fn changed_since(&self, from: DateTime<Utc>) -> Result<crate::intake::Reading> {
-        match self {
-            Self::Github(f) => f.changed_since(from).await,
+        self.served("changed_since")?;
+        match &self.github {
+            Some(github) => github.changed_since(from).await,
+            None => Ok(crate::intake::Reading {
+                rate: crate::table::RateLimit::unmetered(),
+                items: Some(Vec::new()),
+            }),
         }
     }
 
     async fn check_access(&self) -> Result<()> {
-        match self {
-            Self::Github(f) => f.check_access().await,
+        self.served("check_access")?;
+        match &self.github {
+            Some(github) => github.check_access().await,
+            None => Ok(()),
         }
     }
 
     async fn read_resume_at(&self) -> Option<DateTime<Utc>> {
-        match self {
-            Self::Github(f) => f.read_resume_at().await,
+        match &self.github {
+            Some(github) => github.read_resume_at().await,
+            None => None,
         }
     }
 }
