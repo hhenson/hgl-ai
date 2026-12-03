@@ -583,21 +583,26 @@ async fn review_import_runs_at_its_revision_and_cannot_replace_gate_checks() {
         .unwrap();
     let review_recipe = proposed.replace("true", "git rev-parse HEAD HEAD^{tree}; exit 17");
     // Concurrent imports to the same review key must each remain addressable.
+    let (importer, other_importer) = (Seat::new("w1").unwrap(), Seat::new("controller").unwrap());
     let (failing, passing) = tokio::join!(
-        store::recipe_import(&r.bus, &review_recipe, None, true),
-        store::recipe_import(&r.bus, proposed, None, true)
+        store::recipe_import(&r.bus, &review_recipe, None, Some(&importer)),
+        store::recipe_import(&r.bus, proposed, None, Some(&other_importer))
     );
     let (_, review) = failing.unwrap();
     let (_, other) = passing.unwrap();
     assert_ne!(review, other);
-    assert_eq!(
-        store::recipe_get(&r.bus, "demo", Some(other))
+    // Each revision records its own importing seat, in the same hub write (hgl-ai#866).
+    for (rev, seat, text) in [
+        (review, "w1", review_recipe.as_str()),
+        (other, "controller", proposed),
+    ] {
+        let stored = store::recipe_get(&r.bus, "demo", Some(rev))
             .await
             .unwrap()
-            .unwrap()
-            .text,
-        proposed
-    );
+            .unwrap();
+        assert_eq!(store::imported_by(&stored.text), Some(seat));
+        assert_eq!(stored.text, format!("# imported-by: {seat}\n{text}"));
+    }
     // A seat-writable run key can hold recipe-shaped bytes but cannot authorize them.
     let untrusted = r
         .bus

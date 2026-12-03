@@ -1,12 +1,13 @@
 // The controller log (hgl-ai#728): `decisions.log` newest first, filterable by source,
 // date, issue and text. Rows keep two lines and expand; owner rulings link to their
-// thread and every issue-like token links to GitHub. Filters live in the URL.
+// thread and every issue-like token links to the configured forge. Filters live in the URL.
 
 import { useContext } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { getDecisions, type DecisionEntry, type Session } from "./api";
 import { Link, navigate } from "./navigation";
 import { OwnerTimeZone } from "./OwnerTime";
+import { forgeLinks } from "./forge";
 import { ownerClock, ownerDay, stampMs } from "./parse";
 import { Badge, PageHeader, type BadgeTone } from "./ui";
 
@@ -59,11 +60,11 @@ function Clock({ at }: { at: string }) {
 function IssueLink({ issue, session }: { issue: string; session: Session | undefined }) {
   const match = /^([A-Za-z0-9_.-]+)#([1-9]\d*)$/.exec(issue);
   const repo = match?.[1];
-  const owner = session?.github_owner;
-  const known = repo !== undefined && (session?.github_repos ?? []).some((r) => r.toLowerCase() === repo.toLowerCase());
-  if (!match || !owner || !known) return <span className="decision-issue">{issue}</span>;
+  const n = match?.[2];
+  const href = match && repo && n ? forgeLinks(session?.forge_links).issue(repo, n) : null;
+  if (!href) return <span className="decision-issue">{issue}</span>;
   return (
-    <a className="decision-issue" href={`https://github.com/${owner}/${repo}/issues/${match[2]}`}>
+    <a className="decision-issue" href={href}>
       {issue} <span aria-hidden="true">↗</span>
     </a>
   );

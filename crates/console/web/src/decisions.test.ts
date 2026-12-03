@@ -9,7 +9,11 @@ import { OwnerTimeZone } from "./OwnerTime";
 const session: Session = {
   user: "HPH", csrf: "csrf-test", open_questions: null,
   stale_after_secs: 3 * 86_400, hosts_ttl_secs: 120,
-  timezone: "Asia/Dubai", github_owner: "hhenson", github_repos: ["hgl-ai"],
+  timezone: "Asia/Dubai",
+  forge_links: {
+    widgets: { owner: "acme", web_base: "https://forge.example/root" },
+    gadgets: { owner: "beta", web_base: "https://public.example/base" },
+  },
 };
 
 const page: DecisionPage = {
@@ -17,12 +21,12 @@ const page: DecisionPage = {
   entries: [
     {
       ordinal: 5, at: "20261201T030000Z", source: "owner", author: "HPH",
-      user: "github:hhenson", thread: "q-00000001", issue: "hgl-ai#728",
+      user: "github:acme", thread: "q-00000001", issue: "widgets#728",
       body: "accept a: Use a stream, not a bucket",
     },
     {
       ordinal: 4, at: "20261130T210000Z", source: "controller", author: "controller",
-      issue: "hgl-ai#728", body: "Keep turn records 14 days",
+      issue: "widgets#728", body: "Keep turn records 14 days",
     },
     { ordinal: 3, at: "20261130T100000Z", source: "other", body: "screen rule add r-0001 (revision 1)" },
   ],
@@ -39,13 +43,13 @@ function keyFor(search: string) {
   ];
 }
 
-function render(search: string, data: DecisionPage) {
+function render(search: string, data: DecisionPage, s: Session = session) {
   const client = new QueryClient();
   client.setQueryData(keyFor(search), data);
   return renderToStaticMarkup(
     createElement(QueryClientProvider, { client },
       createElement(OwnerTimeZone.Provider, { value: "Asia/Dubai" },
-        createElement(Decisions, { search, session }))),
+        createElement(Decisions, { search, session: s }))),
   );
 }
 
@@ -60,10 +64,30 @@ it("lists decisions newest first, grouped by day, with sources and links", () =>
   expect(html.indexOf("Keep turn records")).toBeLessThan(html.indexOf("screen rule add"));
   for (const source of ["Owner", "Judgement", "Other"]) expect(html).toContain(`>${source}</span>`);
   expect(html).toContain('href="/t/q-00000001"');
-  expect(html).toContain('href="https://github.com/hhenson/hgl-ai/issues/728"');
+  expect(html).toContain('href="https://forge.example/root/acme/widgets/issues/728"');
   expect(html).toContain("1–50 of 120");
   expect(html).toContain('href="/decisions?page=1"');
   expect(html).toContain("<details");
+});
+
+it("uses each repository's own resolved owner and web root", () => {
+  const mixed: DecisionPage = {
+    total: 1, page: 0, pages: 1, limit: 50,
+    entries: [{ ordinal: 1, source: "other", issue: "gadgets#9", body: "x" }],
+  };
+  const html = render("", mixed);
+  expect(html).toContain('href="https://public.example/base/beta/gadgets/issues/9"');
+  expect(html).not.toContain("forge.example");
+});
+
+it("links only repositories with resolved public link metadata", () => {
+  const unknown: DecisionPage = {
+    total: 1, page: 0, pages: 1, limit: 50,
+    entries: [{ ordinal: 1, source: "other", issue: "elsewhere#5", body: "x" }],
+  };
+  expect(render("", unknown)).not.toContain("forge.example");
+  const unset = render("", page, { ...session, forge_links: undefined });
+  expect(unset).not.toContain("forge.example");
 });
 
 it("passes the URL's filters to the source tabs and the pager", () => {

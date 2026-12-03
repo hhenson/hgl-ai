@@ -663,6 +663,16 @@ pub fn user_add(
                     "copy {shown} to the builder's host, readable only by the OS user that runs `hgl-ai builder run`; there set [builder] credential = <copied file>"
                 ));
             }
+            if role == Role::Controller {
+                sys.say(&format!(
+                    "copy {shown} to the controller host, readable only by the controller's OS user; set HGL_AI_HUB_CREDENTIAL to it for that user's `hgl-ai build recipe import --review`. Do not install it as the host's shared hub.token"
+                ));
+            }
+            if role == Role::ControllerBridge {
+                sys.say(&format!(
+                    "copy {shown} to the controller host, readable only by the bridge service; there set [controller] credential_file = <copied file>"
+                ));
+            }
             Some(cred)
         }
     };

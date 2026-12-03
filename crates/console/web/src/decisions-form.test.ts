@@ -15,7 +15,7 @@ import { OwnerTimeZone } from "./OwnerTime";
 const session: Session = {
   user: "HPH", csrf: "csrf-test", open_questions: null,
   stale_after_secs: 3 * 86_400, hosts_ttl_secs: 120,
-  timezone: "UTC", github_owner: "hhenson", github_repos: ["hgl-ai"],
+  timezone: "UTC", github_repos: ["hgl-ai"],
 };
 
 const page: DecisionPage = { total: 0, page: 0, pages: 0, limit: 50, entries: [] };

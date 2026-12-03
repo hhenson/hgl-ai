@@ -135,8 +135,10 @@ fn conf_list(items: &[String]) -> String {
 }
 
 /// The roles with an account of their own, in access-table order. The lander
-/// inherits the seat column except for its dedicated configuration writes.
-pub const ACCOUNT_ROLES: [Role; 10] = [
+/// inherits the seat column except for its dedicated configuration writes, and the
+/// controller the seat column except for review recipe imports; the controller bridge
+/// owns only `HGL_STATE/inbox.release.>`.
+pub const ACCOUNT_ROLES: [Role; 12] = [
     Role::Seat,
     Role::Coord,
     Role::Builder,
@@ -147,6 +149,8 @@ pub const ACCOUNT_ROLES: [Role; 10] = [
     Role::PrecheckRules,
     Role::Precheck,
     Role::Lander,
+    Role::Controller,
+    Role::ControllerBridge,
 ];
 
 /// What a role may do with a [`Target`].
@@ -198,14 +202,22 @@ pub enum Target {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub target: Target,
-    pub access: [Access; ACCOUNT_ROLES.len() - 1],
+    pub access: [Access; ACCOUNT_ROLES.len() - 3],
     lander: Access,
+    controller: Access,
+    controller_bridge: Access,
 }
 
 impl Row {
     pub fn of(&self, role: Role) -> Access {
         if role == Role::Lander {
             return self.lander;
+        }
+        if role == Role::Controller {
+            return self.controller;
+        }
+        if role == Role::ControllerBridge {
+            return self.controller_bridge;
         }
         ACCOUNT_ROLES
             .iter()
@@ -217,9 +229,10 @@ impl Row {
 /// The roles a host's hub credential (`hub.token`) has, which `doctor` runs as: each reads
 /// the canary (`hub boundary`). The screen roles are services' own, with exact rights
 /// (hgl-ai#184), and no host's.
-pub const DOCTOR_ROLES: [Role; 6] = [
+pub const DOCTOR_ROLES: [Role; 7] = [
     Role::Seat,
     Role::Lander,
+    Role::Controller,
     Role::Coord,
     Role::Builder,
     Role::Console,
@@ -241,10 +254,12 @@ fn subj(s: String) -> Target {
     Target::Subjects(s)
 }
 
-fn row(target: Target, access: [Access; ACCOUNT_ROLES.len() - 1]) -> Row {
+fn row(target: Target, access: [Access; ACCOUNT_ROLES.len() - 3]) -> Row {
     Row {
         target,
         lander: access[0],
+        controller: access[0],
+        controller_bridge: Access::No,
         access,
     }
 }
@@ -422,6 +437,24 @@ mod tests {
         }
         let lander = permissions(Role::Lander).unwrap();
         assert!(!lander.publish_deny.iter().any(|d| d.contains("runbook")));
+        // Only the controller bridge writes durable release decisions (hgl-ai#764).
+        let release_key = format!("$KV.HGL_STATE.{}", hgl_ai_proto::INBOX_RELEASE_KEYS);
+        for role in [Role::Seat, Role::Lander, Role::Coord, Role::Builder] {
+            let p = permissions(role).unwrap();
+            assert!(
+                p.publish_deny.iter().any(|d| d == &release_key),
+                "{role:?} {release_key}"
+            );
+        }
+        let cb = permissions(Role::ControllerBridge).unwrap();
+        assert_eq!(
+            cb.publish_allow,
+            [
+                "$JS.API.DIRECT.GET.KV_HGL_STATE.$KV.HGL_STATE.inbox.release.>",
+                "$KV.HGL_STATE.inbox.release.>"
+            ]
+        );
+        assert!(cb.publish_deny.is_empty());
         assert!(
             !permissions(Role::Console)
                 .unwrap()
@@ -439,6 +472,35 @@ mod tests {
                 }
                 assert!(row.of(Role::Lander).writes() && row.of(Role::Seat).reads());
             }
+        }
+        // Review recipes (hgl-ai#866): the lander and the controller may write them, no
+        // other role may, and the active gate recipe stays the lander's alone. Every role
+        // keeps its read of the whole bucket.
+        for (want, writers) in [
+            ("recipe.>", vec![Role::Lander]),
+            ("review-recipe.>", vec![Role::Lander, Role::Controller]),
+        ] {
+            let row = access_table()
+                .into_iter()
+                .find(|r| matches!(&r.target, Target::Keys { bucket, keys } if bucket == "HGL_BUILD" && keys == want))
+                .unwrap_or_else(|| panic!("no row for {want}"));
+            for role in ACCOUNT_ROLES {
+                assert_eq!(
+                    row.of(role).writes(),
+                    writers.contains(&role),
+                    "{role:?} on {want}"
+                );
+            }
+        }
+        for role in Role::ALL.into_iter().filter(|r| *r != Role::Admin) {
+            let p = permissions(role).unwrap();
+            let covers = |k: &str| p.publish_allow.contains(&format!("$KV.HGL_BUILD.{k}"));
+            assert_eq!(
+                covers("review-recipe.>"),
+                matches!(role, Role::Lander | Role::Controller),
+                "{role:?}"
+            );
+            assert_eq!(covers("recipe.>"), role == Role::Lander, "{role:?}");
         }
         let console = permissions(Role::Console).unwrap();
         for s in [
@@ -672,6 +734,7 @@ mod tests {
             ("hub", Role::Seat),
             ("lab2", Role::Seat),
             ("hub-lander", Role::Lander),
+            ("hub-controller", Role::Controller),
             ("hub-coord", Role::Coord),
             ("lab1-builder", Role::Builder),
             ("console", Role::Console),
@@ -680,6 +743,7 @@ mod tests {
             ("screen-rules", Role::ScreenRules),
             ("precheck-rules", Role::PrecheckRules),
             ("precheck", Role::Precheck),
+            ("controller-bridge", Role::ControllerBridge),
             ("hub-admin", Role::Admin),
         ] {
             reg.issue(n, r, false).unwrap();
@@ -820,6 +884,12 @@ mod tests {
                 !writes_runbook,
                 "{account}"
             );
+            let writes_release = role == Role::ControllerBridge;
+            assert_eq!(
+                deny.iter().any(|d| d.ends_with("inbox.release.>")),
+                !writes_release,
+                "{account}"
+            );
         }
         // The admin alone in `HUB`, every other user in its role's account, on its own
         // inbox (hgl-ai#111).
@@ -883,6 +953,7 @@ mod tests {
             [
                 "$KV.HGL_BUILD.recipe.>".into(),
                 "$KV.HGL_BUILD.release.>".into(),
+                "$KV.HGL_BUILD.review-recipe.>".into(),
             ],
         );
         // The lander alone publishes the controller's runbook (hgl-ai#721).
@@ -895,6 +966,14 @@ mod tests {
             ],
         );
         assert_eq!(writes(Role::Lander), lander);
+        // The controller's account is a seat's plus review imports (hgl-ai#866); unlike the
+        // controller bridge it holds no release authority, and no active recipe write.
+        let mut controller = writes(Role::Seat);
+        controller.insert(0, "$KV.HGL_BUILD.review-recipe.>".into());
+        assert_eq!(writes(Role::Controller), controller);
+        assert!(!writes(Role::Controller).iter().any(
+            |s| s.contains("inbox.release") || s.contains("recipe.>") && !s.contains("review-")
+        ));
         // Turn records are the bridge's (the seat and lander columns); the coordinator
         // and builder columns do not publish them in the access table.
         let mut coord: Vec<String> = writes(Role::Seat)
@@ -980,6 +1059,16 @@ mod tests {
                 "$KV.HGL_PRECHECK_RUNS.precheck.reply.*.*",
             ]
         );
+        assert_eq!(
+            role_services(Role::ControllerBridge)
+                .iter()
+                .map(|service| service.subject.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "$JS.API.DIRECT.GET.KV_HGL_STATE.$KV.HGL_STATE.inbox.release.>",
+                "$KV.HGL_STATE.inbox.release.>",
+            ]
+        );
         // Seats read `HGL_OWNER` by sequence: no consumer, no feed, no ack.
         for r in [Role::Seat, Role::Coord, Role::Builder] {
             assert!(has(r, "$JS.API.STREAM.MSG.GET.HGL_OWNER"));
@@ -1062,6 +1151,7 @@ mod tests {
                     | Role::ScreenRules
                     | Role::PrecheckRules
                     | Role::Precheck
+                    | Role::ControllerBridge
             ) {
                 for b in VIEWER_BUCKETS {
                     assert!(has(r, &format!("$JS.API.CONSUMER.LIST.KV_{b}")), "{r}: {b}");
@@ -1088,6 +1178,7 @@ mod tests {
         // A publish block only for the roles in use (`nats-server -t` warns of the others).
         assert!(conf.contains("SEAT_PUBLISH = {"));
         for r in [
+            Role::Controller,
             Role::Coord,
             Role::Builder,
             Role::Console,
@@ -1096,6 +1187,7 @@ mod tests {
             Role::ScreenRules,
             Role::PrecheckRules,
             Role::Precheck,
+            Role::ControllerBridge,
         ] {
             assert!(!conf.contains(&format!("{}_PUBLISH", r.account())), "{r}");
         }
@@ -1143,7 +1235,12 @@ mod tests {
             crate::nats::render_conf("127.0.0.1", 4222, Path::new("/s"), auth)
         };
         let users = audit(&conf(&crate::nats::Auth::Users(&reg)), &reg).unwrap();
-        assert_eq!(users.layout, Layout::OneAccount { users: 12 });
+        assert_eq!(
+            users.layout,
+            Layout::OneAccount {
+                users: reg.users.len()
+            }
+        );
         let token = audit(&conf(&crate::nats::Auth::Token("t")), &reg).unwrap();
         assert_eq!(token.layout, Layout::Token);
         let text = conf(&crate::nats::Auth::Accounts(&reg));

@@ -106,7 +106,8 @@ the Ready head, timestamp and failure reason. The coordinator retries on later r
    `/usr/local/libexec/hgl-approve-and-merge`, root-owned, mode 0755.
    Keep both installation paths and the helper's PATH writable only by root.
 2. Give the lander a dedicated hub user with the `lander` role. This role adds
-   writes to active `HGL_BUILD/recipe.*` and `HGL_BUILD/release.*` to the
+   writes to active `HGL_BUILD/recipe.*` and `HGL_BUILD/release.*`, and to
+   review imports `HGL_BUILD/review-recipe.*`, to the
    existing landing permissions. Register it with
    `hgl-ai server user add LANDER_LABEL --role lander` on the hub and install
    its credential for the helper. Refresh the hub configuration before
@@ -445,6 +446,8 @@ hgl-ai server user ...`).
 | Role | May publish |
 | --- | --- |
 | `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `hgl.turns.record.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_SCREEN/intake.>`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
+| `lander` | a seat's, and the active `HGL_BUILD/recipe.*` and `release.*`, the review imports `HGL_BUILD/review-recipe.*`, and the controller's runbook |
+| `controller` | a seat's, and the review imports `HGL_BUILD/review-recipe.*`; never the active `recipe.*`, release decisions or the runbook |
 | `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, and judgement requests in `HGL_PRECHECK_REQUESTS` |
 | `builder` | a seat's, and the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15) |
 | `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log`; reads `HGL_TURNS` |
@@ -453,8 +456,39 @@ hgl-ai server user ...`).
 | `screen-rules` | reads and writes `HGL_SCREEN/rule.>` and `HGL_STATE/decisions.log`; lists and reads `HGL_SCREEN/log.>` and `intake.>` |
 | `precheck-rules` | reads and writes `HGL_PRECHECK/rules` only |
 | `precheck` | lists and reads `HGL_PRECHECK_REQUESTS` and creates claims and replies in `HGL_PRECHECK_RUNS` |
+| `controller-bridge` | reads and writes `HGL_STATE/inbox.release.>` only (durable, signed release decisions and pending termination notices for headless controller seats) |
 | `viewer` | nothing by subject (replies are not enforced until hgl-ai#141): reads and watches `HGL_HOSTS`, `HGL_METRICS`, `HGL_BUILD`, `HGL_USAGE`, and of `HGL_STATE` only `prs`, `backlog`, `landed.log`, `tasks`, `mode`, `hold`, `power`, `dispatch.idle` and the one-token `train.*` (each repository's train state; the console's page, docs/owner.md §3); consumers only in the filtered create form; subscribes to `_INBOX_VIEWER.>` only; no other stream or bucket, no consumer delete (docs/design.md §9) |
 | `admin` | everything (`hgl-ai init`, `server install`, `build recipe import`) |
+
+Review recipe imports (`build recipe import --review`) are written by the `lander`,
+`controller` and `admin` roles only. A `seat`, `controller-bridge` or any other
+credential cannot, and no role but the lander and admin writes the active
+`recipe.*` (hgl-ai#866). A review revision never changes the active gate recipe.
+
+The `controller` role is for one controller process, not for a host. Seats on a
+shared host use one `seat` credential (`hub.token`), so installing a `controller`
+credential there would let every seat on the host import review recipes. Give it
+its own credential, readable only by the controller's OS user, and select it for
+that user with `HGL_AI_HUB_CREDENTIAL`; keep the host's `hub.token` a `seat`. It is
+separate from `controller-bridge`, which holds only release decisions
+(`[controller] credential_file`); the two are different users and credentials.
+
+Re-provisioning after upgrading to the release with this grant (operator, on the hub):
+1. Refresh the hub configuration so the lander's user carries
+   `HGL_BUILD/review-recipe.*`. Its credential and registration stay as they are.
+2. `hgl-ai server user add controller-review --role controller` (or `--nkey U...`),
+   copy the credential to the controller host for the controller's OS user, and set
+   `HGL_AI_HUB_CREDENTIAL` to it for that user. Without it the controller's import
+   is refused as before.
+
+A review import validates the exact text it stores. That text is the recipe, without a
+leading byte-order mark, under `# imported-by: <seat>` on its first line, so each
+revision names the importing seat (`build recipe show --rev REV` prints it; `--json`
+gives `imported_by` for review revisions only). The import requires `HGL_AI_SEAT` to
+hold a valid seat name and refuses without it; there is no fallback to the host name,
+because seats share a host. An operator running the import by hand sets it
+(`HGL_AI_SEAT=operator hgl-ai build recipe import --review FILE`). The seat is the
+caller's own claim, not the hub's authentication of the credential.
 
 The console keeps session state in `HGL_CONSOLE`. The Slack adapter reads its own
 delivery state, its durable `HGL_OWNER` feeds and opening events by sequence.
@@ -538,12 +572,30 @@ defer = [{ id = "routed-ready", kind = "ready", source = "routed" }]
 The bridge holds deferred originals on the durable inbox until a successful
 console tick turn. Restarting or moving the seat replays outstanding deliveries.
 For the inbox watchdog, the bridge keeps a record in `HGL_STATE/inbox.held.<seat>`.
-It lists held deliveries and owed ones (queued, deferred or running). The bridge
-acks or terminates a delivery only after a confirmed write has dropped it from
-the record. Until then the delivery waits where no turn can start it; a stop before the
-ack replays it after the restart. The record only dates watchdog alerts and
-never decides what happens to a delivery. A dead letter, or the notice for notes
-that cannot start, is sent once the notes are terminated. Before a tick's acks, the record moves the batch to settling,
+It lists held deliveries and owed ones (queued, deferred or running). The watchdog
+record only dates watchdog alerts and never authorizes discarding a delivery.
+Durable release decisions and pending dead-letter or cannot-start notices live
+separately in `HGL_STATE/inbox.release.>`, writable only by the dedicated
+`controller-bridge` hub role (`[controller] credential_file`) in both NKey hub layouts
+and always authenticated with an isolated Ed25519 NKey signature (including on legacy
+shared-token hubs). Only bridge processes serving a headless controller seat load
+`[controller] credential_file`, which must be isolated from the bridge's ordinary hub
+credential. The seat index (`inbox.release.<seat>`) is fenced by the active seat lease
+generation and updated with JetStream compare-and-set so a paused predecessor cannot
+overwrite a replacement bridge's confirmed decisions; each pending notice payload lives
+in its own signed reusable slot (`inbox.release.<seat>.n.<slot>`) so large dead-letter
+batches stay within the KV value limit and completed slots are purged via subject rollup
+to reclaim stream storage. Before a handled delivery leaves the watchdog record or
+is acknowledged or terminated, the bridge persists its release decision (and any pending
+notice, with a stable message ID) to `inbox.release.>`. Until both writes succeed, the
+delivery waits where no turn can start it. Both acknowledgements and terminations wait
+for consumer confirmation before clearing their decision; a failed or unconfirmed
+settlement keeps its decision pending for redelivery, restart, or ongoing consumer
+`ack_floor` reconciliation without running the note again. Dead-letter and cannot-start
+reasons stay distinct; each pending notice stays persisted across termination and
+restart until publication is confirmed, reconciling prior publication against
+`HGL_NOTES` retention beyond the 24-hour duplicate window.
+Before a tick's acks, the record moves the batch to settling,
 which is owed from the tick's publish time. If that write fails, nothing is acked
 and the tick returns. An ack whose confirmation is lost stays settling. A later
 handle of a note whose ack was confirmed is not held again while handles fetched

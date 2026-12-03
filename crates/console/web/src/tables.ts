@@ -4,6 +4,7 @@
 
 import type { Session } from "./api";
 import type { Row } from "./diff";
+import { forgeLinks, type ForgeLinks } from "./forge";
 import { age, parseBacklog, parseLanded, parsePipeline, parsePrs, parseTrain, parseTrees, relative, type PipelineBuild, type Scheduled, span, stage, stampMs } from "./parse";
 
 /** Not `HGL_TREES`: its records hold paths; the trees come in `HGL_STATE/tasks`. */
@@ -264,17 +265,6 @@ export const TABS: Tab[] = [
 
 export const TABLES: TableDef[] = TABS.flatMap((t) => t.tables);
 
-/** GitHub links of `owner`'s repositories; none while the owner is not known. */
-export function github(owner: string | undefined) {
-  const base = (repo: string) => (owner && repo ? `https://github.com/${owner}/${repo}` : null);
-  return {
-    /** An issue, or a pull request: GitHub sends an issue link of a pull request on. */
-    issue: (repo: string, n: number | string) => (base(repo) ? `${base(repo)}/issues/${n}` : null),
-    pull: (repo: string, n: number | string) => (base(repo) ? `${base(repo)}/pull/${n}` : null),
-    commit: (repo: string, sha: string) => (base(repo) && sha ? `${base(repo)}/commit/${sha}` : null),
-  };
-}
-
 /** What the review bot's state of a head says. */
 export const BOT: Record<string, string> = {
   clean: "✓ clean",
@@ -363,8 +353,8 @@ export interface Context {
    *  a watch nothing, so an older record is dropped here. */
   hostsAt?: Map<string, number>;
   hostsRevisions?: Map<string, number>;
-  /** `[github] owner`, for links (from the console's API). */
-  githubOwner?: string;
+  /** Resolved public per-repository link metadata (from the console's API). */
+  forgeLinks?: ForgeLinks;
   workLabels?: Session["work_labels"];
   /** `[github] repos` (from the console's API): a landing of another is no row; none are
    *  shown while these are not known. */
@@ -507,7 +497,7 @@ export function derive(raw: Raw, ctx: Context): Record<string, Row[]> {
   const out: Record<string, Row[]> = {};
   const state = (k: string) => raw.HGL_STATE.get(k) ?? "";
 
-  const gh = github(ctx.githubOwner);
+  const gh = forgeLinks(ctx.forgeLinks);
   const prs = parsePrs(state("prs"));
   const taskPr = new Map(prs.taskPrs.map((p) => [`${p.repo}#${p.issue}`, p.pr]));
   const prTask = new Map(prs.taskPrs.map((p) => [`${p.repo}#${p.pr}`, p.issue]));
