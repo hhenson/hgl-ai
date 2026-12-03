@@ -1,42 +1,53 @@
-//! Result-oriented forge port for release-back (#820, #839, FORGE-2, FORGE-16).
+//! Result-oriented forge port for release-back (#820, #839, #847, FORGE-2, FORGE-16).
 //!
 //! Callers ask only for domain facts ("what merged pull requests correspond to these
 //! merge commits?", "what is the Git endpoint for this repository?"). Providers own
-//! transport, pagination, authentication, and API dialect; no capability flags or
-//! provider-specific details cross the port boundary.
+//! transport, host routing, pagination, authentication, and API dialect; no capability
+//! flags or provider-specific details cross the port boundary.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hgl_ai_config::forge::render_clone_url;
-use hgl_ai_config::{ForgeEndpoint, ForgeProvider};
+use hgl_ai_config::{ForgeProvider, ResolvedForge};
+use hgl_ai_proto::repo_key;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::git::{GitAuth, GitEndpoint};
 use crate::exec::Gh;
-use crate::{Error, Result, Settings, invalid};
+use crate::{Error, Result, Settings, invalid, short};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_API_BYTES: usize = 1 << 20;
-const MAX_FORGEJO_PAGES: u32 = 10;
+const MAX_PAGES: usize = 50;
+const PAGE_LIMIT: usize = 50;
 
-/// Domain fact: a merged pull request joined to a first-parent merge commit on the fork.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Repository-qualified forge issue reference extracted from a PR or commit body (FORGE-11/16).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IssueRef {
+    pub repo: String,
+    pub number: u64,
+}
+
+/// Domain fact: a merged change joined to a first-parent merge commit on the fork.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergedPullRequest {
-    pub number: u64,
+    /// Pull request number on the forge, when backed by a forge pull request.
+    pub number: Option<u64>,
     pub title: String,
     pub body: String,
     pub merge_commit: String,
     /// Fleet seats that authored this pull request (deduplicated, sorted).
     pub author_seats: Vec<String>,
-    /// Forge issue numbers closed by this pull request (deduplicated, sorted).
-    pub closes_issues: Vec<u64>,
+    /// Repository-qualified forge issues closed by this change (deduplicated, sorted).
+    pub closes_issues: Vec<IssueRef>,
 }
 
 /// Hint passed to the forge port for each first-parent merge commit in `M-prev..M`.
@@ -47,16 +58,15 @@ pub struct MergeCommitHint {
     pub message: String,
 }
 
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
 /// Result-oriented forge port consumed by release-back.
 pub trait ReleaseForgePort: Send + Sync {
     /// Configured Git remote URL and provider-owned authentication for `repo`.
     fn git_endpoint(&self, repo: &str) -> Result<GitEndpoint>;
 
-    /// Look up merged pull requests corresponding to `merges` in `repo`.
+    /// Look up merged pull requests / changes corresponding to `merges` in `repo`.
     ///
-    /// Returns a map keyed by merge commit SHA for commits backed by a pull request.
+    /// Providers must return complete results for every commit in `merges` (exhausting
+    /// pagination and verifying same-origin continuations) or fail closed with an error.
     fn merged_pull_requests<'a>(
         &'a self,
         repo: &'a str,
@@ -83,48 +93,121 @@ fn basic_git_auth(token: &str) -> GitAuth {
     GitAuth::HttpAuthHeader(format!("Basic {encoded}"))
 }
 
+fn build_http_client() -> Result<reqwest::Client> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| invalid("cannot initialize forge HTTP client"))
+}
+
+/// Validate that a pagination continuation URL stays on the exact same scheme, host, port
+/// and API path prefix as `api_base`, with no embedded credentials.
+pub(crate) fn check_same_api_base(api_base: &str, candidate: &str) -> Result<String> {
+    let base = reqwest::Url::parse(api_base)
+        .map_err(|_| invalid("configured forge api_base is not a valid URL"))?;
+    let next = reqwest::Url::parse(candidate)
+        .map_err(|_| invalid("forge returned an invalid pagination continuation URL"))?;
+    if !next.username().is_empty() || next.password().is_some() {
+        return Err(invalid(
+            "refused pagination continuation URL with embedded credentials",
+        ));
+    }
+    if next.scheme() != base.scheme()
+        || next.host_str() != base.host_str()
+        || next.port_or_known_default() != base.port_or_known_default()
+    {
+        return Err(invalid("refused foreign pagination continuation URL"));
+    }
+    let base_prefix = base.path().trim_end_matches('/');
+    let next_path = next.path();
+    let prefix_ok = base_prefix.is_empty()
+        || next_path == base_prefix
+        || next_path
+            .strip_prefix(base_prefix)
+            .is_some_and(|rest| rest.starts_with('/'));
+    if !prefix_ok {
+        return Err(invalid(
+            "refused pagination continuation URL outside configured API prefix",
+        ));
+    }
+    Ok(next.to_string())
+}
+
+/// Extract `rel="next"` target URL from an RFC 5988 `Link` header value.
+pub(crate) fn parse_next_link(header: &str) -> Option<String> {
+    for part in header.split(',') {
+        let mut segments = part.split(';').map(str::trim);
+        let Some(url_part) = segments.next() else {
+            continue;
+        };
+        if !(url_part.starts_with('<') && url_part.ends_with('>')) {
+            continue;
+        }
+        let is_next = segments.any(|param| {
+            param
+                .strip_prefix("rel=")
+                .is_some_and(|v| v.trim_matches('"').eq_ignore_ascii_case("next"))
+        });
+        if is_next {
+            let target = &url_part[1..url_part.len() - 1];
+            if !target.is_empty() {
+                return Some(target.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn read_bounded_body(mut resp: reqwest::Response) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| invalid("failed reading forge API response body"))?
+    {
+        if out.len().saturating_add(chunk.len()) > MAX_API_BYTES {
+            return Err(Error::ResponseTooLarge);
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
 /// Forgejo provider (primary working forge, #820).
 pub struct ForgejoProvider {
     client: reqwest::Client,
-    api_base: Option<String>,
+    api_base: String,
     owner: String,
     clone_url_template: String,
-    repo_url_overrides: BTreeMap<String, String>,
     token: Option<String>,
 }
 
 impl ForgejoProvider {
     pub fn new(
         owner: String,
-        api_base: Option<String>,
+        api_base: String,
         clone_url_template: String,
-        repo_url_overrides: BTreeMap<String, String>,
         token: Option<String>,
     ) -> Result<Self> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let client = reqwest::Client::builder()
-            .timeout(HTTP_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| invalid("cannot initialize Forgejo HTTP client"))?;
+        let trimmed = api_base.trim().trim_end_matches('/').to_string();
+        reqwest::Url::parse(&trimmed)
+            .map_err(|_| invalid("Forgejo api_base must be a valid HTTP(S) URL"))?;
         Ok(Self {
-            client,
-            api_base: api_base.map(|s| s.trim_end_matches('/').to_string()),
+            client: build_http_client()?,
+            api_base: trimmed,
             owner,
             clone_url_template,
-            repo_url_overrides,
             token,
         })
     }
 
-    async fn get_json(&self, path: &str) -> Result<Option<Value>> {
-        let Some(base) = &self.api_base else {
-            return Ok(None);
-        };
-        let url = format!("{base}/{}", path.trim_start_matches('/'));
+    async fn get_page(&self, url: &str) -> Result<Option<(Value, Option<String>)>> {
+        let checked_url = check_same_api_base(&self.api_base, url)?;
         let mut req = self
             .client
-            .get(&url)
+            .get(&checked_url)
             .header(reqwest::header::ACCEPT, "application/json");
         if let Some(tok) = &self.token {
             req = req.header(reqwest::header::AUTHORIZATION, format!("token {tok}"));
@@ -146,27 +229,61 @@ impl ForgejoProvider {
                 status.as_u16()
             )));
         }
+        let next_link = resp
+            .headers()
+            .get(reqwest::header::LINK)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_next_link)
+            .map(|u| check_same_api_base(&self.api_base, &u))
+            .transpose()?;
         let bytes = read_bounded_body(resp).await?;
         let value = serde_json::from_slice(&bytes)
             .map_err(|_| invalid("invalid JSON response from Forgejo API"))?;
-        Ok(Some(value))
+        Ok(Some((value, next_link)))
     }
 
     async fn fetch_pr_comments(&self, repo: &str, number: u64) -> Result<Vec<String>> {
-        let path = format!(
-            "repos/{}/{repo}/issues/{number}/comments?limit=50",
-            self.owner
-        );
-        let Some(value) = self.get_json(&path).await? else {
-            return Ok(Vec::new());
-        };
-        let Some(items) = value.as_array() else {
-            return Ok(Vec::new());
-        };
-        Ok(items
-            .iter()
-            .filter_map(|c| c.get("body").and_then(Value::as_str).map(String::from))
-            .collect())
+        let mut bodies = Vec::new();
+        let mut page = 1usize;
+        let mut next_url = Some(format!(
+            "{}/repos/{}/{repo}/issues/{number}/comments?limit={PAGE_LIMIT}&page=1",
+            self.api_base, self.owner
+        ));
+
+        for _ in 0..MAX_PAGES {
+            let Some(url) = next_url.take() else {
+                return Ok(bodies);
+            };
+            let Some((value, link_next)) = self.get_page(&url).await? else {
+                return Ok(bodies);
+            };
+            let Some(items) = value.as_array() else {
+                return Err(invalid("invalid Forgejo comments response"));
+            };
+            for c in items {
+                if let Some(body) = c.get("body").and_then(Value::as_str) {
+                    bodies.push(body.to_string());
+                }
+            }
+            if let Some(link) = link_next {
+                next_url = Some(link);
+            } else if items.len() >= PAGE_LIMIT {
+                page += 1;
+                next_url = Some(format!(
+                    "{}/repos/{}/{repo}/issues/{number}/comments?limit={PAGE_LIMIT}&page={page}",
+                    self.api_base, self.owner
+                ));
+            } else {
+                return Ok(bodies);
+            }
+        }
+
+        if next_url.is_some() {
+            return Err(invalid(
+                "Forgejo comments pagination incomplete: page limit reached",
+            ));
+        }
+        Ok(bodies)
     }
 
     async fn lookup_pr_by_number(
@@ -175,8 +292,11 @@ impl ForgejoProvider {
         number: u64,
         expected_sha: &str,
     ) -> Result<Option<MergedPullRequest>> {
-        let path = format!("repos/{}/{repo}/pulls/{number}", self.owner);
-        let Some(value) = self.get_json(&path).await? else {
+        let url = format!(
+            "{}/repos/{}/{repo}/pulls/{number}",
+            self.api_base, self.owner
+        );
+        let Some((value, _)) = self.get_page(&url).await? else {
             return Ok(None);
         };
         let pr: ForgejoPr = serde_json::from_value(value)
@@ -184,7 +304,8 @@ impl ForgejoProvider {
         if pr.merged && pr.merge_commit_sha.as_deref() == Some(expected_sha) {
             let comments = self.fetch_pr_comments(repo, pr.number).await?;
             return Ok(Some(build_merged_pr(
-                pr.number,
+                repo,
+                Some(pr.number),
                 pr.title,
                 pr.body.unwrap_or_default(),
                 expected_sha.to_string(),
@@ -200,15 +321,20 @@ impl ForgejoProvider {
         wanted: &BTreeSet<String>,
     ) -> Result<BTreeMap<String, MergedPullRequest>> {
         let mut found = BTreeMap::new();
-        if wanted.is_empty() || self.api_base.is_none() {
+        if wanted.is_empty() {
             return Ok(found);
         }
-        for page in 1..=MAX_FORGEJO_PAGES {
-            let path = format!(
-                "repos/{}/{repo}/pulls?state=closed&sort=recentupdate&limit=50&page={page}",
-                self.owner
-            );
-            let Some(value) = self.get_json(&path).await? else {
+        let mut page = 1usize;
+        let mut next_url = Some(format!(
+            "{}/repos/{}/{repo}/pulls?state=closed&sort=recentupdate&limit={PAGE_LIMIT}&page=1",
+            self.api_base, self.owner
+        ));
+
+        for _ in 0..MAX_PAGES {
+            let Some(url) = next_url.take() else {
+                break;
+            };
+            let Some((value, link_next)) = self.get_page(&url).await? else {
                 break;
             };
             let Some(items) = value.as_array() else {
@@ -228,7 +354,8 @@ impl ForgejoProvider {
                     found.insert(
                         sha.to_string(),
                         build_merged_pr(
-                            pr.number,
+                            repo,
+                            Some(pr.number),
                             pr.title,
                             pr.body.unwrap_or_default(),
                             sha.to_string(),
@@ -237,9 +364,26 @@ impl ForgejoProvider {
                     );
                 }
             }
-            if found.len() == wanted.len() || items.len() < 50 {
+            if found.len() == wanted.len() {
+                return Ok(found);
+            }
+            if let Some(link) = link_next {
+                next_url = Some(link);
+            } else if items.len() >= PAGE_LIMIT {
+                page += 1;
+                next_url = Some(format!(
+                    "{}/repos/{}/{repo}/pulls?state=closed&sort=recentupdate&limit={PAGE_LIMIT}&page={page}",
+                    self.api_base, self.owner
+                ));
+            } else {
                 break;
             }
+        }
+
+        if found.len() < wanted.len() && next_url.is_some() {
+            return Err(invalid(
+                "Forgejo closed pull request scan incomplete: page limit reached",
+            ));
         }
         Ok(found)
     }
@@ -259,11 +403,8 @@ struct ForgejoPr {
 
 impl ReleaseForgePort for ForgejoProvider {
     fn git_endpoint(&self, repo: &str) -> Result<GitEndpoint> {
-        let url = self
-            .repo_url_overrides
-            .get(repo)
-            .cloned()
-            .unwrap_or_else(|| render_clone_url(&self.clone_url_template, &self.owner, repo));
+        let url =
+            hgl_ai_config::forge::render_clone_url(&self.clone_url_template, &self.owner, repo);
         let auth = self
             .token
             .as_deref()
@@ -279,7 +420,7 @@ impl ReleaseForgePort for ForgejoProvider {
     ) -> BoxFuture<'a, Result<BTreeMap<String, MergedPullRequest>>> {
         Box::pin(async move {
             let mut out = BTreeMap::new();
-            if merges.is_empty() || self.api_base.is_none() {
+            if merges.is_empty() {
                 return Ok(out);
             }
             let mut unresolved = BTreeSet::new();
@@ -295,62 +436,231 @@ impl ReleaseForgePort for ForgejoProvider {
             if !unresolved.is_empty() {
                 out.extend(self.scan_closed_prs(repo, &unresolved).await?);
             }
+            for hint in merges {
+                if !out.contains_key(&hint.sha) {
+                    return Err(invalid(format!(
+                        "Forgejo pull request not found for merge commit {}",
+                        short(&hint.sha)
+                    )));
+                }
+            }
             Ok(out)
         })
     }
 }
 
-/// Preserved GitHub provider implemented over `crates/gh`'s `Gh` executor (#820).
+/// Transport behind [`GithubProvider`]: either direct HTTP (`reqwest`) or a `Gh` executor
+/// routed explicitly to the configured API host (never hard-coded).
+enum GithubTransport<G> {
+    Http { client: reqwest::Client },
+    Cli { gh: G, hostname: String },
+}
+
+/// Preserved GitHub provider (#820) supporting both GitHub and GitHub Enterprise hosts.
 pub struct GithubProvider<G: Gh> {
-    gh: G,
+    transport: GithubTransport<G>,
+    api_base: String,
     owner: String,
     clone_url_template: String,
-    repo_url_overrides: BTreeMap<String, String>,
     token: Option<String>,
 }
 
-impl<G: Gh> GithubProvider<G> {
-    pub fn new(
-        gh: G,
+/// Derive the `gh --hostname` value from an explicit `api_base` URL.
+/// For standard `api.<host>` REST endpoints, uses `<host>`; otherwise uses the URL's host.
+fn gh_hostname_from_api_base(api_base: &str) -> Result<String> {
+    let parsed = reqwest::Url::parse(api_base)
+        .map_err(|_| invalid("GitHub api_base must be a valid HTTP(S) URL"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| invalid("GitHub api_base has no host"))?;
+    Ok(host.strip_prefix("api.").unwrap_or(host).to_string())
+}
+
+/// Derive an explicit API base URL from `api_base`, or fail closed when a profile
+/// needs HTTP transport without a configured `api_base` (#839: no hard-coded hosts).
+pub(crate) fn require_github_api_base(api_base: Option<&str>, profile_id: &str) -> Result<String> {
+    let base = api_base.ok_or_else(|| {
+        invalid(format!(
+            "GitHub profile {profile_id:?} requires a configured api_base"
+        ))
+    })?;
+    let trimmed = base.trim().trim_end_matches('/');
+    reqwest::Url::parse(trimmed)
+        .map_err(|_| invalid("GitHub api_base must be a valid HTTP(S) URL"))?;
+    Ok(trimmed.to_string())
+}
+
+impl GithubProvider<crate::exec::GhCli> {
+    /// Construct a GitHub provider using direct HTTP (`reqwest`) against `api_base`.
+    pub fn new_http(
         owner: String,
+        api_base: String,
         clone_url_template: String,
-        repo_url_overrides: BTreeMap<String, String>,
         token: Option<String>,
-    ) -> Self {
-        Self {
-            gh,
+    ) -> Result<Self> {
+        let trimmed = api_base.trim().trim_end_matches('/').to_string();
+        reqwest::Url::parse(&trimmed)
+            .map_err(|_| invalid("GitHub api_base must be a valid HTTP(S) URL"))?;
+        Ok(Self {
+            transport: GithubTransport::Http {
+                client: build_http_client()?,
+            },
+            api_base: trimmed,
             owner,
             clone_url_template,
-            repo_url_overrides,
             token,
-        }
+        })
+    }
+}
+
+impl<G: Gh> GithubProvider<G> {
+    /// Construct a GitHub provider backed by a `Gh` executor routed explicitly to `api_base`.
+    pub fn new_cli(
+        gh: G,
+        owner: String,
+        api_base: String,
+        clone_url_template: String,
+        token: Option<String>,
+    ) -> Result<Self> {
+        let trimmed = api_base.trim().trim_end_matches('/').to_string();
+        let hostname = gh_hostname_from_api_base(&trimmed)?;
+        Ok(Self {
+            transport: GithubTransport::Cli { gh, hostname },
+            api_base: trimmed,
+            owner,
+            clone_url_template,
+            token,
+        })
     }
 
-    async fn read_json(&self, path: &str) -> Result<Option<Value>> {
-        match self.gh.read_bounded(path, false, MAX_API_BYTES).await {
-            Ok(raw) => serde_json::from_str(&raw)
-                .map(Some)
-                .map_err(|_| invalid("invalid JSON response from GitHub API")),
-            Err(Error::BoundedReadNotFound) => Ok(None),
-            Err(e) => Err(crate::redacted_gh_error("GitHub API request failed")(e)),
+    async fn get_page(&self, url: &str) -> Result<Option<(Value, Option<String>)>> {
+        let checked_url = check_same_api_base(&self.api_base, url)?;
+        match &self.transport {
+            GithubTransport::Http { client } => {
+                let mut req = client
+                    .get(&checked_url)
+                    .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+                    .header(reqwest::header::USER_AGENT, "hgl-ai");
+                if let Some(tok) = &self.token {
+                    req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|_| invalid("GitHub API request failed"))?;
+                let status = resp.status();
+                if status == reqwest::StatusCode::NOT_FOUND {
+                    return Ok(None);
+                }
+                if status == reqwest::StatusCode::UNAUTHORIZED {
+                    return Err(Error::Auth("GitHub authentication failed".into()));
+                }
+                if status == reqwest::StatusCode::FORBIDDEN
+                    || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                {
+                    return Err(Error::RateLimited("GitHub API request refused".into()));
+                }
+                if !status.is_success() {
+                    return Err(invalid(format!(
+                        "GitHub API returned HTTP {}",
+                        status.as_u16()
+                    )));
+                }
+                let next_link = resp
+                    .headers()
+                    .get(reqwest::header::LINK)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_next_link)
+                    .map(|u| check_same_api_base(&self.api_base, &u))
+                    .transpose()?;
+                let bytes = read_bounded_body(resp).await?;
+                let value = serde_json::from_slice(&bytes)
+                    .map_err(|_| invalid("invalid JSON response from GitHub API"))?;
+                Ok(Some((value, next_link)))
+            }
+            GithubTransport::Cli { gh, hostname } => {
+                let args = vec![
+                    "api".to_string(),
+                    "--method".to_string(),
+                    "GET".to_string(),
+                    "--hostname".to_string(),
+                    hostname.clone(),
+                    "--include".to_string(),
+                    "--".to_string(),
+                    checked_url,
+                ];
+                let out = gh
+                    .exec(args, None)
+                    .await
+                    .map_err(crate::redacted_gh_error("GitHub API request failed"))?;
+                if !out.ok {
+                    if out.stderr.contains("404")
+                        || out.stdout.starts_with("HTTP/1.1 404")
+                        || out.stdout.starts_with("HTTP/2 404")
+                    {
+                        return Ok(None);
+                    }
+                    if out.stderr.contains("401") || out.stderr.contains("authentication") {
+                        return Err(Error::Auth("GitHub authentication failed".into()));
+                    }
+                    return Err(invalid("GitHub API request failed"));
+                }
+                if out.stdout.len() > MAX_API_BYTES {
+                    return Err(Error::ResponseTooLarge);
+                }
+                let (status, link_header, body) = split_http_include(&out.stdout);
+                if status == Some(404) {
+                    return Ok(None);
+                }
+                if status == Some(401) {
+                    return Err(Error::Auth("GitHub authentication failed".into()));
+                }
+                if matches!(status, Some(s) if !(200..300).contains(&s)) {
+                    return Err(invalid(format!(
+                        "GitHub API returned HTTP {}",
+                        status.unwrap_or(0)
+                    )));
+                }
+                let next_link = link_header
+                    .and_then(parse_next_link)
+                    .map(|u| check_same_api_base(&self.api_base, &u))
+                    .transpose()?;
+                let value = serde_json::from_str(body)
+                    .map_err(|_| invalid("invalid JSON response from GitHub API"))?;
+                Ok(Some((value, next_link)))
+            }
         }
     }
 
     async fn fetch_pr_comments(&self, repo: &str, number: u64) -> Result<Vec<String>> {
-        let path = format!(
-            "repos/{}/{repo}/issues/{number}/comments?per_page=50",
-            self.owner
-        );
-        let Some(value) = self.read_json(&path).await? else {
-            return Ok(Vec::new());
-        };
-        let Some(items) = value.as_array() else {
-            return Ok(Vec::new());
-        };
-        Ok(items
-            .iter()
-            .filter_map(|c| c.get("body").and_then(Value::as_str).map(String::from))
-            .collect())
+        let mut bodies = Vec::new();
+        let mut next_url = Some(format!(
+            "{}/repos/{}/{repo}/issues/{number}/comments?per_page={PAGE_LIMIT}",
+            self.api_base, self.owner
+        ));
+        for _ in 0..MAX_PAGES {
+            let Some(url) = next_url.take() else {
+                return Ok(bodies);
+            };
+            let Some((value, link_next)) = self.get_page(&url).await? else {
+                return Ok(bodies);
+            };
+            let Some(items) = value.as_array() else {
+                return Err(invalid("invalid GitHub comments response"));
+            };
+            for c in items {
+                if let Some(body) = c.get("body").and_then(Value::as_str) {
+                    bodies.push(body.to_string());
+                }
+            }
+            next_url = link_next;
+        }
+        if next_url.is_some() {
+            return Err(invalid(
+                "GitHub comments pagination incomplete: page limit reached",
+            ));
+        }
+        Ok(bodies)
     }
 
     async fn lookup_pr_for_commit(
@@ -359,14 +669,15 @@ impl<G: Gh> GithubProvider<G> {
         hint: &MergeCommitHint,
     ) -> Result<Option<MergedPullRequest>> {
         if let Some(num) = extract_pr_number(repo, &hint.subject, &hint.message) {
-            let path = format!("repos/{}/{repo}/pulls/{num}", self.owner);
-            if let Some(value) = self.read_json(&path).await? {
+            let url = format!("{}/repos/{}/{repo}/pulls/{num}", self.api_base, self.owner);
+            if let Some((value, _)) = self.get_page(&url).await? {
                 let pr: GithubPr = serde_json::from_value(value)
                     .map_err(|_| invalid("invalid GitHub pull request response"))?;
                 if pr.merged_at.is_some() && pr.merge_commit_sha.as_deref() == Some(&hint.sha) {
                     let comments = self.fetch_pr_comments(repo, pr.number).await?;
                     return Ok(Some(build_merged_pr(
-                        pr.number,
+                        repo,
+                        Some(pr.number),
                         pr.title,
                         pr.body.unwrap_or_default(),
                         hint.sha.clone(),
@@ -375,32 +686,70 @@ impl<G: Gh> GithubProvider<G> {
                 }
             }
         }
-        let path = format!(
-            "repos/{}/{repo}/commits/{}/pulls?per_page=10",
-            self.owner, hint.sha
-        );
-        let Some(value) = self.read_json(&path).await? else {
-            return Ok(None);
-        };
-        let Some(items) = value.as_array() else {
-            return Ok(None);
-        };
-        for item in items {
-            let pr: GithubPr = serde_json::from_value(item.clone())
-                .map_err(|_| invalid("invalid GitHub commit pull request item"))?;
-            if pr.merged_at.is_some() && pr.merge_commit_sha.as_deref() == Some(&hint.sha) {
-                let comments = self.fetch_pr_comments(repo, pr.number).await?;
-                return Ok(Some(build_merged_pr(
-                    pr.number,
-                    pr.title,
-                    pr.body.unwrap_or_default(),
-                    hint.sha.clone(),
-                    &comments,
-                )));
+        let mut next_url = Some(format!(
+            "{}/repos/{}/{repo}/commits/{}/pulls?per_page={PAGE_LIMIT}",
+            self.api_base, self.owner, hint.sha
+        ));
+        for _ in 0..MAX_PAGES {
+            let Some(url) = next_url.take() else {
+                return Ok(None);
+            };
+            let Some((value, link_next)) = self.get_page(&url).await? else {
+                return Ok(None);
+            };
+            let Some(items) = value.as_array() else {
+                return Err(invalid("invalid GitHub commit pull request list response"));
+            };
+            for item in items {
+                let pr: GithubPr = serde_json::from_value(item.clone())
+                    .map_err(|_| invalid("invalid GitHub commit pull request item"))?;
+                if pr.merged_at.is_some() && pr.merge_commit_sha.as_deref() == Some(&hint.sha) {
+                    let comments = self.fetch_pr_comments(repo, pr.number).await?;
+                    return Ok(Some(build_merged_pr(
+                        repo,
+                        Some(pr.number),
+                        pr.title,
+                        pr.body.unwrap_or_default(),
+                        hint.sha.clone(),
+                        &comments,
+                    )));
+                }
             }
+            next_url = link_next;
+        }
+        if next_url.is_some() {
+            return Err(invalid(
+                "GitHub commit pull requests pagination incomplete: page limit reached",
+            ));
         }
         Ok(None)
     }
+}
+
+/// Split optional `gh api --include` HTTP headers from the JSON body.
+fn split_http_include(raw: &str) -> (Option<u16>, Option<&str>, &str) {
+    if !raw.starts_with("HTTP/") {
+        return (None, None, raw);
+    }
+    let sep = raw
+        .find("\r\n\r\n")
+        .map(|i| (i, 4))
+        .or_else(|| raw.find("\n\n").map(|i| (i, 2)));
+    let Some((idx, len)) = sep else {
+        return (None, None, raw);
+    };
+    let head = &raw[..idx];
+    let body = &raw[idx + len..];
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok());
+    let link = lines.find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim().eq_ignore_ascii_case("link").then(|| v.trim())
+    });
+    (status, link, body)
 }
 
 #[derive(Deserialize)]
@@ -417,11 +766,8 @@ struct GithubPr {
 
 impl<G: Gh + Send + Sync> ReleaseForgePort for GithubProvider<G> {
     fn git_endpoint(&self, repo: &str) -> Result<GitEndpoint> {
-        let url = self
-            .repo_url_overrides
-            .get(repo)
-            .cloned()
-            .unwrap_or_else(|| render_clone_url(&self.clone_url_template, &self.owner, repo));
+        let url =
+            hgl_ai_config::forge::render_clone_url(&self.clone_url_template, &self.owner, repo);
         let auth = self
             .token
             .as_deref()
@@ -438,8 +784,16 @@ impl<G: Gh + Send + Sync> ReleaseForgePort for GithubProvider<G> {
         Box::pin(async move {
             let mut out = BTreeMap::new();
             for hint in merges {
-                if let Some(pr) = self.lookup_pr_for_commit(repo, hint).await? {
-                    out.insert(hint.sha.clone(), pr);
+                match self.lookup_pr_for_commit(repo, hint).await? {
+                    Some(pr) => {
+                        out.insert(hint.sha.clone(), pr);
+                    }
+                    None => {
+                        return Err(invalid(format!(
+                            "GitHub pull request not found for merge commit {}",
+                            short(&hint.sha)
+                        )));
+                    }
                 }
             }
             Ok(out)
@@ -447,7 +801,7 @@ impl<G: Gh + Send + Sync> ReleaseForgePort for GithubProvider<G> {
     }
 }
 
-/// Pure-Git provider for local bare repositories without a network forge API.
+/// Explicit pure-Git provider for local bare repositories without a network forge API.
 pub struct LocalGitProvider {
     owner: String,
     clone_url_template: String,
@@ -472,185 +826,314 @@ impl ReleaseForgePort for LocalGitProvider {
     fn git_endpoint(&self, repo: &str) -> Result<GitEndpoint> {
         let url = self
             .repo_url_overrides
-            .get(repo)
+            .get(&repo_key(repo))
             .cloned()
-            .unwrap_or_else(|| render_clone_url(&self.clone_url_template, &self.owner, repo));
+            .unwrap_or_else(|| {
+                hgl_ai_config::forge::render_clone_url(&self.clone_url_template, &self.owner, repo)
+            });
         Ok(GitEndpoint::unauthenticated(url))
     }
 
     fn merged_pull_requests<'a>(
         &'a self,
-        _repo: &'a str,
-        _merges: &'a [MergeCommitHint],
+        repo: &'a str,
+        merges: &'a [MergeCommitHint],
     ) -> BoxFuture<'a, Result<BTreeMap<String, MergedPullRequest>>> {
-        Box::pin(async move { Ok(BTreeMap::new()) })
+        Box::pin(async move {
+            let mut out = BTreeMap::new();
+            for hint in merges {
+                let pr_num = extract_pr_number(repo, &hint.subject, &hint.message);
+                out.insert(
+                    hint.sha.clone(),
+                    build_merged_pr(
+                        repo,
+                        pr_num,
+                        hint.subject.clone(),
+                        hint.message.clone(),
+                        hint.sha.clone(),
+                        &[],
+                    ),
+                );
+            }
+            Ok(out)
+        })
     }
 }
 
-/// Configured pair of fork and public forge providers resolved from `[forge]` (and `[github]`).
-pub struct ConfiguredProviders {
-    pub fork: Box<dyn ReleaseForgePort>,
-    pub public: Box<dyn ReleaseForgePort>,
-    pub fork_owner: String,
-    pub public_owner: String,
+/// Which side of release-back a [`ProfileRoutingPort`] resolves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortRole {
+    /// Working fork: resolves each repository's own profile in `[forge]`.
+    WorkingFork,
+    /// Public release destination: resolves `[release] profile` independently.
+    PublicRelease,
 }
 
-/// Build fork and public forge providers purely from configuration (#820, #839).
+type GhFactory =
+    Arc<dyn Fn(Option<&str>) -> std::result::Result<crate::exec::GhCli, Box<Error>> + Send + Sync>;
+
+/// Per-repository routing port backed by `#847`'s named profiles and `[release]`'s
+/// isolated per-profile credentials (Finding 4).
+///
+/// Every call resolves the target repository's own profile, owner, URL, and credential
+/// independently — never reusing another repository's host, owner, or token.
+pub struct ProfileRoutingPort {
+    settings: Settings,
+    legacy_token_file: Option<String>,
+    role: PortRole,
+    gh_factory: Option<GhFactory>,
+}
+
+impl ProfileRoutingPort {
+    pub fn new(
+        settings: Settings,
+        legacy_token_file: Option<String>,
+        role: PortRole,
+        gh_factory: Option<GhFactory>,
+    ) -> Self {
+        Self {
+            settings,
+            legacy_token_file,
+            role,
+            gh_factory,
+        }
+    }
+
+    fn url_override(&self, repo: &str) -> Option<&str> {
+        let key = repo_key(repo);
+        let cfg = self.settings.release_config.as_ref()?.repos.get(&key)?;
+        match self.role {
+            PortRole::WorkingFork => cfg.fork_url.as_deref(),
+            PortRole::PublicRelease => cfg.public_url.as_deref(),
+        }
+    }
+
+    fn resolve_target(&self, repo: &str) -> Result<ResolvedForge> {
+        let key = repo_key(repo);
+        match self.role {
+            PortRole::WorkingFork => match &self.settings.forge {
+                Some(forge) => forge
+                    .resolve_repo(
+                        &key,
+                        &self.settings.owner,
+                        self.settings.clone_url_template(),
+                    )
+                    .map_err(invalid),
+                None => Err(invalid(format!(
+                    "configure [forge] named profiles (or [release.repos.{key}] fork_url) for the working fork"
+                ))),
+            },
+            PortRole::PublicRelease => {
+                if let Some(profile_id) = self
+                    .settings
+                    .release_config
+                    .as_ref()
+                    .and_then(|r| r.profile.as_deref())
+                {
+                    let forge = self.settings.forge.as_ref().ok_or_else(|| {
+                        invalid(format!(
+                            "release.profile references {profile_id:?} but [forge] is not configured"
+                        ))
+                    })?;
+                    return forge
+                        .resolve_profile(
+                            profile_id,
+                            None,
+                            &self.settings.owner,
+                            self.settings.clone_url_template(),
+                        )
+                        .map_err(invalid);
+                }
+                // Preserve legacy `[github]` fallback when `release.profile` is omitted.
+                Ok(ResolvedForge {
+                    profile_id: "legacy-github".into(),
+                    provider: ForgeProvider::Github,
+                    owner: self.settings.owner.clone(),
+                    web_base: None,
+                    api_base: None,
+                    clone_url: self.settings.clone_url_template().to_string(),
+                    legacy_github: true,
+                })
+            }
+        }
+    }
+
+    fn credential_file_for(&self, resolved: &ResolvedForge) -> Option<&str> {
+        if let Some(path) = self
+            .settings
+            .release_config
+            .as_ref()
+            .and_then(|r| r.credentials.get(&resolved.profile_id))
+        {
+            return Some(path.as_str());
+        }
+        if resolved.legacy_github {
+            return self.legacy_token_file.as_deref();
+        }
+        None
+    }
+
+    fn provider_for(&self, repo: &str) -> Result<Box<dyn ReleaseForgePort>> {
+        let key = repo_key(repo);
+        // An explicit URL override on `[release.repos.<repo>]` never inherits another
+        // profile's credential (Finding 4).
+        if let Some(override_url) = self.url_override(&key) {
+            return Ok(Box::new(LocalGitProvider::new(
+                self.settings.owner.clone(),
+                override_url.to_string(),
+                BTreeMap::from([(key, override_url.to_string())]),
+            )));
+        }
+
+        let resolved = self.resolve_target(&key)?;
+        let token_file = self.credential_file_for(&resolved);
+        let token = token_file.map(read_token_file).transpose()?;
+
+        if is_local_git_url(&resolved.clone_url) && resolved.api_base.is_none() {
+            return Ok(Box::new(LocalGitProvider::new(
+                resolved.owner,
+                resolved.clone_url,
+                BTreeMap::new(),
+            )));
+        }
+
+        match resolved.provider {
+            ForgeProvider::Forgejo => {
+                let api_base = resolved.api_base.ok_or_else(|| {
+                    invalid(format!(
+                        "Forgejo profile {:?} requires api_base",
+                        resolved.profile_id
+                    ))
+                })?;
+                Ok(Box::new(ForgejoProvider::new(
+                    resolved.owner,
+                    api_base,
+                    resolved.clone_url,
+                    token,
+                )?))
+            }
+            ForgeProvider::Github => {
+                let api_base =
+                    require_github_api_base(resolved.api_base.as_deref(), &resolved.profile_id)?;
+                // Prefer direct HTTP when a private token is configured (works on
+                // forge-only hosts without `gh` on PATH and routes to exact `api_base`).
+                match (&token, &self.gh_factory) {
+                    (None, Some(factory)) => {
+                        let gh = factory(token_file).map_err(|e| *e)?;
+                        Ok(Box::new(GithubProvider::new_cli(
+                            gh,
+                            resolved.owner,
+                            api_base,
+                            resolved.clone_url,
+                            token,
+                        )?))
+                    }
+                    _ => Ok(Box::new(GithubProvider::new_http(
+                        resolved.owner,
+                        api_base,
+                        resolved.clone_url,
+                        token,
+                    )?)),
+                }
+            }
+        }
+    }
+}
+
+impl ReleaseForgePort for ProfileRoutingPort {
+    fn git_endpoint(&self, repo: &str) -> Result<GitEndpoint> {
+        let key = repo_key(repo);
+        // An explicit URL override on `[release.repos.<repo>]` never inherits another
+        // profile's credential (Finding 4).
+        if let Some(override_url) = self.url_override(&key) {
+            return Ok(GitEndpoint::unauthenticated(override_url.to_string()));
+        }
+        let resolved = self.resolve_target(&key)?;
+        let url = resolved.clone_url_for(&key);
+        let auth = if is_local_git_url(&url) {
+            GitAuth::None
+        } else {
+            self.credential_file_for(&resolved)
+                .map(read_token_file)
+                .transpose()?
+                .as_deref()
+                .map(basic_git_auth)
+                .unwrap_or(GitAuth::None)
+        };
+        Ok(GitEndpoint { url, auth })
+    }
+
+    fn merged_pull_requests<'a>(
+        &'a self,
+        repo: &'a str,
+        merges: &'a [MergeCommitHint],
+    ) -> BoxFuture<'a, Result<BTreeMap<String, MergedPullRequest>>> {
+        Box::pin(async move {
+            let provider = self.provider_for(repo)?;
+            provider.merged_pull_requests(repo, merges).await
+        })
+    }
+}
+
+/// Configured pair of per-repository routing ports for release-back.
+pub struct ConfiguredProviders {
+    pub fork: ProfileRoutingPort,
+    pub public: ProfileRoutingPort,
+    pub known_owners: Vec<String>,
+}
+
+/// Build per-repository fork and public routing ports purely from `[forge]` + `[release]` (#820/#839/#847).
 pub fn providers_from_settings(
     settings: &Settings,
-    repo: &str,
-    gh_factory: impl Fn(Option<&str>) -> std::result::Result<crate::exec::GhCli, Box<Error>>,
-) -> Result<ConfiguredProviders> {
-    let fork_ep = settings.forge.endpoint_for(repo);
-    let fork_owner = fork_ep
-        .owner
-        .clone()
-        .unwrap_or_else(|| settings.owner.clone());
-    let mut fork_overrides = BTreeMap::new();
-    for (r, cfg) in &settings.forge.release.repos {
-        if let Some(url) = &cfg.fork_url {
-            fork_overrides.insert(r.clone(), url.clone());
-        }
+    legacy_token_file: Option<String>,
+    gh_factory: Option<GhFactory>,
+) -> ConfiguredProviders {
+    let mut owners = BTreeSet::new();
+    if !settings.owner.trim().is_empty() {
+        owners.insert(settings.owner.clone());
     }
-    let fork_clone = fork_ep.clone_url.clone().or_else(|| {
-        fork_overrides.get(repo).cloned()
-    }).ok_or_else(|| {
-        invalid("configure [forge] clone_url (or [forge.release.repos.<repo>] fork_url) for the working fork")
-    })?;
-    let fork_token = fork_ep
-        .token_file
-        .as_deref()
-        .map(read_token_file)
-        .transpose()?;
-
-    let fork: Box<dyn ReleaseForgePort> = match fork_ep.provider {
-        Some(ForgeProvider::Forgejo) => Box::new(ForgejoProvider::new(
-            fork_owner.clone(),
-            fork_ep.api_base.clone(),
-            fork_clone,
-            fork_overrides,
-            fork_token,
-        )?),
-        Some(ForgeProvider::Github) => {
-            if is_local_git_url(&fork_clone) && fork_ep.api_base.is_none() {
-                Box::new(LocalGitProvider::new(
-                    fork_owner.clone(),
-                    fork_clone,
-                    fork_overrides,
-                ))
-            } else {
-                let gh = gh_factory(fork_ep.token_file.as_deref()).map_err(|e| *e)?;
-                Box::new(GithubProvider::new(
-                    gh,
-                    fork_owner.clone(),
-                    fork_clone,
-                    fork_overrides,
-                    fork_token,
-                ))
+    if let Some(forge) = &settings.forge {
+        for profile in forge.profiles.values() {
+            if let Some(owner) = &profile.owner {
+                owners.insert(owner.clone());
             }
         }
-        None => {
-            if fork_ep.api_base.is_some() {
-                // Forgejo first when an API base is configured without an explicit provider.
-                Box::new(ForgejoProvider::new(
-                    fork_owner.clone(),
-                    fork_ep.api_base.clone(),
-                    fork_clone,
-                    fork_overrides,
-                    fork_token,
-                )?)
-            } else {
-                Box::new(LocalGitProvider::new(
-                    fork_owner.clone(),
-                    fork_clone,
-                    fork_overrides,
-                ))
+        for ov in forge.repos.values() {
+            if let Some(owner) = &ov.owner {
+                owners.insert(owner.clone());
             }
         }
-    };
-
-    let public_ep: ForgeEndpoint = settings.forge.release.public.clone().unwrap_or_default();
-    let public_owner = public_ep
-        .owner
-        .clone()
-        .unwrap_or_else(|| settings.owner.clone());
-    let mut public_overrides = BTreeMap::new();
-    for (r, cfg) in &settings.forge.release.repos {
-        if let Some(url) = &cfg.public_url {
-            public_overrides.insert(r.clone(), url.clone());
-        }
     }
-    let public_clone = public_ep
-        .clone_url
-        .clone()
-        .or_else(|| public_overrides.get(repo).cloned())
-        .unwrap_or_else(|| settings.clone_url_template().to_string());
-    let public_token = public_ep
-        .token_file
-        .as_deref()
-        .map(read_token_file)
-        .transpose()?;
-
-    let public: Box<dyn ReleaseForgePort> = match public_ep.provider {
-        Some(ForgeProvider::Forgejo) => Box::new(ForgejoProvider::new(
-            public_owner.clone(),
-            public_ep.api_base.clone(),
-            public_clone,
-            public_overrides,
-            public_token,
-        )?),
-        Some(ForgeProvider::Github) if !is_local_git_url(&public_clone) => {
-            let gh = gh_factory(public_ep.token_file.as_deref()).map_err(|e| *e)?;
-            Box::new(GithubProvider::new(
-                gh,
-                public_owner.clone(),
-                public_clone,
-                public_overrides,
-                public_token,
-            ))
-        }
-        _ => Box::new(LocalGitProvider::new(
-            public_owner.clone(),
-            public_clone,
-            public_overrides,
-        )),
-    };
-
-    Ok(ConfiguredProviders {
-        fork,
-        public,
-        fork_owner,
-        public_owner,
-    })
+    ConfiguredProviders {
+        fork: ProfileRoutingPort::new(
+            settings.clone(),
+            legacy_token_file.clone(),
+            PortRole::WorkingFork,
+            gh_factory.clone(),
+        ),
+        public: ProfileRoutingPort::new(
+            settings.clone(),
+            legacy_token_file,
+            PortRole::PublicRelease,
+            gh_factory,
+        ),
+        known_owners: owners.into_iter().collect(),
+    }
 }
 
 fn is_local_git_url(url: &str) -> bool {
     url.starts_with('/') || url.starts_with("file://") || url.starts_with("./")
 }
 
-async fn read_bounded_body(mut resp: reqwest::Response) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|_| invalid("failed reading Forgejo API response body"))?
-    {
-        if out.len().saturating_add(chunk.len()) > MAX_API_BYTES {
-            return Err(Error::ResponseTooLarge);
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out)
-}
-
 fn build_merged_pr(
-    number: u64,
+    repo: &str,
+    number: Option<u64>,
     title: String,
     body: String,
     merge_commit: String,
     comments: &[String],
 ) -> MergedPullRequest {
-    let closes_issues = extract_closed_issues(&body);
+    let closes_issues = extract_closed_issues(repo, &body);
     let mut seats = BTreeSet::new();
     for text in std::iter::once(body.as_str()).chain(comments.iter().map(String::as_str)) {
         seats.extend(extract_author_seats(text));
@@ -690,7 +1173,6 @@ pub(crate) fn extract_pr_number(repo: &str, subject: &str, message: &str) -> Opt
         {
             return Some(n);
         }
-        // Check FORGE-11 `<repo>!<n>` reference.
         let bang = format!("{repo}!");
         if let Some(pos) = text.find(&bang) {
             let digits: String = text[pos + bang.len()..]
@@ -712,17 +1194,42 @@ pub(crate) fn extract_pr_number(repo: &str, subject: &str, message: &str) -> Opt
     None
 }
 
-/// Extract closed forge issue numbers from a PR body or merge commit message.
-pub(crate) fn extract_closed_issues(text: &str) -> Vec<u64> {
+/// Extract repository-qualified closed forge issue references from a PR or commit body.
+///
+/// Preserves the referenced repository so `Fixes beta!77` or `Fixes org/beta#77` inside
+/// an `alpha` PR is never conflated with `alpha#77` (Finding 6).
+pub(crate) fn extract_closed_issues(default_repo: &str, text: &str) -> Vec<IssueRef> {
     static CLOSES: OnceLock<Regex> = OnceLock::new();
     let re = CLOSES.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:#|[a-z0-9_.-]+!)([1-9][0-9]*)\b")
-            .expect("valid regex")
+        Regex::new(
+            r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:(?P<bang_repo>[a-z0-9_.-]+)!(?P<bang_num>[1-9][0-9]*)|[a-z0-9_.-]+/(?P<slash_repo>[a-z0-9_.-]+)#(?P<slash_num>[1-9][0-9]*)|#(?P<bare_num>[1-9][0-9]*))\b",
+        )
+        .expect("valid regex")
     });
+    let default_key = repo_key(default_repo);
     let mut set = BTreeSet::new();
     for cap in re.captures_iter(text) {
-        if let Ok(n) = cap[1].parse::<u64>() {
-            set.insert(n);
+        if let (Some(r), Some(n)) = (cap.name("bang_repo"), cap.name("bang_num"))
+            && let Ok(number) = n.as_str().parse::<u64>()
+        {
+            set.insert(IssueRef {
+                repo: repo_key(r.as_str()),
+                number,
+            });
+        } else if let (Some(r), Some(n)) = (cap.name("slash_repo"), cap.name("slash_num"))
+            && let Ok(number) = n.as_str().parse::<u64>()
+        {
+            set.insert(IssueRef {
+                repo: repo_key(r.as_str()),
+                number,
+            });
+        } else if let Some(n) = cap.name("bare_num")
+            && let Ok(number) = n.as_str().parse::<u64>()
+        {
+            set.insert(IssueRef {
+                repo: default_key.clone(),
+                number,
+            });
         }
     }
     set.into_iter().collect()

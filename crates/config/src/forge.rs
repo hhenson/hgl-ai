@@ -1,7 +1,12 @@
-//! Pluggable forge and release-back settings under `[forge]` (hgl-ai#820, #835, #839).
+//! Shared named-profile forge configuration under `[forge]` (hgl-ai#820, #839, #847).
 //!
-//! No external host, owner, service address, or commit identity is hard-coded here:
-//! every value comes from configuration.
+//! Matches the `#839` / `#847` shared configuration contract:
+//! - `forge.default_profile`: default profile id for fleet repositories.
+//! - `forge.profiles.<id>`: `{ provider, web_base, api_base, clone_url, owner }`
+//!   (public projection only; private credential references live with each consumer).
+//! - `forge.repos.<repo>`: `{ profile, owner }` optional per-repository override.
+//!
+//! No external host, owner, service address, or credential is hard-coded here.
 
 use std::collections::BTreeMap;
 
@@ -26,67 +31,32 @@ impl ForgeProvider {
     }
 }
 
-/// Author and committer identity used when constructing release commits (FORGE-6, #839).
+/// One named forge profile under `[forge.profiles.<id>]`.
+///
+/// Intentionally contains no credential or token-file path so profiles are safe for
+/// public projections such as console link metadata (#839/#847).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct CommitIdentity {
-    pub name: String,
-    pub email: String,
-}
-
-impl CommitIdentity {
-    pub fn validate(&self, field: &str) -> Result<(), String> {
-        let bad = |s: &str| {
-            s.trim().is_empty()
-                || s.chars()
-                    .any(|c| c.is_control() || matches!(c, '<' | '>' | '\n' | '\r'))
-        };
-        if bad(&self.name) {
-            return Err(format!(
-                "{field}.name must be non-empty without control characters or angle brackets"
-            ));
-        }
-        if bad(&self.email) || self.email.chars().any(char::is_whitespace) {
-            return Err(format!(
-                "{field}.email must be non-empty without whitespace, control characters or angle brackets"
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Configured forge endpoint (fleet-wide, per-repository, or public release destination).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ForgeEndpoint {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider: Option<ForgeProvider>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+pub struct ForgeProfile {
+    pub provider: ForgeProvider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_base: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base: Option<String>,
     /// Clone URL template (`{owner}` and `{repo}` are replaced).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clone_url: Option<String>,
-    /// Credential file for this endpoint (API and Git HTTP authentication).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub token_file: Option<String>,
 }
 
-impl ForgeEndpoint {
-    pub fn is_empty(&self) -> bool {
-        self == &Self::default()
-    }
-
+impl ForgeProfile {
     pub fn validate(&self, field: &str) -> Result<(), String> {
         for (name, value) in [
             ("owner", &self.owner),
-            ("api_base", &self.api_base),
             ("web_base", &self.web_base),
+            ("api_base", &self.api_base),
             ("clone_url", &self.clone_url),
-            ("token_file", &self.token_file),
         ] {
             if let Some(v) = value
                 && (v.trim().is_empty() || v.chars().any(char::is_control))
@@ -100,38 +70,19 @@ impl ForgeEndpoint {
     }
 }
 
-/// A required hosted workflow check on a release candidate (FORGE-9).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReleaseCheck {
-    pub workflow: String,
-    pub job: String,
-}
-
-/// Per-repository release-back settings: `[forge.release.repos.<repo>]`.
+/// Per-repository override under `[forge.repos.<repo>]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct ReleaseBackRepoConfig {
-    /// Override clone URL for this repository's working fork.
+pub struct ForgeRepoOverride {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub fork_url: Option<String>,
-    /// Override clone URL for this repository's public destination.
+    pub profile: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub public_url: Option<String>,
-    /// Explicit mapping from submodule path in this repository to pinned fleet repository name.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub pins: BTreeMap<String, String>,
-    /// Required hosted checks for release candidates (FORGE-9, used by slice 4b).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub checks: Vec<ReleaseCheck>,
+    pub owner: Option<String>,
 }
 
-impl ReleaseBackRepoConfig {
+impl ForgeRepoOverride {
     pub fn validate(&self, field: &str) -> Result<(), String> {
-        for (name, value) in [
-            ("fork_url", &self.fork_url),
-            ("public_url", &self.public_url),
-        ] {
+        for (name, value) in [("profile", &self.profile), ("owner", &self.owner)] {
             if let Some(v) = value
                 && (v.trim().is_empty() || v.chars().any(char::is_control))
             {
@@ -140,132 +91,134 @@ impl ReleaseBackRepoConfig {
                 ));
             }
         }
-        for (path, target) in &self.pins {
-            if path.trim().is_empty() || path.chars().any(char::is_control) {
-                return Err(format!("{field}.pins: invalid submodule path"));
-            }
-            if target.trim().is_empty() || target.chars().any(char::is_uppercase) {
-                return Err(format!(
-                    "{field}.pins.{path}: target repository name must be non-empty lower case"
-                ));
-            }
-        }
         Ok(())
     }
 }
 
-/// Release-back settings under `[forge.release]`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ReleaseBackConfig {
-    /// Commit author/committer identity for release commits.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub identity: Option<CommitIdentity>,
-    /// Public destination forge endpoint for release-back.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub public: Option<ForgeEndpoint>,
-    /// Per-repository release-back overrides (`[forge.release.repos.<repo>]`).
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub repos: BTreeMap<String, ReleaseBackRepoConfig>,
-}
-
-impl ReleaseBackConfig {
-    pub fn is_default(&self) -> bool {
-        self == &Self::default()
-    }
-
-    pub fn validate(&self) -> Result<(), String> {
-        if let Some(identity) = &self.identity {
-            identity.validate("forge.release.identity")?;
-        }
-        if let Some(public) = &self.public {
-            public.validate("forge.release.public")?;
-        }
-        for (repo, cfg) in &self.repos {
-            if repo.chars().any(char::is_uppercase) {
-                return Err("forge.release.repos: repository names must be lower case".into());
-            }
-            cfg.validate(&format!("forge.release.repos.{repo}"))?;
-        }
-        Ok(())
-    }
-}
-
-/// Pluggable forge configuration under `[forge]` (FORGE-2, #820, #839).
+/// Shared named-profile forge table under `[forge]` (`Config.forge: Option<Forge>`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Forge {
-    /// Default working forge provider (`forgejo` or `github`).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider: Option<ForgeProvider>,
-    /// Repository owner/namespace on the working forge.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub owner: Option<String>,
-    /// Base URL for the working forge API (e.g. Forgejo `/api/v1` base).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub api_base: Option<String>,
-    /// Base web URL for the working forge.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub web_base: Option<String>,
-    /// Clone URL template (`{owner}` and `{repo}` are replaced).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub clone_url: Option<String>,
-    /// Credential file for the working forge.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub token_file: Option<String>,
-    /// Per-repository working forge overrides (`[forge.repos.<repo>]`).
+    pub default_profile: Option<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub repos: BTreeMap<String, ForgeEndpoint>,
-    /// Release-back configuration (`[forge.release]`).
-    #[serde(skip_serializing_if = "ReleaseBackConfig::is_default")]
-    pub release: ReleaseBackConfig,
+    pub profiles: BTreeMap<String, ForgeProfile>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub repos: BTreeMap<String, ForgeRepoOverride>,
+}
+
+/// Resolved, credential-free forge profile for one repository or named target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedForge {
+    pub profile_id: String,
+    pub provider: ForgeProvider,
+    pub owner: String,
+    pub web_base: Option<String>,
+    pub api_base: Option<String>,
+    /// Clone URL template (`{owner}` and `{repo}` placeholders).
+    pub clone_url: String,
+    /// True only when synthesized from legacy `[github]` with no `[forge]` profile.
+    pub legacy_github: bool,
+}
+
+impl ResolvedForge {
+    pub fn clone_url_for(&self, repo: &str) -> String {
+        render_clone_url(&self.clone_url, &self.owner, repo)
+    }
 }
 
 impl Forge {
-    pub fn is_default(&self) -> bool {
-        self == &Self::default()
-    }
-
     pub fn validate(&self) -> Result<(), String> {
-        let base = ForgeEndpoint {
-            provider: self.provider,
-            owner: self.owner.clone(),
-            api_base: self.api_base.clone(),
-            web_base: self.web_base.clone(),
-            clone_url: self.clone_url.clone(),
-            token_file: self.token_file.clone(),
-        };
-        base.validate("forge")?;
-        for (repo, endpoint) in &self.repos {
+        for (id, profile) in &self.profiles {
+            if id.trim().is_empty() || id.chars().any(char::is_control) {
+                return Err(
+                    "forge.profiles: profile id must be non-empty without control characters"
+                        .into(),
+                );
+            }
+            profile.validate(&format!("forge.profiles.{id}"))?;
+        }
+        if let Some(default_id) = &self.default_profile
+            && !self.profiles.contains_key(default_id)
+        {
+            return Err(format!(
+                "forge.default_profile references unknown profile {default_id:?}"
+            ));
+        }
+        for (repo, ov) in &self.repos {
             if repo.chars().any(char::is_uppercase) {
                 return Err("forge.repos: repository names must be lower case".into());
             }
-            endpoint.validate(&format!("forge.repos.{repo}"))?;
+            ov.validate(&format!("forge.repos.{repo}"))?;
+            if let Some(profile_id) = &ov.profile
+                && !self.profiles.contains_key(profile_id)
+            {
+                return Err(format!(
+                    "forge.repos.{repo}.profile references unknown profile {profile_id:?}"
+                ));
+            }
         }
-        self.release.validate()
+        Ok(())
     }
 
-    /// Resolve the working forge endpoint for `repo`, merging per-repo overrides over fleet defaults.
-    pub fn endpoint_for(&self, repo: &str) -> ForgeEndpoint {
-        let per_repo = self.repos.get(repo);
-        ForgeEndpoint {
-            provider: per_repo.and_then(|r| r.provider).or(self.provider),
-            owner: per_repo
-                .and_then(|r| r.owner.clone())
-                .or_else(|| self.owner.clone()),
-            api_base: per_repo
-                .and_then(|r| r.api_base.clone())
-                .or_else(|| self.api_base.clone()),
-            web_base: per_repo
-                .and_then(|r| r.web_base.clone())
-                .or_else(|| self.web_base.clone()),
-            clone_url: per_repo
-                .and_then(|r| r.clone_url.clone())
-                .or_else(|| self.clone_url.clone()),
-            token_file: per_repo
-                .and_then(|r| r.token_file.clone())
-                .or_else(|| self.token_file.clone()),
-        }
+    /// Resolve a specific named profile id from `[forge.profiles.<id>]`.
+    pub fn resolve_profile(
+        &self,
+        profile_id: &str,
+        owner_override: Option<&str>,
+        legacy_owner: &str,
+        legacy_clone_url: &str,
+    ) -> Result<ResolvedForge, String> {
+        let profile = self
+            .profiles
+            .get(profile_id)
+            .ok_or_else(|| format!("unknown forge profile {profile_id:?}"))?;
+        let owner = owner_override
+            .or(profile.owner.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| (!legacy_owner.trim().is_empty()).then_some(legacy_owner))
+            .ok_or_else(|| format!("forge profile {profile_id:?} has no configured owner"))?
+            .to_string();
+        let clone_url = profile
+            .clone_url
+            .clone()
+            .or_else(|| {
+                (profile.provider == ForgeProvider::Github && !legacy_clone_url.trim().is_empty())
+                    .then(|| legacy_clone_url.to_string())
+            })
+            .ok_or_else(|| format!("forge profile {profile_id:?} has no configured clone_url"))?;
+        Ok(ResolvedForge {
+            profile_id: profile_id.to_string(),
+            provider: profile.provider,
+            owner,
+            web_base: profile.web_base.clone(),
+            api_base: profile.api_base.clone(),
+            clone_url,
+            legacy_github: false,
+        })
+    }
+
+    /// Resolve the working forge profile for `repo` (per-repo override over `default_profile`).
+    pub fn resolve_repo(
+        &self,
+        repo: &str,
+        legacy_owner: &str,
+        legacy_clone_url: &str,
+    ) -> Result<ResolvedForge, String> {
+        let key = hgl_ai_proto::repo_key(repo);
+        let ov = self.repos.get(&key);
+        let profile_id = ov
+            .and_then(|o| o.profile.as_deref())
+            .or(self.default_profile.as_deref())
+            .ok_or_else(|| {
+                format!("no forge profile configured for repository {key:?} (set forge.default_profile or forge.repos.{key}.profile)")
+            })?;
+        self.resolve_profile(
+            profile_id,
+            ov.and_then(|o| o.owner.as_deref()),
+            legacy_owner,
+            legacy_clone_url,
+        )
     }
 }
 
@@ -279,87 +232,85 @@ mod tests {
     use super::*;
 
     #[test]
-    fn forge_config_round_trips_for_forgejo_and_github() {
+    fn named_profiles_resolve_independently_per_repo_and_for_release_target() {
         let raw = r#"
+default_profile = "internal"
+
+[profiles.internal]
 provider = "forgejo"
-owner = "acme"
-api_base = "https://forge.example.test/api/v1"
-web_base = "https://forge.example.test"
-clone_url = "https://forge.example.test/{owner}/{repo}.git"
-token_file = "/var/lib/fleet/forge.token"
+owner = "acme-fork"
+web_base = "https://forge.example.test/forge"
+api_base = "https://forge.example.test/forge/api/v1"
+clone_url = "https://forge.example.test/forge/{owner}/{repo}.git"
 
-[repos.legacy]
+[profiles.partner]
+provider = "github"
+owner = "partner-org"
+web_base = "https://ghe.example.test"
+api_base = "https://ghe.example.test/api/v3"
+clone_url = "https://ghe.example.test/{owner}/{repo}.git"
+
+[profiles.public]
 provider = "github"
 owner = "acme-public"
+web_base = "https://public.example.test"
+api_base = "https://api.public.example.test"
 clone_url = "https://public.example.test/{owner}/{repo}.git"
 
-[release.identity]
-name = "Fleet Release"
-email = "release@example.test"
-
-[release.public]
-provider = "github"
-owner = "acme-public"
-clone_url = "https://public.example.test/{owner}/{repo}.git"
-
-[release.repos.app]
-pins = { "deps/lib" = "lib" }
+[repos.beta]
+profile = "partner"
+owner = "beta-team"
 "#;
         let parsed: Forge = toml::from_str(raw).unwrap();
         parsed.validate().unwrap();
-        assert_eq!(parsed.provider, Some(ForgeProvider::Forgejo));
-        let app_ep = parsed.endpoint_for("app");
-        assert_eq!(app_ep.provider, Some(ForgeProvider::Forgejo));
-        assert_eq!(app_ep.owner.as_deref(), Some("acme"));
+
+        let alpha = parsed.resolve_repo("alpha", "legacy", "").unwrap();
+        assert_eq!(alpha.profile_id, "internal");
+        assert_eq!(alpha.provider, ForgeProvider::Forgejo);
+        assert_eq!(alpha.owner, "acme-fork");
         assert_eq!(
-            render_clone_url(app_ep.clone_url.as_deref().unwrap(), "acme", "app"),
-            "https://forge.example.test/acme/app.git"
+            alpha.clone_url_for("alpha"),
+            "https://forge.example.test/forge/acme-fork/alpha.git"
         );
-        let legacy_ep = parsed.endpoint_for("legacy");
-        assert_eq!(legacy_ep.provider, Some(ForgeProvider::Github));
-        assert_eq!(legacy_ep.owner.as_deref(), Some("acme-public"));
+
+        let beta = parsed.resolve_repo("beta", "legacy", "").unwrap();
+        assert_eq!(beta.profile_id, "partner");
+        assert_eq!(beta.provider, ForgeProvider::Github);
+        assert_eq!(beta.owner, "beta-team");
+        assert_eq!(
+            beta.api_base.as_deref(),
+            Some("https://ghe.example.test/api/v3")
+        );
+        assert_eq!(
+            beta.clone_url_for("beta"),
+            "https://ghe.example.test/beta-team/beta.git"
+        );
+
+        let pub_target = parsed
+            .resolve_profile("public", None, "legacy", "")
+            .unwrap();
+        assert_eq!(pub_target.profile_id, "public");
+        assert_eq!(pub_target.owner, "acme-public");
+
         let serialized = toml::to_string(&parsed).unwrap();
+        assert!(!serialized.contains("token_file"));
         let reparsed: Forge = toml::from_str(&serialized).unwrap();
         assert_eq!(parsed, reparsed);
     }
 
     #[test]
-    fn commit_identity_rejects_unsafe_characters() {
-        let ok = CommitIdentity {
-            name: "Fleet Bot".into(),
-            email: "bot@example.test".into(),
-        };
-        assert!(ok.validate("forge.release.identity").is_ok());
+    fn unknown_profile_references_and_token_fields_in_profiles_are_rejected() {
+        let bad_default: Forge = toml::from_str(r#"default_profile = "missing""#).unwrap();
+        assert!(bad_default.validate().is_err());
 
-        for bad in [
-            CommitIdentity {
-                name: "".into(),
-                email: "bot@example.test".into(),
-            },
-            CommitIdentity {
-                name: "Bad <name>".into(),
-                email: "bot@example.test".into(),
-            },
-            CommitIdentity {
-                name: "Line\nBreak".into(),
-                email: "bot@example.test".into(),
-            },
-            CommitIdentity {
-                name: "Fleet".into(),
-                email: "has space@example.test".into(),
-            },
-        ] {
-            assert!(bad.validate("forge.release.identity").is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn uppercase_repo_keys_are_rejected() {
-        let raw = r#"
-[release.repos.BadName]
-fork_url = "file:///srv/fork.git"
+        let with_token = r#"
+[profiles.internal]
+provider = "forgejo"
+token_file = "/secret/token"
 "#;
-        let parsed: Forge = toml::from_str(raw).unwrap();
-        assert!(parsed.validate().is_err());
+        assert!(
+            toml::from_str::<Forge>(with_token).is_err(),
+            "public ForgeProfile must reject private token_file fields"
+        );
     }
 }

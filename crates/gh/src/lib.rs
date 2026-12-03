@@ -225,8 +225,10 @@ pub struct Settings {
     pub release: ReleaseWatch,
     pub release_timeout: Duration,
     pub tap: Tap,
-    /// Pluggable forge and release-back settings (`[forge]`, #820/#839).
-    pub forge: hgl_ai_config::Forge,
+    /// Shared named-profile forge configuration (`[forge]`, #820/#839/#847).
+    pub forge: Option<hgl_ai_config::Forge>,
+    /// Release-back settings (`[release]`, #835/#839).
+    pub release_config: Option<hgl_ai_config::ReleaseConfig>,
     /// Runtime named in the first line of note bodies the controller sends (PROTO-11).
     pub controller_runtime: String,
     pub data_dir: PathBuf,
@@ -245,7 +247,12 @@ impl Settings {
     pub fn from_config(cfg: &Config) -> Result<Settings> {
         let g = &cfg.github;
         g.validate_repo_names().map_err(invalid)?;
-        cfg.forge.validate().map_err(invalid)?;
+        if let Some(forge) = &cfg.forge {
+            forge.validate().map_err(invalid)?;
+        }
+        if let Some(release) = &cfg.release {
+            release.validate().map_err(invalid)?;
+        }
         hgl_ai_config::github::validate_gates(&g.gate, &g.spec_repos).map_err(invalid)?;
         let dur = |what: &str, s: &str| {
             parse_duration(s).ok_or_else(|| invalid(format!("{what}: duration {s:?}")))
@@ -330,6 +337,7 @@ impl Settings {
             release_timeout: dur("github.release.timeout", &g.release.timeout)?,
             tap: g.tap.clone(),
             forge: cfg.forge.clone(),
+            release_config: cfg.release.clone(),
             controller_runtime,
             data_dir: cfg.data_dir()?,
             api_retry: Duration::from_secs(2),

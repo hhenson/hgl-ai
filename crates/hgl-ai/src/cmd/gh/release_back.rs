@@ -1,5 +1,7 @@
 //! `hgl-ai gh release-back REPO [--history full|squash] --dry-run` (hgl-ai#835).
 
+use std::sync::Arc;
+
 use chrono::Utc;
 use hgl_ai_bus::Bus;
 use hgl_ai_gh::Settings;
@@ -35,24 +37,24 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     let bus = Bus::connect(&cfg).await?;
     let store = BusReleaseStore::new(&bus);
 
-    let providers = providers_from_settings(&settings, &args.repo, |token_file| {
+    let merge_token_file = cfg.github.merge_token_file.clone();
+    let gh_factory = Arc::new(move |token_file: Option<&str>| {
         let mut gh = GhCli {
             launch: GhLaunch::Operator,
-            merge_token_file: cfg.github.merge_token_file.clone(),
+            merge_token_file: merge_token_file.clone(),
             ..GhCli::default()
         };
-        if let Some(p) = token_file.or(cfg.github.token_file.as_deref()) {
+        if let Some(p) = token_file {
             let expanded = hgl_ai_config::expand(p).map_err(|e| Box::new(e.into()))?;
             gh = gh.with_token_file(&expanded).map_err(Box::new)?;
         }
         Ok(gh)
-    })
-    .map_err(lift)?;
+    });
 
-    let known_owners = [
-        providers.fork_owner.as_str(),
-        providers.public_owner.as_str(),
-    ];
+    let providers =
+        providers_from_settings(&settings, cfg.github.token_file.clone(), Some(gh_factory));
+
+    let known_owners: Vec<&str> = providers.known_owners.iter().map(String::as_str).collect();
     let repo_pins = release_back::repo_pins_from_settings(&settings);
     let opts = PrepareOpts::from_settings(
         &settings,
@@ -65,8 +67,8 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     .map_err(lift)?;
 
     let plan = Box::pin(release_back::plan_dry_run(
-        providers.fork.as_ref(),
-        providers.public.as_ref(),
+        &providers.fork,
+        &providers.public,
         &store,
         &opts,
     ))

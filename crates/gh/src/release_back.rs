@@ -317,14 +317,11 @@ impl<'a> PrepareOpts<'a> {
         repo_pins: &'a BTreeMap<String, BTreeMap<String, String>>,
     ) -> Result<Self> {
         let identity = settings
-            .forge
-            .release
-            .identity
+            .release_config
             .as_ref()
-            .ok_or_else(|| invalid("configure [forge.release.identity] name and email"))?;
-        identity
-            .validate("forge.release.identity")
-            .map_err(invalid)?;
+            .and_then(|r| r.identity.as_ref())
+            .ok_or_else(|| invalid("configure [release.identity] name and email"))?;
+        identity.validate("release.identity").map_err(invalid)?;
         Ok(Self {
             repo,
             history,
@@ -343,13 +340,16 @@ impl<'a> PrepareOpts<'a> {
 /// Build the per-repo pin map from `Settings` for [`PrepareOpts`].
 pub fn repo_pins_from_settings(settings: &Settings) -> BTreeMap<String, BTreeMap<String, String>> {
     settings
-        .forge
-        .release
-        .repos
-        .iter()
-        .filter(|(_, cfg)| !cfg.pins.is_empty())
-        .map(|(repo, cfg)| (repo_key(repo), cfg.pins.clone()))
-        .collect()
+        .release_config
+        .as_ref()
+        .map(|r| {
+            r.repos
+                .iter()
+                .filter(|(_, cfg)| !cfg.pins.is_empty())
+                .map(|(repo, cfg)| (repo_key(repo), cfg.pins.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Run a pure dry-run release back: reads hub state, checks pins, builds manifest and
@@ -423,10 +423,14 @@ pub async fn prepare_release(
         )));
     }
     if fork_commit == base_fork_commit {
-        return Err(invalid(format!(
-            "nothing to release for {repo}: fork commit {} is already released",
-            short(&fork_commit)
-        )));
+        let repairs_reachability =
+            opts.history == History::Full && !ws.is_ancestor(&fork_commit, &base_release).await?;
+        if !repairs_reachability {
+            return Err(invalid(format!(
+                "nothing to release for {repo}: fork commit {} is already released",
+                short(&fork_commit)
+            )));
+        }
     }
 
     let pin_ctx = PinContext {
@@ -442,7 +446,7 @@ pub async fn prepare_release(
     };
     let checked_pins = pins::check_pins(&repo, &fork_commit, &ws, &pin_ctx).await?;
     if opts.history == History::Squash {
-        pins::check_not_pinned_for_squash(&repo, &pin_ctx).await?;
+        pins::check_not_pinned_for_squash(&repo, &base_release, &ws, &pin_ctx).await?;
     }
 
     let manifest = build_manifest(
@@ -616,7 +620,10 @@ async fn choose_target_commit(
     let Some(bump) = bump else {
         return Ok((fork_main.to_string(), None));
     };
-    if bump.done || bump.superseded || bump.release_commit.is_some() {
+    // Keep the version bound until confirmation on public (M-prev reaches landed_m),
+    // explicit completion (`done`), or owner supersession (`superseded`). A candidate R
+    // stored in `release_commit` before public confirmation never lifts the bar (Finding 3).
+    if bump.done || bump.superseded {
         return Ok((fork_main.to_string(), None));
     }
     let Some(landed_m) = bump.landed.as_deref() else {
@@ -688,14 +695,15 @@ async fn build_manifest(
     let prs = fork_port.merged_pull_requests(repo, &hints).await?;
 
     let intake = store.load_intake(repo).await?;
-    let mut forge_to_public: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    let repo_k = repo_key(repo);
+    let mut forge_to_public: BTreeMap<(String, u64), BTreeSet<u64>> = BTreeMap::new();
     for rec in intake {
         if rec.is_issue
-            && repo_key(&rec.repo) == repo_key(repo)
+            && repo_key(&rec.repo) == repo_k
             && let Some(forge_num) = rec.forge_number
         {
             forge_to_public
-                .entry(forge_num)
+                .entry((repo_key(&rec.repo), forge_num))
                 .or_default()
                 .insert(rec.public_number);
         }
@@ -705,33 +713,29 @@ async fn build_manifest(
     let mut all_fixes = BTreeSet::new();
 
     for merge in merges {
-        let (pr_num, raw_title, author_seats, closes_forge) = match prs.get(&merge.sha) {
-            Some(pr) => (
-                Some(pr.number),
-                pr.title.as_str(),
-                pr.author_seats.clone(),
-                pr.closes_issues.clone(),
-            ),
-            None => (
-                port::extract_pr_number(repo, &merge.subject, &merge.message),
-                merge.subject.as_str(),
-                port::extract_author_seats(&merge.message),
-                port::extract_closed_issues(&merge.message),
-            ),
+        let Some(pr) = prs.get(&merge.sha) else {
+            return Err(invalid(format!(
+                "forge port returned incomplete metadata: missing merge commit {}",
+                short(&merge.sha)
+            )));
         };
-        let title = clean_title(raw_title);
+        let title = clean_title(&pr.title);
         let mut entry_fixes = BTreeSet::new();
-        for forge_issue in closes_forge {
-            if let Some(public_nums) = forge_to_public.get(&forge_issue) {
+        for forge_issue in &pr.closes_issues {
+            // Finding 6: only join issues belonging to this repository.
+            if repo_key(&forge_issue.repo) == repo_k
+                && let Some(public_nums) =
+                    forge_to_public.get(&(repo_k.clone(), forge_issue.number))
+            {
                 entry_fixes.extend(public_nums.iter().copied());
             }
         }
         all_fixes.extend(entry_fixes.iter().copied());
         entries.push(ManifestEntry {
             merge_commit: merge.sha,
-            pr: pr_num,
+            pr: pr.number,
             title,
-            author_seats,
+            author_seats: pr.author_seats.clone(),
             fixes_public_issues: entry_fixes.into_iter().collect(),
         });
     }

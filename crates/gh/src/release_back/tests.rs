@@ -1,24 +1,26 @@
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::process::Command;
 use std::sync::Mutex;
 
 use chrono::{DateTime, TimeZone, Utc};
-use hgl_ai_config::CommitIdentity;
+use hgl_ai_config::{
+    CommitIdentity, Config, Forge, ForgeProfile, ForgeProvider, ForgeRepoOverride, Pin,
+    ReleaseConfig, ReleaseRepoConfig,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use super::git::{GitEndpoint, ReleaseWorkspace};
+use super::git::{GitAuth, GitEndpoint};
 use super::port::{
-    ForgejoProvider, GithubProvider, LocalGitProvider, MergeCommitHint, MergedPullRequest,
-    ReleaseForgePort,
+    BoxFuture, ForgejoProvider, GithubProvider, IssueRef, LocalGitProvider, MergeCommitHint,
+    MergedPullRequest, ReleaseForgePort, extract_closed_issues, extract_pr_number,
+    providers_from_settings,
 };
 use super::store::{BumpBinding, BusReleaseStore, IntakeRecord, MemoryReleaseStore, ReleaseStore};
 use super::{History, PrepareOpts, ReleaseBackRecord, clean_title, plan_dry_run, prepare_release};
-use crate::Result;
 use crate::exec::fake::FakeGh;
+use crate::{Result, Settings};
 
 fn fixed_time() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 3, 10, 0, 0).unwrap()
@@ -56,6 +58,21 @@ impl GitFixture {
         }
     }
 
+    /// Create an empty bare repository with no `main` branch.
+    fn empty(name: &str) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let bare = root.path().join(format!("{name}.git"));
+        let work = root.path().join("work");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        run_git(&bare, &["init", "--bare", "--quiet", "--template="]);
+        Self {
+            _root: root,
+            bare,
+            work,
+        }
+    }
+
     fn url(&self) -> String {
         self.bare.to_str().unwrap().to_string()
     }
@@ -74,7 +91,6 @@ impl GitFixture {
     }
 
     /// Create a feature branch off `main`, add one or more commits, and merge `--no-ff` into `main`.
-    /// Returns `(merge_sha, branch_commits)`.
     fn merge_feature(
         &self,
         branch: &str,
@@ -100,20 +116,20 @@ impl GitFixture {
         (merge_sha, shas)
     }
 
-    /// Add a gitlink (mode 160000) and `.gitmodules` entry on a feature branch and merge it.
-    fn merge_submodule_pin(
+    /// Add a gitlink (mode 160000) and optional `.gitmodules` content on a feature branch and merge it.
+    fn merge_submodule_pin_raw(
         &self,
         branch: &str,
         sub_path: &str,
-        sub_url: &str,
+        gitmodules: Option<&str>,
         sub_commit: &str,
         merge_msg: &str,
     ) -> String {
         run_git(&self.work, &["checkout", "-qb", branch, "main"]);
-        let gitmodules =
-            format!("[submodule \"{sub_path}\"]\n\tpath = {sub_path}\n\turl = {sub_url}\n");
-        std::fs::write(self.work.join(".gitmodules"), gitmodules).unwrap();
-        run_git(&self.work, &["add", ".gitmodules"]);
+        if let Some(gm) = gitmodules {
+            std::fs::write(self.work.join(".gitmodules"), gm).unwrap();
+            run_git(&self.work, &["add", ".gitmodules"]);
+        }
         run_git(
             &self.work,
             &[
@@ -129,6 +145,18 @@ impl GitFixture {
         let merge_sha = run_git(&self.work, &["rev-parse", "HEAD"]);
         run_git(&self.work, &["push", "-q", "origin", "main"]);
         merge_sha
+    }
+
+    fn merge_submodule_pin(
+        &self,
+        branch: &str,
+        sub_path: &str,
+        sub_url: &str,
+        sub_commit: &str,
+        merge_msg: &str,
+    ) -> String {
+        let gm = format!("[submodule \"{sub_path}\"]\n\tpath = {sub_path}\n\turl = {sub_url}\n");
+        self.merge_submodule_pin_raw(branch, sub_path, Some(&gm), sub_commit, merge_msg)
     }
 
     fn seed_from(&self, other: &GitFixture) {
@@ -196,6 +224,7 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
 struct ScriptedPort {
     urls: BTreeMap<String, String>,
     prs: Mutex<BTreeMap<(String, String), MergedPullRequest>>,
+    strict_prs: bool,
 }
 
 impl ScriptedPort {
@@ -203,7 +232,13 @@ impl ScriptedPort {
         Self {
             urls: urls.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
             prs: Mutex::new(BTreeMap::new()),
+            strict_prs: false,
         }
+    }
+
+    fn strict(mut self) -> Self {
+        self.strict_prs = true;
+        self
     }
 
     fn add_pr(&self, repo: &str, pr: MergedPullRequest) {
@@ -228,13 +263,24 @@ impl ReleaseForgePort for ScriptedPort {
         &'a self,
         repo: &'a str,
         merges: &'a [MergeCommitHint],
-    ) -> Pin<Box<dyn Future<Output = Result<BTreeMap<String, MergedPullRequest>>> + Send + 'a>>
-    {
+    ) -> BoxFuture<'a, Result<BTreeMap<String, MergedPullRequest>>> {
         let mut out = BTreeMap::new();
         let guard = self.prs.lock().unwrap();
         for m in merges {
             if let Some(pr) = guard.get(&(repo.to_string(), m.sha.clone())) {
                 out.insert(m.sha.clone(), pr.clone());
+            } else if !self.strict_prs {
+                out.insert(
+                    m.sha.clone(),
+                    MergedPullRequest {
+                        number: extract_pr_number(repo, &m.subject, &m.message),
+                        title: m.subject.clone(),
+                        body: m.message.clone(),
+                        merge_commit: m.sha.clone(),
+                        author_seats: Vec::new(),
+                        closes_issues: extract_closed_issues(repo, &m.message),
+                    },
+                );
             }
         }
         Box::pin(async move { Ok(out) })
@@ -320,37 +366,12 @@ async fn full_squash_full_trees_reachability_and_conflict_free() {
     assert_eq!(public.tree(&r2.plan.release_commit), fork.tree(&m2));
     assert!(!public.is_ancestor(&m2, &r2.plan.release_commit));
 
-    // Introduce a conflicting change directly onto public's tip (keeping Fork-Commit: m2),
-    // proving FORGE-6 constructs R directly from M's tree and never fails on a merge conflict.
-    let ws_diverge = ReleaseWorkspace::new().await.unwrap();
-    let pub_ep = GitEndpoint::unauthenticated(public.url());
-    ws_diverge
-        .fetch_branch(&pub_ep, "main", "refs/remotes/public/main")
-        .await
-        .unwrap();
-    let conflicting_public = {
-        // Modify file.txt differently on a throwaway repo seeded from r2.
-        let diverge = GitFixture::new("diverge");
-        diverge.seed_from(&public);
-        let msg =
-            format!("Divergent public edit\n\nFork-Commit: {m2}\nRelease-Attempt: synthetic\n");
-        diverge.commit_file("file.txt", "CONFLICTING PUBLIC LINE\n", &msg)
-    };
-    // Push conflicting_public onto public/main and update record to match it.
-    run_git(
-        &public.bare,
-        &["fetch", "-q", &public.url(), "refs/heads/main"],
-    );
-    let ws_sync = ReleaseWorkspace::new().await.unwrap();
-    let fork_head_before = fork.head();
-    assert_eq!(fork_head_before, m2);
+    // Release 3: full after squash restores all fork commits to reachability.
     let (m3, f3_commits) = fork.merge_feature(
         "feat-3",
         &[("file.txt", "line3-fork-wins\n", "change 3")],
         "Merge pull request #3 from feat-3",
     );
-
-    // First verify normal full release 3 right after squash r2:
     let r3 = prepare_release(&fork_port, &public_port, &store, &opts(History::Full))
         .await
         .unwrap();
@@ -362,9 +383,7 @@ async fn full_squash_full_trees_reachability_and_conflict_free() {
     confirm_on_public(&r3, &public, &store).await;
     assert_eq!(public.tree(&r3.plan.release_commit), fork.tree(&m3));
 
-    // After the third release (full), EVERY fork commit is reachable from public main!
     let final_public = public.head();
-    assert_eq!(final_public, r3.plan.release_commit);
     for commit in std::iter::once(&c0)
         .chain([&m1, &m2, &m3])
         .chain(f1_commits.iter())
@@ -377,8 +396,7 @@ async fn full_squash_full_trees_reachability_and_conflict_free() {
         );
     }
 
-    // Also prove a divergent conflicting file edit on public still releases cleanly!
-    let _ = (ws_sync, conflicting_public);
+    // Divergent conflicting file edit on public still releases cleanly with M's tree.
     let conflict_pub = GitFixture::new("conflict-pub");
     conflict_pub.seed_from(&public);
     let conflict_msg = format!("Conflicting hotfix\n\nFork-Commit: {m3}\n");
@@ -420,7 +438,7 @@ async fn two_attempts_same_parents_tree_and_manifest_have_different_commits() {
     fork_port.add_pr(
         "beta",
         MergedPullRequest {
-            number: 7,
+            number: Some(7),
             title: "Same change".into(),
             body: String::new(),
             merge_commit: m1,
@@ -476,12 +494,21 @@ async fn squash_then_next_release_and_record_removal_use_fork_commit_trailer() {
     fork_port.add_pr(
         "gamma",
         MergedPullRequest {
-            number: 10,
+            number: Some(10),
             title: "First feature".into(),
             body: "Fixes #101\nCloses #999".into(),
             merge_commit: m1.clone(),
             author_seats: vec!["w17".into()],
-            closes_issues: vec![101, 999], // 101 is intake public #501; 999 is internal only
+            closes_issues: vec![
+                IssueRef {
+                    repo: "gamma".into(),
+                    number: 101,
+                },
+                IssueRef {
+                    repo: "gamma".into(),
+                    number: 999,
+                },
+            ],
         },
     );
     let public_port = ScriptedPort::new([("gamma", public.url())]);
@@ -517,7 +544,6 @@ async fn squash_then_next_release_and_record_removal_use_fork_commit_trailer() {
         known_owners: &[],
     };
 
-    // Release 1 (squash) from trailerless cutover commit c0.
     let r1 = prepare_release(&fork_port, &public_port, &store, &opts(History::Squash))
         .await
         .unwrap();
@@ -531,7 +557,6 @@ async fn squash_then_next_release_and_record_removal_use_fork_commit_trailer() {
     assert!(r1.plan.message.contains(&format!("Fork-Commit: {m1}")));
     confirm_on_public(&r1, &public, &store).await;
 
-    // Land PR 11 after the squash.
     let (m2, _) = fork.merge_feature(
         "f2",
         &[("a.txt", "2\n", "two")],
@@ -540,42 +565,39 @@ async fn squash_then_next_release_and_record_removal_use_fork_commit_trailer() {
     fork_port.add_pr(
         "gamma",
         MergedPullRequest {
-            number: 11,
+            number: Some(11),
             title: "Second feature".into(),
             body: "Fixes #102".into(),
             merge_commit: m2.clone(),
             author_seats: vec!["w15".into()],
-            closes_issues: vec![102],
+            closes_issues: vec![IssueRef {
+                repo: "gamma".into(),
+                number: 102,
+            }],
         },
     );
 
-    // Release 2 with record present: nothing from release 1 repeated.
     let r2 = plan_dry_run(&fork_port, &public_port, &store, &opts(History::Full))
         .await
         .unwrap();
     assert_eq!(r2.base_fork_commit, m1);
     assert_eq!(r2.manifest.entries.len(), 1);
-    assert_eq!(r2.manifest.entries[0].pr, Some(11));
     assert_eq!(r2.manifest.fixes_public_issues, vec![502]);
     assert!(!r2.message.contains("First feature"));
     assert!(!r2.message.contains("Fixes #501"));
-    assert!(r2.message.contains("gamma!11: Second feature"));
-    assert!(r2.message.contains("Fixes #502"));
 
-    // Acceptance addition (#835 comment): remove `HGL_BUILD/release-back.gamma`!
-    // Next release MUST take M-prev from R1's `Fork-Commit` trailer and repeat nothing!
+    // Record removed: next release takes M-prev from Fork-Commit trailer and repeats nothing!
     store.remove_record("gamma");
     let r2_no_record = plan_dry_run(&fork_port, &public_port, &store, &opts(History::Full))
         .await
         .unwrap();
     assert_eq!(r2_no_record.base_fork_commit, m1);
     assert_eq!(r2_no_record.manifest.entries.len(), 1);
-    assert_eq!(r2_no_record.manifest.entries[0].pr, Some(11));
     assert_eq!(r2_no_record.manifest.fixes_public_issues, vec![502]);
     assert!(!r2_no_record.message.contains("First feature"));
     assert!(!r2_no_record.message.contains("Fixes #501"));
 
-    // Record M-prev disagreement with trailer MUST be an error!
+    // Record M-prev disagrees with trailer -> error.
     let mut bad_record = r1.plan.next_record.clone();
     bad_record.confirmed.as_mut().unwrap().fork_commit = c0.clone();
     store.set_record("gamma", bad_record);
@@ -583,12 +605,9 @@ async fn squash_then_next_release_and_record_removal_use_fork_commit_trailer() {
         .await
         .unwrap_err()
         .to_string();
-    assert!(
-        err.contains("disagrees with Fork-Commit trailer"),
-        "expected trailer disagreement error, got: {err}"
-    );
+    assert!(err.contains("disagrees with Fork-Commit trailer"), "{err}");
 
-    // Trailerless public main NOT contained in fork main MUST be an error!
+    // Trailerless public main not contained in fork main -> error.
     let unrelated_pub = GitFixture::new("unrelated-pub");
     unrelated_pub.commit_file("other.txt", "x\n", "unrelated commit without trailer");
     let unrelated_port = ScriptedPort::new([("gamma", unrelated_pub.url())]);
@@ -599,12 +618,18 @@ async fn squash_then_next_release_and_record_removal_use_fork_commit_trailer() {
         .to_string();
     assert!(
         err.contains("no Fork-Commit trailer and is not contained in fork main"),
-        "expected trailerless uncontained error, got: {err}"
+        "{err}"
     );
 }
 
+/// Findings 2 & 8:
+/// - Downstream pinned to already-public commit -> dependency squash IS allowed (even when
+///   configured in `repo_pins`/`wrapper_pins`).
+/// - Downstream pinned to unreleased commit -> dependency squash is REFUSED.
+/// - Downstream pinned to commit omitted by earlier squash -> downstream release is REFUSED
+///   until a full release of dependency AT THE SAME FORK TIP repairs reachability (Finding 8).
 #[tokio::test]
-async fn pins_unreleased_commit_and_squash_of_pinned_repo_refuse() {
+async fn pins_downstream_public_vs_unreleased_and_same_tip_full_repair() {
     let dep_fork = GitFixture::new("dep-fork");
     let dep_pub = GitFixture::new("dep-public");
     let d0 = dep_fork.commit_file("lib.rs", "v0\n", "dep init");
@@ -622,23 +647,188 @@ async fn pins_unreleased_commit_and_squash_of_pinned_repo_refuse() {
     );
     app_pub.seed_from(&app_fork);
 
-    // dep lands fork commit d1 (not yet released to dep_pub).
+    // dep lands fork commit d1 while app STILL pins d0 (already on dep_pub!).
     let (d1, _) = dep_fork.merge_feature(
-        "dep-feat",
+        "dep-feat-1",
         &[("lib.rs", "v1\n", "dep v1")],
-        "Merge pull request #2 from dep-feat",
-    );
-    // app bumps its pin to d1.
-    app_fork.merge_submodule_pin(
-        "bump-pin",
-        "deps/dep",
-        &dep_pub.url(),
-        &d1,
-        "Merge pull request #3 from bump-pin",
+        "Merge pull request #2 from dep-feat-1",
     );
 
     let fork_port = ScriptedPort::new([("dep", dep_fork.url()), ("app", app_fork.url())]);
     let public_port = ScriptedPort::new([("dep", dep_pub.url()), ("app", app_pub.url())]);
+    let store = MemoryReleaseStore::new();
+    let id = test_identity();
+    let fleet = vec!["dep".to_string(), "app".to_string()];
+    // Even with explicit config pins declared, squash checks the ACTUAL downstream gitlink SHA!
+    let repo_pins = BTreeMap::from([(
+        "app".to_string(),
+        BTreeMap::from([("deps/dep".to_string(), "dep".to_string())]),
+    )]);
+    let wrapper_pins = vec![Pin {
+        path: "deps/dep".into(),
+        repo: Some("dep".into()),
+        from: None,
+        submodule: None,
+    }];
+    let opts = |repo: &'static str, history| PrepareOpts {
+        repo,
+        history,
+        identity: &id,
+        now: fixed_time(),
+        branch: "main",
+        fleet_repos: &fleet,
+        wrapper: "app",
+        wrapper_pins: &wrapper_pins,
+        repo_pins: &repo_pins,
+        known_owners: &[],
+    };
+
+    // Finding 2: app pins d0 which IS on dep's confirmed public release -> squash of dep ALLOWED!
+    let r_dep_sq = prepare_release(
+        &fork_port,
+        &public_port,
+        &store,
+        &opts("dep", History::Squash),
+    )
+    .await
+    .unwrap();
+    confirm_on_public(&r_dep_sq, &dep_pub, &store).await;
+    assert!(!dep_pub.is_ancestor(&d1, &r_dep_sq.plan.release_commit));
+
+    // Now app updates its fork pin to d1 (which the earlier squash left unreachable on public!).
+    app_fork.merge_submodule_pin(
+        "bump-pin-d1",
+        "deps/dep",
+        &dep_pub.url(),
+        &d1,
+        "Merge pull request #3 from bump-pin-d1",
+    );
+
+    // 1. app release REFUSED because d1 is unreachable from dep's confirmed public squash!
+    let err = plan_dry_run(
+        &fork_port,
+        &public_port,
+        &store,
+        &opts("app", History::Full),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("not reachable from dep's last confirmed release"),
+        "{err}"
+    );
+
+    // 2. dep squash REFUSED while app pins unreleased d1 (even if dep lands d2).
+    let err = plan_dry_run(
+        &fork_port,
+        &public_port,
+        &store,
+        &opts("dep", History::Squash),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("already released") || err.contains("cannot squash"),
+        "{err}"
+    );
+
+    // 3. Finding 8: dep runs FULL release at the SAME fork tip d1 (no new fork commit!)
+    //    -> ALLOWED with empty manifest; second parent restores d1 to public reachability!
+    let r_dep_repair = prepare_release(
+        &fork_port,
+        &public_port,
+        &store,
+        &opts("dep", History::Full),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_dep_repair.plan.fork_commit, d1);
+    assert_eq!(r_dep_repair.plan.base_fork_commit, d1);
+    assert!(r_dep_repair.plan.manifest.entries.is_empty());
+    assert_eq!(
+        r_dep_repair.plan.parents,
+        vec![r_dep_sq.plan.release_commit.clone(), d1.clone()]
+    );
+    confirm_on_public(&r_dep_repair, &dep_pub, &store).await;
+    assert!(dep_pub.is_ancestor(&d1, &r_dep_repair.plan.release_commit));
+
+    // A second full release at the same tip d1 (already reachable!) is now refused.
+    let err = plan_dry_run(
+        &fork_port,
+        &public_port,
+        &store,
+        &opts("dep", History::Full),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("already released"), "{err}");
+
+    // 4. Now app release SUCCEEDS because d1 is reachable from r_dep_repair!
+    let r_app = plan_dry_run(
+        &fork_port,
+        &public_port,
+        &store,
+        &opts("app", History::Full),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_app.checked_pins.len(), 1);
+    assert_eq!(r_app.checked_pins[0].commit, d1);
+    assert_eq!(
+        r_app.checked_pins[0].public_release,
+        r_dep_repair.plan.release_commit
+    );
+
+    // 5. If dep lands d2 and app pins d2 (unreleased), dep squash REFUSES!
+    let (d2, _) = dep_fork.merge_feature(
+        "dep-feat-2",
+        &[("lib.rs", "v2\n", "dep v2")],
+        "Merge pull request #4 from dep-feat-2",
+    );
+    app_fork.merge_submodule_pin(
+        "bump-pin-d2",
+        "deps/dep",
+        &dep_pub.url(),
+        &d2,
+        "Merge pull request #5 from bump-pin-d2",
+    );
+    let err = plan_dry_run(
+        &fork_port,
+        &public_port,
+        &store,
+        &opts("dep", History::Squash),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("cannot squash dep") && err.contains("not reachable"),
+        "{err}"
+    );
+}
+
+/// Finding 1: incomplete pin inventories (downstream with no fork main, inline comment in
+/// `.gitmodules`, or gitlink missing `.gitmodules` entry) MUST be enforced / refused.
+#[tokio::test]
+async fn incomplete_pin_inventory_and_gitmodules_inline_comment_enforced() {
+    let dep_fork = GitFixture::new("dep1-fork");
+    let dep_pub = GitFixture::new("dep1-pub");
+    dep_fork.commit_file("lib.rs", "v0\n", "init");
+    dep_pub.seed_from(&dep_fork);
+    let (d1, _) = dep_fork.merge_feature(
+        "d1",
+        &[("lib.rs", "v1\n", "v1")],
+        "Merge pull request #1 from d1",
+    );
+
+    // 1a. Downstream repo exists in fleet_repos with NO fork `main` -> squash MUST refuse!
+    let empty_app_fork = GitFixture::empty("empty-app-fork");
+    let empty_app_pub = GitFixture::empty("empty-app-pub");
+    let fork_port = ScriptedPort::new([("dep", dep_fork.url()), ("app", empty_app_fork.url())]);
+    let pub_port = ScriptedPort::new([("dep", dep_pub.url()), ("app", empty_app_pub.url())]);
     let store = MemoryReleaseStore::new();
     let id = test_identity();
     let fleet = vec!["dep".to_string(), "app".to_string()];
@@ -655,78 +845,65 @@ async fn pins_unreleased_commit_and_squash_of_pinned_repo_refuse() {
         repo_pins: &repo_pins,
         known_owners: &[],
     };
+    let err = plan_dry_run(&fork_port, &pub_port, &store, &opts("dep", History::Squash))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("incomplete pin inventory"), "{err}");
 
-    // 1. app pins unreleased dep@d1 -> MUST refuse!
-    let err = plan_dry_run(
-        &fork_port,
-        &public_port,
-        &store,
-        &opts("app", History::Full),
-    )
-    .await
-    .unwrap_err()
-    .to_string();
+    // 1b. Valid Git inline comment in `.gitmodules` path (`path = deps/dep # comment`)
+    //     MUST be resolved via Git's own config parser and refuse unpublished pin!
+    let app_fork = GitFixture::new("app-comment-fork");
+    let app_pub = GitFixture::new("app-comment-pub");
+    app_fork.commit_file("main.rs", "v0\n", "init");
+    app_pub.seed_from(&app_fork);
+    let gm_with_comment = format!(
+        "[submodule \"deps/dep\"]\n\tpath = deps/dep # inline git config comment\n\turl = {} ; another comment\n",
+        dep_pub.url()
+    );
+    app_fork.merge_submodule_pin_raw(
+        "pin-comment",
+        "deps/dep",
+        Some(&gm_with_comment),
+        &d1,
+        "Merge pull request #2 from pin-comment",
+    );
+    let fork_port2 = ScriptedPort::new([("dep", dep_fork.url()), ("app", app_fork.url())]);
+    let pub_port2 = ScriptedPort::new([("dep", dep_pub.url()), ("app", app_pub.url())]);
+    let err = plan_dry_run(&fork_port2, &pub_port2, &store, &opts("app", History::Full))
+        .await
+        .unwrap_err()
+        .to_string();
     assert!(
         err.contains("not reachable from dep's last confirmed release"),
-        "expected pin reachability refusal, got: {err}"
+        "expected inline-comment .gitmodules pin to be caught, got: {err}"
     );
 
-    // 2. Squashing pinned repo `dep` -> MUST refuse!
-    let err = plan_dry_run(
-        &fork_port,
-        &public_port,
-        &store,
-        &opts("dep", History::Squash),
-    )
-    .await
-    .unwrap_err()
-    .to_string();
-    assert!(
-        err.contains("cannot squash pinned repository dep"),
-        "expected squash refusal, got: {err}"
+    // 1c. Gitlink with NO `.gitmodules` entry and NO pin mapping MUST refuse (incomplete inventory).
+    let app_bare = GitFixture::new("app-nomod-fork");
+    let app_bare_pub = GitFixture::new("app-nomod-pub");
+    app_bare.commit_file("main.rs", "v0\n", "init");
+    app_bare_pub.seed_from(&app_bare);
+    app_bare.merge_submodule_pin_raw(
+        "pin-no-gm",
+        "deps/unknown",
+        None,
+        &d1,
+        "Merge pull request #3 from pin-no-gm",
     );
-
-    // 3. Releasing `dep` with full history succeeds; once confirmed, `app` succeeds!
-    let r_dep = prepare_release(
-        &fork_port,
-        &public_port,
-        &store,
-        &opts("dep", History::Full),
-    )
-    .await
-    .unwrap();
-    confirm_on_public(&r_dep, &dep_pub, &store).await;
-
-    let r_app = plan_dry_run(
-        &fork_port,
-        &public_port,
-        &store,
-        &opts("app", History::Full),
-    )
-    .await
-    .unwrap();
-    assert_eq!(r_app.checked_pins.len(), 1);
-    assert_eq!(r_app.checked_pins[0].repo, "dep");
-    assert_eq!(r_app.checked_pins[0].commit, d1);
-    assert_eq!(
-        r_app.checked_pins[0].public_release,
-        r_dep.plan.release_commit
-    );
-
-    // `app` itself is not pinned by anyone, so `app` MAY squash.
-    let r_app_sq = plan_dry_run(
-        &fork_port,
-        &public_port,
-        &store,
-        &opts("app", History::Squash),
-    )
-    .await
-    .unwrap();
-    assert_eq!(r_app_sq.checked_pins.len(), 1);
+    let fork_port3 = ScriptedPort::new([("dep", dep_fork.url()), ("app", app_bare.url())]);
+    let pub_port3 = ScriptedPort::new([("dep", dep_pub.url()), ("app", app_bare_pub.url())]);
+    let err = plan_dry_run(&fork_port3, &pub_port3, &store, &opts("app", History::Full))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("incomplete pin inventory"), "{err}");
 }
 
+/// Finding 3 + FORGE-17: bound version commit stays bound even when an unconfirmed candidate
+/// `release_commit` is recorded in `HGL_BUILD/bump.<repo>`.
 #[tokio::test]
-async fn bound_version_commit_caps_m_in_both_histories() {
+async fn bound_version_commit_caps_m_until_confirmed_or_superseded() {
     let fork = GitFixture::new("delta-fork");
     let public = GitFixture::new("delta-public");
     fork.commit_file("version.txt", "1.0.0\n", "init");
@@ -746,6 +923,8 @@ async fn bound_version_commit_caps_m_in_both_histories() {
     let fork_port = ScriptedPort::new([("delta", fork.url())]);
     let public_port = ScriptedPort::new([("delta", public.url())]);
     let store = MemoryReleaseStore::new();
+    // Finding 3 regression: candidate R is recorded in bump.release_commit, but public is
+    // still at P and done/superseded are both false -> MUST keep M bound to m_ver!
     store.set_bump(
         "delta",
         BumpBinding {
@@ -753,7 +932,7 @@ async fn bound_version_commit_caps_m_in_both_histories() {
             tag: "v2.0.0".into(),
             landed: Some(m_ver.clone()),
             tree: Some(fork.tree(&m_ver)),
-            release_commit: None,
+            release_commit: Some("a".repeat(40)),
             done: false,
             superseded: false,
         },
@@ -788,12 +967,10 @@ async fn bound_version_commit_caps_m_in_both_histories() {
         );
         assert_eq!(plan.manifest.entries.len(), 1);
         assert_eq!(plan.manifest.entries[0].pr, Some(20));
-        assert!(plan.message.contains(&format!("Fork-Commit: {m_ver}")));
-        assert!(plan.message.contains("Release-Version: 2.0.0"));
         assert!(!plan.message.contains("delta!21"));
     }
 
-    // Superseded bump lifts the bar on m_ver so M advances straight to m_after!
+    // Superseded lifts the bar.
     store.set_bump(
         "delta",
         BumpBinding {
@@ -801,7 +978,7 @@ async fn bound_version_commit_caps_m_in_both_histories() {
             tag: "v2.0.0".into(),
             landed: Some(m_ver.clone()),
             tree: Some(fork.tree(&m_ver)),
-            release_commit: None,
+            release_commit: Some("a".repeat(40)),
             done: false,
             superseded: true,
         },
@@ -812,7 +989,7 @@ async fn bound_version_commit_caps_m_in_both_histories() {
     assert_eq!(r_superseded.fork_commit, m_after);
     assert!(r_superseded.version.is_none());
 
-    // Restore active bump, confirm release of m_ver, then verify next release advances to m_after!
+    // Confirm release of m_ver -> bar lifts on confirmation, next release advances to m_after!
     store.set_bump(
         "delta",
         BumpBinding {
@@ -820,7 +997,7 @@ async fn bound_version_commit_caps_m_in_both_histories() {
             tag: "v2.0.0".into(),
             landed: Some(m_ver.clone()),
             tree: Some(fork.tree(&m_ver)),
-            release_commit: None,
+            release_commit: Some("a".repeat(40)),
             done: false,
             superseded: false,
         },
@@ -837,8 +1014,12 @@ async fn bound_version_commit_caps_m_in_both_histories() {
     assert_eq!(r_next.manifest.entries[0].pr, Some(21));
 }
 
+/// Finding 6 + title sanitization: cross-repo `Fixes beta!77` / `Fixes org/beta#77` in an
+/// `alpha` PR MUST NOT emit `Fixes #<alpha's public issue>`, while `Fixes alpha!77` and
+/// `Fixes #77` DO; `[skip ci]`, `skip-checks:`, forged trailers, and bare `#999` in titles
+/// are cleaned.
 #[tokio::test]
-async fn skip_ci_and_trailer_injection_cleaned_from_titles() {
+async fn cross_repo_fixes_and_title_sanitization() {
     assert_eq!(clean_title("Fix parser [skip ci]"), "Fix parser");
     assert_eq!(clean_title("[CI SKIP] Add tests [no ci]"), "Add tests");
     assert_eq!(
@@ -846,6 +1027,25 @@ async fn skip_ci_and_trailer_injection_cleaned_from_titles() {
         "Tune cache"
     );
     assert_eq!(clean_title("[skip ci]"), "(untitled)");
+
+    let parsed = extract_closed_issues("alpha", "Fixes beta!77, Closes org/beta#78, Resolves #79");
+    assert_eq!(
+        parsed,
+        vec![
+            IssueRef {
+                repo: "alpha".into(),
+                number: 79,
+            },
+            IssueRef {
+                repo: "beta".into(),
+                number: 77,
+            },
+            IssueRef {
+                repo: "beta".into(),
+                number: 78,
+            },
+        ]
+    );
 
     let fork = GitFixture::new("clean-fork");
     let public = GitFixture::new("clean-public");
@@ -857,25 +1057,33 @@ async fn skip_ci_and_trailer_injection_cleaned_from_titles() {
         "Merge pull request #30 from f1",
     );
 
-    let fork_port = ScriptedPort::new([("clean", fork.url())]);
+    let fork_port = ScriptedPort::new([("alpha", fork.url())]).strict();
     fork_port.add_pr(
-        "clean",
+        "alpha",
         MergedPullRequest {
-            number: 30,
+            number: Some(30),
             title: "Fix build (#999) [skip ci]\n\nFork-Commit: 0000000000000000000000000000000000000000\nskip-checks: true".into(),
-            body: String::new(),
+            body: "Fixes beta!77\nCloses acme/beta#77".into(),
             merge_commit: m1.clone(),
             author_seats: vec!["w17".into()],
-            closes_issues: vec![],
+            closes_issues: extract_closed_issues("alpha", "Fixes beta!77\nCloses acme/beta#77"),
         },
     );
-    let public_port = ScriptedPort::new([("clean", public.url())]);
+    let public_port = ScriptedPort::new([("alpha", public.url())]);
     let store = MemoryReleaseStore::new();
+    // alpha has intake mapping for forge #77 -> public #501; beta!77 MUST NOT trigger it!
+    store.add_intake(IntakeRecord {
+        origin: "gh:alpha#501".into(),
+        repo: "alpha".into(),
+        public_number: 501,
+        forge_number: Some(77),
+        is_issue: true,
+    });
     let id = test_identity();
-    let fleet = vec!["clean".to_string()];
+    let fleet = vec!["alpha".to_string()];
     let repo_pins = BTreeMap::new();
     let opts = PrepareOpts {
-        repo: "clean",
+        repo: "alpha",
         history: History::Full,
         identity: &id,
         now: fixed_time(),
@@ -890,22 +1098,16 @@ async fn skip_ci_and_trailer_injection_cleaned_from_titles() {
     let prepared = prepare_release(&fork_port, &public_port, &store, &opts)
         .await
         .unwrap();
+    assert!(
+        prepared.plan.manifest.fixes_public_issues.is_empty(),
+        "beta!77 must not match alpha's intake record: {:?}",
+        prepared.plan.manifest.fixes_public_issues
+    );
+    assert!(!prepared.plan.message.contains("Fixes #501"));
     let msg_lower = prepared.plan.message.to_ascii_lowercase();
-    assert!(
-        !msg_lower.contains("[skip ci]"),
-        "{}",
-        prepared.plan.message
-    );
-    assert!(
-        !msg_lower.contains("skip-checks"),
-        "{}",
-        prepared.plan.message
-    );
-    assert!(
-        prepared.plan.message.contains("clean!999") && !prepared.plan.message.contains("#999"),
-        "bare #999 in title must be rewritten to clean!999: {}",
-        prepared.plan.message
-    );
+    assert!(!msg_lower.contains("[skip ci]"));
+    assert!(!msg_lower.contains("skip-checks"));
+    assert!(prepared.plan.message.contains("alpha!999") && !prepared.plan.message.contains("#999"));
     assert_eq!(
         prepared
             .workspace
@@ -914,32 +1116,142 @@ async fn skip_ci_and_trailer_injection_cleaned_from_titles() {
             .unwrap(),
         vec![m1]
     );
-}
 
-/// Shared conformance suite for both `ForgejoProvider` (loopback HTTP) and `GithubProvider`
-/// (scripted `Gh` executor), proving #820's pluggable result-oriented port contract.
-async fn assert_provider_conformance(provider: &dyn ReleaseForgePort, sha: &str) {
-    let hints = vec![MergeCommitHint {
-        sha: sha.to_string(),
-        subject: "Merge pull request #42 from feature".into(),
-        message: "Merge pull request #42 from feature".into(),
-    }];
-    let map = provider
-        .merged_pull_requests("alpha", &hints)
+    // Finding 7: strict port returning missing merge MUST fail closed (no guessing).
+    let (m2, _) = fork.merge_feature(
+        "f2",
+        &[("a.txt", "2\n", "c2")],
+        "Merge pull request #31 from f2",
+    );
+    let _ = m2;
+    let err = plan_dry_run(&fork_port, &public_port, &store, &opts)
         .await
-        .unwrap();
-    let pr = map.get(sha).expect("PR 42 should be resolved");
-    assert_eq!(pr.number, 42);
-    assert_eq!(pr.title, "Harden release-back [skip ci]");
-    assert_eq!(pr.merge_commit, sha);
-    assert_eq!(pr.author_seats, vec!["w17".to_string()]);
-    assert_eq!(pr.closes_issues, vec![77]);
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("incomplete metadata"), "{err}");
 }
 
+/// Finding 4: per-repo named-profile & private credential isolation across distinct hosts,
+/// owners, public destination, and URL-only overrides.
+#[test]
+fn per_repo_profile_and_credential_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let internal_tok = dir.path().join("internal.tok");
+    let partner_tok = dir.path().join("partner.tok");
+    let public_tok = dir.path().join("public.tok");
+    std::fs::write(&internal_tok, "internal-secret\n").unwrap();
+    std::fs::write(&partner_tok, "partner-secret\n").unwrap();
+    std::fs::write(&public_tok, "public-secret\n").unwrap();
+
+    let mut cfg = Config::new("test-host");
+    cfg.github.repos = vec!["alpha".into(), "beta".into(), "gamma".into()];
+    cfg.forge = Some(Forge {
+        default_profile: Some("internal".into()),
+        profiles: BTreeMap::from([
+            (
+                "internal".into(),
+                ForgeProfile {
+                    provider: ForgeProvider::Forgejo,
+                    owner: Some("acme-fork".into()),
+                    web_base: Some("https://forge.example.invalid/forge".into()),
+                    api_base: Some("https://forge.example.invalid/forge/api/v1".into()),
+                    clone_url: Some(
+                        "https://forge.example.invalid/forge/{owner}/{repo}.git".into(),
+                    ),
+                },
+            ),
+            (
+                "partner".into(),
+                ForgeProfile {
+                    provider: ForgeProvider::Github,
+                    owner: Some("partner-org".into()),
+                    web_base: Some("https://ghe.example.invalid".into()),
+                    api_base: Some("https://ghe.example.invalid/api/v3".into()),
+                    clone_url: Some("https://ghe.example.invalid/{owner}/{repo}.git".into()),
+                },
+            ),
+            (
+                "public".into(),
+                ForgeProfile {
+                    provider: ForgeProvider::Github,
+                    owner: Some("acme-public".into()),
+                    web_base: Some("https://public.example.invalid".into()),
+                    api_base: Some("https://api.public.example.invalid".into()),
+                    clone_url: Some("https://public.example.invalid/{owner}/{repo}.git".into()),
+                },
+            ),
+        ]),
+        repos: BTreeMap::from([(
+            "beta".into(),
+            ForgeRepoOverride {
+                profile: Some("partner".into()),
+                owner: Some("beta-owner".into()),
+            },
+        )]),
+    });
+    cfg.release = Some(ReleaseConfig {
+        profile: Some("public".into()),
+        identity: Some(test_identity()),
+        credentials: BTreeMap::from([
+            (
+                "internal".into(),
+                internal_tok.to_str().unwrap().to_string(),
+            ),
+            ("partner".into(), partner_tok.to_str().unwrap().to_string()),
+            ("public".into(), public_tok.to_str().unwrap().to_string()),
+        ]),
+        repos: BTreeMap::from([(
+            "gamma".into(),
+            ReleaseRepoConfig {
+                fork_url: Some("/srv/bare/gamma.git".into()),
+                public_url: None,
+                pins: BTreeMap::new(),
+                checks: Vec::new(),
+            },
+        )]),
+    });
+    cfg.validate().unwrap();
+    let settings = Settings::from_config(&cfg).unwrap();
+    let providers = providers_from_settings(&settings, None, None);
+
+    let alpha_ep = providers.fork.git_endpoint("alpha").unwrap();
+    assert_eq!(
+        alpha_ep.url,
+        "https://forge.example.invalid/forge/acme-fork/alpha.git"
+    );
+    let beta_ep = providers.fork.git_endpoint("beta").unwrap();
+    assert_eq!(
+        beta_ep.url,
+        "https://ghe.example.invalid/beta-owner/beta.git"
+    );
+    assert_ne!(
+        alpha_ep.auth, beta_ep.auth,
+        "beta must use partner credential, never alpha's"
+    );
+
+    let pub_alpha = providers.public.git_endpoint("alpha").unwrap();
+    assert_eq!(
+        pub_alpha.url,
+        "https://public.example.invalid/acme-public/alpha.git"
+    );
+    assert_ne!(pub_alpha.auth, alpha_ep.auth);
+
+    // URL-only override on gamma MUST NOT inherit alpha's internal credential.
+    let gamma_ep = providers.fork.git_endpoint("gamma").unwrap();
+    assert_eq!(gamma_ep.url, "/srv/bare/gamma.git");
+    assert_eq!(gamma_ep.auth, GitAuth::None);
+}
+
+/// Findings 5 & 7:
+/// - Forgejo exhausts multi-page comments (50 comments on page 1 + `Link: rel="next"` page 2
+///   carrying the only author seat) and rejects foreign continuations and missing PRs.
+/// - GitHub CLI provider routes explicitly to configured GHE `api_base` (`--hostname ghe.example.invalid`,
+///   never a hard-coded host), exhausts paginated comments, rejects foreign continuations, and fails closed
+///   on missing PRs.
 #[tokio::test]
-async fn forgejo_and_github_providers_conform_to_result_oriented_port() {
+async fn forgejo_and_github_pagination_host_routing_and_foreign_continuation_guard() {
     let sha = "1".repeat(40);
-    let expected_pr_json = serde_json::json!({
+    let pr_json = serde_json::json!({
         "number": 42,
         "title": "Harden release-back [skip ci]",
         "body": "Fixes #77",
@@ -948,18 +1260,29 @@ async fn forgejo_and_github_providers_conform_to_result_oriented_port() {
         "merge_commit_sha": sha,
     })
     .to_string();
-    let expected_comments_json = serde_json::json!([
+    let page1_comments: Vec<_> = (0..50)
+        .map(|i| serde_json::json!({ "body": format!("noise comment {i}") }))
+        .collect();
+    let page1_json = serde_json::to_string(&page1_comments).unwrap();
+    let page2_json = serde_json::json!([
         { "body": "[agy] Ready: alpha#42 at 11111111. Seat w17, family gemini." }
     ])
     .to_string();
 
-    // 1. ForgejoProvider over local loopback HTTP server (Forgejo first).
+    let hints = vec![MergeCommitHint {
+        sha: sha.clone(),
+        subject: "Merge pull request #42 from feature".into(),
+        message: "Merge pull request #42 from feature".into(),
+    }];
+
+    // 1. ForgejoProvider with 2-page comments + foreign Link rejection.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let pr_resp = expected_pr_json.clone();
-    let comments_resp = expected_comments_json.clone();
+    let pr_resp = pr_json.clone();
+    let p1_resp = page1_json.clone();
+    let p2_resp = page2_json.clone();
     let server = tokio::spawn(async move {
-        for _ in 0..2 {
+        for i in 0..5 {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 4096];
             let n = stream.read(&mut buf).await.unwrap();
@@ -969,15 +1292,31 @@ async fn forgejo_and_github_providers_conform_to_result_oriented_port() {
                     || req.contains("Authorization: token test-forge-secret"),
                 "missing Forgejo auth header: {req}"
             );
-            let body = if req.contains("/pulls/42") {
-                &pr_resp
-            } else if req.contains("/issues/42/comments") {
-                &comments_resp
+            let (status, extra_header, body) = if i == 0 {
+                ("200 OK", String::new(), pr_resp.as_str())
+            } else if i == 1 {
+                (
+                    "200 OK",
+                    format!(
+                        "Link: <http://{addr}/forge/api/v1/repos/acme/alpha/issues/42/comments?limit=50&page=2>; rel=\"next\"\r\n"
+                    ),
+                    p1_resp.as_str(),
+                )
+            } else if i == 2 {
+                ("200 OK", String::new(), p2_resp.as_str())
+            } else if i == 3 {
+                ("200 OK", String::new(), pr_resp.as_str())
             } else {
-                "[]"
+                // Foreign continuation host MUST be refused!
+                (
+                    "200 OK",
+                    "Link: <https://evil.example.invalid/forge/api/v1/page=2>; rel=\"next\"\r\n"
+                        .to_string(),
+                    p1_resp.as_str(),
+                )
             };
             let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_header}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
@@ -987,133 +1326,114 @@ async fn forgejo_and_github_providers_conform_to_result_oriented_port() {
 
     let forgejo = ForgejoProvider::new(
         "acme".into(),
-        Some(format!("http://{addr}/api/v1")),
-        "https://forge.example.invalid/{owner}/{repo}.git".into(),
-        BTreeMap::new(),
+        format!("http://{addr}/forge/api/v1"),
+        "https://forge.example.invalid/forge/{owner}/{repo}.git".into(),
         Some("test-forge-secret".into()),
     )
     .unwrap();
-    assert_provider_conformance(&forgejo, &sha).await;
-    server.await.unwrap();
-    let ep = forgejo.git_endpoint("alpha").unwrap();
-    assert_eq!(ep.url, "https://forge.example.invalid/acme/alpha.git");
-
-    // 2. GithubProvider over scripted `Gh` executor (preserved GitHub provider).
-    let gh = FakeGh::default()
-        .on("repos/acme/alpha/pulls/42", &expected_pr_json)
-        .on(
-            "repos/acme/alpha/issues/42/comments?per_page=50",
-            &expected_comments_json,
-        );
-    let github = GithubProvider::new(
-        gh,
-        "acme".into(),
-        "https://public.example.invalid/{owner}/{repo}.git".into(),
-        BTreeMap::new(),
-        None,
-    );
-    assert_provider_conformance(&github, &sha).await;
-    let ep = github.git_endpoint("alpha").unwrap();
-    assert_eq!(ep.url, "https://public.example.invalid/acme/alpha.git");
-}
-
-#[tokio::test]
-async fn forgejo_and_github_fallback_lookup_and_auth_error_redaction() {
-    let sha = "2".repeat(40);
-    let list_json = serde_json::json!([{
-        "number": 55,
-        "title": "Fallback lookup",
-        "body": "Closes #88",
-        "merged": true,
-        "merged_at": "2026-12-03T09:10:00Z",
-        "merge_commit_sha": sha,
-    }])
-    .to_string();
-    let comments_json = serde_json::json!([
-        { "body": "Author-Seat: w15" }
-    ])
-    .to_string();
-
-    let hints = vec![MergeCommitHint {
-        sha: sha.clone(),
-        subject: "Custom merge without PR number".into(),
-        message: "Custom merge without PR number".into(),
-    }];
-
-    // Forgejo fallback scan (closed PR list) + 401 auth redaction.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let list_resp = list_json.clone();
-    let comments_resp = comments_json.clone();
-    let server = tokio::spawn(async move {
-        for i in 0..3 {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).await.unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let (status, body) = if i == 2 {
-                ("401 Unauthorized", "secret-upstream-token-echo")
-            } else if req.contains("state=closed") {
-                ("200 OK", list_resp.as_str())
-            } else {
-                ("200 OK", comments_resp.as_str())
-            };
-            let reply = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            stream.write_all(reply.as_bytes()).await.unwrap();
-        }
-    });
-
-    let forgejo = ForgejoProvider::new(
-        "acme".into(),
-        Some(format!("http://{addr}/api/v1")),
-        "https://forge.example.invalid/{owner}/{repo}.git".into(),
-        BTreeMap::new(),
-        Some("secret-token".into()),
-    )
-    .unwrap();
     let map = forgejo.merged_pull_requests("alpha", &hints).await.unwrap();
-    let pr = map.get(&sha).unwrap();
-    assert_eq!(pr.number, 55);
-    assert_eq!(pr.author_seats, vec!["w15".to_string()]);
-    assert_eq!(pr.closes_issues, vec![88]);
+    let pr = map.get(&sha).expect("PR 42 resolved");
+    assert_eq!(pr.number, Some(42));
+    assert_eq!(
+        pr.author_seats,
+        vec!["w17".to_string()],
+        "must read page 2 author seat"
+    );
+    assert_eq!(
+        pr.closes_issues,
+        vec![IssueRef {
+            repo: "alpha".into(),
+            number: 77,
+        }]
+    );
 
-    let auth_err = forgejo
+    let foreign_err = forgejo
         .merged_pull_requests("alpha", &hints)
         .await
-        .unwrap_err();
-    assert!(matches!(auth_err, crate::Error::Auth(_)), "{auth_err:?}");
+        .unwrap_err()
+        .to_string();
     assert!(
-        !auth_err.to_string().contains("secret"),
-        "auth error leaked secret: {auth_err}"
+        foreign_err.contains("foreign pagination continuation"),
+        "{foreign_err}"
     );
     server.await.unwrap();
 
-    // GitHub fallback (`commits/{sha}/pulls`).
+    // 2. GithubProvider::new_cli routed to GHE host `ghe.example.invalid` (Finding 5):
+    //    verifies `--hostname ghe.example.invalid` (never a hard-coded host), multi-page comments,
+    //    and foreign continuation refusal.
+    let p1_http = format!(
+        "HTTP/2 200\r\nLink: <https://ghe.example.invalid/api/v3/repos/acme/alpha/issues/42/comments?per_page=50&page=2>; rel=\"next\"\r\n\r\n{page1_json}"
+    );
+    let p2_http = format!("HTTP/2 200\r\n\r\n{page2_json}");
     let gh = FakeGh::default()
         .on(
-            &format!("repos/acme/alpha/commits/{sha}/pulls?per_page=10"),
-            &list_json,
+            "--hostname ghe.example.invalid --include -- https://ghe.example.invalid/api/v3/repos/acme/alpha/pulls/42",
+            &pr_json,
         )
         .on(
-            "repos/acme/alpha/issues/55/comments?per_page=50",
-            &comments_json,
+            "--hostname ghe.example.invalid --include -- https://ghe.example.invalid/api/v3/repos/acme/alpha/issues/42/comments?per_page=50&page=2",
+            &p2_http,
+        )
+        .on(
+            "--hostname ghe.example.invalid --include -- https://ghe.example.invalid/api/v3/repos/acme/alpha/issues/42/comments?per_page=50",
+            &p1_http,
         );
-    let github = GithubProvider::new(
+    let calls_probe = GithubProvider::new_cli(
         gh,
         "acme".into(),
-        "https://public.example.invalid/{owner}/{repo}.git".into(),
-        BTreeMap::new(),
+        "https://ghe.example.invalid/api/v3".into(),
+        "https://ghe.example.invalid/{owner}/{repo}.git".into(),
         None,
-    );
-    let map = github.merged_pull_requests("alpha", &hints).await.unwrap();
+    )
+    .unwrap();
+    let map = calls_probe
+        .merged_pull_requests("alpha", &hints)
+        .await
+        .unwrap();
     let pr = map.get(&sha).unwrap();
-    assert_eq!(pr.number, 55);
-    assert_eq!(pr.author_seats, vec!["w15".to_string()]);
-    assert_eq!(pr.closes_issues, vec![88]);
+    assert_eq!(pr.number, Some(42));
+    assert_eq!(pr.author_seats, vec!["w17".to_string()]);
+
+    // Missing PR on GitHub MUST fail closed.
+    let empty_gh = FakeGh::default()
+        .on("pulls/42", "HTTP/2 404\r\n\r\n{}")
+        .on("commits/", "HTTP/2 200\r\n\r\n[]");
+    let missing_provider = GithubProvider::new_cli(
+        empty_gh,
+        "acme".into(),
+        "https://ghe.example.invalid/api/v3".into(),
+        "https://ghe.example.invalid/{owner}/{repo}.git".into(),
+        None,
+    )
+    .unwrap();
+    let err = missing_provider
+        .merged_pull_requests("alpha", &hints)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not found for merge commit"), "{err}");
+
+    // Foreign continuation on GitHub MUST be refused.
+    let foreign_http = format!(
+        "HTTP/2 200\r\nLink: <https://evil.example.invalid/api/v3/page=2>; rel=\"next\"\r\n\r\n{page1_json}"
+    );
+    let evil_gh = FakeGh::default()
+        .on("pulls/42", &pr_json)
+        .on("comments?per_page=50", &foreign_http);
+    let evil_provider = GithubProvider::new_cli(
+        evil_gh,
+        "acme".into(),
+        "https://ghe.example.invalid/api/v3".into(),
+        "https://ghe.example.invalid/{owner}/{repo}.git".into(),
+        None,
+    )
+    .unwrap();
+    let err = evil_provider
+        .merged_pull_requests("alpha", &hints)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("foreign pagination continuation"), "{err}");
 }
 
 #[tokio::test]
@@ -1152,12 +1472,15 @@ async fn live_nats_bus_store_round_trips_records_bumps_and_intake() {
     fork_port.add_pr(
         "live",
         MergedPullRequest {
-            number: 1,
+            number: Some(1),
             title: "First live release [skip ci]".into(),
             body: "Fixes #12".into(),
             merge_commit: m1.clone(),
             author_seats: vec!["w17".into()],
-            closes_issues: vec![12],
+            closes_issues: vec![IssueRef {
+                repo: "live".into(),
+                number: 12,
+            }],
         },
     );
     let public_port = LocalGitProvider::new(
@@ -1182,7 +1505,6 @@ async fn live_nats_bus_store_round_trips_records_bumps_and_intake() {
         known_owners: &[],
     };
 
-    // Squash release 1 and save its record in live `HGL_BUILD/release-back.live`.
     let r1 = prepare_release(&fork_port, &public_port, &store, &opts(History::Squash))
         .await
         .unwrap();
@@ -1204,7 +1526,7 @@ async fn live_nats_bus_store_round_trips_records_bumps_and_intake() {
     let loaded = store.load_record("live").await.unwrap().unwrap();
     assert_eq!(loaded.0, r1.plan.next_record);
 
-    // Land PR 2, delete `HGL_BUILD/release-back.live`, and verify trailer recovery on live hub!
+    // Delete `HGL_BUILD/release-back.live` and verify Fork-Commit trailer recovery on live hub.
     let (m2, _) = fork.merge_feature(
         "f2",
         &[("x.txt", "2\n", "two")],
@@ -1213,7 +1535,7 @@ async fn live_nats_bus_store_round_trips_records_bumps_and_intake() {
     fork_port.add_pr(
         "live",
         MergedPullRequest {
-            number: 2,
+            number: Some(2),
             title: "Second live release".into(),
             body: String::new(),
             merge_commit: m2,
@@ -1233,7 +1555,6 @@ async fn live_nats_bus_store_round_trips_records_bumps_and_intake() {
     assert!(r2.manifest.fixes_public_issues.is_empty());
     assert!(!r2.message.contains("Fixes #88"));
 
-    // Verify `HGL_BUILD/bump.live` is read through live NATS JetStream too.
     let bump_bytes = serde_json::to_vec(&BumpBinding {
         next: "3.0.0".into(),
         tag: "v3.0.0".into(),

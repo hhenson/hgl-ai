@@ -258,18 +258,19 @@ impl ReleaseWorkspace {
         }
         let mut links = Vec::new();
         for entry in out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-            let Ok(text) = std::str::from_utf8(entry) else {
+            let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
                 continue;
             };
-            let Some((meta, path)) = text.split_once('\t') else {
-                continue;
-            };
+            let meta = std::str::from_utf8(&entry[..tab])
+                .map_err(|_| invalid("git ls-tree returned non-UTF-8 metadata"))?;
             let mut fields = meta.split_whitespace();
             let (Some(mode), Some(kind), Some(sha)) = (fields.next(), fields.next(), fields.next())
             else {
                 continue;
             };
             if mode == "160000" && kind == "commit" {
+                let path = std::str::from_utf8(&entry[tab + 1..])
+                    .map_err(|_| invalid("FORGE-8: gitlink path is not valid UTF-8"))?;
                 hgl_ai_proto::check_head(sha)?;
                 links.push((path.to_string(), sha.to_string()));
             }
@@ -278,25 +279,44 @@ impl ReleaseWorkspace {
         Ok(links)
     }
 
-    /// Read a UTF-8 blob at `<commit>:<path>` if it exists (bounded to `MAX_GITMODULES_BYTES`).
-    pub async fn read_blob(&self, commit: &str, path: &str) -> Result<Option<String>> {
-        let spec = format!("{commit}:{path}");
+    /// Parse `.gitmodules` at `commit` using Git's own config parser (`git config --blob`),
+    /// returning `Ok(None)` when `.gitmodules` does not exist, `Ok(Some(map))` mapping
+    /// `submodule_path -> url`, or an error when `.gitmodules` is malformed (FORGE-8).
+    pub async fn read_gitmodules(&self, commit: &str) -> Result<Option<BTreeMap<String, String>>> {
+        let spec = format!("{commit}:.gitmodules");
         let exists = self.run_raw(&["cat-file", "-e", &spec], None, None).await?;
         if !exists.status.success() {
             return Ok(None);
         }
-        let out = self
-            .run_raw(&["cat-file", "blob", &spec], None, None)
+        let size_out = self
+            .run_checked(&["cat-file", "-s", &spec], None, None)
             .await?;
-        if !out.status.success() {
-            return Err(invalid("git cat-file blob failed"));
+        let size: usize = size_out
+            .trim()
+            .parse()
+            .map_err(|_| invalid("FORGE-8: could not read .gitmodules size"))?;
+        if size > MAX_GITMODULES_BYTES {
+            return Err(invalid("FORGE-8: .gitmodules exceeds size limit"));
         }
-        if out.stdout.len() > MAX_GITMODULES_BYTES {
-            return Err(invalid(format!("{path} exceeds size limit")));
+        let out = self
+            .run_raw(
+                &[
+                    "config",
+                    "--blob",
+                    &spec,
+                    "--null",
+                    "--get-regexp",
+                    r"^submodule\..*\.(path|url)$",
+                ],
+                None,
+                None,
+            )
+            .await?;
+        match out.status.code() {
+            Some(0) => parse_git_config_null_submodules(&out.stdout).map(Some),
+            Some(1) => Ok(Some(BTreeMap::new())),
+            _ => Err(invalid("FORGE-8: malformed .gitmodules")),
         }
-        let text = String::from_utf8(out.stdout)
-            .map_err(|_| invalid(format!("{path} is not valid UTF-8")))?;
-        Ok(Some(text))
     }
 
     /// Extract all `Fork-Commit` trailer values from `commit` using Git's trailer parser.
@@ -541,52 +561,33 @@ fn parse_ls_remote_head(output: &str, expected_ref: &str) -> Result<Option<Strin
     Ok(found)
 }
 
-/// Parse `.gitmodules` into a map of `submodule_path -> url`.
-pub fn parse_gitmodules(text: &str) -> BTreeMap<String, String> {
+/// Parse NUL-delimited output of `git config --null --get-regexp '^submodule\..*\.(path|url)$'`
+/// into a map of `submodule_path -> url`.
+fn parse_git_config_null_submodules(bytes: &[u8]) -> Result<BTreeMap<String, String>> {
     let mut entries: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
-    let mut current: Option<String> = None;
-
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let inner = &line[1..line.len() - 1].trim();
-            if let Some(rest) = inner.strip_prefix("submodule") {
-                let name = rest.trim().trim_matches('"').to_string();
-                if !name.is_empty() {
-                    current = Some(name);
-                    continue;
-                }
-            }
-            current = None;
-            continue;
-        }
-        let Some(section) = current.as_ref() else {
+    for record in bytes.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let text = std::str::from_utf8(record)
+            .map_err(|_| invalid("FORGE-8: .gitmodules contains non-UTF-8 entry"))?;
+        let Some((key, val)) = text.split_once('\n') else {
             continue;
         };
-        let Some((key, val)) = line.split_once('=') else {
+        let Some(rest) = key.strip_prefix("submodule.") else {
             continue;
         };
-        let key = key.trim().to_ascii_lowercase();
-        let val = val.trim().trim_matches('"').to_string();
-        if val.is_empty() {
-            continue;
-        }
-        let slot = entries.entry(section.clone()).or_default();
-        match key.as_str() {
-            "path" => slot.0 = Some(val),
-            "url" => slot.1 = Some(val),
-            _ => {}
+        if let Some(name) = rest.strip_suffix(".path") {
+            entries.entry(name.to_string()).or_default().0 = Some(val.to_string());
+        } else if let Some(name) = rest.strip_suffix(".url") {
+            entries.entry(name.to_string()).or_default().1 = Some(val.to_string());
         }
     }
-
     let mut by_path = BTreeMap::new();
     for (path, url) in entries.into_values() {
-        if let (Some(p), Some(u)) = (path, url) {
+        if let (Some(p), Some(u)) = (path, url)
+            && !p.is_empty()
+            && !u.is_empty()
+        {
             by_path.insert(p, u);
         }
     }
-    by_path
+    Ok(by_path)
 }

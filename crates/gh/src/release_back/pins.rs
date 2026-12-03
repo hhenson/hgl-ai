@@ -1,14 +1,16 @@
 //! FORGE-8 pin checks:
 //! 1. A release is refused when its tree pins a commit of another fleet repository that is
 //!    not reachable from that repository's last confirmed release on public.
-//! 2. A squash release of a repository that another fleet repository pins by commit is refused.
+//! 2. A squash release of a repository is refused while the fork `main` of any fleet
+//!    repository pins one of its commits that its confirmed public release does not reach.
+//!    Every fleet repository's pins are read; an incomplete read refuses.
 
 use std::collections::BTreeMap;
 
 use hgl_ai_config::Pin;
 use hgl_ai_proto::repo_key;
 
-use super::git::{ReleaseWorkspace, parse_gitmodules};
+use super::git::ReleaseWorkspace;
 use super::port::ReleaseForgePort;
 use super::store::ReleaseStore;
 use crate::{Result, invalid, short};
@@ -35,6 +37,12 @@ pub struct CheckedPin {
     pub public_release: String,
 }
 
+enum PinResolution {
+    Fleet(String),
+    External,
+    MissingMetadata,
+}
+
 /// Verify that every fleet gitlink in `commit`'s tree is reachable from that repository's
 /// last confirmed release on the public repository (FORGE-8).
 pub async fn check_pins(
@@ -47,17 +55,20 @@ pub async fn check_pins(
     if gitlinks.is_empty() {
         return Ok(Vec::new());
     }
-    let gitmodules = match ws.read_blob(commit, ".gitmodules").await? {
-        Some(text) => parse_gitmodules(&text),
-        None => BTreeMap::new(),
-    };
+    let gitmodules = ws.read_gitmodules(commit).await?.unwrap_or_default();
 
     let mut checked = Vec::new();
     let mut cached_workspaces: BTreeMap<String, (ReleaseWorkspace, String)> = BTreeMap::new();
 
     for (path, pinned_sha) in gitlinks {
-        let Some(target_repo) = resolve_pinned_fleet_repo(repo, &path, &gitmodules, ctx) else {
-            continue;
+        let target_repo = match resolve_pinned_fleet_repo(repo, &path, &gitmodules, ctx) {
+            PinResolution::Fleet(r) => r,
+            PinResolution::External => continue,
+            PinResolution::MissingMetadata => {
+                return Err(invalid(format!(
+                    "FORGE-8: incomplete pin inventory — gitlink {path} in {repo} has no .gitmodules entry or pin mapping"
+                )));
+            }
         };
         if repo_key(&target_repo) == repo_key(repo) {
             continue;
@@ -72,7 +83,7 @@ pub async fn check_pins(
                 .await?;
             let Some(public_main) = fetched else {
                 return Err(invalid(format!(
-                    "pin {path} -> {target_key}@{}: {target_key} has no public {} branch",
+                    "FORGE-8: pin {path} -> {target_key}@{}: {target_key} has no public {} branch",
                     short(&pinned_sha),
                     ctx.branch
                 )));
@@ -81,7 +92,7 @@ pub async fn check_pins(
                 Some(recorded) => {
                     if recorded != public_main {
                         return Err(invalid(format!(
-                            "pinned repository {target_key}: public {} ({}) disagrees with confirmed release record ({})",
+                            "FORGE-8: pinned repository {target_key}: public {} ({}) disagrees with confirmed release record ({})",
                             ctx.branch,
                             short(&public_main),
                             short(&recorded)
@@ -113,59 +124,18 @@ pub async fn check_pins(
     Ok(checked)
 }
 
-/// Refuse a squash release if any other fleet repository pins `repo` by commit (FORGE-8).
-pub async fn check_not_pinned_for_squash(repo: &str, ctx: &PinContext<'_>) -> Result<()> {
+/// Refuse a squash release of `repo` while any other fleet repository's fork `main` pins a
+/// commit of `repo` that `repo`'s confirmed public release (`base_release`) does not reach.
+///
+/// Reads every fleet repository's fork `main`; an incomplete or unreadable tree refuses (FORGE-8).
+pub async fn check_not_pinned_for_squash(
+    repo: &str,
+    base_release: &str,
+    ws: &ReleaseWorkspace,
+    ctx: &PinContext<'_>,
+) -> Result<()> {
     let target_key = repo_key(repo);
 
-    // 1. Explicit per-repo pin mappings in `[forge.release.repos.<other>]`.
-    for (other, pins) in ctx.repo_pins {
-        if repo_key(other) == target_key {
-            continue;
-        }
-        if let Some((path, _)) = pins.iter().find(|(_, t)| repo_key(t) == target_key) {
-            return Err(invalid(format!(
-                "FORGE-8: cannot squash pinned repository {target_key} (pinned by {other} at {path})"
-            )));
-        }
-    }
-
-    // 2. Configured wrapper pins in `[github] pins`.
-    let wrapper_key = repo_key(ctx.wrapper);
-    for pin in ctx.wrapper_pins {
-        if let Some(pin_repo) = &pin.repo
-            && repo_key(pin_repo) == target_key
-            && wrapper_key != target_key
-        {
-            return Err(invalid(format!(
-                "FORGE-8: cannot squash pinned repository {target_key} (pinned by {} at {})",
-                ctx.wrapper, pin.path
-            )));
-        }
-        if let (Some(from_path), Some(sub)) = (&pin.from, &pin.submodule) {
-            let sub_target = infer_fleet_repo_from_name(&pin.path, sub, ctx.fleet_repos);
-            if sub_target.as_deref() == Some(target_key.as_str()) {
-                let via_repo = ctx
-                    .wrapper_pins
-                    .iter()
-                    .find(|q| &q.path == from_path)
-                    .and_then(|q| q.repo.as_deref())
-                    .unwrap_or(ctx.wrapper);
-                if repo_key(via_repo) != target_key {
-                    return Err(invalid(format!(
-                        "FORGE-8: cannot squash pinned repository {target_key} (pinned by {via_repo} at {sub})"
-                    )));
-                }
-                if wrapper_key != target_key {
-                    return Err(invalid(format!(
-                        "FORGE-8: cannot squash pinned repository {target_key} (pinned by {} at {})",
-                        ctx.wrapper, pin.path
-                    )));
-                }
-            }
-        }
-    }
-
-    // 3. Inspect other configured fleet repositories' fork trees for gitlinks pointing to `repo`.
     for other in ctx.fleet_repos {
         let other_key = repo_key(other);
         if other_key == target_key {
@@ -177,23 +147,37 @@ pub async fn check_not_pinned_for_squash(repo: &str, ctx: &PinContext<'_>) -> Re
             .fetch_branch_shallow(&fork_ep, ctx.branch, "refs/remotes/fork/main")
             .await?
         else {
-            continue;
+            return Err(invalid(format!(
+                "FORGE-8: incomplete pin inventory — fleet repository {other_key} has no fork {} branch",
+                ctx.branch
+            )));
         };
         let links = other_ws.gitlinks_of(&other_head).await?;
         if links.is_empty() {
             continue;
         }
-        let gitmodules = match other_ws.read_blob(&other_head, ".gitmodules").await? {
-            Some(text) => parse_gitmodules(&text),
-            None => BTreeMap::new(),
-        };
-        for (path, _) in links {
-            if resolve_pinned_fleet_repo(&other_key, &path, &gitmodules, ctx)
-                .is_some_and(|t| repo_key(&t) == target_key)
-            {
-                return Err(invalid(format!(
-                    "FORGE-8: cannot squash pinned repository {target_key} (pinned by {other_key} at {path})"
-                )));
+        let gitmodules = other_ws
+            .read_gitmodules(&other_head)
+            .await?
+            .unwrap_or_default();
+        for (path, pinned_sha) in links {
+            match resolve_pinned_fleet_repo(&other_key, &path, &gitmodules, ctx) {
+                PinResolution::Fleet(pinned_repo) if repo_key(&pinned_repo) == target_key => {
+                    if !ws.is_ancestor(&pinned_sha, base_release).await? {
+                        return Err(invalid(format!(
+                            "FORGE-8: cannot squash {target_key}: {other_key} fork {} pins {path} at {}, which is not reachable from {target_key}'s confirmed public release {}",
+                            ctx.branch,
+                            short(&pinned_sha),
+                            short(base_release)
+                        )));
+                    }
+                }
+                PinResolution::Fleet(_) | PinResolution::External => {}
+                PinResolution::MissingMetadata => {
+                    return Err(invalid(format!(
+                        "FORGE-8: incomplete pin inventory — gitlink {path} in {other_key} has no .gitmodules entry or pin mapping"
+                    )));
+                }
             }
         }
     }
@@ -216,19 +200,20 @@ fn resolve_pinned_fleet_repo(
     path: &str,
     gitmodules: &BTreeMap<String, String>,
     ctx: &PinContext<'_>,
-) -> Option<String> {
+) -> PinResolution {
     let repo_k = repo_key(repo);
 
     // 1. Explicit per-repo pin map.
     if let Some(target) = ctx.repo_pins.get(&repo_k).and_then(|m| m.get(path)) {
-        return Some(repo_key(target));
+        return PinResolution::Fleet(repo_key(target));
     }
 
     // 2. `.gitmodules` URL matching against configured fleet repositories.
-    if let Some(url) = gitmodules.get(path)
-        && let Some(matched) = match_url_to_fleet_repo(url, ctx)
-    {
-        return Some(matched);
+    if let Some(url) = gitmodules.get(path) {
+        return match match_url_to_fleet_repo(url, ctx) {
+            Some(matched) => PinResolution::Fleet(matched),
+            None => PinResolution::External,
+        };
     }
 
     // 3. Configured `[github] pins` (wrapper and intermediate `from` repositories).
@@ -236,12 +221,12 @@ fn resolve_pinned_fleet_repo(
         for pin in ctx.wrapper_pins {
             if pin.path == path {
                 if let Some(r) = &pin.repo {
-                    return Some(repo_key(r));
+                    return PinResolution::Fleet(repo_key(r));
                 }
                 if let Some(sub) = &pin.submodule
                     && let Some(r) = infer_fleet_repo_from_name(&pin.path, sub, ctx.fleet_repos)
                 {
-                    return Some(r);
+                    return PinResolution::Fleet(r);
                 }
             }
         }
@@ -258,13 +243,13 @@ fn resolve_pinned_fleet_repo(
                 if from_repo.is_some_and(|r| repo_key(r) == repo_k)
                     && let Some(r) = infer_fleet_repo_from_name(&pin.path, sub, ctx.fleet_repos)
                 {
-                    return Some(r);
+                    return PinResolution::Fleet(r);
                 }
             }
         }
     }
 
-    None
+    PinResolution::MissingMetadata
 }
 
 fn infer_fleet_repo_from_name(path: &str, sub: &str, fleet_repos: &[String]) -> Option<String> {
