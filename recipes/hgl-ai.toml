@@ -7,8 +7,12 @@ env = { CARGO_TERM_COLOR = "never" }
 [[step]]
 name = "deployment-literals"
 run = """
-python3 -m unittest ci/test_deployment_literals.py &&
-python3 ci/check-deployment-literals.py
+if [ -f ci/check-deployment-literals.py ]; then
+  python3 -m unittest ci/test_deployment_literals.py &&
+  python3 ci/check-deployment-literals.py
+else
+  echo 'skipped: no deployment-literal guard in this checkout'
+fi
 """
 platforms = ["linux", "macos"]
 memcap_gb = 4

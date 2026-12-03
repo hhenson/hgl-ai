@@ -32,8 +32,8 @@ class DeploymentLiteralTest(unittest.TestCase):
         self.write(guard.BASELINE, "\n".join(lines) + "\n")
         subprocess.run(["git", "-C", self.root, "add", "."], check=True)
         loaded = guard.load_baseline(self.root)
-        errors, texts, found = guard.scan(self.root, loaded)
-        errors.extend(guard.scan_generated(self.root, loaded, texts, found))
+        errors, found = guard.scan(self.root, loaded)
+        errors.extend(guard.scan_generated(self.root, loaded, found))
         return errors
 
     def entry(self, path, literal, count=1, disposition="deployment"):
@@ -102,12 +102,102 @@ class DeploymentLiteralTest(unittest.TestCase):
             self.entry(guard.GENERATED, "vendor.com", disposition="provenance"),
         ), [])
 
+    def test_rust_cfg_masking_preserves_production_item_boundaries(self):
+        self.write("src/input.rs", r'''
+            struct Fields {
+                #[cfg(test)]
+                fixture: String,
+            }
+            #[cfg(test)]
+            use std::path::Path;
+            #[cfg(test)]
+            mod external;
+            #[cfg(test)]
+            fn statement_fixture() {
+                #[cfg(test)]
+                let url = "https://statement-only.com";
+            }
+            const RAW: &str = r#"
+#[cfg(test)]
+mod not_an_attribute { }
+"#;
+            #[cfg(test)]
+            mod tests {
+                const UNBALANCED_BRACE: &str = "{";
+                const URL: &str = "https://test-only.com";
+            }
+            #[cfg(all(test, feature = "integration-tests"))]
+            mod integration {
+                const URL: &str = "https://compound-only.com";
+            }
+            fn production() {
+                let url = "https://production.com";
+            }
+        ''')
+        errors = self.check()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("production.com", errors[0])
+
+    def test_counts_classified_occurrences_case_insensitively_for_hosts(self):
+        self.write("src/input.rs", '// controller\nconst A: &str = "github.com"; const B: &str = "https://GitHub.com/b";')
+        errors = self.check(self.entry("src/input.rs", "github.com"))
+        self.assertEqual(len(errors), 1)
+        self.assertIn("expected 1, found 2", errors[0])
+        self.write("src/input.rs", '// controller\nconst ROUTE: &str = "controller";')
+        self.assertEqual(self.check(self.entry("src/input.rs", "controller", disposition="protocol")), [])
+
+    def test_generated_host_counts_use_the_same_canonical_occurrences(self):
+        self.write(
+            "crates/console/web/dist/assets/main.js",
+            'const a="https://github.com/syntax-tree/x";const b="https://GitHub.com/other/y";',
+        )
+        errors = self.check(self.entry(guard.GENERATED, "github.com", disposition="provenance"))
+        self.assertEqual(len(errors), 1)
+        self.assertIn("expected 1, found 2", errors[0])
+
+    def test_interpolated_real_homes_and_escaped_windows_homes_are_not_synthetic(self):
+        self.write("src/input.rs", r'''
+            const A: &str = "/home/alice/{repo}";
+            const B: &str = "/var/lib/hgl-ai/$USER";
+            const C: &str = "~/.config/hgl-ai/${FILE}";
+            const D: &str = "C:\\Users\\alice\\project";
+            const E: &str = "/Users/$name/project";
+        ''')
+        errors = self.check()
+        for literal in ("/home/alice/{repo}", "/var/lib/hgl-ai/$USER", "~/.config/hgl-ai/${FILE}", r"C:\Users\alice\project"):
+            self.assertTrue(any(repr(literal) in error for error in errors), (literal, errors))
+        self.assertFalse(any("/Users/$name" in error for error in errors), errors)
+
+    def test_production_ci_and_container_files_are_selected(self):
+        self.assertTrue(guard.selected("crates/install/src/client/podman.container"))
+        self.assertTrue(guard.selected("ci/test-workspace.py"))
+        self.assertTrue(guard.selected("ci/test-release.sh"))
+        self.assertFalse(guard.selected("containers/test_apt_install.py"))
+        self.write("crates/install/src/client/podman.container", 'Volume=x:/var/lib/hgl-builder:rw\n')
+        self.write("ci/test-workspace.py", 'OWNER = "new-owner"\n')
+        errors = self.check()
+        self.assertTrue(any("/var/lib/hgl-builder" in error for error in errors), errors)
+        self.assertTrue(any("new-owner" in error for error in errors), errors)
+
+    def test_audited_literals_are_detected_after_their_baseline_retirement(self):
+        literals = ("hgl-lander", "_hgl-bot", "io.github.hhenson.hgl-ai", "hgl-compiler", "claude-opus-5-5", "bridge@hgl-ai.invalid")
+        self.write("src/other.rs", "const VALUES: &[&str] = &[" + ",".join(f'"{value}"' for value in literals) + "];")
+        errors = self.check()
+        for literal in literals:
+            self.assertTrue(any(repr(literal) in error for error in errors), (literal, errors))
+        entries = [self.entry("src/other.rs", literal) for literal in (*literals, "hhenson")]
+        self.assertEqual(self.check(*entries), [])
+        self.assertEqual(len(self.check()), len(entries))
+
     def test_protocol_baseline_requires_a_reason_and_known_disposition(self):
         self.write(guard.BASELINE, 'src/input.rs\tcontroller\t1\tother\tmissing known disposition\n')
         with self.assertRaisesRegex(ValueError, "invalid disposition"):
             guard.load_baseline(self.root)
         self.write(guard.BASELINE, 'src/input.rs\tcontroller\t1\tprotocol\t\n')
         with self.assertRaisesRegex(ValueError, "empty field"):
+            guard.load_baseline(self.root)
+        self.write(guard.BASELINE, f'{guard.GENERATED}\tgithub.com\t1\tdeployment\tinvalid generated deployment entry\n')
+        with self.assertRaisesRegex(ValueError, "generated entries require provenance"):
             guard.load_baseline(self.root)
 
 

@@ -18,15 +18,14 @@ GENERATED = "crates/console/web/dist/"
 WEB_SOURCE = "crates/console/web/src/"
 TOOL_FILES = {BASELINE, "ci/check-deployment-literals.py", "ci/test_deployment_literals.py"}
 TEXT_SUFFIXES = {
-    ".css", ".html", ".js", ".json", ".jsonl", ".md", ".py", ".rb", ".rs",
-    ".sb", ".sh", ".toml", ".tmpl", ".ts", ".tsx", ".txt", ".yaml", ".yml",
+    ".css", ".container", ".html", ".js", ".json", ".jsonl", ".md", ".py",
+    ".rb", ".rs", ".sb", ".sh", ".toml", ".tmpl", ".ts", ".tsx", ".txt", ".yaml", ".yml",
 }
 SOURCE_EXTENSIONS = {"rs", "ts", "tsx", "js", "py", "css", "html", "json", "toml", "md", "sh"}
 SYNTHETIC_TLDS = {"example", "invalid", "test"}
 DOMAIN_TLDS = {
-    "ai", "biz", "cloud", "cn", "co", "com", "de", "fr",
-    "io", "jp", "me", "net", "org", "rs", "systems", "uk", "us", "xyz",
-    *SYNTHETIC_TLDS,
+    "ai", "biz", "cloud", "cn", "co", "com", "de", "fr", "io", "jp", "me", "net",
+    "org", "rs", "systems", "uk", "us", "xyz", *SYNTHETIC_TLDS,
 }
 URL = re.compile(r"(?i)\b(?:https?|wss?|ssh|git|nats)://([^\s/<>\"'`\\]+)")
 SSH_AUTHORITY = re.compile(r"(?i)\b(?:git|ssh)@([a-z0-9][a-z0-9.-]*(?::[1-9][0-9]{0,4})?)")
@@ -35,36 +34,81 @@ DOMAIN = re.compile(
     r"(?i)(?<![a-z0-9_.-])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
     r"(?:[a-z]{2,63})(?::[1-9][0-9]{0,4})?)(?![a-z0-9_-])"
 )
-DOMAIN_SUFFIX = re.compile(r"(?i)(?<![a-z0-9_-])((?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?){2,})(?![a-z0-9_-])")
-IP = re.compile(r"(?<![a-z0-9_.-])((?:[0-9]{1,3}\.){3}[0-9]{1,3}(?::[1-9][0-9]{0,4})?)(?![a-z0-9_.-])")
-HOME = re.compile(r"(?<![a-z0-9_.-])((?:~|/(?:home|Users)/[^\s/<>\"'`\[]+|/root|/(?:var/lib|Library)/[^\s/<>\"'`\[]+|[a-z]:\\Users\\[^\s\\<>\"'`\[]+)(?:[/\\][^\s<>\"'`\[]*)?)", re.I)
+DOMAIN_SUFFIX = re.compile(
+    r"(?i)(?<![a-z0-9_-])((?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?){2,})(?![a-z0-9_-])"
+)
+IP = re.compile(
+    r"(?<![a-z0-9_.-])((?:[0-9]{1,3}\.){3}[0-9]{1,3}(?::[1-9][0-9]{0,4})?)(?![a-z0-9_.-])"
+)
+HOME = re.compile(
+    r"(?<![a-z0-9_.-])((?:~|/(?:home|Users)/[^\s/<>\"'`:\[]+|/root|"
+    r"/(?:var/lib|Library)/[^\s/<>\"'`:\[]+|[a-z]:\\Users\\[^\s\\<>\"'`\[]+)"
+    r"(?:[/\\][^\s<>\"'`:\[]*)?)",
+    re.I,
+)
 OWNER_FIELD = re.compile(
-    r"(?i)\b(?:default_)?(?:github_)?(?:code_)?owner\b\s*(?::\s*[a-z0-9_<>, &'-]+)?(?:=|:)\s*[\"']([a-z][a-z0-9_-]{0,100})[\"']"
+    r"(?i)\b(?:default_)?(?:github_)?(?:code_)?owner\b\s*"
+    r"(?::\s*[a-z0-9_<>, &'-]+)?(?:=|:)\s*[\"']([a-z][a-z0-9_-]{0,100})[\"']"
 )
 SEAT = re.compile(r"([\"'`])((?:linux|mac|win)[0-9]+|[wr][0-9]+)\1", re.I)
 QUOTED_ROLE = re.compile(r"([\"'`])(controller|triage|architect|coord)\1", re.I)
 SEAT_FIELD = re.compile(
-    r"(?i)\b(?:seat|recipient|sender|controller|coordinator)(?:_seat)?\b\s*(?::\s*[a-z0-9_<>, &'-]+)?(?:=|:)\s*[\"']([a-z][a-z0-9_-]{0,100})[\"']"
+    r"(?i)\b(?:seat|recipient|sender|controller|coordinator)(?:_seat)?\b\s*"
+    r"(?::\s*[a-z0-9_<>, &'-]+)?(?:=|:)\s*[\"']([a-z][a-z0-9_-]{0,100})[\"']"
 )
 MODEL_FIELD = re.compile(
-    r"(?i)\bmodel\b\s*(?::\s*[a-z0-9_<>, &'-]+)?(?:=|:)\s*[\"']([a-z][a-z0-9./_-]{0,100})[\"']"
+    r"(?i)\bmodel\b\s*(?::\s*[a-z0-9_<>, &'-]+)?(?:=|:)\s*"
+    r"[\"']([a-z][a-z0-9./_-]{0,100})[\"']"
+)
+BRANCH_FIELD = re.compile(
+    r"(?i)\bbranch_prefix\b\s*(?::\s*[a-z0-9_<>, &'-]+)?(?:=|:)\s*[\"']([^\"']+)[\"']"
+)
+REPO_FIELD = re.compile(
+    r"(?i)\b(?:repo|repository|wrapper|source_repo|landing_repo|receipt_carry_repo)\b\s*"
+    r"(?::\s*[a-z0-9_<>, &'-]+)?(?:=|:)\s*[\"']([a-z0-9][a-z0-9_.-]*)[\"']"
 )
 CODEOWNER = re.compile(r"(?<![a-z0-9_-])@([a-z0-9][a-z0-9-]{0,100})(?![a-z0-9_-])", re.I)
 KNOWN_PORT = re.compile(r"(?<![0-9]):(22|443|3128|4222|4223|8443)(?![0-9])")
 NAMED_PORT = re.compile(
-    r"(?i)\b[a-z_]*(?:port|listen|endpoint)[a-z_]*\s*(?::\s*[a-z0-9_<>, &'-]+)?(?:=|:)\s*[\"']?([1-9][0-9]{1,4})(?![0-9.])"
+    r"(?i)\b[a-z_]*(?:port|listen|endpoint)[a-z_]*\s*"
+    r"(?::\s*[a-z0-9_<>, &'-]+)?(?:=|:)\s*[\"']?([1-9][0-9]{1,4})(?![0-9.])"
 )
 URL_OWNER = re.compile(
     r"(?i)\b(?:https?|ssh|git)://[^\s/<>\"'`\\]+/([a-z0-9][a-z0-9_-]{0,100})/[^\s<>\"'`]+"
 )
 NON_OWNERS = {
-    "api", "assets", "archive", "archives", "auth", "blobs", "css2", "docs", "download",
-    "coding", "downloads", "en", "guide", "latest", "login", "o", "oauth", "oauth2", "organizations", "orgs", "questions",
-    "reference", "releases", "repos", "repositories", "strings", "ubuntu", "uploads", "users", "v1", "v2", "www",
+    "api", "assets", "archive", "archives", "auth", "blobs", "code", "coding", "css2",
+    "docs", "download", "downloads", "en", "guide", "latest", "login", "o", "oauth",
+    "oauth2", "organizations", "orgs", "questions", "reference", "releases", "repos",
+    "repositories", "strings", "ubuntu", "uploads", "users", "v1", "v2", "www",
 }
 KNOWN_OWNER = re.compile(r"(?<![a-z0-9_-])(hhenson)(?![a-z0-9_-])", re.I)
 RAW_STRING = re.compile(r"(?:b?r)(#+)?\"")
 LIFETIME = re.compile(r"'[a-zA-Z_][a-zA-Z0-9_]*\b(?!')")
+CFG_TEST = re.compile(
+    r"(?m)^[ \t]*#\s*\[\s*cfg\s*\(\s*(?:test\s*\)|all\s*\([^)]*\btest\b[^)]*\)\s*\))\s*\]"
+)
+AUDITED_VALUES = [
+    "@codex review", "bridge@hgl-ai.invalid", "builder@hgl-ai.invalid",
+    "chatgpt-codex-connector", "hgl-lander", "_hgl-bot", "_hgl-build", "_hgl-ai",
+    "io.github.hhenson.hgl-ai", "hgl-compiler", "hgl_core", "hgl_spec", "homebrew-hgraph",
+    "hgl-project", "hgl_std", "hgl-runtime", "hgraph", ".claude/skills", ".codex/skills",
+    ".gemini/config/skills", ".kimi-code/skills", ".config/hgl-ai", ".local/share/hgl-ai",
+    ".cache/hgl-ai", ".config/gh", ".claude", ".codex", ".gemini", ".kimi-code", ".gitconfig",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5", "claude-haiku-5-5", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-luna",
+    "gpt-6.1-terra", "gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash",
+    "kimi-code/k3.1-pro", "kimi-code/k3", "kimi-code/kimi-for-coding",
+]
+AUDITED_LOOKUP = {value.lower(): value for value in AUDITED_VALUES}
+AUDITED = re.compile(
+    r"(?<![a-z0-9_-])(" + "|".join(re.escape(value) for value in sorted(AUDITED_VALUES, key=len, reverse=True)) + r")(?![a-z0-9_-])",
+    re.I,
+)
+GUIDANCE_GITHUB = re.compile(r"(?<![a-z0-9_-])(GitHub)(?![a-z0-9_-])", re.I)
+GUIDANCE_FILES = {"crates/bridge/src/prompt.rs", "skill/SKILL.md", "skill/controller-runbook.md"}
+HGL_AI_CONFIG = re.compile(r"([\"'`])(hgl-ai)\1", re.I)
+PLACEHOLDER_ROOTS = {"example", "examples", "fixture", "fixtures", "name", "user", "username", "service"}
 
 
 @dataclass(frozen=True)
@@ -82,19 +126,41 @@ class Finding:
     line: int
     category: str
     literal: str
+    start: int
+    end: int
 
 
 def normalize(text: str) -> str:
-    return text.replace(r"\.", ".").replace(r"\/", "/").replace("[.]", ".")
+    return text.replace(r"\\", "\\").replace(r"\.", ".").replace(r"\/", "/").replace("[.]", ".")
+
+
+def placeholder_segment(value: str) -> bool:
+    value = value.lower()
+    return value in PLACEHOLDER_ROOTS or any(marker in value for marker in ("$", "{", "}", "<", ">", "[", "]"))
 
 
 def synthetic(literal: str) -> bool:
     value = literal.lower().rstrip(".,;:")
-    if any(marker in value for marker in ("$", "{", "}", "<", ">", "[", "]")):
-        return True
     if value in {"~", "~/"}:
         return True
+    path = value.replace("\\", "/")
+    is_path = path.startswith(("/", "~")) or re.match(r"^[a-z]:/users/", path)
+    if is_path:
+        parts = [part for part in path.split("/") if part]
+        if any(part in {"example", "examples", "fixture", "fixtures"} for part in parts):
+            return True
+        if parts[:1] == ["home"] or parts[:1] == ["users"]:
+            return len(parts) > 1 and placeholder_segment(parts[1])
+        if parts[:2] in (["var", "lib"], ["library"]):
+            return len(parts) > 2 and placeholder_segment(parts[2])
+        if len(parts) > 2 and parts[0].endswith(":") and parts[1] == "users":
+            return placeholder_segment(parts[2])
+        return False
+    if any(marker in value for marker in ("$", "{", "}", "<", ">", "[", "]")):
+        return True
     host = value.rsplit("@", 1)[-1].split(":", 1)[0]
+    if host in {"host", "hostname", "authority", "server"}:
+        return True
     if any(host == suffix or host.endswith("." + suffix) for suffix in ("example.com", "example.net", "example.org")):
         return True
     labels = host.split(".")
@@ -103,54 +169,66 @@ def synthetic(literal: str) -> bool:
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
-        pass
-    else:
-        return any(address in ipaddress.ip_network(network) for network in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"))
-    if value.startswith(("/", "~")):
-        parts = set(PurePosixPath(value).parts)
-        return bool(parts & {"example", "examples", "fixture", "fixtures", "<home>", "{home}", "$HOME"})
-    return False
+        return False
+    return any(
+        address in ipaddress.ip_network(network)
+        for network in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24")
+    )
 
 
 def trim_path(value: str) -> str:
-    return value.rstrip(".,;:!?)]}")
+    return value.rstrip(".,;:!?)]")
 
 
 def findings(path: str, text: str, generated: bool = False) -> list[Finding]:
     result: list[Finding] = []
 
-    def add(match: re.Match, category: str, literal: str):
+    def add(match: re.Match, category: str, literal: str, group: int = 1):
         literal = trim_path(literal)
-        if literal and not synthetic(literal):
-            result.append(Finding(path, text.count("\n", 0, match.start()) + 1, category, literal))
+        audited = AUDITED_LOOKUP.get(literal.lower())
+        if audited:
+            literal = audited
+        elif category in {"authority", "host", "address"}:
+            literal = literal.lower()
+        if category == "owner" and literal.lower() == "owner":
+            return
+        if category == "model" and literal.lower() in {"none", "vendor-model"}:
+            return
+        if not audited and (not literal or synthetic(literal)):
+            return
+        start, end = match.span(group)
+        result.append(Finding(path, text.count("\n", 0, match.start()) + 1, category, literal, start, end))
 
     for match in URL.finditer(text):
-        authority = match.group(1).rstrip(".,;:")
-        add(match, "authority", authority.lower())
+        add(match, "authority", match.group(1).rstrip(".,;:"))
     if not generated:
         for match in DOMAIN.finditer(text):
-            literal = match.group(1).lower()
-            tld = literal.split(":", 1)[0].split(".")[-1]
+            literal = match.group(1)
+            tld = literal.split(":", 1)[0].split(".")[-1].lower()
             if tld in DOMAIN_TLDS and tld not in SOURCE_EXTENSIONS:
                 add(match, "host", literal)
         for match in DOMAIN_SUFFIX.finditer(text):
-            literal = match.group(1).lower()
-            if literal.rsplit(".", 1)[-1] in DOMAIN_TLDS:
+            literal = match.group(1)
+            if literal.rsplit(".", 1)[-1].lower() in DOMAIN_TLDS:
                 add(match, "host", literal)
         for match in URL_OWNER.finditer(text):
             owner = match.group(1)
-            if owner.lower() not in NON_OWNERS and not synthetic(owner):
+            if owner.lower() not in NON_OWNERS:
                 add(match, "owner", owner)
         for match in OWNER_FIELD.finditer(text):
-            if not synthetic(match.group(1)):
-                add(match, "owner", match.group(1))
+            add(match, "owner", match.group(1))
         for match in SEAT_FIELD.finditer(text):
             add(match, "seat", match.group(1))
         for match in MODEL_FIELD.finditer(text):
             add(match, "model", match.group(1))
+        for match in BRANCH_FIELD.finditer(text):
+            add(match, "branch", match.group(1))
+        for match in REPO_FIELD.finditer(text):
+            if match.group(1).lower() in {"hgl-ai", "hgraph"}:
+                add(match, "repository", match.group(1))
         for regex, category in ((SSH_AUTHORITY, "authority"), (LOCALHOST, "host")):
             for match in regex.finditer(text):
-                add(match, category, match.group(1).lower())
+                add(match, category, match.group(1))
         if path == ".github/CODEOWNERS":
             for match in CODEOWNER.finditer(text):
                 add(match, "owner", match.group(1))
@@ -159,15 +237,34 @@ def findings(path: str, text: str, generated: bool = False) -> list[Finding]:
         rules.extend(((SEAT, "seat", 2), (QUOTED_ROLE, "seat", 2)))
     for regex, category, group in rules:
         for match in regex.finditer(text):
-            add(match, category, match.group(group))
+            add(match, category, match.group(group), group)
     if not generated:
         for regex in (KNOWN_PORT, NAMED_PORT):
             for match in regex.finditer(text):
                 add(match, "port", match.group(1))
+        for match in AUDITED.finditer(text):
+            add(match, "audited", match.group(1))
+        if path in GUIDANCE_FILES:
+            for match in GUIDANCE_GITHUB.finditer(text):
+                add(match, "provider", match.group(1))
+        if path == "crates/config/src/github.rs":
+            for match in HGL_AI_CONFIG.finditer(text):
+                add(match, "repository", match.group(2), 2)
+    return dedup(result)
+
+
+def dedup(items: list[Finding]) -> list[Finding]:
+    seen = set()
+    result = []
+    for item in items:
+        key = (item.literal, item.start, item.end)
+        if key not in seen:
+            seen.add(key)
+            result.append(item)
     return result
 
 
-def mask_rust_tests(text: str) -> str:
+def rust_code(text: str) -> str:
     masked = list(text)
     i = 0
     block_depth = 0
@@ -234,39 +331,63 @@ def mask_rust_tests(text: str) -> str:
                     i += 1
             continue
         i += 1
-    code = "".join(masked)
+    return "".join(masked)
+
+
+def mask_rust_tests(text: str) -> str:
+    code = rust_code(text)
     chars = list(text)
     excluded = []
-    attributes = re.finditer(r"(?m)^[ \t]*#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]", text)
-    for attribute in attributes:
-        opening = text.find("{", attribute.end())
-        if opening < 0:
+    for attribute in CFG_TEST.finditer(code):
+        boundary = None
+        for i in range(attribute.end(), len(code)):
+            if code[i] in ";,{":
+                boundary = i
+                break
+        if boundary is None:
             continue
-        depth = 0
-        for i in range(opening, len(code)):
-            if code[i] == "{":
-                depth += 1
-            elif code[i] == "}":
-                depth -= 1
-                if depth == 0:
-                    excluded.append((attribute.start(), i + 1))
-                    break
+        end = boundary + 1
+        if code[boundary] == "{":
+            depth = 0
+            for i in range(boundary, len(code)):
+                if code[i] == "{":
+                    depth += 1
+                elif code[i] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = i + 1
+                        break
+            else:
+                continue
+            while end < len(code) and code[end] in " \t":
+                end += 1
+            if end < len(code) and code[end] == ";":
+                end += 1
+        excluded.append((attribute.start(), end))
     for start, end in excluded:
         chars[start:end] = [c if c == "\n" else " " for c in text[start:end]]
     return "".join(chars)
 
 
 def selected(path: str) -> bool:
-    if path in TOOL_FILES or path.startswith(GENERATED) or path in {"Cargo.lock", "crates/console/web/package-lock.json"}:
+    if path in TOOL_FILES or path.startswith(GENERATED):
+        return False
+    if path in {"Cargo.lock", "crates/console/web/package-lock.json"}:
         return False
     parts = PurePosixPath(path).parts
     name = PurePosixPath(path).name
     if any(part in {"tests", "test", "fixtures", "fixture", "examples", "example"} for part in parts):
         return False
-    if name in {"tests.rs", "test.rs", "live_tests.rs"} or ".test." in name or name.startswith(("test_", "test-")) or name.endswith("_test.rs"):
+    if name in {"tests.rs", "test.rs", "live_tests.rs"} or ".test." in name or name.endswith("_test.rs"):
         return False
-    suffix = PurePosixPath(path).suffix
-    return suffix in TEXT_SUFFIXES or name.startswith("Containerfile") or path.startswith("packaging/") or path == ".github/CODEOWNERS"
+    if name.startswith(("test_", "test-")) and not path.startswith("ci/"):
+        return False
+    return (
+        PurePosixPath(path).suffix in TEXT_SUFFIXES
+        or name.startswith("Containerfile")
+        or path.startswith("packaging/")
+        or path == ".github/CODEOWNERS"
+    )
 
 
 def read(path: Path) -> str | None:
@@ -290,6 +411,8 @@ def load_baseline(root: Path) -> list[Entry]:
         file, literal, count, disposition, reason = fields
         if not file or not literal or not reason or disposition not in {"deployment", "protocol", "provenance"}:
             raise ValueError(f"{BASELINE}:{number}: empty field or invalid disposition")
+        if file == GENERATED and disposition != "provenance":
+            raise ValueError(f"{BASELINE}:{number}: generated entries require provenance disposition")
         if not count.isdigit() or int(count) < 1:
             raise ValueError(f"{BASELINE}:{number}: count must be positive")
         entries.append(Entry(file, literal, int(count), disposition, reason))
@@ -307,11 +430,10 @@ def tracked(root: Path, pattern: str | None = None) -> list[str]:
     return subprocess.check_output(command).decode().split("\0")[:-1]
 
 
-def scan(root: Path, entries: list[Entry]) -> tuple[list[str], dict[str, str], dict[str, list[Finding]]]:
+def scan(root: Path, entries: list[Entry]) -> tuple[list[str], dict[str, list[Finding]]]:
     by_path = defaultdict(dict)
     for entry in entries:
         by_path[entry.path][entry.literal] = entry
-    texts = {}
     all_findings = defaultdict(list)
     errors = []
     for path in tracked(root):
@@ -323,50 +445,65 @@ def scan(root: Path, entries: list[Entry]) -> tuple[list[str], dict[str, str], d
         if path.endswith(".rs"):
             text = mask_rust_tests(text)
         text = normalize(text)
-        texts[path] = text
         all_findings[path] = findings(path, text)
-    for path in sorted(set(texts) | {key for key in by_path if not key.endswith("/")}):
-        text = texts.get(path, "")
+    for path in sorted(set(all_findings) | {key for key in by_path if not key.endswith("/")}):
         found = all_findings[path]
-        generic = Counter(item.literal for item in found)
+        actual = Counter(item.literal for item in found)
         categories = {item.literal: item.category for item in found}
         first_line = {item.literal: item.line for item in reversed(found)}
-        for literal in sorted(set(generic) | set(by_path[path])):
+        for literal in sorted(set(actual) | set(by_path[path])):
             entry = by_path[path].get(literal)
-            actual = text.count(literal) if entry else generic[literal]
             if entry is None:
-                errors.append(f"{path}:{first_line[literal]}: new {categories[literal]} literal {literal!r} ({generic[literal]} occurrence(s))")
-            elif actual != entry.count:
-                action = "delete or reconcile the resolved baseline entry" if actual < entry.count else "additional occurrences are rejected"
-                errors.append(f"{path}: baseline {literal!r}: expected {entry.count}, found {actual}; {action}")
-    return errors, texts, all_findings
+                errors.append(
+                    f"{path}:{first_line[literal]}: new {categories[literal]} literal "
+                    f"{literal!r} ({actual[literal]} occurrence(s))"
+                )
+            elif actual[literal] != entry.count:
+                action = (
+                    "delete or reconcile the resolved baseline entry"
+                    if actual[literal] < entry.count
+                    else "additional occurrences are rejected"
+                )
+                errors.append(
+                    f"{path}: baseline {literal!r}: expected {entry.count}, "
+                    f"found {actual[literal]}; {action}"
+                )
+    return errors, all_findings
 
 
-def scan_generated(root: Path, entries: list[Entry], source_texts: dict[str, str], source_findings: dict[str, list[Finding]]) -> list[str]:
+def scan_generated(
+    root: Path,
+    entries: list[Entry],
+    source_findings: dict[str, list[Finding]],
+) -> list[str]:
     generated_entries = {entry.literal: entry for entry in entries if entry.path == GENERATED}
-    source_literals = {item.literal for path, items in source_findings.items() if path.startswith(WEB_SOURCE) for item in items}
-    source_literals |= {entry.literal for entry in entries if entry.path.startswith(WEB_SOURCE) and entry.literal in source_texts.get(entry.path, "")}
-    texts = {}
+    source_literals = {
+        item.literal
+        for path, items in source_findings.items()
+        if path.startswith(WEB_SOURCE)
+        for item in items
+    }
     found = defaultdict(list)
     for path in tracked(root, GENERATED + "*"):
         text = read(root / path)
-        if text is None:
-            continue
-        text = normalize(text)
-        texts[path] = text
-        found[path] = findings(path, text, generated=True)
-    combined = "\n".join(texts.values())
-    generic = Counter(item.literal for items in found.values() for item in items)
+        if text is not None:
+            found[path] = findings(path, normalize(text), generated=True)
+    actual = Counter(item.literal for items in found.values() for item in items)
     locations = {item.literal: item for items in found.values() for item in reversed(items)}
     errors = []
-    for literal in sorted(set(generic) | set(generated_entries)):
+    for literal in sorted(set(actual) | set(generated_entries)):
         entry = generated_entries.get(literal)
-        actual = combined.count(literal) if entry else generic[literal]
-        if entry and actual != entry.count:
-            errors.append(f"{GENERATED}: generated baseline {literal!r}: expected {entry.count}, found {actual}")
+        if entry and actual[literal] != entry.count:
+            errors.append(
+                f"{GENERATED}: generated baseline {literal!r}: expected {entry.count}, "
+                f"found {actual[literal]}"
+            )
         elif not entry and literal not in source_literals:
             item = locations[literal]
-            errors.append(f"{item.path}:{item.line}: generated {item.category} literal {literal!r} has no first-party source or reviewed provenance")
+            errors.append(
+                f"{item.path}:{item.line}: generated {item.category} literal {literal!r} "
+                "has no first-party source or reviewed provenance"
+            )
     return errors
 
 
@@ -381,18 +518,19 @@ def main() -> int:
     except ValueError as error:
         print(error, file=sys.stderr)
         return 2
-    errors, texts, found = scan(root, entries)
-    errors.extend(scan_generated(root, entries, texts, found))
+    errors, found = scan(root, entries)
+    errors.extend(scan_generated(root, entries, found))
     for error in errors:
         print(error, file=sys.stderr)
-    counts = Counter(entry.disposition for entry in entries if entry.path != GENERATED)
+    counts = Counter(entry.disposition for entry in entries)
     occurrences = Counter()
     for entry in entries:
-        if entry.path != GENERATED:
-            occurrences[entry.disposition] += entry.count
+        occurrences[entry.disposition] += entry.count
+    generated = sum(entry.disposition == "provenance" for entry in entries if entry.path == GENERATED)
     print(
-        f"deployment-literal baseline: {counts['deployment']} entries / {occurrences['deployment']} deployment occurrences; "
-        f"{counts['protocol']} protocol and {counts['provenance']} provenance exceptions; audit {AUDIT}"
+        f"deployment-literal baseline: {counts['deployment']} entries / "
+        f"{occurrences['deployment']} deployment occurrences; {counts['protocol']} protocol and "
+        f"{counts['provenance']} provenance exceptions ({generated} generated); audit {AUDIT}"
     )
     if args.inventory:
         for entry in entries:

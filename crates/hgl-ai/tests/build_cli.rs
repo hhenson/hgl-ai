@@ -1200,8 +1200,17 @@ fn hgl_recipe_selects_crate_changes_and_skips_docs() {
             };
             assert_eq!(step["status"], expected, "{path} {name}");
         }
+        let guard = steps
+            .iter()
+            .find(|s| s["name"] == "deployment-literals")
+            .unwrap();
+        assert_eq!(guard["status"], "pass", "{path} deployment-literals");
         if selected.is_empty() {
-            assert!(steps.iter().all(|s| s["status"] == "skipped"));
+            assert!(
+                steps
+                    .iter()
+                    .all(|s| s["name"] == "deployment-literals" || s["status"] == "skipped")
+            );
         }
     }
 }
