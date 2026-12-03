@@ -90,6 +90,12 @@ pub(crate) enum Fact {
     /// As a replay, but the branch under the operation's name holds something that is not
     /// this operation's.
     MergeReplayFindsAnotherBranch,
+    /// The destination already holds exactly the merge when the update is made.
+    MergeDestinationAlreadyHoldsResult,
+    /// The temporary branch was replaced between being read and being removed.
+    MergeTemporaryBranchReplacedBeforeRemoval,
+    /// Nothing of an earlier attempt is left.
+    MergeNothingLeftBehind,
     MergeAnsweredWithoutCommit,
     ThreadOpen,
     ThreadResolved,
@@ -489,6 +495,40 @@ pub(crate) async fn branch_merges<H: Harness>(h: &H) {
         .unwrap();
     assert_eq!(outcome, BranchMergeOutcome::Moved);
     assert_eq!(run.removals(), 0);
+
+    // Another writer already set the branch to this very merge: not this call's update.
+    let run = h.run(Fact::MergeDestinationAlreadyHoldsResult);
+    let outcome = run
+        .forge()
+        .merge_into_branch(REPO, &merge(), &none())
+        .await
+        .unwrap();
+    assert_eq!(outcome, BranchMergeOutcome::Moved);
+    assert_eq!(run.destination_updates(), 0);
+
+    // The removal of the operation's branch is conditional on what was seen; one that was
+    // replaced meanwhile survives, and the merge that was made still stands.
+    let run = h.run(Fact::MergeTemporaryBranchReplacedBeforeRemoval);
+    let outcome = run
+        .forge()
+        .merge_into_branch(REPO, &merge(), &none())
+        .await
+        .unwrap();
+    assert_eq!(outcome, BranchMergeOutcome::Merged { commit: sha('e') });
+
+    // Recovery that settled a published merge removes what it left, only if it is ours.
+    for (fact, removed) in [
+        (Fact::MergeReplayAfterPublication, 1),
+        (Fact::MergeReplayFindsAnotherBranch, 0),
+        (Fact::MergeNothingLeftBehind, 0),
+    ] {
+        let run = h.run(fact.clone());
+        run.forge()
+            .finish_branch_merge(REPO, &merge(), &none())
+            .await
+            .unwrap();
+        assert_eq!(run.removals(), removed, "{fact:?}");
+    }
 
     let run = h.run(Fact::MergeAnsweredWithoutCommit);
     assert!(

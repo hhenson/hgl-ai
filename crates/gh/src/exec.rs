@@ -17,6 +17,28 @@ mod controller_merge;
 pub(crate) use controller_merge::submit_under as submit_landing_under;
 pub use controller_merge::{LandingWrite, MergeRequest};
 
+/// A conditional update of one branch of a repository's remote ([`Gh::update_branch_if`]).
+#[derive(Debug, Clone, Copy)]
+pub struct BranchUpdate<'a> {
+    pub url: &'a str,
+    pub branch: &'a str,
+    /// The commit the branch becomes; `None` removes the branch.
+    pub commit: Option<&'a str>,
+    /// The commit the branch must still hold for the update to be made.
+    pub expected: &'a str,
+    pub token: Option<&'a str>,
+}
+
+/// What a conditional branch update did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchUpdated {
+    /// This call changed the branch.
+    Done,
+    /// The branch already held the commit asked for (another writer made the same update, or
+    /// an earlier attempt did): nothing was done by this call.
+    AlreadyThere,
+}
+
 /// What one `gh` run returned.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Output {
@@ -39,18 +61,18 @@ pub trait Gh: Sync {
         async { Err(crate::invalid("this runner cannot publish release tags")) }
     }
 
-    /// Move `branch` of the repository at `url` from `expected` to `commit` only if it still
-    /// holds `expected`: the Git protocol's own old-value check, made by the server, so a
-    /// push between the caller's read and this update cannot be overwritten. `Err` when the
-    /// branch was not moved (it holds something else, or the push failed).
+    /// Move `update.branch` of the repository at `update.url` from `update.expected` to
+    /// `update.commit` (or remove it) only if it still holds `expected`: the Git protocol's own
+    /// old-value check, made by the server, so a push between the caller's read and this
+    /// update cannot be overwritten. Every guard is checked again after the commit was
+    /// fetched and right before the push. `Err` when the branch was not changed (it holds
+    /// something else, or the push failed); [`BranchUpdated::AlreadyThere`] when it already
+    /// held the commit, so nothing was done by this call.
     fn update_branch_if(
         &self,
-        _url: &str,
-        _branch: &str,
-        _commit: &str,
-        _expected: &str,
-        _token: Option<&str>,
-    ) -> impl Future<Output = Result<()>> + Send {
+        _update: &BranchUpdate<'_>,
+        _guards: &[crate::guard::Guard<'_>],
+    ) -> impl Future<Output = Result<BranchUpdated>> + Send {
         async {
             Err(crate::invalid(
                 "this runner cannot update a branch conditionally",
@@ -475,16 +497,14 @@ impl Gh for GhCli {
 
     async fn update_branch_if(
         &self,
-        url: &str,
-        branch: &str,
-        commit: &str,
-        expected: &str,
-        token: Option<&str>,
-    ) -> Result<()> {
-        let token = token
+        update: &BranchUpdate<'_>,
+        guards: &[crate::guard::Guard<'_>],
+    ) -> Result<BranchUpdated> {
+        let token = update
+            .token
             .or(self.token.as_deref())
             .ok_or_else(|| crate::invalid("a branch update requires a fixed credential"))?;
-        crate::bump::update_branch_if(url, branch, commit, expected, token).await
+        crate::bump::update_branch_if(update, token, guards).await
     }
 
     async fn landing_write(&self, request: &MergeRequest, write: LandingWrite) -> Result<Output> {
@@ -1961,32 +1981,44 @@ pub(crate) mod fake {
 
     impl Gh for FakeGh {
         scripted_landing!();
-        /// Scripted: the call `git-push-if BRANCH COMMIT EXPECTED` is answered by the rules; a
-        /// refusal is an error, as the real push's would be.
+        /// Scripted: the call `git-push-if BRANCH COMMIT EXPECTED` (or `git-delete-if BRANCH
+        /// EXPECTED`) is answered by the rules, after the guards; an answer that says
+        /// "up-to-date" is [`BranchUpdated::AlreadyThere`] and a refusal is an error, as the
+        /// real push's would be.
         async fn update_branch_if(
             &self,
-            _url: &str,
-            branch: &str,
-            commit: &str,
-            expected: &str,
-            token: Option<&str>,
-        ) -> Result<()> {
-            let args = vec![
-                "git-push-if".to_string(),
-                branch.to_string(),
-                commit.to_string(),
-                expected.to_string(),
-            ];
+            update: &BranchUpdate<'_>,
+            guards: &[crate::guard::Guard<'_>],
+        ) -> Result<BranchUpdated> {
+            let args = match update.commit {
+                Some(commit) => vec![
+                    "git-push-if".to_string(),
+                    update.branch.to_string(),
+                    commit.to_string(),
+                    update.expected.to_string(),
+                ],
+                None => vec![
+                    "git-delete-if".to_string(),
+                    update.branch.to_string(),
+                    update.expected.to_string(),
+                ],
+            };
             let shown = args.join(" ");
-            let out = self.exec_with_token(args, None, token).await?;
-            if out.ok {
-                Ok(())
-            } else {
-                Err(Error::Command {
+            for guard in guards {
+                guard.check(&shown).await?;
+            }
+            let out = self.exec_with_token(args, None, update.token).await?;
+            if !out.ok {
+                return Err(Error::Command {
                     args: shown,
                     msg: out.stderr,
-                })
+                });
             }
+            Ok(if out.stdout.contains("up-to-date") {
+                BranchUpdated::AlreadyThere
+            } else {
+                BranchUpdated::Done
+            })
         }
 
         fn git_write_token(&self) -> Result<Option<&str>> {

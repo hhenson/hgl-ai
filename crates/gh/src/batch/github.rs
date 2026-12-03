@@ -36,9 +36,14 @@ impl<G: Gh> Service<'_, G> {
         Ok(exec::flatten(pages))
     }
 
+    /// The target is on a forge this caller can read from, and the identity its writes are made
+    /// as (the repository's own credential, not the executor's) is a trusted note author.
     pub(super) async fn github_writer(&self) -> Result<()> {
-        let user = self.get("user").await?;
-        if !self.trusted_author(&user) {
+        forge::require_default_profile(self.settings, self.repo, "batch")?;
+        let login = forge::for_repo(self.gh, self.settings, self.repo)?
+            .writer_login()
+            .await?;
+        if !self.trusted_author(&serde_json::json!({ "login": login })) {
             return Err(invalid(
                 "batch writes require an authenticated GitHub note author",
             ));
@@ -291,7 +296,8 @@ impl<G: Gh> Service<'_, G> {
         let existing = self
             .list(&self.repo_path(&format!(
                 "pulls?state=all&base=main&head={}:{}&per_page=100",
-                self.settings.owner, branch,
+                self.settings.owner_for(self.repo),
+                branch,
             )))
             .await?;
         match existing.as_slice() {

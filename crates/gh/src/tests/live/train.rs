@@ -1777,6 +1777,90 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
 
 struct AllowMerge;
 
+/// Review finding 2 on #869: a train write of a repository whose forge is not the default
+/// GitHub is refused before any read or recorded change, not after a read of the default host
+/// found the comment it would have posted. The scripted executor has no answer to give, so
+/// any call would show as an error of another kind.
+#[tokio::test]
+async fn a_repository_on_another_forge_is_refused_before_any_read_or_record() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let mut s = settings();
+    s.resolved_repos.insert(
+        s.repo_name("alpha"),
+        crate::forge::ResolvedRepo::new(
+            "alpha",
+            crate::forge::ForgeProvider::Github,
+            "hhenson",
+            "https://ghe.example/web",
+            "https://ghe.example/service/v3",
+            "https://ghe.example/web/hhenson/alpha.git",
+        ),
+    );
+    let head = "a".repeat(40);
+    let ahead = "b".repeat(40);
+    let lock = LandLock::acquire(&b, "alpha", "setup", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, "alpha").await.unwrap();
+    snap.train.cars.push(train::Car {
+        pr: 7,
+        own: head.clone(),
+        ready_at: "20261129T000000Z".into(),
+        head: head.clone(),
+        ahead: None,
+        merge: None,
+        asked: None,
+        asked_at: None,
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
+        review_asked: None,
+        rebuild: false,
+        unproven: false,
+        tool_merges: vec![],
+    });
+    let gh = FakeGh::default();
+    let unsupported = |r: Result<(), Error>| {
+        assert!(matches!(r, Err(Error::Unsupported(_))), "{r:?}");
+    };
+    unsupported(
+        train::sendback(
+            &gh,
+            &s,
+            &b,
+            "alpha",
+            &lock,
+            &mut snap,
+            0,
+            &ahead,
+            &AllowMerge,
+        )
+        .await,
+    );
+    unsupported(train::leave_failed(&gh, &s, &b, "alpha", &lock, &mut snap, 0, &AllowMerge).await);
+    unsupported(
+        train::merge_car(
+            &gh,
+            &s,
+            &b,
+            "alpha",
+            &lock,
+            &mut snap,
+            0,
+            &ahead,
+            "unused",
+            false,
+            &AllowMerge,
+        )
+        .await
+        .map(|_| ()),
+    );
+    assert!(gh.calls().is_empty(), "{:?}", gh.calls());
+    assert!(snap.train.pending.is_none(), "nothing was recorded");
+    lock.release().await;
+}
+
 #[tokio::test]
 async fn sendback_refuses_a_retargeted_predecessor_before_recording_or_posting() {
     let Some(h) = hub() else { return };
@@ -3119,7 +3203,13 @@ async fn merge_recovery_proves_tree_parents_and_recorded_response() {
     let commit =
         serde_json::json!({"tree":{"sha":tree},"parents":[{"sha":own},{"sha":ahead}]}).to_string();
     let moved_main = serde_json::json!({"object":{"sha":"c".repeat(40)}}).to_string();
+    // The branch the merge was made on is still there: recovery removes it, as its own.
     let after = FakeGh::default()
+        .on("git-delete-if", "")
+        .on(
+            "git/ref/heads/hgl-merge/",
+            &serde_json::json!({"object":{"sha":own}}).to_string(),
+        )
         .on("git/commits/", &commit)
         .on("pulls/7", &pr(&merged))
         .on("git/ref/heads/main", &moved_main);
@@ -3147,6 +3237,14 @@ async fn merge_recovery_proves_tree_parents_and_recorded_response() {
     assert_eq!(snap.train.cars[0].head, merged);
     assert_eq!(snap.train.cars[0].merge, Some(train::MergeKind::Author));
     assert_eq!(snap.train.cars[0].tool_merges.len(), 1);
+    assert!(
+        after
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("git-delete-if hgl-merge/") && c.ends_with(&own)),
+        "the settled merge's temporary branch is removed by recovery: {:?}",
+        after.calls()
+    );
     assert!(!after.calls().iter().any(|c| c.contains("-X POST")));
     lock.release().await;
 }

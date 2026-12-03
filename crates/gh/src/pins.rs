@@ -240,6 +240,17 @@ async fn read_plan_at<G: Gh>(gh: &G, s: &Settings, wrapper_head: &str) -> Result
     plan(&s.pins, &mains, &subs, have)
 }
 
+/// Every repository the sync reads or writes, the wrapper and each followed repository, is on
+/// the default GitHub, whose host its reads use: refused before anything is read or recorded,
+/// recovery included, for a mixed or other-forge plan.
+fn require_default_profiles(s: &Settings) -> Result<()> {
+    forge::require_default_profile(s, &s.wrapper, "pins")?;
+    for repo in s.pins.iter().filter_map(|p| p.repo.as_deref()) {
+        forge::require_default_profile(s, repo, "pins")?;
+    }
+    Ok(())
+}
+
 /// Raise the pins. Without `bus`, or with `dry_run`, only says what it would do. Once they
 /// are current or landed, the records that owe them are discharged ([`discharge`]).
 pub async fn sync<G: Gh>(
@@ -293,6 +304,7 @@ pub(crate) async fn discharge<G: Gh>(
     repo: &str,
     wait: Duration,
 ) -> Result<Vec<String>> {
+    require_default_profiles(s)?;
     let prefix = progress::key(repo, 0);
     let prefix = prefix.trim_end_matches('0');
     let mut owing = Vec::new();
@@ -423,6 +435,7 @@ async fn sync_pins<G: Gh>(
     o: &PinOpts,
     dry_run: bool,
 ) -> Result<Synced> {
+    require_default_profiles(s)?;
     // A pin pull request merged by an earlier sync whose landing stopped after the merge:
     // finish it first, or the pins read current and its landing is never finished.
     let mut resumed = None;
@@ -512,7 +525,10 @@ async fn sync_pins<G: Gh>(
     let w = s.full(&s.wrapper);
     let open = exec::get(
         gh,
-        &format!("repos/{w}/pulls?state=open&head={}:{branch}", s.owner),
+        &format!(
+            "repos/{w}/pulls?state=open&head={}:{branch}",
+            s.owner_for(&s.wrapper)
+        ),
     )
     .await?;
     let existing = open.as_array().and_then(|a| a.first()).and_then(|pr| {
@@ -563,7 +579,6 @@ async fn sync_pins<G: Gh>(
         None => {
             async {
                 let main = gate::main_head(gh, s, &s.wrapper).await?;
-                forge::require_default_profile(s, &s.wrapper, "pins")?;
                 let forge = forge::for_repo(gh, s, &s.wrapper)?;
                 let fence = forge::Fence::new(Guard::new(Some(bus), None));
                 let published = forge

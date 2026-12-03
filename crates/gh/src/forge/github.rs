@@ -750,15 +750,14 @@ struct ScopedGh<'a, G> {
 impl<G: Gh> Gh for ScopedGh<'_, G> {
     async fn update_branch_if(
         &self,
-        url: &str,
-        branch: &str,
-        commit: &str,
-        expected: &str,
-        token: Option<&str>,
-    ) -> Result<()> {
-        self.gh
-            .update_branch_if(url, branch, commit, expected, token.or(self.token))
-            .await
+        update: &exec::BranchUpdate<'_>,
+        guards: &[crate::guard::Guard<'_>],
+    ) -> Result<exec::BranchUpdated> {
+        let scoped = exec::BranchUpdate {
+            token: update.token.or(self.token),
+            ..*update
+        };
+        self.gh.update_branch_if(&scoped, guards).await
     }
 
     fn git_read_token(&self) -> Option<&str> {

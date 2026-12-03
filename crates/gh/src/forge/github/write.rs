@@ -199,8 +199,11 @@ impl<G: Gh> GithubForge<'_, G> {
         Ok(Some((ours, tip)))
     }
 
-    /// Remove the temporary branch if it is this operation's. One that holds anything else is
-    /// left alone: the name is ours by construction, not by what it holds.
+    /// Remove the temporary branch if it is this operation's, and only while it still holds
+    /// the commit it was seen to hold: the removal is a push that names that commit, which the
+    /// forge checks, so a branch that was replaced between the read and the removal survives.
+    /// One that holds anything else is left alone: the name is ours by construction, not by
+    /// what it holds.
     async fn release_temp_branch(
         &self,
         repo: &str,
@@ -208,22 +211,40 @@ impl<G: Gh> GithubForge<'_, G> {
         temp: &str,
         merge: &BranchMerge,
         fence: &Fence<'_>,
+    ) -> Result<()> {
+        let Some((true, seen)) = self.temp_branch_ours(repo, full, temp, merge).await? else {
+            return Ok(());
+        };
+        fence.check("removing the temporary branch").await?;
+        let url = format!("{}/{full}.git", self.web_base());
+        self.scoped_gh()
+            .update_branch_if(
+                &exec::BranchUpdate {
+                    url: &url,
+                    branch: temp,
+                    commit: None,
+                    expected: &seen,
+                    token: self.read_token.as_deref(),
+                },
+                fence.guards(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// [`Self::release_temp_branch`] after a merge, whose own result it must not change.
+    async fn release_temp_branch_quietly(
+        &self,
+        repo: &str,
+        full: &str,
+        temp: &str,
+        merge: &BranchMerge,
+        fence: &Fence<'_>,
     ) {
-        let result: Result<()> = async {
-            if !matches!(
-                self.temp_branch_ours(repo, full, temp, merge).await?,
-                Some((true, _))
-            ) {
-                return Ok(());
-            }
-            fence.check("removing the temporary branch").await?;
-            let scoped = self.scoped_gh();
-            let path = self.endpoint(&format!("repos/{full}/git/refs/heads/{temp}"));
-            exec::write(&scoped, "DELETE", &path, &[]).await?;
-            Ok(())
-        }
-        .await;
-        if let Err(e) = result {
+        if let Err(e) = self
+            .release_temp_branch(repo, full, temp, merge, fence)
+            .await
+        {
             tracing::warn!("{repo}: could not remove the temporary merge branch: {e}");
         }
     }
@@ -305,18 +326,24 @@ impl<G: Gh> GithubForge<'_, G> {
             };
             fence.check("moving the branch to the merge").await?;
             let url = format!("{}/{full}.git", self.web_base());
+            // The guards are checked again inside the push, after the commit was fetched.
             match self
                 .scoped_gh()
                 .update_branch_if(
-                    &url,
-                    &merge.branch,
-                    &sha,
-                    &merge.expected_head,
-                    self.read_token.as_deref(),
+                    &exec::BranchUpdate {
+                        url: &url,
+                        branch: &merge.branch,
+                        commit: Some(&sha),
+                        expected: &merge.expected_head,
+                        token: self.read_token.as_deref(),
+                    },
+                    fence.guards(),
                 )
                 .await
             {
-                Ok(()) => Ok(BranchMergeOutcome::Merged { commit: sha }),
+                Ok(exec::BranchUpdated::Done) => Ok(BranchMergeOutcome::Merged { commit: sha }),
+                // Another writer already set the branch to this very merge: not this call's.
+                Ok(exec::BranchUpdated::AlreadyThere) => Ok(BranchMergeOutcome::Moved),
                 Err(e) if crate::guard::stopped(&e) => Err(e),
                 // Not moved: the branch holds something else, or the push failed. Which one
                 // is read now; only a branch that no longer holds the expected head is Moved.
@@ -338,6 +365,29 @@ impl<G: Gh> GithubForge<'_, G> {
 }
 
 impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
+    async fn writer_login(&self) -> Result<String> {
+        self.get("user").await?["login"]
+            .as_str()
+            .filter(|login| !login.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| resp("user", "no login"))
+    }
+
+    async fn finish_branch_merge(
+        &self,
+        repo: &str,
+        merge: &BranchMerge,
+        fence: &Fence<'_>,
+    ) -> Result<()> {
+        input_head(&merge.expected_head)?;
+        input_head(&merge.commit)?;
+        input_branch(&merge.branch)?;
+        let full = self.full(repo);
+        let temp = Self::merge_temp_branch(merge);
+        self.release_temp_branch(repo, &full, &temp, merge, fence)
+            .await
+    }
+
     /// The destination is updated by a push that names the head it must still hold, which the
     /// forge checks itself, so the merge is made on a temporary branch that starts at the
     /// expected head and the result is then pushed to the destination under that condition.
@@ -367,13 +417,13 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         if tip != merge.expected_head {
             // A replay after a crash that came after the destination was published finds the
             // destination moved and this operation's branch still there.
-            self.release_temp_branch(repo, &full, &temp, merge, fence)
+            self.release_temp_branch_quietly(repo, &full, &temp, merge, fence)
                 .await;
             return Ok(BranchMergeOutcome::Moved);
         }
         let (result, made) = self.merge_on(repo, &full, merge, &temp, fence).await;
         if made {
-            self.release_temp_branch(repo, &full, &temp, merge, fence)
+            self.release_temp_branch_quietly(repo, &full, &temp, merge, fence)
                 .await;
         }
         result
@@ -664,11 +714,7 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         }
         // An earlier attempt's issue is one this provider's writer made, carrying the
         // operation's marker on a line of its own: not a quotation of it by someone else.
-        let writer = self.get("user").await?["login"]
-            .as_str()
-            .filter(|login| !login.is_empty())
-            .ok_or_else(|| resp("user", "no login"))?
-            .to_owned();
+        let writer = self.writer_login().await?;
         for item in exec::flatten(pages) {
             if item.get("pull_request").is_some() {
                 continue;
