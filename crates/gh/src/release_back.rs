@@ -1793,6 +1793,11 @@ pub(crate) fn canonical_fork_identity(raw: &str) -> Result<String> {
                 canonical_local_path(&path)?
             }
             scheme @ ("http" | "https" | "ssh" | "git") => {
+                if matches!(scheme, "ssh" | "git") && raw.contains('%') {
+                    return Err(invalid(
+                        "FORGE-16: ssh:// and git:// repository URLs must not contain percent-encoding",
+                    ));
+                }
                 let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
                     return Err(invalid("FORGE-16: repository URL must include a host"));
                 };
@@ -1809,11 +1814,6 @@ pub(crate) fn canonical_fork_identity(raw: &str) -> Result<String> {
                 {
                     return Err(invalid(
                         "FORGE-16: repository URL has an empty or ambiguous repository path",
-                    ));
-                }
-                if matches!(scheme, "ssh" | "git") && raw_path.contains('%') {
-                    return Err(invalid(
-                        "FORGE-16: ssh:// and git:// repository URLs must not contain percent-encoding",
                     ));
                 }
                 let path = raw_path.trim_end_matches('/');
@@ -1857,6 +1857,8 @@ pub(crate) fn canonical_fork_identity(raw: &str) -> Result<String> {
         }
         if raw_path.is_empty()
             || raw_path == "/"
+            || raw_path.starts_with(':')
+            || (!raw_path.starts_with('/') && raw_path.as_bytes().get(1) == Some(&b'~'))
             || raw_path.contains('?')
             || raw_path.contains('#')
             || raw_path.contains('\\')

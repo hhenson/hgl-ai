@@ -5252,9 +5252,12 @@ async fn fork_identity_preserves_case_rejects_credentials_and_revalidates_claim_
         );
     }
 
-    // Percent-encoded `ssh://` and `git://` URLs are rejected so URL-decoded `ssh://` cannot
-    // collide with literal scp paths or smuggle `%7e` (`~`).
+    // Percent-encoded `ssh://` and `git://` URLs (in authority OR path) are rejected so
+    // Git's whole-URL `url_decode` cannot collide with plain hosts, literal scp paths, or `%7e`.
     for pct_url in [
+        "ssh://%66orge.example.invalid/repo.git",
+        "ssh://forge.example.%69nvalid/org/repo.git",
+        "git://%66orge.example.invalid/repo.git",
         "ssh://forge.example.invalid/dir%20a/repo.git",
         "ssh://forge.example.invalid/%7ealice/repo.git",
         "ssh://forge.example.invalid/%7E/repo.git",
@@ -5265,14 +5268,49 @@ async fn fork_identity_preserves_case_rejects_credentials_and_revalidates_claim_
             "percent-encoded ssh/git URL must be rejected: {pct_url}"
         );
     }
+
+    // Review 6059 Residual 2: Git's `connect.c` strips the first byte of scp paths whenever the
+    // second byte is `~` (`host:x~alice/repo.git` -> `~alice/repo.git`), and `host::path` invokes
+    // a remote helper. Reject ambiguous non-slash second-character `~` and `::` scp forms, while
+    // preserving valid non-ambiguous spellings.
+    for ambiguous_scp in [
+        "forge.example.invalid:x~alice/repo.git",
+        "forge.example.invalid:x~/org/repo.git",
+        "forge.example.invalid:~~alice/repo.git",
+        "forge.example.invalid:a~/repo.git",
+        "forge.example.invalid::org/repo.git",
+        "forge.example.invalid::/org/repo.git",
+    ] {
+        assert!(
+            canonical_fork_identity(ambiguous_scp).is_err(),
+            "ambiguous scp tilde/remote-helper path must be rejected: {ambiguous_scp}"
+        );
+    }
+    let ssh_abs_xtilde =
+        canonical_fork_identity("ssh://forge.example.invalid/x~alice/repo.git").unwrap();
+    let scp_xytilde = canonical_fork_identity("forge.example.invalid:xy~alice/repo.git").unwrap();
+    assert_eq!(
+        ssh_abs_xtilde,
+        "ssh://forge.example.invalid/x~alice/repo.git"
+    );
+    assert_eq!(
+        scp_xytilde,
+        "ssh-rel://forge.example.invalid/xy~alice/repo.git"
+    );
+    assert_ne!(ssh_abs_xtilde, ssh_tilde_user);
+    assert_ne!(scp_xytilde, ssh_tilde_user);
+
     let scp_literal_pct =
         canonical_fork_identity("forge.example.invalid:/dir%20a/repo.git").unwrap();
     let ssh_literal_space =
         canonical_fork_identity("ssh://forge.example.invalid/dir a/repo.git").unwrap();
     assert_ne!(scp_literal_pct, ssh_literal_space);
 
-    // End-to-end distinctness guard in `write_baseline`: `ssh://host/~alice/repo.git` and
-    // `host:~alice/repo.git` resolve to the same remote repo and MUST be refused before locking.
+    // End-to-end distinctness & validation guards in `write_baseline`:
+    // - `ssh://host/~alice/repo.git` vs `host:~alice/repo.git` refused as identical repo.
+    // - `ssh://%66orge...` (encoded authority) and `host:x~alice/...` (scp second-char tilde)
+    //   refused before locking.
+    let mem_store = MemoryReleaseStore::default();
     let same_fork_port = ScriptedPort::new([(
         "tilde-same",
         "ssh://forge.example.invalid/~alice/repo.git".to_string(),
@@ -5281,7 +5319,6 @@ async fn fork_identity_preserves_case_rejects_credentials_and_revalidates_claim_
         "tilde-same",
         "forge.example.invalid:~alice/repo.git".to_string(),
     )]);
-    let mem_store = MemoryReleaseStore::default();
     let same_err = write_baseline(
         &same_fork_port,
         &same_public_port,
@@ -5298,6 +5335,35 @@ async fn fork_identity_preserves_case_rejects_credentials_and_revalidates_claim_
         same_err.contains("must be distinct repositories"),
         "expected distinct-repository error for ssh://~alice vs scp ~alice, got: {same_err}"
     );
+    for (repo, bad_fork, pub_url) in [
+        (
+            "pct-auth",
+            "ssh://%66orge.example.invalid/org/repo.git",
+            "ssh://forge.example.invalid/org/repo.git",
+        ),
+        (
+            "scp-xtilde",
+            "forge.example.invalid:x~alice/repo.git",
+            "forge.example.invalid:~alice/repo.git",
+        ),
+    ] {
+        let fp = ScriptedPort::new([(repo, bad_fork.to_string())]);
+        let pp = ScriptedPort::new([(repo, pub_url.to_string())]);
+        assert!(
+            write_baseline(
+                &fp,
+                &pp,
+                &mem_store,
+                repo,
+                "main",
+                "0123456789abcdef0123456789abcdef01234567",
+                "holder-1",
+            )
+            .await
+            .is_err(),
+            "write_baseline must reject {bad_fork} before locking"
+        );
+    }
 
     let ssh_at_path =
         canonical_fork_identity("ssh://forge.example.invalid/org/team@v2/repo.git").unwrap();
