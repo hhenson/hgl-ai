@@ -348,7 +348,10 @@ class DumpRoot(unittest.TestCase):
                           ("name: r\ndescription: |\n  # first content\n less\n", "indented 1 where 2 is required"),
                           ("name: r\ndescription: |\n    # first content\n  less\n", "indented 2 where 4 is required"),
                           ("name: r\ndescription: , x\n", "reserves"),
-                          ("name: r\ndescription: - x\n", "reserves")):
+                          ("name: r\ndescription: - x\n", "reserves"),
+                          ("name: r\ndescription: |\n      \n  content\n", "leading blank line of 6 spaces before block content indented 2"),
+                          ("name: r\ndescription: |\n  a\n# comment\n  b\n", "indented line that belongs to no key"),
+                          ("name: r\ndescription: |\n    a\n  # lower comment\n    b\n", "indented line that belongs to no key")):
             with dump({**GOOD, "repo.yml": text}) as d:
                 code, out = run([d])
             self.assertEqual(code, 1, text)
@@ -368,6 +371,11 @@ class DumpRoot(unittest.TestCase):
                      'name: r\ndescription: "tab\\there \\u00e9 \\x41 \\" \\\\ \\/"\n',
                      'name: r\ndescription: "a \\\n  b"\n',
                      "name: r\ntopics:\n  k: v\n  k2: w\nowner: o\n", "name: r\ntopics:\n- a\nowner: o\n",
+                     "name: r\ndescription: |\n    text\n  # a dedented comment\nowner: o\n",
+                     "name: r\ndescription: |2\n     \n  content\n",
+                     "name: r\ndescription: |\n  a\n# comment at column 0\nowner: o\n",
+                     "name: r\ndescription: |\n\n  \n  content\n    deeper\n\n        \nowner: o\n",
+                     "name: r\ndescription: |\n  text\nowner: o\n",
                      "name: r\ndescription: | # c\n  t\n", "name: r\ndescription: |\n  # first content\n  more\n",
                      "name: r\ndescription: |\n  # first\n# a real comment after the block\nowner: o\n",
                      "name: r\ntopics:\n  - k: a:b\n    k2: http://forge.invalid/y\n", "name: r\ndescription: http://forge.invalid/y\n",

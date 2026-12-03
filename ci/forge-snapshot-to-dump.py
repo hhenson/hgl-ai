@@ -368,8 +368,16 @@ for r in reviews_gql:
     # or inconsistent export, and must not replace a dump that has the reviews.
     declared = (r.get("reviews") or {}).get("totalCount")
     rids = [v.get("databaseId") for v in nodes]
+    bids = [v.get("databaseId") for v in bulk]  # the bulk page on its own, before the full list replaces it
     ok = False
-    if None in rids:
+    if None in bids:
+        short.append(f"#{n} (a review without an id on the bulk page)")
+    elif len(set(bids)) != len(bids):
+        # Checked before anything is indexed by id: a repeated id would let a later row overwrite the
+        # submission evidence of an earlier one before the full list is compared with it.
+        twice = sorted({i for i in bids if bids.count(i) > 1})[0]
+        short.append(f"#{n} (review id {twice} appears more than once on the bulk page)")
+    elif None in rids:
         short.append(f"#{n} (a review without an id)")
     elif len(set(rids)) != len(rids):
         again = sorted({i for i in rids if rids.count(i) > 1})[0]

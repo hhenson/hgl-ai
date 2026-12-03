@@ -839,6 +839,39 @@ class Converter(unittest.TestCase):
             self.assertNotEqual(run.returncode, 0)
             self.assertIn("is PENDING but has a submission time", run.stderr)
 
+    def test_a_repeated_review_id_on_the_bulk_page_is_refused_before_it_is_indexed(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            out = os.path.join(root, "dump")
+            self.many_reviews(src, 101, 100, full=101)
+            self.set_inline_comments(src, [(500, 1000, 2)])
+            self.assertEqual(self.run_converter(src, out).returncode, 0)
+            before = self.tree(out)
+            full_path = os.path.join(src, "reviews-pr-2-full.json")
+            with open(os.path.join(src, "reviews.jsonl")) as f:
+                row = json.loads(f.read())
+            good_nodes = row["reviews"]["nodes"]
+            # Two bulk entries with one id and contradictory submission evidence, while the full list
+            # (matching the later one) calls the review pending: the later row must not overwrite the
+            # earlier one before the comparison, so the repeat itself is refused.
+            for label, edit in (("contradictory", lambda nodes: nodes[1].update(
+                                    {"databaseId": nodes[0]["databaseId"], "state": "PENDING", "submittedAt": None})),
+                                ("identical", lambda nodes: nodes[1].update({"databaseId": nodes[0]["databaseId"]}))):
+                nodes = json.loads(json.dumps(good_nodes))
+                edit(nodes)
+                with open(os.path.join(src, "reviews.jsonl"), "w") as f:
+                    f.write(json.dumps({**row, "reviews": {**row["reviews"], "nodes": nodes}}) + "\n")
+                with open(full_path) as f:
+                    full = json.load(f)
+                if label == "contradictory":
+                    full[0].update({"state": "PENDING", "submitted_at": None})
+                    with open(full_path, "w") as f:
+                        json.dump(full, f)
+                run = self.run_converter(src, out)
+                self.assertNotEqual(run.returncode, 0, label)
+                self.assertIn("review id 1000 appears more than once on the bulk page", run.stderr, label)
+                self.assertEqual(self.tree(out), before, label)
+
     def test_a_directory_that_is_not_a_snapshot_is_refused(self):
         with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as elsewhere:
             run = subprocess.run([sys.executable, os.path.join(HERE, "forge-snapshot-to-dump.py"), root,

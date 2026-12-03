@@ -266,6 +266,7 @@ def metadata_problem(text):
     top = ""
     block_width = None  # the indentation indicator of the open block scalar header, if any
     block_indent = None  # the indentation its first content line set
+    seen_content, lead_blank = False, 0  # content seen yet; the longest leading blank line before it
     child_indent = shape = entry_pairs = None  # the children under a null-valued key
     for line in text.split("\n"):
         if open_quote:
@@ -281,11 +282,22 @@ def metadata_problem(text):
                 open_quote = None
             continue
         if not line.strip():
+            if nested == "block" and not seen_content:
+                # With the indentation inferred, a leading blank line may not be longer than the content line
+                # that sets it (with an explicit indicator the extra spaces are content).
+                lead_blank = max(lead_blank, len(line))
             continue
         ind = len(line) - len(line.lstrip(" "))
-        # A line that looks like a comment is content when it is indented inside a block scalar.
-        if line.lstrip().startswith("#") and not (nested == "block" and ind > 0):
-            continue
+        if line.lstrip().startswith("#"):
+            if nested != "block":
+                continue
+            # In a block scalar an indented `#` line is content, as long as it is indented as the
+            # content is (or no content has set that yet); a comment below that indentation, or at
+            # column 0, ends the block, and what follows is no longer part of it.
+            width = block_width if block_width is not None else block_indent
+            if not (ind > 0 and (width is None or ind >= width)):
+                nested = None
+                continue
         body = line.strip()
         if line[0] == "\t" or (ind < len(line) and line[ind] == "\t"):
             return "has a tab in its indentation"
@@ -296,8 +308,12 @@ def metadata_problem(text):
                 width = block_width if block_width is not None else block_indent
                 if width is None:
                     block_indent = ind  # the first content line sets the indentation
+                    if lead_blank > ind:
+                        return f"has a leading blank line of {lead_blank} spaces before block content indented {ind}"
+                    seen_content = True
                 elif ind < width:
                     return f"has a block scalar line indented {ind} where {width} is required"
+                seen_content = True
                 continue
         entry = body.startswith("- ") or body == "-"
         if nested == "null" and ind == 0 and not entry:
@@ -347,7 +363,7 @@ def metadata_problem(text):
         kind, value, open_quote = res
         quote_kind = open_quote
         if kind == "block":
-            nested, block_indent = "block", None
+            nested, block_indent, seen_content, lead_blank = "block", None, False, 0
             digit = re.search(r"[1-9]", (m.group(2) or "").split()[0])
             block_width = int(digit.group()) if digit else None
         elif kind == "null":

@@ -36,7 +36,7 @@ listed): an emptied or cut-off stream is an interrupted export and replaces noth
 query takes the first 100 reviews of a pull request and declares the total, so a row whose distinct
 review ids are fewer than its `totalCount` (after `reviews-pr-N-full.json`, taken for a pull
 request of more than 100, replaces the row's list) is refused too, naming the pull request. What
-is written is that set: every review has an id and appears once, the full list holds every review
+is written is that set: every review has an id and appears once (on the bulk page too, checked before the pages are compared), the full list holds every review
 the bulk page had (a substituted id is a lost review), and a pull request has one row. The set is
 reconciled with the rest of the input before anything is published: the distinct ids equal the
 declared total (more is refused as well as fewer: take the snapshot again), a review id belongs to
@@ -73,7 +73,7 @@ scalar `name` (a comment, a null spelling, a block or a collection is not a name
 `name: 'null'`), or that uses what the check does not read (a flow collection other than `[]` and
 `{}`, an anchor, alias or tag, a malformed block header, text after a closed quote, a quote left
 open, an invalid escape in a double-quoted value, block-scalar lines indented less than the header
-or the first line sets, a tab in the indentation, a block header with a comment not set off by a
+or the first line sets, a tab in the indentation, a leading blank line longer than the first content line that sets an inferred indentation, a comment at or below the block that is followed by more block content, a block header with a comment not set off by a
 space, a plain value holding a colon followed by a space or ending in a colon, or one starting with
 a character YAML reserves; an indented `#` line is block content, not a comment). A block list or block mapping under an empty
 key is read entry by entry by the same rules, with the entries of one indentation and never mixed
