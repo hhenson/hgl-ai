@@ -39,6 +39,7 @@ impl Bus {
                     name: name.to_string(),
                     record,
                     value,
+                    generation: revision,
                     revision,
                     identity: same_identity(store, &self.url, name, identity).await?,
                 }))
@@ -101,6 +102,7 @@ impl Bus {
                     name: name.to_string(),
                     record,
                     value,
+                    generation: revision,
                     revision,
                     identity: same_identity(store, &self.url, name, identity).await?,
                 }))
@@ -172,6 +174,7 @@ impl Bus {
             name: name.to_owned(),
             record,
             value: entry.value,
+            generation: entry.revision,
             revision: entry.revision,
             identity: same_identity(store, &self.url, name, identity).await?,
         })))
@@ -281,6 +284,11 @@ impl Lease {
 
     pub fn record(&self) -> &LockRecord {
         &self.record
+    }
+
+    /// The revision that created the lease, unchanged by refreshes.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// The revision of the lease's last write.
