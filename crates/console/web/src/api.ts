@@ -2,6 +2,14 @@
 
 import type { Viewer } from "./hub";
 
+/** One repository's resolved public link metadata from the server. */
+export interface ForgeLink {
+  /** The repository's owner on its forge. */
+  owner: string;
+  /** The forge's web root; issue, pull request and commit links are built under it. */
+  web_base: string;
+}
+
 export interface Session {
   user: string;
   csrf: string;
@@ -11,10 +19,11 @@ export interface Session {
   hosts_ttl_secs: number;
   /** `[owner] timezone`: IANA zone for display. */
   timezone?: string;
-  /** `[github] owner`: the page links issues and pull requests there. */
-  github_owner?: string;
   /** `[github] repos`: the page shows a landing only of one of these. */
   github_repos?: string[];
+  /** Resolved public per-repository link metadata: `<repo>` -> owner and web root.
+   *  Repositories absent here, or with an empty web root, link nothing. */
+  forge_links?: Record<string, ForgeLink>;
   work_labels?: Record<string, Partial<Record<"ready" | "priority" | "blocked" | "claimed" | "pr-ready", string>>>;
 }
 
