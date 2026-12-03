@@ -5,3 +5,6 @@ build/
 *.db-wal
 target/
 !/crates/build/
+# Python bytecode (the deployment-literal step runs with -B; local runs may not)
+__pycache__/
+*.pyc

@@ -10,8 +10,8 @@ run = """
 if [ ! -f ci/check-deployment-literals.py ] && [ -f recipes/hgl-ai.toml ] && ! grep -Eq '^[[:space:]]*name[[:space:]]*=[[:space:]]*["'"'"']deployment-literals["'"'"']' recipes/hgl-ai.toml; then
   echo 'skipped: no deployment-literal guard in this checkout'
 else
-  python3 -m unittest ci/test_deployment_literals.py &&
-  python3 ci/check-deployment-literals.py
+  python3 -B -m unittest ci/test_deployment_literals.py &&
+  python3 -B ci/check-deployment-literals.py
 fi
 """
 platforms = ["linux", "macos"]
