@@ -2829,6 +2829,8 @@ async fn comment<G: Gh>(
     if posted.len() > 65_536 {
         return Ok(Posting::Refused);
     }
+    // Before the read of what was posted: it is on the default host.
+    forge::require_default_profile(s, repo, "routing")?;
     let comments = exec::get_list(gh, &format!("{path}?per_page=100")).await?;
     let comments: Vec<_> = comments.iter().map(Comment::from_rest).collect();
     let authored = bot::by_note_authors(&comments, &s.note_authors);
@@ -2863,7 +2865,6 @@ async fn comment<G: Gh>(
         return Ok(Posting::Posted);
     }
     lease.confirm("routing").await?;
-    forge::require_default_profile(s, repo, "routing")?;
     match forge::for_repo(gh, s, repo)?
         .post_comment_unless_declined(repo, pr, &posted)
         .await?

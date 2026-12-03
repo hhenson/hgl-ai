@@ -56,6 +56,11 @@ impl<'a> Fence<'a> {
         Fence { guards }
     }
 
+    /// The guards, for a write made by a process that checks them itself.
+    pub(crate) fn guards(&self) -> &[Guard<'a>] {
+        &self.guards
+    }
+
     /// Right before the write `before`: each guard's lease confirmed ours, then its hold read.
     pub async fn check(&self, before: &str) -> Result<()> {
         for guard in &self.guards {
@@ -235,6 +240,21 @@ pub trait ForgeWrite: Forge {
         fence: &Fence<'_>,
     ) -> impl Future<Output = Result<BranchMergeOutcome>> + Send;
 
+    /// The login this client's writes are made as: the identity of its own credential, not of
+    /// whichever one a caller's executor happens to hold.
+    fn writer_login(&self) -> impl Future<Output = Result<String>> + Send;
+
+    /// Remove what a merge of this operation left behind, if it is still the operation's own
+    /// (a conditional removal: a replacement made meanwhile survives). Recovery calls it after
+    /// settling a merge it did not see finish, so nothing stays behind a merge that was
+    /// published and then interrupted.
+    fn finish_branch_merge(
+        &self,
+        repo: &str,
+        merge: &BranchMerge,
+        fence: &Fence<'_>,
+    ) -> impl Future<Output = Result<()>> + Send;
+
     /// Post a comment, or report that the forge declined this identity (nothing written).
     /// Any other failure is an error. Once-only is the caller's: it reads the comments back.
     fn post_comment_unless_declined(
@@ -355,6 +375,23 @@ pub trait ForgeWrite: Forge {
 }
 
 impl<G: Gh> ForgeWrite for Adapter<'_, G> {
+    async fn writer_login(&self) -> Result<String> {
+        match self {
+            Self::Github(f) => f.writer_login().await,
+        }
+    }
+
+    async fn finish_branch_merge(
+        &self,
+        repo: &str,
+        merge: &BranchMerge,
+        fence: &Fence<'_>,
+    ) -> Result<()> {
+        match self {
+            Self::Github(f) => f.finish_branch_merge(repo, merge, fence).await,
+        }
+    }
+
     async fn merge_into_branch(
         &self,
         repo: &str,
@@ -529,6 +566,24 @@ impl<G: Gh> ForgeWrite for Adapter<'_, G> {
 /// with the caller's fence, so the provider checks both right before each write of an entry
 /// that reads first or writes more than once; neither guard replaces the other.
 impl<F: ForgeWrite> ForgeWrite for Guarded<'_, F> {
+    async fn writer_login(&self) -> Result<String> {
+        self.guard().check("reading the writer").await?;
+        self.forge().writer_login().await
+    }
+
+    async fn finish_branch_merge(
+        &self,
+        repo: &str,
+        merge: &BranchMerge,
+        fence: &Fence<'_>,
+    ) -> Result<()> {
+        fence.check("finishing a branch merge").await?;
+        self.guard().check("finishing a branch merge").await?;
+        self.forge()
+            .finish_branch_merge(repo, merge, &fence.with(*self.guard()))
+            .await
+    }
+
     async fn merge_into_branch(
         &self,
         repo: &str,

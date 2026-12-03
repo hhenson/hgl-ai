@@ -30,6 +30,17 @@ impl Gh for HoldAfter<'_> {
         }
         out
     }
+
+    /// The conditional update: the hold rises while the commit is being fetched, before the
+    /// guards are checked again inside the update.
+    async fn update_branch_if(
+        &self,
+        update: &crate::exec::BranchUpdate<'_>,
+        guards: &[Guard<'_>],
+    ) -> crate::Result<crate::exec::BranchUpdated> {
+        store::put_latest(self.bus, state::KEY_HOLD, "2100-01-01T00:00:00Z").await?;
+        self.gh.update_branch_if(update, guards).await
+    }
 }
 
 fn none() -> Fence<'static> {
@@ -266,4 +277,44 @@ async fn a_hold_raised_between_an_entrys_read_and_its_write_stops_the_write() {
             "case {i}: no write after the hold: {calls:?}"
         );
     }
+}
+
+/// Review finding 5 on #869: the guards are checked again inside the conditional update, after
+/// the commit was fetched, so a hold that rises during the fetch stops the push that the
+/// check before it had authorized.
+#[tokio::test]
+async fn a_hold_that_rises_while_the_commit_is_fetched_stops_the_push() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    b.state_del(state::KEY_HOLD).await.unwrap();
+    let run = GithubRun::new(&Fact::MergeClean { commit: sha('e') });
+    let gh = HoldAfter {
+        gh: run.gh,
+        bus: &b,
+        after: "never",
+    };
+    let forge = GithubForge::new(&gh, OWNER);
+    let guarded = Guarded::new(&forge, Guard::new(Some(&b), None));
+    let result = guarded
+        .merge_into_branch(
+            REPO,
+            &BranchMerge {
+                branch: MERGE_BRANCH.into(),
+                expected_head: BRANCH_HEAD.into(),
+                commit: sha('9'),
+                message: "m".into(),
+            },
+            &none(),
+        )
+        .await;
+    assert!(matches!(result, Err(Error::Held { .. })), "{result:?}");
+    let calls = gh.gh.calls();
+    assert!(
+        calls.iter().any(|c| c.contains("/merges")),
+        "the merge was made on the temporary branch: {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|c| c.starts_with("git-push-if")),
+        "the destination was not pushed to: {calls:?}"
+    );
 }

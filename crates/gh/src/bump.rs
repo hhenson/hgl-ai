@@ -4,6 +4,8 @@ mod config;
 mod execute;
 mod files;
 mod git;
+#[cfg(test)]
+pub(crate) use git::resolved_git_url;
 pub(crate) use git::{push_owner_tag, update_branch_if};
 mod publish;
 pub(crate) use execute::allowed_bump_author;
@@ -21,8 +23,71 @@ use chrono::NaiveDate;
 use hgl_ai_proto::repo_key;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::exec::{Gh, ReadOnly};
-use crate::{Result, Settings, invalid, redacted_gh_error};
+use crate::exec::{self, Gh, ReadOnly};
+use crate::forge::{ForgeProvider, ResolvedRepo};
+use crate::{Error, Result, Settings, invalid, redacted_gh_error};
+
+/// Resolved GitHub repository target for release planning, execution, and tag push.
+pub(crate) struct BumpRepo {
+    pub(crate) resolved: ResolvedRepo,
+}
+
+impl BumpRepo {
+    pub(crate) fn resolve(s: &Settings, repo: &str) -> Result<Self> {
+        let resolved = s.resolved_repo(repo);
+        if resolved.provider != ForgeProvider::Github {
+            return Err(Error::Unsupported("bump".into()));
+        }
+        check_repo(&resolved.owner)?;
+        check_repo(&resolved.repo)?;
+        exec::host_for_resolved(&resolved)?;
+        if exec::origin_of(&resolved.web_base).is_none() {
+            return Err(invalid("invalid resolved forge web_base"));
+        }
+        Ok(Self { resolved })
+    }
+
+    pub(crate) fn owner(&self) -> &str {
+        &self.resolved.owner
+    }
+
+    pub(crate) fn full(&self) -> String {
+        format!("{}/{}", self.resolved.owner, self.resolved.repo)
+    }
+
+    pub(crate) fn endpoint(&self, relative: &str) -> String {
+        if self.resolved.is_default_github_api() {
+            relative.to_owned()
+        } else {
+            format!(
+                "{}/{}",
+                self.resolved.api_base.trim_end_matches('/'),
+                relative.trim_start_matches('/')
+            )
+        }
+    }
+
+    pub(crate) fn user_endpoint(&self) -> String {
+        self.endpoint("user")
+    }
+
+    pub(crate) fn api(&self) -> String {
+        self.endpoint(&format!("repos/{}", self.full()))
+    }
+
+    pub(crate) fn pull_url(&self, number: u64) -> String {
+        format!(
+            "{}/{}/pull/{number}",
+            self.resolved.web_base.trim_end_matches('/'),
+            self.full()
+        )
+    }
+
+    pub(crate) async fn main_head<G: Gh>(&self, gh: &G) -> Result<String> {
+        let path = self.endpoint(&format!("repos/{}/git/ref/heads/main", self.full()));
+        crate::repo_config::main_head_at(gh, &path).await
+    }
+}
 
 pub use config::Release;
 pub(crate) use config::check_repo;
@@ -191,7 +256,7 @@ async fn plan_snapshot<'a, G: Gh>(
         merge,
     } = opts;
     check_repo(repo)?;
-    check_repo(&settings.owner)?;
+    let target = BumpRepo::resolve(settings, repo)?;
     let merge_targets: Vec<_> = release
         .targets
         .iter()
@@ -210,10 +275,10 @@ async fn plan_snapshot<'a, G: Gh>(
         return Err(invalid("--merge must name a configured Homebrew target"));
     }
 
-    let full = settings.full(repo);
-    let api = format!("repos/{full}");
+    let api = target.api();
     let read_main = || async {
-        crate::repo_config::main_head(gh, &full)
+        target
+            .main_head(gh)
             .await
             .map_err(redacted_gh_error("could not read current main commit"))
     };

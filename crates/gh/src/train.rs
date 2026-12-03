@@ -1743,6 +1743,9 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
 ) -> Result<history::Prediction> {
     use crate::{exec, gate};
     key(repo)?;
+    // Before any read or change of state: the reads beside these writes are on the default
+    // host, so a repository on another forge is refused here, not after a read found a comment.
+    crate::forge::require_default_profile(settings, repo, "train")?;
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
         return Err(Error::Invalid("wrong landing lock for train".into()));
     }
@@ -1882,7 +1885,6 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
         ));
     }
     lock.confirm("train merge").await?;
-    crate::forge::require_default_profile(settings, repo, "train")?;
     let merged = crate::forge::for_repo(gh, settings, repo)?
         .merge_into_branch(
             repo,
@@ -2470,6 +2472,7 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
     use crate::{bot, exec, gate, land, state};
     use hgl_ai_proto::{Kind, Note};
     key(repo)?;
+    crate::forge::require_default_profile(settings, repo, "train")?;
     hgl_ai_proto::check_head(ahead).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
         return Err(Error::Invalid("wrong landing lock for train".into()));
@@ -2732,7 +2735,6 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
             .await?;
         }
         lock.confirm("train sendback comment").await?;
-        crate::forge::require_default_profile(settings, repo, "train")?;
         crate::forge::for_repo(gh, settings, repo)?
             .post_comment(repo, car.pr, body)
             .await?;
@@ -3311,6 +3313,7 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
     use crate::{bot, exec, gate};
     use hgl_ai_proto::{Kind, Note};
     key(repo)?;
+    crate::forge::require_default_profile(settings, repo, "train")?;
     if lock.name() != hgl_ai_proto::land_lock_key(repo) {
         return Err(Error::Invalid("wrong landing lock for train".into()));
     }
@@ -3463,7 +3466,6 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
             ));
         }
         lock.confirm("train removal comment").await?;
-        crate::forge::require_default_profile(settings, repo, "train")?;
         crate::forge::for_repo(gh, settings, repo)?
             .post_comment(repo, car.pr, body)
             .await?;
@@ -3980,6 +3982,43 @@ async fn replace_merge_with_departure(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Remove what a merge left behind once recovery has settled it: the operation's temporary
+/// branch, only if it is still the operation's own (the forge checks that in the removal). It
+/// does not change the settlement: a failure is logged and the next recovery or merge of the
+/// same pair tries again.
+async fn release_merge_branch<G: crate::exec::Gh>(
+    gh: &G,
+    settings: &crate::Settings,
+    bus: &Bus,
+    repo: &str,
+    lock: &LandLock,
+    from: &str,
+    to: &str,
+    branch: &str,
+) {
+    let merge = crate::forge::BranchMerge {
+        branch: branch.to_string(),
+        expected_head: from.to_string(),
+        commit: to.to_string(),
+        message: String::new(),
+    };
+    let result = async {
+        crate::forge::require_default_profile(settings, repo, "train")?;
+        crate::forge::for_repo(gh, settings, repo)?
+            .finish_branch_merge(
+                repo,
+                &merge,
+                &crate::forge::Fence::new(crate::guard::Guard::new(Some(bus), Some(lock))),
+            )
+            .await
+    }
+    .await;
+    if let Err(e) = result {
+        tracing::warn!("{repo}: could not remove the merge branch after recovery: {e}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn finish_merge_departure<G: crate::exec::Gh>(
     gh: &G,
     settings: &crate::Settings,
@@ -4059,6 +4098,8 @@ pub async fn resume<G: crate::exec::Gh>(
     let Some(pending) = snapshot.train.pending.clone() else {
         return Ok(false);
     };
+    // Recovery too: its reads of what was done are on the default host.
+    crate::forge::require_default_profile(settings, repo, "train")?;
     let mut failed_pr = None;
     match resume_inner(
         gh,
@@ -4129,6 +4170,8 @@ async fn resume_inner<G: crate::exec::Gh>(
         }
         let (action, pr, branch) = merge_decision(gh, settings, repo, &pending, url).await?;
         *failed_pr = Some(pr.clone());
+        let settled = !matches!(action, MergeAction::Retry);
+        let (merged_from, merged_to) = (pending.from.clone(), pending.to.clone());
         match action {
             MergeAction::Retry => {
                 if pending.at.is_none() {
@@ -4172,6 +4215,19 @@ async fn resume_inner<G: crate::exec::Gh>(
                 snapshot.train.pending = None;
                 write(bus, repo, lock, snapshot).await?;
             }
+        }
+        if settled {
+            release_merge_branch(
+                gh,
+                settings,
+                bus,
+                repo,
+                lock,
+                &merged_from,
+                &merged_to,
+                &pr.branch,
+            )
+            .await;
         }
         return Ok(());
     }

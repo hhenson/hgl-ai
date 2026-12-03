@@ -13,6 +13,7 @@ use super::conformance::{
 use super::{BranchMerge, Fence, Forge as _, ForgeWrite, GitlinkCommit, ReviewVerdict};
 use crate::exec::fake::FakeGh;
 use crate::forge::github::GithubForge;
+use crate::forge::{ForgeProvider, ResolvedRepo};
 use crate::testutil::fixture;
 
 pub(crate) const OWNER: &str = "hhenson";
@@ -94,6 +95,10 @@ struct Merging {
     /// Whether the conditional update of the destination is accepted (else it is refused as a
     /// push whose expected old value no longer holds).
     update_ok: bool,
+    /// The update finds the destination already holding the merge.
+    up_to_date: bool,
+    /// The conditional removal of the temporary branch is refused (it was replaced).
+    removal_ok: bool,
 }
 
 impl Merging {
@@ -107,6 +112,8 @@ impl Merging {
             temp_branch: Ok(()),
             temp_holds: Some(BRANCH_HEAD.into()),
             update_ok: true,
+            up_to_date: false,
+            removal_ok: true,
         }
     }
 
@@ -116,8 +123,7 @@ impl Merging {
         let tip = |sha: &str| json!({"object": {"sha": sha}}).to_string();
         let gh = gh
             .once(&dest, &tip(&self.first))
-            .on(&dest, &tip(&self.later))
-            .on("-X DELETE", "");
+            .on(&dest, &tip(&self.later));
         let gh = match &self.temp_holds {
             Some(held) => gh.on("git/ref/heads/hgl-merge/", &tip(held)),
             None => gh.fail("git/ref/heads/hgl-merge/", "gh: Not Found (HTTP 404)"),
@@ -127,9 +133,21 @@ impl Merging {
             Err(stderr) => gh.fail(&format!("-X POST repos/{w}/git/refs"), stderr),
         };
         let gh = if self.update_ok {
-            gh.on("git-push-if", "")
+            gh.on(
+                "git-push-if",
+                if self.up_to_date {
+                    "=\t[up-to-date]"
+                } else {
+                    ""
+                },
+            )
         } else {
             gh.fail("git-push-if", "! [rejected] (stale info)")
+        };
+        let gh = if self.removal_ok {
+            gh.on("git-delete-if", "")
+        } else {
+            gh.fail("git-delete-if", "! [rejected] (stale info)")
         };
         match self.answer {
             Ok(v) => gh.on(&format!("-X POST repos/{w}/merges"), &v.to_string()),
@@ -291,6 +309,23 @@ pub(crate) fn scripted(fact: &Fact) -> FakeGh {
             &format!("git/commits/{}", sha('7')),
             &json!({"parents": [{"sha": sha('6')}], "tree": {"sha": sha('b')}}).to_string(),
         ),
+        Fact::MergeDestinationAlreadyHoldsResult => Merging {
+            up_to_date: true,
+            ..Merging::clean(&sha('e'))
+        }
+        .script(gh),
+        Fact::MergeTemporaryBranchReplacedBeforeRemoval => Merging {
+            removal_ok: false,
+            ..Merging::clean(&sha('e'))
+        }
+        .script(gh),
+        Fact::MergeNothingLeftBehind => Merging {
+            first: sha('e'),
+            later: sha('e'),
+            temp_holds: None,
+            ..Merging::clean(&sha('e'))
+        }
+        .script(gh),
         Fact::MergeReplayFindsAnotherBranch => Merging {
             first: sha('e'),
             later: sha('e'),
@@ -404,6 +439,7 @@ impl GithubRun {
                 Fact::MergeDestinationMovesDuringMerge
                     | Fact::MergeDestinationRewoundDuringMerge
                     | Fact::MergeUpdateFailsDestinationUnchanged
+                    | Fact::MergeDestinationAlreadyHoldsResult
             ),
         }
     }
@@ -440,7 +476,7 @@ impl Run for GithubRun {
     }
 
     fn removals(&self) -> usize {
-        self.count(|c| c.contains("-X DELETE"))
+        self.count(|c| c.starts_with("git-delete-if"))
     }
 
     fn thread(&self) -> String {
@@ -711,9 +747,15 @@ async fn a_merge_is_made_on_the_operations_own_branch_and_the_destination_update
         !calls.iter().any(|c| c.contains("-X PATCH")),
         "the destination is never moved by an unconditional request: {calls:?}"
     );
-    assert!(calls.last().unwrap().contains(&format!(
-        "-X DELETE repos/{OWNER}/{REPO}/git/refs/heads/{temp}"
-    )));
+    // The temporary branch is removed by a push that names the commit it was seen to hold.
+    assert_eq!(
+        calls.last().unwrap(),
+        &format!("git-delete-if {temp} {BRANCH_HEAD}")
+    );
+    assert!(
+        !calls.iter().any(|c| c.contains("-X DELETE")),
+        "no unconditional removal: {calls:?}"
+    );
 
     // A rate limit is not a refusal.
     let gh = Merging {
@@ -759,7 +801,7 @@ async fn a_leftover_branch_of_this_operation_is_adopted_and_removed_after_the_up
     let removed: Vec<usize> = calls
         .iter()
         .enumerate()
-        .filter(|(_, c)| c.contains("-X DELETE"))
+        .filter(|(_, c)| c.starts_with("git-delete-if"))
         .map(|(i, _)| i)
         .collect();
     assert_eq!(removed.len(), 1, "{calls:?}");
@@ -867,6 +909,44 @@ fn writers_with_unmoved_reads_refuse_a_repository_on_another_forge() {
     );
     let e = require_default_profile(&s, REPO, "train").unwrap_err();
     assert!(matches!(e, crate::Error::Unsupported(_)), "{e}");
+}
+
+/// Review finding 3 on #869: a pin sync whose wrapper, or any followed repository, is on
+/// another forge is refused before anything is read, a dry run included, so a pull request
+/// recovered from the default host can never be landed as the wrapper's.
+#[tokio::test]
+async fn a_pin_sync_with_a_repository_on_another_forge_is_refused_before_any_read() {
+    let other = |s: &mut crate::Settings, repo: &str| {
+        s.resolved_repos.insert(
+            s.repo_name(repo),
+            ResolvedRepo::new(
+                repo,
+                ForgeProvider::Github,
+                OWNER,
+                "https://ghe.example/web",
+                "https://ghe.example/service/v3",
+                format!("https://ghe.example/web/{OWNER}/{repo}.git"),
+            ),
+        );
+    };
+    let base = crate::testutil::settings();
+    let followed = base
+        .pins
+        .iter()
+        .find_map(|p| p.repo.clone())
+        .expect("a followed repository");
+    for which in [base.wrapper.clone(), followed] {
+        let mut s = base.clone();
+        other(&mut s, &which);
+        let gh = FakeGh::default();
+        let r = crate::pins::sync(&gh, &s, None, &Default::default(), true).await;
+        assert!(
+            matches!(&r, Err(crate::Error::Unsupported(_))),
+            "{which}: {:?}",
+            r.err()
+        );
+        assert!(gh.calls().is_empty(), "{which}: {:?}", gh.calls());
+    }
 }
 
 // ---- the boundary
