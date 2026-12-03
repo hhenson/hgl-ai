@@ -252,14 +252,31 @@ pub fn drive(
     let runs_a_step = planned
         .iter()
         .any(|(_, sel)| *sel != Some(StepSelection::Unrelated));
-    if runs_a_step
-        && !cancel.is_cancelled()
-        && let Err(why) = exec.fetch_dependencies(ws, opts.cargo.as_ref(), log_dir, cancel)
-    {
-        return Driven {
-            summary: not_run(s, format!("dependency fetch: {why}")),
-            unreachable: false,
-        };
+    // The recipe sources a step that runs needs (hgl-ai#636).
+    let sources: Vec<_> = recipe
+        .sources
+        .iter()
+        .filter(|src| {
+            planned.iter().any(|(step, sel)| {
+                *sel != Some(StepSelection::Unrelated)
+                    && step
+                        .needs()
+                        .iter()
+                        .any(|n| matches!(n, Need::Source(x) if *x == src.name))
+            })
+        })
+        .cloned()
+        .collect();
+    if runs_a_step && !cancel.is_cancelled() {
+        match exec.fetch_dependencies(ws, opts.cargo.as_ref(), &sources, log_dir, cancel) {
+            Ok(staged) => build_env.extend(staged),
+            Err(why) => {
+                return Driven {
+                    summary: not_run(s, format!("dependency fetch: {why}")),
+                    unreachable: false,
+                };
+            }
+        }
     }
     if runs_a_step
         && !cancel.is_cancelled()
@@ -318,6 +335,13 @@ pub fn drive(
                         ))
                     }
                 },
+                Need::Source(n) => {
+                    let var = crate::recipe::source_var(n);
+                    if !env.iter().any(|(k, _)| *k == var) {
+                        missing =
+                            Some(format!("needs {need}: this builder does not stage sources"));
+                    }
+                }
                 Need::Tool(t) => match exec.has_tool(t) {
                     Ok(true) => {}
                     Ok(false) => missing = Some(format!("needs {need}: not on PATH")),

@@ -125,10 +125,19 @@ fn every_configured_sdk_reaches_a_step() {
     );
 }
 
-/// `Local`, but its dependency fetch fails as a builder without network does.
+/// `Local`, but its dependency fetch fails as a builder without network does, or
+/// (hgl-ai#636) stages the sources asked for under a directory, or stages none.
 struct OfflineFetch {
     inner: Local,
     fetched: std::sync::atomic::AtomicUsize,
+    fetch: Fetch,
+    asked: std::sync::Mutex<Vec<String>>,
+}
+
+enum Fetch {
+    Offline,
+    Stage(std::path::PathBuf),
+    NoSources,
 }
 
 impl Executor for OfflineFetch {
@@ -164,11 +173,31 @@ impl Executor for OfflineFetch {
         &self,
         _: &hgl_ai_build::exec::Workspace,
         _: Option<&hgl_ai_build::exec::CargoPaths>,
+        sources: &[hgl_ai_build::recipe::Source],
         _: &Path,
         _: &hgl_ai_build::exec::Cancel,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<(String, String)>, String> {
         self.fetched
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.asked
+            .lock()
+            .unwrap()
+            .extend(sources.iter().map(|s| s.name.clone()));
+        match &self.fetch {
+            Fetch::Offline => {}
+            Fetch::NoSources => return Ok(Vec::new()),
+            Fetch::Stage(dir) => {
+                return Ok(sources
+                    .iter()
+                    .map(|s| {
+                        (
+                            hgl_ai_build::recipe::source_var(&s.name),
+                            dir.join(&s.sha256).display().to_string(),
+                        )
+                    })
+                    .collect());
+            }
+        }
         Err(
             "cargo: exit 101: error: Could not resolve host: index.crates.io (log fetch-cargo.log)"
                 .into(),
@@ -176,12 +205,17 @@ impl Executor for OfflineFetch {
     }
     fn run_step(
         &self,
-        _: &hgl_ai_build::exec::Workspace,
+        ws: &hgl_ai_build::exec::Workspace,
         step: &hgl_ai_build::exec::StepSpec,
-        _: &Path,
-        _: &hgl_ai_build::exec::Cancel,
+        log: &Path,
+        cancel: &hgl_ai_build::exec::Cancel,
     ) -> hgl_ai_build::exec::StepRun {
-        panic!("step {} ran after a failed dependency fetch", step.name)
+        assert!(
+            !matches!(self.fetch, Fetch::Offline),
+            "step {} ran after a failed dependency fetch",
+            step.name
+        );
+        self.inner.run_step(ws, step, log, cancel)
     }
     fn collect(
         &self,
@@ -243,6 +277,8 @@ fn a_failed_dependency_fetch_is_not_run_not_fail() {
     let ex = OfflineFetch {
         inner: Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default()),
         fetched: Default::default(),
+        fetch: Fetch::Offline,
+        asked: Default::default(),
     };
     let ws = Workspace {
         src: src.display().to_string(),
@@ -279,6 +315,121 @@ fn a_failed_dependency_fetch_is_not_run_not_fail() {
         "{reason}"
     );
     assert_eq!(ex.fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// hgl-ai#636: the recipe of [`a_step_reads_the_sources_it_needs_from_the_fetch`].
+const SOURCES: &str = r#"repo = "demo"
+
+[[source]]
+name = "date"
+url = "https://example.invalid/date.tar.gz"
+sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[[source]]
+name = "catch2"
+url = "https://example.invalid/catch2.tar.gz"
+sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+[[source]]
+name = "unused"
+url = "https://example.invalid/unused.tar.gz"
+sha256 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+[[step]]
+name = "configure"
+run = 'echo "date=$HGL_AI_SOURCE_DATE"'
+needs = ["source:date"]
+memcap_gb = 1
+
+[[step]]
+name = "plain"
+run = 'echo "date=${HGL_AI_SOURCE_DATE:-none}"'
+memcap_gb = 1
+
+[[step]]
+name = "elsewhere"
+run = "true"
+platforms = ["OTHER"]
+needs = ["source:unused"]
+
+[[step]]
+name = "tests"
+run = "true"
+needs = ["source:catch2"]
+memcap_gb = 1
+"#;
+
+/// hgl-ai#636: the fetch is asked for the sources of the steps that run here, and no
+/// other. A step that needs one sees its directory, as does every other step. Where the
+/// executor stages none, a step that needs one is not run, and says why.
+#[test]
+fn a_step_reads_the_sources_it_needs_from_the_fetch() {
+    use hgl_ai_build::driver::{self, Meta, Options};
+    use hgl_ai_build::exec::{Cancel, Workspace};
+    use hgl_ai_proto::build::{BuildStatus, Platform, StepStatus};
+    let here = Platform::current().unwrap();
+    let other = [Platform::Linux, Platform::Macos, Platform::Windows]
+        .into_iter()
+        .find(|p| *p != here)
+        .unwrap();
+    let recipe = hgl_ai_build::Recipe::parse(&SOURCES.replace("OTHER", other.as_str())).unwrap();
+    let run = |fetch: Fetch| {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let ex = OfflineFetch {
+            inner: Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default()),
+            fetched: Default::default(),
+            fetch,
+            asked: Default::default(),
+        };
+        let ws = Workspace {
+            src: src.display().to_string(),
+            build: tmp.path().join("build").display().to_string(),
+            tmp: tmp.path().display().to_string(),
+            job: None,
+            clone: None,
+            base_sha: None,
+        };
+        let logs = tmp.path().join("logs");
+        let opts = Options {
+            log_dir: logs.clone(),
+            keep_going: true,
+            ..Options::default()
+        };
+        let d = driver::drive(
+            &ex,
+            &ws,
+            &recipe,
+            &Meta::default(),
+            &opts,
+            &Cancel::default(),
+            &mut |_| {},
+        );
+        let log = |step: &str| std::fs::read_to_string(logs.join(format!("{step}.log"))).ok();
+        let logs = [log("configure"), log("plain")];
+        (d.summary, ex.asked.into_inner().unwrap(), logs)
+    };
+
+    let (s, asked, [configure, plain]) = run(Fetch::Stage("/sources".into()));
+    assert_eq!(s.status, BuildStatus::Pass, "{s:?}");
+    assert_eq!(asked, ["date", "catch2"]);
+    let want = format!("date=/sources/{}\n", "a".repeat(64));
+    assert_eq!(configure.as_deref(), Some(want.as_str()));
+    assert_eq!(plain.as_deref(), Some(want.as_str()));
+
+    let (s, _, [configure, plain]) = run(Fetch::NoSources);
+    assert_eq!(s.status, BuildStatus::NotRun, "{s:?}");
+    let status = |name: &str| s.steps.iter().find(|st| st.name == name).unwrap();
+    assert_eq!(status("configure").status, StepStatus::NotRun);
+    assert_eq!(
+        status("configure").reason.as_deref(),
+        Some("needs source:date: this builder does not stage sources")
+    );
+    assert_eq!(status("plain").status, StepStatus::Pass);
+    assert_eq!(status("tests").status, StepStatus::NotRun);
+    assert_eq!(configure, None);
+    assert_eq!(plain.as_deref(), Some("date=none\n"));
 }
 
 /// Finding 9: pruning old logs keeps a build that has not ended.
