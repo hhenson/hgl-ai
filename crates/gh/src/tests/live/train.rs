@@ -6128,3 +6128,267 @@ async fn stacked_pr_waits_for_predecessor_and_then_uses_its_delta_receipt() {
     assert_eq!(landed.kind(), gate::Kind::WouldMerge, "{}", landed.line);
     assert!(landed.line.contains("reviewed head receipt r1/claude"));
 }
+
+#[tokio::test]
+async fn worker_observed_idle_skips_non_yielded_left_while_dry_run_and_yielded_still_inspect() {
+    use serde_json::json;
+    let Some(r) = GateRig::start(false).await else {
+        return;
+    };
+    let origin = r.seed.parent().unwrap().join("origin.git");
+    let url = origin.to_str().unwrap();
+    let s = &mut without_receipts(settings(), &["demo"]);
+    s.repos = vec!["demo".into()];
+    s.gates.get_mut("demo").unwrap().train = true;
+    let now = hgl_ai_proto::utc_now_stamp();
+    crate::store::put_latest(
+        &r.b,
+        crate::state::KEY_PRS,
+        &format!("# read {now}\n# train-idle\tdemo\n"),
+    )
+    .await
+    .unwrap();
+
+    let left_only = serde_json::from_value::<Vec<train::Left>>(json!([{
+        "pr": 181,
+        "why": "failed gate",
+        "at": "20261202T190000Z"
+    }]))
+    .unwrap();
+    let lock = LandLock::acquire(&r.b, "demo", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&r.b, "demo").await.unwrap();
+    snap.train.left = left_only;
+    train::write(&r.b, "demo", &lock, &mut snap).await.unwrap();
+    lock.release().await;
+
+    let gh = FakeGh::default()
+        .on("api graphql", r#"{"data":{"rateLimit":{"remaining":4900,"resetAt":"2100-01-01T00:00:00Z"},"r0":{"pullRequests":{"nodes":[]}}}}"#)
+        .on("git/ref/heads/main", &format!("{{\"object\":{{\"sha\":\"{}\"}}}}", r.m1));
+
+    let worker = train::step(&gh, s, &r.b, "demo", url, false, None)
+        .await
+        .unwrap();
+    assert!(worker.lines.is_empty());
+    assert!(
+        gh.calls().is_empty(),
+        "worker observed_idle should skip GitHub for non-yielded left: {:?}",
+        gh.calls()
+    );
+
+    let _dry = train::step(&gh, s, &r.b, "demo", url, true, None)
+        .await
+        .unwrap();
+    assert!(
+        !gh.calls().is_empty(),
+        "dry_run should still inspect for status output"
+    );
+
+    let yielded_left = serde_json::from_value::<Vec<train::Left>>(json!([{
+        "pr": 181,
+        "why": "yielded",
+        "at": "20261202T190000Z",
+        "yielded": { "head": r.m1, "from": r.m1, "base": r.m1, "delegated": false }
+    }]))
+    .unwrap();
+    let lock = LandLock::acquire(&r.b, "demo", "test", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&r.b, "demo").await.unwrap();
+    snap.train.left = yielded_left;
+    train::write(&r.b, "demo", &lock, &mut snap).await.unwrap();
+    lock.release().await;
+
+    let gh_yielded = FakeGh::default()
+        .on("api graphql", r#"{"data":{"rateLimit":{"remaining":4900,"resetAt":"2100-01-01T00:00:00Z"},"r0":{"pullRequests":{"nodes":[]}}}}"#)
+        .on("git/ref/heads/main", &format!("{{\"object\":{{\"sha\":\"{}\"}}}}", r.m1));
+    let _ = train::step(&gh_yielded, s, &r.b, "demo", url, false, None)
+        .await
+        .unwrap();
+    assert!(
+        !gh_yielded.calls().is_empty(),
+        "yielded left must still be reconciled on worker passes"
+    );
+    r.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn admission_defers_auto_land_block_and_pass_cache_deduplicates_without_skipping_signoff() {
+    use crate::gate;
+    use serde_json::json;
+
+    let Some(r) = GateRig::start_with_slots(2).await else {
+        return;
+    };
+    let repo = crate::tier::LANDING_REPO;
+    hgl_ai_build::store::recipe_put(
+        &r.b,
+        &GATE_RECIPE.replace("\"demo\"", &format!("\"{repo}\"")),
+        None,
+    )
+    .await
+    .unwrap();
+    let unresolved_head = commit_on(&r.seed, "unresolved", &r.m1, "u.txt", "u\n");
+    let risk_head = commit_on(&r.seed, "risky", &r.m1, "r.txt", "r\n");
+    let mut s = without_receipts(settings(), &[repo]);
+    s.repos = vec![repo.into()];
+    s.owner = "owner".into();
+    s.note_authors = vec!["octo".into()];
+    let rules = s.gates.get_mut(repo).unwrap();
+    rules.train = true;
+    rules.owner_bar = true;
+    rules.checks.clear();
+    rules.verdicts = vec![r.name.into()];
+
+    let node = |number: u64, head: &str, secs: u64| {
+        json!({
+            "number": number, "headRefOid": head, "baseRefName": "main",
+            "late": {"nodes": [{
+                "author": {"login": "octo"},
+                "body": format!("[codex] Ready: {repo}#{number} at {head}"),
+                "createdAt": format!("2026-11-29T00:00:0{secs}Z")
+            }]}
+        })
+    };
+    let batch = json!({
+        "data": {
+            "rateLimit": {"remaining": 4900, "resetAt": "2100-01-01T00:00:00Z"},
+            "r0": {"pullRequests": {"nodes": [
+                node(7, &r.head, 0),
+                node(8, &unresolved_head, 1),
+                node(9, &risk_head, 2),
+            ]}}
+        }
+    });
+    let full = s.full(repo);
+    let pr = |number: u64, head: &str, branch: &str, labels: serde_json::Value| {
+        json!({
+            "number": number, "state": "open", "merged": false, "merge_commit_sha": null,
+            "mergeable": true, "mergeable_state": "clean", "changed_files": 1,
+            "labels": labels,
+            "head": {"sha": head, "ref": branch, "repo": {"full_name": full}},
+            "base": {"ref": "main", "sha": r.m1, "repo": {"full_name": full}},
+            "draft": false
+        })
+        .to_string()
+    };
+    let open_prs = json!([
+        {"number": 7, "state": "open", "head": {"sha": r.head}},
+        {"number": 8, "state": "open", "head": {"sha": unresolved_head}},
+        {"number": 9, "state": "open", "head": {"sha": risk_head}},
+    ])
+    .to_string();
+    let approved = |head: &str| {
+        fixture("comments-clean.json")
+            .replace(HEAD, head)
+            .replace(&HEAD[..9], &head[..9])
+            .replace("\"octo\"", "\"owner\"")
+    };
+    let owner_signoff =
+        json!([{"user":{"login":"owner"},"state":"APPROVED","commit_id":r.head}]).to_string();
+    let no_threads = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[]}}}}}"#;
+    let one_unresolved = r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"isResolved":false}]}}}}}"#;
+    let compare_for = |head: &str, files: serde_json::Value| {
+        json!({
+            "ahead_by": 1,
+            "commits": [{"sha": head}],
+            "files": files
+        })
+        .to_string()
+    };
+    let doc_files = json!([{"filename": "crates/gh/src/lib.rs", "status": "modified", "additions": 1, "deletions": 0}]);
+    let issue_json = |number: u64, labels: serde_json::Value| {
+        json!({
+            "number": number,
+            "labels": labels,
+            "pull_request": {},
+            "repository_url": format!("https://api.github.com/repos/{full}")
+        })
+        .to_string()
+    };
+
+    let gh = FakeGh::default()
+        .on("query TrainReady", &batch.to_string())
+        .on("closingIssuesReferences", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#)
+        .on("pullRequest(number: 8", one_unresolved)
+        .on("pullRequest(number:", no_threads)
+        .on("pulls?state=open", &open_prs)
+        .on("pulls/7/files", &doc_files.to_string())
+        .on("pulls/8/files", "[]")
+        .on("pulls/9/files", &doc_files.to_string())
+        .on("pulls/7/reviews", &owner_signoff)
+        .on("pulls/8/reviews", &owner_signoff)
+        .on("pulls/9/reviews", &json!([{"user":{"login":"owner"},"state":"APPROVED","commit_id":risk_head}]).to_string())
+        .on("issues/7/labels?", r#"[{"name":"tier-3"}]"#)
+        .on("issues/8/labels?", r#"[{"name":"tier-3"}]"#)
+        .on("issues/9/labels?", r#"[{"name":"tier-3"},{"name":"risk-high"}]"#)
+        .on("issues/7/events?", "[]")
+        .on("issues/8/events?", "[]")
+        .on("issues/9/events?", "[]")
+        .on("issues/7/comments?", &approved(&r.head))
+        .on("issues/8/comments?", &approved(&unresolved_head))
+        .on("issues/9/comments?", &approved(&risk_head))
+        .on(&format!("repos/{full}/issues/7"), &issue_json(7, json!([{"name":"tier-3"}])))
+        .on(&format!("repos/{full}/issues/8"), &issue_json(8, json!([{"name":"tier-3"}])))
+        .on(&format!("repos/{full}/issues/9"), &issue_json(9, json!([{"name":"tier-3"},{"name":"risk-high"}])))
+        .on("Accept: application/vnd.github.v3.diff", "")
+        .on("pulls/7", &pr(7, &r.head, "feat-7", json!([{"name":"tier-3"}])))
+        .on("pulls/8", &pr(8, &unresolved_head, "feat-8", json!([{"name":"tier-3"}])))
+        .on("pulls/9", &pr(9, &risk_head, "feat-9", json!([{"name":"tier-3"},{"name":"risk-high"}])))
+        .on("git/ref/heads/main", &json!({"object":{"sha":r.m1}}).to_string())
+        .on(&format!("compare/{}...{}", r.m1, r.head), &compare_for(&r.head, doc_files.clone()))
+        .on(&format!("compare/{}...{}", r.m1, unresolved_head), &compare_for(&unresolved_head, json!([])))
+        .on(&format!("compare/{}...{}", r.m1, risk_head), &compare_for(&risk_head, doc_files))
+        .on("compare/", r#"{"ahead_by":0,"commits":[],"files":[]}"#)
+        .on("/check-runs?", r#"{"check_runs":[]}"#)
+        .on("/status?", r#"{"statuses":[]}"#);
+    let origin = r.seed.parent().unwrap().join("origin.git");
+    let url = origin.to_str().unwrap();
+    let builds = controller_builds();
+
+    let lines = train::step(&gh, &s, &r.b, repo, url, false, Some(&builds))
+        .await
+        .unwrap()
+        .lines;
+    assert_eq!(lines, ["#7: entered train"]);
+    assert!(
+        !gh.calls()
+            .iter()
+            .any(|c| c.contains("issues/8/labels") || c.contains("issues/8/events")),
+        "unresolved candidate #8 should not trigger Need::Tier or auto_land_block reads: {:?}",
+        gh.calls()
+    );
+    let runs = hgl_ai_build::store::runs(&r.b, None, false, 5)
+        .await
+        .unwrap();
+    assert_eq!(
+        runs.len(),
+        1,
+        "risk-high #9 must never request a build: {runs:?}"
+    );
+    assert_eq!(runs[0].head.as_deref(), Some(r.head.as_str()));
+
+    // Verify pass-cache deduplicated compare(main...unresolved) and pulls?state=open across candidates #7 and #9.
+    let compare_8 = format!("compare/{}...{unresolved_head}", r.m1);
+    let compare_8_count = gh.calls().iter().filter(|c| c.contains(&compare_8)).count();
+    assert_eq!(
+        compare_8_count,
+        1,
+        "PassCacheGh should deduplicate compare calls across stack checks: {:?}",
+        gh.calls()
+    );
+    let open_count = gh
+        .calls()
+        .iter()
+        .filter(|c| c.contains("pulls?state=open"))
+        .count();
+    assert_eq!(open_count, 1, "pulls?state=open should run once per pass");
+    assert!(
+        gate::has_carried_receipt(&gh, &s, &r.b, repo, 7, &r.head, &r.m1)
+            .await
+            .is_ok()
+    );
+
+    r.stop().await;
+}
