@@ -1331,7 +1331,14 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             .iter()
             .any(|repo| repo.eq_ignore_ascii_case("hgl-ai"))
     {
-        out.push(github_tier_labels(sys, &gh, &cfg.github.owner, token));
+        match cfg.resolve_forge_repo("hgl-ai") {
+            Ok(resolved) => out.push(github_tier_labels(sys, &gh, &resolved.owner, token)),
+            Err(_) => out.push(Check::fail(
+                "github tier labels",
+                "could not resolve the hgl-ai forge owner",
+                "configure hgl-ai in github.repos and its forge profile",
+            )),
+        }
     }
     out
 }
@@ -1372,17 +1379,15 @@ fn landing_train_check(sys: &dyn System, repo: &str) -> Check {
 fn github_defaults_check(text: &str, cfg: &Config) -> Check {
     let parsed = text.parse::<toml::Value>().ok();
     let github = parsed.as_ref().and_then(|v| v.get("github"));
-    let default_forge_profile = cfg.forge.as_ref().and_then(|forge| {
-        forge
-            .default_profile
-            .as_deref()
-            .and_then(|id| forge.profiles.get(id))
-    });
+    let forge_supplies_owner = cfg
+        .forge
+        .as_ref()
+        .is_some_and(|forge| forge.default_profile.is_some() || !cfg.github.repos.is_empty())
+        && cfg.resolve_forge_repos().is_ok();
     let mut missing: Vec<&str> = ["owner", "repos", "wrapper", "gate", "pins", "pin_branch"]
         .into_iter()
         .filter(|key| {
-            github.and_then(|g| g.get(key)).is_none()
-                && (*key != "owner" || default_forge_profile.is_none())
+            github.and_then(|g| g.get(key)).is_none() && (*key != "owner" || !forge_supplies_owner)
         })
         .collect();
     if (cfg.github.repos.iter().any(|r| r == "hgl-ai") || cfg.github.gate.contains_key("hgl-ai"))
@@ -1400,7 +1405,7 @@ fn github_defaults_check(text: &str, cfg: &Config) -> Check {
         Check::warn(
             "github defaults",
             format!("compiled defaults in use: {}", missing.join(", ")),
-            "set these [github] keys explicitly, or owner in the default forge profile; see examples/hgl-github.toml for the HGL fleet",
+            "set these [github] keys explicitly, or owner in the selected forge profiles; see examples/hgl-github.toml for the HGL fleet",
         )
     }
 }
@@ -1600,6 +1605,20 @@ mod tests {
         assert_eq!(check.level, Level::Warn);
         assert!(check.detail.contains("owner"));
 
+        let mut per_repo = example.replace("default_profile = \"github\"\n", "");
+        for repo in [
+            "hgl-compiler",
+            "hgl_spec",
+            "hgl_core",
+            "hgl-project",
+            "homebrew-hgraph",
+        ] {
+            per_repo.push_str(&format!("[forge.repos.{repo}]\nprofile = \"github\"\n"));
+        }
+        let cfg: Config = toml::from_str(&per_repo).unwrap();
+        assert_eq!(github_defaults_check(&per_repo, &cfg).level, Level::Ok);
+
+        let cfg: Config = toml::from_str(&example).unwrap();
         let missing_tier = example.replace("tier3_paths = [", "other_paths = [");
         let check = github_defaults_check(&missing_tier, &cfg);
         assert_eq!(check.level, Level::Warn);
@@ -3177,7 +3196,22 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let f = healthy(d.path());
         let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
-        cfg.github.owner = "example".into();
+        cfg.github.owner = hgl_ai_config::default_legacy_owner();
+        cfg.github.legacy_presence = Default::default();
+        cfg.forge = Some(hgl_ai_config::Forge {
+            default_profile: Some("github".into()),
+            profiles: std::collections::BTreeMap::from([(
+                "github".into(),
+                hgl_ai_config::ForgeProfile {
+                    provider: hgl_ai_config::ForgeProvider::Github,
+                    owner: "example".into(),
+                    web_base: "https://github.com".into(),
+                    api_base: "https://api.github.com".into(),
+                    clone_url: hgl_ai_config::default_clone_url(),
+                },
+            )]),
+            repos: std::collections::BTreeMap::new(),
+        });
         cfg.github.repos = vec!["hgl-ai".into()];
         cfg.github.token_file = Some("~/.config/hgl-ai/github.token".into());
         crate::save_config(&f, &f.env, &cfg).unwrap();
@@ -3221,7 +3255,8 @@ mod tests {
                 }
             });
             let checks = run(&f, &FakeHub::up()).await;
-            let result = check(&checks, "github tier labels").unwrap();
+            let result = check(&checks, "github tier labels")
+                .unwrap_or_else(|| panic!("missing github tier labels check: {checks:?}"));
             if allowed {
                 assert_eq!(result.level, Level::Ok);
             } else {
