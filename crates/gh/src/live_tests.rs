@@ -16,10 +16,16 @@ use crate::table::Table;
 use crate::testutil::{empty_intake, fixture, intake_node, settings, without_receipts};
 use crate::{Error, land, state, store};
 
-pub(super) struct Hub {
+pub(crate) struct Hub {
     child: Child,
     _dir: tempfile::TempDir,
     url: String,
+}
+
+impl Hub {
+    pub(crate) fn url_for_test(&self) -> &str {
+        &self.url
+    }
 }
 
 impl Drop for Hub {
@@ -35,7 +41,7 @@ fn on_path(name: &str) -> Option<std::path::PathBuf> {
         .find(|p| p.is_file())
 }
 
-pub(super) fn hub() -> Option<Hub> {
+pub(crate) fn hub() -> Option<Hub> {
     let Some(bin) = on_path("nats-server") else {
         eprintln!("skipped: nats-server is not on PATH");
         return None;
