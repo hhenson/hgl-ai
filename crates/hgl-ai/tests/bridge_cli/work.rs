@@ -293,13 +293,21 @@ fn the_work_commands_commit_push_and_report_in_the_turns_tree() {
 /// its own (as Codex runs them). A checkpoint in such a namespace cannot see the sibling's
 /// git: it defers and publishes nothing. In the bridge's namespace the same git is seen and
 /// the checkpoint defers on it; once it ends, the checkpoint publishes.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "integration-tests"))]
 #[test]
 fn a_checkpoint_in_a_sandboxed_pid_namespace_defers() {
+    const NAME: &str = "a_checkpoint_in_a_sandboxed_pid_namespace_defers";
     let unshare = ["-Urpf", "--mount-proc"];
     let probe = Command::new("unshare").args(unshare).arg("true").output();
-    if !probe.is_ok_and(|o| o.status.success()) {
-        eprintln!("skipped: no unprivileged PID namespaces (unshare -Urpf --mount-proc)");
+    let why = match &probe {
+        Ok(o) if o.status.success() => None,
+        Ok(o) => Some(err(o).trim().to_string()),
+        Err(e) => Some(e.to_string()),
+    };
+    if let Some(why) = why {
+        outcome(&format!(
+            "{NAME}: SKIPPED, no unprivileged PID namespaces (unshare -Urpf --mount-proc: {why})"
+        ));
         return;
     }
     let d = Scratch::new("work-pidns");
@@ -397,4 +405,17 @@ fn a_checkpoint_in_a_sandboxed_pid_namespace_defers() {
         !origin().is_empty(),
         "published once the sibling's git ended"
     );
+    outcome(&format!(
+        "{NAME}: RAN, the sibling-namespace assertions held"
+    ));
+}
+
+/// A line the integration log shows whatever the test harness captures: written to the
+/// process's stderr directly, not through `eprintln!`, which a passing test's capture hides.
+#[cfg(all(target_os = "linux", feature = "integration-tests"))]
+fn outcome(line: &str) {
+    use std::io::Write as _;
+    let mut e = std::io::stderr();
+    let _ = writeln!(e, "{line}");
+    let _ = e.flush();
 }
