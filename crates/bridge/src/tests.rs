@@ -566,6 +566,7 @@ mod leases;
 mod registry;
 mod trees;
 mod turns;
+mod work;
 
 mod priority;
 

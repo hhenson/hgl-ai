@@ -22,6 +22,9 @@ mod precheck;
 #[path = "bridge_cli/relabel.rs"]
 mod relabel;
 
+#[path = "bridge_cli/work.rs"]
+mod work;
+
 /// A scratch directory under cargo's target tmp dir, removed on drop.
 struct Scratch(PathBuf);
 
