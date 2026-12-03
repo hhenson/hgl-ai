@@ -43,6 +43,15 @@ pub(super) fn poster(app: &App, h: &HeaderMap, token: &str) -> Result<crate::Ses
     Ok(s)
 }
 
+/// One repository's resolved public link metadata: the owner and web root the console
+/// builds issue, pull request and commit links under. Credentials, API bases and clone
+/// URLs stay server-side.
+#[derive(Serialize)]
+pub struct ForgeLink {
+    pub owner: String,
+    pub web_base: String,
+}
+
 #[derive(Serialize)]
 pub struct SessionOut {
     /// The user's handle, never the email.
@@ -57,14 +66,79 @@ pub struct SessionOut {
     /// How long a host or builder record lives without a heartbeat. Its expiry sends a
     /// watch nothing, so the page drops a record older than this itself.
     pub hosts_ttl_secs: u64,
-    /// `[github] owner`: the page links issues and pull requests to its repositories.
-    pub github_owner: String,
     /// `[github] repos`: the page shows a landing only of one of these.
     pub github_repos: Vec<String>,
+    /// Resolved public per-repository link metadata (`<repo>` -> owner and web root).
+    /// Repositories absent here, or with an empty web root, link nothing.
+    pub forge_links: std::collections::BTreeMap<String, ForgeLink>,
     /// Configured names for the work classes in the backlog snapshot.
     pub work_labels: std::collections::BTreeMap<String, hgl_ai_config::WorkLabels>,
     /// `[owner] timezone`: IANA zone for display.
     pub timezone: &'static str,
+}
+
+/// Whether every path segment keeps its boundary after one percent-decoding. A proxy
+/// that unescapes separators before normalizing must not move a generated link outside
+/// its configured root; ordinary escaped text (a space, a unicode letter) stays public.
+fn stable_public_path(path: &str) -> bool {
+    path.split('/').all(|raw| {
+        let lower = raw.to_ascii_lowercase();
+        !lower.contains("%2f") && !lower.contains("%5c") && {
+            let decoded = lower.replace("%2e", ".");
+            decoded != "." && decoded != ".."
+        }
+    })
+}
+
+/// A public HTTPS deployment root: only the origin and path, so credentials, query and
+/// fragment never reach the browser. Empty for anything but a stable parsed HTTPS URL.
+fn public_web_base(value: &str) -> String {
+    let Ok(url) = url::Url::parse(value) else {
+        return String::new();
+    };
+    if url.scheme() != "https" || url.host_str().is_none() || !stable_public_path(url.path()) {
+        return String::new();
+    }
+    let mut base = url.origin().ascii_serialization();
+    base.push_str(url.path().trim_end_matches('/'));
+    base
+}
+
+/// A URL path segment a forge owner or repository name may occupy.
+fn public_segment(value: &str) -> Option<&str> {
+    let safe = !value.is_empty()
+        && value != "."
+        && value != ".."
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    safe.then_some(value)
+}
+
+/// The page's public link metadata from the legacy `[github]` settings: every configured
+/// repository gets the same owner and web root, sanitized to what the page may link to.
+/// The shared `[forge]` resolver replaces this projection; the session shape stays the
+/// same.
+fn public_links(github: &hgl_ai_config::Github) -> std::collections::BTreeMap<String, ForgeLink> {
+    let web_base = public_web_base(&github.web_url);
+    let owner = public_segment(&github.owner);
+    github
+        .repos
+        .iter()
+        .map(|repo| {
+            let link = match (owner, public_segment(repo)) {
+                (Some(owner), Some(_)) => ForgeLink {
+                    owner: owner.to_owned(),
+                    web_base: web_base.clone(),
+                },
+                _ => ForgeLink {
+                    owner: String::new(),
+                    web_base: String::new(),
+                },
+            };
+            (repo.clone(), link)
+        })
+        .collect()
 }
 
 /// `GET /api/session`
@@ -98,8 +172,8 @@ pub async fn session_info(
             .map(|s| hgl_ai_proto::redact::single_line(&s, 2048)),
         stale_after_secs: app.cfg.stale_after().as_secs(),
         hosts_ttl_secs: hgl_ai_bus::HOSTS_TTL.as_secs(),
-        github_owner: app.cfg.github.owner.clone(),
         github_repos: app.cfg.github.repos.clone(),
+        forge_links: public_links(&app.cfg.github),
         work_labels: app.cfg.github.work_labels.clone(),
         timezone: app.cfg.owner.timezone.name(),
     }))
@@ -176,5 +250,92 @@ pub async fn reports(State(app): AppState, h: HeaderMap) -> Result<Json<Vec<Valu
                 .collect::<Vec<_>>(),
         )),
         Err(_) => Err(unavailable()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn links(
+        owner: &str,
+        web_url: &str,
+        repos: &[&str],
+    ) -> std::collections::BTreeMap<String, ForgeLink> {
+        public_links(&hgl_ai_config::Github {
+            owner: owner.into(),
+            web_url: web_url.into(),
+            repos: repos.iter().map(|r| (*r).to_string()).collect(),
+            ..hgl_ai_config::Github::default()
+        })
+    }
+
+    #[test]
+    fn public_links_project_only_an_https_origin_and_path() {
+        let l = links(
+            "acme",
+            "https://user:secret@forge.invalid/root/?token=secret#frag",
+            &["widgets"],
+        );
+        assert_eq!(l["widgets"].owner, "acme");
+        assert_eq!(l["widgets"].web_base, "https://forge.invalid/root");
+        assert!(!serde_json::to_string(&l).unwrap().contains("secret"));
+
+        for bad in [
+            "http://forge.invalid/root",
+            "javascript:alert(1)",
+            "ftp://forge.invalid/root",
+            "not a url",
+            "",
+        ] {
+            assert_eq!(
+                links("acme", bad, &["widgets"])["widgets"].web_base,
+                "",
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            links("acme", "https://forge.invalid/", &["widgets"])["widgets"].web_base,
+            "https://forge.invalid"
+        );
+        // Ordinary escaped text stays public; a decoding boundary change does not.
+        assert_eq!(
+            links("acme", "https://forge.invalid/my%20root", &["widgets"])["widgets"].web_base,
+            "https://forge.invalid/my%20root"
+        );
+        for bad in [
+            "https://forge.invalid/root%2F..%2Fevil",
+            "https://forge.invalid/root/a%5Cb",
+        ] {
+            assert_eq!(
+                links("acme", bad, &["widgets"])["widgets"].web_base,
+                "",
+                "{bad}"
+            );
+        }
+        // The URL parser normalizes dot segments, so the projection is still a clean path.
+        assert_eq!(
+            links(
+                "acme",
+                "https://forge.invalid/root/%2e%2e/evil",
+                &["widgets"]
+            )["widgets"]
+                .web_base,
+            "https://forge.invalid/evil"
+        );
+    }
+
+    #[test]
+    fn public_links_refuse_unsafe_owners_and_repositories() {
+        for owner in ["", ".", "..", "ac/me", "acme?x", "acme#x", "acme@evil"] {
+            let l = links(owner, "https://forge.invalid/root", &["widgets"]);
+            assert_eq!(l["widgets"].owner, "", "{owner}");
+            assert_eq!(l["widgets"].web_base, "", "{owner}");
+        }
+        for repo in ["bad/repo", "..", "widgets?x"] {
+            let l = links("acme", "https://forge.invalid/root", &[repo]);
+            assert_eq!(l[repo].owner, "", "{repo}");
+            assert_eq!(l[repo].web_base, "", "{repo}");
+        }
     }
 }

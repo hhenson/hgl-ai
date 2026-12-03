@@ -1,18 +1,30 @@
 //! Hub store access for release-back records (`HGL_BUILD/release-back.<repo>`),
 //! version bump bindings (`HGL_BUILD/bump.<repo>`), and intake records (FORGE-11).
+//!
+//! Ownership acquisition and takeover use a serialized fence-before-transfer protocol:
+//! 1. Acquire short-lived `HGL_LOCKS/release-back-claim.<repo>` to serialize claimants.
+//! 2. Fence fork Git `refs/release/epoch` (when a fork endpoint is provided).
+//! 3. Fence `HGL_BUILD/release-back-epoch.<repo>` via `Nats-Expected-Last-Sequence`.
+//! 4. Commit ownership on `HGL_LOCKS/release-back.<repo>` (`lock_acquire` or `lock_take_over`)
+//!    only AFTER both committing destinations are already fenced.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hgl_ai_bus::{Bus, BusError, Lease, ReleaseFence};
+use hgl_ai_bus::{
+    Bus, BusError, Lease, ReleaseBackFence, release_back_claim_key, release_back_epoch_key,
+    release_back_lease_key,
+};
 use hgl_ai_proto::repo_key;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::ReleaseBackRecord;
+use super::git::{GitEndpoint, ReleaseWorkspace};
 use super::port::BoxFuture;
 use crate::{Error, Result, invalid};
 
@@ -22,7 +34,7 @@ const MAX_LEASE_REFRESH: Duration = Duration::from_secs(60);
 fn map_fence_error(err: BusError) -> Error {
     match err {
         BusError::LeaseLost { name } => Error::LeaseLost(format!(
-            "release lease {name} is no longer ours (fenced by a newer ownership generation)"
+            "release lease {name} is no longer ours (fenced by a newer ownership epoch)"
         )),
         other => other.into(),
     }
@@ -35,12 +47,18 @@ pub fn record_key(repo: &str) -> String {
 
 /// `HGL_LOCKS/release-back.<repo>` per-repository release lease (§12.6, §12.8).
 pub fn lease_key(repo: &str) -> String {
-    hgl_ai_bus::release_lease_key(repo)
+    release_back_lease_key(repo)
 }
 
-/// `HGL_BUILD/release-back.e.<repo>` per-repository release epoch key fencing `HGL_BUILD` writes.
+/// `HGL_LOCKS/release-back-claim.<repo>` short-lived fencing transition lock.
+pub fn claim_key(repo: &str) -> String {
+    release_back_claim_key(repo)
+}
+
+/// `HGL_BUILD/release-back-epoch.<repo>` per-repository durable release epoch key
+/// (disjoint from `HGL_BUILD/release-back.<repo>` for every valid repository name).
 pub fn epoch_key(repo: &str) -> String {
-    hgl_ai_bus::release_epoch_key(repo)
+    release_back_epoch_key(repo)
 }
 
 /// `HGL_BUILD/bump.<repo>` (FORGE-17).
@@ -126,33 +144,35 @@ fn default_true() -> bool {
     true
 }
 
-/// Stable ownership generation carried by a [`ReleaseLease`] into both `HGL_BUILD` and
+/// Stable ownership epoch carried by a [`ReleaseLease`] into both `HGL_BUILD` and
 /// fork Git epoch fencing (`refs/release/epoch`). Unchanged across lease refreshes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseIdentity {
     pub holder: String,
-    pub generation: u64,
+    pub epoch: u64,
     pub locks: String,
 }
 
 /// Held per-repository release lease (§12.6, §12.8).
 ///
 /// Refreshed in the background while held so long Git reads cannot outlive the lock bucket's
-/// `max_age`, and bound to an installed `HGL_BUILD` epoch so displaced writers are rejected
-/// atomically even across a takeover between confirmation and commit.
+/// `max_age`, and bound to pre-installed `HGL_BUILD` and fork Git epochs so displaced writers
+/// cannot commit to either destination once ownership transfers.
 pub struct ReleaseLease {
     inner: Option<Box<dyn ReleaseLeaseGuard>>,
 }
 
 trait ReleaseLeaseGuard: Send + Sync {
     fn identity(&self) -> LeaseIdentity;
-    fn bus_fence(&self) -> Option<&ReleaseFence>;
+    fn bus_fence(&self) -> Option<&ReleaseBackFence>;
+    fn fork_epoch(&self) -> Option<String>;
+    fn set_fork_epoch(&self, sha: String);
     fn confirm<'a>(&'a self, step: &'a str) -> BoxFuture<'a, Result<()>>;
     fn release_boxed(self: Box<Self>) -> BoxFuture<'static, Result<()>>;
 }
 
 impl ReleaseLease {
-    /// Ownership identity (`holder`, `generation`, `locks`) of this lease.
+    /// Ownership identity (`holder`, `epoch`, `locks`) of this lease.
     pub fn identity(&self) -> Result<LeaseIdentity> {
         let Some(guard) = self.inner.as_ref() else {
             return Err(Error::LeaseLost("release lease already released".into()));
@@ -161,8 +181,20 @@ impl ReleaseLease {
     }
 
     /// Underlying `HGL_BUILD` epoch fence when backed by a live NATS JetStream bus.
-    pub fn bus_fence(&self) -> Option<&ReleaseFence> {
+    pub fn bus_fence(&self) -> Option<&ReleaseBackFence> {
         self.inner.as_ref().and_then(|g| g.bus_fence())
+    }
+
+    /// Pre-installed fork `refs/release/epoch` commit SHA when acquired with a fork endpoint.
+    pub fn fork_epoch(&self) -> Option<String> {
+        self.inner.as_ref().and_then(|g| g.fork_epoch())
+    }
+
+    /// Update the tracked fork `refs/release/epoch` commit SHA after an atomic fenced push.
+    pub fn set_fork_epoch(&self, sha: String) {
+        if let Some(guard) = self.inner.as_ref() {
+            guard.set_fork_epoch(sha);
+        }
     }
 
     /// Confirm, via a live compare-and-set refresh on the hub (or token check in memory),
@@ -214,13 +246,19 @@ impl BusSharedLease {
 
 struct BusLeaseGuard {
     shared: Arc<BusSharedLease>,
-    fence: ReleaseFence,
+    fence: ReleaseBackFence,
+    fork_epoch: Mutex<Option<String>>,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
 }
 
 impl BusLeaseGuard {
-    fn new(lease: Lease, max_age: Duration, fence: ReleaseFence) -> Self {
+    fn new(
+        lease: Lease,
+        max_age: Duration,
+        fence: ReleaseBackFence,
+        fork_epoch: Option<String>,
+    ) -> Self {
         let name = lease.name().to_string();
         let every = if max_age.is_zero() {
             MAX_LEASE_REFRESH
@@ -237,6 +275,7 @@ impl BusLeaseGuard {
         Self {
             shared,
             fence,
+            fork_epoch: Mutex::new(fork_epoch),
             stop: Some(stop),
             task: Some(task),
         }
@@ -278,13 +317,23 @@ impl ReleaseLeaseGuard for BusLeaseGuard {
     fn identity(&self) -> LeaseIdentity {
         LeaseIdentity {
             holder: self.fence.holder().to_string(),
-            generation: self.fence.generation(),
+            epoch: self.fence.epoch_number(),
             locks: self.fence.locks().to_string(),
         }
     }
 
-    fn bus_fence(&self) -> Option<&ReleaseFence> {
+    fn bus_fence(&self) -> Option<&ReleaseBackFence> {
         Some(&self.fence)
+    }
+
+    fn fork_epoch(&self) -> Option<String> {
+        self.fork_epoch.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn set_fork_epoch(&self, sha: String) {
+        if let Ok(mut guard) = self.fork_epoch.lock() {
+            *guard = Some(sha);
+        }
     }
 
     fn confirm<'a>(&'a self, step: &'a str) -> BoxFuture<'a, Result<()>> {
@@ -317,6 +366,7 @@ struct MemoryLeaseGuard {
     key: String,
     holder: String,
     token: u64,
+    fork_epoch: Mutex<Option<String>>,
     released: AtomicBool,
 }
 
@@ -356,13 +406,23 @@ impl ReleaseLeaseGuard for MemoryLeaseGuard {
     fn identity(&self) -> LeaseIdentity {
         LeaseIdentity {
             holder: self.holder.clone(),
-            generation: self.token,
+            epoch: self.token,
             locks: "memory".to_string(),
         }
     }
 
-    fn bus_fence(&self) -> Option<&ReleaseFence> {
+    fn bus_fence(&self) -> Option<&ReleaseBackFence> {
         None
+    }
+
+    fn fork_epoch(&self) -> Option<String> {
+        self.fork_epoch.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn set_fork_epoch(&self, sha: String) {
+        if let Ok(mut guard) = self.fork_epoch.lock() {
+            *guard = Some(sha);
+        }
     }
 
     fn confirm<'a>(&'a self, step: &'a str) -> BoxFuture<'a, Result<()>> {
@@ -402,9 +462,9 @@ pub trait ReleaseStore: Send + Sync {
 
     /// Lease-fenced compare-and-set write of `HGL_BUILD/release-back.<repo>`.
     ///
-    /// Binds the commit to `lease`'s ownership epoch (`HGL_BUILD/release-back.e.<repo>` with
+    /// Binds the commit to `lease`'s ownership epoch (`HGL_BUILD/release-back-epoch.<repo>` with
     /// `Nats-Expected-Last-Sequence` on JetStream; atomic lease+record lock in memory) so a
-    /// displaced holder's write is rejected even on an empty destination.
+    /// displaced holder's write is rejected even on an empty or matching-revision destination.
     fn save_record_fenced<'a>(
         &'a self,
         repo: &'a str,
@@ -413,12 +473,14 @@ pub trait ReleaseStore: Send + Sync {
         lease: &'a ReleaseLease,
     ) -> BoxFuture<'a, Result<u64>>;
 
-    /// Take the per-repository release lease (`HGL_LOCKS/release-back.<repo>`) and install its
-    /// `HGL_BUILD` ownership epoch. Returns `Error::Bus(BusError::Held { .. })` when held.
+    /// Fence committing destinations (fork `refs/release/epoch` when `fork_ep` is `Some`,
+    /// followed by `HGL_BUILD/release-back-epoch.<repo>`) BEFORE taking `HGL_LOCKS/release-back.<repo>`.
+    /// Returns `Error::Bus(BusError::Held { .. })` when held by another caller.
     fn acquire_release_lease<'a>(
         &'a self,
         repo: &'a str,
         holder: &'a str,
+        fork_ep: Option<&'a GitEndpoint>,
     ) -> BoxFuture<'a, Result<ReleaseLease>>;
 
     fn load_bump<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<Option<BumpBinding>>>;
@@ -431,11 +493,12 @@ pub async fn acquire_release_lease_waiting(
     store: &dyn ReleaseStore,
     repo: &str,
     holder: &str,
+    fork_ep: Option<&GitEndpoint>,
     timeout: Duration,
 ) -> Result<ReleaseLease> {
     let deadline = Instant::now() + timeout;
     loop {
-        match store.acquire_release_lease(repo, holder).await {
+        match store.acquire_release_lease(repo, holder, fork_ep).await {
             Ok(lease) => return Ok(lease),
             Err(Error::Bus(BusError::Held { .. })) if Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(15)).await;
@@ -471,29 +534,201 @@ impl<'a> BusReleaseStore<'a> {
             .await?)
     }
 
-    /// Take over a stale release lease and immediately install the successor's `HGL_BUILD`
-    /// epoch so any in-flight record write from the displaced holder is atomically fenced.
+    /// Take over a stale release lease using the fence-before-transfer protocol:
+    /// fences fork `refs/release/epoch` (when `fork_ep` is provided) AND
+    /// `HGL_BUILD/release-back-epoch.<repo>` BEFORE committing ownership transfer on
+    /// `HGL_LOCKS/release-back.<repo>`.
     pub async fn take_over_release_lease(
         &self,
         repo: &str,
         holder: &str,
         stale: &str,
+        fork_ep: Option<&GitEndpoint>,
     ) -> Result<ReleaseLease> {
+        self.claim_release_lease_fenced(
+            repo,
+            holder,
+            Some(stale),
+            fork_ep,
+            || async {},
+            || async {},
+        )
+        .await
+    }
+
+    /// Testable takeover variant with async hooks after fork fencing and after `HGL_BUILD`
+    /// fencing (both running BEFORE `HGL_LOCKS` transfers) so tests can verify ordering.
+    #[doc(hidden)]
+    pub async fn take_over_release_lease_with_hooks<F1, Fut1, F2, Fut2>(
+        &self,
+        repo: &str,
+        holder: &str,
+        stale: &str,
+        fork_ep: Option<&GitEndpoint>,
+        after_fork_fence: F1,
+        after_build_fence: F2,
+    ) -> Result<ReleaseLease>
+    where
+        F1: FnMut() -> Fut1,
+        Fut1: Future<Output = ()>,
+        F2: FnMut() -> Fut2,
+        Fut2: Future<Output = ()>,
+    {
+        self.claim_release_lease_fenced(
+            repo,
+            holder,
+            Some(stale),
+            fork_ep,
+            after_fork_fence,
+            after_build_fence,
+        )
+        .await
+    }
+
+    /// Serialized fence-before-transfer acquisition/takeover:
+    /// 1. Pre-check `HGL_LOCKS/release-back.<repo>` eligibility without touching any epoch.
+    /// 2. Acquire short-lived `HGL_LOCKS/release-back-claim.<repo>` to serialize claimants.
+    /// 3. Fence fork `refs/release/epoch` (if `fork_ep` is `Some`).
+    /// 4. Fence `HGL_BUILD/release-back-epoch.<repo>`.
+    /// 5. Commit `HGL_LOCKS/release-back.<repo>` (`lock_acquire` or `lock_take_over`) LAST.
+    /// 6. Post-verify both epochs still match before releasing the transition claim lock.
+    async fn claim_release_lease_fenced<F1, Fut1, F2, Fut2>(
+        &self,
+        repo: &str,
+        holder: &str,
+        expected_stale: Option<&str>,
+        fork_ep: Option<&GitEndpoint>,
+        mut after_fork_fence: F1,
+        mut after_build_fence: F2,
+    ) -> Result<ReleaseLease>
+    where
+        F1: FnMut() -> Fut1,
+        Fut1: Future<Output = ()>,
+        F2: FnMut() -> Fut2,
+        Fut2: Future<Output = ()>,
+    {
+        let repo_k = repo_key(repo);
+        let lkey = lease_key(&repo_k);
+        let ckey = claim_key(&repo_k);
+
+        // Fast eligibility check before touching the claim lock or any epoch.
+        if let Some(held) = self.bus.lock_get(&lkey).await?
+            && expected_stale != Some(held.holder.as_str())
+        {
+            return Err(Error::Bus(BusError::Held {
+                name: lkey,
+                holder: held.holder,
+                since: held.acquired_at,
+            }));
+        }
+
         let max_age = self.bus.locks_max_age().await?;
-        let mut lease = self
-            .bus
-            .lock_take_over(&lease_key(repo), holder, stale)
-            .await?;
-        let fence = match self.bus.release_epoch_install(&mut lease, repo).await {
-            Ok(f) => f,
-            Err(e) => {
-                let _ = lease.release().await;
-                return Err(map_fence_error(e));
+        let claim = self.bus.lock_acquire(&ckey, holder).await?;
+
+        let result = async {
+            for _ in 0..4 {
+                if let Some(held) = self.bus.lock_get(&lkey).await?
+                    && expected_stale != Some(held.holder.as_str())
+                {
+                    return Err(Error::Bus(BusError::Held {
+                        name: lkey.clone(),
+                        holder: held.holder,
+                        since: held.acquired_at,
+                    }));
+                }
+
+                let locks_id = self.bus.locks_identity().await?.to_string();
+                let current_build_epoch = self
+                    .bus
+                    .release_back_epoch_current(&repo_k)
+                    .await?
+                    .map_or(0, |e| e.epoch);
+                let mut min_epoch = current_build_epoch.saturating_add(1);
+
+                // Step 1: Fence fork Git `refs/release/epoch` FIRST while `HGL_LOCKS` still
+                // belongs to the previous holder (or is free).
+                let mut ws_opt = None;
+                let mut fork_epoch_sha = None;
+                let mut fork_epoch_num = 0u64;
+                if let Some(ep) = fork_ep {
+                    let ws = ReleaseWorkspace::new().await?;
+                    let (sha, num) = ws
+                        .advance_fork_epoch(ep, holder, &locks_id, min_epoch)
+                        .await?;
+                    min_epoch = min_epoch.max(num);
+                    fork_epoch_sha = Some(sha);
+                    fork_epoch_num = num;
+                    ws_opt = Some(ws);
+                    after_fork_fence().await;
+                }
+
+                // Step 2: Fence `HGL_BUILD/release-back-epoch.<repo>` SECOND while `HGL_LOCKS`
+                // STILL has not transferred.
+                let fence = self
+                    .bus
+                    .release_back_epoch_advance(
+                        &repo_k,
+                        holder,
+                        &locks_id,
+                        min_epoch,
+                        expected_stale,
+                    )
+                    .await
+                    .map_err(map_fence_error)?;
+
+                // Keep fork Git epoch number >= `HGL_BUILD` epoch if `HGL_BUILD` jumped ahead.
+                if let (Some(ep), Some(ws)) = (fork_ep, ws_opt.as_ref())
+                    && fence.epoch_number() > fork_epoch_num
+                {
+                    let (sha, num) = ws
+                        .advance_fork_epoch(ep, holder, &locks_id, fence.epoch_number())
+                        .await?;
+                    fork_epoch_sha = Some(sha);
+                    fork_epoch_num = num;
+                }
+                if fork_ep.is_some() && fork_epoch_num > fence.epoch_number() {
+                    continue;
+                }
+                after_build_fence().await;
+
+                // Step 3: Commit ownership transfer on `HGL_LOCKS/release-back.<repo>` LAST,
+                // only after BOTH committing destinations are already fenced.
+                let lease = match expected_stale {
+                    Some(stale) => self.bus.lock_take_over(&lkey, holder, stale).await?,
+                    None => self.bus.lock_acquire(&lkey, holder).await?,
+                };
+
+                // Post-verify no concurrent contender advanced either epoch while Step 3 ran.
+                let build_ok = self.bus.release_back_epoch_matches(&fence).await?;
+                let fork_ok = match (fork_ep, ws_opt.as_ref(), fork_epoch_sha.as_deref()) {
+                    (Some(ep), Some(ws), Some(expected_sha)) => ws
+                        .read_fork_epoch(ep)
+                        .await?
+                        .is_some_and(|(cur_sha, _)| cur_sha == expected_sha),
+                    _ => true,
+                };
+                if !build_ok || !fork_ok {
+                    let _ = lease.release().await;
+                    continue;
+                }
+
+                return Ok(ReleaseLease {
+                    inner: Some(Box::new(BusLeaseGuard::new(
+                        lease,
+                        max_age,
+                        fence,
+                        fork_epoch_sha,
+                    ))),
+                });
             }
-        };
-        Ok(ReleaseLease {
-            inner: Some(Box::new(BusLeaseGuard::new(lease, max_age, fence))),
-        })
+            Err(Error::LeaseLost(format!(
+                "release lease {lkey} contended concurrently while fencing ownership epoch"
+            )))
+        }
+        .await;
+
+        let _ = claim.release().await;
+        result
     }
 
     /// Delete `HGL_BUILD/release-back.<repo>` (used by recovery drills and tests).
@@ -566,7 +801,12 @@ impl ReleaseStore for BusReleaseStore<'_> {
                 .map_err(|_| invalid("cannot encode release-back record"))?;
             let seq = self
                 .bus
-                .release_build_fenced_put(fence, &record_key(&repo_k), &bytes, expected_revision)
+                .release_back_build_fenced_put(
+                    fence,
+                    &record_key(&repo_k),
+                    &bytes,
+                    expected_revision,
+                )
                 .await
                 .map_err(map_fence_error)?;
             lease
@@ -580,20 +820,11 @@ impl ReleaseStore for BusReleaseStore<'_> {
         &'a self,
         repo: &'a str,
         holder: &'a str,
+        fork_ep: Option<&'a GitEndpoint>,
     ) -> BoxFuture<'a, Result<ReleaseLease>> {
         Box::pin(async move {
-            let max_age = self.bus.locks_max_age().await?;
-            let mut lease = self.bus.lock_acquire(&lease_key(repo), holder).await?;
-            let fence = match self.bus.release_epoch_install(&mut lease, repo).await {
-                Ok(f) => f,
-                Err(e) => {
-                    let _ = lease.release().await;
-                    return Err(map_fence_error(e));
-                }
-            };
-            Ok(ReleaseLease {
-                inner: Some(Box::new(BusLeaseGuard::new(lease, max_age, fence))),
-            })
+            self.claim_release_lease_fenced(repo, holder, None, fork_ep, || async {}, || async {})
+                .await
         })
     }
 
@@ -634,6 +865,7 @@ pub struct MemoryReleaseStore {
     records: Mutex<BTreeMap<String, (ReleaseBackRecord, u64)>>,
     write_counts: Mutex<BTreeMap<String, usize>>,
     leases: Arc<Mutex<BTreeMap<String, (String, u64)>>>,
+    claim_mu: tokio::sync::Mutex<()>,
     next_lease_token: AtomicU64,
     bumps: Mutex<BTreeMap<String, BumpBinding>>,
     intake: Mutex<BTreeMap<String, Vec<IntakeRecord>>>,
@@ -661,6 +893,57 @@ impl MemoryReleaseStore {
             .lock()
             .expect("lock poisoned")
             .remove(&lease_key(repo));
+    }
+
+    /// Take over an in-memory lease using the same fence-before-transfer order as
+    /// `BusReleaseStore::take_over_release_lease` (fencing `fork_ep` BEFORE mutating `leases`).
+    pub async fn take_over_release_lease(
+        &self,
+        repo: &str,
+        holder: &str,
+        stale: &str,
+        fork_ep: Option<&GitEndpoint>,
+    ) -> Result<ReleaseLease> {
+        let _claim = self.claim_mu.lock().await;
+        let key = lease_key(repo);
+        if let Some((existing, _)) = self
+            .leases
+            .lock()
+            .expect("lock poisoned")
+            .get(&key)
+            .cloned()
+            && existing != stale
+        {
+            return Err(Error::Bus(BusError::Held {
+                name: key,
+                holder: existing,
+                since: "active".into(),
+            }));
+        }
+        let next_epoch = self.next_lease_token.fetch_add(1, Ordering::SeqCst) + 1;
+        let fork_epoch = if let Some(ep) = fork_ep {
+            let ws = ReleaseWorkspace::new().await?;
+            let (sha, _) = ws
+                .advance_fork_epoch(ep, holder, "memory", next_epoch)
+                .await?;
+            Some(sha)
+        } else {
+            None
+        };
+        self.leases
+            .lock()
+            .expect("lock poisoned")
+            .insert(key.clone(), (holder.to_string(), next_epoch));
+        Ok(ReleaseLease {
+            inner: Some(Box::new(MemoryLeaseGuard {
+                leases: Arc::clone(&self.leases),
+                key,
+                holder: holder.to_string(),
+                token: next_epoch,
+                fork_epoch: Mutex::new(fork_epoch),
+                released: AtomicBool::new(false),
+            })),
+        })
     }
 
     pub fn set_record(&self, repo: &str, record: ReleaseBackRecord) {
@@ -774,7 +1057,7 @@ impl ReleaseStore for MemoryReleaseStore {
             let leases_guard = self.leases.lock().expect("lock poisoned");
             let owns = leases_guard
                 .get(&lkey)
-                .is_some_and(|(h, t)| h == &id.holder && *t == id.generation);
+                .is_some_and(|(h, t)| h == &id.holder && *t == id.epoch);
             if !owns {
                 return Err(Error::LeaseLost(format!(
                     "release lease {lkey} is no longer ours (expired or transferred); stopped before writing record"
@@ -806,25 +1089,43 @@ impl ReleaseStore for MemoryReleaseStore {
         &'a self,
         repo: &'a str,
         holder: &'a str,
+        fork_ep: Option<&'a GitEndpoint>,
     ) -> BoxFuture<'a, Result<ReleaseLease>> {
         Box::pin(async move {
+            let _claim = self.claim_mu.lock().await;
             let key = lease_key(repo);
-            let mut guard = self.leases.lock().expect("lock poisoned");
-            if let Some((existing, _)) = guard.get(&key) {
+            if let Some((existing, _)) = self
+                .leases
+                .lock()
+                .expect("lock poisoned")
+                .get(&key)
+                .cloned()
+            {
                 return Err(Error::Bus(BusError::Held {
                     name: key,
-                    holder: existing.clone(),
+                    holder: existing,
                     since: "active".into(),
                 }));
             }
             let token = self.next_lease_token.fetch_add(1, Ordering::SeqCst) + 1;
-            guard.insert(key.clone(), (holder.to_string(), token));
+            let fork_epoch = if let Some(ep) = fork_ep {
+                let ws = ReleaseWorkspace::new().await?;
+                let (sha, _) = ws.advance_fork_epoch(ep, holder, "memory", token).await?;
+                Some(sha)
+            } else {
+                None
+            };
+            self.leases
+                .lock()
+                .expect("lock poisoned")
+                .insert(key.clone(), (holder.to_string(), token));
             Ok(ReleaseLease {
                 inner: Some(Box::new(MemoryLeaseGuard {
                     leases: Arc::clone(&self.leases),
                     key,
                     holder: holder.to_string(),
                     token,
+                    fork_epoch: Mutex::new(fork_epoch),
                     released: AtomicBool::new(false),
                 })),
             })

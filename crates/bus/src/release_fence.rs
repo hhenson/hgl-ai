@@ -1,6 +1,10 @@
-//! Release-back storage ownership: one lease-bound epoch per repository in `HGL_BUILD`,
-//! and compare-and-set writes fenced by the bucket stream's last sequence (mirroring
-//! `builder.rs` / hgl-ai#774 for `HGL_BUILD/release-back.<repo>`).
+//! Release-back storage ownership: one monotonic epoch per repository in a disjoint
+//! `HGL_BUILD/release-back-epoch.<repo>` namespace, and compare-and-set writes fenced by
+//! the bucket stream's last sequence (mirroring `builder.rs` / hgl-ai#774).
+//!
+//! Callers advance the durable epoch (alongside fork Git's `refs/release/epoch`) BEFORE
+//! committing ownership transfer on `HGL_LOCKS/release-back.<repo>`, so no already-dispatched
+//! write from a displaced holder can succeed after ownership transfers.
 
 use async_nats::jetstream::context::{Publish, PublishErrorKind, RequestErrorKind};
 use async_nats::jetstream::kv;
@@ -8,62 +12,63 @@ use hgl_ai_proto::build::KV_BUILD;
 use hgl_ai_proto::repo_key;
 use serde::{Deserialize, Serialize};
 
-use super::{Bus, BusError, Lease, Result, check_kv_key, check_value_size, nats, utc_now_stamp};
+use super::{Bus, BusError, Result, check_kv_key, check_value_size, nats, utc_now_stamp};
 
 const STEP_ATTEMPTS: u32 = 16;
 
 /// `HGL_LOCKS/release-back.<repo>` lease key.
-pub fn release_lease_key(repo: &str) -> String {
+pub fn release_back_lease_key(repo: &str) -> String {
     format!("release-back.{}", repo_key(repo))
 }
 
-/// `HGL_BUILD/release-back.e.<repo>` durable epoch key fencing release-back record writes.
-pub fn release_epoch_key(repo: &str) -> String {
-    format!("release-back.e.{}", repo_key(repo))
+/// `HGL_LOCKS/release-back-claim.<repo>` short-lived transition lock serializing
+/// fence-before-transfer across concurrent claimants. Disjoint from `release-back.<repo>`.
+pub fn release_back_claim_key(repo: &str) -> String {
+    format!("release-back-claim.{}", repo_key(repo))
 }
 
-/// Durable ownership record at `HGL_BUILD/release-back.e.<repo>`.
+/// `HGL_BUILD/release-back-epoch.<repo>` durable epoch key fencing release-back record writes.
+///
+/// Uses a top-level prefix (`release-back-epoch.`) disjoint from `HGL_BUILD/release-back.<repo>`
+/// so no valid repository name (such as `e.alpha`) can collide with another repository's epoch.
+pub fn release_back_epoch_key(repo: &str) -> String {
+    format!("release-back-epoch.{}", repo_key(repo))
+}
+
+/// Durable ownership record at `HGL_BUILD/release-back-epoch.<repo>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReleaseEpoch {
+pub struct ReleaseBackEpoch {
     pub holder: String,
     pub at: String,
-    pub generation: u64,
+    pub epoch: u64,
     pub locks: String,
 }
 
-impl ReleaseEpoch {
+impl ReleaseBackEpoch {
     fn same_owner(&self, other: &Self) -> bool {
-        self.holder == other.holder
-            && self.generation == other.generation
-            && self.locks == other.locks
-    }
-
-    fn matches_lease(&self, lease: &Lease) -> bool {
-        self.holder == lease.record().holder
-            && self.generation == lease.generation()
-            && self.locks == lease.identity().to_string()
+        self.holder == other.holder && self.epoch == other.epoch && self.locks == other.locks
     }
 }
 
 /// Installed `HGL_BUILD` epoch fencing release-back record writes for one repository.
 #[derive(Debug, Clone)]
-pub struct ReleaseFence {
+pub struct ReleaseBackFence {
     repo: String,
-    epoch: ReleaseEpoch,
+    epoch: ReleaseBackEpoch,
     sequence: u64,
 }
 
-impl ReleaseFence {
+impl ReleaseBackFence {
     pub fn repo(&self) -> &str {
         &self.repo
     }
 
-    pub fn epoch(&self) -> &ReleaseEpoch {
+    pub fn epoch(&self) -> &ReleaseBackEpoch {
         &self.epoch
     }
 
-    pub fn generation(&self) -> u64 {
-        self.epoch.generation
+    pub fn epoch_number(&self) -> u64 {
+        self.epoch.epoch
     }
 
     pub fn locks(&self) -> &str {
@@ -80,76 +85,94 @@ impl ReleaseFence {
 
     fn lost(&self) -> BusError {
         BusError::LeaseLost {
-            name: release_lease_key(&self.repo),
+            name: release_back_lease_key(&self.repo),
         }
     }
 }
 
 impl Bus {
-    /// Install `repo`'s release epoch in `HGL_BUILD`, bound to `lease`'s generation and lock
-    /// bucket identity. A later generation in the same `HGL_LOCKS` bucket stops a delayed install
-    /// with [`BusError::LeaseLost`]. After installation, verifies that a deliberately stale
-    /// `Nats-Expected-Last-Sequence` publish is rejected by the server.
-    pub async fn release_epoch_install(
-        &self,
-        lease: &mut Lease,
-        repo: &str,
-    ) -> Result<ReleaseFence> {
+    /// Read the currently installed durable release-back epoch for `repo`, if any.
+    pub async fn release_back_epoch_current(&self, repo: &str) -> Result<Option<ReleaseBackEpoch>> {
         let repo_k = repo_key(repo);
-        let expected_lease = release_lease_key(&repo_k);
-        if lease.name() != expected_lease {
-            return Err(BusError::Nats(format!(
-                "release repo {repo_k} requires lease {expected_lease}, not {}",
-                lease.name()
-            )));
-        }
-        let key = release_epoch_key(&repo_k);
+        let key = release_back_epoch_key(&repo_k);
+        check_kv_key(&key)?;
+        let store = self.store(&self.build, KV_BUILD).await?;
+        let Some(entry) = read_entry(self, store, &key).await? else {
+            return Ok(None);
+        };
+        let Some(value) = entry.value else {
+            return Ok(None);
+        };
+        let epoch: ReleaseBackEpoch = serde_json::from_slice(&value)
+            .map_err(|e| nats(&format!("reading release epoch {key}"), e))?;
+        Ok(Some(epoch))
+    }
+
+    /// Advance `repo`'s durable `HGL_BUILD/release-back-epoch.<repo>` entry BEFORE committing
+    /// ownership on `HGL_LOCKS/release-back.<repo>`.
+    ///
+    /// Before mutating the epoch, verifies `HGL_LOCKS/release-back.<repo>` eligibility:
+    /// - When `expected_stale` is `None` (normal acquisition), fails with [`BusError::Held`] if
+    ///   anyone currently holds `HGL_LOCKS`.
+    /// - When `expected_stale` is `Some(stale)` (takeover), fails with [`BusError::Held`] if
+    ///   anyone other than `stale` holds `HGL_LOCKS`.
+    ///
+    /// Installs a strictly newer epoch (`>= min_epoch` and `> current.epoch`) fenced by
+    /// `Nats-Expected-Last-Sequence` and verifies stale-write rejection.
+    pub async fn release_back_epoch_advance(
+        &self,
+        repo: &str,
+        holder: &str,
+        locks_id: &str,
+        min_epoch: u64,
+        expected_stale: Option<&str>,
+    ) -> Result<ReleaseBackFence> {
+        let repo_k = repo_key(repo);
+        let lease_name = release_back_lease_key(&repo_k);
+        let key = release_back_epoch_key(&repo_k);
         check_kv_key(&key)?;
         let store = self.store(&self.build, KV_BUILD).await?;
         let at = utc_now_stamp();
-        let locks_id = lease.identity().to_string();
         let mut last = None;
 
         for _ in 0..STEP_ATTEMPTS {
+            if let Some(held) = self.lock_get(&lease_name).await?
+                && expected_stale != Some(held.holder.as_str())
+            {
+                return Err(BusError::Held {
+                    name: lease_name,
+                    holder: held.holder,
+                    since: held.acquired_at,
+                });
+            }
+
             let sequence = bucket_sequence(self, store).await?;
             let current = read_entry(self, store, &key).await?;
             if current.as_ref().is_some_and(|e| e.revision > sequence) {
                 last = Some(sequence_conflict(&key, sequence));
                 continue;
             }
-            let current_rev = current.as_ref().map(|e| e.revision);
-            if let Some(value) = current.and_then(|e| e.value) {
-                let epoch: ReleaseEpoch = serde_json::from_slice(&value)
-                    .map_err(|e| nats(&format!("reading release epoch {key}"), e))?;
-                if epoch.matches_lease(lease) {
-                    lease.refresh().await?;
-                    let installed = ReleaseFence {
-                        repo: repo_k,
-                        epoch,
-                        sequence: current_rev.expect("existing epoch has a revision"),
-                    };
-                    installed.check_stale_write(self).await?;
-                    return Ok(installed);
+            let current_epoch_num = match current.and_then(|e| e.value) {
+                Some(value) => {
+                    let parsed: ReleaseBackEpoch = serde_json::from_slice(&value)
+                        .map_err(|e| nats(&format!("reading release epoch {key}"), e))?;
+                    parsed.epoch
                 }
-                if epoch.locks == locks_id && epoch.generation > lease.generation() {
-                    return Err(BusError::LeaseLost {
-                        name: expected_lease,
-                    });
-                }
-            }
+                None => 0,
+            };
 
-            lease.refresh().await?;
-            let epoch = ReleaseEpoch {
-                holder: lease.record().holder.clone(),
+            let next_epoch_num = current_epoch_num.saturating_add(1).max(min_epoch.max(1));
+            let epoch = ReleaseBackEpoch {
+                holder: holder.to_string(),
                 at: at.clone(),
-                generation: lease.generation(),
-                locks: locks_id.clone(),
+                epoch: next_epoch_num,
+                locks: locks_id.to_string(),
             };
             let value = serde_json::to_vec(&epoch)
                 .map_err(|e| nats(&format!("encoding release epoch {key}"), e))?;
             match publish_build_fenced(self, &key, &value, sequence).await {
                 Ok(seq) => {
-                    let installed = ReleaseFence {
+                    let installed = ReleaseBackFence {
                         repo: repo_k,
                         epoch,
                         sequence: seq,
@@ -163,33 +186,47 @@ impl Bus {
                 Err(e) => return Err(e),
             }
         }
-        Err(last.expect("release epoch install makes at least one attempt"))
+        Err(last.expect("release epoch advance makes at least one attempt"))
+    }
+
+    /// Confirm that `fence` is still the active durable epoch in `HGL_BUILD`.
+    pub async fn release_back_epoch_matches(&self, fence: &ReleaseBackFence) -> Result<bool> {
+        let Some(current) = self.release_back_epoch_current(&fence.repo).await? else {
+            return Ok(false);
+        };
+        Ok(fence.epoch.same_owner(&current))
     }
 
     /// Write `value` to `HGL_BUILD/<key>` asserting both `expected_revision` (0 = create-only)
-    /// AND that `fence`'s epoch is still the active epoch in `HGL_BUILD/release-back.e.<repo>`
+    /// AND that `fence`'s epoch is still the active epoch in `HGL_BUILD/release-back-epoch.<repo>`
     /// at the exact bucket stream sequence (`Nats-Expected-Last-Sequence`).
     ///
     /// If another holder installed a newer epoch before or during the publish, JetStream rejects
     /// the write atomically and this returns [`BusError::LeaseLost`] without mutating `key`.
-    pub async fn release_build_fenced_put(
+    pub async fn release_back_build_fenced_put(
         &self,
-        fence: &ReleaseFence,
+        fence: &ReleaseBackFence,
         key: &str,
         value: &[u8],
         expected_revision: u64,
     ) -> Result<u64> {
-        self.release_build_fenced_put_with_hook(fence, key, value, expected_revision, || async {})
-            .await
+        self.release_back_build_fenced_put_with_hook(
+            fence,
+            key,
+            value,
+            expected_revision,
+            || async {},
+        )
+        .await
     }
 
     /// Internal/testable variant allowing a hook between the epoch/key snapshot and the
     /// `Nats-Expected-Last-Sequence` publish so tests can pause an already-dispatched write
     /// across a live takeover.
     #[doc(hidden)]
-    pub async fn release_build_fenced_put_with_hook<F, Fut>(
+    pub async fn release_back_build_fenced_put_with_hook<F, Fut>(
         &self,
-        fence: &ReleaseFence,
+        fence: &ReleaseBackFence,
         key: &str,
         value: &[u8],
         expected_revision: u64,
@@ -202,7 +239,7 @@ impl Bus {
         check_kv_key(key)?;
         check_value_size(key, value.len())?;
         let store = self.store(&self.build, KV_BUILD).await?;
-        let epoch_key = release_epoch_key(&fence.repo);
+        let epoch_key = release_back_epoch_key(&fence.repo);
         let mut last = None;
 
         for _ in 0..STEP_ATTEMPTS {
@@ -218,7 +255,8 @@ impl Bus {
             let current_epoch = current_epoch
                 .and_then(|e| e.value)
                 .ok_or_else(|| fence.lost())?;
-            let Ok(current_epoch) = serde_json::from_slice::<ReleaseEpoch>(&current_epoch) else {
+            let Ok(current_epoch) = serde_json::from_slice::<ReleaseBackEpoch>(&current_epoch)
+            else {
                 return Err(fence.lost());
             };
             if !fence.epoch.same_owner(&current_epoch) {
@@ -255,9 +293,9 @@ impl Bus {
     }
 }
 
-impl ReleaseFence {
+impl ReleaseBackFence {
     async fn check_stale_write(&self, bus: &Bus) -> Result<()> {
-        let key = release_epoch_key(&self.repo);
+        let key = release_back_epoch_key(&self.repo);
         let value = serde_json::to_vec(&self.epoch)
             .map_err(|e| nats(&format!("encoding release epoch {key}"), e))?;
         match publish_build_fenced(bus, &key, &value, self.sequence.saturating_sub(1)).await {
@@ -318,33 +356,54 @@ async fn publish_build_fenced(bus: &Bus, key: &str, value: &[u8], sequence: u64)
         .payload(value.to_vec().into())
         .expected_last_sequence(sequence);
     let subject = bus.kv_subject(KV_BUILD, key);
-    bus.guarded(&subject, async {
-        let ack = bus
-            .js
-            .send_publish(subject.clone(), publish)
-            .await
-            .map_err(|e| fenced_publish_error(bus, key, sequence, e))?;
-        ack.await
-            .map(|a| a.sequence)
-            .map_err(|e| fenced_publish_error(bus, key, sequence, e))
-    })
-    .await
+    let ack = bus
+        .js
+        .send_publish(subject, publish)
+        .await
+        .map_err(|e| match e.kind() {
+            PublishErrorKind::TimedOut => BusError::Unreachable {
+                url: bus.url.clone(),
+                reason: format!("writing {KV_BUILD}/{key}: {e}"),
+            },
+            _ => nats(&format!("writing {KV_BUILD}/{key}"), e),
+        })?
+        .await
+        .map_err(|e| match e.kind() {
+            PublishErrorKind::WrongLastSequence => sequence_conflict(key, sequence),
+            PublishErrorKind::TimedOut => BusError::Unreachable {
+                url: bus.url.clone(),
+                reason: format!("confirming {KV_BUILD}/{key}: {e}"),
+            },
+            _ => nats(&format!("confirming {KV_BUILD}/{key}"), e),
+        })?;
+    Ok(ack.sequence)
 }
 
-fn fenced_publish_error(
-    bus: &Bus,
-    key: &str,
-    sequence: u64,
-    e: async_nats::jetstream::context::PublishError,
-) -> BusError {
-    match e.kind() {
-        PublishErrorKind::WrongLastSequence => sequence_conflict(key, sequence),
-        PublishErrorKind::TimedOut | PublishErrorKind::BrokenPipe => BusError::Unreachable {
-            url: bus.url.clone(),
-            reason: format!(
-                "writing {KV_BUILD}.{key} at bucket sequence {sequence}: {e}; whether it was written is unknown"
-            ),
-        },
-        _ => super::publish_error(&bus.kv_subject(KV_BUILD, key), e),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn epoch_and_record_key_namespaces_are_disjoint() {
+        let record_e_alpha = format!("release-back.{}", repo_key("e.alpha"));
+        let epoch_alpha = release_back_epoch_key("alpha");
+        assert_ne!(
+            epoch_alpha, record_e_alpha,
+            "epoch key for alpha must not collide with record key for e.alpha"
+        );
+        assert!(epoch_alpha.starts_with("release-back-epoch."));
+        assert!(record_e_alpha.starts_with("release-back."));
+        for repo in ["alpha", "e.alpha", "epoch.alpha", "claim.alpha", "a-b.c"] {
+            let ek = release_back_epoch_key(repo);
+            let rk = format!("release-back.{}", repo_key(repo));
+            let lk = release_back_lease_key(repo);
+            let ck = release_back_claim_key(repo);
+            assert_ne!(ek, rk);
+            assert_ne!(lk, ck);
+            assert!(ck.starts_with("release-back-claim."));
+            check_kv_key(&ek).expect("epoch key must be a valid KV key");
+            check_kv_key(&rk).expect("record key must be a valid KV key");
+            check_kv_key(&ck).expect("claim key must be a valid KV key");
+        }
     }
 }

@@ -744,6 +744,7 @@ async fn push_fork_public_fenced(
             active_epoch,
         )
         .await?;
+    lease.set_fork_epoch(next_epoch.clone());
     *active_epoch = next_epoch;
     lease
         .confirm("confirming fork public branch update")
@@ -770,17 +771,26 @@ pub async fn write_baseline(
     crate::bump::check_repo(repo)?;
     hgl_ai_proto::check_head(commit)?;
     let repo_k = repo_key(repo);
+    let public_ep = public_port.git_endpoint(&repo_k)?;
+    let fork_ep = fork_port.git_endpoint(&repo_k)?;
+    if normalize_endpoint_url(&fork_ep.url) == normalize_endpoint_url(&public_ep.url) {
+        return Err(invalid(format!(
+            "fork and public endpoints for {repo_k} must be distinct repositories"
+        )));
+    }
 
-    let lease = acquire_release_lease_waiting(store, &repo_k, holder, LEASE_WAIT_TIMEOUT).await?;
+    // Fence both fork `refs/release/epoch` and `HGL_BUILD/release-back-epoch.<repo>` BEFORE
+    // ownership takes effect on `HGL_LOCKS`, then fetch and reconcile observed state.
+    let lease =
+        acquire_release_lease_waiting(store, &repo_k, holder, Some(&fork_ep), LEASE_WAIT_TIMEOUT)
+            .await?;
     let outcome = async {
+        let mut active_epoch = lease.fork_epoch().ok_or_else(|| {
+            crate::Error::LeaseLost(format!(
+                "release lease for {repo_k} lacks a pre-installed fork release epoch"
+            ))
+        })?;
         let ws = ReleaseWorkspace::new().await?;
-        let public_ep = public_port.git_endpoint(&repo_k)?;
-        let fork_ep = fork_port.git_endpoint(&repo_k)?;
-        if normalize_endpoint_url(&fork_ep.url) == normalize_endpoint_url(&public_ep.url) {
-            return Err(invalid(format!(
-                "fork and public endpoints for {repo_k} must be distinct repositories"
-            )));
-        }
 
         let public_main = ws
             .fetch_branch(&public_ep, branch, "refs/remotes/public/main")
@@ -798,13 +808,6 @@ pub async fn write_baseline(
                     "fork repository for {repo_k} has no {branch} branch"
                 ))
             })?;
-
-        // Install our ownership epoch on the fork BEFORE reading `refs/heads/public` or
-        // `HGL_BUILD/release-back.<repo>` so any in-flight push from a displaced holder is
-        // atomically fenced even on a fresh repository.
-        lease.confirm("installing fork release epoch").await?;
-        let owner = lease.identity()?;
-        let mut active_epoch = ws.install_fork_epoch(&fork_ep, &owner, &fork_main).await?;
 
         let fork_public = ws
             .fetch_branch(&fork_ep, "public", "refs/remotes/fork/public")
@@ -1032,8 +1035,19 @@ pub async fn ensure_baseline(
 ) -> Result<BaselineState> {
     crate::bump::check_repo(repo)?;
     let repo_k = repo_key(repo);
+    let public_ep = public_port.git_endpoint(&repo_k)?;
+    let fork_ep = fork_port.git_endpoint(&repo_k)?;
+    if normalize_endpoint_url(&fork_ep.url) == normalize_endpoint_url(&public_ep.url) {
+        return Err(invalid(format!(
+            "fork and public endpoints for {repo_k} must be distinct repositories"
+        )));
+    }
 
-    let lease = acquire_release_lease_waiting(store, &repo_k, holder, LEASE_WAIT_TIMEOUT).await?;
+    // Fence both fork `refs/release/epoch` and `HGL_BUILD/release-back-epoch.<repo>` BEFORE
+    // ownership takes effect on `HGL_LOCKS`, then fetch and reconcile observed state.
+    let lease =
+        acquire_release_lease_waiting(store, &repo_k, holder, Some(&fork_ep), LEASE_WAIT_TIMEOUT)
+            .await?;
     let outcome = ensure_baseline_held(
         &lease,
         fork_port,
@@ -1059,15 +1073,15 @@ pub(crate) async fn ensure_baseline_held(
     legacy_archive: Option<&str>,
 ) -> Result<BaselineState> {
     let repo_k = repo_k.to_string();
+    let public_ep = public_port.git_endpoint(&repo_k)?;
+    let fork_ep = fork_port.git_endpoint(&repo_k)?;
+    let mut active_epoch = lease.fork_epoch().ok_or_else(|| {
+        crate::Error::LeaseLost(format!(
+            "release lease for {repo_k} lacks a pre-installed fork release epoch"
+        ))
+    })?;
     {
         let ws = ReleaseWorkspace::new().await?;
-        let public_ep = public_port.git_endpoint(&repo_k)?;
-        let fork_ep = fork_port.git_endpoint(&repo_k)?;
-        if normalize_endpoint_url(&fork_ep.url) == normalize_endpoint_url(&public_ep.url) {
-            return Err(invalid(format!(
-                "fork and public endpoints for {repo_k} must be distinct repositories"
-            )));
-        }
 
         let public_main = ws
             .fetch_branch(&public_ep, branch, "refs/remotes/public/main")
@@ -1085,13 +1099,6 @@ pub(crate) async fn ensure_baseline_held(
                     "fork repository for {repo_k} has no {branch} branch"
                 ))
             })?;
-
-        // Install our ownership epoch on the fork BEFORE reading `refs/heads/public` or
-        // `HGL_BUILD/release-back.<repo>` so any in-flight push from a displaced holder is
-        // atomically fenced even on a fresh repository.
-        lease.confirm("installing fork release epoch").await?;
-        let owner = lease.identity()?;
-        let mut active_epoch = ws.install_fork_epoch(&fork_ep, &owner, &fork_main).await?;
 
         let fork_public = ws
             .fetch_branch(&fork_ep, "public", "refs/remotes/fork/public")
