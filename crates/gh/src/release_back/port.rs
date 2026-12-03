@@ -32,6 +32,9 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Repository-qualified forge issue reference extracted from a PR or commit body (FORGE-11/16).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct IssueRef {
+    /// Explicit owner qualifier when the reference used `owner/repo#n` (or `owner/repo!n`),
+    /// or `None` for bare `#n` and same-forge `repo!n` references.
+    pub owner: Option<String>,
     pub repo: String,
     pub number: u64,
 }
@@ -41,6 +44,8 @@ pub struct IssueRef {
 pub struct MergedPullRequest {
     /// Pull request number on the forge, when backed by a forge pull request.
     pub number: Option<u64>,
+    /// Forge owner/organization of the repository this pull request belongs to.
+    pub owner: Option<String>,
     pub title: String,
     pub body: String,
     pub merge_commit: String,
@@ -146,9 +151,14 @@ pub(crate) fn parse_next_link(header: &str) -> Option<String> {
             continue;
         }
         let is_next = segments.any(|param| {
-            param
-                .strip_prefix("rel=")
-                .is_some_and(|v| v.trim_matches('"').eq_ignore_ascii_case("next"))
+            let Some((k, v)) = param.split_once('=') else {
+                return false;
+            };
+            k.trim().eq_ignore_ascii_case("rel")
+                && v.trim()
+                    .trim_matches('"')
+                    .split_whitespace()
+                    .any(|token| token.eq_ignore_ascii_case("next"))
         });
         if is_next {
             let target = &url_part[1..url_part.len() - 1];
@@ -158,6 +168,43 @@ pub(crate) fn parse_next_link(header: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Inspect all `Link` header fields and return the validated `rel="next"` continuation URL, if any.
+fn parse_next_link_headers<'a, I>(headers: I, api_base: &str) -> Result<Option<String>>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut next_url: Option<String> = None;
+    for header in headers {
+        if let Some(candidate) = parse_next_link(header) {
+            let checked = check_same_api_base(api_base, &candidate)?;
+            if let Some(existing) = &next_url {
+                if existing != &checked {
+                    return Err(invalid(
+                        "forge returned conflicting pagination continuation Link headers",
+                    ));
+                }
+            } else {
+                next_url = Some(checked);
+            }
+        }
+    }
+    Ok(next_url)
+}
+
+fn extract_next_link_from_headers(
+    headers: &reqwest::header::HeaderMap,
+    api_base: &str,
+) -> Result<Option<String>> {
+    let mut values = Vec::new();
+    for value in headers.get_all(reqwest::header::LINK) {
+        let text = value
+            .to_str()
+            .map_err(|_| invalid("forge returned non-UTF-8 Link header"))?;
+        values.push(text);
+    }
+    parse_next_link_headers(values, api_base)
 }
 
 async fn read_bounded_body(mut resp: reqwest::Response) -> Result<Vec<u8>> {
@@ -229,13 +276,7 @@ impl ForgejoProvider {
                 status.as_u16()
             )));
         }
-        let next_link = resp
-            .headers()
-            .get(reqwest::header::LINK)
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_next_link)
-            .map(|u| check_same_api_base(&self.api_base, &u))
-            .transpose()?;
+        let next_link = extract_next_link_from_headers(resp.headers(), &self.api_base)?;
         let bytes = read_bounded_body(resp).await?;
         let value = serde_json::from_slice(&bytes)
             .map_err(|_| invalid("invalid JSON response from Forgejo API"))?;
@@ -255,7 +296,9 @@ impl ForgejoProvider {
                 return Ok(bodies);
             };
             let Some((value, link_next)) = self.get_page(&url).await? else {
-                return Ok(bodies);
+                return Err(invalid(format!(
+                    "Forgejo pull request #{number} comments page not found (HTTP 404)"
+                )));
             };
             let Some(items) = value.as_array() else {
                 return Err(invalid("invalid Forgejo comments response"));
@@ -304,6 +347,7 @@ impl ForgejoProvider {
         if pr.merged && pr.merge_commit_sha.as_deref() == Some(expected_sha) {
             let comments = self.fetch_pr_comments(repo, pr.number).await?;
             return Ok(Some(build_merged_pr(
+                non_empty_owner(&self.owner),
                 repo,
                 Some(pr.number),
                 pr.title,
@@ -330,12 +374,19 @@ impl ForgejoProvider {
             self.api_base, self.owner
         ));
 
-        for _ in 0..MAX_PAGES {
+        for page_idx in 0..MAX_PAGES {
             let Some(url) = next_url.take() else {
                 break;
             };
             let Some((value, link_next)) = self.get_page(&url).await? else {
-                break;
+                if page_idx > 0 {
+                    return Err(invalid(
+                        "Forgejo closed pull request continuation page not found (HTTP 404)",
+                    ));
+                }
+                return Err(invalid(format!(
+                    "Forgejo closed pull request list for {repo} not found (HTTP 404)"
+                )));
             };
             let Some(items) = value.as_array() else {
                 return Err(invalid("invalid Forgejo pull request list response"));
@@ -354,6 +405,7 @@ impl ForgejoProvider {
                     found.insert(
                         sha.to_string(),
                         build_merged_pr(
+                            non_empty_owner(&self.owner),
                             repo,
                             Some(pr.number),
                             pr.title,
@@ -566,13 +618,7 @@ impl<G: Gh> GithubProvider<G> {
                         status.as_u16()
                     )));
                 }
-                let next_link = resp
-                    .headers()
-                    .get(reqwest::header::LINK)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(parse_next_link)
-                    .map(|u| check_same_api_base(&self.api_base, &u))
-                    .transpose()?;
+                let next_link = extract_next_link_from_headers(resp.headers(), &self.api_base)?;
                 let bytes = read_bounded_body(resp).await?;
                 let value = serde_json::from_slice(&bytes)
                     .map_err(|_| invalid("invalid JSON response from GitHub API"))?;
@@ -608,7 +654,7 @@ impl<G: Gh> GithubProvider<G> {
                 if out.stdout.len() > MAX_API_BYTES {
                     return Err(Error::ResponseTooLarge);
                 }
-                let (status, link_header, body) = split_http_include(&out.stdout);
+                let (status, link_headers, body) = split_http_include(&out.stdout);
                 if status == Some(404) {
                     return Ok(None);
                 }
@@ -621,10 +667,7 @@ impl<G: Gh> GithubProvider<G> {
                         status.unwrap_or(0)
                     )));
                 }
-                let next_link = link_header
-                    .and_then(parse_next_link)
-                    .map(|u| check_same_api_base(&self.api_base, &u))
-                    .transpose()?;
+                let next_link = parse_next_link_headers(link_headers, &self.api_base)?;
                 let value = serde_json::from_str(body)
                     .map_err(|_| invalid("invalid JSON response from GitHub API"))?;
                 Ok(Some((value, next_link)))
@@ -643,7 +686,9 @@ impl<G: Gh> GithubProvider<G> {
                 return Ok(bodies);
             };
             let Some((value, link_next)) = self.get_page(&url).await? else {
-                return Ok(bodies);
+                return Err(invalid(format!(
+                    "GitHub pull request #{number} comments page not found (HTTP 404)"
+                )));
             };
             let Some(items) = value.as_array() else {
                 return Err(invalid("invalid GitHub comments response"));
@@ -676,6 +721,7 @@ impl<G: Gh> GithubProvider<G> {
                 if pr.merged_at.is_some() && pr.merge_commit_sha.as_deref() == Some(&hint.sha) {
                     let comments = self.fetch_pr_comments(repo, pr.number).await?;
                     return Ok(Some(build_merged_pr(
+                        non_empty_owner(&self.owner),
                         repo,
                         Some(pr.number),
                         pr.title,
@@ -690,11 +736,16 @@ impl<G: Gh> GithubProvider<G> {
             "{}/repos/{}/{repo}/commits/{}/pulls?per_page={PAGE_LIMIT}",
             self.api_base, self.owner, hint.sha
         ));
-        for _ in 0..MAX_PAGES {
+        for page_idx in 0..MAX_PAGES {
             let Some(url) = next_url.take() else {
                 return Ok(None);
             };
             let Some((value, link_next)) = self.get_page(&url).await? else {
+                if page_idx > 0 {
+                    return Err(invalid(
+                        "GitHub commit pull requests continuation page not found (HTTP 404)",
+                    ));
+                }
                 return Ok(None);
             };
             let Some(items) = value.as_array() else {
@@ -706,6 +757,7 @@ impl<G: Gh> GithubProvider<G> {
                 if pr.merged_at.is_some() && pr.merge_commit_sha.as_deref() == Some(&hint.sha) {
                     let comments = self.fetch_pr_comments(repo, pr.number).await?;
                     return Ok(Some(build_merged_pr(
+                        non_empty_owner(&self.owner),
                         repo,
                         Some(pr.number),
                         pr.title,
@@ -727,16 +779,16 @@ impl<G: Gh> GithubProvider<G> {
 }
 
 /// Split optional `gh api --include` HTTP headers from the JSON body.
-fn split_http_include(raw: &str) -> (Option<u16>, Option<&str>, &str) {
+fn split_http_include(raw: &str) -> (Option<u16>, Vec<&str>, &str) {
     if !raw.starts_with("HTTP/") {
-        return (None, None, raw);
+        return (None, Vec::new(), raw);
     }
     let sep = raw
         .find("\r\n\r\n")
         .map(|i| (i, 4))
         .or_else(|| raw.find("\n\n").map(|i| (i, 2)));
     let Some((idx, len)) = sep else {
-        return (None, None, raw);
+        return (None, Vec::new(), raw);
     };
     let head = &raw[..idx];
     let body = &raw[idx + len..];
@@ -745,11 +797,13 @@ fn split_http_include(raw: &str) -> (Option<u16>, Option<&str>, &str) {
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|code| code.parse::<u16>().ok());
-    let link = lines.find_map(|line| {
-        let (k, v) = line.split_once(':')?;
-        k.trim().eq_ignore_ascii_case("link").then(|| v.trim())
-    });
-    (status, link, body)
+    let links = lines
+        .filter_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.trim().eq_ignore_ascii_case("link").then(|| v.trim())
+        })
+        .collect();
+    (status, links, body)
 }
 
 #[derive(Deserialize)]
@@ -846,6 +900,7 @@ impl ReleaseForgePort for LocalGitProvider {
                 out.insert(
                     hint.sha.clone(),
                     build_merged_pr(
+                        non_empty_owner(&self.owner),
                         repo,
                         pr_num,
                         hint.subject.clone(),
@@ -975,27 +1030,47 @@ impl ProfileRoutingPort {
 
     fn provider_for(&self, repo: &str) -> Result<Box<dyn ReleaseForgePort>> {
         let key = repo_key(repo);
-        // An explicit URL override on `[release.repos.<repo>]` never inherits another
-        // profile's credential (Finding 4).
-        if let Some(override_url) = self.url_override(&key) {
-            return Ok(Box::new(LocalGitProvider::new(
-                self.settings.owner.clone(),
-                override_url.to_string(),
-                BTreeMap::from([(key, override_url.to_string())]),
-            )));
+        let override_url = self.url_override(&key);
+
+        // Always preserve configured API metadata lookup even when `[release.repos.<repo>]`
+        // overrides the Git clone URL. Commit-text fallback (`LocalGitProvider`) is strictly
+        // limited to local Git fixtures with no configured API.
+        let resolved = match self.resolve_target(&key) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                if let Some(url) = override_url {
+                    if is_local_git_url(url) {
+                        return Ok(Box::new(LocalGitProvider::new(
+                            self.settings.owner.clone(),
+                            url.to_string(),
+                            BTreeMap::from([(key, url.to_string())]),
+                        )));
+                    }
+                    return Err(invalid(format!(
+                        "remote clone URL override for {key} requires a configured [forge] API profile"
+                    )));
+                }
+                return Err(err);
+            }
+        };
+
+        if resolved.api_base.is_none() {
+            let effective_url = override_url.unwrap_or(&resolved.clone_url);
+            if is_local_git_url(effective_url) {
+                let mut overrides = BTreeMap::new();
+                if let Some(url) = override_url {
+                    overrides.insert(key, url.to_string());
+                }
+                return Ok(Box::new(LocalGitProvider::new(
+                    resolved.owner,
+                    resolved.clone_url,
+                    overrides,
+                )));
+            }
         }
 
-        let resolved = self.resolve_target(&key)?;
         let token_file = self.credential_file_for(&resolved);
         let token = token_file.map(read_token_file).transpose()?;
-
-        if is_local_git_url(&resolved.clone_url) && resolved.api_base.is_none() {
-            return Ok(Box::new(LocalGitProvider::new(
-                resolved.owner,
-                resolved.clone_url,
-                BTreeMap::new(),
-            )));
-        }
 
         match resolved.provider {
             ForgeProvider::Forgejo => {
@@ -1122,10 +1197,19 @@ pub fn providers_from_settings(
 }
 
 fn is_local_git_url(url: &str) -> bool {
-    url.starts_with('/') || url.starts_with("file://") || url.starts_with("./")
+    url.starts_with('/')
+        || url.starts_with("file://")
+        || url.starts_with("./")
+        || url.starts_with("../")
+}
+
+fn non_empty_owner(owner: &str) -> Option<String> {
+    let trimmed = owner.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 fn build_merged_pr(
+    owner: Option<String>,
     repo: &str,
     number: Option<u64>,
     title: String,
@@ -1140,6 +1224,7 @@ fn build_merged_pr(
     }
     MergedPullRequest {
         number,
+        owner,
         title,
         body,
         merge_commit,
@@ -1194,15 +1279,16 @@ pub(crate) fn extract_pr_number(repo: &str, subject: &str, message: &str) -> Opt
     None
 }
 
-/// Extract repository-qualified closed forge issue references from a PR or commit body.
+/// Extract owner- and repository-qualified closed forge issue references from a PR or commit body.
 ///
-/// Preserves the referenced repository so `Fixes beta!77` or `Fixes org/beta#77` inside
-/// an `alpha` PR is never conflated with `alpha#77` (Finding 6).
+/// Preserves both the referenced owner (when written as `owner/repo#n` or `owner/repo!n`) and
+/// repository so `Fixes beta!77`, `Fixes org/beta#77`, or `Fixes elsewhere/alpha#77` inside
+/// an `acme/alpha` PR is never conflated with `acme/alpha#77`.
 pub(crate) fn extract_closed_issues(default_repo: &str, text: &str) -> Vec<IssueRef> {
     static CLOSES: OnceLock<Regex> = OnceLock::new();
     let re = CLOSES.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:(?P<bang_repo>[a-z0-9_.-]+)!(?P<bang_num>[1-9][0-9]*)|[a-z0-9_.-]+/(?P<slash_repo>[a-z0-9_.-]+)#(?P<slash_num>[1-9][0-9]*)|#(?P<bare_num>[1-9][0-9]*))\b",
+            r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:(?P<bang_repo>[a-z0-9_.-]+)!(?P<bang_num>[1-9][0-9]*)|(?P<slash_owner>[a-z0-9_.-]+)/(?P<slash_repo>[a-z0-9_.-]+)[#!](?P<slash_num>[1-9][0-9]*)|#(?P<bare_num>[1-9][0-9]*))\b",
         )
         .expect("valid regex")
     });
@@ -1213,13 +1299,18 @@ pub(crate) fn extract_closed_issues(default_repo: &str, text: &str) -> Vec<Issue
             && let Ok(number) = n.as_str().parse::<u64>()
         {
             set.insert(IssueRef {
+                owner: None,
                 repo: repo_key(r.as_str()),
                 number,
             });
-        } else if let (Some(r), Some(n)) = (cap.name("slash_repo"), cap.name("slash_num"))
-            && let Ok(number) = n.as_str().parse::<u64>()
+        } else if let (Some(o), Some(r), Some(n)) = (
+            cap.name("slash_owner"),
+            cap.name("slash_repo"),
+            cap.name("slash_num"),
+        ) && let Ok(number) = n.as_str().parse::<u64>()
         {
             set.insert(IssueRef {
+                owner: Some(o.as_str().to_ascii_lowercase()),
                 repo: repo_key(r.as_str()),
                 number,
             });
@@ -1227,6 +1318,7 @@ pub(crate) fn extract_closed_issues(default_repo: &str, text: &str) -> Vec<Issue
             && let Ok(number) = n.as_str().parse::<u64>()
         {
             set.insert(IssueRef {
+                owner: None,
                 repo: default_key.clone(),
                 number,
             });

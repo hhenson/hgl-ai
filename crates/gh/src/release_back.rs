@@ -722,8 +722,16 @@ async fn build_manifest(
         let title = clean_title(&pr.title);
         let mut entry_fixes = BTreeSet::new();
         for forge_issue in &pr.closes_issues {
-            // Finding 6: only join issues belonging to this repository.
-            if repo_key(&forge_issue.repo) == repo_k
+            // Only join issues belonging to this repository (and matching owner when qualified).
+            let owner_matches = match forge_issue.owner.as_deref() {
+                None => true,
+                Some(ref_owner) => pr
+                    .owner
+                    .as_deref()
+                    .is_some_and(|pr_owner| pr_owner.eq_ignore_ascii_case(ref_owner)),
+            };
+            if owner_matches
+                && repo_key(&forge_issue.repo) == repo_k
                 && let Some(public_nums) =
                     forge_to_public.get(&(repo_k.clone(), forge_issue.number))
             {

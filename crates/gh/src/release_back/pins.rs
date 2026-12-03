@@ -41,6 +41,7 @@ enum PinResolution {
     Fleet(String),
     External,
     MissingMetadata,
+    Conflict(String),
 }
 
 /// Verify that every fleet gitlink in `commit`'s tree is reachable from that repository's
@@ -67,6 +68,11 @@ pub async fn check_pins(
             PinResolution::MissingMetadata => {
                 return Err(invalid(format!(
                     "FORGE-8: incomplete pin inventory — gitlink {path} in {repo} has no .gitmodules entry or pin mapping"
+                )));
+            }
+            PinResolution::Conflict(detail) => {
+                return Err(invalid(format!(
+                    "FORGE-8: conflicting pin metadata for {path} in {repo}: {detail}"
                 )));
             }
         };
@@ -178,6 +184,11 @@ pub async fn check_not_pinned_for_squash(
                         "FORGE-8: incomplete pin inventory — gitlink {path} in {other_key} has no .gitmodules entry or pin mapping"
                     )));
                 }
+                PinResolution::Conflict(detail) => {
+                    return Err(invalid(format!(
+                        "FORGE-8: conflicting pin metadata for {path} in {other_key}: {detail}"
+                    )));
+                }
             }
         }
     }
@@ -195,38 +206,40 @@ async fn load_target_confirmed_public(
     Ok(record.confirmed.map(|c| c.release_commit))
 }
 
-fn resolve_pinned_fleet_repo(
-    repo: &str,
+fn resolve_configured_pin(
+    repo_k: &str,
     path: &str,
-    gitmodules: &BTreeMap<String, String>,
     ctx: &PinContext<'_>,
-) -> PinResolution {
-    let repo_k = repo_key(repo);
+) -> Result<Option<String>> {
+    let explicit = ctx
+        .repo_pins
+        .get(repo_k)
+        .and_then(|m| m.get(path))
+        .map(|t| repo_key(t));
 
-    // 1. Explicit per-repo pin map.
-    if let Some(target) = ctx.repo_pins.get(&repo_k).and_then(|m| m.get(path)) {
-        return PinResolution::Fleet(repo_key(target));
-    }
+    let mut wrapper_match: Option<String> = None;
+    let mut record_wrapper_match = |candidate: String| -> Result<()> {
+        if let Some(existing) = &wrapper_match {
+            if existing != &candidate {
+                return Err(invalid(format!(
+                    "wrapper pins disagree on {path}: {existing} vs {candidate}"
+                )));
+            }
+        } else {
+            wrapper_match = Some(candidate);
+        }
+        Ok(())
+    };
 
-    // 2. `.gitmodules` URL matching against configured fleet repositories.
-    if let Some(url) = gitmodules.get(path) {
-        return match match_url_to_fleet_repo(url, ctx) {
-            Some(matched) => PinResolution::Fleet(matched),
-            None => PinResolution::External,
-        };
-    }
-
-    // 3. Configured `[github] pins` (wrapper and intermediate `from` repositories).
     if repo_k == repo_key(ctx.wrapper) {
         for pin in ctx.wrapper_pins {
             if pin.path == path {
                 if let Some(r) = &pin.repo {
-                    return PinResolution::Fleet(repo_key(r));
-                }
-                if let Some(sub) = &pin.submodule
+                    record_wrapper_match(repo_key(r))?;
+                } else if let Some(sub) = &pin.submodule
                     && let Some(r) = infer_fleet_repo_from_name(&pin.path, sub, ctx.fleet_repos)
                 {
-                    return PinResolution::Fleet(r);
+                    record_wrapper_match(r)?;
                 }
             }
         }
@@ -240,16 +253,59 @@ fn resolve_pinned_fleet_repo(
                     .iter()
                     .find(|q| &q.path == from_path)
                     .and_then(|q| q.repo.as_deref());
-                if from_repo.is_some_and(|r| repo_key(r) == repo_k)
-                    && let Some(r) = infer_fleet_repo_from_name(&pin.path, sub, ctx.fleet_repos)
-                {
-                    return PinResolution::Fleet(r);
+                if from_repo.is_some_and(|r| repo_key(r) == repo_k) {
+                    let target =
+                        pin.repo.as_deref().map(repo_key).or_else(|| {
+                            infer_fleet_repo_from_name(&pin.path, sub, ctx.fleet_repos)
+                        });
+                    if let Some(r) = target {
+                        record_wrapper_match(r)?;
+                    }
                 }
             }
         }
     }
 
-    PinResolution::MissingMetadata
+    match (explicit, wrapper_match) {
+        (Some(a), Some(b)) if a != b => Err(invalid(format!(
+            "release.repos pin names {a} while wrapper pins name {b}"
+        ))),
+        (Some(a), _) => Ok(Some(a)),
+        (None, Some(b)) => Ok(Some(b)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn resolve_pinned_fleet_repo(
+    repo: &str,
+    path: &str,
+    gitmodules: &BTreeMap<String, String>,
+    ctx: &PinContext<'_>,
+) -> PinResolution {
+    let repo_k = repo_key(repo);
+
+    // 1. Resolve configured pins (`release.repos.<repo>.pins` and `[github] pins`) BEFORE
+    //    classifying an unrecognized `.gitmodules` URL as external.
+    let configured = match resolve_configured_pin(&repo_k, path, ctx) {
+        Ok(c) => c,
+        Err(e) => return PinResolution::Conflict(e.to_string()),
+    };
+
+    // 2. Check `.gitmodules` URL (if present) and refuse contradictory fleet mappings.
+    let gm_url = gitmodules.get(path);
+    let url_target = gm_url.and_then(|url| match_url_to_fleet_repo(url, ctx));
+
+    match (configured, gm_url, url_target) {
+        (Some(cfg_repo), Some(_), Some(url_repo)) if cfg_repo != url_repo => {
+            PinResolution::Conflict(format!(
+                "configured pin names {cfg_repo} while .gitmodules URL points to {url_repo}"
+            ))
+        }
+        (Some(cfg_repo), _, _) => PinResolution::Fleet(cfg_repo),
+        (None, Some(_), Some(url_repo)) => PinResolution::Fleet(url_repo),
+        (None, Some(_), None) => PinResolution::External,
+        (None, None, _) => PinResolution::MissingMetadata,
+    }
 }
 
 fn infer_fleet_repo_from_name(path: &str, sub: &str, fleet_repos: &[String]) -> Option<String> {

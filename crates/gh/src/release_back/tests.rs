@@ -274,6 +274,7 @@ impl ReleaseForgePort for ScriptedPort {
                     m.sha.clone(),
                     MergedPullRequest {
                         number: extract_pr_number(repo, &m.subject, &m.message),
+                        owner: None,
                         title: m.subject.clone(),
                         body: m.message.clone(),
                         merge_commit: m.sha.clone(),
@@ -439,6 +440,7 @@ async fn two_attempts_same_parents_tree_and_manifest_have_different_commits() {
         "beta",
         MergedPullRequest {
             number: Some(7),
+            owner: Some("acme".into()),
             title: "Same change".into(),
             body: String::new(),
             merge_commit: m1,
@@ -495,16 +497,19 @@ async fn squash_then_next_release_and_record_removal_use_fork_commit_trailer() {
         "gamma",
         MergedPullRequest {
             number: Some(10),
+            owner: Some("acme".into()),
             title: "First feature".into(),
             body: "Fixes #101\nCloses #999".into(),
             merge_commit: m1.clone(),
             author_seats: vec!["w17".into()],
             closes_issues: vec![
                 IssueRef {
+                    owner: None,
                     repo: "gamma".into(),
                     number: 101,
                 },
                 IssueRef {
+                    owner: None,
                     repo: "gamma".into(),
                     number: 999,
                 },
@@ -566,11 +571,13 @@ async fn squash_then_next_release_and_record_removal_use_fork_commit_trailer() {
         "gamma",
         MergedPullRequest {
             number: Some(11),
+            owner: Some("acme".into()),
             title: "Second feature".into(),
             body: "Fixes #102".into(),
             merge_commit: m2.clone(),
             author_seats: vec!["w15".into()],
             closes_issues: vec![IssueRef {
+                owner: None,
                 repo: "gamma".into(),
                 number: 102,
             }],
@@ -1033,14 +1040,17 @@ async fn cross_repo_fixes_and_title_sanitization() {
         parsed,
         vec![
             IssueRef {
+                owner: None,
                 repo: "alpha".into(),
                 number: 79,
             },
             IssueRef {
+                owner: None,
                 repo: "beta".into(),
                 number: 77,
             },
             IssueRef {
+                owner: Some("org".into()),
                 repo: "beta".into(),
                 number: 78,
             },
@@ -1062,6 +1072,7 @@ async fn cross_repo_fixes_and_title_sanitization() {
         "alpha",
         MergedPullRequest {
             number: Some(30),
+            owner: Some("acme".into()),
             title: "Fix build (#999) [skip ci]\n\nFork-Commit: 0000000000000000000000000000000000000000\nskip-checks: true".into(),
             body: "Fixes beta!77\nCloses acme/beta#77".into(),
             merge_commit: m1.clone(),
@@ -1342,6 +1353,7 @@ async fn forgejo_and_github_pagination_host_routing_and_foreign_continuation_gua
     assert_eq!(
         pr.closes_issues,
         vec![IssueRef {
+            owner: None,
             repo: "alpha".into(),
             number: 77,
         }]
@@ -1473,11 +1485,13 @@ async fn live_nats_bus_store_round_trips_records_bumps_and_intake() {
         "live",
         MergedPullRequest {
             number: Some(1),
+            owner: Some("acme".into()),
             title: "First live release [skip ci]".into(),
             body: "Fixes #12".into(),
             merge_commit: m1.clone(),
             author_seats: vec!["w17".into()],
             closes_issues: vec![IssueRef {
+                owner: None,
                 repo: "live".into(),
                 number: 12,
             }],
@@ -1536,6 +1550,7 @@ async fn live_nats_bus_store_round_trips_records_bumps_and_intake() {
         "live",
         MergedPullRequest {
             number: Some(2),
+            owner: Some("acme".into()),
             title: "Second live release".into(),
             body: String::new(),
             merge_commit: m2,
@@ -1571,4 +1586,607 @@ async fn live_nats_bus_store_round_trips_records_bumps_and_intake() {
     assert_eq!(loaded_bump.landed.as_deref(), Some(r2.fork_commit.as_str()));
 
     let _: ReleaseBackRecord = r2.next_record;
+}
+
+/// R5 round 2 P1 (pins.rs:212): configured wrapper/repo pins MUST resolve BEFORE an
+/// unrecognized `.gitmodules` mirror URL is classified as external, and conflicting fleet
+/// pin metadata MUST refuse in both releasing and downstream inventories.
+#[tokio::test]
+async fn wrapper_pin_beats_unknown_mirror_url_and_refuses_conflicts() {
+    let dep_fork = GitFixture::new("r2-dep-fork");
+    let dep_pub = GitFixture::new("r2-dep-pub");
+    dep_fork.commit_file("lib.rs", "v0\n", "init");
+    dep_pub.seed_from(&dep_fork);
+    let (d1, _) = dep_fork.merge_feature(
+        "d1",
+        &[("lib.rs", "v1\n", "v1")],
+        "Merge pull request #1 from d1",
+    );
+
+    let dep2_fork = GitFixture::new("r2-dep2-fork");
+    let dep2_pub = GitFixture::new("r2-dep2-pub");
+    dep2_fork.commit_file("other.rs", "v0\n", "init");
+    dep2_pub.seed_from(&dep2_fork);
+
+    let app_fork = GitFixture::new("r2-app-fork");
+    let app_pub = GitFixture::new("r2-app-pub");
+    app_fork.commit_file("main.rs", "v0\n", "init");
+    app_pub.seed_from(&app_fork);
+    // `.gitmodules` points at an unrecognized mirror URL whose repo basename is NOT a fleet repo,
+    // while wrapper pins map `deps/dep` -> `dep`.
+    app_fork.merge_submodule_pin(
+        "mirror-pin",
+        "deps/dep",
+        "https://mirror.other.invalid/custom/unrecognized-mirror.git",
+        &d1,
+        "Merge pull request #2 from mirror-pin",
+    );
+
+    let fork_port = ScriptedPort::new([
+        ("dep", dep_fork.url()),
+        ("dep2", dep2_fork.url()),
+        ("app", app_fork.url()),
+    ]);
+    let pub_port = ScriptedPort::new([
+        ("dep", dep_pub.url()),
+        ("dep2", dep2_pub.url()),
+        ("app", app_pub.url()),
+    ]);
+    let store = MemoryReleaseStore::new();
+    let id = test_identity();
+    let fleet = vec!["dep".to_string(), "dep2".to_string(), "app".to_string()];
+    let repo_pins = BTreeMap::new();
+    let wrapper_pins = vec![Pin {
+        path: "deps/dep".into(),
+        repo: Some("dep".into()),
+        from: None,
+        submodule: None,
+    }];
+    let opts = |repo: &'static str, history| PrepareOpts {
+        repo,
+        history,
+        identity: &id,
+        now: fixed_time(),
+        branch: "main",
+        fleet_repos: &fleet,
+        wrapper: "app",
+        wrapper_pins: &wrapper_pins,
+        repo_pins: &repo_pins,
+        known_owners: &[],
+    };
+
+    // Releasing inventory MUST NOT treat `deps/dep` as external; MUST refuse unpublished `d1`.
+    let err = plan_dry_run(&fork_port, &pub_port, &store, &opts("app", History::Full))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("not reachable from dep's last confirmed release"),
+        "wrapper pin with unrecognized mirror URL must fail unpublished check: {err}"
+    );
+
+    // Downstream inventory MUST also resolve `deps/dep` as `dep` and refuse squashing `dep`.
+    let err = plan_dry_run(&fork_port, &pub_port, &store, &opts("dep", History::Squash))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("cannot squash dep") && err.contains("not reachable"),
+        "downstream wrapper pin with unrecognized mirror URL must block squash: {err}"
+    );
+
+    // Conflicting metadata: `.gitmodules` URL points at fleet repo `dep2` while wrapper pin names `dep`.
+    app_fork.merge_submodule_pin(
+        "conflict-pin",
+        "deps/dep",
+        &dep2_pub.url(),
+        &d1,
+        "Merge pull request #3 from conflict-pin",
+    );
+    let err = plan_dry_run(&fork_port, &pub_port, &store, &opts("app", History::Full))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("conflicting pin metadata"),
+        "releasing inventory must refuse conflicting pin metadata: {err}"
+    );
+
+    let err = plan_dry_run(&fork_port, &pub_port, &store, &opts("dep", History::Squash))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("conflicting pin metadata"),
+        "downstream inventory must refuse conflicting pin metadata: {err}"
+    );
+}
+
+/// R5 round 2 P1 (port.rs:1222): qualified `owner/repo#n` closing references MUST match both
+/// owner and repository before joining to local intake; foreign `elsewhere/alpha#77` must never
+/// emit public `Fixes #501` for `acme/alpha`.
+#[tokio::test]
+async fn qualified_owner_issue_refs_require_matching_owner_before_intake_join() {
+    let parsed = extract_closed_issues(
+        "alpha",
+        "Fixes elsewhere/alpha#77, Closes acme/alpha#78, Fixes alpha!79, Resolves #80",
+    );
+    assert_eq!(
+        parsed,
+        vec![
+            IssueRef {
+                owner: None,
+                repo: "alpha".into(),
+                number: 79,
+            },
+            IssueRef {
+                owner: None,
+                repo: "alpha".into(),
+                number: 80,
+            },
+            IssueRef {
+                owner: Some("acme".into()),
+                repo: "alpha".into(),
+                number: 78,
+            },
+            IssueRef {
+                owner: Some("elsewhere".into()),
+                repo: "alpha".into(),
+                number: 77,
+            },
+        ]
+    );
+
+    let fork = GitFixture::new("owner-join-fork");
+    let public = GitFixture::new("owner-join-pub");
+    fork.commit_file("a.txt", "0\n", "init");
+    public.seed_from(&fork);
+    let (m1, _) = fork.merge_feature(
+        "f1",
+        &[("a.txt", "1\n", "c1")],
+        "Merge pull request #40 from f1",
+    );
+    let (m2, _) = fork.merge_feature(
+        "f2",
+        &[("a.txt", "2\n", "c2")],
+        "Merge pull request #41 from f2",
+    );
+
+    let fork_port = ScriptedPort::new([("alpha", fork.url())]).strict();
+    fork_port.add_pr(
+        "alpha",
+        MergedPullRequest {
+            number: Some(40),
+            owner: Some("acme".into()),
+            title: "Same-owner and foreign-owner refs".into(),
+            body: "Fixes elsewhere/alpha#77\nCloses ACME/alpha#78".into(),
+            merge_commit: m1,
+            author_seats: vec!["w17".into()],
+            closes_issues: extract_closed_issues(
+                "alpha",
+                "Fixes elsewhere/alpha#77\nCloses ACME/alpha#78",
+            ),
+        },
+    );
+    // PR without known owner must fail closed on qualified `acme/alpha#79`.
+    fork_port.add_pr(
+        "alpha",
+        MergedPullRequest {
+            number: Some(41),
+            owner: None,
+            title: "Unknown owner fails closed on qualified ref".into(),
+            body: "Fixes acme/alpha#79".into(),
+            merge_commit: m2,
+            author_seats: vec!["w17".into()],
+            closes_issues: extract_closed_issues("alpha", "Fixes acme/alpha#79"),
+        },
+    );
+    let pub_port = ScriptedPort::new([("alpha", public.url())]);
+    let store = MemoryReleaseStore::new();
+    store.add_intake(IntakeRecord {
+        origin: "gh:alpha#501".into(),
+        repo: "alpha".into(),
+        public_number: 501,
+        forge_number: Some(77),
+        is_issue: true,
+    });
+    store.add_intake(IntakeRecord {
+        origin: "gh:alpha#502".into(),
+        repo: "alpha".into(),
+        public_number: 502,
+        forge_number: Some(78),
+        is_issue: true,
+    });
+    store.add_intake(IntakeRecord {
+        origin: "gh:alpha#503".into(),
+        repo: "alpha".into(),
+        public_number: 503,
+        forge_number: Some(79),
+        is_issue: true,
+    });
+
+    let id = test_identity();
+    let fleet = vec!["alpha".to_string()];
+    let repo_pins = BTreeMap::new();
+    let opts = PrepareOpts {
+        repo: "alpha",
+        history: History::Full,
+        identity: &id,
+        now: fixed_time(),
+        branch: "main",
+        fleet_repos: &fleet,
+        wrapper: "",
+        wrapper_pins: &[],
+        repo_pins: &repo_pins,
+        known_owners: &[],
+    };
+
+    let plan = plan_dry_run(&fork_port, &pub_port, &store, &opts)
+        .await
+        .unwrap();
+    assert_eq!(plan.manifest.fixes_public_issues, vec![502]);
+    assert!(plan.message.contains("Fixes #502"));
+    assert!(!plan.message.contains("Fixes #501"));
+    assert!(!plan.message.contains("Fixes #503"));
+}
+
+/// R5 round 2 P2 (port.rs:646, 748, 258):
+/// - Both Forgejo and GitHub (HTTP + CLI) inspect ALL `Link` header fields (handling a `rel="next"`
+///   in a second `Link:` header after `rel="prev"`).
+/// - An advertised continuation page that returns HTTP 404 FAILS CLOSED in both providers.
+#[tokio::test]
+async fn multiple_link_headers_and_404_continuation_fail_closed() {
+    let sha = "2".repeat(40);
+    let pr_json = serde_json::json!({
+        "number": 55,
+        "title": "Split Link header test",
+        "body": "",
+        "merged": true,
+        "merged_at": "2026-12-03T10:00:00Z",
+        "merge_commit_sha": sha,
+    })
+    .to_string();
+    let p1_comments = serde_json::json!([{ "body": "first comment" }]).to_string();
+    let p2_comments = serde_json::json!([{ "body": "Author-Seat: w17" }]).to_string();
+    let hints = vec![MergeCommitHint {
+        sha: sha.clone(),
+        subject: "Merge pull request #55 from split-link".into(),
+        message: "Merge pull request #55 from split-link".into(),
+    }];
+
+    // 1. Forgejo loopback:
+    //    Req 0..2: PR 55 -> comments p1 (two separate Link headers: prev, then next) -> p2 (seat w17)
+    //    Req 3..5: PR 55 -> comments p1 (Link: next) -> p2 returns 404 (MUST fail closed!)
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let pr_r = pr_json.clone();
+    let p1_r = p1_comments.clone();
+    let p2_r = p2_comments.clone();
+    let forgejo_server = tokio::spawn(async move {
+        for i in 0..6 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await.unwrap();
+            let (status, extra, body) = match i {
+                0 | 3 => ("200 OK", String::new(), pr_r.as_str()),
+                1 | 4 => (
+                    "200 OK",
+                    format!(
+                        "Link: <http://{addr}/forge/api/v1/repos/acme/alpha/issues/55/comments?page=0>; rel=\"prev\"\r\nLink: <http://{addr}/forge/api/v1/repos/acme/alpha/issues/55/comments?page=2>; rel=\"next\"\r\n"
+                    ),
+                    p1_r.as_str(),
+                ),
+                2 => ("200 OK", String::new(), p2_r.as_str()),
+                _ => ("404 Not Found", String::new(), "{}"),
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+
+    let forgejo = ForgejoProvider::new(
+        "acme".into(),
+        format!("http://{addr}/forge/api/v1"),
+        "https://forge.example.invalid/forge/{owner}/{repo}.git".into(),
+        None,
+    )
+    .unwrap();
+    let map = forgejo.merged_pull_requests("alpha", &hints).await.unwrap();
+    assert_eq!(map[&sha].author_seats, vec!["w17".to_string()]);
+
+    let err = forgejo
+        .merged_pull_requests("alpha", &hints)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("comments page not found (HTTP 404)"),
+        "Forgejo 404 continuation must fail closed: {err}"
+    );
+    forgejo_server.await.unwrap();
+
+    // 2. GitHub HTTP loopback: separate Link headers + 404 continuation failure.
+    let gh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gh_addr = gh_listener.local_addr().unwrap();
+    let pr_r = pr_json.clone();
+    let p1_r = p1_comments.clone();
+    let p2_r = p2_comments.clone();
+    let gh_server = tokio::spawn(async move {
+        for i in 0..6 {
+            let (mut stream, _) = gh_listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await.unwrap();
+            let (status, extra, body) = match i {
+                0 | 3 => ("200 OK", String::new(), pr_r.as_str()),
+                1 | 4 => (
+                    "200 OK",
+                    format!(
+                        "Link: <http://{gh_addr}/api/v3/repos/acme/alpha/issues/55/comments?page=0>; rel=\"prev\"\r\nLink: <http://{gh_addr}/api/v3/repos/acme/alpha/issues/55/comments?page=2>; rel=\"next\"\r\n"
+                    ),
+                    p1_r.as_str(),
+                ),
+                2 => ("200 OK", String::new(), p2_r.as_str()),
+                _ => ("404 Not Found", String::new(), "{}"),
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+
+    let gh_http = GithubProvider::new_http(
+        "acme".into(),
+        format!("http://{gh_addr}/api/v3"),
+        "https://ghe.example.invalid/{owner}/{repo}.git".into(),
+        None,
+    )
+    .unwrap();
+    let map = gh_http.merged_pull_requests("alpha", &hints).await.unwrap();
+    assert_eq!(map[&sha].author_seats, vec!["w17".to_string()]);
+
+    let err = gh_http
+        .merged_pull_requests("alpha", &hints)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("comments page not found (HTTP 404)"),
+        "GitHub HTTP 404 continuation must fail closed: {err}"
+    );
+    gh_server.await.unwrap();
+
+    // 3. GitHub CLI (`gh api --include`): separate Link headers + 404 on comments continuation
+    //    + 404 on `commits/{sha}/pulls` continuation.
+    let split_link_p1 = format!(
+        "HTTP/2 200\r\nLink: <https://ghe.example.invalid/api/v3/repos/acme/alpha/issues/55/comments?page=0>; rel=\"prev\"\r\nLink: <https://ghe.example.invalid/api/v3/repos/acme/alpha/issues/55/comments?page=2>; rel=\"next\"\r\n\r\n{p1_comments}"
+    );
+    let ok_p2 = format!("HTTP/2 200\r\n\r\n{p2_comments}");
+    let gh_cli_ok = GithubProvider::new_cli(
+        FakeGh::default()
+            .on("pulls/55", &pr_json)
+            .on("comments?page=2", &ok_p2)
+            .on("comments?per_page=50", &split_link_p1),
+        "acme".into(),
+        "https://ghe.example.invalid/api/v3".into(),
+        "https://ghe.example.invalid/{owner}/{repo}.git".into(),
+        None,
+    )
+    .unwrap();
+    let map = gh_cli_ok
+        .merged_pull_requests("alpha", &hints)
+        .await
+        .unwrap();
+    assert_eq!(map[&sha].author_seats, vec!["w17".to_string()]);
+
+    let gh_cli_404 = GithubProvider::new_cli(
+        FakeGh::default()
+            .on("pulls/55", &pr_json)
+            .on("comments?page=2", "HTTP/2 404\r\n\r\n{}")
+            .on("comments?per_page=50", &split_link_p1),
+        "acme".into(),
+        "https://ghe.example.invalid/api/v3".into(),
+        "https://ghe.example.invalid/{owner}/{repo}.git".into(),
+        None,
+    )
+    .unwrap();
+    let err = gh_cli_404
+        .merged_pull_requests("alpha", &hints)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("comments page not found (HTTP 404)"),
+        "GitHub CLI 404 comments continuation must fail closed: {err}"
+    );
+
+    let commit_pulls_p1 = format!(
+        "HTTP/2 200\r\nLink: <https://ghe.example.invalid/api/v3/repos/acme/alpha/commits/{sha}/pulls?page=2>; rel=\"next\"\r\n\r\n[]"
+    );
+    let gh_cli_commit_404 = GithubProvider::new_cli(
+        FakeGh::default()
+            .on("pulls?page=2", "HTTP/2 404\r\n\r\n{}")
+            .on(
+                &format!("commits/{sha}/pulls?per_page=50"),
+                &commit_pulls_p1,
+            ),
+        "acme".into(),
+        "https://ghe.example.invalid/api/v3".into(),
+        "https://ghe.example.invalid/{owner}/{repo}.git".into(),
+        None,
+    )
+    .unwrap();
+    let no_num_hints = vec![MergeCommitHint {
+        sha: sha.clone(),
+        subject: "Merge branch feature".into(),
+        message: "Merge branch feature".into(),
+    }];
+    let err = gh_cli_commit_404
+        .merged_pull_requests("alpha", &no_num_hints)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("continuation page not found (HTTP 404)"),
+        "GitHub CLI 404 commit-pulls continuation must fail closed: {err}"
+    );
+}
+
+/// R5 round 2 P2 (port.rs:980): a `fork_url` clone override MUST preserve configured API
+/// metadata lookup (never silently degrading to commit-text fallback), and commit-text fallback
+/// MUST be restricted to local Git fixtures.
+#[tokio::test]
+async fn clone_url_override_preserves_api_metadata_and_limits_local_fallback() {
+    let sha = "3".repeat(40);
+    let pr_json = serde_json::json!({
+        "number": 77,
+        "title": "Canonical API title",
+        "body": "Fixes #9",
+        "merged": true,
+        "merge_commit_sha": sha,
+    })
+    .to_string();
+    let comments_json = serde_json::json!([{ "body": "Author-Seat: w17" }]).to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for i in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await.unwrap();
+            let body = if i == 0 {
+                pr_json.as_str()
+            } else {
+                comments_json.as_str()
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+
+    // 1. Configured Forgejo API profile + remote HTTPS `fork_url` override:
+    //    git_endpoint uses the override unauthenticated, while merged_pull_requests MUST hit the API.
+    let mut cfg = Config::new("test-host");
+    cfg.github.repos = vec!["alpha".into()];
+    cfg.forge = Some(Forge {
+        default_profile: Some("internal".into()),
+        profiles: BTreeMap::from([(
+            "internal".into(),
+            ForgeProfile {
+                provider: ForgeProvider::Forgejo,
+                owner: Some("acme".into()),
+                web_base: Some(format!("http://{addr}/forge")),
+                api_base: Some(format!("http://{addr}/forge/api/v1")),
+                clone_url: Some(format!("http://{addr}/forge/{{owner}}/{{repo}}.git")),
+            },
+        )]),
+        repos: BTreeMap::new(),
+    });
+    cfg.release = Some(ReleaseConfig {
+        profile: None,
+        identity: Some(test_identity()),
+        credentials: BTreeMap::new(),
+        repos: BTreeMap::from([(
+            "alpha".into(),
+            ReleaseRepoConfig {
+                fork_url: Some("https://mirror.example.invalid/acme/alpha.git".into()),
+                public_url: None,
+                pins: BTreeMap::new(),
+                checks: Vec::new(),
+            },
+        )]),
+    });
+    cfg.validate().unwrap();
+    let settings = Settings::from_config(&cfg).unwrap();
+    let providers = providers_from_settings(&settings, None, None);
+
+    let ep = providers.fork.git_endpoint("alpha").unwrap();
+    assert_eq!(ep.url, "https://mirror.example.invalid/acme/alpha.git");
+    assert_eq!(ep.auth, GitAuth::None);
+
+    let hints = vec![MergeCommitHint {
+        sha: sha.clone(),
+        subject: "Merge pull request #77 from merge-commit-subject".into(),
+        message: "Merge pull request #77 from merge-commit-subject".into(),
+    }];
+    let map = providers
+        .fork
+        .merged_pull_requests("alpha", &hints)
+        .await
+        .unwrap();
+    let pr = &map[&sha];
+    assert_eq!(pr.title, "Canonical API title");
+    assert_eq!(pr.owner.as_deref(), Some("acme"));
+    assert_eq!(pr.author_seats, vec!["w17".to_string()]);
+    server.await.unwrap();
+
+    // 2. Remote HTTPS `fork_url` override WITHOUT a configured `[forge]` API profile MUST fail closed.
+    let mut remote_only = Config::new("test-host");
+    remote_only.github.repos = vec!["alpha".into()];
+    remote_only.release = Some(ReleaseConfig {
+        profile: None,
+        identity: Some(test_identity()),
+        credentials: BTreeMap::new(),
+        repos: BTreeMap::from([(
+            "alpha".into(),
+            ReleaseRepoConfig {
+                fork_url: Some("https://mirror.example.invalid/acme/alpha.git".into()),
+                public_url: None,
+                pins: BTreeMap::new(),
+                checks: Vec::new(),
+            },
+        )]),
+    });
+    let settings_remote = Settings::from_config(&remote_only).unwrap();
+    let providers_remote = providers_from_settings(&settings_remote, None, None);
+    let err = providers_remote
+        .fork
+        .merged_pull_requests("alpha", &hints)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("requires a configured [forge] API profile"),
+        "remote clone URL override without API must fail closed: {err}"
+    );
+
+    // 3. Local bare fixture path WITHOUT `[forge]` still permits LocalGitProvider fallback.
+    let mut local_only = Config::new("test-host");
+    local_only.github.repos = vec!["alpha".into()];
+    local_only.release = Some(ReleaseConfig {
+        profile: None,
+        identity: Some(test_identity()),
+        credentials: BTreeMap::new(),
+        repos: BTreeMap::from([(
+            "alpha".into(),
+            ReleaseRepoConfig {
+                fork_url: Some("/srv/local-fixture/alpha.git".into()),
+                public_url: None,
+                pins: BTreeMap::new(),
+                checks: Vec::new(),
+            },
+        )]),
+    });
+    let settings_local = Settings::from_config(&local_only).unwrap();
+    let providers_local = providers_from_settings(&settings_local, None, None);
+    let local_map = providers_local
+        .fork
+        .merged_pull_requests("alpha", &hints)
+        .await
+        .unwrap();
+    assert_eq!(
+        local_map[&sha].title,
+        "Merge pull request #77 from merge-commit-subject"
+    );
 }
