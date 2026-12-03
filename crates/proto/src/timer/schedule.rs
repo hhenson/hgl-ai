@@ -225,9 +225,11 @@ impl Cron {
         None
     }
 
-    /// The last firing instant at or before `t`, within eight years.
+    /// The last firing instant at or before `t`, within eight years. The search starts
+    /// a local day after `t`'s: after a change that turns the clock back into the
+    /// previous day, that day's midnight may already have passed.
     pub fn at_or_before(&self, t: Secs) -> Option<Secs> {
-        let mut date = utc(t).with_timezone(&self.tz).date_naive();
+        let mut date = utc(t).with_timezone(&self.tz).date_naive().succ_opt()?;
         for _ in 0..SEARCH_DAYS {
             if self.day_matches(date) {
                 for h in (0..24).rev().filter(|h| self.hours & (1 << h) != 0) {
@@ -458,34 +460,45 @@ impl Window {
     }
 
     /// The first instant after `t` at which the level differs from the level at `t`.
+    ///
+    /// Local days overlap where the clock goes back (a day's repeated `24:00` falls
+    /// after the next day's first minutes), so candidates are taken in instant order:
+    /// one is decided only once no later day can hold an earlier one. Every candidate
+    /// of a day is at or after the first instant of its midnight.
     pub fn next_boundary(&self, t: Secs) -> Option<Secs> {
         let now = self.active_at(t);
         let mut d = utc(t).with_timezone(&self.tz).date_naive().pred_opt()?;
+        let mut pending = BTreeSet::new();
         for _ in 0..SEARCH_DAYS {
-            if let Some(c) = self
-                .day_candidates(d)
-                .into_iter()
-                .find(|&c| c > t && self.active_at(c) != now)
-            {
-                return Some(c);
+            pending.extend(self.day_candidates(d));
+            let next = d.succ_opt()?;
+            let bound = self.instants(next, 0).first().copied().unwrap_or(Secs::MAX);
+            while let Some(c) = pending.first().copied().filter(|&c| c < bound) {
+                pending.pop_first();
+                if c > t && self.active_at(c) != now {
+                    return Some(c);
+                }
             }
-            d = d.succ_opt()?;
+            d = next;
         }
         None
     }
 
     /// The last instant at or before `t` at which the level became what it is at `t`.
+    /// The mirror of [`Window::next_boundary`]: every candidate of a day is at or before
+    /// the last instant of the next day's midnight.
     pub fn last_boundary(&self, t: Secs) -> Option<Secs> {
         let now = self.active_at(t);
         let mut d = utc(t).with_timezone(&self.tz).date_naive().succ_opt()?;
+        let mut pending = BTreeSet::new();
         for _ in 0..SEARCH_DAYS {
-            if let Some(c) = self
-                .day_candidates(d)
-                .into_iter()
-                .rev()
-                .find(|&c| c <= t && self.active_at(c) == now && self.active_at(c - 1) != now)
-            {
-                return Some(c);
+            pending.extend(self.day_candidates(d));
+            let bound = self.instants(d, 0).last().copied().unwrap_or(Secs::MIN);
+            while let Some(c) = pending.last().copied().filter(|&c| c > bound) {
+                pending.pop_last();
+                if c <= t && self.active_at(c) == now && self.active_at(c - 1) != now {
+                    return Some(c);
+                }
             }
             d = d.pred_opt()?;
         }
@@ -1049,5 +1062,55 @@ mod tests {
             assert!(Span::parse("*", "00:00", bad).is_err(), "{bad}");
         }
         assert_eq!(Span::parse("*", "00:00", "24:00").unwrap().end, 1440);
+    }
+
+    /// Review r5 on #816, second round: in America/Havana the clock goes back from
+    /// Sunday 01:00 to 00:00, so Saturday's `24:00` (its second instant, 05:00 UTC)
+    /// falls after Sunday's first span (04:10-04:50 UTC). At 04:15 UTC the level next
+    /// changes at 04:50, not 05:00.
+    #[test]
+    fn window_boundaries_in_instant_order_across_overlapping_local_days() {
+        let w = Window::new(
+            "America/Havana",
+            vec![
+                Span::parse("sat", "23:30", "24:00").unwrap(),
+                Span::parse("sun", "00:10", "00:50").unwrap(),
+            ],
+            BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(w.active_at(t("2026-11-01T04:15:00Z")));
+        assert_eq!(
+            w.next_boundary(t("2026-11-01T04:15:00Z")),
+            Some(t("2026-11-01T04:50:00Z"))
+        );
+        assert_eq!(
+            w.last_boundary(t("2026-11-01T05:20:00Z")),
+            Some(t("2026-11-01T05:10:00Z"))
+        );
+        let mid = t("2026-11-01T04:00:00Z");
+        let mut x = mid - 86_400;
+        while x < mid + 86_400 {
+            check_level(&w, x);
+            x += 300;
+        }
+    }
+
+    /// Review r5 on #816, second round: America/St_Johns turned its clock back at
+    /// 00:01 on 2008-11-02 to 23:01 on 1 November. Daily midnight fired at 02:30 UTC;
+    /// at 03:00 UTC the local date is 1 November again, and the last slot is still
+    /// 2 November's, for the backward search and the capped catch-up alike.
+    #[test]
+    fn cron_slot_before_a_rollback_into_the_previous_day() {
+        let c = Cron::new("0 0 * * *", "America/St_Johns").unwrap();
+        let at = t("2008-11-02T02:30:00Z");
+        assert_eq!(c.next_after(at - 1), Some(at));
+        assert_eq!(c.at_or_before(t("2008-11-02T03:00:00Z")), Some(at));
+        assert_eq!(c.next_after(at), Some(t("2008-11-03T03:30:00Z")));
+        let s = Schedule::Cron(c);
+        assert_eq!(
+            s.slots_due(t("2008-10-30T02:30:00Z"), t("2008-11-02T03:00:00Z"), 1),
+            (1, Some(at))
+        );
     }
 }

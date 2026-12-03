@@ -34,14 +34,18 @@ pub const DETAIL_MAX: usize = 200;
 /// Slots counted in one catch-up.
 const SLOT_CAP: u32 = 100_000;
 
-/// A generation (TIMER-4): the bucket's creation time and the revision of the `def`
-/// write. Two buckets with the same write order never share one, and within a bucket
+/// A bucket's identity: its stream's creation time in Unix nanoseconds, as the bus
+/// reads it for leases (`Bus::locks_identity`). Two creations in one second differ.
+pub type Created = i128;
+
+/// A generation (TIMER-4): the bucket's identity and the revision of the `def` write.
+/// Two buckets with the same write order never share one, and within a bucket
 /// revisions only rise. Compared and ordered whole.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
 pub struct Gen {
-    pub created: Secs,
+    pub created: Created,
     pub rev: u64,
 }
 
@@ -296,6 +300,10 @@ pub struct St {
     pub request: Option<Marker>,
     pub recent: Vec<Entry>,
     pub fails: u32,
+    /// The fire that began the current run of `fail` or `timeout`: the `failing`
+    /// incident's id, the same across a restart and new for the next run.
+    #[serde(default)]
+    pub fails_since: Option<(Gen, u64)>,
     pub misses: u64,
     pub paused_until: Option<Secs>,
     /// `done` requests that named no fire this timer knows.
@@ -498,10 +506,10 @@ pub struct Env {
 
 /// One timer's records as the generator reads them, and the results of requests
 /// about it. `seq` is the bucket stream's last sequence: a write takes the next one.
-/// `created` is the bucket's creation time, the first half of every generation.
+/// `created` is the bucket's identity, the first half of every generation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct View {
-    pub created: Secs,
+    pub created: Created,
     pub seq: u64,
     pub def: Option<Def>,
     pub st: Option<St>,
@@ -567,7 +575,7 @@ impl Publish {
 pub enum Alert {
     Missed { r#gen: Gen, seq: u64 },
     Unconfirmed { r#gen: Gen, seq: u64 },
-    Failing { fails: u32 },
+    Failing { r#gen: Gen, seq: u64, fails: u32 },
     Unarmed,
 }
 
@@ -579,7 +587,9 @@ impl Alert {
             Alert::Unconfirmed { r#gen, seq } => {
                 format!("timer.{owner}.{name}.unconfirmed.g{gen}.{seq}")
             }
-            Alert::Failing { .. } => format!("timer.{owner}.{name}.failing"),
+            Alert::Failing { r#gen, seq, .. } => {
+                format!("timer.{owner}.{name}.failing.g{gen}.{seq}")
+            }
             Alert::Unarmed => format!("timer.{owner}.{name}.unarmed"),
         }
     }
@@ -751,9 +761,10 @@ impl Ctx<'_> {
 
     fn start(&mut self, stream_lost: bool) {
         self.continue_removal();
-        // Before anything is taken from the intake (TIMER-4).
-        self.answer_markers();
+        // `def`, then its armed `st`, then the result (TIMER-4): every marker is
+        // answered after reconciliation and before anything is taken from the intake.
         self.reconcile();
+        self.answer_markers();
         self.recover(stream_lost);
         self.realert();
         self.tick();
@@ -774,9 +785,16 @@ impl Ctx<'_> {
         self.after_owed();
         self.window_level();
         if let Some(Life::Finished { at }) = self.v.st.as_ref().map(|s| s.life.clone()) {
-            // A manual fire queued behind the last scheduled one still goes.
+            // A manual fire queued behind the last scheduled one still goes, after a
+            // pause that has ended; the listing ends only when no queued work is left.
+            self.resume_due();
             self.fire_due();
-            if now >= at + FINISHED_KEEP {
+            let idle = self
+                .v
+                .st
+                .as_ref()
+                .is_some_and(|s| s.fire.is_none() && s.queued.is_none() && !s.owes());
+            if now >= at + FINISHED_KEEP && idle {
                 self.remove(None);
             }
             return;
@@ -835,6 +853,7 @@ impl Ctx<'_> {
             request: None,
             recent: Vec::new(),
             fails: 0,
+            fails_since: None,
             misses: 0,
             paused_until: None,
             stale_reports: 0,
@@ -846,9 +865,6 @@ impl Ctx<'_> {
             st.stale_reports = o.stale_reports;
             st.prev = o.prev;
             st.request = o.request;
-            // A queued manual fire is still owed its fire: the new generation has
-            // none in flight, so it goes at the next pass.
-            st.queued = o.queued;
             if let Some(f) = o.fire {
                 if f.claimed_at.is_some() {
                     st.prev = Some(Prev {
@@ -931,14 +947,20 @@ impl Ctx<'_> {
         }
     }
 
-    /// TIMER-14: a one-shot's `missed` and `unconfirmed` again at each start while its
-    /// outcome is listed, with the same id, so a stop after the outcome's write and
-    /// before the alert loses no incident.
+    /// TIMER-14: an incident that still holds is raised again at each start with its
+    /// id, so a stop after the write that began it and before its alert loses none: a
+    /// failing run, and a one-shot's `missed` and `unconfirmed` while it is listed.
     fn realert(&mut self) {
-        let (Some(st), Some(def)) = (self.v.st.as_ref(), self.v.def.as_ref()) else {
+        let (Some(st), Some(def)) = (self.v.st.clone(), self.v.def.clone()) else {
             return;
         };
-        if !def.spec.schedule.is_one_shot() || def.r#gen != st.r#gen {
+        if def.r#gen != st.r#gen {
+            return;
+        }
+        if st.fails >= FAILING_AFTER {
+            self.out.extend(failing(&st).into_iter().map(Effect::Alert));
+        }
+        if !def.spec.schedule.is_one_shot() {
             return;
         }
         let alerts: Vec<Alert> = st
@@ -1052,13 +1074,21 @@ impl Ctx<'_> {
         });
         st.phase = Phase::Idle;
         match status {
-            Status::Fail | Status::Timeout => st.fails += 1,
-            Status::Ok | Status::Published => st.fails = 0,
+            Status::Fail | Status::Timeout => {
+                if st.fails == 0 {
+                    st.fails_since = Some((st.r#gen, f.seq));
+                }
+                st.fails += 1;
+            }
+            Status::Ok | Status::Published => {
+                st.fails = 0;
+                st.fails_since = None;
+            }
             _ => {}
         }
         let mut alerts = Vec::new();
         if matches!(status, Status::Fail | Status::Timeout) && st.fails == FAILING_AFTER {
-            alerts.push(Alert::Failing { fails: st.fails });
+            alerts.extend(failing(st));
         }
         if one_shot {
             match status {
@@ -1166,7 +1196,7 @@ impl Ctx<'_> {
                 st.misses += u64::from(count);
                 st.next = sched.slot_after(now);
             }
-            self.allocate(st, now, false, Some(m.key));
+            self.allocate(st, now, false, Some(Manual::Queued(m)));
             return;
         }
         let Some(next) = st.next.filter(|&n| n <= now) else {
@@ -1219,7 +1249,7 @@ impl Ctx<'_> {
     }
 
     /// TIMER-10 steps 1 to 3: the fenced allocation, the publish, `running`.
-    fn allocate(&mut self, mut st: St, due: Secs, scheduled: bool, manual: Option<ReqKey>) {
+    fn allocate(&mut self, mut st: St, due: Secs, scheduled: bool, manual: Option<Manual>) {
         let now = self.now();
         let Some(def) = self.v.def.clone() else {
             return;
@@ -1248,13 +1278,17 @@ impl Ctx<'_> {
             scheduled,
             recipients: recipients.clone(),
         };
-        if let Some(key) = &manual {
-            st.request = Some(Marker {
-                key: key.clone(),
+        // A direct request is answered with its `seq`; a queued one keeps the answer
+        // it was given and its age, so a purged `queued` is never written again.
+        let marker = manual.map(|m| match m {
+            Manual::Direct(key) => Marker {
+                key,
                 answer: Answer::Fired { seq: f.seq },
                 at: now,
-            });
-        }
+            },
+            Manual::Queued(m) => m,
+        });
+        st.request = marker.clone().or(st.request.take());
         let note = matches!(def.spec.delivery, Delivery::Note { .. });
         if note && recipients.is_empty() {
             // TIMER-3: none live is `no-target`, settled in the allocating write itself.
@@ -1262,8 +1296,8 @@ impl Ctx<'_> {
             // find one to publish or to admit.
             let alerts = self.close(&mut st, &f, Status::NoTarget, None, false, Vec::new());
             self.put_st(st);
-            if let Some(key) = &manual {
-                self.answer(key, Answer::Fired { seq: f.seq });
+            if let Some(m) = &marker {
+                self.answer_marker(m);
             }
             self.out.extend(alerts.into_iter().map(Effect::Alert));
             return;
@@ -1271,8 +1305,8 @@ impl Ctx<'_> {
         st.phase = Phase::Firing;
         st.fire = Some(f.clone());
         self.put_st(st.clone());
-        if let Some(key) = &manual {
-            self.answer(key, Answer::Fired { seq: f.seq });
+        if let Some(m) = &marker {
+            self.answer_marker(m);
         }
         self.publish(&st, &f);
         if !note {
@@ -1386,8 +1420,12 @@ impl Ctx<'_> {
         // A stop between `def` and `st` is repaired before anything is answered.
         self.reconcile();
         // A command's own answer survives the change it made, and is given before any
-        // check of its age or its generation (TIMER-4).
-        if let Some(m) = markers(&self.v).into_iter().find(|m| m.key == r.key) {
+        // check of its age or its generation (TIMER-4); but only while its result is
+        // kept: a repeat after the purge is expired, never answered afresh (TIMER-22).
+        if let Some(m) = markers(&self.v)
+            .into_iter()
+            .find(|m| m.key == r.key && self.now() - m.at < RESULT_KEEP)
+        {
             self.answer(&r.key, m.answer);
             return;
         }
@@ -1461,7 +1499,12 @@ impl Ctx<'_> {
         // A stop between an earlier `def` and its `st` is repaired first.
         self.reconcile();
         let st = self.v.st.clone();
-        if st.as_ref().is_some_and(|s| s.prev.is_some()) {
+        // One displaced fire at a time; and a queued manual fire belongs to the
+        // generation it named, so an edit waits until it has gone (TIMER-11).
+        if st
+            .as_ref()
+            .is_some_and(|s| s.prev.is_some() || s.queued.is_some())
+        {
             self.answer(&r.key, Answer::Refused(Refusal::Busy));
             return;
         }
@@ -1564,7 +1607,7 @@ impl Ctx<'_> {
             return;
         }
         let now = self.now();
-        self.allocate(st, now, false, Some(r.key.clone()));
+        self.allocate(st, now, false, Some(Manual::Direct(r.key.clone())));
     }
 
     /// `pause` and `resume`: the change and its marker in one write, so a repeat is
@@ -1721,6 +1764,21 @@ impl Ctx<'_> {
         self.put_st(st);
         self.answer(&r.key, Answer::Refused(Refusal::Stale));
     }
+}
+
+/// A manual fire to allocate: asked now, or taken from the queue.
+enum Manual {
+    Direct(ReqKey),
+    Queued(Marker),
+}
+
+/// The `failing` alert of the run in `st`, by the fire that began it.
+fn failing(st: &St) -> Option<Alert> {
+    st.fails_since.map(|(r#gen, seq)| Alert::Failing {
+        r#gen,
+        seq,
+        fails: st.fails,
+    })
 }
 
 /// The entry of an unclaimed fire that a cancel, a removal or an edit ends at once.
