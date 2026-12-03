@@ -1212,11 +1212,14 @@ off_host_dir = "backup@second-host:/srv/forge-backup/dumps"
    argument. The include has one section for the Git origin of each configured
    repository's clone URL (repositories on other hosts or prefixes each get their own). A host
    that installed with an earlier version has its include under another name, and a token may
-   have moved to another path: once the new include is in place, each other listed include that
-   this command wrote (its first line says so) and that reads this token file or is for one of
-   these origins is unlisted from the global configuration and its file removed, so no second
-   helper answers for the URL. A file that merely shares a name prefix, an include for another
-   token and origin, and any file this command did not write stay. A confined turn has neither the file nor the configuration.
+   have moved to another path: once the new include is in place, each section of another listed
+   include that this command wrote (its first line says so) is retired when it is for one of
+   these origins or its helper reads this token file; the include is unlisted and removed when
+   every section goes, and rewritten with the rest when some are for other origins that read
+   other tokens. A file this command wrote that holds anything it cannot split into sections
+   refuses the install before anything is written, naming the file. A file that merely shares a
+   name prefix, an include for another token and origin, and any file this command did not write
+   stay. A confined turn has neither the file nor the configuration.
 4. **Check.** `hgl-ai doctor`. `forge upgrade --to X.Y.Z` stays on the line and goes
    forward: it keeps the running binary where a rollback finds it, dumps the data, stops the
    service, switches, restarts, and checks that the process answering is the new executable. On
@@ -1272,8 +1275,10 @@ A credential file that can be opened but holds no acceptable token (mode, form) 
 as that, not as unreadable; a turn that can open the file fails the confined host whatever the
 file holds. A host that configures the forge and has neither a server nor a credential fails.
 Reachability is measured on its own, so a turn that reaches a private forge but cannot log
-in is not mistaken for one with no route; a connection to the API address or to any
- repository's Git address is a route, so a confined turn that reaches either fails. A skill or a prompt names no forge address and no credential path; a test scans `skill/` and
+in is not mistaken for one with no route; a connection to the web address, the API
+address or any repository's Git address (HTTP, `ssh://` or scp-style SSH, or `git://`) is a
+route, so a confined turn that reaches any of them fails; an address of a kind the probe cannot
+test, with nothing else connecting, is "route UNKNOWN", which fails a confined host as well. A skill or a prompt names no forge address and no credential path; a test scans `skill/` and
 the bridge's prompts for the install's keys, the credential's file names, the API path and
 the product's names. The real seat sandbox launchers (macOS Seatbelt, a Linux container) are
 wired through `seat_launcher` and are not exercised by this repository's tests.

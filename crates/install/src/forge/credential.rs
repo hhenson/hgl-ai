@@ -51,6 +51,93 @@ pub fn include_text(origins: &[String], user: &str, token_file: &Path) -> Result
     Ok(text)
 }
 
+/// What becomes of an earlier include this command wrote.
+enum Retire {
+    /// Every section of it is replaced: unlist it and remove the file.
+    Whole,
+    /// Some are: the file is rewritten with the rest (the text, and how many went).
+    Sections(String, usize),
+}
+
+/// An include this command wrote, as its first line and its sections (a `[credential "..."]`
+/// line and the tab-indented lines under it). `None` when anything else is in it: it cannot be
+/// split without guessing.
+fn split_include(text: &str) -> Option<(&str, Vec<String>)> {
+    let mut lines = text.lines();
+    let head = lines.next()?;
+    let mut sections: Vec<String> = Vec::new();
+    for l in lines {
+        if l.trim().is_empty() {
+            continue;
+        }
+        if l.starts_with("[credential \"") && l.trim_end().ends_with("\"]") {
+            sections.push(format!("{l}\n"));
+        } else if l.starts_with('\t')
+            && let Some(last) = sections.last_mut()
+        {
+            last.push_str(l);
+            last.push('\n');
+        } else {
+            return None;
+        }
+    }
+    Some((head, sections))
+}
+
+/// Decide, for each listed include this command wrote earlier, which of its sections the new
+/// include replaces: one for one of this install's origins, or whose helper reads this token
+/// file (an older name, or the token's path reused). Sections for other origins that read other
+/// tokens are preserved, and a file with any such section is rewritten, not removed. A listed
+/// file this command did not write is left alone; one it wrote that cannot be split safely
+/// refuses the install, before anything is written.
+fn plan_retirement(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    file: &Path,
+    listed: &str,
+    want: &str,
+) -> Result<Vec<(String, Retire)>> {
+    let reads = format!("cat '{}'", file.display());
+    let ours: Vec<String> = f.git_origins().iter().map(|o| section_for(o)).collect();
+    let mut plan = Vec::new();
+    for prior in listed.lines().map(str::trim) {
+        if prior == want || prior.is_empty() {
+            continue;
+        }
+        let Some(text) = sys
+            .read_to_string(Path::new(prior))
+            .ok()
+            .filter(|t| t.starts_with(INCLUDE_HEADER))
+        else {
+            continue;
+        };
+        let Some((head, sections)) = split_include(&text) else {
+            return Err(other(format!(
+                "not installed: {prior} was written by this command but holds lines it cannot split \
+                 safely; remove it and its include.path entry, then run this again"
+            )));
+        };
+        let replaced = |s: &String| {
+            let first = s.lines().next().unwrap_or_default().trim();
+            ours.iter().any(|o| o == first) || s.contains(&reads)
+        };
+        let gone = sections.iter().filter(|s| replaced(s)).count();
+        if gone == 0 {
+            continue;
+        }
+        if gone == sections.len() {
+            plan.push((prior.to_string(), Retire::Whole));
+        } else {
+            let mut kept = format!("{head}\n");
+            for s in sections.iter().filter(|s| !replaced(s)) {
+                kept.push_str(s);
+            }
+            plan.push((prior.to_string(), Retire::Sections(kept, gone)));
+        }
+    }
+    Ok(plan)
+}
+
 /// Place `token` for this host's `[forge_install.credential]`. Nothing is written when the
 /// token is not that user's or has rights outside its row.
 pub async fn install_credential(
@@ -78,6 +165,16 @@ pub async fn install_credential(
         .await
         .map_err(|e| other(format!("not installed: {e}")))?;
     let file = sys.env().expand(&c.file);
+    // Earlier includes this command wrote are read, and what to do with each decided, before
+    // anything is written: one that cannot be split safely refuses the whole install.
+    let listed = sys
+        .query(&Cmd::new("git").args(["config", "--global", "--get-all", "include.path"]))
+        .ok()
+        .map(|o| o.stdout)
+        .unwrap_or_default();
+    let include = include_path(&file);
+    let want = include.display().to_string();
+    let plan = plan_retirement(sys, f, &file, &listed, &want)?;
     if let Some(dir) = file.parent() {
         sys.mkdir(dir).map_err(io_at(dir))?;
         sys.chmod(dir, 0o700).map_err(io_at(dir))?;
@@ -94,19 +191,12 @@ pub async fn install_credential(
         file.display(),
         scopes.join(",")
     ));
-    let include = include_path(&file);
     sys.write(
         &include,
         include_text(&f.git_origins(), &c.user, &file)?.as_bytes(),
         0o644,
     )
     .map_err(io_at(&include))?;
-    let listed = sys
-        .query(&Cmd::new("git").args(["config", "--global", "--get-all", "include.path"]))
-        .ok()
-        .map(|o| o.stdout)
-        .unwrap_or_default();
-    let want = include.display().to_string();
     if listed.lines().any(|l| l.trim() == want) {
         out.push(format!("git: {want} already included"));
     } else {
@@ -116,39 +206,33 @@ pub async fn install_credential(
         )?;
         out.push(format!("git: {want} included in the global configuration"));
     }
-    // An include this command wrote earlier stays active beside the new one: an earlier version
-    // named it differently, or the token moved to another path while the forge's URL stayed. Git
-    // asks every helper of a URL, so an old one could still answer. Once the new include is in
-    // place, each other listed include this command wrote that reads this token file or is for
-    // one of these origins is unlisted and removed; a listed file this command did not write, and
-    // one of its own for another token and origin that merely shares a name prefix, stay.
-    let reads = format!("cat '{}'", file.display());
-    let sections: Vec<String> = f.git_origins().iter().map(|o| section_for(o)).collect();
-    for prior in listed.lines().map(str::trim) {
-        let path = Path::new(prior);
-        let ours = sys
-            .read_to_string(path)
-            .ok()
-            .filter(|t| t.starts_with(INCLUDE_HEADER));
-        let Some(text) = ours else { continue };
-        if prior == want
-            || !(text.contains(&reads) || sections.iter().any(|s| text.contains(s.as_str())))
-        {
-            continue;
+    // Only now, with the new include in place, are the earlier ones retired.
+    for (prior, action) in plan {
+        let path = Path::new(&prior);
+        match action {
+            Retire::Whole => {
+                crate::run_ok(
+                    sys,
+                    &Cmd::new("git").args([
+                        "config",
+                        "--global",
+                        "--fixed-value",
+                        "--unset-all",
+                        "include.path",
+                        &prior,
+                    ]),
+                )?;
+                sys.remove_file(path).map_err(io_at(path))?;
+                out.push(format!("git: {prior} replaced by {want} and removed"));
+            }
+            Retire::Sections(kept, n) => {
+                sys.write(path, kept.as_bytes(), 0o644)
+                    .map_err(io_at(path))?;
+                out.push(format!(
+                    "git: {n} section(s) of {prior} replaced by {want}; its other origins stay"
+                ));
+            }
         }
-        crate::run_ok(
-            sys,
-            &Cmd::new("git").args([
-                "config",
-                "--global",
-                "--fixed-value",
-                "--unset-all",
-                "include.path",
-                prior,
-            ]),
-        )?;
-        sys.remove_file(path).map_err(io_at(path))?;
-        out.push(format!("git: {prior} replaced by {want} and removed"));
     }
     Ok(out)
 }
@@ -509,6 +593,102 @@ file = "{d}/cred/forge.token"
             "{:?}",
             sys.runs()
         );
+    }
+
+    #[tokio::test]
+    async fn a_multi_origin_include_keeps_the_origins_this_install_does_not_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let file = dir.path().join("cred/forge.token");
+        std::fs::create_dir_all(dir.path().join("cred")).unwrap();
+        // An include of this command's with this install's origin and an unrelated one for
+        // another token: only the first goes; the file stays, with the second.
+        let mixed = dir.path().join("cred/mixed.git-include");
+        let unrelated = "[credential \"https://elsewhere.example\"]\n\tusername = other\n\thelper = \"!f() { cat '/home/o/other.token'; }; f\"\n";
+        std::fs::write(
+            &mixed,
+            format!(
+                "{INCLUDE_HEADER}; holds no token.\n[credential \"https://forge.example/forge\"]\n\tusername = u\n\thelper = \"!f() {{ cat '/home/o/moved.token'; }}; f\"\n{unrelated}"
+            ),
+        )
+        .unwrap();
+        let listed = format!("{}\n", mixed.display());
+        let sys = Fake::new(dir.path(), crate::Os::Linux);
+        sys.on(move |c| {
+            if c.line().contains("--get-all") {
+                Output::success(listed.clone())
+            } else {
+                Output::success("")
+            }
+        });
+        let out = install_credential(
+            &sys,
+            &f,
+            &forge_of(ForgeRole::Bridge, "", "bridge-a"),
+            "tok",
+            &att("tok"),
+        )
+        .await
+        .unwrap();
+        let left = std::fs::read_to_string(&mixed).unwrap();
+        assert!(left.starts_with(INCLUDE_HEADER), "{left}");
+        assert!(left.contains("https://elsewhere.example") && left.contains("other.token"));
+        assert!(!left.contains("forge.example/forge"), "{left}");
+        assert!(
+            sys.runs().iter().all(|r| !r.contains("--unset-all")),
+            "the file is still listed: {:?}",
+            sys.runs()
+        );
+        assert!(
+            out.iter().any(|l| l.contains("other origins stay")),
+            "{out:?}"
+        );
+        // And the file this install's own token is read from is placed as before.
+        assert!(file.exists());
+    }
+
+    #[tokio::test]
+    async fn an_earlier_include_that_cannot_be_split_refuses_before_anything_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let file = dir.path().join("cred/forge.token");
+        std::fs::create_dir_all(dir.path().join("cred")).unwrap();
+        let odd = dir.path().join("cred/odd.git-include");
+        std::fs::write(
+            &odd,
+            format!(
+                "{INCLUDE_HEADER}; holds no token.\n[credential \"https://forge.example/forge\"]\n\thelper = x\n[http]\n\tproxy = y\n"
+            ),
+        )
+        .unwrap();
+        let listed = format!("{}\n", odd.display());
+        let sys = Fake::new(dir.path(), crate::Os::Linux);
+        sys.on(move |c| {
+            if c.line().contains("--get-all") {
+                Output::success(listed.clone())
+            } else {
+                Output::success("")
+            }
+        });
+        let e = install_credential(
+            &sys,
+            &f,
+            &forge_of(ForgeRole::Bridge, "", "bridge-a"),
+            "tok",
+            &att("tok"),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("cannot split"), "{e}");
+        assert!(!file.exists(), "no token was placed");
+        assert!(!include_path(&file).exists());
+        assert!(
+            sys.runs()
+                .iter()
+                .all(|r| !r.contains("--add") && !r.contains("--unset-all"))
+        );
+        assert!(odd.exists());
     }
 
     #[tokio::test]
