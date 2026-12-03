@@ -1037,22 +1037,22 @@ product = "forgejo"
 lts_line = "15"
 version = "15.0.12"            # what `forge install` installs; `forge upgrade` moves it
 profile = "local"              # the [forge.profiles.local] this installation serves
-url = "http://127.0.0.1:3000"  # optional: the address the install uses (default: its web_base)
+url = "http://<host>:<port>"  # optional: the address the install uses (default: its web_base)
 binary = "/usr/local/bin/forgejo"   # a link `forge install` makes to the release in bin_dir
-code_owner = "owner-login"     # optional: the repository code owner (CODEOWNERS)
+code_owner = "<login>"           # optional: the repository code owner (CODEOWNERS)
 seat_access = "interim"        # or "confined", after cut-over (FORGE-19)
 seat_launcher = ["/usr/bin/env"]  # how a turn is run on this host; see Contexts
 attestation_key = "U..."       # the issuer's public key, on a host that holds a credential
 
 [forge_install.server]         # the forge's host only
-listen = "127.0.0.1:3000"      # not a public address
+listen = "<host>:<port>"        # not a public address
 run_user = "forgejo"
-data_dir = "/var/lib/forgejo"  # the service's: database, repositories, tokens
+data_dir = "/var/lib/<product>"  # the service's: database, repositories, tokens
 bin_dir = "/opt/forgejo"       # root's: releases, apart from data_dir
 database = "sqlite3"
 download_base = "https://releases.example/download"      # <base>/v<version>/<asset>
 releases_url = "https://releases.example/api/releases"   # JSON array with `tag_name`
-admin_token_file = "/var/lib/forgejo/admin.token"   # under data_dir
+admin_token_file = "/var/lib/<product>/admin.token"   # under data_dir
 # service_manager = "systemctl"     # the command that asks the manager about the unit
 
 [[forge_install.user]]         # one per row of the table below
@@ -1065,7 +1065,7 @@ role = "bridge"
 [forge_install.credential]     # on a host that holds a token (a bridge host, a builder)
 user = "bridge-host1"
 role = "bridge"
-file = "~/.config/hgl-ai/forge.token"
+file = "<home>/.config/<name>/forge.token"
 ```
 
 1. **Install** (root, on the forge's host). `sudo hgl-ai forge install` makes the service

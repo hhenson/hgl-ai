@@ -18,7 +18,7 @@ use crate::{Result, io_at, other};
 /// The Git configuration file beside the token file.
 pub fn include_path(token_file: &Path) -> PathBuf {
     let mut name = token_file.as_os_str().to_os_string();
-    name.push(".gitconfig");
+    name.push(".git-include");
     PathBuf::from(name)
 }
 

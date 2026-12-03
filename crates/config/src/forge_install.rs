@@ -669,10 +669,6 @@ binary = "/usr/local/bin/forgejo"
         .unwrap();
         let mut c = crate::Config::new("h");
         c.github.repos = vec!["one".into(), "two".into(), "three".into()];
-        // The legacy keys, where explicit, must say what the default profile says.
-        c.github.owner = "someone".into();
-        c.github.clone_url = "https://public.example/{owner}/{repo}.git".into();
-        c.github.web_url = "https://public.example".into();
         c.forge = Some(forge);
         c.forge_install = Some(install);
         c
