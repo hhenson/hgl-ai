@@ -2300,6 +2300,278 @@ async fn entry_boundary_replacement_before_fence_check_preserves_successor(layou
     }
 }
 
+/// r5 review 5818 (P2 `fence.rs:779`, `:231`): replacing `HGL_TIMERS` immediately before
+/// the filtered anchor lookup (`info_with_subjects` in Probe 2) must propagate
+/// `BucketReplaced` directly from `InfoWithSubjects.info.created` on BOTH epoch installation
+/// (`from_lease`) and uncached `TimerStore::fenced_write`:
+/// - When any follow-up `STREAM.INFO` would time out, both return `LeaseLost` immediately
+///   with zero follow-up `STREAM.INFO` requests and clear the old writer's token.
+/// - When the filtered `STREAM.INFO` itself times out (identity still unknown), both
+///   preserve `BusError::Unreachable` (exit 10).
+///
+/// In all cases, the successor retains anchor revision 1, exact epoch bytes/revision 2,
+/// and tip 2, and its next fenced write succeeds at seq 3.
+async fn filtered_anchor_lookup_replacement_and_timeout_handling(layout: Layout) {
+    async fn anchor_rev(hub: &Hub, bucket_id: i128) -> (String, u64) {
+        let js = hub.raw().await;
+        let stream = js.get_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
+        let subjects: Vec<String> = stream
+            .info_with_subjects(format!("$KV.{KV_TIMERS}.inc.{bucket_id}.*"))
+            .await
+            .unwrap()
+            .map(|r| r.unwrap().0)
+            .collect()
+            .await;
+        assert_eq!(
+            subjects.len(),
+            1,
+            "expected 1 anchor for {bucket_id}: {subjects:?}"
+        );
+        let key = subjects[0]
+            .strip_prefix(&format!("$KV.{KV_TIMERS}."))
+            .unwrap()
+            .to_string();
+        let kv = js.get_key_value(KV_TIMERS).await.unwrap();
+        let entry = kv.entry(&key).await.unwrap().unwrap();
+        (key, entry.revision)
+    }
+
+    // Path 1: `install_stream_epoch` (`TimerStore::from_lease`).
+    // - `timeout_filtered = false`: filtered `info_with_subjects` succeeds and observes
+    //   `id2`; any follow-up `STREAM.INFO` is delayed past 10 s -> immediate `LeaseLost`.
+    // - `timeout_filtered = true`: filtered `info_with_subjects` itself times out ->
+    //   `Unreachable` preserved because replacement was not established.
+    for timeout_filtered in [false, true] {
+        let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
+            return;
+        };
+        let proxy = SlowAck::start(&hub.url).await;
+        let a = hub.connect_at(&proxy.url, HubRole::Admin).await;
+        let b = hub.as_role(HubRole::Admin).await;
+
+        let lease_a = a
+            .lock_acquire(TIMER_GENERATOR_LEASE, "gen-a")
+            .await
+            .unwrap();
+        // Skip 0 = `last_revision(epoch.p)` at `stream_fence_check_checked` entry;
+        // skip 1 = `last_revision(epoch.p)` inside Probe 2 right before `info_with_subjects`!
+        let (before_filter_seen, before_filter_release) = proxy.hold_nth_outbound(
+            format!("$JS.API.DIRECT.GET.KV_{KV_TIMERS}.$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"),
+            1,
+        );
+        let mut a_install = tokio::spawn(async move { TimerStore::from_lease(&a, lease_a).await });
+        tokio::time::timeout(Duration::from_secs(10), before_filter_seen)
+            .await
+            .expect("A reached Probe 2 right before filtered anchor lookup")
+            .unwrap();
+
+        let js = hub.raw().await;
+        js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
+        js.create_stream(bucket_config()).await.unwrap();
+        let mut store_b = None;
+        within(
+            15,
+            "B acquires on replacement bucket before filtered anchor lookup",
+            async || match TimerStore::try_acquire(&b, "gen-b").await {
+                Ok(s) => {
+                    store_b = Some(s);
+                    true
+                }
+                Err(BusError::Held { .. }) => false,
+                Err(e) => panic!("{e}"),
+            },
+        )
+        .await;
+        let mut store_b = store_b.unwrap();
+        let id2 = store_b.timers_identity();
+        assert_eq!(store_b.token(), Some(2));
+        let (anchor_key_b, anchor_rev_before) = anchor_rev(&hub, id2).await;
+        assert_eq!(anchor_rev_before, 1);
+        let epoch_b_before = direct.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap();
+
+        if timeout_filtered {
+            // Delay skip 0 = the filtered `info_with_subjects` request itself past 10 s.
+            proxy.delay_nth_subject(
+                format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
+                0,
+                Duration::from_secs(12),
+            );
+        } else {
+            // Allow skip 0 = the filtered `info_with_subjects` request, and delay skip 1 =
+            // any follow-up `STREAM.INFO` past 10 s.
+            proxy.delay_nth_subject(
+                format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
+                1,
+                Duration::from_secs(12),
+            );
+        }
+
+        before_filter_release.send(()).unwrap();
+        if timeout_filtered {
+            let res_a = loop {
+                tokio::select! {
+                    r = &mut a_install => break r.unwrap(),
+                    _ = tokio::time::sleep(Duration::from_millis(300)) => {
+                        store_b.refresh().await.unwrap();
+                    }
+                }
+            };
+            assert!(
+                matches!(res_a, Err(BusError::Unreachable { .. })),
+                "timed-out filtered lookup must preserve Unreachable: {res_a:?}"
+            );
+        } else {
+            let res_a = tokio::time::timeout(Duration::from_secs(5), a_install)
+                .await
+                .expect("from_lease must return LeaseLost immediately from filtered reply")
+                .unwrap();
+            assert!(
+                matches!(res_a, Err(BusError::LeaseLost { .. })),
+                "observed replacement in filtered reply must return LeaseLost: {res_a:?}"
+            );
+            assert_eq!(
+                proxy.delayed(),
+                0,
+                "no follow-up STREAM.INFO should be issued after filtered reply observed replacement"
+            );
+        }
+
+        let (anchor_key_after, anchor_rev_after) = anchor_rev(&hub, id2).await;
+        assert_eq!(anchor_key_after, anchor_key_b);
+        assert_eq!(anchor_rev_after, anchor_rev_before);
+        assert_eq!(direct.timers_last_sequence().await.unwrap(), 2);
+        assert_eq!(direct.timers_get(TIMER_PROBE_KEY).await.unwrap(), None);
+        assert_eq!(
+            direct.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap(),
+            epoch_b_before
+        );
+        let next_b = store_b
+            .put(&b, "st.u.after-filtered-from-lease", br#"{"ok":true}"#)
+            .await
+            .expect("successor B's next write must succeed");
+        assert_eq!(next_b, 3);
+        assert!(store_b.release().await.unwrap());
+    }
+
+    // Path 2: `TimerStore::fenced_write` on an uncached `Bus`.
+    for timeout_filtered in [false, true] {
+        let Some((hub, direct)) = setup_timers_hub(layout, Duration::from_secs(1)).await else {
+            return;
+        };
+        let a_init = hub.as_role(HubRole::Admin).await;
+        let b = hub.as_role(HubRole::Admin).await;
+        let mut store_a = TimerStore::try_acquire(&a_init, "gen-a").await.unwrap();
+
+        let proxy = SlowAck::start(&hub.url).await;
+        let a_uncached = hub.connect_at(&proxy.url, HubRole::Admin).await;
+
+        let (before_filter_seen, before_filter_release) = proxy.hold_nth_outbound(
+            format!("$JS.API.DIRECT.GET.KV_{KV_TIMERS}.$KV.{KV_TIMERS}.{TIMER_PROBE_KEY}"),
+            1,
+        );
+        let mut a_write = tokio::spawn(async move {
+            let res = store_a
+                .put(&a_uncached, "st.u.stale-filtered", br#"{"stale":true}"#)
+                .await;
+            (store_a, res)
+        });
+        tokio::time::timeout(Duration::from_secs(10), before_filter_seen)
+            .await
+            .expect("A reached Probe 2 right before filtered anchor lookup in fenced_write")
+            .unwrap();
+
+        let js = hub.raw().await;
+        js.delete_stream(format!("KV_{KV_TIMERS}")).await.unwrap();
+        js.create_stream(bucket_config()).await.unwrap();
+        let mut store_b = None;
+        within(
+            15,
+            "B acquires on replacement bucket before filtered anchor lookup",
+            async || match TimerStore::try_acquire(&b, "gen-b").await {
+                Ok(s) => {
+                    store_b = Some(s);
+                    true
+                }
+                Err(BusError::Held { .. }) => false,
+                Err(e) => panic!("{e}"),
+            },
+        )
+        .await;
+        let mut store_b = store_b.unwrap();
+        let id2 = store_b.timers_identity();
+        assert_eq!(store_b.token(), Some(2));
+        let (anchor_key_b, anchor_rev_before) = anchor_rev(&hub, id2).await;
+        assert_eq!(anchor_rev_before, 1);
+        let epoch_b_before = direct.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap();
+
+        if timeout_filtered {
+            proxy.delay_nth_subject(
+                format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
+                0,
+                Duration::from_secs(12),
+            );
+        } else {
+            proxy.delay_nth_subject(
+                format!("$JS.API.STREAM.INFO.KV_{KV_TIMERS}"),
+                1,
+                Duration::from_secs(12),
+            );
+        }
+
+        before_filter_release.send(()).unwrap();
+        if timeout_filtered {
+            let (_store_a, res_a) = loop {
+                tokio::select! {
+                    r = &mut a_write => break r.unwrap(),
+                    _ = tokio::time::sleep(Duration::from_millis(300)) => {
+                        store_b.refresh().await.unwrap();
+                    }
+                }
+            };
+            assert!(
+                matches!(res_a, Err(BusError::Unreachable { .. })),
+                "timed-out filtered lookup in fenced_write must preserve Unreachable: {res_a:?}"
+            );
+        } else {
+            let (store_a, res_a) = tokio::time::timeout(Duration::from_secs(5), a_write)
+                .await
+                .expect("fenced_write must return LeaseLost immediately from filtered reply")
+                .unwrap();
+            assert!(
+                matches!(res_a, Err(BusError::LeaseLost { .. })),
+                "observed replacement in filtered reply must return LeaseLost: {res_a:?}"
+            );
+            assert!(store_a.is_stopped());
+            assert_eq!(store_a.token(), None);
+            assert_eq!(
+                proxy.delayed(),
+                0,
+                "no follow-up STREAM.INFO should be issued after filtered reply observed replacement"
+            );
+        }
+
+        let (anchor_key_after, anchor_rev_after) = anchor_rev(&hub, id2).await;
+        assert_eq!(anchor_key_after, anchor_key_b);
+        assert_eq!(anchor_rev_after, anchor_rev_before);
+        assert_eq!(direct.timers_last_sequence().await.unwrap(), 2);
+        assert_eq!(direct.timers_get(TIMER_PROBE_KEY).await.unwrap(), None);
+        assert_eq!(
+            direct.timers_get("st.u.stale-filtered").await.unwrap(),
+            None
+        );
+        assert_eq!(
+            direct.timers_get(TIMER_EPOCH_KEY).await.unwrap().unwrap(),
+            epoch_b_before
+        );
+        let next_b = store_b
+            .put(&b, "st.u.after-filtered-fenced-write", br#"{"ok":true}"#)
+            .await
+            .expect("successor B's next write must succeed");
+        assert_eq!(next_b, 3);
+        assert!(store_b.release().await.unwrap());
+    }
+}
+
 live_cases! { shared_token: Token, single_account: Users, role_accounts: Accounts; {
     stalled_holder_is_fenced_on_st_and_first_def_and_stops,
     writes_succeed_after_32_purge_markers_expire_at_the_tip_and_req_leaves_no_history,
@@ -2321,4 +2593,5 @@ live_cases! { shared_token: Token, single_account: Users, role_accounts: Account
     incarnation_capability_probe_distinguishes_subject_selector_from_destination,
     delayed_capability_probes_cannot_advance_replacement_stream_or_fence_successor,
     entry_boundary_replacement_before_fence_check_preserves_successor,
+    filtered_anchor_lookup_replacement_and_timeout_handling,
 } }

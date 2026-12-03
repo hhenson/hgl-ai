@@ -216,9 +216,14 @@ async fn raw_tip_at(store: &kv::Store, url: &str, seq: u64) -> Result<Option<(St
     }
 }
 
-/// List stream subjects matching `filter`, preserving [`BusError::Unreachable`] on timeout
-/// or no-responders.
-async fn stream_subjects_at(store: &kv::Store, url: &str, filter: &str) -> Result<Vec<String>> {
+/// List stream subjects matching `filter` together with the stream's creation identity
+/// (`created` unix nanos) returned in the same filtered `STREAM.INFO` response, preserving
+/// [`BusError::Unreachable`] on timeout or no-responders.
+async fn stream_subjects_with_identity_at(
+    store: &kv::Store,
+    url: &str,
+    filter: &str,
+) -> Result<(i128, Vec<String>)> {
     let map_err = |e: async_nats::jetstream::context::RequestError| match e.kind() {
         RequestErrorKind::TimedOut | RequestErrorKind::NoResponders => BusError::Unreachable {
             url: url.to_owned(),
@@ -231,6 +236,7 @@ async fn stream_subjects_at(store: &kv::Store, url: &str, filter: &str) -> Resul
         .info_with_subjects(filter)
         .await
         .map_err(map_err)?;
+    let created = stream.info.created.unix_timestamp_nanos();
     let mut out = Vec::new();
     while let Some(item) = stream.next().await {
         let (subject, _) = item.map_err(map_err)?;
@@ -238,20 +244,40 @@ async fn stream_subjects_at(store: &kv::Store, url: &str, filter: &str) -> Resul
     }
     out.sort();
     out.dedup();
-    Ok(out)
+    Ok((created, out))
 }
 
-/// Committed incarnation anchor `(key, subject, revision, value)` for `bucket_id`
-/// (`$KV.<bucket>.inc.<bucket_id>.<nonce>`), if present as a live entry with `revision > 0`.
+enum AnchorLookup {
+    Found {
+        key: String,
+        subject: String,
+        revision: u64,
+        value: Vec<u8>,
+    },
+    Missing,
+    BucketReplaced,
+}
+
+/// Look up the committed incarnation anchor for `bucket_id`
+/// (`$KV.<bucket>.inc.<bucket_id>.<nonce>`), comparing the stream creation time returned
+/// in the filtered `STREAM.INFO` reply against `bucket_id` so replacement is propagated
+/// immediately without a follow-up `STREAM.INFO`.
 async fn find_incarnation_anchor_entry(
     store: &kv::Store,
     url: &str,
     bucket: &str,
     bucket_id: i128,
-) -> Result<Option<(String, String, u64, Vec<u8>)>> {
+) -> Result<AnchorLookup> {
     let prefix = format!("$KV.{bucket}.");
-    let subjects =
-        stream_subjects_at(store, url, &format!("$KV.{bucket}.inc.{bucket_id}.*")).await?;
+    let (observed_id, subjects) =
+        stream_subjects_with_identity_at(store, url, &format!("$KV.{bucket}.inc.{bucket_id}.*"))
+            .await?;
+    if observed_id != bucket_id {
+        return Ok(AnchorLookup::BucketReplaced);
+    }
+    if subjects.is_empty() {
+        return Ok(AnchorLookup::Missing);
+    }
     for subject in subjects {
         let Some(key) = subject.strip_prefix(&prefix) else {
             continue;
@@ -259,15 +285,18 @@ async fn find_incarnation_anchor_entry(
         if let Some(entry) = live_entry_at(store, url, key).await?
             && entry.revision > 0
         {
-            return Ok(Some((
-                key.to_string(),
+            return Ok(AnchorLookup::Found {
+                key: key.to_string(),
                 subject,
-                entry.revision,
-                entry.value.to_vec(),
-            )));
+                revision: entry.revision,
+                value: entry.value.to_vec(),
+            });
         }
     }
-    Ok(None)
+    if stream_identity(store, url).await? != bucket_id {
+        return Ok(AnchorLookup::BucketReplaced);
+    }
+    Ok(AnchorLookup::Missing)
 }
 
 /// Find the committed incarnation anchor `(subject, revision)` for `bucket_id`
@@ -277,10 +306,8 @@ async fn find_incarnation_anchor(
     url: &str,
     bucket: &str,
     bucket_id: i128,
-) -> Result<Option<(String, u64)>> {
-    Ok(find_incarnation_anchor_entry(store, url, bucket, bucket_id)
-        .await?
-        .map(|(_, subject, rev, _)| (subject, rev)))
+) -> Result<AnchorLookup> {
+    find_incarnation_anchor_entry(store, url, bucket, bucket_id).await
 }
 
 fn check_server_version(version: &str) -> Result<()> {
@@ -771,21 +798,26 @@ impl Bus {
                     format!("{bucket} has no incarnation anchor to prove subject-selector fencing"),
                 )));
             }
-            let Some((dest_key, _, dest_rev, dest_payload)) =
-                find_incarnation_anchor_entry(store, &self.url, bucket, cur_id)
-                    .await
-                    .map_err(StreamFenceCheckError::Other)?
-            else {
-                if stream_identity(store, &self.url)
-                    .await
-                    .map_err(StreamFenceCheckError::Other)?
-                    != bucket_id
-                {
-                    return Err(StreamFenceCheckError::BucketReplaced);
+            let (dest_key, dest_rev, dest_payload) = match find_incarnation_anchor_entry(
+                store, &self.url, bucket, cur_id,
+            )
+            .await
+            .map_err(StreamFenceCheckError::Other)?
+            {
+                AnchorLookup::Found {
+                    key,
+                    revision,
+                    value,
+                    ..
+                } => (key, revision, value),
+                AnchorLookup::BucketReplaced => return Err(StreamFenceCheckError::BucketReplaced),
+                AnchorLookup::Missing => {
+                    return Err(StreamFenceCheckError::Other(BusError::FenceUnsupported(
+                        format!(
+                            "{bucket} has no incarnation anchor to prove subject-selector fencing"
+                        ),
+                    )));
                 }
-                return Err(StreamFenceCheckError::Other(BusError::FenceUnsupported(
-                    format!("{bucket} has no incarnation anchor to prove subject-selector fencing"),
-                )));
             };
             let selected_subj = format!("$KV.{bucket}.inc.probe.{}", crate::lease_token());
             let probe2_id = format!("hgl.probe.{cur_id}.{}", crate::lease_token());
@@ -1014,7 +1046,13 @@ impl Bus {
             let inc_entry = if last_seq == 0 {
                 None
             } else {
-                find_incarnation_anchor(store, &self.url, bucket, bucket_id).await?
+                match find_incarnation_anchor(store, &self.url, bucket, bucket_id).await? {
+                    AnchorLookup::Found {
+                        subject, revision, ..
+                    } => Some((subject, revision)),
+                    AnchorLookup::Missing => None,
+                    AnchorLookup::BucketReplaced => continue,
+                }
             };
 
             // Establish a per-bootstrap-attempt permanent incarnation anchor key
