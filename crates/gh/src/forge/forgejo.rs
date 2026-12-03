@@ -160,16 +160,19 @@ pub(crate) fn parse_pr(v: &Value) -> Result<PullRequest> {
         .get("draft")
         .and_then(Value::as_bool)
         .ok_or_else(|| bad("no draft boolean"))?;
+    // Forgejo reports `mergeable: false` on closed and merged pull requests, so it means
+    // conflicts only while open; elsewhere, and while null, it is not known (architect's
+    // ruling on #832, Q4).
     let mergeable = match v.get("mergeable") {
-        Some(Value::Bool(b)) => *b,
-        _ => return Err(bad("no mergeable boolean")),
+        Some(Value::Bool(b)) if state == "open" => Some(*b),
+        Some(Value::Bool(_) | Value::Null) => None,
+        _ => return Err(bad("mergeable neither null nor a boolean")),
     };
-    let mergeable_state = if draft {
-        "DRAFT"
-    } else if mergeable {
-        "CLEAN"
-    } else {
-        "DIRTY"
+    let mergeable_state = match (draft, mergeable) {
+        (true, _) => "DRAFT",
+        (false, Some(true)) => "CLEAN",
+        (false, Some(false)) => "DIRTY",
+        (false, None) => "UNKNOWN",
     };
     let head_repo = match v.pointer("/head/repo") {
         None | Some(Value::Null) => None,
@@ -186,7 +189,7 @@ pub(crate) fn parse_pr(v: &Value) -> Result<PullRequest> {
         state,
         merged,
         mergeable_state: mergeable_state.into(),
-        mergeable: Some(mergeable),
+        mergeable,
         head,
         branch,
         head_repo,

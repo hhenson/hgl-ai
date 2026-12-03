@@ -489,7 +489,7 @@ async fn errors_are_bounded_and_carry_no_reply_body() {
 #[tokio::test]
 async fn pull_request_reads_fail_on_malformed_fields() {
     for (field, value) in [
-        ("mergeable", json!(null)),
+        ("mergeable", json!("yes")),
         ("draft", json!("no")),
         ("merge_commit_sha", json!("abc")),
         ("state", json!("merged")),
@@ -512,6 +512,22 @@ async fn pull_request_reads_fail_on_malformed_fields() {
         fx.f.fetch_pr("alpha", 8).await.unwrap().mergeable_state,
         "DIRTY"
     );
+    // Architect Q4: not yet computed, and closed or merged, are not known.
+    let mut pending = pr(8, HEAD);
+    pending["mergeable"] = json!(null);
+    let mut merged = pr(8, HEAD);
+    merged["state"] = json!("closed");
+    merged["merged"] = json!(true);
+    merged["mergeable"] = json!(false);
+    merged["merge_commit_sha"] = json!(MERGE_SHA);
+    for v in [pending, merged] {
+        let fx = forgejo(script().ok(&format!("{R}/pulls/8"), &v.to_string()));
+        let got = fx.f.fetch_pr("alpha", 8).await.unwrap();
+        assert_eq!(
+            (got.mergeable, got.mergeable_state.as_str()),
+            (None, "UNKNOWN")
+        );
+    }
 }
 
 /// Comparisons start at the unique best common ancestor: a branch that merged `main`
