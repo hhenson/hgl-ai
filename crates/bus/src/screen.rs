@@ -408,52 +408,15 @@ impl ScopedKv<'_> {
             .await
     }
 
-    pub(crate) async fn put(&self, key: &str, payload: Vec<u8>) -> Result<u64> {
-        check_value_size(key, payload.len())?;
-        let kv_subject = format!("$KV.{}.{key}", self.bucket);
-        let subject = if self.api == LEGACY_API {
-            kv_subject
-        } else {
-            format!("{}.{kv_subject}", self.api)
-        };
-        self.bus
-            .guarded(&subject, async {
-                let ack = self
-                    .js
-                    .publish(subject.clone(), payload.into())
-                    .await
-                    .map_err(|e| nats(&format!("writing {} {key}", self.bucket), e))?;
-                ack.await
-                    .map(|a| a.sequence)
-                    .map_err(|e| nats(&format!("writing {} {key}", self.bucket), e))
-            })
-            .await
-    }
-
-    /// Purge `key` and all of its prior historical revisions in the KV stream via NATS
-    /// subject rollup (`KV-Operation: PURGE`, `Nats-Rollup: sub`), immediately reclaiming
-    /// prior payload bytes from storage.
-    pub(crate) async fn purge(&self, key: &str) -> Result<u64> {
-        let kv_subject = format!("$KV.{}.{key}", self.bucket);
-        let subject = if self.api == LEGACY_API {
-            kv_subject
-        } else {
-            format!("{}.{kv_subject}", self.api)
-        };
+    /// Compare-and-set purge of `key` and all of its prior historical revisions in the KV
+    /// stream via NATS subject rollup (`KV-Operation: PURGE`, `Nats-Rollup: sub`),
+    /// asserting `expected_last_subject_sequence == revision` so a displaced writer cannot
+    /// purge a reused slot.
+    pub(crate) async fn purge_at(&self, key: &str, revision: u64) -> Result<u64> {
         let mut headers = async_nats::HeaderMap::new();
         headers.insert("KV-Operation", "PURGE");
         headers.insert("Nats-Rollup", "sub");
-        self.bus
-            .guarded(&subject, async {
-                let ack = self
-                    .js
-                    .publish_with_headers(subject.clone(), headers, bytes::Bytes::new())
-                    .await
-                    .map_err(|e| nats(&format!("purging {} {key}", self.bucket), e))?;
-                ack.await
-                    .map(|a| a.sequence)
-                    .map_err(|e| nats(&format!("purging {} {key}", self.bucket), e))
-            })
+        self.update(key, Publish::build().headers(headers), revision)
             .await
     }
 

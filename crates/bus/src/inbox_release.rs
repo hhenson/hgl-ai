@@ -5,13 +5,15 @@
 //! `controller-bridge` hub role (and admin) in both NKey install layouts, and always
 //! signed with an isolated Ed25519 NKey (including on legacy shared-token hubs).
 //!
-//! - [`inbox_release_key`] (`inbox.release.<seat>`) holds the compact decision and
-//!   pending-notice index, fenced by [`ReleaseFence`] and updated with JetStream
-//!   compare-and-set (`expected_last_subject_sequence`).
+//! - [`inbox_release_key`] (`inbox.release.<seat>`) holds the compact decision,
+//!   slot-reservation, and pending-notice index, fenced by [`ReleaseFence`] and updated
+//!   with JetStream compare-and-set (`expected_last_subject_sequence`).
 //! - [`inbox_release_notice_slot_key`] (`inbox.release.<seat>.n.<slot>`) holds one signed
-//!   [`PendingNotice`] body per reusable slot so large dead-letter bodies never push the
-//!   index over the KV value limit, and completed slots are purged via subject rollup
-//!   (`KV-Operation: PURGE`, `Nats-Rollup: sub`) to immediately reclaim payload storage.
+//!   [`PendingNotice`] body per reusable slot. Every slot put and subject-rollup purge
+//!   (`KV-Operation: PURGE`, `Nats-Rollup: sub`) is CAS-fenced on the slot's expected
+//!   revision and preceded by a durable slot reservation in [`InboxRelease::reserved_slots`],
+//!   so a displaced predecessor cannot overwrite or purge a reused slot and every
+//!   interrupted payload write is durably recoverable on restart.
 //!
 //! An unsigned, tampered, wrong-seat or wrong-key record is always ignored on read.
 
@@ -29,11 +31,21 @@ use crate::{Bus, BusError, Result, check_state_key, nats, screen::is_put};
 const RELEASE_DOMAIN: &[u8] = b"hgl-ai inbox release v2\0";
 const RELEASE_NOTICE_DOMAIN: &[u8] = b"hgl-ai inbox release notice v2\0";
 
-/// Effective encoded envelope limit for `inbox.release.>` records, reserving 4 KiB under
+/// Nominal encoded envelope limit for `inbox.release.>` records, reserving 4 KiB under
 /// [`crate::MAX_VALUE_BYTES`] for JetStream CAS headers (`Nats-Expected-Last-Subject-Sequence`),
-/// `KV-Operation` / rollup headers, and wire framing so a broker CAS never exceeds
-/// `max_value_size` / `max_msg_size`.
+/// `KV-Operation` / rollup headers, and wire framing.
 pub const RELEASE_VALUE_LIMIT: usize = crate::MAX_VALUE_BYTES - 4096;
+
+/// Admission budget used when adding new decisions, notices or reservations to the index:
+/// leaves 256 bytes below [`RELEASE_VALUE_LIMIT`] so a later takeover generation (e.g.
+/// `9 -> 10` up to `u64::MAX`) or purge-slot transition never exceeds the limit.
+pub const RELEASE_ADMIT_LIMIT: usize = RELEASE_VALUE_LIMIT - 256;
+
+/// Hard encoded envelope ceiling for index CAS updates (512 bytes above
+/// [`RELEASE_VALUE_LIMIT`], still 3,584 bytes below [`crate::MAX_VALUE_BYTES`]), allowing
+/// a fence-only takeover transition on an already-full [`RELEASE_VALUE_LIMIT`] index to
+/// commit cleanly on live JetStream so saved settlements can then drain.
+pub const RELEASE_FENCE_LIMIT: usize = RELEASE_VALUE_LIMIT + 512;
 
 /// Generate a fresh Ed25519 NKey user seed for isolated release signing.
 pub fn generate_release_seed() -> String {
@@ -92,6 +104,10 @@ pub struct PendingNoticeMeta {
     /// Reusable payload slot (`inbox.release.<seat>.n.<slot>`).
     #[serde(default)]
     pub slot: u64,
+    /// KV revision returned when this notice's payload was CAS-written into `slot`,
+    /// fencing subsequent purges against a displaced bridge.
+    #[serde(default)]
+    pub slot_rev: u64,
     /// Deliveries that must be terminated before this notice may be sent.
     #[serde(default)]
     pub wait_for: BTreeSet<u64>,
@@ -125,11 +141,12 @@ pub struct PendingNotice {
 }
 
 impl PendingNotice {
-    pub fn meta(&self, slot: u64) -> PendingNoticeMeta {
+    pub fn meta(&self, slot: u64, slot_rev: u64) -> PendingNoticeMeta {
         PendingNoticeMeta {
             id: self.id.clone(),
             reason: self.reason,
             slot,
+            slot_rev,
             wait_for: self.wait_for.clone(),
             after_seq: self.after_seq,
             created_at: self.created_at,
@@ -158,15 +175,50 @@ pub struct InboxRelease {
     /// confirmation.
     #[serde(default)]
     pub notices: BTreeMap<String, PendingNoticeMeta>,
-    /// Reusable payload slots whose notices finished (sent, reconciled or expired) and
-    /// still need a `KV-Operation: PURGE` rollup to reclaim their payload history.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub purge_slots: BTreeSet<u64>,
+    /// Reusable payload slots durably reserved before writing their payloads (`slot ->
+    /// expected_slot_rev`). On restart after an interrupted write, every reserved slot is
+    /// CAS-purged (reclaiming any written payload and fencing any delayed predecessor put)
+    /// before reuse.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reserved_slots: BTreeMap<u64, u64>,
+    /// Finished payload slots awaiting subject-rollup CAS purge (`slot -> expected_slot_rev`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub purge_slots: BTreeMap<u64, u64>,
+}
+
+/// O(1)-amortized reusable slot allocator built once per chunk from an [`InboxRelease`].
+pub struct SlotAllocator {
+    used: BTreeSet<u64>,
+    cursor: u64,
+}
+
+impl SlotAllocator {
+    pub fn from_release(rec: &InboxRelease) -> Self {
+        let mut used: BTreeSet<u64> = rec.purge_slots.keys().copied().collect();
+        used.extend(rec.reserved_slots.keys().copied());
+        for n in rec.notices.values() {
+            used.insert(n.slot);
+        }
+        Self { used, cursor: 0 }
+    }
+
+    pub fn next_slot(&mut self) -> u64 {
+        while self.used.contains(&self.cursor) {
+            self.cursor += 1;
+        }
+        let slot = self.cursor;
+        self.used.insert(slot);
+        self.cursor += 1;
+        slot
+    }
 }
 
 impl InboxRelease {
     pub fn is_empty(&self) -> bool {
-        self.decisions.is_empty() && self.notices.is_empty() && self.purge_slots.is_empty()
+        self.decisions.is_empty()
+            && self.notices.is_empty()
+            && self.reserved_slots.is_empty()
+            && self.purge_slots.is_empty()
     }
 
     /// Look up the durable release decision for `seq`, checking explicit per-sequence
@@ -195,18 +247,10 @@ impl InboxRelease {
         !self.decisions.is_empty() || self.notices.values().any(|n| !n.wait_for.is_empty())
     }
 
-    /// Allocate the lowest reusable payload slot not currently held by a pending notice
-    /// or waiting for purge.
+    /// Allocate the lowest reusable payload slot not currently held by a pending notice,
+    /// reservation, or pending purge. For batch planning, use [`SlotAllocator`].
     pub fn allocate_slot(&self) -> u64 {
-        let mut used: BTreeSet<u64> = self.purge_slots.clone();
-        for n in self.notices.values() {
-            used.insert(n.slot);
-        }
-        let mut slot = 0u64;
-        while used.contains(&slot) {
-            slot += 1;
-        }
-        slot
+        SlotAllocator::from_release(self).next_slot()
     }
 }
 
@@ -227,10 +271,10 @@ struct NoticeEnvelope {
     signature: String,
 }
 
-fn check_release_size(key: &str, len: usize) -> Result<()> {
-    if len > RELEASE_VALUE_LIMIT {
+fn check_limit(key: &str, len: usize, limit: usize) -> Result<()> {
+    if len > limit {
         return Err(BusError::Nats(format!(
-            "state {key} would be {len} bytes; the release limit is {RELEASE_VALUE_LIMIT}"
+            "state {key} would be {len} bytes; the release limit is {limit}"
         )));
     }
     Ok(())
@@ -280,12 +324,12 @@ fn encode_index_envelope(seat: &Seat, rec: &InboxRelease, signer: &KeyPair) -> R
     };
     let bytes =
         serde_json::to_vec(&envelope).map_err(|e| nats("encoding inbox release envelope", e))?;
-    check_release_size(&inbox_release_key(seat), bytes.len())?;
+    check_limit(&inbox_release_key(seat), bytes.len(), RELEASE_FENCE_LIMIT)?;
     Ok(bytes)
 }
 
 /// Exact encoded byte size of a signed [`InboxRelease`] envelope for `seat` (for chunking
-/// large release batches within [`RELEASE_VALUE_LIMIT`]).
+/// large release batches within [`RELEASE_ADMIT_LIMIT`] / [`RELEASE_VALUE_LIMIT`]).
 pub fn encoded_inbox_release_size(seat: &Seat, rec: &InboxRelease) -> Result<usize> {
     let payload =
         serde_json::to_string(rec).map_err(|e| nats("encoding inbox release record", e))?;
@@ -362,7 +406,7 @@ fn encode_notice_envelope(
     };
     let bytes = serde_json::to_vec(&envelope)
         .map_err(|e| nats("encoding inbox release notice envelope", e))?;
-    check_release_size(key, bytes.len())?;
+    check_limit(key, bytes.len(), RELEASE_VALUE_LIMIT)?;
     Ok(bytes)
 }
 
@@ -541,11 +585,29 @@ impl Bus {
         Ok((rec, rev))
     }
 
-    /// Persist one signed pending notice payload under `inbox.release.<seat>.n.<slot>`.
+    /// Inspect the current state of reusable notice payload slot `slot`: returns
+    /// `(is_live_put, current_kv_revision)` (`(false, 0)` when the slot has never been
+    /// written).
+    pub async fn inbox_release_notice_state(&self, seat: &Seat, slot: u64) -> Result<(bool, u64)> {
+        let (target, _signer) = self.release_channel()?;
+        let key = inbox_release_notice_slot_key(seat, slot);
+        check_state_key(&key)?;
+        Ok(
+            match target.scoped_kv(KV_STATE, &key).await?.get(&key).await? {
+                Some(m) => (is_put(&m), m.sequence),
+                None => (false, 0),
+            },
+        )
+    }
+
+    /// Compare-and-set write of one signed pending notice payload under
+    /// `inbox.release.<seat>.n.<slot>` at `expected_revision`, returning its new KV
+    /// revision or [`BusError::Conflict`] if another writer moved the slot.
     pub async fn inbox_release_notice_put(
         &self,
         seat: &Seat,
         slot: u64,
+        expected_revision: u64,
         notice: &PendingNotice,
     ) -> Result<u64> {
         let (target, signer) = self.release_channel()?;
@@ -555,7 +617,11 @@ impl Bus {
         target
             .scoped_kv(KV_STATE, &key)
             .await?
-            .put(&key, bytes)
+            .update(
+                &key,
+                Publish::build().payload(bytes.into()),
+                expected_revision,
+            )
             .await
     }
 
@@ -583,27 +649,23 @@ impl Bus {
         ))
     }
 
-    /// Whether `inbox.release.<seat>.n.<slot>` currently holds a live (unpurged) entry.
-    pub async fn inbox_release_notice_has_live(&self, seat: &Seat, slot: u64) -> Result<bool> {
+    /// Compare-and-set subject-rollup purge of `slot` at `expected_revision`, reclaiming
+    /// payload history immediately while preventing a displaced writer from purging a
+    /// reused slot.
+    pub async fn inbox_release_notice_purge(
+        &self,
+        seat: &Seat,
+        slot: u64,
+        expected_revision: u64,
+    ) -> Result<u64> {
         let (target, _signer) = self.release_channel()?;
         let key = inbox_release_notice_slot_key(seat, slot);
         check_state_key(&key)?;
-        Ok(target
+        target
             .scoped_kv(KV_STATE, &key)
             .await?
-            .get(&key)
-            .await?
-            .is_some_and(|m| is_put(&m)))
-    }
-
-    /// Purge one persisted pending notice payload slot via subject rollup, immediately
-    /// reclaiming its payload history from `KV_HGL_STATE`.
-    pub async fn inbox_release_notice_purge(&self, seat: &Seat, slot: u64) -> Result<()> {
-        let (target, _signer) = self.release_channel()?;
-        let key = inbox_release_notice_slot_key(seat, slot);
-        check_state_key(&key)?;
-        target.scoped_kv(KV_STATE, &key).await?.purge(&key).await?;
-        Ok(())
+            .purge_at(&key, expected_revision)
+            .await
     }
 
     /// Highest stream sequence guaranteed already settled (acked or terminated) on
@@ -685,11 +747,12 @@ mod tests {
             ]
             .into(),
             notices: [
-                (dead.id.clone(), dead.meta(0)),
-                (cannot.id.clone(), cannot.meta(1)),
+                (dead.id.clone(), dead.meta(0, 10)),
+                (cannot.id.clone(), cannot.meta(1, 11)),
             ]
             .into(),
-            purge_slots: Default::default(),
+            reserved_slots: [(3, 0)].into(),
+            purge_slots: [(2, 9)].into(),
         }
     }
 
@@ -711,7 +774,10 @@ mod tests {
             }),
             "group member in wait_for resolves even without an explicit decisions entry"
         );
-        assert_eq!(rec.allocate_slot(), 2);
+        // Slots 0, 1 (notices), 2 (purge), 3 (reserved) are occupied -> next free is 4.
+        let mut alloc = SlotAllocator::from_release(&rec);
+        assert_eq!(alloc.next_slot(), 4);
+        assert_eq!(alloc.next_slot(), 5);
 
         let signed = encode_index_envelope(&seat, &rec, &key).unwrap();
         assert_eq!(

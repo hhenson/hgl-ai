@@ -6,21 +6,19 @@
 //! acknowledged (`settling`). Before a handled delivery leaves `owed` or is acknowledged
 //! or terminated, its decision (and any dead-letter or cannot-start notice, stored in its
 //! own signed reusable KV slot `inbox.release.<seat>.n.<slot>` with a stable message ID)
-//! is persisted to the fenced, CAS-updated release index ([`InboxRelease`]). Once
-//! persisted, the delivery is dropped from `InboxHeld` and acknowledged or terminated
-//! with consumer confirmation. A failed or unconfirmed ack/terminate keeps its decision
-//! pending for redelivery, restart, or consumer `ack_floor` reconciliation; a pending
-//! notice stays persisted across termination and restart until publication is confirmed
-//! (reconciling prior publication via `HGL_NOTES` retention beyond the duplicate window),
-//! after which its payload slot is purged via subject rollup to reclaim stream storage.
+//! is persisted to the fenced, CAS-updated release index ([`InboxRelease`]). Every slot
+//! put is preceded by a durable reservation in [`InboxRelease::reserved_slots`] and both
+//! puts and subject-rollup purges are CAS-fenced on the slot's expected KV revision so a
+//! displaced predecessor cannot overwrite or purge a reused slot and every interrupted
+//! payload write is durably recoverable across crashes and restarts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::{
-    BusError, InboxHeld, InboxRelease, PendingNotice, RELEASE_VALUE_LIMIT, ReleaseDecision,
-    ReleaseEntry, ReleaseFence, encoded_inbox_release_size,
+    BusError, InboxHeld, InboxRelease, PendingNotice, RELEASE_ADMIT_LIMIT, ReleaseDecision,
+    ReleaseEntry, ReleaseFence, SlotAllocator, encoded_inbox_release_size,
 };
 use hgl_ai_proto::{Kind, Seat, seat_lock_key};
 use tokio::time::Instant;
@@ -64,12 +62,19 @@ fn escaped_entry_delta(key: &str, val_json: &str) -> usize {
 struct PlannedChunk {
     next: InboxRelease,
     indices: Vec<usize>,
-    notices_to_put: BTreeMap<String, (u64, Arc<PendingNotice>)>,
+    /// Slot -> notice payload to write in Phase 2 (ordered by slot number).
+    notices_to_put: BTreeMap<u64, Arc<PendingNotice>>,
+}
+
+struct AddedDecision {
+    seq: u64,
+    notice: Option<(String, u64)>,
 }
 
 /// Build the largest chunk of unpersisted `(seq, decision, optional notice)` items that
-/// fits within [`RELEASE_VALUE_LIMIT`] using O(1) incremental sizing per item, then
-/// verify the exact final signed envelope size once per chunk.
+/// fits within [`RELEASE_ADMIT_LIMIT`] (leaving headroom for future fence generations and
+/// JetStream CAS headers) using O(1)-amortized slot allocation and O(1) incremental
+/// sizing per item, then verify the exact final signed envelope size once per chunk.
 fn plan_release_chunk<D: DeliveryApi>(
     seat: &Seat,
     base: &InboxRelease,
@@ -78,9 +83,10 @@ fn plan_release_chunk<D: DeliveryApi>(
 ) -> hgl_ai_bus::Result<PlannedChunk> {
     let mut next = base.clone();
     let mut est_bytes = encoded_inbox_release_size(seat, &next)?;
+    let mut allocator = SlotAllocator::from_release(&next);
     let mut chunk: Vec<usize> = Vec::new();
-    let mut added_decisions: Vec<(usize, u64, Option<String>)> = Vec::new();
-    let mut notices_to_put: BTreeMap<String, (u64, Arc<PendingNotice>)> = BTreeMap::new();
+    let mut added_decisions: Vec<AddedDecision> = Vec::new();
+    let mut notices_to_put: BTreeMap<u64, Arc<PendingNotice>> = BTreeMap::new();
 
     for (idx, item) in releasing.iter().enumerate() {
         if item.persisted {
@@ -103,57 +109,66 @@ fn plan_release_chunk<D: DeliveryApi>(
             .as_ref()
             .filter(|n| !next.notices.contains_key(&n.id));
         let allocated_meta = if let Some(notice) = new_notice {
-            let slot = next.allocate_slot();
-            let meta = notice.meta(slot);
-            let val_json = serde_json::to_string(&meta)
+            let slot = allocator.next_slot();
+            // Estimate with a 20-digit `slot_rev` upper bound so Phase 3 never grows over
+            // `RELEASE_ADMIT_LIMIT` once Phase 2 fills in the real broker revision.
+            let est_meta = notice.meta(slot, u64::MAX);
+            let val_json = serde_json::to_string(&est_meta)
                 .map_err(|e| BusError::Nats(format!("encoding pending notice meta: {e}")))?;
             delta += escaped_entry_delta(&notice.id, &val_json);
-            Some((slot, meta, Arc::clone(notice)))
+            Some((slot, notice.meta(slot, 0), Arc::clone(notice)))
         } else {
             None
         };
 
-        if est_bytes + delta > RELEASE_VALUE_LIMIT && !chunk.is_empty() {
+        if est_bytes + delta > RELEASE_ADMIT_LIMIT && !chunk.is_empty() {
             break;
         }
-        let mut added_notice_id = None;
+        let mut added_notice = None;
         if let Some((slot, meta, notice)) = allocated_meta {
             let id = notice.id.clone();
             next.notices.insert(id.clone(), meta);
-            notices_to_put.insert(id.clone(), (slot, notice));
-            added_notice_id = Some(id);
+            notices_to_put.insert(slot, notice);
+            added_notice = Some((id, slot));
         }
         if adding_decision {
             next.decisions.insert(seq, entry);
         }
         est_bytes += delta;
         chunk.push(idx);
-        added_decisions.push((idx, seq, added_notice_id));
+        added_decisions.push(AddedDecision {
+            seq,
+            notice: added_notice,
+        });
     }
 
     // Verify the exact final signed envelope size once per chunk; trim from the tail if
-    // needed so we never attempt an oversized broker CAS.
-    while !chunk.is_empty() && encoded_inbox_release_size(seat, &next)? > RELEASE_VALUE_LIMIT {
+    // needed so we never exceed `RELEASE_ADMIT_LIMIT`.
+    while !chunk.is_empty() && encoded_inbox_release_size(seat, &next)? > RELEASE_ADMIT_LIMIT {
         if chunk.len() == 1 {
             return Err(BusError::Nats(format!(
-                "state {} exceeds the release limit of {RELEASE_VALUE_LIMIT} bytes",
+                "state {} exceeds the release admission limit of {RELEASE_ADMIT_LIMIT} bytes",
                 hgl_ai_bus::inbox_release_key(seat)
             )));
         }
-        let Some((_, seq, added_notice_id)) = added_decisions.pop() else {
+        let Some(AddedDecision {
+            seq,
+            notice: added_notice,
+        }) = added_decisions.pop()
+        else {
             break;
         };
         chunk.pop();
         if !base.decisions.contains_key(&seq) {
             next.decisions.remove(&seq);
         }
-        if let Some(id) = added_notice_id {
+        if let Some((id, slot)) = added_notice {
             let still_referenced = chunk
                 .iter()
                 .any(|&i| releasing[i].notice.as_ref().is_some_and(|n| n.id == id));
             if !still_referenced && !base.notices.contains_key(&id) {
                 next.notices.remove(&id);
-                notices_to_put.remove(&id);
+                notices_to_put.remove(&slot);
             }
         }
     }
@@ -170,7 +185,7 @@ pub(crate) struct PendingRelease<D> {
     pub delivery: Arc<D>,
     pub decision: ReleaseDecision,
     /// Shared notice to persist alongside this decision (one `Arc` shared across a
-    /// cannot-start batch so memory stays linear in batch size).
+    /// cannot-start group so memory stays linear in batch size).
     pub notice: Option<Arc<PendingNotice>>,
     /// Whether `decision` (and any `notice`) has been confirmed written to `InboxRelease`.
     pub persisted: bool,
@@ -303,7 +318,8 @@ impl WatchRecord {
 /// The bridge's side of the durable release record, beside [`WatchRecord`].
 #[derive(Default)]
 pub(crate) struct ReleaseRecord {
-    /// Pending release decisions, pending notice metadata, and slots pending purge.
+    /// Pending release decisions, pending notice metadata, slot reservations, and slots
+    /// awaiting purge.
     pub state: InboxRelease,
     /// Last confirmed KV revision of `inbox.release.<seat>` (for CAS updates).
     pub revision: u64,
@@ -318,7 +334,8 @@ pub(crate) struct ReleaseRecord {
     /// Notice IDs that must check `HGL_NOTES` retention before publishing (loaded on
     /// restart or retried after an uncertain/failed send).
     reconcile_notices: BTreeSet<String>,
-    /// Next time to retry flushing release state, reconciling `ack_floor`, or sending notices.
+    /// Next time to retry flushing release state, reconciling `ack_floor`, sending
+    /// notices, or purging slots.
     pub retry_at: Option<Instant>,
 }
 
@@ -354,7 +371,8 @@ impl ReleaseRecord {
     /// Prune expired decisions and notices beyond the stream retention recovery interval.
     /// Fresh notices (including a multi-chunk `CannotStart` group whose suffix is waiting
     /// in `wait_for` between chunks) are never pruned until `NOTICE_RETENTION` expires.
-    /// Pruned notices enqueue their payload slot into `purge_slots` so storage is reclaimed.
+    /// Pruned notices enqueue their `(slot, slot_rev)` into `purge_slots` so storage is
+    /// reclaimed via CAS purge.
     pub(crate) fn prune_expired(&mut self, now: DateTime<Utc>) -> bool {
         let decision_cutoff = now - RELEASE_RETENTION;
         let notice_cutoff = now - NOTICE_RETENTION;
@@ -362,17 +380,17 @@ impl ReleaseRecord {
         self.state
             .decisions
             .retain(|_, entry| entry.decided_at > decision_cutoff);
-        let expired_notices: Vec<(String, u64)> = self
+        let expired_notices: Vec<(String, u64, u64)> = self
             .state
             .notices
             .iter()
             .filter(|(_, notice)| notice.created_at <= notice_cutoff)
-            .map(|(id, notice)| (id.clone(), notice.slot))
+            .map(|(id, notice)| (id.clone(), notice.slot, notice.slot_rev))
             .collect();
         let before_n = self.state.notices.len();
-        for (id, slot) in expired_notices {
+        for (id, slot, slot_rev) in expired_notices {
             self.state.notices.remove(&id);
-            self.state.purge_slots.insert(slot);
+            self.state.purge_slots.insert(slot, slot_rev);
         }
         let kept = &self.state.notices;
         self.notice_bodies.retain(|id, _| kept.contains_key(id));
@@ -482,6 +500,7 @@ impl<B: BusApi> Bridge<B> {
                 || !st.releasing.is_empty()
                 || st.release.has_pending_settlements()
                 || st.release.has_ready_notices()
+                || !st.release.state.reserved_slots.is_empty()
                 || !st.release.state.purge_slots.is_empty())
         {
             st.release.retry_at = Some(Instant::now() + self.opts.hub_retry);
@@ -517,11 +536,9 @@ impl<B: BusApi> Bridge<B> {
     /// active seat lease generation.
     ///
     /// Ordering (read -> confirm lease -> CAS):
-    /// - If another bridge took over BEFORE `confirm_seat_lease`, `confirm_seat_lease`
-    ///   fails with `LeaseLost` and stops this bridge before any CAS write.
-    /// - If another bridge took over AFTER `confirm_seat_lease` and claimed the index,
-    ///   CAS at `rev` fails with `Conflict`, and re-confirming the lease fails with
-    ///   `LeaseLost` and stops this bridge without erasing the replacement's fence.
+    /// - Takeover before `confirm_seat_lease` fails with `LeaseLost` before any write.
+    /// - Takeover after `confirm_seat_lease` advances the revision so CAS fails with
+    ///   `Conflict`, and re-confirming the lease stops this bridge immediately.
     pub(crate) async fn adopt_release_record(
         &self,
         seat: &Arc<SeatRt>,
@@ -545,9 +562,12 @@ impl<B: BusApi> Bridge<B> {
                 .entry(id.clone())
                 .or_insert_with(|| notice.clone());
         }
-        merged
-            .purge_slots
-            .extend(previous.purge_slots.iter().copied());
+        for (&slot, &slot_rev) in &previous.reserved_slots {
+            merged.reserved_slots.entry(slot).or_insert(slot_rev);
+        }
+        for (&slot, &slot_rev) in &previous.purge_slots {
+            merged.purge_slots.entry(slot).or_insert(slot_rev);
+        }
         if let Some(existing_fence) = &previous.fence
             && existing_fence.lease_token == token
         {
@@ -596,9 +616,7 @@ impl<B: BusApi> Bridge<B> {
     }
 
     /// Reconcile any pending settlements (explicit `decisions` and `notices[*].wait_for`)
-    /// whose stream sequence is now at or below the consumer's `ack_floor` (e.g. after a
-    /// crash post-TERM, a lost TERM reply, a startup consumer-info error, or an earlier
-    /// held sequence finally acknowledging).
+    /// whose stream sequence is now at or below the consumer's `ack_floor`.
     async fn reconcile_settled_decisions(
         &self,
         seat: &Arc<SeatRt>,
@@ -651,7 +669,7 @@ impl<B: BusApi> Bridge<B> {
     }
 
     /// Reconcile `ack_floor` after any settlement, persist updates, flush ready notices,
-    /// and reclaim any completed payload slots.
+    /// and reclaim any completed or interrupted payload slots.
     async fn reconcile_and_flush_releases(
         &self,
         seat: &Arc<SeatRt>,
@@ -674,83 +692,177 @@ impl<B: BusApi> Bridge<B> {
         self.schedule_release_retry(seat, st);
     }
 
-    /// Purge any orphaned notice payload slots left behind by a crash between
-    /// `inbox_release_notice_put` and the subsequent index CAS commit.
-    async fn sweep_orphan_notice_slots(&self, seat: &Arc<SeatRt>, st: &SeatState<B::Delivery>) {
-        if !seat.cfg.headless || !st.release.adopted || *seat.lost.borrow() {
-            return;
+    /// Verify that our claimed fence still owns `inbox.release.<seat>` and our seat lease
+    /// is still held; stops the seat immediately if displaced.
+    async fn confirm_fence_ownership(
+        &self,
+        seat: &Arc<SeatRt>,
+        st: &SeatState<B::Delivery>,
+    ) -> hgl_ai_bus::Result<()> {
+        let lock_name = seat_lock_key(seat.name());
+        let (remote, _) = self.bus.inbox_release_get(seat.name()).await?;
+        self.confirm_seat_lease(seat).await?;
+        if remote.fence != st.release.fence {
+            self.mark_seat_displaced(
+                seat,
+                format!(
+                    "release record fence moved from {:?} to {:?}",
+                    st.release.fence.as_ref().map(|f| f.generation),
+                    remote.fence.as_ref().map(|f| f.generation)
+                ),
+            )
+            .await;
+            return Err(BusError::LeaseLost { name: lock_name });
         }
-        let mut active: BTreeSet<u64> = st.release.state.purge_slots.clone();
-        for n in st.release.state.notices.values() {
-            active.insert(n.slot);
-        }
-        let max_active = active.last().copied().unwrap_or(0);
-        let limit = max_active.saturating_add(64);
-        let mut slot = 0u64;
-        while slot <= limit {
-            if *seat.lost.borrow() {
-                return;
-            }
-            if active.contains(&slot) {
-                slot += 1;
-                continue;
-            }
-            match self
-                .bus
-                .inbox_release_notice_has_live(seat.name(), slot)
-                .await
-            {
-                Ok(true) => {
-                    tracing::info!(
-                        target: "hgl_ai_bridge",
-                        seat = %seat.name(),
-                        slot,
-                        "purging orphaned release notice payload slot after restart"
-                    );
-                    let _ = self.bus.inbox_release_notice_purge(seat.name(), slot).await;
-                    slot += 1;
-                }
-                Ok(false) => {
-                    if slot >= max_active {
-                        break;
-                    }
-                    slot += 1;
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        target: "hgl_ai_bridge",
-                        seat = %seat.name(),
-                        slot,
-                        "could not inspect release notice slot: {e}"
-                    );
-                    break;
-                }
-            }
-        }
+        Ok(())
     }
 
-    /// Purge every finished notice payload slot listed in `InboxRelease.purge_slots` via
-    /// subject rollup (`KV-Operation: PURGE`, `Nats-Rollup: sub`), then remove the purged
-    /// slots from `InboxRelease`.
+    /// When a prior index write failed with an uncertain outcome (`written == None`), read
+    /// back the hub's `InboxRelease` before touching `reserved_slots` so a Phase 3 commit
+    /// whose reply was lost is adopted instead of mistakenly purging its committed notice
+    /// slots. Returns how many `st.releasing` entries were newly confirmed persisted.
+    async fn reconcile_uncertain_release_write(
+        &self,
+        seat: &Arc<SeatRt>,
+        st: &mut SeatState<B::Delivery>,
+    ) -> hgl_ai_bus::Result<usize> {
+        if !st.release.adopted || st.release.written.is_some() {
+            return Ok(0);
+        }
+        let lock_name = seat_lock_key(seat.name());
+        let (remote, remote_rev) = self.bus.inbox_release_get(seat.name()).await?;
+        self.confirm_seat_lease(seat).await?;
+        if remote.fence != st.release.fence {
+            self.mark_seat_displaced(
+                seat,
+                format!(
+                    "release record fence moved from {:?} to {:?}",
+                    st.release.fence.as_ref().map(|f| f.generation),
+                    remote.fence.as_ref().map(|f| f.generation)
+                ),
+            )
+            .await;
+            return Err(BusError::LeaseLost { name: lock_name });
+        }
+        let mut newly_persisted = 0usize;
+        if remote_rev > st.release.revision {
+            st.release.state = remote.clone();
+            st.release.revision = remote_rev;
+            for item in &mut st.releasing {
+                if !item.persisted
+                    && st
+                        .release
+                        .state
+                        .decisions
+                        .contains_key(&item.delivery.seq())
+                {
+                    item.persisted = true;
+                    newly_persisted += 1;
+                }
+            }
+        }
+        st.release.written = Some(remote);
+        Ok(newly_persisted)
+    }
+
+    /// CAS-purge every finished or interrupted notice payload slot listed in
+    /// `purge_slots` / `reserved_slots` via subject rollup (`KV-Operation: PURGE`,
+    /// `Nats-Rollup: sub`), advancing the slot's revision to fence any delayed
+    /// predecessor put and immediately reclaiming payload history from `KV_HGL_STATE`.
     async fn flush_purge_slots(&self, seat: &Arc<SeatRt>, st: &mut SeatState<B::Delivery>) {
         if !seat.cfg.headless
             || !st.release.adopted
             || *seat.lost.borrow()
-            || st.release.state.purge_slots.is_empty()
+            || (st.release.state.purge_slots.is_empty()
+                && st.release.state.reserved_slots.is_empty())
         {
             return;
         }
-        let slots: Vec<u64> = st.release.state.purge_slots.iter().copied().collect();
+        if st.release.written.is_none() {
+            match self.reconcile_uncertain_release_write(seat, st).await {
+                Ok(_) => {}
+                Err(BusError::LeaseLost { .. }) => return,
+                Err(e) => {
+                    tracing::warn!(
+                        target: "hgl_ai_bridge",
+                        seat = %seat.name(),
+                        "could not reconcile uncertain release state before slot purge: {e}"
+                    );
+                    st.release.retry_at = Some(Instant::now() + self.opts.hub_retry);
+                    return;
+                }
+            }
+            if st.release.state.purge_slots.is_empty() && st.release.state.reserved_slots.is_empty()
+            {
+                return;
+            }
+        }
+        let mut work: BTreeMap<u64, u64> = st.release.state.reserved_slots.clone();
+        for (&slot, &rev) in &st.release.state.purge_slots {
+            work.insert(slot, rev);
+        }
         let mut purged_any = false;
         let mut failed_any = false;
-        for slot in slots {
+        for (slot, expected_rev) in work {
             if *seat.lost.borrow() {
                 return;
             }
-            match self.bus.inbox_release_notice_purge(seat.name(), slot).await {
-                Ok(()) => {
+            match self
+                .bus
+                .inbox_release_notice_purge(seat.name(), slot, expected_rev)
+                .await
+            {
+                Ok(_) => {
                     st.release.state.purge_slots.remove(&slot);
+                    st.release.state.reserved_slots.remove(&slot);
                     purged_any = true;
+                }
+                Err(BusError::Conflict { .. }) => {
+                    if self.confirm_fence_ownership(seat, st).await.is_err() {
+                        return;
+                    }
+                    // Our fence still owns the seat: either our own prior purge lost its
+                    // reply, or a predecessor's delayed put landed right before our purge
+                    // (or a legacy/seeded slot had rev 0). Inspect the live slot and
+                    // CAS-purge at its current revision if still live.
+                    match self.bus.inbox_release_notice_state(seat.name(), slot).await {
+                        Ok((false, cur_rev)) if cur_rev > expected_rev => {
+                            st.release.state.purge_slots.remove(&slot);
+                            st.release.state.reserved_slots.remove(&slot);
+                            purged_any = true;
+                        }
+                        Ok((_, cur_rev)) => {
+                            match self
+                                .bus
+                                .inbox_release_notice_purge(seat.name(), slot, cur_rev)
+                                .await
+                            {
+                                Ok(_) => {
+                                    st.release.state.purge_slots.remove(&slot);
+                                    st.release.state.reserved_slots.remove(&slot);
+                                    purged_any = true;
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        target: "hgl_ai_bridge",
+                                        seat = %seat.name(),
+                                        slot,
+                                        "could not purge release notice slot at rev {cur_rev}: {e}"
+                                    );
+                                    failed_any = true;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                target: "hgl_ai_bridge",
+                                seat = %seat.name(),
+                                slot,
+                                "could not inspect release notice slot after conflict: {e}"
+                            );
+                            failed_any = true;
+                        }
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -778,7 +890,7 @@ impl<B: BusApi> Bridge<B> {
 
     /// Adopt previous release state at startup, claim this bridge's lease fence,
     /// reconcile any deliveries already settled on `ack_floor`, prune expired entries,
-    /// sweep orphaned payload slots, send ready notices, and finish pending slot purges.
+    /// send ready notices, and CAS-purge any interrupted or finished payload slots.
     pub(crate) async fn recover_release_state(
         &self,
         seat: &Arc<SeatRt>,
@@ -804,15 +916,14 @@ impl<B: BusApi> Bridge<B> {
         {
             st.release.retry_at = Some(Instant::now() + self.opts.hub_retry);
         }
-        self.sweep_orphan_notice_slots(seat, st).await;
         self.flush_pending_notices(seat, st).await;
         self.flush_purge_slots(seat, st).await;
         self.schedule_release_retry(seat, st);
     }
 
     /// Compare-and-set write of `rec` bound to our claimed lease generation and KV
-    /// revision. On conflict, verifies the seat lease and remote fence and stops the seat
-    /// immediately if another bridge generation took over.
+    /// revision. On conflict, verifies the remote fence before confirming the seat lease
+    /// and stops the seat immediately if another bridge generation took over.
     async fn put_release_record(
         &self,
         seat: &Arc<SeatRt>,
@@ -845,8 +956,6 @@ impl<B: BusApi> Bridge<B> {
                 Ok(())
             }
             Err(BusError::Conflict { .. }) => {
-                // Read remote revision BEFORE confirming lease so we cannot read a
-                // replacement's state and reuse a stale lease check.
                 let (remote, remote_rev) = self.bus.inbox_release_get(seat.name()).await?;
                 self.confirm_seat_lease(seat).await?;
                 if remote.fence.as_ref() != Some(&my_fence) {
@@ -938,7 +1047,7 @@ impl<B: BusApi> Bridge<B> {
     }
 
     /// Persist a bounded chunk of unpersisted decisions (and their individual signed
-    /// notice payloads in reusable slots) to `HGL_STATE/inbox.release.>` before dropping
+    /// notice payloads in durably reserved, CAS-fenced reusable slots) before dropping
     /// those deliveries from `InboxHeld` or settling them.
     async fn persist_pending_releases(
         &self,
@@ -963,10 +1072,36 @@ impl<B: BusApi> Bridge<B> {
                 last = Some(e);
                 continue;
             }
+            if st.release.written.is_none() {
+                match self.reconcile_uncertain_release_write(seat, st).await {
+                    Ok(newly) if newly > 0 => return Ok(newly),
+                    Ok(_) => {}
+                    Err(e @ BusError::LeaseLost { .. }) => return Err(e),
+                    Err(e) => {
+                        last = Some(e);
+                        continue;
+                    }
+                }
+            }
+            // Clear any interrupted slot reservations before allocating new ones.
+            if !st.release.state.reserved_slots.is_empty() {
+                self.flush_purge_slots(seat, st).await;
+                if *seat.lost.borrow() {
+                    return Err(BusError::LeaseLost {
+                        name: seat_lock_key(seat.name()),
+                    });
+                }
+                if !st.release.state.reserved_slots.is_empty() {
+                    last = Some(BusError::Nats(
+                        "previous notice slot reservations still await purge".into(),
+                    ));
+                    continue;
+                }
+            }
             let mut base = st.release.state.clone();
             base.fence = st.release.fence.clone();
             let PlannedChunk {
-                next,
+                mut next,
                 indices: chunk,
                 notices_to_put,
             } = match plan_release_chunk(seat.name(), &base, &st.releasing, Utc::now()) {
@@ -979,24 +1114,118 @@ impl<B: BusApi> Bridge<B> {
             if chunk.is_empty() {
                 return Ok(0);
             }
-            let mut notice_err = None;
-            for (id, (slot, notice)) in &notices_to_put {
-                if let Err(e) = self
-                    .bus
-                    .inbox_release_notice_put(seat.name(), *slot, notice)
+            if !notices_to_put.is_empty() {
+                // Phase 1: read-only inspection of each allocated slot, then durably
+                // reserve every slot in `InboxRelease.reserved_slots` via index CAS
+                // BEFORE mutating any slot payload (so a displaced bridge fails the index
+                // CAS and stops without ever touching a replacement's live slot).
+                let mut reservations: BTreeMap<u64, u64> = BTreeMap::new();
+                let mut stale_live: BTreeMap<u64, u64> = BTreeMap::new();
+                let mut inspect_err = None;
+                for &slot in notices_to_put.keys() {
+                    match self.bus.inbox_release_notice_state(seat.name(), slot).await {
+                        Ok((true, live_rev)) => {
+                            stale_live.insert(slot, live_rev);
+                        }
+                        Ok((false, rev)) => {
+                            reservations.insert(slot, rev);
+                        }
+                        Err(e) => {
+                            inspect_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = inspect_err {
+                    last = Some(e);
+                    continue;
+                }
+                if !stale_live.is_empty() {
+                    let mut reclaim_index = st.release.state.clone();
+                    reclaim_index.fence = st.release.fence.clone();
+                    reclaim_index.reserved_slots.extend(stale_live);
+                    match self
+                        .put_release_record(seat, st, reclaim_index.clone())
+                        .await
+                    {
+                        Ok(()) => {
+                            st.release.state = reclaim_index;
+                            self.flush_purge_slots(seat, st).await;
+                            if *seat.lost.borrow() {
+                                return Err(BusError::LeaseLost {
+                                    name: seat_lock_key(seat.name()),
+                                });
+                            }
+                            last = Some(BusError::Nats(
+                                "reclaimed unexpected live notice slot; retrying chunk".into(),
+                            ));
+                            continue;
+                        }
+                        Err(e @ BusError::LeaseLost { .. }) => return Err(e),
+                        Err(e) => {
+                            last = Some(e);
+                            continue;
+                        }
+                    }
+                }
+                let mut reserve_index = st.release.state.clone();
+                reserve_index.fence = st.release.fence.clone();
+                reserve_index
+                    .reserved_slots
+                    .extend(reservations.iter().map(|(&s, &r)| (s, r)));
+                match self
+                    .put_release_record(seat, st, reserve_index.clone())
                     .await
                 {
-                    notice_err = Some(e);
-                    break;
+                    Ok(()) => {
+                        st.release.state = reserve_index;
+                    }
+                    Err(e @ BusError::LeaseLost { .. }) => return Err(e),
+                    Err(e) => {
+                        last = Some(e);
+                        continue;
+                    }
                 }
-                st.release
-                    .notice_bodies
-                    .insert(id.clone(), Arc::clone(notice));
+
+                // Phase 2: CAS-write each notice payload at its reserved slot revision.
+                let mut notice_err = None;
+                for (&slot, notice) in &notices_to_put {
+                    let expected_slot_rev = reservations[&slot];
+                    match self
+                        .bus
+                        .inbox_release_notice_put(seat.name(), slot, expected_slot_rev, notice)
+                        .await
+                    {
+                        Ok(written_rev) => {
+                            if let Some(meta) = next.notices.get_mut(&notice.id) {
+                                meta.slot_rev = written_rev;
+                            }
+                            st.release
+                                .notice_bodies
+                                .insert(notice.id.clone(), Arc::clone(notice));
+                        }
+                        Err(BusError::Conflict { .. }) => {
+                            self.confirm_fence_ownership(seat, st).await?;
+                            notice_err = Some(BusError::Conflict {
+                                key: hgl_ai_bus::inbox_release_notice_slot_key(seat.name(), slot),
+                                expected: expected_slot_rev,
+                            });
+                            break;
+                        }
+                        Err(e) => {
+                            notice_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = notice_err {
+                    last = Some(e);
+                    continue;
+                }
             }
-            if let Some(e) = notice_err {
-                last = Some(e);
-                continue;
-            }
+
+            // Phase 3: CAS-commit decisions + notices (with their exact `slot_rev`) and
+            // clear the reservations atomically.
             match self.put_release_record(seat, st, next.clone()).await {
                 Ok(()) => {
                     st.release.state = next;
@@ -1147,8 +1376,6 @@ impl<B: BusApi> Bridge<B> {
     ) {
         while !st.releasing.is_empty() && !*seat.lost.borrow() {
             if seat.cfg.headless {
-                // Settle already-persisted items BEFORE trying to persist new ones so a
-                // full index can drain saved settlements and free room for new work.
                 if !st.releasing.iter().any(|r| r.persisted)
                     && self
                         .persist_pending_releases(seat, st, tries)
@@ -1245,7 +1472,7 @@ impl<B: BusApi> Bridge<B> {
 
     /// Send every pending notice whose deliveries have all been terminated, reconciling
     /// prior publication against `HGL_NOTES` retention beyond the duplicate window,
-    /// moving finished slots into `purge_slots`, and purging them via subject rollup.
+    /// moving finished `(slot, slot_rev)` into `purge_slots`, and CAS-purging them.
     pub(crate) async fn flush_pending_notices(
         &self,
         seat: &Arc<SeatRt>,
@@ -1254,13 +1481,13 @@ impl<B: BusApi> Bridge<B> {
         if !seat.cfg.headless || !st.release.adopted || *seat.lost.borrow() {
             return;
         }
-        let ready: Vec<(String, u64)> = st
+        let ready: Vec<(String, u64, u64)> = st
             .release
             .state
             .notices
             .values()
             .filter(|n| n.wait_for.is_empty())
-            .map(|n| (n.id.clone(), n.slot))
+            .map(|n| (n.id.clone(), n.slot, n.slot_rev))
             .collect();
         if ready.is_empty() {
             return;
@@ -1279,7 +1506,7 @@ impl<B: BusApi> Bridge<B> {
         };
         let mut index_changed = false;
         let mut failed_any = false;
-        for (id, slot) in ready {
+        for (id, slot, slot_rev) in ready {
             if *seat.lost.borrow() {
                 return;
             }
@@ -1308,7 +1535,7 @@ impl<B: BusApi> Bridge<B> {
                         );
                         st.release.state.notices.remove(&id);
                         st.release.reconcile_notices.remove(&id);
-                        st.release.state.purge_slots.insert(slot);
+                        st.release.state.purge_slots.insert(slot, slot_rev);
                         index_changed = true;
                         continue;
                     }
@@ -1339,7 +1566,7 @@ impl<B: BusApi> Bridge<B> {
                         st.release.state.notices.remove(&id);
                         st.release.notice_bodies.remove(&id);
                         st.release.reconcile_notices.remove(&id);
-                        st.release.state.purge_slots.insert(slot);
+                        st.release.state.purge_slots.insert(slot, slot_rev);
                         index_changed = true;
                         continue;
                     }
@@ -1356,13 +1583,12 @@ impl<B: BusApi> Bridge<B> {
                     }
                 }
             }
-            // Any future retry after an uncertain send outcome must check HGL_NOTES first.
             st.release.reconcile_notices.insert(id.clone());
             if self.send_pending_notice(&to, &notice).await {
                 st.release.state.notices.remove(&id);
                 st.release.notice_bodies.remove(&id);
                 st.release.reconcile_notices.remove(&id);
-                st.release.state.purge_slots.insert(slot);
+                st.release.state.purge_slots.insert(slot, slot_rev);
                 index_changed = true;
             } else {
                 failed_any = true;
@@ -1492,10 +1718,15 @@ mod tests {
     use std::sync::Arc;
 
     use chrono::Utc;
-    use hgl_ai_bus::{InboxRelease, RELEASE_VALUE_LIMIT, encoded_inbox_release_size};
+    use hgl_ai_bus::{
+        InboxRelease, NoticeReason, PendingNotice, RELEASE_ADMIT_LIMIT, RELEASE_VALUE_LIMIT,
+        ReleaseFence, encoded_inbox_release_size,
+    };
     use hgl_ai_proto::{Kind, Note, Seat};
 
     use super::{PendingRelease, WatchRecord, plan_release_chunk};
+    use crate::Target;
+    use crate::completion::{MAX_CANNOT_START_GROUP, cannot_start_releases};
 
     /// r6 6158102452: a confirmed ack is remembered however many follow it, until enough
     /// deliveries have arrived that no handle fetched before it can still be queued.
@@ -1520,26 +1751,99 @@ mod tests {
         assert!(w.settled.is_empty(), "memory drains with deliveries");
     }
 
-    /// r5 6163723246 (P2 · incremental chunk sizing): planning 1,000 deliveries does not
-    /// re-encode the growing index per delivery and stays within `RELEASE_VALUE_LIMIT`.
+    /// r5 6163723246 & 6164097737 (P2 · incremental chunk planning & O(N) slot
+    /// allocation & generation headroom): planning 1,000 ACKs and 1,000 distinct
+    /// dead-letter notices allocates unique slots in one pass and leaves headroom for a
+    /// generation-width growth (`9 -> u64::MAX`) under `RELEASE_VALUE_LIMIT`.
     #[test]
     fn incremental_chunk_planning_scales_linearly_and_respects_cas_limit() {
         let seat = Seat::new("claude").unwrap();
         let now = Utc::now();
-        let items: Vec<PendingRelease<hgl_ai_bus::Delivery>> = (1..=1_000u64)
+        let ack_items: Vec<PendingRelease<hgl_ai_bus::Delivery>> = (1..=1_000u64)
             .map(|seq| {
                 let n = Note::new(seat.clone(), seat.clone(), Kind::Note, "ok");
                 PendingRelease::ack(Arc::new(hgl_ai_bus::Delivery::detached(seq, 1, n)))
             })
             .collect();
-        let planned = plan_release_chunk(&seat, &InboxRelease::default(), &items, now).unwrap();
+        let planned = plan_release_chunk(&seat, &InboxRelease::default(), &ack_items, now).unwrap();
         assert_eq!(planned.indices.len(), 1_000);
         assert!(planned.notices_to_put.is_empty());
         assert_eq!(planned.next.decisions.len(), 1_000);
-        let exact = encoded_inbox_release_size(&seat, &planned.next).unwrap();
+        assert!(encoded_inbox_release_size(&seat, &planned.next).unwrap() <= RELEASE_ADMIT_LIMIT);
+
+        // 1,000 distinct dead-letter notices allocate slots 0..1000 via SlotAllocator.
+        let dl_items: Vec<PendingRelease<hgl_ai_bus::Delivery>> = (1..=1_000u64)
+            .map(|seq| {
+                let n = Note::new(seat.clone(), seat.clone(), Kind::Note, "boom");
+                let notice = Arc::new(PendingNotice {
+                    id: hgl_ai_proto::dead_letter_notice_id(&seat, seq),
+                    reason: NoticeReason::DeadLetter,
+                    wait_for: [seq].into(),
+                    after_seq: seq,
+                    from: seat.clone(),
+                    task: None,
+                    body: format!("[bridge] Dead letter: seq {seq}"),
+                    created_at: now,
+                });
+                PendingRelease::dead_letter(
+                    Arc::new(hgl_ai_bus::Delivery::detached(seq, 1, n)),
+                    Some(notice),
+                )
+            })
+            .collect();
+        let base = InboxRelease {
+            fence: Some(ReleaseFence {
+                generation: 9,
+                lease_token: "0123456789abcdef0123456789abcdef".into(),
+            }),
+            ..Default::default()
+        };
+        let planned_dl = plan_release_chunk(&seat, &base, &dl_items, now).unwrap();
+        assert_eq!(planned_dl.indices.len(), 1_000);
+        assert_eq!(planned_dl.notices_to_put.len(), 1_000);
+        let slots: Vec<u64> = planned_dl.notices_to_put.keys().copied().collect();
+        assert_eq!(slots, (0..1_000u64).collect::<Vec<_>>());
+        // Growing generation from 9 to u64::MAX still fits below RELEASE_VALUE_LIMIT.
+        let mut next_gen = planned_dl.next;
+        next_gen.fence.as_mut().unwrap().generation = u64::MAX;
+        let next_size = encoded_inbox_release_size(&seat, &next_gen).unwrap();
         assert!(
-            exact <= RELEASE_VALUE_LIMIT,
-            "{exact} > {RELEASE_VALUE_LIMIT}"
+            next_size <= RELEASE_VALUE_LIMIT,
+            "{next_size} > {RELEASE_VALUE_LIMIT}"
+        );
+    }
+
+    /// r5 6164097737 (P2 · bound group membership in the first chunk): 131,000 seven-digit
+    /// deliveries split into bounded `CannotStart` groups of at most
+    /// `MAX_CANNOT_START_GROUP` so the first chunk commits cleanly within
+    /// `RELEASE_ADMIT_LIMIT`.
+    #[test]
+    fn large_cannot_start_batch_splits_into_bounded_groups_for_first_chunk() {
+        let seat = Seat::new("claude").unwrap();
+        let now = Utc::now();
+        let ds: Vec<Arc<hgl_ai_bus::Delivery>> = (1_000_000..1_131_000u64)
+            .map(|seq| {
+                let n = Note::new(seat.clone(), seat.clone(), Kind::Note, "x");
+                Arc::new(hgl_ai_bus::Delivery::detached(seq, 1, n))
+            })
+            .collect();
+        let releases = cannot_start_releases("host", &seat, &Target::Inbox, "missing bin", ds);
+        assert_eq!(releases.len(), 131_000);
+        assert!(
+            releases
+                .iter()
+                .all(|r| r.notice.as_ref().unwrap().wait_for.len() <= MAX_CANNOT_START_GROUP)
+        );
+        let planned = plan_release_chunk(&seat, &InboxRelease::default(), &releases, now).unwrap();
+        assert!(
+            !planned.indices.is_empty() && planned.indices.len() < releases.len(),
+            "first chunk commits a bounded prefix: {}",
+            planned.indices.len()
+        );
+        let size = encoded_inbox_release_size(&seat, &planned.next).unwrap();
+        assert!(
+            size <= RELEASE_ADMIT_LIMIT,
+            "first chunk fits within RELEASE_ADMIT_LIMIT: {size}"
         );
     }
 }

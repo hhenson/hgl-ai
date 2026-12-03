@@ -565,7 +565,7 @@ async fn delayed_saved_term_survives_an_unrelated_tick_settlement() {
         body: "[bridge] Dead letter: delayed failure".into(),
         created_at: now,
     };
-    h.bus.set_release_notice("claude", 0, notice.clone());
+    let slot_rev = h.bus.set_release_notice("claude", 0, notice.clone());
     h.bus.set_release_record(
         "claude",
         InboxRelease {
@@ -580,7 +580,8 @@ async fn delayed_saved_term_survives_an_unrelated_tick_settlement() {
                 },
             )]
             .into(),
-            notices: [(notice_id.clone(), notice.meta(0))].into(),
+            notices: [(notice_id.clone(), notice.meta(0, slot_rev))].into(),
+            reserved_slots: Default::default(),
             purge_slots: Default::default(),
         },
     );
@@ -824,7 +825,7 @@ async fn pending_notices_survive_failed_send_lost_reply_and_restart_with_stable_
         body: "[bridge] Dead letter: settled before crash".into(),
         created_at: now,
     };
-    h.bus.set_release_notice("claude", 0, notice.clone());
+    let slot_rev = h.bus.set_release_notice("claude", 0, notice.clone());
     h.bus.set_release_record(
         "claude",
         hgl_ai_bus::InboxRelease {
@@ -839,7 +840,8 @@ async fn pending_notices_survive_failed_send_lost_reply_and_restart_with_stable_
                 },
             )]
             .into(),
-            notices: [(id, notice.meta(0))].into(),
+            notices: [(id, notice.meta(0, slot_rev))].into(),
+            reserved_slots: Default::default(),
             purge_slots: Default::default(),
         },
     );
@@ -1379,10 +1381,12 @@ async fn live_durable_release_decisions_and_notices_recover_on_jetstream() {
         body: unsent_body.clone(),
         created_at: now,
     };
-    bus.inbox_release_notice_put(&controller, 0, &pre_notice)
+    let pre_rev = bus
+        .inbox_release_notice_put(&controller, 0, 0, &pre_notice)
         .await
         .unwrap();
-    bus.inbox_release_notice_put(&controller, 1, &unsent_notice)
+    let unsent_rev = bus
+        .inbox_release_notice_put(&controller, 1, 0, &unsent_notice)
         .await
         .unwrap();
     let seeded = InboxRelease {
@@ -1396,10 +1400,11 @@ async fn live_durable_release_decisions_and_notices_recover_on_jetstream() {
         )]
         .into(),
         notices: [
-            (notice_id.clone(), pre_notice.meta(0)),
-            (unsent_id.clone(), unsent_notice.meta(1)),
+            (notice_id.clone(), pre_notice.meta(0, pre_rev)),
+            (unsent_id.clone(), unsent_notice.meta(1, unsent_rev)),
         ]
         .into(),
+        reserved_slots: Default::default(),
         purge_slots: Default::default(),
     };
     bus.inbox_release_update(&controller, &seeded, 0)
@@ -1694,6 +1699,7 @@ async fn stale_release_writer_is_fenced_and_stopped_on_takeover() {
         )]
         .into(),
         notices: Default::default(),
+        reserved_slots: Default::default(),
         purge_slots: Default::default(),
     };
     h.bus.set_release_record("claude", replacement.clone());
@@ -1749,7 +1755,7 @@ async fn out_of_order_terminated_delivery_reconciles_when_earlier_seq_acks_and_a
         body: "[bridge] Dead letter: out-of-order seq 2".into(),
         created_at: now,
     };
-    h.bus.set_release_notice("claude", 0, notice.clone());
+    let slot_rev = h.bus.set_release_notice("claude", 0, notice.clone());
     h.bus.set_release_record(
         "claude",
         InboxRelease {
@@ -1764,7 +1770,8 @@ async fn out_of_order_terminated_delivery_reconciles_when_earlier_seq_acks_and_a
                 },
             )]
             .into(),
-            notices: [(id.clone(), notice.meta(0))].into(),
+            notices: [(id.clone(), notice.meta(0, slot_rev))].into(),
+            reserved_slots: Default::default(),
             purge_slots: Default::default(),
         },
     );
@@ -1881,13 +1888,14 @@ async fn pending_notice_reconciles_prior_publication_after_duplicate_window_expi
         body: "[bridge] test-host/claude: cannot start a turn in ...".into(),
         created_at: now,
     };
-    h.bus.set_release_notice("claude", 0, notice.clone());
+    let slot_rev = h.bus.set_release_notice("claude", 0, notice.clone());
     h.bus.set_release_record(
         "claude",
         hgl_ai_bus::InboxRelease {
             fence: None,
             decisions: Default::default(),
-            notices: [(id.clone(), notice.meta(0))].into(),
+            notices: [(id.clone(), notice.meta(0, slot_rev))].into(),
+            reserved_slots: Default::default(),
             purge_slots: Default::default(),
         },
     );
@@ -2148,10 +2156,12 @@ async fn live_out_of_order_reconciliation_and_expired_dup_window_on_jetstream() 
         body: dup_body.clone(),
         created_at: now,
     };
-    bus.inbox_release_notice_put(&controller, 0, &ooo_notice)
+    let ooo_rev = bus
+        .inbox_release_notice_put(&controller, 0, 0, &ooo_notice)
         .await
         .unwrap();
-    bus.inbox_release_notice_put(&controller, 1, &dup_notice)
+    let dup_rev = bus
+        .inbox_release_notice_put(&controller, 1, 0, &dup_notice)
         .await
         .unwrap();
     let seeded = InboxRelease {
@@ -2167,10 +2177,11 @@ async fn live_out_of_order_reconciliation_and_expired_dup_window_on_jetstream() 
         )]
         .into(),
         notices: [
-            (ooo_id.clone(), ooo_notice.meta(0)),
-            (dup_id.clone(), dup_notice.meta(1)),
+            (ooo_id.clone(), ooo_notice.meta(0, ooo_rev)),
+            (dup_id.clone(), dup_notice.meta(1, dup_rev)),
         ]
         .into(),
+        reserved_slots: Default::default(),
         purge_slots: Default::default(),
     };
     bus.inbox_release_update(&controller, &seeded, 0)
@@ -2272,6 +2283,7 @@ async fn stale_adoption_is_fenced_on_either_side_of_lease_confirmation() {
         )]
         .into(),
         notices: Default::default(),
+        reserved_slots: Default::default(),
         purge_slots: Default::default(),
     };
 
@@ -2359,6 +2371,7 @@ async fn saved_settlement_drains_when_release_index_is_full() {
             })
             .collect(),
         notices: Default::default(),
+        reserved_slots: Default::default(),
         purge_slots: Default::default(),
     };
     let (mut lo, mut hi) = (10u64, 30_000u64);
@@ -2408,10 +2421,11 @@ async fn saved_settlement_drains_when_release_index_is_full() {
         "new dead letter cannot terminate before persisting"
     );
 
-    // Redeliver 6 saved ACK entries from the full index: they MUST settle immediately even
-    // while `new_dead` is stuck unpersisted in `st.releasing`, freeing room so `new_dead`
-    // then persists, terminates, and delivers its dead-letter notice.
-    let saved_seqs: Vec<u64> = (0..6).map(|i| base_seq + i).collect();
+    // Redeliver 10 saved ACK entries from the full index: they MUST settle immediately
+    // even while `new_dead` is stuck unpersisted in `st.releasing`, freeing room below
+    // `RELEASE_ADMIT_LIMIT` so `new_dead` then persists, terminates, and delivers its
+    // dead-letter notice.
+    let saved_seqs: Vec<u64> = (0..10).map(|i| base_seq + i).collect();
     for &s in &saved_seqs {
         h.bus.redeliver(
             "claude",
@@ -2458,7 +2472,7 @@ async fn cannot_start_group_recovers_across_restart_between_chunks() {
             .into(),
         created_at: now,
     };
-    h.bus.set_release_notice("claude", 0, notice.clone());
+    let slot_rev = h.bus.set_release_notice("claude", 0, notice.clone());
     // Note: `decisions` is EMPTY (Chunk 1 finished and cleared its entries before crash),
     // and only `notices[id].wait_for` carries the remaining suffix.
     h.bus.set_release_record(
@@ -2466,7 +2480,8 @@ async fn cannot_start_group_recovers_across_restart_between_chunks() {
         InboxRelease {
             fence: None,
             decisions: Default::default(),
-            notices: [(id.clone(), notice.meta(0))].into(),
+            notices: [(id.clone(), notice.meta(0, slot_rev))].into(),
+            reserved_slots: Default::default(),
             purge_slots: Default::default(),
         },
     );
@@ -2518,14 +2533,15 @@ async fn cannot_start_group_recovers_across_restart_between_chunks() {
     stop(tx, j).await;
 }
 
-/// r5 6163723246 (P2 · Reclaim signed notice payload across interrupted cleanup):
+/// r5 6163723246 & 6164097737 (P2 · Reclaim every interrupted or finished notice payload):
 /// - Part 1: purge interrupted after index marks notice sent (`purge_slots` persisted);
-///   restarted bridge completes the purge and clears `purge_slots`.
-/// - Part 2: crash between `notice_put` (slot 0) and index commit leaves an orphan slot;
-///   restarted bridge sweeps and purges slot 0 at startup.
+///   restarted bridge completes the CAS purge and clears `purge_slots`.
+/// - Part 2: crash between Phase 1 (`reserved_slots`) + Phase 2 (`notice_put`) and Phase 3
+///   index commit recovers EVERY interrupted slot regardless of holes (slot 1 with slot 0
+///   empty) or count (70 reserved slots past the old 64-slot cap).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn notice_payload_purge_recovers_after_interrupted_cleanup_and_orphan_put() {
-    use hgl_ai_bus::{NoticeReason, PendingNotice};
+    use hgl_ai_bus::{InboxRelease, NoticeReason, PendingNotice};
 
     // Part 1: interrupted purge after index update recovers on restart.
     let mut h = harness();
@@ -2544,7 +2560,7 @@ async fn notice_payload_purge_recovers_after_interrupted_cleanup_and_orphan_put(
             && h.bus.sent_containing("cannot start a turn in").len() == 1
             && h.bus
                 .release_record("claude")
-                .is_some_and(|rec| rec.notices.is_empty() && rec.purge_slots.contains(&0))
+                .is_some_and(|rec| rec.notices.is_empty() && rec.purge_slots.contains_key(&0))
             && h.bus.release_notice_live("claude", 0)
     })
     .await;
@@ -2564,8 +2580,7 @@ async fn notice_payload_purge_recovers_after_interrupted_cleanup_and_orphan_put(
     .await;
     stop(tx, j).await;
 
-    // Part 2: orphan payload at slot 0 (crash between notice_put and index commit) is
-    // swept and purged on restart.
+    // Part 2a: lone interrupted payload at slot 1 with slot 0 empty (hole before orphan).
     let mut h = harness();
     headless_controller(&mut h);
     let orphan = PendingNotice {
@@ -2578,25 +2593,273 @@ async fn notice_payload_purge_recovers_after_interrupted_cleanup_and_orphan_put(
         body: format!("[bridge] Dead letter: {}", "z".repeat(32 * 1024)),
         created_at: chrono::Utc::now(),
     };
-    h.bus.set_release_notice("claude", 0, orphan);
-    assert!(h.bus.release_notice_live("claude", 0));
+    // Simulate Phase 1 reserving slot 1 at rev 0, then Phase 2 writing slot 1 before crash.
+    let _put_rev = h.bus.set_release_notice("claude", 1, orphan);
+    h.bus.set_release_record(
+        "claude",
+        InboxRelease {
+            fence: None,
+            decisions: Default::default(),
+            notices: Default::default(),
+            reserved_slots: [(1, 0)].into(),
+            purge_slots: Default::default(),
+        },
+    );
+    assert!(h.bus.release_notice_live("claude", 1));
     let (tx, j) = h.start(&["claude"]);
-    eventually("startup orphan sweep purges unreferenced slot 0", || {
-        !h.bus.release_notice_live("claude", 0)
-    })
+    eventually(
+        "startup recovery purges reserved slot 1 across empty slot 0 hole",
+        || {
+            !h.bus.release_notice_live("claude", 1)
+                && h.bus
+                    .release_record("claude")
+                    .is_some_and(|rec| rec.is_empty())
+        },
+    )
+    .await;
+    stop(tx, j).await;
+
+    // Part 2b: 70 interrupted payload writes (slots 0..70, including slots 65..69 above
+    // the former 64-slot sweep limit) are ALL recovered and purged on restart.
+    let mut h = harness();
+    headless_controller(&mut h);
+    let mut reserved = std::collections::BTreeMap::new();
+    for slot in 0..70u64 {
+        let n = PendingNotice {
+            id: hgl_ai_proto::dead_letter_notice_id(&seat("claude"), 1000 + slot),
+            reason: NoticeReason::DeadLetter,
+            wait_for: [1000 + slot].into(),
+            after_seq: 1000 + slot,
+            from: seat("claude"),
+            task: None,
+            body: format!("[bridge] Dead letter: orphan slot {slot}"),
+            created_at: chrono::Utc::now(),
+        };
+        let _ = h.bus.set_release_notice("claude", slot, n);
+        reserved.insert(slot, 0);
+    }
+    h.bus.set_release_record(
+        "claude",
+        InboxRelease {
+            fence: None,
+            decisions: Default::default(),
+            notices: Default::default(),
+            reserved_slots: reserved,
+            purge_slots: Default::default(),
+        },
+    );
+    let (tx, j) = h.start(&["claude"]);
+    eventually(
+        "startup recovery purges all 70 interrupted notice slots",
+        || {
+            (0..70u64).all(|s| !h.bus.release_notice_live("claude", s))
+                && h.bus
+                    .release_record("claude")
+                    .is_some_and(|rec| rec.is_empty())
+        },
+    )
     .await;
     stop(tx, j).await;
 }
 
-/// r5 6163723246 (P1 · Reserve CAS headers when sizing a chunk): live JetStream boundary
-/// check verifying that a signed `InboxRelease` right up to `RELEASE_VALUE_LIMIT` commits
-/// cleanly via live CAS on `nats-server` (leaving headroom for CAS headers), while a
-/// record exceeding `RELEASE_VALUE_LIMIT` is refused locally instead of timing out.
+/// r5 6164097737 (P1 · Fence writes and purges of reusable notice slots):
+/// - Part A: Bridge A commits its durable slot-0 reservation and pauses inside
+///   `inbox_release_notice_put(slot=0, expected_rev=0)` while Bridge B takes over,
+///   CAS-purges slot 0, and reuses slot 0 for its own notice. When Bridge A resumes, its
+///   delayed put fails with `Conflict`, stops Bridge A, and leaves Bridge B's notice intact.
+/// - Part B: Bridge A sends its notice and pauses inside `inbox_release_notice_purge`
+///   while Bridge B takes over, purges slot 0, and reuses slot 0 for a new notice. When
+///   Bridge A resumes, its delayed purge fails with `Conflict`, stops Bridge A, and leaves
+///   Bridge B's reused slot 0 live and intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn displaced_bridge_cannot_overwrite_or_purge_reused_notice_slot() {
+    use hgl_ai_bus::{InboxRelease, NoticeReason, PendingNotice, ReleaseFence};
+
+    // Part A: delayed `inbox_release_notice_put` after reservation cannot overwrite B's slot.
+    let mut h = harness();
+    headless_controller(&mut h);
+    h.opts
+        .bins
+        .insert(Runtime::Codex, h.bin.join("missing-codex"));
+    let (tx_a, j_a) = h.start(&["claude"]);
+    eventually("Bridge A adopted gen 1", || {
+        h.bus
+            .release_record("claude")
+            .and_then(|r| r.fence)
+            .is_some_and(|f| f.generation == 1)
+    })
+    .await;
+
+    h.bus.hold_notice_puts();
+    let seq_a = h.bus.push(
+        "claude",
+        message(Kind::Note, "coord", "[coord] Alert: paused slot put"),
+    );
+    eventually("Bridge A reserved slot 0 and paused in notice_put", || {
+        h.bus.notice_puts_held() == 1
+            && h.bus
+                .release_record("claude")
+                .is_some_and(|r| r.reserved_slots.get(&0) == Some(&0))
+    })
+    .await;
+
+    // Replacement Bridge B takes over, purges the reserved slot 0 (0 -> purged_rev),
+    // writes B's own notice into slot 0, and installs gen 2.
+    let controller = seat("claude");
+    h.bus
+        .steal_lease(&hgl_ai_proto::seat_lock_key(&controller), "replacement");
+    let purged_rev = h.bus.purge_release_notice_at("claude", 0, 0).unwrap();
+    let b_id = hgl_ai_proto::dead_letter_notice_id(&controller, 910);
+    let b_notice = PendingNotice {
+        id: b_id.clone(),
+        reason: NoticeReason::DeadLetter,
+        wait_for: [910].into(),
+        after_seq: 910,
+        from: controller.clone(),
+        task: None,
+        body: "[bridge] Dead letter: replacement owns slot 0 (Part A)".into(),
+        created_at: chrono::Utc::now(),
+    };
+    let b_slot_rev = h
+        .bus
+        .set_release_notice_at("claude", 0, purged_rev, b_notice.clone())
+        .unwrap();
+    let b_index = InboxRelease {
+        fence: Some(ReleaseFence {
+            generation: 2,
+            lease_token: "replacement-token-a".into(),
+        }),
+        decisions: Default::default(),
+        notices: [(b_id.clone(), b_notice.meta(0, b_slot_rev))].into(),
+        reserved_slots: Default::default(),
+        purge_slots: Default::default(),
+    };
+    h.bus.set_release_record("claude", b_index.clone());
+
+    // Resume Bridge A: its delayed put at rev 0 fails with Conflict, A stops immediately,
+    // and B's slot-0 payload and gen-2 index remain untouched.
+    h.bus.unblock_notice_puts();
+    eventually("Bridge A stopped after slot-put conflict", || {
+        h.bus.lease_stops().contains_key(&controller)
+    })
+    .await;
+    assert!(
+        h.bus.events(seq_a).is_empty(),
+        "displaced Bridge A must not terminate seq_a"
+    );
+    assert_eq!(
+        h.bus.release_notice("claude", 0),
+        Some(b_notice),
+        "Bridge B's reused slot-0 payload must not be overwritten by displaced A"
+    );
+    assert_eq!(
+        h.bus.release_record("claude"),
+        Some(b_index),
+        "Bridge B's gen-2 index stays intact"
+    );
+    stop(tx_a, j_a).await;
+
+    // Part B: delayed `inbox_release_notice_purge` cannot purge B's reused slot 0.
+    let mut h = harness();
+    headless_controller(&mut h);
+    h.opts
+        .bins
+        .insert(Runtime::Codex, h.bin.join("missing-codex"));
+    let (tx_a, j_a) = h.start(&["claude"]);
+    eventually("Bridge A adopted gen 1 (Part B)", || {
+        h.bus
+            .release_record("claude")
+            .and_then(|r| r.fence)
+            .is_some_and(|f| f.generation == 1)
+    })
+    .await;
+
+    h.bus.hold_notice_purges();
+    let seq_b = h.bus.push(
+        "claude",
+        message(Kind::Note, "coord", "[coord] Alert: paused slot purge"),
+    );
+    eventually(
+        "Bridge A sent notice and paused inside inbox_release_notice_purge",
+        || {
+            h.bus.events(seq_b) == [Ev::Term]
+                && h.bus.sent_containing("cannot start a turn in").len() == 1
+                && h.bus.notice_purges_held() == 1
+        },
+    )
+    .await;
+    let a_slot_rev = h
+        .bus
+        .release_record("claude")
+        .and_then(|r| r.purge_slots.get(&0).copied())
+        .expect("slot 0 recorded in purge_slots with its exact slot_rev");
+
+    // Replacement takes over, purges A's slot 0 at `a_slot_rev`, and reuses slot 0 for B.
+    h.bus
+        .steal_lease(&hgl_ai_proto::seat_lock_key(&controller), "replacement");
+    let purged_rev = h
+        .bus
+        .purge_release_notice_at("claude", 0, a_slot_rev)
+        .unwrap();
+    let b2_id = hgl_ai_proto::dead_letter_notice_id(&controller, 911);
+    let b2_notice = PendingNotice {
+        id: b2_id.clone(),
+        reason: NoticeReason::DeadLetter,
+        wait_for: [911].into(),
+        after_seq: 911,
+        from: controller.clone(),
+        task: None,
+        body: "[bridge] Dead letter: replacement owns slot 0 (Part B)".into(),
+        created_at: chrono::Utc::now(),
+    };
+    let b2_slot_rev = h
+        .bus
+        .set_release_notice_at("claude", 0, purged_rev, b2_notice.clone())
+        .unwrap();
+    let b2_index = InboxRelease {
+        fence: Some(ReleaseFence {
+            generation: 2,
+            lease_token: "replacement-token-b".into(),
+        }),
+        decisions: Default::default(),
+        notices: [(b2_id.clone(), b2_notice.meta(0, b2_slot_rev))].into(),
+        reserved_slots: Default::default(),
+        purge_slots: Default::default(),
+    };
+    h.bus.set_release_record("claude", b2_index.clone());
+
+    // Resume Bridge A: its delayed purge at `a_slot_rev` fails with Conflict, A stops
+    // immediately, and B's reused slot 0 stays live and intact.
+    h.bus.unblock_notice_purges();
+    eventually("Bridge A stopped after slot-purge conflict", || {
+        h.bus.lease_stops().contains_key(&controller)
+    })
+    .await;
+    assert_eq!(
+        h.bus.release_notice("claude", 0),
+        Some(b2_notice),
+        "Bridge B's reused slot-0 payload must not be purged by displaced A"
+    );
+    assert_eq!(
+        h.bus.release_record("claude"),
+        Some(b2_index),
+        "Bridge B's gen-2 index stays intact"
+    );
+    stop(tx_a, j_a).await;
+}
+
+/// r5 6163723246 & 6164097737 (P1 · Reserve CAS headers; P2 · Leave room for the next
+/// lease generation): live JetStream boundary check verifying that:
+/// 1. A signed `InboxRelease` right at `RELEASE_VALUE_LIMIT` (`1,044,480` bytes) at
+///    generation `9` transitions cleanly via live CAS to generation `10` (`1,044,481`
+///    bytes) AND to `u64::MAX` on `nats-server` using the fence-headroom margin
+///    (`RELEASE_FENCE_LIMIT`), never deadlocking startup adoption.
+/// 2. Any record exceeding `RELEASE_FENCE_LIMIT` is refused locally at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_release_cas_boundary_and_chunking_on_jetstream() {
     use hgl_ai_bus::{
-        InboxRelease, RELEASE_VALUE_LIMIT, ReleaseDecision, ReleaseEntry, ReleaseFence,
-        encoded_inbox_release_size,
+        InboxRelease, RELEASE_FENCE_LIMIT, RELEASE_VALUE_LIMIT, ReleaseDecision, ReleaseEntry,
+        ReleaseFence, encoded_inbox_release_size,
     };
 
     let Some(hub) = super::priority::LiveHub::start() else {
@@ -2613,10 +2876,10 @@ async fn live_release_cas_boundary_and_chunking_on_jetstream() {
     let controller = seat("claude");
     let now = chrono::Utc::now();
     let base_seq = 1_000_000u64;
-    let build = |count: u64| InboxRelease {
+    let build = |count: u64, generation: u64, token: &str| InboxRelease {
         fence: Some(ReleaseFence {
-            generation: 1,
-            lease_token: "0123456789abcdef0123456789abcdef".into(),
+            generation,
+            lease_token: token.into(),
         }),
         decisions: (0..count)
             .map(|i| {
@@ -2630,54 +2893,87 @@ async fn live_release_cas_boundary_and_chunking_on_jetstream() {
             })
             .collect(),
         notices: Default::default(),
+        reserved_slots: Default::default(),
         purge_slots: Default::default(),
     };
+    let tok_short = "0123456789abcdef0123456789abcdef";
     let (mut lo, mut hi) = (10u64, 30_000u64);
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
-        if encoded_inbox_release_size(&controller, &build(mid)).unwrap() <= RELEASE_VALUE_LIMIT {
+        if encoded_inbox_release_size(&controller, &build(mid, 9, tok_short)).unwrap()
+            <= RELEASE_VALUE_LIMIT
+        {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    let at_limit = build(lo);
-    let over_limit = build(lo + 1);
-    let at_size = encoded_inbox_release_size(&controller, &at_limit).unwrap();
-    let over_size = encoded_inbox_release_size(&controller, &over_limit).unwrap();
-    assert!(
-        at_size > RELEASE_VALUE_LIMIT - 200 && at_size <= RELEASE_VALUE_LIMIT,
-        "at_size={at_size}"
+    // Pad the lease_token slightly so the gen-9 record sits at the exact 1,044,480-byte
+    // `RELEASE_VALUE_LIMIT` boundary, making gen-10 strictly 1,044,481 bytes!
+    let mut gen9 = build(lo, 9, tok_short);
+    let pad = RELEASE_VALUE_LIMIT - encoded_inbox_release_size(&controller, &gen9).unwrap();
+    gen9.fence
+        .as_mut()
+        .unwrap()
+        .lease_token
+        .push_str(&"a".repeat(pad));
+    assert_eq!(
+        encoded_inbox_release_size(&controller, &gen9).unwrap(),
+        RELEASE_VALUE_LIMIT,
+        "gen-9 record sits at exact RELEASE_VALUE_LIMIT"
     );
-    assert!(over_size > RELEASE_VALUE_LIMIT, "over_size={over_size}");
 
-    // 1. Live CAS right at RELEASE_VALUE_LIMIT commits cleanly on JetStream (never times
-    //    out on Nats-Expected-Last-Subject-Sequence header overhead).
+    let mut gen10 = gen9.clone();
+    gen10.fence.as_mut().unwrap().generation = 10;
+    assert_eq!(
+        encoded_inbox_release_size(&controller, &gen10).unwrap(),
+        RELEASE_VALUE_LIMIT + 1,
+        "gen-10 grows by 1 byte past RELEASE_VALUE_LIMIT"
+    );
+
+    let mut gen_max = gen9.clone();
+    gen_max.fence.as_mut().unwrap().generation = u64::MAX;
+    let max_size = encoded_inbox_release_size(&controller, &gen_max).unwrap();
+    assert!(
+        max_size > RELEASE_VALUE_LIMIT && max_size <= RELEASE_FENCE_LIMIT,
+        "u64::MAX generation fits inside RELEASE_FENCE_LIMIT: {max_size}"
+    );
+
+    // 1. Live CAS at exact RELEASE_VALUE_LIMIT (gen 9), then gen 10 (1,044,481 bytes),
+    //    then u64::MAX all commit cleanly via live CAS on JetStream!
     let rev1 = bus
-        .inbox_release_update(&controller, &at_limit, 0)
+        .inbox_release_update(&controller, &gen9, 0)
         .await
         .unwrap();
     assert_eq!(
         bus.inbox_release_get(&controller).await.unwrap(),
-        (at_limit.clone(), rev1)
+        (gen9, rev1)
     );
-    // Second live CAS at non-zero expected_revision also commits cleanly at the boundary!
-    let mut at_limit_gen2 = at_limit;
-    at_limit_gen2.fence.as_mut().unwrap().generation = 2;
     let rev2 = bus
-        .inbox_release_update(&controller, &at_limit_gen2, rev1)
+        .inbox_release_update(&controller, &gen10, rev1)
         .await
         .unwrap();
     assert!(rev2 > rev1);
+    let rev3 = bus
+        .inbox_release_update(&controller, &gen_max, rev2)
+        .await
+        .unwrap();
+    assert!(rev3 > rev2);
+    assert_eq!(
+        bus.inbox_release_get(&controller).await.unwrap(),
+        (gen_max.clone(), rev3)
+    );
 
-    // 2. Anything above RELEASE_VALUE_LIMIT fails locally at once without hitting the broker.
+    // 2. Anything above RELEASE_FENCE_LIMIT fails locally at once without hitting the broker.
+    let over_limit = build(lo + 20, 1, tok_short);
+    assert!(encoded_inbox_release_size(&controller, &over_limit).unwrap() > RELEASE_FENCE_LIMIT);
     assert!(
-        bus.inbox_release_update(&controller, &over_limit, rev2)
+        bus.inbox_release_update(&controller, &over_limit, rev3)
             .await
             .is_err()
     );
     assert_eq!(
         bus.inbox_release_get(&controller).await.unwrap(),
-        (at_limit_gen2, rev2)
+        (gen_max, rev3)
     );
 }

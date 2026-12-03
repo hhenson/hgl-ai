@@ -1726,6 +1726,7 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
             )]
             .into(),
             notices: Default::default(),
+            reserved_slots: Default::default(),
             purge_slots: Default::default(),
         };
         admin
@@ -1786,6 +1787,7 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
             )]
             .into(),
             notices: Default::default(),
+            reserved_slots: Default::default(),
             purge_slots: Default::default(),
         };
         authority
@@ -1968,6 +1970,7 @@ async fn headless_controller_bridge_enforces_release_authority_in_both_layouts()
         )]
         .into(),
         notices: Default::default(),
+        reserved_slots: Default::default(),
         purge_slots: Default::default(),
     };
     signed_bus

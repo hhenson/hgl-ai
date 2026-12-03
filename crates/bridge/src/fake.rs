@@ -35,6 +35,9 @@ pub enum Ev {
 /// (seq, delivery count, note)
 type Queued = (u64, u64, Note);
 
+/// Per-slot signed KV payload and CAS revision.
+type NoticeSlotState = (Option<hgl_ai_bus::PendingNotice>, u64);
+
 #[derive(Default)]
 struct Inner {
     queues: Mutex<HashMap<Seat, VecDeque<Queued>>>,
@@ -56,10 +59,16 @@ struct Inner {
     held_now: Mutex<HashMap<Seat, hgl_ai_bus::InboxHeld>>,
     /// Durable release record and CAS revision per seat (hgl-ai#764).
     release_now: Mutex<HashMap<Seat, (hgl_ai_bus::InboxRelease, u64)>>,
-    /// Per-slot signed KV payloads: `(seat, slot) -> PendingNotice`.
-    release_notices: Mutex<HashMap<(Seat, u64), hgl_ai_bus::PendingNotice>>,
+    /// Per-slot signed KV payloads and CAS revision: `(seat, slot) -> (live payload, rev)`.
+    release_notices: Mutex<HashMap<(Seat, u64), NoticeSlotState>>,
     release_notice_puts: AtomicU64,
     release_notice_purge_failures: Mutex<usize>,
+    /// Pause `inbox_release_notice_put` before applying the slot CAS write.
+    notice_put_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    notice_puts_held: AtomicU64,
+    /// Pause `inbox_release_notice_purge` before applying the slot CAS purge.
+    notice_purge_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    notice_purges_held: AtomicU64,
     release_refused: std::sync::atomic::AtomicBool,
     release_read_failures: Mutex<usize>,
     release_lost_replies: Mutex<usize>,
@@ -227,20 +236,110 @@ impl FakeBus {
         g(&self.0.release_now).insert(Seat::new(seat).unwrap(), (rec, rev));
         rev
     }
-    /// Seed a signed pending notice payload in `slot` for `seat`.
+    /// Seed a signed pending notice payload in `slot` for `seat`, advancing its CAS
+    /// revision and returning the written slot revision.
     #[cfg(feature = "integration-tests")]
-    pub fn set_release_notice(&self, seat: &str, slot: u64, notice: hgl_ai_bus::PendingNotice) {
-        g(&self.0.release_notices).insert((Seat::new(seat).unwrap(), slot), notice);
+    pub fn set_release_notice(
+        &self,
+        seat: &str,
+        slot: u64,
+        notice: hgl_ai_bus::PendingNotice,
+    ) -> u64 {
+        let rev = self.0.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        g(&self.0.release_notices).insert((Seat::new(seat).unwrap(), slot), (Some(notice), rev));
+        rev
+    }
+    /// CAS-write `notice` into `slot` as another client (bypassing local pause gates).
+    #[cfg(feature = "integration-tests")]
+    pub fn set_release_notice_at(
+        &self,
+        seat: &str,
+        slot: u64,
+        expected_revision: u64,
+        notice: hgl_ai_bus::PendingNotice,
+    ) -> Result<u64> {
+        let seat = Seat::new(seat).unwrap();
+        let mut map = g(&self.0.release_notices);
+        let actual_rev = map.get(&(seat.clone(), slot)).map_or(0, |(_, rev)| *rev);
+        if actual_rev != expected_revision {
+            return Err(BusError::Conflict {
+                key: hgl_ai_bus::inbox_release_notice_slot_key(&seat, slot),
+                expected: expected_revision,
+            });
+        }
+        let rev = self.0.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        map.insert((seat, slot), (Some(notice), rev));
+        Ok(rev)
+    }
+    /// CAS-purge `slot` as another client (bypassing local pause gates).
+    #[cfg(feature = "integration-tests")]
+    pub fn purge_release_notice_at(
+        &self,
+        seat: &str,
+        slot: u64,
+        expected_revision: u64,
+    ) -> Result<u64> {
+        let seat = Seat::new(seat).unwrap();
+        let mut map = g(&self.0.release_notices);
+        let actual_rev = map.get(&(seat.clone(), slot)).map_or(0, |(_, rev)| *rev);
+        if actual_rev != expected_revision {
+            return Err(BusError::Conflict {
+                key: hgl_ai_bus::inbox_release_notice_slot_key(&seat, slot),
+                expected: expected_revision,
+            });
+        }
+        let rev = self.0.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        map.insert((seat, slot), (None, rev));
+        Ok(rev)
     }
     /// Whether `slot` currently holds a live notice payload for `seat`.
     #[cfg(feature = "integration-tests")]
     pub fn release_notice_live(&self, seat: &str, slot: u64) -> bool {
-        g(&self.0.release_notices).contains_key(&(Seat::new(seat).unwrap(), slot))
+        g(&self.0.release_notices)
+            .get(&(Seat::new(seat).unwrap(), slot))
+            .is_some_and(|(n, _)| n.is_some())
+    }
+    /// Current live notice payload in `slot` for `seat`, if any.
+    #[cfg(feature = "integration-tests")]
+    pub fn release_notice(&self, seat: &str, slot: u64) -> Option<hgl_ai_bus::PendingNotice> {
+        g(&self.0.release_notices)
+            .get(&(Seat::new(seat).unwrap(), slot))
+            .and_then(|(n, _)| n.clone())
     }
     /// Fail the next `n` `inbox_release_notice_purge` calls.
     #[cfg(feature = "integration-tests")]
     pub fn fail_notice_purges(&self, n: usize) {
         *g(&self.0.release_notice_purge_failures) = n;
+    }
+    /// Hold every `inbox_release_notice_put` until [`FakeBus::unblock_notice_puts`].
+    #[cfg(feature = "integration-tests")]
+    pub fn hold_notice_puts(&self) {
+        *g(&self.0.notice_put_gate) = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+    }
+    #[cfg(feature = "integration-tests")]
+    pub fn unblock_notice_puts(&self) {
+        if let Some(s) = g(&self.0.notice_put_gate).take() {
+            s.close();
+        }
+    }
+    #[cfg(feature = "integration-tests")]
+    pub fn notice_puts_held(&self) -> u64 {
+        self.0.notice_puts_held.load(Ordering::SeqCst)
+    }
+    /// Hold every `inbox_release_notice_purge` until [`FakeBus::unblock_notice_purges`].
+    #[cfg(feature = "integration-tests")]
+    pub fn hold_notice_purges(&self) {
+        *g(&self.0.notice_purge_gate) = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+    }
+    #[cfg(feature = "integration-tests")]
+    pub fn unblock_notice_purges(&self) {
+        if let Some(s) = g(&self.0.notice_purge_gate).take() {
+            s.close();
+        }
+    }
+    #[cfg(feature = "integration-tests")]
+    pub fn notice_purges_held(&self) -> u64 {
+        self.0.notice_purges_held.load(Ordering::SeqCst)
     }
     /// Number of `inbox_release_notice_put` calls made.
     #[cfg(feature = "integration-tests")]
@@ -716,11 +815,11 @@ impl BusApi for FakeBus {
             return Err(BusError::Nats("release record refused".into()));
         }
         let encoded_len = hgl_ai_bus::encoded_inbox_release_size(seat, rec)?;
-        if encoded_len > hgl_ai_bus::RELEASE_VALUE_LIMIT {
+        if encoded_len > hgl_ai_bus::RELEASE_FENCE_LIMIT {
             return Err(BusError::Nats(format!(
-                "state {} would be {encoded_len} bytes; the release limit is {}",
+                "state {} would be {encoded_len} bytes; the release fence limit is {}",
                 hgl_ai_bus::inbox_release_key(seat),
-                hgl_ai_bus::RELEASE_VALUE_LIMIT
+                hgl_ai_bus::RELEASE_FENCE_LIMIT
             )));
         }
         let mut map = g(&self.0.release_now);
@@ -761,12 +860,24 @@ impl BusApi for FakeBus {
         }
         Ok(snapshot)
     }
+    async fn inbox_release_notice_state(&self, seat: &Seat, slot: u64) -> Result<(bool, u64)> {
+        Ok(g(&self.0.release_notices)
+            .get(&(seat.clone(), slot))
+            .map_or((false, 0), |(n, rev)| (n.is_some(), *rev)))
+    }
     async fn inbox_release_notice_put(
         &self,
         seat: &Seat,
         slot: u64,
+        expected_revision: u64,
         notice: &hgl_ai_bus::PendingNotice,
-    ) -> Result<()> {
+    ) -> Result<u64> {
+        let gate = g(&self.0.notice_put_gate).clone();
+        if let Some(s) = gate {
+            self.0.notice_puts_held.fetch_add(1, Ordering::SeqCst);
+            let _ = s.acquire().await;
+            self.0.notice_puts_held.fetch_sub(1, Ordering::SeqCst);
+        }
         if self.0.release_refused.load(Ordering::SeqCst) {
             return Err(BusError::Nats("release notice refused".into()));
         }
@@ -779,9 +890,18 @@ impl BusApi for FakeBus {
                 notice.id
             )));
         }
+        let mut map = g(&self.0.release_notices);
+        let actual_rev = map.get(&(seat.clone(), slot)).map_or(0, |(_, rev)| *rev);
+        if actual_rev != expected_revision {
+            return Err(BusError::Conflict {
+                key: hgl_ai_bus::inbox_release_notice_slot_key(seat, slot),
+                expected: expected_revision,
+            });
+        }
+        let new_rev = self.0.revision.fetch_add(1, Ordering::SeqCst) + 1;
         self.0.release_notice_puts.fetch_add(1, Ordering::SeqCst);
-        g(&self.0.release_notices).insert((seat.clone(), slot), notice.clone());
-        Ok(())
+        map.insert((seat.clone(), slot), (Some(notice.clone()), new_rev));
+        Ok(new_rev)
     }
     async fn inbox_release_notice_get(
         &self,
@@ -789,29 +909,49 @@ impl BusApi for FakeBus {
         slot: u64,
         notice_id: &str,
     ) -> Result<Option<hgl_ai_bus::PendingNotice>> {
-        let mut failures = g(&self.0.release_read_failures);
-        if *failures > 0 {
-            *failures -= 1;
-            return Err(BusError::Nats("release notice unreadable".into()));
+        {
+            let mut failures = g(&self.0.release_read_failures);
+            if *failures > 0 {
+                *failures -= 1;
+                return Err(BusError::Nats("release notice unreadable".into()));
+            }
         }
-        drop(failures);
         Ok(g(&self.0.release_notices)
             .get(&(seat.clone(), slot))
+            .and_then(|(n, _)| n.as_ref())
             .filter(|n| n.id == notice_id)
             .cloned())
     }
-    async fn inbox_release_notice_has_live(&self, seat: &Seat, slot: u64) -> Result<bool> {
-        Ok(g(&self.0.release_notices).contains_key(&(seat.clone(), slot)))
-    }
-    async fn inbox_release_notice_purge(&self, seat: &Seat, slot: u64) -> Result<()> {
-        let mut failures = g(&self.0.release_notice_purge_failures);
-        if *failures > 0 {
-            *failures -= 1;
-            return Err(BusError::Nats("release notice purge failed".into()));
+    async fn inbox_release_notice_purge(
+        &self,
+        seat: &Seat,
+        slot: u64,
+        expected_revision: u64,
+    ) -> Result<u64> {
+        let gate = g(&self.0.notice_purge_gate).clone();
+        if let Some(s) = gate {
+            self.0.notice_purges_held.fetch_add(1, Ordering::SeqCst);
+            let _ = s.acquire().await;
+            self.0.notice_purges_held.fetch_sub(1, Ordering::SeqCst);
         }
-        drop(failures);
-        g(&self.0.release_notices).remove(&(seat.clone(), slot));
-        Ok(())
+        {
+            let mut failures = g(&self.0.release_notice_purge_failures);
+            if *failures > 0 {
+                *failures -= 1;
+                return Err(BusError::Nats("release notice purge failed".into()));
+            }
+        }
+        let mut map = g(&self.0.release_notices);
+        let actual_rev = map.get(&(seat.clone(), slot)).map_or(0, |(_, rev)| *rev);
+        if actual_rev != expected_revision {
+            return Err(BusError::Conflict {
+                key: hgl_ai_bus::inbox_release_notice_slot_key(seat, slot),
+                expected: expected_revision,
+            });
+        }
+        let new_rev = self.0.revision.fetch_add(1, Ordering::SeqCst) + 1;
+        map.insert((seat.clone(), slot), (None, new_rev));
+        Ok(new_rev)
     }
     async fn inbox_settled_through(&self, seat: &Seat) -> Result<Option<u64>> {
         let mut failures = g(&self.0.settled_through_failures);

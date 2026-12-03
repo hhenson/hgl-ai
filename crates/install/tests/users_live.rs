@@ -501,7 +501,8 @@ async fn inbox_release_writes_require_the_controller_bridge() {
             },
         )]
         .into(),
-        notices: [(notice.id.clone(), notice.meta(0))].into(),
+        notices: [(notice.id.clone(), notice.meta(0, 0))].into(),
+        reserved_slots: Default::default(),
         purge_slots: Default::default(),
     };
     let rec2 = InboxRelease {
@@ -518,6 +519,7 @@ async fn inbox_release_writes_require_the_controller_bridge() {
         )]
         .into(),
         notices: Default::default(),
+        reserved_slots: Default::default(),
         purge_slots: Default::default(),
     };
     let forged = InboxRelease {
@@ -531,7 +533,19 @@ async fn inbox_release_writes_require_the_controller_bridge() {
         )]
         .into(),
         notices: Default::default(),
+        reserved_slots: Default::default(),
         purge_slots: Default::default(),
+    };
+    let notice2_id = hgl_ai_proto::dead_letter_notice_id(&controller, 8);
+    let notice2 = PendingNotice {
+        id: notice2_id.clone(),
+        reason: NoticeReason::DeadLetter,
+        wait_for: [8].into(),
+        after_seq: 8,
+        from: controller.clone(),
+        task: None,
+        body: "[bridge] Dead letter: replacement reused slot 0".into(),
+        created_at: now,
     };
 
     for accounts in [false, true] {
@@ -544,17 +558,49 @@ async fn inbox_release_writes_require_the_controller_bridge() {
 
         let (initial, rev0) = authority.inbox_release_get(&controller).await.unwrap();
         assert_eq!((initial, rev0), (InboxRelease::default(), 0));
+        assert_eq!(
+            authority
+                .inbox_release_notice_state(&controller, 0)
+                .await
+                .unwrap(),
+            (false, 0)
+        );
 
-        // Notice payload round-trip + subject-rollup purge, and CAS index update.
-        let put_seq = authority
-            .inbox_release_notice_put(&controller, 0, &notice)
+        // CAS purge at expected_revision = 0 on an unwritten reserved slot advances the
+        // slot revision so a delayed predecessor put at rev 0 fails with Conflict.
+        let fenced_slot1 = authority
+            .inbox_release_notice_purge(&controller, 1, 0)
             .await
             .unwrap();
-        assert!(
+        assert!(fenced_slot1 > 0);
+        assert_eq!(
             authority
-                .inbox_release_notice_has_live(&controller, 0)
+                .inbox_release_notice_state(&controller, 1)
                 .await
-                .unwrap()
+                .unwrap(),
+            (false, fenced_slot1)
+        );
+        assert!(
+            matches!(
+                authority
+                    .inbox_release_notice_put(&controller, 1, 0, &notice)
+                    .await,
+                Err(BusError::Conflict { expected: 0, .. })
+            ),
+            "accounts {accounts}: delayed put at rev 0 must conflict after CAS purge"
+        );
+
+        // Notice payload round-trip + CAS slot revision, and CAS index update.
+        let put_seq = authority
+            .inbox_release_notice_put(&controller, 0, 0, &notice)
+            .await
+            .unwrap();
+        assert_eq!(
+            authority
+                .inbox_release_notice_state(&controller, 0)
+                .await
+                .unwrap(),
+            (true, put_seq)
         );
         assert_eq!(
             authority
@@ -564,13 +610,15 @@ async fn inbox_release_writes_require_the_controller_bridge() {
             Some(notice.clone()),
             "accounts {accounts}: controller-bridge reads back its signed notice"
         );
+        let mut rec_live = rec.clone();
+        rec_live.notices.get_mut(&notice_id).unwrap().slot_rev = put_seq;
         let rev1 = authority
-            .inbox_release_update(&controller, &rec, rev0)
+            .inbox_release_update(&controller, &rec_live, rev0)
             .await
             .unwrap();
         assert_eq!(
             authority.inbox_release_get(&controller).await.unwrap(),
-            (rec.clone(), rev1),
+            (rec_live.clone(), rev1),
             "accounts {accounts}: controller-bridge reads back its signed record"
         );
 
@@ -585,7 +633,9 @@ async fn inbox_release_writes_require_the_controller_bridge() {
         assert!(rev2 > rev1);
         assert!(
             matches!(
-                authority.inbox_release_update(&controller, &rec, rev1).await,
+                authority
+                    .inbox_release_update(&controller, &rec_live, rev1)
+                    .await,
                 Err(BusError::Conflict { expected, .. }) if expected == rev1
             ),
             "accounts {accounts}: stale CAS write must fail with Conflict"
@@ -596,18 +646,21 @@ async fn inbox_release_writes_require_the_controller_bridge() {
             "accounts {accounts}: replacement decision stays intact after stale write conflict"
         );
 
-        // Purging the slot reclaims the 60 KiB payload from KV_HGL_STATE immediately (not
-        // left readable in history at `put_seq`).
-        authority
-            .inbox_release_notice_purge(&controller, 0)
+        // Purging slot 0 via CAS reclaims the 60 KiB payload from KV_HGL_STATE immediately
+        // and advances the slot revision so delayed puts or purges from a displaced writer
+        // fail with Conflict without clobbering a reused slot.
+        let purge_seq = authority
+            .inbox_release_notice_purge(&controller, 0, put_seq)
             .await
             .unwrap();
-        assert!(
-            !authority
-                .inbox_release_notice_has_live(&controller, 0)
+        assert!(purge_seq > put_seq);
+        assert_eq!(
+            authority
+                .inbox_release_notice_state(&controller, 0)
                 .await
                 .unwrap(),
-            "accounts {accounts}: purged slot is no longer live"
+            (false, purge_seq),
+            "accounts {accounts}: purged slot is no longer live and records purge revision"
         );
         assert_eq!(
             authority
@@ -634,6 +687,38 @@ async fn inbox_release_writes_require_the_controller_bridge() {
         assert!(
             kv_stream.get_raw_message(put_seq).await.is_err(),
             "accounts {accounts}: purged 60 KiB notice payload must be reclaimed from KV_HGL_STATE stream (seq {put_seq})"
+        );
+        // Replacement reuses slot 0 at `purge_seq`; stale put and stale purge both Conflict.
+        let reused_seq = authority_b
+            .inbox_release_notice_put(&controller, 0, purge_seq, &notice2)
+            .await
+            .unwrap();
+        assert!(reused_seq > purge_seq);
+        assert!(
+            matches!(
+                authority
+                    .inbox_release_notice_put(&controller, 0, purge_seq, &notice)
+                    .await,
+                Err(BusError::Conflict { expected, .. }) if expected == purge_seq
+            ),
+            "accounts {accounts}: delayed slot put fails with Conflict"
+        );
+        assert!(
+            matches!(
+                authority
+                    .inbox_release_notice_purge(&controller, 0, put_seq)
+                    .await,
+                Err(BusError::Conflict { expected, .. }) if expected == put_seq
+            ),
+            "accounts {accounts}: delayed slot purge fails with Conflict"
+        );
+        assert_eq!(
+            authority_b
+                .inbox_release_notice_get(&controller, 0, &notice2_id)
+                .await
+                .unwrap(),
+            Some(notice2.clone()),
+            "accounts {accounts}: reused slot payload stays intact after stale put and purge"
         );
 
         // The controller-bridge cannot write any other HGL_STATE key.
@@ -664,10 +749,12 @@ async fn inbox_release_writes_require_the_controller_bridge() {
                 b.inbox_release_update(&controller, &forged, rev)
                     .await
                     .is_ok(),
-                b.inbox_release_notice_put(&controller, 0, &notice)
+                b.inbox_release_notice_put(&controller, 0, reused_seq, &notice)
                     .await
                     .is_ok(),
-                b.inbox_release_notice_purge(&controller, 0).await.is_ok(),
+                b.inbox_release_notice_purge(&controller, 0, reused_seq)
+                    .await
+                    .is_ok(),
                 b.state_put(&key, "forged").await.is_ok(),
                 b.state_put(&notice_key, "forged").await.is_ok(),
                 b.state_update(&key, "forged", rev).await.is_ok(),

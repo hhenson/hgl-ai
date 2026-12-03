@@ -405,51 +405,14 @@ impl<B: BusApi> Bridge<B> {
                 }
             }
             Outcome::CannotStart(msg) => {
-                // A retry fails alike: persist the decision, drop the notes once
-                // terminated, and share one cannot-start notice (`Arc`) across the batch
-                // with a stable message ID.
+                // A retry fails alike: cap each cannot-start group to
+                // `MAX_CANNOT_START_GROUP` deliveries so even huge batches always fit
+                // inside the first release index chunk, share one `Arc<PendingNotice>`
+                // per group, and deliver each with its stable message ID once terminated.
                 let ds = newest(ds);
-                let seqs: Vec<u64> = ds.iter().map(|d| d.seq()).collect();
-                let msg: String = msg.chars().take(500).collect();
-                let mut listed = String::new();
-                let mut omitted = 0usize;
-                for (i, d) in ds.iter().enumerate() {
-                    let entry =
-                        format!("seq {} {} from {}", d.seq(), d.note().kind, d.note().sender);
-                    let sep = if i == 0 { "" } else { "; " };
-                    if listed.len() + sep.len() + entry.len() > (64usize << 10) {
-                        omitted = ds.len() - i;
-                        break;
-                    }
-                    listed.push_str(sep);
-                    listed.push_str(&entry);
-                }
-                if omitted > 0 {
-                    listed.push_str(&format!("; ... ({omitted} more)"));
-                }
-                let body = format!(
-                    "[bridge] {}/{}: cannot start a turn in {}: {msg}. A retry would fail alike, so its notes are dropped, not retried: {listed}. Fix the cause and send them again.",
-                    self.cfg.host,
-                    seat.name(),
-                    r.target,
-                );
-                let notice = Arc::new(hgl_ai_bus::PendingNotice {
-                    id: hgl_ai_proto::cannot_start_notice_id(seat.name(), &seqs),
-                    reason: hgl_ai_bus::NoticeReason::CannotStart,
-                    wait_for: seqs.iter().copied().collect(),
-                    after_seq: seqs.iter().copied().max().unwrap_or(0),
-                    from: seat.name().clone(),
-                    task: r.target.task().cloned(),
-                    body,
-                    created_at: chrono::Utc::now(),
-                });
-                self.release(
-                    seat,
-                    st,
-                    ds.into_iter()
-                        .map(|d| PendingRelease::cannot_start(d, Arc::clone(&notice))),
-                )
-                .await;
+                let releases =
+                    cannot_start_releases(&self.cfg.host, seat.name(), &r.target, &msg, ds);
+                self.release(seat, st, releases).await;
             }
             Outcome::Failed(msg) => self.failed(seat, st, &ds, &msg).await,
             Outcome::Shutdown => nak_all(&ds, self.opts.nak_delay).await,
@@ -780,4 +743,61 @@ impl<B: BusApi> Bridge<B> {
             names.join(", ")
         ))
     }
+}
+
+/// Maximum deliveries sharing one `CannotStart` notice group so `wait_for` and the
+/// notice body always fit comfortably inside the first release index chunk (hgl-ai#764).
+pub(crate) const MAX_CANNOT_START_GROUP: usize = 256;
+
+/// Partition `ds` into bounded `CannotStart` groups of at most [`MAX_CANNOT_START_GROUP`]
+/// deliveries, each sharing one `Arc<PendingNotice>` with a deterministic message ID.
+pub(crate) fn cannot_start_releases<D: DeliveryApi>(
+    host: &str,
+    seat: &Seat,
+    target: &Target,
+    msg: &str,
+    mut ds: Vec<Arc<D>>,
+) -> Vec<PendingRelease<D>> {
+    ds.sort_by_key(|d| d.seq());
+    let msg: String = msg.chars().take(500).collect();
+    let now = chrono::Utc::now();
+    let mut out = Vec::with_capacity(ds.len());
+    for group in ds.chunks(MAX_CANNOT_START_GROUP) {
+        let seqs: Vec<u64> = group.iter().map(|d| d.seq()).collect();
+        let mut listed = String::new();
+        let mut omitted = 0usize;
+        for (i, d) in group.iter().enumerate() {
+            let entry = format!("seq {} {} from {}", d.seq(), d.note().kind, d.note().sender);
+            let sep = if i == 0 { "" } else { "; " };
+            if listed.len() + sep.len() + entry.len() > (64usize << 10) {
+                omitted = group.len() - i;
+                break;
+            }
+            listed.push_str(sep);
+            listed.push_str(&entry);
+        }
+        if omitted > 0 {
+            listed.push_str(&format!("; ... ({omitted} more)"));
+        }
+        let body = format!(
+            "[bridge] {host}/{seat}: cannot start a turn in {target}: {msg}. A retry would fail alike, so its notes are dropped, not retried: {listed}. Fix the cause and send them again."
+        );
+        let notice = Arc::new(hgl_ai_bus::PendingNotice {
+            id: hgl_ai_proto::cannot_start_notice_id(seat, &seqs),
+            reason: hgl_ai_bus::NoticeReason::CannotStart,
+            wait_for: seqs.iter().copied().collect(),
+            after_seq: seqs.iter().copied().max().unwrap_or(0),
+            from: seat.clone(),
+            task: target.task().cloned(),
+            body,
+            created_at: now,
+        });
+        for d in group {
+            out.push(PendingRelease::cannot_start(
+                Arc::clone(d),
+                Arc::clone(&notice),
+            ));
+        }
+    }
+    out
 }
