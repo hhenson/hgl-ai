@@ -147,9 +147,9 @@ mod not_an_attribute { }
             fn production_after_field() { let url = "https://production-field.com"; }
             fn arm(value: Option<u8>) {
                 match value {
+                    _ => { let url = "https://production-arm-body.com"; },
                     #[cfg(test)]
                     None => ()
-                    _ => ()
                 }
             }
             fn production_after_arm() { let url = "https://production-arm.com"; }
@@ -187,7 +187,57 @@ mod not_an_attribute { }
             }
         ''')
         errors = self.check()
-        expected = {"production-field.com", "production-arm.com", "production-statement.com", "production-not-test.com", "production-any.com"}
+        expected = {"production-field.com", "production-arm-body.com", "production-arm.com", "production-statement.com", "production-not-test.com", "production-any.com"}
+        self.assertEqual({literal for literal in expected if any(literal in error for error in errors)}, expected, errors)
+        self.assertEqual(len(errors), len(expected), errors)
+
+    def test_rust_construct_boundaries_review_5933(self):
+        self.write("src/input.rs", r'''
+            #[cfg(test)]
+            use crate::somewhere;
+            fn production_somewhere() { let url = "https://production-somewhere.com"; }
+            #[cfg(test)]
+            type Alias<T> where T: Clone = Vec<T>;
+            fn production_alias() { let url = "https://production-alias.com"; }
+            #[cfg(test)]
+            struct Wrap<T>(T) where T: Clone;
+            fn production_wrap() { let url = "https://production-wrap.com"; }
+            fn delimiters(value: bool) {
+                if check(1, #[cfg(test)] 2) {
+                    let url = "https://production-rparen.com";
+                }
+                for x in ["a", #[cfg(test)] "b"] {
+                    let url = "https://production-rbracket.com";
+                }
+            }
+            #[cfg(test)]
+            const MASK: u32 = 1<<4;
+            #[cfg(test)]
+            const CMP: bool = a<b;
+            fn production_expressions() { let url = "https://production-expressions.com"; }
+            #[cfg(test)]
+            fn multiline<
+                A,
+                B,
+            >(a: A, b: B) {
+                let url = "https://multiline-only.com";
+            }
+            fn conditional(value: bool) {
+                #[cfg(test)]
+                let applied = if value {
+                    "https://if-only.com"
+                } else {
+                    "https://else-only.com"
+                };
+            }
+            fn production_else() { let url = "https://production-else.com"; }
+        ''')
+        errors = self.check()
+        expected = {
+            "production-somewhere.com", "production-alias.com", "production-wrap.com",
+            "production-rparen.com", "production-rbracket.com", "production-expressions.com",
+            "production-else.com",
+        }
         self.assertEqual({literal for literal in expected if any(literal in error for error in errors)}, expected, errors)
         self.assertEqual(len(errors), len(expected), errors)
 
@@ -217,9 +267,10 @@ mod not_an_attribute { }
             const E: &str = "/Users/$name/project";
             const F: &str = "/Library/$name";
             const G: &str = "~/{}";
+            const H: &str = "/home/alice-$ID/repo";
         ''')
         errors = self.check()
-        for literal in ("/home/alice/{repo}", "/var/lib/hgl-ai/$USER", "~/.config/hgl-ai/${FILE}", r"C:\Users\alice\project"):
+        for literal in ("/home/alice/{repo}", "/var/lib/hgl-ai/$USER", "~/.config/hgl-ai/${FILE}", r"C:\Users\alice\project", "/home/alice-$ID/repo"):
             self.assertTrue(any(repr(literal) in error for error in errors), (literal, errors))
         for placeholder in ("/Users/$name", "/Library/$name", "~/{}",):
             self.assertFalse(any(placeholder in error for error in errors), (placeholder, errors))

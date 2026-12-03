@@ -86,7 +86,9 @@ KNOWN_OWNER = re.compile(r"(?<![a-z0-9_-])(hhenson)(?![a-z0-9_-])", re.I)
 RAW_STRING = re.compile(r"(?:b?r)(#+)?\"")
 LIFETIME = re.compile(r"'[a-zA-Z_][a-zA-Z0-9_]*\b(?!')")
 CFG_ATTRIBUTE = re.compile(r"(?m)^[ \t]*#\s*\[\s*cfg\s*\(")
-WHERE = re.compile(r"where\b")
+WHERE = re.compile(r"\bwhere\b")
+ITEM_WITH_GENERICS = re.compile(r"\b(?:fn|struct|enum|trait|type|impl)\b")
+ELSE = re.compile(r"\belse\b")
 AUDITED_VALUES = [
     "@codex review", "bridge@hgl-ai.invalid", "builder@hgl-ai.invalid",
     "chatgpt-codex-connector", "hgl-lander", "_hgl-bot", "_hgl-build", "_hgl-ai",
@@ -135,7 +137,7 @@ def normalize(text: str) -> str:
 
 def placeholder_segment(value: str) -> bool:
     value = value.lower()
-    return value in PLACEHOLDER_ROOTS or any(marker in value for marker in ("$", "{", "}", "<", ">", "[", "]"))
+    return value in PLACEHOLDER_ROOTS or value.startswith(("$", "{", "<", "["))
 
 
 def synthetic(literal: str) -> bool:
@@ -377,42 +379,49 @@ def test_only_cfg(expression: str) -> bool:
 def rust_construct_end(code: str, start: int) -> int | None:
     paren = bracket = angle = 0
     where_clause = False
+    generics_allowed = False
     i = start
     while i < len(code):
         char = code[i]
+        if char == ";" and not paren and not bracket:
+            return i + 1
+        if char == "}" and not paren and not bracket:
+            return i
         if char == "(":
             paren += 1
         elif char == ")":
-            paren = max(0, paren - 1)
+            if not paren:
+                return i
+            paren -= 1
         elif char == "[":
             bracket += 1
         elif char == "]":
-            bracket = max(0, bracket - 1)
+            if not bracket:
+                return i
+            bracket -= 1
+        elif not paren and not bracket and ITEM_WITH_GENERICS.match(code, i):
+            generics_allowed = True
         elif not paren and not bracket and not angle and WHERE.match(code, i):
             where_clause = True
-            i += 5
-            continue
-        elif char == "<" and not paren and not bracket:
-            previous = code[:i].rstrip()[-1:]
-            following = code[i + 1:].lstrip()[:1]
-            if previous and following and code[i - 1] not in " \t\n" and code[i + 1] not in " \t\n":
-                angle += 1
-        elif char == ">" and angle and code[i - 1] != "-":
+        elif char == "<" and generics_allowed and not paren and not bracket:
+            angle += 1
+        elif char == ">" and angle and not paren and not bracket and code[i - 1] not in "-=":
             angle -= 1
         elif not paren and not bracket and not angle:
-            if char == "}":
-                return i
             if char == "{":
                 end = matching_delimiter(code, i, "{", "}")
                 if end is None:
                     return None
                 end += 1
-                while end < len(code) and code[end] in " \t":
+                while end < len(code) and code[end].isspace():
                     end += 1
+                if ELSE.match(code, end):
+                    i = end + 4
+                    continue
                 if end < len(code) and code[end] in ";,":
                     end += 1
                 return end
-            if char in ";," and not where_clause:
+            if char == "," and not where_clause:
                 return i + 1
         i += 1
     return None
