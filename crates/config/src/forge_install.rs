@@ -311,8 +311,14 @@ impl ForgeInstall {
                     "download_base and releases_url must be plain URLs",
                 );
             }
-            if s.admin_token_file.trim().is_empty() {
-                return bad("server.admin_token_file", "name the owner's token file");
+            let data = s.data_dir.trim_end_matches('/');
+            if !s.admin_token_file.starts_with(&format!("{data}/"))
+                || s.admin_token_file.contains("/../")
+            {
+                return bad(
+                    "server.admin_token_file",
+                    "expected a file under data_dir (the install hands it to the service user without following links)",
+                );
             }
         }
         let mut names = std::collections::BTreeSet::new();
@@ -506,6 +512,12 @@ role = "bridge"
         let mut f = sample();
         f.server.as_mut().unwrap().bin_dir = Some("/var/lib/forgejo/bin".into());
         assert!(f.validate().unwrap_err().contains("bin_dir"));
+        // The owner's token is handed over without following links: it lives under data_dir.
+        let mut f = sample();
+        f.server.as_mut().unwrap().admin_token_file = "/etc/forgejo/admin.token".into();
+        assert!(f.validate().unwrap_err().contains("admin_token_file"));
+        f.server.as_mut().unwrap().admin_token_file = "/var/lib/forgejo/../x".into();
+        assert!(f.validate().unwrap_err().contains("admin_token_file"));
         let mut f = sample();
         f.main_branch = "release/*".into();
         assert!(f.validate().unwrap_err().contains("main_branch"));

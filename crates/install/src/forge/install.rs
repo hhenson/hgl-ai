@@ -117,73 +117,78 @@ fn trust() -> Trust {
 }
 
 /// `p` with its links resolved: the nearest existing parent through `readlink -f`, the rest
-/// as written.
-fn resolved(sys: &dyn System, p: &Path) -> PathBuf {
+/// as written. A parent that exists and cannot be resolved is an error.
+fn resolved(sys: &dyn System, p: &Path) -> Result<PathBuf> {
     let mut rest = Vec::new();
     let mut cur = p;
     loop {
         if sys.exists(cur) {
-            let real = sys
+            let out = sys
                 .query(&Cmd::new("readlink").args(["-f", &cur.display().to_string()]))
-                .ok()
-                .map(|o| PathBuf::from(o.stdout.trim()))
-                .filter(|r| r.is_absolute())
-                .unwrap_or_else(|| cur.to_path_buf());
-            return rest.iter().rev().fold(real, |acc, c| acc.join(c));
+                .map_err(|e| other(format!("cannot resolve {}: {}", cur.display(), e.kind())))?;
+            let real = PathBuf::from(out.stdout.trim());
+            if !out.ok() || !real.is_absolute() {
+                return Err(other(format!("cannot resolve {}", cur.display())));
+            }
+            return Ok(rest.iter().rev().fold(real, |acc, c| acc.join(c)));
         }
         match (cur.parent(), cur.file_name()) {
             (Some(parent), Some(name)) => {
                 rest.push(name.to_os_string());
                 cur = parent;
             }
-            _ => return p.to_path_buf(),
+            _ => return Ok(p.to_path_buf()),
         }
     }
 }
 
-/// Everything from the root down to `dir` (links resolved) that exists is root's and cannot be
-/// written by group or others: whoever can write a directory can replace what it holds, and a
-/// directory's owner can replace the directory. Metadata that cannot be read fails.
+/// Everything from the root down to `dir`, as configured and as resolved, that exists is root's
+/// and cannot be written by group or others: whoever can write a directory can replace what it
+/// holds (a link in it changes where the configured path leads), and a directory's owner can
+/// replace the directory. Metadata or a resolution that cannot be read fails.
 fn chain_is_root_controlled(sys: &dyn System, dir: &Path, s: &ForgeServer) -> Result<()> {
     let trust = trust();
     let service = service_uid(sys, s);
-    for p in resolved(sys, dir).ancestors() {
-        if trust.floor.as_deref().is_some_and(|f| !p.starts_with(f)) || !sys.exists(p) {
-            continue;
-        }
-        let owner = sys.owner_uid(p).map_err(|e| {
-            other(format!(
-                "cannot read the owner of {}: {}",
-                p.display(),
-                e.kind()
-            ))
-        })?;
-        if service == Some(owner) {
-            return Err(other(format!(
-                "{} belongs to {}: the service could replace what it runs; \
-                 move bin_dir and binary under root-owned directories",
-                p.display(),
-                s.run_user
-            )));
-        }
-        if owner != trust.uid {
-            return Err(other(format!(
-                "{} belongs to uid {owner}, not root: its owner could replace what it holds",
-                p.display()
-            )));
-        }
-        let mode = sys.mode(p).map_err(|e| {
-            other(format!(
-                "cannot read the mode of {}: {}",
-                p.display(),
-                e.kind()
-            ))
-        })?;
-        if mode & 0o022 != 0 {
-            return Err(other(format!(
-                "{} is group- or world-writable; `chmod go-w` it",
-                p.display()
-            )));
+    let destination = resolved(sys, dir)?;
+    for start in [dir.to_path_buf(), destination] {
+        for p in start.ancestors() {
+            if trust.floor.as_deref().is_some_and(|f| !p.starts_with(f)) || !sys.exists(p) {
+                continue;
+            }
+            let owner = sys.owner_uid(p).map_err(|e| {
+                other(format!(
+                    "cannot read the owner of {}: {}",
+                    p.display(),
+                    e.kind()
+                ))
+            })?;
+            if service == Some(owner) {
+                return Err(other(format!(
+                    "{} belongs to {}: the service could replace what it runs; \
+                     move bin_dir and binary under root-owned directories",
+                    p.display(),
+                    s.run_user
+                )));
+            }
+            if owner != trust.uid {
+                return Err(other(format!(
+                    "{} belongs to uid {owner}, not root: its owner could replace what it holds",
+                    p.display()
+                )));
+            }
+            let mode = sys.mode(p).map_err(|e| {
+                other(format!(
+                    "cannot read the mode of {}: {}",
+                    p.display(),
+                    e.kind()
+                ))
+            })?;
+            if mode & 0o022 != 0 {
+                return Err(other(format!(
+                    "{} is group- or world-writable; `chmod go-w` it",
+                    p.display()
+                )));
+            }
         }
     }
     Ok(())
@@ -303,7 +308,7 @@ fn preserve_current(
     let Some(cur) = current_binary(sys, f) else {
         return Ok(None);
     };
-    if cur.starts_with(resolved(sys, &bin_dir(f, s))) {
+    if cur.starts_with(resolved(sys, &bin_dir(f, s))?) {
         return Ok(Some(cur));
     }
     let keep = bin_dir(f, s).join(format!("{}-previous", f.product));
@@ -406,12 +411,16 @@ fn restart_marker(f: &ForgeInstall, s: &ForgeServer) -> PathBuf {
     bin_dir(f, s).join(".restart-pending")
 }
 
-/// `--config <path>` of an existing unit's `ExecStart`.
+/// `--config <path>` of the last `ExecStart` in a unit's text (an empty `ExecStart=` clears
+/// the earlier ones, as a drop-in does).
 fn unit_config_path(unit_text: &str) -> Option<String> {
-    let line = unit_text
-        .lines()
-        .find(|l| l.trim_start().starts_with("ExecStart="))?;
-    let mut words = line.split_whitespace();
+    let mut last: Option<&str> = None;
+    for l in unit_text.lines().map(str::trim) {
+        if let Some(v) = l.strip_prefix("ExecStart=") {
+            last = (!v.trim().is_empty()).then_some(v);
+        }
+    }
+    let mut words = last?.split_whitespace();
     while let Some(w) = words.next() {
         if matches!(w, "--config" | "-c") {
             return words.next().map(str::to_string);
@@ -423,10 +432,25 @@ fn unit_config_path(unit_text: &str) -> Option<String> {
     None
 }
 
+/// What the service manager runs for `unit`: `systemctl cat`, the unit file with its drop-ins
+/// as the manager merges them. `None` when no such unit is installed. With no manager to ask
+/// (or one that says nothing), the unit file on disk is read.
+fn effective_unit(sys: &dyn System, f: &ForgeInstall, s: &ForgeServer) -> Option<String> {
+    let name = render::unit_name(f);
+    let cat = sys
+        .query(&Cmd::new("systemctl").args(["cat", &name]))
+        .ok()
+        .filter(|o| o.ok() && !o.stdout.trim().is_empty())
+        .map(|o| o.stdout);
+    cat.or_else(|| sys.read_to_string(&render::unit_path(f, s)).ok())
+}
+
 /// What the install checks before its first write. Returns whether it adopts a forge that
 /// already runs (its `app.ini` exists). Refuses when the file differs from the configuration,
-/// when an installed unit runs from another configuration file, or when a unit is installed and
-/// its `app.ini` is missing, so a forge that exists is never taken for a fresh install.
+/// when an installed unit (as the service manager merges it with its drop-ins) runs from another
+/// configuration file or from none it names (the forge would then choose one itself), or when a
+/// unit is installed and its `app.ini` is missing, so a forge that exists is never taken for a
+/// fresh install.
 pub fn adoption_check(sys: &dyn System, f: &ForgeInstall) -> Result<bool> {
     let s = f
         .server
@@ -434,9 +458,15 @@ pub fn adoption_check(sys: &dyn System, f: &ForgeInstall) -> Result<bool> {
         .ok_or_else(|| other("no [forge_install.server] in the configuration"))?;
     let ini = PathBuf::from(render::ini_path(s));
     let adopting = sys.exists(&ini);
-    if let Ok(unit) = sys.read_to_string(&render::unit_path(f, s))
-        && let Some(runs_from) = unit_config_path(&unit)
-    {
+    if let Some(unit) = effective_unit(sys, f, s) {
+        let Some(runs_from) = unit_config_path(&unit) else {
+            return Err(other(format!(
+                "the installed {} names no --config in its ExecStart, so the file it runs from \
+                 cannot be established; set it with `--config {}` or remove the unit",
+                render::unit_name(f),
+                ini.display()
+            )));
+        };
         if runs_from != render::ini_path(s) {
             return Err(other(format!(
                 "the installed {} runs from {runs_from}, not {}; the install will not start a second forge \
@@ -558,7 +588,7 @@ pub fn install(sys: &dyn System, f: &ForgeInstall) -> Result<Vec<String>> {
     sys.chmod(&bin, 0o755).map_err(io_at(&bin))?;
     let release = fetch_release(sys, f, s, &f.version)?;
     let before = preserve_current(sys, f, s)?;
-    let relinked = before.as_deref() != Some(resolved(sys, &release).as_path());
+    let relinked = before.as_deref() != Some(resolved(sys, &release)?.as_path());
     let unit = render::unit_path(f, s);
     let also = if adopting {
         adopt::writable_paths(&sys.read_to_string(&ini).map_err(io_at(&ini))?, s)
@@ -622,14 +652,43 @@ fn nonce() -> String {
         .unwrap_or_else(|_| "00000000".into())
 }
 
+/// The service user's numeric group id.
+fn service_gid(sys: &dyn System, s: &ForgeServer) -> Option<u32> {
+    sys.query(&Cmd::new("id").args(["-g", &s.run_user]))
+        .ok()
+        .filter(|o| o.ok())
+        .and_then(|o| o.stdout.trim().parse().ok())
+}
+
+/// The token file becomes the service user's, mode 0600, through its open descriptor: it must be
+/// one regular file under `data_dir` that no link was followed to reach. The service user owns
+/// that directory and can put anything at the name between two runs.
+fn hand_over_token(sys: &dyn System, s: &ForgeServer, file: &Path) -> Result<()> {
+    let data = Path::new(&s.data_dir);
+    let rel = file.strip_prefix(data).map_err(|_| {
+        other(format!(
+            "{} is not under data_dir {}",
+            file.display(),
+            data.display()
+        ))
+    })?;
+    let (Some(uid), Some(gid)) = (service_uid(sys, s), service_gid(sys, s)) else {
+        if sys.dry_run() {
+            return Ok(());
+        }
+        return Err(other(format!("cannot tell the ids of {}", s.run_user)));
+    };
+    sys.hand_over_file(data, rel, 0o600, uid, gid)
+        .map_err(io_at(file))
+}
+
 /// The owner's administrator account and its token, made once.
 fn owner_account(sys: &dyn System, f: &ForgeInstall, s: &ForgeServer) -> Result<Vec<String>> {
     let file = PathBuf::from(&s.admin_token_file);
     if sys.exists(&file) {
         // A run stopped between writing the file (root's, 0600) and handing it to the service
         // user left it unreadable by provisioning: the hand-over is repeated every time.
-        sys.chmod(&file, 0o600).map_err(io_at(&file))?;
-        chown(sys, s, &file, false)?;
+        hand_over_token(sys, s, &file)?;
         return Ok(vec![format!("owner token: {} present", file.display())]);
     }
     if sys.dry_run() {
@@ -699,7 +758,7 @@ fn owner_account(sys: &dyn System, f: &ForgeInstall, s: &ForgeServer) -> Result<
         .ok_or_else(|| other("the owner's token: the forge's output was not a token"))?;
     sys.write(&file, format!("{token}\n").as_bytes(), 0o600)
         .map_err(io_at(&file))?;
-    chown(sys, s, &file, false)?;
+    hand_over_token(sys, s, &file)?;
     Ok(vec![format!(
         "owner {} is the administrator; its token is in {} (mode 0600)",
         f.owner(),
@@ -879,6 +938,10 @@ unit_dir = "{d}/units"
         fail: Option<&'static str>,
         /// What the service manager's main process runs, whatever is linked.
         running: Option<PathBuf>,
+        /// `systemctl cat` prints this (the unit with its drop-ins, as the manager merges them).
+        unit_cat: Option<String>,
+        /// `readlink -f` fails for every path.
+        unresolvable: bool,
     }
 
     fn host_with(dir: &Path, body: &'static [u8], hash: String, service_uid: Option<u32>) -> Fake {
@@ -918,12 +981,15 @@ unit_dir = "{d}/units"
             service_uid,
             fail,
             running,
+            unit_cat,
+            unresolvable,
         } = o;
         let sys = Fake::new(dir, Os::Linux);
         trust_the_test_user(dir);
         mkdir755(&dir.join("links"));
         let root = dir.to_path_buf();
         let tripped = std::cell::Cell::new(false);
+        let made = std::cell::Cell::new(false);
         let linked = std::cell::RefCell::new(String::new());
         sys.on(move |c| {
             let line = c.line();
@@ -935,6 +1001,15 @@ unit_dir = "{d}/units"
             }
             if line.starts_with("systemctl show") {
                 return Output::success("777\n");
+            }
+            if line.starts_with("systemctl cat") {
+                return match &unit_cat {
+                    Some(t) => Output::success(t.clone()),
+                    None => Output::failure(1, "No files found"),
+                };
+            }
+            if unresolvable && line.starts_with("readlink") && !line.contains("/proc/") {
+                return Output::failure(1, "");
             }
             if line == "readlink -f /proc/777/exe" {
                 let running = running
@@ -948,9 +1023,13 @@ unit_dir = "{d}/units"
             if line == "id -u" {
                 return Output::success("0\n");
             }
-            if line.starts_with("id -u forgejo") {
+            if line.starts_with("useradd") {
+                made.set(true);
+            }
+            if line.starts_with("id -u forgejo") || line.starts_with("id -g forgejo") {
                 return match service_uid {
                     Some(u) => Output::success(format!("{u}\n")),
+                    None if made.get() => Output::success("4242\n"),
                     None => Output::failure(1, "no such user"),
                 };
             }
@@ -1156,7 +1235,7 @@ unit_dir = "{d}/units"
         assert!(
             runs.iter()
                 .filter(|r| r.contains("forgejo:forgejo"))
-                .all(|r| r.ends_with("/data/tokens") || r.ends_with("/data/admin.token")),
+                .all(|r| r.ends_with("/data/tokens")),
             "only tokens is the service's to take over: {runs:#?}"
         );
         assert!(
@@ -1351,7 +1430,7 @@ unit_dir = "{d}/units"
             if line == "id -u" {
                 return Output::success("0\n");
             }
-            if line.starts_with("id -u forgejo") {
+            if line.starts_with("id -u forgejo") || line.starts_with("id -g forgejo") {
                 return Output::success("4242\n");
             }
             if line == "uname -m" {
@@ -1623,9 +1702,8 @@ unit_dir = "{d}/units"
         install(&sys, &f).unwrap();
         let runs = sys.runs();
         assert!(
-            runs.iter().any(
-                |r| r.starts_with("chown forgejo:forgejo ") && r.ends_with("/data/admin.token")
-            ),
+            runs.iter()
+                .any(|r| r.starts_with("handover ") && r.contains("/data/admin.token 600 ")),
             "the retry hands the file over: {runs:#?}"
         );
         assert!(runs.iter().all(|r| !r.contains("generate-access-token")));
@@ -1644,6 +1722,82 @@ unit_dir = "{d}/units"
             "the error names what still runs: {e}"
         );
         assert!(!e.contains("is back and answers"), "{e}");
+    }
+
+    #[test]
+    fn a_writable_directory_holding_a_link_of_the_configured_path_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = forge(dir.path());
+        // The configured bin_dir is a link in a directory others can write; where it points is
+        // root's and fine. Whoever can write `open` decides where the configured path leads.
+        let open = dir.path().join("open");
+        let safe = dir.path().join("safe/bin");
+        std::fs::create_dir_all(&safe).unwrap();
+        mkdir755(&dir.path().join("safe"));
+        mkdir755(&safe);
+        mkdir755(&open);
+        std::os::unix::fs::symlink(&safe, open.join("bin")).unwrap();
+        std::fs::set_permissions(&open, std::os::unix::fs::PermissionsExt::from_mode(0o777))
+            .unwrap();
+        f.server.as_mut().unwrap().bin_dir = Some(open.join("bin").display().to_string());
+        let sys = host_with(dir.path(), b"binary", sha(b"binary", "15.0.12"), Some(4242));
+        let e = install(&sys, &f).unwrap_err().to_string();
+        assert!(e.contains("open is group- or world-writable"), "{e}");
+        assert!(sys.runs().is_empty(), "{:?}", sys.runs());
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_resolved_fails_the_install_before_any_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let sys = host_opts(
+            dir.path(),
+            b"binary",
+            sha(b"binary", "15.0.12"),
+            HostOpts {
+                service_uid: Some(4242),
+                unresolvable: true,
+                ..HostOpts::default()
+            },
+        );
+        let e = install(&sys, &f).unwrap_err().to_string();
+        assert!(e.contains("cannot resolve"), "{e}");
+        assert!(sys.runs().is_empty(), "{:?}", sys.runs());
+    }
+
+    #[test]
+    fn the_unit_the_service_manager_merges_decides_which_ini_the_forge_runs_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let ours = format!("{}/data/custom/conf/app.ini", dir.path().display());
+        let cases = [
+            // A vendor unit that chooses its own configuration: nothing names --config.
+            (
+                "[Service]\nExecStart=/usr/bin/forgejo web --work-path /srv/forgejo\n".to_string(),
+                "names no --config",
+            ),
+            // A drop-in clears ExecStart and sets another configuration file.
+            (
+                format!(
+                    "[Service]\nExecStart=/x web --config {ours}\n# /etc/systemd/system/forgejo.service.d/o.conf\n[Service]\nExecStart=\nExecStart=/x web --config /etc/other.ini\n"
+                ),
+                "runs from /etc/other.ini",
+            ),
+        ];
+        for (cat, want) in cases {
+            let sys = host_opts(
+                dir.path(),
+                b"binary",
+                sha(b"binary", "15.0.12"),
+                HostOpts {
+                    unit_cat: Some(cat),
+                    ..HostOpts::default()
+                },
+            );
+            let e = install(&sys, &f).unwrap_err().to_string();
+            assert!(e.contains(want), "{want}: {e}");
+            assert!(sys.runs().is_empty(), "{:?}", sys.runs());
+        }
     }
 
     #[test]

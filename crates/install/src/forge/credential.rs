@@ -46,6 +46,7 @@ pub async fn install_credential(
     f: &ForgeInstall,
     http: &dyn Http,
     token: &str,
+    attestation: &str,
 ) -> Result<Vec<String>> {
     let c = f
         .credential
@@ -55,6 +56,10 @@ pub async fn install_credential(
     if token.is_empty() || token.len() > 256 || !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Err(other("that is not a token: expected one plain word"));
     }
+    // The token's whole scope list, from the forge's own record at issuance and bound to this
+    // token: without it the token is not placed, however well the probes did.
+    let scopes = super::attest::verify(attestation, token, &c.user, c.role)
+        .map_err(|e| other(format!("not installed: {e}")))?;
     let detail = verify_token(http, f, &c.user, c.role, token)
         .await
         .map_err(|e| other(format!("not installed: {e}")))?;
@@ -66,10 +71,14 @@ pub async fn install_credential(
     let mut out = Vec::new();
     sys.write(&file, format!("{token}\n").as_bytes(), 0o600)
         .map_err(io_at(&file))?;
+    let attest = super::attest::beside(&file);
+    sys.write(&attest, attestation.as_bytes(), 0o644)
+        .map_err(io_at(&attest))?;
     out.push(format!(
-        "token for {} placed in {} (mode 0600): {detail}",
+        "token for {} placed in {} (mode 0600), scopes attested [{}]: {detail}",
         c.user,
-        file.display()
+        file.display(),
+        scopes.join(",")
     ));
     let include = include_path(&file);
     sys.write(
@@ -148,6 +157,47 @@ file = "{d}/cred/forge.token"
         })
     }
 
+    /// The attestation `forge provision` writes for a bridge token.
+    fn att(token: &str) -> String {
+        let scopes: Vec<String> = row(ForgeRole::Bridge)
+            .scopes
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        crate::forge::attest::render(token, "bridge-a", ForgeRole::Bridge, &scopes)
+    }
+
+    #[tokio::test]
+    async fn a_token_without_an_attestation_that_names_it_is_not_placed_however_the_probes_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let sys = Fake::new(dir.path(), crate::Os::Linux);
+        sys.on(|_| Output::success(""));
+        let http = forge_of(ForgeRole::Bridge, "", "bridge-a");
+        let file = dir.path().join("cred/forge.token");
+        // The probes would pass this token. The scopes the probes cannot see are in the
+        // attestation, and these are not the token's, not its user's, or reach beyond the row.
+        let mut over = att("tok");
+        over = over.replace("scopes=", "scopes=read:misc,");
+        for (why, bad) in [
+            ("another token", att("someone-elses-token")),
+            ("no attestation at all", String::new()),
+            ("an unreadable one", "garbage".to_string()),
+            ("a scope the row lacks", over),
+        ] {
+            let e = install_credential(&sys, &f, &http, "tok", &bad)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("not installed"), "{why}: {e}");
+            assert!(!file.exists() && sys.runs().is_empty(), "{why}");
+        }
+        assert!(
+            http.seen.lock().unwrap().is_empty(),
+            "the forge is not even asked before the attestation holds"
+        );
+    }
+
     #[tokio::test]
     async fn a_token_is_checked_then_placed_with_a_helper_and_no_token_in_git() {
         let dir = tempfile::tempdir().unwrap();
@@ -159,11 +209,23 @@ file = "{d}/cred/forge.token"
             &f,
             &forge_of(ForgeRole::Bridge, "", "bridge-a"),
             "tok123\n",
+            &att("tok123"),
         )
         .await
         .unwrap();
         let file = dir.path().join("cred/forge.token");
         assert_eq!(sys.read_to_string(&file).unwrap(), "tok123\n");
+        assert!(
+            crate::forge::attest::verify(
+                &sys.read_to_string(&crate::forge::attest::beside(&file))
+                    .unwrap(),
+                "tok123",
+                "bridge-a",
+                ForgeRole::Bridge
+            )
+            .is_ok(),
+            "the attestation is kept beside the token for doctor"
+        );
         assert_eq!(sys.mode(&file).unwrap(), 0o600);
         let inc = sys.read_to_string(&include_path(&file)).unwrap();
         assert!(
@@ -208,6 +270,7 @@ file = "{d}/cred/forge.token"
             &f,
             &forge_of(ForgeRole::Bridge, "", "bridge-a"),
             "tok",
+            &att("tok"),
         )
         .await
         .unwrap();
@@ -225,16 +288,23 @@ file = "{d}/cred/forge.token"
         let sys = Fake::new(dir.path(), crate::Os::Linux);
         sys.on(|_| Output::success(""));
         let file = dir.path().join("cred/forge.token");
-        let e = install_credential(&sys, &f, &forge_of(ForgeRole::Bridge, "", "lander"), "tok")
-            .await
-            .unwrap_err()
-            .to_string();
+        let e = install_credential(
+            &sys,
+            &f,
+            &forge_of(ForgeRole::Bridge, "", "lander"),
+            "tok",
+            &att("tok"),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(e.contains("belongs to \"lander\""), "{e}");
         let e = install_credential(
             &sys,
             &f,
             &forge_of(ForgeRole::Bridge, "write:organization", "bridge-a"),
             "tok",
+            &att("tok"),
         )
         .await
         .unwrap_err()
@@ -249,6 +319,7 @@ file = "{d}/cred/forge.token"
             &f,
             &forge_of(ForgeRole::Bridge, "", "bridge-a"),
             "two words",
+            &att("two words"),
         )
         .await
         .unwrap_err()

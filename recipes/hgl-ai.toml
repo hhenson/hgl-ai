@@ -169,6 +169,18 @@ parser = "lines"
 needs = ["tool:cargo", "tool:forgejo", "tool:git", "tool:sqlite3"]
 
 [[step]]
+name = "forge-transport-integration"
+# Real sockets: the forge client reads a forge that was killed and started again on its address
+# (a kept connection to the old process must not be the first request's road; hgl-ai#825).
+run = "cargo test -p hgl-ai-install --locked --features integration-tests --lib forge::api::live::"
+platforms = ["linux", "macos"]
+paths = ["crates/install/src/forge/api.rs", "crates/install/Cargo.toml", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo"]
+
+[[step]]
 name = "web"
 # The console's telemetry page: npm ci, types, vitest, the build; and the checked-in
 # web/dist must be what the sources build to (the binary embeds it).

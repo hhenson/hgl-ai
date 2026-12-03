@@ -11,7 +11,9 @@ use crate::{Result, io_at, other};
 
 pub mod adopt;
 pub mod api;
+pub mod attest;
 pub mod credential;
+pub mod handoff;
 pub mod install;
 pub mod probe;
 pub mod provision;

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use hgl_ai_config::{ForgeCredential, ForgeInstall, ForgeRole};
 use hgl_ai_install::doctor::{Check, Level, forge_checks};
 use hgl_ai_install::forge::api::{Boxed, Client, Http, Reply, Req, Target};
-use hgl_ai_install::forge::{adopt, install, product_cmd, provision, render, scopes};
+use hgl_ai_install::forge::{adopt, attest, install, product_cmd, provision, render, scopes};
 use hgl_ai_install::{Env, RealSystem, System};
 
 struct Running(Child);
@@ -373,6 +373,17 @@ role = "builder"
         file: over_file.display().to_string(),
     });
     // The record shows it too, whoever holds the token.
+    // The attestation of that token is the forge's own record of it: it names the excess.
+    let recorded = scopes::recorded_tokens(&sys, s).unwrap();
+    let over_row = recorded
+        .iter()
+        .find(|t| t.user == "bridge-a" && t.name == "over")
+        .expect("the over-scoped token is in the forge's table");
+    std::fs::write(
+        attest::beside(&over_file),
+        attest::render(&over, "bridge-a", ForgeRole::Bridge, &over_row.scopes),
+    )
+    .unwrap();
     let e = scopes::check(&sys, &f).unwrap_err();
     assert!(
         e.contains("bridge-a") && e.contains("write:organization"),
@@ -382,7 +393,7 @@ role = "builder"
     let bad = failures(&c);
     assert!(
         bad.len() == 1
-            && bad[0].contains("outside its row")
+            && bad[0].contains("beyond the bridge row")
             && bad[0].contains("write:organization"),
         "{c:#?}"
     );
@@ -435,9 +446,12 @@ role = "builder"
     loop {
         match client.send(Req::get("/version", &admin)).await {
             Ok(r) if r.status == 200 => break,
-            other => assert!(
+            // An answer that is not ready is a failure now, not a reason to wait: only a
+            // connection that does not yet work is retried.
+            Ok(r) => panic!("the restarted forge answered {} to GET /version", r.status),
+            Err(e) => assert!(
                 ready.elapsed() < Duration::from_secs(90),
-                "the restarted forge never answered: {other:?}"
+                "the restarted forge never answered: {e}"
             ),
         }
         std::thread::sleep(Duration::from_millis(500));

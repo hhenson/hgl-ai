@@ -1047,10 +1047,11 @@ file = "~/.config/hgl-ai/forge.token"
    recorded beside it (a release found there later is used only while it still matches),
    generates the secrets once, writes `app.ini` and the unit, migrates, starts, and makes
    the owner's administrator account and its token. Everything from `/` down to `bin_dir` and
-   to the directory that holds `binary` (links resolved) must be root's and not group- or
-   world-writable: whoever owns or can write a directory can replace its entries, and a
-   service-owned parent is named as such. The install refuses before it writes anything
-   otherwise, and also when metadata cannot be read. `--dry-run` lists every step.
+   to the directory that holds `binary` must be root's and not group- or world-writable, both
+   along the path as configured (a link in a writable directory decides where it leads) and
+   along where it resolves: whoever owns or can write a directory can replace its entries,
+   and a service-owned parent is named as such. The install refuses before it writes anything
+   otherwise, and also when metadata or a link cannot be read. `--dry-run` lists every step.
    - **Adoption.** A forge that already runs has an `app.ini` the install never rewrites.
      It checks that the file says what `[forge_install]` says (run user, work path, address,
      `ROOT_URL`, database type, a locked, closed service, every secret present as a value or a
@@ -1058,7 +1059,9 @@ file = "~/.config/hgl-ai/forge.token"
      does not. A custom database or repository root stays where it is, and the unit may write
      it; a path with whitespace or quoting cannot be listed in the unit's `ReadWritePaths`
      and is refused before any write. An installed unit that runs from another configuration
-     file, or one whose `app.ini` is missing, is not a fresh install and is refused. The
+     file, one that names no `--config` at all (the forge would then choose its own), or one whose
+     `app.ini` is missing, is not a fresh install and is refused; the unit is read as the service
+     manager merges it with its drop-ins (`systemctl cat`). The
      binary that runs now is copied once to `bin_dir` as `<product>-previous`, which is the
      rollback target.
    - **Restart owed.** Before the link or the unit of a running forge changes, a marker
@@ -1068,7 +1071,10 @@ file = "~/.config/hgl-ai/forge.token"
    - **Owner token.** A token issuance interrupted between the forge making the token and
      the file holding it leaves a token nobody can read; the next run issues another under a
      new name. A file written (root's, 0600) and not yet handed to the service user is handed
-     over on every run.
+     over on every run, through its open descriptor: it must be one regular file under
+     `data_dir` with one name, reached through no link (the service user owns that directory),
+     and its mode and owner are set on that descriptor, not on a pathname. So
+     `admin_token_file` must be under `data_dir`.
 2. **Provision** (as `run_user`). `hgl-ai forge provision` makes each user, issues its token
    with its row's scopes into `<data_dir>/tokens/<name>` (mode 0600), gives it its row's
    permission on each repository, gives the code owner admin, and protects the main branch.
@@ -1079,8 +1085,13 @@ file = "~/.config/hgl-ai/forge.token"
    step looks first, so a run stopped anywhere is finished by the next; two runs cannot
    overlap.
 3. **Deliver.** On each consuming host, as the bridge's own user, `hgl-ai forge credential
-   install --from -` takes the token on standard input (never as an argument), checks that it
-   is that user's and has its row's rights and no others, and only then writes it to
+   install --from - --attest FILE` takes the token on standard input (never as an argument) and
+   the attestation `provision` wrote beside it (`<token file>.attest`). The attestation is the
+   forge's own record of the scopes it issued the token with, read back from its table at
+   issuance and bound to the token by its SHA-256, its user and its role; it holds no secret.
+   The command refuses, and writes nothing, unless the attestation names this token, this user
+   and role and lists nothing beyond the row. It then checks that the token is that user's and
+   has its row's rights and no others, and only then writes it to
    `[forge_install.credential] file` (mode 0600) and makes Git read it through a credential
    helper in an included configuration file: no token is in a Git configuration or a process
    argument. A confined turn has neither the file nor the configuration.
@@ -1105,7 +1116,8 @@ What each user's token holds (FORGE-4). Every token also reads its own user.
 **Contexts (FORGE-19).** The provider owns its address and credential delivery on each host.
 `doctor` runs the provider's probe, `hgl-ai forge probe` (can the credential file be opened,
 does it hold a token the install accepts, can a fleet repository be fetched with the host's
-own Git configuration, can the port be read), in each context that consumes the forge on the
+own Git configuration, can the port be read, does the forge's address answer at all, with no
+credential), in each context that consumes the forge on the
 host: always the bridge's own, and a turn's through `seat_launcher`, the command line that
 runs a program the way a turn is run (an unconfined host: `["/usr/bin/env"]`). The bridge's
 probe runs as the caller, so the caller must be the user the credential belongs to; a
@@ -1115,12 +1127,13 @@ passing for it (`sudo -u <user> env HOME=<its home> hgl-ai doctor`).
 | `seat_access` | The bridge cannot open its credential, hold an acceptable token, fetch or read the port | A turn cannot fetch | A turn can open the credential, fetch or read the port | No `seat_launcher` |
 | --- | --- | --- | --- | --- |
 | `interim` (a turn fetches) | fails | fails | healthy | fails |
-| `confined` (after cut-over) | fails | healthy, when the bridge's probe passes | fails | fails |
+| `confined` (after cut-over) | fails | healthy, when the bridge's probe passes | fails (also if it only reaches the address) | fails |
 
 A credential file that can be opened but holds no acceptable token (mode, form) is reported
 as that, not as unreadable; a turn that can open the file fails the confined host whatever the
 file holds. A host that configures the forge and has neither a server nor a credential fails.
-A skill or a prompt names no forge address and no credential path; a test scans `skill/` and
+Reachability is measured on its own, so a turn that reaches a private forge but cannot log
+in is not mistaken for one with no route. A skill or a prompt names no forge address and no credential path; a test scans `skill/` and
 the bridge's prompts for the install's keys, the credential's file names, the API path and
 the product's names. The real seat sandbox launchers (macOS Seatbelt, a Linux container) are
 wired through `seat_launcher` and are not exercised by this repository's tests.
@@ -1141,20 +1154,22 @@ wired through `seat_launcher` and are not exercised by this repository's tests.
 
 A token's scopes cannot be read back with the token (the forge lists them only against the
 user's password), and no request can show every scope without risk of changing something. So
-there are two checks. On the forge's host `doctor` reads the forge's own record, the
+there are three checks. On the forge's host `doctor` reads the forge's own record, the
 `access_token` table of its SQLite database (read-only, by `sqlite3`): every token of every
 provisioned user, wherever it is held, may hold its row's scopes and nothing beyond, and an
 empty scope list (the forge's oldest `all`) fails. That is the authoritative check; when it
 cannot be made (another database, no `sqlite3`, an unreadable file) it fails and does not
-pass. On a token's holder, and in `credential install` before a token is placed, probes ask
-the forge: for each scope, one request that is refused for want of the scope (403) and
+pass. On a token's holder, and in `credential install` before a token is placed, the
+attestation above supplies the whole scope list and `doctor` fails a token that has none that
+names it (a holder cannot read the table, and the probes alone never establish the full list).
+Probes then ask the forge: for each scope, one request that is refused for want of the scope (403) and
 otherwise answered in one way (a read: 200; a write: a rejected empty body, or a thing that
 cannot exist). They cover the read scopes of repository, issue, organization, notification
 and package, and the write scopes of repository, issue, organization, user, admin and
 notification. The scopes `read:admin`, `write:package`, `misc` and `activitypub` have no
 probe that cannot change anything (a delete of a package that exists would succeed), so the
-probes say nothing of them: only the host's record does, and the probe result names them as
-unprobed. The owner's token is never used for a probe.
+probes say nothing of them: only the table and the attestation do, and the probe result names
+them as unprobed. The owner's token is never used for a probe.
 
 **API limits.** Nothing limits a fleet user's requests: `[quota]` (storage) is off, and
 the 15.0.12 binary has no setting for a request limit.

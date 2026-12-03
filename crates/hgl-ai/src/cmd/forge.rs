@@ -58,6 +58,9 @@ enum CredentialCmd {
     Install {
         #[arg(long, value_name = "FILE")]
         from: String,
+        /// The attestation `forge provision` wrote beside the token (`<token file>.attest`).
+        #[arg(long, value_name = "FILE")]
+        attest: String,
     },
 }
 
@@ -91,7 +94,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             }
         }
         Sub::Credential {
-            cmd: CredentialCmd::Install { from },
+            cmd: CredentialCmd::Install { from, attest },
         } => {
             let f = forge_config(&real)?;
             let text = if from == "-" {
@@ -102,9 +105,11 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 std::fs::read_to_string(&from)?
             };
             let client = api::Client::new(&f.url).map_err(anyhow::Error::msg)?;
-            for line in forge::credential::install_credential(&real, &f, &client, &text)
-                .await
-                .map_err(super::server::lift)?
+            let attestation = std::fs::read_to_string(&attest)?;
+            for line in
+                forge::credential::install_credential(&real, &f, &client, &text, &attestation)
+                    .await
+                    .map_err(super::server::lift)?
             {
                 println!("{line}");
             }

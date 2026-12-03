@@ -77,21 +77,15 @@ pub async fn provision(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> R
         .ok_or_else(|| other("[forge] has no lander user"))?;
     let dry = sys.dry_run();
     let mut out = Vec::new();
-    // One provision at a time; the lock goes with the process.
+    // One provision at a time; the lock goes with its holder.
     let lock_path = std::path::Path::new(&s.data_dir).join("provision.lock");
-    let _lock = if sys.dry_run() {
-        None
-    } else {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .map_err(io_at(&lock_path))?;
-        file.try_lock()
-            .map_err(|_| other("another `forge provision` is running"))?;
-        Some(file)
-    };
+    let _lock = sys.lock_exclusive(&lock_path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            other("another `forge provision` is running")
+        } else {
+            io_at(&lock_path)(e)
+        }
+    })?;
     for u in &f.users {
         ensure_user(sys, f, s, http, &admin, &u.name, u.role, &mut out).await?;
     }
@@ -211,12 +205,33 @@ async fn ensure_user(
     }
     sys.write(&file, format!("{token}\n").as_bytes(), 0o600)
         .map_err(io_at(&file))?;
+    // The forge's own record of what it just issued, bound to the token: what a consuming host
+    // needs to know the token's whole scope list.
+    let attest = super::attest::beside(&file);
+    let attested = match super::scopes::recorded_tokens(sys, s) {
+        Ok(rows) => match rows.iter().find(|r| r.user == name && r.name == token_name) {
+            Some(r) => {
+                let text = super::attest::render(&token, name, role, &r.scopes);
+                sys.write(&attest, text.as_bytes(), 0o644)
+                    .map_err(io_at(&attest))?;
+                true
+            }
+            None => false,
+        },
+        Err(_) => false,
+    };
     out.push(format!(
         "token {name}: issued with {scopes}, held at {}; deliver it to its host with \
-         `hgl-ai forge credential install --from -` as the bridge's user there \
-         (the file on standard input; the command checks it before it places it)",
-        file.display()
+         `hgl-ai forge credential install --from - --attest {}` as the bridge's user there \
+         (the token file on standard input; the command checks both before it places anything)",
+        file.display(),
+        attest.display()
     ));
+    if !attested {
+        out.push(format!(
+            "token {name}: NOT attested: the forge's token table could not be read for it (needs sqlite3 and read access to the database); no host will accept it until `hgl-ai forge provision` can"
+        ));
+    }
     Ok(())
 }
 
@@ -685,19 +700,18 @@ role = "builder"
         let dir = tempfile::tempdir().unwrap();
         let f = forge(dir.path());
         let sys = fake_with_admin(dir.path());
-        let path = dir.path().join("provision.lock");
-        let held = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
+        // Another holder has the lock.
+        let held = sys
+            .lock_exclusive(&dir.path().join("provision.lock"))
             .unwrap();
-        held.try_lock().unwrap();
         let e = provision(&sys, &f, &empty_forge())
             .await
             .unwrap_err()
             .to_string();
         assert!(e.contains("another"), "{e}");
+        // Once it lets go, the next run takes it.
+        drop(held);
+        provision(&sys, &f, &empty_forge()).await.unwrap();
     }
 
     #[test]
@@ -708,5 +722,72 @@ role = "builder"
         assert_eq!(b["push_whitelist_teams"], json!([]));
         assert_eq!(b["merge_whitelist_usernames"], json!(["lander"]));
         assert_eq!(b["apply_to_admins"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn an_issued_token_is_attested_with_the_scopes_the_forge_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let sys = Fake::new(dir.path(), crate::Os::Linux);
+        sys.write(&dir.path().join("admin.token"), b"admintoken\n", 0o600)
+            .unwrap();
+        sys.write(
+            &dir.path().join("custom/conf/app.ini"),
+            b"[database]\nDB_TYPE = sqlite3\nPATH = data/forge.db\n",
+            0o640,
+        )
+        .unwrap();
+        // The forge's table has each token under the name it was asked for, with its scopes.
+        let issued = std::cell::RefCell::new(Vec::<String>::new());
+        sys.on(move |c| {
+            let line = c.line();
+            if line.contains("generate-access-token") {
+                let w: Vec<&str> = line.split_whitespace().collect();
+                let at = |k: &str| w[w.iter().position(|x| *x == k).unwrap() + 1].to_string();
+                issued.borrow_mut().push(format!(
+                    "{}\u{1f}{}\u{1f}{}",
+                    at("--username"),
+                    at("--token-name"),
+                    at("--scopes")
+                ));
+                Output::success("freshtoken\n")
+            } else if c.program == "sqlite3" {
+                Output::success(format!("{}\n", issued.borrow().join("\n")))
+            } else {
+                Output::success("")
+            }
+        });
+        let lines = provision(&sys, &f, &empty_forge())
+            .await
+            .unwrap()
+            .join("\n");
+        assert!(!lines.contains("NOT attested"), "{lines}");
+        let file = dir.path().join("tokens/bridge-a");
+        let text = sys
+            .read_to_string(&crate::forge::attest::beside(&file))
+            .unwrap();
+        let scopes =
+            crate::forge::attest::verify(&text, "freshtoken", "bridge-a", ForgeRole::Bridge)
+                .unwrap();
+        assert_eq!(scopes, vec!["read:user", "write:repository", "write:issue"]);
+        assert!(
+            !text.contains("freshtoken"),
+            "the attestation holds no token"
+        );
+        assert!(lines.contains("--attest"), "{lines}");
+    }
+
+    #[tokio::test]
+    async fn a_token_the_forges_table_cannot_vouch_for_is_said_to_be_unattested() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        // No app.ini and no sqlite3: the table cannot be read.
+        let sys = fake_with_admin(dir.path());
+        let lines = provision(&sys, &f, &empty_forge())
+            .await
+            .unwrap()
+            .join("\n");
+        assert!(lines.contains("token bridge-a: NOT attested"), "{lines}");
+        assert!(!dir.path().join("tokens/bridge-a.attest").exists());
     }
 }

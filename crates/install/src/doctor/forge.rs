@@ -26,7 +26,7 @@ pub async fn checks(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> Vec<
         Some(c) => {
             let path = sys.env().expand(&c.file);
             out.push(match read_token(sys, &path) {
-                Ok(t) => token_check(http, f, &c.user, c.role, &t).await,
+                Ok(t) => token_check(sys, http, f, &c.user, c.role, &t, &path).await,
                 Err(e) => Check::fail(
                     format!("forge token {}", c.user),
                     e.to_string(),
@@ -122,8 +122,10 @@ fn context_checks(sys: &dyn System, f: &ForgeInstall) -> Vec<Check> {
             if !o.fetch_ok {
                 bad.push("cannot fetch a fleet repository");
             }
-            if !o.port_ok {
-                bad.push("cannot read the port");
+            if !o.route_ok {
+                bad.push("cannot reach the forge's address");
+            } else if !o.port_ok {
+                bad.push("reaches the forge but cannot read the port");
             }
             out.push(Check::fail(
                 "forge bridge context",
@@ -172,7 +174,7 @@ fn context_checks(sys: &dyn System, f: &ForgeInstall) -> Vec<Check> {
             "set [forge_install] seat_launcher to the command that runs a turn",
         ),
         (SeatAccess::Confined, Some(Ok(o)))
-            if o.credential_readable || o.fetch_ok || o.port_ok =>
+            if o.credential_readable || o.fetch_ok || o.port_ok || o.route_ok =>
         {
             let mut has = Vec::new();
             if o.credential_readable {
@@ -183,6 +185,9 @@ fn context_checks(sys: &dyn System, f: &ForgeInstall) -> Vec<Check> {
             }
             if o.port_ok {
                 has.push("read the forge's port");
+            }
+            if o.route_ok && !o.fetch_ok && !o.port_ok {
+                has.push("reach the forge's address (even if it cannot authenticate)");
             }
             Check::fail(
                 "forge seat context",
@@ -268,7 +273,7 @@ async fn hub_checks(sys: &dyn System, f: &ForgeInstall, http: &dyn Http, out: &m
         let path = sys.env().expand(&path.display().to_string());
         if sys.exists(&path) {
             out.push(match read_token(sys, &path) {
-                Ok(t) => token_check(http, f, &u.name, u.role, &t).await,
+                Ok(t) => token_check(sys, http, f, &u.name, u.role, &t, &path).await,
                 Err(e) => Check::fail(
                     format!("forge token {}", u.name),
                     e.to_string(),
@@ -545,22 +550,35 @@ async fn user_check(
 
 /// One token: it belongs to `user`, and the probes show its row's rights and no others.
 async fn token_check(
+    sys: &dyn System,
     http: &dyn Http,
     f: &ForgeInstall,
     user: &str,
     role: ForgeRole,
     token: &str,
+    token_file: &std::path::Path,
 ) -> Check {
     let name = format!("forge token {user}");
-    match verify_token(http, f, user, role, token).await {
-        Ok(detail) => Check::ok(name, detail),
-        Err(detail) => Check::fail(
+    let fix = format!(
+        "issue {user} a new token with `hgl-ai forge provision` and deliver it with `hgl-ai forge credential install --from - --attest <file>`"
+    );
+    // The token's whole scope list, as the forge recorded it at issuance, bound to this token:
+    // the probes cannot show every scope, so without this the check does not pass.
+    let attestation = crate::forge::attest::beside(token_file);
+    let attested = sys
+        .read_to_string(&attestation)
+        .map_err(|e| format!("no attestation of its scopes beside it ({})", e.kind()))
+        .and_then(|text| crate::forge::attest::verify(&text, token, user, role));
+    if let Err(why) = attested {
+        return Check::fail(
             name,
-            detail,
-            format!(
-                "issue {user} a new token with `hgl-ai forge provision` and deliver it with `hgl-ai forge credential install`"
-            ),
-        ),
+            format!("the token's full scope list is not established on this host: {why}"),
+            fix,
+        );
+    }
+    match verify_token(http, f, user, role, token).await {
+        Ok(detail) => Check::ok(name, format!("{detail}; scopes attested")),
+        Err(detail) => Check::fail(name, detail, fix),
     }
 }
 
@@ -704,6 +722,23 @@ role = "builder"
         }
     }
 
+    /// The attestation `forge provision` writes beside a token: its role's whole row.
+    fn attest_for(
+        sys: &Fake,
+        token_file: &std::path::Path,
+        token: &str,
+        user: &str,
+        role: ForgeRole,
+    ) {
+        let scopes: Vec<String> = row(role).scopes.iter().map(|s| s.to_string()).collect();
+        sys.write(
+            &crate::forge::attest::beside(token_file),
+            crate::forge::attest::render(token, user, role, &scopes).as_bytes(),
+            0o644,
+        )
+        .unwrap();
+    }
+
     fn setup(dir: &std::path::Path) -> Fake {
         let sys = Fake::new(dir, crate::Os::Linux);
         for (file, token) in [
@@ -714,6 +749,18 @@ role = "builder"
         ] {
             sys.write(&dir.join(file), format!("{token}\n").as_bytes(), 0o600)
                 .unwrap();
+        }
+        for (file, token, user, role) in [
+            ("tokens/lander", "tlander", "lander", ForgeRole::Lander),
+            ("tokens/bridge-a", "tbridge", "bridge-a", ForgeRole::Bridge),
+            (
+                "tokens/builder-a",
+                "tbuilder",
+                "builder-a",
+                ForgeRole::Builder,
+            ),
+        ] {
+            attest_for(&sys, &dir.join(file), token, user, role);
         }
         sys.write(
             &dir.join("custom/conf/app.ini"),
@@ -821,6 +868,13 @@ role = "builder"
         // lander's file holds the bridge's token.
         sys.write(&dir.path().join("tokens/lander"), b"tbridge\n", 0o600)
             .unwrap();
+        attest_for(
+            &sys,
+            &dir.path().join("tokens/lander"),
+            "tbridge",
+            "lander",
+            ForgeRole::Lander,
+        );
         let out = checks(&sys, &forge(dir.path()), &world().http()).await;
         let c = by_name(&out, "forge token lander");
         assert_eq!(c.level, Level::Fail);
@@ -946,6 +1000,13 @@ role = "builder"
         let sys = setup(dir);
         sys.write(&dir.join("cred/forge.token"), b"tbridge\n", 0o600)
             .unwrap();
+        attest_for(
+            &sys,
+            &dir.join("cred/forge.token"),
+            "tbridge",
+            "bridge-a",
+            ForgeRole::Bridge,
+        );
         let me = std::os::unix::fs::MetadataExt::uid(
             &std::fs::metadata(dir.join("cred/forge.token")).unwrap(),
         );
@@ -961,8 +1022,9 @@ role = "builder"
         sys
     }
 
-    const ALL_OK: &str = "credential readable\ntoken ok\nfetch ok\nport ok\n";
-    const NO_ROUTE: &str = "credential unreadable\ntoken invalid\nfetch FAIL\nport FAIL\n";
+    const ALL_OK: &str = "credential readable\ntoken ok\nfetch ok\nport ok\nroute ok\n";
+    const NO_ROUTE: &str =
+        "credential unreadable\ntoken invalid\nfetch FAIL\nport FAIL\nroute FAIL\n";
 
     async fn contexts(sys: &Fake, f: &ForgeInstall) -> Vec<Check> {
         checks(sys, f, &world().http())
@@ -1010,7 +1072,7 @@ role = "builder"
         let sys = host(
             dir.path(),
             ALL_OK,
-            "credential readable\ntoken ok\nfetch FAIL\nport FAIL\n",
+            "credential readable\ntoken ok\nfetch FAIL\nport FAIL\nroute FAIL\n",
         );
         let c = contexts(&sys, &f).await;
         let seat = by_name(&c, "forge seat context");
@@ -1028,7 +1090,7 @@ role = "builder"
             let f = client(dir.path(), access);
             let sys = host(
                 dir.path(),
-                "credential unreadable\ntoken invalid\nfetch ok\nport FAIL\n",
+                "credential unreadable\ntoken invalid\nfetch ok\nport FAIL\nroute ok\n",
                 NO_ROUTE,
             );
             let c = contexts(&sys, &f).await;
@@ -1225,8 +1287,8 @@ role = "builder"
     #[tokio::test]
     async fn after_cutover_a_turn_that_can_still_fetch_or_reach_the_port_fails_the_host() {
         for turn in [
-            "credential unreadable\ntoken invalid\nfetch ok\nport FAIL\n",
-            "credential unreadable\ntoken invalid\nfetch FAIL\nport ok\n",
+            "credential unreadable\ntoken invalid\nfetch ok\nport FAIL\nroute ok\n",
+            "credential unreadable\ntoken invalid\nfetch FAIL\nport ok\nroute ok\n",
         ] {
             let dir = tempfile::tempdir().unwrap();
             let f = client(dir.path(), "confined");
@@ -1248,7 +1310,7 @@ role = "builder"
         let f = client(dir.path(), "interim");
         let sys = host(
             dir.path(),
-            "credential readable\ntoken invalid\nfetch ok\nport FAIL\n",
+            "credential readable\ntoken invalid\nfetch ok\nport FAIL\nroute ok\n",
             ALL_OK,
         );
         let c = contexts(&sys, &f).await;
@@ -1264,7 +1326,7 @@ role = "builder"
         let sys = host(
             dir.path(),
             ALL_OK,
-            "credential readable\ntoken invalid\nfetch FAIL\nport FAIL\n",
+            "credential readable\ntoken invalid\nfetch FAIL\nport FAIL\nroute FAIL\n",
         );
         let c = contexts(&sys, &f).await;
         assert_eq!(by_name(&c, "forge seat context").level, Level::Fail);
@@ -1334,5 +1396,46 @@ role = "builder"
             }
         }
         assert!(seen_any, "the guard found no skill or prompt to check");
+    }
+
+    #[tokio::test]
+    async fn after_cutover_a_turn_that_reaches_the_forge_but_cannot_log_in_has_a_route_and_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = client(dir.path(), "confined");
+        // No credential, no fetch, no authenticated read: but the address answers.
+        let sys = host(
+            dir.path(),
+            ALL_OK,
+            "credential unreadable\ntoken invalid\nfetch FAIL\nport FAIL\nroute ok\n",
+        );
+        let c = contexts(&sys, &f).await;
+        let seat = by_name(&c, "forge seat context");
+        assert_eq!(seat.level, Level::Fail, "{seat:?}");
+        assert!(
+            seat.detail.contains("reach the forge's address"),
+            "{seat:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_with_no_attestation_is_not_established_whatever_the_probes_show() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = setup(dir.path());
+        std::fs::remove_file(dir.path().join("tokens/bridge-a.attest")).unwrap();
+        let out = checks(&sys, &forge(dir.path()), &world().http()).await;
+        let c = by_name(&out, "forge token bridge-a");
+        assert_eq!(c.level, Level::Fail, "{c:?}");
+        assert!(c.detail.contains("not established"), "{c:?}");
+        // An attestation of another token is no better.
+        attest_for(
+            &sys,
+            &dir.path().join("tokens/bridge-a"),
+            "not-this-token",
+            "bridge-a",
+            ForgeRole::Bridge,
+        );
+        let out = checks(&sys, &forge(dir.path()), &world().http()).await;
+        let c = by_name(&out, "forge token bridge-a");
+        assert!(c.detail.contains("another token"), "{c:?}");
     }
 }

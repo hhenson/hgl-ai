@@ -275,6 +275,33 @@ pub trait System {
     fn remove_file(&self, p: &Path) -> io::Result<()>;
     /// Remove a directory tree; absent is fine.
     fn remove_dir_all(&self, p: &Path) -> io::Result<()>;
+    /// Hold an exclusive lock on `p` (made when absent) until the returned guard is dropped;
+    /// `WouldBlock` when another holder has it.
+    fn lock_exclusive(&self, p: &Path) -> io::Result<Box<dyn std::any::Any>> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(p)?;
+        file.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => io::Error::from(io::ErrorKind::WouldBlock),
+            std::fs::TryLockError::Error(e) => e,
+        })?;
+        Ok(Box::new(file))
+    }
+    /// `root/rel` gets `mode` and the owner `uid:gid` on its open descriptor: it must be one
+    /// regular file reached through no link (a directory the new owner controls can swap what a
+    /// name means, and a pathname `chown` follows the swap).
+    fn hand_over_file(
+        &self,
+        root: &Path,
+        rel: &Path,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> io::Result<()> {
+        crate::forge::handoff::hand_over_in(root, rel, mode, uid, gid)
+    }
     /// Run a command that changes the host.
     fn run(&self, cmd: &Cmd) -> io::Result<Output>;
     /// Ask the person at the terminal; `false` without one.
@@ -497,6 +524,23 @@ impl System for DryRun<'_> {
         if self.inner.exists(p) {
             self.say(&format!("would remove {}", p.display()));
         }
+        Ok(())
+    }
+    fn lock_exclusive(&self, _p: &Path) -> io::Result<Box<dyn std::any::Any>> {
+        Ok(Box::new(()))
+    }
+    fn hand_over_file(
+        &self,
+        root: &Path,
+        rel: &Path,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> io::Result<()> {
+        self.say(&format!(
+            "would hand over {} ({mode:o}, {uid}:{gid})",
+            root.join(rel).display()
+        ));
         Ok(())
     }
     fn remove_dir_all(&self, p: &Path) -> io::Result<()> {
@@ -929,6 +973,9 @@ pub(crate) mod fake {
         pub cmds: RefCell<Vec<(bool, Cmd)>>,
         pub said: RefCell<Vec<String>>,
         pub respond: RefCell<Responder>,
+        /// The paths `lock_exclusive` holds, in memory: a real lock is shared by a forked child
+        /// of any other test until it execs, and would fail a sequential second holder now and then.
+        pub held_locks: std::rc::Rc<RefCell<std::collections::BTreeSet<PathBuf>>>,
         pub ports_open: std::cell::Cell<bool>,
         /// The answer to every confirmation.
         pub confirms: std::cell::Cell<bool>,
@@ -963,6 +1010,7 @@ pub(crate) mod fake {
                 cmds: RefCell::new(Vec::new()),
                 said: RefCell::new(Vec::new()),
                 respond: RefCell::new(Box::new(|_| Output::success(""))),
+                held_locks: Default::default(),
                 ports_open: std::cell::Cell::new(true),
                 confirms: std::cell::Cell::new(true),
                 slept: Default::default(),
@@ -1104,6 +1152,47 @@ pub(crate) mod fake {
             self.guard(p);
             set_mode(p, mode)
         }
+        fn lock_exclusive(&self, p: &Path) -> io::Result<Box<dyn std::any::Any>> {
+            self.guard(p);
+            struct Held(
+                std::rc::Rc<RefCell<std::collections::BTreeSet<PathBuf>>>,
+                PathBuf,
+            );
+            impl Drop for Held {
+                fn drop(&mut self) {
+                    self.0.borrow_mut().remove(&self.1);
+                }
+            }
+            if !self.held_locks.borrow_mut().insert(p.to_path_buf()) {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            Ok(Box::new(Held(self.held_locks.clone(), p.to_path_buf())))
+        }
+        fn hand_over_file(
+            &self,
+            root: &Path,
+            rel: &Path,
+            mode: u32,
+            uid: u32,
+            gid: u32,
+        ) -> io::Result<()> {
+            let p = root.join(rel);
+            self.guard(&p);
+            let cmd = Cmd::new("handover").args([
+                p.display().to_string(),
+                format!("{mode:o}"),
+                format!("{uid}:{gid}"),
+            ]);
+            self.cmds.borrow_mut().push((true, cmd.clone()));
+            let out = (self.respond.borrow())(&cmd);
+            if !out.ok() {
+                return Err(io::Error::other(out.detail()));
+            }
+            if !std::fs::symlink_metadata(&p)?.file_type().is_file() {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            }
+            set_mode(&p, mode)
+        }
         fn remove_file(&self, p: &Path) -> io::Result<()> {
             self.guard(p);
             match std::fs::remove_file(p) {
@@ -1162,6 +1251,19 @@ pub(crate) mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_real_lock_is_exclusive_until_its_holder_lets_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let sys = RealSystem::new(fake::env(dir.path(), crate::Os::Linux));
+        let p = dir.path().join("x.lock");
+        let held = sys.lock_exclusive(&p).unwrap();
+        assert_eq!(
+            sys.lock_exclusive(&p).err().map(|e| e.kind()),
+            Some(io::ErrorKind::WouldBlock)
+        );
+        drop(held);
+    }
 
     #[test]
     fn quoting() {

@@ -243,6 +243,13 @@ mod tests {
             .is_some()
         );
     }
+}
+
+/// Real sockets (a reset connection, an address bound again): the path-gated integration tier,
+/// not the unit tests (hgl-ai#305).
+#[cfg(all(test, feature = "integration-tests"))]
+mod live {
+    use super::*;
 
     /// A server that answers one request on a kept-alive connection, then resets it as a killed
     /// process's kernel would.
