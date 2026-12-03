@@ -227,6 +227,21 @@ pub(crate) mod cases {
         assert_eq!(records[0].comment.author, "fleet");
         assert!(forge.comment_records("alpha", 10).await.is_err());
     }
+
+    /// Scenario N3 (ruling 19838): changes come back in the configured order of the
+    /// repositories, then by number, whatever order the provider gathers them in.
+    pub(crate) async fn changes_follow_the_configured_order(
+        fleet: &impl FleetReads,
+        from: chrono::DateTime<chrono::Utc>,
+        expected: &[(&str, u64)],
+    ) {
+        let items = fleet.changed_since(from).await.unwrap().items.unwrap();
+        let got: Vec<(&str, u64)> = items
+            .iter()
+            .map(|item| (item.repo.as_str(), item.node.number))
+            .collect();
+        assert_eq!(got, expected);
+    }
 }
 
 fn included(body: &serde_json::Value) -> String {
@@ -426,6 +441,7 @@ async fn a_mixed_fleet_partitions_by_provider() {
             "{refused}"
         );
     }
+    assert_eq!(fleet.read_resume_at().await, None);
     assert!(gh.calls().is_empty(), "{:?}", gh.calls());
 }
 
@@ -904,4 +920,27 @@ async fn an_incomplete_queue_refuses_the_backlog() {
             .await
             .is_err()
     );
+}
+#[tokio::test]
+async fn github_changes_follow_the_configured_order() {
+    let s = settings(&["zulu", "alpha"]);
+    let at = "2026-01-05T12:30:00Z";
+    let node = |number: u64| {
+        json!({"id": format!("I_{number}"), "number": number, "title": "t",
+            "createdAt": at, "updatedAt": at, "author": {"login": "someone"},
+            "assignees": {"totalCount": 0}, "labels": {"nodes": []},
+            "timelineItems": {"nodes": []}})
+    };
+    let mut changes = crate::testutil::empty_intake(2);
+    // r0, r1: zulu's issues and PRs; r2, r3: alpha's.
+    changes["data"]["r0"]["items"]["nodes"] = json!([node(9)]);
+    changes["data"]["r2"]["items"]["nodes"] = json!([node(3), node(1)]);
+    let gh = FakeGh::default().on("query Intake", &changes.to_string());
+    let from = crate::table::parse_time("2026-01-05T12:00:00Z").unwrap();
+    cases::changes_follow_the_configured_order(
+        &forge::for_fleet(&gh, &s).unwrap(),
+        from,
+        &[("zulu", 9), ("alpha", 1), ("alpha", 3)],
+    )
+    .await;
 }

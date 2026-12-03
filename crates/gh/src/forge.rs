@@ -720,7 +720,14 @@ impl<G: Gh> FleetReads for Fleet<'_, G> {
     async fn changed_since(&self, from: DateTime<Utc>) -> Result<crate::intake::Reading> {
         self.served("changed_since")?;
         match &self.github {
-            Some(github) => github.changed_since(from).await,
+            Some(github) => {
+                let mut reading = github.changed_since(from).await?;
+                // In the configured order of the repositories, then by number.
+                if let Some(items) = reading.items.as_mut() {
+                    items.sort_by_key(|item| (self.index(&item.repo), item.node.number));
+                }
+                Ok(reading)
+            }
             None => Ok(crate::intake::Reading {
                 rate: crate::table::RateLimit::unmetered(),
                 items: Some(Vec::new()),
@@ -737,6 +744,10 @@ impl<G: Gh> FleetReads for Fleet<'_, G> {
     }
 
     async fn read_resume_at(&self) -> Option<DateTime<Utc>> {
+        // A fleet the forge cannot serve makes no request, not even for the reset time.
+        if self.served("read_resume_at").is_err() {
+            return None;
+        }
         match &self.github {
             Some(github) => github.read_resume_at().await,
             None => None,
