@@ -39,7 +39,30 @@ pub trait Gh: Sync {
         async { Err(crate::invalid("this runner cannot publish release tags")) }
     }
 
+    /// Move `branch` of the repository at `url` from `expected` to `commit` only if it still
+    /// holds `expected`: the Git protocol's own old-value check, made by the server, so a
+    /// push between the caller's read and this update cannot be overwritten. `Err` when the
+    /// branch was not moved (it holds something else, or the push failed).
+    fn update_branch_if(
+        &self,
+        _url: &str,
+        _branch: &str,
+        _commit: &str,
+        _expected: &str,
+        _token: Option<&str>,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async {
+            Err(crate::invalid(
+                "this runner cannot update a branch conditionally",
+            ))
+        }
+    }
+
     fn git_read_token(&self) -> Option<&str> {
+        None
+    }
+    /// Issuing hostname for an explicit token when pinned to a single GitHub host.
+    fn token_host(&self) -> Option<&str> {
         None
     }
     /// Whether this runner permits a Git branch write. Read-only wrappers and
@@ -205,6 +228,13 @@ pub(crate) fn cli_hostname(url: &str) -> Option<&str> {
     }
 }
 
+/// Resolved GitHub CLI hostname for a [`crate::forge::ResolvedRepo`] (`api.github.com`
+/// normalized to `"github.com"`). Fails closed when `api_base` has no valid origin.
+pub fn host_for_resolved(resolved: &crate::forge::ResolvedRepo) -> Result<&str> {
+    cli_hostname(&resolved.api_base)
+        .ok_or_else(|| crate::invalid("invalid resolved forge api_base"))
+}
+
 pub(crate) fn has_hostname_flag(args: &[String]) -> bool {
     for arg in args {
         if arg == "--" {
@@ -340,10 +370,15 @@ pub struct GhCli {
     pub timeout: Duration,
     /// `GH_TOKEN` for every run (`[github] token_file`), else `gh`'s own sign-in.
     pub token: Option<String>,
+    /// Issuing hostname for `token` when pinned to one host (refuses mismatched hosts before launch).
+    pub token_host: Option<String>,
     /// Path only. The controller credential is never cached on the runner.
     pub merge_token_file: Option<String>,
     /// Answers kept for conditional reads (hgl-ai#753), shared by clones of this runner.
     pub etags: std::sync::Arc<conditional::Etags>,
+    /// Environment variables removed from spawned `gh` processes (used to isolate test fixtures).
+    #[doc(hidden)]
+    pub scrub_env: Vec<String>,
 }
 
 impl Default for GhCli {
@@ -353,17 +388,38 @@ impl Default for GhCli {
             program: "gh".into(),
             timeout: Duration::from_secs(90),
             token: None,
+            token_host: None,
             merge_token_file: None,
             etags: Default::default(),
+            scrub_env: Vec::new(),
         }
     }
 }
 
 impl GhCli {
+    /// Pin an explicit token to its issuing hostname, clearing cached ETags.
+    pub fn with_host_token(mut self, host: impl Into<String>, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
+        self.token_host = Some(host.into());
+        self.etags = Default::default();
+        self
+    }
+
     fn command_for_host(&self, host: &str) -> Result<tokio::process::Command> {
+        if self.token.is_some()
+            && let Some(bound_host) = &self.token_host
+            && !bound_host.eq_ignore_ascii_case(host)
+        {
+            return Err(Error::Auth(format!(
+                "pinned GitHub credential for {bound_host} cannot be used for {host}"
+            )));
+        }
         let mut cmd = tokio::process::Command::from(self.launch.command(&self.program, || {
             self.token.is_some() || hgl_ai_usage::auth::ProbeCredentials::from_env().github()
         })?);
+        for key in &self.scrub_env {
+            cmd.env_remove(key);
+        }
         if let Some(token) = &self.token {
             if host.eq_ignore_ascii_case("github.com") {
                 cmd.env("GH_TOKEN", token).env_remove("GH_ENTERPRISE_TOKEN");
@@ -417,12 +473,29 @@ impl Gh for GhCli {
         crate::bump::push_owner_tag(self, full, tag, commit, main, guard).await
     }
 
+    async fn update_branch_if(
+        &self,
+        url: &str,
+        branch: &str,
+        commit: &str,
+        expected: &str,
+        token: Option<&str>,
+    ) -> Result<()> {
+        let token = token
+            .or(self.token.as_deref())
+            .ok_or_else(|| crate::invalid("a branch update requires a fixed credential"))?;
+        crate::bump::update_branch_if(url, branch, commit, expected, token).await
+    }
+
     async fn landing_write(&self, request: &MergeRequest, write: LandingWrite) -> Result<Output> {
         controller_merge::submit(self, request, write).await
     }
 
     fn git_read_token(&self) -> Option<&str> {
         self.token.as_deref()
+    }
+    fn token_host(&self) -> Option<&str> {
+        self.token_host.as_deref()
     }
     fn git_write_token(&self) -> Result<Option<&str>> {
         Ok(self.token.as_deref())
@@ -450,6 +523,7 @@ impl Gh for GhCli {
             Some(tok) => {
                 let mut cloned = self.clone();
                 cloned.token = Some(tok.to_owned());
+                cloned.token_host = None;
                 scoped = cloned;
                 &scoped
             }
@@ -496,6 +570,7 @@ impl Gh for GhCli {
         if let Some(tok) = token {
             let mut scoped = self.clone();
             scoped.token = Some(tok.to_owned());
+            scoped.token_host = None;
             return scoped.exec(args, stdin).await;
         }
         self.exec(args, stdin).await
@@ -1082,6 +1157,9 @@ pub fn is_read_only(args: &[String]) -> bool {
 impl<G: Gh> Gh for ReadOnly<G> {
     fn git_read_token(&self) -> Option<&str> {
         self.0.git_read_token()
+    }
+    fn token_host(&self) -> Option<&str> {
+        self.0.token_host()
     }
     async fn read_bounded_page(
         &self,
@@ -1883,6 +1961,34 @@ pub(crate) mod fake {
 
     impl Gh for FakeGh {
         scripted_landing!();
+        /// Scripted: the call `git-push-if BRANCH COMMIT EXPECTED` is answered by the rules; a
+        /// refusal is an error, as the real push's would be.
+        async fn update_branch_if(
+            &self,
+            _url: &str,
+            branch: &str,
+            commit: &str,
+            expected: &str,
+            token: Option<&str>,
+        ) -> Result<()> {
+            let args = vec![
+                "git-push-if".to_string(),
+                branch.to_string(),
+                commit.to_string(),
+                expected.to_string(),
+            ];
+            let shown = args.join(" ");
+            let out = self.exec_with_token(args, None, token).await?;
+            if out.ok {
+                Ok(())
+            } else {
+                Err(Error::Command {
+                    args: shown,
+                    msg: out.stderr,
+                })
+            }
+        }
+
         fn git_write_token(&self) -> Result<Option<&str>> {
             Ok(None)
         }

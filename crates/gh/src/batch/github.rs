@@ -319,6 +319,7 @@ impl<G: Gh> Service<'_, G> {
             draft: true,
         };
         let open = redacted_gh_error("could not open batch draft; retry the same command");
+        forge::require_default_profile(self.settings, self.repo, "batch")?;
         forge::for_repo(self.gh, self.settings, self.repo)
             .map_err(redacted_gh_error(
                 "could not open batch draft; retry the same command",
@@ -334,6 +335,7 @@ impl<G: Gh> Service<'_, G> {
 
     pub(super) async fn rename_draft(&self, batch: &Batch) -> Result<()> {
         let retry = "could not update batch draft title; retry the same drop";
+        forge::require_default_profile(self.settings, self.repo, "batch")?;
         forge::for_repo(self.gh, self.settings, self.repo)
             .map_err(redacted_gh_error(retry))?
             .retitle_pull_request(self.repo, batch.draft()?, &batch.title())
@@ -380,6 +382,7 @@ impl<G: Gh> Service<'_, G> {
             }
             self.guard(lock).await?;
             let retry = "could not post batch sendback; retry the same drop";
+            forge::require_default_profile(self.settings, self.repo, "batch")?;
             forge::for_repo(self.gh, self.settings, self.repo)
                 .map_err(redacted_gh_error(retry))?
                 .post_comment(self.repo, member.pr, &note.body)

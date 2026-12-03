@@ -563,6 +563,7 @@ async fn sync_pins<G: Gh>(
         None => {
             async {
                 let main = gate::main_head(gh, s, &s.wrapper).await?;
+                forge::require_default_profile(s, &s.wrapper, "pins")?;
                 let forge = forge::for_repo(gh, s, &s.wrapper)?;
                 let fence = forge::Fence::new(Guard::new(Some(bus), None));
                 let published = forge

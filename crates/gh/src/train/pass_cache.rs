@@ -152,6 +152,19 @@ fn cacheable_exec(args: &[String]) -> bool {
 }
 
 impl<G: Gh> Gh for PassCacheGh<'_, G> {
+    async fn update_branch_if(
+        &self,
+        url: &str,
+        branch: &str,
+        commit: &str,
+        expected: &str,
+        token: Option<&str>,
+    ) -> Result<()> {
+        self.inner
+            .update_branch_if(url, branch, commit, expected, token)
+            .await
+    }
+
     async fn push_release_tag(
         &self,
         full: &str,
@@ -167,6 +180,10 @@ impl<G: Gh> Gh for PassCacheGh<'_, G> {
 
     fn git_read_token(&self) -> Option<&str> {
         self.inner.git_read_token()
+    }
+
+    fn token_host(&self) -> Option<&str> {
+        self.inner.token_host()
     }
 
     fn git_write_token(&self) -> Result<Option<&str>> {

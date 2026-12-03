@@ -129,7 +129,7 @@ pub async fn signoff<G: Gh>(
         s,
         &repo,
         number,
-        "signoff",
+        &format!("signoff/{seat}"),
         head,
         &comment,
     )
@@ -141,10 +141,17 @@ pub async fn signoff<G: Gh>(
     )))
 }
 
-/// The line that names an operation on a pull request: the action, the pull request and the
-/// exact head, independent of the human-readable text around it.
-fn operation_marker(action: &str, repo: &str, number: u64, head: &str) -> String {
-    format!("<!-- hgl-ai-op:{action}:{repo}#{number}:{head} -->")
+/// The line that names an operation on a pull request: the action, the pull request, the
+/// exact head and a digest of what is said, independent of the human-readable text around
+/// it. A retry says the same and so repeats it; another sendback at the same head says
+/// something else and so differs.
+fn operation_marker(action: &str, repo: &str, number: u64, head: &str, body: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = hex::encode(Sha256::digest(body.trim_end().as_bytes()));
+    format!(
+        "<!-- hgl-ai-op:{action}:{repo}#{number}:{head}:{} -->",
+        &digest[..16]
+    )
 }
 
 /// Post `body` on the pull request once for this operation (`action` at `head`). The
@@ -162,11 +169,11 @@ async fn post_once(
     head: &str,
     body: &str,
 ) -> Result<()> {
-    let marker = operation_marker(action, repo, number, head);
+    let marker = operation_marker(action, repo, number, head, body);
     let comments = forge.issue_comments(repo, number).await?;
     if crate::bot::by_note_authors(&comments, &s.note_authors)
         .iter()
-        .any(|c| c.body.lines().any(|line| line.trim_end() == marker))
+        .any(|c| c.body.trim_end().lines().next_back() == Some(marker.as_str()))
     {
         return Ok(());
     }
@@ -410,6 +417,34 @@ mod tests {
                 .unwrap();
             assert_eq!(writes(&gh), 1, "{login} {action} {head}");
         }
+        // Other findings at the same head and action are another sendback, which a retry of
+        // the first does not stand for.
+        let gh = script(s.note_authors[0].as_str());
+        let forge = crate::forge::for_repo(&gh, &s, "alpha").unwrap();
+        post_once(
+            &forge,
+            &s,
+            "alpha",
+            7,
+            "Approved",
+            HEAD,
+            "[claude] Approved: other findings",
+        )
+        .await
+        .unwrap();
+        assert_eq!(writes(&gh), 1);
+        // A marker quoted before the footer is not the footer.
+        let marker = posted.lines().next_back().unwrap().to_string();
+        let quoted = format!("{marker}\nand something after it");
+        let list = serde_json::json!([{"user": {"login": s.note_authors[0]}, "body": quoted}]);
+        let gh = FakeGh::default()
+            .on("issues/7/comments?", &list.to_string())
+            .on("-X POST", "{}");
+        let forge = crate::forge::for_repo(&gh, &s, "alpha").unwrap();
+        post_once(&forge, &s, "alpha", 7, "Approved", HEAD, text)
+            .await
+            .unwrap();
+        assert_eq!(writes(&gh), 1);
     }
 
     #[test]

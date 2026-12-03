@@ -1882,6 +1882,7 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
         ));
     }
     lock.confirm("train merge").await?;
+    crate::forge::require_default_profile(settings, repo, "train")?;
     let merged = crate::forge::for_repo(gh, settings, repo)?
         .merge_into_branch(
             repo,
@@ -2731,6 +2732,7 @@ async fn sendback_conflict<G: crate::exec::Gh, I: Inspect>(
             .await?;
         }
         lock.confirm("train sendback comment").await?;
+        crate::forge::require_default_profile(settings, repo, "train")?;
         crate::forge::for_repo(gh, settings, repo)?
             .post_comment(repo, car.pr, body)
             .await?;
@@ -3461,6 +3463,7 @@ pub async fn leave_failed<G: crate::exec::Gh, I: Inspect>(
             ));
         }
         lock.confirm("train removal comment").await?;
+        crate::forge::require_default_profile(settings, repo, "train")?;
         crate::forge::for_repo(gh, settings, repo)?
             .post_comment(repo, car.pr, body)
             .await?;

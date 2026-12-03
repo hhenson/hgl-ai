@@ -748,8 +748,29 @@ struct ScopedGh<'a, G> {
 }
 
 impl<G: Gh> Gh for ScopedGh<'_, G> {
+    async fn update_branch_if(
+        &self,
+        url: &str,
+        branch: &str,
+        commit: &str,
+        expected: &str,
+        token: Option<&str>,
+    ) -> Result<()> {
+        self.gh
+            .update_branch_if(url, branch, commit, expected, token.or(self.token))
+            .await
+    }
+
     fn git_read_token(&self) -> Option<&str> {
         self.token.or_else(|| self.gh.git_read_token())
+    }
+
+    fn token_host(&self) -> Option<&str> {
+        if self.token.is_some() {
+            None
+        } else {
+            self.gh.token_host()
+        }
     }
 
     async fn landing_write(
@@ -987,26 +1008,6 @@ impl<G: Gh> GithubForge<'_, G> {
             self.full(repo)
         );
         Ok(exec::flatten(self.get_pages(&path).await?))
-    }
-
-    pub(crate) async fn post_issue_comment_created_at(
-        &self,
-        repo: &str,
-        number: u64,
-        body: &str,
-    ) -> Result<String> {
-        let path = format!("repos/{}/issues/{number}/comments", self.full(repo));
-        let scoped = self.scoped_gh();
-        let posted = exec::write(&scoped, "POST", &self.endpoint(&path), &[("body", body)]).await?;
-        posted["created_at"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                invalid(
-                    "request posted but response lacks created_at; retry to recover its decision record",
-                )
-            })
     }
 
     async fn read_bounded(&self, relative: &str, max: usize) -> Result<String> {

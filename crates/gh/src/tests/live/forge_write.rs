@@ -177,7 +177,7 @@ async fn a_hold_raised_between_an_entrys_read_and_its_write_stops_the_write() {
         (
             Fact::MergeClean { commit: sha('e') },
             "-X POST repos/hhenson/alpha/merges",
-            "-X PATCH",
+            "git-push-if",
             1,
             false,
         ),
@@ -262,7 +262,7 @@ async fn a_hold_raised_between_an_entrys_read_and_its_write_stops_the_write() {
                 .iter()
                 .skip_while(|c| !c.contains(after))
                 .skip(1)
-                .any(|c| c.contains(stopped) && c.contains("-X ")),
+                .any(|c| c.contains(stopped) && (c.contains("-X ") || c.starts_with("git-push-if"))),
             "case {i}: no write after the hold: {calls:?}"
         );
     }

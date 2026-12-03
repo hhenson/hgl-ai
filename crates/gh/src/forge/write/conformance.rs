@@ -75,6 +75,21 @@ pub(crate) enum Fact {
     /// A push comes after the branch was read and before the merge is applied to it: the
     /// branch then holds something the merge does not contain.
     MergeDestinationMovesDuringMerge,
+    /// The branch is set back to an ancestor of the expected head after it was read: a plain
+    /// fast-forward to the merge would still be accepted, the conditional update is not.
+    MergeDestinationRewoundDuringMerge,
+    /// The update of the branch failed and the branch still holds the expected head.
+    MergeUpdateFailsDestinationUnchanged,
+    /// Making the operation's temporary branch is forbidden.
+    MergeTemporaryBranchForbidden,
+    /// A branch of the operation's name exists and holds something else.
+    MergeTemporaryBranchIsForeign,
+    /// The destination was updated and the process stopped before cleaning up; the retry
+    /// finds it moved, and the operation's branch still there.
+    MergeReplayAfterPublication,
+    /// As a replay, but the branch under the operation's name holds something that is not
+    /// this operation's.
+    MergeReplayFindsAnotherBranch,
     MergeAnsweredWithoutCommit,
     ThreadOpen,
     ThreadResolved,
@@ -89,6 +104,8 @@ pub(crate) enum Fact {
     ReviewRecordedAsApproval,
     /// The forge records the review on another commit than asked.
     ReviewRecordedElsewhere,
+    /// The forge answers with a review that is still pending.
+    ReviewRecordedPending,
     IssueNew {
         number: u64,
     },
@@ -102,6 +119,11 @@ pub(crate) enum Fact {
     },
     /// The writer's issue quotes the marker inside a sentence, not on a line of its own.
     IssueQuotingTheMarker {
+        number: u64,
+    },
+    /// The writer's issue quotes this key's marker on an earlier line and ends with the
+    /// footer of another key.
+    IssueFooterOfAnotherKey {
         number: u64,
     },
     IssueAnsweredWithoutNumber,
@@ -123,6 +145,8 @@ pub(crate) trait Run {
     fn branch_moves(&self) -> usize;
     /// Requests that changed the merge destination ([`MERGE_BRANCH`]) and were accepted.
     fn destination_updates(&self) -> usize;
+    /// Requests that removed a branch.
+    fn removals(&self) -> usize;
     /// The ID of an open or resolved thread of pull request [`NUMBER`] (`ReviewThread::id`).
     fn thread(&self) -> String;
     /// A thread ID that no thread of pull request [`NUMBER`] has (another pull request's).
@@ -381,6 +405,7 @@ pub(crate) async fn branch_merges<H: Harness>(h: &H) {
         .unwrap();
     assert_eq!(outcome, BranchMergeOutcome::Merged { commit: sha('e') });
     assert_eq!(run.destination_updates(), 1);
+    assert_eq!(run.removals(), 1, "the operation's own branch is removed");
 
     let run = h.run(Fact::MergeRefused);
     let outcome = run
@@ -391,7 +416,7 @@ pub(crate) async fn branch_merges<H: Harness>(h: &H) {
     assert_eq!(outcome, BranchMergeOutcome::Refused);
     assert_eq!(run.destination_updates(), 0);
 
-    // The branch moved before the merge: nothing is written.
+    // The branch moved before the merge: nothing is written to it.
     let run = h.run(Fact::MergeDestinationMoved);
     let outcome = run
         .forge()
@@ -399,18 +424,71 @@ pub(crate) async fn branch_merges<H: Harness>(h: &H) {
         .await
         .unwrap();
     assert_eq!(outcome, BranchMergeOutcome::Moved);
-    assert_eq!(run.writes(), 0);
+    assert_eq!(run.destination_updates(), 0);
 
-    // A push came after the branch was read: the update of the branch is conditional on the
-    // expected head, so the branch is left as the push made it, and the merge is not reported.
-    let run = h.run(Fact::MergeDestinationMovesDuringMerge);
+    // A push came after the branch was read, to another commit or back to an ancestor of the
+    // expected head (which a plain fast-forward would accept): the update of the branch names
+    // the head it must still hold, so the branch is left as it is.
+    for fact in [
+        Fact::MergeDestinationMovesDuringMerge,
+        Fact::MergeDestinationRewoundDuringMerge,
+    ] {
+        let run = h.run(fact.clone());
+        let outcome = run
+            .forge()
+            .merge_into_branch(REPO, &merge(), &none())
+            .await
+            .unwrap();
+        assert_eq!(outcome, BranchMergeOutcome::Moved, "{fact:?}");
+        assert_eq!(run.destination_updates(), 0, "{fact:?}");
+    }
+    // A failed update of a branch that was not moved is an error, not a moved branch.
+    let run = h.run(Fact::MergeUpdateFailsDestinationUnchanged);
+    assert!(
+        run.forge()
+            .merge_into_branch(REPO, &merge(), &none())
+            .await
+            .is_err()
+    );
+
+    // Ownership of the operation's temporary branch: nothing is removed that was not made
+    // here or left by this operation, and a failed making is not cleaned up after.
+    let run = h.run(Fact::MergeTemporaryBranchForbidden);
+    assert!(
+        run.forge()
+            .merge_into_branch(REPO, &merge(), &none())
+            .await
+            .is_err()
+    );
+    assert_eq!(run.removals(), 0);
+    let run = h.run(Fact::MergeTemporaryBranchIsForeign);
+    assert!(
+        run.forge()
+            .merge_into_branch(REPO, &merge(), &none())
+            .await
+            .is_err()
+    );
+    assert_eq!(run.removals(), 0);
+    assert_eq!(run.destination_updates(), 0);
+    // A replay after the destination was published: it is Moved, and the branch the earlier
+    // attempt left is removed.
+    let run = h.run(Fact::MergeReplayAfterPublication);
     let outcome = run
         .forge()
         .merge_into_branch(REPO, &merge(), &none())
         .await
         .unwrap();
     assert_eq!(outcome, BranchMergeOutcome::Moved);
-    assert_eq!(run.destination_updates(), 0);
+    assert_eq!(run.removals(), 1);
+    // The same, with a branch of that name that is not this operation's: left alone.
+    let run = h.run(Fact::MergeReplayFindsAnotherBranch);
+    let outcome = run
+        .forge()
+        .merge_into_branch(REPO, &merge(), &none())
+        .await
+        .unwrap();
+    assert_eq!(outcome, BranchMergeOutcome::Moved);
+    assert_eq!(run.removals(), 0);
 
     let run = h.run(Fact::MergeAnsweredWithoutCommit);
     assert!(
@@ -557,6 +635,14 @@ pub(crate) async fn reviews<H: Harness>(h: &H) {
         );
         assert_eq!(run.writes(), 1);
     }
+    // A pending review is not a published comment.
+    let run = h.run(Fact::ReviewRecordedPending);
+    assert!(
+        run.forge()
+            .submit_review(REPO, NUMBER, HEAD, ReviewVerdict::Comment, "note", &none())
+            .await
+            .is_err()
+    );
     // What was recorded is what was asked for: an approval is not a request for changes.
     for verdict in [ReviewVerdict::RequestChanges, ReviewVerdict::Comment] {
         let run = h.run(Fact::ReviewRecordedAsApproval);
@@ -611,6 +697,7 @@ pub(crate) async fn issues<H: Harness>(h: &H) {
     for fact in [
         Fact::IssueEarlierByAnotherAuthor { number: 9 },
         Fact::IssueQuotingTheMarker { number: 9 },
+        Fact::IssueFooterOfAnotherKey { number: 9 },
     ] {
         let run = h.run(fact.clone());
         let made = run
