@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use hgl_ai_config::{ForgeProvider, ResolvedForge};
+use hgl_ai_config::{ForgeProvider, ResolvedRepo};
 use hgl_ai_proto::repo_key;
 use regex::Regex;
 use serde::Deserialize;
@@ -1050,22 +1050,38 @@ impl ProfileRoutingPort {
         }
     }
 
-    fn resolve_target(&self, repo: &str) -> Result<ResolvedForge> {
+    fn resolve_target(&self, repo: &str) -> Result<ResolvedRepo> {
         let key = repo_key(repo);
         match self.role {
-            PortRole::WorkingFork => match &self.settings.forge {
-                Some(forge) => forge
-                    .resolve_repo(
-                        &key,
-                        &self.settings.owner,
-                        self.settings.clone_url_template(),
-                    )
-                    .map_err(invalid),
-                None => Err(invalid(format!(
-                    "configure [forge] named profiles (or [release.repos.{key}] fork_url) for the working fork"
-                ))),
-            },
+            PortRole::WorkingFork => {
+                if self.settings.forge.is_none() {
+                    return Err(invalid(format!(
+                        "configure [forge] named profiles (or [release.repos.{key}] fork_url) for the working fork"
+                    )));
+                }
+                if let Some(resolved) = self.settings.forge_repos.get(&key) {
+                    return Ok(resolved.clone());
+                }
+                self.settings
+                    .forge
+                    .as_ref()
+                    .expect("checked is_some above")
+                    .resolve_repo(&key)
+                    .map_err(invalid)
+            }
             PortRole::PublicRelease => {
+                if let Some(profile) = &self.settings.release_profile {
+                    return Ok(ResolvedRepo {
+                        repo: key.clone(),
+                        profile_id: profile.profile_id.clone(),
+                        provider: profile.provider,
+                        owner: profile.owner.clone(),
+                        web_base: profile.web_base.clone(),
+                        api_base: profile.api_base.clone(),
+                        clone_url: profile.clone_url_for(&key),
+                        legacy_github: profile.legacy_github,
+                    });
+                }
                 if let Some(profile_id) = self
                     .settings
                     .release_config
@@ -1077,31 +1093,39 @@ impl ProfileRoutingPort {
                             "release.profile references {profile_id:?} but [forge] is not configured"
                         ))
                     })?;
-                    return forge
-                        .resolve_profile(
-                            profile_id,
-                            None,
-                            &self.settings.owner,
-                            self.settings.clone_url_template(),
-                        )
-                        .map_err(invalid);
+                    let profile = forge.resolve_profile(profile_id).map_err(invalid)?;
+                    return Ok(ResolvedRepo {
+                        repo: key.clone(),
+                        profile_id: profile.profile_id.clone(),
+                        provider: profile.provider,
+                        owner: profile.owner.clone(),
+                        web_base: profile.web_base.clone(),
+                        api_base: profile.api_base.clone(),
+                        clone_url: profile.clone_url_for(&key),
+                        legacy_github: profile.legacy_github,
+                    });
                 }
                 // Preserve legacy `[github]` fallback when `release.profile` is omitted.
-                let legacy_clone = self.settings.clone_url_template();
-                Ok(ResolvedForge {
+                let legacy_clone = self
+                    .settings
+                    .clone_url_template()
+                    .replace("{owner}", &self.settings.owner)
+                    .replace("{repo}", &key);
+                Ok(ResolvedRepo {
+                    repo: key,
                     profile_id: "legacy-github".into(),
                     provider: ForgeProvider::Github,
                     owner: self.settings.owner.clone(),
-                    web_base: None,
-                    api_base: None,
-                    clone_url: (!legacy_clone.trim().is_empty()).then(|| legacy_clone.to_string()),
+                    web_base: String::new(),
+                    api_base: String::new(),
+                    clone_url: legacy_clone,
                     legacy_github: true,
                 })
             }
         }
     }
 
-    fn credential_file_for(&self, resolved: &ResolvedForge) -> Option<&str> {
+    fn credential_file_for(&self, resolved: &ResolvedRepo) -> Option<&str> {
         if let Some(path) = self
             .settings
             .release_config
@@ -1121,9 +1145,8 @@ impl ProfileRoutingPort {
         let override_url = self.url_override(&key);
 
         // Always preserve configured API metadata lookup even when `[release.repos.<repo>]`
-        // overrides the Git clone URL and even when the profile omits `clone_url`.
-        // Commit-text fallback (`LocalGitProvider`) is strictly limited to local Git fixtures
-        // with no configured API.
+        // overrides the Git clone URL. Commit-text fallback (`LocalGitProvider`) is strictly
+        // limited to local Git fixtures with no configured API.
         let resolved = if self.role == PortRole::WorkingFork && self.settings.forge.is_none() {
             if let Some(url) = override_url {
                 if is_local_git_url(url) {
@@ -1146,30 +1169,31 @@ impl ProfileRoutingPort {
 
         let effective_clone = override_url
             .map(str::to_string)
-            .or_else(|| resolved.clone_url.clone());
+            .unwrap_or_else(|| resolved.clone_url.clone());
 
-        if resolved.api_base.is_none()
-            && let Some(url) = effective_clone.as_deref()
-            && is_local_git_url(url)
-        {
+        if resolved.api_base.is_empty() && is_local_git_url(&effective_clone) {
             let mut overrides = BTreeMap::new();
             if let Some(ov) = override_url {
                 overrides.insert(key, ov.to_string());
             }
             return Ok(Box::new(LocalGitProvider::new(
                 resolved.owner,
-                resolved.clone_url.unwrap_or_else(|| url.to_string()),
+                if resolved.clone_url.is_empty() {
+                    effective_clone
+                } else {
+                    resolved.clone_url
+                },
                 overrides,
             )));
         }
 
         let token_file = self.credential_file_for(&resolved);
         let token = token_file.map(read_token_file).transpose()?;
-        let provider_clone = effective_clone.unwrap_or_default();
+        let api_base_opt = (!resolved.api_base.is_empty()).then_some(resolved.api_base.as_str());
 
         match resolved.provider {
             ForgeProvider::Forgejo => {
-                let api_base = resolved.api_base.ok_or_else(|| {
+                let api_base = api_base_opt.ok_or_else(|| {
                     invalid(format!(
                         "Forgejo profile {:?} requires api_base",
                         resolved.profile_id
@@ -1177,14 +1201,13 @@ impl ProfileRoutingPort {
                 })?;
                 Ok(Box::new(ForgejoProvider::new(
                     resolved.owner,
-                    api_base,
-                    provider_clone,
+                    api_base.to_string(),
+                    effective_clone,
                     token,
                 )?))
             }
             ForgeProvider::Github => {
-                let api_base =
-                    require_github_api_base(resolved.api_base.as_deref(), &resolved.profile_id)?;
+                let api_base = require_github_api_base(api_base_opt, &resolved.profile_id)?;
                 // Prefer direct HTTP when a private token is configured (works on
                 // forge-only hosts without `gh` on PATH and routes to exact `api_base`).
                 match (&token, &self.gh_factory) {
@@ -1194,14 +1217,14 @@ impl ProfileRoutingPort {
                             gh,
                             resolved.owner,
                             api_base,
-                            provider_clone,
+                            effective_clone,
                             token,
                         )?))
                     }
                     _ => Ok(Box::new(GithubProvider::new_http(
                         resolved.owner,
                         api_base,
-                        provider_clone,
+                        effective_clone,
                         token,
                     )?)),
                 }
@@ -1219,12 +1242,13 @@ impl ReleaseForgePort for ProfileRoutingPort {
             return Ok(GitEndpoint::unauthenticated(override_url.to_string()));
         }
         let resolved = self.resolve_target(&key)?;
-        let url = resolved.clone_url_for(&key).ok_or_else(|| {
-            invalid(format!(
+        if resolved.clone_url.trim().is_empty() {
+            return Err(invalid(format!(
                 "forge profile {:?} has no configured clone_url",
                 resolved.profile_id
-            ))
-        })?;
+            )));
+        }
+        let url = resolved.clone_url.clone();
         let auth = if is_local_git_url(&url) {
             GitAuth::None
         } else {
@@ -1267,10 +1291,20 @@ pub fn providers_from_settings(
     if !settings.owner.trim().is_empty() {
         owners.insert(settings.owner.clone());
     }
+    for resolved in settings.forge_repos.values() {
+        if !resolved.owner.trim().is_empty() {
+            owners.insert(resolved.owner.clone());
+        }
+    }
+    if let Some(profile) = &settings.release_profile
+        && !profile.owner.trim().is_empty()
+    {
+        owners.insert(profile.owner.clone());
+    }
     if let Some(forge) = &settings.forge {
         for profile in forge.profiles.values() {
-            if let Some(owner) = &profile.owner {
-                owners.insert(owner.clone());
+            if !profile.owner.trim().is_empty() {
+                owners.insert(profile.owner.clone());
             }
         }
         for ov in forge.repos.values() {
