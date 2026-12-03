@@ -1900,6 +1900,7 @@ impl<F: Forge> Forge for Guarded<'_, F> {
 }
 
 #[cfg(test)]
+#[path = "forge/conformance_2b_test.rs"]
 mod conformance_2b;
 #[cfg(test)]
 mod tests;
