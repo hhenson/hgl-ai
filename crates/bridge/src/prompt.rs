@@ -1022,8 +1022,10 @@ note = "console phases"
         let ready = Note::new(seat("w1"), seat("claude"), Kind::Ready, "[codex] Ready");
         let p = build(&c, &[(1, 1, &ready)]);
         for needle in [
-            "old bot threads go where that row's note says",
+            "old bot threads on every PR, routine or substantive, go where any `review:` row's note says",
+            "routine changes and merge checks: models kimi-code/k3.1-pro (prefer DeepSeek off-peak (hgl-ai#545); review bot off: old bot threads go to hgl-ai#756)",
             "old bot threads go to hgl-ai#756",
+            "land on architect sign-off or exact-head owner approval, all its owner questions cleared",
             "Where the runbook or fleet policy gives a bot thread a disposition, follow it; \
              otherwise a P0/P1 bot thread is a reviewer finding",
         ] {

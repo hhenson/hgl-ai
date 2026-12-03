@@ -14,7 +14,7 @@ GitHub access:
 Reviewer choice:
 - Never the author's family. Use the coordinator's review pool where one is configured.
 - By hand: the first matching `[[fleet.prefer]]` row whose work starts `review:`, within its hours, following its note.
-- With the review bot off, reviewer seats are the review; old bot threads go where that row's note says.
+- With the review bot off, reviewer seats are the review; old bot threads on every PR, routine or substantive, go where any `review:` row's note says, whichever row picked the reviewer.
 
 Tick checklist:
 1. Every Ready with no routing decision, or an `escalate` one, gets a reviewer (`hgl-ai route list`); route by hand Readys from hosts without routing config.

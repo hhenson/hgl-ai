@@ -632,10 +632,10 @@ mod tests {
         // Each row whole, in order, with its ordered models and note; the last row included.
         let policy = render(&c);
         let rows = [
-            "  - any class, work review: hgl_spec and hgl_core PRs: models gpt-6.2-astra, gemini-4-carbon (Astra high, then Carbon high (hgl-ai#641); hgl_spec also needs an architect sign-off receipt and no open owner question)\n",
+            "  - any class, work review: hgl_spec and hgl_core PRs: models gpt-6.2-astra, gemini-4-carbon (Astra high, then Carbon high (hgl-ai#641); land on architect sign-off or exact-head owner approval, all its owner questions cleared; reviewer family other than the architect)\n",
             "  - any class, work review: Kimi-authored code: models gemini-4-neon, gemini-4-carbon (Carbon only for very complicated reviews)\n",
             "  - any class, work review: substantive work: models gpt-6.2-astra (review bot off: reviewer seats are the review; old bot threads go to hgl-ai#756)\n",
-            "  - any class, work review: routine changes and merge checks: models kimi-code/k3.1-pro (prefer DeepSeek off-peak (hgl-ai#545))\n",
+            "  - any class, work review: routine changes and merge checks: models kimi-code/k3.1-pro (prefer DeepSeek off-peak (hgl-ai#545); review bot off: old bot threads go to hgl-ai#756)\n",
         ];
         let mut at = 0;
         for row in rows {
