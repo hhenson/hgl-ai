@@ -30,7 +30,7 @@ use hgl_ai_proto::{KV_STATE, check_state_key, utc_now_stamp};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-use crate::leases::{stream_identity, stream_state};
+use crate::leases::{stream_identity, stream_state, stream_state_with_messages};
 use crate::{
     Bus, BusError, Lease, Result, check_kv_key, check_value_size, entry_at, live_entry_at, nats,
 };
@@ -250,41 +250,6 @@ async fn find_incarnation_anchor(
         };
         if let Some(entry) = live_entry_at(store, url, key).await? {
             return Ok(Some((subject, entry.revision)));
-        }
-    }
-    Ok(None)
-}
-
-/// Find a subject distinct from `probe_key` whose stored revision differs from `own`, so
-/// asserting `own` on that subject rejects on a healthy server (`10071`) but would be
-/// accepted if the server ignored `Nats-Expected-Last-Subject-Sequence-Subject`.
-async fn find_selector_probe_subject(
-    store: &kv::Store,
-    url: &str,
-    bucket: &str,
-    bucket_id: i128,
-    probe_key: &str,
-    own: u64,
-) -> Result<Option<String>> {
-    if let Some((subj, rev)) = find_incarnation_anchor(store, url, bucket, bucket_id).await?
-        && rev != own
-    {
-        return Ok(Some(subj));
-    }
-    let prefix = format!("$KV.{bucket}.");
-    let probe_subject = format!("{prefix}{probe_key}");
-    let subjects = stream_subjects_at(store, url, &format!("{prefix}>")).await?;
-    for subject in subjects {
-        if subject == probe_subject {
-            continue;
-        }
-        let Some(key) = subject.strip_prefix(&prefix) else {
-            continue;
-        };
-        if let Some(entry) = entry_at(store, url, key).await?
-            && entry.revision != own
-        {
-            return Ok(Some(subject));
         }
     }
     Ok(None)
@@ -619,18 +584,22 @@ impl Bus {
     }
 
     /// Whether this hub enforces:
-    /// 1. `Nats-Expected-Last-Sequence` (10071, rejecting even on an empty stream),
+    /// 1. `Nats-Expected-Last-Sequence` (10071, asserting an unreachable sequence so a
+    ///    delayed probe can never commit on an empty or replacement stream),
     /// 2. `Nats-Expected-Last-Subject-Sequence-Subject` combined with a matching
-    ///    `Nats-Expected-Last-Sequence`, asserting `probe_key`'s own revision against a
-    ///    distinct subject with a different revision (10071 with the stream tip unchanged;
-    ///    a server ignoring the selector checks `probe_key` and accepts), and
+    ///    `Nats-Expected-Last-Sequence`, asserting `probe_key`'s own revision `cur_own`
+    ///    against a replacement-safe selector (`$KV.<bucket>.>` when `cur_own == 0`, whose
+    ///    last sequence is `>= 1` in any non-empty incarnation; a fresh random absent
+    ///    subject when `cur_own > 0`, whose last sequence is `0` in every incarnation). A
+    ///    healthy server refuses with 10071 without advancing either the current or any
+    ///    replacement stream; a server ignoring the selector checks `probe_key` and accepts.
     /// 3. `Nats-Expected-Last-Msg-Id` combined with a matching `Nats-Expected-Last-Sequence`
     ///    (strictly 10070 `WrongLastMessageId`, retrying or failing closed on 10071).
     ///
     /// Checked once per connected server id (re-checked after reconnecting to another
     /// server). Every probe carries a unique `Nats-Msg-Id` and performs no cleanup write on
     /// refusal or unexpected acceptance. Fails closed with [`BusError::FenceUnsupported`]
-    /// if any probe is accepted, no non-probe subject exists to distinguish revisions,
+    /// if any probe is accepted, the stream has no live key to distinguish revisions,
     /// races persist past retries, `probe_key` moves, or the server is below
     /// [`FENCE_MIN_SERVER`].
     pub(crate) async fn stream_fence_check(
@@ -652,15 +621,15 @@ impl Bus {
         }
         check_server_version(&info.version)?;
         let own = last_revision(store, &self.url, probe_key).await?;
-        let (bucket_id, tip) = stream_state(store, &self.url).await?;
+        let (bucket_id, tip, messages) = stream_state_with_messages(store, &self.url).await?;
 
-        // Probe 1: Nats-Expected-Last-Sequence != tip (uses `own` when `own < tip`, or a
-        // future sequence when `own == tip` so a healthy empty stream rejects with 10071
-        // without committing anything).
-        let seq_expected = if own < tip {
-            own
+        // Probe 1: Nats-Expected-Last-Sequence strictly unreachable on any live or
+        // replacement stream (never 0 or a low sequence that a recreated bucket could
+        // match). Rejects cleanly with 10071 even on an empty stream.
+        let seq_expected = if tip == u64::MAX {
+            u64::MAX - 1
         } else {
-            tip.saturating_add(1_000_000)
+            u64::MAX
         };
         let probe1_id = format!("hgl.probe.{bucket_id}.{}", crate::lease_token());
         match self
@@ -692,32 +661,40 @@ impl Bus {
             Err(PublishFencedError::Other(e)) => return Err(e),
         }
 
-        if tip == 0 {
+        if tip == 0 || (own == 0 && messages == 0) {
             return Err(BusError::FenceUnsupported(format!(
-                "{bucket} is empty: no non-probe key exists to prove subject-selector fencing"
+                "{bucket} has no live key to prove subject-selector fencing"
             )));
         }
 
-        // Probe 2: matching stream sequence + distinct subject expecting `probe_key`'s own
-        // revision (`own != selected_rev`). A server honoring the subject selector refuses
-        // with 10071 and an unchanged tip; a server ignoring the selector checks `probe_key`
-        // (`own == own`) and accepts.
+        // Probe 2: matching stream sequence + replacement-safe selector expecting
+        // `probe_key`'s own revision `cur_own`.
+        // - When `cur_own == 0`, select `$KV.<bucket>.>`: in both the current stream and
+        //   any replacement bucket that has a successor's anchor/epoch, `$KV.<bucket>.>`
+        //   has last sequence >= 1 != 0 (and an empty replacement bucket fails `token >= 1`).
+        // - When `cur_own > 0`, select a fresh random absent subject: its last sequence is
+        //   0 != `cur_own` in every incarnation.
+        // A server honoring the selector refuses with 10071 without mutating either stream;
+        // a server ignoring the selector checks `probe_key` (`cur_own == cur_own`) and accepts.
         let mut incarnation_proved = false;
         for _ in 0..FENCE_CHECK_ATTEMPTS {
-            let (cur_id, cur_tip) = stream_state(store, &self.url).await?;
+            let (cur_id, cur_tip, cur_messages) =
+                stream_state_with_messages(store, &self.url).await?;
             let cur_own = last_revision(store, &self.url, probe_key).await?;
             if cur_own != own {
                 return Err(BusError::FenceUnsupported(format!(
                     "{bucket}/{probe_key} was written during the stream fence check, so its refusal proves nothing; try again"
                 )));
             }
-            let Some(selected_subj) =
-                find_selector_probe_subject(store, &self.url, bucket, cur_id, probe_key, cur_own)
-                    .await?
-            else {
+            if cur_tip == 0 || (cur_own == 0 && cur_messages == 0) {
                 return Err(BusError::FenceUnsupported(format!(
-                    "{bucket} has no non-probe key to prove subject-selector fencing"
+                    "{bucket} has no live key to prove subject-selector fencing"
                 )));
+            }
+            let selected_subj = if cur_own == 0 {
+                format!("$KV.{bucket}.>")
+            } else {
+                format!("$KV.{bucket}.inc.probe.{}", crate::lease_token())
             };
             let probe2_id = format!("hgl.probe.{cur_id}.{}", crate::lease_token());
             match self
@@ -742,7 +719,7 @@ impl Bus {
                         incarnation_proved = true;
                         break;
                     }
-                    // Concurrent write raced the tip; retry.
+                    // Concurrent write or stream replacement raced the tip; retry.
                 }
                 Err(PublishFencedError::WrongLastMessageId) => {
                     return Err(BusError::FenceUnsupported(format!(
@@ -768,6 +745,11 @@ impl Bus {
         let mut msg_id_proved = false;
         for _ in 0..FENCE_CHECK_ATTEMPTS {
             let (cur_id, cur_tip) = stream_state(store, &self.url).await?;
+            if cur_tip == 0 {
+                return Err(BusError::FenceUnsupported(format!(
+                    "{bucket} became empty during the message-id fence check; try again"
+                )));
+            }
             let mismatch = format!("hgl.probe.mismatch.{}", crate::lease_token());
             let probe3_id = format!("hgl.probe.{cur_id}.{}", crate::lease_token());
             match self

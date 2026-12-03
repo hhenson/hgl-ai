@@ -245,14 +245,26 @@ impl Bus {
     }
 }
 
-/// The creation time (nanoseconds) and newest stream sequence of a bucket's stream, read
-/// fresh (never from `Store::status`'s cached info).
-pub(crate) async fn stream_state(store: &kv::Store, url: &str) -> Result<(i128, u64)> {
+/// The creation time (nanoseconds), newest stream sequence, and stored message count of a
+/// bucket's stream, read fresh (never from `Store::status`'s cached info).
+pub(crate) async fn stream_state_with_messages(
+    store: &kv::Store,
+    url: &str,
+) -> Result<(i128, u64, u64)> {
     let info = fresh_stream_info(store, url).await?;
     Ok((
         info.created.unix_timestamp_nanos(),
         info.state.last_sequence,
+        info.state.messages,
     ))
+}
+
+/// The creation time (nanoseconds) and newest stream sequence of a bucket's stream, read
+/// fresh (never from `Store::status`'s cached info).
+pub(crate) async fn stream_state(store: &kv::Store, url: &str) -> Result<(i128, u64)> {
+    stream_state_with_messages(store, url)
+        .await
+        .map(|(created, seq, _)| (created, seq))
 }
 
 /// The `max_age` of a bucket's stream, read fresh (preserving `Unreachable` on timeout).
