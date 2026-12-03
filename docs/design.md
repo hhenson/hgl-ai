@@ -2995,7 +2995,9 @@ far heavier service and another API). Forgejo is the owner's choice (§12.10 A).
   taken up (below); every landing the hub recorded has its commit in Git; a pull request the database shows open whose head is in `main` is closed as
   landed; a pull request or issue the hub's records name and the database lacks is
   listed for the controller; `public` and the release record are set from GitHub's
-  `main` when GitHub is ahead. A restore drill covering these states, with the hub's
+  `main` when GitHub is ahead, and a lost record is rebuilt by the baseline's rows
+  of §12.8, from the confirmed release's trailer or from `public`, with no archive.
+  A restore drill covering these states, with the hub's
   store lost as well, passes before a repository's first landing on the forge (§12.8).
   A staged merge that `main` lacks was never acknowledged. When the restored stores
   still name its pull request, that pull request is open and goes through the gate
@@ -3008,34 +3010,39 @@ far heavier service and another API). Forgejo is the owner's choice (§12.10 A).
   no issue or pull-request number be issued at or below the highest one named by the
   hub's records, the task trees or the staged refs. A provider that cannot ensure it
   returns `cannot satisfy` and the pass stops for the controller.
-- **FORGE-4 — Identities and custody** (*proposed*). Forge users: one per bridge host,
-  one each for the coordinator, the lander and the release service, and the owner as
+- **FORGE-4 — Identities and custody** (*proposed*). Custody follows ACCESS-4 as
+  landed: each machine's bridge holds the write credential and nothing is built on
+  the hub for writes. Forge users: one per bridge host, one each for the coordinator,
+  the lander, the train runner and the release service, and the owner as
   administrator; a seat is named in the text as now. API limits are off for them.
   Branch protection lets only the lander's user move `main`, so the owner's merge token
   and the code-owner approval leave the landing path.
 
   | Token | Held by | Can |
   | --- | --- | --- |
-  | bridge host | that host's bridge, as §11 places the GitHub credential (hgl-ai#755, decisions A and C) | push task branches; open and comment on pull requests and issues. Never `main` |
+  | bridge host | that machine's bridge, where ACCESS-4 places the write credential | every catalogue operation and task-branch push for the seats on that machine, the controller's verbs included (ACCESS-20), and triage's and the architect's. Never `main` |
   | coordinator | the coordinator's user on the hub | read; for intake (FORGE-11) create issues, push `intake/*` branches and open their pull requests |
-  | §11's services that write for the controller, triage and the architect | each its own user on the hub | the catalogue's operations for those roles. Never `main` |
+  | train runner | the train runner (§10.6), as ACCESS-4 | the train's steps. Never `main` |
   | builder | each builder | read |
   | lander, release | their own users on the hub, as the lander's is today, with the gate's configuration owned by root as now | move `main`; write `public` and release refs |
   | release App's private key (FORGE-10) | the release service's user, alone | push a candidate and move GitHub's `main` on a repository released back |
-  | fleet App's private key | a token service under its own user on the hub | mint installation tokens narrowed to one caller's repositories and permissions: the coordinator (read checks and outside items, reply, start a workflow), the train runner (batch and `pins sync` on a repository GitHub serves), a bridge host (a repository GitHub serves, as §11 places it). No ruleset admits this App |
+  | fleet App's private key | a token service under its own user on the hub | mint installation tokens narrowed to one caller's repositories and permissions: the coordinator (read checks and outside items, reply, start a workflow), the train runner (batch and `pins sync` on a repository GitHub serves), a bridge host, whose `token_file` for a repository GitHub serves is refreshed from it. No ruleset admits this App |
 
   The coordinator, the train runner and the bridges never hold an App's key. A
   narrowed installation token is taken to keep its App's ruleset bypass (§12.11), so
   the App that may move a public `main` is a separate one and only the release
-  service can mint for it.
+  service can mint for it. An installation token expires within the hour, so the
+  token service is the one place a credential is issued at run time, which ACCESS-4
+  otherwise avoids. It touches only the GitHub provider once the bot's token is
+  retired (slice 9); the forge's tokens are set up once per machine.
 
-  A repository is cut over only after §11's step in which the bridge carries every
+  A repository is cut over only after §11.6's phase 1 has the bridge carrying every
   write for the seats that work on it (ACCESS-10); no turn is given a forge token. The
   bridge admits a write by the turn it started and the task record of ACCESS-19, so a
   seat whose task was reassigned loses the write at once; the forge sees only the host.
-  Until turns are confined (hgl-ai#755, decision C, step 2) a turn on a shared
-  unconfined login can read its bridge's token. That is detected by the canary, not
-  prevented, exactly as §11 states for GitHub; such a token cannot land or release.
+  Until turns are confined (§11.6's phase 2, ACCESS-27) a turn on an unconfined
+  login can read its bridge's token. That is not prevented, and is seen only as far
+  as ACCESS-5 states for GitHub; such a token cannot land or release.
 - **FORGE-5 — The gate on the forge** (*proposed*). The gate reads the same facts
   through the port whichever provider answers: the pull request and its head, the tier
   evidence, owner questions and unresolved findings. Builder verdicts are also posted
@@ -3069,16 +3076,16 @@ far heavier service and another API). Forgejo is the owner's choice (§12.10 A).
 
   The commit is made directly from the tree, not by a merge, so it cannot conflict and
   the two modes can alternate. A full release after a squash also carries the commits
-  the squash left out. `public` is written by nothing else.
+  the squash left out. `public` is written by nothing else, but for the baseline of
+  §12.8.
 - **FORGE-16 — The changelog** (*proposed*). Every release commit names the fork commit
   it released in a `Fork-Commit` trailer. M-prev, the fork commit of the last confirmed
   release, is read from the trailer of GitHub's `main`; the release record holds a copy
   that must agree. So a hub restored from an older copy still finds the predecessor of
-  a squash made since. The first release after a cut-over finds no trailer: the tip
-  of GitHub's `main` must then be the import commit that the cut-over recorded
-  (§12.8, step 3), which the fork's `main` contains, and M-prev is that commit. Any
-  other tip with no trailer, one the fork happens to contain included, is an alert
-  and nothing is released. The release commit's message lists each change
+  a squash made since. Before the first release there is no trailer to
+  read: GitHub's `main` must then be the record's baseline B (§12.8), and M-prev is
+  B. Any other tip that is not a confirmed release, one the fork happens to contain
+  included, is an alert and nothing is released. The release commit's message lists each change
   between M-prev and M: the first-parent merges of the fork's `main` in that range,
   after checking that M-prev is an ancestor of M. Walking from the last release commit
   instead would list a squashed release's changes twice. Each change is joined to its
@@ -3339,7 +3346,8 @@ far heavier service and another API). Forgejo is the owner's choice (§12.10 A).
 The release record `HGL_BUILD/release-back.<repo>` has no age limit. P is the last
 confirmed release, M the fork commit to release, R the release commit.
 
-1. Take the per-repository release lease. Read P and M-prev from the record and check that
+1. Take the per-repository release lease. Make sure of the baseline (§12.8). Read P
+   and M-prev from the record and check that
    GitHub's `main` is P. Choose M (FORGE-17 for a version; else the fork's `main`).
 2. Check FORGE-8. Build the manifest (FORGE-16).
 3. Store the attempt: its id, P, M, M's tree, the history, the tag if any.
@@ -3408,20 +3416,42 @@ and 4 remain. Step 2 fences both writers: GitHub's `main` is closed, and the
 operator's merges stop before the provider's lander is admitted, so two landers never
 hold the forge's `main` together.
 
-Those repositories skipped step 3, so nothing stored their import commit. A release
-back and a going back each begin, under the release lease, by making sure of it:
+Those repositories skipped step 3, so nothing wrote their baseline.
 
-- The source is `refs/heads/main` of the repository's mirror in slice 0's archive
-  (hgl-ai#824), which was verified against GitHub at the import. Never GitHub's
-  `main` of today, and never the fork's.
-- Record empty: the fork's `main` must contain that commit, however far the fork has
-  advanced. It is then stored with a create-only write, so a restart or a second
-  process stores it once and reads the same value.
-- Record already holding one: it must equal the archive's. A difference stops the
-  operation with an alert; nothing is overwritten.
-- No archived ref, or one the fork does not contain: stop with an alert.
+**The baseline.** A release record begins with a baseline: the import commit B, the
+first P equal to B, and the forge branch `public` at B. Step 3 writes it. A release
+back and a going back each begin, under the release lease, by making sure of it, by
+the first row that applies:
 
-Only then is a trailerless GitHub `main` judged (FORGE-16, and step 3 of going back).
+| Record | `public` | Then |
+| --- | --- | --- |
+| a confirmed release | any | nothing here; §12.6 and FORGE-15 govern. No archive is read |
+| B, no confirmed release | absent | create `public` at B, create-only; set P to B if unset |
+| B, no confirmed release | at B | set P to B if unset |
+| B, no confirmed release | elsewhere | alert and stop; nothing is overwritten |
+| empty | present | a restore lost the record (FORGE-15). GitHub's `main` must equal `public`. With a `Fork-Commit` trailer the confirmed release is rebuilt from it, its tree and ancestry checked; without one, B and P are stored as `public`'s commit. A mismatch alerts and stops |
+| empty | absent, and configuration names a legacy archive for the repository | the legacy bootstrap below |
+| empty | absent, no legacy archive | stop: the repository has not been through step 3. A scratch or future repository gets its baseline from step 3's write, which is a command of its own |
+
+Legacy bootstrap. It serves only the repositories imported on 2026-12-03 ahead of
+step 3; configuration names the archive per repository and nothing else reads it. A
+is `refs/heads/main` of the repository's mirror in slice 0's archive (hgl-ai#824),
+verified against GitHub at the import. All of these must hold, or it alerts and
+stops with nothing written:
+
+- the archive has that ref, and the fork's `main` contains A, however far the fork
+  has advanced;
+- GitHub's `main` is exactly A, which carries no trailer;
+- no release is confirmed.
+
+Then B and P are stored as A in one create-only write, and `public` is created at A,
+create-only. Stopped between the two writes, the second row finishes it. Two
+processes store each once.
+
+A repository that went back and is cut over again starts a new baseline. Going back
+closes the release record at G. Step 3 then stores the newer B, sets P and moves
+`public` to it: the one time `public` is set other than by a release, and only on a
+closed record. No archive is read.
 
 A repository's cut-over, in order:
 
@@ -3433,7 +3463,7 @@ A repository's cut-over, in order:
 3. Final import, by Forgejo's importer where it can read every item, else from an
    archive taken as slice 0's was and loaded with GitHub unreachable, so a throttled
    or revoked token does not stop it. Reconcile: the forge's `main` is GitHub's commit,
-   which is stored in the release record as the import commit;
+   and the baseline is written from it (above);
    every open pull
    request has GitHub's head; task records and trees point at the forge. Receipts and
    verdicts are keyed by commit and stay valid.
@@ -3449,20 +3479,20 @@ fork's `main` (FORGE-6), so the two tips are not compared as commits.
 2. Take the repository's release lease and finish any attempt the record holds open,
    by §12.6's recovery table: a `promoting` attempt is sent again or confirmed, and a
    `confirmed` one has its owed steps done, `public` included. An attempt that
-   cannot be finished stops here. Then, still under the lease, read F, the forge's
+   cannot be finished stops here. Make sure of the baseline (above). Then, still
+   under the lease, read F, the forge's
    `main`; G, GitHub's `main`; and the release record.
 3. Find M-G, the fork commit that G released, as FORGE-16 does:
-   - G has no `Fork-Commit` trailer: G must be the import commit stored in the
-     release record, with no confirmed release recorded and `public` at it. M-G is
-     G. Containment in F is not enough: a later fork commit copied to GitHub would
-     pass it.
-   - G has the trailer: G must be the record's confirmed R and equal `public`; M-G
-     is its trailer, must be the record's M and must be F or an ancestor of F; G's
-     tree must equal M-G's.
+   - No release is confirmed: G must be the record's baseline B, with `public` at
+     it. M-G is G. Containment in F is not enough: a later fork commit copied to
+     GitHub would pass it.
+   - A release is confirmed: G must be the record's confirmed R and equal `public`;
+     M-G is its `Fork-Commit` trailer, must be the record's M and must be F or an
+     ancestor of F; G's tree must equal M-G's.
    - Anything else is an alert, and nothing is reopened.
 4. GitHub is complete when M-G is F and F is reachable from G: G is F itself, or G
-   is a full-history release of F. Then reopen GitHub's `main` and switch the
-   provider. Landings on GitHub continue from G.
+   is a full-history release of F. Then close the release record at G, reopen
+   GitHub's `main` and switch the provider. Landings on GitHub continue from G.
 5. Otherwise something is outstanding: the changes between M-G and F, or the
    commits a squash left out. A release back at F with full history is confirmed
    first (§12.6), and step 2 is read again. For going back a squash is refused,
@@ -3488,7 +3518,7 @@ integration tier (hgl-ai#305).
 | FORGE-6 | full, squash, full again: each release commit's tree equals the fork's; after the third every fork commit is reachable from `public`; a fork change that would conflict in a merge still releases |
 | FORGE-8 | a pin to a commit that is not public refuses the release; releasing in pin order, a squash of hgl_spec, whose tree has no pins, is refused while hgl-compiler's fork `main` pins an hgl_spec commit that is not public, and allowed once every pin is public; an incomplete read of the pins refuses; a pin to a commit an earlier squash left out refuses the pinning repository's release until a full release of the pinned one |
 | FORGE-9 | a failed, a skipped and an absent required job each leave GitHub's `main` unmoved and alert once; two attempts with the same parents, tree and manifest have different commits; a green run at R from another ref, and a same-named job of another workflow, do not release; a title containing `[skip ci]` still gets its run; the fourth attempt in a day waits |
-| FORGE-16 | a squash release after `landed.log` has rolled over lists every change with its title and the right public issue numbers; squash, then another release: no change, `Fixes` line or reply of the first is repeated; a squash released after the hub's last copy, then the hub restored: M-prev comes from the trailer on GitHub's `main` and the next release lists nothing twice; a record that disagrees with the trailer alerts; the first release after a cut-over, from the recorded import commit with no trailer, lists exactly the changes landed on the forge; a trailerless tip that is a later fork commit, not the recorded import commit, alerts and releases nothing; a repository imported before the cut-over order, its record empty and its fork advanced: the first release stores the archived `refs/heads/main` as the import commit and accepts a GitHub `main` at that commit, and alerts on any other trailerless tip; stopped between reading the archive and the write, and two processes at once, the value is stored once; a stored value that differs from the archive's stops the release and overwrites nothing; an archive without the ref stops it; a later tip with no trailer that the fork does not contain alerts and releases nothing |
+| FORGE-16 | a squash release after `landed.log` has rolled over lists every change with its title and the right public issue numbers; squash, then another release: no change, `Fixes` line or reply of the first is repeated; a squash released after the hub's last copy, then the hub restored: M-prev comes from the trailer on GitHub's `main` and the next release lists nothing twice; a record that disagrees with the trailer alerts; the first release after a cut-over, from the recorded import commit with no trailer, lists exactly the changes landed on the forge; a trailerless tip that is a later fork commit, not the recorded import commit, alerts and releases nothing; the baseline, for a release back: a repository imported before the cut-over order, with an empty record, no `public` and an advanced fork, takes the archived `refs/heads/main`, stores B and P, creates `public` there and releases; a GitHub `main` that is not the archived commit, an archive the fork does not contain, and an archive without the ref each stop with nothing written; stopped after the record's write and before `public`, the restart creates `public` and writes the record no second time; two processes store each once; a stored B that `public` disagrees with alerts and overwrites neither; a scratch repository with no legacy archive and no baseline stops, and after step 3's write releases without any archive; a repository cut over again after going back releases from the newer baseline although its GitHub `main` carries an old trailer; a record lost in a restore, with `public` present: with a trailer on GitHub's `main` the confirmed release is rebuilt and with none B is taken from `public`, each without the archive; a repository with a confirmed release never reads the archive, also when the archive is gone; a later tip with no trailer that the fork does not contain alerts and releases nothing |
 | FORGE-17 | a change lands after the version change and before its release, in both histories: the tag's tree is the version commit's, and the runs and assets are verified at the release commit; a daily release does not pass the unreleased version commit; a version whose check fails every time is superseded by the owner, a seat's request to supersede is refused, the next version releases and the first is never tagged |
 | FORGE-12 | a tag at R with no run: the dispatch publishes; a dispatch whose request was lost and one whose answer was lost, each with the run invisible at first, end with one set of assets and no failed release; a run by push and one by hand for one tag do not overlap; a draft holding only the first archive is finished by the next run and by a re-run of the failed job; a draft with a conflicting digest fails, alerts and is unchanged; a dispatch for a tag whose commit is not R publishes nothing; a draft holding only the first archive, resumed by a manual start: the originals of the recorded build run are used and the digests match; with that run's artifacts gone and the draft not empty, the run fails and builds nothing; a draft with a conflicting sidecar and a missing archive fails before the archive is uploaded; a draft with a starter and a conflicting sidecar: the preflight fails and both assets are untouched; two manual starts queued before either run is visible, with no build run recorded: the second adopts the first's build and the release has one set of assets with matching digests; a run on a published release ends green and changes nothing in the release; the tap's formula pull request, bottle run and landing pass on the GitHub provider with the bot's token absent, and `TAP_TOKEN` is not read; a run stopped after publication and before the tap job, then started by hand: the release is untouched and the tap pull request is opened once with the verified formula; with that pull request present, open or merged, a further run opens none; a run after the bottle run pushed its verified stanza to the open pull request, and again after that pull request merged, ends green, opens none and alerts nothing; a stanza whose digests do not verify, a changed formula commit, and any other difference each fail and alert |
 | FORGE-10 | the four rulesets as installed (integration): a second writer and the fleet App's token cannot create, update or delete `main`, a tag or `release/candidate-*`; the release App deletes its candidate and cannot force or delete `main`, or move or create a tag; a bypass list that is not exactly the release App fails `doctor` |
@@ -3498,7 +3528,7 @@ integration tier (hgl-ai#305).
 | §12.6 | stopped after each step, a restart finishes once (PC-10); two releases race for one lease (PC-11); a failed candidate, then a corrected one on the same P, releases; stopped in `promoting` with the update lost, the restart sends it again and it lands; stopped in `promoting` with the update arrived, the restart sends nothing; stopped after `confirmed` and after each owed step, the rest are done once and a reply already posted is not repeated; a GitHub `main` that is neither P nor R is not forced; `public` never names a commit GitHub's `main` lacks |
 | FORGE-11 | an outside comment starting `Ready:` decides nothing; a secret in outside text is masked (PC-4); a standalone outside issue is taken in as one forge issue whose marker and stored number agree; stopped after the forge issue was made and before its number was stored, the restart makes no second issue and sends one reply; two rounds race one outside issue (PC-11); the taken-in reply (PC-10): stopped before the request reached GitHub, and stopped after it was posted with the answer lost, each end with one reply naming the stored forge number; the first request held until after the recovery read: both replies arrive, the next pass deletes the newer and the record names the older; the same with the coordinator down from just after the retry for two days of scripted time, and with the first scan cut short: the send stays unsettled and the next complete pass leaves one reply, for the taken-in reply and for a release reply of §12.6; the first create of the forge issue held until after the recovery read, so the retry's issue is acknowledged and named in the reply while the older one commits: the pass ends with one open issue and one public reply naming that issue; a late original: request at 0 with a limit of 10, retry at 11 visible at 12, a complete scan at 22 that settles, the original visible at 30: the next pass that reads the item leaves one reply, for both reply kinds and for the forge issue, and no further request is sent after settling; the post-close boundary: settled at 22, the item closed at 25, the original visible at 30, the coordinator down from 26 for two days: the owed final scan runs on the first pass back and leaves one, for the forge issue, the taken-in reply and a release reply; a final scan cut short stays owed; an original that appears after the final scan is left and nothing claims otherwise; an approved outside pull request `gh:<repo>#17` gets the branch `intake/gh/<repo>/17`, which Git accepts as a ref, and an origin outside the configured repositories makes none; an outside pull request that is not approved makes no branch and starts no build; approved at one head and then pushed, nothing of the new head is built until it is approved, and its approval voids the verdicts; a replay that conflicts makes no pull request and marks the issue |
 | FORGE-13 | with every GitHub call failing, a change goes from assign to landed |
-| §12.8 | a merge by the interim lander after the import and before the provider's first landing: going back is refused until a full-history release back is confirmed at the forge's tip, and GitHub's `main` then contains that merge; stopped after that confirmation and restarted: the recorded pair is recognised, nothing alerts and GitHub reopens; the same after a squash release: nothing alerts, going back still waits, a squash for it is refused, and a full release at the same fork commit completes it; an earlier release back and then a further fork landing: the outstanding changes are released in full first; with the import commit on both sides going back reopens and switches; a GitHub `main` that is neither the import commit in the fork nor the recorded release, a trailer that disagrees with the record, and a tree that differs from its fork commit's each alert and reopen nothing; a post-import fork commit copied to GitHub's `main` with no trailer, `public` still at the import commit, alerts although the fork contains it; going back on a repository whose record is empty and whose fork advanced: the import commit is taken from the archive first, the genuine archived tip is accepted and a different trailerless tip alerts; a release stopped after the promotion reached GitHub with the record still `promoting`, and one stopped after `confirmed` was stored with `public` still at P: going back first finishes the attempt under the release lease, then classifies, and neither alerts; a release and a going back race for the lease and one waits; at no step can both a GitHub writer and a forge writer land; the operator's merge after the provider's lander is admitted is refused |
+| §12.8 | a merge by the interim lander after the import and before the provider's first landing: going back is refused until a full-history release back is confirmed at the forge's tip, and GitHub's `main` then contains that merge; stopped after that confirmation and restarted: the recorded pair is recognised, nothing alerts and GitHub reopens; the same after a squash release: nothing alerts, going back still waits, a squash for it is refused, and a full release at the same fork commit completes it; an earlier release back and then a further fork landing: the outstanding changes are released in full first; with the import commit on both sides going back reopens and switches; a GitHub `main` that is neither the import commit in the fork nor the recorded release, a trailer that disagrees with the record, and a tree that differs from its fork commit's each alert and reopen nothing; a post-import fork commit copied to GitHub's `main` with no trailer, `public` still at the import commit, alerts although the fork contains it; going back on a legacy repository with an empty record, no `public` and an advanced fork: the baseline is written first, the genuine archived tip is accepted, step 5 then asks for the full release, and a different public tip alerts; the same stopped between the baseline's two writes and restarted, and with a release back contending for the lease: the baseline is written once and one waits; going back on a scratch repository and on one cut over a second time reads no archive; a release stopped after the promotion reached GitHub with the record still `promoting`, and one stopped after `confirmed` was stored with `public` still at P: going back first finishes the attempt under the release lease, then classifies, and neither alerts; a release and a going back race for the lease and one waits; at no step can both a GitHub writer and a forge writer land; the operator's merge after the provider's lander is admitted is refused |
 
 ### 12.10 Decisions (owner)
 
