@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::proc::CmdSpec;
 
+pub(crate) mod capture;
 pub(crate) mod kimi;
 
 /// What one turn needs from its seat and task.

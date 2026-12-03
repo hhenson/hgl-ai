@@ -57,9 +57,23 @@ for source in $order; do
         tls_option='Acquire::https::snapshot.ubuntu.com::Verify-Peer=false'
     fi
     if [ "$source" = snapshot ]; then
-        if [ -z "$suite" ] || ! timeout 15 "${APT_HELPER:-/usr/lib/apt/apt-helper}" -o Acquire::Retries=0 \
-            -o Acquire::https::Timeout=10 -o "$tls_option" download-file \
-            "$uri/dists/$suite/InRelease" "$dir/probe" >"$log" 2>&1; then
+        probe=failed
+        if [ -n "$suite" ]; then
+            # Do not let one transient failure discard the only source of superseded pins.
+            for attempt in 1 2 3; do
+                if timeout 15 "${APT_HELPER:-/usr/lib/apt/apt-helper}" -o Acquire::Retries=0 \
+                    -o Acquire::https::Timeout=10 -o "$tls_option" download-file \
+                    "$uri/dists/$suite/InRelease" "$dir/probe" >"$log" 2>&1; then
+                    probe=ok
+                    break
+                fi
+                if [ "$attempt" != 3 ]; then
+                    echo "Snapshot probe failed (attempt $attempt/3); retrying." >&2
+                    sleep "$((attempt * 5))"
+                fi
+            done
+        fi
+        if [ "$probe" != ok ]; then
             echo "Snapshot probe failed; trying the next source." >&2
             continue
         fi

@@ -17,6 +17,7 @@ mod runbook;
 pub mod service;
 mod text;
 mod threads;
+mod turns;
 
 use std::sync::{Arc, Mutex};
 
@@ -240,6 +241,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/t/{id}", get(spa))
         .route("/decisions", get(spa))
         .route("/runbook", get(spa))
+        .route("/turns", get(spa))
+        .route("/turns/{id}", get(spa))
         .route("/telemetry", get(spa))
         .route("/api/questions", get(threads::questions))
         .route(
@@ -253,6 +256,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/decisions", get(threads::decisions))
         .route("/api/runbook", get(threads::runbook))
         .route("/api/runbook/{revision}", get(threads::runbook_revision))
+        .route("/api/turns", get(turns::list))
+        .route("/api/turns/{id}", get(turns::detail))
         .route("/app/{*file}", get(web_file))
         .route("/api/session", get(api::session_info))
         .route("/api/reports", get(api::reports))

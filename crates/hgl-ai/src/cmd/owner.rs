@@ -342,6 +342,7 @@ pub async fn status(ctx: &Ctx, a: StatusArgs) -> anyhow::Result<i32> {
             } else {
                 owner::status_post(&bus, &from, &body).await?
             };
+            super::audit::status();
             println!("seq {seq}");
         }
         StatusCmd::List {
@@ -445,6 +446,7 @@ pub async fn decision(ctx: &Ctx, a: DecisionArgs) -> anyhow::Result<i32> {
             }
             let stamped = format!("{} {from}: {}", hgl_ai_proto::utc_now_stamp(), line.trim());
             owner::decision_append(&connect(ctx).await?, &stamped).await?;
+            super::audit::decision(line.trim());
         }
         DecisionCmd::Tail { n } => {
             let cfg = ctx.load_config()?;

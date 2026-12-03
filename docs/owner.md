@@ -196,6 +196,15 @@ with a diff from the one before it; it reads `GET /api/runbook` and
 field is redacted and bounded before display. The lander writes the runbook with
 `hgl-ai runbook publish` (hgl-ai#721); the page never edits it.
 
+Agent activity (`/turns`) lists the completed controller, architect and triage turns
+from the `HGL_TURNS` stream, newest first: the seat, runtime and model, task, duration,
+outcome and closing summary, filtered by seat, outcome, task and text in the URL. A
+turn's page (`/turns/<id>`) shows its trigger notes, its actions (notes, GitHub writes,
+commands, judgements and status posts), its summary and error, and the runbook revision
+it ran under. Reading is the console hub user's only; every field is redacted again
+before it is served. `[turns] seats` adds seats to the three captured roles. Thinking
+summaries are not captured yet.
+
 Every page shares one shell: a sidebar with the owner sections and the operations
 sections, a breadcrumb bar, and the signed-in user's account. The theme follows the OS
 until the owner chooses System, Light or Dark; the choice is kept in the browser, and a

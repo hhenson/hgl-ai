@@ -290,6 +290,7 @@ mod tests {
             task: None,
             review: false,
             started_at: utc_stamp(start),
+            runbook: None,
         });
         snapshot.observe(
             start + TimeDelta::minutes(5),

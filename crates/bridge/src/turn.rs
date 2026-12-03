@@ -11,10 +11,12 @@ use hgl_ai_proto::{Kind, Note, Role, Runtime, Seat, TaskClass, TaskKey, TreeReco
 use hgl_ai_tree::{Create, Refresh, TASK_FILE};
 use tokio::sync::watch;
 
+use crate::adapter::capture::Capture;
 use crate::adapter::{self, Parser, TurnInput};
 use crate::bus::BusApi;
 use crate::lock::{self, FileLock};
 use crate::proc::{self, Ended, Limits, Stop, TreeId, TreeSlot};
+use crate::record::{self, Draft};
 use crate::{Bridge, IssueTitle, SeatRt, prompt};
 
 /// PR numbers explicitly named in this task's notes, bounded before GitHub lookups.
@@ -641,14 +643,29 @@ impl<B: BusApi> Bridge<B> {
 
     pub(crate) async fn turn(self: Arc<Self>, job: Job) -> TurnOut {
         let binding_idx = job.binding_idx;
-        let outcome = self.turn_inner(&job).await;
+        let turn_id = self.next_turn_id(job.seat.name());
+        let mut draft = Draft::new(
+            &self.cfg,
+            &job.seat.cfg,
+            &job.target,
+            &job.notes,
+            turn_id.clone(),
+        );
+        let outcome = self.turn_inner(&job, &turn_id, &mut draft).await;
+        // A busy attempt ran no turn: the bridge retries it, and it is not a record.
+        if draft.capture && !matches!(outcome, Outcome::Busy(_)) {
+            draft.finish(&outcome);
+            if let Err(e) = self.bus.turn_put(&draft.record).await {
+                tracing::warn!(seat = %job.seat.name(), turn = %turn_id, "publishing the turn record: {e}");
+            }
+        }
         TurnOut {
             outcome,
             binding_idx,
         }
     }
 
-    async fn turn_inner(&self, job: &Job) -> Outcome {
+    async fn turn_inner(&self, job: &Job, turn_id: &str, draft: &mut Draft) -> Outcome {
         let seat = &job.seat;
         let name = seat.name().clone();
         let pr_verdict = matches!(job.create, Some((_, Create::PullRequest { .. })));
@@ -885,6 +902,8 @@ impl<B: BusApi> Bridge<B> {
                 (dir, held, Some(file), start)
             }
         };
+        // The turn's directory, for the audit file and the record's `$TASK` redaction.
+        draft.set_task_dir(&dir);
         match *job.stop.borrow() {
             Stop::Now => return Outcome::Stopped,
             Stop::Graceful(_) => return Outcome::Shutdown,
@@ -903,6 +922,7 @@ impl<B: BusApi> Bridge<B> {
             Ok(r) => r,
             Err(e) => return Outcome::PrepFailed(format!("seat binding: {e}")),
         };
+        draft.set_binding(&r);
         let (cwd, writable) = match &job.target {
             Target::Inbox => (dir.clone(), vec![dir.clone()]),
             Target::Tree { task, .. } => {
@@ -1019,6 +1039,31 @@ impl<B: BusApi> Bridge<B> {
             .as_ref()
             .and_then(|f| f.sessions.get(&session_key))
             .cloned();
+        // An implementor tree whose branch the bridge commits (PROTO-28): the turn stamp is
+        // recorded first, and what the last step held opens the prompt.
+        let work = match (&job.target, file.as_ref()) {
+            (Target::Tree { review: false, .. }, Some(_))
+                if self.cfg.bridge.work.bridge_commits() =>
+            {
+                let stamp = hgl_ai_tree::work::Stamp {
+                    seat: name.to_string(),
+                    family: r.family.to_string(),
+                    model: r.model.clone(),
+                };
+                let (trees, d) = (self.trees.clone(), dir.clone());
+                match tokio::task::spawn_blocking(move || trees.work_begin(&d, stamp)).await {
+                    Ok(Ok(rec)) => Some(rec),
+                    Ok(Err(e)) => {
+                        return Outcome::PrepFailed(format!(
+                            "recording the turn stamp: {}",
+                            single_line(&e.to_string(), 512)
+                        ));
+                    }
+                    Err(e) => return Outcome::PrepFailed(single_line(&e.to_string(), 512)),
+                }
+            }
+            _ => None,
+        };
         let tick_items: Vec<_> = job.tick_notes.iter().map(|(s, d, n)| (*s, *d, n)).collect();
         let items: Vec<prompt::Item> = job.notes.iter().map(|(s, d, n)| (*s, *d, n)).collect();
         let controller = self.cfg.controller().ok();
@@ -1039,6 +1084,10 @@ impl<B: BusApi> Bridge<B> {
         } else {
             None
         };
+        if let Some(runbook) = &runbook {
+            // The revision the prompt was built under; a later publish never relabels it.
+            draft.set_runbook(runbook.revision);
+        }
         let text = prompt::build(
             &prompt::Context {
                 deferred: &tick_items,
@@ -1055,6 +1104,9 @@ impl<B: BusApi> Bridge<B> {
                 hold: job.hold.as_deref(),
                 mode: job.mode.as_deref(),
                 author_checklist: author_checklist.as_deref(),
+                work: work.as_ref().map(|w| prompt::Work {
+                    held: w.held.as_deref(),
+                }),
                 controller_runbook: runbook.as_ref().map(|r| r.text.as_str()),
                 status_post_secs: runbook.as_ref().and_then(|r| r.status_post_secs),
             },
@@ -1090,6 +1142,12 @@ impl<B: BusApi> Bridge<B> {
             ("HGL_AI_ROLE", seat.cfg.role.as_str().into()),
         ];
         spec.env.extend(env.into_iter().map(|(k, v)| (k.into(), v)));
+        // The bridge's PID namespace: a commit step the turn runs checks it runs there
+        // (PROTO-28).
+        if let Some(ns) = hgl_ai_tree::work::own_pid_ns() {
+            spec.env
+                .push((hgl_ai_tree::work::PIDNS_ENV.into(), ns.into()));
+        }
         if let Some(revision) = runbook.as_ref().map(|r| r.revision) {
             // The revision this turn runs under, for its turn record (hgl-ai#728).
             spec.env.push((
@@ -1105,6 +1163,7 @@ impl<B: BusApi> Bridge<B> {
         }
         tracing::info!(seat = %name, target = %job.target, runtime = %r.runtime, model = %r.model, resume = resume.is_some(), "turn starting");
         let mut parser = Parser::new(r.runtime);
+        let mut capture = Capture::new(r.runtime, draft.capture);
         let limits = Limits {
             mem_bytes: mem_gb.saturating_mul(1 << 30),
             timeout: self.opts.turn_timeout,
@@ -1112,13 +1171,18 @@ impl<B: BusApi> Bridge<B> {
             max_line: self.opts.max_line,
             method: self.opts.cap_method,
         };
-        let marker = self.next_marker(&name);
+        // The turn id is the marker of the turn's processes (`HGL_AI_TURN`) and the id of
+        // its record; the CLI audit uses the marker's presence.
+        let marker = turn_id.to_string();
+        // A previous turn's audit lines must never be read as this turn's actions.
+        record::reset_audit(&dir);
         let before = if added_author { clean_head(&cwd) } else { None };
         // Running from here: the task is valid, its tree ready and its lock ours (hgl-ai#173).
         let _running = crate::TurnMark::new(
             &job.seat,
             &job.target,
             job.notes.iter().map(|n| n.0).max(),
+            draft.runbook.clone(),
             &self.beat_now,
         );
         if self.cfg.power.can_sleep
@@ -1169,11 +1233,16 @@ impl<B: BusApi> Bridge<B> {
             Some(&held),
             &marker,
             Some(&job.slot),
-            |l| parser.line(l),
+            |l| {
+                parser.line(l);
+                capture.line(l);
+            },
             out_log,
             err_log,
         )
         .await;
+        draft.set_captured(capture.finish());
+        draft.add_audit(record::read_audit(&dir));
         if seat.cfg.headless && !matches!(run.ended, Ended::CannotStart(_) | Ended::SpawnFailed(_))
         {
             // One event per launch, even for coalesced wakes. A console tick takes
@@ -1273,6 +1342,19 @@ impl<B: BusApi> Bridge<B> {
                 }
             }
         }
+        // Turn end (PROTO-28): what the turn left is committed and pushed, under the turn
+        // lock still held. Not for a turn stopped by an ending note or a shutdown, nor while
+        // a process of the turn may still write to the tree.
+        if work.is_some()
+            && run.reaped
+            && matches!(
+                run.ended,
+                Ended::Exited(_) | Ended::TimedOut | Ended::MemoryCap
+            )
+            && let Some(f) = file.as_ref()
+        {
+            self.work_turn_end(&name, &dir, f).await;
+        }
         if let (Some(id), Target::Tree { .. }) = (&parsed.session_id, &job.target)
             && let Err(e) = save_session(&dir, &session_key, id)
         {
@@ -1366,6 +1448,34 @@ impl<B: BusApi> Bridge<B> {
                     Outcome::Failed(message.trim().to_string())
                 }
             }
+        }
+    }
+}
+
+impl<B: BusApi> Bridge<B> {
+    /// Commit and push what a turn left; the outcome goes to `work.json` and the log.
+    async fn work_turn_end(&self, seat: &Seat, dir: &Path, file: &hgl_ai_tree::TaskFile) {
+        let rules = match hgl_ai_tree::work::Rules::new(&self.cfg) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(%seat, "turn end: no commit: {e}");
+                return;
+            }
+        };
+        let (trees, d, f) = (self.trees.clone(), dir.to_path_buf(), file.clone());
+        match tokio::task::spawn_blocking(move || trees.work_turn_end(&d, &f, &rules)).await {
+            Ok(Ok(Ok(done))) => {
+                if done.commit.is_some() || done.pushed {
+                    tracing::info!(%seat, task = %file.task(), head = %done.head, commit = ?done.commit, pushed = done.pushed, "turn end: committed and pushed");
+                }
+            }
+            Ok(Ok(Err(refused))) => {
+                tracing::warn!(%seat, task = %file.task(), "turn end: {refused}");
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(%seat, task = %file.task(), "turn end: {}", single_line(&e.to_string(), 512))
+            }
+            Err(e) => tracing::warn!(%seat, task = %file.task(), "turn end: {e}"),
         }
     }
 }

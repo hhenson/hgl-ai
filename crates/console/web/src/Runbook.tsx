@@ -90,7 +90,7 @@ function RevisionDiff({ meta }: { meta: RunbookMeta }) {
 function Revision({ meta }: { meta: RunbookMeta }) {
   const [open, setOpen] = useState(false);
   return (
-    <li className="revision">
+    <li className="revision" id={`r${meta.revision}`}>
       <details onToggle={(event) => setOpen(event.currentTarget.open)}>
         <summary>
           <span className="revision-title">r{meta.revision} · {meta.reason}</span>

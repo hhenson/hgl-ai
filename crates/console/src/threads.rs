@@ -25,7 +25,7 @@ use crate::{
 type AppState = State<Arc<App>>;
 type ApiResult = Result<Json<Value>, ApiError>;
 
-fn unavailable() -> ApiError {
+pub(crate) fn unavailable() -> ApiError {
     error(
         StatusCode::SERVICE_UNAVAILABLE,
         "Could not reach the owner channel.",
@@ -36,7 +36,7 @@ fn missing() -> ApiError {
     error(StatusCode::NOT_FOUND, "No thread has that id.")
 }
 
-fn reader<'a>(app: &'a App, h: &HeaderMap) -> Result<&'a Bus, ApiError> {
+pub(crate) fn reader<'a>(app: &'a App, h: &HeaderMap) -> Result<&'a Bus, ApiError> {
     session(app, h)?;
     app.hub().map(AsRef::as_ref).ok_or_else(unavailable)
 }
