@@ -5,7 +5,10 @@ use crate::{
     Error, Result, Settings,
     bot::{self, BotView, Comment, Review},
     exec::Gh,
-    forge::{Forge as _, ForgeProvider, RoleCredential, github::GithubForge},
+    forge::{
+        CommentOutcome, Forge as _, ForgeProvider, ForgeWrite as _, RoleCredential,
+        github::GithubForge,
+    },
     invalid,
     lock::{LandLock, holder},
 };
@@ -257,9 +260,19 @@ pub async fn request<G: Gh>(
                 }
                 check_hold(bus).await?;
                 lock.confirm("bot review request").await?;
-                let created = forge
-                    .post_issue_comment_created_at(repo, pr, &body(head))
-                    .await?;
+                let created = match forge
+                    .post_comment_unless_declined(repo, pr, &body(head))
+                    .await?
+                {
+                    CommentOutcome::Posted(posted) => posted.created_at.ok_or_else(|| {
+                        invalid(
+                            "request posted but response lacks created_at; retry to recover its decision record",
+                        )
+                    })?,
+                    CommentOutcome::Declined => {
+                        return Err(invalid("the forge declined the bot review request comment"));
+                    }
+                };
                 (created, Request::Posted)
             }
             other => {

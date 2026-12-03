@@ -2863,6 +2863,7 @@ async fn comment<G: Gh>(
         return Ok(Posting::Posted);
     }
     lease.confirm("routing").await?;
+    forge::require_default_profile(s, repo, "routing")?;
     match forge::for_repo(gh, s, repo)?
         .post_comment_unless_declined(repo, pr, &posted)
         .await?

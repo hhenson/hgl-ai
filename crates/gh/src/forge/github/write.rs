@@ -12,7 +12,7 @@ use crate::exec::{self, Gh};
 use crate::forge::{
     BranchMerge, BranchMergeOutcome, CommentOutcome, CreatedIssue, Fence, Forge, ForgeWrite,
     GitlinkCommit, NewIssue, NewPullRequest, OpenedPullRequest, PostedComment, PublishedBranch,
-    Rerun, ReviewState, ReviewSubmission, ReviewVerdict, ThreadReply, ThreadResolution,
+    Rerun, ReviewSubmission, ReviewVerdict, ThreadReply, ThreadResolution,
 };
 
 use crate::{Error, Result, invalid, short};
@@ -161,94 +161,188 @@ impl<G: Gh> GithubForge<'_, G> {
         Ok(())
     }
 
+    /// The temporary branch a merge of `merge.commit` into `merge.branch` at `expected_head`
+    /// is made on. Its name carries the destination, so two destinations merging the same pair
+    /// never share one; a retry of the same operation finds the same name.
+    pub(crate) fn merge_temp_branch(merge: &BranchMerge) -> String {
+        use sha2::{Digest, Sha256};
+        let destination = hex::encode(Sha256::digest(merge.branch.as_bytes()));
+        format!(
+            "hgl-merge/{}-{}-{}",
+            &destination[..10],
+            short12(&merge.expected_head),
+            short12(&merge.commit)
+        )
+    }
+
+    /// Whether the temporary branch `temp` is this operation's: it holds the expected head
+    /// (made, not yet merged on) or a merge of exactly the expected head and the commit.
+    /// `None` when there is no such branch.
+    async fn temp_branch_ours(
+        &self,
+        repo: &str,
+        full: &str,
+        temp: &str,
+        merge: &BranchMerge,
+    ) -> Result<Option<(bool, String)>> {
+        let tip = match self
+            .get(&format!("repos/{full}/git/ref/heads/{temp}"))
+            .await
+        {
+            Ok(v) => tip_of(&v).ok_or_else(|| resp("branch", "malformed branch head"))?,
+            Err(e) if exec::is_not_found(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let ours = tip == merge.expected_head
+            || self.commit_parents(repo, &tip).await?
+                == [merge.expected_head.clone(), merge.commit.clone()];
+        Ok(Some((ours, tip)))
+    }
+
+    /// Remove the temporary branch if it is this operation's. One that holds anything else is
+    /// left alone: the name is ours by construction, not by what it holds.
+    async fn release_temp_branch(
+        &self,
+        repo: &str,
+        full: &str,
+        temp: &str,
+        merge: &BranchMerge,
+        fence: &Fence<'_>,
+    ) {
+        let result: Result<()> = async {
+            if !matches!(
+                self.temp_branch_ours(repo, full, temp, merge).await?,
+                Some((true, _))
+            ) {
+                return Ok(());
+            }
+            fence.check("removing the temporary branch").await?;
+            let scoped = self.scoped_gh();
+            let path = self.endpoint(&format!("repos/{full}/git/refs/heads/{temp}"));
+            exec::write(&scoped, "DELETE", &path, &[]).await?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = result {
+            tracing::warn!("{repo}: could not remove the temporary merge branch: {e}");
+        }
+    }
+
     /// The merge of [`ForgeWrite::merge_into_branch`] on the temporary branch `temp`, and the
-    /// conditional fast-forward of the destination to its result.
+    /// conditional update of the destination to its result. The second value is whether the
+    /// temporary branch is this operation's to remove (made or adopted here).
     async fn merge_on(
         &self,
+        repo: &str,
         full: &str,
         merge: &BranchMerge,
         temp: &str,
         fence: &Fence<'_>,
-    ) -> Result<BranchMergeOutcome> {
-        let refs = format!("repos/{full}/git/refs");
-        let start = json!({"ref": format!("refs/heads/{temp}"), "sha": merge.expected_head});
-        let make = || self.write_json("POST", &refs, &start);
-        fence.check("making the temporary branch").await?;
-        match make().await {
-            Ok(_) => {}
-            Err(e) if crate::guard::stopped(&e) => return Err(e),
-            Err(e) if exec::http_status(&e.to_string()) == Some(422) => {
-                // Left by an attempt that stopped: replaced, so it starts at the expected head.
-                fence.check("replacing the temporary branch").await?;
-                let scoped = self.scoped_gh();
-                let path = self.endpoint(&format!("repos/{full}/git/refs/heads/{temp}"));
-                exec::write(&scoped, "DELETE", &path, &[]).await?;
-                fence.check("making the temporary branch").await?;
-                make().await?;
+    ) -> (Result<BranchMergeOutcome>, bool) {
+        let mut owned = false;
+        let result = async {
+            let refs = format!("repos/{full}/git/refs");
+            let start = json!({"ref": format!("refs/heads/{temp}"), "sha": merge.expected_head});
+            fence.check("making the temporary branch").await?;
+            let merged_before = match self.write_json("POST", &refs, &start).await {
+                Ok(_) => {
+                    owned = true;
+                    None
+                }
+                Err(e) if crate::guard::stopped(&e) => return Err(e),
+                Err(e) if exec::http_status(&e.to_string()) == Some(422) => {
+                    // Left by an attempt of this very operation that stopped: adopted as it
+                    // is. Anything else under this name is not ours and is left alone.
+                    match self.temp_branch_ours(repo, full, temp, merge).await? {
+                        Some((true, tip)) => {
+                            owned = true;
+                            (tip != merge.expected_head).then_some(tip)
+                        }
+                        _ => return Err(resp("merge", "the temporary branch is not ours")),
+                    }
+                }
+                Err(e) => return Err(e),
+            };
+            let sha = match merged_before {
+                Some(done) => done,
+                None => {
+                    fence.check("merging on the temporary branch").await?;
+                    let scoped = self.scoped_gh();
+                    let path = self.endpoint(&format!("repos/{full}/merges"));
+                    let body = json!({
+                        "base": temp,
+                        "head": merge.commit,
+                        "commit_message": merge.message,
+                    });
+                    let (out, shown) = exec::send_json(&scoped, "POST", &path, &body).await?;
+                    // 204 (already contained) and 404, 409, 422 (a conflict, or a commit that
+                    // is gone) are the forge's refusal; nothing was changed on the destination.
+                    let refused = (out.ok && out.stdout.trim().is_empty())
+                        || (!out.ok
+                            && ["HTTP 404", "HTTP 409", "HTTP 422"]
+                                .iter()
+                                .any(|status| out.stderr.contains(status)));
+                    if !out.ok && !refused {
+                        return Err(exec::failure(shown, &out));
+                    }
+                    if refused {
+                        return Ok(BranchMergeOutcome::Refused);
+                    }
+                    let made: Value = serde_json::from_str(&out.stdout)
+                        .map_err(|_| Error::Invalid("train merge response invalid".into()))?;
+                    let sha = commit_id("merge", made.get("sha").and_then(Value::as_str))
+                        .map_err(|_| Error::Invalid("train merge did not return a commit".into()))?
+                        .to_owned();
+                    let parents = super::parse_commit_parents(&made, "merge")?;
+                    if parents != [merge.expected_head.clone(), merge.commit.clone()] {
+                        return Err(resp(
+                            "merge",
+                            "not a merge of the expected head and the commit",
+                        ));
+                    }
+                    sha
+                }
+            };
+            fence.check("moving the branch to the merge").await?;
+            let url = format!("{}/{full}.git", self.web_base());
+            match self
+                .scoped_gh()
+                .update_branch_if(
+                    &url,
+                    &merge.branch,
+                    &sha,
+                    &merge.expected_head,
+                    self.read_token.as_deref(),
+                )
+                .await
+            {
+                Ok(()) => Ok(BranchMergeOutcome::Merged { commit: sha }),
+                Err(e) if crate::guard::stopped(&e) => Err(e),
+                // Not moved: the branch holds something else, or the push failed. Which one
+                // is read now; only a branch that no longer holds the expected head is Moved.
+                Err(e) => match self
+                    .get(&format!("repos/{full}/git/ref/heads/{}", merge.branch))
+                    .await
+                    .ok()
+                    .as_ref()
+                    .and_then(tip_of)
+                {
+                    Some(tip) if tip != merge.expected_head => Ok(BranchMergeOutcome::Moved),
+                    _ => Err(e),
+                },
             }
-            Err(e) => return Err(e),
         }
-        fence.check("merging on the temporary branch").await?;
-        let scoped = self.scoped_gh();
-        let path = self.endpoint(&format!("repos/{full}/merges"));
-        let body = json!({
-            "base": temp,
-            "head": merge.commit,
-            "commit_message": merge.message,
-        });
-        let (out, shown) = exec::send_json(&scoped, "POST", &path, &body).await?;
-        // 204 (already contained) and 404, 409, 422 (a conflict, or a commit that is gone)
-        // are the forge's refusal; nothing was changed on the destination.
-        let refused = (out.ok && out.stdout.trim().is_empty())
-            || (!out.ok
-                && ["HTTP 404", "HTTP 409", "HTTP 422"]
-                    .iter()
-                    .any(|status| out.stderr.contains(status)));
-        if !out.ok && !refused {
-            return Err(exec::failure(shown, &out));
-        }
-        if refused {
-            return Ok(BranchMergeOutcome::Refused);
-        }
-        let made: Value = serde_json::from_str(&out.stdout)
-            .map_err(|_| Error::Invalid("train merge response invalid".into()))?;
-        let sha = commit_id("merge", made.get("sha").and_then(Value::as_str))
-            .map_err(|_| Error::Invalid("train merge did not return a commit".into()))?
-            .to_owned();
-        let parents = super::parse_commit_parents(&made, "merge")?;
-        if parents != [merge.expected_head.clone(), merge.commit.clone()] {
-            return Err(resp(
-                "merge",
-                "not a merge of the expected head and the commit",
-            ));
-        }
-        fence.check("moving the branch to the merge").await?;
-        match self
-            .write_json(
-                "PATCH",
-                &format!("repos/{full}/git/refs/heads/{}", merge.branch),
-                &json!({"sha": sha, "force": false}),
-            )
-            .await
-        {
-            Ok(_) => Ok(BranchMergeOutcome::Merged { commit: sha }),
-            Err(e) if crate::guard::stopped(&e) => Err(e),
-            // Not a fast-forward: the branch holds something the merge does not contain.
-            Err(e) if exec::http_status(&e.to_string()) == Some(422) => {
-                Ok(BranchMergeOutcome::Moved)
-            }
-            Err(e) => Err(e),
-        }
+        .await;
+        (result, owned)
     }
 }
 
 impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
-    /// GitHub's merge has no expected-head parameter, so the update of the destination is
-    /// made conditional another way: the merge is made on a temporary branch that starts at the
-    /// expected head, and the destination is then fast-forwarded to the result. The
-    /// fast-forward is refused when the destination holds anything the merge does not
-    /// contain, so a push in between leaves the destination as it was ([`Moved`]), never
-    /// merged on another head.
+    /// The destination is updated by a push that names the head it must still hold, which the
+    /// forge checks itself, so the merge is made on a temporary branch that starts at the
+    /// expected head and the result is then pushed to the destination under that condition.
+    /// A destination that moved at any point, including to an ancestor of the expected head or
+    /// to the merged commit, is left as it is ([`Moved`]).
     ///
     /// [`Moved`]: BranchMergeOutcome::Moved
     async fn merge_into_branch(
@@ -261,6 +355,7 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         input_head(&merge.commit)?;
         input_branch(&merge.branch)?;
         let full = self.full(repo);
+        let temp = Self::merge_temp_branch(merge);
         let tip = match self
             .get(&format!("repos/{full}/git/ref/heads/{}", merge.branch))
             .await
@@ -270,23 +365,16 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
             Err(e) => return Err(e),
         };
         if tip != merge.expected_head {
+            // A replay after a crash that came after the destination was published finds the
+            // destination moved and this operation's branch still there.
+            self.release_temp_branch(repo, &full, &temp, merge, fence)
+                .await;
             return Ok(BranchMergeOutcome::Moved);
         }
-        let temp = format!(
-            "hgl-merge/{}-{}",
-            short12(&merge.expected_head),
-            short12(&merge.commit)
-        );
-        let result = self.merge_on(&full, merge, &temp, fence).await;
-        // The temporary branch is ours alone and is not needed once the destination moved or
-        // the merge was refused. A failed cleanup is not the merge's failure: the next attempt
-        // removes a leftover before making its own.
-        if fence.check("removing the temporary branch").await.is_ok() {
-            let scoped = self.scoped_gh();
-            let path = self.endpoint(&format!("repos/{full}/git/refs/heads/{temp}"));
-            if let Err(e) = exec::write(&scoped, "DELETE", &path, &[]).await {
-                tracing::warn!("{repo}: could not remove the temporary merge branch: {e}");
-            }
+        let (result, made) = self.merge_on(repo, &full, merge, &temp, fence).await;
+        if made {
+            self.release_temp_branch(repo, &full, &temp, merge, fence)
+                .await;
         }
         result
     }
@@ -539,12 +627,14 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         if review.id == 0 || review.commit.as_deref() != Some(expected_head) {
             return Err(resp("review", "recorded on another commit"));
         }
-        // What was recorded is what was asked for: an approval is not a request for changes.
-        let recorded = match verdict {
-            ReviewVerdict::Approve => review.state == ReviewState::Approved,
-            ReviewVerdict::RequestChanges => review.state == ReviewState::ChangesRequested,
-            ReviewVerdict::Comment => review.state == ReviewState::Other,
-        };
+        // What was recorded is what was asked for, by the state the forge reports: an approval
+        // is not a request for changes, and a pending review is not a published comment.
+        let recorded = matches!(
+            (verdict, made.get("state").and_then(Value::as_str)),
+            (ReviewVerdict::Approve, Some("APPROVED"))
+                | (ReviewVerdict::RequestChanges, Some("CHANGES_REQUESTED"))
+                | (ReviewVerdict::Comment, Some("COMMENTED"))
+        );
         if !recorded {
             return Err(resp("review", "recorded with another verdict"));
         }
@@ -587,9 +677,10 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
                 .pointer("/user/login")
                 .and_then(Value::as_str)
                 .is_some_and(|login| login.eq_ignore_ascii_case(&writer));
+            // The footer this provider appended: the last line, not a quotation of a marker.
             let marked = item["body"]
                 .as_str()
-                .is_some_and(|b| b.lines().any(|line| line.trim_end() == marker));
+                .is_some_and(|b| b.trim_end().lines().next_back() == Some(marker.as_str()));
             if ours && marked {
                 let number = item["number"]
                     .as_u64()

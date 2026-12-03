@@ -732,6 +732,20 @@ pub fn for_repo<'a, G: Gh>(
     )
 }
 
+/// A write whose sibling reads (what authorizes or reconciles it) have not moved to the port
+/// goes to the host those reads use, which is the default GitHub. For a repository whose
+/// profile names another forge, such a caller refuses before acting (FORGE-2: the typed
+/// error) rather than write to one host and read from another; slice 2b moves the reads.
+pub(crate) fn require_default_profile(settings: &Settings, repo: &str, caller: &str) -> Result<()> {
+    if settings.resolved_repo(repo).is_default_github_api() {
+        Ok(())
+    } else {
+        Err(Error::Unsupported(format!(
+            "{caller} on a repository whose forge is not the default GitHub"
+        )))
+    }
+}
+
 /// Emit one deduplicated controller alert when a provider cannot satisfy a required
 /// operation (FORGE-2). Best-effort: bus errors are logged and never mask the refusal.
 pub(crate) async fn alert_unsupported_once(

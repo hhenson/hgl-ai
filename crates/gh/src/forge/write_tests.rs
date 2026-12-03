@@ -80,26 +80,61 @@ fn branch(gh: FakeGh, held: Option<(&str, &str, &str)>, made: &str, fast_forward
 /// The login the scripted forge reports for the writer's own credential.
 const WRITER: &str = "hgl-bot";
 
-/// A merge: the branch is read, a temporary branch is made at the expected head, the merge
-/// is made on it, the destination is moved to the result (or refused as no fast-forward when
-/// `moves` is false) and the temporary branch is removed.
-fn merging(gh: FakeGh, branch_head: &str, answer: Result<Value, &str>, moves: bool) -> FakeGh {
-    let w = format!("{OWNER}/{REPO}");
-    let gh = gh
-        .on(
-            &format!("git/ref/heads/{MERGE_BRANCH}"),
-            &json!({"object": {"sha": branch_head}}).to_string(),
-        )
-        .on(&format!("-X POST repos/{w}/git/refs"), "{}")
-        .on("-X DELETE", "");
-    let gh = if moves {
-        gh.on("-X PATCH", "{}")
-    } else {
-        gh.fail("-X PATCH", "gh: Update is not a fast forward (HTTP 422)")
-    };
-    match answer {
-        Ok(v) => gh.on(&format!("-X POST repos/{w}/merges"), &v.to_string()),
-        Err(stderr) => gh.fail(&format!("-X POST repos/{w}/merges"), stderr),
+/// What the scripted forge does around a merge.
+struct Merging {
+    /// The destination as first read, and as read after the update was refused.
+    first: String,
+    later: String,
+    /// What the merge request answers.
+    answer: Result<Value, String>,
+    /// What making the temporary branch answers (the error text of a refusal).
+    temp_branch: Result<(), String>,
+    /// The temporary branch as read back for ownership: the commit it holds, if it exists.
+    temp_holds: Option<String>,
+    /// Whether the conditional update of the destination is accepted (else it is refused as a
+    /// push whose expected old value no longer holds).
+    update_ok: bool,
+}
+
+impl Merging {
+    fn clean(commit: &str) -> Merging {
+        Merging {
+            first: BRANCH_HEAD.into(),
+            later: BRANCH_HEAD.into(),
+            answer: Ok(
+                json!({"sha": commit, "parents": [{"sha": BRANCH_HEAD}, {"sha": sha('9')}]}),
+            ),
+            temp_branch: Ok(()),
+            temp_holds: Some(BRANCH_HEAD.into()),
+            update_ok: true,
+        }
+    }
+
+    fn script(self, gh: FakeGh) -> FakeGh {
+        let w = format!("{OWNER}/{REPO}");
+        let dest = format!("git/ref/heads/{MERGE_BRANCH}");
+        let tip = |sha: &str| json!({"object": {"sha": sha}}).to_string();
+        let gh = gh
+            .once(&dest, &tip(&self.first))
+            .on(&dest, &tip(&self.later))
+            .on("-X DELETE", "");
+        let gh = match &self.temp_holds {
+            Some(held) => gh.on("git/ref/heads/hgl-merge/", &tip(held)),
+            None => gh.fail("git/ref/heads/hgl-merge/", "gh: Not Found (HTTP 404)"),
+        };
+        let gh = match &self.temp_branch {
+            Ok(()) => gh.on(&format!("-X POST repos/{w}/git/refs"), "{}"),
+            Err(stderr) => gh.fail(&format!("-X POST repos/{w}/git/refs"), stderr),
+        };
+        let gh = if self.update_ok {
+            gh.on("git-push-if", "")
+        } else {
+            gh.fail("git-push-if", "! [rejected] (stale info)")
+        };
+        match self.answer {
+            Ok(v) => gh.on(&format!("-X POST repos/{w}/merges"), &v.to_string()),
+            Err(stderr) => gh.fail(&format!("-X POST repos/{w}/merges"), &stderr),
+        }
     }
 }
 
@@ -203,23 +238,77 @@ pub(crate) fn scripted(fact: &Fact) -> FakeGh {
             branch(gh, Some((&sha('9'), &sha('8'), &sha('c'))), made, false)
         }
         Fact::BranchMadeNoCommitId => branch(gh, None, "", true),
-        Fact::MergeClean { commit } => merging(
-            gh,
-            BRANCH_HEAD,
-            Ok(json!({"sha": commit, "parents": [{"sha": BRANCH_HEAD}, {"sha": sha('9')}]})),
-            true,
-        ),
-        Fact::MergeRefused => merging(gh, BRANCH_HEAD, Err("gh: Conflict (HTTP 409)"), true),
-        Fact::MergeDestinationMoved => merging(gh, OTHER, Ok(json!({})), true),
-        Fact::MergeDestinationMovesDuringMerge => merging(
-            gh,
-            BRANCH_HEAD,
-            Ok(json!({"sha": sha('e'), "parents": [{"sha": BRANCH_HEAD}, {"sha": sha('9')}]})),
-            false,
-        ),
-        Fact::MergeAnsweredWithoutCommit => {
-            merging(gh, BRANCH_HEAD, Ok(json!({"parents": []})), true)
+        Fact::MergeClean { commit } => Merging::clean(commit).script(gh),
+        Fact::MergeRefused => Merging {
+            answer: Err("gh: Conflict (HTTP 409)".into()),
+            ..Merging::clean(&sha('e'))
         }
+        .script(gh),
+        Fact::MergeDestinationMoved => Merging {
+            first: OTHER.into(),
+            later: OTHER.into(),
+            ..Merging::clean(&sha('e'))
+        }
+        .script(gh),
+        // A push after the first read: the destination holds another commit, or has been
+        // set back to an ancestor of the expected head, and the conditional update is refused.
+        Fact::MergeDestinationMovesDuringMerge => Merging {
+            later: OTHER.into(),
+            update_ok: false,
+            ..Merging::clean(&sha('e'))
+        }
+        .script(gh),
+        Fact::MergeDestinationRewoundDuringMerge => Merging {
+            later: sha('1'),
+            update_ok: false,
+            ..Merging::clean(&sha('e'))
+        }
+        .script(gh),
+        Fact::MergeUpdateFailsDestinationUnchanged => Merging {
+            update_ok: false,
+            ..Merging::clean(&sha('e'))
+        }
+        .script(gh),
+        Fact::MergeAnsweredWithoutCommit => Merging {
+            answer: Ok(json!({"parents": []})),
+            ..Merging::clean(&sha('e'))
+        }
+        .script(gh),
+        // Making the temporary branch is refused: nothing was made, nothing to remove.
+        Fact::MergeTemporaryBranchForbidden => Merging {
+            temp_branch: Err("gh: Forbidden (HTTP 403)".into()),
+            ..Merging::clean(&sha('e'))
+        }
+        .script(gh),
+        // A branch under this operation's name that holds something else is not ours.
+        Fact::MergeTemporaryBranchIsForeign => Merging {
+            temp_branch: Err("gh: Reference already exists (HTTP 422)".into()),
+            temp_holds: Some(sha('7')),
+            ..Merging::clean(&sha('e'))
+        }
+        .script(gh)
+        .on(
+            &format!("git/commits/{}", sha('7')),
+            &json!({"parents": [{"sha": sha('6')}], "tree": {"sha": sha('b')}}).to_string(),
+        ),
+        Fact::MergeReplayFindsAnotherBranch => Merging {
+            first: sha('e'),
+            later: sha('e'),
+            temp_holds: Some(sha('7')),
+            ..Merging::clean(&sha('e'))
+        }
+        .script(gh)
+        .on(
+            &format!("git/commits/{}", sha('7')),
+            &json!({"parents": [{"sha": sha('6')}], "tree": {"sha": sha('b')}}).to_string(),
+        ),
+        // A replay after a crash that came after the destination was published.
+        Fact::MergeReplayAfterPublication => Merging {
+            first: sha('e'),
+            later: sha('e'),
+            ..Merging::clean(&sha('e'))
+        }
+        .script(gh),
         Fact::ThreadOpen | Fact::ThreadHeadMovesAfterRead => thread_gh(gh, false, &[55], HEAD),
         Fact::ThreadResolved => thread_gh(gh, true, &[55], HEAD),
         Fact::ThreadMissing => thread_gh(gh, false, &[], HEAD),
@@ -246,6 +335,12 @@ pub(crate) fn scripted(fact: &Fact) -> FakeGh {
                 &review(HEAD, "APPROVED"),
             )
             .on(&format!("{w}/pulls/{NUMBER}"), &pr(HEAD)),
+        Fact::ReviewRecordedPending => gh
+            .on(
+                &format!("-X POST repos/{w}/pulls/{NUMBER}/reviews"),
+                &review(HEAD, "PENDING"),
+            )
+            .on(&format!("{w}/pulls/{NUMBER}"), &pr(HEAD)),
         Fact::ReviewRecordedElsewhere => gh
             .on(
                 &format!("-X POST repos/{w}/pulls/{NUMBER}/reviews"),
@@ -270,6 +365,13 @@ pub(crate) fn scripted(fact: &Fact) -> FakeGh {
             json!([marked(*number, false, WRITER, true)]),
             Some(json!({"number": 10})),
         ),
+        Fact::IssueFooterOfAnotherKey { number } => {
+            let mut item = marked(*number, false, WRITER, false);
+            item["body"] = json!(format!(
+                "see:\n<!-- hgl-ai-key:{KEY} -->\n\ntext\n\n<!-- hgl-ai-key:another/key -->\n"
+            ));
+            issues(gh, json!([item]), Some(json!({"number": 10})))
+        }
         Fact::IssueAnsweredWithoutNumber => issues(gh, json!([]), Some(json!({}))),
         Fact::CheckFinished => checks(
             json!([{"id": 77, "name": CHECK, "status": "completed", "conclusion": "failure"}]),
@@ -297,7 +399,12 @@ impl GithubRun {
     pub(crate) fn new(fact: &Fact) -> GithubRun {
         GithubRun {
             gh: scripted(fact),
-            refuses_destination: matches!(fact, Fact::MergeDestinationMovesDuringMerge),
+            refuses_destination: matches!(
+                fact,
+                Fact::MergeDestinationMovesDuringMerge
+                    | Fact::MergeDestinationRewoundDuringMerge
+                    | Fact::MergeUpdateFailsDestinationUnchanged
+            ),
         }
     }
 
@@ -315,7 +422,7 @@ impl Run for GithubRun {
 
     fn writes(&self) -> usize {
         self.count(|c| {
-            ["-X POST", "-X PATCH", "-X PUT", "-X DELETE"]
+            ["-X POST", "-X PATCH", "-X PUT", "-X DELETE", "git-push-if"]
                 .iter()
                 .any(|m| c.contains(m))
         })
@@ -329,9 +436,11 @@ impl Run for GithubRun {
         if self.refuses_destination {
             return 0;
         }
-        self.count(|c| {
-            c.contains("-X PATCH") && c.contains(&format!("git/refs/heads/{MERGE_BRANCH}"))
-        })
+        self.count(|c| c.starts_with("git-push-if"))
+    }
+
+    fn removals(&self) -> usize {
+        self.count(|c| c.contains("-X DELETE"))
     }
 
     fn thread(&self) -> String {
@@ -558,7 +667,7 @@ async fn a_failure_reading_the_branch_stops_the_publication_before_any_ref_write
 }
 
 #[tokio::test]
-async fn a_merge_is_made_on_a_temporary_branch_and_the_destination_is_fast_forwarded() {
+async fn a_merge_is_made_on_the_operations_own_branch_and_the_destination_updated_conditionally() {
     let merge = BranchMerge {
         branch: MERGE_BRANCH.into(),
         expected_head: BRANCH_HEAD.into(),
@@ -570,7 +679,8 @@ async fn a_merge_is_made_on_a_temporary_branch_and_the_destination_is_fast_forwa
         .merge_into_branch(REPO, &merge, &none())
         .await
         .unwrap();
-    let temp = format!("hgl-merge/{}-{}", &BRANCH_HEAD[..12], &sha('9')[..12]);
+    let temp = GithubForge::<FakeGh>::merge_temp_branch(&merge);
+    assert!(temp.starts_with("hgl-merge/"), "{temp}");
     let sent = sent(&run.gh);
     let by = |needle: &str| {
         sent.iter()
@@ -579,8 +689,8 @@ async fn a_merge_is_made_on_a_temporary_branch_and_the_destination_is_fast_forwa
             .1
             .clone()
     };
-    // The temporary branch starts at the expected head; the merge is made on it, so its
-    // parents are the expected head and the commit whatever the destination does meanwhile.
+    // The temporary branch starts at the expected head, so the merge made on it has the
+    // expected head and the commit as parents whatever the destination does meanwhile.
     assert_eq!(
         by("git/refs --input"),
         json!({"ref": format!("refs/heads/{temp}"), "sha": BRANCH_HEAD})
@@ -589,54 +699,44 @@ async fn a_merge_is_made_on_a_temporary_branch_and_the_destination_is_fast_forwa
         by("/merges"),
         json!({"base": temp, "head": sha('9'), "commit_message": "Train merge"})
     );
-    // The destination moves only as a fast-forward, never forced; the temporary branch goes.
-    assert_eq!(
-        by(&format!("git/refs/heads/{MERGE_BRANCH}")),
-        json!({"sha": sha('e'), "force": false})
-    );
+    // The destination is updated by a push that names the head it must still hold.
     let calls = run.gh.calls();
     assert!(
-        calls.last().unwrap().contains(&format!(
-            "-X DELETE repos/{OWNER}/{REPO}/git/refs/heads/{temp}"
-        )),
+        calls
+            .iter()
+            .any(|c| *c == format!("git-push-if {MERGE_BRANCH} {} {BRANCH_HEAD}", sha('e'))),
         "{calls:?}"
     );
-
-    // A rate limit is not a refusal, and the temporary branch is still removed.
-    let gh = merging(
-        FakeGh::default(),
-        BRANCH_HEAD,
-        Err("gh: API rate limit exceeded (HTTP 403)"),
-        true,
+    assert!(
+        !calls.iter().any(|c| c.contains("-X PATCH")),
+        "the destination is never moved by an unconditional request: {calls:?}"
     );
+    assert!(calls.last().unwrap().contains(&format!(
+        "-X DELETE repos/{OWNER}/{REPO}/git/refs/heads/{temp}"
+    )));
+
+    // A rate limit is not a refusal.
+    let gh = Merging {
+        answer: Err("gh: API rate limit exceeded (HTTP 403)".into()),
+        ..Merging::clean(&sha('e'))
+    }
+    .script(FakeGh::default());
     let e = GithubForge::new(&gh, OWNER)
         .merge_into_branch(REPO, &merge, &none())
         .await
         .unwrap_err();
     assert!(matches!(e, crate::Error::RateLimited(_)), "{e}");
-    assert!(gh.calls().last().unwrap().contains("-X DELETE"));
 }
 
+/// A branch an earlier attempt of this very operation left is adopted, not deleted and made
+/// again: it is removed only after the destination was updated.
 #[tokio::test]
-async fn a_leftover_temporary_branch_is_replaced_not_reused() {
-    let w = format!("{OWNER}/{REPO}");
-    let gh = FakeGh::default()
-        .on(
-            &format!("git/ref/heads/{MERGE_BRANCH}"),
-            &json!({"object": {"sha": BRANCH_HEAD}}).to_string(),
-        )
-        .push_fail_once(
-            &format!("-X POST repos/{w}/git/refs"),
-            "gh: Reference already exists (HTTP 422)",
-        )
-        .on(&format!("-X POST repos/{w}/git/refs"), "{}")
-        .on("-X DELETE", "")
-        .on("-X PATCH", "{}")
-        .on(
-            &format!("-X POST repos/{w}/merges"),
-            &json!({"sha": sha('e'), "parents": [{"sha": BRANCH_HEAD}, {"sha": sha('9')}]})
-                .to_string(),
-        );
+async fn a_leftover_branch_of_this_operation_is_adopted_and_removed_after_the_update() {
+    let gh = Merging {
+        temp_branch: Err("gh: Reference already exists (HTTP 422)".into()),
+        ..Merging::clean(&sha('e'))
+    }
+    .script(FakeGh::default());
     let outcome = GithubForge::new(&gh, OWNER)
         .merge_into_branch(
             REPO,
@@ -652,12 +752,35 @@ async fn a_leftover_temporary_branch_is_replaced_not_reused() {
         .unwrap();
     assert!(matches!(outcome, super::BranchMergeOutcome::Merged { .. }));
     let calls = gh.calls();
-    let deleted = calls.iter().position(|c| c.contains("-X DELETE")).unwrap();
-    let made_again = calls
+    let pushed = calls
         .iter()
-        .rposition(|c| c.contains("-X POST") && c.contains("git/refs"))
+        .position(|c| c.starts_with("git-push-if"))
         .unwrap();
-    assert!(deleted < made_again, "{calls:?}");
+    let removed: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.contains("-X DELETE"))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(removed.len(), 1, "{calls:?}");
+    assert!(removed[0] > pushed, "{calls:?}");
+}
+
+/// Two destinations merging the same pair never share a temporary branch, and a retry of one
+/// operation finds its own.
+#[test]
+fn the_temporary_branch_belongs_to_the_destination_and_the_pair() {
+    let merge = |branch: &str, expected: &str| BranchMerge {
+        branch: branch.into(),
+        expected_head: expected.into(),
+        commit: sha('9'),
+        message: "m".into(),
+    };
+    let name = |m: &BranchMerge| GithubForge::<FakeGh>::merge_temp_branch(m);
+    let a = merge("codex/a", BRANCH_HEAD);
+    assert_eq!(name(&a), name(&merge("codex/a", BRANCH_HEAD)));
+    assert_ne!(name(&a), name(&merge("codex/b", BRANCH_HEAD)));
+    assert_ne!(name(&a), name(&merge("codex/a", &sha('4'))));
 }
 
 #[tokio::test]
@@ -721,6 +844,29 @@ async fn an_issue_carries_its_key_and_is_found_again_only_by_its_writer() {
     );
     // The writer's own listing is read with the same credential the issue is made with.
     assert!(run.gh.calls().iter().any(|c| c.ends_with("api user")));
+}
+
+/// Writes whose sibling reads are not on the port yet refuse a repository whose forge is not
+/// the default GitHub, before acting: a write to one host and reads from another could
+/// authorize or reconcile a write against the wrong forge.
+#[test]
+fn writers_with_unmoved_reads_refuse_a_repository_on_another_forge() {
+    use crate::forge::{ForgeProvider, ResolvedRepo, require_default_profile};
+    let mut s = crate::testutil::settings();
+    assert!(require_default_profile(&s, REPO, "train").is_ok());
+    s.resolved_repos.insert(
+        s.repo_name(REPO),
+        ResolvedRepo::new(
+            REPO,
+            ForgeProvider::Github,
+            OWNER,
+            "https://ghe.example/web",
+            "https://ghe.example/service/v3",
+            "https://ghe.example/web/hhenson/alpha.git",
+        ),
+    );
+    let e = require_default_profile(&s, REPO, "train").unwrap_err();
+    assert!(matches!(e, crate::Error::Unsupported(_)), "{e}");
 }
 
 // ---- the boundary

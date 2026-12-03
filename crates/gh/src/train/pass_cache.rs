@@ -152,6 +152,19 @@ fn cacheable_exec(args: &[String]) -> bool {
 }
 
 impl<G: Gh> Gh for PassCacheGh<'_, G> {
+    async fn update_branch_if(
+        &self,
+        url: &str,
+        branch: &str,
+        commit: &str,
+        expected: &str,
+        token: Option<&str>,
+    ) -> Result<()> {
+        self.inner
+            .update_branch_if(url, branch, commit, expected, token)
+            .await
+    }
+
     async fn push_release_tag(
         &self,
         full: &str,

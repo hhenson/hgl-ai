@@ -77,6 +77,40 @@ async fn push(path: &Path, url: &str, tag: &str, commit: &str, token: &str) -> R
     .await
 }
 
+/// Move `branch` from `expected` to `commit` on the remote at `url`, only if the remote still
+/// holds `expected`. The old value travels in the push itself (`--force-with-lease` with an
+/// explicit expected value) and the server refuses the update of a ref that holds anything
+/// else, so a push that came after the caller's last read is never overwritten. The commit is
+/// fetched by ID into an isolated bare repository first. `Err` when the branch was not moved.
+pub(crate) async fn update_branch_if(
+    url: &str,
+    branch: &str,
+    commit: &str,
+    expected: &str,
+    token: &str,
+) -> Result<()> {
+    hgl_ai_proto::check_head(commit)?;
+    hgl_ai_proto::check_head(expected)?;
+    hgl_ai_proto::check_branch(branch).map_err(|_| invalid("invalid branch name"))?;
+    let dir = tempfile::tempdir().map_err(|_| invalid("cannot create temporary Git repository"))?;
+    fetch(dir.path(), url, commit, token).await?;
+    let target = format!("refs/heads/{branch}");
+    success_authenticated(
+        dir.path(),
+        &[
+            "push",
+            "--quiet",
+            &format!("--force-with-lease={target}:{expected}"),
+            "--",
+            url,
+            &format!("{commit}:{target}"),
+        ],
+        None,
+        Some(token),
+    )
+    .await
+}
+
 #[cfg(all(test, feature = "integration-tests"))]
 #[tokio::test]
 async fn real_git_push_creates_only_a_missing_tag() {
@@ -118,4 +152,81 @@ async fn real_git_push_creates_only_a_missing_tag() {
             .is_err()
     );
     assert_eq!(git(&["rev-parse", "refs/tags/v1"]), base);
+}
+
+/// The branch moves only if the remote still holds the expected commit, whatever happened
+/// to it meanwhile: a push beyond it, a rewind to an ancestor, a reset to the merge's other
+/// parent. A plain fast-forward would accept the second and the third.
+#[cfg(all(test, feature = "integration-tests"))]
+#[tokio::test]
+async fn real_git_moves_a_branch_only_from_the_expected_commit() {
+    use std::process::Command;
+    let work = tempfile::tempdir().unwrap();
+    let origin = tempfile::tempdir().unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgSign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(origin.path(), &["init", "--bare", "--quiet", "--template="]);
+    git(work.path(), &["init", "--quiet", "--template="]);
+    git(work.path(), &["commit", "--allow-empty", "-qm", "base"]);
+    let base = git(work.path(), &["rev-parse", "HEAD"]);
+    git(work.path(), &["commit", "--allow-empty", "-qm", "expected"]);
+    let expected = git(work.path(), &["rev-parse", "HEAD"]);
+    git(work.path(), &["commit", "--allow-empty", "-qm", "next"]);
+    let next = git(work.path(), &["rev-parse", "HEAD"]);
+    git(work.path(), &["checkout", "--quiet", "--detach", &expected]);
+    git(work.path(), &["commit", "--allow-empty", "-qm", "beyond"]);
+    let beyond = git(work.path(), &["rev-parse", "HEAD"]);
+    let url = origin.path().to_str().unwrap();
+    let publish = |branch: &str, commit: &str| {
+        git(
+            work.path(),
+            &[
+                "push",
+                "--quiet",
+                "--force",
+                url,
+                &format!("{commit}:refs/heads/{branch}"),
+            ],
+        );
+    };
+    let tip = |branch: &str| {
+        git(
+            origin.path(),
+            &["rev-parse", &format!("refs/heads/{branch}")],
+        )
+    };
+    publish("b", &expected);
+    publish("side", &next);
+    // Held as expected: moved.
+    update_branch_if(url, "b", &next, &expected, "fixture")
+        .await
+        .unwrap();
+    assert_eq!(tip("b"), next);
+    // Pushed beyond the expected commit (to something other than the new commit), or set back to an ancestor of it (which a plain
+    // fast-forward to `next` would accept): not moved.
+    for held in [&beyond, &base] {
+        publish("b", held);
+        assert!(
+            update_branch_if(url, "b", &next, &expected, "fixture")
+                .await
+                .is_err(),
+            "held {held}"
+        );
+        assert_eq!(tip("b"), *held);
+    }
 }

@@ -4,7 +4,7 @@ mod config;
 mod execute;
 mod files;
 mod git;
-pub(crate) use git::push_owner_tag;
+pub(crate) use git::{push_owner_tag, update_branch_if};
 mod publish;
 pub(crate) use execute::allowed_bump_author;
 pub use execute::{Execution, Report, execute};

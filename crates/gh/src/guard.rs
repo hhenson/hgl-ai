@@ -100,6 +100,20 @@ impl<'a, G> Checked<'a, G> {
 }
 
 impl<G: Gh> Gh for Checked<'_, G> {
+    async fn update_branch_if(
+        &self,
+        url: &str,
+        branch: &str,
+        commit: &str,
+        expected: &str,
+        token: Option<&str>,
+    ) -> Result<()> {
+        self.g.check("moving a branch conditionally").await?;
+        self.gh
+            .update_branch_if(url, branch, commit, expected, token)
+            .await
+    }
+
     async fn push_release_tag(
         &self,
         full: &str,

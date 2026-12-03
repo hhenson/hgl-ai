@@ -39,6 +39,25 @@ pub trait Gh: Sync {
         async { Err(crate::invalid("this runner cannot publish release tags")) }
     }
 
+    /// Move `branch` of the repository at `url` from `expected` to `commit` only if it still
+    /// holds `expected`: the Git protocol's own old-value check, made by the server, so a
+    /// push between the caller's read and this update cannot be overwritten. `Err` when the
+    /// branch was not moved (it holds something else, or the push failed).
+    fn update_branch_if(
+        &self,
+        _url: &str,
+        _branch: &str,
+        _commit: &str,
+        _expected: &str,
+        _token: Option<&str>,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async {
+            Err(crate::invalid(
+                "this runner cannot update a branch conditionally",
+            ))
+        }
+    }
+
     fn git_read_token(&self) -> Option<&str> {
         None
     }
@@ -415,6 +434,20 @@ impl Gh for GhCli {
         guard: crate::guard::Guard<'_>,
     ) -> Result<()> {
         crate::bump::push_owner_tag(self, full, tag, commit, main, guard).await
+    }
+
+    async fn update_branch_if(
+        &self,
+        url: &str,
+        branch: &str,
+        commit: &str,
+        expected: &str,
+        token: Option<&str>,
+    ) -> Result<()> {
+        let token = token
+            .or(self.token.as_deref())
+            .ok_or_else(|| crate::invalid("a branch update requires a fixed credential"))?;
+        crate::bump::update_branch_if(url, branch, commit, expected, token).await
     }
 
     async fn landing_write(&self, request: &MergeRequest, write: LandingWrite) -> Result<Output> {
@@ -1883,6 +1916,34 @@ pub(crate) mod fake {
 
     impl Gh for FakeGh {
         scripted_landing!();
+        /// Scripted: the call `git-push-if BRANCH COMMIT EXPECTED` is answered by the rules; a
+        /// refusal is an error, as the real push's would be.
+        async fn update_branch_if(
+            &self,
+            _url: &str,
+            branch: &str,
+            commit: &str,
+            expected: &str,
+            token: Option<&str>,
+        ) -> Result<()> {
+            let args = vec![
+                "git-push-if".to_string(),
+                branch.to_string(),
+                commit.to_string(),
+                expected.to_string(),
+            ];
+            let shown = args.join(" ");
+            let out = self.exec_with_token(args, None, token).await?;
+            if out.ok {
+                Ok(())
+            } else {
+                Err(Error::Command {
+                    args: shown,
+                    msg: out.stderr,
+                })
+            }
+        }
+
         fn git_write_token(&self) -> Result<Option<&str>> {
             Ok(None)
         }
