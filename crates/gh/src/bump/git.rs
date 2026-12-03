@@ -7,31 +7,81 @@ use crate::{
     forge::{ForgeProvider, ResolvedRepo},
     guard::Guard,
     invalid,
-    train::history::{success, success_authenticated},
+    train::history::{success, success_authenticated_for},
 };
 
-pub(crate) fn resolved_git_url(resolved: &ResolvedRepo, api_host: &str) -> Result<String> {
-    if !resolved.clone_url.is_empty() {
-        if exec::url_host(&resolved.clone_url).is_some_and(|h| h.eq_ignore_ascii_case(api_host)) {
-            return Ok(resolved.clone_url.clone());
+/// Bind the authenticated Git destination strictly to the resolved HTTPS origin and repository
+/// path (rejecting `http://`, port mismatches, foreign hosts/owners/repos, userinfo, queries,
+/// fragments, and path traversal).
+pub(crate) fn resolved_git_url(resolved: &ResolvedRepo) -> Result<String> {
+    let expected_origin = if resolved.is_default_github_api() {
+        exec::GITHUB_WEB_BASE
+    } else {
+        exec::https_origin_of(&resolved.api_base)
+            .ok_or_else(|| invalid("release tag push requires an HTTPS forge API base"))?
+    };
+    let web_base = resolved.web_base.trim_end_matches('/');
+    let expected_prefix = if !web_base.is_empty() {
+        let Some(web_origin) = exec::https_origin_of(web_base) else {
+            return Err(invalid("release web_base must be HTTPS for tag push"));
+        };
+        if !web_origin.eq_ignore_ascii_case(expected_origin) {
+            return Err(invalid(
+                "release web_base origin does not match resolved API origin",
+            ));
         }
-        return Err(invalid(
-            "release clone URL does not match resolved GitHub host",
-        ));
-    }
-    if !resolved.web_base.is_empty()
-        && exec::url_host(&resolved.web_base).is_some_and(|h| h.eq_ignore_ascii_case(api_host))
+        web_base[web_origin.len()..].trim_end_matches('/')
+    } else if resolved.is_default_github_api() {
+        ""
+    } else {
+        let api_base = resolved.api_base.trim_end_matches('/');
+        let api_path = api_base[expected_origin.len()..].trim_end_matches('/');
+        api_path
+            .strip_suffix("/api/v3")
+            .or_else(|| api_path.strip_suffix("/v3"))
+            .unwrap_or(api_path)
+    };
+    let expected_repo_path = format!("{expected_prefix}/{}/{}", resolved.owner, resolved.repo);
+
+    let candidate = if !resolved.clone_url.is_empty() {
+        resolved.clone_url.clone()
+    } else {
+        format!("{expected_origin}{expected_repo_path}.git")
+    };
+    if candidate.contains(['?', '#'])
+        || candidate
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
     {
-        return Ok(format!(
-            "{}/{}/{}.git",
-            resolved.web_base.trim_end_matches('/'),
-            resolved.owner,
-            resolved.repo
+        return Err(invalid("invalid release clone URL"));
+    }
+    let Some(cand_origin) = exec::https_origin_of(&candidate) else {
+        return Err(invalid(
+            "release clone URL must use HTTPS and match resolved forge origin",
+        ));
+    };
+    if !cand_origin.eq_ignore_ascii_case(expected_origin) {
+        return Err(invalid(
+            "release clone URL origin does not match resolved GitHub origin",
         ));
     }
-    Err(invalid(
-        "release clone URL does not match resolved GitHub host",
-    ))
+    let path = &candidate[cand_origin.len()..];
+    let lowered = path.to_ascii_lowercase();
+    if lowered.contains("%2e")
+        || lowered.contains("%2f")
+        || lowered.contains("%5c")
+        || path.split('/').any(|seg| seg == "..")
+    {
+        return Err(invalid("invalid release clone URL path"));
+    }
+    let trimmed = path.trim_end_matches('/');
+    let without_git = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    if !without_git.eq_ignore_ascii_case(&expected_repo_path) {
+        return Err(invalid(
+            "release clone URL repository does not match resolved owner/repo",
+        ));
+    }
+    Ok(candidate)
 }
 
 pub(crate) async fn push_owner_tag(
@@ -52,7 +102,7 @@ pub(crate) async fn push_owner_tag(
         return Err(invalid("invalid release tag"));
     }
     let api_host = exec::host_for_resolved(resolved)?;
-    let url = resolved_git_url(resolved, api_host)?;
+    let url = resolved_git_url(resolved)?;
     let token = gh
         .token
         .as_deref()
@@ -94,8 +144,9 @@ pub(crate) async fn push_owner_tag(
 
 async fn fetch(path: &Path, url: &str, commit: &str, token: &str) -> Result<()> {
     success(path, &["init", "--bare", "--quiet", "--template="], None).await?;
-    success_authenticated(
+    success_authenticated_for(
         path,
+        url,
         &[
             "fetch",
             "--quiet",
@@ -113,8 +164,9 @@ async fn fetch(path: &Path, url: &str, commit: &str, token: &str) -> Result<()> 
 async fn push(path: &Path, url: &str, tag: &str, commit: &str, token: &str) -> Result<()> {
     let target = format!("refs/tags/{tag}");
     // The empty expected value refuses to replace a tag created in the meantime.
-    success_authenticated(
+    success_authenticated_for(
         path,
+        url,
         &[
             "push",
             "--quiet",

@@ -97,12 +97,7 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     };
     if !args.dry_run {
         let gh = owner_client(&settings, &repo).await?;
-        anyhow::ensure!(
-            cfg.github.token_file.is_some(),
-            "set github.token_file to the fleet author credential"
-        );
-        let fleet = configured_gh(&cfg, GhLaunch::Release)
-            .map_err(|_| anyhow::anyhow!("cannot load the fleet author credential"))?;
+        let fleet = fleet_client(&cfg, &settings, &repo)?;
         let config = ctx.config_path()?;
         let binary = std::env::current_exe()?;
         let execution = bump::Execution {
@@ -307,6 +302,46 @@ async fn owner_client_with(gh: GhCli, settings: &Settings, repo: &str) -> anyhow
         "cannot resolve the owner's GitHub credential"
     );
     Ok(gh.with_host_token(host, token))
+}
+
+/// Resolve and host-bind the fleet author credential for `repo` (honoring per-repo credential
+/// overrides before falling back to `[github] token_file`).
+fn fleet_client(
+    cfg: &hgl_ai_config::Config,
+    settings: &Settings,
+    repo: &str,
+) -> anyhow::Result<GhCli> {
+    let base = GhCli {
+        launch: GhLaunch::Release,
+        merge_token_file: cfg.github.merge_token_file.clone(),
+        ..Default::default()
+    };
+    fleet_client_with(base, settings, repo)
+}
+
+fn fleet_client_with(base: GhCli, settings: &Settings, repo: &str) -> anyhow::Result<GhCli> {
+    let resolved = settings.resolved_repo(repo);
+    anyhow::ensure!(
+        resolved.provider == hgl_ai_gh::forge::ForgeProvider::Github,
+        "cannot load the fleet author credential for a non-GitHub forge profile"
+    );
+    let host = hgl_ai_gh::exec::host_for_resolved(&resolved)
+        .map_err(|_| anyhow::anyhow!("cannot resolve the repository's GitHub hostname"))?;
+    let cred = settings.role_credential_for(repo);
+    let token_path = cred
+        .token_file
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("set github.token_file to the fleet author credential"))?;
+    let path_str = token_path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("cannot load the fleet author credential"))?;
+    let expanded = hgl_ai_config::expand(path_str)
+        .map_err(|_| anyhow::anyhow!("cannot load the fleet author credential"))?;
+    let mut loaded = base
+        .with_token_file(&expanded)
+        .map_err(|_| anyhow::anyhow!("cannot load the fleet author credential"))?;
+    loaded.token_host = Some(host.to_owned());
+    Ok(loaded)
 }
 
 #[cfg(test)]
@@ -551,11 +586,43 @@ esac
             bot_request::check(&ent_gh, &settings, "alpha", 7, HEAD).await,
             Err(Error::Auth(_))
         ));
-        assert!(owner_client_with(base, &settings, "gamma").await.is_err());
+        assert!(
+            owner_client_with(base.clone(), &settings, "gamma")
+                .await
+                .is_err()
+        );
         let refused_log = std::fs::read_to_string(&log_path).unwrap();
         assert!(
             refused_log.is_empty(),
             "cross-host release credential or non-GitHub profile must not spawn gh:\n{refused_log}"
         );
+
+        // 4. fleet_client_with resolves per-repo credential override before global token_file,
+        // pins token_host to the resolved host, and refuses non-GitHub profiles.
+        let global_tok = dir.path().join("fleet-global.tok");
+        let ent_tok = dir.path().join("fleet-ent.tok");
+        for (p, v) in [(&global_tok, "fleet-pub-tok"), (&ent_tok, "fleet-ent-tok")] {
+            std::fs::write(p, format!("{v}\n")).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        settings.role_credential.token_file = Some(global_tok);
+        settings.repo_credentials.insert(
+            "beta".into(),
+            hgl_ai_gh::forge::RoleCredential {
+                role: Some("fleet".into()),
+                token_file: Some(ent_tok),
+                landing_token_file: None,
+            },
+        );
+        let pub_fleet = fleet_client_with(base.clone(), &settings, "alpha").unwrap();
+        assert_eq!(pub_fleet.token_host.as_deref(), Some("github.com"));
+        assert_eq!(pub_fleet.token.as_deref(), Some("fleet-pub-tok"));
+        let ent_fleet = fleet_client_with(base.clone(), &settings, "beta").unwrap();
+        assert_eq!(
+            ent_fleet.token_host.as_deref(),
+            Some("forge-ent.example.test")
+        );
+        assert_eq!(ent_fleet.token.as_deref(), Some("fleet-ent-tok"));
+        assert!(fleet_client_with(base, &settings, "gamma").is_err());
     }
 }

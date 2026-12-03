@@ -49,7 +49,7 @@ impl MergeRequest {
             #[cfg(all(test, feature = "integration-tests"))]
             owner: owner.to_owned(),
             pull: format!("repos/{full}/pulls/{number}"),
-            hostname: "github.com".to_owned(),
+            hostname: super::GITHUB_HOST.to_owned(),
             credential_file: None,
             head: head.to_owned(),
         })
@@ -245,7 +245,7 @@ async fn send_inner(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if request.hostname.eq_ignore_ascii_case("github.com") {
+    if request.hostname.eq_ignore_ascii_case(super::GITHUB_HOST) {
         cmd.env("GH_TOKEN", token);
     } else {
         cmd.env("GH_ENTERPRISE_TOKEN", token);
