@@ -111,6 +111,7 @@ impl Filter {
         hits.extend(r.summary.clone());
         hits.extend(r.error.clone());
         hits.extend(r.effort.clone());
+        hits.extend(r.thinking.iter().map(|t| t.text.clone()));
         hits.extend(r.trigger.iter().map(|t| t.preview.clone()));
         for a in &r.actions {
             match a {
@@ -237,7 +238,7 @@ pub async fn detail(State(app): AppState, h: HeaderMap, Path(id): Path<String>) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hgl_ai_proto::turns::{RECORD_VERSION, TurnAction, TurnTarget, TurnTrigger};
+    use hgl_ai_proto::turns::{RECORD_VERSION, TurnAction, TurnTarget, TurnThinking, TurnTrigger};
     use hgl_ai_proto::{Family, Kind, Role, Runtime, Seat};
 
     fn record(id: &str, seat: &str, outcome: &str) -> TurnRecord {
@@ -294,6 +295,12 @@ mod tests {
             argv: "cargo test -p hgl-ai-console".into(),
             exit: Some(0),
         });
+        r.thinking = Some(TurnThinking {
+            kind: "summary".into(),
+            runtime: Runtime::Claude,
+            text: "checked the retention window".into(),
+            truncated: false,
+        });
         let keep = |seat: &str, role: &str, outcome: &str, task: &str, q: &str| {
             Filter::new(&TurnSearch {
                 seat: seat.into(),
@@ -313,7 +320,13 @@ mod tests {
         assert!(keep("", "", "clean", "", ""));
         assert!(keep("", "", "", "hgl-ai#728", ""));
         assert!(!keep("", "", "", "hgl-ai#729", ""));
-        for q in ["reviewed", "cargo test", "review the head", "opus"] {
+        for q in [
+            "reviewed",
+            "cargo test",
+            "review the head",
+            "opus",
+            "retention window",
+        ] {
             assert!(keep("", "", "", "", q), "{q}");
         }
         assert!(!keep("", "", "", "", "landed"));
@@ -341,11 +354,24 @@ mod tests {
             "clean",
         );
         r.summary = Some(format!("token=ghp_abcdefghijklmnop and {home}"));
+        r.thinking = Some(TurnThinking {
+            kind: "summary".into(),
+            runtime: Runtime::Claude,
+            text: format!("used ghp_abcdefghijklmnop under {home}/repo"),
+            truncated: false,
+        });
         let payload = serde_json::to_vec(&r).unwrap();
         let subject = r.subject();
         let served = read(&payload, &subject, "20261202T150000Z").unwrap();
         let text = serde_json::to_string(&served).unwrap();
         assert!(!text.contains("ghp_") && !text.contains(&home), "{text}");
+        assert!(
+            served
+                .thinking
+                .as_ref()
+                .is_some_and(|t| t.text.contains("[redacted]")),
+            "{text}"
+        );
         assert!(read(&payload, "hgl.turns.record.other", "20261202T150000Z").is_none());
         assert!(read(b"not json", &subject, "20261202T150000Z").is_none());
     }

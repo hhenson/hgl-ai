@@ -201,9 +201,13 @@ from the `HGL_TURNS` stream, newest first: the seat, runtime and model, task, du
 outcome and closing summary, filtered by seat, outcome, task and text in the URL. A
 turn's page (`/turns/<id>`) shows its trigger notes, its actions (notes, GitHub writes,
 commands, judgements and status posts), its summary and error, and the runbook revision
-it ran under. Reading is the console hub user's only; every field is redacted again
-before it is served. `[turns] seats` adds seats to the three captured roles. Thinking
-summaries are not captured yet.
+it ran under. A collapsed Thinking panel shows the thinking or reasoning text the
+runtime exposed: Claude thinking blocks, Codex reasoning summaries and, best effort,
+agy thinking steps; Kimi exposes none today, and the panel says so. It is labelled
+with the runtime, model and effort and described as a runtime-provided summary, not a
+transcript. Reading is the console hub user's only; every field, thinking included, is
+redacted again before it is served. `[turns] seats` adds seats to the three captured
+roles, and `HGL_TURNS` keeps records 14 days, so older turns leave the page.
 
 Every page shares one shell: a sidebar with the owner sections and the operations
 sections, a breadcrumb bar, and the signed-in user's account. The theme follows the OS

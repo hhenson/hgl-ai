@@ -153,6 +153,14 @@ export type TurnTarget =
   | { kind: "inbox" }
   | { kind: "tree"; repo: string; issue: number; review: boolean };
 
+/** The thinking text a runtime exposed, redacted and bounded by the bridge (phase 4). */
+export interface TurnThinking {
+  kind: "summary" | "full" | "none" | string;
+  runtime: string;
+  text: string;
+  truncated?: boolean;
+}
+
 export interface TurnRecord {
   v: number;
   id: string;
@@ -172,6 +180,7 @@ export interface TurnRecord {
   actions: TurnAction[];
   summary?: string;
   error?: string;
+  thinking?: TurnThinking;
   runbook?: { key: string; revision: number };
   files_changed?: number;
 }

@@ -4,9 +4,9 @@
 //!
 //! The record is assembled from allowlisted fields only: the notes that triggered the
 //! turn, the actions it took (notes, GitHub operations, commands, decisions and status
-//! posts), the runtime's closing summary, and the bridge's own outcome. Every free-text
-//! field is redacted and bounded here, and the whole record is kept under
-//! [`RECORD_MAX`]; the console redacts again before it serves one.
+//! posts), the runtime's closing summary and thinking text, and the bridge's own
+//! outcome. Every free-text field is redacted and bounded here, and the whole record is
+//! kept under [`RECORD_MAX`]; the console redacts again before it serves one.
 
 use std::time::Duration;
 
@@ -39,7 +39,7 @@ pub const ACTION_MAX: usize = 128;
 pub const ACTION_TEXT_MAX: usize = 512;
 /// The runtime's closing summary.
 pub const SUMMARY_MAX: usize = 8 << 10;
-/// A thinking summary (phase 4; this build never captures one).
+/// A runtime's thinking text or summary (phase 4).
 pub const THINKING_MAX: usize = 16 << 10;
 /// A turn's error message.
 pub const ERROR_MAX: usize = 512;
@@ -141,8 +141,10 @@ impl TurnAction {
     }
 }
 
-/// The runtime's thinking summary (phase 4). `kind` is `summary`, `full` or `none`; this
-/// phase publishes no thinking.
+/// The runtime's thinking summary (hgl-ai#728 phase 4). `kind` is `summary` (the
+/// runtime's own summary), `full` (thinking text the runtime exposed) or `none` (the
+/// runtime exposed nothing this turn, which the console names). `text` is model output:
+/// it is redacted and bounded like every other free-text field and shown as plain text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnThinking {
     pub kind: String,
@@ -240,7 +242,9 @@ impl TurnRecord {
         }
         if let Some(thinking) = &mut self.thinking {
             thinking.kind = sanitize_field(&thinking.kind, task_dir, 16);
-            thinking.text = sanitize_text(&thinking.text, task_dir, THINKING_MAX);
+            let (text, clipped) = sanitize_text_bounded(&thinking.text, task_dir, THINKING_MAX);
+            thinking.text = text;
+            thinking.truncated |= clipped;
         }
         // The key is a constant, never free text; keep only the v1 key.
         if self
@@ -310,6 +314,14 @@ impl TurnRecord {
         {
             return Err("turn record: invalid runbook reference".into());
         }
+        if let Some(thinking) = &self.thinking {
+            if !matches!(thinking.kind.as_str(), "summary" | "full" | "none") {
+                return Err("turn record: invalid thinking kind".into());
+            }
+            if thinking.text.len() > THINKING_MAX {
+                return Err("turn record: thinking is too long".into());
+            }
+        }
         Ok(())
     }
 }
@@ -378,9 +390,17 @@ pub fn sanitize_field(s: &str, task_dir: Option<&str>, max: usize) -> String {
 /// Several lines: ANSI and control characters stripped but newlines kept, everything else
 /// as [`sanitize_field`] and bounded.
 pub fn sanitize_text(s: &str, task_dir: Option<&str>, max: usize) -> String {
+    sanitize_text_bounded(s, task_dir, max).0
+}
+
+/// [`sanitize_text`] and whether the bound cut the text. The turn record uses the flag to
+/// mark a truncated thinking summary; redaction runs first, so the flag is about the
+/// rendered text.
+fn sanitize_text_bounded(s: &str, task_dir: Option<&str>, max: usize) -> (String, bool) {
     let s = strip_controls(s);
     let s = mask_paths(&redact(&replace_task_dir(&s, task_dir)));
-    clip(s, max)
+    let clipped = s.len() > max;
+    (clip(s, max), clipped)
 }
 
 fn replace_task_dir(s: &str, task_dir: Option<&str>) -> String {
@@ -608,6 +628,56 @@ mod tests {
         let once = r.clone();
         r.sanitize(Some("/work/w1/r-1"), "20261202T144000Z");
         assert_eq!(r, once);
+    }
+
+    #[test]
+    fn thinking_is_redacted_bounded_and_marked_when_cut() {
+        let secret = "ghp_abcdefghijklmnopqrst";
+        let home = format!("/{}/{}", "home", "someone");
+        let mut r = record();
+        r.thinking = Some(TurnThinking {
+            kind: "full".into(),
+            runtime: Runtime::Claude,
+            text: format!("token={secret}\n{home}/notes\n\x1b[31mred\x1b[0m"),
+            truncated: false,
+        });
+        r.sanitize(Some("/work/w1/r-1"), "20261202T144000Z");
+        let t = r.thinking.as_ref().unwrap();
+        assert!(!t.text.contains(secret), "{t:?}");
+        assert!(!t.text.contains(&home), "{t:?}");
+        assert!(!t.text.contains('\u{1b}'), "{t:?}");
+        assert!(!t.truncated);
+        r.validate().unwrap();
+
+        let mut r = record();
+        r.thinking = Some(TurnThinking {
+            kind: "summary".into(),
+            runtime: Runtime::Codex,
+            text: "x".repeat(THINKING_MAX + 1),
+            truncated: false,
+        });
+        r.sanitize(None, "20261202T144000Z");
+        let t = r.thinking.as_ref().unwrap();
+        assert!(t.truncated, "cut thinking is marked");
+        assert!(t.text.len() <= THINKING_MAX, "{}", t.text.len());
+
+        // Only the three kinds are published; an outsized text is refused.
+        let mut r = record();
+        r.thinking = Some(TurnThinking {
+            kind: "chain".into(),
+            runtime: Runtime::Claude,
+            text: String::new(),
+            truncated: false,
+        });
+        assert!(r.validate().is_err());
+        let mut r = record();
+        r.thinking = Some(TurnThinking {
+            kind: "full".into(),
+            runtime: Runtime::Claude,
+            text: "x".repeat(THINKING_MAX + 1),
+            truncated: true,
+        });
+        assert!(r.validate().is_err());
     }
 
     #[test]

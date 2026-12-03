@@ -84,6 +84,9 @@ fn command_with_env(
             // running read-only, without network (hgl-ai#59). `doctor` probes both.
             s(&mut a, &["--json", "--strict-config"]);
             s(&mut a, &models);
+            // Ask for the reasoning summary the turn record keeps (hgl-ai#728 phase 4);
+            // without it the stream may carry a reasoning item with no summary text.
+            s(&mut a, &["-c", "model_reasoning_summary=concise"]);
             if seatbelt {
                 s(&mut a, &["--dangerously-bypass-approvals-and-sandbox"]);
             } else {
@@ -645,6 +648,8 @@ mod tests {
             "gpt-6.1-sol",
             "-c",
             "model_reasoning_effort=high",
+            "-c",
+            "model_reasoning_summary=concise",
         ]
         .into_iter()
         .chain(profile)
@@ -664,6 +669,8 @@ mod tests {
             "--strict-config",
             "-m",
             "gpt-6.1-sol",
+            "-c",
+            "model_reasoning_summary=concise",
         ]
         .into_iter()
         .chain(profile)
