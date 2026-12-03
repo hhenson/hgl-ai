@@ -138,6 +138,59 @@ mod not_an_attribute { }
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("production.com", errors[0])
 
+    def test_rust_cfg_nested_delimiters_and_enclosing_braces(self):
+        self.write("src/input.rs", r'''
+            struct TrailingField {
+                #[cfg(test)]
+                fixture: String
+            }
+            fn production_after_field() { let url = "https://production-field.com"; }
+            fn arm(value: Option<u8>) {
+                match value {
+                    #[cfg(test)]
+                    None => ()
+                    _ => ()
+                }
+            }
+            fn production_after_arm() { let url = "https://production-arm.com"; }
+            fn statement(value: bool) {
+                if value {
+                    #[cfg(test)]
+                    return ()
+                }
+            }
+            fn production_after_statement() { let url = "https://production-statement.com"; }
+            #[cfg(test)]
+            fn helper<A, B>(a: A, b: B)
+            where
+                A: Clone,
+                B: Clone,
+            {
+                let url = "https://helper-only.com";
+            }
+            #[cfg(test)]
+            #[allow(dead_code, unused_imports)]
+            mod stacked {
+                const URL: &str = "https://stacked-only.com";
+            }
+            #[cfg(all(test, not(windows)))]
+            mod nested {
+                const URL: &str = "https://nested-only.com";
+            }
+            #[cfg(all(not(test), windows))]
+            mod production_cfg {
+                const URL: &str = "https://production-not-test.com";
+            }
+            #[cfg(any(test, feature = "optional"))]
+            mod optionally_production {
+                const URL: &str = "https://production-any.com";
+            }
+        ''')
+        errors = self.check()
+        expected = {"production-field.com", "production-arm.com", "production-statement.com", "production-not-test.com", "production-any.com"}
+        self.assertEqual({literal for literal in expected if any(literal in error for error in errors)}, expected, errors)
+        self.assertEqual(len(errors), len(expected), errors)
+
     def test_counts_classified_occurrences_case_insensitively_for_hosts(self):
         self.write("src/input.rs", '// controller\nconst A: &str = "github.com"; const B: &str = "https://GitHub.com/b";')
         errors = self.check(self.entry("src/input.rs", "github.com"))
@@ -162,11 +215,14 @@ mod not_an_attribute { }
             const C: &str = "~/.config/hgl-ai/${FILE}";
             const D: &str = "C:\\Users\\alice\\project";
             const E: &str = "/Users/$name/project";
+            const F: &str = "/Library/$name";
+            const G: &str = "~/{}";
         ''')
         errors = self.check()
         for literal in ("/home/alice/{repo}", "/var/lib/hgl-ai/$USER", "~/.config/hgl-ai/${FILE}", r"C:\Users\alice\project"):
             self.assertTrue(any(repr(literal) in error for error in errors), (literal, errors))
-        self.assertFalse(any("/Users/$name" in error for error in errors), errors)
+        for placeholder in ("/Users/$name", "/Library/$name", "~/{}",):
+            self.assertFalse(any(placeholder in error for error in errors), (placeholder, errors))
 
     def test_production_ci_and_container_files_are_selected(self):
         self.assertTrue(guard.selected("crates/install/src/client/podman.container"))

@@ -85,9 +85,8 @@ NON_OWNERS = {
 KNOWN_OWNER = re.compile(r"(?<![a-z0-9_-])(hhenson)(?![a-z0-9_-])", re.I)
 RAW_STRING = re.compile(r"(?:b?r)(#+)?\"")
 LIFETIME = re.compile(r"'[a-zA-Z_][a-zA-Z0-9_]*\b(?!')")
-CFG_TEST = re.compile(
-    r"(?m)^[ \t]*#\s*\[\s*cfg\s*\(\s*(?:test\s*\)|all\s*\([^)]*\btest\b[^)]*\)\s*\))\s*\]"
-)
+CFG_ATTRIBUTE = re.compile(r"(?m)^[ \t]*#\s*\[\s*cfg\s*\(")
+WHERE = re.compile(r"where\b")
 AUDITED_VALUES = [
     "@codex review", "bridge@hgl-ai.invalid", "builder@hgl-ai.invalid",
     "chatgpt-codex-connector", "hgl-lander", "_hgl-bot", "_hgl-build", "_hgl-ai",
@@ -149,9 +148,9 @@ def synthetic(literal: str) -> bool:
         parts = [part for part in path.split("/") if part]
         if any(part in {"example", "examples", "fixture", "fixtures"} for part in parts):
             return True
-        if parts[:1] == ["home"] or parts[:1] == ["users"]:
+        if parts[:1] in (["home"], ["users"], ["library"], ["~"]):
             return len(parts) > 1 and placeholder_segment(parts[1])
-        if parts[:2] in (["var", "lib"], ["library"]):
+        if parts[:2] == ["var", "lib"]:
             return len(parts) > 2 and placeholder_segment(parts[2])
         if len(parts) > 2 and parts[0].endswith(":") and parts[1] == "users":
             return placeholder_segment(parts[2])
@@ -334,36 +333,107 @@ def rust_code(text: str) -> str:
     return "".join(masked)
 
 
+def matching_delimiter(code: str, start: int, opening: str, closing: str) -> int | None:
+    depth = 0
+    for i in range(start, len(code)):
+        if code[i] == opening:
+            depth += 1
+        elif code[i] == closing:
+            depth -= 1
+            if depth == 0:
+                return i
+    return None
+
+
+def split_predicates(text: str) -> list[str]:
+    parts = []
+    start = 0
+    depth = 0
+    for i, char in enumerate(text):
+        if char in "([":
+            depth += 1
+        elif char in ")]":
+            depth -= 1
+        elif char == "," and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return parts
+
+
+def test_only_cfg(expression: str) -> bool:
+    expression = expression.strip()
+    if expression == "test":
+        return True
+    match = re.match(r"all\s*\(", expression)
+    if not match:
+        return False
+    closing = matching_delimiter(expression, match.end() - 1, "(", ")")
+    if closing != len(expression) - 1:
+        return False
+    return any(test_only_cfg(part) for part in split_predicates(expression[match.end():closing]))
+
+
+def rust_construct_end(code: str, start: int) -> int | None:
+    paren = bracket = angle = 0
+    where_clause = False
+    i = start
+    while i < len(code):
+        char = code[i]
+        if char == "(":
+            paren += 1
+        elif char == ")":
+            paren = max(0, paren - 1)
+        elif char == "[":
+            bracket += 1
+        elif char == "]":
+            bracket = max(0, bracket - 1)
+        elif not paren and not bracket and not angle and WHERE.match(code, i):
+            where_clause = True
+            i += 5
+            continue
+        elif char == "<" and not paren and not bracket:
+            previous = code[:i].rstrip()[-1:]
+            following = code[i + 1:].lstrip()[:1]
+            if previous and following and code[i - 1] not in " \t\n" and code[i + 1] not in " \t\n":
+                angle += 1
+        elif char == ">" and angle and code[i - 1] != "-":
+            angle -= 1
+        elif not paren and not bracket and not angle:
+            if char == "}":
+                return i
+            if char == "{":
+                end = matching_delimiter(code, i, "{", "}")
+                if end is None:
+                    return None
+                end += 1
+                while end < len(code) and code[end] in " \t":
+                    end += 1
+                if end < len(code) and code[end] in ";,":
+                    end += 1
+                return end
+            if char in ";," and not where_clause:
+                return i + 1
+        i += 1
+    return None
+
+
 def mask_rust_tests(text: str) -> str:
     code = rust_code(text)
     chars = list(text)
     excluded = []
-    for attribute in CFG_TEST.finditer(code):
-        boundary = None
-        for i in range(attribute.end(), len(code)):
-            if code[i] in ";,{":
-                boundary = i
-                break
-        if boundary is None:
+    for attribute in CFG_ATTRIBUTE.finditer(code):
+        bracket = code.find("[", attribute.start())
+        opening = code.find("(", bracket)
+        closing = matching_delimiter(code, opening, "(", ")")
+        if closing is None:
             continue
-        end = boundary + 1
-        if code[boundary] == "{":
-            depth = 0
-            for i in range(boundary, len(code)):
-                if code[i] == "{":
-                    depth += 1
-                elif code[i] == "}":
-                    depth -= 1
-                    if depth == 0:
-                        end = i + 1
-                        break
-            else:
-                continue
-            while end < len(code) and code[end] in " \t":
-                end += 1
-            if end < len(code) and code[end] == ";":
-                end += 1
-        excluded.append((attribute.start(), end))
+        end = matching_delimiter(code, bracket, "[", "]")
+        if end is None or not test_only_cfg(code[opening + 1:closing]):
+            continue
+        end = rust_construct_end(code, end + 1)
+        if end is not None:
+            excluded.append((attribute.start(), end))
     for start, end in excluded:
         chars[start:end] = [c if c == "\n" else " " for c in text[start:end]]
     return "".join(chars)

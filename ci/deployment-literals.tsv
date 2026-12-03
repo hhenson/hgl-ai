@@ -205,7 +205,6 @@ crates/hgl-ai/src/cmd/state.rs	~/.config/hgl-ai/hub-users/	1	deployment	Role/too
 crates/hgl-ai/src/main.rs	architect	1	protocol	architect is a protocol role or documentation label in crates/hgl-ai/src/main.rs; only routing identities are deployment settings
 crates/hgl-ai/src/main.rs	controller	1	protocol	controller is a protocol role or documentation label in crates/hgl-ai/src/main.rs; only routing identities are deployment settings
 crates/hgl-ai/src/main.rs	triage	1	protocol	triage is a protocol role or documentation label in crates/hgl-ai/src/main.rs; only routing identities are deployment settings
-crates/install/src/client/macos-install.sh	/Library/$name	2	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/install/src/client/macos-install.sh	/Library/LaunchDaemons/$1.plist	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/install/src/client/macos-install.sh	/Library/LaunchDaemons/$label.plist	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/install/src/client/macos-install.sh	/Library/LaunchDaemons/io.github.hhenson.hgl-ai.$svc.plist	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
@@ -214,7 +213,6 @@ crates/install/src/client/macos-install.sh	io.github.hhenson.hgl-ai	2	deployment
 crates/install/src/client/macos-test.sh	.config/hgl-ai	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 crates/install/src/client/macos.rs	.config/hgl-ai	4	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 crates/install/src/client/macos.rs	/Library/LaunchDaemons	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
-crates/install/src/client/macos.rs	/Library/{name}	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/install/src/client/macos.rs	_hgl-bot	1	deployment	OS role account identity moves to the administrator-owned install profile (#853)
 crates/install/src/client/macos.rs	_hgl-build	1	deployment	OS role account identity moves to the administrator-owned install profile (#853)
 crates/install/src/client/podman.container	/var/lib/hgl-builder	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
@@ -235,7 +233,6 @@ crates/install/src/doctor/podman.rs	/var/lib/hgl-builder	1	deployment	Role/tool 
 crates/install/src/doctor/recipes.rs	github.com	1	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 crates/install/src/doctor/separation.rs	.config/hgl-ai	2	deployment	Install/service/network deployment value moves to the shared install or operation profile (#851/#853/#854)
 crates/install/src/env.rs	~/.config	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
-crates/install/src/env.rs	~/{}	1	deployment	Role/tool home or work/data path moves to resolved install and XDG path configuration (#853/#854)
 crates/install/src/nats.rs	127.0.0.1	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 crates/install/src/nats.rs	github.com	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
 crates/install/src/nats.rs	nats-io	1	deployment	Artifact/image source or build runtime path moves to the versioned installation manifest (#852/#854)
@@ -437,7 +434,6 @@ docs/install-profiles.md	/Library/LaunchDaemons/io.github.hhenson.hgl-ai.*.plist
 docs/install-profiles.md	/Library/Logs/hgl-ai	2	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/install-profiles.md	/Library/Logs/hgl-ai/	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/install-profiles.md	/Library/Logs/hgl-ai/{bridge,builder}.log	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
-docs/install-profiles.md	/Library/NAME	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/install-profiles.md	/Library/_hgl-bot	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/install-profiles.md	/Library/_hgl-bot/.local/bin	1	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
 docs/install-profiles.md	/Library/hgl-ai	3	deployment	Operator guidance embeds a deployment value; substitute profile placeholders or a relative reference (#856)
