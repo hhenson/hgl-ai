@@ -23,7 +23,7 @@ use crate::builds::Observed;
 use crate::gate::{Kind, Outcome, SeenReceipt};
 use crate::lock::LandLock;
 use crate::table::PrInfo;
-use crate::train::{Car, MergeKind, Operation, Train};
+use crate::train::{Car, MergeKind, Operation, Pending, Train};
 use crate::{Error, Result, Settings, state, table};
 
 const READ_LINE: &str = "# pipeline ";
@@ -372,7 +372,7 @@ struct Facts<'a> {
     ahead_rebuilding: bool,
     head: &'a str,
     /// The pending train operation on this pull request.
-    pending: Option<Operation>,
+    pending: Option<&'a Pending>,
     /// A landing record: the merge is under way.
     landing: bool,
     held: Option<&'a str>,
@@ -416,25 +416,40 @@ fn judge(f: &Facts) -> (&'static str, Option<String>) {
     if f.landing {
         return ("merging", some("the landing is under way"));
     }
-    match f.pending {
-        Some(Operation::Merge) => {
-            return (
-                "merging",
-                some("merging the car ahead or main into the branch"),
-            );
+    if let Some(pending) = f.pending {
+        match pending.op {
+            Operation::Merge => {
+                return (
+                    "merging",
+                    some("merging the car ahead or main into the branch"),
+                );
+            }
+            Operation::Sendback => {
+                return (
+                    "merge-only requested",
+                    some(&format!("asking {}", f.author)),
+                );
+            }
+            Operation::Review => {
+                return ("waiting for review", some("asking for a merge-only review"));
+            }
+            Operation::Reset => {
+                if let Some(seat) = &pending.reset_asked_of {
+                    return (
+                        "waiting for author",
+                        some(&format!(
+                            "from {seat}: reset branch to {} with lease",
+                            crate::short(&pending.to)
+                        )),
+                    );
+                }
+                if let Some(err) = &pending.last_error {
+                    return ("rebuilding", some(&format!("resetting the branch ({err})")));
+                }
+                return ("rebuilding", some("resetting the branch"));
+            }
+            _ => return ("blocked", some("leaving the train")),
         }
-        Some(Operation::Sendback) => {
-            return (
-                "merge-only requested",
-                some(&format!("asking {}", f.author)),
-            );
-        }
-        Some(Operation::Review) => {
-            return ("waiting for review", some("asking for a merge-only review"));
-        }
-        Some(Operation::Reset) => return ("rebuilding", some("resetting the branch")),
-        Some(_) => return ("blocked", some("leaving the train")),
-        None => {}
     }
     if f.car.is_none()
         && let Some(why) = f.left
@@ -720,7 +735,7 @@ async fn repo_entries(bus: &Bus, round: &Round<'_>, repo: &str, read: &Read) -> 
             car,
             ahead_rebuilding,
             head: &head,
-            pending: train.pending.as_ref().filter(|p| p.pr == pr).map(|p| p.op),
+            pending: train.pending.as_ref().filter(|p| p.pr == pr),
             landing: crate::intent::record_exists(bus, repo, pr).await?,
             held: held.as_deref(),
             draft: info.is_some_and(|i| i.row.draft),
