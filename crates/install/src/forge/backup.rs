@@ -23,6 +23,30 @@ pub fn restore_marker_path(data_dir: &Path, repo: &str) -> PathBuf {
     data_dir.join(format!("reconcile-pending.{}", repo_key(repo)))
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct RestoreMarker {
+    #[serde(default)]
+    archived_by_restore: bool,
+}
+
+/// Returns `true` if `restore_from_dump` archived `repo` during restore (as opposed to an
+/// operator archive that already existed in the dump or was applied independently).
+pub fn restore_marker_archived_by_restore(
+    sys: &dyn System,
+    data_dir: &Path,
+    repo: &str,
+) -> Result<bool> {
+    let marker = restore_marker_path(data_dir, repo);
+    if !sys.exists(&marker) {
+        return Ok(false);
+    }
+    let text = sys.read_to_string(&marker).map_err(io_at(&marker))?;
+    if let Ok(parsed) = serde_json::from_str::<RestoreMarker>(&text) {
+        return Ok(parsed.archived_by_restore);
+    }
+    Ok(false)
+}
+
 /// Metadata of the newest confirmed off-host backup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LatestDump {
@@ -101,12 +125,135 @@ impl Drop for ResumePid<'_> {
     }
 }
 
+/// Guard that removes the quiesce watchdog active marker and reaps the watchdog process on drop.
+pub struct WatchdogGuard {
+    active_file: PathBuf,
+    child: Option<std::process::Child>,
+}
+
+impl Drop for WatchdogGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.active_file);
+        if let Some(mut c) = self.child.take() {
+            let _ = c.wait();
+        }
+    }
+}
+
+fn spawn_quiesce_watchdog(
+    staging: &Path,
+    nats_pid: u32,
+) -> Result<Option<(WatchdogGuard, PathBuf)>> {
+    spawn_quiesce_watchdog_for(staging, std::process::id(), nats_pid)
+}
+
+/// Spawn an independent detached watchdog that sends `SIGCONT` to `nats_pid` and writes
+/// `hub-quiesce.tripped` if `backup_pid` exits before releasing `hub-quiesce.active`.
+pub fn spawn_quiesce_watchdog_for(
+    staging: &Path,
+    backup_pid: u32,
+    nats_pid: u32,
+) -> Result<Option<(WatchdogGuard, PathBuf)>> {
+    if !staging.exists() {
+        return Ok(None);
+    }
+    let state_file = staging.join("hub-quiesce.state");
+    let active_file = staging.join("hub-quiesce.active");
+    let tripped_file = staging.join("hub-quiesce.tripped");
+    let _ = std::fs::remove_file(&tripped_file);
+    std::fs::write(&state_file, format!("{nats_pid}\n")).map_err(io_at(&state_file))?;
+    std::fs::write(&active_file, format!("{backup_pid}\n")).map_err(io_at(&active_file))?;
+
+    let script = format!(
+        "i=0; while [ -e {act} ] && [ \"$i\" -lt 300 ]; do \
+         if ! kill -0 {bpid} 2>/dev/null; then : > {tri}; kill -CONT {npid} 2>/dev/null || true; rm -f {act}; exit 0; fi; \
+         i=$((i+1)); sleep 0.1; done; \
+         if [ -e {act} ]; then : > {tri}; kill -CONT {npid} 2>/dev/null || true; rm -f {act}; fi",
+        act = sh_quote(&active_file.display().to_string()),
+        tri = sh_quote(&tripped_file.display().to_string()),
+        bpid = backup_pid,
+        npid = nats_pid,
+    );
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.args(["-c", &script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| other(format!("spawning quiesce recovery watchdog: {e}")))?;
+    Ok(Some((
+        WatchdogGuard {
+            active_file,
+            child: Some(child),
+        },
+        tripped_file,
+    )))
+}
+
+fn recover_stale_quiesce_state(sys: &dyn System, staging: &Path) {
+    let state_file = staging.join("hub-quiesce.state");
+    if sys.exists(&state_file)
+        && let Ok(txt) = sys.read_to_string(&state_file)
+        && let Ok(pid) = txt.trim().parse::<u32>()
+    {
+        let _ = sys.run(&Cmd::new("kill").args(["-CONT", &pid.to_string()]));
+    }
+    let _ = sys.remove_file(&state_file);
+    let _ = sys.remove_file(&staging.join("hub-quiesce.active"));
+    let _ = sys.remove_file(&staging.join("hub-quiesce.tripped"));
+}
+
+/// Return PIDs of live processes (other than self) holding open file descriptors inside `store`.
+fn open_store_pids(store: &Path) -> Result<Vec<u32>> {
+    let Ok(canon_store) = std::fs::canonicalize(store) else {
+        return Ok(Vec::new());
+    };
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Ok(Vec::new());
+    };
+    let self_pid = std::process::id();
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Ok(pid) = s.parse::<u32>() else { continue };
+        if pid == self_pid {
+            continue;
+        }
+        let fd_dir = entry.path().join("fd");
+        let Ok(fds) = std::fs::read_dir(&fd_dir) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if let Ok(target) = std::fs::read_link(fd.path())
+                && target.starts_with(&canon_store)
+            {
+                found.push(pid);
+                break;
+            }
+        }
+    }
+    Ok(found)
+}
+
 fn snapshot_hub_store(
     sys: &dyn System,
     staging: &Path,
     archive: &Path,
     store: &Path,
 ) -> Result<()> {
+    recover_stale_quiesce_state(sys, staging);
     let pid_file = crate::nats::pid_path(store);
     if sys.exists(&pid_file) {
         let pid_text = sys.read_to_string(&pid_file).map_err(io_at(&pid_file))?;
@@ -115,13 +262,15 @@ fn snapshot_hub_store(
             .parse()
             .map_err(|_| other(format!("unreadable {} PID", pid_file.display())))?;
         let pid_str = pid.to_string();
+        run_ok(sys, &Cmd::new("kill").args(["-0", &pid_str]))?;
         let snap_dir = staging.join("hub-snapshot");
         sys.remove_dir_all(&snap_dir).map_err(io_at(&snap_dir))?;
         sys.mkdir(&snap_dir).map_err(io_at(&snap_dir))?;
         sys.chmod(&snap_dir, 0o700).map_err(io_at(&snap_dir))?;
 
-        // Quiesce the co-located NATS process across `cp -a` so all JetStream streams and KV
-        // buckets share a common snapshot instant, then immediately resume it before `tar`.
+        // Arm independent recovery watchdog before sending SIGSTOP so terminating this backup
+        // process mid-copy never leaves NATS stopped.
+        let watchdog = spawn_quiesce_watchdog(staging, pid)?;
         run_ok(sys, &Cmd::new("kill").args(["-STOP", &pid_str]))?;
         let guard = ResumePid {
             sys,
@@ -136,8 +285,18 @@ fn snapshot_hub_store(
             ]),
         );
         let resume_res = guard.resume();
+        let tripped = watchdog.as_ref().is_some_and(|(_, tri)| tri.exists());
+        drop(watchdog);
+        let _ = sys.remove_file(&staging.join("hub-quiesce.state"));
+        let _ = sys.remove_file(&staging.join("hub-quiesce.tripped"));
         copy_res?;
         resume_res?;
+        if tripped {
+            let _ = sys.remove_dir_all(&snap_dir);
+            return Err(other(
+                "hub store quiescence watchdog resumed NATS before snapshot finished; refusing unconsistent archive",
+            ));
+        }
         let _ = sys.remove_file(&snap_dir.join("nats.pid"));
         run_ok(
             sys,
@@ -152,28 +311,29 @@ fn snapshot_hub_store(
         let _ = sys.remove_dir_all(&snap_dir);
         return Ok(());
     }
-    tar_store_retry(sys, archive, store)
+    let active_pids = open_store_pids(store)?;
+    if !active_pids.is_empty() {
+        return Err(other(format!(
+            "refusing unquiesced tar of active hub store {} (open by pids {:?}) without {}",
+            store.display(),
+            active_pids,
+            pid_file.display()
+        )));
+    }
+    strict_tar_cold_store(sys, archive, store)
 }
 
-fn tar_store_retry(sys: &dyn System, archive: &Path, store: &Path) -> Result<()> {
-    // GNU tar exits 1 when a JetStream file changes mid-read; retry briefly for a quiet snapshot.
-    for attempt in 0..5 {
-        let out = sys
-            .query(&Cmd::new("tar").args([
-                "-czf",
-                &archive.display().to_string(),
-                "-C",
-                &store.display().to_string(),
-                ".",
-            ]))
-            .map_err(|e| other(format!("cannot run tar: {}", e.kind())))?;
-        if out.ok() {
-            return Ok(());
-        }
-        if out.code == Some(1) && attempt < 4 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            continue;
-        }
+fn strict_tar_cold_store(sys: &dyn System, archive: &Path, store: &Path) -> Result<()> {
+    let out = sys
+        .query(&Cmd::new("tar").args([
+            "-czf",
+            &archive.display().to_string(),
+            "-C",
+            &store.display().to_string(),
+            ".",
+        ]))
+        .map_err(|e| other(format!("cannot run tar: {}", e.kind())))?;
+    if !out.ok() {
         return Err(other(format!(
             "tar -czf {} from {} failed: {}",
             archive.display(),
@@ -181,7 +341,7 @@ fn tar_store_retry(sys: &dyn System, archive: &Path, store: &Path) -> Result<()>
             out.detail()
         )));
     }
-    unreachable!("retry loop returns on last attempt")
+    Ok(())
 }
 
 /// Resolve the hub JetStream store path required for both `forge backup` and `doctor`:
@@ -420,7 +580,7 @@ pub fn restore_from_dump(
     // Hold the landing fence before overwriting DB or hub state; reconcile clears each marker.
     for repo in &f.repos {
         let marker = restore_marker_path(data_dir, repo);
-        sys.write(&marker, b"reconcile pending after restore\n", 0o600)
+        sys.write(&marker, br#"{"archived_by_restore":false}"#, 0o600)
             .map_err(io_at(&marker))?;
     }
     let work = db_path
@@ -483,27 +643,69 @@ pub fn restore_from_dump(
             }
             Ok(val.replace('\'', "''"))
         };
-        let mut stmts = String::from("PRAGMA busy_timeout = 30000; BEGIN IMMEDIATE; ");
+        let mut to_archive = Vec::new();
         for repo in &f.repos {
             let repo_q = sql_safe(repo)?;
-            if let Some(owner) = f.owner.as_deref() {
+            let query_sql = if let Some(owner) = f.owner.as_deref() {
                 let owner_q = sql_safe(owner)?;
-                stmts.push_str(&format!(
-                    "UPDATE repository SET is_archived = 1 WHERE lower_name = lower('{repo_q}') AND lower(owner_name) = lower('{owner_q}'); "
-                ));
+                format!(
+                    "SELECT is_archived FROM repository WHERE lower_name = lower('{repo_q}') AND lower(owner_name) = lower('{owner_q}') LIMIT 1;"
+                )
             } else {
-                stmts.push_str(&format!(
-                    "UPDATE repository SET is_archived = 1 WHERE lower_name = lower('{repo_q}'); "
-                ));
+                format!(
+                    "SELECT is_archived FROM repository WHERE lower_name = lower('{repo_q}') LIMIT 1;"
+                )
+            };
+            let q = sys
+                .query(
+                    &Cmd::new("sqlite3")
+                        .arg("-readonly")
+                        .arg(db_path.display().to_string())
+                        .arg(query_sql),
+                )
+                .map_err(|e| other(format!("cannot run sqlite3: {}", e.kind())))?;
+            if !q.ok() {
+                return Err(other(format!(
+                    "sqlite3 reading repository archive state failed: {}",
+                    q.detail()
+                )));
+            }
+            // Only restore-archive repositories that were active in the dump; preserve any
+            // pre-existing operator archive across both restore and reconcile.
+            let was_active = q.stdout.trim() == "0";
+            let marker = restore_marker_path(data_dir, repo);
+            let marker_json = serde_json::to_vec(&RestoreMarker {
+                archived_by_restore: was_active,
+            })
+            .map_err(|e| other(format!("serializing restore marker: {e}")))?;
+            sys.write(&marker, &marker_json, 0o600)
+                .map_err(io_at(&marker))?;
+            if was_active {
+                to_archive.push(repo_q);
             }
         }
-        stmts.push_str("COMMIT;");
-        run_ok(
-            sys,
-            &Cmd::new("sqlite3")
-                .arg(db_path.display().to_string())
-                .arg(stmts),
-        )?;
+        if !to_archive.is_empty() {
+            let mut stmts = String::from("PRAGMA busy_timeout = 30000; BEGIN IMMEDIATE; ");
+            for repo_q in &to_archive {
+                if let Some(owner) = f.owner.as_deref() {
+                    let owner_q = sql_safe(owner)?;
+                    stmts.push_str(&format!(
+                        "UPDATE repository SET is_archived = 1 WHERE lower_name = lower('{repo_q}') AND lower(owner_name) = lower('{owner_q}'); "
+                    ));
+                } else {
+                    stmts.push_str(&format!(
+                        "UPDATE repository SET is_archived = 1 WHERE lower_name = lower('{repo_q}'); "
+                    ));
+                }
+            }
+            stmts.push_str("COMMIT;");
+            run_ok(
+                sys,
+                &Cmd::new("sqlite3")
+                    .arg(db_path.display().to_string())
+                    .arg(stmts),
+            )?;
+        }
     }
     let mut out = vec![format!(
         "restored forge database {} from {}",

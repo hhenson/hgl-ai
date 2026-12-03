@@ -198,9 +198,9 @@ needs = ["tool:cargo"]
 [[step]]
 name = "forge-backup-integration"
 # FORGE-15 restore drill against a real Forgejo, NATS JetStream hub, SQLite and Git bare mirrors (hgl-ai#826).
-run = "cargo test -p hgl-ai-install --locked --features integration-tests --test forge_backup_live"
+run = "cargo test -p hgl-ai-install --locked --features integration-tests --test forge_backup_live && cargo test -p hgl-ai --locked --features integration-tests --test forge_restore_gate_live"
 platforms = ["linux"]
-paths = ["crates/install/**", "crates/config/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
+paths = ["crates/install/**", "crates/config/**", "crates/hgl-ai/tests/forge_restore_gate_live.rs", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml"]
 memcap_gb = 64
 time = "15m"
 parser = "lines"

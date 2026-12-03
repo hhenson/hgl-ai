@@ -155,6 +155,12 @@ pub fn max_number_key(repo: &str) -> String {
     format!("forge.max_number.{}", repo_key(repo))
 }
 
+/// `HGL_STATE/forge.restore_archive.<repo>`: tracks that `restore_from_dump` archived `repo`
+/// (distinguishing restore fencing from an operator's explicit repository archive).
+pub fn restore_archive_key(repo: &str) -> String {
+    format!("forge.restore_archive.{}", repo_key(repo))
+}
+
 /// Read the durable numbering high-water mark for `repo` (0 if unset).
 pub async fn read_max_number(bus: &Bus, repo: &str) -> Result<u64> {
     let key = max_number_key(repo);

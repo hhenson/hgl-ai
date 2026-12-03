@@ -67,7 +67,25 @@ enum Sub {
         /// Optional public remote URL (GitHub `main`) for reconciling `public` and the release record.
         #[arg(long)]
         public_remote: Option<String>,
+        /// Which host survived a loss (`primary-lost` by default, or `second-host-lost`).
+        #[arg(long, value_enum, default_value_t = CliSurvivor::PrimaryLost)]
+        survivor: CliSurvivor,
+        /// Active release provider configured for this repository (`forge` or `github`).
+        #[arg(long, value_enum, default_value_t = CliReleaseProvider::Forge)]
+        release_provider: CliReleaseProvider,
     },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum CliSurvivor {
+    PrimaryLost,
+    SecondHostLost,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum CliReleaseProvider {
+    Forge,
+    Github,
 }
 
 #[derive(clap::Subcommand)]
@@ -182,6 +200,8 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         Sub::Reconcile {
             repo,
             public_remote,
+            survivor,
+            release_provider,
         } => {
             let cfg = ctx.load_config()?;
             let f = cfg.resolve_forge_install()?.ok_or_else(|| {
@@ -236,6 +256,18 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                         public_remote_url: public_url.as_deref(),
                         work_root: &work_root,
                         data_dir: Some(&data_dir),
+                        survivor: match survivor {
+                            CliSurvivor::PrimaryLost => {
+                                forge::reconcile::SurvivingHost::PrimaryLost
+                            }
+                            CliSurvivor::SecondHostLost => {
+                                forge::reconcile::SurvivingHost::SecondHostLost
+                            }
+                        },
+                        release_provider: match release_provider {
+                            CliReleaseProvider::Forge => forge::reconcile::ReleaseProvider::Forge,
+                            CliReleaseProvider::Github => forge::reconcile::ReleaseProvider::GitHub,
+                        },
                     },
                 )
                 .await?;

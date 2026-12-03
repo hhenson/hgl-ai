@@ -486,6 +486,8 @@ off_host_dir = "{dumps}"
             public_remote_url: None,
             work_root: &work_root,
             data_dir: Some(&data),
+            survivor: reconcile::SurvivingHost::PrimaryLost,
+            release_provider: reconcile::ReleaseProvider::Forge,
         },
     )
     .await

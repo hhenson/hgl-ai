@@ -13,13 +13,14 @@ use hgl_ai_proto::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::forge::adopt::Ini;
 use crate::forge::api::{Http, Req};
-use crate::forge::backup::restore_marker_path;
+use crate::forge::backup::{restore_marker_archived_by_restore, restore_marker_path};
 use crate::forge::scopes::database_file;
 use crate::forge::staging::{
     self, ForgeLease, bump_max_number, clear_reconcile_fence, delete_staged_ref, list_staged_refs,
-    mark_pr_landed, parse_pr_from_change, query_git, read_max_number, recovered_branch, run_git,
-    set_reconcile_fence,
+    mark_pr_landed, parse_pr_from_change, query_git, read_max_number, recovered_branch,
+    restore_archive_key, run_git, set_reconcile_fence,
 };
 use crate::sys::{Cmd, System};
 use crate::{Result, other};
@@ -263,6 +264,24 @@ impl From<hgl_ai_bus::BusError> for ReconcileError {
     }
 }
 
+/// Surviving host selected as source of truth during FORGE-15 reconcile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SurvivingHost {
+    /// Primary forge host was lost; second-host mirror survived (default).
+    #[default]
+    PrimaryLost,
+    /// Second-host mirror was lost; primary forge host survived.
+    SecondHostLost,
+}
+
+/// Active release provider configured for this repository (§12.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReleaseProvider {
+    #[default]
+    Forge,
+    GitHub,
+}
+
 /// Inputs needed to reconcile one repository after a restore.
 pub struct ReconcileRepoConfig<'a> {
     pub repo: &'a str,
@@ -276,8 +295,13 @@ pub struct ReconcileRepoConfig<'a> {
     /// Optional public remote (GitHub `main`) for reconciling `public` and the release record.
     pub public_remote_url: Option<&'a str>,
     pub work_root: &'a Path,
-    /// Forge server data directory, used to clear `<data_dir>/reconcile-pending.<repo>` on clean pass.
+    /// Forge server data directory, used to clear `<data_dir>/reconcile-pending.<repo>` on clean pass
+    /// and update local SQLite protection allowlist during non-fast-forward rollback.
     pub data_dir: Option<&'a Path>,
+    /// Which host survived a loss and acts as source of truth (`PrimaryLost` by default).
+    pub survivor: SurvivingHost,
+    /// Configured active release provider (`Forge` by default; `GitHub` after cut-over back).
+    pub release_provider: ReleaseProvider,
 }
 
 #[derive(Debug, Default)]
@@ -510,6 +534,33 @@ fn collect_build_record_numbers(v: &Value, src: &str, rec: &mut RecordedState) {
     collect_train_numbers(v, src, rec);
 }
 
+fn collect_train_state_value(raw: &str, src: &str, rec: &mut RecordedState) {
+    if let Ok(v) = serde_json::from_str::<Value>(raw) {
+        if let Some(n) = v.as_u64() {
+            rec.add_num(n, src);
+        } else {
+            collect_train_numbers(&v, src, rec);
+        }
+        return;
+    }
+    for word in raw.split_whitespace() {
+        if let Ok(n) = word.parse::<u64>() {
+            rec.add_num(n, src);
+        }
+    }
+}
+
+fn collect_authors_ledger(raw: &str, src: &str, rec: &mut RecordedState) {
+    for line in raw.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if let ["task", issue] = fields.as_slice()
+            && let Ok(n) = issue.parse::<u64>()
+        {
+            rec.add_num(n, src);
+        }
+    }
+}
+
 /// Parse durable hub buckets (`HGL_STATE`, `HGL_TREES`, `HGL_BUILD`, `HGL_VERDICTS`,
 /// `HGL_ENDED`, `HGL_THREADS`, `HGL_ROUTING`, `HGL_NOTES`) for `repo`.
 pub async fn collect_recorded_state(
@@ -593,10 +644,31 @@ pub async fn collect_recorded_state(
         if !seen_keys.insert(key.clone()) {
             continue;
         }
-        if let Some(entry) = bus.state_get(&key).await?
-            && let Ok(v) = serde_json::from_str::<Value>(&entry.value)
-        {
-            collect_train_numbers(&v, &format!("HGL_STATE/{key}"), &mut rec);
+        if let Some(entry) = bus.state_get(&key).await? {
+            collect_train_state_value(&entry.value, &format!("HGL_STATE/{key}"), &mut rec);
+        }
+    }
+
+    let mut author_prefixes = vec![format!("authors.{repo}.")];
+    let rk_author_prefix = format!("authors.{rk}.");
+    if !author_prefixes.contains(&rk_author_prefix) {
+        author_prefixes.push(rk_author_prefix);
+    }
+    for prefix in author_prefixes {
+        for key in bus.state_keys(&prefix).await? {
+            if !seen_keys.insert(key.clone()) {
+                continue;
+            }
+            let Some(suffix) = key.strip_prefix(&prefix) else {
+                continue;
+            };
+            let src = format!("HGL_STATE/{key}");
+            if let Ok(n) = suffix.parse::<u64>() {
+                rec.add_num(n, &src);
+            }
+            if let Some(entry) = bus.state_get(&key).await? {
+                collect_authors_ledger(&entry.value, &src, &mut rec);
+            }
         }
     }
 
@@ -979,18 +1051,131 @@ fn validate_release_commit(
     Ok((rel_tree, history))
 }
 
-async fn reconcile_public_and_release_record(
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ReleaseSideRefs {
+    cutovers: BTreeMap<String, String>,
+    closing: Option<String>,
+    closed: Option<String>,
+}
+
+fn list_release_refs(sys: &dyn System, git_dir: &Path, prefix: &str) -> Result<ReleaseSideRefs> {
+    let out = query_git(
+        sys,
+        git_dir,
+        None,
+        &["for-each-ref", "--format=%(refname) %(objectname)", prefix],
+    )?;
+    let mut side = ReleaseSideRefs::default();
+    for line in out.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((full, sha)) = line.split_once(' ') else {
+            continue;
+        };
+        let Some(rel) = full.strip_prefix(prefix) else {
+            continue;
+        };
+        if let Some(g) = rel.strip_prefix("cutover/") {
+            side.cutovers.insert(g.to_string(), sha.to_string());
+        } else if rel == "closing" {
+            side.closing = Some(sha.to_string());
+        } else if rel == "closed" {
+            side.closed = Some(sha.to_string());
+        }
+        // Other `refs/release/<attempt>` archive refs are retained untouched and ignored.
+    }
+    Ok(side)
+}
+
+#[derive(Debug, Clone)]
+struct ReleasePlan {
+    target_public: Option<String>,
+    forge_expected_public: Option<String>,
+    mirror_expected_public: Option<String>,
+    forge_push_public: Option<String>,
+    mirror_push_public: Option<String>,
+    forge_push_release: Vec<(String, String)>,
+    mirror_push_release: Vec<(String, String)>,
+    forge_delete_release: Vec<String>,
+    mirror_delete_release: Vec<String>,
+    rel_key: String,
+    rev: u64,
+    updated_record: Option<ReleaseBackRecord>,
+}
+
+impl ReleasePlan {
+    fn touches_forge(&self) -> bool {
+        self.forge_push_public.is_some()
+            || !self.forge_push_release.is_empty()
+            || !self.forge_delete_release.is_empty()
+    }
+}
+
+fn release_stopped(cfg: &ReconcileRepoConfig<'_>, reason: String, short: String) -> ReconcileError {
+    ReconcileError::Stopped {
+        reason,
+        controller_lines: vec![format!("reconcile stopped ({}): {short}", cfg.repo)],
+    }
+}
+
+/// Read and pre-validate ALL release state (`public`, `refs/release/cutover/*`, `closing`,
+/// `closed`, `HGL_BUILD/release-back.<repo>`, and upstream `main`) on BOTH hosts BEFORE any
+/// mutation to either `main`, `public`, or `refs/release/*`.
+async fn plan_public_and_release_reconcile(
     sys: &dyn System,
     bus: &Bus,
     git_dir: &Path,
     cfg: &ReconcileRepoConfig<'_>,
-    mirror_main: &str,
-    mut forge_public: Option<String>,
-    mut mirror_public: Option<String>,
-) -> std::result::Result<Option<String>, ReconcileError> {
+    survivor_main: &str,
+) -> std::result::Result<ReleasePlan, ReconcileError> {
+    let forge_public = git_ref_sha(sys, git_dir, "refs/remotes/forge/public");
+    let mirror_public = git_ref_sha(sys, git_dir, "refs/remotes/mirror/public");
+    let forge_rel = list_release_refs(sys, git_dir, "refs/remotes/forge-release/")?;
+    let mirror_rel = list_release_refs(sys, git_dir, "refs/remotes/mirror-release/")?;
+
+    let rel_key = format!("release-back.{}", repo_key(cfg.repo));
+    let (mut record, rev): (ReleaseBackRecord, u64) = match bus.build_get(&rel_key).await? {
+        Some(entry) => {
+            let parsed = serde_json::from_slice(&entry.value)
+                .map_err(|e| other(format!("unreadable HGL_BUILD/{rel_key}: {e}")))?;
+            (parsed, entry.revision)
+        }
+        None => (ReleaseBackRecord::default(), 0),
+    };
+
+    let record_empty = record.baseline.is_none()
+        && record.initial_public.is_none()
+        && record.confirmed.is_none()
+        && record.closed_at.is_none()
+        && !record.extra.contains_key("closing")
+        && !record.extra.contains_key("pending")
+        && !record.extra.contains_key("closed_from");
+
+    let has_any = forge_public.is_some()
+        || mirror_public.is_some()
+        || !forge_rel.cutovers.is_empty()
+        || forge_rel.closing.is_some()
+        || forge_rel.closed.is_some()
+        || !mirror_rel.cutovers.is_empty()
+        || mirror_rel.closing.is_some()
+        || mirror_rel.closed.is_some()
+        || !record_empty;
+
+    if cfg.public_remote_url.is_none() && has_any {
+        return Err(release_stopped(
+            cfg,
+            format!(
+                "public_remote_url is required to reconcile public branch / release-back for {}",
+                cfg.repo
+            ),
+            "missing public remote URL for existing public/release-back state".into(),
+        ));
+    }
+
     let gh_main = if let Some(pub_url) = cfg.public_remote_url {
         let spec = format!("+refs/heads/{}:refs/remotes/public/main", cfg.main_branch);
-        // If public remote has no main yet (or is empty), ls-remote checks before fetch.
         let listed = query_git(
             sys,
             git_dir,
@@ -1011,186 +1196,304 @@ async fn reconcile_public_and_release_record(
         None
     };
 
-    let rel_key = format!("release-back.{}", repo_key(cfg.repo));
-    let (mut record, rev): (ReleaseBackRecord, u64) = match bus.build_get(&rel_key).await? {
-        Some(entry) => {
-            let parsed = serde_json::from_slice(&entry.value)
-                .map_err(|e| other(format!("unreadable HGL_BUILD/{rel_key}: {e}")))?;
-            (parsed, entry.revision)
+    // Validate marker uniqueness across both hosts before choosing any action.
+    let mut all_cutovers: BTreeMap<String, String> = BTreeMap::new();
+    for (g, b) in forge_rel.cutovers.iter().chain(mirror_rel.cutovers.iter()) {
+        if check_head(g).is_err() {
+            return Err(release_stopped(
+                cfg,
+                format!("invalid cutover ref name refs/release/cutover/{g}"),
+                format!("invalid cutover ref {g}"),
+            ));
         }
-        None => (ReleaseBackRecord::default(), 0),
-    };
-
-    let record_empty =
-        record.baseline.is_none() && record.confirmed.is_none() && record.closed_at.is_none();
-
-    if cfg.public_remote_url.is_none()
-        && (forge_public.is_some() || mirror_public.is_some() || !record_empty)
-    {
-        return Err(ReconcileError::Stopped {
-            reason: format!(
-                "public_remote_url is required to reconcile public branch / release-back for {}",
-                cfg.repo
-            ),
-            controller_lines: vec![format!(
-                "reconcile stopped ({}): missing public remote URL for existing public/release-back state",
-                cfg.repo
-            )],
-        });
-    }
-
-    let check_public_not_ahead = |side: &str,
-                                  sha: &str,
-                                  target: &str|
-     -> std::result::Result<(), ReconcileError> {
-        if sha != target && !git_is_ancestor(sys, git_dir, sha, target) {
-            return Err(ReconcileError::Stopped {
-                reason: format!(
-                    "{side} public {sha} is not an ancestor of target public {target} for {}",
-                    cfg.repo
-                ),
-                controller_lines: vec![format!(
-                    "reconcile stopped ({}): {side} public {sha} diverged from target public {target}",
-                    cfg.repo
-                )],
-            });
-        }
-        Ok(())
-    };
-
-    let mut target_commit: Option<String> = None;
-    if let Some(g) = &gh_main {
-        if let Some(p) = &forge_public {
-            check_public_not_ahead("forge", p, g)?;
-        }
-        if let Some(m) = &mirror_public {
-            check_public_not_ahead("mirror", m, g)?;
-        }
-        target_commit = Some(g.clone());
-    } else {
-        let local_target = match (&forge_public, &mirror_public) {
-            (Some(fp), Some(mp)) => {
-                if fp == mp || git_is_ancestor(sys, git_dir, mp, fp) {
-                    Some(fp.clone())
-                } else if git_is_ancestor(sys, git_dir, fp, mp) {
-                    Some(mp.clone())
-                } else {
-                    return Err(ReconcileError::Stopped {
-                        reason: format!(
-                            "forge public {fp} and mirror public {mp} diverged for {}",
-                            cfg.repo
-                        ),
-                        controller_lines: vec![format!(
-                            "reconcile stopped ({}): forge public {fp} and mirror public {mp} diverged",
-                            cfg.repo
-                        )],
-                    });
-                }
-            }
-            (Some(fp), None) => Some(fp.clone()),
-            (None, Some(mp)) => Some(mp.clone()),
-            (None, None) => None,
-        };
-        if let Some(cand) = local_target {
-            if record_empty {
-                target_commit = Some(cand);
-            } else {
-                let recorded_pub = record
-                    .confirmed
-                    .as_ref()
-                    .map(|c| c.release_commit.as_str())
-                    .or(record.baseline.as_deref());
-                if let Some(rec_sha) = recorded_pub {
-                    if cand == rec_sha || git_is_ancestor(sys, git_dir, rec_sha, &cand) {
-                        target_commit = Some(cand);
-                    } else {
-                        return Err(ReconcileError::Stopped {
-                            reason: format!(
-                                "public branch {cand} disagrees with recorded release {rec_sha} for {}",
-                                cfg.repo
-                            ),
-                            controller_lines: vec![format!(
-                                "reconcile stopped ({}): public {cand} disagrees with recorded release {rec_sha}",
-                                cfg.repo
-                            )],
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    let Some(g) = target_commit else {
-        return Ok(forge_public);
-    };
-
-    let msg = query_git(sys, git_dir, None, &["show", "-s", "--format=%B", &g])?;
-    let trailer = parse_fork_commit_trailer(&msg).map_err(|why| ReconcileError::Stopped {
-        reason: why.clone(),
-        controller_lines: vec![format!("reconcile stopped ({}): {why}", cfg.repo)],
-    })?;
-
-    let forge_needs_push = forge_public.as_deref() != Some(g.as_str());
-    let mirror_needs_push = mirror_public.as_deref() != Some(g.as_str());
-    if (forge_needs_push || mirror_needs_push) && trailer.is_none() && !record_empty {
-        // Replacement-host baseline restore: allow syncing `forge/public` <-> `mirror/public` when
-        // target matches the already-recorded baseline/confirmed commit.
-        let matches_existing = record.baseline.as_deref() == Some(g.as_str())
-            || record.confirmed.as_ref().map(|c| c.release_commit.as_str()) == Some(g.as_str());
-        if !matches_existing {
-            return Err(ReconcileError::Stopped {
-                reason: format!(
-                    "public target {g} is ahead without a Fork-Commit trailer for {}",
-                    cfg.repo
-                ),
-                controller_lines: vec![format!(
-                    "reconcile stopped ({}): public target {g} has no Fork-Commit trailer",
-                    cfg.repo
-                )],
-            });
-        }
-    }
-    if forge_needs_push
-        && gh_main.as_deref() == Some(g.as_str())
-        && trailer.is_none()
-        && forge_public.is_some()
-    {
-        return Err(ReconcileError::Stopped {
-            reason: format!(
-                "GitHub main {g} is ahead of forge public without a Fork-Commit trailer"
-            ),
-            controller_lines: vec![format!(
-                "reconcile stopped ({}): GitHub main {g} has no Fork-Commit trailer",
-                cfg.repo
-            )],
-        });
-    }
-
-    let updated_record = if let Some(fork_commit) = trailer {
-        let (tree, history) = validate_release_commit(sys, git_dir, &g, &fork_commit, mirror_main)
-            .map_err(|why| ReconcileError::Stopped {
-                reason: why.clone(),
-                controller_lines: vec![format!("reconcile stopped ({}): {why}", cfg.repo)],
-            })?;
-        if let Some(prev) = &record.confirmed
-            && prev.release_commit != g
-            && !git_is_ancestor(sys, git_dir, &prev.release_commit, &g)
+        if let Some(prev_b) = all_cutovers.get(g)
+            && prev_b != b
         {
-            return Err(ReconcileError::Stopped {
-                reason: format!(
-                    "recorded release {} is not an ancestor of GitHub main {g}",
-                    prev.release_commit
-                ),
-                controller_lines: vec![format!(
-                    "reconcile stopped ({}): recorded release {} disagrees with GitHub main {g}",
-                    cfg.repo, prev.release_commit
-                )],
-            });
+            return Err(release_stopped(
+                cfg,
+                format!("conflicting cutover tips {prev_b} vs {b} for {g}"),
+                format!("conflicting cutover {g}"),
+            ));
         }
-        let need_write = record.confirmed.as_ref().is_none_or(|c| {
-            c.release_commit != g || c.fork_commit != fork_commit || c.tree != tree
-        });
-        if need_write {
+        all_cutovers.insert(g.clone(), b.clone());
+    }
+    if all_cutovers.len() > 1 {
+        return Err(release_stopped(
+            cfg,
+            format!("multiple concurrent cutover refs present for {}", cfg.repo),
+            "multiple conflicting cutover refs".into(),
+        ));
+    }
+    let cutover = all_cutovers.into_iter().next();
+
+    let closing = match (&forge_rel.closing, &mirror_rel.closing) {
+        (Some(f), Some(m)) if f != m => {
+            return Err(release_stopped(
+                cfg,
+                format!("forge closing {f} disagrees with mirror closing {m}"),
+                "conflicting closing refs".into(),
+            ));
+        }
+        (Some(f), _) => Some(f.clone()),
+        (None, Some(m)) => Some(m.clone()),
+        (None, None) => None,
+    };
+
+    let closed = match (&forge_rel.closed, &mirror_rel.closed) {
+        (Some(f), Some(m)) if f != m => {
+            return Err(release_stopped(
+                cfg,
+                format!("forge closed {f} disagrees with mirror closed {m}"),
+                "conflicting closed refs".into(),
+            ));
+        }
+        (Some(f), _) => Some(f.clone()),
+        (None, Some(m)) => Some(m.clone()),
+        (None, None) => None,
+    };
+
+    if cutover.is_some() && closing.is_some() {
+        return Err(release_stopped(
+            cfg,
+            format!("conflicting cutover and closing markers for {}", cfg.repo),
+            "conflicting cutover and closing markers".into(),
+        ));
+    }
+
+    let survivor_public = match cfg.survivor {
+        SurvivingHost::PrimaryLost => mirror_public.as_deref(),
+        SurvivingHost::SecondHostLost => forge_public.as_deref(),
+    };
+    let rebuilt_public = match cfg.survivor {
+        SurvivingHost::PrimaryLost => forge_public.as_deref(),
+        SurvivingHost::SecondHostLost => mirror_public.as_deref(),
+    };
+
+    let mut plan = ReleasePlan {
+        target_public: forge_public.clone(),
+        forge_expected_public: forge_public.clone(),
+        mirror_expected_public: mirror_public.clone(),
+        forge_push_public: None,
+        mirror_push_public: None,
+        forge_push_release: Vec::new(),
+        mirror_push_release: Vec::new(),
+        forge_delete_release: Vec::new(),
+        mirror_delete_release: Vec::new(),
+        rel_key,
+        rev,
+        updated_record: None,
+    };
+
+    // 1. Repeat cut-over intent (`refs/release/cutover/<G>` at `B`): Updates 8 & 9.
+    if let Some((g, b)) = cutover {
+        if !git_is_ancestor(sys, git_dir, &b, survivor_main) {
+            return Err(release_stopped(
+                cfg,
+                format!("cutover target {b} is not an ancestor of survivor main {survivor_main}"),
+                format!("cutover target {b} not in main"),
+            ));
+        }
+        if gh_main.as_deref() != Some(b.as_str()) {
+            return Err(release_stopped(
+                cfg,
+                format!("cutover/{g} expects GitHub main {b}, got {:?}", gh_main),
+                format!("GitHub main disagrees with cutover target {b}"),
+            ));
+        }
+        for (side, val) in [("forge", &forge_public), ("mirror", &mirror_public)] {
+            if let Some(p) = val
+                && p != &g
+                && p != &b
+            {
+                return Err(release_stopped(
+                    cfg,
+                    format!("{side} public {p} is neither cutover source {g} nor target {b}"),
+                    format!("{side} public {p} conflicts with cutover {g}->{b}"),
+                ));
+            }
+        }
+        if survivor_public.is_none() {
+            return Err(release_stopped(
+                cfg,
+                format!(
+                    "surviving host lacks public branch for cutover/{g} in {}",
+                    cfg.repo
+                ),
+                "surviving host missing public for cutover".into(),
+            ));
+        }
+        if forge_public.as_deref() != Some(b.as_str()) {
+            plan.forge_push_public = Some(b.clone());
+        }
+        if mirror_public.as_deref() != Some(b.as_str()) {
+            plan.mirror_push_public = Some(b.clone());
+        }
+        if forge_rel.cutovers.contains_key(&g) {
+            plan.forge_delete_release.push(format!("cutover/{g}"));
+        }
+        if mirror_rel.cutovers.contains_key(&g) {
+            plan.mirror_delete_release.push(format!("cutover/{g}"));
+        }
+        if forge_rel.closed.is_some() {
+            plan.forge_delete_release.push("closed".into());
+        }
+        if mirror_rel.closed.is_some() {
+            plan.mirror_delete_release.push("closed".into());
+        }
+        record.baseline = Some(b.clone());
+        record.initial_public = Some(b.clone());
+        record.confirmed = None;
+        record.closed_at = None;
+        record.extra.remove("pending");
+        record.extra.remove("closing");
+        record.extra.remove("closed_from");
+        plan.updated_record = Some(record);
+        plan.target_public = Some(b);
+        return Ok(plan);
+    }
+
+    // 2. Completed handoff (`refs/release/closed` at `G`): Update 10 (precedes `closing`).
+    if let Some(g) = closed {
+        if let Some(cl) = &closing
+            && cl != &g
+        {
+            return Err(release_stopped(
+                cfg,
+                format!("conflicting closing {cl} and closed {g} markers"),
+                "conflicting closing and closed markers".into(),
+            ));
+        }
+        if survivor_public != Some(g.as_str()) {
+            return Err(release_stopped(
+                cfg,
+                format!(
+                    "closed marker {g} requires survivor public == {g}, got {:?}",
+                    survivor_public
+                ),
+                format!("survivor public disagrees with closed {g}"),
+            ));
+        }
+        if let Some(rp) = rebuilt_public
+            && rp != g
+        {
+            return Err(release_stopped(
+                cfg,
+                format!("rebuilt host public {rp} conflicts with closed {g}"),
+                format!("rebuilt public {rp} conflicts with closed {g}"),
+            ));
+        }
+        let upstream_ok = gh_main
+            .as_deref()
+            .is_some_and(|u| u == g || git_is_ancestor(sys, git_dir, &g, u));
+        if !upstream_ok {
+            return Err(release_stopped(
+                cfg,
+                format!(
+                    "GitHub main {:?} does not contain closed point {g}",
+                    gh_main
+                ),
+                format!("GitHub main disagrees with closed {g}"),
+            ));
+        }
+        if forge_public.as_deref() != Some(g.as_str()) {
+            plan.forge_push_public = Some(g.clone());
+        }
+        if mirror_public.as_deref() != Some(g.as_str()) {
+            plan.mirror_push_public = Some(g.clone());
+        }
+        if forge_rel.closed.as_deref() != Some(g.as_str()) {
+            plan.forge_push_release.push(("closed".into(), g.clone()));
+        }
+        if mirror_rel.closed.as_deref() != Some(g.as_str()) {
+            plan.mirror_push_release.push(("closed".into(), g.clone()));
+        }
+        if forge_rel.closing.is_some() {
+            plan.forge_delete_release.push("closing".into());
+        }
+        if mirror_rel.closing.is_some() {
+            plan.mirror_delete_release.push("closing".into());
+        }
+        if git_is_ancestor(sys, git_dir, &g, survivor_main) {
+            record.baseline = Some(g.clone());
+            record.initial_public.get_or_insert_with(|| g.clone());
+            record.confirmed = None;
+        }
+        if record.closed_at.is_none() {
+            record.closed_at = Some(commit_utc_stamp(sys, git_dir, &g));
+        }
+        record.extra.remove("closing");
+        record.extra.insert("closed_from".into(), json!(g));
+        plan.updated_record = Some(record);
+        plan.target_public = Some(g);
+        return Ok(plan);
+    }
+
+    // 3. In-progress handoff (`refs/release/closing` at `G`): Updates 9 & 10.
+    if let Some(g) = closing {
+        if survivor_public != Some(g.as_str()) {
+            return Err(release_stopped(
+                cfg,
+                format!(
+                    "closing marker {g} requires survivor public == {g}, got {:?}",
+                    survivor_public
+                ),
+                format!("survivor public disagrees with closing {g}"),
+            ));
+        }
+        if let Some(rp) = rebuilt_public
+            && rp != g
+        {
+            return Err(release_stopped(
+                cfg,
+                format!("rebuilt host public {rp} conflicts with closing {g}"),
+                format!("rebuilt public {rp} conflicts with closing {g}"),
+            ));
+        }
+        let upstream_ok = gh_main
+            .as_deref()
+            .is_some_and(|u| u == g || git_is_ancestor(sys, git_dir, &g, u));
+        if !upstream_ok {
+            return Err(release_stopped(
+                cfg,
+                format!(
+                    "GitHub main {:?} does not contain closing point {g}",
+                    gh_main
+                ),
+                format!("GitHub main disagrees with closing {g}"),
+            ));
+        }
+        let msg = query_git(sys, git_dir, None, &["show", "-s", "--format=%B", &g])?;
+        let trailer = parse_fork_commit_trailer(&msg)
+            .map_err(|why| release_stopped(cfg, why.clone(), why))?;
+        let f_ok = git_is_ancestor(sys, git_dir, survivor_main, &g)
+            || trailer
+                .as_deref()
+                .is_some_and(|m| git_is_ancestor(sys, git_dir, m, survivor_main));
+        if !f_ok {
+            return Err(release_stopped(
+                cfg,
+                format!("closing point {g} is inconsistent with survivor main {survivor_main}"),
+                format!("closing {g} disagrees with survivor main"),
+            ));
+        }
+        if forge_public.as_deref() != Some(g.as_str()) {
+            plan.forge_push_public = Some(g.clone());
+        }
+        if mirror_public.as_deref() != Some(g.as_str()) {
+            plan.mirror_push_public = Some(g.clone());
+        }
+        if forge_rel.closing.as_deref() != Some(g.as_str()) {
+            plan.forge_push_release.push(("closing".into(), g.clone()));
+        }
+        if mirror_rel.closing.as_deref() != Some(g.as_str()) {
+            plan.mirror_push_release.push(("closing".into(), g.clone()));
+        }
+        if !git_is_ancestor(sys, git_dir, &g, survivor_main)
+            && let Some(fork_commit) = trailer
+        {
+            let (tree, history) =
+                validate_release_commit(sys, git_dir, &g, &fork_commit, survivor_main)
+                    .map_err(|why| release_stopped(cfg, why.clone(), why))?;
             record.confirmed = Some(ConfirmedRelease {
                 release_commit: g.clone(),
                 fork_commit,
@@ -1198,46 +1501,316 @@ async fn reconcile_public_and_release_record(
                 history: history.to_string(),
                 extra: BTreeMap::new(),
             });
-            true
-        } else {
-            false
+        } else if git_is_ancestor(sys, git_dir, &g, survivor_main) {
+            record.baseline = Some(g.clone());
+            record.initial_public.get_or_insert_with(|| g.clone());
+            record.confirmed = None;
         }
-    } else if record_empty {
-        // §12.8 row 5: empty record, `public` present without a trailer -> baseline B = P = public.
-        record.baseline = Some(g.clone());
-        record.initial_public = Some(g.clone());
-        true
-    } else {
-        false
+        record.closed_at = None;
+        record.extra.remove("closed_from");
+        record.extra.insert("closing".into(), json!(g));
+        plan.updated_record = Some(record);
+        plan.target_public = Some(g);
+        return Ok(plan);
+    }
+
+    // 4a. Provider already switched to GitHub (Update 8): recover `closed` at `public` without
+    // demanding `GitHub's main == public`.
+    if cfg.release_provider == ReleaseProvider::GitHub {
+        let Some(p) = survivor_public.map(str::to_string) else {
+            return Ok(plan);
+        };
+        if let Some(rp) = rebuilt_public
+            && rp != p
+        {
+            return Err(release_stopped(
+                cfg,
+                format!("rebuilt public {rp} disagrees with survivor public {p}"),
+                "diverged public branches under github provider".into(),
+            ));
+        }
+        if let Some(u) = &gh_main
+            && u != &p
+            && !git_is_ancestor(sys, git_dir, &p, u)
+        {
+            return Err(release_stopped(
+                cfg,
+                format!("public {p} is not an ancestor of GitHub main {u}"),
+                "public diverged from GitHub main".into(),
+            ));
+        }
+        if forge_public.as_deref() != Some(p.as_str()) {
+            plan.forge_push_public = Some(p.clone());
+        }
+        if mirror_public.as_deref() != Some(p.as_str()) {
+            plan.mirror_push_public = Some(p.clone());
+        }
+        if record.closed_at.is_none() {
+            record.closed_at = Some(commit_utc_stamp(sys, git_dir, &p));
+        }
+        record.extra.remove("closing");
+        record.extra.insert("closed_from".into(), json!(p));
+        plan.updated_record = Some(record);
+        plan.target_public = Some(p);
+        return Ok(plan);
+    }
+
+    // 4b. Active `Forge` provider without intent markers (Update 7 & Update 10 #2).
+    let target: Option<String> = match (forge_public.as_deref(), mirror_public.as_deref()) {
+        (Some(r), Some(p)) if r != p => {
+            // Check interrupted §12.6 step 7 pair `(forge = R, second-host = P)` or reverse on survivor.
+            let (newer, older, mirror_needs) = if git_parents(sys, git_dir, r)
+                .map(|ps| ps.first().map(String::as_str) == Some(p))
+                .unwrap_or(false)
+            {
+                (r, p, true)
+            } else if cfg.survivor == SurvivingHost::PrimaryLost
+                && git_parents(sys, git_dir, p)
+                    .map(|ps| ps.first().map(String::as_str) == Some(r))
+                    .unwrap_or(false)
+            {
+                (p, r, false)
+            } else {
+                return Err(release_stopped(
+                    cfg,
+                    format!(
+                        "forge public {r} and mirror public {p} diverged for {}",
+                        cfg.repo
+                    ),
+                    format!("forge public {r} and mirror public {p} diverged"),
+                ));
+            };
+            if gh_main.as_deref() != Some(newer)
+                || git_is_ancestor(sys, git_dir, newer, survivor_main)
+            {
+                return Err(release_stopped(
+                    cfg,
+                    format!(
+                        "unmatched public pair ({forge_public:?}, {mirror_public:?}) disagrees with GitHub main {gh_main:?}"
+                    ),
+                    "public branches disagree with GitHub main".into(),
+                ));
+            }
+            let msg = query_git(sys, git_dir, None, &["show", "-s", "--format=%B", newer])?;
+            let trailer = parse_fork_commit_trailer(&msg)
+                .map_err(|why| release_stopped(cfg, why.clone(), why))?
+                .ok_or_else(|| {
+                    release_stopped(
+                        cfg,
+                        format!("release commit {newer} has no Fork-Commit trailer"),
+                        format!("release commit {newer} lacks Fork-Commit"),
+                    )
+                })?;
+            validate_release_commit(sys, git_dir, newer, &trailer, survivor_main)
+                .map_err(|why| release_stopped(cfg, why.clone(), why))?;
+            let _ = older;
+            if mirror_needs {
+                plan.mirror_push_public = Some(newer.to_string());
+            } else {
+                plan.forge_push_public = Some(newer.to_string());
+            }
+            Some(newer.to_string())
+        }
+        _ => {
+            if let Some(g) = &gh_main {
+                for (side, val) in [("forge", &forge_public), ("mirror", &mirror_public)] {
+                    if let Some(p) = val
+                        && p != g
+                        && !git_is_ancestor(sys, git_dir, p, g)
+                    {
+                        return Err(release_stopped(
+                            cfg,
+                            format!(
+                                "{side} public {p} is not an ancestor of GitHub main {g} for {}",
+                                cfg.repo
+                            ),
+                            format!("{side} public {p} diverged from GitHub main {g}"),
+                        ));
+                    }
+                }
+                Some(g.clone())
+            } else {
+                survivor_public.map(str::to_string)
+            }
+        }
     };
 
-    if forge_needs_push {
+    let Some(g) = target else {
+        return Ok(plan);
+    };
+
+    if forge_public.as_deref() != Some(g.as_str()) {
+        plan.forge_push_public = Some(g.clone());
+    }
+    if mirror_public.as_deref() != Some(g.as_str()) {
+        plan.mirror_push_public = Some(g.clone());
+    }
+
+    // Update 7: `is_ancestor(public, F)` distinguishes a baseline (even with an older cut-over
+    // `Fork-Commit` trailer!) from a confirmed release of the current cut-over.
+    let is_baseline_in_main = git_is_ancestor(sys, git_dir, &g, survivor_main);
+    let mut need_record_write = false;
+    if is_baseline_in_main {
+        if let Some(u) = &gh_main
+            && u != &g
+        {
+            return Err(release_stopped(
+                cfg,
+                format!("baseline {g} is not equal to GitHub main {u}"),
+                format!("GitHub main {u} diverges from baseline {g}"),
+            ));
+        }
+        if record.baseline.as_deref() != Some(g.as_str())
+            || record.confirmed.is_some()
+            || record.extra.contains_key("pending")
+        {
+            record.baseline = Some(g.clone());
+            record.initial_public.get_or_insert_with(|| g.clone());
+            record.confirmed = None;
+            record.extra.remove("pending");
+            need_record_write = true;
+        }
+    } else {
+        let msg = query_git(sys, git_dir, None, &["show", "-s", "--format=%B", &g])?;
+        let trailer = parse_fork_commit_trailer(&msg)
+            .map_err(|why| release_stopped(cfg, why.clone(), why))?
+            .ok_or_else(|| {
+                release_stopped(
+                    cfg,
+                    format!("public target {g} is not in main and has no Fork-Commit trailer"),
+                    format!("public target {g} has no Fork-Commit trailer"),
+                )
+            })?;
+        let (tree, history) = validate_release_commit(sys, git_dir, &g, &trailer, survivor_main)
+            .map_err(|why| release_stopped(cfg, why.clone(), why))?;
+        if let Some(prev) = &record.confirmed
+            && prev.release_commit != g
+            && !git_is_ancestor(sys, git_dir, &prev.release_commit, &g)
+        {
+            return Err(release_stopped(
+                cfg,
+                format!(
+                    "recorded release {} is not an ancestor of GitHub main {g}",
+                    prev.release_commit
+                ),
+                format!(
+                    "recorded release {} disagrees with GitHub main {g}",
+                    prev.release_commit
+                ),
+            ));
+        }
+        let need_conf = record
+            .confirmed
+            .as_ref()
+            .is_none_or(|c| c.release_commit != g || c.fork_commit != trailer || c.tree != tree);
+        if need_conf {
+            record.confirmed = Some(ConfirmedRelease {
+                release_commit: g.clone(),
+                fork_commit: trailer,
+                tree,
+                history: history.to_string(),
+                extra: BTreeMap::new(),
+            });
+            need_record_write = true;
+        }
+    }
+
+    if need_record_write {
+        plan.updated_record = Some(record);
+    }
+    plan.target_public = Some(g);
+    Ok(plan)
+}
+
+async fn apply_release_plan(
+    sys: &dyn System,
+    bus: &Bus,
+    git_dir: &Path,
+    cfg: &ReconcileRepoConfig<'_>,
+    plan: &ReleasePlan,
+) -> Result<Option<String>> {
+    if let Some(sha) = &plan.forge_push_public {
+        let lease_arg = plan.forge_expected_public.as_deref().map_or_else(
+            || "--force-with-lease=refs/heads/public:".to_string(),
+            |old| format!("--force-with-lease=refs/heads/public:{old}"),
+        );
         run_git(
             sys,
             git_dir,
             Some((cfg.lander_user, cfg.lander_token)),
-            &["push", cfg.forge_git_url, &format!("{g}:refs/heads/public")],
+            &[
+                "push",
+                &lease_arg,
+                cfg.forge_git_url,
+                &format!("{sha}:refs/heads/public"),
+            ],
         )?;
-        forge_public = Some(g.clone());
     }
-    if mirror_needs_push {
+    if let Some(sha) = &plan.mirror_push_public {
+        let lease_arg = plan.mirror_expected_public.as_deref().map_or_else(
+            || "--force-with-lease=refs/heads/public:".to_string(),
+            |old| format!("--force-with-lease=refs/heads/public:{old}"),
+        );
         run_git(
             sys,
             git_dir,
             None,
-            &["push", cfg.mirror_url, &format!("{g}:refs/heads/public")],
+            &[
+                "push",
+                &lease_arg,
+                cfg.mirror_url,
+                &format!("{sha}:refs/heads/public"),
+            ],
         )?;
-        mirror_public = Some(g);
     }
-    let _ = mirror_public;
-
-    if updated_record {
-        let bytes = serde_json::to_vec(&record)
-            .map_err(|e| other(format!("serializing {rel_key}: {e}")))?;
-        bus.build_update(&rel_key, &bytes, rev).await?;
+    for (rel, sha) in &plan.forge_push_release {
+        run_git(
+            sys,
+            git_dir,
+            Some((cfg.lander_user, cfg.lander_token)),
+            &[
+                "push",
+                "--force",
+                cfg.forge_git_url,
+                &format!("{sha}:refs/release/{rel}"),
+            ],
+        )?;
     }
-
-    Ok(forge_public)
+    for (rel, sha) in &plan.mirror_push_release {
+        run_git(
+            sys,
+            git_dir,
+            None,
+            &[
+                "push",
+                "--force",
+                cfg.mirror_url,
+                &format!("{sha}:refs/release/{rel}"),
+            ],
+        )?;
+    }
+    if let Some(rec) = &plan.updated_record {
+        let bytes = serde_json::to_vec(rec)
+            .map_err(|e| other(format!("serializing {}: {e}", plan.rel_key)))?;
+        bus.build_update(&plan.rel_key, &bytes, plan.rev).await?;
+    }
+    for rel in &plan.forge_delete_release {
+        run_git(
+            sys,
+            git_dir,
+            Some((cfg.lander_user, cfg.lander_token)),
+            &["push", cfg.forge_git_url, &format!(":refs/release/{rel}")],
+        )?;
+    }
+    for rel in &plan.mirror_delete_release {
+        run_git(
+            sys,
+            git_dir,
+            None,
+            &["push", cfg.mirror_url, &format!(":refs/release/{rel}")],
+        )?;
+    }
+    Ok(plan.target_public.clone())
 }
 
 fn protection_state_key(repo: &str) -> String {
@@ -1352,7 +1925,41 @@ fn protection_fields_match(saved: &Value, actual: &Value) -> bool {
     verify_protection_fields(saved, actual).is_ok()
 }
 
-async fn ensure_repo_unarchived(http: &dyn Http, cfg: &ReconcileRepoConfig<'_>) -> Result<()> {
+fn forge_bare_repo_dir(
+    sys: &dyn System,
+    data_dir: &Path,
+    owner: &str,
+    repo: &str,
+) -> Option<std::path::PathBuf> {
+    let data_str = data_dir.display().to_string();
+    let trimmed = std::path::PathBuf::from(data_str.trim_end_matches('/'));
+    let ini_path = trimmed.join("custom/conf/app.ini");
+    let root = sys
+        .read_to_string(&ini_path)
+        .ok()
+        .and_then(|text| {
+            Ini::parse(&text)
+                .get("repository", "ROOT")
+                .map(str::to_string)
+        })
+        .map(|r| {
+            let p = std::path::PathBuf::from(r);
+            if p.is_absolute() { p } else { trimmed.join(p) }
+        })
+        .unwrap_or_else(|| trimmed.join("repos"));
+    for (o, r) in [
+        (owner.to_ascii_lowercase(), repo.to_ascii_lowercase()),
+        (owner.to_string(), repo.to_string()),
+    ] {
+        let candidate = root.join(o).join(format!("{r}.git"));
+        if sys.exists(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+async fn repo_is_archived(http: &dyn Http, cfg: &ReconcileRepoConfig<'_>) -> Result<bool> {
     let path = format!("/repos/{}/{}", cfg.owner, cfg.repo);
     let r = http
         .send(Req::get(&path, cfg.admin_token))
@@ -1364,7 +1971,12 @@ async fn ensure_repo_unarchived(http: &dyn Http, cfg: &ReconcileRepoConfig<'_>) 
             r.status
         )));
     }
-    if r.json().and_then(|v| v["archived"].as_bool()) == Some(true) {
+    Ok(r.json().and_then(|v| v["archived"].as_bool()) == Some(true))
+}
+
+async fn ensure_repo_unarchived(http: &dyn Http, cfg: &ReconcileRepoConfig<'_>) -> Result<()> {
+    if repo_is_archived(http, cfg).await? {
+        let path = format!("/repos/{}/{}", cfg.owner, cfg.repo);
         let body = json!({ "archived": false }).to_string();
         let patch = http
             .send(Req::with("PATCH", &path, cfg.admin_token, &body))
@@ -1386,6 +1998,7 @@ async fn ensure_repo_unarchived(http: &dyn Http, cfg: &ReconcileRepoConfig<'_>) 
 }
 
 async fn restore_saved_protection(
+    _sys: &dyn System,
     bus: &Bus,
     http: &dyn Http,
     cfg: &ReconcileRepoConfig<'_>,
@@ -1394,13 +2007,15 @@ async fn restore_saved_protection(
     let Some(entry) = bus.state_get(&prot_key).await? else {
         return Ok(());
     };
-    let saved_raw: Value = serde_json::from_str(&entry.value)
+    let stored: Value = serde_json::from_str(&entry.value)
         .map_err(|e| other(format!("unreadable HGL_STATE/{prot_key}: {e}")))?;
+    let saved_raw = stored.get("api").cloned().unwrap_or(stored);
     let saved = sanitize_protection_for_create(saved_raw, cfg.main_branch);
     let rule_name = saved["rule_name"]
         .as_str()
         .filter(|s| !s.is_empty())
         .unwrap_or(cfg.main_branch);
+
     let base = format!("/repos/{}/{}/branch_protections", cfg.owner, cfg.repo);
     let rule_path = format!("{base}/{rule_name}");
     let saved_body = saved.to_string();
@@ -1466,7 +2081,7 @@ async fn restore_saved_protection(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn reset_forge_main_to_mirror(
+async fn reset_forge_main_to_target(
     sys: &dyn System,
     bus: &Bus,
     http: &dyn Http,
@@ -1474,18 +2089,18 @@ async fn reset_forge_main_to_mirror(
     git_dir: &Path,
     cfg: &ReconcileRepoConfig<'_>,
     forge_main: Option<&str>,
-    mirror_main: &str,
-) -> Result<()> {
-    restore_saved_protection(bus, http, cfg).await?;
-    if forge_main == Some(mirror_main) {
+    target_main: &str,
+) -> std::result::Result<(), ReconcileError> {
+    restore_saved_protection(sys, bus, http, cfg).await?;
+    if forge_main == Some(target_main) {
         return Ok(());
     }
     let fast_forward = match forge_main {
         None => true,
-        Some(f) => git_is_ancestor(sys, git_dir, f, mirror_main),
+        Some(f) => git_is_ancestor(sys, git_dir, f, target_main),
     };
     lease.confirm("reset forge main").await?;
-    let spec = format!("{mirror_main}:refs/heads/{}", cfg.main_branch);
+    let spec = format!("{target_main}:refs/heads/{}", cfg.main_branch);
     if fast_forward {
         run_git(
             sys,
@@ -1496,40 +2111,61 @@ async fn reset_forge_main_to_mirror(
         return Ok(());
     }
 
-    // Confirm the lease before deleting protection so there is no async pause between DELETE,
-    // git force-push, and POST/PATCH restoration.
-    let base = format!("/repos/{}/{}/branch_protections", cfg.owner, cfg.repo);
     let existing =
         find_main_protection(http, cfg.owner, cfg.repo, cfg.main_branch, cfg.admin_token).await?;
-    if let Some((rule_name, rule_val)) = &existing {
-        let prot_key = protection_state_key(cfg.repo);
-        let payload = sanitize_protection_for_create(rule_val.clone(), cfg.main_branch).to_string();
-        lease
-            .confirm("lift protection for forge main rollback")
-            .await?;
-        bus.state_put(&prot_key, &payload).await?;
-        let del_path = format!("{base}/{rule_name}");
-        let del = http
-            .send(Req::with("DELETE", &del_path, cfg.admin_token, ""))
-            .await
-            .map_err(|e| other(format!("DELETE {del_path}: {e}")))?;
-        if !del.ok() && del.status != 404 {
-            return Err(other(format!(
-                "DELETE {del_path}: the forge answered {}",
-                del.status
-            )));
-        }
+    if let Some((rule_name, _rule_val)) = &existing {
+        let Some(bare_repo) = cfg
+            .data_dir
+            .and_then(|d| forge_bare_repo_dir(sys, d, cfg.owner, cfg.repo))
+        else {
+            return Err(release_stopped(
+                cfg,
+                format!(
+                    "cannot roll back protected {} main without dropping protection rule {rule_name}",
+                    cfg.repo
+                ),
+                "protected non-fast-forward rollback requires forge repository path".into(),
+            ));
+        };
+        // Keep the branch protection rule (`enable_push_whitelist`, `merge_whitelist`,
+        // `apply_to_admins`, approvals, checks) 100% intact and uninterrupted across rollback by
+        // fetching `target_main` into the local bare forge repo and CAS-updating `refs/heads/main`.
+        lease.confirm("rollback protected forge main").await?;
+        let target_ref = format!("refs/heads/{}", cfg.main_branch);
+        run_git(
+            sys,
+            &bare_repo,
+            None,
+            &[
+                "fetch",
+                "--no-tags",
+                &git_dir.display().to_string(),
+                target_main,
+            ],
+        )?;
+        match forge_main {
+            Some(expected_old) => run_git(
+                sys,
+                &bare_repo,
+                None,
+                &["update-ref", &target_ref, target_main, expected_old],
+            )?,
+            None => run_git(
+                sys,
+                &bare_repo,
+                None,
+                &["update-ref", &target_ref, target_main],
+            )?,
+        };
+        return Ok(());
     }
 
-    let push_res = run_git(
+    run_git(
         sys,
         git_dir,
         Some((cfg.lander_user, cfg.lander_token)),
         &["push", "--force", cfg.forge_git_url, &spec],
-    );
-    let restore_res = restore_saved_protection(bus, http, cfg).await;
-    restore_res?;
-    push_res?;
+    )?;
     Ok(())
 }
 
@@ -1713,7 +2349,6 @@ async fn ensure_landing_acked(
             };
             n.kind == Kind::Landed
                 && n.repo.as_deref() == Some(cfg.repo)
-                && (n.pr == Some(pr) || n.issue == pr || explicit_pr.is_some())
                 && n.base.as_deref() == Some(merge_sha)
         })
         .await?
@@ -1807,7 +2442,16 @@ pub async fn reconcile_repo(
     if staging::reconcile_fence(bus, cfg.repo).await?.is_none() {
         set_reconcile_fence(bus, cfg.repo, "reconcile in progress").await?;
     }
-    ensure_repo_unarchived(http, cfg).await?;
+    let ra_key = restore_archive_key(cfg.repo);
+    if let Some(dir) = cfg.data_dir
+        && restore_marker_archived_by_restore(sys, dir, cfg.repo)?
+    {
+        bus.state_put(&ra_key, "1").await?;
+    }
+    if bus.state_get(&ra_key).await?.is_some() {
+        ensure_repo_unarchived(http, cfg).await?;
+        bus.state_del(&ra_key).await?;
+    }
     let res = reconcile_locked(sys, bus, http, &lease, numbering, cfg).await;
     if let Err(ReconcileError::Stopped { reason, .. }) = &res {
         let _ = set_reconcile_fence(bus, cfg.repo, reason).await;
@@ -1827,7 +2471,7 @@ async fn reconcile_locked(
     // Restore any interrupted branch protection snapshot FIRST, before numbering/fetch/public checks,
     // so an aborted prior rollback never leaves main unprotected across an early stop.
     lease.confirm("restore saved branch protection").await?;
-    restore_saved_protection(bus, http, cfg).await?;
+    restore_saved_protection(sys, bus, http, cfg).await?;
 
     let git_dir = cfg
         .work_root
@@ -1870,7 +2514,7 @@ async fn reconcile_locked(
         };
     }
 
-    // Fetch second host mirror (`main` and `refs/landing/*`) and forge refs.
+    // Fetch BOTH second host mirror (`main`, `refs/landing/*`, `refs/release/*`) and forge refs.
     run_git(
         sys,
         &git_dir,
@@ -1881,6 +2525,7 @@ async fn reconcile_locked(
             cfg.mirror_url,
             "+refs/heads/*:refs/remotes/mirror/*",
             "+refs/landing/*:refs/remotes/mirror-landing/*",
+            "+refs/release/*:refs/remotes/mirror-release/*",
         ],
     )?;
     run_git(
@@ -1892,63 +2537,103 @@ async fn reconcile_locked(
             "--prune",
             cfg.forge_git_url,
             "+refs/heads/*:refs/remotes/forge/*",
+            "+refs/release/*:refs/remotes/forge-release/*",
         ],
     )?;
 
     let mirror_main_ref = format!("refs/remotes/mirror/{}", cfg.main_branch);
-    let mirror_main =
-        git_ref_sha(sys, &git_dir, &mirror_main_ref).ok_or_else(|| ReconcileError::Stopped {
-            reason: format!(
-                "second host mirror has no {} branch for {}",
-                cfg.main_branch, cfg.repo
-            ),
-            controller_lines: vec![format!(
-                "reconcile stopped ({}): second host mirror lacks {}",
-                cfg.repo, cfg.main_branch
-            )],
-        })?;
+    let forge_main_ref = format!("refs/remotes/forge/{}", cfg.main_branch);
+    let mirror_main_opt = git_ref_sha(sys, &git_dir, &mirror_main_ref);
+    let forge_main_opt = git_ref_sha(sys, &git_dir, &forge_main_ref);
+    let mirror_main = match cfg.survivor {
+        SurvivingHost::PrimaryLost => {
+            mirror_main_opt
+                .clone()
+                .ok_or_else(|| ReconcileError::Stopped {
+                    reason: format!(
+                        "second host mirror has no {} branch for {}",
+                        cfg.main_branch, cfg.repo
+                    ),
+                    controller_lines: vec![format!(
+                        "reconcile stopped ({}): second host mirror lacks {}",
+                        cfg.repo, cfg.main_branch
+                    )],
+                })?
+        }
+        SurvivingHost::SecondHostLost => {
+            forge_main_opt
+                .clone()
+                .ok_or_else(|| ReconcileError::Stopped {
+                    reason: format!(
+                        "surviving primary forge has no {} branch for {}",
+                        cfg.main_branch, cfg.repo
+                    ),
+                    controller_lines: vec![format!(
+                        "reconcile stopped ({}): surviving forge lacks {}",
+                        cfg.repo, cfg.main_branch
+                    )],
+                })?
+        }
+    };
 
-    let forge_public = git_ref_sha(sys, &git_dir, "refs/remotes/forge/public");
-    let mirror_public = git_ref_sha(sys, &git_dir, "refs/remotes/mirror/public");
-    if cfg.public_remote_url.is_none() {
-        let rel_key = format!("release-back.{}", repo_key(cfg.repo));
-        let rel_exists = match bus.build_get(&rel_key).await? {
-            Some(entry) => {
-                let rec: ReleaseBackRecord = serde_json::from_slice(&entry.value)
-                    .map_err(|e| other(format!("unreadable HGL_BUILD/{rel_key}: {e}")))?;
-                rec.baseline.is_some() || rec.confirmed.is_some() || rec.closed_at.is_some()
-            }
-            None => false,
-        };
-        if forge_public.is_some() || mirror_public.is_some() || rel_exists {
+    // Pre-validate ALL release/public state and intents (`cutover`, `closing`, `closed`, and
+    // baseline/confirmed pairs) across BOTH hosts BEFORE any write to `main`, `public`, or
+    // `refs/release/*`.
+    let release_plan =
+        plan_public_and_release_reconcile(sys, bus, &git_dir, cfg, &mirror_main).await?;
+
+    let operator_archived = repo_is_archived(http, cfg).await?;
+    let check_operator_archive = |action: &str| -> std::result::Result<(), ReconcileError> {
+        if operator_archived {
             return Err(ReconcileError::Stopped {
                 reason: format!(
-                    "public_remote_url is required to reconcile public branch / release-back for {}",
-                    cfg.repo
+                    "repository {}/{} is archived by operator; refusing to {action}",
+                    cfg.owner, cfg.repo
                 ),
                 controller_lines: vec![format!(
-                    "reconcile stopped ({}): missing public remote URL for existing public/release-back state",
+                    "reconcile stopped ({}): operator archive prevented {action}",
                     cfg.repo
                 )],
             });
         }
-    }
+        Ok(())
+    };
 
-    // 1. Set forge `main` to the second host's `main` (temporarily lifting branch protection
-    // only when non-fast-forward rollback is needed, preserving its exact policy across crashes).
-    let forge_main_ref = format!("refs/remotes/forge/{}", cfg.main_branch);
-    let forge_main = git_ref_sha(sys, &git_dir, &forge_main_ref);
-    reset_forge_main_to_mirror(
-        sys,
-        bus,
-        http,
-        lease,
-        &git_dir,
-        cfg,
-        forge_main.as_deref(),
-        &mirror_main,
-    )
-    .await?;
+    // 1. Align rebuilt host `main` to survivor `main` (keeping lander protection live during rollback).
+    match cfg.survivor {
+        SurvivingHost::PrimaryLost => {
+            if forge_main_opt.as_deref() != Some(mirror_main.as_str()) {
+                check_operator_archive("update main branch")?;
+            }
+            reset_forge_main_to_target(
+                sys,
+                bus,
+                http,
+                lease,
+                &git_dir,
+                cfg,
+                forge_main_opt.as_deref(),
+                &mirror_main,
+            )
+            .await?;
+        }
+        SurvivingHost::SecondHostLost => {
+            if mirror_main_opt.as_deref() != Some(mirror_main.as_str()) {
+                lease.confirm("reseed rebuilt mirror main").await?;
+                run_git(
+                    sys,
+                    &git_dir,
+                    None,
+                    &[
+                        "push",
+                        "--force",
+                        cfg.mirror_url,
+                        &format!("{mirror_main}:refs/heads/{}", cfg.main_branch),
+                    ],
+                )?;
+            }
+        }
+    }
 
     // 2. Verify every landing the hub recorded has its commit in Git `main`.
     for (pr, sha, src) in &recorded.landed_commits {
@@ -1973,6 +2658,7 @@ async fn reconcile_locked(
 
     for pr in &open_prs {
         if git_is_ancestor(sys, &git_dir, &pr.head_sha, &mirror_main) {
+            check_operator_archive(&format!("mark landed PR #{}", pr.number))?;
             let merge_sha = find_merge_for_head(sys, &git_dir, &pr.head_sha, &mirror_main)?;
             lease.confirm("close landed PR").await?;
             mark_pr_landed(
@@ -2015,20 +2701,12 @@ async fn reconcile_locked(
     }
     open_prs.retain(|p| !closed_landed_prs.contains(&p.number));
 
-    // 4. Reconcile `public` and the release record against GitHub's `main`.
+    // 4. Apply the pre-validated `public`, release intent, and `release-back.<repo>` plan.
+    if release_plan.touches_forge() {
+        check_operator_archive("update public/release refs")?;
+    }
     lease.confirm("reconcile public").await?;
-    let forge_public = git_ref_sha(sys, &git_dir, "refs/remotes/forge/public");
-    let mirror_public = git_ref_sha(sys, &git_dir, "refs/remotes/mirror/public");
-    let public_sha = reconcile_public_and_release_record(
-        sys,
-        bus,
-        &git_dir,
-        cfg,
-        &mirror_main,
-        forge_public,
-        mirror_public,
-    )
-    .await?;
+    let public_sha = apply_release_plan(sys, bus, &git_dir, cfg, &release_plan).await?;
 
     // 5. Take up every `refs/landing/*` on the second host.
     let mut kept_staged_refs = Vec::new();
@@ -2039,7 +2717,19 @@ async fn reconcile_locked(
         if deleted_staged_refs.contains(change) {
             continue;
         }
+        let parents = git_parents(sys, &git_dir, merge_sha)?;
         if git_is_ancestor(sys, &git_dir, merge_sha, &mirror_main) {
+            let head_hint = parents.get(1).map(String::as_str).unwrap_or("");
+            let landed_pr = resolve_landed_pr_for_merge(
+                bus,
+                cfg.repo,
+                change,
+                merge_sha,
+                head_hint,
+                &open_prs,
+                &closed_prs,
+            )
+            .await?;
             lease.confirm("ack landed staged ref").await?;
             ensure_landing_acked(
                 sys,
@@ -2048,7 +2738,7 @@ async fn reconcile_locked(
                 cfg,
                 change,
                 merge_sha,
-                None,
+                landed_pr,
                 &open_prs,
                 &closed_prs,
             )
@@ -2058,7 +2748,6 @@ async fn reconcile_locked(
             deleted_staged_refs.insert(change.clone());
             continue;
         }
-        let parents = git_parents(sys, &git_dir, merge_sha)?;
         if parents.len() >= 2 && git_is_ancestor(sys, &git_dir, &parents[1], &mirror_main) {
             // The change's head already landed on main (for example via a recovered PR).
             let actual_merge = find_merge_for_head(sys, &git_dir, &parents[1], &mirror_main)?;
@@ -2153,6 +2842,10 @@ async fn reconcile_locked(
                         });
                     }
                     None => {
+                        check_operator_archive(&format!(
+                            "reconstruct branch refs/heads/{}",
+                            open_pr.head_ref
+                        ))?;
                         lease
                             .confirm("reconstruct missing open PR source branch")
                             .await?;
@@ -2207,23 +2900,73 @@ async fn reconcile_locked(
             deleted_staged_refs.insert(change.clone());
             continue;
         }
-        lease.confirm("push recovered branch").await?;
-        run_git(
-            sys,
-            &git_dir,
-            Some((cfg.lander_user, cfg.lander_token)),
-            &[
-                "push",
-                "--force",
-                cfg.forge_git_url,
-                &format!("{head_sha}:refs/heads/{rec_branch}"),
-            ],
-        )?;
-
         let existing = open_prs.iter().find(|p| p.head_ref == rec_branch);
+        if let Some(open_rec) = existing {
+            let expected_full = format!("{}/{}", cfg.owner, cfg.repo);
+            let label_owner = open_rec.head_label.split_once(':').map(|(owner, _)| owner);
+            let same_repo = open_rec.head_repo_full.as_deref() == Some(expected_full.as_str())
+                && label_owner.is_none_or(|o| o == cfg.owner);
+            if !same_repo {
+                return Err(ReconcileError::Stopped {
+                    reason: format!(
+                        "recovered PR #{} has fork or ambiguous source branch {:?} ({:?}) for {}",
+                        open_rec.number, open_rec.head_label, open_rec.head_repo_full, cfg.repo
+                    ),
+                    controller_lines: vec![format!(
+                        "reconcile stopped ({}): recovered PR #{} source repo is missing or a fork",
+                        cfg.repo, open_rec.number
+                    )],
+                });
+            }
+            if !open_rec.head_sha.is_empty() && open_rec.head_sha != head_sha {
+                return Err(ReconcileError::Stopped {
+                    reason: format!(
+                        "recovered PR #{} head {} moved beyond staged head {head_sha}",
+                        open_rec.number, open_rec.head_sha
+                    ),
+                    controller_lines: vec![format!(
+                        "reconcile stopped ({}): recovered PR #{} advanced to {} (staged {head_sha})",
+                        cfg.repo, open_rec.number, open_rec.head_sha
+                    )],
+                });
+            }
+        }
+
+        let remote_rec_head =
+            git_ref_sha(sys, &git_dir, &format!("refs/remotes/forge/{rec_branch}"));
+        match remote_rec_head.as_deref() {
+            Some(existing_sha) if existing_sha == head_sha.as_str() => {}
+            Some(existing_sha) => {
+                return Err(ReconcileError::Stopped {
+                    reason: format!(
+                        "recovered branch refs/heads/{rec_branch} is at {existing_sha} instead of staged head {head_sha}"
+                    ),
+                    controller_lines: vec![format!(
+                        "reconcile stopped ({}): recovered branch refs/heads/{rec_branch} moved to {existing_sha}",
+                        cfg.repo
+                    )],
+                });
+            }
+            None => {
+                check_operator_archive(&format!("push recovered branch {rec_branch}"))?;
+                lease.confirm("push missing recovered branch").await?;
+                run_git(
+                    sys,
+                    &git_dir,
+                    Some((cfg.lander_user, cfg.lander_token)),
+                    &[
+                        "push",
+                        cfg.forge_git_url,
+                        &format!("{head_sha}:refs/heads/{rec_branch}"),
+                    ],
+                )?;
+            }
+        }
+
         let new_pr_num = if let Some(p) = existing {
             p.number
         } else {
+            check_operator_archive(&format!("create recovered PR for {rec_branch}"))?;
             let subject = query_git(
                 sys,
                 &git_dir,
@@ -2613,5 +3356,18 @@ admin_token_file = "{d}/admin.token"
         ];
         let matched = match_merged_pr_for_head("5", &m1, &h1, &[], &closed).unwrap();
         assert_eq!(matched.number, 6);
+    }
+
+    #[test]
+    fn train_order_whitespace_and_authors_ledger_parsers_cover_native_formats() {
+        let mut rec = RecordedState::default();
+        collect_train_state_value("42040 42041", "HGL_STATE/train.order.one", &mut rec);
+        collect_authors_ledger(
+            "task 42043\nfamily gpt w19 gpt-5.3\n",
+            "HGL_STATE/authors.one.42042",
+            &mut rec,
+        );
+        let nums: Vec<u64> = rec.hub_numbers.keys().copied().collect();
+        assert_eq!(nums, vec![42040, 42041, 42043]);
     }
 }
