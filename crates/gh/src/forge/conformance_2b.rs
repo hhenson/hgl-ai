@@ -295,6 +295,38 @@ fn an_unmetered_allowance_never_holds() {
     );
 }
 
+/// The fleet's batched read serves one owner on one API; any other repository is refused.
+#[test]
+fn a_fleet_across_owners_is_refused() {
+    let mut s = settings(&["alpha", "beta"]);
+    let mut beta = s.resolved_repo("beta");
+    beta.owner = "someone-else".into();
+    s.resolved_repos.insert("beta".into(), beta);
+    let gh = FakeGh::default();
+    assert!(matches!(
+        forge::for_fleet(&gh, &s).err(),
+        Some(Error::Unsupported(_))
+    ));
+}
+
+/// Web links come from the repository's resolved forge, never a literal host.
+#[test]
+fn links_follow_the_resolved_web_base() {
+    let mut s = settings(&["alpha"]);
+    let mut alpha = s.resolved_repo("alpha");
+    alpha.web_base = "https://forge.example.test/prefix".into();
+    s.resolved_repos.insert("alpha".into(), alpha);
+    let owner = s.owner_for("alpha").to_owned();
+    assert_eq!(
+        forge::issue_url(&s, "alpha", 7),
+        format!("https://forge.example.test/prefix/{owner}/alpha/issues/7")
+    );
+    assert_eq!(
+        forge::pr_files_url(&s, "alpha", 8),
+        format!("https://forge.example.test/prefix/{owner}/alpha/pull/8/files")
+    );
+}
+
 fn source(rel: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
     let src = std::fs::read_to_string(&path)
@@ -330,6 +362,8 @@ fn slice_2b_modules_read_only_through_the_port() {
         "/pulls?",
         "git/commits/",
         "compare/",
+        "https://github.com",
+        "exec::check_auth(",
     ];
     let writes = [
         "exec::write(",
@@ -351,7 +385,7 @@ fn slice_2b_modules_read_only_through_the_port() {
         "src/table.rs",
         "src/train/ahead.rs",
         "src/train/front.rs",
-        "src/train/history.rs",
+        // train/history.rs is git transport (fetch, push, credentials), not a forge read.
         "src/batch.rs",
         "src/batch/git.rs",
         "src/batch/receipts.rs",

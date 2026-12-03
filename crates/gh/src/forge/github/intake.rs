@@ -10,13 +10,85 @@ use serde::Deserialize;
 use super::round::parse_rate;
 use crate::exec;
 use crate::exec::Gh;
-use crate::intake::{Item, ItemKind, Node, Reading};
+use crate::intake::{Event, Item, ItemKind, Node, Reading};
 use crate::{Error, Result, Settings};
 
 fn connection(kind: ItemKind) -> &'static str {
     match kind {
         ItemKind::Issue => "issues",
         ItemKind::Pr => "pullRequests",
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlEvent {
+    id: String,
+    #[serde(rename = "createdAt")]
+    at: DateTime<Utc>,
+}
+
+impl From<GqlEvent> for Event {
+    fn from(e: GqlEvent) -> Self {
+        Event { id: e.id, at: e.at }
+    }
+}
+
+#[derive(Deserialize)]
+struct Nodes<T> {
+    nodes: Vec<T>,
+}
+
+#[derive(Deserialize)]
+struct Label {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Author {
+    login: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Count {
+    total_count: u64,
+}
+
+/// One item of an `issues` or `pullRequests` connection.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlNode {
+    #[serde(flatten)]
+    created: GqlEvent,
+    number: u64,
+    title: String,
+    updated_at: DateTime<Utc>,
+    timeline_items: Nodes<GqlEvent>,
+    labels: Nodes<Label>,
+    assignees: Count,
+    review_requests: Option<Count>,
+    author: Option<Author>,
+    #[serde(default)]
+    is_cross_repository: bool,
+    head_ref_name: Option<String>,
+}
+
+impl From<GqlNode> for Node {
+    fn from(n: GqlNode) -> Self {
+        Node {
+            created: n.created.into(),
+            reopened: n.timeline_items.nodes.into_iter().last().map(Event::from),
+            number: n.number,
+            title: n.title,
+            updated_at: n.updated_at,
+            labels: n.labels.nodes.into_iter().map(|l| l.name).collect(),
+            assigned: n.assignees.total_count > 0,
+            review_requested: n.review_requests.is_some_and(|r| r.total_count > 0),
+            author: n.author.map(|a| a.login),
+            cross_repository: n.is_cross_repository,
+            head_branch: n.head_ref_name,
+        }
     }
 }
 
@@ -37,7 +109,7 @@ struct PageInfo {
 #[serde(rename_all = "camelCase")]
 struct Page {
     page_info: PageInfo,
-    nodes: Vec<Node>,
+    nodes: Vec<GqlNode>,
 }
 
 fn query(scans: &[Scan<'_>]) -> String {
@@ -118,7 +190,7 @@ pub(crate) async fn read<G: Gh>(gh: &G, s: &Settings, from: DateTime<Utc>) -> Re
                 let item = Item {
                     repo: scan.repo.into(),
                     kind: scan.kind,
-                    node,
+                    node: node.into(),
                 };
                 items.entry(key).or_insert(item);
             }

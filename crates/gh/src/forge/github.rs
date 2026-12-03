@@ -83,6 +83,24 @@ fn decode<T: DeserializeOwned>(what: &str, value: &Value) -> Result<T> {
     })
 }
 
+/// Web URL of an issue on GitHub.
+pub(crate) fn issue_url(resolved: &ResolvedRepo, number: u64) -> String {
+    format!(
+        "{}/{}/issues/{number}",
+        resolved.web_base.trim_end_matches('/'),
+        resolved.full_name()
+    )
+}
+
+/// Web URL of a pull request on GitHub.
+pub(crate) fn pr_url(resolved: &ResolvedRepo, number: u64) -> String {
+    format!(
+        "{}/{}/pull/{number}",
+        resolved.web_base.trim_end_matches('/'),
+        resolved.full_name()
+    )
+}
+
 pub(crate) fn is_default_api_base(api_base: &str) -> bool {
     api_base
         .trim_end_matches('/')
@@ -837,6 +855,10 @@ impl<G: Gh> super::FleetReads for GithubFleet<'_, G> {
 
     async fn changed_since(&self, from: DateTime<Utc>) -> Result<crate::intake::Reading> {
         intake::read(self.gh, self.settings, from).await
+    }
+
+    async fn check_access(&self) -> Result<()> {
+        exec::check_auth(self.gh).await
     }
 
     async fn read_resume_at(&self) -> Option<DateTime<Utc>> {

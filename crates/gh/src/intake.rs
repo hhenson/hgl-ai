@@ -202,51 +202,29 @@ pub(crate) enum ItemKind {
     Pr,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Event {
-    id: String,
-    #[serde(rename = "createdAt")]
-    at: DateTime<Utc>,
+/// An opening of an item: its creation, or a reopening.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Event {
+    /// The forge's stable id of the opening, unique across items.
+    pub(crate) id: String,
+    pub(crate) at: DateTime<Utc>,
 }
 
-#[derive(Deserialize)]
-struct Nodes<T> {
-    nodes: Vec<T>,
-}
-
-#[derive(Deserialize)]
-struct Label {
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct Author {
-    login: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Count {
-    total_count: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// An open issue or pull request as intake reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Node {
-    #[serde(flatten)]
-    created: Event,
+    pub(crate) created: Event,
+    /// The latest reopening, if any.
+    pub(crate) reopened: Option<Event>,
     pub(crate) number: u64,
-    title: String,
+    pub(crate) title: String,
     pub(crate) updated_at: DateTime<Utc>,
-    timeline_items: Nodes<Event>,
-    labels: Nodes<Label>,
-    assignees: Count,
-    review_requests: Option<Count>,
-    author: Option<Author>,
-    #[serde(default)]
-    is_cross_repository: bool,
-    head_ref_name: Option<String>,
+    pub(crate) labels: Vec<String>,
+    pub(crate) assigned: bool,
+    pub(crate) review_requested: bool,
+    pub(crate) author: Option<String>,
+    pub(crate) cross_repository: bool,
+    pub(crate) head_branch: Option<String>,
 }
 
 pub(crate) struct Item {
@@ -264,22 +242,13 @@ impl Item {
     }
 
     fn event(&self) -> &Event {
-        self.node
-            .timeline_items
-            .nodes
-            .last()
-            .unwrap_or(&self.node.created)
+        self.node.reopened.as_ref().unwrap_or(&self.node.created)
     }
 
     fn handled(&self, s: &Settings, trees: &[TreeRecord]) -> bool {
-        self.node.assignees.total_count > 0
-            || self
-                .node
-                .review_requests
-                .as_ref()
-                .is_some_and(|r| r.total_count > 0)
-            || self.node.labels.nodes.iter().any(|label| {
-                let name = label.name.as_str();
+        self.node.assigned
+            || self.node.review_requested
+            || self.node.labels.iter().any(|name| {
                 s.work_labels(&self.repo).kind(name).is_some()
                     || name.eq_ignore_ascii_case("needs-owner")
             })
@@ -292,17 +261,17 @@ impl Item {
 
     fn external_pr(&self, trees: &[TreeRecord]) -> bool {
         matches!(self.kind, ItemKind::Pr)
-            && (self.node.is_cross_repository
+            && (self.node.cross_repository
                 || !trees.iter().any(|tree| {
                     tree.task.repo == self.repo
                         && !tree.review
                         && tree.branch.is_some()
-                        && tree.branch == self.node.head_ref_name
+                        && tree.branch == self.node.head_branch
                 }))
     }
 
     fn write_line(&self, s: &Settings, trees: &[TreeRecord], body: &mut String) {
-        let event = if self.node.timeline_items.nodes.is_empty() {
+        let event = if self.node.reopened.is_none() {
             "new"
         } else {
             "reopened"
@@ -311,14 +280,8 @@ impl Item {
             ItemKind::Issue => "issue",
             ItemKind::Pr => "PR",
         };
-        let author = self.node.author.as_ref().map_or("unknown", |a| &a.login);
-        let spec = if self
-            .node
-            .labels
-            .nodes
-            .iter()
-            .any(|l| l.name == "spec-refine")
-        {
+        let author = self.node.author.as_deref().unwrap_or("unknown");
+        let spec = if self.node.labels.iter().any(|l| l == "spec-refine") {
             " [spec-refine]"
         } else {
             ""

@@ -3226,7 +3226,7 @@ fn pr_link(settings: &crate::Settings, repo: &str, pr: u64) -> Result<String> {
     {
         return Err(Error::Invalid("invalid GitHub owner".into()));
     }
-    Ok(format!("https://github.com/{owner}/{repo}/pull/{pr}"))
+    Ok(crate::forge::pr_url(settings, repo, pr))
 }
 
 fn following_summary(cars: &[Car]) -> String {

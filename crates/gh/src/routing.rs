@@ -1711,9 +1711,8 @@ pub(crate) async fn add_bot_threads(
     let original = note.body.len();
     note.body.push_str("\nOpen bot threads at this head. Reply to each thread. Send back findings that need fixes, defer to a linked issue, or dismiss with a reason. Resolve threads once addressed.\n");
     let fallback = format!(
-        "See all open threads at https://github.com/{}/pull/{}/files.\n",
-        settings.full(repo),
-        note.issue
+        "See all open threads at {}.\n",
+        crate::forge::pr_files_url(settings, repo, note.issue)
     );
     for link in links {
         let len = note.body.len();

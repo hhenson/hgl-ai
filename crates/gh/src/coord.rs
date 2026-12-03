@@ -20,7 +20,7 @@ use hgl_ai_proto::{Kind, Note, utc_now_stamp};
 use tracing::Instrument;
 
 use crate::backlog::{self, BACKLOG_EVERY};
-use crate::exec::{self, Gh};
+use crate::exec::Gh;
 use crate::forge::{self, FleetReads, Round};
 use crate::meter;
 use crate::routing;
@@ -72,10 +72,7 @@ pub async fn read_resume_at<G: Gh>(gh: &G, s: &Settings) -> Option<DateTime<Utc>
 fn alert_note(s: &Settings, a: &Alert) -> Note {
     let mut body = a.body();
     if let Some(task) = a.task {
-        body.push_str(&format!(
-            "https://github.com/{}/{}/issues/{task}\n",
-            s.owner, a.repo
-        ));
+        body.push_str(&format!("{}\n", forge::issue_url(s, &a.repo, task)));
     }
     let mut n = Note::new(s.coord_seat.clone(), s.controller.clone(), Kind::Note, body);
     n.repo = Some(a.repo.clone());
@@ -429,7 +426,11 @@ where
     Fut: std::future::Future<Output = ()>,
 {
     let bus = if o.dry_run { None } else { bus };
-    if let Err(auth) = exec::check_auth(gh).await {
+    let access = match forge::for_fleet(gh, s) {
+        Ok(fleet) => fleet.check_access().await,
+        Err(e) => Err(e),
+    };
+    if let Err(auth) = access {
         if let Err(e) = retry_alerts(bus, s).await {
             tracing::warn!("retrying coordinator alerts: {e}");
         }

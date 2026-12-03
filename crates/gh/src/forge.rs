@@ -546,6 +546,9 @@ pub(crate) trait FleetReads: Sync {
         from: DateTime<Utc>,
     ) -> impl Future<Output = Result<crate::intake::Reading>> + Send;
 
+    /// The fleet's credential can read the forge; `Error::Auth` with the fix otherwise.
+    fn check_access(&self) -> impl Future<Output = Result<()>> + Send;
+
     /// When a refused read may resume, if the provider knows.
     fn read_resume_at(&self) -> impl Future<Output = Option<DateTime<Utc>>> + Send;
 }
@@ -560,12 +563,18 @@ pub(crate) fn for_fleet<'a, G: Gh>(gh: &'a G, settings: &'a Settings) -> Result<
     let foreign: Vec<_> = settings
         .repos
         .iter()
-        .filter(|repo| settings.resolved_repo(repo).provider != ForgeProvider::Github)
+        .filter(|repo| {
+            // One batched read serves the fleet: one provider, owner and API.
+            let resolved = settings.resolved_repo(repo);
+            resolved.provider != ForgeProvider::Github
+                || !resolved.owner.eq_ignore_ascii_case(&settings.owner)
+                || !resolved.is_default_github_api()
+        })
         .cloned()
         .collect();
     if !foreign.is_empty() {
         return Err(Error::Unsupported(format!(
-            "fleet reads across providers ({})",
+            "fleet reads across providers, owners or APIs ({})",
             foreign.join(", ")
         )));
     }
@@ -588,6 +597,12 @@ impl<G: Gh> FleetReads for Fleet<'_, G> {
     async fn changed_since(&self, from: DateTime<Utc>) -> Result<crate::intake::Reading> {
         match self {
             Self::Github(f) => f.changed_since(from).await,
+        }
+    }
+
+    async fn check_access(&self) -> Result<()> {
+        match self {
+            Self::Github(f) => f.check_access().await,
         }
     }
 
@@ -917,6 +932,37 @@ pub fn for_resolved<'a, G: Gh>(
             resolved.repo
         ))),
     }
+}
+
+/// Web URL of issue `number` of `repo` on the forge that serves it.
+pub fn issue_url(settings: &Settings, repo: &str, number: u64) -> String {
+    let resolved = settings.resolved_repo(repo);
+    match resolved.provider {
+        ForgeProvider::Github => github::issue_url(&resolved, number),
+        ForgeProvider::Forgejo => format!(
+            "{}/{}/issues/{number}",
+            resolved.web_base,
+            resolved.full_name()
+        ),
+    }
+}
+
+/// Web URL of pull request `number` of `repo` on the forge that serves it.
+pub fn pr_url(settings: &Settings, repo: &str, number: u64) -> String {
+    let resolved = settings.resolved_repo(repo);
+    match resolved.provider {
+        ForgeProvider::Github => github::pr_url(&resolved, number),
+        ForgeProvider::Forgejo => format!(
+            "{}/{}/pulls/{number}",
+            resolved.web_base,
+            resolved.full_name()
+        ),
+    }
+}
+
+/// Web URL of pull request `number`'s changed files on the forge that serves `repo`.
+pub fn pr_files_url(settings: &Settings, repo: &str, number: u64) -> String {
+    format!("{}/files", pr_url(settings, repo, number))
 }
 
 /// Resolve `repo` from [`Settings`] and construct its configured forge adapter.

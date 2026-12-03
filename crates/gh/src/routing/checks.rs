@@ -860,7 +860,7 @@ impl<G: Gh> Job<'_, G> {
                 .finish_handoff(handoff(ReadyReason::NoAutomaticRoute), digest)
                 .await;
         }
-        let url = format!("https://github.com/{}/pull/{pr}", s.full(repo));
+        let url = crate::forge::pr_url(s, repo, pr);
         let mut note = review_note(&s.coord_seat, &action, &item.note, &url);
         note.body.push_str(judgement_note.unwrap_or_default());
         state.append_review_details(&mut note.body);
