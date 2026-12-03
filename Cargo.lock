@@ -1429,6 +1429,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml 0.8.23",
+ "url",
 ]
 
 [[package]]
@@ -1463,6 +1464,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "url",
  "webauthn-authenticator-rs",
  "webauthn-rs",
 ]

@@ -307,30 +307,33 @@ impl Settings {
                 )));
             }
         }
-        let resolved_repos = g
-            .repos
-            .iter()
-            .map(|repo| {
-                let key = hgl_ai_proto::repo_key(repo);
-                let clone_url = g.clone_url_for(repo);
+        let resolved_repos: BTreeMap<String, forge::ResolvedRepo> = cfg
+            .resolve_forge_repos()
+            .map_err(|e| invalid(e.to_string()))?
+            .into_iter()
+            .map(|(repo, resolved)| {
                 (
-                    key,
-                    forge::ResolvedRepo::from_legacy_github(&g.owner, repo, &clone_url),
+                    hgl_ai_proto::repo_key(&repo),
+                    forge::ResolvedRepo::from_config(resolved),
                 )
             })
             .collect();
+        let receipt_carry_url = resolved_repos
+            .get(&hgl_ai_proto::repo_key(gate::RECEIPT_CARRY_REPO))
+            .map(|r| r.clone_url.clone())
+            .unwrap_or_else(|| g.clone_url_for(gate::RECEIPT_CARRY_REPO));
         Ok(Settings {
             host: cfg.host.clone(),
             landing_host_id: None,
             owner: g.owner.clone(),
             resolved_repos,
             role_credential: forge::RoleCredential {
-                role: Some("controller".into()),
+                role: Some(controller.as_str().to_owned()),
                 token_file: g.token_file.as_deref().map(PathBuf::from),
                 landing_token_file: g.merge_token_file.as_deref().map(PathBuf::from),
             },
             repo_credentials: BTreeMap::new(),
-            receipt_carry_url: g.clone_url_for(gate::RECEIPT_CARRY_REPO),
+            receipt_carry_url,
             clone_url: g.clone_url.clone(),
             repos: g.repos.clone(),
             branch_prefix: g.branch_prefix.clone(),

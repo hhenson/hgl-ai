@@ -46,15 +46,48 @@ fn archives(target: &Target, version: &str) -> Vec<(String, String)> {
     result
 }
 
-/// Check the full set of names and render the tagged template before creating
-/// a bump PR. A configuration error can then be fixed without publishing a tag.
+/// Resolve and authorize a Homebrew tap target against the source release's host and owner
+/// credential so unsupported providers or cross-host taps fail before any tag is pushed.
+fn resolve_authorized_tap<G: Gh>(
+    gh: &G,
+    repo_target: &BumpRepo,
+    s: &Settings,
+    tap_repo: &str,
+) -> Result<BumpRepo> {
+    let tap_target = BumpRepo::resolve(s, tap_repo)?;
+    if !tap_target.host().eq_ignore_ascii_case(repo_target.host()) {
+        return Err(crate::Error::Unsupported("homebrew_tap_cross_host".into()));
+    }
+    if gh.git_read_token().is_some()
+        && !gh
+            .token_host()
+            .is_some_and(|bound| bound.eq_ignore_ascii_case(tap_target.host()))
+    {
+        return Err(crate::Error::Auth(format!(
+            "release owner credential is not bound to tap host {}",
+            tap_target.host()
+        )));
+    }
+    if tap_target.web_base().is_empty() {
+        return Err(invalid(
+            "homebrew tap publication requires a configured tap web_base",
+        ));
+    }
+    Ok(tap_target)
+}
+
+/// Check the full set of names, authorize every tap destination, and render the tagged template
+/// before creating a bump PR, landing a resumed release, or pushing a tag. A configuration or
+/// profile error can then be fixed without publishing a tag.
 pub(super) async fn validate_targets<G: Gh>(
     gh: &G,
-    api: &str,
-    full: &str,
+    repo_target: &BumpRepo,
+    s: &Settings,
     release: &Release,
     r: &Record,
+    ref_sha: &str,
 ) -> Result<()> {
+    let api = repo_target.api();
     let mut names = BTreeSet::new();
     let mut outputs = Outputs::new();
     let has_tap = release
@@ -82,15 +115,29 @@ pub(super) async fn validate_targets<G: Gh>(
                 }
             }
             Target::HomebrewTap {
+                repo,
                 template,
                 formula: formula_name,
+                flow,
+                branch,
                 ..
             } => {
+                if !matches!(flow, TapFlow::WorkflowPr) {
+                    return Err(invalid("no execution adapter for this publish target"));
+                }
+                let _ = resolve_authorized_tap(gh, repo_target, s, repo)?;
+                let branch = branch
+                    .as_ref()
+                    .map(|b| b.replace("{version}", &r.next))
+                    .unwrap_or_else(|| format!("{}{formula_name}-{}", s.branch_prefix, r.next));
+                if !branch.split('/').all(component) {
+                    return Err(invalid("invalid tap branch"));
+                }
                 let path = template
                     .clone()
                     .unwrap_or_else(|| format!("packaging/{formula_name}.rb.tmpl"));
-                let text = file_contents(gh, api, &r.base, &path).await?;
-                formula(&text, full, r, &outputs)?;
+                let text = file_contents(gh, &api, ref_sha, &path).await?;
+                formula(&text, repo_target, r, &outputs)?;
             }
         }
     }
@@ -301,15 +348,24 @@ fn verify_asset(assets: &BTreeMap<String, Asset>, name: &str) -> Result<String> 
 
 type Outputs = BTreeMap<String, (String, String)>;
 
-fn formula(template: &str, full: &str, r: &Record, outputs: &Outputs) -> Result<String> {
+fn formula(
+    template: &str,
+    repo_target: &BumpRepo,
+    r: &Record,
+    outputs: &Outputs,
+) -> Result<String> {
+    let web_base = repo_target.web_base();
+    if web_base.is_empty() {
+        return Err(invalid(
+            "homebrew tap formula requires a configured forge web_base",
+        ));
+    }
+    let full = repo_target.full();
     let mut expected = template
-        .replace("{{repo}}", full)
+        .replace("{{repo}}", &full)
         .replace("{{version}}", &r.next);
     for (platform, (asset, digest)) in outputs {
-        let url = format!(
-            "https://github.com/{full}/releases/download/{}/{asset}",
-            r.tag
-        );
+        let url = format!("{web_base}/{full}/releases/download/{}/{asset}", r.tag);
         let url_key = format!("{{{{url:{platform}}}}}");
         let sum_key = format!("{{{{sha256:{platform}}}}}");
         if !expected.contains(&url_key) || !expected.contains(&sum_key) {
@@ -338,7 +394,6 @@ pub(super) async fn verify<G: Gh>(
     deadline: tokio::time::Instant,
     interval: Duration,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    let full = repo_target.full();
     let api = repo_target.api();
     let mut outputs = Outputs::new();
     let mut assets = Vec::new();
@@ -365,12 +420,12 @@ pub(super) async fn verify<G: Gh>(
                 branch,
                 ..
             } => {
+                let tap_target = resolve_authorized_tap(gh, repo_target, s, repo)?;
                 let template_path = template
                     .clone()
                     .unwrap_or_else(|| format!("packaging/{formula_name}.rb.tmpl"));
                 let template = file_contents(gh, &api, commit, &template_path).await?;
-                let expected = formula(&template, &full, r, &outputs)?;
-                let tap_target = BumpRepo::resolve(s, repo)?;
+                let expected = formula(&template, repo_target, r, &outputs)?;
                 let branch = branch
                     .as_ref()
                     .map(|b| b.replace("{version}", &r.next))
@@ -549,4 +604,67 @@ async fn green<G: Gh>(gh: &G, api: &str, head: &str) -> Result<bool> {
         }
     }
     Ok(has_check)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        forge::{ForgeProvider, ResolvedRepo},
+        testutil::settings,
+    };
+
+    #[test]
+    fn formula_uses_resolved_web_base_and_rejects_empty_web_base() {
+        let mut s = settings();
+        s.repos = vec!["beta".into()];
+        s.resolved_repos.insert(
+            "beta".into(),
+            ResolvedRepo::new(
+                "beta",
+                ForgeProvider::Github,
+                "ent-owner",
+                "https://forge-ent.example.test/service",
+                "https://forge-ent.example.test/service/v3",
+                "https://forge-ent.example.test/service/ent-owner/beta.git",
+            ),
+        );
+        let target = BumpRepo::resolve(&s, "beta").unwrap();
+        let record: Record = serde_json::from_value(json!({
+            "name": "beta",
+            "base": "0".repeat(40),
+            "current": "1.2.3",
+            "next": "1.2.4",
+            "tag": "v1.2.4",
+            "revision": 1,
+            "created": "2026-12-03T12:00:00Z",
+            "merge_targets": [],
+            "head": null,
+            "pr": null,
+            "landed": null,
+            "tag_intent": false,
+            "tagged": false,
+            "status_after": null,
+            "report": null,
+            "done": false
+        }))
+        .unwrap();
+        let mut outputs = Outputs::new();
+        outputs.insert(
+            "linux".into(),
+            ("beta-1.2.4-linux.zip".into(), "a".repeat(64)),
+        );
+        let tmpl = "repo={{repo}} ver={{version}} url={{url:linux}} sha={{sha256:linux}}";
+        let rendered = formula(tmpl, &target, &record, &outputs).unwrap();
+        assert!(
+            rendered.contains(
+                "url=https://forge-ent.example.test/service/ent-owner/beta/releases/download/v1.2.4/beta-1.2.4-linux.zip"
+            ),
+            "expected enterprise asset URL, got: {rendered}"
+        );
+
+        s.resolved_repos.get_mut("beta").unwrap().web_base.clear();
+        let empty_web_target = BumpRepo::resolve(&s, "beta").unwrap();
+        assert!(formula(tmpl, &empty_web_target, &record, &outputs).is_err());
+    }
 }
