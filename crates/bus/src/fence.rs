@@ -10,19 +10,22 @@
 //!   answer to a stale fenced write is not error 10071.
 //! - **Stream-level fence** (TIMER-18 for `HGL_TIMERS`, BUILD-17 for builder buckets):
 //!   asserted with `Nats-Expected-Last-Sequence: N` over the whole bucket stream, paired
-//!   with a permanent incarnation anchor key (`inc.<bucket_id>`) asserted via
-//!   `Nats-Expected-Last-Subject-Sequence` + `Nats-Expected-Last-Subject-Sequence-Subject`.
-//!   The stream's last sequence never moves backwards when TTL-limited purge markers expire
-//!   at the tip, and the incarnation anchor never expires or resets across JetStream
-//!   restarts, refusing stale writes or delayed epoch installs at commit time even if the
-//!   bucket is deleted and recreated at an equal sequence number.
+//!   with a permanent per-bootstrap incarnation anchor key (`inc.<bucket_id>.<nonce>`)
+//!   asserted via `Nats-Expected-Last-Subject-Sequence` +
+//!   `Nats-Expected-Last-Subject-Sequence-Subject`. The stream's last sequence never moves
+//!   backwards when TTL-limited purge markers expire at the tip, the random nonce binds the
+//!   anchor to the bootstrap attempt that actually committed it, and the anchor never
+//!   expires or resets across JetStream restarts, refusing stale writes or delayed epoch
+//!   installs at commit time even if the bucket is deleted and recreated at an equal
+//!   sequence number.
 
 use std::time::{Duration, Instant};
 
-use async_nats::jetstream::context::PublishErrorKind;
+use async_nats::jetstream::context::{PublishErrorKind, RequestErrorKind};
 use async_nats::jetstream::kv;
 use async_nats::jetstream::stream::DirectGetErrorKind;
 use async_nats::{HeaderMap, HeaderValue, header};
+use futures::StreamExt;
 use hgl_ai_proto::{KV_STATE, check_state_key, utc_now_stamp};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -71,14 +74,11 @@ impl FenceEpoch {
     }
 }
 
-/// Incarnation anchor key written once per stream incarnation (`inc.<bucket_id>`).
-pub(crate) fn incarnation_key(bucket_identity: i128) -> String {
-    format!("inc.{bucket_identity}")
-}
-
-/// Full stored subject of the incarnation anchor key (`$KV.<bucket>.inc.<bucket_id>`).
-pub(crate) fn incarnation_subject(bucket: &str, bucket_identity: i128) -> String {
-    format!("$KV.{bucket}.{}", incarnation_key(bucket_identity))
+/// Generate a per-bootstrap-attempt incarnation anchor key (`inc.<bucket_id>.<nonce>`).
+/// Binding each bootstrap attempt to a fresh random nonce guarantees a different pending
+/// install cannot reproduce the successful bootstrap's anchor in a replacement stream.
+pub(crate) fn new_incarnation_key(bucket_identity: i128) -> String {
+    format!("inc.{bucket_identity}.{}", crate::lease_token())
 }
 
 /// Unique `Nats-Msg-Id` for a stream-fenced publish at sequence `seq`
@@ -206,6 +206,88 @@ async fn raw_tip_at(store: &kv::Store, url: &str, seq: u64) -> Result<Option<(St
         }),
         Err(e) => Err(nats(&format!("reading {} seq {seq}", store.name), e)),
     }
+}
+
+/// List stream subjects matching `filter`, preserving [`BusError::Unreachable`] on timeout
+/// or no-responders.
+async fn stream_subjects_at(store: &kv::Store, url: &str, filter: &str) -> Result<Vec<String>> {
+    let map_err = |e: async_nats::jetstream::context::RequestError| match e.kind() {
+        RequestErrorKind::TimedOut | RequestErrorKind::NoResponders => BusError::Unreachable {
+            url: url.to_owned(),
+            reason: format!("reading bucket {} subjects ({filter}): {e}", store.name),
+        },
+        _ => nats(&format!("reading bucket {} subjects", store.name), e),
+    };
+    let mut stream = store
+        .stream
+        .info_with_subjects(filter)
+        .await
+        .map_err(map_err)?;
+    let mut out = Vec::new();
+    while let Some(item) = stream.next().await {
+        let (subject, _) = item.map_err(map_err)?;
+        out.push(subject);
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// Find the committed incarnation anchor `(subject, revision)` for `bucket_id`
+/// (`$KV.<bucket>.inc.<bucket_id>.<nonce>`), if present.
+async fn find_incarnation_anchor(
+    store: &kv::Store,
+    url: &str,
+    bucket: &str,
+    bucket_id: i128,
+) -> Result<Option<(String, u64)>> {
+    let prefix = format!("$KV.{bucket}.");
+    let subjects =
+        stream_subjects_at(store, url, &format!("$KV.{bucket}.inc.{bucket_id}.*")).await?;
+    for subject in subjects {
+        let Some(key) = subject.strip_prefix(&prefix) else {
+            continue;
+        };
+        if let Some(entry) = live_entry_at(store, url, key).await? {
+            return Ok(Some((subject, entry.revision)));
+        }
+    }
+    Ok(None)
+}
+
+/// Find a subject distinct from `probe_key` whose stored revision differs from `own`, so
+/// asserting `own` on that subject rejects on a healthy server (`10071`) but would be
+/// accepted if the server ignored `Nats-Expected-Last-Subject-Sequence-Subject`.
+async fn find_selector_probe_subject(
+    store: &kv::Store,
+    url: &str,
+    bucket: &str,
+    bucket_id: i128,
+    probe_key: &str,
+    own: u64,
+) -> Result<Option<String>> {
+    if let Some((subj, rev)) = find_incarnation_anchor(store, url, bucket, bucket_id).await?
+        && rev != own
+    {
+        return Ok(Some(subj));
+    }
+    let prefix = format!("$KV.{bucket}.");
+    let probe_subject = format!("{prefix}{probe_key}");
+    let subjects = stream_subjects_at(store, url, &format!("{prefix}>")).await?;
+    for subject in subjects {
+        if subject == probe_subject {
+            continue;
+        }
+        let Some(key) = subject.strip_prefix(&prefix) else {
+            continue;
+        };
+        if let Some(entry) = entry_at(store, url, key).await?
+            && entry.revision != own
+        {
+            return Ok(Some(subject));
+        }
+    }
+    Ok(None)
 }
 
 fn check_server_version(version: &str) -> Result<()> {
@@ -478,29 +560,6 @@ impl Bus {
         }
     }
 
-    /// Purge a probe key that was unexpectedly accepted, tagging the cleanup purge with a
-    /// unique `Nats-Msg-Id` so it never leaves an untagged tip in the bucket.
-    async fn purge_accepted_probe(&self, bucket: &str, probe_key: &str, bucket_id: i128) {
-        let mut h = HeaderMap::new();
-        h.insert("KV-Operation", HeaderValue::from("PURGE"));
-        h.insert("Nats-Rollup", HeaderValue::from("sub"));
-        h.insert(
-            header::NATS_MESSAGE_ID,
-            HeaderValue::from(format!(
-                "hgl.probe.cleanup.{bucket_id}.{}",
-                crate::lease_token()
-            )),
-        );
-        let subject = self.kv_subject(bucket, probe_key);
-        if let Ok(ack) = self
-            .js
-            .publish_with_headers(subject, h, Vec::new().into())
-            .await
-        {
-            let _ = ack.await;
-        }
-    }
-
     /// Whether this hub fences, checked on each server the connection is on before a
     /// fenced write there (a reconnect to another server checks again): the server is
     /// nats-server 2.11.7 or later (from its `INFO`), and a deliberately stale fenced write
@@ -560,15 +619,19 @@ impl Bus {
     }
 
     /// Whether this hub enforces:
-    /// 1. `Nats-Expected-Last-Sequence` (10071),
+    /// 1. `Nats-Expected-Last-Sequence` (10071, rejecting even on an empty stream),
     /// 2. `Nats-Expected-Last-Subject-Sequence-Subject` combined with a matching
-    ///    `Nats-Expected-Last-Sequence` (10071 with the stream tip unchanged), and
+    ///    `Nats-Expected-Last-Sequence`, asserting `probe_key`'s own revision against a
+    ///    distinct subject with a different revision (10071 with the stream tip unchanged;
+    ///    a server ignoring the selector checks `probe_key` and accepts), and
     /// 3. `Nats-Expected-Last-Msg-Id` combined with a matching `Nats-Expected-Last-Sequence`
     ///    (strictly 10070 `WrongLastMessageId`, retrying or failing closed on 10071).
     ///
     /// Checked once per connected server id (re-checked after reconnecting to another
-    /// server). Fails closed with [`BusError::FenceUnsupported`] if any probe is accepted,
-    /// races past retries, moves `probe_key`, or runs on a server below
+    /// server). Every probe carries a unique `Nats-Msg-Id` and performs no cleanup write on
+    /// refusal or unexpected acceptance. Fails closed with [`BusError::FenceUnsupported`]
+    /// if any probe is accepted, no non-probe subject exists to distinguish revisions,
+    /// races persist past retries, `probe_key` moves, or the server is below
     /// [`FENCE_MIN_SERVER`].
     pub(crate) async fn stream_fence_check(
         &self,
@@ -589,9 +652,17 @@ impl Bus {
         }
         check_server_version(&info.version)?;
         let own = last_revision(store, &self.url, probe_key).await?;
-        let (bucket_id, _) = stream_state(store, &self.url).await?;
+        let (bucket_id, tip) = stream_state(store, &self.url).await?;
 
-        // Probe 1: stale Nats-Expected-Last-Sequence (key's own rev < stream last_seq).
+        // Probe 1: Nats-Expected-Last-Sequence != tip (uses `own` when `own < tip`, or a
+        // future sequence when `own == tip` so a healthy empty stream rejects with 10071
+        // without committing anything).
+        let seq_expected = if own < tip {
+            own
+        } else {
+            tip.saturating_add(1_000_000)
+        };
+        let probe1_id = format!("hgl.probe.{bucket_id}.{}", crate::lease_token());
         match self
             .publish_fenced_kv_raw(
                 bucket,
@@ -599,11 +670,11 @@ impl Bus {
                 KvWrite::Put(b"fence probe"),
                 FenceCondition::Stream {
                     stream: &store.stream_name,
-                    token: own,
+                    token: seq_expected,
                     incarnation: None,
                     expected_last_msg_id: None,
                 },
-                None,
+                Some(&probe1_id),
             )
             .await
         {
@@ -614,8 +685,6 @@ impl Bus {
                 )));
             }
             Ok(_) => {
-                self.purge_accepted_probe(bucket, probe_key, bucket_id)
-                    .await;
                 return Err(BusError::FenceUnsupported(format!(
                     "a stale stream-fenced write to {bucket}/{probe_key} was accepted"
                 )));
@@ -623,12 +692,34 @@ impl Bus {
             Err(PublishFencedError::Other(e)) => return Err(e),
         }
 
-        // Probe 2: matching stream sequence + absent incarnation subject expecting seq 1.
-        // Verify stream tip did not move so the 10071 proves subject-sequence enforcement.
+        if tip == 0 {
+            return Err(BusError::FenceUnsupported(format!(
+                "{bucket} is empty: no non-probe key exists to prove subject-selector fencing"
+            )));
+        }
+
+        // Probe 2: matching stream sequence + distinct subject expecting `probe_key`'s own
+        // revision (`own != selected_rev`). A server honoring the subject selector refuses
+        // with 10071 and an unchanged tip; a server ignoring the selector checks `probe_key`
+        // (`own == own`) and accepts.
         let mut incarnation_proved = false;
         for _ in 0..FENCE_CHECK_ATTEMPTS {
-            let (cur_id, tip) = stream_state(store, &self.url).await?;
-            let absent_inc = format!("$KV.{bucket}.inc.probe.{}", crate::lease_token());
+            let (cur_id, cur_tip) = stream_state(store, &self.url).await?;
+            let cur_own = last_revision(store, &self.url, probe_key).await?;
+            if cur_own != own {
+                return Err(BusError::FenceUnsupported(format!(
+                    "{bucket}/{probe_key} was written during the stream fence check, so its refusal proves nothing; try again"
+                )));
+            }
+            let Some(selected_subj) =
+                find_selector_probe_subject(store, &self.url, bucket, cur_id, probe_key, cur_own)
+                    .await?
+            else {
+                return Err(BusError::FenceUnsupported(format!(
+                    "{bucket} has no non-probe key to prove subject-selector fencing"
+                )));
+            };
+            let probe2_id = format!("hgl.probe.{cur_id}.{}", crate::lease_token());
             match self
                 .publish_fenced_kv_raw(
                     bucket,
@@ -636,16 +727,18 @@ impl Bus {
                     KvWrite::Put(b"fence probe"),
                     FenceCondition::Stream {
                         stream: &store.stream_name,
-                        token: tip,
-                        incarnation: Some((&absent_inc, 1)),
+                        token: cur_tip,
+                        incarnation: Some((&selected_subj, cur_own)),
                         expected_last_msg_id: None,
                     },
-                    None,
+                    Some(&probe2_id),
                 )
                 .await
             {
                 Err(PublishFencedError::WrongLastSequence) => {
-                    if stream_state(store, &self.url).await? == (cur_id, tip) {
+                    if stream_state(store, &self.url).await? == (cur_id, cur_tip)
+                        && last_revision(store, &self.url, probe_key).await? == cur_own
+                    {
                         incarnation_proved = true;
                         break;
                     }
@@ -657,7 +750,6 @@ impl Bus {
                     )));
                 }
                 Ok(_) => {
-                    self.purge_accepted_probe(bucket, probe_key, cur_id).await;
                     return Err(BusError::FenceUnsupported(format!(
                         "a mismatched incarnation-subject write to {bucket}/{probe_key} was accepted"
                     )));
@@ -675,8 +767,9 @@ impl Bus {
         // Strictly require 10070 (WrongLastMessageId); retry or fail closed on 10071.
         let mut msg_id_proved = false;
         for _ in 0..FENCE_CHECK_ATTEMPTS {
-            let (cur_id, tip) = stream_state(store, &self.url).await?;
+            let (cur_id, cur_tip) = stream_state(store, &self.url).await?;
             let mismatch = format!("hgl.probe.mismatch.{}", crate::lease_token());
+            let probe3_id = format!("hgl.probe.{cur_id}.{}", crate::lease_token());
             match self
                 .publish_fenced_kv_raw(
                     bucket,
@@ -684,11 +777,11 @@ impl Bus {
                     KvWrite::Put(b"fence probe"),
                     FenceCondition::Stream {
                         stream: &store.stream_name,
-                        token: tip,
+                        token: cur_tip,
                         incarnation: None,
                         expected_last_msg_id: Some(&mismatch),
                     },
-                    None,
+                    Some(&probe3_id),
                 )
                 .await
             {
@@ -701,7 +794,6 @@ impl Bus {
                     continue;
                 }
                 Ok(_) => {
-                    self.purge_accepted_probe(bucket, probe_key, cur_id).await;
                     return Err(BusError::FenceUnsupported(format!(
                         "a mismatched Nats-Expected-Last-Msg-Id write to {bucket}/{probe_key} was accepted"
                     )));
@@ -813,14 +905,17 @@ impl Bus {
                 });
             }
 
-            let inc_key = incarnation_key(bucket_id);
-            let inc_subj = incarnation_subject(bucket, bucket_id);
-            let inc_entry = live_entry_at(store, &self.url, &inc_key).await?;
+            let inc_entry = if last_seq == 0 {
+                None
+            } else {
+                find_incarnation_anchor(store, &self.url, bucket, bucket_id).await?
+            };
 
-            // Establish the permanent incarnation anchor key `inc.<bucket_id>` before any
-            // epoch write so every subsequent epoch install and write is fenced at commit
-            // time even across expired tips, untagged tips, and JetStream restarts.
-            let Some(inc) = inc_entry else {
+            // Establish a per-bootstrap-attempt permanent incarnation anchor key
+            // `inc.<bucket_id>.<nonce>` before any epoch write so every subsequent epoch
+            // install and write is fenced at commit time even across expired tips, untagged
+            // tips, JetStream restarts, and delayed sibling bootstrap installs.
+            let Some((inc_subj, inc_seq)) = inc_entry else {
                 let (tip_incarnation, tip_msg_id) = if last_seq == 0 {
                     (None, None)
                 } else {
@@ -836,7 +931,12 @@ impl Bus {
                     }
                 };
                 self.confirm_lease_on_bus(lease, locks_max_age).await?;
-                let inc_msg_id = format!("hgl.inc.{bucket_id}.{generation}.{}", last_seq + 1);
+                let inc_key = new_incarnation_key(bucket_id);
+                let inc_msg_id = format!(
+                    "hgl.inc.{bucket_id}.{generation}.{}.{}",
+                    last_seq + 1,
+                    crate::lease_token()
+                );
                 let inc_payload = bucket_id.to_string();
                 let server = self.client.server_info().server_id;
                 let created = self
@@ -869,7 +969,6 @@ impl Bus {
                     Err(e) => return Err(e),
                 }
             };
-            let inc_seq = inc.revision;
 
             // Confirm lease ownership on `self` after reading the epoch and before publish.
             self.confirm_lease_on_bus(lease, locks_max_age).await?;
@@ -1004,10 +1103,10 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert_ne!(a, d);
-        assert_eq!(incarnation_key(123), "inc.123");
-        assert_eq!(
-            incarnation_subject("HGL_TIMERS", 123),
-            "$KV.HGL_TIMERS.inc.123"
-        );
+        let k1 = new_incarnation_key(123);
+        let k2 = new_incarnation_key(123);
+        assert!(k1.starts_with("inc.123."));
+        assert!(k2.starts_with("inc.123."));
+        assert_ne!(k1, k2);
     }
 }
