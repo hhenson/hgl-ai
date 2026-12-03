@@ -26,9 +26,24 @@ use crate::exec::{self, Gh, ReadOnly};
 use crate::forge::{ForgeProvider, ResolvedRepo};
 use crate::{Error, Result, Settings, invalid, redacted_gh_error};
 
+/// Durable profile/endpoint/repository identity stored in bump progress records so a profile
+/// switch cannot return or resume another profile's release state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TargetIdentity {
+    pub(crate) provider: ForgeProvider,
+    #[serde(default)]
+    pub(crate) profile_id: String,
+    pub(crate) api_base: String,
+    #[serde(default)]
+    pub(crate) web_base: String,
+    pub(crate) owner: String,
+    pub(crate) repo: String,
+}
+
 /// Resolved GitHub repository target for release planning, execution, and tag push.
 pub(crate) struct BumpRepo {
     pub(crate) resolved: ResolvedRepo,
+    host: String,
 }
 
 impl BumpRepo {
@@ -39,15 +54,34 @@ impl BumpRepo {
         }
         check_repo(&resolved.owner)?;
         check_repo(&resolved.repo)?;
-        exec::host_for_resolved(&resolved)?;
-        if exec::origin_of(&resolved.web_base).is_none() {
+        let host = exec::host_for_resolved(&resolved)?.to_owned();
+        if !resolved.web_base.is_empty() && exec::origin_of(&resolved.web_base).is_none() {
             return Err(invalid("invalid resolved forge web_base"));
         }
-        Ok(Self { resolved })
+        Ok(Self { resolved, host })
+    }
+
+    pub(crate) fn host(&self) -> &str {
+        &self.host
     }
 
     pub(crate) fn owner(&self) -> &str {
         &self.resolved.owner
+    }
+
+    pub(crate) fn web_base(&self) -> &str {
+        self.resolved.web_base.trim_end_matches('/')
+    }
+
+    pub(crate) fn identity(&self) -> TargetIdentity {
+        TargetIdentity {
+            provider: self.resolved.provider,
+            profile_id: self.resolved.profile_id.clone(),
+            api_base: self.resolved.api_base.trim_end_matches('/').to_owned(),
+            web_base: self.web_base().to_owned(),
+            owner: self.resolved.owner.clone(),
+            repo: self.resolved.repo.clone(),
+        }
     }
 
     pub(crate) fn full(&self) -> String {
@@ -75,11 +109,7 @@ impl BumpRepo {
     }
 
     pub(crate) fn pull_url(&self, number: u64) -> String {
-        format!(
-            "{}/{}/pull/{number}",
-            self.resolved.web_base.trim_end_matches('/'),
-            self.full()
-        )
+        format!("{}/{}/pull/{number}", self.web_base(), self.full())
     }
 
     pub(crate) async fn main_head<G: Gh>(&self, gh: &G) -> Result<String> {

@@ -32,8 +32,8 @@ pub const COMPARE_FILE_LIMIT: usize = 300;
 /// Body text of GitHub landing-gate approval reviews (provider-internal branch-protection workaround).
 pub(crate) const APPROVAL_BODY: &str = "Approved by the hgl-ai landing gate.";
 
-const DEFAULT_WEB_BASE: &str = "https://github.com";
-const DEFAULT_API_BASE: &str = "https://api.github.com";
+const DEFAULT_WEB_BASE: &str = exec::GITHUB_WEB_BASE;
+const DEFAULT_API_BASE: &str = exec::GITHUB_API_BASE;
 
 /// The values of `mergeable_state` GitHub defines; any other is a failed read.
 const MERGEABLE_STATES: [&str; 8] = [
@@ -101,14 +101,17 @@ pub(crate) fn legacy_resolved_repo(owner: &str, repo: &str, clone_url: &str) -> 
     } else {
         format!("{}/api/v3", web_base.trim_end_matches('/'))
     };
-    ResolvedRepo::new(
+    let mut resolved = ResolvedRepo::new(
         repo,
         ForgeProvider::Github,
         owner,
         web_base,
         api_base,
         clone_url,
-    )
+    );
+    resolved.profile_id = "legacy".into();
+    resolved.legacy_github = true;
+    resolved
 }
 
 fn derive_web_base(clone_url: &str, owner: &str, repo: &str) -> Option<String> {
@@ -573,10 +576,12 @@ pub(crate) fn parse_review_threads_for(
     if pages.is_empty() {
         return Err(resp("review threads", "missing GraphQL page"));
     }
-    let pr_url = format!(
-        "{}/{full_repo}/pull/{number}",
-        web_base.trim_end_matches('/')
-    );
+    let base = web_base.trim_end_matches('/');
+    let pr_url = if base.is_empty() {
+        None
+    } else {
+        Some(format!("{base}/{full_repo}/pull/{number}"))
+    };
     let mut out = Vec::new();
     for (idx, page) in pages.iter().enumerate() {
         let container = page
@@ -642,11 +647,13 @@ pub(crate) fn parse_review_threads_for(
                                 .or_else(|| comment.pointer("/commit/oid"))
                                 .and_then(Value::as_str)
                                 .map(str::to_owned);
-                            let discussion_url = comment["url"]
-                                .as_str()
-                                .and_then(|url| url.rsplit_once("#discussion_r"))
-                                .and_then(|(_, id)| id.parse::<u64>().ok())
-                                .map(|id| format!("{pr_url}#discussion_r{id}"));
+                            let discussion_url = pr_url.as_deref().and_then(|pr_url| {
+                                comment["url"]
+                                    .as_str()
+                                    .and_then(|url| url.rsplit_once("#discussion_r"))
+                                    .and_then(|(_, id)| id.parse::<u64>().ok())
+                                    .map(|id| format!("{pr_url}#discussion_r{id}"))
+                            });
                             Some(ReviewThreadComment {
                                 author,
                                 author_is_bot,
@@ -855,7 +862,7 @@ impl<'a, G> GithubForge<'a, G> {
         resolved: ResolvedRepo,
         credential: RoleCredential,
     ) -> Result<Self> {
-        if exec::origin_of(&resolved.web_base).is_none() {
+        if !resolved.web_base.is_empty() && exec::origin_of(&resolved.web_base).is_none() {
             return Err(invalid("invalid resolved forge web_base"));
         }
         if exec::origin_of(&resolved.api_base).is_none() {
@@ -865,16 +872,19 @@ impl<'a, G> GithubForge<'a, G> {
             Some(path) => Some(read_role_token(path)?),
             None => None,
         };
+        let mut normalized = ResolvedRepo::new(
+            resolved.repo,
+            resolved.provider,
+            resolved.owner,
+            resolved.web_base,
+            resolved.api_base,
+            resolved.clone_url,
+        );
+        normalized.profile_id = resolved.profile_id;
+        normalized.legacy_github = resolved.legacy_github;
         Ok(Self {
             gh,
-            resolved: ResolvedRepo::new(
-                resolved.repo,
-                resolved.provider,
-                resolved.owner,
-                resolved.web_base,
-                resolved.api_base,
-                resolved.clone_url,
-            ),
+            resolved: normalized,
             credential,
             read_token,
             tier_pr_counts: Mutex::new(BTreeMap::new()),
@@ -1320,11 +1330,17 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
     }
 
     fn commit_url(&self, repo: &str, head: &str) -> String {
-        format!("{}/{}/commit/{head}", self.web_base(), self.full(repo))
+        if self.web_base().is_empty() {
+            String::new()
+        } else {
+            format!("{}/{}/commit/{head}", self.web_base(), self.full(repo))
+        }
     }
 
     fn check_url(&self, repo: &str, head: &str, check: &CheckRun) -> String {
-        if check.commit_status || check.id == 0 {
+        if self.web_base().is_empty() {
+            String::new()
+        } else if check.commit_status || check.id == 0 {
             self.commit_url(repo, head)
         } else {
             format!("{}/{}/runs/{}", self.web_base(), self.full(repo), check.id)
@@ -1332,11 +1348,15 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
     }
 
     fn pr_files_url(&self, repo: &str, number: u64) -> String {
-        format!(
-            "{}/{}/pull/{number}/files",
-            self.web_base(),
-            self.full(repo)
-        )
+        if self.web_base().is_empty() {
+            String::new()
+        } else {
+            format!(
+                "{}/{}/pull/{number}/files",
+                self.web_base(),
+                self.full(repo)
+            )
+        }
     }
 
     async fn fetch_pr(&self, repo: &str, number: u64) -> Result<PullRequest> {

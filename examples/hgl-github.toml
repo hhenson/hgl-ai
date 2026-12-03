@@ -1,10 +1,20 @@
-# HGL fleet GitHub settings. Merge these values into each host's [github] table;
+# HGL fleet forge and GitHub settings. Merge these values into each host's configuration;
 # retain host-specific settings. Explicit empty lists/maps disable a feature.
-[github]
+# The working forge is a named profile. Select a public release destination independently
+# with release.profile; private credential files stay in their consuming service's section.
+[forge]
+default_profile = "github"
+
+[forge.profiles.github]
+provider = "github"
 owner = "hhenson"
-# The forge's web root: the console builds issue, pull request and commit links under it
-# (legacy input to the resolved per-repository `forge_links` session metadata).
-web_url = "https://github.com"
+web_base = "https://github.com"
+api_base = "https://api.github.com"
+clone_url = "https://github.com/{owner}/{repo}.git"
+
+# Fleet inventory and gates remain under [github]. The legacy owner, web_url and clone_url
+# keys are intentionally omitted: the resolver takes them from the named profile above.
+[github]
 repos = ["hgl-compiler", "hgl_spec", "hgl_core", "hgl-project", "homebrew-hgraph"]
 branch_prefix = "codex/"
 wrapper = "hgl-project"

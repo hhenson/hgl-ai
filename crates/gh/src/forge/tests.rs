@@ -3237,12 +3237,58 @@ esac
 
     // 1. Tag remote URL resolution & binding refusals (run even without JetStream).
     assert_eq!(
-        crate::bump::resolved_git_url(&ent_resolved, "forge-ent.example.test").unwrap(),
+        crate::bump::resolved_git_url(&ent_resolved).unwrap(),
         "https://forge-ent.example.test/service/ent-owner/beta.git"
     );
+    let mut ent_empty_web = ent_resolved.clone();
+    ent_empty_web.web_base.clear();
+    assert_eq!(
+        crate::bump::resolved_git_url(&ent_empty_web).unwrap(),
+        "https://forge-ent.example.test/service/ent-owner/beta.git"
+    );
+    for (label, tamper_clone) in [
+        (
+            "foreign host",
+            "https://evil.example.test/service/ent-owner/beta.git",
+        ),
+        (
+            "http scheme",
+            "http://forge-ent.example.test/service/ent-owner/beta.git",
+        ),
+        (
+            "different port",
+            "https://forge-ent.example.test:8443/service/ent-owner/beta.git",
+        ),
+        (
+            "different owner on same host",
+            "https://forge-ent.example.test/service/other-owner/beta.git",
+        ),
+        (
+            "different repo on same host",
+            "https://forge-ent.example.test/service/ent-owner/other.git",
+        ),
+        (
+            "userinfo",
+            "https://user@forge-ent.example.test/service/ent-owner/beta.git",
+        ),
+        (
+            "traversal",
+            "https://forge-ent.example.test/service/ent-owner/../other/beta.git",
+        ),
+        (
+            "query",
+            "https://forge-ent.example.test/service/ent-owner/beta.git?x=1",
+        ),
+    ] {
+        let mut tampered = ent_resolved.clone();
+        tampered.clone_url = tamper_clone.into();
+        assert!(
+            crate::bump::resolved_git_url(&tampered).is_err(),
+            "resolved_git_url must reject {label}: {tamper_clone}"
+        );
+    }
     let mut bad_clone = ent_resolved.clone();
-    bad_clone.clone_url = "https://evil.example.test/ent-owner/beta.git".into();
-    assert!(crate::bump::resolved_git_url(&bad_clone, "forge-ent.example.test").is_err());
+    bad_clone.clone_url = "https://evil.example.test/service/ent-owner/beta.git".into();
 
     assert!(matches!(
         crate::bump::push_owner_tag(
@@ -3320,9 +3366,10 @@ esac
         interval: Duration::from_millis(10),
     };
 
-    // 2a. Cross-host pinned owner token is refused at `bump::execute` entry with zero gh calls.
+    // 2a. Cross-host and unbound explicit owner/fleet tokens are refused at `bump::execute` entry
+    // with zero gh calls.
     std::fs::write(&log_path, "").unwrap();
-    assert!(
+    assert!(matches!(
         crate::bump::execute(
             &pub_owner_gh,
             &ent_fleet_gh,
@@ -3331,14 +3378,124 @@ esac
             make_exec("beta"),
             async |_, _| Ok(false),
         )
-        .await
-        .is_err(),
-        "github.com-pinned owner client must be refused on enterprise bump::execute"
-    );
+        .await,
+        Err(Error::Auth(_))
+    ));
+    let mut unbound_owner = base_cli.clone();
+    unbound_owner.token = Some("release-ent-owner-tok".into());
+    assert!(matches!(
+        crate::bump::execute(
+            &unbound_owner,
+            &ent_fleet_gh,
+            &s,
+            &bus,
+            make_exec("beta"),
+            async |_, _| Ok(false),
+        )
+        .await,
+        Err(Error::Auth(_))
+    ));
+    let mut unbound_fleet = base_cli.clone();
+    unbound_fleet.token = Some("release-ent-fleet-tok".into());
+    assert!(matches!(
+        crate::bump::execute(
+            &ent_owner_gh,
+            &unbound_fleet,
+            &s,
+            &bus,
+            make_exec("beta"),
+            async |_, _| Ok(false),
+        )
+        .await,
+        Err(Error::Auth(_))
+    ));
+    assert!(matches!(
+        crate::bump::execute(
+            &ent_owner_gh,
+            &pub_owner_gh,
+            &s,
+            &bus,
+            make_exec("beta"),
+            async |_, _| Ok(false),
+        )
+        .await,
+        Err(Error::Auth(_))
+    ));
     assert!(
         std::fs::read_to_string(&log_path).unwrap().is_empty(),
-        "cross-host owner credential must not spawn gh during bump::execute"
+        "mismatched or unbound owner/fleet credentials must not spawn gh during bump::execute"
     );
+
+    // 2a-ii. Two-owner control: resolved repo owner in note_authors is excluded consistently by
+    // allowed_bump_author (shared by tier.rs and bump/execute.rs).
+    let mut two_owner_s = s.clone();
+    two_owner_s.note_authors.push("ent-owner".into());
+    assert!(!crate::bump::allowed_bump_author(
+        "ent-owner",
+        "beta",
+        &two_owner_s
+    ));
+    assert!(crate::bump::allowed_bump_author(
+        "fleet-bot",
+        "beta",
+        &two_owner_s
+    ));
+
+    // 2a-iii. Durable release journal identity: a completed legacy/other-profile record at the
+    // same release name and tip must NOT be returned as a completed release on the new profile,
+    // and an unfinished other-profile record must fail closed.
+    let prior_done = json!({
+        "name": "beta",
+        "base": MAIN,
+        "current": "1.2.3",
+        "next": "1.2.4",
+        "tag": "v1.2.4",
+        "revision": revision,
+        "created": "2026-12-03T12:00:00Z",
+        "merge_targets": [],
+        "head": HEAD,
+        "pr": 99,
+        "landed": MAIN,
+        "tag_intent": true,
+        "tagged": true,
+        "status_after": 0,
+        "report": {
+            "repo": "beta",
+            "release": "beta",
+            "version": "1.2.4",
+            "tag": "v1.2.4",
+            "commit": MAIN,
+            "pr": 99,
+            "assets": [],
+            "taps": ["https://github.com/pub-owner/tap/pull/99"]
+        },
+        "done": true
+    });
+    let mut prior_unfinished = prior_done.clone();
+    prior_unfinished["done"] = json!(false);
+    let rev_unfin = bus
+        .build_update("bump.beta", prior_unfinished.to_string().as_bytes(), 0)
+        .await
+        .unwrap();
+    let unfin_err = crate::bump::execute(
+        &ent_owner_gh,
+        &ent_fleet_gh,
+        &s,
+        &bus,
+        make_exec("beta"),
+        async |_, _| Ok(false),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        unfin_err.to_string().contains("different forge profile"),
+        "unfinished record from another profile must fail closed, got: {unfin_err}"
+    );
+    // Replace with completed legacy record at same tip; enterprise execute must NOT return its report.
+    bus.build_update("bump.beta", prior_done.to_string().as_bytes(), rev_unfin)
+        .await
+        .unwrap();
+    std::fs::write(&log_path, "").unwrap();
 
     // 2b. Non-GitHub profile is refused at `bump::execute` entry with zero gh calls.
     assert!(matches!(
@@ -3420,6 +3577,211 @@ esac
         }),
         "bump::execute must reach bot_request comment POST on resolved enterprise host:\n{exec_log}"
     );
+
+    // 3. Tap preflight authorization & enterprise asset URL rendering: a tap on Forgejo or a
+    // different GitHub host fails in preflight BEFORE creating any PR or pushing a tag.
+    let tap_release_toml = r#"[[release]]
+[release.version]
+scheme="semver"
+tag="v{version}"
+sources=[{kind="file",path="VERSION"}]
+[release.trigger]
+kind="tag"
+workflows=["Ship"]
+timeout="10m"
+[[release.target]]
+name="archive"
+kind="github-release"
+assets=["beta-{version}.zip"]
+checksums="sha256"
+[[release.target]]
+name="tap"
+kind="homebrew-tap"
+repo="tap-other"
+formula="beta"
+flow="workflow-pr"
+"#;
+    let tap_hub = crate::live_tests::hub().unwrap();
+    let tap_bus: Bus = crate::live_tests::bus(&tap_hub).await;
+    let tap_rev = crate::release::import_config(&tap_bus, "beta", tap_release_toml, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let tap_cfg = crate::release::Config::parse("beta", tap_release_toml).unwrap();
+    let crate::release::Entry::Sources(tap_release) = tap_cfg.select("beta", None).unwrap() else {
+        panic!("expected release sources");
+    };
+    let tap_release_content = json!({
+        "type": "file",
+        "encoding": "base64",
+        "content": b64(tap_release_toml),
+    })
+    .to_string();
+    std::fs::write(&release_json_path, &tap_release_content).unwrap();
+
+    for (label, tap_resolved) in [
+        (
+            "Forgejo tap",
+            ResolvedRepo::new(
+                "tap-other",
+                ForgeProvider::Forgejo,
+                "fj-owner",
+                "https://forgejo.example.test/forge",
+                "https://forgejo.example.test/forge/api/v1",
+                "https://forgejo.example.test/forge/fj-owner/tap-other.git",
+            ),
+        ),
+        (
+            "cross-host GitHub tap",
+            ResolvedRepo::from_legacy_github(
+                "pub-owner",
+                "tap-other",
+                "https://github.com/pub-owner/tap-other.git",
+            ),
+        ),
+    ] {
+        let mut s_tap = s.clone();
+        s_tap
+            .resolved_repos
+            .insert("tap-other".into(), tap_resolved);
+        std::fs::write(&log_path, "").unwrap();
+        let err = crate::bump::execute(
+            &ent_owner_gh,
+            &ent_fleet_gh,
+            &s_tap,
+            &tap_bus,
+            crate::bump::Execution {
+                plan: crate::bump::PlanOpts {
+                    repo: "beta",
+                    release: tap_release,
+                    revision: tap_rev,
+                    today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+                    part: None,
+                    merge: None,
+                },
+                interval: Duration::from_millis(10),
+            },
+            async |_, _| Ok(false),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Unsupported(_)),
+            "{label} must fail closed in preflight with Unsupported, got: {err}"
+        );
+        let preflight_log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            !preflight_log.contains("-X POST"),
+            "{label} must fail before any write:\n{preflight_log}"
+        );
+    }
+}
+
+/// Shared `#847` resolver integration: `Settings::from_config` consumes
+/// `Config::resolve_forge_repos()`, preserves `profile_id` and `legacy_github`, maps legacy
+/// empty `api_base`/`web_base` through GitHub defaults, and allows named profiles with empty
+/// `web_base` (disabling public links cleanly across `GithubForge` URL builders).
+#[tokio::test]
+async fn settings_from_config_wires_shared_resolver_and_empty_web_base() {
+    let mut cfg = hgl_ai_config::Config::new("fixture-host");
+    cfg.github.repos = vec!["alpha".into(), "beta".into(), "gamma".into()];
+    cfg.forge = Some(hgl_ai_config::Forge {
+        default_profile: Some("ent".into()),
+        profiles: [
+            (
+                "ent".into(),
+                hgl_ai_config::ForgeProfile {
+                    provider: ForgeProvider::Github,
+                    owner: "ent-owner".into(),
+                    web_base: String::new(),
+                    api_base: "https://forge-ent.example.test/service/v3".into(),
+                    clone_url: "https://forge-ent.example.test/service/{owner}/{repo}.git".into(),
+                },
+            ),
+            (
+                "fj".into(),
+                hgl_ai_config::ForgeProfile {
+                    provider: ForgeProvider::Forgejo,
+                    owner: "fj-owner".into(),
+                    web_base: "https://forgejo.example.test/forge".into(),
+                    api_base: "https://forgejo.example.test/forge/api/v1".into(),
+                    clone_url: "https://forgejo.example.test/forge/{owner}/{repo}.git".into(),
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        repos: [(
+            "gamma".into(),
+            hgl_ai_config::ForgeRepoOverride {
+                profile: Some("fj".into()),
+                owner: Some("fj-override".into()),
+            },
+        )]
+        .into_iter()
+        .collect(),
+    });
+
+    let s = crate::Settings::from_config(&cfg).unwrap();
+    let ent = s.resolved_repo("alpha");
+    assert_eq!(ent.profile_id, "ent");
+    assert_eq!(ent.provider, ForgeProvider::Github);
+    assert_eq!(ent.owner, "ent-owner");
+    assert_eq!(ent.web_base, "");
+    assert_eq!(ent.api_base, "https://forge-ent.example.test/service/v3");
+    assert!(!ent.legacy_github);
+
+    let fj = s.resolved_repo("gamma");
+    assert_eq!(fj.profile_id, "fj");
+    assert_eq!(fj.provider, ForgeProvider::Forgejo);
+    assert_eq!(fj.owner, "fj-override");
+    assert_eq!(fj.web_base, "https://forgejo.example.test/forge");
+
+    // Empty web_base disables public links without failing GithubForge construction.
+    let gh = FakeGh::default().on(
+        "reviewThreads",
+        &json!({"data":{"repository":{"pullRequest":{"reviewThreads":{
+            "pageInfo":{"hasNextPage":false},
+            "nodes":[{
+                "id":"PRRT_1",
+                "isResolved":false,
+                "comments":{"nodes":[{
+                    "author":{"login":"reviewer","__typename":"User"},
+                    "url":"https://forge-ent.example.test/service/ent-owner/alpha/pull/7#discussion_r42",
+                    "body":"check",
+                    "originalCommit":{"oid":HEAD}
+                }]}
+            }]
+        }}}}})
+        .to_string(),
+    );
+    let forge = GithubForge::from_resolved(&gh, ent, RoleCredential::default()).unwrap();
+    assert_eq!(forge.commit_url("alpha", HEAD), "");
+    assert_eq!(forge.pr_files_url("alpha", 7), "");
+    let check = CheckRun {
+        id: 11,
+        name: "ci".into(),
+        status: "completed".into(),
+        conclusion: Some("failure".into()),
+        commit_status: false,
+    };
+    assert_eq!(forge.check_url("alpha", HEAD, &check), "");
+    let threads = forge.review_threads("alpha", 7).await.unwrap();
+    assert_eq!(threads.len(), 1);
+    assert_eq!(
+        threads[0].first_comment.as_ref().unwrap().discussion_url,
+        None
+    );
+
+    // Legacy `[github]` config (no `[forge]`) resolves via legacy_github defaults.
+    let mut legacy_cfg = hgl_ai_config::Config::new("fixture-host");
+    legacy_cfg.github.owner = "legacy-owner".into();
+    legacy_cfg.github.repos = vec!["alpha".into()];
+    let legacy_s = crate::Settings::from_config(&legacy_cfg).unwrap();
+    let legacy = legacy_s.resolved_repo("alpha");
+    assert!(legacy.legacy_github);
+    assert_eq!(legacy.api_base, exec::GITHUB_API_BASE);
+    assert_eq!(legacy.web_base, exec::GITHUB_WEB_BASE);
 }
 
 /// A Gh runner that returns `Error::Unsupported(op)` for matching requests and counts writes.
