@@ -1052,7 +1052,10 @@ file = "~/.config/hgl-ai/forge.token"
    to the directory that holds `binary` must be root's and not group- or world-writable. The
    path is walked one component at a time as the kernel walks it: every directory passed through
    is checked, each one that holds a link and each one a link leads through, however long the
-   chain (a cycle or more than sixteen links is refused). Whoever owns or can write a directory
+   chain (a cycle or more than sixteen links is refused). Each entry is looked at without being
+   followed and a link's target is taken byte for byte as the kernel would follow it (a trailing
+   space is part of the name); a dangling link, an unreadable link and unreadable metadata are
+   refused, not skipped. Whoever owns or can write a directory
    can replace its entries, and a service-owned parent is named as such. The install refuses before it writes anything
    otherwise, and also when metadata or a link cannot be read. `--dry-run` lists every step.
    - **Adoption.** A forge that already runs has an `app.ini` the install never rewrites.
@@ -1061,7 +1064,8 @@ file = "~/.config/hgl-ai/forge.token"
      `*_URI` file reference) and stops before the first write with the differences when it
      does not. A custom database or repository root stays where it is, and the unit may write
      it; a path with whitespace or quoting cannot be listed in the unit's `ReadWritePaths`
-     and is refused before any write. An installed unit that runs from another configuration
+     and is refused before any write. A unit file staged on disk and not yet loaded (awaiting a reload) counts as installed, and one
+     that cannot be read is refused; an installed unit that runs from another configuration
      file, one that names no `--config` at all (the forge would then choose its own), or one whose
      `app.ini` is missing, is not a fresh install and is refused; the unit is what the service
      manager has loaded (`systemctl show`: its state, its `ExecStart` with drop-ins merged,
@@ -1082,8 +1086,11 @@ file = "~/.config/hgl-ai/forge.token"
      and its mode and owner are set on that descriptor, not on a pathname. A new token file is
      created exclusively, filled, and given its mode and owner on one descriptor, never by
      pathname, so nothing the service user does to the name in between changes where it goes;
-     a leftover that is empty or not a token is replaced. A FIFO at the name is refused (the
-     open does not block). So
+     a leftover that is empty or not a token is replaced. An existing token file is looked at the
+     same way before it is read: opened without blocking and without following a link beneath
+     `data_dir`, checked to be one regular file with one name, read within a bound; a leftover is
+     removed through its verified parent directory. A link, a FIFO, a directory or a second name
+     at the name is refused as it is, never read, replaced or removed. So
      `admin_token_file` must be under `data_dir`.
 2. **Provision** (as `run_user`). `hgl-ai forge provision` makes each user, issues its token
    with its row's scopes into `<data_dir>/tokens/<name>` (mode 0600), gives it its row's
@@ -1100,7 +1107,8 @@ file = "~/.config/hgl-ai/forge.token"
    forge's own record of the scopes it issued the token with, read back from its table and
    bound to the token by its SHA-256, its last eight characters (the forge's handle for the
    row), its user and its role, all under an Ed25519 signature of the hub's issuer key. `provision`
-   makes the key once (`attest.seed`, the service user's, 0600) and prints its public half, which
+   makes the key once (`attest.seed`, the service user's, 0600; its public half `attest.pub` is
+   published from the seed again on every run) and prints the public half, which
    each host that holds a credential sets as `attestation_key`; nothing is accepted that the key
    did not sign, so editing the scopes breaks it. It holds no secret. A token whose attestation
    is missing or no longer verifies (a run stopped before it, a table that could not be read, a

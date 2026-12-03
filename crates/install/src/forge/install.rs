@@ -142,27 +142,33 @@ fn resolved(sys: &dyn System, p: &Path) -> Result<PathBuf> {
     }
 }
 
-/// Whether `p` exists, from its metadata: a path that is absent is `Ok(false)`, and one whose
-/// metadata cannot be read is an error, not an absence.
+/// Whether the entry `p` is there, without following it (a link counts, a dangling one too):
+/// absence is `Ok(false)`, and metadata that cannot be read is an error, not an absence.
 fn exists_checked(sys: &dyn System, p: &Path) -> Result<bool> {
-    match sys.owner_uid(p) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(other(format!(
+    sys.entry_exists(p).map_err(|e| {
+        other(format!(
             "cannot read the metadata of {}: {}",
+            p.display(),
+            e.kind()
+        ))
+    })
+}
+
+/// What `p` links to, byte for byte as the kernel would follow it, when it is a link; `None` when
+/// it is not one. A link that cannot be read is an error.
+fn link_target(sys: &dyn System, p: &Path) -> Result<Option<PathBuf>> {
+    match sys.read_link(p) {
+        Ok(t) if t.as_os_str().is_empty() => {
+            Err(other(format!("{} is an empty link", p.display())))
+        }
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Ok(None),
+        Err(e) => Err(other(format!(
+            "cannot read the link {}: {}",
             p.display(),
             e.kind()
         ))),
     }
-}
-
-/// What `p` links to, when it is a link.
-fn link_target(sys: &dyn System, p: &Path) -> Option<PathBuf> {
-    sys.query(&Cmd::new("readlink").arg(p.display().to_string()))
-        .ok()
-        .filter(|o| o.ok())
-        .map(|o| PathBuf::from(o.stdout.trim()))
-        .filter(|t| !t.as_os_str().is_empty())
 }
 
 /// `dir` is root's and cannot be written by group or others: whoever can write a directory can
@@ -253,13 +259,21 @@ fn walk_checked(
                     }
                     return Ok(rest);
                 }
-                if let Some(target) = link_target(sys, &next) {
+                if let Some(target) = link_target(sys, &next)? {
                     let t = if target.is_absolute() {
                         target
                     } else {
                         cur.join(target)
                     };
                     cur = walk_checked(sys, &t, s, trust, service, depth + 1)?;
+                    // A link that leads nowhere is not a path the install can trust.
+                    if !exists_checked(sys, &cur)? {
+                        return Err(other(format!(
+                            "{} is a link to {}, which does not exist",
+                            next.display(),
+                            cur.display()
+                        )));
+                    }
                 } else {
                     directory_is_root_controlled(sys, &next, s, trust, service)?;
                     cur = next;
@@ -613,13 +627,23 @@ pub fn adoption_check(sys: &dyn System, f: &ForgeInstall) -> Result<bool> {
         Err(_) if sys.dry_run() => UnitState::Absent,
         Err(e) => return Err(e),
     };
-    // A unit file on disk that the manager has not loaded still names a forge.
-    let on_disk = sys
-        .read_to_string(&render::unit_path(f, s))
-        .ok()
-        .and_then(|t| unit_config_path(&t));
+    // A unit file on disk that the manager has not loaded (awaiting a reload) still names a
+    // forge. Whether it is there is kept apart from what it says: an unreadable file or one with
+    // no `--config` is an installed unit that cannot be established, not an absent one.
+    let unit_file = render::unit_path(f, s);
+    let on_disk: Option<Option<String>> = match sys.read_to_string(&unit_file) {
+        Ok(t) => Some(unit_config_path(&t)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(other(format!(
+                "cannot read the unit file {}: {}; the install will not go on without knowing what is installed",
+                unit_file.display(),
+                e.kind()
+            )));
+        }
+    };
     let installed = match &state {
-        UnitState::Absent => on_disk.clone().map(|c| (Some(c), None)),
+        UnitState::Absent => on_disk.map(|c| (c, None)),
         UnitState::Loaded { config, running } => Some((config.clone(), running.clone())),
     };
     if let Some((config, running)) = installed {
@@ -870,20 +894,43 @@ fn create_token_file(sys: &dyn System, s: &ForgeServer, file: &Path, token: &str
 /// The owner's administrator account and its token, made once.
 fn owner_account(sys: &dyn System, f: &ForgeInstall, s: &ForgeServer) -> Result<Vec<String>> {
     let file = PathBuf::from(&s.admin_token_file);
-    if sys.exists(&file) {
-        let whole = sys
-            .read_to_string(&file)
-            .ok()
-            .and_then(|t| token_from_output(&t))
-            .is_some();
-        if whole {
-            // A run stopped after the file was made and before it was handed to the service
-            // user left it unreadable by provisioning: the hand-over is repeated every time.
-            hand_over_token(sys, s, &file)?;
-            return Ok(vec![format!("owner token: {} present", file.display())]);
+    let data = Path::new(&s.data_dir);
+    let rel = file.strip_prefix(data).map_err(|_| {
+        other(format!(
+            "{} is not under data_dir {}",
+            file.display(),
+            data.display()
+        ))
+    })?;
+    // What is at the name is looked at through a descriptor: opened without blocking and
+    // without following a link beneath `data_dir`, checked to be one regular file, and read
+    // within a bound. Anything else (a link, a FIFO, a directory, a second name) is refused as it
+    // is: it is not ours to read, replace or remove by pathname.
+    match sys.read_secret_file(data, rel, 512) {
+        Ok(Some(bytes)) => {
+            let whole = String::from_utf8(bytes)
+                .ok()
+                .and_then(|t| token_from_output(&t))
+                .is_some();
+            if whole {
+                // A run stopped after the file was made and before it was handed to the
+                // service user left it unreadable by provisioning: the hand-over is repeated
+                // every time.
+                hand_over_token(sys, s, &file)?;
+                return Ok(vec![format!("owner token: {} present", file.display())]);
+            }
+            // Made and never filled (a run stopped between the two): not a token. It goes, by
+            // its verified parent, and a new one is issued.
+            sys.remove_secret_file(data, rel).map_err(io_at(&file))?;
         }
-        // Made and never filled (a run stopped between the two): not a token. Issued again.
-        sys.remove_file(&file).map_err(io_at(&file))?;
+        Ok(None) => {}
+        Err(e) => {
+            return Err(other(format!(
+                "{} is not a plain file the install can read ({}): remove or move it, then run again",
+                file.display(),
+                e
+            )));
+        }
     }
     if sys.dry_run() {
         return Ok(vec![format!(
@@ -2047,6 +2094,147 @@ unit_dir = "{d}/units"
         let sys = host_with(dir.path(), b"binary", sha(b"binary", "15.0.12"), Some(4242));
         assert!(install(&sys, &f).is_err());
         assert!(sys.runs().is_empty());
+    }
+
+    #[test]
+    fn a_staged_unit_the_manager_has_not_loaded_is_still_an_installed_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let units = dir.path().join("units");
+        std::fs::create_dir_all(&units).unwrap();
+        let unit = units.join("forgejo.service");
+        // Written and awaiting a daemon-reload (the manager says not-found), with no --config.
+        std::fs::write(
+            &unit,
+            "[Service]\nExecStart=/x web --work-path /srv/forgejo\n",
+        )
+        .unwrap();
+        let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
+        let e = install(&sys, &f).unwrap_err().to_string();
+        assert!(e.contains("names no --config"), "{e}");
+        assert!(sys.runs().is_empty(), "{:?}", sys.runs());
+        // A unit file that cannot be read is an installed unit that cannot be established.
+        std::fs::remove_file(&unit).unwrap();
+        std::fs::create_dir(&unit).unwrap();
+        let e = install(&sys, &f).unwrap_err().to_string();
+        assert!(e.contains("cannot read the unit file"), "{e}");
+        assert!(sys.runs().is_empty(), "{:?}", sys.runs());
+    }
+
+    #[test]
+    fn a_link_target_is_followed_byte_for_byte_and_a_dangling_link_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = forge(dir.path());
+        // a/l -> "../w " (a trailing space). `w` is safe; the directory the kernel follows, `w `,
+        // is writable by others. A walk that trimmed the target would check `w` and pass.
+        let (a, safe, odd) = (
+            dir.path().join("a"),
+            dir.path().join("w"),
+            dir.path().join("w "),
+        );
+        for d in [&a, &safe, &odd] {
+            mkdir755(d);
+        }
+        std::os::unix::fs::symlink("../w ", a.join("l")).unwrap();
+        std::fs::set_permissions(&odd, std::os::unix::fs::PermissionsExt::from_mode(0o777))
+            .unwrap();
+        f.server.as_mut().unwrap().bin_dir = Some(a.join("l/bin").display().to_string());
+        let sys = host_with(dir.path(), b"binary", sha(b"binary", "15.0.12"), Some(4242));
+        let e = install(&sys, &f).unwrap_err().to_string();
+        assert!(
+            e.contains(&format!("{} is group- or world-writable", odd.display())),
+            "{e}"
+        );
+        assert!(sys.runs().is_empty(), "{:?}", sys.runs());
+        // A link to nothing is not a path to trust (it would be a component that "does not exist").
+        std::fs::remove_file(a.join("l")).unwrap();
+        std::os::unix::fs::symlink("../nowhere", a.join("l")).unwrap();
+        let e = install(&sys, &f).unwrap_err().to_string();
+        assert!(e.contains("does not exist"), "{e}");
+        assert!(sys.runs().is_empty(), "{:?}", sys.runs());
+    }
+
+    /// An `install` that must not block: a watchdog ends the process if it does.
+    fn install_that_must_not_hang(sys: &Fake, f: &ForgeInstall) -> Result<Vec<String>> {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            eprintln!("install blocked on a FIFO");
+            std::process::abort();
+        });
+        install(sys, f)
+    }
+
+    #[test]
+    fn the_owner_token_retry_looks_at_what_is_there_before_it_reads_or_removes_it() {
+        // A FIFO at the name: refused, not read (a read would block forever), not removed.
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
+        install(&sys, &f).unwrap();
+        let token = dir.path().join("data/admin.token");
+        std::fs::remove_file(&token).unwrap();
+        let c = std::ffi::CString::new(token.to_str().unwrap()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
+        let e = install_that_must_not_hang(&sys, &f)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("not a plain file"), "{e}");
+        assert!(token.exists(), "a FIFO is not ours to remove");
+        assert!(
+            sys.runs()
+                .iter()
+                .all(|r| !r.contains("generate-access-token"))
+        );
+        // A link at the name: refused, and what it points at is left alone.
+        std::fs::remove_file(&token).unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        std::os::unix::fs::symlink(&victim, &token).unwrap();
+        let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
+        let e = install(&sys, &f).unwrap_err().to_string();
+        assert!(e.contains("not a plain file"), "{e}");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert!(
+            std::fs::symlink_metadata(&token)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn a_nested_owner_token_is_removed_only_through_its_verified_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = forge(dir.path());
+        f.server.as_mut().unwrap().admin_token_file = dir
+            .path()
+            .join("data/tok/admin.token")
+            .display()
+            .to_string();
+        let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
+        std::fs::create_dir_all(dir.path().join("data/tok")).unwrap();
+        // An empty leftover in a real directory is replaced.
+        std::fs::write(dir.path().join("data/tok/admin.token"), "").unwrap();
+        install(&sys, &f).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("data/tok/admin.token"))
+                .unwrap()
+                .trim(),
+            "ownertoken"
+        );
+        // The same leftover where the directory is a link: refused, and the file behind it stays.
+        if cfg!(target_os = "linux") {
+            let real = dir.path().join("elsewhere");
+            std::fs::create_dir(&real).unwrap();
+            std::fs::write(real.join("admin.token"), "").unwrap();
+            std::fs::remove_dir_all(dir.path().join("data/tok")).unwrap();
+            std::os::unix::fs::symlink(&real, dir.path().join("data/tok")).unwrap();
+            let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
+            assert!(install(&sys, &f).is_err());
+            assert!(real.join("admin.token").exists());
+        }
     }
 
     #[test]

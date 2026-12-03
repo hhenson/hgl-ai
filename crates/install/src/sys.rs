@@ -315,6 +315,29 @@ pub trait System {
     ) -> io::Result<()> {
         crate::forge::handoff::create_in(root, rel, contents, mode, uid, gid)
     }
+    /// The contents of the one regular file with one name at `root/rel` (at most `max` bytes),
+    /// read through its verified descriptor; `None` when absent. A link, a FIFO, a directory or
+    /// a second name is an error, never a hang.
+    fn read_secret_file(&self, root: &Path, rel: &Path, max: usize) -> io::Result<Option<Vec<u8>>> {
+        crate::forge::handoff::read_in(root, rel, max)
+    }
+    /// Remove the regular file at `root/rel` through its verified parent directory.
+    fn remove_secret_file(&self, root: &Path, rel: &Path) -> io::Result<()> {
+        crate::forge::handoff::remove_in(root, rel)
+    }
+    /// Whether `p` itself is there, as an entry: a link counts without being followed, and
+    /// absence is `Ok(false)` while anything else that goes wrong is an error.
+    fn entry_exists(&self, p: &Path) -> io::Result<bool> {
+        match std::fs::symlink_metadata(p) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+    /// What the link at `p` says, byte for byte; `InvalidInput` when `p` is not a link.
+    fn read_link(&self, p: &Path) -> io::Result<PathBuf> {
+        std::fs::read_link(p)
+    }
     /// Run a command that changes the host.
     fn run(&self, cmd: &Cmd) -> io::Result<Output>;
     /// Ask the person at the terminal; `false` without one.
@@ -541,6 +564,10 @@ impl System for DryRun<'_> {
     }
     fn lock_exclusive(&self, _p: &Path) -> io::Result<Box<dyn std::any::Any>> {
         Ok(Box::new(()))
+    }
+    fn remove_secret_file(&self, root: &Path, rel: &Path) -> io::Result<()> {
+        self.say(&format!("would remove {}", root.join(rel).display()));
+        Ok(())
     }
     fn create_secret_file(
         &self,

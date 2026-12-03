@@ -245,9 +245,16 @@ fn issuer_key(sys: &dyn System, s: &ForgeServer) -> Result<Option<nkeys::KeyPair
     let pub_file = std::path::Path::new(&s.data_dir).join("attest.pub");
     if sys.exists(&seed_file) {
         let seed = sys.read_to_string(&seed_file).map_err(io_at(&seed_file))?;
-        return nkeys::KeyPair::from_seed(seed.trim())
-            .map(Some)
-            .map_err(|_| other(format!("{} is not an issuer seed", seed_file.display())));
+        let key = nkeys::KeyPair::from_seed(seed.trim())
+            .map_err(|_| other(format!("{} is not an issuer seed", seed_file.display())))?;
+        // A run stopped after the seed and before its public half leaves the seed alone: the
+        // public file is made from it now (and mended if it says something else).
+        let public = format!("{}\n", key.public_key());
+        if sys.read_to_string(&pub_file).ok().as_deref() != Some(public.as_str()) {
+            sys.write(&pub_file, public.as_bytes(), 0o644)
+                .map_err(io_at(&pub_file))?;
+        }
+        return Ok(Some(key));
     }
     let key = nkeys::KeyPair::new_user();
     let seed = key
@@ -994,5 +1001,49 @@ role = "builder"
             .join("\n");
         assert!(lines.contains("token bridge-a: NOT attested"), "{lines}");
         assert!(!dir.path().join("tokens/bridge-a.attest").exists());
+    }
+
+    #[tokio::test]
+    async fn the_issuers_public_half_is_published_from_the_seed_on_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let sys = fake_with_admin(dir.path());
+        provision(&sys, &f, &empty_forge()).await.unwrap();
+        let public = sys.read_to_string(&dir.path().join("attest.pub")).unwrap();
+        // A run stopped after the seed and before the public file; and a public file that says
+        // something else.
+        for stale in [None, Some("UNOTTHEKEY\n")] {
+            match stale {
+                None => std::fs::remove_file(dir.path().join("attest.pub")).unwrap(),
+                Some(t) => std::fs::write(dir.path().join("attest.pub"), t).unwrap(),
+            }
+            let seed_before = sys.read_to_string(&dir.path().join("attest.seed")).unwrap();
+            provision(&sys, &f, &empty_forge_with_users_present())
+                .await
+                .unwrap();
+            assert_eq!(
+                sys.read_to_string(&dir.path().join("attest.pub")).unwrap(),
+                public,
+                "the same key, published again"
+            );
+            assert_eq!(
+                sys.read_to_string(&dir.path().join("attest.seed")).unwrap(),
+                seed_before,
+                "the seed is never replaced"
+            );
+        }
+    }
+
+    /// A forge where every user and the protection already exist.
+    fn empty_forge_with_users_present() -> Scripted {
+        Scripted::new(|r| match (r.method, format!("{r:?}")) {
+            ("GET", p) if p.contains("/users/") => reply(200, "{}"),
+            ("GET", p) if p.contains("branch_protections/main") => reply(200, "{}"),
+            ("GET", p) if p.contains("/repos/fleet/one") => reply(200, "{}"),
+            ("GET", _) => reply(404, "{}"),
+            ("PUT", _) => reply(204, ""),
+            ("PATCH", _) => reply(200, "{}"),
+            other => panic!("unscripted {other:?}"),
+        })
     }
 }
