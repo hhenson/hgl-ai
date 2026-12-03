@@ -141,8 +141,10 @@ state changed, and signs in without a token (sending the page's origin). The thi
 steps `forge-dump-check`, `forge-snapshot-convert` and `forge-api-spike`; its probe results:
 `resolved` verified (read) as above, `counter` verified (4, then 501), `openid` unverified
 (forge side as before), `rate` verified (62, 175 and 44 writes a second at 1, 4 and 16 writers,
-no errors, p99 416, 264 and 1016 ms). The macOS builder has not run `forge-snapshot-convert`
-since it lacks PyYAML (owner thread q-28bafb44, pending); `forge-api-spike` runs on Linux only.
+no errors, p99 416, 264 and 1016 ms). PyYAML 6.0.3 is provisioned on the macOS builder (owner-approved, q-28bafb44): there
+`forge-snapshot-convert` passed 35 converter fixtures (build `20261203-172911-860e19` at `c996969a`,
+and again in `-c6f8ac` at `ffb1b5fd`) and `forge-dump-check` passed 29 tests (build `-941a0b` at
+`5f580e82`); `forge-api-spike` runs on Linux only.
 What the fleet does with an unresolved finding is a design question for FORGE-5: the API reads
 it after a web resolution, setting it by the API is not shown, and the web page is the only
 route that was seen to change it. The proposed FORGE-5 in #821 already describes a provider
