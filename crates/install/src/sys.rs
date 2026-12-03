@@ -339,26 +339,17 @@ pub trait System {
             Err(e) => Err(e),
         }
     }
-    /// Whether `a` and `b` are one file: the same device and inode (links followed), however
-    /// each is spelled. An error when either cannot be looked at.
-    fn same_file(&self, a: &Path, b: &Path) -> io::Result<bool> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            let (a, b) = (std::fs::metadata(a)?, std::fs::metadata(b)?);
-            Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
-        }
-        #[cfg(not(unix))]
-        {
-            Ok(std::fs::canonicalize(a)? == std::fs::canonicalize(b)?)
-        }
-    }
-    /// Whether `a` and `b` name one directory entry once every link is resolved: a path that
-    /// follows a file through its atomic replacement (a spelling with `.` or `..`, a symbolic
-    /// link), as against a separate hard link, which is the same file today and not after the
-    /// replacement. An error when either does not exist.
+    /// Whether `a` and `b` name one directory entry: once every link is resolved, the same final
+    /// name in one directory. A path that follows a file through its atomic replacement (a
+    /// spelling with `.` or `..`, a symbolic link, a bind mount, which reaches one directory by
+    /// two names) is the same entry; a separate hard link is the same file today and not after
+    /// the replacement. An error when either does not exist.
     fn same_entry(&self, a: &Path, b: &Path) -> io::Result<bool> {
-        Ok(std::fs::canonicalize(a)? == std::fs::canonicalize(b)?)
+        same_entry_by(
+            &std::fs::canonicalize(a)?,
+            &std::fs::canonicalize(b)?,
+            &same_directory,
+        )
     }
     /// `p` with every link resolved, as an OS path (no text decoding, no trimming); an error when
     /// it does not exist.
@@ -779,6 +770,36 @@ pub(crate) fn file_mode(p: &Path) -> io::Result<u32> {
     }
 }
 
+/// Whether `a` and `b` are one directory: the same device and inode.
+pub(crate) fn same_directory(a: &Path, b: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let (a, b) = (std::fs::metadata(a)?, std::fs::metadata(b)?);
+        Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(std::fs::canonicalize(a)? == std::fs::canonicalize(b)?)
+    }
+}
+
+/// Whether two resolved paths are one directory entry: equal, or the same final name in one
+/// directory that two paths reach (`same_dir` says so), as a bind mount does.
+pub(crate) fn same_entry_by(
+    a: &Path,
+    b: &Path,
+    same_dir: &dyn Fn(&Path, &Path) -> io::Result<bool>,
+) -> io::Result<bool> {
+    if a == b {
+        return Ok(true);
+    }
+    match (a.file_name(), b.file_name(), a.parent(), b.parent()) {
+        (Some(x), Some(y), Some(pa), Some(pb)) if x == y => same_dir(pa, pb),
+        _ => Ok(false),
+    }
+}
+
 fn set_mode(p: &Path, mode: u32) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -1065,6 +1086,8 @@ pub(crate) mod fake {
         pub ports_open: std::cell::Cell<bool>,
         /// When set, only these hosts accept a connection (and only while `ports_open` is true).
         pub only_hosts: RefCell<Option<Vec<String>>>,
+        /// Pairs of directories `same_entry` treats as one (a bind mount, which a test cannot make).
+        pub same_dirs: RefCell<Vec<(PathBuf, PathBuf)>>,
         /// The answer to every confirmation.
         pub confirms: std::cell::Cell<bool>,
         /// How often [`System::sleep`] was asked for; nothing waits.
@@ -1101,6 +1124,7 @@ pub(crate) mod fake {
                 held_locks: Default::default(),
                 ports_open: std::cell::Cell::new(true),
                 only_hosts: RefCell::new(None),
+                same_dirs: RefCell::new(Vec::new()),
                 confirms: std::cell::Cell::new(true),
                 slept: Default::default(),
                 present: Default::default(),
@@ -1224,6 +1248,20 @@ pub(crate) mod fake {
                     .borrow()
                     .as_ref()
                     .is_none_or(|hosts| hosts.iter().any(|h| h == host))
+        }
+        fn same_entry(&self, a: &Path, b: &Path) -> io::Result<bool> {
+            same_entry_by(
+                &std::fs::canonicalize(a)?,
+                &std::fs::canonicalize(b)?,
+                &|p, q| {
+                    let said = self
+                        .same_dirs
+                        .borrow()
+                        .iter()
+                        .any(|(x, y)| (x == p && y == q) || (x == q && y == p));
+                    if said { Ok(true) } else { same_directory(p, q) }
+                },
+            )
         }
         fn hub_serves(&self, url: &str, _seed: &str) -> bool {
             self.cmds
