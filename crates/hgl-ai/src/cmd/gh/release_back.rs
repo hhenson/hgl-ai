@@ -22,14 +22,17 @@ pub(super) struct Args {
     #[arg(long, default_value = "full", value_name = "full|squash")]
     pub(super) history: History,
     /// Build and print the release commit, manifest and record preview without pushing or writing.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "write_baseline")]
     pub(super) dry_run: bool,
+    /// Cut-over step 3 (§12.8): record the initial baseline commit B and set fork `public` to B.
+    #[arg(long, value_name = "SHA", conflicts_with = "dry_run")]
+    pub(super) write_baseline: Option<String>,
 }
 
 pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
-    if !args.dry_run {
+    if !args.dry_run && args.write_baseline.is_none() {
         anyhow::bail!(
-            "release-back execution without --dry-run is not yet implemented (hgl-ai#836); pass --dry-run"
+            "release-back execution without --dry-run (or --write-baseline) is not yet implemented (hgl-ai#836); pass --dry-run"
         );
     }
     let cfg = ctx.load_config()?;
@@ -53,6 +56,27 @@ pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
 
     let providers =
         providers_from_settings(&settings, cfg.github.token_file.clone(), Some(gh_factory));
+
+    if let Some(commit) = args.write_baseline.as_deref() {
+        let holder = format!("release-back-baseline:{}", cfg.host);
+        let record = Box::pin(release_back::write_baseline(
+            &providers.fork,
+            &providers.public,
+            &store,
+            &args.repo,
+            "main",
+            commit,
+            &holder,
+        ))
+        .await
+        .map_err(lift)?;
+        if ctx.json {
+            println!("{}", serde_json::to_string(&record)?);
+        } else {
+            println!("Recorded release baseline for {} at {}", args.repo, commit);
+        }
+        return Ok(EXIT_OK);
+    }
 
     let known_owners: Vec<&str> = providers.known_owners.iter().map(String::as_str).collect();
     let repo_pins = release_back::repo_pins_from_settings(&settings);
@@ -97,6 +121,7 @@ mod tests {
             repo: "alpha".into(),
             history: History::Full,
             dry_run: false,
+            write_baseline: None,
         };
         let err = run(&ctx, args).await.unwrap_err().to_string();
         assert!(err.contains("--dry-run"), "{err}");

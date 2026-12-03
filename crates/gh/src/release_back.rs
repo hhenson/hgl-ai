@@ -18,6 +18,7 @@ use std::fmt;
 use std::io::Read as _;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use hgl_ai_config::{CommitIdentity, Pin};
@@ -27,13 +28,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{Result, Settings, invalid, short};
-use git::ReleaseWorkspace;
+use git::{GitEndpoint, ReleaseWorkspace};
 use pins::{CheckedPin, PinContext};
 use port::{MergeCommitHint, ReleaseForgePort};
-use store::ReleaseStore;
+use store::{ReleaseStore, acquire_release_lease_waiting};
 
 /// Maximum length of a sanitized manifest title (characters, PC-4).
 pub const TITLE_MAX: usize = 200;
+
+const LEASE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// History construction mode for a release back (FORGE-6).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,25 +187,91 @@ impl ReleaseAttempt {
     }
 }
 
-/// Durable record stored at `HGL_BUILD/release-back.<repo>` (§12.6, no age limit).
+/// Durable record stored at `HGL_BUILD/release-back.<repo>` (§12.6, §12.8, no age limit).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseBackRecord {
+    /// Cut-over import baseline commit `B` (§12.8). Set by step 3, restore, or legacy bootstrap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<String>,
+    /// Initial public release commit `P` paired with `baseline` (equal to `B` before first release).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_public: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmed: Option<ConfirmedRelease>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<ReleaseAttempt>,
+    /// Set to `G` when going back closes this record (§12.8), permitting a second cut-over step 3
+    /// to write a newer baseline and move fork `public`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<String>,
 }
 
 impl ReleaseBackRecord {
+    /// Construct a fresh baseline record with `B` and initial `P` both set to `commit` (§12.8).
+    pub fn from_baseline(commit: impl Into<String>) -> Self {
+        let sha = commit.into();
+        Self {
+            baseline: Some(sha.clone()),
+            initial_public: Some(sha),
+            confirmed: None,
+            attempt: None,
+            closed_at: None,
+        }
+    }
+
+    /// Construct a closed record left by going back at commit `G` (§12.8).
+    pub fn closed(commit: impl Into<String>) -> Self {
+        Self {
+            baseline: None,
+            initial_public: None,
+            confirmed: None,
+            attempt: None,
+            closed_at: Some(commit.into()),
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
+        if let Some(b) = &self.baseline {
+            hgl_ai_proto::check_head(b)?;
+        }
+        if let Some(p) = &self.initial_public {
+            hgl_ai_proto::check_head(p)?;
+        }
+        if let (Some(b), Some(p)) = (&self.baseline, &self.initial_public)
+            && b != p
+        {
+            return Err(invalid(
+                "release-back record baseline disagrees with initial_public",
+            ));
+        }
         if let Some(c) = &self.confirmed {
             c.validate()?;
         }
         if let Some(a) = &self.attempt {
             a.validate()?;
         }
+        if let Some(g) = &self.closed_at {
+            hgl_ai_proto::check_head(g)?;
+        }
         Ok(())
     }
+}
+
+/// Outcome of evaluating §12.8's baseline table for a repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineState {
+    /// Resolved last confirmed or baseline public commit `P`.
+    pub base_release: String,
+    /// Resolved last confirmed or baseline fork commit `M-prev`.
+    pub base_fork_commit: String,
+    /// Baseline import commit `B`, when established.
+    pub baseline: Option<String>,
+    /// Record write owed by `ensure_baseline` (create-only when `expected_revision == 0`).
+    pub write_record: Option<ReleaseBackRecord>,
+    /// Observed KV revision for CAS write of `write_record`.
+    pub expected_revision: u64,
+    /// Commit at which `ensure_baseline` owes a create-only `refs/heads/public` push on the fork.
+    pub create_public_at: Option<String>,
 }
 
 /// Result of preparing a release back (printed by `--dry-run` and reused by slice 4b).
@@ -304,6 +373,8 @@ pub struct PrepareOpts<'a> {
     pub wrapper_pins: &'a [Pin],
     pub repo_pins: &'a BTreeMap<String, BTreeMap<String, String>>,
     pub known_owners: &'a [&'a str],
+    /// Optional per-repository legacy slice 0 (#824) archive mirror URL/path (§12.8).
+    pub legacy_archive: Option<&'a str>,
 }
 
 impl<'a> PrepareOpts<'a> {
@@ -322,6 +393,11 @@ impl<'a> PrepareOpts<'a> {
             .and_then(|r| r.identity.as_ref())
             .ok_or_else(|| invalid("configure [release.identity] name and email"))?;
         identity.validate("release.identity").map_err(invalid)?;
+        let legacy_archive = settings
+            .release_config
+            .as_ref()
+            .and_then(|r| r.repos.get(&repo_key(repo)))
+            .and_then(|c| c.legacy_archive.as_deref());
         Ok(Self {
             repo,
             history,
@@ -333,6 +409,7 @@ impl<'a> PrepareOpts<'a> {
             wrapper_pins: &settings.pins,
             repo_pins,
             known_owners,
+            legacy_archive,
         })
     }
 }
@@ -407,9 +484,24 @@ pub async fn prepare_release(
             ))
         })?;
 
-    let existing_record = store.load_record(&repo).await?.map(|(r, _)| r);
-    let (base_release, base_fork_commit) =
-        resolve_base(&ws, &public_main, &fork_main, existing_record.as_ref()).await?;
+    let fork_public = ws
+        .fetch_branch(&fork_ep, "public", "refs/remotes/fork/public")
+        .await?;
+
+    let existing_record = store.load_record(&repo).await?;
+    let baseline_state = evaluate_baseline(
+        &ws,
+        &repo,
+        &public_main,
+        &fork_main,
+        fork_public.as_deref(),
+        existing_record.as_ref().map(|(r, rev)| (r, *rev)),
+        opts.legacy_archive,
+    )
+    .await?;
+    let base_release = baseline_state.base_release;
+    let base_fork_commit = baseline_state.base_fork_commit;
+    let preserved_baseline = baseline_state.baseline;
 
     let bump = store.load_bump(&repo).await?;
     let (fork_commit, version) =
@@ -493,6 +585,8 @@ pub async fn prepare_release(
     }
 
     let next_record = ReleaseBackRecord {
+        baseline: preserved_baseline.clone(),
+        initial_public: preserved_baseline,
         confirmed: Some(ConfirmedRelease {
             release_commit: release_commit.clone(),
             fork_commit: fork_commit.clone(),
@@ -504,6 +598,7 @@ pub async fn prepare_release(
             confirmed_at: None,
         }),
         attempt: None,
+        closed_at: None,
     };
 
     let plan = DryRunPlan {
@@ -528,34 +623,271 @@ pub async fn prepare_release(
     })
 }
 
-/// Resolve `(P, M-prev)` from public `main`'s `Fork-Commit` trailer and `HGL_BUILD/release-back.<repo>` (FORGE-16).
-async fn resolve_base(
-    ws: &ReleaseWorkspace,
-    public_main: &str,
-    fork_main: &str,
-    record: Option<&ReleaseBackRecord>,
-) -> Result<(String, String)> {
-    let trailers = ws.fork_commit_trailers(public_main).await?;
-    let trailer_m = match trailers.as_slice() {
-        [] => None,
-        [only] => {
-            hgl_ai_proto::check_head(only).map_err(|_| {
+/// Cut-over step 3: write the initial release baseline `B`, set initial `P = B`, and set fork
+/// `refs/heads/public` to `B` under the per-repository release lease (§12.8).
+///
+/// Works for a fresh/scratch repository (empty record, create-only `public`), resumes cleanly if
+/// interrupted between the record write and `public` creation, and starts a new baseline on a
+/// closed record after going back (moving `public` only when the record is closed). Never reads
+/// any legacy archive.
+pub async fn write_baseline(
+    fork_port: &dyn ReleaseForgePort,
+    public_port: &dyn ReleaseForgePort,
+    store: &dyn ReleaseStore,
+    repo: &str,
+    branch: &str,
+    commit: &str,
+    holder: &str,
+) -> Result<ReleaseBackRecord> {
+    crate::bump::check_repo(repo)?;
+    hgl_ai_proto::check_head(commit)?;
+    let repo_k = repo_key(repo);
+
+    let lease = acquire_release_lease_waiting(store, &repo_k, holder, LEASE_WAIT_TIMEOUT).await?;
+    let outcome = async {
+        let ws = ReleaseWorkspace::new().await?;
+        let public_ep = public_port.git_endpoint(&repo_k)?;
+        let fork_ep = fork_port.git_endpoint(&repo_k)?;
+        if normalize_endpoint_url(&fork_ep.url) == normalize_endpoint_url(&public_ep.url) {
+            return Err(invalid(format!(
+                "fork and public endpoints for {repo_k} must be distinct repositories"
+            )));
+        }
+
+        let public_main = ws
+            .fetch_branch(&public_ep, branch, "refs/remotes/public/main")
+            .await?
+            .ok_or_else(|| {
                 invalid(format!(
-                    "FORGE-16: invalid Fork-Commit trailer on public main {}",
-                    short(public_main)
+                    "public repository for {repo_k} has no {branch} branch"
                 ))
             })?;
-            Some(only.clone())
-        }
-        _ => {
+        let fork_main = ws
+            .fetch_branch(&fork_ep, branch, "refs/remotes/fork/main")
+            .await?
+            .ok_or_else(|| {
+                invalid(format!(
+                    "fork repository for {repo_k} has no {branch} branch"
+                ))
+            })?;
+        let fork_public = ws
+            .fetch_branch(&fork_ep, "public", "refs/remotes/fork/public")
+            .await?;
+
+        if public_main != commit {
             return Err(invalid(format!(
+                "FORGE-16: baseline commit {} disagrees with public {branch} ({})",
+                short(commit),
+                short(&public_main)
+            )));
+        }
+        if !ws.is_ancestor(commit, &fork_main).await? {
+            return Err(invalid(format!(
+                "FORGE-16: baseline commit {} is not contained in fork {branch} ({})",
+                short(commit),
+                short(&fork_main)
+            )));
+        }
+
+        let existing = store.load_record(&repo_k).await?;
+        let target_record = ReleaseBackRecord::from_baseline(commit);
+
+        match existing {
+            None => {
+                if let Some(pub_sha) = fork_public.as_deref()
+                    && pub_sha != commit
+                {
+                    return Err(invalid(format!(
+                        "FORGE-16: fork public branch ({}) disagrees with baseline {}; refusing to overwrite",
+                        short(pub_sha),
+                        short(commit)
+                    )));
+                }
+                store.save_record(&repo_k, &target_record, 0).await?;
+                if fork_public.is_none() {
+                    ws.push_ref(&fork_ep, commit, "refs/heads/public", Some(""))
+                        .await?;
+                }
+                Ok(target_record)
+            }
+            Some((rec, rev)) if rec.closed_at.is_some() => {
+                // Second cut-over after going back: store newer B and move `public` to it.
+                store.save_record(&repo_k, &target_record, rev).await?;
+                let expected_old = fork_public.as_deref().unwrap_or("");
+                ws.push_ref(&fork_ep, commit, "refs/heads/public", Some(expected_old))
+                    .await?;
+                Ok(target_record)
+            }
+            Some((rec, rev))
+                if rec.confirmed.is_none()
+                    && rec.baseline.as_deref() == Some(commit) =>
+            {
+                // Idempotent resume if interrupted between record write and `public` creation.
+                if let Some(pub_sha) = fork_public.as_deref()
+                    && pub_sha != commit
+                {
+                    return Err(invalid(format!(
+                        "FORGE-16: baseline {} disagrees with fork public branch ({}); refusing to overwrite",
+                        short(commit),
+                        short(pub_sha)
+                    )));
+                }
+                if rec.initial_public.is_none() {
+                    store.save_record(&repo_k, &target_record, rev).await?;
+                }
+                if fork_public.is_none() {
+                    ws.push_ref(&fork_ep, commit, "refs/heads/public", Some(""))
+                        .await?;
+                }
+                Ok(target_record)
+            }
+            Some((rec, rev)) if rec.confirmed.is_none() && rec.baseline.is_none() => {
+                if let Some(pub_sha) = fork_public.as_deref()
+                    && pub_sha != commit
+                {
+                    return Err(invalid(format!(
+                        "FORGE-16: fork public branch ({}) disagrees with baseline {}; refusing to overwrite",
+                        short(pub_sha),
+                        short(commit)
+                    )));
+                }
+                store.save_record(&repo_k, &target_record, rev).await?;
+                if fork_public.is_none() {
+                    ws.push_ref(&fork_ep, commit, "refs/heads/public", Some(""))
+                        .await?;
+                }
+                Ok(target_record)
+            }
+            Some(_) => Err(invalid(format!(
+                "FORGE-16: release record for {repo_k} already has a confirmed release or different unclosed baseline; refusing to overwrite"
+            ))),
+        }
+    }
+    .await;
+
+    let _ = lease.release().await;
+    outcome
+}
+
+/// Make sure of a repository's baseline under the per-repository release lease according to
+/// §12.8's seven-row table (used at the start of release-back and going-back).
+///
+/// Persists any owed create-only record write and/or create-only fork `refs/heads/public` push,
+/// stopping with an error and writing nothing on any mismatch or missing baseline evidence.
+pub async fn ensure_baseline(
+    fork_port: &dyn ReleaseForgePort,
+    public_port: &dyn ReleaseForgePort,
+    store: &dyn ReleaseStore,
+    repo: &str,
+    branch: &str,
+    legacy_archive: Option<&str>,
+    holder: &str,
+) -> Result<BaselineState> {
+    crate::bump::check_repo(repo)?;
+    let repo_k = repo_key(repo);
+
+    let lease = acquire_release_lease_waiting(store, &repo_k, holder, LEASE_WAIT_TIMEOUT).await?;
+    let outcome = async {
+        let ws = ReleaseWorkspace::new().await?;
+        let public_ep = public_port.git_endpoint(&repo_k)?;
+        let fork_ep = fork_port.git_endpoint(&repo_k)?;
+        if normalize_endpoint_url(&fork_ep.url) == normalize_endpoint_url(&public_ep.url) {
+            return Err(invalid(format!(
+                "fork and public endpoints for {repo_k} must be distinct repositories"
+            )));
+        }
+
+        let public_main = ws
+            .fetch_branch(&public_ep, branch, "refs/remotes/public/main")
+            .await?
+            .ok_or_else(|| {
+                invalid(format!(
+                    "public repository for {repo_k} has no {branch} branch"
+                ))
+            })?;
+        let fork_main = ws
+            .fetch_branch(&fork_ep, branch, "refs/remotes/fork/main")
+            .await?
+            .ok_or_else(|| {
+                invalid(format!(
+                    "fork repository for {repo_k} has no {branch} branch"
+                ))
+            })?;
+        let fork_public = ws
+            .fetch_branch(&fork_ep, "public", "refs/remotes/fork/public")
+            .await?;
+        let existing = store.load_record(&repo_k).await?;
+
+        let state = evaluate_baseline(
+            &ws,
+            &repo_k,
+            &public_main,
+            &fork_main,
+            fork_public.as_deref(),
+            existing.as_ref().map(|(r, rev)| (r, *rev)),
+            legacy_archive,
+        )
+        .await?;
+
+        if let Some(rec) = &state.write_record {
+            store
+                .save_record(&repo_k, rec, state.expected_revision)
+                .await?;
+        }
+        if let Some(pub_commit) = &state.create_public_at {
+            ws.push_ref(&fork_ep, pub_commit, "refs/heads/public", Some(""))
+                .await?;
+        }
+        Ok(state)
+    }
+    .await;
+
+    let _ = lease.release().await;
+    outcome
+}
+
+/// Evaluate §12.8's seven-row baseline table against observed Git refs, hub record, and optional
+/// per-repository legacy archive without mutating any state.
+async fn evaluate_baseline(
+    ws: &ReleaseWorkspace,
+    repo: &str,
+    public_main: &str,
+    fork_main: &str,
+    fork_public: Option<&str>,
+    existing: Option<(&ReleaseBackRecord, u64)>,
+    legacy_archive: Option<&str>,
+) -> Result<BaselineState> {
+    let parse_single_trailer = |trailers: Vec<String>| -> Result<Option<String>> {
+        match trailers.as_slice() {
+            [] => Ok(None),
+            [only] => {
+                hgl_ai_proto::check_head(only).map_err(|_| {
+                    invalid(format!(
+                        "FORGE-16: invalid Fork-Commit trailer on public main {}",
+                        short(public_main)
+                    ))
+                })?;
+                Ok(Some(only.clone()))
+            }
+            _ => Err(invalid(format!(
                 "FORGE-16: public main {} carries multiple Fork-Commit trailers",
                 short(public_main)
-            )));
+            ))),
         }
     };
 
-    if let Some(confirmed) = record.and_then(|r| r.confirmed.as_ref()) {
+    if let Some((rec, _)) = existing
+        && rec.closed_at.is_some()
+    {
+        return Err(invalid(format!(
+            "FORGE-16: release record for {repo} is closed (repository went back); run cut-over step 3 baseline write before releasing back"
+        )));
+    }
+
+    // Row 1: a confirmed release exists — §12.6 and FORGE-16 govern; no archive is ever read.
+    if let Some((rec, rev)) = existing
+        && let Some(confirmed) = rec.confirmed.as_ref()
+    {
         if confirmed.release_commit != public_main {
             return Err(invalid(format!(
                 "FORGE-16: public main ({}) disagrees with recorded last confirmed release ({})",
@@ -563,6 +895,7 @@ async fn resolve_base(
                 short(&confirmed.release_commit)
             )));
         }
+        let trailer_m = parse_single_trailer(ws.fork_commit_trailers(public_main).await?)?;
         match trailer_m {
             Some(ref from_trailer) => {
                 if from_trailer != &confirmed.fork_commit {
@@ -573,7 +906,14 @@ async fn resolve_base(
                         short(public_main)
                     )));
                 }
-                Ok((public_main.to_string(), from_trailer.clone()))
+                return Ok(BaselineState {
+                    base_release: public_main.to_string(),
+                    base_fork_commit: from_trailer.clone(),
+                    baseline: rec.baseline.clone(),
+                    write_record: None,
+                    expected_revision: rev,
+                    create_public_at: None,
+                });
             }
             None => {
                 if confirmed.fork_commit != public_main {
@@ -590,24 +930,192 @@ async fn resolve_base(
                         short(fork_main)
                     )));
                 }
-                Ok((public_main.to_string(), public_main.to_string()))
-            }
-        }
-    } else {
-        match trailer_m {
-            Some(from_trailer) => Ok((public_main.to_string(), from_trailer)),
-            None => {
-                if !ws.is_ancestor(public_main, fork_main).await? {
-                    return Err(invalid(format!(
-                        "FORGE-16: public main ({}) has no Fork-Commit trailer and is not contained in fork main ({})",
-                        short(public_main),
-                        short(fork_main)
-                    )));
-                }
-                Ok((public_main.to_string(), public_main.to_string()))
+                return Ok(BaselineState {
+                    base_release: public_main.to_string(),
+                    base_fork_commit: public_main.to_string(),
+                    baseline: rec.baseline.clone(),
+                    write_record: None,
+                    expected_revision: rev,
+                    create_public_at: None,
+                });
             }
         }
     }
+
+    // Rows 2, 3, 4: baseline B recorded, no confirmed release — no archive is ever read.
+    if let Some((rec, rev)) = existing
+        && let Some(b) = rec.baseline.as_deref()
+    {
+        let create_public_at = match fork_public {
+            // Row 2: B without `public` -> create `public` at B (create-only).
+            None => Some(b.to_string()),
+            // Row 3: B with `public` at B -> nothing to push.
+            Some(pub_sha) if pub_sha == b => None,
+            // Row 4: B with `public` elsewhere -> alert and stop, overwrite nothing.
+            Some(pub_sha) => {
+                return Err(invalid(format!(
+                    "FORGE-16: baseline B ({}) disagrees with fork public branch ({}); refusing to overwrite",
+                    short(b),
+                    short(pub_sha)
+                )));
+            }
+        };
+        if public_main != b {
+            return Err(invalid(format!(
+                "FORGE-16: public main ({}) does not match recorded baseline B ({})",
+                short(public_main),
+                short(b)
+            )));
+        }
+        if !ws.is_ancestor(b, fork_main).await? {
+            return Err(invalid(format!(
+                "FORGE-16: recorded baseline B ({}) is not contained in fork main ({})",
+                short(b),
+                short(fork_main)
+            )));
+        }
+        let write_record = if rec.initial_public.is_none() {
+            let mut updated = rec.clone();
+            updated.initial_public = Some(b.to_string());
+            Some(updated)
+        } else {
+            None
+        };
+        return Ok(BaselineState {
+            base_release: b.to_string(),
+            base_fork_commit: b.to_string(),
+            baseline: Some(b.to_string()),
+            write_record,
+            expected_revision: rev,
+            create_public_at,
+        });
+    }
+
+    let existing_rev = existing.map_or(0, |(_, rev)| rev);
+
+    // Row 5: empty record with fork `public` present — restore lost the record (FORGE-15).
+    // No archive is read; public main must equal fork `public`.
+    if let Some(pub_sha) = fork_public {
+        if public_main != pub_sha {
+            return Err(invalid(format!(
+                "FORGE-16: restore check failed — public main ({}) disagrees with fork public branch ({})",
+                short(public_main),
+                short(pub_sha)
+            )));
+        }
+        let trailer_m = parse_single_trailer(ws.fork_commit_trailers(public_main).await?)?;
+        if let Some(from_trailer) = trailer_m {
+            if !ws.is_ancestor(&from_trailer, fork_main).await? {
+                return Err(invalid(format!(
+                    "FORGE-16: restore check failed — Fork-Commit trailer ({}) is not contained in fork main ({})",
+                    short(&from_trailer),
+                    short(fork_main)
+                )));
+            }
+            let public_tree = ws.tree_of(public_main).await?;
+            let fork_tree = ws.tree_of(&from_trailer).await?;
+            if public_tree != fork_tree {
+                return Err(invalid(format!(
+                    "FORGE-16: restore check failed — public main ({}) tree {} disagrees with Fork-Commit trailer ({}) tree {}",
+                    short(public_main),
+                    short(&public_tree),
+                    short(&from_trailer),
+                    short(&fork_tree)
+                )));
+            }
+            let parents = ws.parents_of(public_main).await?;
+            let history = if parents.len() == 2 && parents[1] == from_trailer {
+                History::Full
+            } else {
+                History::Squash
+            };
+            let rebuilt = ReleaseBackRecord {
+                baseline: None,
+                initial_public: None,
+                confirmed: Some(ConfirmedRelease {
+                    release_commit: pub_sha.to_string(),
+                    fork_commit: from_trailer.clone(),
+                    tree: public_tree,
+                    history,
+                    attempt_id: None,
+                    tag: None,
+                    manifest: Manifest::default(),
+                    confirmed_at: None,
+                }),
+                attempt: None,
+                closed_at: None,
+            };
+            return Ok(BaselineState {
+                base_release: pub_sha.to_string(),
+                base_fork_commit: from_trailer,
+                baseline: None,
+                write_record: Some(rebuilt),
+                expected_revision: existing_rev,
+                create_public_at: None,
+            });
+        }
+        if !ws.is_ancestor(pub_sha, fork_main).await? {
+            return Err(invalid(format!(
+                "FORGE-16: restore check failed — trailerless fork public ({}) is not contained in fork main ({})",
+                short(pub_sha),
+                short(fork_main)
+            )));
+        }
+        return Ok(BaselineState {
+            base_release: pub_sha.to_string(),
+            base_fork_commit: pub_sha.to_string(),
+            baseline: Some(pub_sha.to_string()),
+            write_record: Some(ReleaseBackRecord::from_baseline(pub_sha)),
+            expected_revision: existing_rev,
+            create_public_at: None,
+        });
+    }
+
+    // Row 6: empty record, fork `public` absent, and per-repo legacy archive configured (§12.8).
+    if let Some(archive_url) = legacy_archive {
+        let archive_ep = GitEndpoint::unauthenticated(archive_url.to_string());
+        let archive_main = ws
+            .fetch_branch(&archive_ep, "main", "refs/remotes/archive/main")
+            .await?
+            .ok_or_else(|| {
+                invalid(format!(
+                    "FORGE-16: legacy archive for {repo} has no refs/heads/main"
+                ))
+            })?;
+        if !ws.is_ancestor(&archive_main, fork_main).await? {
+            return Err(invalid(format!(
+                "FORGE-16: legacy archive refs/heads/main ({}) is not contained in fork main ({})",
+                short(&archive_main),
+                short(fork_main)
+            )));
+        }
+        if public_main != archive_main {
+            return Err(invalid(format!(
+                "FORGE-16: public main ({}) does not match legacy archive refs/heads/main ({})",
+                short(public_main),
+                short(&archive_main)
+            )));
+        }
+        if !ws.fork_commit_trailers(public_main).await?.is_empty() {
+            return Err(invalid(format!(
+                "FORGE-16: legacy bootstrap refused — public main ({}) already carries a Fork-Commit trailer",
+                short(public_main)
+            )));
+        }
+        return Ok(BaselineState {
+            base_release: archive_main.clone(),
+            base_fork_commit: archive_main.clone(),
+            baseline: Some(archive_main.clone()),
+            write_record: Some(ReleaseBackRecord::from_baseline(&archive_main)),
+            expected_revision: existing_rev,
+            create_public_at: Some(archive_main),
+        });
+    }
+
+    // Row 7: empty record, no fork `public`, and no configured legacy archive -> stop (§12.8).
+    Err(invalid(format!(
+        "FORGE-16: repository {repo} has no release baseline (empty record, no fork public branch, and no legacy_archive); run cut-over step 3 baseline write first"
+    )))
 }
 
 /// Choose target fork commit `M`: bound unreleased version commit if present (FORGE-17), else fork `main`.

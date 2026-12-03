@@ -2,18 +2,24 @@
 //! version bump bindings (`HGL_BUILD/bump.<repo>`), and intake records (FORGE-11).
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use hgl_ai_bus::Bus;
+use hgl_ai_bus::{Bus, BusError, Lease};
 use hgl_ai_proto::repo_key;
 use serde::{Deserialize, Serialize};
 
 use super::ReleaseBackRecord;
 use super::port::BoxFuture;
-use crate::{Result, invalid};
+use crate::{Error, Result, invalid};
 
 /// `HGL_BUILD/release-back.<repo>` (§12.6, no age limit).
 pub fn record_key(repo: &str) -> String {
+    format!("release-back.{}", repo_key(repo))
+}
+
+/// `HGL_LOCKS/release-back.<repo>` per-repository release lease (§12.6, §12.8).
+pub fn lease_key(repo: &str) -> String {
     format!("release-back.{}", repo_key(repo))
 }
 
@@ -100,16 +106,116 @@ fn default_true() -> bool {
     true
 }
 
-/// Hub store abstraction for release-back reads (backed by `HGL_BUILD` or in-memory test state).
+/// Held per-repository release lease (§12.6, §12.8).
+pub struct ReleaseLease {
+    inner: Option<Box<dyn ReleaseLeaseGuard>>,
+}
+
+trait ReleaseLeaseGuard: Send {
+    fn release_boxed(self: Box<Self>) -> BoxFuture<'static, Result<()>>;
+}
+
+impl ReleaseLease {
+    pub async fn release(mut self) -> Result<()> {
+        if let Some(guard) = self.inner.take() {
+            guard.release_boxed().await?;
+        }
+        Ok(())
+    }
+}
+
+struct BusLeaseGuard(Lease);
+
+impl ReleaseLeaseGuard for BusLeaseGuard {
+    fn release_boxed(self: Box<Self>) -> BoxFuture<'static, Result<()>> {
+        Box::pin(async move {
+            let _ = self.0.release().await?;
+            Ok(())
+        })
+    }
+}
+
+struct MemoryLeaseGuard {
+    leases: Arc<Mutex<BTreeMap<String, String>>>,
+    key: String,
+    holder: String,
+    released: bool,
+}
+
+impl MemoryLeaseGuard {
+    fn clear(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if let Ok(mut guard) = self.leases.lock()
+            && guard.get(&self.key).is_some_and(|h| h == &self.holder)
+        {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+impl Drop for MemoryLeaseGuard {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+impl ReleaseLeaseGuard for MemoryLeaseGuard {
+    fn release_boxed(mut self: Box<Self>) -> BoxFuture<'static, Result<()>> {
+        self.clear();
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Hub store abstraction for release-back reads, CAS record writes, and per-repo leases
+/// (backed by `HGL_BUILD` + `HGL_LOCKS` or deterministic in-memory test state).
 pub trait ReleaseStore: Send + Sync {
     fn load_record<'a>(
         &'a self,
         repo: &'a str,
     ) -> BoxFuture<'a, Result<Option<(ReleaseBackRecord, u64)>>>;
 
+    /// Compare-and-set write of `HGL_BUILD/release-back.<repo>`.
+    /// `expected_revision == 0` requires the record to be absent (create-only).
+    fn save_record<'a>(
+        &'a self,
+        repo: &'a str,
+        record: &'a ReleaseBackRecord,
+        expected_revision: u64,
+    ) -> BoxFuture<'a, Result<u64>>;
+
+    /// Take the per-repository release lease (`HGL_LOCKS/release-back.<repo>`).
+    /// Returns `Error::Bus(BusError::Held { .. })` when another holder holds the lease.
+    fn acquire_release_lease<'a>(
+        &'a self,
+        repo: &'a str,
+        holder: &'a str,
+    ) -> BoxFuture<'a, Result<ReleaseLease>>;
+
     fn load_bump<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<Option<BumpBinding>>>;
 
     fn load_intake<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<Vec<IntakeRecord>>>;
+}
+
+/// Acquire the per-repository release lease, waiting briefly when another caller holds it (§12.8).
+pub async fn acquire_release_lease_waiting(
+    store: &dyn ReleaseStore,
+    repo: &str,
+    holder: &str,
+    timeout: Duration,
+) -> Result<ReleaseLease> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match store.acquire_release_lease(repo, holder).await {
+            Ok(lease) => return Ok(lease),
+            Err(Error::Bus(BusError::Held { .. })) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Live NATS JetStream `HGL_BUILD` store implementation.
@@ -171,6 +277,30 @@ impl ReleaseStore for BusReleaseStore<'_> {
         })
     }
 
+    fn save_record<'a>(
+        &'a self,
+        repo: &'a str,
+        record: &'a ReleaseBackRecord,
+        expected_revision: u64,
+    ) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async move {
+            BusReleaseStore::save_record(self, repo, record, expected_revision).await
+        })
+    }
+
+    fn acquire_release_lease<'a>(
+        &'a self,
+        repo: &'a str,
+        holder: &'a str,
+    ) -> BoxFuture<'a, Result<ReleaseLease>> {
+        Box::pin(async move {
+            let lease = self.bus.lock_acquire(&lease_key(repo), holder).await?;
+            Ok(ReleaseLease {
+                inner: Some(Box::new(BusLeaseGuard(lease))),
+            })
+        })
+    }
+
     fn load_bump<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<Option<BumpBinding>>> {
         Box::pin(async move {
             let key = bump_key(repo);
@@ -206,6 +336,8 @@ impl ReleaseStore for BusReleaseStore<'_> {
 #[derive(Default)]
 pub struct MemoryReleaseStore {
     records: Mutex<BTreeMap<String, (ReleaseBackRecord, u64)>>,
+    write_counts: Mutex<BTreeMap<String, usize>>,
+    leases: Arc<Mutex<BTreeMap<String, String>>>,
     bumps: Mutex<BTreeMap<String, BumpBinding>>,
     intake: Mutex<BTreeMap<String, Vec<IntakeRecord>>>,
 }
@@ -219,6 +351,15 @@ impl MemoryReleaseStore {
         let mut guard = self.records.lock().expect("lock poisoned");
         let next_rev = guard.get(&repo_key(repo)).map_or(1, |(_, r)| *r + 1);
         guard.insert(repo_key(repo), (record, next_rev));
+    }
+
+    pub fn write_count(&self, repo: &str) -> usize {
+        self.write_counts
+            .lock()
+            .expect("lock poisoned")
+            .get(&repo_key(repo))
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn remove_record(&self, repo: &str) {
@@ -268,6 +409,63 @@ impl ReleaseStore for MemoryReleaseStore {
                 rec.validate()?;
             }
             Ok(found)
+        })
+    }
+
+    fn save_record<'a>(
+        &'a self,
+        repo: &'a str,
+        record: &'a ReleaseBackRecord,
+        expected_revision: u64,
+    ) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async move {
+            record.validate()?;
+            let key = repo_key(repo);
+            let mut guard = self.records.lock().expect("lock poisoned");
+            let current = guard.get(&key).map_or(0, |(_, r)| *r);
+            if current != expected_revision {
+                return Err(Error::Bus(BusError::Conflict {
+                    key: record_key(repo),
+                    expected: expected_revision,
+                }));
+            }
+            let next_rev = current + 1;
+            guard.insert(key.clone(), (record.clone(), next_rev));
+            drop(guard);
+            *self
+                .write_counts
+                .lock()
+                .expect("lock poisoned")
+                .entry(key)
+                .or_insert(0) += 1;
+            Ok(next_rev)
+        })
+    }
+
+    fn acquire_release_lease<'a>(
+        &'a self,
+        repo: &'a str,
+        holder: &'a str,
+    ) -> BoxFuture<'a, Result<ReleaseLease>> {
+        Box::pin(async move {
+            let key = lease_key(repo);
+            let mut guard = self.leases.lock().expect("lock poisoned");
+            if let Some(existing) = guard.get(&key) {
+                return Err(Error::Bus(BusError::Held {
+                    name: key,
+                    holder: existing.clone(),
+                    since: "active".into(),
+                }));
+            }
+            guard.insert(key.clone(), holder.to_string());
+            Ok(ReleaseLease {
+                inner: Some(Box::new(MemoryLeaseGuard {
+                    leases: Arc::clone(&self.leases),
+                    key,
+                    holder: holder.to_string(),
+                    released: false,
+                })),
+            })
         })
     }
 

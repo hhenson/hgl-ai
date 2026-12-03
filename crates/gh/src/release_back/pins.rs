@@ -203,7 +203,10 @@ async fn load_target_confirmed_public(
     let Some((record, _)) = ctx.store.load_record(target_repo).await? else {
         return Ok(None);
     };
-    Ok(record.confirmed.map(|c| c.release_commit))
+    Ok(record
+        .confirmed
+        .map(|c| c.release_commit)
+        .or(record.baseline))
 }
 
 fn resolve_configured_pin(

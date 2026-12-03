@@ -115,15 +115,18 @@ pub struct ResolvedForge {
     pub owner: String,
     pub web_base: Option<String>,
     pub api_base: Option<String>,
-    /// Clone URL template (`{owner}` and `{repo}` placeholders).
-    pub clone_url: String,
+    /// Optional clone URL template (`{owner}` and `{repo}` placeholders).
+    /// May be `None` when a consumer supplies a per-repository clone URL override.
+    pub clone_url: Option<String>,
     /// True only when synthesized from legacy `[github]` with no `[forge]` profile.
     pub legacy_github: bool,
 }
 
 impl ResolvedForge {
-    pub fn clone_url_for(&self, repo: &str) -> String {
-        render_clone_url(&self.clone_url, &self.owner, repo)
+    pub fn clone_url_for(&self, repo: &str) -> Option<String> {
+        self.clone_url
+            .as_deref()
+            .map(|template| render_clone_url(template, &self.owner, repo))
     }
 }
 
@@ -179,14 +182,10 @@ impl Forge {
             .or_else(|| (!legacy_owner.trim().is_empty()).then_some(legacy_owner))
             .ok_or_else(|| format!("forge profile {profile_id:?} has no configured owner"))?
             .to_string();
-        let clone_url = profile
-            .clone_url
-            .clone()
-            .or_else(|| {
-                (profile.provider == ForgeProvider::Github && !legacy_clone_url.trim().is_empty())
-                    .then(|| legacy_clone_url.to_string())
-            })
-            .ok_or_else(|| format!("forge profile {profile_id:?} has no configured clone_url"))?;
+        let clone_url = profile.clone_url.clone().or_else(|| {
+            (profile.provider == ForgeProvider::Github && !legacy_clone_url.trim().is_empty())
+                .then(|| legacy_clone_url.to_string())
+        });
         Ok(ResolvedForge {
             profile_id: profile_id.to_string(),
             provider: profile.provider,
@@ -269,8 +268,8 @@ owner = "beta-team"
         assert_eq!(alpha.provider, ForgeProvider::Forgejo);
         assert_eq!(alpha.owner, "acme-fork");
         assert_eq!(
-            alpha.clone_url_for("alpha"),
-            "https://forge.example.test/forge/acme-fork/alpha.git"
+            alpha.clone_url_for("alpha").as_deref(),
+            Some("https://forge.example.test/forge/acme-fork/alpha.git")
         );
 
         let beta = parsed.resolve_repo("beta", "legacy", "").unwrap();
@@ -282,8 +281,8 @@ owner = "beta-team"
             Some("https://ghe.example.test/api/v3")
         );
         assert_eq!(
-            beta.clone_url_for("beta"),
-            "https://ghe.example.test/beta-team/beta.git"
+            beta.clone_url_for("beta").as_deref(),
+            Some("https://ghe.example.test/beta-team/beta.git")
         );
 
         let pub_target = parsed
@@ -312,5 +311,23 @@ token_file = "/secret/token"
             toml::from_str::<Forge>(with_token).is_err(),
             "public ForgeProfile must reject private token_file fields"
         );
+
+        let api_only = r#"
+default_profile = "internal"
+[profiles.internal]
+provider = "forgejo"
+owner = "acme"
+api_base = "https://forge.example.test/forge/api/v1"
+"#;
+        let parsed: Forge = toml::from_str(api_only).unwrap();
+        parsed.validate().unwrap();
+        let resolved = parsed.resolve_repo("alpha", "", "").unwrap();
+        assert_eq!(resolved.owner, "acme");
+        assert_eq!(
+            resolved.api_base.as_deref(),
+            Some("https://forge.example.test/forge/api/v1")
+        );
+        assert_eq!(resolved.clone_url, None);
+        assert_eq!(resolved.clone_url_for("alpha"), None);
     }
 }

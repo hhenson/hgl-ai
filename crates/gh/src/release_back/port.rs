@@ -140,44 +140,131 @@ pub(crate) fn check_same_api_base(api_base: &str, candidate: &str) -> Result<Str
     Ok(next.to_string())
 }
 
-/// Extract `rel="next"` target URL from an RFC 5988 `Link` header value.
-pub(crate) fn parse_next_link(header: &str) -> Option<String> {
-    for part in header.split(',') {
-        let mut segments = part.split(';').map(str::trim);
-        let Some(url_part) = segments.next() else {
-            continue;
-        };
-        if !(url_part.starts_with('<') && url_part.ends_with('>')) {
-            continue;
-        }
-        let is_next = segments.any(|param| {
-            let Some((k, v)) = param.split_once('=') else {
-                return false;
-            };
-            k.trim().eq_ignore_ascii_case("rel")
-                && v.trim()
-                    .trim_matches('"')
-                    .split_whitespace()
-                    .any(|token| token.eq_ignore_ascii_case("next"))
-        });
-        if is_next {
-            let target = &url_part[1..url_part.len() - 1];
-            if !target.is_empty() {
-                return Some(target.to_string());
+/// Split `input` on `delim` only when outside `<...>` angle brackets and `"..."` quoted strings.
+fn split_outside_angles_and_quotes(input: &str, delim: char) -> Result<Vec<&str>> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_angles = false;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for (idx, ch) in input.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else if in_angles {
+            if ch == '>' {
+                in_angles = false;
+            }
+        } else {
+            match ch {
+                '<' => in_angles = true,
+                '"' => in_quotes = true,
+                c if c == delim => {
+                    parts.push(&input[start..idx]);
+                    start = idx + c.len_utf8();
+                }
+                _ => {}
             }
         }
     }
-    None
+
+    if in_angles || in_quotes || escaped {
+        return Err(invalid("malformed Link header"));
+    }
+    parts.push(&input[start..]);
+    Ok(parts)
 }
 
-/// Inspect all `Link` header fields and return the validated `rel="next"` continuation URL, if any.
+/// Unquote an RFC 8288 parameter value (`"..."` with `\"`/`\\` escapes, or bare token).
+fn unquote_link_param(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut escaped = false;
+        for ch in inner.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else {
+                out.push(ch);
+            }
+        }
+        if escaped {
+            return Err(invalid("malformed Link header parameter"));
+        }
+        Ok(out)
+    } else if trimmed.starts_with('"') || trimmed.ends_with('"') {
+        Err(invalid("malformed Link header parameter"))
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+/// Extract all `rel="next"` target URLs from a single RFC 8288 `Link` header field.
+///
+/// Parses `,` link boundaries and `;` parameter boundaries strictly outside `<...>` targets
+/// and `"..."` quoted parameter values, so cursors containing commas or quoted parameters
+/// containing commas/semicolons are preserved intact.
+pub(crate) fn parse_next_links(header: &str) -> Result<Vec<String>> {
+    let mut targets = Vec::new();
+    for raw_part in split_outside_angles_and_quotes(header, ',')? {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let Some(after_open) = part.strip_prefix('<') else {
+            continue;
+        };
+        let Some(gt_idx) = after_open.find('>') else {
+            return Err(invalid("malformed Link header"));
+        };
+        let target = after_open[..gt_idx].trim();
+        let params_str = after_open[gt_idx + 1..].trim();
+        let mut is_next = false;
+        for raw_param in split_outside_angles_and_quotes(params_str, ';')? {
+            let param = raw_param.trim();
+            if param.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = param.split_once('=') else {
+                continue;
+            };
+            if k.trim().eq_ignore_ascii_case("rel") {
+                let unquoted = unquote_link_param(v)?;
+                if unquoted
+                    .split_whitespace()
+                    .any(|token| token.eq_ignore_ascii_case("next"))
+                {
+                    is_next = true;
+                }
+            }
+        }
+        if is_next {
+            if target.is_empty() {
+                return Err(invalid("empty pagination continuation URL in Link header"));
+            }
+            targets.push(target.to_string());
+        }
+    }
+    Ok(targets)
+}
+
+/// Inspect all `Link` header fields and validate every `rel="next"` continuation URL.
 fn parse_next_link_headers<'a, I>(headers: I, api_base: &str) -> Result<Option<String>>
 where
     I: IntoIterator<Item = &'a str>,
 {
     let mut next_url: Option<String> = None;
     for header in headers {
-        if let Some(candidate) = parse_next_link(header) {
+        for candidate in parse_next_links(header)? {
             let checked = check_same_api_base(api_base, &candidate)?;
             if let Some(existing) = &next_url {
                 if existing != &checked {
@@ -1000,13 +1087,14 @@ impl ProfileRoutingPort {
                         .map_err(invalid);
                 }
                 // Preserve legacy `[github]` fallback when `release.profile` is omitted.
+                let legacy_clone = self.settings.clone_url_template();
                 Ok(ResolvedForge {
                     profile_id: "legacy-github".into(),
                     provider: ForgeProvider::Github,
                     owner: self.settings.owner.clone(),
                     web_base: None,
                     api_base: None,
-                    clone_url: self.settings.clone_url_template().to_string(),
+                    clone_url: (!legacy_clone.trim().is_empty()).then(|| legacy_clone.to_string()),
                     legacy_github: true,
                 })
             }
@@ -1033,44 +1121,51 @@ impl ProfileRoutingPort {
         let override_url = self.url_override(&key);
 
         // Always preserve configured API metadata lookup even when `[release.repos.<repo>]`
-        // overrides the Git clone URL. Commit-text fallback (`LocalGitProvider`) is strictly
-        // limited to local Git fixtures with no configured API.
-        let resolved = match self.resolve_target(&key) {
-            Ok(resolved) => resolved,
-            Err(err) => {
-                if let Some(url) = override_url {
-                    if is_local_git_url(url) {
-                        return Ok(Box::new(LocalGitProvider::new(
-                            self.settings.owner.clone(),
-                            url.to_string(),
-                            BTreeMap::from([(key, url.to_string())]),
-                        )));
-                    }
-                    return Err(invalid(format!(
-                        "remote clone URL override for {key} requires a configured [forge] API profile"
+        // overrides the Git clone URL and even when the profile omits `clone_url`.
+        // Commit-text fallback (`LocalGitProvider`) is strictly limited to local Git fixtures
+        // with no configured API.
+        let resolved = if self.role == PortRole::WorkingFork && self.settings.forge.is_none() {
+            if let Some(url) = override_url {
+                if is_local_git_url(url) {
+                    return Ok(Box::new(LocalGitProvider::new(
+                        self.settings.owner.clone(),
+                        url.to_string(),
+                        BTreeMap::from([(key, url.to_string())]),
                     )));
                 }
-                return Err(err);
-            }
-        };
-
-        if resolved.api_base.is_none() {
-            let effective_url = override_url.unwrap_or(&resolved.clone_url);
-            if is_local_git_url(effective_url) {
-                let mut overrides = BTreeMap::new();
-                if let Some(url) = override_url {
-                    overrides.insert(key, url.to_string());
-                }
-                return Ok(Box::new(LocalGitProvider::new(
-                    resolved.owner,
-                    resolved.clone_url,
-                    overrides,
+                return Err(invalid(format!(
+                    "remote clone URL override for {key} requires a configured [forge] API profile"
                 )));
             }
+            return Err(invalid(format!(
+                "configure [forge] named profiles (or [release.repos.{key}] fork_url) for the working fork"
+            )));
+        } else {
+            self.resolve_target(&key)?
+        };
+
+        let effective_clone = override_url
+            .map(str::to_string)
+            .or_else(|| resolved.clone_url.clone());
+
+        if resolved.api_base.is_none()
+            && let Some(url) = effective_clone.as_deref()
+            && is_local_git_url(url)
+        {
+            let mut overrides = BTreeMap::new();
+            if let Some(ov) = override_url {
+                overrides.insert(key, ov.to_string());
+            }
+            return Ok(Box::new(LocalGitProvider::new(
+                resolved.owner,
+                resolved.clone_url.unwrap_or_else(|| url.to_string()),
+                overrides,
+            )));
         }
 
         let token_file = self.credential_file_for(&resolved);
         let token = token_file.map(read_token_file).transpose()?;
+        let provider_clone = effective_clone.unwrap_or_default();
 
         match resolved.provider {
             ForgeProvider::Forgejo => {
@@ -1083,7 +1178,7 @@ impl ProfileRoutingPort {
                 Ok(Box::new(ForgejoProvider::new(
                     resolved.owner,
                     api_base,
-                    resolved.clone_url,
+                    provider_clone,
                     token,
                 )?))
             }
@@ -1099,14 +1194,14 @@ impl ProfileRoutingPort {
                             gh,
                             resolved.owner,
                             api_base,
-                            resolved.clone_url,
+                            provider_clone,
                             token,
                         )?))
                     }
                     _ => Ok(Box::new(GithubProvider::new_http(
                         resolved.owner,
                         api_base,
-                        resolved.clone_url,
+                        provider_clone,
                         token,
                     )?)),
                 }
@@ -1124,7 +1219,12 @@ impl ReleaseForgePort for ProfileRoutingPort {
             return Ok(GitEndpoint::unauthenticated(override_url.to_string()));
         }
         let resolved = self.resolve_target(&key)?;
-        let url = resolved.clone_url_for(&key);
+        let url = resolved.clone_url_for(&key).ok_or_else(|| {
+            invalid(format!(
+                "forge profile {:?} has no configured clone_url",
+                resolved.profile_id
+            ))
+        })?;
         let auth = if is_local_git_url(&url) {
             GitAuth::None
         } else {

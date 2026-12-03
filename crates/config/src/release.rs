@@ -56,6 +56,10 @@ pub struct ReleaseRepoConfig {
     /// Override clone URL for this repository's public destination.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
+    /// Legacy slice 0 (#824) archive mirror path/URL for repositories imported ahead of
+    /// cut-over step 3 (§12.8). Configured per repository only; never read once confirmed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub legacy_archive: Option<String>,
     /// Explicit mapping from submodule path in this repository to pinned fleet repository name.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub pins: BTreeMap<String, String>,
@@ -69,6 +73,7 @@ impl ReleaseRepoConfig {
         for (name, value) in [
             ("fork_url", &self.fork_url),
             ("public_url", &self.public_url),
+            ("legacy_archive", &self.legacy_archive),
         ] {
             if let Some(v) = value
                 && (v.trim().is_empty() || v.chars().any(char::is_control))
@@ -159,11 +164,19 @@ internal = "/var/lib/fleet/forgejo.token"
 public-gh = "/var/lib/fleet/github.token"
 
 [repos.app]
+legacy_archive = "/var/lib/fleet/archive/app.git"
 pins = { "deps/lib" = "lib" }
 "#;
         let parsed: ReleaseConfig = toml::from_str(raw).unwrap();
         parsed.validate().unwrap();
         assert_eq!(parsed.profile.as_deref(), Some("public-gh"));
+        assert_eq!(
+            parsed
+                .repos
+                .get("app")
+                .and_then(|r| r.legacy_archive.as_deref()),
+            Some("/var/lib/fleet/archive/app.git")
+        );
         assert_eq!(
             parsed.credentials.get("internal").map(String::as_str),
             Some("/var/lib/fleet/forgejo.token")

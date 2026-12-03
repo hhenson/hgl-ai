@@ -1955,6 +1955,7 @@ mod tests {
                 repo: "alpha".into(),
                 history: hgl_ai_gh::release_back::History::Full,
                 dry_run: true,
+                write_baseline: None,
             }))
             .is_none()
         );
@@ -2019,6 +2020,40 @@ mod tests {
             assert_eq!(rb.repo, "alpha");
             assert_eq!(rb.history, expected_history);
             assert_eq!(rb.dry_run, expected_dry_run);
+            assert!(rb.write_baseline.is_none());
         }
+
+        let sha = "a".repeat(40);
+        let parsed = crate::Cli::try_parse_from([
+            "hgl-ai",
+            "gh",
+            "release-back",
+            "alpha",
+            "--write-baseline",
+            &sha,
+        ])
+        .unwrap();
+        let crate::Command::Gh(args) = parsed.command else {
+            panic!("expected gh command");
+        };
+        let Cmd::ReleaseBack(rb) = *args.cmd else {
+            panic!("expected release-back command");
+        };
+        assert_eq!(rb.write_baseline.as_deref(), Some(sha.as_str()));
+        assert!(!rb.dry_run);
+
+        assert!(
+            crate::Cli::try_parse_from([
+                "hgl-ai",
+                "gh",
+                "release-back",
+                "alpha",
+                "--dry-run",
+                "--write-baseline",
+                &sha,
+            ])
+            .is_err(),
+            "--dry-run and --write-baseline must be mutually exclusive"
+        );
     }
 }
