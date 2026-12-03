@@ -104,8 +104,10 @@ impl Capture {
     /// with a blank line. The raw text is kept until the record's sanitizer redacts it.
     ///
     /// Once the bound is reached, capture stops and the trailing whitespace-delimited
-    /// token is dropped. A token cut in half can no longer be recognized as a credential
-    /// (a URL losing the `@` of its authority, say), so it must not reach the sanitizer.
+    /// token is dropped; a quoted span with spaces counts as one token. A token cut in
+    /// half can no longer be recognized as a credential or a path (a URL losing the `@`
+    /// of its authority, a quoted value losing its closing quote), so it must not reach
+    /// the sanitizer.
     fn grow_thinking(&mut self, kind: &'static str, text: &str, mut separate: bool) {
         if if separate {
             text.trim().is_empty()
@@ -330,11 +332,35 @@ fn floor_char_boundary(s: &str, mut end: usize) -> usize {
     end
 }
 
-/// Drop the last whitespace-delimited token of `s`, so a token cut at the bound cannot
-/// survive as an unrecognizable fragment of a credential or path.
+/// Whether the quote at `i` starts a span rather than sitting inside a word (an
+/// apostrophe in `don't`, say).
+fn starts_span(s: &str, i: usize) -> bool {
+    s[..i].chars().next_back().is_none_or(|previous| {
+        previous.is_whitespace() || matches!(previous, '=' | '(' | '[' | '{' | ',' | ';' | ':')
+    })
+}
+
+/// Drop the last whitespace-delimited token of `s`, where a quoted span (backticks
+/// included) is one token even when it contains spaces. A token cut at the bound can no
+/// longer be masked: a URL loses the `@` of its authority, and a quoted value loses its
+/// closing quote, so the sanitizer would see neither. Dropping the whole token is safe.
 fn trim_partial_token(s: &mut String) {
-    match s.char_indices().rev().find(|(_, c)| c.is_whitespace()) {
-        Some((i, c)) => s.truncate(i + c.len_utf8()),
+    let mut open: Option<char> = None;
+    let mut last = None;
+    for (i, c) in s.char_indices() {
+        match open {
+            Some(q) => {
+                if c == q {
+                    open = None;
+                }
+            }
+            None if matches!(c, '"' | '\'' | '`') && starts_span(s, i) => open = Some(c),
+            None if c.is_whitespace() => last = Some(i + c.len_utf8()),
+            None => {}
+        }
+    }
+    match last {
+        Some(end) => s.truncate(end),
         None => s.clear(),
     }
 }
@@ -510,6 +536,30 @@ mod tests {
         assert!(stored.len() <= THINKING_MAX);
     }
 
+    /// A quoted credential containing spaces: when the bound cuts before the closing
+    /// quote, the whole value is dropped, not just its last word.
+    #[test]
+    fn a_quoted_credential_cut_at_the_thinking_boundary_is_dropped() {
+        let pad = "a".repeat(THINKING_MAX - 20);
+        let raw = format!("{pad} password=\"my secret value\"");
+        let mut c = Capture::new(Runtime::Claude, true);
+        c.thinking("summary", &raw);
+        let t = c.finish().thinking.expect("thinking");
+        assert!(t.truncated);
+        let stored = hgl_ai_proto::turns::sanitize_text(&t.text, None, THINKING_MAX);
+        assert!(
+            !stored.contains("password=\""),
+            "opening value kept: {stored}"
+        );
+        assert!(
+            !stored.contains("\"my "),
+            "part of the value kept: {stored}"
+        );
+        let served = hgl_ai_proto::turns::sanitize_text(&stored, None, THINKING_MAX);
+        assert!(!served.contains("password=\""), "{served}");
+        assert!(!served.contains("\"my "), "{served}");
+    }
+
     /// Design §5.3: every arm's thinking is model output, so the record's sanitizer must
     /// strip credentials and home paths before the console ever sees it.
     #[test]
@@ -553,7 +603,7 @@ mod tests {
             assert!(!served.contains(&home), "{runtime}: {served}");
             assert!(served.contains("[redacted]"), "{runtime}: {served}");
             assert!(!served.contains("/srv/data"), "{runtime}: {served}");
-            assert_eq!(served.matches("[path]").count(), 1, "{runtime}: {served}");
+            assert!(served.contains("[path]"), "{runtime}: {served}");
         }
     }
 

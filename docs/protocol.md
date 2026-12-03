@@ -1101,11 +1101,13 @@ reasoning text the runtime exposed (at most 16 KiB), `summary` for runtime-provi
 summary text (Claude's summarized thinking display, Codex reasoning summaries), `full`
 only when the stream explicitly attests full text, and `none` when it exposed nothing
 (the console renders that state). Capture stops at the bound and drops the incomplete
-trailing token, so a credential cut at the boundary cannot reach the sanitizer as an
-unrecognizable fragment. Writers redact every free-text field (credentials, home
-paths, the turn directory as `$TASK`, other absolute paths as `[path]`), bound the
-whole record to 64 KiB and publish it at the turn's end; a publish failure never fails
-the turn. The console redacts again before serving. Codex turns request
+trailing token or unfinished quoted value, so a credential cut at the boundary cannot
+reach the sanitizer as an unrecognizable fragment. Writers redact every free-text
+field (credentials, home paths, the turn directory as `$TASK`, other absolute paths
+as `[path]`; a quoted span, inline code included, is one value, so a path with spaces
+is masked whole), bound the whole record to 64 KiB and publish it at the turn's end; a
+publish failure never fails the turn. The console redacts again before serving. Codex
+turns request
 `model_reasoning_summary=concise` only when the seat's turns are captured; Claude
 thinking blocks and agy thinking steps are read from the supervised stream, never from
 a CLI session directory, and encrypted `redacted_thinking` is skipped.

@@ -382,7 +382,9 @@ fn stamp_or(at: &mut String, now: &str) {
 /// One line: task directory to `$TASK`, credentials and home paths redacted, other
 /// absolute paths to `[path]`, control characters escaped, bounded.
 pub fn sanitize_field(s: &str, task_dir: Option<&str>, max: usize) -> String {
-    let s = mask_paths(&redact(&replace_task_dir(s, task_dir)));
+    // Paths before credentials: a quoted path with spaces must be one value for the
+    // path matcher, and masking it whole can only hide more.
+    let s = redact(&mask_paths(&replace_task_dir(s, task_dir)));
     let s = if is_plain(&s) { s } else { escape(&s) };
     clip(s, max)
 }
@@ -398,7 +400,7 @@ pub fn sanitize_text(s: &str, task_dir: Option<&str>, max: usize) -> String {
 /// rendered text.
 fn sanitize_text_bounded(s: &str, task_dir: Option<&str>, max: usize) -> (String, bool) {
     let s = strip_controls(s);
-    let s = mask_paths(&redact(&replace_task_dir(&s, task_dir)));
+    let s = redact(&mask_paths(&replace_task_dir(&s, task_dir)));
     let clipped = s.len() > max;
     (clip(s, max), clipped)
 }
@@ -410,52 +412,73 @@ fn replace_task_dir(s: &str, task_dir: Option<&str>) -> String {
     }
 }
 
-/// Whitespace-delimited absolute paths and file URIs become `[path]`; punctuation around
-/// a token and a leading `--key=` stay for readability.
+/// Punctuation that can surround a path, including Markdown inline code.
+const PATH_LEAD: [char; 7] = ['(', '[', '{', '\'', '"', '<', '`'];
+const PATH_TAIL: [char; 10] = [')', ']', '}', '\'', '"', '>', ',', ';', '.', '`'];
+
+/// Absolute paths and file URIs become `[path]`; punctuation around a token and a
+/// leading `--key=` stay for readability. A quoted span (backticks included) keeps the
+/// spaces inside it, so a path with spaces is masked whole, never by its suffix.
 fn mask_paths(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for chunk in s.split_inclusive(char::is_whitespace) {
-        let ws: usize = chunk
-            .chars()
-            .rev()
-            .take_while(|c| c.is_whitespace())
-            .map(char::len_utf8)
-            .sum();
-        let (word, space) = chunk.split_at(chunk.len() - ws);
-        push_word(&mut out, word);
-        out.push_str(space);
+    let mut word_start = 0;
+    let mut quote: Option<char> = None;
+    for (i, c) in s.char_indices() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None if matches!(c, '"' | '\'' | '`') && opens_span(s, i) => quote = Some(c),
+            None if c.is_whitespace() => {
+                push_word(&mut out, &s[word_start..i]);
+                out.push(c);
+                word_start = i + c.len_utf8();
+            }
+            None => {}
+        }
+    }
+    if word_start < s.len() {
+        push_word(&mut out, &s[word_start..]);
     }
     out
 }
 
+/// Whether the quote at `i` starts a span rather than sitting inside a word, as an
+/// apostrophe in `don't` does.
+fn opens_span(s: &str, i: usize) -> bool {
+    s[..i].chars().next_back().is_none_or(|previous| {
+        previous.is_whitespace() || matches!(previous, '=' | '(' | '[' | '{' | ',' | ';' | ':')
+    })
+}
+
 fn push_word(out: &mut String, word: &str) {
-    // Markdown inline code quotes a path with backticks; strip those with the other
-    // punctuation so the path itself is recognized.
-    let lead = word.len()
-        - word
-            .trim_start_matches(['(', '[', '{', '\'', '"', '<', '`'])
-            .len();
+    let lead = word.len() - word.trim_start_matches(PATH_LEAD).len();
     let all = &word[lead..];
-    let tail = all.len()
-        - all
-            .trim_end_matches([')', ']', '}', '\'', '"', '>', ',', ';', '.', '`'])
-            .len();
+    let tail = all.len() - all.trim_end_matches(PATH_TAIL).len();
     let core = &all[..all.len() - tail];
     let (prefix, value) = match core.split_once('=') {
         Some((key, value)) if key.starts_with('-') => (&core[..key.len() + 1], value),
         _ => ("", core),
     };
-    let absolute = value.starts_with('/')
-        || value.starts_with("~/")
-        || value.starts_with("file:")
-        || (value.len() > 2
-            && value.as_bytes()[1] == b':'
-            && matches!(value.as_bytes()[2], b'\\' | b'/')
-            && value.as_bytes()[0].is_ascii_alphabetic());
+    // Judge the value inside its own delimiters (`--dir="/a b"`, `` `path` ``).
+    let vlead = value.len() - value.trim_start_matches(PATH_LEAD).len();
+    let vtail = value.len() - value.trim_end_matches(PATH_TAIL).len();
+    let bare = &value[vlead..value.len() - vtail];
+    let absolute = bare.starts_with('/')
+        || bare.starts_with("~/")
+        || bare.starts_with("file:")
+        || (bare.len() > 2
+            && bare.as_bytes()[1] == b':'
+            && matches!(bare.as_bytes()[2], b'\\' | b'/')
+            && bare.as_bytes()[0].is_ascii_alphabetic());
     if absolute {
         out.push_str(&word[..lead]);
         out.push_str(prefix);
+        out.push_str(&value[..vlead]);
         out.push_str("[path]");
+        out.push_str(&value[value.len() - vtail..]);
         out.push_str(&all[all.len() - tail..]);
     } else {
         out.push_str(word);
@@ -640,14 +663,17 @@ mod tests {
         r.thinking = Some(TurnThinking {
             kind: "summary".into(),
             runtime: Runtime::Claude,
-            text: format!("token={secret}\n{home}/notes\n`/srv/private/file`\n\x1b[31mred\x1b[0m"),
+            text: format!(
+                "token={secret}\n{home}/notes\n`/srv/private/my secret dir`\n\x1b[31mred\x1b[0m"
+            ),
             truncated: false,
         });
         r.sanitize(Some("/work/w1/r-1"), "20261202T144000Z");
         let t = r.thinking.as_ref().unwrap();
         assert!(!t.text.contains(secret), "{t:?}");
         assert!(!t.text.contains(&home), "{t:?}");
-        assert!(!t.text.contains("/srv/private/file"), "{t:?}");
+        assert!(!t.text.contains("/srv/private"), "{t:?}");
+        assert!(!t.text.contains("secret dir"), "no suffix survives: {t:?}");
         assert!(t.text.contains("`[path]`"), "inline code is masked: {t:?}");
         assert!(!t.text.contains('\u{1b}'), "{t:?}");
         assert!(!t.truncated);
@@ -682,6 +708,22 @@ mod tests {
             truncated: true,
         });
         assert!(r.validate().is_err());
+    }
+
+    /// A path with spaces is one logical value inside quotes: mask it whole, never just
+    /// the first whitespace-delimited part.
+    #[test]
+    fn quoted_paths_with_spaces_are_masked_whole() {
+        let home = format!("/{}/{}/My Documents", "home", "someone");
+        let text =
+            format!("see `{home}` and `--dir=\"/srv/other file\"`; `plain words` and `don't` stay");
+        let s = sanitize_text(&text, None, 4096);
+        assert!(!s.contains(&home) && !s.contains("Documents"), "{s}");
+        assert!(!s.contains("/srv/other file"), "{s}");
+        assert!(s.contains("`[path]`"), "{s}");
+        assert!(s.contains("`--dir=\"[path]\"`"), "{s}");
+        assert!(s.contains("`plain words`"), "{s}");
+        assert!(s.contains("don't"), "an apostrophe is not a span: {s}");
     }
 
     #[test]

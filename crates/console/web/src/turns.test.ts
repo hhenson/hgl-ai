@@ -198,6 +198,31 @@ it("renders a turn whose wire form omits empty actions and triggers", () => {
   expect(detail).toContain("Weighed the two landings");
 });
 
+it("keeps the thinking badge and explains a truncated summary with no text", () => {
+  // Serialized record: omitted vectors, empty text, truncated summary.
+  const wire: TurnRecordWire = {
+    ...record,
+    trigger: undefined,
+    actions: undefined,
+    thinking: { kind: "summary", runtime: "claude", text: "", truncated: true },
+  };
+  const normalized = normalizeTurn(wire);
+  const list = renderTurns("", {
+    ...page,
+    total: 1,
+    pages: 1,
+    entries: [normalized],
+  });
+  expect(list).toContain("thinking");
+
+  const detail = renderTurn(normalized);
+  expect(detail).toContain("Thinking summary");
+  expect(detail).toContain("truncated");
+  expect(detail).toContain("no text is stored");
+  expect(detail).not.toContain("Not exposed by this runtime.");
+  expect(detail).not.toContain("Copy text");
+});
+
 it("renders thinking as text, never as markup", () => {
   const html = renderTurn({
     ...record,

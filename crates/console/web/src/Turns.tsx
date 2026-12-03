@@ -101,7 +101,8 @@ function modelLine(r: TurnRecord): string {
 }
 
 function hasThinking(r: TurnRecord): boolean {
-  return r.thinking !== undefined && r.thinking.kind !== "none" && r.thinking.text !== "";
+  // A summary cut at the capture bound can hold no text; it is still a summary.
+  return r.thinking !== undefined && r.thinking.kind !== "none";
 }
 
 function Row({ record, session }: { record: TurnRecord; session?: Session }) {
@@ -313,13 +314,13 @@ function Thinking({ record }: { record: TurnRecord }) {
   return (
     <section className="card" aria-labelledby="turn-thinking">
       <div className="card-heading"><h2 id="turn-thinking">Thinking</h2></div>
-      {t && t.kind !== "none" && t.text ? (
+      {t && t.kind !== "none" ? (
         <details className="turn-thinking">
           <summary>
             <span className="turn-thinking-title">Thinking summary</span>
             <span className="meta">
-              {t.kind === "full" ? "runtime-provided thinking" : "runtime-provided summary"} ·{" "}
-              {thinkingSize(t.text)}
+              {t.kind === "full" ? "runtime-provided thinking" : "runtime-provided summary"}
+              {t.text ? ` · ${thinkingSize(t.text)}` : ""}
               {t.truncated ? " · truncated" : ""}
             </span>
           </summary>
@@ -330,20 +331,28 @@ function Thinking({ record }: { record: TurnRecord }) {
                 ? "thinking text the runtime exposed, not a verified transcript"
                 : "runtime-provided summary, not the full chain of thought"}
             </p>
-            <button
-              type="button"
-              className="btn-quiet"
-              onClick={() => {
-                void navigator.clipboard?.writeText(t.text);
-              }}
-            >
-              Copy text
-            </button>
-            <pre className="turn-thinking-text">{t.text}</pre>
+            {t.text ? (
+              <>
+                <button
+                  type="button"
+                  className="btn-quiet"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(t.text);
+                  }}
+                >
+                  Copy text
+                </button>
+                <pre className="turn-thinking-text">{t.text}</pre>
+              </>
+            ) : null}
             {t.truncated ? (
               <p className="meta">
-                The record kept {thinkingSize(t.text)}; the runtime exposed more.
+                {t.text
+                  ? `The record kept ${thinkingSize(t.text)}; the runtime exposed more.`
+                  : "The runtime's text was cut at the 16 KiB bound before a complete value could be kept, so no text is stored."}
               </p>
+            ) : !t.text ? (
+              <p className="meta">The runtime exposed no thinking text.</p>
             ) : null}
           </div>
         </details>

@@ -357,7 +357,9 @@ mod tests {
         r.thinking = Some(TurnThinking {
             kind: "summary".into(),
             runtime: Runtime::Claude,
-            text: format!("used ghp_abcdefghijklmnop under `{home}/repo` and `/srv/private/file`"),
+            text: format!(
+                "used ghp_abcdefghijklmnop under `{home}/my dir` and `/srv/private/my secret dir`"
+            ),
             truncated: false,
         });
         let payload = serde_json::to_vec(&r).unwrap();
@@ -365,10 +367,18 @@ mod tests {
         let served = read(&payload, &subject, "20261202T150000Z").unwrap();
         let text = serde_json::to_string(&served).unwrap();
         assert!(!text.contains("ghp_") && !text.contains(&home), "{text}");
-        assert!(!text.contains("/srv/private/file"), "{text}");
+        assert!(!text.contains("/srv/private"), "{text}");
+        assert!(
+            !text.contains("secret dir") && !text.contains("my dir"),
+            "{text}"
+        );
         let thinking = served.thinking.as_ref().unwrap();
         assert!(thinking.text.contains("[redacted]"), "{text}");
-        assert!(thinking.text.contains("`[path]`"), "{text}");
+        assert_eq!(
+            thinking.text.matches("`[path]`").count(),
+            2,
+            "both quoted paths are masked whole: {text}"
+        );
         assert!(read(&payload, "hgl.turns.record.other", "20261202T150000Z").is_none());
         assert!(read(b"not json", &subject, "20261202T150000Z").is_none());
     }
