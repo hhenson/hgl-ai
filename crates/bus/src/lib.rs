@@ -44,6 +44,7 @@
 pub mod cred;
 mod feed;
 mod fence;
+mod inbox_release;
 mod inbox_wait;
 mod kv_read;
 mod screen;
@@ -57,6 +58,9 @@ use std::time::{Duration, Instant};
 pub use cred::{Credential, parse_credential, read_credential};
 pub use feed::{Feed, StreamMsg};
 pub use fence::{FENCE_MIN_SERVER, fence_supported, server_version};
+pub use inbox_release::{
+    InboxRelease, NoticeReason, PendingNotice, ReleaseDecision, ReleaseEntry, inbox_release_key,
+};
 pub use inbox_wait::{CHECK_BUDGET, InboxHeld, MAX_LISTED, inbox_held_key};
 pub use screen::{ScreenAnswer, ScreenRuleEntry};
 pub use usage::UsagePut;
@@ -307,7 +311,10 @@ pub struct Bus {
     js: jetstream::Context,
     api_prefix: &'static str,
     uses_nkey: bool,
+    cred_role: Option<String>,
     note_signer: Option<Box<nkeys::KeyPair>>,
+    /// Dedicated `controller-bridge` hub connection for durable release decisions (hgl-ai#764).
+    release_authority: Option<Arc<Bus>>,
     intake: Arc<Intake>,
     url: String,
     who: String,
@@ -391,6 +398,9 @@ impl Bus {
                             && !m.contains(
                                 "JS.HUB.API.DIRECT.GET.KV_HGL_STATE.$KV.HGL_STATE.decisions.log",
                             )
+                            && !m.contains(
+                                "JS.HUB.API.DIRECT.GET.KV_HGL_STATE.$KV.HGL_STATE.inbox.release.",
+                            )
                         {
                             tracing::warn!("hub: {m}");
                         }
@@ -413,6 +423,7 @@ impl Bus {
             opts = opts.custom_inbox_prefix(p);
         }
         let uses_nkey = matches!(cred, Some(Credential::Nkey { .. }));
+        let cred_role = cred.as_ref().and_then(Credential::role).map(str::to_string);
         let note_signer = match &cred {
             Some(Credential::Nkey { seed, .. }) => Some(
                 nkeys::KeyPair::from_seed(seed)
@@ -435,7 +446,9 @@ impl Bus {
             client,
             api_prefix: DEFAULT_API_PREFIX,
             uses_nkey,
+            cred_role,
             note_signer,
+            release_authority: None,
             intake: Arc::default(),
             url: url.to_string(),
             who,
@@ -471,6 +484,23 @@ impl Bus {
             bus.api_prefix = HUB_API_PREFIX;
         }
         Ok(bus)
+    }
+
+    /// Attach a dedicated `controller-bridge` connection for durable release decisions
+    /// (hgl-ai#764), keeping release write authority separate from ordinary seat turns.
+    pub fn with_release_authority(mut self, authority: Bus) -> Self {
+        self.release_authority = Some(Arc::new(authority));
+        self
+    }
+
+    /// Whether this connection authenticated with an NKey hub user credential.
+    pub fn uses_nkey(&self) -> bool {
+        self.uses_nkey
+    }
+
+    /// The hub role named in this connection's NKey credential, if any.
+    pub fn credential_role(&self) -> Option<&str> {
+        self.cred_role.as_deref()
     }
 
     fn api_subject(&self, suffix: &str) -> String {

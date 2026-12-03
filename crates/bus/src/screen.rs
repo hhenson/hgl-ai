@@ -408,6 +408,28 @@ impl ScopedKv<'_> {
             .await
     }
 
+    pub(crate) async fn put(&self, key: &str, payload: Vec<u8>) -> Result<u64> {
+        check_value_size(key, payload.len())?;
+        let kv_subject = format!("$KV.{}.{key}", self.bucket);
+        let subject = if self.api == LEGACY_API {
+            kv_subject
+        } else {
+            format!("{}.{kv_subject}", self.api)
+        };
+        self.bus
+            .guarded(&subject, async {
+                let ack = self
+                    .js
+                    .publish(subject.clone(), payload.into())
+                    .await
+                    .map_err(|e| nats(&format!("writing {} {key}", self.bucket), e))?;
+                ack.await
+                    .map(|a| a.sequence)
+                    .map_err(|e| nats(&format!("writing {} {key}", self.bucket), e))
+            })
+            .await
+    }
+
     pub(crate) async fn update(&self, key: &str, publish: Publish, revision: u64) -> Result<u64> {
         let kv_subject = format!("$KV.{}.{key}", self.bucket);
         let subject = if self.api == LEGACY_API {
@@ -522,7 +544,7 @@ impl ScopedKv<'_> {
     }
 }
 
-fn is_put(m: &StreamMessage) -> bool {
+pub(crate) fn is_put(m: &StreamMessage) -> bool {
     !m.headers
         .get("KV-Operation")
         .is_some_and(|op| matches!(op.as_str(), "DEL" | "PURGE"))

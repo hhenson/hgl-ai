@@ -98,6 +98,7 @@ impl Hub {
             ("screen-rules", Role::ScreenRules),
             ("precheck-rules", Role::PrecheckRules),
             ("precheck", Role::Precheck),
+            ("controller-bridge", Role::ControllerBridge),
         ] {
             let text = reg.issue(name, role, false).unwrap();
             creds.insert(name, hgl_ai_bus::parse_credential(&text).unwrap().unwrap());
@@ -456,6 +457,131 @@ async fn controller_runbook_writes_require_the_lander() {
     }
 }
 
+/// hgl-ai#764 (r6 6159253333): only the `controller-bridge` hub role writes durable
+/// release decisions (`HGL_STATE/inbox.release.>`), in both install layouts, and its
+/// reader rejects records not signed by its own key. Every other role is refused writes
+/// to `inbox.release.>` while keeping its normal `HGL_STATE` writes, and the controller
+/// bridge cannot write any other key.
+#[tokio::test]
+async fn inbox_release_writes_require_the_controller_bridge() {
+    use hgl_ai_bus::{InboxRelease, ReleaseDecision, ReleaseEntry, inbox_release_key};
+
+    let controller = Seat::new("controller").unwrap();
+    let key = inbox_release_key(&controller);
+    let other_key = inbox_release_key(&Seat::new("other").unwrap());
+    let now =
+        chrono::DateTime::<chrono::Utc>::UNIX_EPOCH + chrono::Duration::seconds(1_700_000_000);
+    let rec = InboxRelease {
+        decisions: [(
+            7,
+            ReleaseEntry {
+                decision: ReleaseDecision::Ack,
+                decided_at: now,
+            },
+        )]
+        .into(),
+        notices: Default::default(),
+    };
+    let forged = InboxRelease {
+        decisions: [(
+            99,
+            ReleaseEntry {
+                decision: ReleaseDecision::DeadLetter { notice_id: None },
+                decided_at: now,
+            },
+        )]
+        .into(),
+        notices: Default::default(),
+    };
+
+    for accounts in [false, true] {
+        let Some(hub) = Hub::start_layout(accounts, &[], |_, conf| conf) else {
+            return;
+        };
+        let admin = hub.bus("hub-admin").await;
+        admin.provision().await.unwrap();
+        let authority = hub.bus("controller-bridge").await;
+
+        authority
+            .inbox_release_put(&controller, &rec)
+            .await
+            .unwrap();
+        assert_eq!(
+            authority.inbox_release_get(&controller).await.unwrap(),
+            rec,
+            "accounts {accounts}: controller-bridge reads back its signed record"
+        );
+        // The controller-bridge cannot write any other HGL_STATE key.
+        assert!(
+            authority.state_put("mode", "drain").await.is_err(),
+            "accounts {accounts}: controller-bridge cannot write mode"
+        );
+        assert!(
+            authority
+                .state_put(&hgl_ai_bus::inbox_held_key(&controller), "{}")
+                .await
+                .is_err(),
+            "accounts {accounts}: controller-bridge cannot write inbox.held"
+        );
+
+        let (_, rev) = admin.state_last(&key).await.unwrap();
+        for who in [
+            "build-1",
+            "lab2",
+            "lab1-builder",
+            "hub-coord",
+            "hub-lander",
+            "console",
+        ] {
+            let b = hub.bus(who).await;
+            let what = format!("accounts {accounts}: {who}");
+            let wrote = [
+                b.inbox_release_put(&controller, &forged).await.is_ok(),
+                b.state_put(&key, "forged").await.is_ok(),
+                b.state_update(&key, "forged", rev).await.is_ok(),
+                b.state_create(&other_key, "forged").await.is_ok(),
+                b.state_del(&key).await.is_ok(),
+            ];
+            assert_eq!(wrote, [false; 5], "{what}");
+            let (_, after_rev) = admin.state_last(&key).await.unwrap();
+            assert_eq!(after_rev, rev, "{what}: record untouched");
+            assert!(
+                admin.state_get(&other_key).await.unwrap().is_none(),
+                "{what}: other key absent"
+            );
+            if who != "console" {
+                b.state_put("mode", "normal").await.unwrap();
+            }
+        }
+        assert_eq!(
+            authority.inbox_release_get(&controller).await.unwrap(),
+            rec,
+            "accounts {accounts}: record still intact"
+        );
+
+        // Even if a privileged writer plants an unsigned or differently-signed record
+        // directly at the key, the controller-bridge refuses to act on it.
+        admin.inbox_release_put(&controller, &forged).await.unwrap();
+        assert_eq!(
+            authority.inbox_release_get(&controller).await.unwrap(),
+            InboxRelease::default(),
+            "accounts {accounts}: wrong-key record ignored"
+        );
+        admin
+            .state_put(
+                &key,
+                r#"{"seat":"controller","payload":"{\"decisions\":{}}"}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            authority.inbox_release_get(&controller).await.unwrap(),
+            InboxRelease::default(),
+            "accounts {accounts}: unsigned record ignored"
+        );
+    }
+}
+
 /// hgl-ai#721 (r6): after 20, and after 10,001, landing reports in one interval, the periodic report is
 /// out of `status list`'s default page, but tick step 7's lookup still finds it, so the
 /// next tick does not post a duplicate.
@@ -737,7 +863,7 @@ use async_nats::jetstream::{self, consumer};
 use hgl_ai_install::users::{Target, access_table, local_subject};
 
 /// The user of each role with an account.
-const ROLE_USERS: [(Role, &str); 9] = [
+const ROLE_USERS: [(Role, &str); 10] = [
     (Role::Seat, "build-1"),
     (Role::Coord, "hub-coord"),
     (Role::Builder, "lab1-builder"),
@@ -747,6 +873,7 @@ const ROLE_USERS: [(Role, &str); 9] = [
     (Role::ScreenRules, "screen-rules"),
     (Role::PrecheckRules, "precheck-rules"),
     (Role::Precheck, "precheck"),
+    (Role::ControllerBridge, "controller-bridge"),
 ];
 
 /// A NATS subject pattern matches `subject`.
@@ -843,6 +970,7 @@ async fn seeded(hub: &Hub) -> jetstream::Context {
                 "authors.seed",
                 "controller.runbook",
                 "controller.runbook.r1",
+                "inbox.release.seed",
             ] {
                 store.put(k, "seed".into()).await.unwrap();
             }

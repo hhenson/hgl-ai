@@ -54,10 +54,16 @@ impl<B: BusApi> Bridge<B> {
             return;
         }
         let seq = d.seq();
-        // A handle buffered before this bridge's confirmed ack of the same note: the
-        // note is done, and must not be held or run again (hgl-ai#731).
-        if seat.cfg.headless && st.watch.was_acked(seq) {
-            let _ = d.ack().await;
+        // A handle buffered before this bridge's confirmed ack or term of the same note:
+        // the note is done, and must not be held or run again (hgl-ai#731, #764).
+        if seat.cfg.headless
+            && let Some(is_term) = st.watch.was_settled(seq)
+        {
+            let _ = if is_term {
+                d.term().await
+            } else {
+                d.ack().await
+            };
             return;
         }
         // A redelivery of a note already held: keep the newest handle, run it once.
@@ -65,8 +71,8 @@ impl<B: BusApi> Bridge<B> {
             *p = d;
             return;
         }
-        if let Some((p, _)) = st.releasing.iter_mut().find(|(p, _)| p.seq() == seq) {
-            *p = d;
+        if let Some(r) = st.releasing.iter_mut().find(|r| r.delivery.seq() == seq) {
+            r.delivery = d;
             return;
         }
         if let Some(p) = st.tick_batch.get_mut(&seq) {
@@ -90,9 +96,36 @@ impl<B: BusApi> Bridge<B> {
             return;
         }
         // The watchdog record may list this delivery from an earlier pass: drop it there
-        // before any path below acknowledges it (hgl-ai#731). The previous bridge's
-        // record is adopted first, so the removal is not undone by adopting it later.
+        // before any path below acknowledges it (hgl-ai#731). Adopt the previous bridge's
+        // durable release record first so any saved ack or terminate decision runs without
+        // starting a turn again (hgl-ai#764).
         if seat.cfg.headless {
+            if self.adopt_release_record(seat.name(), st).await.is_err() {
+                st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                return;
+            }
+            if let Some(entry) = st.release.state.decisions.get(&seq).cloned() {
+                if self.adopt_watch_record(seat.name(), st).await.is_err() {
+                    st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                    return;
+                }
+                st.watch.adopted_owed.remove(&seq);
+                tracing::info!(
+                    target: "hgl_ai_bridge",
+                    seat = %seat.name(),
+                    seq,
+                    action = ?entry.decision,
+                    "carrying out saved release decision"
+                );
+                st.releasing
+                    .push(crate::inbox_record::PendingRelease::saved(
+                        d,
+                        entry.decision,
+                    ));
+                self.flush_releasing(seat, st, crate::inbox_record::SETTLE_TRIES)
+                    .await;
+                return;
+            }
             let removed = match self.adopt_watch_record(seat.name(), st).await {
                 Ok(()) => {
                     st.watch.adopted_owed.remove(&seq);
@@ -544,12 +577,13 @@ impl<B: BusApi> Bridge<B> {
             tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = p.seq(), kind = %p.note().kind, %task, "a queued note of an ended task; acked");
             lock(&seat.failures).clear(p.seq());
         }
-        // Acked once the watchdog record drops them; until then no turn can start them.
+        // Acked once the release decision is persisted and the watchdog record drops them;
+        // until then no turn can start them.
         self.release(
             seat,
             st,
             moot.into_iter()
-                .map(|p| (p, crate::inbox_record::Release::Ack)),
+                .map(crate::inbox_record::PendingRelease::ack),
         )
         .await;
         let mut removed = Vec::new();
@@ -806,37 +840,37 @@ impl<B: BusApi> Bridge<B> {
         }
     }
 
-    /// Report a note that failed `n` times, with the reason, to the controller as a
-    /// `note`. The caller terminates it.
-    pub(super) async fn dead_letter(
+    /// Build the durable dead-letter notice for a note that failed `n` times, or `None`
+    /// for a dead letter of a dead letter (never recursed).
+    pub(super) fn dead_letter_notice(
         &self,
         seat: &Arc<SeatRt>,
         d: &Arc<B::Delivery>,
         n: u32,
         why: &str,
-    ) {
+    ) -> Option<hgl_ai_bus::PendingNotice> {
         let note = d.note();
         let seq = d.seq();
-        lock(&seat.failures).clear(seq);
         tracing::error!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %note.kind, failures = n, "dead letter: {why}");
         if note.kind == Kind::Note && note.body.starts_with(DEAD_LETTER) {
             // Never a dead letter of a dead letter.
-            return;
+            return None;
         }
-        let task = note
+        let task_label = note
             .task()
             .map(|t| format!(", {}#{}", t.repo, t.issue))
             .unwrap_or_default();
         let why: String = why.chars().take(500).collect();
         let head = format!(
-            "{DEAD_LETTER} {}/{}: note seq {seq} ({} from {}{task}) failed {n} times and is dropped, not retried. Last failure: {why}. Fix the cause and send it again. The note:\n\n",
+            "{DEAD_LETTER} {}/{}: note seq {seq} ({} from {}{task_label}) failed {n} times and is dropped, not retried. Last failure: {why}. Fix the cause and send it again. The note:\n\n",
             self.cfg.host,
             seat.name(),
             note.kind,
             note.sender
         );
-        // Room for the envelope and JSON escaping within the bus's note limit.
-        let room = hgl_ai_bus::MAX_NOTE_BYTES / 2 - head.len();
+        // Bound the quoted note so multiple pending dead letters still fit inside one
+        // `InboxRelease` KV value (`MAX_VALUE_BYTES`).
+        let room = (64usize << 10).saturating_sub(head.len());
         let mut quoted = describe_note(seq, note);
         if quoted.len() > room {
             let mut cut = room;
@@ -846,9 +880,15 @@ impl<B: BusApi> Bridge<B> {
             quoted.truncate(cut);
             quoted.push_str("\n(cut off)\n");
         }
-        let task = note.task();
-        self.tell(seat.name(), Kind::Note, task.as_ref(), head + &quoted)
-            .await;
+        Some(hgl_ai_bus::PendingNotice {
+            id: hgl_ai_proto::dead_letter_notice_id(seat.name(), seq),
+            reason: hgl_ai_bus::NoticeReason::DeadLetter,
+            wait_for: [seq].into(),
+            from: seat.name().clone(),
+            task: note.task(),
+            body: head + &quoted,
+            created_at: chrono::Utc::now(),
+        })
     }
 
     /// `runtime family/model`.

@@ -1,5 +1,5 @@
 use super::*;
-use crate::inbox_record::Release;
+use crate::inbox_record::PendingRelease;
 
 impl<B: BusApi> Bridge<B> {
     /// Start the next turn from `pending`: the first group of notes sharing a target that
@@ -298,7 +298,7 @@ impl<B: BusApi> Bridge<B> {
             for d in ds {
                 if d.seq() < e {
                     lock(&seat.failures).clear(d.seq());
-                    moot.push((d, Release::Ack));
+                    moot.push(PendingRelease::ack(d));
                 } else {
                     keep.push(d);
                 }
@@ -338,7 +338,7 @@ impl<B: BusApi> Bridge<B> {
                     if !complete && d.note().kind == Kind::Tick {
                         let _ = d.nak(self.opts.nak_delay).await;
                     } else {
-                        done.push((d.clone(), Release::Ack));
+                        done.push(PendingRelease::ack(d.clone()));
                     }
                 }
                 self.release(seat, st, done).await;
@@ -352,7 +352,7 @@ impl<B: BusApi> Bridge<B> {
                 for d in ds {
                     if end.is_none_or(|e| d.seq() < e) {
                         lock(&seat.failures).clear(d.seq());
-                        moot.push((d, Release::Ack));
+                        moot.push(PendingRelease::ack(d));
                     } else {
                         let _ = d.nak(self.opts.nak_delay).await;
                     }
@@ -405,14 +405,16 @@ impl<B: BusApi> Bridge<B> {
                 }
             }
             Outcome::CannotStart(msg) => {
-                // A retry fails alike: drop the notes at once and say which.
-                for d in &ds {
-                    lock(&seat.failures).clear(d.seq());
-                }
+                // A retry fails alike: persist the decision, drop the notes once
+                // terminated, and deliver the distinct cannot-start notice with a stable
+                // message ID.
+                let ds = newest(ds);
+                let seqs: Vec<u64> = ds.iter().map(|d| d.seq()).collect();
                 let notes: Vec<String> = ds
                     .iter()
                     .map(|d| format!("seq {} {} from {}", d.seq(), d.note().kind, d.note().sender))
                     .collect();
+                let msg: String = msg.chars().take(500).collect();
                 let body = format!(
                     "[bridge] {}/{}: cannot start a turn in {}: {msg}. A retry would fail alike, so its notes are dropped, not retried: {}. Fix the cause and send them again.",
                     self.cfg.host,
@@ -420,16 +422,20 @@ impl<B: BusApi> Bridge<B> {
                     r.target,
                     notes.join("; ")
                 );
-                // Said once the notes are terminated, so the notice matches what happened.
-                let tell = Arc::new(crate::inbox_record::Tell {
+                let notice = hgl_ai_bus::PendingNotice {
+                    id: hgl_ai_proto::cannot_start_notice_id(seat.name(), &seqs),
+                    reason: hgl_ai_bus::NoticeReason::CannotStart,
+                    wait_for: seqs.iter().copied().collect(),
+                    from: seat.name().clone(),
                     task: r.target.task().cloned(),
                     body,
-                });
+                    created_at: chrono::Utc::now(),
+                };
                 self.release(
                     seat,
                     st,
-                    ds.iter()
-                        .map(|d| (d.clone(), Release::TermThenTell(tell.clone()))),
+                    ds.into_iter()
+                        .map(|d| PendingRelease::cannot_start(d, notice.clone())),
                 )
                 .await;
             }
@@ -502,19 +508,14 @@ impl<B: BusApi> Bridge<B> {
             done.push(d.seq());
             dead.push((d, n));
         }
-        // Reported once terminated, so a note that runs again after a restart is
-        // reported once.
+        // Persist the dead-letter decision and notice, terminate, then deliver the notice
+        // with its stable message ID until send confirmation.
         self.release(
             seat,
             st,
             dead.into_iter().map(|(d, failures)| {
-                (
-                    d,
-                    Release::DeadLetter {
-                        failures,
-                        why: why.to_owned(),
-                    },
-                )
+                let notice = self.dead_letter_notice(seat, &d, failures, why);
+                PendingRelease::dead_letter(d, notice)
             }),
         )
         .await;

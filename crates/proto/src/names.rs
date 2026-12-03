@@ -14,6 +14,10 @@ pub const KV_STATE: &str = "HGL_STATE";
 /// The controller's decision log in `HGL_STATE` (OWN-8).
 pub const KEY_DECISIONS: &str = "decisions.log";
 
+/// Durable release decisions and pending notices for headless controller seats (hgl-ai#764);
+/// only the `controller-bridge` hub role writes them.
+pub const INBOX_RELEASE_KEYS: &str = "inbox.release.>";
+
 pub const KV_HOSTS: &str = "HGL_HOSTS";
 
 pub const KV_TREES: &str = "HGL_TREES";
@@ -139,4 +143,39 @@ pub const RESERVED_SEATS: [&str; 5] = [BROADCAST, OWNER, CONSOLE, SCREEN, PRECHE
 /// A repository argument as the lower-case name used by configuration.
 pub fn repo_key(repo: &str) -> String {
     repo.to_ascii_lowercase()
+}
+
+/// Stable `Nats-Msg-Id` for a dead-letter notice about `seq` on `seat` (hgl-ai#764).
+pub fn dead_letter_notice_id(seat: &crate::Seat, seq: u64) -> String {
+    format!("dead-letter/{seat}/{seq}")
+}
+
+/// Stable `Nats-Msg-Id` for a cannot-start notice covering `seqs` on `seat` (hgl-ai#764).
+pub fn cannot_start_notice_id(seat: &crate::Seat, seqs: &[u64]) -> String {
+    let mut unique: Vec<u64> = seqs.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    let joined = unique
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join("-");
+    if joined.len() <= 64 {
+        format!("cannot-start/{seat}/{joined}")
+    } else {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+
+        let mut h = Sha256::new();
+        h.update(b"hgl-ai cannot-start notice v1\0");
+        h.update(seat.as_str().as_bytes());
+        h.update(b"\0");
+        h.update(joined.as_bytes());
+        let digest = h.finalize();
+        let mut hex = String::with_capacity(32);
+        for b in &digest[..16] {
+            let _ = write!(hex, "{b:02x}");
+        }
+        format!("cannot-start/{seat}/h-{hex}")
+    }
 }

@@ -44,6 +44,24 @@ pub trait BusApi: Registry + Send + Sync + 'static {
         &self,
         seat: &Seat,
     ) -> impl Future<Output = Result<hgl_ai_bus::InboxHeld>> + Send;
+    /// Write the durable, authenticated release record for `seat` (hgl-ai#764).
+    fn inbox_release_put(
+        &self,
+        seat: &Seat,
+        rec: &hgl_ai_bus::InboxRelease,
+    ) -> impl Future<Output = Result<()>> + Send;
+    /// Read and authenticate the durable release record for `seat` (hgl-ai#764).
+    fn inbox_release_get(
+        &self,
+        seat: &Seat,
+    ) -> impl Future<Output = Result<hgl_ai_bus::InboxRelease>> + Send;
+    /// Highest stream sequence guaranteed already settled on `seat`'s inbox consumer.
+    fn inbox_settled_through(
+        &self,
+        _seat: &Seat,
+    ) -> impl Future<Output = Result<Option<u64>>> + Send {
+        async { Ok(None) }
+    }
     fn send(&self, note: &Note) -> impl Future<Output = Result<()>> + Send;
     fn send_with_id(&self, note: &Note, id: &str) -> impl Future<Output = Result<()>> + Send;
     fn state_get(&self, key: &str) -> impl Future<Output = Result<Option<String>>> + Send;
@@ -187,6 +205,15 @@ impl BusApi for hgl_ai_bus::Bus {
     }
     async fn inbox_held_get(&self, seat: &Seat) -> Result<hgl_ai_bus::InboxHeld> {
         Ok(hgl_ai_bus::Bus::inbox_held(self, seat).await?.0)
+    }
+    async fn inbox_release_put(&self, seat: &Seat, rec: &hgl_ai_bus::InboxRelease) -> Result<()> {
+        hgl_ai_bus::Bus::inbox_release_put(self, seat, rec).await
+    }
+    async fn inbox_release_get(&self, seat: &Seat) -> Result<hgl_ai_bus::InboxRelease> {
+        hgl_ai_bus::Bus::inbox_release_get(self, seat).await
+    }
+    async fn inbox_settled_through(&self, seat: &Seat) -> Result<Option<u64>> {
+        hgl_ai_bus::Bus::inbox_settled_through(self, seat).await
     }
     async fn send(&self, note: &Note) -> Result<()> {
         hgl_ai_bus::Bus::send(self, note).await.map(|_| ())

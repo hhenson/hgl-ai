@@ -144,7 +144,37 @@ async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow
     } else {
         None
     };
-    let bus = Bus::connect(&cfg).await?;
+    let mut bus = Bus::connect(&cfg).await?;
+    if screen.is_none() {
+        let serves_headless = if a.seats.is_empty() {
+            cfg.default_bridge_seats().any(|s| s.headless)
+        } else {
+            a.seats
+                .iter()
+                .filter_map(|n| cfg.seat(n.as_str()))
+                .any(|s| s.headless)
+        };
+        if let Some(path) = cfg.controller.credential_file.as_deref() {
+            let cred = hgl_ai_bus::read_credential(&hgl_ai_config::expand(path)?)?;
+            anyhow::ensure!(
+                matches!(
+                    &cred,
+                    Some(hgl_ai_bus::Credential::Nkey { role, .. })
+                        if role.is_none() || role.as_deref() == Some("controller-bridge")
+                ),
+                "controller.credential_file needs a controller-bridge NKey hub credential"
+            );
+            let authority = Bus::connect_with(&cfg.hub.url, cred).await?;
+            bus = bus.with_release_authority(authority);
+        } else if serves_headless
+            && bus.uses_nkey()
+            && !matches!(bus.credential_role(), Some("controller-bridge" | "admin"))
+        {
+            anyhow::bail!(
+                "headless controller seat requires a controller-bridge hub credential in [controller] credential_file"
+            );
+        }
+    }
     let trees = Trees::new(&cfg, Git::default())?;
     let deps = Deps {
         closed: Arc::new(super::tree::GhClosed::new(&cfg, GhLaunch::Unattended)),

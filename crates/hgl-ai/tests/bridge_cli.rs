@@ -1533,3 +1533,205 @@ fn bridge_shuts_down_when_the_hub_stops() {
     hub.child.wait().unwrap();
     stop_bridge(bridge, &log);
 }
+
+/// hgl-ai#764: `hgl-ai bridge run` for a headless controller requires a dedicated
+/// `controller-bridge` credential on an NKey hub, enforces the writer boundary in both
+/// install layouts, ignores forged release records, and honors authenticated ones.
+#[tokio::test]
+async fn headless_controller_bridge_enforces_release_authority_in_both_layouts() {
+    use hgl_ai_bus::{Bus, InboxRelease, ReleaseDecision, ReleaseEntry, parse_credential};
+    use hgl_ai_install::{
+        nats::{Auth, render_conf},
+        users::{Registry, Role as HubRole},
+    };
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for accounts in [false, true] {
+        let scratch = Scratch::new(if accounts { "cb-acct" } else { "cb-single" });
+        let root = &scratch.0;
+        let mut users = Registry::default();
+        let admin_cred = users.issue("admin", HubRole::Admin, false).unwrap();
+        let seat_cred = users.issue("host", HubRole::Seat, false).unwrap();
+        let cb_cred = users
+            .issue("controller-bridge", HubRole::ControllerBridge, false)
+            .unwrap();
+        let nats_conf = root.join("nats.conf");
+        std::fs::create_dir_all(root.join("store")).unwrap();
+        let auth = if accounts {
+            Auth::Accounts(&users)
+        } else {
+            Auth::Users(&users)
+        };
+        let conf = render_conf("127.0.0.1", 0, &root.join("store"), &auth)
+            .replace("port: 0\n", "port: -1\n");
+        std::fs::write(&nats_conf, conf).unwrap();
+        let Some(hub) =
+            Hub::start_with(root, &["-c".as_ref(), nats_conf.as_os_str()], String::new())
+        else {
+            return;
+        };
+        let admin = Bus::connect_with(&hub.url, parse_credential(&admin_cred).unwrap())
+            .await
+            .unwrap();
+        admin.provision().await.unwrap();
+        let authority = Bus::connect_with(&hub.url, parse_credential(&cb_cred).unwrap())
+            .await
+            .unwrap();
+
+        let save = |name: &str, text: &str| {
+            let p = root.join(name);
+            std::fs::write(&p, text).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            p
+        };
+        let host_token = save("host.cred", &seat_cred);
+        let cb_token = save("cb.cred", &cb_cred);
+
+        let dir = root.join("host");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut cfg, cfg_path) = config(&dir, &hub.url, &host_token);
+        cfg.seats = vec![SeatConfig {
+            name: Seat::new("claude").unwrap(),
+            role: Role::Controller,
+            headless: true,
+            binding: Binding {
+                runtime: Runtime::Codex,
+                family: None,
+                tier: Some(Tier::Fast),
+                model: None,
+                effort: None,
+                profile: None,
+            },
+            fallback: vec![],
+            memcap_gb: None,
+        }];
+        cfg.save(&cfg_path).unwrap();
+
+        // 1. Missing [controller] credential_file on an NKey hub is refused at startup.
+        let o = hgl(&cfg_path, &["bridge", "run", "--seat", "claude"])
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "accounts {accounts}: {}", out(&o));
+        assert!(
+            err(&o).contains("controller-bridge"),
+            "accounts {accounts}: {}",
+            err(&o)
+        );
+
+        // 2. Passing a seat credential in [controller] credential_file is refused.
+        cfg.controller.credential_file = Some(host_token.display().to_string());
+        cfg.save(&cfg_path).unwrap();
+        let o = hgl(&cfg_path, &["bridge", "run", "--seat", "claude"])
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "accounts {accounts}: {}", out(&o));
+        assert!(
+            err(&o).contains("controller-bridge"),
+            "accounts {accounts}: {}",
+            err(&o)
+        );
+
+        // 3. Configure the dedicated controller-bridge credential.
+        cfg.controller.credential_file = Some(cb_token.display().to_string());
+        cfg.save(&cfg_path).unwrap();
+
+        let controller = Seat::new("claude").unwrap();
+        // Plant an authenticated Ack decision for `suppressed`, and a forged (admin-signed)
+        // decision first to verify that forged records do NOT suppress deliveries.
+        let must_run = admin
+            .send(&hgl_ai_proto::Note::new(
+                Seat::new("coord").unwrap(),
+                controller.clone(),
+                hgl_ai_proto::Kind::Note,
+                "[coord] Alert: forged release must not drop me",
+            ))
+            .await
+            .unwrap()
+            .seq;
+        let now = chrono::Utc::now();
+        let forged = InboxRelease {
+            decisions: [(
+                must_run,
+                ReleaseEntry {
+                    decision: ReleaseDecision::Ack,
+                    decided_at: now,
+                },
+            )]
+            .into(),
+            notices: Default::default(),
+        };
+        admin.inbox_release_put(&controller, &forged).await.unwrap();
+
+        let prompts = codex_home(&dir).join("prompts");
+        fake_codex(&dir, "cat >> \"$CODEX_HOME/prompts\"");
+        let bridge = start_bridge_with(root, &dir, &cfg_path, &["--seat", "claude"]);
+        let log = || std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default();
+        until("forged record ignored and note ran", 25, &log, || {
+            std::fs::read_to_string(&prompts)
+                .map(|c| c.contains("forged release must not drop me"))
+                .unwrap_or(false)
+        });
+        let end = Instant::now() + Duration::from_secs(20);
+        while admin
+            .oldest_inbox_note(&controller)
+            .await
+            .unwrap()
+            .is_some_and(|n| n.seq <= must_run)
+        {
+            assert!(Instant::now() < end, "must_run never acked: {}", log());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        stop_bridge(bridge, &log);
+
+        // 4. Now persist an authenticated Ack decision via `controller-bridge`: the
+        //    restarted bridge acks `handled` without invoking codex.
+        let handled = admin
+            .send(&hgl_ai_proto::Note::new(
+                Seat::new("coord").unwrap(),
+                controller.clone(),
+                hgl_ai_proto::Kind::Note,
+                "[coord] Alert: authenticated release drops me without running",
+            ))
+            .await
+            .unwrap()
+            .seq;
+        let legit = InboxRelease {
+            decisions: [(
+                handled,
+                ReleaseEntry {
+                    decision: ReleaseDecision::Ack,
+                    decided_at: chrono::Utc::now(),
+                },
+            )]
+            .into(),
+            notices: Default::default(),
+        };
+        authority
+            .inbox_release_put(&controller, &legit)
+            .await
+            .unwrap();
+        let bridge = start_bridge_with(root, &dir, &cfg_path, &["--seat", "claude"]);
+        let end = Instant::now() + Duration::from_secs(20);
+        while authority.inbox_release_get(&controller).await.unwrap() != InboxRelease::default() {
+            assert!(
+                Instant::now() < end,
+                "handled release decision never cleared: {}",
+                log()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            log().contains(&format!(
+                "carrying out saved release decision seat=claude seq={handled} action=Ack"
+            )),
+            "accounts {accounts}: {}",
+            log()
+        );
+        let called = std::fs::read_to_string(&prompts).unwrap_or_default();
+        assert!(
+            !called.contains("authenticated release drops me without running"),
+            "accounts {accounts}: authenticated Ack ran a turn: {called}"
+        );
+        stop_bridge(bridge, &log);
+    }
+}

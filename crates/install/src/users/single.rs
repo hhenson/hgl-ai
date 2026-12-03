@@ -69,7 +69,11 @@ pub fn permissions(role: Role) -> Option<Permissions> {
     match role {
         Role::Admin => return None,
         Role::Viewer => return Some(viewer()),
-        Role::Screen | Role::ScreenRules | Role::PrecheckRules | Role::Precheck => {
+        Role::Screen
+        | Role::ScreenRules
+        | Role::PrecheckRules
+        | Role::Precheck
+        | Role::ControllerBridge => {
             return Some(Permissions {
                 publish_allow: role_services(role).into_iter().map(|s| s.subject).collect(),
                 publish_deny: Vec::new(),
@@ -214,6 +218,11 @@ pub fn permissions(role: Role) -> Option<Permissions> {
                     format!("$KV.{KV_STATE}.{k}.>"),
                 ]);
             }
+            // Only the controller bridge writes durable release decisions (hgl-ai#764).
+            deny.push(format!(
+                "$KV.{KV_STATE}.{}",
+                hgl_ai_proto::INBOX_RELEASE_KEYS
+            ));
             deny.extend(
                 [
                     "$JS.API.STREAM.CREATE.>",
@@ -264,6 +273,7 @@ pub fn permissions(role: Role) -> Option<Permissions> {
         | Role::ScreenRules
         | Role::PrecheckRules
         | Role::Precheck
+        | Role::ControllerBridge
         | Role::Admin => {
             unreachable!()
         }

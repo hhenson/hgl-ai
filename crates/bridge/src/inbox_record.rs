@@ -1,22 +1,22 @@
-//! What a headless controller's bridge tells the inbox watchdog (hgl-ai#731).
+//! What a headless controller's bridge tells the inbox watchdog (hgl-ai#731) and its
+//! durable, authenticated release decisions and pending notices (hgl-ai#764).
 //!
-//! The record ([`InboxHeld`]) lists, from the seat loop's state, the deliveries held for
-//! the tick (`held`), those owed a turn (`owed`), and a tick's batch while it is
-//! acknowledged (`settling`). A delivery is acknowledged or terminated only after a
-//! confirmed write drops it from `held` and `owed`; until then it waits in
-//! `releasing`, where no turn can start it. A tick's batch moves to `settling` first,
-//! and an ack left unconfirmed keeps it there. A later handle of a note whose ack was
-//! confirmed is a stale duplicate and is not held again. A write that fails may still
-//! have committed, so it leaves the record unknown and the next write repeats it in
-//! full. No write, and no removal, happens before the previous bridge's record is read
-//! and adopted.
+//! The watchdog record ([`InboxHeld`]) lists, from the seat loop's state, the deliveries
+//! held for the tick (`held`), those owed a turn (`owed`), and a tick's batch while it is
+//! acknowledged (`settling`). Before a handled delivery leaves `owed` or is acknowledged
+//! or terminated, its decision (and any dead-letter or cannot-start notice, with a stable
+//! message ID) is persisted to the authenticated release record ([`InboxRelease`]). Once
+//! persisted, the delivery is dropped from `InboxHeld` and acknowledged or terminated. A
+//! failed ack or terminate keeps its decision pending for redelivery or restart; a pending
+//! notice stays persisted across termination and restart until its send is confirmed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use hgl_ai_bus::InboxHeld;
+use hgl_ai_bus::{InboxHeld, InboxRelease, PendingNotice, ReleaseDecision, ReleaseEntry};
 use hgl_ai_proto::{Kind, Seat};
+use tokio::time::Instant;
 
 use crate::{Bridge, BusApi, DeliveryApi, SeatRt, SeatState, lock};
 
@@ -27,26 +27,6 @@ pub(crate) const SETTLE_TRIES: usize = 3;
 /// restarted bridge can always rewrite the record.
 const RECORD_HEADROOM: usize = 4096;
 
-/// What a delivery that has left the loop's state is waiting to receive.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Release {
-    Ack,
-    /// Terminate, then report the dead letter: `failures` and `why`.
-    DeadLetter {
-        failures: u32,
-        why: String,
-    },
-    /// Terminate, then send the notice once every delivery sharing it is terminated.
-    TermThenTell(Arc<Tell>),
-}
-
-/// A notice to the controller that follows termination.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Tell {
-    pub task: Option<hgl_ai_proto::TaskKey>,
-    pub body: String,
-}
-
 /// Owed deliveries the record lists, oldest first. The watchdog reads at most 64 as
 /// evidence; the cap keeps room in the record for a restart's adoption however large the
 /// backlog grows.
@@ -56,21 +36,81 @@ const MAX_OWED_RECORDED: usize = 1024;
 /// still pending after this is overdue from either date.
 const ADOPTED_RETENTION: chrono::TimeDelta = chrono::TimeDelta::hours(6);
 
-/// The bridge's side of the record, beside the seat loop's own state.
+/// How long an unconfirmed release decision is kept before pruning: stream retention plus
+/// one day, matching [`crate::failures::KEEP`].
+const RELEASE_RETENTION: chrono::TimeDelta =
+    chrono::TimeDelta::seconds(hgl_ai_bus::NOTES_MAX_AGE.as_secs() as i64 + 86_400);
+
+/// One delivery waiting to be acknowledged or terminated once its release decision is
+/// persisted and the watchdog record no longer lists it.
+pub(crate) struct PendingRelease<D> {
+    pub delivery: Arc<D>,
+    pub decision: ReleaseDecision,
+    /// Notice to persist alongside this decision (for a new dead-letter or cannot-start).
+    pub notice: Option<PendingNotice>,
+    /// Whether `decision` (and any `notice`) has been confirmed written to `InboxRelease`.
+    pub persisted: bool,
+}
+
+impl<D> PendingRelease<D> {
+    pub(crate) fn ack(delivery: Arc<D>) -> Self {
+        Self {
+            delivery,
+            decision: ReleaseDecision::Ack,
+            notice: None,
+            persisted: false,
+        }
+    }
+
+    pub(crate) fn dead_letter(delivery: Arc<D>, notice: Option<PendingNotice>) -> Self {
+        let decision = ReleaseDecision::DeadLetter {
+            notice_id: notice.as_ref().map(|n| n.id.clone()),
+        };
+        Self {
+            delivery,
+            decision,
+            notice,
+            persisted: false,
+        }
+    }
+
+    pub(crate) fn cannot_start(delivery: Arc<D>, notice: PendingNotice) -> Self {
+        let decision = ReleaseDecision::CannotStart {
+            notice_id: notice.id.clone(),
+        };
+        Self {
+            delivery,
+            decision,
+            notice: Some(notice),
+            persisted: false,
+        }
+    }
+
+    pub(crate) fn saved(delivery: Arc<D>, decision: ReleaseDecision) -> Self {
+        Self {
+            delivery,
+            decision,
+            notice: None,
+            persisted: true,
+        }
+    }
+}
+
+/// The bridge's side of the watchdog record, beside the seat loop's own state.
 #[derive(Default)]
 pub(crate) struct WatchRecord {
     /// Owed from the time given: a tick's batch while it is acknowledged (kept while an
     /// ack is unconfirmed), or deliveries the previous bridge held.
     pub settling: BTreeMap<u64, DateTime<Utc>>,
-    /// Deliveries the previous bridge listed as owed, until they reach this one.
     /// Deliveries the previous bridge listed as owed, with the time this bridge adopted
     /// them, until they reach this one or [`ADOPTED_RETENTION`] passes.
     pub adopted_owed: BTreeMap<u64, DateTime<Utc>>,
     /// Whether the previous bridge's record has been read and adopted.
     adopted: bool,
-    /// Sequences whose ack the hub confirmed, with the deliveries received by then,
-    /// oldest first: kept until no handle buffered before the ack can still arrive.
-    acked: std::collections::VecDeque<(u64, u64)>,
+    /// Sequences whose ack or term the hub confirmed, with the deliveries received by
+    /// then and whether it was a term, oldest first: kept until no handle buffered before
+    /// settlement can still arrive.
+    settled: std::collections::VecDeque<(u64, u64, bool)>,
     /// Deliveries taken from the inbox so far.
     received: u64,
 
@@ -81,8 +121,13 @@ pub(crate) struct WatchRecord {
 impl WatchRecord {
     /// The hub confirmed the ack of `seq`.
     pub(crate) fn confirmed(&mut self, seq: u64) {
+        self.confirmed_settlement(seq, false);
+    }
+
+    /// The hub confirmed the ack (`is_term == false`) or term (`is_term == true`) of `seq`.
+    pub(crate) fn confirmed_settlement(&mut self, seq: u64, is_term: bool) {
         self.settling.remove(&seq);
-        self.acked.push_back((seq, self.received));
+        self.settled.push_back((seq, self.received, is_term));
     }
 
     /// Move every settling date not of this bridge's tick batch to the latest of them.
@@ -103,28 +148,92 @@ impl WatchRecord {
         }
     }
 
-    /// A delivery was taken from the inbox. A handle fetched before an ack reaches the
-    /// loop within `drain` deliveries of it (the channel and one fetch); older acks
+    /// A delivery was taken from the inbox. A handle fetched before settlement reaches
+    /// the loop within `drain` deliveries of it (the channel and one fetch); older ones
     /// are forgotten.
     pub(crate) fn received(&mut self, drain: u64) {
         self.received += 1;
         while self
-            .acked
+            .settled
             .front()
-            .is_some_and(|(_, at)| self.received - at > drain)
+            .is_some_and(|(_, at, _)| self.received - at > drain)
         {
-            self.acked.pop_front();
+            self.settled.pop_front();
         }
     }
 
-    /// Whether `seq` was acknowledged here: any later handle of it is a stale duplicate.
+    /// Whether `seq` was settled here: `Some(true)` if terminated, `Some(false)` if acked.
+    pub(crate) fn was_settled(&self, seq: u64) -> Option<bool> {
+        self.settled
+            .iter()
+            .find(|(s, _, _)| *s == seq)
+            .map(|(_, _, is_term)| *is_term)
+    }
+
+    #[cfg(test)]
     pub(crate) fn was_acked(&self, seq: u64) -> bool {
-        self.acked.iter().any(|(s, _)| *s == seq)
+        self.was_settled(seq) == Some(false)
+    }
+}
+
+/// The bridge's side of the durable release record, beside [`WatchRecord`].
+#[derive(Default)]
+pub(crate) struct ReleaseRecord {
+    /// Pending release decisions and pending notices for this headless seat.
+    pub state: InboxRelease,
+    /// Whether the previous bridge's release record has been read and adopted.
+    pub adopted: bool,
+    /// The release record last confirmed written (or adopted); `None` when unknown.
+    written: Option<InboxRelease>,
+    /// Next time to retry flushing release state or ready notices.
+    pub retry_at: Option<Instant>,
+}
+
+impl ReleaseRecord {
+    /// Whether in-memory release state differs from what was last confirmed on the hub.
+    pub(crate) fn dirty(&self) -> bool {
+        self.adopted && self.written.as_ref() != Some(&self.state)
+    }
+
+    /// Whether any notice is ready to send (every delivery it waits on is terminated).
+    pub(crate) fn has_ready_notices(&self) -> bool {
+        self.state.notices.values().any(|n| n.wait_for.is_empty())
+    }
+
+    /// Mark `seq` settled on the hub: retire its decision and remove it from any notice's
+    /// `wait_for` set. Returns whether anything changed.
+    pub(crate) fn mark_settled(&mut self, seq: u64) -> bool {
+        let mut changed = self.state.decisions.remove(&seq).is_some();
+        for notice in self.state.notices.values_mut() {
+            if notice.wait_for.remove(&seq) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Prune decisions (and unready notices tied exclusively to expired decisions) older
+    /// than [`RELEASE_RETENTION`]. Ready notices are kept until send confirmation.
+    pub(crate) fn prune_expired(&mut self, now: DateTime<Utc>) -> bool {
+        let cutoff = now - RELEASE_RETENTION;
+        let before_d = self.state.decisions.len();
+        self.state
+            .decisions
+            .retain(|_, entry| entry.decided_at > cutoff);
+        let decisions = &self.state.decisions;
+        let before_n = self.state.notices.len();
+        self.state.notices.retain(|_, notice| {
+            notice.wait_for.is_empty()
+                || notice.created_at > cutoff
+                || notice.wait_for.iter().any(|s| decisions.contains_key(s))
+        });
+        self.state.decisions.len() != before_d || self.state.notices.len() != before_n
     }
 }
 
 impl<D: DeliveryApi> SeatState<D> {
-    /// The record as the loop's state stands.
+    /// The watchdog record as the loop's state stands. Deliveries whose release decision
+    /// is not yet confirmed persisted stay listed as `owed`.
     pub(crate) fn watch_record(&self) -> InboxHeld {
         let held: BTreeSet<u64> = self
             .tick_batch
@@ -137,12 +246,18 @@ impl<D: DeliveryApi> SeatState<D> {
             .as_ref()
             .map(|r| lock(&r.deliveries).iter().map(|d| d.seq()).collect())
             .unwrap_or_default();
+        let unpersisted_releasing = self
+            .releasing
+            .iter()
+            .filter(|r| !r.persisted)
+            .map(|r| r.delivery.seq());
         let owed = self
             .pending
             .iter()
             .map(|d| d.seq())
             .chain(self.deferred.iter().map(|(d, _)| d.seq()))
             .chain(running)
+            .chain(unpersisted_releasing)
             .chain(self.watch.adopted_owed.keys().copied())
             .filter(|s| !self.tick_batch.contains_key(s))
             .collect::<BTreeSet<u64>>()
@@ -160,7 +275,7 @@ impl<D: DeliveryApi> SeatState<D> {
     fn has_delivery(&self, seq: u64) -> bool {
         self.pending.iter().any(|d| d.seq() == seq)
             || self.deferred.iter().any(|(d, _)| d.seq() == seq)
-            || self.releasing.iter().any(|(d, _)| d.seq() == seq)
+            || self.releasing.iter().any(|r| r.delivery.seq() == seq)
             || self
                 .running
                 .as_ref()
@@ -205,8 +320,8 @@ impl<D: DeliveryApi> SeatState<D> {
 }
 
 impl<B: BusApi> Bridge<B> {
-    /// Read and adopt the previous bridge's record, once. What it held is owed from now
-    /// until this bridge holds it again; its settling dates stand.
+    /// Read and adopt the previous bridge's watchdog record, once. What it held is owed
+    /// from now until this bridge holds it again; its settling dates stand.
     pub(crate) async fn adopt_watch_record(
         &self,
         seat: &Seat,
@@ -228,6 +343,170 @@ impl<B: BusApi> Bridge<B> {
         }
         st.watch.adopted = true;
         Ok(())
+    }
+
+    /// Read and adopt the previous bridge's authenticated release record, once.
+    pub(crate) async fn adopt_release_record(
+        &self,
+        seat: &Seat,
+        st: &mut SeatState<B::Delivery>,
+    ) -> hgl_ai_bus::Result<()> {
+        if st.release.adopted {
+            return Ok(());
+        }
+        let previous = self.bus.inbox_release_get(seat).await?;
+        for (seq, entry) in &previous.decisions {
+            st.release
+                .state
+                .decisions
+                .entry(*seq)
+                .or_insert_with(|| entry.clone());
+        }
+        for (id, notice) in &previous.notices {
+            st.release
+                .state
+                .notices
+                .entry(id.clone())
+                .or_insert_with(|| notice.clone());
+        }
+        st.release.written = Some(previous);
+        st.release.adopted = true;
+        Ok(())
+    }
+
+    /// Adopt previous release state at startup, reconcile any deliveries already settled
+    /// on the consumer's `ack_floor`, prune expired entries, and send ready notices.
+    pub(crate) async fn recover_release_state(
+        &self,
+        seat: &Arc<SeatRt>,
+        st: &mut SeatState<B::Delivery>,
+    ) {
+        if !seat.cfg.headless {
+            return;
+        }
+        if let Err(e) = self.adopt_release_record(seat.name(), st).await {
+            tracing::warn!(seat = %seat.name(), "could not read durable release record: {e}");
+            st.release.retry_at = Some(Instant::now() + self.opts.hub_retry);
+            return;
+        }
+        if !st.release.state.decisions.is_empty()
+            && let Ok(Some(floor)) = self.bus.inbox_settled_through(seat.name()).await
+        {
+            let settled: Vec<u64> = st
+                .release
+                .state
+                .decisions
+                .keys()
+                .copied()
+                .filter(|s| *s <= floor)
+                .collect();
+            for seq in settled {
+                st.release.mark_settled(seq);
+                lock(&seat.failures).clear(seq);
+            }
+        }
+        st.release.prune_expired(Utc::now());
+        if st.release.dirty()
+            && self
+                .sync_release_tries(seat.name(), st, SETTLE_TRIES)
+                .await
+                .is_err()
+        {
+            st.release.retry_at = Some(Instant::now() + self.opts.hub_retry);
+        }
+        self.flush_pending_notices(seat, st).await;
+    }
+
+    /// Write `rec` unless it is what was confirmed written last.
+    async fn put_release_record(
+        &self,
+        seat: &Seat,
+        st: &mut SeatState<B::Delivery>,
+        rec: InboxRelease,
+    ) -> hgl_ai_bus::Result<()> {
+        if st.release.written.as_ref() == Some(&rec) {
+            return Ok(());
+        }
+        // A failed put may have committed: what the hub holds is unknown until confirmed.
+        st.release.written = None;
+        self.bus.inbox_release_put(seat, &rec).await?;
+        st.release.written = Some(rec);
+        Ok(())
+    }
+
+    async fn sync_release_tries(
+        &self,
+        seat: &Seat,
+        st: &mut SeatState<B::Delivery>,
+        tries: usize,
+    ) -> hgl_ai_bus::Result<()> {
+        let mut last = None;
+        for attempt in 0..tries {
+            if attempt > 0 {
+                tokio::time::sleep(self.opts.nak_delay).await;
+            }
+            let written = match self.adopt_release_record(seat, st).await {
+                Ok(()) => {
+                    let rec = st.release.state.clone();
+                    self.put_release_record(seat, st, rec).await
+                }
+                Err(e) => Err(e),
+            };
+            match written {
+                Ok(()) => return Ok(()),
+                Err(e) => last = Some(e),
+            }
+        }
+        let e = last.expect("an attempt");
+        tracing::warn!(%seat, "could not update the durable release record: {e}");
+        Err(e)
+    }
+
+    /// Persist every unpersisted decision (and notice) in `st.releasing` to
+    /// `InboxRelease` before dropping those deliveries from `InboxHeld` or settling them.
+    async fn persist_pending_releases(
+        &self,
+        seat: &Seat,
+        st: &mut SeatState<B::Delivery>,
+        tries: usize,
+    ) -> hgl_ai_bus::Result<()> {
+        let mut last = None;
+        for attempt in 0..tries {
+            if attempt > 0 {
+                tokio::time::sleep(self.opts.nak_delay).await;
+            }
+            if let Err(e) = self.adopt_release_record(seat, st).await {
+                last = Some(e);
+                continue;
+            }
+            let now = Utc::now();
+            let mut next = st.release.state.clone();
+            for item in st.releasing.iter().filter(|r| !r.persisted) {
+                let seq = item.delivery.seq();
+                next.decisions.entry(seq).or_insert_with(|| ReleaseEntry {
+                    decision: item.decision.clone(),
+                    decided_at: now,
+                });
+                if let Some(notice) = &item.notice {
+                    next.notices
+                        .entry(notice.id.clone())
+                        .or_insert_with(|| notice.clone());
+                }
+            }
+            match self.put_release_record(seat, st, next.clone()).await {
+                Ok(()) => {
+                    st.release.state = next;
+                    for item in &mut st.releasing {
+                        item.persisted = true;
+                    }
+                    return Ok(());
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        let e = last.expect("an attempt");
+        tracing::warn!(%seat, "could not persist release decisions: {e}");
+        Err(e)
     }
 
     /// Write `rec` unless it is what was confirmed written last.
@@ -335,21 +614,28 @@ impl<B: BusApi> Bridge<B> {
         }
     }
 
-    /// Acknowledge or terminate deliveries that have left the loop's state, once the
-    /// record no longer lists them. Until a write confirms that, they wait in
-    /// `releasing`, kept alive, where no turn can start them; a stop returns them.
+    /// Persist release decisions, drop the deliveries from the watchdog record, and
+    /// acknowledge or terminate them. Until persisted and dropped, they wait in
+    /// `releasing`, kept alive, where no turn can start them.
     pub(crate) async fn release(
         &self,
         seat: &Arc<SeatRt>,
         st: &mut SeatState<B::Delivery>,
-        ds: impl IntoIterator<Item = (Arc<B::Delivery>, Release)>,
+        ds: impl IntoIterator<Item = PendingRelease<B::Delivery>>,
     ) {
-        st.releasing.extend(ds);
+        for item in ds {
+            let seq = item.delivery.seq();
+            if let Some(existing) = st.releasing.iter_mut().find(|r| r.delivery.seq() == seq) {
+                existing.delivery = item.delivery;
+            } else {
+                st.releasing.push(item);
+            }
+        }
         self.flush_releasing(seat, st, SETTLE_TRIES).await;
     }
 
-    /// Settle what waits in `releasing` if the record can be brought up to date in
-    /// `tries` attempts.
+    /// Settle what waits in `releasing` once its release decision is persisted and the
+    /// watchdog record drops it.
     pub(crate) async fn flush_releasing(
         &self,
         seat: &Arc<SeatRt>,
@@ -359,43 +645,180 @@ impl<B: BusApi> Bridge<B> {
         if st.releasing.is_empty() {
             return;
         }
-        if seat.cfg.headless && self.sync_watch_tries(seat.name(), st, tries).await.is_err() {
-            return;
-        }
-        // A notice goes once all its deliveries are terminated; a failure leaves them to
-        // be redelivered and replayed, and the notice unsent.
-        let mut tells: Vec<(Arc<Tell>, bool)> = Vec::new();
-        for (d, how) in std::mem::take(&mut st.releasing) {
-            let done = match how {
-                Release::Ack => d.ack().await,
-                Release::DeadLetter { .. } | Release::TermThenTell(_) => d.term().await,
-            };
-            if let Release::TermThenTell(tell) = &how {
-                match tells.iter_mut().find(|(t, _)| Arc::ptr_eq(t, tell)) {
-                    Some((_, ok)) => *ok &= done.is_ok(),
-                    None => tells.push((tell.clone(), done.is_ok())),
-                }
+        if seat.cfg.headless {
+            if st.releasing.iter().any(|r| !r.persisted)
+                && self
+                    .persist_pending_releases(seat.name(), st, tries)
+                    .await
+                    .is_err()
+            {
+                st.release.retry_at = Some(Instant::now() + self.opts.hub_retry);
+                return;
             }
-            if done.is_err() {
+            if self.sync_watch_tries(seat.name(), st, tries).await.is_err() {
+                return;
+            }
+        }
+        let mut tells: Vec<(PendingNotice, bool)> = Vec::new();
+        let mut release_changed = false;
+        for item in std::mem::take(&mut st.releasing) {
+            let seq = item.delivery.seq();
+            let is_term = !matches!(item.decision, ReleaseDecision::Ack);
+            let done = if is_term {
+                item.delivery.term().await
+            } else {
+                item.delivery.ack().await
+            };
+            if !seat.cfg.headless {
+                if let Some(notice) = item.notice {
+                    match tells.iter_mut().find(|(n, _)| n.id == notice.id) {
+                        Some((_, ok)) => *ok &= done.is_ok(),
+                        None => tells.push((notice, done.is_ok())),
+                    }
+                }
+                if done.is_ok() {
+                    lock(&seat.failures).clear(seq);
+                }
                 continue;
             }
-            if seat.cfg.headless {
-                st.watch.confirmed(d.seq());
+            if let Err(e) = done {
+                // Keep the persisted release decision (and any notice waiting on `seq`)
+                // so redelivery or restart retries the exact ack or terminate without
+                // running the note again.
+                tracing::warn!(
+                    target: "hgl_ai_bridge",
+                    seat = %seat.name(),
+                    seq,
+                    action = ?item.decision,
+                    "release failed; decision kept for redelivery: {e}"
+                );
+                continue;
             }
-            // Reported once the note can no longer run again.
-            if let Release::DeadLetter { failures, why } = &how {
-                self.dead_letter(seat, &d, *failures, why).await;
+            st.watch.confirmed_settlement(seq, is_term);
+            lock(&seat.failures).clear(seq);
+            release_changed |= st.release.mark_settled(seq);
+        }
+        if !seat.cfg.headless {
+            for (notice, ok) in tells {
+                if ok {
+                    let _ = self.send_pending_notice(&notice).await;
+                }
+            }
+            return;
+        }
+        if release_changed
+            && self
+                .sync_release_tries(seat.name(), st, SETTLE_TRIES)
+                .await
+                .is_err()
+        {
+            st.release.retry_at = Some(Instant::now() + self.opts.hub_retry);
+        }
+        self.flush_pending_notices(seat, st).await;
+    }
+
+    /// Send every pending notice whose deliveries have all been terminated, removing
+    /// each from the durable record only after the hub confirms publication.
+    pub(crate) async fn flush_pending_notices(
+        &self,
+        seat: &Arc<SeatRt>,
+        st: &mut SeatState<B::Delivery>,
+    ) {
+        if !seat.cfg.headless || !st.release.adopted {
+            return;
+        }
+        let ready: Vec<PendingNotice> = st
+            .release
+            .state
+            .notices
+            .values()
+            .filter(|n| n.wait_for.is_empty())
+            .cloned()
+            .collect();
+        if ready.is_empty() {
+            return;
+        }
+        let mut sent_any = false;
+        let mut failed_any = false;
+        for notice in ready {
+            if self.send_pending_notice(&notice).await {
+                st.release.state.notices.remove(&notice.id);
+                sent_any = true;
+            } else {
+                failed_any = true;
             }
         }
-        for (tell, ok) in tells {
-            if ok {
-                self.tell(
-                    seat.name(),
-                    hgl_ai_proto::Kind::Note,
-                    tell.task.as_ref(),
-                    tell.body.clone(),
-                )
-                .await;
+        if sent_any
+            && self
+                .sync_release_tries(seat.name(), st, SETTLE_TRIES)
+                .await
+                .is_err()
+        {
+            failed_any = true;
+        }
+        if failed_any {
+            st.release.retry_at = Some(Instant::now() + self.opts.hub_retry);
+        }
+    }
+
+    /// Retry pending release recovery, dirty release writes, or unsent ready notices.
+    pub(crate) async fn tick_release_retry(
+        &self,
+        seat: &Arc<SeatRt>,
+        st: &mut SeatState<B::Delivery>,
+    ) {
+        if !seat.cfg.headless {
+            return;
+        }
+        st.release.retry_at = None;
+        if !st.release.adopted {
+            self.recover_release_state(seat, st).await;
+            return;
+        }
+        if st.release.dirty() && self.sync_release_tries(seat.name(), st, 1).await.is_err() {
+            st.release.retry_at = Some(Instant::now() + self.opts.hub_retry);
+        }
+        self.flush_releasing(seat, st, 1).await;
+        self.flush_pending_notices(seat, st).await;
+        if st.release.retry_at.is_none()
+            && (st.release.dirty()
+                || st.releasing.iter().any(|r| !r.persisted)
+                || st.release.has_ready_notices())
+        {
+            st.release.retry_at = Some(Instant::now() + self.opts.hub_retry);
+        }
+    }
+
+    async fn send_pending_notice(&self, notice: &PendingNotice) -> bool {
+        let to = match self.cfg.controller() {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(
+                    target: "hgl_ai_bridge",
+                    id = %notice.id,
+                    reason = ?notice.reason,
+                    "pending notice not sent: {e}"
+                );
+                return false;
+            }
+        };
+        let mut n =
+            hgl_ai_proto::Note::new(notice.from.clone(), to, Kind::Note, notice.body.clone());
+        if let Some(t) = &notice.task {
+            n.repo = Some(t.repo.clone());
+            n.issue = t.issue;
+        }
+        match self.bus.send_with_id(&n, &notice.id).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(
+                    target: "hgl_ai_bridge",
+                    id = %notice.id,
+                    reason = ?notice.reason,
+                    "sending pending notice to {}: {e}",
+                    n.recipient
+                );
+                false
             }
         }
     }
@@ -473,6 +896,6 @@ mod tests {
         );
         w.received(drain);
         assert!(!w.was_acked(2));
-        assert!(w.acked.is_empty(), "memory drains with deliveries");
+        assert!(w.settled.is_empty(), "memory drains with deliveries");
     }
 }

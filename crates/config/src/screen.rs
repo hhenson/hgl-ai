@@ -31,6 +31,9 @@ pub struct Controller {
     pub wake: Vec<Kind>,
     pub operators: Vec<Seat>,
     pub defer: Vec<DeferRule>,
+    /// Dedicated `controller-bridge` hub credential for durable release decisions (hgl-ai#764).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_file: Option<String>,
 }
 
 impl Default for Controller {
@@ -53,6 +56,7 @@ impl Default for Controller {
                 rule("bridge-notice", Kind::Note, None, Some(BridgeNotice)),
                 rule("triage-done", Kind::Done, Some(Role::Triage), None),
             ],
+            credential_file: None,
         }
     }
 }

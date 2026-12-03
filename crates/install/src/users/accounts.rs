@@ -29,6 +29,7 @@ impl Role {
             Role::ScreenRules => "SCREEN_RULES",
             Role::PrecheckRules => "PRECHECK_RULES",
             Role::Precheck => "PRECHECK",
+            Role::ControllerBridge => "CONTROLLER_BRIDGE",
             // Not rendered yet: the viewer's account and imports are hgl-ai#148.
             Role::Viewer => "VIEWER",
             Role::Admin => HUB_ACCOUNT,
@@ -139,9 +140,15 @@ pub fn role_services(role: Role) -> Vec<Service> {
 /// Keys whose rows narrow a bucket some roles write whole. Account imports only add, so
 /// a role whose row does not write such a key has it denied on its publish permission
 /// (a deny wins over its bucket-wide allow): the per-PR author ledgers, which only the
-/// coordinator writes (hgl-ai#736), and the controller's runbook and its history, which
-/// only the lander publishes (hgl-ai#721).
-pub const WRITE_NARROWED: &[&str] = &["authors.>", "controller.runbook", "controller.runbook.>"];
+/// coordinator writes (hgl-ai#736), the controller's runbook and its history, which only
+/// the lander publishes (hgl-ai#721), and the controller bridge's durable release
+/// decisions (hgl-ai#764).
+pub const WRITE_NARROWED: &[&str] = &[
+    "authors.>",
+    "controller.runbook",
+    "controller.runbook.>",
+    hgl_ai_proto::INBOX_RELEASE_KEYS,
+];
 
 /// The local subjects `role`'s users may not publish although an import allows them:
 /// each [`WRITE_NARROWED`] key of `HGL_STATE` that its row does not let the role write.

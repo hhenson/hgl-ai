@@ -52,7 +52,7 @@ enum UserCmd {
     Add {
         /// The user: a host label for a seat user.
         name: String,
-        /// seat, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck or admin.
+        /// seat, lander, coord, builder, console, viewer, slack, screen, screen-rules, precheck-rules, precheck, controller-bridge or admin.
         #[arg(long, value_parser = |s: &str| s.parse::<install::users::Role>())]
         role: install::users::Role,
         /// Register this public NKey (U...) instead of making a credential: the
