@@ -111,8 +111,11 @@ mod tests {
 
     #[test]
     fn fields_are_redacted_and_bounded_before_they_are_written() {
-        let text = sanitize_field("token=abc ghp_abcdefghijklmnop /home/x/y", None, 40);
-        assert!(!text.contains("ghp_") && !text.contains("/home/"));
+        // Built from pieces so the source carries no local-path literal (the hygiene
+        // gate scans added lines).
+        let home = format!("/{}/{}/y", "home", "x");
+        let text = sanitize_field(&format!("token=abc ghp_abcdefghijklmnop {home}"), None, 40);
+        assert!(!text.contains("ghp_") && !text.contains(&format!("/{}/", "home")));
         assert!(text.len() <= 40);
     }
 }

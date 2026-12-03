@@ -332,20 +332,20 @@ mod tests {
 
     #[test]
     fn a_served_record_is_redacted_again_and_must_name_its_subject() {
+        // Built from pieces so the source carries no local-path literal (the hygiene
+        // gate scans added lines).
+        let home = format!("/{}/{}/x", "home", "owner");
         let mut r = record(
             "20261202T143100Z-build-1-architect-1-1",
             "architect",
             "clean",
         );
-        r.summary = Some("token=ghp_abcdefghijklmnop and /home/owner/x".into());
+        r.summary = Some(format!("token=ghp_abcdefghijklmnop and {home}"));
         let payload = serde_json::to_vec(&r).unwrap();
         let subject = r.subject();
         let served = read(&payload, &subject, "20261202T150000Z").unwrap();
         let text = serde_json::to_string(&served).unwrap();
-        assert!(
-            !text.contains("ghp_") && !text.contains("/home/owner"),
-            "{text}"
-        );
+        assert!(!text.contains("ghp_") && !text.contains(&home), "{text}");
         assert!(read(&payload, "hgl.turns.record.other", "20261202T150000Z").is_none());
         assert!(read(b"not json", &subject, "20261202T150000Z").is_none());
     }

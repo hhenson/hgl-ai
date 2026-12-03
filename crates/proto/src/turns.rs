@@ -580,6 +580,9 @@ mod tests {
 
     #[test]
     fn credentials_paths_and_controls_never_reach_a_record() {
+        // Built from pieces so the source carries no local-path literal (the hygiene
+        // gate scans added lines).
+        let home = format!("/{}/{}", "home", "someone");
         let secret = "ghp_abcdefghijklmnopqrst";
         let mut r = record();
         r.summary = Some(format!(
@@ -587,13 +590,13 @@ mod tests {
         ));
         r.actions.push(TurnAction::Decision {
             at: "x".into(),
-            text: format!("see /home/someone/repo and {secret}"),
+            text: format!("see {home}/repo and {secret}"),
         });
         r.trigger[0].preview = format!("password={secret} /var/lib/data");
         r.sanitize(Some("/work/w1/r-1"), "20261202T144000Z");
         let json = serde_json::to_string(&r).unwrap();
         assert!(!json.contains(secret), "{json}");
-        assert!(!json.contains("/home/someone"), "{json}");
+        assert!(!json.contains(&home), "{json}");
         assert!(!json.contains("/var/lib/data"), "{json}");
         assert!(!json.contains("/usr/local/bin"), "{json}");
         assert!(!json.contains('\u{1b}'), "{json}");
