@@ -992,6 +992,67 @@ fn a_branch_update_goes_only_to_the_profiles_own_repository() {
     );
 }
 
+/// Review 6032: the destination push and the removal of the temporary branch go to the
+/// remote of the profile's own repository, not to a default one. The scripted executor
+/// records the remote of each conditional update.
+#[tokio::test]
+async fn the_push_and_the_removal_go_to_the_profiles_own_remote() {
+    let merge = BranchMerge {
+        branch: MERGE_BRANCH.into(),
+        expected_head: BRANCH_HEAD.into(),
+        commit: sha('9'),
+        message: "m".into(),
+    };
+    // The default profile.
+    let run = Github.run(Fact::MergeClean { commit: sha('e') });
+    run.forge()
+        .merge_into_branch(REPO, &merge, &none())
+        .await
+        .unwrap();
+    let own = format!("{}/{FLEET_USER}/{REPO}.git", crate::exec::GITHUB_WEB_BASE);
+    assert_eq!(*run.gh.remotes.lock().unwrap(), [own.clone(), own]);
+
+    // An enterprise profile: the requests are made against its API base, and both updates
+    // go to its own origin, owner and repository.
+    for web_base in ["https://ghe.example", ""] {
+        let tip = |sha: &str| json!({"object": {"sha": sha}}).to_string();
+        let gh = FakeGh::default()
+            .on(&format!("git/ref/heads/{MERGE_BRANCH}"), &tip(BRANCH_HEAD))
+            .on("git/ref/heads/hgl-merge/", &tip(BRANCH_HEAD))
+            .on("git/refs --input", "{}")
+            .on(
+                "/merges --input",
+                &json!({"sha": sha('e'), "parents": [{"sha": BRANCH_HEAD}, {"sha": sha('9')}]})
+                    .to_string(),
+            )
+            .on("git-push-if", "")
+            .on("git-delete-if", "");
+        let forge = GithubForge::from_resolved(
+            &gh,
+            ResolvedRepo::new(
+                REPO,
+                ForgeProvider::Github,
+                FLEET_USER,
+                web_base,
+                "https://ghe.example/api/v3",
+                String::new(),
+            ),
+            crate::forge::RoleCredential::default(),
+        )
+        .unwrap();
+        forge
+            .merge_into_branch(REPO, &merge, &none())
+            .await
+            .unwrap();
+        let own = format!("https://ghe.example/{FLEET_USER}/{REPO}.git");
+        assert_eq!(
+            *gh.remotes.lock().unwrap(),
+            [own.clone(), own],
+            "web base {web_base:?}"
+        );
+    }
+}
+
 // ---- the boundary
 
 /// Production source of `rel` (relative to the crate), without its `#[cfg(test)]` module.

@@ -1912,6 +1912,8 @@ pub(crate) mod fake {
         pub inputs: Mutex<Vec<(String, String)>>,
         /// (joined arguments, role token override) recorded for each run.
         pub tokens: Mutex<Vec<(String, Option<String>)>>,
+        /// The remote (URL) of each conditional branch update, in order.
+        pub remotes: Mutex<Vec<String>>,
     }
 
     impl FakeGh {
@@ -2031,6 +2033,7 @@ pub(crate) mod fake {
             for guard in guards {
                 guard.check(&shown).await?;
             }
+            self.remotes.lock().unwrap().push(update.url.to_owned());
             let out = self.exec_with_token(args, None, update.token).await?;
             if !out.ok {
                 return Err(Error::Command {

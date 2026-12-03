@@ -5,3 +5,5 @@ build/
 *.db-wal
 target/
 !/crates/build/
+__pycache__/
+*.pyc
