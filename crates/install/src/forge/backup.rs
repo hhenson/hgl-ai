@@ -79,6 +79,82 @@ fn copy_to_off_host(sys: &dyn System, src: &Path, off_host_dir: &str, name: &str
     Ok(())
 }
 
+struct ResumePid<'a> {
+    sys: &'a dyn System,
+    pid: Option<String>,
+}
+
+impl<'a> ResumePid<'a> {
+    fn resume(mut self) -> Result<()> {
+        if let Some(pid) = self.pid.take() {
+            run_ok(self.sys, &Cmd::new("kill").args(["-CONT", &pid]))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ResumePid<'_> {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            let _ = self.sys.run(&Cmd::new("kill").args(["-CONT", &pid]));
+        }
+    }
+}
+
+fn snapshot_hub_store(
+    sys: &dyn System,
+    staging: &Path,
+    archive: &Path,
+    store: &Path,
+) -> Result<()> {
+    let pid_file = crate::nats::pid_path(store);
+    if sys.exists(&pid_file) {
+        let pid_text = sys.read_to_string(&pid_file).map_err(io_at(&pid_file))?;
+        let pid: u32 = pid_text
+            .trim()
+            .parse()
+            .map_err(|_| other(format!("unreadable {} PID", pid_file.display())))?;
+        let pid_str = pid.to_string();
+        let snap_dir = staging.join("hub-snapshot");
+        sys.remove_dir_all(&snap_dir).map_err(io_at(&snap_dir))?;
+        sys.mkdir(&snap_dir).map_err(io_at(&snap_dir))?;
+        sys.chmod(&snap_dir, 0o700).map_err(io_at(&snap_dir))?;
+
+        // Quiesce the co-located NATS process across `cp -a` so all JetStream streams and KV
+        // buckets share a common snapshot instant, then immediately resume it before `tar`.
+        run_ok(sys, &Cmd::new("kill").args(["-STOP", &pid_str]))?;
+        let guard = ResumePid {
+            sys,
+            pid: Some(pid_str),
+        };
+        let copy_res = run_ok(
+            sys,
+            &Cmd::new("cp").args([
+                "-a",
+                &format!("{}/.", store.display()),
+                &snap_dir.display().to_string(),
+            ]),
+        );
+        let resume_res = guard.resume();
+        copy_res?;
+        resume_res?;
+        let _ = sys.remove_file(&snap_dir.join("nats.pid"));
+        run_ok(
+            sys,
+            &Cmd::new("tar").args([
+                "-czf",
+                &archive.display().to_string(),
+                "-C",
+                &snap_dir.display().to_string(),
+                ".",
+            ]),
+        )?;
+        let _ = sys.remove_dir_all(&snap_dir);
+        return Ok(());
+    }
+    tar_store_retry(sys, archive, store)
+}
+
 fn tar_store_retry(sys: &dyn System, archive: &Path, store: &Path) -> Result<()> {
     // GNU tar exits 1 when a JetStream file changes mid-read; retry briefly for a quiet snapshot.
     for attempt in 0..5 {
@@ -106,6 +182,15 @@ fn tar_store_retry(sys: &dyn System, archive: &Path, store: &Path) -> Result<()>
         )));
     }
     unreachable!("retry loop returns on last attempt")
+}
+
+/// Resolve the hub JetStream store path required for both `forge backup` and `doctor`:
+/// an explicit override (such as `[server].store_dir` when a hub runs on this host) wins over
+/// `[forge_install.backup].hub_store_dir`, matching what `hgl-ai forge backup` archives.
+pub fn required_hub_store(b: &ForgeBackup, configured_hub_store: Option<&Path>) -> Option<PathBuf> {
+    configured_hub_store
+        .map(Path::to_path_buf)
+        .or_else(|| b.hub_store_dir.as_ref().map(PathBuf::from))
 }
 
 /// Run the hourly forge database dump (and hub store snapshot if configured on this host) and copy
@@ -148,9 +233,7 @@ pub fn backup_at(
     let stamp = now.format("%Y%m%dT%H%M%SZ").to_string();
     let forge_name = format!("forge-dump-{stamp}.tar.gz");
     let hub_name = format!("hub-store-{stamp}.tar.gz");
-    let hub_store = hub_store_override
-        .map(Path::to_path_buf)
-        .or_else(|| b.hub_store_dir.as_ref().map(PathBuf::from));
+    let hub_store = required_hub_store(b, hub_store_override);
 
     if sys.dry_run() {
         let mut out = vec![format!(
@@ -270,7 +353,7 @@ pub fn backup_at(
 
     let (hub_dump_name, hub_sha) = if let Some(store) = hub_store.as_deref() {
         let staged_hub = staging.join(&hub_name);
-        tar_store_retry(sys, &staged_hub, store)?;
+        snapshot_hub_store(sys, &staging, &staged_hub, store)?;
         sys.chmod(&staged_hub, 0o600).map_err(io_at(&staged_hub))?;
         let sha = sha256_file(sys, &staged_hub)?;
         let local_hub = dump_dir.join(&hub_name);
@@ -389,6 +472,39 @@ pub fn restore_from_dump(
     sys.chmod(&db_path, 0o640).map_err(io_at(&db_path))?;
     let _ = sys.remove_dir_all(&work);
     run_ok(sys, &product_cmd(f, s, &["migrate"]))?;
+    if !f.repos.is_empty() {
+        let sql_safe = |val: &str| -> Result<String> {
+            if val.is_empty()
+                || !val
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                return Err(other(format!("invalid forge identifier {val:?}")));
+            }
+            Ok(val.replace('\'', "''"))
+        };
+        let mut stmts = String::from("PRAGMA busy_timeout = 30000; BEGIN IMMEDIATE; ");
+        for repo in &f.repos {
+            let repo_q = sql_safe(repo)?;
+            if let Some(owner) = f.owner.as_deref() {
+                let owner_q = sql_safe(owner)?;
+                stmts.push_str(&format!(
+                    "UPDATE repository SET is_archived = 1 WHERE lower_name = lower('{repo_q}') AND lower(owner_name) = lower('{owner_q}'); "
+                ));
+            } else {
+                stmts.push_str(&format!(
+                    "UPDATE repository SET is_archived = 1 WHERE lower_name = lower('{repo_q}'); "
+                ));
+            }
+        }
+        stmts.push_str("COMMIT;");
+        run_ok(
+            sys,
+            &Cmd::new("sqlite3")
+                .arg(db_path.display().to_string())
+                .arg(stmts),
+        )?;
+    }
     let mut out = vec![format!(
         "restored forge database {} from {}",
         db_path.display(),
@@ -484,6 +600,7 @@ fn doctor_check_remote(
     b: &ForgeBackup,
     host: &str,
     remote_dir: &str,
+    require_hub: bool,
     now: DateTime<Utc>,
     fix: &str,
 ) -> Check {
@@ -526,9 +643,7 @@ fn doctor_check_remote(
             fix,
         );
     }
-    if b.hub_store_dir.is_some()
-        && (latest.hub_store.is_none() || latest.hub_store_sha256.is_none())
-    {
+    if require_hub && (latest.hub_store.is_none() || latest.hub_store_sha256.is_none()) {
         return Check::fail(
             "forge backup",
             format!("off-host {manifest_ref} omits configured hub store archive"),
@@ -645,12 +760,25 @@ fn check_manifest_age(
 pub fn doctor_check(
     sys: &dyn System,
     f: &ForgeInstall,
+    s: &ForgeServer,
+    now: DateTime<Utc>,
+) -> Check {
+    doctor_check_for(sys, f, s, None, now)
+}
+
+/// [`doctor_check`] with an optional explicit hub store path (such as `[server].store_dir` when
+/// the hub runs on this host), matching [`required_hub_store`] used by `backup`.
+pub fn doctor_check_for(
+    sys: &dyn System,
+    f: &ForgeInstall,
     _s: &ForgeServer,
+    configured_hub_store: Option<&Path>,
     now: DateTime<Utc>,
 ) -> Check {
     let Some(b) = &f.backup else {
         return Check::ok("forge backup", "not configured");
     };
+    let require_hub = required_hub_store(b, configured_hub_store).is_some();
     let fix = "`hgl-ai forge backup` and verify the hourly backup timer";
     if !b.off_host_dir.starts_with('/') {
         let Some((host, remote_dir)) = parse_remote_target(&b.off_host_dir) else {
@@ -660,7 +788,7 @@ pub fn doctor_check(
                 fix,
             );
         };
-        return doctor_check_remote(sys, b, host, remote_dir, now, fix);
+        return doctor_check_remote(sys, b, host, remote_dir, require_hub, now, fix);
     }
     let off_dir = Path::new(&b.off_host_dir);
     let off_latest = off_dir.join(LATEST_FILE);
@@ -696,9 +824,7 @@ pub fn doctor_check(
     ) {
         return fail;
     }
-    if b.hub_store_dir.is_some()
-        && (latest.hub_store.is_none() || latest.hub_store_sha256.is_none())
-    {
+    if require_hub && (latest.hub_store.is_none() || latest.hub_store_sha256.is_none()) {
         return Check::fail(
             "forge backup",
             format!("off-host {manifest_src} omits configured hub store archive"),
@@ -1007,6 +1133,14 @@ hub_store_dir = "{d}/hub-store"
         let c = doctor_check(&sys, &f, s, t0);
         assert_eq!(c.level, Level::Fail, "{c:?}");
         assert!(c.detail.contains("hub store archive"), "{c:?}");
+
+        // Co-located hub configured only via `[server].store_dir` (no `hub_store_dir`) uses the same rule.
+        let mut f_coloc = f.clone();
+        f_coloc.backup.as_mut().unwrap().hub_store_dir = None;
+        let hub_path = dir.path().join("hub-store");
+        let c_coloc = doctor_check_for(&sys, &f_coloc, s, Some(&hub_path), t0);
+        assert_eq!(c_coloc.level, Level::Fail, "{c_coloc:?}");
+        assert!(c_coloc.detail.contains("hub store archive"), "{c_coloc:?}");
     }
 
     #[test]

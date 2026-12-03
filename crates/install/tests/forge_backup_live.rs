@@ -11,6 +11,7 @@
 
 #![cfg(feature = "integration-tests")]
 
+use std::collections::BTreeMap;
 use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -24,7 +25,11 @@ use hgl_ai_install::doctor::{self, Level};
 use hgl_ai_install::forge::api::{Boxed, Client, Http, Reply, Req, Target};
 use hgl_ai_install::forge::{backup, product_cmd, provision, reconcile, render, staging};
 use hgl_ai_install::{Env, RealSystem, System, nats};
-use hgl_ai_proto::{Family, Kind, Note, STREAM_NOTES, Seat, TaskKey, TreeRecord};
+use hgl_ai_proto::routing::RoutingEvent;
+use hgl_ai_proto::{
+    Family, Kind, Note, ROUTING_PREFIX, ReceiptKind, ReviewReceipt, STREAM_NOTES, STREAM_ROUTING,
+    Seat, TaskKey, TreeRecord, Verdict,
+};
 
 struct Running(Child);
 impl Drop for Running {
@@ -457,6 +462,11 @@ max_dump_age_secs = 7200
     );
     git(
         &work,
+        None,
+        &["push", &mirror_url, &format!("{c0}:refs/heads/public")],
+    );
+    git(
+        &work,
         Some(&lander_tok),
         &["push", &forge_git_url, &format!("{c0}:refs/heads/public")],
     );
@@ -505,6 +515,26 @@ max_dump_age_secs = 7200
         doctor::forge_checks_at(&sys, &f, &http_doc, t0 + chrono::Duration::minutes(90)).await;
     let backup_ok = ok_checks.iter().find(|c| c.name == "forge backup").unwrap();
     assert_eq!(backup_ok.level, Level::Ok, "{backup_ok:?}");
+    // Co-located hub check using `[server].store_dir` even without `[forge_install.backup].hub_store_dir`.
+    let mut f_colocated = f.clone();
+    f_colocated.backup.as_mut().unwrap().hub_store_dir = None;
+    let colocated_ok = doctor::forge_checks_for_at(
+        &sys,
+        &f_colocated,
+        &http_doc,
+        Some(&hub_store),
+        t0 + chrono::Duration::minutes(90),
+    )
+    .await;
+    assert_eq!(
+        colocated_ok
+            .iter()
+            .find(|c| c.name == "forge backup")
+            .unwrap()
+            .level,
+        Level::Ok,
+        "{colocated_ok:?}"
+    );
     // Deleting off-host hub archive must fail `doctor` even though local copy still exists!
     let off_hub0 = off_host_dumps.join(latest0.hub_store.as_deref().unwrap());
     let saved_hub0 = std::fs::read(&off_hub0).unwrap();
@@ -516,6 +546,23 @@ max_dump_age_secs = 7200
         .find(|c| c.name == "forge backup")
         .unwrap();
     assert_eq!(hub_c.level, Level::Fail, "{hub_c:?}");
+    let colocated_missing = doctor::forge_checks_for_at(
+        &sys,
+        &f_colocated,
+        &http_doc,
+        Some(&hub_store),
+        t0 + chrono::Duration::minutes(90),
+    )
+    .await;
+    assert_eq!(
+        colocated_missing
+            .iter()
+            .find(|c| c.name == "forge backup")
+            .unwrap()
+            .level,
+        Level::Fail,
+        "{colocated_missing:?}"
+    );
     std::fs::write(&off_hub0, saved_hub0).unwrap();
     std::fs::set_permissions(
         &off_hub0,
@@ -580,6 +627,37 @@ max_dump_age_secs = 7200
     let bus = connect_bus(nats_port).await;
     forge_proc = start_forgejo(&forgejo_bin, &data, forge_port, &ini_path);
     let client = Client::new(&f.url).unwrap();
+
+    // A remote lander without access to `data_dir` (`data_dir: None`) hitting an unfenced hub
+    // snapshot before first reconcile must STILL refuse via the shared Forgejo restore fence!
+    let remote_refused = staging::stage_and_land(
+        &sys,
+        &bus,
+        &client,
+        &staging::StageTarget {
+            repo: "one",
+            owner: "fleet",
+            pr: pr1,
+            change: &staging::pr_change_id(pr1),
+            main_branch: "main",
+            forge_git_url: &forge_git_url,
+            lander_user: "lander",
+            lander_token: &lander_tok,
+            admin_token: Some(&admin),
+            mirror_url: &mirror_url,
+            merge_sha: &m1,
+            work_dir: &work,
+            data_dir: None,
+        },
+        || async { Ok(()) },
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        remote_refused.contains("archived") || remote_refused.contains("reconcile"),
+        "{remote_refused}"
+    );
 
     // Nothing lands while the disk restore marker (or hub fence) is present!
     let refused = staging::stage_and_land(
@@ -867,6 +945,80 @@ max_dump_age_secs = 7200
         prot_check.status, 200,
         "main protection preserved after rollback"
     );
+    let prot_json = prot_check.json().unwrap();
+    assert_eq!(prot_json["enable_push"], true, "{prot_json}");
+    assert_eq!(prot_json["enable_push_whitelist"], true, "{prot_json}");
+    assert_eq!(
+        prot_json["push_whitelist_usernames"],
+        serde_json::json!(["lander"]),
+        "{prot_json}"
+    );
+    assert_eq!(prot_json["enable_merge_whitelist"], true, "{prot_json}");
+    assert_eq!(
+        prot_json["merge_whitelist_usernames"],
+        serde_json::json!(["lander"]),
+        "{prot_json}"
+    );
+    assert_eq!(prot_json["apply_to_admins"], true, "{prot_json}");
+
+    // Simulate interrupted protection restore (`forge.protection.one` saved + DELETE rule)
+    // followed by a reconcile that stops early on numbering: rule must STILL be restored FIRST!
+    bus.state_put("forge.protection.one", &prot_json.to_string())
+        .await
+        .unwrap();
+    let del_prot = client
+        .send(Req::with(
+            "DELETE",
+            "/repos/fleet/one/branch_protections/main",
+            &admin,
+            "",
+        ))
+        .await
+        .unwrap();
+    assert!(del_prot.ok(), "{}", del_prot.status);
+    let cant_prot = reconcile::CannotSatisfyNumbering::new("stop after early protection restore");
+    let prot_stopped = reconcile::reconcile_repo(
+        &sys,
+        &bus,
+        &client,
+        &cant_prot,
+        &reconcile::ReconcileRepoConfig {
+            repo: "one",
+            owner: "fleet",
+            main_branch: "main",
+            forge_git_url: &forge_git_url,
+            lander_user: "lander",
+            lander_token: &lander_tok,
+            admin_token: &admin,
+            mirror_url: &mirror_url,
+            public_remote_url: Some(&github_remote.display().to_string()),
+            work_root: &work_root,
+            data_dir: Some(&data),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(prot_stopped, reconcile::ReconcileError::Stopped { .. }),
+        "{prot_stopped:?}"
+    );
+    let restored_early = client
+        .send(Req::get("/repos/fleet/one/branch_protections/main", &admin))
+        .await
+        .unwrap();
+    assert_eq!(restored_early.status, 200, "restored before early stop");
+    assert_eq!(
+        restored_early.json().unwrap()["apply_to_admins"],
+        true,
+        "restored early protection policy matched saved fields"
+    );
+    assert!(
+        bus.state_get("forge.protection.one")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    staging::clear_reconcile_fence(&bus, "one").await.unwrap();
     assert_eq!(rep2b.recovered_prs.len(), 1, "{rep2b:?}");
     let rec2b_num = rep2b.recovered_prs[0].pr;
     // Close the recovered PR intentionally without merging -> next reconcile retires refs/landing/<pr2b>!
@@ -940,11 +1092,27 @@ max_dump_age_secs = 7200
     )
     .await
     .unwrap();
+    let valid_receipt = ReviewReceipt {
+        kind: ReceiptKind::Review,
+        repo: "one".into(),
+        pr: pr3,
+        head: h3.clone(),
+        main: m2.clone(),
+        review_base: None,
+        reviewer: Seat::new("reviewer-c").unwrap(),
+        family: Family::Claude,
+        model: "claude-opus-4-1".into(),
+        verdict: Verdict::Clean,
+        evidence: "reviewed feat-3 at h3 against m2".into(),
+        limitations: String::new(),
+        findings: vec![],
+        disputes: BTreeMap::new(),
+    };
     let mut pr3_receipt = Note::new(
-        Seat::new("builder-a").unwrap(),
+        Seat::new("reviewer-c").unwrap(),
         Seat::new("controller").unwrap(),
         Kind::Receipt,
-        "build receipt for PR #3",
+        serde_json::to_string(&valid_receipt).unwrap(),
     );
     pr3_receipt.repo = Some("one".into());
     pr3_receipt.issue = pr3;
@@ -1121,16 +1289,52 @@ max_dump_age_secs = 7200
     )
     .await;
 
-    // Exercise live backup while concurrent JetStream state writes occur.
+    // Exercise live backup while ordered cross-stream writes occur across STREAM_ROUTING,
+    // STREAM_NOTES, and HGL_STATE.
     bus.state_put("pre-t4-anchor", "present").await.unwrap();
     let bus_conc = connect_bus(nats_port).await;
     let writer = tokio::spawn(async move {
-        for i in 0..12 {
+        for i in 1u64..=60 {
+            let ev_id = format!("conc-ev-{i}");
+            let ev = RoutingEvent {
+                id: ev_id.clone(),
+                at: "20261203T104000Z".into(),
+                task: TaskKey {
+                    repo: "conc".into(),
+                    issue: 9000 + i,
+                },
+                trigger: i,
+                rule: "r1".into(),
+                action: "route".into(),
+                to: Some("w19".into()),
+                reason: "cross-stream probe".into(),
+                candidates: vec![],
+                state: "ready".into(),
+                by: "controller".into(),
+                supersedes: None,
+            };
             bus_conc
-                .state_put("concurrent-probe", &format!("tick-{i}"))
+                .publish_routing(
+                    &format!("{ROUTING_PREFIX}.conc.{}", 9000 + i),
+                    serde_json::to_vec(&ev).unwrap().as_slice(),
+                    &ev_id,
+                )
                 .await
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            let mut n = Note::new(
+                Seat::new("controller").unwrap(),
+                Seat::new("w19").unwrap(),
+                Kind::Note,
+                format!("cross-note:{ev_id}"),
+            );
+            n.repo = Some("conc".into());
+            n.issue = 9000 + i;
+            bus_conc.send(&n).await.unwrap();
+            bus_conc
+                .state_put("cross.order", &i.to_string())
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     });
     let t4 = t0 + chrono::Duration::minutes(40);
@@ -1265,11 +1469,19 @@ max_dump_age_secs = 7200
     .await
     .unwrap();
 
-    // Durable hub floor records higher than DB/backlog/trees: HGL_VERDICTS, STREAM_NOTES Receipt, HGL_ENDED, HGL_THREADS.
+    // Durable hub floor records higher than DB/backlog/trees:
+    // HGL_VERDICTS, STREAM_NOTES, HGL_ENDED, HGL_THREADS, STREAM_ROUTING, Batch, Train, HGL_BUILD.
     let verdict_only_pr = issue6 + 2;
     let receipt_only_issue = issue6 + 3;
     let ended_only_issue = issue6 + 4;
     let thread_only_issue = issue6 + 5;
+    let routing_only_issue = issue6 + 6;
+    let batch_draft_pr = issue6 + 7;
+    let batch_omitted_pr = issue6 + 8;
+    let batch_member_pr = issue6 + 9;
+    let batch_dropped_pr = issue6 + 10;
+    let train_car_pr = issue6 + 11;
+    let build_only_issue = issue6 + 12;
     bus.verdict_put(
         &hgl_ai_proto::build::verdict_key("one", verdict_only_pr, "linux", &"1".repeat(40), &m5, 1),
         "pass",
@@ -1303,6 +1515,60 @@ max_dump_age_secs = 7200
             "issue": format!("one#{thread_only_issue}"),
         }),
         0,
+    )
+    .await
+    .unwrap();
+    let floor_ev = RoutingEvent {
+        id: "ev-floor-check".into(),
+        at: "20261203T104400Z".into(),
+        task: TaskKey {
+            repo: "one".into(),
+            issue: routing_only_issue,
+        },
+        trigger: 1,
+        rule: "floor".into(),
+        action: "route".into(),
+        to: Some("w19".into()),
+        reason: "numbering floor".into(),
+        candidates: vec![],
+        state: "ready".into(),
+        by: "controller".into(),
+        supersedes: None,
+    };
+    bus.publish_routing(
+        &format!("{ROUTING_PREFIX}.one.{routing_only_issue}"),
+        serde_json::to_vec(&floor_ev).unwrap().as_slice(),
+        "ev-floor-check",
+    )
+    .await
+    .unwrap();
+    bus.state_put(
+        "landing.one.batch-b1",
+        &serde_json::json!({
+            "id": "b1",
+            "draft_pr": batch_draft_pr,
+            "omitted": [batch_omitted_pr],
+            "members": [{"pr": batch_member_pr, "head": &"3".repeat(40)}],
+            "dropped": [{"pr": batch_dropped_pr, "head": &"4".repeat(40)}]
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    bus.state_put(
+        "landing.one.t",
+        &serde_json::json!({
+            "cars": [{"pr": train_car_pr}]
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    bus.build_put(
+        &format!("intake.one.{build_only_issue}"),
+        serde_json::to_vec(&serde_json::json!({"forge_number": build_only_issue}))
+            .unwrap()
+            .as_slice(),
     )
     .await
     .unwrap();
@@ -1405,8 +1671,32 @@ max_dump_age_secs = 7200
 
     assert_eq!(rep4.main_sha, m5);
     assert_eq!(rep4.public_sha.as_deref(), Some(g1.as_str()));
+    let mirror_pub_after = git(
+        &work,
+        None,
+        &["ls-remote", &mirror_url, "refs/heads/public"],
+    );
+    assert!(
+        mirror_pub_after.starts_with(&g1),
+        "mirror public must advance to g1 alongside forge/public: {mirror_pub_after}"
+    );
+    let forge_pub_after = git(
+        &work,
+        Some(&lander_tok),
+        &["ls-remote", &forge_git_url, "refs/heads/public"],
+    );
+    assert!(forge_pub_after.starts_with(&g1), "{forge_pub_after}");
     assert!(rep4.closed_landed_prs.contains(&pr4b), "{rep4:?}");
     assert!(rep4.deleted_staged_refs.contains(&pr3.to_string()));
+    let log_after_rec = bus.state_get("landed.log").await.unwrap().unwrap().value;
+    assert!(
+        log_after_rec.contains(&format!("one #{} {m3_rec}", rec.pr)),
+        "recovered PR ack must remain in landed.log: {log_after_rec}"
+    );
+    assert!(
+        !log_after_rec.contains(&format!("one #{pr3} {m3_rec}")),
+        "retiring stale refs/landing/{pr3} must NOT append duplicate ack for stale PR: {log_after_rec}"
+    );
     assert!(
         rep4.kept_staged_refs.contains(&pr4c.to_string()),
         "{rep4:?}"
@@ -1432,7 +1722,7 @@ max_dump_age_secs = 7200
     let pr4c_meta = get_pr(&client, &admin, "fleet", "one", pr4c).await;
     assert_eq!(pr4c_meta["state"], "open");
     assert_eq!(pr4c_meta["head"]["sha"].as_str(), Some(h4c.as_str()));
-    assert_eq!(rep4.max_recorded_number, thread_only_issue);
+    assert_eq!(rep4.max_recorded_number, build_only_issue);
     let missing_nums: Vec<u64> = rep4.missing_from_db.iter().map(|m| m.number).collect();
     assert!(missing_nums.contains(&pr5), "{rep4:?}");
     assert!(missing_nums.contains(&issue6), "{rep4:?}");
@@ -1440,6 +1730,134 @@ max_dump_age_secs = 7200
     assert!(missing_nums.contains(&receipt_only_issue), "{rep4:?}");
     assert!(missing_nums.contains(&ended_only_issue), "{rep4:?}");
     assert!(missing_nums.contains(&thread_only_issue), "{rep4:?}");
+    assert!(missing_nums.contains(&routing_only_issue), "{rep4:?}");
+    assert!(missing_nums.contains(&batch_draft_pr), "{rep4:?}");
+    assert!(missing_nums.contains(&batch_omitted_pr), "{rep4:?}");
+    assert!(missing_nums.contains(&batch_member_pr), "{rep4:?}");
+    assert!(missing_nums.contains(&batch_dropped_pr), "{rep4:?}");
+    assert!(missing_nums.contains(&train_car_pr), "{rep4:?}");
+    assert!(missing_nums.contains(&build_only_issue), "{rep4:?}");
+
+    // Verify replacement-host restoration of missing forge/public from mirror/public.
+    git(
+        &data.join("repos/fleet/one.git"),
+        None,
+        &["update-ref", "-d", "refs/heads/public"],
+    );
+    let empty_pub = root.join("empty-github.git");
+    std::fs::create_dir_all(&empty_pub).unwrap();
+    git(
+        &empty_pub,
+        None,
+        &["init", "--bare", "--initial-branch=main"],
+    );
+    let missing_pub_mirror_only = reconcile::reconcile_repo(
+        &sys,
+        &bus,
+        &client,
+        numbering.as_ref(),
+        &reconcile::ReconcileRepoConfig {
+            repo: "one",
+            owner: "fleet",
+            main_branch: "main",
+            forge_git_url: &forge_git_url,
+            lander_user: "lander",
+            lander_token: &lander_tok,
+            admin_token: &admin,
+            mirror_url: &mirror_url,
+            public_remote_url: None,
+            work_root: &work_root,
+            data_dir: Some(&data),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(missing_pub_mirror_only, reconcile::ReconcileError::Stopped { ref reason, .. } if reason.contains("public_remote_url")),
+        "{missing_pub_mirror_only:?}"
+    );
+    staging::clear_reconcile_fence(&bus, "one").await.unwrap();
+    let rep_pub_restore = reconcile::reconcile_repo(
+        &sys,
+        &bus,
+        &client,
+        numbering.as_ref(),
+        &reconcile::ReconcileRepoConfig {
+            repo: "one",
+            owner: "fleet",
+            main_branch: "main",
+            forge_git_url: &forge_git_url,
+            lander_user: "lander",
+            lander_token: &lander_tok,
+            admin_token: &admin,
+            mirror_url: &mirror_url,
+            public_remote_url: Some(&empty_pub.display().to_string()),
+            work_root: &work_root,
+            data_dir: Some(&data),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep_pub_restore.public_sha.as_deref(), Some(g1.as_str()));
+    assert!(
+        git(
+            &work,
+            Some(&lander_tok),
+            &["ls-remote", &forge_git_url, "refs/heads/public"]
+        )
+        .starts_with(&g1)
+    );
+
+    // Verify open PR source-ref conflict stops WITHOUT overwriting contributor's newer commit!
+    git(&work, None, &["checkout", "-B", "feat-4c", &h4c]);
+    let h4c_newer = make_commit(
+        &work,
+        "feat-4c",
+        "f4c_extra.txt",
+        "newer commit\n",
+        "feat 4c contributor update",
+    );
+    git(
+        &work,
+        Some(&bridge_tok),
+        &["push", &forge_git_url, "feat-4c"],
+    );
+    let conflict_err = reconcile::reconcile_repo(
+        &sys,
+        &bus,
+        &client,
+        numbering.as_ref(),
+        &reconcile::ReconcileRepoConfig {
+            repo: "one",
+            owner: "fleet",
+            main_branch: "main",
+            forge_git_url: &forge_git_url,
+            lander_user: "lander",
+            lander_token: &lander_tok,
+            admin_token: &admin,
+            mirror_url: &mirror_url,
+            public_remote_url: Some(&github_remote.display().to_string()),
+            work_root: &work_root,
+            data_dir: Some(&data),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(conflict_err, reconcile::ReconcileError::Stopped { .. }),
+        "{conflict_err:?}"
+    );
+    let still_newer = git(
+        &work,
+        Some(&lander_tok),
+        &["ls-remote", &forge_git_url, "refs/heads/feat-4c"],
+    );
+    assert!(
+        still_newer.starts_with(&h4c_newer),
+        "reconcile must NEVER overwrite conflicting open PR branch: {still_newer}"
+    );
+    staging::delete_staged_ref(&sys, &work, &mirror_url, &pr4c.to_string()).unwrap();
+    staging::clear_reconcile_fence(&bus, "one").await.unwrap();
 
     // Verify release-back.one was reconciled from GitHub's G1.
     let rb_entry = bus.build_get("release-back.one").await.unwrap().unwrap();
@@ -1451,7 +1869,7 @@ max_dump_age_secs = 7200
     assert_eq!(rb["confirmed"]["fork_commit"].as_str(), Some(m5.as_str()));
     assert_eq!(rb["confirmed"]["history"].as_str(), Some("full"));
 
-    // Verify next issue opened on Forgejo gets number > thread_only_issue!
+    // Verify next issue opened on Forgejo gets number > build_only_issue!
     let issue_next = client
         .send(Req::with(
             "POST",
@@ -1464,8 +1882,8 @@ max_dump_age_secs = 7200
     assert_eq!(issue_next.status, 201);
     let next_num = issue_next.json().unwrap()["number"].as_u64().unwrap();
     assert!(
-        next_num > thread_only_issue,
-        "next issue must be > {thread_only_issue}, got {next_num}"
+        next_num > build_only_issue,
+        "next issue must be > {build_only_issue}, got {next_num}"
     );
 
     // ---- 6. `cannot satisfy` stops the pass and keeps the fence ----
@@ -1572,8 +1990,53 @@ max_dump_age_secs = 7200
             .as_deref(),
         Some("present")
     );
-    if let Some(conc_entry) = restored_bus.state_get("concurrent-probe").await.unwrap() {
-        assert!(conc_entry.value.starts_with("tick-"), "{conc_entry:?}");
+    if let Some(ord_entry) = restored_bus.state_get("cross.order").await.unwrap() {
+        let ord: u64 = ord_entry.value.parse().unwrap();
+        assert!(ord >= 1, "{ord}");
+        let routing_msgs = restored_bus
+            .history(
+                STREAM_ROUTING,
+                &format!("{ROUTING_PREFIX}.conc.>"),
+                DateTime::UNIX_EPOCH,
+                200,
+            )
+            .await
+            .unwrap();
+        let routing_ids: std::collections::BTreeSet<String> = routing_msgs
+            .iter()
+            .filter_map(|m| serde_json::from_slice::<RoutingEvent>(&m.payload).ok())
+            .map(|e| e.id)
+            .collect();
+        let note_msgs = restored_bus
+            .history(STREAM_NOTES, "hgl.notes.>", DateTime::UNIX_EPOCH, 200)
+            .await
+            .unwrap();
+        let note_ids: std::collections::BTreeSet<String> = note_msgs
+            .iter()
+            .filter_map(|m| serde_json::from_slice::<Note>(&m.payload).ok())
+            .filter_map(|n| {
+                n.body
+                    .strip_prefix("cross-note:")
+                    .map(|s| s.trim().to_string())
+            })
+            .collect();
+        for j in 1..=ord {
+            let expected = format!("conc-ev-{j}");
+            assert!(
+                routing_ids.contains(&expected),
+                "cross-stream invariant broken: order={ord} missing routing {expected}; routing={routing_ids:?} notes={note_ids:?}"
+            );
+            assert!(
+                note_ids.contains(&expected),
+                "cross-stream invariant broken: order={ord} missing note {expected}; routing={routing_ids:?} notes={note_ids:?}"
+            );
+        }
+        for nid in &note_ids {
+            assert!(
+                routing_ids.contains(nid),
+                "cross-stream invariant broken: note {nid} without routing"
+            );
+        }
     }
     restored_bus
         .state_put("post-restore-write", "ok")

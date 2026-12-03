@@ -201,6 +201,19 @@ pub async fn set_reconcile_fence(bus: &Bus, repo: &str, reason: &str) -> Result<
     Ok(())
 }
 
+/// Arm `HGL_STATE/forge.reconcile.<repo>` across every configured repository before admitting
+/// landers to a restored hub.
+pub async fn arm_restore_fences(
+    bus: &Bus,
+    f: &hgl_ai_config::ForgeInstall,
+    reason: &str,
+) -> Result<()> {
+    for repo in &f.repos {
+        set_reconcile_fence(bus, repo, reason).await?;
+    }
+    Ok(())
+}
+
 /// Clear the reconcile fence once the pass finishes cleanly.
 pub async fn clear_reconcile_fence(bus: &Bus, repo: &str) -> Result<()> {
     bus.state_del(&reconcile_fence_key(repo)).await?;
@@ -244,6 +257,37 @@ pub async fn assert_reconciled(bus: &Bus, repo: &str) -> Result<()> {
     if let Some(why) = reconcile_fence(bus, repo).await? {
         return Err(other(format!(
             "landing refused for {repo}: reconcile pass has not finished ({why})"
+        )));
+    }
+    Ok(())
+}
+
+/// Shared restore admission check on the forge: refuses any repository left archived by restore
+/// until `forge reconcile` establishes the hub fence and unarchives it.
+pub async fn check_forge_admission(
+    http: &dyn Http,
+    owner: &str,
+    repo: &str,
+    token: &str,
+) -> Result<()> {
+    let repo_path = format!("/repos/{owner}/{repo}");
+    let r = http
+        .send(Req::get(&repo_path, token))
+        .await
+        .map_err(|e| other(format!("GET {repo_path}: {e}")))?;
+    if !r.ok() {
+        return Err(other(format!(
+            "landing admission check GET {repo_path} answered {}",
+            r.status
+        )));
+    }
+    let archived = r
+        .json()
+        .and_then(|v| v["archived"].as_bool())
+        .unwrap_or(false);
+    if archived {
+        return Err(other(format!(
+            "landing refused for {repo}: restored repository is archived awaiting `forge reconcile`"
         )));
     }
     Ok(())
@@ -569,7 +613,8 @@ where
     let lease = ForgeLease::acquire(bus, t.repo, "forge-lander").await?;
     let guard = |step: &'static str| async {
         lease.confirm(step).await?;
-        assert_reconciled_at(sys, bus, t.repo, t.data_dir).await
+        assert_reconciled_at(sys, bus, t.repo, t.data_dir).await?;
+        check_forge_admission(http, t.owner, t.repo, t.lander_token).await
     };
     let res: Result<()> = async {
         guard("record max number").await?;

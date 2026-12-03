@@ -2,6 +2,8 @@
 //! line's latest, `main` is protected for the lander alone, and each token has its row's
 //! rights and no others. Reads and refused probes only: nothing is changed.
 
+use std::path::Path;
+
 use hgl_ai_config::{ForgeInstall, ForgeRole, parse_version};
 use serde_json::Value;
 
@@ -18,7 +20,17 @@ use hgl_ai_config::SeatAccess;
 /// token, and the contexts that consume it (FORGE-19). A host that configures the forge and has
 /// neither a service nor a credential fails: it checks nothing and uses nothing.
 pub async fn checks(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> Vec<Check> {
-    checks_at(sys, f, http, chrono::Utc::now()).await
+    checks_for_at(sys, f, http, None, chrono::Utc::now()).await
+}
+
+/// [`checks`] with an optional co-located hub store directory (`[server].store_dir`).
+pub async fn checks_for(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    http: &dyn Http,
+    configured_hub_store: Option<&Path>,
+) -> Vec<Check> {
+    checks_for_at(sys, f, http, configured_hub_store, chrono::Utc::now()).await
 }
 
 /// [`checks`] evaluated at an explicit UTC timestamp (for deterministic dump-age tests).
@@ -28,9 +40,20 @@ pub async fn checks_at(
     http: &dyn Http,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<Check> {
+    checks_for_at(sys, f, http, None, now).await
+}
+
+/// [`checks_for`] evaluated at an explicit UTC timestamp (for deterministic dump-age tests).
+pub async fn checks_for_at(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    http: &dyn Http,
+    configured_hub_store: Option<&Path>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<Check> {
     let mut out = Vec::new();
     if f.server.is_some() {
-        hub_checks(sys, f, http, now, &mut out).await;
+        hub_checks(sys, f, http, configured_hub_store, now, &mut out).await;
     }
     match &f.credential {
         Some(c) => {
@@ -227,6 +250,7 @@ async fn hub_checks(
     sys: &dyn System,
     f: &ForgeInstall,
     http: &dyn Http,
+    configured_hub_store: Option<&Path>,
     now: chrono::DateTime<chrono::Utc>,
     out: &mut Vec<Check>,
 ) {
@@ -315,7 +339,13 @@ async fn hub_checks(
         ),
     });
     if f.backup.is_some() {
-        out.push(crate::forge::backup::doctor_check(sys, f, s, now));
+        out.push(crate::forge::backup::doctor_check_for(
+            sys,
+            f,
+            s,
+            configured_hub_store,
+            now,
+        ));
     }
 }
 
