@@ -106,7 +106,8 @@ the Ready head, timestamp and failure reason. The coordinator retries on later r
    `/usr/local/libexec/hgl-approve-and-merge`, root-owned, mode 0755.
    Keep both installation paths and the helper's PATH writable only by root.
 2. Give the lander a dedicated hub user with the `lander` role. This role adds
-   writes to active `HGL_BUILD/recipe.*` and `HGL_BUILD/release.*` to the
+   writes to active `HGL_BUILD/recipe.*` and `HGL_BUILD/release.*`, and to
+   review imports `HGL_BUILD/review-recipe.*`, to the
    existing landing permissions. Register it with
    `hgl-ai server user add LANDER_LABEL --role lander` on the hub and install
    its credential for the helper. Refresh the hub configuration before
@@ -445,6 +446,8 @@ hgl-ai server user ...`).
 | Role | May publish |
 | --- | --- |
 | `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `hgl.turns.record.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_SCREEN/intake.>`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
+| `lander` | a seat's, and the active `HGL_BUILD/recipe.*` and `release.*`, the review imports `HGL_BUILD/review-recipe.*`, and the controller's runbook |
+| `controller` | a seat's, and the review imports `HGL_BUILD/review-recipe.*`; never the active `recipe.*`, release decisions or the runbook |
 | `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, and judgement requests in `HGL_PRECHECK_REQUESTS` |
 | `builder` | a seat's, and the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15) |
 | `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log`; reads `HGL_TURNS` |
@@ -456,6 +459,36 @@ hgl-ai server user ...`).
 | `controller-bridge` | reads and writes `HGL_STATE/inbox.release.>` only (durable, signed release decisions and pending termination notices for headless controller seats) |
 | `viewer` | nothing by subject (replies are not enforced until hgl-ai#141): reads and watches `HGL_HOSTS`, `HGL_METRICS`, `HGL_BUILD`, `HGL_USAGE`, and of `HGL_STATE` only `prs`, `backlog`, `landed.log`, `tasks`, `mode`, `hold`, `power`, `dispatch.idle` and the one-token `train.*` (each repository's train state; the console's page, docs/owner.md §3); consumers only in the filtered create form; subscribes to `_INBOX_VIEWER.>` only; no other stream or bucket, no consumer delete (docs/design.md §9) |
 | `admin` | everything (`hgl-ai init`, `server install`, `build recipe import`) |
+
+Review recipe imports (`build recipe import --review`) are written by the `lander`,
+`controller` and `admin` roles only. A `seat`, `controller-bridge` or any other
+credential cannot, and no role but the lander and admin writes the active
+`recipe.*` (hgl-ai#866). A review revision never changes the active gate recipe.
+
+The `controller` role is for one controller process, not for a host. Seats on a
+shared host use one `seat` credential (`hub.token`), so installing a `controller`
+credential there would let every seat on the host import review recipes. Give it
+its own credential, readable only by the controller's OS user, and select it for
+that user with `HGL_AI_HUB_CREDENTIAL`; keep the host's `hub.token` a `seat`. It is
+separate from `controller-bridge`, which holds only release decisions
+(`[controller] credential_file`); the two are different users and credentials.
+
+Re-provisioning after upgrading to the release with this grant (operator, on the hub):
+1. Refresh the hub configuration so the lander's user carries
+   `HGL_BUILD/review-recipe.*`. Its credential and registration stay as they are.
+2. `hgl-ai server user add controller-review --role controller` (or `--nkey U...`),
+   copy the credential to the controller host for the controller's OS user, and set
+   `HGL_AI_HUB_CREDENTIAL` to it for that user. Without it the controller's import
+   is refused as before.
+
+A review import validates the exact text it stores. That text is the recipe, without a
+leading byte-order mark, under `# imported-by: <seat>` on its first line, so each
+revision names the importing seat (`build recipe show --rev REV` prints it; `--json`
+gives `imported_by` for review revisions only). The import requires `HGL_AI_SEAT` to
+hold a valid seat name and refuses without it; there is no fallback to the host name,
+because seats share a host. An operator running the import by hand sets it
+(`HGL_AI_SEAT=operator hgl-ai build recipe import --review FILE`). The seat is the
+caller's own claim, not the hub's authentication of the credential.
 
 The console keeps session state in `HGL_CONSOLE`. The Slack adapter reads its own
 delivery state, its durable `HGL_OWNER` feeds and opening events by sequence.
@@ -1026,9 +1059,13 @@ provisions and checks the forge, and which token it holds. The shared `[forge]` 
 owner and `web_base` are this forge's owner and address, and its repositories are those of
 `[github] repos` that resolve to it (`forge.repos.<repo>.profile`), or the subset `repos`
 names. A repository of that profile with another owner is refused: one installation, one
-owner. `url`, when given, is the address the install and its checks use instead of the
-profile's `web_base`. With no `[forge]` table (the legacy fleet), `owner`, `url` and
-`[github] repos` are what remain. A `[forge]` table with no `profile` here, or a `profile`
+owner, and a `[forge_install] owner` that differs from the profile's is refused too. The web,
+API and Git routes stay the profile's own, each used for what it serves: the service's
+`ROOT_URL` is the profile's `web_base`, the API checks use its `api_base`, and Git (the probe's
+fetch, the credential helper's origin) uses each repository's clone URL. `url`, when given, is
+the one address this host connects to: it replaces the API and Git routes, never `ROOT_URL`.
+With no `[forge]` table (the legacy fleet), `owner`, `url` and `[github] repos` are what
+remain, and an explicit `repos` list stands as given. A `[forge]` table with no `profile` here, or a `profile`
 with no `[forge]`, or a GitHub profile, is refused.
 
 ```toml
@@ -1037,22 +1074,22 @@ product = "forgejo"
 lts_line = "15"
 version = "15.0.12"            # what `forge install` installs; `forge upgrade` moves it
 profile = "local"              # the [forge.profiles.local] this installation serves
-url = "http://127.0.0.1:3000"  # optional: the address the install uses (default: its web_base)
+url = "http://<host>:<port>"  # optional: the address the install uses (default: its web_base)
 binary = "/usr/local/bin/forgejo"   # a link `forge install` makes to the release in bin_dir
-code_owner = "owner-login"     # optional: the repository code owner (CODEOWNERS)
+code_owner = "<login>"           # optional: the repository code owner (CODEOWNERS)
 seat_access = "interim"        # or "confined", after cut-over (FORGE-19)
 seat_launcher = ["/usr/bin/env"]  # how a turn is run on this host; see Contexts
 attestation_key = "U..."       # the issuer's public key, on a host that holds a credential
 
 [forge_install.server]         # the forge's host only
-listen = "127.0.0.1:3000"      # not a public address
+listen = "<host>:<port>"        # not a public address
 run_user = "forgejo"
-data_dir = "/var/lib/forgejo"  # the service's: database, repositories, tokens
+data_dir = "/var/lib/<product>"  # the service's: database, repositories, tokens
 bin_dir = "/opt/forgejo"       # root's: releases, apart from data_dir
 database = "sqlite3"
 download_base = "https://releases.example/download"      # <base>/v<version>/<asset>
 releases_url = "https://releases.example/api/releases"   # JSON array with `tag_name`
-admin_token_file = "/var/lib/forgejo/admin.token"   # under data_dir
+admin_token_file = "/var/lib/<product>/admin.token"   # under data_dir
 # service_manager = "systemctl"     # the command that asks the manager about the unit
 
 [[forge_install.user]]         # one per row of the table below
@@ -1065,7 +1102,7 @@ role = "bridge"
 [forge_install.credential]     # on a host that holds a token (a bridge host, a builder)
 user = "bridge-host1"
 role = "bridge"
-file = "~/.config/hgl-ai/forge.token"
+file = "<home>/.config/<name>/forge.token"
 
 [forge_install.backup]         # off-host backup, landing staging and reconcile (FORGE-15)
 mirror_url = "ssh://backup@second-host/srv/forge-backup/{repo}.git"
@@ -1092,12 +1129,13 @@ off_host_dir = "backup@second-host:/srv/forge-backup/dumps"
    can replace its entries, and a service-owned parent is named as such. The install refuses before it writes anything
    otherwise, and also when metadata or a link cannot be read, or when the binary that runs now
    has a path no command line can carry (not valid UTF-8): it is refused, never altered. One
-   install or upgrade runs at a time per unit and per INI: two lock files in `unit_dir` (root's,
-   under checked parents; their names come from the unit and the INI path, not from
+   install or upgrade runs at a time per unit and per INI: a lock file in `unit_dir` (root's,
+   under checked parents; named for the unit) and a lock on `data_dir` itself (the INI lives
+   under it, so two configurations that name one INI share the lock whatever their `unit_dir` or
    `bin_dir`) are taken before the install decides whether the host is fresh or adopted, so a
-   second installer, whatever its release directory, sees what the first made. Nothing that
-   already exists (the release directory, `unit_dir`) is changed until the locks are held and
-   the preflight has passed; a directory the install itself creates is made 0755.
+   second installer sees what the first made. Nothing that already exists (the release
+   directory, `unit_dir`, `data_dir`) is changed until the locks are held and the preflight has
+   passed; a directory the install itself creates is made 0755.
    `--dry-run` lists every step.
    - **Adoption.** A forge that already runs has an `app.ini` the install never rewrites.
      It checks that the file says what `[forge_install]` says (run user, work path, address,
@@ -1115,10 +1153,13 @@ off_host_dir = "backup@second-host:/srv/forge-backup/dumps"
      started with the same `--config`. The files on disk with their drop-ins (`systemctl cat`,
      which a reload would load) must say it too: a pending drop-in that changes the profile is
      refused before any write, and nothing staged is written over. The effective command is read
-     as systemd reads a unit: only `[Service]`, white space around `=`, continuation lines, comment
-     lines, the `@-:+!` prefixes, quoting, a reset by an empty `ExecStart=`; a command that
-     cannot be read with certainty (a `%` specifier or `$` variable in the path, unbalanced
-     quotes) is refused. The
+     as systemd reads a unit: only `[Service]`, white space around `=`, continuation lines (the
+     next line's white space kept), comment lines, the `@-:+!` prefixes, quoting, C escapes
+     (`\x2f`, `\057`, `\s`, `\u00e9`, ...) decoded as systemd decodes them, a reset by an empty
+     `ExecStart=`; a command that cannot be read with certainty is refused: a `%` specifier or
+     `$` variable in the path (also one an escape spells), unbalanced quotes, an unknown or
+     truncated escape, bytes that are not UTF-8, a second command after `;`, a comment that ends
+     in a backslash or sits inside a continuation, a continuation that ends the text. The
      binary that runs now is copied once to `bin_dir` as `<product>-previous`, which is the
      rollback target.
    - **Restart owed.** Before the link or the unit of a running forge changes, a marker
@@ -1166,7 +1207,12 @@ off_host_dir = "backup@second-host:/srv/forge-backup/dumps"
    has its row's rights and no others, and only then writes it to
    `[forge_install.credential] file` (mode 0600) and makes Git read it through a credential
    helper in an included configuration file: no token is in a Git configuration or a process
-   argument. A confined turn has neither the file nor the configuration.
+   argument. The include is keyed to the Git origin of the profile's clone URLs. A host that
+   installed with an earlier version has its include beside the token under another name: once
+   the new one is in place, each other include listed beside that token, or for the same Git
+   origin, is unlisted from the global configuration and its file removed, when this command
+   wrote it (its first line says so), so a token moved to another path leaves no second helper
+   for the URL; any other file is left alone. A confined turn has neither the file nor the configuration.
 4. **Check.** `hgl-ai doctor`. `forge upgrade --to X.Y.Z` stays on the line and goes
    forward: it keeps the running binary where a rollback finds it, dumps the data, stops the
    service, switches, restarts, and checks that the process answering is the new executable. On

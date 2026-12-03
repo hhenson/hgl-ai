@@ -55,20 +55,19 @@ pub async fn run(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> String 
     // address at all. A TLS or protocol failure after the connection is a different failure and
     // does not count as "no route"; a context that can connect but cannot log in is not a
     // context with no route.
-    let route = host_port(&f.url).is_some_and(|(host, port)| sys.port_open(&host, port));
+    let repo = f.repos.first().map(String::as_str).unwrap_or_default();
+    // The API and the Git routes are separate addresses; both must connect.
+    let route = [f.api_url(), f.clone_url(repo)]
+        .iter()
+        .all(|u| host_port(u).is_some_and(|(host, port)| sys.port_open(&host, port)));
     let credential = file.as_deref().is_some_and(|p| sys.can_read(p));
     let token = file.as_deref().and_then(|p| read_token(sys, p).ok());
-    let repo = f.repos.first().map(String::as_str).unwrap_or_default();
     // One fetch: the repository's head by Git, with the host's own configuration.
     let fetch = sys
         .query(
             &Cmd::new("git")
                 .args(["ls-remote", "--exit-code"])
-                .arg(format!(
-                    "{}/{}/{repo}.git",
-                    f.url.trim_end_matches('/'),
-                    f.owner()
-                ))
+                .arg(f.clone_url(repo))
                 .arg("HEAD")
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .timeout(Duration::from_secs(30)),

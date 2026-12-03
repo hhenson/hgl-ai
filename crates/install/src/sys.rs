@@ -289,14 +289,19 @@ pub trait System {
         }
         std::fs::copy(from, to).map(drop)
     }
-    /// Hold an exclusive lock on `p` (made when absent) until the returned guard is dropped;
-    /// `WouldBlock` when another holder has it.
+    /// Hold an exclusive lock on `p` until the returned guard is dropped; `WouldBlock` when
+    /// another holder has it. A directory is locked itself (opened read-only, so every path to
+    /// it names the same lock); anything else is a file, made when absent.
     fn lock_exclusive(&self, p: &Path) -> io::Result<Box<dyn std::any::Any>> {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(p)?;
+        let file = if p.is_dir() {
+            std::fs::File::open(p)?
+        } else {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(p)?
+        };
         file.try_lock().map_err(|e| match e {
             std::fs::TryLockError::WouldBlock => io::Error::from(io::ErrorKind::WouldBlock),
             std::fs::TryLockError::Error(e) => e,
