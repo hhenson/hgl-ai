@@ -234,6 +234,7 @@ impl<B: BusApi> Bridge<B> {
                 .filter_map(|s| {
                     let r = self.cfg.resolve(&s.current().1).ok()?;
                     Some(SeatRecord {
+                        profile: r.profile.clone(),
                         seat: s.name().clone(),
                         role: s.cfg.role,
                         runtime: r.runtime,

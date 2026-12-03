@@ -43,15 +43,19 @@ pub struct Note {
     /// Issue or pull request number; 0 where there is none.
     #[serde(default)]
     pub issue: u64,
+    #[serde(deserialize_with = "delivery_kind")]
     pub kind: Kind,
     /// Missing on older notes means normal priority.
     #[serde(default, skip_serializing_if = "NotePriority::is_normal")]
     pub priority: NotePriority,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
-    /// The PR's head branch on origin, for an implementor verdict.
+    /// The PR's head branch on origin, for a verdict or landing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// Pull request number for a landed note, when its task is an issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u64>,
     /// Base branch or commit for `assign`; merge commit for `landed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
@@ -68,6 +72,13 @@ pub struct Note {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sendback_class: Option<SendbackClass>,
     pub body: String,
+}
+
+// Keep newer wire kinds distinguishable from malformed envelopes. Only controller
+// intake opts into delivery; publishers and other consumers keep strict validation.
+fn delivery_kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Kind, D::Error> {
+    let name = String::deserialize(d)?;
+    Ok(name.parse().unwrap_or(Kind::Unknown))
 }
 
 /// An owner's handle (OWN-10): the name they choose to sign with, 1 to 31 characters of
@@ -112,6 +123,7 @@ impl Note {
             priority: NotePriority::Normal,
             head: None,
             branch: None,
+            pr: None,
             base: None,
             by: None,
             ready_authors: None,
@@ -123,6 +135,13 @@ impl Note {
 
     /// Check the envelope against the protocol's rules before sending.
     pub fn validate(&self) -> Result<(), ProtoError> {
+        self.validate_delivery(false)
+    }
+
+    pub fn validate_delivery(&self, allow_unknown: bool) -> Result<(), ProtoError> {
+        if self.kind == Kind::Unknown && !allow_unknown {
+            return Err(ProtoError::Note("unknown note kind".into()));
+        }
         if self.v != NOTE_VERSION {
             return Err(ProtoError::Note(format!("unsupported version {}", self.v)));
         }
@@ -156,6 +175,11 @@ impl Note {
                 self.kind
             )));
         }
+        if let Some(pr) = self.pr
+            && (pr == 0 || self.kind != Kind::Landed || self.repo.is_none() || self.issue == 0)
+        {
+            return Err(ProtoError::Note("a PR number needs a landed task".into()));
+        }
         if let Some(authors) = &self.ready_authors
             && (self.kind != Kind::Ready
                 || self.issue == 0
@@ -167,12 +191,12 @@ impl Note {
             ));
         }
         if let Some(branch) = &self.branch {
-            if !matches!(self.kind, Kind::Sendback | Kind::Approved)
+            if !matches!(self.kind, Kind::Sendback | Kind::Approved | Kind::Landed)
                 || self.repo.is_none()
                 || self.issue == 0
             {
                 return Err(ProtoError::Note(
-                    "a PR branch needs a verdict on a task".into(),
+                    "a PR branch needs a verdict or landing on a task".into(),
                 ));
             }
             check_branch(branch)?;
@@ -238,6 +262,7 @@ impl Note {
         let priority =
             (self.priority != NotePriority::Normal).then(|| format!("priority={}", self.priority));
         let branch = self.branch.as_ref().map(|b| format!("branch={b}"));
+        let pr = self.pr.map(|n| format!("pr={n}"));
         let ready_authors = self.ready_authors.as_ref().map(|authors| {
             format!(
                 "ready-authors={}:{}",
@@ -265,6 +290,7 @@ impl Note {
         .chain(class.as_deref().map(Some))
         .chain(priority.as_deref().map(Some))
         .chain(branch.as_deref().map(Some))
+        .chain(pr.as_deref().map(Some))
         .chain(self.sendback_class.map(|c| Some(c.as_str())))
         .chain(ready_authors.as_deref().map(Some))
         {

@@ -63,6 +63,7 @@ async fn setup(b: &Bus) -> (crate::Settings, Seat, Seat, Seat) {
         seats: [r1.clone(), r2.clone()]
             .into_iter()
             .map(|seat| SeatRecord {
+                profile: None,
                 seat,
                 role: Role::Reviewer,
                 runtime: Runtime::Agy,
@@ -99,6 +100,7 @@ async fn setup(b: &Bus) -> (crate::Settings, Seat, Seat, Seat) {
         class_seq: None,
         seq: Some(1),
         handoff_seq: Some(1),
+        assign_done_seq: None,
     })
     .await
     .unwrap();
@@ -111,6 +113,165 @@ fn ready(s: &crate::Settings, author: &Seat, head: &str) -> Note {
     n.issue = 980;
     n.head = Some(head.into());
     n
+}
+
+#[tokio::test]
+async fn ready_routes_once_with_or_without_a_sender_pool() {
+    for local_pool in [false, true] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let (s, author, reviewer, _) = setup(&b).await;
+        let mut host = b.hosts().await.unwrap().pop().unwrap();
+        host.host = "laptop".into();
+        let mut seat = host.seats.remove(0);
+        seat.seat = author.clone();
+        seat.role = Role::Implementor;
+        host.seats = vec![seat];
+        b.host_put(&host).await.unwrap();
+
+        let mut sender = hgl_ai_config::Github::default();
+        if local_pool {
+            sender.repos.clone_from(&s.repos);
+            sender.review_pools.clone_from(&s.review_pools);
+        }
+        let mut n = ready(&s, &author, HEAD);
+        n.recipient = s.controller.clone();
+        n.issue = 7;
+        crate::routing::redirect(&sender, &mut n, None).unwrap();
+        assert_eq!(
+            &n.recipient,
+            if local_pool {
+                &s.coord_seat
+            } else {
+                &s.controller
+            }
+        );
+        let seq = b.send(&n).await.unwrap().seq;
+        let gh = scripted(&s, HEAD, "src/lib.rs");
+        let prs = infos(&s, HEAD);
+        crate::routing::round(&gh, &s, &b, &prs).await.unwrap();
+        // Replay the source after both the direct alert and review have been published.
+        b.state_del("coord.routing").await.unwrap();
+        crate::routing::round(&gh, &s, &b, &prs).await.unwrap();
+        let notes = b
+            .read_notes(
+                &[reviewer.clone(), s.controller.clone()],
+                seq,
+                20,
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        let reviews: Vec<_> = notes
+            .iter()
+            .filter(|n| n.note.kind == Kind::Review)
+            .collect();
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].note.sender, s.coord_seat);
+        assert_eq!(reviews[0].note.recipient, reviewer);
+        assert_eq!(reviews[0].note.issue, 7);
+        assert_eq!(reviews[0].note.head.as_deref(), Some(HEAD));
+        let direct: Vec<_> = notes
+            .iter()
+            .filter(|n| n.note.body.contains("Direct Ready"))
+            .collect();
+        assert_eq!(direct.len(), usize::from(!local_pool));
+        if let Some(report) = direct.first() {
+            assert_eq!(report.note.recipient, s.controller);
+            assert!(report.note.body.contains("w1 (host laptop)"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_receipts_alert_controller_and_reviewer_once() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let s = settings();
+    let reviewer = Seat::new("r1").unwrap();
+    let receipt = |sender: Seat, recipient: Seat, body: &str| {
+        let mut n = Note::new(sender, recipient, Kind::Receipt, body);
+        n.repo = Some("alpha".into());
+        n.issue = 7;
+        n.head = Some(HEAD.into());
+        n
+    };
+    let first = b
+        .send(&receipt(
+            reviewer.clone(),
+            s.coord_seat.clone(),
+            "[kimi] Receipt: alpha#7 clean (raw body)",
+        ))
+        .await
+        .unwrap()
+        .seq;
+    let second = b
+        .send(&receipt(
+            reviewer.clone(),
+            s.controller.clone(),
+            r#"{"repo":"alpha","pr":7}"#,
+        ))
+        .await
+        .unwrap()
+        .seq;
+    for (sender, body) in [
+        ("r1", fixture("receipt.json")),
+        (
+            "desk",
+            "[desk] Sets: alpha#7 at 1f461fa7 on main 0a0a0a0a, exit 0: report".into(),
+        ),
+        ("builder-linux", r#"{"id":"build-1"}"#.into()),
+    ] {
+        b.send(&receipt(
+            Seat::new(sender).unwrap(),
+            s.controller.clone(),
+            &body,
+        ))
+        .await
+        .unwrap();
+    }
+    let gh = FakeGh::default();
+    crate::routing::round(&gh, &s, &b, &[]).await.unwrap();
+
+    // Replay a persisted rejection after its messages were published.
+    b.state_put(
+        "coord.routing",
+        &json!({
+            "after": second - 1,
+            "digest": [],
+            "outbox": {
+                "seq": second,
+                "action": {"RejectReceipt": {"to": reviewer, "diagnostic": "PROTO-19 JSON"}},
+                "line": null
+            }
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    crate::routing::round(&gh, &s, &b, &[]).await.unwrap();
+
+    let notes = b
+        .read_notes(&[reviewer.clone(), s.controller], first, 20, Duration::ZERO)
+        .await
+        .unwrap();
+    let alerts: Vec<_> = notes.iter().filter(|n| n.note.kind == Kind::Note).collect();
+    assert_eq!(alerts.len(), 4);
+    for seq in [first, second] {
+        let matching: Vec<_> = alerts
+            .iter()
+            .filter(|n| n.note.body.contains(&format!("sequence {seq}.")))
+            .collect();
+        assert_eq!(matching.len(), 2);
+        assert_ne!(matching[0].note.recipient, matching[1].note.recipient);
+        for n in matching {
+            assert_eq!(n.note.sender, s.coord_seat);
+            assert!(n.note.body.contains("Review receipt from r1 rejected"));
+            assert!(n.note.body.contains("PROTO-19 JSON"));
+            assert!(!n.note.body.contains("raw body"));
+        }
+    }
+    assert!(gh.calls().is_empty());
 }
 
 #[tokio::test]
@@ -218,6 +379,15 @@ async fn tier_read_rate_limit_retries_and_other_errors_forward() {
 
 #[tokio::test]
 async fn restricted_controller_recovers_precheck_forward_after_reviewer_goes_offline() {
+    check_precheck_forward(false).await;
+}
+
+#[tokio::test]
+async fn restricted_controller_recovers_precheck_forward_for_a_direct_ready() {
+    check_precheck_forward(true).await;
+}
+
+async fn check_precheck_forward(direct: bool) {
     use hgl_ai_bus::parse_credential;
     use hgl_ai_config::{Config, SingleUser};
     use hgl_ai_install::{
@@ -273,6 +443,9 @@ async fn restricted_controller_recovers_precheck_forward_after_reviewer_goes_off
         .unwrap();
     let mut inbox = reader.inbox(&s.controller).await.unwrap();
     let mut input = ready(&s, &author, HEAD);
+    if direct {
+        input.recipient = s.controller.clone();
+    }
     input.body = format!("[codex] (w1) Ready: alpha#7 at {HEAD}\nunit tests passed\n");
     let seq = worker.send(&input).await.unwrap().seq;
     let comments = json!([{"id":1,"created_at":"2026-01-01T00:00:01Z","user":{"login":"fleet"},"body":input.body}]);
@@ -284,13 +457,8 @@ async fn restricted_controller_recovers_precheck_forward_after_reviewer_goes_off
     let checkpoint =
         json!({"after": seq, "digest": [], "waiting": {seq.to_string(): 7}}).to_string();
     coord.state_put("coord.routing", &checkpoint).await.unwrap();
-    assert!(
-        reader
-            .peek(&s.controller, 5, Duration::ZERO)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let before = reader.peek(&s.controller, 5, Duration::ZERO).await.unwrap();
+    assert_eq!(before.len(), usize::from(direct));
 
     let mut host = admin.hosts().await.unwrap().pop().unwrap();
     host.seats.clear();
@@ -307,11 +475,18 @@ async fn restricted_controller_recovers_precheck_forward_after_reviewer_goes_off
     assert!(routed.note.body.ends_with(&input.body));
     coord.state_put("coord.routing", &checkpoint).await.unwrap();
     crate::routing::round(&gh, &s, &coord, &prs).await.unwrap();
+    // Scan the enriched controller handoff on the next round as well.
+    crate::routing::round(&gh, &s, &coord, &prs).await.unwrap();
     let deliveries = inbox.fetch(10, Duration::from_secs(2)).await.unwrap();
     let forwards: Vec<_> = deliveries
         .iter()
-        .filter(|d| d.note.kind == Kind::Ready)
+        .filter(|d| d.seq > seq && d.note.kind == Kind::Ready)
         .collect();
+    assert!(
+        deliveries
+            .iter()
+            .all(|d| !d.note.body.contains("Direct Ready:"))
+    );
     assert_eq!(forwards.len(), 1);
     assert_eq!(forwards[0].seq, routed.seq);
     assert_eq!(forwards[0].note, routed.note);

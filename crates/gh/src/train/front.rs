@@ -47,6 +47,10 @@ impl Front {
         }
     }
 
+    pub(super) fn refresh_revision(&mut self, revision: u64) {
+        self.revision = revision;
+    }
+
     fn car<'a>(&self, snapshot: &'a Snapshot) -> Option<&'a Car> {
         snapshot.train.cars.first().filter(|car| {
             snapshot.revision == self.revision
@@ -103,15 +107,11 @@ pub(crate) async fn can_land_open<G: Gh>(
     {
         return Ok(false);
     }
-    Ok(history::predict_position(
-        &s.clone_url_for(repo),
-        &car.head,
-        main,
-        gh.git_read_token(),
-        true,
+    Ok(
+        history::predict_position(&s.clone_url_for(repo), &car.head, main, gh.git_read_token())
+            .await?
+            == history::Prediction::Contained,
     )
-    .await?
-        == history::Prediction::Contained)
 }
 
 /// Execute in the landing user's configuration. Acquire the repository lock before
@@ -125,8 +125,13 @@ pub async fn land_front<G: Gh>(
     merge_until: Option<tokio::time::Instant>,
 ) -> Result<Kind> {
     let repo = &front.repo;
-    if !s.train_allowed(repo) || front.pr == 0 {
-        return Err(invalid("train landing is not allowed"));
+    if !s.train_allowed(repo) {
+        return Err(invalid(
+            "train disabled for this repository in the landing configuration (set train = true in its gate)",
+        ));
+    }
+    if front.pr == 0 {
+        return Err(invalid("invalid front pull request"));
     }
     for sha in [&front.main, &front.head] {
         hgl_ai_proto::check_head(sha).map_err(|_| invalid("invalid train landing commit"))?;
@@ -141,6 +146,7 @@ pub async fn land_front<G: Gh>(
         }
     };
     let Some(car) = front.car(&snapshot) else {
+        eprintln!("train front or queue revision changed before landing");
         lock.release().await;
         return Ok(Kind::Wait);
     };
@@ -171,8 +177,12 @@ pub async fn land_front<G: Gh>(
     ))
     .await?;
     let kind = landing.outcome.kind();
-    let Ok(landed) = landing.outcome.into_landed() else {
-        return Ok(kind);
+    let landed = match landing.outcome.into_landed() {
+        Ok(landed) => landed,
+        Err(outcome) => {
+            eprintln!("{}", land::status_line(&outcome.line));
+            return Ok(kind);
+        }
     };
     if landed.merge().head() != front.head {
         return Err(invalid("confirmed landing belongs to another train head"));

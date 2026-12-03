@@ -159,6 +159,26 @@ fn auto_land_fixture(gh: FakeGh, full: &str, main: &str) -> FakeGh {
             }
         }
         rules.insert(0, ("closingIssuesReferences".into(), Output { ok: true, stdout: r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}}}"#.into(), stderr: String::new() }, false));
+        for suffix in ["labels", "events"] {
+            let endpoint = format!("issues/980/{suffix}");
+            if !rules
+                .iter()
+                .any(|(pattern, _, _)| pattern.contains(&endpoint))
+            {
+                rules.insert(
+                    0,
+                    (
+                        format!("{endpoint}?per_page=100"),
+                        Output {
+                            ok: true,
+                            stdout: "[]".into(),
+                            stderr: String::new(),
+                        },
+                        false,
+                    ),
+                );
+            }
+        }
     }
     let mut gh = gh;
     for pr in [1, 2, 3, 7, 8, 9, 10, 980] {
@@ -166,7 +186,7 @@ fn auto_land_fixture(gh: FakeGh, full: &str, main: &str) -> FakeGh {
             .on(&format!("issues/{pr}/labels?per_page=100"), "[]")
             .on(&format!("issues/{pr}/events?per_page=100"), "[]");
     }
-    gh.on("issues/980", &json!({"number":980,"labels":[],"repository_url":format!("https://api.github.com/repos/{full}")}).to_string())
+    gh.on("issues/980", &json!({"number":980,"state":"open","labels":[],"repository_url":format!("https://api.github.com/repos/{full}")}).to_string())
 }
 
 fn locked(r: Result<LandLock, Error>) -> String {
@@ -183,6 +203,7 @@ const MERGED_ASYNC: &str = "{\"status\":\"merged\",\"details\":{\"message\":\"me
 /// A scripted GitHub under which the gate merges `alpha#7` at `HEAD`.
 fn mergeable() -> FakeGh {
     FakeGh::default()
+        .on("issues/980", r#"{"number":980,"state":"open","labels":[],"repository_url":"https://api.github.com/repos/hhenson/alpha"}"#)
         .approved_landing(
             "hhenson/alpha",
             HEAD,
@@ -282,6 +303,7 @@ impl crate::exec::Gh for Before {
 }
 
 const MERGE: &str = "01e99ea5e46457bac035ca8a2699b6b6575b32ed";
+const TEST_MERGE: &str = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
 
 async fn register_pr_author(b: &Bus, repo: &str) {
     let tree = hgl_ai_proto::TreeRecord {
@@ -301,6 +323,7 @@ async fn register_pr_author(b: &Bus, repo: &str) {
         class_seq: None,
         seq: None,
         handoff_seq: None,
+        assign_done_seq: None,
     };
     b.tree_put(&tree).await.unwrap();
 }
@@ -364,6 +387,7 @@ async fn reviewed(b: &Bus, bind_pr: bool) {
 fn entry_reads_gh(open: usize, after: impl FnOnce(FakeGh) -> FakeGh) -> FakeGh {
     let main = "{\"object\":{\"sha\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"}}";
     let mut gh = FakeGh::default()
+        .on("issues/980", r#"{"number":980,"state":"open","labels":[],"repository_url":"https://api.github.com/repos/hhenson/alpha"}"#)
         .approved_landing(
             "hhenson/alpha",
             HEAD,
@@ -498,17 +522,20 @@ const GATE_RECIPE: &str = "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"
 
 impl GateRig {
     async fn start(builder: bool) -> Option<GateRig> {
+        Self::start_with_slots(u32::from(builder)).await
+    }
+    async fn start_with_slots(slots: u32) -> Option<GateRig> {
         let h = hub()?;
         let b = bus(&h).await;
-        let builder_bus = if builder {
+        let builder_bus = if slots > 0 {
             Some(Bus::connect_url(&h.url, None).await.unwrap())
         } else {
             None
         };
-        Some(Self::with_hub(h, b, builder_bus).await)
+        Some(Self::with_hub(h, b, builder_bus, slots).await)
     }
 
-    async fn with_hub(h: Hub, b: Bus, builder_bus: Option<Bus>) -> GateRig {
+    async fn with_hub(h: Hub, b: Bus, builder_bus: Option<Bus>, slots: u32) -> GateRig {
         use hgl_ai_build::service::{self, Settings};
         use std::sync::Arc;
         let tmp = tempfile::tempdir().unwrap();
@@ -534,6 +561,7 @@ impl GateRig {
             let mut cfg = hgl_ai_config::Config::new("lab1");
             cfg.paths.work_root = root.join("work").display().to_string();
             cfg.paths.data_dir = root.join("data").display().to_string();
+            cfg.builder.concurrency = slots;
             let lanes = service::lanes(&cfg, std::path::PathBuf::from("ssh")).unwrap();
             let origin = bare.display().to_string();
             let settings = Settings {
@@ -708,10 +736,14 @@ mod authors;
 mod bot;
 #[path = "tests/live/buildwatch.rs"]
 mod buildwatch;
+#[path = "tests/live/carried.rs"]
+mod carried;
 #[path = "tests/live/disk.rs"]
 mod disk;
 #[path = "tests/live/gate.rs"]
 mod gate;
+#[path = "tests/live/inbox_held.rs"]
+mod inbox_held;
 #[path = "tests/live/intake.rs"]
 mod intake;
 #[path = "tests/live/intent.rs"]
@@ -734,6 +766,8 @@ mod ready_checks;
 mod retarget;
 #[path = "tests/live/routing.rs"]
 mod routing;
+#[path = "tests/live/signoff.rs"]
+mod signoff;
 #[path = "tests/live/table.rs"]
 mod table;
 #[path = "tests/live/tiers.rs"]

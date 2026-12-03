@@ -23,10 +23,15 @@ pub struct ReadyAuthors {
 /// Review receipt (PROTO-19), carried as JSON in a `receipt` note's body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewReceipt {
+    #[serde(default, skip_serializing_if = "ReceiptKind::is_review")]
+    pub kind: ReceiptKind,
     pub repo: String,
     pub pr: u64,
     pub head: String,
     pub main: String,
+    /// Exact predecessor commit omitted by a stack delta review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_base: Option<String>,
     pub reviewer: Seat,
     #[serde(deserialize_with = "receipt_family")]
     pub family: Family,
@@ -39,6 +44,20 @@ pub struct ReviewReceipt {
     pub findings: Vec<ReceiptFinding>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub disputes: std::collections::BTreeMap<String, DisputeOutcome>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReceiptKind {
+    #[default]
+    Review,
+    Signoff,
+}
+
+impl ReceiptKind {
+    fn is_review(&self) -> bool {
+        *self == Self::Review
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +119,8 @@ pub mod desk_exit {
 /// One seat as a host advertises it (§9).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeatRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
     pub seat: Seat,
     pub role: Role,
     pub runtime: Runtime,
@@ -126,6 +147,10 @@ pub struct SeatTurn {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub review: bool,
     pub started_at: String,
+    /// The runbook revision this turn runs under (hgl-ai#721); absent on other roles and
+    /// from older bridges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runbook: Option<crate::turns::TurnRunbook>,
 }
 
 /// A bridge process's heartbeat metadata. Older bridges advertise only the host.
@@ -212,6 +237,10 @@ pub struct TreeRecord {
     /// seat, which verdicts go to (PROTO-21). A reused tree takes the later handoff.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_seq: Option<u64>,
+    /// The stream sequence of the newest `assign` whose turn completed cleanly in this tree
+    /// (hgl-ai#467): a redelivery of that assignment after a lost ack starts no second turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assign_done_seq: Option<u64>,
 }
 
 impl TreeRecord {
@@ -243,6 +272,7 @@ impl TreeRecord {
             }
         }
         self.handoff_seq = self.handoff_seq.max(held.handoff_seq);
+        self.assign_done_seq = self.assign_done_seq.max(held.assign_done_seq);
         match (held.class_seq, self.class_seq) {
             // No note sequence to order them: keep the held class, if it has one.
             (None, None) => self.class = held.class.or(self.class),

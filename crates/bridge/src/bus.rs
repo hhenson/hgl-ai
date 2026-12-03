@@ -8,7 +8,7 @@ use hgl_ai_bus::{
     Result,
     power::{Claim, PowerEvent, Presence},
 };
-use hgl_ai_proto::{HostRecord, Note, QuotaRefusal, Seat, TaskKey, UsageRecord};
+use hgl_ai_proto::{HostRecord, Note, ProviderTurnUsage, QuotaRefusal, Seat, TaskKey, UsageRecord};
 use hgl_ai_tree::Registry;
 
 pub trait BusApi: Registry + Send + Sync + 'static {
@@ -20,7 +20,32 @@ pub trait BusApi: Registry + Send + Sync + 'static {
     fn seat_lease_stop(&self, _seat: &Seat, _finished: bool) {}
 
     fn inbox(&self, seat: &Seat) -> impl Future<Output = Result<Self::Inbox>> + Send;
+    fn routing_last(
+        &self,
+        seq: u64,
+    ) -> impl Future<Output = Result<Option<hgl_ai_proto::routing::RoutingEvent>>> + Send;
+    fn screen_delivery(
+        &self,
+        log: &hgl_ai_proto::screen::ScreenLog,
+    ) -> impl Future<Output = Result<()>> + Send;
+    fn screen_turn(
+        &self,
+        trigger: hgl_ai_proto::Kind,
+        seq: u64,
+    ) -> impl Future<Output = Result<()>> + Send;
+    /// Write the inbox watchdog's record for `seat`.
+    fn inbox_held(
+        &self,
+        seat: &Seat,
+        rec: &hgl_ai_bus::InboxHeld,
+    ) -> impl Future<Output = Result<()>> + Send;
+    /// The inbox watchdog's record for `seat`.
+    fn inbox_held_get(
+        &self,
+        seat: &Seat,
+    ) -> impl Future<Output = Result<hgl_ai_bus::InboxHeld>> + Send;
     fn send(&self, note: &Note) -> impl Future<Output = Result<()>> + Send;
+    fn send_with_id(&self, note: &Note, id: &str) -> impl Future<Output = Result<()>> + Send;
     fn state_get(&self, key: &str) -> impl Future<Output = Result<Option<String>>> + Send;
     fn precheck_rules_get(&self) -> impl Future<Output = Result<Option<(String, u64)>>> + Send;
     fn host_put(&self, rec: &HostRecord) -> impl Future<Output = Result<()>> + Send;
@@ -59,9 +84,19 @@ pub trait BusApi: Registry + Send + Sync + 'static {
     /// The live host records (`HGL_HOSTS`).
     fn hosts(&self) -> impl Future<Output = Result<Vec<HostRecord>>> + Send;
     fn usage_put(&self, rec: UsageRecord) -> impl Future<Output = Result<()>> + Send;
+    /// Publish one completed turn's record to `HGL_TURNS` (hgl-ai#728).
+    fn turn_put(
+        &self,
+        rec: &hgl_ai_proto::turns::TurnRecord,
+    ) -> impl Future<Output = Result<()>> + Send;
     fn quota_refusal(
         &self,
         event: &QuotaRefusal,
+        turn_id: &str,
+    ) -> impl Future<Output = Result<()>> + Send;
+    fn provider_turn(
+        &self,
+        event: &ProviderTurnUsage,
         turn_id: &str,
     ) -> impl Future<Output = Result<()>> + Send;
     /// How long a lease lives without a refresh (`HGL_LOCKS`' `max_age`).
@@ -105,6 +140,7 @@ pub trait LeaseApi: Send + Sync + 'static {
 
 pub trait InboxApi: Send + 'static {
     type Delivery: DeliveryApi;
+    fn allow_unknown_kinds(&mut self) {}
     /// Pre-existing unacknowledged deliveries still awaiting redelivery.
     fn startup_pending(&self) -> usize {
         0
@@ -123,6 +159,10 @@ pub trait DeliveryApi: Send + Sync + 'static {
     fn note(&self) -> &Note;
     fn seq(&self) -> u64;
     fn delivered(&self) -> u64;
+    /// When the hub stored it; an in-memory delivery says now.
+    fn published_at(&self) -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc::now()
+    }
     fn ack(&self) -> impl Future<Output = Result<()>> + Send;
     fn nak(&self, delay: Duration) -> impl Future<Output = Result<()>> + Send;
     /// Stop redelivery without acknowledging: a note that can never be handled.
@@ -138,8 +178,28 @@ impl BusApi for hgl_ai_bus::Bus {
     async fn inbox(&self, seat: &Seat) -> Result<Self::Inbox> {
         hgl_ai_bus::Bus::inbox(self, seat).await
     }
+    async fn routing_last(&self, seq: u64) -> Result<Option<hgl_ai_proto::routing::RoutingEvent>> {
+        self.routing_last(seq).await
+    }
+    async fn screen_delivery(&self, log: &hgl_ai_proto::screen::ScreenLog) -> Result<()> {
+        self.screen_delivery(log).await
+    }
+    async fn screen_turn(&self, trigger: hgl_ai_proto::Kind, seq: u64) -> Result<()> {
+        self.screen_turn(trigger, seq).await
+    }
+    async fn inbox_held(&self, seat: &Seat, rec: &hgl_ai_bus::InboxHeld) -> Result<()> {
+        self.inbox_held_put(seat, rec).await
+    }
+    async fn inbox_held_get(&self, seat: &Seat) -> Result<hgl_ai_bus::InboxHeld> {
+        Ok(hgl_ai_bus::Bus::inbox_held(self, seat).await?.0)
+    }
     async fn send(&self, note: &Note) -> Result<()> {
         hgl_ai_bus::Bus::send(self, note).await.map(|_| ())
+    }
+    async fn send_with_id(&self, note: &Note, id: &str) -> Result<()> {
+        hgl_ai_bus::Bus::send_with_id(self, note, id)
+            .await
+            .map(|_| ())
     }
     async fn state_get(&self, key: &str) -> Result<Option<String>> {
         Ok(hgl_ai_bus::Bus::state_get(self, key)
@@ -211,8 +271,14 @@ impl BusApi for hgl_ai_bus::Bus {
         }
         hgl_ai_bus::Bus::usage_put(self, &rec).await.map(drop)
     }
+    async fn turn_put(&self, rec: &hgl_ai_proto::turns::TurnRecord) -> Result<()> {
+        hgl_ai_bus::Bus::turn_put(self, rec).await.map(drop)
+    }
     async fn quota_refusal(&self, event: &QuotaRefusal, turn_id: &str) -> Result<()> {
         self.usage_quota_refusal(event, turn_id).await.map(drop)
+    }
+    async fn provider_turn(&self, event: &ProviderTurnUsage, turn_id: &str) -> Result<()> {
+        self.usage_provider_turn(event, turn_id).await.map(drop)
     }
     async fn lease_max_age(&self) -> Result<Duration> {
         hgl_ai_bus::Bus::locks_max_age(self).await
@@ -248,6 +314,9 @@ impl LeaseApi for hgl_ai_bus::Lease {
 }
 
 impl InboxApi for hgl_ai_bus::Inbox {
+    fn allow_unknown_kinds(&mut self) {
+        self.allow_unknown_kinds();
+    }
     type Delivery = hgl_ai_bus::Delivery;
     fn startup_pending(&self) -> usize {
         hgl_ai_bus::Inbox::startup_pending(self)
@@ -269,6 +338,9 @@ impl DeliveryApi for hgl_ai_bus::Delivery {
     }
     fn delivered(&self) -> u64 {
         self.delivered
+    }
+    fn published_at(&self) -> chrono::DateTime<chrono::Utc> {
+        self.published_at
     }
     async fn ack(&self) -> Result<()> {
         hgl_ai_bus::Delivery::ack(self).await

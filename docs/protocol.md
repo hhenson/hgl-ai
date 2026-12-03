@@ -103,6 +103,7 @@ before hub users takes one shared token until it moves.
 | Locks | KV `HGL_LOCKS` | file storage, history 1, `max_age` 5 min |
 | Ended | KV `HGL_ENDED` | file storage, history 1, `max_age` 15 d |
 | Usage | KV `HGL_USAGE`; stream `HGL_USAGE_LOG`, subjects `hgl.usage.>` | KV file storage, history 1; stream file storage, `max_age` 35 d, dedup window 24 h (§10) |
+| Turns | stream `HGL_TURNS`, subjects `hgl.turns.record.>` | file storage, `max_age` 14 d, `max_bytes` 256 MiB, discard old, dedup window 24 h: one immutable JSON record per completed controller, architect or triage turn (§11) |
 | Builds | KV `HGL_BUILD` | file storage, history 64: `recipe.<repo>` (TOML), `run.<id>` (summary JSON; newest 1000 kept) |
 | Canary | KV `HGL_CANARY` | file storage, history 1, no age limit, no rollup, purge or delete. No role writes it; every role reads it. `doctor` (`hub boundary`) tries a write there outside its role's rights and reports one that arrives |
 
@@ -192,7 +193,7 @@ in numeric order.
 | `receipt` | reviewer or desk → controller, reviewer → coordinator | Gate result at `head` (§7). |
 | `sendback` | controller or coordinator → implementor | Findings at `head`; fix with new commits. The controller may set `class` to move the task up (ROLE-15). |
 | `approved` | controller → implementor | Sign-off for `head` on a verified `main`. |
-| `landed` | controller → seat, `all` | Merged; carries the merge commit. The bridge removes the issue's worktrees (§5). |
+| `landed` | controller → seat, `all` | Merged; carries the merge commit, PR head and branch. The bridge removes matching worktrees (§5). |
 | `closed` | controller → seat | Closed unmerged or superseded; same removal as `landed`. |
 | `done` | any → controller | A bounded non-PR assignment finished, or a cleanup receipt. |
 | `note` | any → any | Operational fact: an alert, a `hold`, a `drain`. |
@@ -213,25 +214,34 @@ the most recent 10,000 records; `hgl-ai route show ID` searches retained records
 Both support `--json`. Source bodies, titles and branches are not copied into
 events. The existing controller digest remains unchanged.
 
-For repositories with an automatic `[github.review_pools.<repo>]` on the sender and
-the coordinator, `note send --to controller` routes `ready` and structured review
-receipts through the coordinator. The coordinator validates against the current PR
-round and forwards exceptions with the original sender, kind and head. It sends the
+The coordinator routes Readys addressed to its seat or the controller for repositories
+with an automatic `[github.review_pools.<repo>]` on the coordinator. When a sender
+lacks the local pool, its Ready reaches the controller directly. The coordinator
+reports that delivery once, naming the sender's host when known, and routes the Ready.
+Senders with the pool redirect Readys and structured review receipts to the
+coordinator. The coordinator validates against the current PR round and forwards exceptions with the original sender, kind and head. It sends the
 controller a digest of routine routes and clean landing candidates after each round.
-A Ready with `(merge only)` on its first line can return to the prior reviewer
-after a clean receipt and a matching Ready comment from a configured GitHub
-author. Its new head must have exactly two parents, the reviewed head first and
-current main or the train's requested predecessor second. The coordinator
-requests review of the merge and its resolution, including any open bot threads at
-that head.
+A Ready can return to the prior reviewer after a clean receipt and a matching
+Ready comment from a configured GitHub author when its first-parent chain reaches
+the reviewed head through merge commits only. The tip merges current main or the
+train's requested predecessor; every intermediate merged base is contained in
+current main. No `(merge only)` marker is required. The coordinator requests
+review of the merge chain and its resolutions, including any open bot threads at
+that head. Coordinator- and controller-issued merge-review receipts do not count
+as rework toward the repeat-review escalation.
 A forwarded Ready opens with the reason the controller must arrange review, the
 round number and prior reviewer when known. The original body follows, or its
 stream sequence if the body will not fit. The digest records the same handoff.
 A `ready` or receipt at a head the pull request has left is dropped with one digest
 line, once GitHub has the same pull request open into `main` (on the branch the `ready`
 was matched through) at another head and the repository still routes automatically. A
-findings receipt whose sendback check finds such a push is dropped the same way. A
-`ready` at a new head while a review is out at the previously reviewed head retargets
+findings receipt whose sendback check finds such a push is dropped the same way.
+Neither drop applies on `hgl-ai` to a receipt whose review carries to the current head
+(ROLE-11, counting the train car ahead as merged): a clean independent one is a landing
+candidate, which the gate counts once the merged commits are on `main`; any other goes
+to the controller, as does one whose proof cannot run (hgl-ai#606). Under an owner bar the
+signing architect's family counts as an author, and a stack delta review counts once its
+base is on `main`, as for the train. A `ready` at a new head while a review is out at the previously reviewed head retargets
 that review, to the same reviewer when ROLE-11 and the pool allow. A request is out
 until its reviewer sends a receipt at its head after it; a forwarded receipt counts at the
 original's place, which its `Nats-Msg-Id` `coord-routing-<seq>` names even after the original
@@ -301,14 +311,20 @@ standing Ready while it is retained.
   removed after the listing is not registered again.
 - **PROTO-14 — Removal is the bridge's.** The startup drain is bounded as above;
   a later ending note still removes the task and drops its older queued notes.
-  On `landed` or `closed` for an
-  issue, the bridge stops any turn in that task, salvages (below) its uncommitted changes and
+  On `landed`, the bridge selects implementor trees at the PR branch and review trees
+  at its head or keyed to the PR number. A branchless note leaves unidentified trees
+  alone. On `closed`, it selects the issue's trees. For selected trees it stops the turn,
+  salvages (below) its uncommitted changes and
   the commits origin lacks of its `HEAD` and of the branch it deletes, removes the worktree
   and its branch, deletes the task directory, deregisters it, and sends a
   `done` cleanup receipt to the controller. Agents do not remove trees. Before
-  acknowledging the note it records the end in `HGL_ENDED` (§8); a note of that
+  acknowledging the note it records the end in `HGL_ENDED` (§8) when no other tree
+  of that issue remains at the seat; a note of that
   task to that seat with a lower stream sequence is then moot, on any host, and
-  is acknowledged without a turn. A note of a task is held while `HGL_ENDED`
+  is acknowledged without a turn. An `assign` is idempotent per `repo#issue` and seat
+  (hgl-ai#467): a duplicate for a task the seat already holds (running, queued, on disk,
+  completed in `task.json`/`HGL_TREES`, or registered in `HGL_TREES`), or saw end, is
+  acknowledged without a turn and reported once to its sender. A note of a task is held while `HGL_ENDED`
   cannot be read, an ending note while its end cannot be recorded (PROTO-8). An ending
   note whose end `HGL_ENDED` already holds (a redelivery) is acknowledged
   without action. An ending note acts only on a tree made for a note with a
@@ -324,7 +340,10 @@ standing Ready while it is retained.
   removal first, its local branch included unless a live tree has it now; refused, the
   note is held. Every create makes the tree at the task head fetched from origin in that
   create, else at the base when the branch is not on origin (TREE-START); nothing local
-  chooses the commit. A local branch is never adopted: one left over is salvaged of the
+  chooses the commit. A new task keyed to an open PR uses its head branch. Before a turn,
+  a clean tree on a different branch may adopt it only when GitHub identifies an open
+  task PR and origin confirms its exact head. At creation, a leftover local branch is
+  salvaged of the
   commits origin lacks, then set to that head in the step that makes the checkout. Local
   branches are matched by full name (`refs/heads/<name>`). A fetch of the task branch
   that fails fails the create, and the note is held. Salvage is one step, taken before
@@ -349,8 +368,8 @@ standing Ready while it is retained.
   itself until it ends. It removes a tree only when all of these hold, in this order:
   1. The locked directory is the tree's own path and its `task.json` the listed one (seat,
      task, `seq`, `created_at`). Beside `src`, only the bridge's own entries, each of its
-     type: files `task.json`, `turn.lock`; directories `tmp/`, `build/`, `log/`,
-     `prompts/`, `build-logs/`.
+     type: files `task.json`, `turn.lock`, `work.json`, `work.lock` (PROTO-28); directories
+     `tmp/`, `build/`, `log/`, `prompts/`, `build-logs/`.
   2. No merge, rebase, cherry-pick, revert or bisect in progress; `start` a full commit id.
      An implementor tree's `HEAD` differs from `task.json`'s `start` (the task made
      commits); a review tree's is `start` (the commit it was made at).
@@ -439,6 +458,95 @@ standing Ready while it is retained.
   4. The dry run uses the same selection and lock and removes nothing. The report lists
      one `would remove <task> <path> <bytes> <reason>` per path, one `skip <path>
      <reason>` per refusal, then the totals; paths are relative to `work_root`.
+- **PROTO-28 — The bridge commits and pushes the task branch (hgl-ai#497, #498).**
+  `[bridge] work`: `agent` (the default: the agent commits and pushes, as before),
+  `assist` or `bridge`. In `assist` and `bridge`, for an implementor tree:
+  1. At turn start the bridge writes the turn's seat, family and model to `work.json`.
+     A prompt opens with what the last step held, if anything.
+  2. `hgl-ai work checkpoint --message-file F`, run in the turn, commits every change in
+     `src/` (`git add --all`; ignore rules apply) with the agent's message and pushes.
+     `hgl-ai work status` prints the branch, HEAD, origin's head, an operation in
+     progress, the changed files, a push owed and what was held.
+  3. When the agent exits, ended by itself, the time limit or the memory cap, with every
+     process of the turn gone, the bridge commits what is left under the turn lock. The
+     subject is `wip: <repo>#<issue> turn end (<seat>)`. A clean tree gets no commit. A
+     turn stopped by an ending note or a shutdown gets no step.
+  4. Every step takes `work.lock`, then reads the head. A commit carries the trailers
+     `Hgl-Ai-Seat`, `Hgl-Ai-Model` and `Hgl-Ai-Task`; lines of the agent's message that
+     look like them are dropped. It uses the host's git identity (the fleet bot) and runs
+     no hook: every git command of a step, the fetch of origin's head included, sets
+     `core.hooksPath=/dev/null` and `core.fsmonitor=false`.
+  5. The checkout is the step's: it takes git's own `index.lock` and holds it through the
+     checks, the staging, the branch move and the index installation, so no checkout,
+     merge, abort or staging of anyone else's can start. `HEAD.lock` is taken after the
+     staging: a checkout or abort already past its index write when the step began (about
+     to move HEAD, or to drop `MERGE_HEAD`) finishes while the step stages, and the step
+     then sees it. Each lock is published whole, already carrying the step's mark (written
+     to a private file, hard-linked to the lock's path, which fails when the path exists).
+     A lock held by anyone else refuses the step; the step never removes a lock without
+     its mark (git owns it, even with its descriptor closed while it waits for an editor).
+     A marked one was left by a dead step (steps are serialized by `work.lock`): every step
+     removes them first, before any early return, and so does the turn start, under
+     `work.lock`, before it refreshes the branch. In order:
+     - The head is the task branch's own tip, pinned as it is read
+       (`refs/hgl-ai/head/<local>` from `refs/heads/<local>`); it must hold the commits
+       `work.json` records as on origin (`pushed`) and as owed (`pending`), else the step
+       is blocked as rewritten history, naming the commit.
+     - The merge state is read; changes are staged and checked in a private index (named
+       afresh each step; leftovers removed) and made into a commit object on the head with
+       that merge state's heads.
+     - Under `HEAD.lock`, taken now: HEAD names the task branch (read from its file), the
+       merge state is still the one read, and no git process runs in the checkout (its
+       working directory inside it: `/proc` on Linux, `lsof` elsewhere; a listing that
+       cannot be read counts as one). Else nothing is written: the locks go, so a writer
+       still running (a checkout or abort past its index write) can finish, and the step
+       is deferred to the next one. A recovery defers the same way, keeping the journal.
+       On Linux every process of the checkout is visible only from the bridge's PID
+       namespace or above (agents' processes run in it or below it); the bridge gives it
+       to each turn as `HGL_AI_PIDNS`. A step in any other namespace (a command sandboxed
+       in one of its own, as Codex runs each) or given none defers the same way: the
+       bridge's step at turn end, which runs in that namespace, makes the decision.
+     - The commit is pinned (`refs/hgl-ai/owed/<local>`, kept until origin holds it) and
+       journaled in `work.json` (`committing`).
+     - The branch moves by compare-and-set from the head read, only with no unmerged
+       entries and the merge state exactly the journaled one. `HEAD.lock` alone is let go
+       for that update (git locks HEAD to log it) and taken again; HEAD no longer on the
+       task branch then, its lock busy, or the update failing with the branch still at the
+       parent (its ref locked for a moment), fails the step with the journal kept.
+     - Then, with the merge state still the commit's and the index still the one it was
+       made from (by SHA-256), the private index is renamed onto the index; then the
+       commit's own merge state goes (a `MERGE_AUTOSTASH` saved to the stash list first, as
+       `git merge --quit` saves it).
+
+     Refused before the branch moved, nothing changed and the journal goes. The journal is
+     replaced by the debt only after every ancestry check, in one write. The next step
+     finishes a journaled commit first, the same way and under the same locks (HEAD
+     verified under `HEAD.lock` before anything is written): on the branch, or at its
+     parent with every path it changed as it left them in the tree, it is applied and
+     finished; otherwise the branch is left. It is owed in every case, and a
+     HEAD lacking it is refused. Every ancestry lookup the record needs (against the owed
+     and the pushed commit) runs before the journal goes; one that fails fails the step
+     and keeps the journal and the debt. No reflog is read. The patch is read with
+     `--submodule=short`, and a gitlink's directory has no size; its file sections pair
+     with `--name-status -z` entries (a typechange is two sections of one path), and
+     counts that differ fail the step. Refused, with the files or lines named (bounded,
+     escaped): an empty message; unmerged paths; conflict markers, of each path's
+     `conflict-marker-size`, in a merge's resolution; a file or added line `[github]
+     hygiene_files`/`hygiene_lines` matches; a file over `[bridge] max_file_bytes`
+     (default 5 MB). HEAD detached or on another branch, or a rebase, cherry-pick, revert
+     or bisect in progress, is blocked. At turn end the tree stays as it is, and
+     `work.json` `held` records why for the next prompt.
+  6. A commit the agent made on the tree's branch is adopted and pushed. A push is
+     `git push origin <head>:refs/heads/<branch>`, never forced, made only when origin's
+     branch lacks HEAD. HEAD is written as owed (`pending`) after the commit and before
+     origin is read, replacing only a debt it holds, and cleared once origin holds it. A
+     step stopped between the two finds origin holding the commit and
+     pushes nothing again; one stopped before the push pushes once. A branch pushed by the
+     turn itself is not pushed again.
+  7. Origin's branch with commits HEAD lacks refuses the push: the commit stays local and
+     `held` names both commits; the commit stays owed. Each step's outcome replaces
+     `held`. `pushed` and `pending` belong to one branch (`work.json` `branch`); a tree on
+     another branch starts them anew.
 
 ## 6. Seats and failover
 
@@ -520,6 +628,10 @@ standing Ready while it is retained.
 }
 ```
 
+  For a stack delta review, include `review_base` with the full predecessor SHA
+  used for the diff. The gate counts a clean delta receipt once that SHA is
+  reachable from the current `main`. Full reviews omit `review_base`.
+
   `findings` and `disputes` are optional. In each finding, `rule` is an
   existing pre-check ID that should have caught it. Omit `rule` for an
   uncovered finding. Mark every disputed ID `upheld` or `false-positive`.
@@ -527,12 +639,33 @@ standing Ready while it is retained.
   with the screened head and main and the dispute decisions.
 
   `verdict` is `clean` or `findings`. `family` is the model's vendor family
-  (`claude`, `gpt`, `gemini`); the controller checks it against the author's.
+  (for example `claude`, `gpt`, `gemini`, `kimi`), which the controller checks
+  against the author's. `hgl-ai note send --kind receipt` requires this JSON or
+  the batch form below. In a review checkout, the CLI checks the PR number
+  against the assigned review task. The coordinator alerts the sender and
+  controller when it encounters an invalid review receipt in either inbox.
   The merge gate reads receipts from the controller's and coordinator's notes in `HGL_NOTES`
   (14 days): `receipt` notes whose body holds this JSON (alone, or inside text or
   a fenced block) for the pull request, whose `reviewer` is the seat that sent
   the note. The authors' families are those the bridges record in the task's
   implementor trees (`families` in `task.json` and `HGL_TREES`).
+
+  Architect sign-off uses the same JSON with `"kind":"signoff"` and
+  `"verdict":"clean"`. `gh signoff` posts one comment at the full head before
+  sending the receipt to the controller. The gate checks the sender against the
+  registered architect role and family, including when the architect authored
+  the PR. Sign-off applies to the recorded head and can carry through
+  verified, conflict-free ROLE-11 merges that leave the PR's own diff unchanged.
+  An explicit GitHub approval from the owner at the current head also satisfies the gate.
+  Independent review still applies when `review_receipt` is enabled.
+
+  The owner-question gate covers the PR, GitHub closing references, explicit
+  `--closes`, and, for same-repository PRs, registered and recorded task
+  bindings and issue numbers from the branch. A configured label or an open
+  `HGL_THREADS` question blocks landing. Failed reads block landing. If only
+  the branch names an issue and its initial label read returns 404, the gate
+  still checks hub questions for that issue. `hgl-ai ask` in a task tree uses
+  that task's `repo#number` when `--issue` is omitted.
 
   A batch receipt has the same `repo`, `main`, `reviewer`, `family`, `model`
   and `limitations` fields. It has `batch` (the batch number), `tip` (the full
@@ -565,18 +698,22 @@ standing Ready while it is retained.
 | Key | Writer | Content |
 | --- | --- | --- |
 | `main` | controller | `updated <UTC>`, then `<repo> main <sha>` lines and the wrapper's pins. Rewritten after each merge. |
-| `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). With a train, then `# pipeline <UTC>` and `# car <JSON>` lines (below). At most every 5 min; stale after 15 min. |
+| `prs` | coordinator service | `# read <UTC>`, `# cost <n> remaining <n> resetAt <ISO>`, then rows `REPO NUMBER HEAD draft\|open BOT UNRESOLVED CHECKS UPDATED`, each followed by `# pr REPO NUMBER PASSED TOTAL` (checks passed and in all; none without a rollup; a reader skips later fields). `# taskpr REPO ISSUE PR` associates a task with the same-repository open PR on its implementor tree's current branch. With a train, then `# pipeline <UTC>` and `# car <JSON>` lines (below). A complete scan may add `# train-idle<TAB>REPO` to defer empty train discovery for five minutes. Stale after 15 min. |
 | `authors.<repo>.<number>` | coordinator under its routing lock | Append-only authorship for a pull request or issue number: sorted `task ISSUE` and `family FAMILY` lines (optionally first-writer seat and model after the family). CAS union only; no head, narrowing, replacement or deletion. |
 | `coord.gate.<repo>` | acting train passes | JSON array, at most 64: the gate's last result per pull request (head, base, word, retry, approved, building, one-line reason and line, redacted and bounded). Written under the landing lock; the `# car` lines are made from it. |
+| `train.<repo>` | acting train passes | Console mirror (and legacy migration source) of `landing.<repo>.t`, written under the same landing fence so the `viewer` user's `train.*` watch stays current without letting a superseded holder overwrite it. `train.order.<repo>` is the separate preferred order beside it. |
 | `coord.routing` | coordinator service | Note cursor, pending review route and controller digest. The coordinator saves progress under `lock.coord.routing`. |
 | `landed.log` | controller | `<UTC> <repo> #<pr> <merge sha>` per merge, followed by a tab and the review record JSON. Readers also accept older four-field rows. |
-| `hold` | coordinator, controller | Present while the GitHub API allowance is spent; value is the reset time. Defer every call that can wait. |
+| `hold` | coordinator, controller | The coordinator alerts the controller and holds until reset at 20% of the GraphQL limit or the configured point floor, whichever is higher. Defer every call that can wait. |
 | `mode` | controller | `normal` (default) or `drain`: finish in-flight work, take nothing new. |
-| `backlog` | coordinator service | Open issues by label and the claimable queue (docs/owner.md §3). Every 15 min. |
+| `backlog` | coordinator service | Open issues by label, the claimable queue, and `# unassigned REPO NUMBER` for open ready-labelled issues without a GitHub assignee (docs/owner.md §3). Every 15 min. |
+| `dispatch.idle` | coordinator service | JSON observation time and idle start per seat, with delivery flags for the controller and owner alerts. |
 | `tasks` | coordinator service | The last note about each task with a worktree: rows `REPO ISSUE KIND SENDER RECIPIENT AT`, tab-separated, sorted; then `# tree HOST SEAT REPO ISSUE implement\|review CREATED KIND SENDER RECIPIENT AT` per worktree (no path; the newest note about the task that the seat sent or got, or that went to `all`; `-` with none). Read from the notes stream every 10 s; written when it changes. |
 | `decisions.log` | controller, console | The controller's decision log (OWN-8): newest 2000 lines. |
+| `controller.runbook`, `controller.runbook.r<N>` | `hgl-ai runbook publish`, as the lander only | The controller's runbook and fleet policy, one versioned JSON document (docs/owner.md §5); `.r<N>` keeps each revision. |
 | `landing.<repo>.<pr>` | `gh land`, `gh merge-if-clean` | JSON `{"head","merge","done","by","sent","uuid","last_failure","retired","branch","pins","notes_at","landed_body","config_revisions","hosted_advisory","task","updated_at"}`: what a landing has done. Written under the landing lock from right before the merge call, every write fenced (below), by the intent's state table only (crates/gh/src/intent.rs); deleted when every step is done. An optional `hosted_advisory` keeps the gate's report for the landed note. A failed request records its UUID and sanitized reason in `last_failure`. A confirmed failure retires the matching intent with `retired: true` at the same key, readable until the next attempt. |
 | `landing.<repo>.batch-<n>` | `gh batch` | Review batch main, tip, member heads and tasks, draft PR, drop history and pending operation. The largest allocated number is the repository's counter. The landing lock fences writes. |
+| `landing.<repo>.t` | acting train passes | JSON `{"cars","pending","left","view"}`: the durable train (cars in landing order, the pending merge/reset/sendback operation, departures with their reason) and `view.rows`, the console's rows as the last pass published them (the same JSON as a `# car` line). Written under the landing lock and fenced by the landing epoch (hgl-ai#765), then mirrored under the same fence to `train.<repo>`. Readers fall back to `train.<repo>` only while `landing.<repo>.t` has never been written. |
 | `landing.<repo>.e` | the landing lock | The epoch: JSON `{"holder","at","generation","locks"}`, written when the lock is taken; its sequence is the holder's fence token. Never a record; scans skip it. |
 | `landing.<repo>.p` | the landing lock | The fence check's probe. Never written on a hub that fences. |
 | `botreq.<digest>` | owner bot worker | An explicit exact-head bot request intent. The owner worker uses it for recovery and removes it after recording the request. |
@@ -592,7 +729,9 @@ task ledger before routing filters or cursor advancement, without a head or PR l
 round fills every live tree's task ledger, binds PRs only from PR-addressed stamps or trees
 on their branches, and adds trusted Ready-comment families without binding tasks. Manual
 routing (the coordinator is the controller's seat or a reserved address) records the same
-and routes nothing. A comment declares a family only in a whole field: `family gpt`, `GPT
+and routes nothing. From the inbox, an implementor can retry Ready for an open PR
+without a task tree. This uses the existing authorship ledger and Ready comment.
+A comment declares a family only in a whole field: `family gpt`, `GPT
 family`, or a family beside its `<family>-` model; a model alone declares none, and an
 invalid declared value records nothing from the comment. The gate
 requires the PR ledger's own task line, then reads PR and task ledger families plus live
@@ -601,9 +740,11 @@ empty author set or malformed ledger blocks; neither merge nor close deletes led
 
 Builders write verdicts to both buckets until cutover. Gate readers prefer a final `HGL_VERDICTS` verdict, then a final legacy verdict; otherwise they use the newest matching non-final copy by the hub's write time. Only builder users may write either copy.
 
-`# car <JSON>` is one pull request scheduled to land, for the console's page: per
+`# car <JSON>` is one pull request scheduled to land, for the console's page; the same
+rows are in `train.<repo>`'s `view` (hgl-ai#735): per
 repository with a train, the cars in order, then open PRs in preferred and Ready order,
 then open departures waiting for a Ready. Fields: `repo`, `pr`, `position`, `car`,
+`preference` (optional rank in the admission preference list),
 `head`, `base`, `tier`, `author`, `state`, `why`, `receipt`, `bot`, `builds`
 (`platform`, `state`, `builder`, `job`), `since` (this state at this head),
 `ready`, `gate`; absent ones are unknown. The coordinator writes the lines in
@@ -623,7 +764,7 @@ and proposed main.
 
 `BOT` is `clean`, `findings`, `running`, `requested`, `none` or `limit`. `requested` means an owner-authored bot request marker for this head was seen; `none` is pending a request. The coordinator samples early and late comments, so the request command also checks all comments before posting. `CHECKS` is
 `pass`, `fail`, `pending` or `none`. A `#` line a reader does not know is skipped,
-so the `# pr` and `# tree` lines are invisible to older readers.
+so the `# pr`, `# taskpr` and `# tree` lines are invisible to older readers.
 
 Intake scans open issues and PRs across `[github].repos` every 15 minutes under
 `hold`. The first scan looks back 15 minutes. Later scans resume from the saved
@@ -675,10 +816,12 @@ included. The epoch also names the lease's generation (the `HGL_LOCKS` revision 
 created it). Each attempt to install it reads it, then confirms the lease ours, then writes
 by a compare-and-set at the revision read; a later generation in the same bucket stops the
 landing. So a delayed former holder cannot install its epoch after a later holder's. Every
-write and delete of a `landing.<repo>.<pr>` record publishes with
+write and delete of a `landing.<repo>.<pr>`, `landing.<repo>.batch-<n>` or `landing.<repo>.t`
+record publishes with
 `Nats-Expected-Last-Subject-Sequence: <token>` and
 `Nats-Expected-Last-Subject-Sequence-Subject: $KV.HGL_STATE.landing.<repo>.*`, and its
-sequence is the next token. The filter is one token, so a repository `alpha.docs` is not
+sequence is the next token. The `train.<repo>` console mirror publishes with the same fence
+headers (without advancing `<token>`, as it sits outside `landing.<repo>.*`). The filter is one token, so a repository `alpha.docs` is not
 under `alpha`'s. The store refuses the write (error 10071) once any other write under it
 came first: a later holder's epoch, or a manual `state put` or `state del`. A refused write
 stops the landing (`LeaseLost`) and is never retried. A write that gets no answer is the
@@ -690,7 +833,7 @@ write to `landing.<repo>.p` is refused; taking the lock, or the write, fails whe
 check does. It is a precondition of landings that the hub never goes below 2.11.7 while
 one runs. Hold landings and wait for active landings to finish before recreating or
 replacing hub stores. `hgl-ai doctor` fails a hub below the floor (`hub version`). The
-epoch and probe keys fit wherever a record key does. `landed.log` and `main` are global
+epoch, probe and train keys fit wherever a record key does. `landed.log` and `main` are global
 keys, not fenced. `landed.log` gains a line (from a confirmed merge) and
 is trimmed in one compare-and-set, with nothing written when the line is there. `main` is
 written at the revision read before GitHub was read (a deleted key's included). The hold
@@ -774,8 +917,9 @@ locks and pins. `gh land --no-pins` and `gh merge-if-clean` on a pin source
 keep the record and report "pins owed", which is not a failure. `gh pins sync`, once the pins are
 current or landed, takes each such repository's lock in turn (each once), marks `PINS` on
 the evidence and retires the record; `gh land` does the same through it. It marks or
-retires only the controller's valid Merged records with every step done whose merge
-`landed.log` does not contradict; one marked before a crash is retired. The evidence is
+retires only a valid Merged record with every step done whose merge `landed.log` does not
+contradict, whatever its lander (a train landing records the coordinator's); one marked
+before a crash is retired. The evidence is
 read at one commit of the wrapper's `main`, and every commit must be a full id. A failure
 stops the sync at once. The pin branch moves only by fast-forward; one that does not is
 refused, not overwritten. A retry reuses the branch only if its tip has the exact `main` commit
@@ -1001,6 +1145,12 @@ the current implementor, PR head, main and standing Ready. The hub record
 `coord.precheck.<digest>` tracks the bot wait and at most two sendbacks per PR.
 A sendback reserves its slot before posting a marked PR comment. A retry
 recognizes the allowed author's marker and the retained note's message ID.
+If replanning a current parked Ready produces neither a review nor a more
+specific handoff, the coordinator escalates it with `no automatic review route`
+instead of leaving it waiting without a disposition. A `ready` from a seat that
+holds a review request on the PR, and is not its implementor, is review-done:
+dropped with no escalation or re-route (hgl-ai#695). Reviewers still send
+receipts.
 
 A pre-check sendback carries `sendback_class: "precheck"`. It goes to the current
 author and carries no task difficulty. Review sendbacks omit this field and
@@ -1011,3 +1161,31 @@ remaining after the second sendback accompany the review request.
 
 `precheck.shadow.<sequence>` queues a judgement snapshot for the coordinator's
 shadow worker. The worker removes the matching revision after evaluation.
+
+Profile seats advertise an optional profile name with their runtime, family,
+and model. Login usage and refusal records carry the optional profile. Endpoint
+turn usage events carry the provider, family, model, and
+reported input and output token counts on the usage stream. Provider family
+names follow `[a-z][a-z0-9-]{0,22}`; older hosts must be upgraded before a new
+family appears in records.
+
+## 11. Turn records
+
+A bridge publishes one immutable record per completed turn of a controller, architect
+or triage seat (and of any seat `[turns] seats` adds) to `hgl.turns.record.<turn-id>`;
+the console's hub user alone reads `HGL_TURNS`. The turn id is
+`<UTC>-<host>-<seat>-<pid>-<n>`; it is also the `HGL_AI_TURN` marker of the turn's
+processes. A record has `v` 1, `id`, `host`, `seat`, `role`, `runtime`, `family`,
+`model`, optional `effort`, `target` (`{"kind":"inbox"}` or
+`{"kind":"tree","repo","issue","review"}`), `started_at`, `ended_at`, `duration_ms`,
+`outcome` (`clean`, `quota`, `failed`, `blocked`, `prep-failed`, `cannot-start`,
+`stopped`, `shutdown`, `busy`), `trigger` (at most 32: `seq`, `delivery`, `kind`,
+`from`, `to`, optional `repo`, `issue`, `at`, one-line `preview`), `actions` (at most
+128: `note`, `github`, `command`, `decision` or `status`, each with `at`), optional
+`summary` (8 KiB), `error` (512 B) and `thinking`, optional `runbook`
+(`{"key":"controller.runbook","revision":N}`, revision 0 the built-in fallback, absent
+before prompt construction), and `files_changed`. Writers redact every free-text
+field (credentials, home paths, the turn directory as `$TASK`, other absolute paths as
+`[path]`), bound the whole record to 64 KiB and publish it at the turn's end; a
+publish failure never fails the turn. The console redacts again before serving.
+Thinking capture (runtime summaries with provenance) is a later phase.

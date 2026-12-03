@@ -9,10 +9,18 @@ use hgl_ai_proto::build::{KV_BUILD, KV_VERDICTS};
 use hgl_ai_proto::{
     HUB_API_PREFIX, HostRecord, KV_CANARY, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS,
     KV_PRECHECK, KV_PRECHECK_REQUESTS, KV_PRECHECK_RUNS, KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS,
-    KV_TREES, KV_USAGE, STREAM_NOTES, STREAM_OWNER, STREAM_USAGE,
+    KV_TREES, KV_USAGE, STREAM_NOTES, STREAM_OWNER, STREAM_TURNS, STREAM_USAGE,
 };
 
 use crate::users::Role;
+
+/// An active build recipe stored on the hub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveRecipe {
+    pub repo: String,
+    pub content: Vec<u8>,
+    pub revision: u64,
+}
 
 pub trait Hub {
     /// Connect with the host configuration (client install).
@@ -63,8 +71,19 @@ pub trait Hub {
     }
     /// Doctor, on the hub's host (`hub clients`): the live hosts' records.
     fn hosts(&self, cfg: &Config) -> impl Future<Output = Result<Vec<HostRecord>, String>>;
+    /// Doctor: every active recipe in the build bucket.
+    fn active_recipes(
+        &self,
+        cfg: &Config,
+    ) -> impl Future<Output = Result<Vec<ActiveRecipe>, String>>;
     /// Doctor (`hub version`): the version the hub's server reports.
     fn server_version(&self, cfg: &Config) -> impl Future<Output = Result<String, String>>;
+    /// Doctor (`train runner`): who holds `repo`'s landing lock now.
+    fn train_holder(
+        &self,
+        cfg: &Config,
+        repo: &str,
+    ) -> impl Future<Output = Result<Option<String>, String>>;
 }
 
 /// A consumer on the telemetry streams that lives on without its page: durable, or with an
@@ -292,9 +311,10 @@ async fn jetstream_of(cfg: &Config) -> Result<async_nats::jetstream::Context, St
 }
 
 /// Every stream `doctor` looks for, and every bucket.
-const STREAMS: [&str; 4] = [
+const STREAMS: [&str; 5] = [
     STREAM_NOTES,
     STREAM_OWNER,
+    STREAM_TURNS,
     STREAM_USAGE,
     hgl_ai_proto::STREAM_ROUTING,
 ];
@@ -512,6 +532,14 @@ impl Hub for BusHub {
         Ok(())
     }
 
+    async fn train_holder(&self, cfg: &Config, repo: &str) -> Result<Option<String>, String> {
+        let bus = Bus::connect(cfg).await.map_err(|e| e.to_string())?;
+        bus.lock_snapshot(&hgl_ai_proto::land_lock_key(repo))
+            .await
+            .map(|lease| lease.map(|l| l.holder().to_string()))
+            .map_err(|e| e.to_string())
+    }
+
     async fn slack_startup(&self, cfg: &Config) -> Result<Option<String>, String> {
         let bus = Bus::connect(cfg).await.map_err(|e| e.to_string())?;
         bus.state_get(hgl_ai_proto::SLACK_STARTUP_KEY)
@@ -638,6 +666,22 @@ impl Hub for BusHub {
         let bus = Bus::connect(cfg).await.map_err(|e| e.to_string())?;
         bus.hosts().await.map_err(|e| e.to_string())
     }
+
+    async fn active_recipes(&self, cfg: &Config) -> Result<Vec<ActiveRecipe>, String> {
+        let bus = Bus::connect(cfg).await.map_err(|e| e.to_string())?;
+        let mut recipes = Vec::new();
+        for key in bus.build_keys("recipe.").await.map_err(|e| e.to_string())? {
+            let Some(entry) = bus.build_get(&key).await.map_err(|e| e.to_string())? else {
+                continue;
+            };
+            recipes.push(ActiveRecipe {
+                repo: key["recipe.".len()..].to_string(),
+                content: entry.value,
+                revision: entry.revision,
+            });
+        }
+        Ok(recipes)
+    }
 }
 
 #[cfg(test)]
@@ -663,8 +707,12 @@ pub(crate) mod fake {
         pub boundary: Result<Option<Boundary>, String>,
         /// What [`Hub::hosts`] answers when reachable.
         pub hosts: Vec<HostRecord>,
+        /// What [`Hub::active_recipes`] answers when reachable.
+        pub active_recipes: Vec<ActiveRecipe>,
         /// What [`Hub::server_version`] answers when reachable.
         pub version: String,
+        /// What [`Hub::train_holder`] answers when reachable.
+        pub train_holder: Option<String>,
     }
 
     impl FakeHub {
@@ -683,7 +731,9 @@ pub(crate) mod fake {
                     wrote: Vec::new(),
                 })),
                 hosts: Vec::new(),
+                active_recipes: Vec::new(),
                 version: "2.15.3".into(),
+                train_holder: None,
             }
         }
         pub fn down() -> Self {
@@ -716,6 +766,14 @@ pub(crate) mod fake {
             _credential: hgl_ai_bus::Credential,
         ) -> Result<(), BusError> {
             self.answer("credential", cfg)
+        }
+        /// Not in `calls`, as `server_version`.
+        async fn train_holder(&self, cfg: &Config, _repo: &str) -> Result<Option<String>, String> {
+            if self.reachable {
+                Ok(self.train_holder.clone())
+            } else {
+                Err(format!("unreachable at {}", cfg.hub.url))
+            }
         }
         /// Not in `calls`: the other checks' order is what those record.
         async fn server_version(&self, cfg: &Config) -> Result<String, String> {
@@ -769,6 +827,11 @@ pub(crate) mod fake {
         async fn hosts(&self, cfg: &Config) -> Result<Vec<HostRecord>, String> {
             self.answer("hosts", cfg)
                 .map(|()| self.hosts.clone())
+                .map_err(|e| e.to_string())
+        }
+        async fn active_recipes(&self, cfg: &Config) -> Result<Vec<ActiveRecipe>, String> {
+            self.answer("active_recipes", cfg)
+                .map(|()| self.active_recipes.clone())
                 .map_err(|e| e.to_string())
         }
     }

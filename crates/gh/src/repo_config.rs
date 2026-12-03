@@ -114,7 +114,8 @@ async fn superseded<G: Gh>(gh: &G, full: &str, merge: &str, main: &str) -> Resul
 }
 
 /// Compare the merge against its first parent, then import only content still on main.
-/// Missing files leave the existing hub configuration in place.
+/// An hgl-ai merge also activates configured and currently active repositories' recipes
+/// kept in its `recipes/` directory. Missing files leave existing hub configuration in place.
 pub(crate) async fn activate<G: Gh>(
     gh: &G,
     settings: &Settings,
@@ -126,8 +127,30 @@ pub(crate) async fn activate<G: Gh>(
     let full = settings.full(repo);
     let mut parent = None;
     let mut imports = Vec::new();
-    for config in [ConfigFile::Recipe, ConfigFile::Release] {
-        let (path, key) = config.location(repo);
+    let mut target_repos = vec![repo.to_string()];
+    if repo == "hgl-ai" {
+        target_repos.extend(
+            settings
+                .repos
+                .iter()
+                .filter(|configured| *configured != repo)
+                .cloned(),
+        );
+        for key in bus.build_keys("recipe.").await? {
+            let active = &key["recipe.".len()..];
+            if hgl_ai_proto::build::check_repo(active).is_ok()
+                && !target_repos.iter().any(|repo| repo == active)
+            {
+                target_repos.push(active.to_string());
+            }
+        }
+    }
+    let configs = target_repos
+        .into_iter()
+        .map(|repo| (repo, ConfigFile::Recipe))
+        .chain(std::iter::once((repo.to_string(), ConfigFile::Release)));
+    for (target_repo, config) in configs {
+        let (path, key) = config.location(&target_repo);
         let Some(file) = file_at(gh, &full, &path, merge.merge()).await? else {
             continue;
         };
@@ -163,7 +186,7 @@ pub(crate) async fn activate<G: Gh>(
         }
         let text =
             std::str::from_utf8(&bytes).map_err(|_| invalid(format!("{path} is not UTF-8")))?;
-        config.validate(repo, text)?;
+        config.validate(&target_repo, text)?;
         lock.confirm("activating the landed repository configuration")
             .await?;
         let revision = if let Some(entry) = active.as_ref().filter(|entry| entry.value == bytes) {

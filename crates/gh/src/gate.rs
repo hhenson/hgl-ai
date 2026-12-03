@@ -26,17 +26,20 @@
 //! needs; [`evaluate`] fetches facts until it decides, and acts unless it is a dry run.
 
 mod carry;
+mod owner_questions;
+mod signoff;
+pub(crate) mod stack;
 
 use std::collections::BTreeMap;
 
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::redact::single_line;
-use hgl_ai_proto::{Family, ReviewReceipt, Verdict};
+use hgl_ai_proto::{Family, ReceiptKind, ReviewReceipt, Verdict};
 use serde_json::Value;
 
 use crate::builds::Requests;
 pub use crate::builds::{GateBuilds, VerdictState};
-use crate::exec::{self, Gh};
+use crate::exec::{self, Gh, MergeRequest};
 use crate::guard::Guard;
 use crate::intent::{self, Change, Lander};
 use crate::landing::{self, Put, Verdict as Landing};
@@ -444,6 +447,8 @@ pub struct Facts {
     pub threads: Option<BlockingThreads>,
     /// How many commits `main` has that the head does not.
     pub behind: Option<u64>,
+    /// An open PR contributing unlanded commits at this position, once checked.
+    pub predecessor: Option<Option<u64>>,
     /// Parents of the pull request's head.
     pub parents: Option<Vec<String>>,
     pub verdicts: Option<Vec<VerdictResult>>,
@@ -457,8 +462,10 @@ pub struct Facts {
     /// Where the head merges `main` into a reviewed parent: the pull request's files since
     /// the merge base of that parent, and what `main` gained since then.
     pub update_files: Option<(FileList, FileList)>,
-    /// The review receipts for this pull request, or why they could not be read.
+    /// Receipts for this PR, with clean delta receipts restricted to bases on actual main.
     pub receipts: Option<std::result::Result<Vec<SeenReceipt>, String>>,
+    pub(crate) signoff: Option<signoff::Signoff>,
+    pub(crate) owner_question: Option<Option<owner_questions::OwnerQuestion>>,
     /// The model families of the task's authors, or why they could not be read.
     pub authors: Option<std::result::Result<Vec<Family>, String>>,
     /// The verified first-parent chain, excluding the head and ending at the reviewed commit.
@@ -472,6 +479,7 @@ pub enum Need {
     Tier,
     Unresolved,
     Behind,
+    Predecessor,
     Parents,
     Verdicts,
     Checks,
@@ -480,6 +488,8 @@ pub enum Need {
     Diff,
     UpdateFiles,
     Receipts,
+    Signoff,
+    OwnerQuestion,
     Authors,
     ReceiptCarry,
 }
@@ -633,11 +643,20 @@ pub enum GateFailure {
     ChecksFailed,
     BuildFailed,
     BuildNotRun,
+    Stacked,
 }
 
 impl GateFailure {
+    pub(crate) fn carries_ready(self) -> bool {
+        matches!(
+            self,
+            Self::Unresolved | Self::ChecksFailed | Self::BuildNotRun | Self::Stacked
+        )
+    }
+
     pub(crate) fn reason(self) -> &'static str {
         match self {
+            Self::Stacked => "stack predecessor has not landed",
             Self::Blocked => "gate blocked",
             Self::Review => "review receipt rejected",
             Self::Findings => "review findings",
@@ -672,6 +691,7 @@ pub struct Outcome {
     /// ([`Outcome::approved`]).
     approved: bool,
     pub(crate) waiting_for_verdict: bool,
+    pub(crate) missing_platforms: Vec<hgl_ai_proto::build::Platform>,
 }
 
 pub use crate::landing::LandedMerge;
@@ -733,6 +753,7 @@ impl Outcome {
             landed: None,
             approved: false,
             waiting_for_verdict: false,
+            missing_platforms: Vec::new(),
             failure: GateFailure::Blocked,
         }
     }
@@ -771,6 +792,7 @@ impl Outcome {
             landed: Some(m.clone()),
             approved: false,
             waiting_for_verdict: false,
+            missing_platforms: Vec::new(),
             failure: GateFailure::Blocked,
         }
     }
@@ -809,6 +831,7 @@ impl Outcome {
             landed: None,
             approved: self.approved,
             waiting_for_verdict: false,
+            missing_platforms: Vec::new(),
             failure: GateFailure::Blocked,
         }
     }
@@ -945,29 +968,6 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
             return done(Kind::Blocked, line, false);
         }
     }
-    if tiered && pr.base == "main" && !pr.draft {
-        let reason = match *need!(f.tier, Need::Tier) {
-            LandingTier::Labeled(_) | LandingTier::RecordedBump => Ok(()),
-            LandingTier::Missing(minimum) => {
-                Err(format!("missing tier label (minimum tier-{minimum})"))
-            }
-            LandingTier::TooLow { label, minimum } => {
-                Err(format!("tier-{label} is below computed tier-{minimum}"))
-            }
-            LandingTier::Moved => {
-                return done(
-                    Kind::Wait,
-                    format!("{prefix} pull request or main moved while checking the tier WAIT"),
-                    true,
-                );
-            }
-        };
-        if let Err(why) = reason {
-            return done(Kind::Blocked, format!("{prefix} {why} BLOCKED"), false);
-        }
-    }
-    let needs_receipt =
-        rules.receipt && !opts.tool_made && f.tier != Some(LandingTier::RecordedBump);
     let hosted_advisory = rules.hosted_advisory_after_builds();
     let threads = need!(f.threads, Need::Unresolved);
     let unresolved = threads.other + threads.bot_at(head);
@@ -993,6 +993,65 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
     }
     if pr.draft {
         return done(Kind::Blocked, format!("{line} draft BLOCKED"), false);
+    }
+    if tiered && pr.base == "main" && !pr.draft {
+        let reason = match *need!(f.tier, Need::Tier) {
+            LandingTier::Labeled(_) | LandingTier::RecordedBump => Ok(()),
+            LandingTier::Missing(minimum) => {
+                Err(format!("missing tier label (minimum tier-{minimum})"))
+            }
+            LandingTier::TooLow { label, minimum } => {
+                Err(format!("tier-{label} is below computed tier-{minimum}"))
+            }
+            LandingTier::Moved => {
+                return done(
+                    Kind::Wait,
+                    format!("{prefix} pull request or main moved while checking the tier WAIT"),
+                    true,
+                );
+            }
+        };
+        if let Err(why) = reason {
+            return done(Kind::Blocked, format!("{prefix} {why} BLOCKED"), false);
+        }
+    }
+    let needs_receipt =
+        rules.receipt && !opts.tool_made && f.tier != Some(LandingTier::RecordedBump);
+    if let Some(n) = need!(f.predecessor, Need::Predecessor) {
+        return blocked(
+            GateFailure::Stacked,
+            format!("{line} stacked on #{n} (not landed) BLOCKED"),
+            false,
+        );
+    }
+    if rules.owner_bar {
+        if let Some(question) = need!(f.owner_question, Need::OwnerQuestion) {
+            return done(
+                Kind::Blocked,
+                format!("{line} {} BLOCKED", question.reason()),
+                true,
+            );
+        }
+        match need!(f.signoff, Need::Signoff) {
+            signoff::Signoff::Missing => {
+                return done(
+                    Kind::Blocked,
+                    format!(
+                        "{line} needs architect sign-off or owner approval at the head BLOCKED"
+                    ),
+                    true,
+                );
+            }
+            signoff::Signoff::Unverified(e) => {
+                return done(
+                    Kind::Blocked,
+                    format!("{line} architect sign-off carry could not be checked ({e}) BLOCKED"),
+                    true,
+                );
+            }
+            signoff::Signoff::Owner => line.push_str(" owner sign-off"),
+            signoff::Signoff::Architect(_) => line.push_str(" architect sign-off"),
+        }
     }
     if opts.train {
         if !rules.verdicts.is_empty() {
@@ -1160,20 +1219,38 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
                 false,
             );
         }
-        let pending: Vec<(&str, Option<&str>)> = v
-            .iter()
-            .filter_map(|(n, r)| match r {
-                VerdictState::Building(d) => Some((n.as_str(), Some(d.as_str()))),
-                VerdictState::Missing(d) => Some((n.as_str(), d.as_deref())),
-                _ => None,
-            })
-            .collect();
-        if !pending.is_empty() || v.len() < rules.verdicts.len() {
-            let names: Vec<&str> = pending.iter().map(|p| p.0).collect();
-            let details: Vec<String> = pending
-                .iter()
-                .filter_map(|(n, d)| d.map(|d| format!("{n}: {d}")))
-                .collect();
+        let mut names: Vec<&str> = Vec::new();
+        let mut details: Vec<String> = Vec::new();
+        for required in &rules.verdicts {
+            if names.contains(&required.as_str()) {
+                continue;
+            }
+            let mut passed = false;
+            let mut open = false;
+            for (name, state) in v {
+                if name != required {
+                    continue;
+                }
+                match state {
+                    VerdictState::Pass(_) => passed = true,
+                    VerdictState::Building(d) => {
+                        open = true;
+                        details.push(format!("{required}: {d}"));
+                    }
+                    VerdictState::Missing(d) => {
+                        open = true;
+                        if let Some(d) = d {
+                            details.push(format!("{required}: {d}"));
+                        }
+                    }
+                    VerdictState::Fail(_) | VerdictState::NotRun(_) => {}
+                }
+            }
+            if !passed || open {
+                names.push(required.as_str());
+            }
+        }
+        if !names.is_empty() {
             let details = if details.is_empty() {
                 String::new()
             } else {
@@ -1365,7 +1442,7 @@ fn moved_in(mine: &FileList, theirs: &FileList, global_paths: &[String]) -> Opti
     (!w.is_empty()).then(|| w.trim_end().to_string())
 }
 
-fn independent_clean(r: &SeenReceipt, authors: &[Family]) -> bool {
+pub(crate) fn independent_clean(r: &SeenReceipt, authors: &[Family]) -> bool {
     r.receipt.reviewer.as_str() == r.sender
         && r.receipt.verdict == Verdict::Clean
         && !authors.contains(&r.receipt.family)
@@ -1404,30 +1481,141 @@ pub(crate) async fn has_carried_receipt<G: Gh>(
     head: &str,
     ahead: &str,
 ) -> Result<bool> {
-    if repo != RECEIPT_CARRY_REPO || !s.gate_rules(repo).receipt {
+    let rules = s.gate_rules(repo);
+    if repo != RECEIPT_CARRY_REPO || !rules.receipt {
         return Ok(false);
     }
     let pr = fetch_pr(gh, s, repo, number).await?;
     if pr.head != head {
         return Ok(false);
     }
-    let authors = crate::authors::authors(bus, repo, number, &pr.branch, None).await?;
-    let mut facts = Facts {
-        pr,
+    let branch = pr.branch.clone();
+    let carry = carry_authors(gh, s, bus, repo, number, &branch, Some(pr), ahead).await?;
+    if !carry.signed {
+        return Ok(false);
+    }
+    let facts = Facts {
+        authors: Some(Ok(carry.families)),
+        receipts: Some(Ok(receipts_on_main(gh, s, bus, repo, number).await?)),
         ..Facts::default()
     };
-    facts.authors = Some(Ok(authors));
-    facts.receipts = Some(Ok(receipts(bus, s, repo, number).await?));
     let verdicts = carry_verdicts(&facts);
     if verdicts.get(head) == Some(&Verdict::Findings) {
         return Ok(false);
     }
-    Ok(
-        carry::from_remote(&s.receipt_carry_url, head, ahead, &verdicts)
-            .await
-            .map_err(Error::Invalid)?
-            .is_some(),
+    Ok(carry::from_remote(
+        &s.receipt_carry_url,
+        head,
+        &[ahead],
+        &verdicts,
+        gh.git_read_token(),
+        carry::Policy::Review,
     )
+    .await
+    .map_err(Error::Invalid)?
+    .is_some())
+}
+
+/// The families ROLE-11 counts as authors for a carried receipt, as the train reads them: the
+/// gate's author set and, when the repository has an owner bar, the architect who signed off.
+pub(crate) struct CarryAuthors {
+    pub(crate) families: Vec<Family>,
+    /// False when the owner bar's sign-off is missing or unverified: the train counts no
+    /// carried receipt then.
+    pub(crate) signed: bool,
+}
+
+/// `pr` is the pull request as read now, when the caller has it; only the owner bar reads it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn carry_authors<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    branch: &str,
+    pr: Option<Pr>,
+    main: &str,
+) -> Result<CarryAuthors> {
+    let rules = s.gate_rules(repo);
+    let mut families = crate::authors::authors(bus, repo, number, branch, None).await?;
+    if !rules.owner_bar {
+        return Ok(CarryAuthors {
+            families,
+            signed: true,
+        });
+    }
+    let pr = match pr {
+        Some(pr) => pr,
+        None => fetch_pr(gh, s, repo, number).await?,
+    };
+    let facts = Facts {
+        pr,
+        main: Some(main.to_owned()),
+        ..Facts::default()
+    };
+    let signoff = signoff::check(gh, s, Some(bus), repo, &facts, &rules).await?;
+    let signed = !matches!(
+        signoff,
+        signoff::Signoff::Missing | signoff::Signoff::Unverified(_)
+    );
+    if signed {
+        signoff.add_families(&mut families);
+    }
+    Ok(CarryAuthors { families, signed })
+}
+
+/// Whether a stack delta review's omitted base is on `main`: it counts only then.
+pub(crate) async fn review_base_on_main(
+    gh: &impl Gh,
+    s: &Settings,
+    repo: &str,
+    main: &str,
+    base: &str,
+) -> Result<bool> {
+    stack::on_main(gh, &s.full(repo), main, base).await
+}
+
+/// Whether a review of `from` still reaches `head`: each first-parent step back to `from`
+/// is a merge that carries (ROLE-11) of a commit reachable from one of `bases`, and no
+/// commit after `from` has findings. It does not judge the receipt at `from`, the
+/// sign-off or the checks; the landing gate stays authoritative.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn review_carries_to<G: Gh>(
+    gh: &G,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+    authors: Vec<Family>,
+    from: &str,
+    head: &str,
+    bases: &[&str],
+) -> Result<bool> {
+    let facts = Facts {
+        authors: Some(Ok(authors)),
+        // A clean delta review whose base is off `main` clears no findings, as for the gate.
+        receipts: Some(Ok(receipts_on_main(gh, s, bus, repo, number).await?)),
+        ..Facts::default()
+    };
+    let mut verdicts = carry_verdicts(&facts);
+    if verdicts.get(head) == Some(&Verdict::Findings) {
+        return Ok(false);
+    }
+    // Walk past clean commits between the two; stop at findings, and succeed at `from`.
+    verdicts.retain(|_, verdict| *verdict == Verdict::Findings);
+    verdicts.insert(from, Verdict::Clean);
+    Ok(carry::from_remote(
+        &s.receipt_carry_url,
+        head,
+        bases,
+        &verdicts,
+        gh.git_read_token(),
+        carry::Policy::Review,
+    )
+    .await
+    .map_err(Error::Invalid)?
+    .is_some())
 }
 
 /// ROLE-11 over what was read: a clean receipt for the given head, sent by the reviewer it
@@ -1488,7 +1676,8 @@ fn receipt_check<'a>(
     Err((why, at_head.is_empty()))
 }
 
-const THREADS_QUERY: &str = "query($owner: String!, $name: String!, $endCursor: String) {
+const THREADS_QUERY: &str = "query ReviewThreads($owner: String!, $name: String!, $endCursor: String) {
+  rateLimit { cost remaining resetAt limit }
   repository(owner: $owner, name: $name) { pullRequest(number: NUMBER) {
     reviewThreads(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes {
       isResolved
@@ -1691,6 +1880,16 @@ pub async fn main_head<G: Gh>(gh: &G, s: &Settings, repo: &str) -> Result<String
         .ok_or_else(|| resp("git/ref/heads/main", "no object.sha of 40 hex"))
 }
 
+async fn parents<G: Gh>(gh: &G, full: &str, head: &str) -> Result<Vec<String>> {
+    let commit = exec::get(gh, &format!("repos/{full}/git/commits/{head}")).await?;
+    Ok(commit["parents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|parent| parent["sha"].as_str().map(String::from))
+        .collect())
+}
+
 /// Notes read per pass over the controller's notes for receipts.
 const RECEIPT_WINDOW: usize = 1000;
 
@@ -1702,9 +1901,35 @@ pub async fn receipts(bus: &Bus, s: &Settings, repo: &str, pr: u64) -> Result<Ve
     Ok(out)
 }
 
+pub(crate) async fn receipts_on_main(
+    gh: &impl Gh,
+    s: &Settings,
+    bus: &Bus,
+    repo: &str,
+    number: u64,
+) -> Result<Vec<SeenReceipt>> {
+    let receipts = receipts(bus, s, repo, number).await?;
+    if !receipts.iter().any(|r| r.receipt.review_base.is_some()) {
+        return Ok(receipts);
+    }
+    let main = main_head(gh, s, repo).await?;
+    stack::eligible_receipts(gh, &s.full(repo), &main, receipts).await
+}
+
 /// The review receipts of every pull request, as [`receipts`] reads them.
 pub(crate) async fn all_receipts(bus: &Bus, s: &Settings) -> Result<Vec<SeenReceipt>> {
     let hosts = bus.hosts().await?;
+    read_receipts(bus, s, |r| {
+        r.kind == ReceiptKind::Review && state::reviewer_family_matches(&hosts, r) != Some(false)
+    })
+    .await
+}
+
+async fn read_receipts(
+    bus: &Bus,
+    s: &Settings,
+    eligible: impl Fn(&ReviewReceipt) -> bool + Send,
+) -> Result<Vec<SeenReceipt>> {
     let mut out = Vec::new();
     let mut from = 1;
     let mut seats = vec![s.controller.clone()];
@@ -1721,9 +1946,7 @@ pub(crate) async fn all_receipts(bus: &Bus, s: &Settings) -> Result<Vec<SeenRece
         for sn in got {
             let receipt =
                 state::bound_receipt(&s.owner, &sn.note, sn.note.recipient == s.controller);
-            if let Some(r) = receipt
-                && state::reviewer_family_matches(&hosts, &r) != Some(false)
-            {
+            if let Some(r) = receipt.filter(&eligible) {
                 let seen = SeenReceipt {
                     sender: sn.note.sender.to_string(),
                     receipt: r,
@@ -1749,6 +1972,7 @@ async fn fill<G: Gh>(
     need: Need,
     closes: Option<u64>,
     requests: Requests<'_>,
+    position: Option<crate::train::BuildPosition<'_>>,
 ) -> Result<()> {
     let r = s.full(repo);
     let n = f.pr.number;
@@ -1771,30 +1995,31 @@ async fn fill<G: Gh>(
                     .ok_or_else(|| resp("compare", "no ahead_by"))?,
             );
         }
+        Need::Predecessor => {
+            f.predecessor =
+                Some(stack::predecessor(gh, &r, n, &head, main, f.verdict_base.as_deref()).await?);
+        }
         Need::Parents => {
-            let v = exec::get(gh, &format!("repos/{r}/git/commits/{head}")).await?;
-            let parents = v
-                .get("parents")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|p| p.get("sha").and_then(Value::as_str).map(String::from))
-                .collect();
-            f.parents = Some(parents);
+            f.parents = Some(parents(gh, &r, &head).await?);
         }
         Need::Verdicts => {
             // A stacked head includes the changes of the car ahead. Compare only
             // what this car contributes to the base its builder would use.
             let base = f.verdict_base.as_deref().unwrap_or(main);
             if f.verdicts.is_none()
-                && Box::pin(skip_local_verdicts(
-                    gh,
-                    &r,
-                    base,
-                    &head,
-                    &rules.verdicts_skip_paths,
-                ))
-                .await?
+                && if let Some(url) = position.and_then(|p| p.projected_url()) {
+                    crate::train::history::skips_paths(url, base, &head, &rules.verdicts_skip_paths)
+                        .await?
+                } else {
+                    Box::pin(skip_local_verdicts(
+                        gh,
+                        &r,
+                        base,
+                        &head,
+                        &rules.verdicts_skip_paths,
+                    ))
+                    .await?
+                }
             {
                 rules.verdicts_skipped = true;
                 rules.verdicts.clear();
@@ -1805,8 +2030,13 @@ async fn fill<G: Gh>(
                 }
             }
             let mut out = Vec::new();
-            let trees =
-                crate::builds::LandingTrees::new(s.clone_url_for(repo), gh.git_read_token());
+            let trees = crate::builds::LandingTrees::new(
+                position
+                    .and_then(|p| p.projected_url())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| s.clone_url_for(repo)),
+                gh.git_read_token(),
+            );
             for name in &rules.verdicts {
                 // Keep the two-bucket verdict read off the merge train's call stack.
                 let st = Box::pin(crate::builds::verdict_state_with(
@@ -1891,16 +2121,43 @@ async fn fill<G: Gh>(
         }
         Need::Receipts => {
             f.receipts = Some(match bus {
-                Some(b) => Ok(receipts(b, s, repo, n).await?),
+                Some(b) => {
+                    Ok(
+                        stack::eligible_receipts(gh, &r, main, receipts(b, s, repo, n).await?)
+                            .await?,
+                    )
+                }
                 None => Err(NO_HUB.into()),
             });
+        }
+        Need::Signoff => {
+            f.signoff = Some(Box::pin(signoff::check(gh, s, bus, repo, f, rules)).await?);
+        }
+        Need::OwnerQuestion => {
+            f.owner_question = Some(
+                Box::pin(owner_questions::check(
+                    gh,
+                    s,
+                    bus,
+                    repo,
+                    &f.pr,
+                    &rules.owner_question_labels,
+                    closes,
+                ))
+                .await?,
+            );
         }
         Need::Authors => {
             f.authors = Some(match bus {
                 Some(b) => {
                     match crate::authors::authors(b, repo, f.pr.number, &f.pr.branch, closes).await
                     {
-                        Ok(authors) => Ok(authors),
+                        Ok(mut families) => {
+                            if let Some(signoff) = &f.signoff {
+                                signoff.add_families(&mut families);
+                            }
+                            Ok(families)
+                        }
                         Err(Error::Invalid(error)) if error == crate::authors::TASK_UNKNOWN => {
                             Err(error)
                         }
@@ -1916,7 +2173,15 @@ async fn fill<G: Gh>(
                 .as_deref()
                 .ok_or_else(|| resp("receipt carry", "no main"))?;
             let from = if repo == RECEIPT_CARRY_REPO {
-                carry::from_remote(&s.receipt_carry_url, &head, main, &carry_verdicts(f)).await
+                carry::from_remote(
+                    &s.receipt_carry_url,
+                    &head,
+                    &[main],
+                    &carry_verdicts(f),
+                    gh.git_read_token(),
+                    carry::Policy::Review,
+                )
+                .await
             } else {
                 let parent = f
                     .parents
@@ -2150,6 +2415,7 @@ async fn evaluate_with<G: Gh>(
                     n,
                     opts.closes,
                     requests,
+                    position,
                 );
                 match crate::land::report_wait(read, opts.pinned_main.is_some(), n).await {
                     Err(Error::Held { until, .. }) if matches!(step, Step::NeedApproved(_)) => {
@@ -2178,6 +2444,13 @@ async fn evaluate_with<G: Gh>(
                     f.train_conflict = true;
                     continue;
                 }
+                let prefix_current = match position {
+                    Some(pos) => {
+                        pos.still_current(gh, s, repo, f.main.as_deref().unwrap_or_default())
+                            .await?
+                    }
+                    None => true,
+                };
                 let latest = fetch_pr(gh, s, repo, number).await?;
                 if latest.head != f.pr.head
                     || latest.state != "open"
@@ -2185,6 +2458,7 @@ async fn evaluate_with<G: Gh>(
                     || latest.merged
                     || !latest.head_is_on(&s.full(repo))
                     || latest.base != f.pr.base
+                    || !prefix_current
                     || f.main.as_deref() != Some(main_head(gh, s, repo).await?.as_str())
                 {
                     return Ok(Outcome::new(
@@ -2201,6 +2475,10 @@ async fn evaluate_with<G: Gh>(
                         ));
                     }
                     lock.confirm("train build request").await?;
+                    if let Some(pos) = position {
+                        pos.record_prefix(bus, repo, lock, number, o, &latest.branch)
+                            .await?;
+                    }
                 }
                 fill(
                     gh,
@@ -2212,24 +2490,29 @@ async fn evaluate_with<G: Gh>(
                     Need::Verdicts,
                     opts.closes,
                     Requests::Train(train_builds.take()),
+                    position,
                 )
                 .await?;
             }
             Step::Done(mut o) => {
                 if !act && builds.is_none() && o.waiting_for_verdict {
-                    let missing = f
+                    o.missing_platforms = f
                         .verdicts
                         .iter()
                         .flatten()
                         .filter_map(|(name, state)| {
-                            if !matches!(state, VerdictState::Missing(_)) {
-                                return None;
+                            if matches!(state, VerdictState::Missing(_)) {
+                                hgl_ai_proto::build::verdict_platform(name)
+                            } else {
+                                None
                             }
-                            let platform = hgl_ai_proto::build::verdict_platform(name)?;
-                            Some(format!(
-                                "would request a build of {} on {platform}",
-                                f.pr.head
-                            ))
+                        })
+                        .collect();
+                    let missing = o
+                        .missing_platforms
+                        .iter()
+                        .map(|platform| {
+                            format!("would request a build of {} on {platform}", f.pr.head)
                         })
                         .collect::<Vec<_>>();
                     if !missing.is_empty() {
@@ -2294,6 +2577,39 @@ async fn evaluate_with<G: Gh>(
                 }
                 if let Some(outcome) = recheck_tier(gh, s, repo, &f, bus, opts.closes).await? {
                     return Ok(outcome);
+                }
+                if f.signoff == Some(signoff::Signoff::Owner)
+                    && !merge::owner_signoff(
+                        gh,
+                        &MergeRequest::new(&s.full(repo), number, &f.pr.head)?,
+                    )
+                    .await?
+                {
+                    return Ok(Outcome::new(
+                        Kind::Blocked,
+                        format!("{line} owner approval changed BLOCKED"),
+                        true,
+                        &f.pr.head,
+                    ));
+                }
+                if rules.owner_bar
+                    && let Some(question) = Box::pin(owner_questions::check(
+                        gh,
+                        s,
+                        bus,
+                        repo,
+                        &f.pr,
+                        &rules.owner_question_labels,
+                        opts.closes,
+                    ))
+                    .await?
+                {
+                    return Ok(Outcome::new(
+                        Kind::Blocked,
+                        format!("{line} {} BLOCKED", question.reason()),
+                        true,
+                        &f.pr.head,
+                    ));
                 }
                 // Every outcome of the merge step is the approved gate's.
                 let merging = merge_step(
@@ -2369,6 +2685,35 @@ async fn merge_step<G: Gh>(
     match v {
         Landing::Merge(_) => {}
         v => return v.outcome(repo, number, head),
+    }
+    // GitHub can dismiss an approval against an old merge base even when the
+    // reviewed head is unchanged. Observe the server's test merge for this pair
+    // before writing the landing intent or asking the owner to approve.
+    if s.train_allowed(repo) {
+        let checked = crate::guard::Checked::new(gh, g);
+        match merge::test_merge_matches(
+            &checked,
+            &s.full(repo),
+            pr.merge_commit.as_deref(),
+            main,
+            head,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return Ok(Outcome::new(
+                    Kind::Wait,
+                    format!(
+                        "{repo} #{number}: waiting for GitHub's test merge at current main and head WAIT"
+                    ),
+                    true,
+                    head,
+                ));
+            }
+            Err(Error::Held { until, .. }) => return held(&until),
+            Err(e) => return Err(e),
+        }
     }
     // The intent's rows 1, 8 and 12: the record this request is sent under. A pin source's
     // intent owes the pins from here on (the fencing design, section 4).
@@ -2662,6 +3007,7 @@ mod tests {
             train_conflict: false,
             threads: Some(BlockingThreads::default()),
             behind: Some(0),
+            predecessor: Some(None),
             parents: Some(vec!["p".repeat(40)]),
             verdicts: None,
             checks: Some(vec![]),
@@ -2671,6 +3017,8 @@ mod tests {
             diff: Some(Ok(fixture("pr.diff"))),
             update_files: None,
             receipts: Some(Ok(vec![seen("r1", receipt())])),
+            signoff: None,
+            owner_question: None,
             authors: Some(Ok(vec![Family::Gpt])),
             receipt_carry: None,
             tier: Some(LandingTier::Labeled(3)),
@@ -3542,6 +3890,7 @@ mod tests {
                     Need::Verdicts,
                     None,
                     Requests::Train(None),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -3617,6 +3966,135 @@ mod tests {
         f.verdicts = Some(vec![verdict("macos", false)]);
         assert_eq!(outcome(&f, &r, &Opts::default()).kind, Kind::Blocked);
         f.verdicts = Some(vec![verdict("macos", true)]);
+        assert!(matches!(
+            decide(&f, REPO, HEAD, &r, &Opts::default()),
+            Step::Merge(line) if line.contains("local-build-pass-on-main")
+        ));
+    }
+
+    #[test]
+    fn local_verdicts_are_checked_by_name() {
+        let mut r = settings().gate_rules("hgl-ai");
+        r.verdicts = vec!["linux".into()];
+        let mut f = allowed();
+        // Equal count with the wrong name waits and names the missing required verdict.
+        f.verdicts = Some(vec![verdict("macos", true)]);
+        let o = outcome(&f, &r, &Opts::default());
+        assert_eq!(
+            (o.kind, o.retry, o.waiting_for_verdict),
+            (Kind::Wait, true, true)
+        );
+        assert!(
+            o.line.contains("no-local-build-verdict (linux) WAIT"),
+            "{}",
+            o.line
+        );
+
+        // Equal count with a duplicated name waits and names the uncovered required verdict.
+        r.verdicts = vec!["linux".into(), "mac".into()];
+        f.verdicts = Some(vec![verdict("linux", true), verdict("linux", true)]);
+        let o = outcome(&f, &r, &Opts::default());
+        assert_eq!(
+            (o.kind, o.retry, o.waiting_for_verdict),
+            (Kind::Wait, true, true)
+        );
+        assert!(
+            o.line.contains("no-local-build-verdict (mac) WAIT"),
+            "{}",
+            o.line
+        );
+
+        // Missing entries with no VerdictState::Missing row still list all uncovered names,
+        // alongside any pending details on present entries.
+        r.verdicts = vec!["linux".into(), "mac".into(), "windows".into()];
+        f.verdicts = Some(vec![
+            verdict("linux", true),
+            (
+                "mac".into(),
+                VerdictState::Building("asked 20261202-130000-abcdef of mac1".into()),
+            ),
+        ]);
+        let o = outcome(&f, &r, &Opts::default());
+        assert_eq!(
+            (o.kind, o.retry, o.waiting_for_verdict),
+            (Kind::Wait, true, true)
+        );
+        assert!(
+            o.line.contains(
+                "no-local-build-verdict (mac,windows) [mac: asked 20261202-130000-abcdef of mac1] WAIT"
+            ),
+            "{}",
+            o.line
+        );
+
+        // A duplicate required name with a non-passing entry still waits instead of passing.
+        r.verdicts = vec!["linux".into()];
+        f.verdicts = Some(vec![
+            verdict("linux", true),
+            (
+                "linux".into(),
+                VerdictState::Missing(Some("for main 0b0b0b0b".into())),
+            ),
+        ]);
+        let o = outcome(&f, &r, &Opts::default());
+        assert_eq!(
+            (o.kind, o.retry, o.waiting_for_verdict),
+            (Kind::Wait, true, true)
+        );
+        assert!(
+            o.line
+                .contains("no-local-build-verdict (linux) [linux: for main 0b0b0b0b] WAIT"),
+            "{}",
+            o.line
+        );
+
+        // A failing required verdict stays blocked even when another required name is missing
+        // or the failing name also has a passing entry.
+        r.verdicts = vec!["linux".into(), "mac".into()];
+        for verdicts in [
+            vec![verdict("linux", false), verdict("mac", true)],
+            vec![verdict("linux", false)],
+            vec![
+                verdict("linux", true),
+                verdict("linux", false),
+                verdict("mac", true),
+            ],
+        ] {
+            f.verdicts = Some(verdicts);
+            let o = outcome(&f, &r, &Opts::default());
+            assert_eq!((o.kind, o.retry), (Kind::Blocked, false), "{}", o.line);
+            assert!(o.line.contains("local build failed"), "{}", o.line);
+            let train = outcome(
+                &f,
+                &r,
+                &Opts {
+                    train: true,
+                    ..Opts::default()
+                },
+            );
+            assert_eq!(
+                (train.kind, train.failure),
+                (Kind::Blocked, GateFailure::BuildFailed),
+                "{}",
+                train.line
+            );
+        }
+
+        // Empty verdicts list names every missing configured verdict.
+        f.verdicts = Some(vec![]);
+        let o = outcome(&f, &r, &Opts::default());
+        assert_eq!(
+            (o.kind, o.retry, o.waiting_for_verdict),
+            (Kind::Wait, true, true)
+        );
+        assert!(
+            o.line.contains("no-local-build-verdict (linux,mac) WAIT"),
+            "{}",
+            o.line
+        );
+
+        // Passing verdicts for every required name satisfy the gate regardless of order.
+        f.verdicts = Some(vec![verdict("mac", true), verdict("linux", true)]);
         assert!(matches!(
             decide(&f, REPO, HEAD, &r, &Opts::default()),
             Step::Merge(line) if line.contains("local-build-pass-on-main")
@@ -4734,5 +5212,50 @@ mod tests {
             .unwrap();
         assert!(up.contains(&format!("expected_head_sha={HEAD}")));
         assert!(!gh.calls().iter().any(|c| c.contains("/merge")));
+    }
+
+    #[test]
+    fn unresolved_threads_block_before_tier_reads_and_clear_case_still_checks_tier_and_signoff() {
+        let repo = tier::LANDING_REPO;
+        let mut rules = settings().gate_rules(repo);
+        rules.required_checks.clear();
+        rules.verdicts.clear();
+        rules.owner_bar = true;
+        let opts = Opts {
+            train: true,
+            ..Opts::default()
+        };
+
+        let mut f = allowed();
+        f.tier = None;
+        f.signoff = None;
+        f.owner_question = None;
+        f.threads = Some(BlockingThreads {
+            other: 1,
+            ..BlockingThreads::default()
+        });
+        let step = decide(&f, repo, HEAD, &rules, &opts);
+        assert!(
+            matches!(step, Step::Done(ref o) if o.kind() == Kind::Blocked && o.failure == GateFailure::Unresolved),
+            "unresolved review threads should block without fetching Need::Tier: {step:?}"
+        );
+
+        f.threads = Some(BlockingThreads::default());
+        assert!(matches!(
+            decide(&f, repo, HEAD, &rules, &opts),
+            Step::Need(Need::Tier)
+        ));
+
+        f.tier = Some(LandingTier::Labeled(1));
+        assert!(matches!(
+            decide(&f, repo, HEAD, &rules, &opts),
+            Step::Need(Need::OwnerQuestion)
+        ));
+
+        f.owner_question = Some(None);
+        assert!(matches!(
+            decide(&f, repo, HEAD, &rules, &opts),
+            Step::Need(Need::Signoff)
+        ));
     }
 }

@@ -22,6 +22,9 @@ pub struct Owed {
     pub review: bool,
     /// Stream sequence of the ending note: a tree made for a later note is not this one's.
     pub end: u64,
+    /// Expected branch or review head for a branch-scoped landing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<String>,
     /// The last error, one line.
     pub error: String,
     /// Tries so far.
@@ -70,6 +73,17 @@ impl Cleanup {
 
     /// Record (or update) a failed removal of `task`'s tree.
     pub fn owe(&mut self, task: &TaskKey, review: bool, end: u64, error: &str) {
+        self.owe_scoped(task, review, end, error, None);
+    }
+
+    pub fn owe_scoped(
+        &mut self,
+        task: &TaskKey,
+        review: bool,
+        end: u64,
+        error: &str,
+        expected: Option<&str>,
+    ) {
         let error: String = error
             .lines()
             .next()
@@ -83,6 +97,9 @@ impl Cleanup {
             .find(|o| o.task() == *task && o.review == review)
         {
             Some(o) => {
+                if end > o.end || (end == o.end && expected.is_some()) {
+                    o.expected = expected.map(str::to_owned);
+                }
                 o.end = o.end.max(end);
                 o.error = error;
                 o.tries += 1;
@@ -92,6 +109,7 @@ impl Cleanup {
                 issue: task.issue,
                 review,
                 end,
+                expected: expected.map(str::to_owned),
                 error,
                 tries: 1,
             }),
@@ -156,12 +174,19 @@ mod tests {
             issue: 7,
         };
         let mut c = Cleanup::load(p.clone());
-        c.owe(&t, false, 12, "salvage: No space left on device\nmore");
+        c.owe_scoped(
+            &t,
+            false,
+            12,
+            "salvage: No space left on device\nmore",
+            Some("codex/q7-first"),
+        );
         c.owe(&t, false, 12, "again");
         let again = Cleanup::load(p.clone());
         let owed = again.list();
         assert_eq!(owed.len(), 1);
         assert_eq!((owed[0].tries, owed[0].error.as_str()), (2, "again"));
+        assert_eq!(owed[0].expected.as_deref(), Some("codex/q7-first"));
         let mut c = again;
         c.settle(&t, false);
         assert!(Cleanup::load(p).is_empty());

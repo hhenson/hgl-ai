@@ -44,9 +44,11 @@
 pub mod cred;
 mod feed;
 mod fence;
+mod inbox_wait;
 mod kv_read;
 mod screen;
 mod startup;
+mod turns;
 mod usage;
 
 use std::path::Path;
@@ -56,6 +58,7 @@ use std::time::{Duration, Instant};
 pub use cred::{Credential, parse_credential, read_credential};
 pub use feed::{Feed, StreamMsg};
 pub use fence::{FENCE_MIN_SERVER, fence_supported, server_version};
+pub use inbox_wait::{CHECK_BUDGET, InboxHeld, MAX_LISTED, inbox_held_key};
 pub use screen::{ScreenAnswer, ScreenRuleEntry};
 pub use usage::UsagePut;
 
@@ -67,8 +70,8 @@ use hgl_ai_proto::{
     BROADCAST, CONSOLE_PREFIX, EndedRecord, HUB_API_PREFIX, HostRecord, KV_CANARY, KV_CONSOLE,
     KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS, KV_PRECHECK, KV_PRECHECK_REQUESTS, KV_PRECHECK_RUNS,
     KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS, KV_TREES, KV_USAGE, LockRecord, Note, OWNER_PREFIX,
-    STREAM_NOTES, STREAM_OWNER, STREAM_USAGE, SUBJECT_PREFIX, Seat, TaskKey, TreeRecord,
-    USAGE_PREFIX, ended_key, utc_now_stamp,
+    STREAM_NOTES, STREAM_OWNER, STREAM_TURNS, STREAM_USAGE, SUBJECT_PREFIX, Seat, TaskKey,
+    TreeRecord, USAGE_PREFIX, ended_key, utc_now_stamp,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -79,6 +82,11 @@ use kv_read::keys;
 
 mod build;
 pub use build::BUILD_HISTORY;
+mod builder;
+pub use builder::{
+    BuilderBucket, BuilderDecision, BuilderEntry, BuilderEpoch, BuilderOwner, BuilderPrev,
+    BuilderSnapshot, BuilderStore,
+};
 use hgl_ai_proto::build::KV_VERDICTS;
 
 #[derive(Debug, thiserror::Error)]
@@ -123,7 +131,7 @@ pub enum BusError {
     },
     /// The hub cannot fence (nats-server below 2.11.7, a stale fenced write it did not
     /// refuse, or a server the check has not passed on): nothing fenced is written.
-    #[error("the hub cannot fence the landing record: {0}")]
+    #[error("the hub cannot fence the record: {0}")]
     FenceUnsupported(String),
     /// A value read whole from the store that is not UTF-8: the read succeeded, the bytes
     /// are what is wrong (unlike a store failure).
@@ -204,6 +212,18 @@ pub struct StreamNote {
 pub struct InboxNote {
     pub seq: u64,
     pub published_at: chrono::DateTime<chrono::Utc>,
+    /// Whether this note is known to be unread, as of `published_at`. Otherwise it only
+    /// bounds the wait: some unread note has waited at least since `published_at`.
+    #[serde(default = "known", skip_serializing_if = "is_known")]
+    pub known: bool,
+}
+
+fn known() -> bool {
+    true
+}
+
+fn is_known(known: &bool) -> bool {
+    *known
 }
 
 /// Latest observation recorded by the coordinator's controller inbox watchdog.
@@ -327,6 +347,7 @@ pub use leases::LockSnapshot;
 pub mod main_node;
 mod note_auth;
 mod notes;
+pub mod relabel;
 use note_auth::Intake;
 pub mod power;
 mod precheck;
@@ -803,6 +824,7 @@ pub struct Inbox {
     consumer: jetstream::consumer::PullConsumer,
     client: async_nats::Client,
     startup: startup::Startup,
+    allow_unknown: bool,
 }
 
 fn shadow_start(config: &jetstream::consumer::Config) -> Option<u64> {
@@ -810,6 +832,10 @@ fn shadow_start(config: &jetstream::consumer::Config) -> Option<u64> {
 }
 
 impl Inbox {
+    pub fn allow_unknown_kinds(&mut self) {
+        self.allow_unknown = true;
+    }
+
     /// Turn one message into a delivery, skipping old broadcasts and terminating malformed notes.
     async fn accept(&self, msg: jetstream::Message) -> Result<Option<Delivery>> {
         let info = msg
@@ -832,7 +858,8 @@ impl Inbox {
             return Ok(None);
         }
         let delivered = u64::try_from(info.delivered).unwrap_or(0);
-        match self.intake.parse(
+        match self.intake.parse_delivery(
+            self.allow_unknown,
             msg.subject.as_str(),
             &msg.payload,
             msg.headers.as_ref(),
@@ -956,14 +983,35 @@ fn encode_note(note: &Note) -> Result<Vec<u8>> {
 /// with sender `owner` is accepted only from `hgl.notes.owner.<recipient>`, and a note
 /// there only with sender `owner` (OWN-5).
 fn parse_note(subject: &str, payload: &[u8]) -> std::result::Result<Note, String> {
+    parse_delivery_note(subject, payload, false)
+}
+
+fn parse_delivery_note(
+    subject: &str,
+    payload: &[u8],
+    allow_unknown: bool,
+) -> std::result::Result<Note, String> {
     if payload.len() > MAX_NOTE_BYTES {
         return Err(format!(
             "{} bytes, over the {MAX_NOTE_BYTES} byte limit",
             payload.len()
         ));
     }
-    let note: Note = serde_json::from_slice(payload).map_err(|e| format!("not a note: {e}"))?;
-    note.validate().map_err(|e| e.to_string())?;
+    let mut note: Note = serde_json::from_slice(payload).map_err(|e| format!("not a note: {e}"))?;
+    note.validate_delivery(allow_unknown)
+        .map_err(|e| e.to_string())?;
+    if note.kind == hgl_ai_proto::Kind::Unknown {
+        #[derive(serde::Deserialize)]
+        struct WireKind {
+            kind: String,
+        }
+        let wire: WireKind = serde_json::from_slice(payload).map_err(|e| e.to_string())?;
+        note.body = format!(
+            "Unrecognized note kind {}.\n{}",
+            hgl_ai_proto::redact::single_line(&wire.kind, 80),
+            note.body
+        );
+    }
     if subject != note.subject() {
         if note.sender.is_screen() || subject == note.recipient.screen_subject() {
             return Err(format!(
@@ -1010,6 +1058,9 @@ pub struct Lease {
     name: String,
     record: LockRecord,
     value: bytes::Bytes,
+    /// The revision that created this lease, unchanged by refreshes.
+    generation: u64,
+    /// The revision of the lease's last write, refreshes included.
     revision: u64,
     /// The identity of the `HGL_LOCKS` the lease was taken in ([`Bus::locks_identity`]): a
     /// bucket made again restarts its revisions, so a revision is ours only under it.
@@ -1070,6 +1121,21 @@ async fn put_json<T: Serialize>(store: &kv::Store, key: &str, rec: &T) -> Result
 /// parse is logged and skipped.
 async fn list_json<T: DeserializeOwned>(bus: &Bus, store: &kv::Store) -> Result<Vec<T>> {
     list_json_where(bus, store, |_| true).await
+}
+
+/// Every live value, failing the read if any record is unreadable.
+async fn list_json_strict<T: DeserializeOwned>(bus: &Bus, store: &kv::Store) -> Result<Vec<T>> {
+    let names = keys(bus, store, |_| true).await?;
+    let mut records = Vec::with_capacity(names.len());
+    for key in names {
+        check_kv_key(&key)?;
+        if let Some(entry) = live_entry(store, &key).await? {
+            let record = serde_json::from_slice(&entry.value)
+                .map_err(|error| BusError::Nats(format!("{key} is unreadable: {error}")))?;
+            records.push(record);
+        }
+    }
+    Ok(records)
 }
 
 /// [`list_json`] of the keys `keep` accepts.

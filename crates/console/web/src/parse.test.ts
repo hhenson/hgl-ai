@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { age, parseBacklog, parseLanded, realStamp, parsePrs, parseTasks, parseTrees, relative, span, stage, when } from "./parse";
+import { age, ownerClock, ownerDay, parseBacklog, parseLanded, realStamp, parsePrs, parseTasks, parseTrees, relative, span, stampMs, stage, when } from "./parse";
 import { runOut, severity, windowMinutes } from "./tables";
 
 describe("parsers", () => {
@@ -9,9 +9,10 @@ describe("parsers", () => {
         "alpha\t11\t1111111111\topen\tfindings\t2\tpass\t20260105T120000Z\n" +
         "# pr\talpha\t11\t2\t3\n" +
         "alpha\t14\t4444444444\tdraft\tnone\t0\tnone\t20260105T120000Z\n# pr\talpha\t14\t-\t-\n" +
-        "# pr\tbeta\t1\t1\t1\nbroken line\n",
+        "# pr\tbeta\t1\t1\t1\n# taskpr\talpha\t552\t11\n# taskpr\tbad/repo\t1\t2\n# taskpr\talpha\t0\t11\nbroken line\n",
     );
     expect(t.read).toBe("20260105T120000Z");
+    expect(t.taskPrs).toEqual([{ repo: "alpha", issue: 552, pr: 11 }]);
     expect(t.rows).toEqual([
       { repo: "alpha", number: 11, head: "1111111111", draft: false, bot: "findings", unresolved: 2, checks: "pass", passed: 2, total: 3 },
       { repo: "alpha", number: 14, head: "4444444444", draft: true, bot: "none", unresolved: 0, checks: "none", passed: null, total: null },
@@ -36,7 +37,7 @@ describe("parsers", () => {
     expect(b.priority).toEqual(["beta", "alpha"]);
     expect([...b.open]).toEqual([["alpha", 9]]);
     expect(b.queue).toEqual([
-      { repo: "alpha", number: 105, class: "codex-priority", created: "20260103T080000Z", title: "Priority work" },
+      { repo: "alpha", number: 105, class: "priority", created: "20260103T080000Z", title: "Priority work" },
     ]);
   });
 
@@ -155,5 +156,15 @@ describe("parsers", () => {
     expect(severity(10, "ok")).toBe("ok");
     expect(runOut(5, now + 299 * 60_000, "5h", now, now).level).toBe("unknown");
     expect(runOut(5, null, "5h", now, now).level).toBe("unknown");
+  });
+});
+
+describe("owner time labels", () => {
+  it("shows the clock and the day in the owner's zone", () => {
+    const at = stampMs("20261130T210000Z")!;
+    expect(ownerClock(at, "Asia/Dubai")).toBe("01:00");
+    expect(ownerDay(at, "Asia/Dubai")).toBe("1 Dec 2026");
+    expect(ownerClock(at, "UTC")).toBe("21:00");
+    expect(ownerDay(at, "Mars/Olympus")).toBe("30 Nov 2026");
   });
 });

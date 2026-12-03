@@ -12,7 +12,10 @@ async fn backlog_batches_allow_ack_extensions_and_lease_loss() {
     let bridge = h.bridge(&h.cfg, h.bus.clone());
     let count = 4 * crate::DELIVERY_BATCH;
     let seqs: Vec<_> = (0..count)
-        .map(|_| h.bus.push("w1", note(Kind::Assign, "w1", 7, "backlog")))
+        .map(|i| {
+            h.bus
+                .push("w1", note(Kind::Assign, "w1", i as u64 + 1, "backlog"))
+        })
         .collect();
     let (tx, rx) = tokio::sync::mpsc::channel(count);
     let mut inbox = h.bus.inbox(seat.name()).await.unwrap();
@@ -313,15 +316,15 @@ impl crate::InboxApi for GatedInbox {
     }
 }
 
-struct LiveHub {
+pub(super) struct LiveHub {
     child: std::process::Child,
     _dir: tempfile::TempDir,
-    url: String,
-    token: String,
+    pub(super) url: String,
+    pub(super) token: String,
 }
 
 impl LiveHub {
-    fn start() -> Option<Self> {
+    pub(super) fn start() -> Option<Self> {
         let Some(bin) = std::env::split_paths(&std::env::var_os("PATH")?)
             .map(|p| p.join("nats-server"))
             .find(|p| p.is_file())

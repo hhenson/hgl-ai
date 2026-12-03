@@ -10,6 +10,7 @@ pub mod git;
 pub mod layout;
 pub mod slug;
 pub mod stale;
+pub mod work;
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
@@ -132,6 +133,10 @@ pub struct TaskFile {
     /// (PROTO-21): verdicts go to the task's tree with the newest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_seq: Option<u64>,
+    /// The stream sequence of the newest `assign` whose turn completed cleanly in this tree
+    /// (hgl-ai#467): a redelivery of that assignment after a lost ack starts no second turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assign_done_seq: Option<u64>,
     /// Implementor trees: the local branch when it differs from the remote branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_branch: Option<String>,
@@ -621,6 +626,7 @@ impl Trees {
             class: None,
             class_seq: None,
             handoff_seq: None,
+            assign_done_seq: None,
         })
     }
 
@@ -830,8 +836,27 @@ impl Trees {
             class: None,
             class_seq: None,
             handoff_seq: None,
+            assign_done_seq: None,
             local_branch: None,
         })
+    }
+
+    /// Whether the checkout is still on this task record's local branch.
+    pub fn checkout_matches(&self, dir: &Path, file: &TaskFile) -> Result<bool> {
+        let Some(local) = file.local() else {
+            return Ok(false);
+        };
+        let out = self.git.output(
+            &dir.join("src"),
+            ["symbolic-ref", "--quiet", "--short", "HEAD"],
+        )?;
+        if out.ok {
+            return Ok(out.stdout.trim() == local);
+        }
+        if out.code == Some(1) {
+            return Ok(false);
+        }
+        Err(TreeError::Invalid("could not read checkout branch".into()))
     }
 
     /// The checked-out task branch when it differs from the recorded local branch.
@@ -851,11 +876,7 @@ impl Trees {
             };
         }
         let branch = out.stdout.trim();
-        let starts = slug::branch_starts(&self.github.branch_prefix, file.issue);
-        if file.local() == Some(branch)
-            || !starts.iter().any(|p| branch.starts_with(p))
-            || hgl_ai_proto::check_branch(branch).is_err()
-        {
+        if file.local() == Some(branch) || hgl_ai_proto::check_branch(branch).is_err() {
             return Ok(None);
         }
         Ok(Some(branch.to_string()))
@@ -882,6 +903,17 @@ impl Trees {
             ));
         }
         let src = dir.join("src");
+        if !self
+            .git
+            .run_bytes_env(
+                &src,
+                ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                &[],
+            )?
+            .is_empty()
+        {
+            return Ok(false);
+        }
         match self.refresh_to(&src, branch, branch, &pushed)? {
             Refresh::Blocked { .. } => return Ok(false),
             Refresh::Current | Refresh::Forwarded(_) => {}
@@ -890,6 +922,7 @@ impl Trees {
             .run(&src, ["branch", &format!("--set-upstream-to={tracking}")])?;
         file.branch = Some(branch.to_string());
         file.local_branch = None;
+        file.start = pushed;
         write_task(dir, file)?;
         Ok(true)
     }
@@ -1377,6 +1410,7 @@ impl Trees {
                     class: None,
                     class_seq: None,
                     handoff_seq: None,
+                    assign_done_seq: None,
                     seq: None,
                 },
             };
@@ -1402,6 +1436,7 @@ impl Trees {
             class_seq: f.class_seq,
             seq: f.seq,
             handoff_seq: f.handoff_seq,
+            assign_done_seq: f.assign_done_seq,
         }
     }
 
@@ -1417,7 +1452,10 @@ impl Trees {
         };
         let _guard = self.lock_clone(&f.repo)?;
         let src = dir.join("src");
-        // A git killed in an earlier turn may have left its lock behind.
+        // A dead bridge commit step's locks (PROTO-28), then a git killed in an earlier turn.
+        if let Err(e) = self.reclaim_step_locks(dir) {
+            tracing::warn!(dir = %dir.display(), "reclaiming a dead step's locks: {e}");
+        }
         clear_stale_index_lock(&src);
         let local = f.local().unwrap_or(branch);
         let on = self.git.output(&src, ["symbolic-ref", "--quiet", "HEAD"])?;
@@ -1771,20 +1809,26 @@ pub fn clear_stale_index_lock(src: &Path) -> bool {
     let Some(lock) = git_dir(src).map(|g| g.join("index.lock")) else {
         return false;
     };
+    clear_stale_lock(&lock)
+}
+
+/// Remove a git lock file no running process holds open (a killed git left it).
+pub(crate) fn clear_stale_lock(lock: &Path) -> bool {
+    let lock = lock.to_path_buf();
     let Ok(meta) = std::fs::metadata(&lock) else {
         return false;
     };
     if held_open(&lock, &meta) {
-        tracing::info!(lock = %lock.display(), "index.lock is held by a running process; left");
+        tracing::info!(lock = %lock.display(), "a git lock is held by a running process; left");
         return false;
     }
     match std::fs::remove_file(&lock) {
         Ok(()) => {
-            tracing::warn!(lock = %lock.display(), "removed a stale index.lock");
+            tracing::warn!(lock = %lock.display(), "removed a stale git lock");
             true
         }
         Err(e) => {
-            tracing::warn!(lock = %lock.display(), "removing a stale index.lock: {e}");
+            tracing::warn!(lock = %lock.display(), "removing a stale git lock: {e}");
             false
         }
     }
@@ -1847,6 +1891,20 @@ fn held_open_or_age(probe: std::io::Result<bool>, age: Option<std::time::Duratio
 
 pub fn read_task(dir: &Path) -> Result<TaskFile> {
     read_task_file(&dir.join(TASK_FILE))
+}
+
+/// Read a tree record, including one set aside by an interrupted removal.
+pub fn read_task_or_removing(dir: &Path) -> Result<TaskFile> {
+    match std::fs::symlink_metadata(dir.join(TASK_FILE)) {
+        Ok(_) => read_task(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            read_task_file(&dir.join(REMOVING_FILE))
+        }
+        Err(source) => Err(TreeError::Io {
+            path: dir.join(TASK_FILE),
+            source,
+        }),
+    }
 }
 
 /// Read `p` as a regular file: never through a symlink, never waiting on a FIFO, at most

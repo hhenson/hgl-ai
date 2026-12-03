@@ -10,11 +10,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{Error, Result};
 
+mod conditional;
+pub use conditional::Etags;
 mod controller_merge;
 pub use controller_merge::{LandingWrite, MergeRequest};
 
 /// What one `gh` run returned.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Output {
     pub ok: bool,
     pub stdout: String,
@@ -60,6 +62,7 @@ pub trait Gh: Sync {
     }
 
     /// Read a GitHub API endpoint, limiting the bytes captured and omitting diagnostics.
+    /// A missing first page reports a missing resource. A missing continuation fails the read.
     fn read_bounded(
         &self,
         path: &str,
@@ -73,8 +76,16 @@ pub trait Gh: Sync {
             let mut text = String::new();
             let mut remaining = max;
             let mut next = path.to_owned();
-            for _ in 0..MAX_PAGES {
-                let page = self.read_bounded_page(&next, true, remaining).await?;
+            for page_index in 0..MAX_PAGES {
+                let page = self
+                    .read_bounded_page(&next, true, remaining)
+                    .await
+                    .map_err(|error| match error {
+                        Error::BoundedReadNotFound if page_index > 0 => {
+                            crate::invalid("missing continuation of bounded GitHub response")
+                        }
+                        error => error,
+                    })?;
                 remaining = remaining
                     .checked_sub(page.len())
                     .ok_or(Error::ResponseTooLarge)?;
@@ -195,6 +206,8 @@ pub struct GhCli {
     pub token: Option<String>,
     /// Path only. The controller credential is never cached on the runner.
     pub merge_token_file: Option<String>,
+    /// Answers kept for conditional reads (hgl-ai#753), shared by clones of this runner.
+    pub etags: std::sync::Arc<conditional::Etags>,
 }
 
 impl Default for GhCli {
@@ -205,6 +218,7 @@ impl Default for GhCli {
             timeout: Duration::from_secs(90),
             token: None,
             merge_token_file: None,
+            etags: Default::default(),
         }
     }
 }
@@ -245,6 +259,8 @@ impl GhCli {
             return Err(Error::Auth(format!("{} is empty", path.display())));
         }
         self.token = Some(t.to_string());
+        // An answer is the credential's own; a new credential starts without any.
+        self.etags = Default::default();
         Ok(self)
     }
 }
@@ -278,9 +294,135 @@ impl Gh for GhCli {
         include_headers: bool,
         max: usize,
     ) -> Result<String> {
+        let args = read_args(path, include_headers);
+        // The headers a conditional run asks for are not the caller's bytes.
+        let settled = match self.conditional_get(&args) {
+            Some(get) => {
+                self.conditional(&args, get, Some(max + HEADER_ALLOWANCE))
+                    .await?
+            }
+            // Not a plain GET (an empty or multi-line path, GraphQL) or no fixed credential.
+            None => {
+                let out = match self.run_bounded(&args, max).await {
+                    Ok(out) => out,
+                    Err(e) => {
+                        meter::record(&args, meter::Outcome::Failed);
+                        return Err(e);
+                    }
+                };
+                meter::record(&args, outcome_of(&out));
+                out
+            }
+        };
+        if !settled.ok {
+            return Err(bounded_read_error(
+                settled.stderr.as_bytes(),
+                settled.stdout.as_bytes(),
+            ));
+        }
+        if settled.stdout.len() > max {
+            return Err(Error::ResponseTooLarge);
+        }
+        Ok(settled.stdout)
+    }
+
+    async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
+        let get = if stdin.is_none() {
+            self.conditional_get(&args)
+        } else {
+            None
+        };
+        let Some(get) = get else {
+            let out = self.run(args.clone(), stdin).await;
+            meter::record(
+                &args,
+                match &out {
+                    Ok(o) => outcome_of(o),
+                    Err(_) => meter::Outcome::Failed,
+                },
+            );
+            return out;
+        };
+        self.conditional(&args, get, None).await
+    }
+}
+
+fn outcome_of(out: &Output) -> meter::Outcome {
+    if out.ok {
+        meter::Outcome::Ok
+    } else {
+        meter::Outcome::Failed
+    }
+}
+
+/// What the headers of a conditional read may add to a bounded read's bytes.
+const HEADER_ALLOWANCE: usize = 16 * 1024;
+
+use crate::meter;
+
+impl GhCli {
+    /// `args` as a conditional read under this runner's credential and origin, if it is one.
+    ///
+    /// Only a read of the body alone: a caller that asks for the headers is following pages,
+    /// and a `304` does not say whether the pages it links changed. Nor one without a token
+    /// of its own (see [`conditional::scope_of`]). It is sent to github.com whatever the
+    /// environment says ([`conditional::request_args`]).
+    ///
+    /// Every such read is one `gh` run: a `304` is answered from what was held when the
+    /// request was made and a refusal is the caller's to handle, so a landing guard's check
+    /// before the call (`guard::Checked`) is the check before every run.
+    fn conditional_get<'a>(&self, args: &'a [String]) -> Option<conditional::PlainGet<'a>> {
+        let mut get = conditional::plain_get(args).filter(|g| !g.include)?;
+        get.scope = conditional::scope_of(self.token.as_deref())?;
+        Some(get)
+    }
+
+    /// One run for [`Self::conditional`], counted as `args` when it fails to run.
+    async fn attempt(
+        &self,
+        sent: Vec<String>,
+        args: &[String],
+        limit: Option<usize>,
+    ) -> Result<Output> {
+        let ran = match limit {
+            Some(limit) => self.run_bounded(&sent, limit).await,
+            None => self.run(sent, None).await,
+        };
+        if ran.is_err() {
+            meter::record(args, meter::Outcome::Failed);
+        }
+        ran
+    }
+
+    /// A plain GET revalidated with the `ETag` held for it: one `gh` run, counted once.
+    /// `limit` bounds its bytes.
+    async fn conditional(
+        &self,
+        args: &[String],
+        get: conditional::PlainGet<'_>,
+        limit: Option<usize>,
+    ) -> Result<Output> {
+        use conditional::Settled;
+        let held = self.etags.held(&get);
+        let sent = conditional::request_args(args, held.as_ref().map(conditional::Held::etag));
+        let ran = self.attempt(sent, args, limit).await?;
+        let (out, outcome) = match self.etags.settle(&get, held.as_ref(), ran) {
+            Settled::NotModified(o) => (o, meter::Outcome::NotModified),
+            Settled::Fresh(o) => (o, meter::Outcome::Ok),
+            Settled::Other(o) => {
+                let outcome = outcome_of(&o);
+                (o, outcome)
+            }
+        };
+        meter::record(args, outcome);
+        Ok(out)
+    }
+
+    /// One bounded run of `gh`: at most `limit` bytes of output.
+    async fn run_bounded(&self, args: &[String], limit: usize) -> Result<Output> {
         let failed = || crate::invalid("could not read bounded GitHub response");
         let mut cmd = self.command()?;
-        cmd.args(read_args(path, include_headers))
+        cmd.args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env("GH_PROMPT_DISABLED", "1")
@@ -293,23 +435,30 @@ impl Gh for GhCli {
             let mut bytes = Vec::new();
             let mut stderr = Vec::new();
             tokio::try_join!(
-                async { stdout.take(max as u64 + 1).read_to_end(&mut bytes).await },
+                async { stdout.take(limit as u64 + 1).read_to_end(&mut bytes).await },
                 async { diagnostics.take(4096).read_to_end(&mut stderr).await }
             )
             .map_err(|_| failed())?;
-            if bytes.len() > max {
+            if bytes.len() > limit {
                 return Err(Error::ResponseTooLarge);
             }
-            if !child.wait().await.map_err(|_| failed())?.success() {
-                return Err(bounded_read_error(&stderr, &bytes));
+            let ok = child.wait().await.map_err(|_| failed())?.success();
+            // A refusal's body is classified whatever its bytes; an answer must be text.
+            if ok && std::str::from_utf8(&bytes).is_err() {
+                return Err(failed());
             }
-            String::from_utf8(bytes).map_err(|_| failed())
+            Ok(Output {
+                ok,
+                stdout: String::from_utf8_lossy(&bytes).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            })
         })
         .await
         .map_err(|_| failed())?
     }
 
-    async fn exec(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
+    /// One `gh` run, unconditionally.
+    async fn run(&self, args: Vec<String>, stdin: Option<Vec<u8>>) -> Result<Output> {
         let shown = args.join(" ");
         let mut cmd = self.command()?;
         if matches!(self.launch, GhLaunch::Release)
@@ -466,6 +615,55 @@ pub fn is_auth_text(t: &str) -> bool {
     t.contains("http 401") || t.contains("bad credentials") || t.contains("gh auth login")
 }
 
+/// Whether `gh auth status`'s own text refuses the credentials or names no sign-in. Its
+/// "gh auth login" line is only a remediation hint: gh <= 2.39 appends it to a
+/// quota-caused bad-token verdict too, so it must not skip the quota probe.
+fn is_status_sign_in_failure(t: &str) -> bool {
+    let t = t.to_ascii_lowercase();
+    t.contains("http 401") || t.contains("bad credentials") || t.contains("not logged into")
+}
+
+/// The REST core allowance as the free `rate_limit` endpoint reports it.
+#[derive(Debug, Clone, Copy)]
+struct RestCore {
+    remaining: u64,
+    reset: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Ask the free `rate_limit` endpoint for the REST core allowance. It answers even when
+/// the allowance is spent, so it tells a quota failure from a refused token.
+async fn rest_core<G: Gh>(gh: &G) -> Result<RestCore> {
+    let v: Value = get(gh, "rate_limit").await?;
+    let core = v
+        .pointer("/resources/core")
+        .filter(|c| c.is_object())
+        .ok_or_else(|| crate::invalid("the rate_limit response has no REST core allowance"))?;
+    let remaining = core
+        .get("remaining")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| crate::invalid("the rate_limit response has no core remaining"))?;
+    let reset = core
+        .get("reset")
+        .and_then(Value::as_i64)
+        .and_then(|epoch| chrono::DateTime::from_timestamp(epoch, 0));
+    Ok(RestCore { remaining, reset })
+}
+
+/// The error for a `gh auth status` failure that a rate limit caused: keep the rate-limit
+/// diagnosis, and name the reset GitHub gave when the REST core allowance is the one spent.
+fn rest_quota_error(core: Option<&RestCore>) -> Error {
+    let Some(core) = core.filter(|c| c.remaining == 0) else {
+        return Error::RateLimited("the sign-in check was rate limited".into());
+    };
+    match core.reset {
+        Some(t) => Error::RateLimited(format!(
+            "the REST quota is exhausted; resets at {}",
+            t.format("%Y-%m-%dT%H:%M:%SZ")
+        )),
+        None => Error::RateLimited("the REST quota is exhausted".into()),
+    }
+}
+
 /// Fail clearly unless `gh` runs and is signed in to github.com.
 pub async fn check_auth<G: Gh>(gh: &G) -> Result<()> {
     let args = s(&["auth", "status", "--hostname", "github.com"]);
@@ -480,10 +678,35 @@ pub async fn check_auth<G: Gh>(gh: &G) -> Result<()> {
     if out.ok {
         return Ok(());
     }
-    Err(Error::Auth(
-        "`gh` is not signed in to github.com for this user; run `gh auth login` or set GH_TOKEN"
-            .into(),
-    ))
+    let not_signed_in = || {
+        Error::Auth(
+            "`gh` is not signed in to github.com for this user; run `gh auth login` or set GH_TOKEN"
+                .into(),
+        )
+    };
+    let diagnostics = format!("{}\n{}", out.stderr, out.stdout);
+    // `gh auth status` proves the token with a REST request. A spent REST quota makes
+    // GitHub refuse that request, and gh then reports a bad token without the rate-limit
+    // text (older releases) or with it (later ones). Preserve a rate limit it names and
+    // add the reset time from the free quota endpoint.
+    if is_rate_limit_text(&diagnostics) {
+        let core = rest_core(gh).await;
+        return Err(rest_quota_error(core.as_ref().ok()));
+    }
+    // The output itself refuses the credentials or names no sign-in: no quota question to
+    // ask. A lone "gh auth login" hint does not: gh <= 2.39 appends it to a quota-caused
+    // bad-token verdict too, so the probe below must still classify that.
+    if is_status_sign_in_failure(&diagnostics) {
+        return Err(not_signed_in());
+    }
+    // Otherwise ask the free quota endpoint which failure it was: a spent REST quota is
+    // the common way a valid token's check fails with no sign-in wording in the output.
+    let core = rest_core(gh).await;
+    match &core {
+        Ok(core) if core.remaining == 0 => Err(rest_quota_error(Some(core))),
+        Err(Error::RateLimited(_)) => Err(rest_quota_error(None)),
+        _ => Err(not_signed_in()),
+    }
 }
 
 /// Run and return standard output, failing on a non-zero exit.
@@ -760,6 +983,16 @@ pub async fn graphql<G: Gh>(
     vars: &[(&str, String)],
     paginate: bool,
 ) -> Result<Vec<Value>> {
+    Box::pin(graphql_pages(gh, query, vars, paginate, None)).await
+}
+
+pub(crate) async fn graphql_pages<G: Gh>(
+    gh: &G,
+    query: &str,
+    vars: &[(&str, String)],
+    paginate: bool,
+    reserve: Option<u64>,
+) -> Result<Vec<Value>> {
     // Page by page, one `gh` run each, so a checked runner checks before each (r5's finding
     // 11 on #257): `$endCursor` from the page before.
     let mut all = Vec::new();
@@ -782,8 +1015,15 @@ pub async fn graphql<G: Gh>(
             vars.retain(|(k, _)| *k != "endCursor");
             vars.push(("endCursor", c.clone()));
         }
-        let pages = graphql_page(gh, query, &vars).await?;
+        let pages = graphql_page(gh, query, &vars, reserve).await?;
         let next = pages.last().and_then(page_info);
+        if paginate
+            && matches!(next, Some((true, _)))
+            && let Some(floor) = reserve
+            && let Some(page) = pages.last()
+        {
+            crate::table::parse_rate(&page["data"])?.before_next_page(floor)?;
+        }
         all.extend(pages);
         // A next page that cannot be asked for (no cursor, or one already asked) leaves the
         // read incomplete: a failed read (r5's F11 at b8b0ef2b on #257).
@@ -812,9 +1052,25 @@ pub async fn graphql<G: Gh>(
     }
 }
 
+fn numeric_header(headers: Option<&str>, name: &str) -> Option<u64> {
+    headers?
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))?
+        .1
+        .trim()
+        .parse()
+        .ok()
+}
+
 /// One GraphQL request ([`graphql`]).
-async fn graphql_page<G: Gh>(gh: &G, query: &str, vars: &[(&str, String)]) -> Result<Vec<Value>> {
-    let mut args = s(&["api", "graphql"]);
+async fn graphql_page<G: Gh>(
+    gh: &G,
+    query: &str,
+    vars: &[(&str, String)],
+    reserve: Option<u64>,
+) -> Result<Vec<Value>> {
+    let mut args = s(&["api", "graphql", "--include"]);
     args.push("-f".into());
     args.push(format!("query={query}"));
     for (k, v) in vars {
@@ -822,15 +1078,59 @@ async fn graphql_page<G: Gh>(gh: &G, query: &str, vars: &[(&str, String)]) -> Re
         args.push(format!("{k}={v}"));
     }
     let out = gh.exec(args, None).await?;
-    let pages = parse_stream("graphql", &out.stdout).unwrap_or_default();
+    let (headers, body) = split_included(&out.stdout);
+    let mut pages = parse_stream("graphql", body).unwrap_or_default();
+    for page in &mut pages {
+        if let Some(rate) = page
+            .pointer_mut("/data/rateLimit")
+            .filter(|v| v.is_object())
+        {
+            for (name, key) in [
+                ("x-ratelimit-limit", "limit"),
+                ("x-ratelimit-remaining", "remaining"),
+            ] {
+                if let Some(n) = numeric_header(headers, name) {
+                    rate[key] = n.into();
+                }
+            }
+            if let Some(cost) = rate["cost"].as_u64() {
+                let operation = query
+                    .strip_prefix("query ")
+                    .and_then(|q| q.split_once('('))
+                    .map_or("anonymous", |(name, _)| name);
+                tracing::info!(
+                    target: "hgl_ai_gh::budget", operation,
+                    cost,
+                    remaining = rate["remaining"].as_u64(),
+                    "GraphQL points"
+                );
+            }
+        }
+    }
     let errors: Vec<&Value> = pages.iter().filter_map(|p| p.get("errors")).collect();
-    let rate_limited = errors
-        .iter()
-        .any(|e| e.to_string().contains("RATE_LIMITED"));
+    let rate_limited = errors.iter().any(|e| {
+        is_rate_limit_text(&e.to_string()) || e.to_string().contains("graphql_rate_limit")
+    });
     if rate_limited || (!out.ok && is_rate_limit_text(&out.stderr)) {
+        // A refused request can have no data at all. Use this token's reset header;
+        // a separate rate_limit read can report a different allowance.
+        if reserve.is_some()
+            && numeric_header(headers, "x-ratelimit-remaining") == Some(0)
+            && let Some(reset) = numeric_header(headers, "x-ratelimit-reset")
+                .and_then(|n| i64::try_from(n).ok())
+                .and_then(|n| chrono::DateTime::from_timestamp(n, 0))
+            && let Some(limit) = numeric_header(headers, "x-ratelimit-limit")
+        {
+            return Err(Error::GraphqlReserve(crate::table::RateLimit {
+                limit,
+                cost: 0,
+                remaining: 0,
+                reset_at: reset.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            }));
+        }
         return Err(Error::RateLimited(first_lines(&format!(
             "{}\n{}",
-            out.stderr, out.stdout
+            out.stderr, body
         ))));
     }
     if !out.ok && is_auth_text(&out.stderr) {
@@ -983,6 +1283,17 @@ pub(crate) mod fake {
                         rules.remove(i);
                     }
                     Ok(out)
+                }
+                // Most gate fixtures have only the target PR.
+                None if joined
+                    .starts_with("api --method GET --hostname github.com --include -- ")
+                    && joined.ends_with("/pulls?state=open&per_page=100") =>
+                {
+                    Ok(Output {
+                        ok: true,
+                        stdout: "[]".into(),
+                        stderr: String::new(),
+                    })
                 }
                 // Most landing scripts have no repository configuration files.
                 None if args.iter().any(|a| {
@@ -1173,6 +1484,14 @@ mod tests {
             "To get started with GitHub CLI, please run:  gh auth login"
         ));
         assert!(!is_auth_text("HTTP 404: Not Found"));
+        // The login hint is not a sign-in failure: gh <= 2.39 appends it to a quota's.
+        assert!(!is_status_sign_in_failure(
+            "To re-authenticate, run: gh auth login -h github.com"
+        ));
+        assert!(is_status_sign_in_failure("gh: Bad credentials (HTTP 401)"));
+        assert!(is_status_sign_in_failure(
+            "You are not logged into any GitHub hosts."
+        ));
         let cmd = |m: &str| Error::Command {
             args: "api x".into(),
             msg: m.into(),
@@ -1199,6 +1518,25 @@ mod tests {
             .unwrap();
         assert_eq!(ok[0]["data"]["x"], 1);
         assert!(gh.calls()[1].contains("-f a=b"));
+        let headers = fake::FakeGh::default().on("--include",
+            "HTTP/2 200 OK\r\nX-Ratelimit-Remaining: 1200\r\nx-ratelimit-limit: 6000\r\n\r\n{\"data\":{\"rateLimit\":{\"cost\":3,\"remaining\":1201}}}");
+        let pages = graphql(
+            &headers,
+            "query Budget{rateLimit{cost remaining limit}}",
+            &[],
+            false,
+        )
+        .await
+        .unwrap();
+        let rate = crate::table::parse_rate(&pages[0]["data"]).unwrap();
+        assert_eq!((rate.cost, rate.remaining, rate.limit), (3, 1200, 6000));
+        assert!(rate.low(100));
+        let exhausted = fake::FakeGh::default().on("--include",
+            "HTTP/2 200 OK\nx-ratelimit-limit: 5000\nx-ratelimit-remaining: 0\nx-ratelimit-reset: 4102444800\n\n{\"errors\":[{\"type\":\"RATE_LIMIT\",\"code\":\"graphql_rate_limit\"}]}");
+        assert!(
+            matches!(graphql_pages(&exhausted, "query Budget{viewer{login}}", &[], false, Some(100)).await,
+            Err(Error::GraphqlReserve(rate)) if rate.reset_at == "2100-01-01T00:00:00Z")
+        );
         let signed_out = fake::FakeGh::default().fail(
             "auth status",
             "fixture-secret: To log in, run: gh auth login",
@@ -1218,5 +1556,95 @@ mod tests {
                 .is_err()
         );
         assert!(get(&ro, "repos/o/r").await.is_ok());
+    }
+
+    /// `gh auth status` reflects a spent REST quota as a bad token. The free quota endpoint
+    /// keeps the rate-limit diagnosis and its reset; a refused token stays a sign-in
+    /// failure (hgl-ai#741).
+    #[tokio::test]
+    async fn check_auth_keeps_a_rest_quota_failure_apart_from_a_sign_in_failure() {
+        let quota = serde_json::json!({
+            "resources": {
+                "core": {"limit": 5000, "used": 5000, "remaining": 0, "reset": 1796234989i64},
+                "graphql": {"limit": 5000, "used": 205, "remaining": 4795, "reset": 1796234989i64}
+            }
+        })
+        .to_string();
+        // The quota is spent: gh names a bad token, the free endpoint says which failure
+        // it is and carries the reset GitHub gave.
+        let limited = fake::FakeGh::default()
+            .fail(
+                "auth status",
+                "github.com\n  X Failed to log in to github.com using token (GH_TOKEN)\n  - The token in GH_TOKEN is invalid.\n",
+            )
+            .on("api rate_limit", &quota);
+        let e = check_auth(&limited).await.unwrap_err();
+        assert!(
+            matches!(&e, Error::RateLimited(m) if m == "the REST quota is exhausted; resets at 2026-12-02T18:09:49Z"),
+            "{e}"
+        );
+        assert!(!e.to_string().contains("not signed in"), "{e}");
+        // gh <= 2.39 appends the "gh auth login" remedy to a quota-caused bad-token
+        // verdict for a hosts.yml sign-in; the hint must not skip the probe (r13).
+        let hinted = fake::FakeGh::default()
+            .fail(
+                "auth status",
+                "github.com\n  X Failed to log in to github.com account fleet (config/gh/hosts.yml)\n  - The token in config/gh/hosts.yml is invalid.\n  - To re-authenticate, run: gh auth login -h github.com\n",
+            )
+            .on("api rate_limit", &quota);
+        let e = check_auth(&hinted).await.unwrap_err();
+        assert!(
+            matches!(&e, Error::RateLimited(m) if m == "the REST quota is exhausted; resets at 2026-12-02T18:09:49Z"),
+            "{e}"
+        );
+        assert_eq!(
+            hinted.calls().len(),
+            2,
+            "the quota probe ran: {:?}",
+            hinted.calls()
+        );
+        // A gh release that prints the rate limit: keep the diagnosis even if the free
+        // endpoint cannot be read.
+        let named = fake::FakeGh::default().fail(
+            "auth status",
+            "github.com\n  X Failed to log in to github.com using token (GH_TOKEN)\n  - Error: HTTP 403: API rate limit exceeded (https://api.github.com/)\n",
+        );
+        let e = check_auth(&named).await.unwrap_err();
+        assert!(matches!(&e, Error::RateLimited(_)), "{e}");
+        assert!(!e.to_string().contains("not signed in"), "{e}");
+        // The same hint on a genuinely refused token: the free endpoint answers 401.
+        let signed_out = fake::FakeGh::default()
+            .fail(
+                "auth status",
+                "github.com\n  X Failed to log in to github.com account fleet (config/gh/hosts.yml)\n  - The token in config/gh/hosts.yml is invalid.\n  - To re-authenticate, run: gh auth login -h github.com\n",
+            )
+            .fail("api rate_limit", "gh: Bad credentials (HTTP 401)");
+        assert!(
+            matches!(check_auth(&signed_out).await, Err(Error::Auth(m)) if m.contains("not signed in")),
+        );
+        // An allowance still left means the status failure is not a quota failure.
+        let allowed = fake::FakeGh::default()
+            .fail("auth status", "fixture-secret: the token check failed")
+            .on(
+                "api rate_limit",
+                r#"{"resources":{"core":{"remaining":4000,"reset":1796234989}}}"#,
+            );
+        assert!(
+            matches!(check_auth(&allowed).await, Err(Error::Auth(m)) if m.contains("not signed in") && !m.contains("fixture-secret")),
+        );
+        // Output that itself says no sign-in needs no quota question.
+        let no_hosts = fake::FakeGh::default().fail(
+            "auth status",
+            "You are not logged into any GitHub hosts. To log in, run: gh auth login",
+        );
+        assert!(
+            matches!(check_auth(&no_hosts).await, Err(Error::Auth(m)) if m.contains("not signed in")),
+        );
+        assert_eq!(no_hosts.calls().len(), 1);
+        assert!(
+            check_auth(&fake::FakeGh::default().on("auth status", ""))
+                .await
+                .is_ok()
+        );
     }
 }

@@ -4,8 +4,8 @@
 use std::sync::LazyLock;
 
 use hgl_ai_proto::{
-    BatchReviewReceipt, Family, HostRecord, Kind, Note, ReviewReceipt, Role, Seat, TreeRecord,
-    check_head,
+    BatchReviewReceipt, Family, HostRecord, Kind, Note, ReceiptKind, ReviewReceipt, Role, Seat,
+    TreeRecord, Verdict, check_head,
 };
 use regex::Regex;
 
@@ -60,6 +60,15 @@ pub(crate) fn pr_task(trees: &[TreeRecord], repo: &str, branch: &str, pr: u64) -
     registered_pr_task(trees, repo, branch, pr).unwrap_or(pr)
 }
 
+/// The task whose implementor tree is on `branch`.
+pub(crate) fn branch_task(trees: &[TreeRecord], repo: &str, branch: &str) -> Option<u64> {
+    trees
+        .iter()
+        .filter(|t| t.task.repo == repo && !t.review && t.branch.as_deref() == Some(branch))
+        .max_by_key(|t| (handoff(t), t.task.issue))
+        .map(|t| t.task.issue)
+}
+
 /// A matching registered task, without the synthetic PR-number fallback.
 pub(crate) fn registered_pr_task(
     trees: &[TreeRecord],
@@ -67,15 +76,23 @@ pub(crate) fn registered_pr_task(
     branch: &str,
     pr: u64,
 ) -> Option<u64> {
-    trees
-        .iter()
-        .filter(|t| {
-            t.task.repo == repo
-                && !t.review
-                && (t.task.issue == pr || t.branch.as_deref() == Some(branch))
-        })
+    registered_pr_tasks(trees, repo, branch, pr)
         .max_by_key(|t| (t.task.issue == pr, handoff(t), t.task.issue))
         .map(|t| t.task.issue)
+}
+
+/// All live implementor bindings for the pull request or its exact branch.
+pub(crate) fn registered_pr_tasks<'a>(
+    trees: &'a [TreeRecord],
+    repo: &'a str,
+    branch: &'a str,
+    pr: u64,
+) -> impl Iterator<Item = &'a TreeRecord> {
+    trees.iter().filter(move |t| {
+        t.task.repo == repo
+            && !t.review
+            && (t.task.issue == pr || t.branch.as_deref() == Some(branch))
+    })
 }
 
 /// The seats a `landed` note should reach besides `all`: the implementor trees registered
@@ -214,31 +231,27 @@ pub(crate) fn receipt_repo<'a>(owner: &str, repo: &'a str) -> Result<&'a str> {
     Ok(repo)
 }
 
-/// Diagnose the routing fields of individual and batch review receipts. Desk
-/// receipts (PROTO-18) have a different body and go to the controller as before.
-pub(crate) fn check_receipt_format(owner: &str, note: &Note) -> Result<()> {
-    if note.kind != Kind::Receipt {
-        return Ok(());
+/// Validate either PROTO-19 form against its note. Only individual receipts
+/// supply routing metadata. With no envelope task, use the individual body.
+pub(crate) fn validate_receipt(owner: &str, note: &Note) -> Result<Option<ReviewReceipt>> {
+    if let Some(receipt) = parse_receipt(&note.body) {
+        return bind_receipt(owner, note, true, receipt).map(Some);
     }
-    let Some(body) = receipt_json::<serde_json::Value>(&note.body) else {
-        return Ok(());
-    };
-    if body.get("reviewer").is_none() || (body.get("pr").is_none() && body.get("batch").is_none()) {
-        return Ok(());
+    if let Some(receipt) = receipt_json::<BatchReviewReceipt>(&note.body) {
+        bind_batch_receipt(owner, note, receipt)?;
+        return Ok(None);
     }
-    if let Some(repo) = &note.repo {
-        receipt_repo(owner, repo)?;
-    }
-    if let Some(repo) = body["repo"].as_str() {
-        receipt_repo(owner, repo)?;
-    }
-    if !body["family"]
-        .as_str()
-        .is_some_and(|f| f.to_ascii_lowercase().parse::<Family>().is_ok())
+    if let Some(body) = receipt_json::<serde_json::Value>(&note.body)
+        && let Some(family) = body.get("family")
+        && !family
+            .as_str()
+            .is_some_and(|f| f.to_ascii_lowercase().parse::<Family>().is_ok())
     {
         return Err(invalid("invalid receipt family"));
     }
-    Ok(())
+    Err(invalid(
+        "receipt body must contain a valid PROTO-19 JSON review receipt (individual or batch). See the hgl-ai skill's Reviewer section.",
+    ))
 }
 
 fn receipt_json<T: serde::de::DeserializeOwned>(body: &str) -> Option<T> {
@@ -251,15 +264,28 @@ fn receipt_json<T: serde::de::DeserializeOwned>(body: &str) -> Option<T> {
 
 /// A batch receipt bound to the draft PR and tip in the routed note.
 pub fn routed_batch_receipt(owner: &str, note: &Note, draft_pr: u64) -> Option<BatchReviewReceipt> {
-    if note.kind != Kind::Receipt || note.issue != draft_pr || draft_pr == 0 {
+    if note.kind != Kind::Receipt || note.issue != draft_pr {
         return None;
     }
-    let mut r: BatchReviewReceipt = receipt_json(&note.body)?;
-    r.repo = receipt_repo(owner, &r.repo).ok()?.to_owned();
+    bind_batch_receipt(owner, note, receipt_json(&note.body)?).ok()
+}
+
+fn bind_batch_receipt(
+    owner: &str,
+    note: &Note,
+    mut r: BatchReviewReceipt,
+) -> Result<BatchReviewReceipt> {
+    r.repo = receipt_repo(owner, &r.repo)?.to_owned();
+    let repo = note
+        .repo
+        .as_deref()
+        .map(|r| receipt_repo(owner, r))
+        .transpose()?;
     let mut seen = std::collections::BTreeSet::new();
     (r.reviewer == note.sender
         && !r.reviewer.is_reserved()
-        && receipt_repo(owner, note.repo.as_deref()?).ok()? == r.repo
+        && repo == Some(r.repo.as_str())
+        && note.issue != 0
         && Some(r.tip.as_str()) == note.head.as_deref()
         && check_head(&r.tip).is_ok()
         && check_head(&r.main).is_ok()
@@ -267,14 +293,15 @@ pub fn routed_batch_receipt(owner: &str, note: &Note, draft_pr: u64) -> Option<B
         && !r.model.trim().is_empty()
         && (1..=5).contains(&r.members.len())
         && r.members.iter().all(|m| {
-            m.pr != 0 && m.pr != draft_pr && seen.insert(m.pr) && check_head(&m.head).is_ok()
+            m.pr != 0 && m.pr != note.issue && seen.insert(m.pr) && check_head(&m.head).is_ok()
         }))
     .then_some(r)
+    .ok_or_else(|| invalid("batch review receipt has invalid or mismatched draft PR, repository, reviewer, tip, main, model or members"))
 }
 
 /// A review receipt whose payload agrees with the routed note's envelope.
 pub fn routed_receipt(owner: &str, note: &Note) -> Option<ReviewReceipt> {
-    bound_receipt(owner, note, false)
+    bound_receipt(owner, note, false).filter(|r| r.kind == ReceiptKind::Review)
 }
 
 pub(crate) fn bound_receipt(
@@ -285,20 +312,49 @@ pub(crate) fn bound_receipt(
     if note.kind != Kind::Receipt {
         return None;
     }
-    let mut receipt = parse_receipt(&note.body)?;
-    receipt.repo = receipt_repo(owner, &receipt.repo).ok()?.to_owned();
+    bind_receipt(owner, note, task_optional, parse_receipt(&note.body)?).ok()
+}
+
+fn bind_receipt(
+    owner: &str,
+    note: &Note,
+    task_optional: bool,
+    mut receipt: ReviewReceipt,
+) -> Result<ReviewReceipt> {
+    if note.issue != 0 && note.issue != receipt.pr {
+        return Err(invalid(format!(
+            "receipt JSON pr #{} does not match --issue #{}. Use the pull request number for both.",
+            receipt.pr, note.issue
+        )));
+    }
+    receipt.repo = receipt_repo(owner, &receipt.repo)?.to_owned();
+    let repo = note
+        .repo
+        .as_deref()
+        .map(|r| receipt_repo(owner, r))
+        .transpose()?;
     // Direct controller receipts may leave the PR and repo in their body.
     (receipt.reviewer == note.sender
-        && note.repo.as_deref().map_or(task_optional, |repo| {
-            receipt_repo(owner, repo).is_ok_and(|r| r == receipt.repo)
-        })
+        && (receipt.kind == ReceiptKind::Review
+            || (!receipt.reviewer.is_reserved()
+                && note.repo.is_some()
+                && note.issue == receipt.pr
+                && receipt.verdict == Verdict::Clean))
+        && repo.map_or(task_optional, |r| r == receipt.repo)
         && (receipt.pr == note.issue || (task_optional && note.issue == 0))
         && receipt.pr != 0
         && Some(receipt.head.as_str()) == note.head.as_deref()
         && check_head(&receipt.head).is_ok()
         && check_head(&receipt.main).is_ok()
+        && receipt
+            .review_base
+            .as_deref()
+            .is_none_or(|base| check_head(base).is_ok())
         && !receipt.model.trim().is_empty())
     .then_some(receipt)
+    .ok_or_else(|| {
+        invalid("review receipt has invalid or mismatched task, reviewer, head, main or model")
+    })
 }
 
 /// A current seat record can confirm or contradict the claimed reviewer family.
@@ -309,18 +365,32 @@ pub(crate) fn reviewer_family_matches(
     reviewer_identity_matches(hosts, &receipt.reviewer, receipt.family)
 }
 
+/// Sign-off requires an advertised architect seat with a matching family.
+pub(crate) fn architect_family_matches(hosts: &[HostRecord], receipt: &ReviewReceipt) -> bool {
+    seat_identity_matches(hosts, &receipt.reviewer, receipt.family, Role::Architect) == Some(true)
+}
+
 pub(crate) fn reviewer_identity_matches(
     hosts: &[HostRecord],
     reviewer: &Seat,
     family: Family,
 ) -> Option<bool> {
+    seat_identity_matches(hosts, reviewer, family, Role::Reviewer)
+}
+
+fn seat_identity_matches(
+    hosts: &[HostRecord],
+    seat: &Seat,
+    family: Family,
+    role: Role,
+) -> Option<bool> {
     let mut records = hosts
         .iter()
         .flat_map(|host| &host.seats)
-        .filter(|seat| &seat.seat == reviewer)
+        .filter(|record| &record.seat == seat)
         .peekable();
     records.peek()?;
-    Some(records.all(|seat| seat.role == Role::Reviewer && seat.family == family))
+    Some(records.all(|record| record.role == role && record.family == family))
 }
 
 /// Body of a `landed` note (PROTO-11).
@@ -407,6 +477,7 @@ mod tests {
             class_seq: None,
             seq: None,
             handoff_seq: None,
+            assign_done_seq: None,
         }
     }
 

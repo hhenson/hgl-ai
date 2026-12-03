@@ -28,8 +28,8 @@ use serde::de::DeserializeOwned;
 
 use crate::{
     Bus, BusError, HUB_API_PREFIX, InboxNote, MAX_NOTE_BYTES, Result, SendReceipt,
-    check_inbox_seat, check_kv_key, keys, kv_read, list_json, live_entry, missing, nats,
-    publish_error, put_json,
+    check_inbox_seat, check_kv_key, keys, kv_read, list_json, list_json_strict, live_entry,
+    missing, nats, publish_error, put_json,
 };
 
 /// One message of a stream, as a feed or a history read returns it.
@@ -92,7 +92,7 @@ fn to_msg(m: jetstream::Message, keep: bool) -> Result<StreamMsg> {
     })
 }
 
-fn raw_time(m: &StreamMessage) -> chrono::DateTime<chrono::Utc> {
+pub(crate) fn raw_time(m: &StreamMessage) -> chrono::DateTime<chrono::Utc> {
     chrono::DateTime::from_timestamp(m.time.unix_timestamp(), m.time.nanosecond())
         .unwrap_or(chrono::DateTime::UNIX_EPOCH)
 }
@@ -191,6 +191,22 @@ impl Bus {
     /// stream lookups alone, so no consumer is created and no delivery or ack is spent.
     /// As with `peek`, old broadcasts are excluded, and an absent inbox has no broadcasts.
     pub async fn oldest_inbox_note(&self, seat: &Seat) -> Result<Option<InboxNote>> {
+        let (stream, info) = self.inbox_consumer(seat).await?;
+        let from = match &info {
+            Some(i) if i.num_ack_pending == 0 && i.num_pending == 0 => return Ok(None),
+            Some(i) if i.num_ack_pending == 0 => i.delivered.stream_sequence + 1,
+            Some(i) => i.ack_floor.stream_sequence + 1,
+            None => 1,
+        };
+        self.first_inbox_note(&stream, seat, info.as_ref(), from)
+            .await
+    }
+
+    /// The notes stream and `seat`'s durable inbox state, if the inbox exists.
+    pub(crate) async fn inbox_consumer(
+        &self,
+        seat: &Seat,
+    ) -> Result<(Stream<()>, Option<jetstream::consumer::Info>)> {
         use jetstream::context::ConsumerInfoErrorKind;
 
         check_inbox_seat(seat)?;
@@ -212,23 +228,35 @@ impl Bus {
                 },
             )
             .await?;
-        let from = match &info {
-            Some(i) if i.num_ack_pending == 0 && i.num_pending == 0 => return Ok(None),
-            Some(i) if i.num_ack_pending == 0 => i.delivered.stream_sequence + 1,
-            Some(i) => i.ack_floor.stream_sequence + 1,
-            None => 1,
-        };
-        let subjects = [seat.subject(), seat.owner_subject(), seat.screen_subject()];
-        let broadcast = Seat::broadcast().subject();
-        let mut oldest: Option<InboxNote> = None;
-        for (subject, since) in subjects
-            .iter()
+        Ok((stream, info))
+    }
+
+    /// The subjects an inbox reads, each with the earliest publish time it accepts there:
+    /// broadcasts from before the inbox existed are skipped.
+    pub(crate) fn inbox_subjects(
+        seat: &Seat,
+        info: Option<&jetstream::consumer::Info>,
+    ) -> Vec<(String, Option<time::OffsetDateTime>)> {
+        [seat.subject(), seat.owner_subject(), seat.screen_subject()]
+            .into_iter()
             .map(|s| (s, None))
-            .chain(info.as_ref().map(|i| (&broadcast, Some(i.created))))
-        {
+            .chain(info.map(|i| (Seat::broadcast().subject(), Some(i.created))))
+            .collect()
+    }
+
+    /// The first note at or after `from` that the inbox would accept.
+    pub(crate) async fn first_inbox_note(
+        &self,
+        stream: &Stream<()>,
+        seat: &Seat,
+        info: Option<&jetstream::consumer::Info>,
+        from: u64,
+    ) -> Result<Option<InboxNote>> {
+        let mut oldest: Option<InboxNote> = None;
+        for (subject, since) in Self::inbox_subjects(seat, info) {
             let mut seq = from;
             while let Some(m) = self
-                .stream_raw(STREAM_NOTES, &stream, seq, Some(subject))
+                .stream_raw(STREAM_NOTES, stream, seq, Some(&subject))
                 .await?
             {
                 if oldest.is_some_and(|o| m.sequence >= o.seq) {
@@ -248,6 +276,7 @@ impl Bus {
                     oldest = Some(InboxNote {
                         seq: m.sequence,
                         published_at: raw_time(&m),
+                        known: true,
                     });
                     break;
                 }
@@ -402,10 +431,27 @@ impl Bus {
         payload: &[u8],
         previous: u64,
     ) -> Result<SendReceipt> {
+        self.publish_event_after_with_id(subject, payload, previous, None)
+            .await
+    }
+
+    /// Compare-and-append an owner event, with a stable ID for retries after a lost reply.
+    pub async fn publish_event_after_with_id(
+        &self,
+        subject: &str,
+        payload: &[u8],
+        previous: u64,
+        id: Option<&str>,
+    ) -> Result<SendReceipt> {
+        let publish = Publish::build().expected_last_subject_sequence(previous);
         self.publish_owner_event(
             subject,
             payload,
-            Publish::build().expected_last_subject_sequence(previous),
+            if let Some(id) = id {
+                publish.message_id(id)
+            } else {
+                publish
+            },
             Some(previous),
         )
         .await
@@ -496,6 +542,27 @@ impl Bus {
     ) -> Result<Vec<StreamMsg>> {
         self.history_filtered(stream, vec![filter.into()], since, max)
             .await
+    }
+
+    /// The first message on `filter` since `since` that `found` accepts: every retained
+    /// message is visited, so no count of newer messages can hide it.
+    pub async fn history_find(
+        &self,
+        stream: &str,
+        filter: &str,
+        since: chrono::DateTime<chrono::Utc>,
+        mut found: impl FnMut(&StreamMsg) -> bool,
+    ) -> Result<Option<StreamMsg>> {
+        let mut hit = None;
+        self.scan_history(stream, vec![filter.into()], since, |message| {
+            if found(&message) {
+                hit = Some(message);
+                return false;
+            }
+            true
+        })
+        .await?;
+        Ok(hit)
     }
 
     /// Find a retained routing event by ID, irrespective of its age.
@@ -808,6 +875,12 @@ impl Bus {
     pub async fn threads<T: DeserializeOwned>(&self) -> Result<Vec<T>> {
         let store = self.store(&self.threads, KV_THREADS).await?;
         list_json(self, store).await
+    }
+
+    /// Every live thread record. An unreadable record makes the whole read fail.
+    pub async fn threads_strict<T: DeserializeOwned>(&self) -> Result<Vec<T>> {
+        let store = self.store(&self.threads, KV_THREADS).await?;
+        list_json_strict(self, store).await
     }
 
     /// Write `HGL_METRICS/<repo>.<date>` (the coordinator's daily sample).

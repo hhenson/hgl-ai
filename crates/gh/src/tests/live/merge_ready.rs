@@ -9,6 +9,7 @@ async fn history(bus: &Bus, settings: &crate::Settings, reviewer: &Seat, previou
         power: Default::default(),
         host: "test".into(),
         seats: vec![SeatRecord {
+            profile: None,
             seat: reviewer.clone(),
             role: Role::Reviewer,
             runtime: Runtime::Agy,
@@ -105,7 +106,7 @@ async fn merge_only_ready_routes_to_prior_reviewer_without_queueing_the_bot() {
                 Seat::new(sender).unwrap(),
                 settings.coord_seat.clone(),
                 Kind::Ready,
-                format!("[codex] Ready: alpha#7 at {head} (merge only)"),
+                format!("[codex] Ready: alpha#7 at {head}\n\nMerge-only update."),
             ),
             head,
         )
@@ -242,6 +243,21 @@ async fn merge_only_ready_routes_to_prior_reviewer_without_queueing_the_bot() {
             .count(),
         1
     );
+    let short = "8".repeat(40);
+    let short_seq = bus.send(&ready("w1", &short)).await.unwrap().seq;
+    let short_mirror = mirror(&short, &settings.note_authors[0]).replace(&short, &short[..7]);
+    let github = gh(&short, &previous)
+        .on("pulls/7", &pr_at(&settings, &short, &main))
+        .on("issues/7/comments", &short_mirror);
+    let github = tier_reads(github, &settings, &short, &main, "src/changed.rs", &[]);
+    crate::routing::round(&github, &settings, &bus, &infos(&short))
+        .await
+        .unwrap();
+    assert_eq!(
+        bus.routing_last(short_seq).await.unwrap().unwrap().rule,
+        "ready-merge-only-forward"
+    );
+
     let untrusted = "5".repeat(40);
     let untrusted_seq = bus.send(&ready("w1", &untrusted)).await.unwrap().seq;
     let github = gh(&untrusted, &previous)
@@ -346,8 +362,18 @@ async fn merge_only_ready_routes_to_prior_reviewer_without_queueing_the_bot() {
         .on("reviewThreads", &threads.to_string());
     let github = tier_reads(github, &settings, &head, &main, "src/changed.rs", &[]);
     let (first, second) = tokio::join!(
-        crate::routing::round(&github, &settings, &bus, &current_infos),
-        crate::routing::round(&github, &settings, &restarted, &current_infos)
+        Box::pin(crate::routing::round(
+            &github,
+            &settings,
+            &bus,
+            &current_infos
+        )),
+        Box::pin(crate::routing::round(
+            &github,
+            &settings,
+            &restarted,
+            &current_infos
+        ))
     );
     first.unwrap();
     second.unwrap();
@@ -395,6 +421,9 @@ async fn merge_only_ready_routes_to_prior_reviewer_without_queueing_the_bot() {
             asked,
             ready_at: utc_now_stamp(),
             asked_at: None,
+            waiting_on: None,
+            delegated: false,
+            yielded_at: None,
             review_asked: None,
             ahead: None,
             merge: None,

@@ -114,13 +114,7 @@ impl Local {
                 std::fs::create_dir_all(slot)?;
                 grant(slot, true)?;
             }
-            Some(CargoPaths::Task { home, build }) => {
-                grant(home, true)?;
-                if build != Path::new(&ws.build) {
-                    std::fs::create_dir_all(build)?;
-                    grant(build, true)?;
-                }
-            }
+            Some(CargoPaths::Task { home }) => grant(home, true)?,
             None => {}
         }
         for sdk in self.sdk.keys().filter_map(|k| self.sdk(k)) {
@@ -165,12 +159,25 @@ impl Local {
             cargo: find_on_path("cargo"),
             npm: find_on_path("npm"),
         };
+        // The checkout's pinned toolchain, installed here, unconfined and as the builder
+        // user, so that no step's profile needs to write the rustup home (hgl-ai#703).
+        let rustup_home = hgl_ai_seatbelt::fetch_env::rustup_home(&home);
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let ensure = super::toolchain::Ensure {
+            src: &src,
+            cargo: tools.cargo.as_deref(),
+            home: &home,
+            rustup_home: rustup_home.as_deref(),
+            path: &path,
+            root: &layout.root,
+            log_dir,
+        };
+        super::toolchain::ensure(&ensure, cancel)?;
         // Resolved once, outside the profile, from a directory with no toolchain file
         // (hgl-ai#611), where a Cargo fetch is planned; a rustup proxy without a default
         // stops here, named. Every fetch launch grants this one rustup home and its
         // children name it (hgl-ai#617).
         let cargo_fetch = std::fs::symlink_metadata(src.join("Cargo.lock")).is_ok();
-        let rustup_home = hgl_ai_seatbelt::fetch_env::rustup_home(&home);
         let rust = match tools.cargo.as_ref().filter(|_| cargo_fetch) {
             Some(cargo) => hgl_ai_seatbelt::fetch_env::resolve_rust(
                 &home,
@@ -270,7 +277,7 @@ impl MacStepMode {
 
 fn task_environment(step: &StepSpec) -> Vec<(String, String)> {
     match &step.cargo {
-        Some(cargo @ CargoPaths::Task { .. }) => cargo.environment(),
+        Some(CargoPaths::Task { home }) => vec![("CARGO_HOME".into(), home.display().to_string())],
         _ => Vec::new(),
     }
 }
@@ -1007,7 +1014,6 @@ touch "$TMPDIR/proof""#
         let step = StepSpec {
             cargo: Some(CargoPaths::Task {
                 home: root.join("cargo-home"),
-                build: root.join("build"),
             }),
             name: "task-cargo".into(),
             cwd: ".".into(),
@@ -1015,7 +1021,7 @@ touch "$TMPDIR/proof""#
                 ("CARGO_HOME".into(), "recipe-cargo-home".into()),
                 (
                     "CARGO_BUILD_BUILD_DIR".into(),
-                    "recipe-intermediates".into(),
+                    root.join("build/intermediates").display().to_string(),
                 ),
             ],
             script: "true".into(),
@@ -1084,10 +1090,7 @@ touch "$TMPDIR/proof""#
         local
             .grant_step_paths(
                 &ws,
-                Some(&CargoPaths::Task {
-                    home: home.clone(),
-                    build: build.clone(),
-                }),
+                Some(&CargoPaths::Task { home: home.clone() }),
                 |path, write| {
                     assert!(path.is_dir());
                     grants.push((path.to_owned(), write));
@@ -1095,10 +1098,7 @@ touch "$TMPDIR/proof""#
                 },
             )
             .unwrap();
-        assert_eq!(
-            grants,
-            [(output, true), (home, true), (build.clone(), true)]
-        );
+        assert_eq!(grants, [(output, true), (home, true)]);
         let mut lease_grant = None;
         let slot = local.cargo_cache_dir().join("slot");
         let job = Workspace {

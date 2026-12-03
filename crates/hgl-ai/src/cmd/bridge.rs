@@ -63,6 +63,7 @@ pub async fn run(ctx: &Ctx, args: Args, notify_socket: Option<OsString>) -> anyh
 }
 
 async fn serve(ctx: &Ctx, a: RunArgs, notify_socket: Option<OsString>) -> anyhow::Result<i32> {
+    let _config = super::client::relabel::guard_client(ctx)?;
     if a.require_seatbelt {
         hgl_ai_seatbelt::probe::require(hgl_ai_seatbelt::Role::Seat)?;
     }
@@ -260,7 +261,7 @@ pub(super) async fn shutdown_signal() {
 /// How long a new task tree waits for its issue's title before the note's line names it.
 const TITLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// An issue's title through `gh issue view` on [`GhCli`]: bounded by [`TITLE_TIMEOUT`],
+/// An issue's title from GitHub REST on [`GhCli`]: bounded by [`TITLE_TIMEOUT`],
 /// no prompt, and `[github] token_file` as every other `gh` call. Called on a blocking
 /// thread of the bridge's runtime.
 pub struct GhTitle {
@@ -303,6 +304,26 @@ impl IssueTitle for GhTitle {
             .block_on(merged_branch(gh, &self.owner, repo, branch))
     }
 
+    fn task_branch_head(
+        &self,
+        repo: &str,
+        issue: u64,
+        branch: &str,
+    ) -> std::result::Result<Option<String>, String> {
+        let gh = self.gh.as_ref().map_err(Clone::clone)?;
+        self.rt
+            .block_on(task_branch_head(gh, &self.owner, repo, issue, branch))
+    }
+
+    fn task_pr(
+        &self,
+        repo: &str,
+        issue: u64,
+    ) -> std::result::Result<Option<(String, String)>, String> {
+        let gh = self.gh.as_ref().map_err(Clone::clone)?;
+        self.rt.block_on(task_pr(gh, &self.owner, repo, issue))
+    }
+
     fn open_branch_head(
         &self,
         repo: &str,
@@ -310,8 +331,119 @@ impl IssueTitle for GhTitle {
     ) -> std::result::Result<Option<String>, String> {
         let gh = self.gh.as_ref().map_err(Clone::clone)?;
         self.rt
-            .block_on(branch_pr_head(gh, &self.owner, repo, branch, "open"))
+            .block_on(branch_pr_head(gh, &self.owner, repo, branch, "open", None))
     }
+}
+
+async fn task_pr<G: Gh>(
+    gh: &G,
+    owner: &str,
+    repo: &str,
+    issue: u64,
+) -> std::result::Result<Option<(String, String)>, String> {
+    let path = format!("repos/{owner}/{repo}/issues/{issue}");
+    let record = exec::get(gh, &path)
+        .await
+        .map_err(|_| "issue lookup failed".to_string())?;
+    if record.get("number").and_then(|v| v.as_u64()) != Some(issue)
+        || !matches!(
+            record.get("state").and_then(|v| v.as_str()),
+            Some("open" | "closed")
+        )
+    {
+        return Err("invalid issue response".into());
+    }
+    if record.get("pull_request").is_none() {
+        return Ok(None);
+    }
+    let path = format!("repos/{owner}/{repo}/pulls/{issue}");
+    let pr = exec::get(gh, &path)
+        .await
+        .map_err(|_| "PR lookup failed".to_string())?;
+    if pr.get("state").and_then(|v| v.as_str()) != Some("open") {
+        return Ok(None);
+    }
+    let source = pr
+        .pointer("/head/repo/full_name")
+        .and_then(|v| v.as_str())
+        .ok_or("invalid PR response")?;
+    if !source.eq_ignore_ascii_case(&format!("{owner}/{repo}")) {
+        return Ok(None);
+    }
+    let branch = pr
+        .pointer("/head/ref")
+        .and_then(|v| v.as_str())
+        .ok_or("invalid PR response")?;
+    let head = pr
+        .pointer("/head/sha")
+        .and_then(|v| v.as_str())
+        .ok_or("invalid PR response")?;
+    hgl_ai_proto::check_branch(branch).map_err(|_| "invalid PR response")?;
+    hgl_ai_proto::check_head(head).map_err(|_| "invalid PR response")?;
+    Ok(Some((branch.to_string(), head.to_string())))
+}
+
+async fn task_branch_head<G: Gh>(
+    gh: &G,
+    owner: &str,
+    repo: &str,
+    issue: u64,
+    branch: &str,
+) -> std::result::Result<Option<String>, String> {
+    branch_pr_head(gh, owner, repo, branch, "open", Some(issue)).await
+}
+
+fn body_names_task(body: &str, owner: &str, repo: &str, issue: u64) -> bool {
+    let short = format!("#{issue}");
+    let full = format!("{owner}/{repo}#{issue}");
+    body.lines().any(|line| {
+        let lower = line.trim().to_ascii_lowercase();
+        let Some(rest) = lower.strip_prefix("part of ") else {
+            return false;
+        };
+        let reference = rest
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(['.', ',', ';', ')']);
+        reference == short || reference.eq_ignore_ascii_case(&full)
+    })
+}
+
+async fn pr_closes_issue<G: Gh>(
+    gh: &G,
+    owner: &str,
+    repo: &str,
+    number: u64,
+    issue: u64,
+) -> std::result::Result<bool, String> {
+    let query = "query SeatClosingIssues($owner:String!,$repo:String!){rateLimit{cost remaining resetAt limit} repository(owner:$owner,name:$repo){pullRequest(number:NUMBER){closingIssuesReferences(first:100){nodes{number repository{nameWithOwner}} pageInfo{hasNextPage}}}}}".replace("NUMBER", &number.to_string());
+    let vars = [("owner", owner.to_owned()), ("repo", repo.to_owned())];
+    let pages = exec::graphql(gh, &query, &vars, false)
+        .await
+        .map_err(|_| "PR issue lookup failed".to_string())?;
+    let data = &pages[0];
+    let refs = data
+        .pointer("/data/repository/pullRequest/closingIssuesReferences")
+        .ok_or("invalid PR response")?;
+    if refs
+        .pointer("/pageInfo/hasNextPage")
+        .and_then(|v| v.as_bool())
+        != Some(false)
+    {
+        return Err("incomplete PR issue response".into());
+    }
+    let nodes = refs
+        .get("nodes")
+        .and_then(|v| v.as_array())
+        .ok_or("invalid PR response")?;
+    Ok(nodes.iter().any(|node| {
+        node.get("number").and_then(|v| v.as_u64()) == Some(issue)
+            && node
+                .pointer("/repository/nameWithOwner")
+                .and_then(|v| v.as_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case(&format!("{owner}/{repo}")))
+    }))
 }
 
 /// Check the exact head branch against merged PRs, failing closed on malformed output.
@@ -321,7 +453,7 @@ pub async fn merged_branch<G: Gh>(
     repo: &str,
     branch: &str,
 ) -> std::result::Result<bool, String> {
-    Ok(branch_pr_head(gh, owner, repo, branch, "merged")
+    Ok(branch_pr_head(gh, owner, repo, branch, "closed", None)
         .await?
         .is_some())
 }
@@ -332,23 +464,17 @@ async fn branch_pr_head<G: Gh>(
     repo: &str,
     branch: &str,
     state: &str,
+    issue: Option<u64>,
 ) -> std::result::Result<Option<String>, String> {
     let slug = format!("{owner}/{repo}");
-    let args = [
-        "pr",
-        "list",
-        "--repo",
-        &slug,
-        "--head",
-        branch,
-        "--state",
-        state,
-        "--limit",
-        "100",
-        "--json",
-        "headRefName,headRefOid,headRepository,headRepositoryOwner",
-    ];
-    let out = exec::text(gh, args.map(String::from).to_vec())
+    // A plain GET with every value percent-encoded (the head ref is untrusted), so the
+    // runner can revalidate it with an ETag: a retried assignment re-reads it for free.
+    let path = format!(
+        "repos/{slug}/pulls?head={}&state={}&per_page=100",
+        percent_encode(&format!("{owner}:{branch}")),
+        percent_encode(state)
+    );
+    let out = exec::text(gh, vec!["api".to_string(), path])
         .await
         .map_err(|_| "PR lookup failed".to_string())?;
     let pulls: Vec<serde_json::Value> =
@@ -359,28 +485,33 @@ async fn branch_pr_head<G: Gh>(
     }
     let mut found = None;
     for pull in pulls {
-        let name = pull
-            .get("headRefName")
-            .and_then(|v| v.as_str())
-            .ok_or("invalid PR response")?;
-        let source_owner = pull
-            .pointer("/headRepositoryOwner/login")
-            .and_then(|v| v.as_str())
-            .ok_or("invalid PR response")?;
-        let source_repo = pull
-            .pointer("/headRepository/name")
-            .and_then(|v| v.as_str())
-            .ok_or("invalid PR response")?;
-        let head = pull
-            .get("headRefOid")
-            .and_then(|v| v.as_str())
-            .ok_or("invalid PR response")?;
-        if name == branch
-            && source_owner.eq_ignore_ascii_case(owner)
-            && source_repo.eq_ignore_ascii_case(repo)
+        if state == "closed" {
+            match pull.get("merged_at") {
+                Some(serde_json::Value::Null) => continue,
+                Some(serde_json::Value::String(at)) if !at.is_empty() => {}
+                _ => return Err("invalid PR response".into()),
+            }
+        }
+        let field = |path| {
+            pull.pointer(path)
+                .and_then(|v| v.as_str())
+                .ok_or("invalid PR response")
+        };
+        if field("/head/ref")? == branch
+            && field("/head/repo/full_name")?.eq_ignore_ascii_case(&slug)
         {
+            if let Some(issue) = issue {
+                let number = pull["number"].as_u64().ok_or("invalid PR response")?;
+                if number != issue
+                    && !body_names_task(pull["body"].as_str().unwrap_or(""), owner, repo, issue)
+                    && !pr_closes_issue(gh, owner, repo, number, issue).await?
+                {
+                    continue;
+                }
+            }
+            let head = field("/head/sha")?;
             hgl_ai_proto::check_head(head).map_err(|_| "invalid PR response")?;
-            if found.is_some() && state != "merged" {
+            if found.is_some() && state == "open" {
                 return Err("multiple matching PRs".into());
             }
             found = Some(head.to_string());
@@ -389,25 +520,33 @@ async fn branch_pr_head<G: Gh>(
     Ok(found)
 }
 
-/// `gh issue view ISSUE --repo OWNER/REPO --json title`: the title, else why not.
+/// `value` for a URL query: everything but unreserved characters as `%XX`.
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Read the issue title through REST during task startup.
 pub async fn issue_title<G: Gh>(
     gh: &G,
     owner: &str,
     repo: &str,
     issue: u64,
 ) -> std::result::Result<String, String> {
-    let n = issue.to_string();
-    let slug = format!("{owner}/{repo}");
-    let args = ["issue", "view", &n, "--repo", &slug, "--json", "title"];
-    let out = exec::text(gh, args.map(String::from).to_vec())
+    exec::get(gh, &format!("repos/{owner}/{repo}/issues/{issue}"))
         .await
-        .map_err(|e| e.to_string())?;
-    let v: serde_json::Value =
-        serde_json::from_str(&out).map_err(|e| format!("`gh issue view {n}`: {e}"))?;
-    v.get("title")
+        .map_err(|e| e.to_string())?
+        .get("title")
         .and_then(|t| t.as_str())
         .map(String::from)
-        .ok_or_else(|| format!("`gh issue view {n}`: no title in {}", out.trim()))
+        .ok_or_else(|| format!("issue {issue}: no title"))
 }
 
 #[cfg(test)]
@@ -468,7 +607,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let gh = fake_gh(
             d.path(),
-            r#"echo '[{"headRefName":"codex/q328-old","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","headRepository":{"name":"r"},"headRepositoryOwner":{"login":"o"}}]'"#,
+            r#"echo '[{"merged_at":"2026-01-01T00:00:00Z","head":{"ref":"codex/q328-old","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"o/r"}}}]'"#,
         );
         assert!(
             merged_branch(&gh, "o", "r", "codex/q328-old")
@@ -476,7 +615,27 @@ mod tests {
                 .unwrap()
         );
         let args = std::fs::read_to_string(d.path().join("args")).unwrap();
-        assert!(args.contains("--state\nmerged\n"));
+        assert!(
+            args.contains("repos/o/r/pulls?head=o%3Acodex%2Fq328-old&state=closed&per_page=100\n")
+        );
+        assert!(!args.contains("-X"));
+        // An untrusted ref cannot add a parameter or end the query.
+        assert_eq!(
+            percent_encode("o:a&state=x#y z"),
+            "o%3Aa%26state%3Dx%23y%20z"
+        );
+        let closed = fake_gh(d.path(), r#"echo '[{"merged_at":null}]'"#);
+        assert!(
+            !merged_branch(&closed, "o", "r", "codex/q328-old")
+                .await
+                .unwrap()
+        );
+        let missing = fake_gh(d.path(), r#"echo '[{}]'"#);
+        assert!(
+            merged_branch(&missing, "o", "r", "codex/q328-old")
+                .await
+                .is_err()
+        );
         let gh = fake_gh(d.path(), "echo secret-token >&2; exit 1");
         assert!(
             !merged_branch(&gh, "o", "r", "codex/q328-old")
@@ -497,7 +656,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let gh = fake_gh(
             d.path(),
-            r#"echo '[{"headRefName":"codex/q328-old","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","headRepository":{"name":"r"},"headRepositoryOwner":{"login":"o"}},{"headRefName":"codex/q328-old","headRefOid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","headRepository":{"name":"r"},"headRepositoryOwner":{"login":"o"}}]'"#,
+            r#"echo '[{"merged_at":"2026-01-01T00:00:00Z","head":{"ref":"codex/q328-old","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"o/r"}}},{"merged_at":"2026-01-01T00:00:00Z","head":{"ref":"codex/q328-old","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","repo":{"full_name":"o/r"}}}]'"#,
         );
         assert!(
             merged_branch(&gh, "o", "r", "codex/q328-old")
@@ -505,10 +664,80 @@ mod tests {
                 .unwrap()
         );
         assert!(
-            branch_pr_head(&gh, "o", "r", "codex/q328-old", "open")
+            branch_pr_head(&gh, "o", "r", "codex/q328-old", "open", None)
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn part_of_requires_the_exact_issue_and_repository() {
+        assert!(body_names_task("Part of #283.", "o", "r", 283));
+        assert!(body_names_task("Part of o/r#283", "o", "r", 283));
+        assert!(!body_names_task("Part of other/r#283", "o", "r", 283));
+        assert!(!body_names_task("Part of #2831", "o", "r", 283));
+        assert!(!body_names_task("not part of #283", "o", "r", 283));
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn task_branch_requires_the_named_open_pr_or_linked_issue() {
+        let d = tempfile::tempdir().unwrap();
+        let gh = fake_gh(
+            d.path(),
+            r#"case "$2" in
+          */pulls) echo '[{"number":41,"merged_at":null,"head":{"ref":"claude/spec-place-assignment","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"o/r"}},"body":"Part of #283."}]';;
+          graphql) echo '{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}';;
+          *) exit 1;; esac"#,
+        );
+        let branch = "claude/spec-place-assignment";
+        assert_eq!(
+            task_branch_head(&gh, "o", "r", 283, branch).await.unwrap(),
+            Some("a".repeat(40))
+        );
+        assert_eq!(
+            task_branch_head(&gh, "o", "r", 41, branch).await.unwrap(),
+            Some("a".repeat(40))
+        );
+        assert_eq!(
+            task_branch_head(&gh, "o", "r", 999, branch).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            task_branch_head(&gh, "o", "r", 283, "other").await.unwrap(),
+            None
+        );
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn graphql_closing_reference_is_checked_against_repository() {
+        let d = tempfile::tempdir().unwrap();
+        let gh = fake_gh(
+            d.path(),
+            r#"echo '{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[{"number":283,"repository":{"nameWithOwner":"o/r"}}],"pageInfo":{"hasNextPage":false}}}}}}'"#,
+        );
+        assert!(pr_closes_issue(&gh, "o", "r", 41, 283).await.unwrap());
+        assert!(!pr_closes_issue(&gh, "o", "other", 41, 283).await.unwrap());
+        assert!(!pr_closes_issue(&gh, "o", "r", 41, 284).await.unwrap());
+    }
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn task_pr_identifies_same_repository_open_pr_head() {
+        let d = tempfile::tempdir().unwrap();
+        let gh = fake_gh(
+            d.path(),
+            r#"case "$2" in
+          */issues/*) echo '{"number":41,"state":"open","pull_request":{}}';;
+          */pulls/*) echo '{"state":"open","head":{"ref":"claude/spec-place-assignment","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"o/r"}}}';;
+          *) exit 1;; esac"#,
+        );
+        assert_eq!(
+            task_pr(&gh, "o", "r", 41).await.unwrap(),
+            Some(("claude/spec-place-assignment".into(), "a".repeat(40)))
+        );
+        assert_eq!(task_pr(&gh, "other", "r", 41).await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -516,26 +745,26 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let gh = fake_gh(
             d.path(),
-            r#"echo '[{"headRefName":"codex/q231-new","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","headRepository":{"name":"r"},"headRepositoryOwner":{"login":"foreign"}}]'"#,
+            r#"echo '[{"merged_at":null,"head":{"ref":"codex/q231-new","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"foreign/r"}}}]'"#,
         );
         assert_eq!(
-            branch_pr_head(&gh, "o", "r", "codex/q231-new", "open")
+            branch_pr_head(&gh, "o", "r", "codex/q231-new", "open", None)
                 .await
                 .unwrap(),
             None
         );
         let gh = fake_gh(
             d.path(),
-            r#"echo '[{"headRefName":"codex/q231-new","headRefOid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","headRepository":{"name":"r"},"headRepositoryOwner":{"login":"o"}}]'"#,
+            r#"echo '[{"merged_at":null,"head":{"ref":"codex/q231-new","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"o/r"}}}]'"#,
         );
         assert_eq!(
-            branch_pr_head(&gh, "o", "r", "codex/q231-new", "open")
+            branch_pr_head(&gh, "o", "r", "codex/q231-new", "open", None)
                 .await
                 .unwrap(),
             Some("a".repeat(40))
         );
         assert_eq!(
-            branch_pr_head(&gh, "o", "r", "codex/q231-other", "open")
+            branch_pr_head(&gh, "o", "r", "codex/q231-other", "open", None)
                 .await
                 .unwrap(),
             None
@@ -543,7 +772,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_title_from_gh_issue_view() {
+    async fn the_title_from_the_rest_issue() {
         let d = tempfile::tempdir().unwrap();
         let gh = fake_gh(d.path(), r#"echo '{"title":"[T; N] array literals"}'"#);
         assert_eq!(
@@ -554,7 +783,11 @@ mod tests {
         assert_eq!(
             args.lines().collect::<Vec<_>>(),
             [
-                "issue", "view", "27", "--repo", "o/hgl-ai", "--json", "title"
+                "api",
+                "--hostname",
+                "github.com",
+                "--include",
+                "repos/o/hgl-ai/issues/27"
             ]
         );
         let env = std::fs::read_to_string(d.path().join("env")).unwrap();
@@ -577,7 +810,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let gh = fake_gh(d.path(), "echo 'not json'");
         let why = issue_title(&gh, "o", "r", 1).await.unwrap_err();
-        assert!(why.contains("gh issue view 1"), "{why}");
+        assert!(why.contains("repos/o/r/issues/1"), "{why}");
         let gh = fake_gh(d.path(), r#"echo '{"title":7}'"#);
         let why = issue_title(&gh, "o", "r", 1).await.unwrap_err();
         assert!(why.contains("no title"), "{why}");

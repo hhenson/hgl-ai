@@ -6,6 +6,37 @@ use hgl_ai_config::Config;
 use hgl_ai_proto::Runtime;
 use hgl_ai_seatbelt::{Launch, Mode, Network, Role, service_home};
 
+pub(crate) fn profile_dirs(cfg: &Config) -> Vec<(String, PathBuf)> {
+    cfg.profile
+        .iter()
+        .filter_map(|(name, profile)| {
+            let path = if let Some(path) = &profile.config_dir {
+                let path = hgl_ai_config::expand(path).ok()?;
+                hgl_ai_config::provider::canonical_or_missing(&path).ok()?
+            } else {
+                let file = hgl_ai_config::expand(profile.env_file.as_deref()?).ok()?;
+                hgl_ai_config::provider::state_path_hint(&file)?
+            };
+            Some((name.clone(), path))
+        })
+        .collect()
+}
+
+pub(crate) fn checked_login_dir(cfg: &Config, name: &str) -> Result<PathBuf, &'static str> {
+    if !cfg!(target_os = "linux") {
+        return Err("Claude login profiles require Linux");
+    }
+    let profile = cfg.profile.get(name).ok_or("unknown login profile")?;
+    let path = profile.config_dir.as_deref().ok_or("not a login profile")?;
+    let path = hgl_ai_config::expand(path).map_err(|_| "invalid login directory")?;
+    let others = profile_dirs(cfg)
+        .into_iter()
+        .filter_map(|(n, p)| (n != name).then_some(p))
+        .collect::<Vec<_>>();
+    hgl_ai_config::provider::login_dir(&path, &others)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn seat(
     cfg: &Config,
     opts: &crate::Options,
@@ -13,17 +44,45 @@ pub(crate) fn seat(
     work: &Path,
     clone: Option<&PathBuf>,
     screen: bool,
+    provider_state: Option<&Path>,
+    _provider_file: Option<&Path>,
 ) -> io::Result<Option<Launch>> {
     if !hgl_ai_seatbelt::needs_profile(opts.require_seatbelt)? {
         return Ok(None);
     }
-    let mut run = profile(cfg, opts, runtime, work, clone, screen)?;
+    let mut run = profile(cfg, opts, runtime, work, clone, screen, provider_state)?;
     let bin = opts
         .bins
         .get(&runtime)
         .map(PathBuf::as_path)
         .unwrap_or_else(|| Path::new(runtime.as_str()));
     run.grant_program(bin)?;
+    if runtime == Runtime::Claude {
+        let selected = provider_state.map(Path::canonicalize).transpose()?;
+        if selected.is_some() {
+            let home = service_home()?;
+            let native = std::env::var_os("CLAUDE_CONFIG_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".claude"));
+            if native.exists() {
+                run.deny_tree(&native)?;
+            }
+        }
+        for (_, path) in profile_dirs(cfg) {
+            if selected.as_ref() != Some(&path) && path.exists() {
+                run.deny_tree(&path)?;
+            }
+        }
+        for profile in cfg.profile.values() {
+            if let Some(path) = &profile.env_file {
+                let path = hgl_ai_config::expand(path).map_err(io::Error::other)?;
+                if path.exists() {
+                    run.deny_file(&path)?;
+                }
+            }
+        }
+    }
     Ok(Some(run))
 }
 
@@ -34,6 +93,7 @@ fn profile(
     work: &Path,
     clone: Option<&PathBuf>,
     screen: bool,
+    provider_state: Option<&Path>,
 ) -> io::Result<Launch> {
     #[cfg(test)]
     if let Some(root) = &opts.scripted_cli_root {
@@ -46,11 +106,13 @@ fn profile(
         Runtime::Agy => ("", ".gemini"),
         Runtime::Kimi => ("KIMI_CODE_HOME", hgl_ai_config::KIMI_HOME),
     };
-    let state = (runtime != Runtime::Agy)
-        .then(|| std::env::var_os(key))
-        .flatten()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(default));
+    let state = provider_state.map(Path::to_path_buf).unwrap_or_else(|| {
+        (runtime != Runtime::Agy)
+            .then(|| std::env::var_os(key))
+            .flatten()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(default))
+    });
     std::fs::create_dir_all(&state)?;
     let port = cfg
         .hub

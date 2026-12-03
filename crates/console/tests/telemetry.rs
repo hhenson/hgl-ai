@@ -66,6 +66,8 @@ async fn the_page_and_its_files_are_the_consoles_own() {
         "/api/viewer",
         "/api/reports",
         "/api/decisions",
+        "/api/runbook",
+        "/api/runbook/1",
         "/api/questions",
         "/api/conversations",
         "/api/threads/c-00000001",
@@ -85,14 +87,21 @@ async fn the_page_and_its_files_are_the_consoles_own() {
     let html = page.text().await.unwrap();
     for route in [
         "/",
+        "/status",
         "/questions",
         "/conversations?q=design",
         "/t/c-00000001",
+        "/decisions",
+        "/runbook",
     ] {
         assert_eq!(anon.get(route).await.status(), 303);
         assert_eq!(b.get(route).await.text().await.unwrap(), html, "{route}");
     }
-    for file in ["/app/passkey.js", "/app/signin.css"] {
+    for file in [
+        "/app/passkey.js",
+        "/app/signin.css",
+        "/app/assets/theme-v1.js",
+    ] {
         assert_eq!(anon.get(file).await.status(), 200);
     }
     // Only files of its own: no inline script or style, no other origin.
@@ -112,7 +121,12 @@ async fn the_page_and_its_files_are_the_consoles_own() {
         .chain(attrs(&html, "href"))
         .map(String::from)
         .collect();
-    assert_eq!(files.len(), 2, "{files:?}");
+    // The module, its stylesheet, and the pre-paint theme script.
+    assert_eq!(files.len(), 3, "{files:?}");
+    assert!(
+        files.iter().any(|f| f == "/app/assets/theme-v1.js"),
+        "{files:?}"
+    );
     let mut css_urls = Vec::new();
     while let Some(f) = files.pop() {
         assert!(f.starts_with("/app/assets/"), "{f}");

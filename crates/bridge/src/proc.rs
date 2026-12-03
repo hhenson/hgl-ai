@@ -214,11 +214,17 @@ pub enum AgentLaunch<'a> {
     Screen(Option<&'a hgl_ai_seatbelt::Launch>),
 }
 
+pub enum Auth<'a> {
+    Native(&'a ProbeCredentials),
+    Provider(&'a hgl_ai_config::provider::ProviderEnv),
+    Login(&'a ProbeCredentials),
+}
+
 /// Start a headless model only after its noninteractive login check succeeds.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_agent(
     runtime: Runtime,
-    credentials: &ProbeCredentials,
+    auth: Auth<'_>,
     spec: &CmdSpec,
     extra_masker: &Masker,
     launch: AgentLaunch<'_>,
@@ -233,10 +239,18 @@ pub async fn run_agent(
 ) -> Run {
     let (sandbox, env) = match launch {
         AgentLaunch::Host => (None, AgentEnv::Host),
+        AgentLaunch::Seat(sandbox) if matches!(auth, Auth::Provider(_) | Auth::Login(_)) => {
+            (sandbox, AgentEnv::Provider)
+        }
         AgentLaunch::Seat(sandbox) => (sandbox, AgentEnv::Seat(runtime)),
         AgentLaunch::Screen(sandbox) => (sandbox, AgentEnv::Screen),
     };
     let mut masker = launch_masker(env, spec);
+    if let Auth::Provider(provider) = &auth {
+        for secret in provider.secrets() {
+            masker.add(secret.as_bytes());
+        }
+    }
     for secret in &extra_masker.secrets {
         masker.add(secret);
     }
@@ -251,9 +265,21 @@ pub async fn run_agent(
             return not_started(Ended::CannotStart(why.into()));
         }
     }
-    let probe = match unattended::auth_probe(credentials, runtime) {
-        Ok(probe) => probe,
-        Err(why) => return not_started(Ended::SpawnFailed(why.into())),
+    let probe = match auth {
+        Auth::Native(credentials) | Auth::Login(credentials) => {
+            match unattended::auth_probe(credentials, runtime) {
+                Ok(probe) => probe,
+                Err(why) => return not_started(Ended::SpawnFailed(why.into())),
+            }
+        }
+        Auth::Provider(_)
+            if runtime == Runtime::Claude && matches!(launch, AgentLaunch::Seat(_)) =>
+        {
+            None
+        }
+        Auth::Provider(_) => {
+            return not_started(Ended::CannotStart("provider requires a Claude seat".into()));
+        }
     };
     let mut limits = limits;
     if let Some(arg) = probe {
@@ -367,6 +393,7 @@ pub async fn run(
 enum AgentEnv {
     Host,
     Seat(Runtime),
+    Provider,
     Screen,
 }
 
@@ -382,6 +409,11 @@ impl AgentEnv {
         match self {
             Self::Host => true,
             Self::Screen => key == "CLAUDE_CONFIG_DIR",
+            Self::Provider if cfg!(target_os = "linux") => {
+                !key.starts_with("ANTHROPIC_")
+                    && !matches!(key, "CLAUDE_CONFIG_DIR" | "CLAUDE_CODE_OAUTH_TOKEN")
+            }
+            Self::Provider => matches!(key, "GH_TOKEN" | "GITHUB_TOKEN"),
             Self::Seat(_) if matches!(key, "GH_TOKEN" | "GITHUB_TOKEN") => true,
             Self::Seat(Runtime::Claude) => matches!(
                 key,
@@ -499,7 +531,8 @@ async fn run_with_env(
         &mut cmd,
         env,
         spec,
-        (kimi || cfg!(target_os = "macos")).then(|| std::env::vars_os().map(|(key, _)| key)),
+        (kimi || matches!(env, AgentEnv::Provider) || cfg!(target_os = "macos"))
+            .then(|| std::env::vars_os().map(|(key, _)| key)),
     );
     cmd.args(&spec.args).current_dir(&spec.cwd);
     cmd.env(MARKER, marker);
@@ -712,6 +745,21 @@ pub(crate) fn missing_program(spec: &CmdSpec) -> Option<String> {
     (!found).then(|| {
         let on = if bare { " on PATH" } else { "" };
         format!("{}: no such executable{on}", p.display())
+    })
+}
+
+/// Why `program` cannot start as a turn's runtime here (see [`missing_program`]), checked
+/// on the `PATH` a turn gets (hgl-ai#713).
+pub(crate) fn missing_runtime(program: &std::path::Path) -> Option<String> {
+    missing_program(&CmdSpec {
+        program: program.to_path_buf(),
+        args: Vec::new(),
+        env: crate::adapter::turn_path()
+            .map(|path| vec![("PATH".into(), path)])
+            .unwrap_or_default(),
+        isolated: false,
+        cwd: PathBuf::new(),
+        input: Vec::new(),
     })
 }
 
@@ -1179,6 +1227,42 @@ fn read_tail(mut r: impl Read, mut log: Option<std::fs::File>, masker: &Masker) 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn provider_policy_removes_native_credentials() {
+        let spec = sh("", std::path::Path::new("."));
+        let mut cmd = unattended::command(&spec.program).unwrap();
+        let inherited = [
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CONFIG_DIR",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "GH_TOKEN",
+            "HGL_AI_CONFIG",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "CARGO_HOME",
+        ];
+        configure_child_env(
+            &mut cmd,
+            AgentEnv::Provider,
+            &spec,
+            Some(inherited.into_iter().map(OsString::from)),
+        );
+        let edits: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+        for key in &inherited[..4] {
+            assert_eq!(edits.get(std::ffi::OsStr::new(key)).copied(), Some(None));
+        }
+        assert!(!edits.contains_key(std::ffi::OsStr::new("GH_TOKEN")));
+        if cfg!(target_os = "linux") {
+            for key in &inherited[5..] {
+                assert!(
+                    !edits.contains_key(std::ffi::OsStr::new(key)),
+                    "{key} must be inherited"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn stderr_masks_split_reads_before_log_and_tail() {
         struct Chunks(&'static [u8]);
         impl std::io::Read for Chunks {
@@ -1298,7 +1382,7 @@ mod tests {
         assert_eq!(edit("HGL_AI_HUB_CREDENTIAL"), Some(None));
     }
 
-    /// A value of `HGL_AI_TURN` unique per process and per call, as `Bridge::next_marker`
+    /// A value of `HGL_AI_TURN` unique per process and per call, as `Bridge::next_turn_id`
     /// makes: `reap` kills every process carrying a turn's marker, so a fixed one lets two
     /// test runs on one host kill each other's children (hgl-ai#77, hgl-ai#72).
     fn marker(name: &str) -> String {

@@ -6,17 +6,18 @@
 //! # open <repo> <count>
 //! # label <repo> <label> <count>
 //! # priority <repo> <repo> ...
-//! REPO<TAB>NUMBER<TAB>codex-priority|codex<TAB>CREATED<TAB>TITLE
+//! # unassigned <repo> <number>
+//! REPO<TAB>NUMBER<TAB>priority|ready<TAB>CREATED<TAB>TITLE
 //! ```
 //!
 //! One `open` line per repository; one `label` line per repository and label with open
 //! issues, sorted (a label may contain spaces: the repository is the first word, the count the
 //! last). The rows are the claimable queue in order (docs/work.md WORK-1, WORK-3): every issue
-//! labelled `codex-priority`, then those labelled `codex`; within each, the repositories of
+//! with the repository’s priority label, then those with its ready label; within each, the repositories of
 //! `github.queue_priority` first, in its order, then the rest; then oldest first (ties in the
 //! configured order of repositories, then by number). The `priority` line, present when that
 //! list is not empty, names it. An issue also
-//! labelled `codex-claimed`, `codex-blocked`, `needs-owner` or `codex-ready` is left out.
+//! marked claimed, blocked, needs-owner or PR-ready is left out.
 //! Times are UTC in the compact form of a note's `created_at`. A title has tabs, CR and LF as
 //! spaces and at most 200 characters.
 //!
@@ -29,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::Bus;
+use hgl_ai_config::{WorkLabel, WorkLabels};
 use hgl_ai_proto::{KV_METRICS, MetricsSample, utc_stamp};
 use serde_json::Value;
 
@@ -39,17 +41,6 @@ use crate::{Error, Result, Settings, state, store};
 /// How often the backlog round runs (docs/owner.md §3).
 pub const BACKLOG_EVERY: Duration = Duration::from_secs(15 * 60);
 
-/// Claimable, and taken before `codex` (WORK-1).
-pub const PRIORITY: &str = "codex-priority";
-/// Claimable.
-pub const CLAIMABLE: &str = "codex";
-/// Labels that keep a claimable issue out of the queue.
-pub const NOT_CLAIMABLE: [&str; 4] = [
-    "codex-claimed",
-    "codex-blocked",
-    "needs-owner",
-    "codex-ready",
-];
 /// The longest title a row keeps, in characters.
 pub const TITLE_MAX: usize = 200;
 
@@ -58,7 +49,7 @@ pub const TITLE_MAX: usize = 200;
 pub struct QueueRow {
     pub repo: String,
     pub number: u64,
-    /// Labelled `codex-priority`; else `codex`.
+    /// Whether the repository’s priority label is present.
     pub priority: bool,
     /// When the issue was opened, compact UTC.
     pub created: String,
@@ -68,7 +59,12 @@ pub struct QueueRow {
 impl QueueRow {
     /// The row's class column.
     pub fn class(&self) -> &'static str {
-        if self.priority { PRIORITY } else { CLAIMABLE }
+        if self.priority {
+            WorkLabel::Priority
+        } else {
+            WorkLabel::Ready
+        }
+        .default_name()
     }
 }
 
@@ -85,6 +81,8 @@ pub struct Backlog {
     pub priority: Vec<String>,
     /// Open issues with a complete label list and no security label.
     pub screenable: BTreeSet<(String, u64)>,
+    /// Open ready-labelled issues whose GitHub assignee count is zero.
+    pub unassigned: BTreeSet<(String, u64)>,
 }
 
 /// Tabs, CR and LF as spaces.
@@ -111,6 +109,9 @@ impl Backlog {
         }
         for (repo, number) in &self.screenable {
             s.push_str(&format!("# screen {repo} {number}\n"));
+        }
+        for (repo, number) in &self.unassigned {
+            s.push_str(&format!("# unassigned {repo} {number}\n"));
         }
         for r in &self.queue {
             s.push_str(&format!(
@@ -145,6 +146,14 @@ impl Backlog {
                 && let Ok(number) = number.parse()
             {
                 b.screenable.insert((repo.into(), number));
+            } else if let Some((repo, number)) = line
+                .strip_prefix("# unassigned ")
+                .and_then(|s| s.split_once(' '))
+                && hgl_ai_proto::build::check_repo(repo).is_ok()
+                && let Ok(number) = number.parse::<u64>()
+                && number > 0
+            {
+                b.unassigned.insert((repo.into(), number));
             } else if let Some(rest) = line.strip_prefix("# label ") {
                 if let Some((repo, rest)) = rest.split_once(' ')
                     && let Some((label, n)) = rest.rsplit_once(' ')
@@ -157,9 +166,9 @@ impl Backlog {
             } else if let [repo, num, class, created, title] =
                 line.splitn(5, '\t').collect::<Vec<_>>()[..]
             {
-                let priority = match class {
-                    PRIORITY => true,
-                    CLAIMABLE => false,
+                let priority = match WorkLabels::defaults().kind(class) {
+                    Some(WorkLabel::Priority) => true,
+                    Some(WorkLabel::Ready) => false,
                     _ => continue,
                 };
                 let Ok(number) = num.parse() else {
@@ -190,7 +199,7 @@ pub struct Reading {
     pub rate: RateLimit,
     pub missing: Vec<String>,
     /// Queue classes with more than one page: repository, label, the cursor after page one.
-    pub more: Vec<(String, &'static str, String)>,
+    pub more: Vec<(String, String, String)>,
 }
 
 impl Reading {
@@ -214,12 +223,16 @@ impl Reading {
 /// day's issue searches beside each (`opened0`, `closed0`, ...).
 pub fn batch_query(n_repos: usize, screen: bool) -> String {
     let vars: String = (0..n_repos)
-        .map(|i| format!(", $r{i}: String!, $opened{i}: String!, $closed{i}: String!"))
+        .map(|i| format!(", $r{i}: String!, $opened{i}: String!, $closed{i}: String!, $priority{i}: String!, $ready{i}: String!"))
         .collect();
     let fields: String = (0..n_repos)
         .map(|i| {
             format!(
-                "  r{i}: repository(owner: $owner, name: $r{i}) {{ ...B }}
+                "  r{i}: repository(owner: $owner, name: $r{i}) {{
+    ...B
+    priority: issues(states: OPEN, labels: [$priority{i}], first: 100, orderBy: {{field: CREATED_AT, direction: ASC}}) {{ ...Q }}
+    claimable: issues(states: OPEN, labels: [$ready{i}], first: 100, orderBy: {{field: CREATED_AT, direction: ASC}}) {{ ...Q }}
+  }}
   opened{i}: search(query: $opened{i}, type: ISSUE, first: 1) {{ issueCount }}
   closed{i}: search(query: $closed{i}, type: ISSUE, first: 1) {{ issueCount }}
 "
@@ -241,27 +254,38 @@ pub fn batch_query(n_repos: usize, screen: bool) -> String {
 fragment B on Repository {{
   open: {open}
   labels(first: 100) {{ nodes {{ name issues(states: OPEN) {{ totalCount }} }} }}
-  priority: issues(states: OPEN, labels: [\"{PRIORITY}\"], first: 100, orderBy: {{field: CREATED_AT, direction: ASC}}) {{ ...Q }}
-  claimable: issues(states: OPEN, labels: [\"{CLAIMABLE}\"], first: 100, orderBy: {{field: CREATED_AT, direction: ASC}}) {{ ...Q }}
+  legacyPriority: issues(states: OPEN, labels: [\"{legacy_priority}\"], first: 100, orderBy: {{field: CREATED_AT, direction: ASC}}) {{ ...Q }}
+  legacyReady: issues(states: OPEN, labels: [\"{legacy_ready}\"], first: 100, orderBy: {{field: CREATED_AT, direction: ASC}}) {{ ...Q }}
 }}
 fragment Q on IssueConnection {{
   pageInfo {{ hasNextPage endCursor }}
-  nodes {{ number title createdAt labels(first: 30) {{ nodes {{ name }} }} }}
-}}"
+  nodes {{ ...IssueQueueRow }}
+}}
+{QUEUE_ROW_FIELDS}",
+        legacy_priority = WorkLabel::Priority.legacy(),
+        legacy_ready = WorkLabel::Ready.legacy(),
     )
 }
+
+const QUEUE_ROW_FIELDS: &str = "fragment IssueQueueRow on Issue {
+  number title createdAt labels(first: 30) { nodes { name } }
+  assignees(first: 1) { totalCount }
+}";
 
 /// The later pages of one repository's issues with `label`, page by page.
 pub fn page_query() -> String {
     "query Page($owner: String!, $name: String!, $label: String!, $endCursor: String) {
+  rateLimit { cost remaining resetAt limit }
   repository(owner: $owner, name: $name) {
     issues(states: OPEN, labels: [$label], first: 100, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) {
       pageInfo { hasNextPage endCursor }
-      nodes { number title createdAt labels(first: 30) { nodes { name } } }
+      nodes { ...IssueQueueRow }
     }
   }
 }"
     .to_string()
+        + "\n"
+        + QUEUE_ROW_FIELDS
 }
 
 /// The query's variables for the UTC day of `now`.
@@ -270,6 +294,12 @@ pub fn variables(s: &Settings, now: DateTime<Utc>) -> Vec<(String, String)> {
     let mut vars = vec![("owner".to_string(), s.owner.clone())];
     for (i, r) in s.repos.iter().enumerate() {
         let full = s.full(r);
+        let labels = s.work_labels(r);
+        vars.push((
+            format!("priority{i}"),
+            labels.name(WorkLabel::Priority).into(),
+        ));
+        vars.push((format!("ready{i}"), labels.name(WorkLabel::Ready).into()));
         vars.push((format!("r{i}"), r.clone()));
         vars.push((
             format!("opened{i}"),
@@ -291,20 +321,12 @@ fn resp(msg: impl Into<String>) -> Error {
 }
 
 /// A queue candidate: (number, priority, created, title), or `None` when not claimable.
-fn candidate(n: &Value) -> Option<(u64, bool, DateTime<Utc>, String)> {
+fn candidate(n: &Value, work: &WorkLabels) -> Option<(u64, bool, DateTime<Utc>, String)> {
     let number = n.get("number")?.as_u64()?;
-    let labels: Vec<&str> = nodes(n, &["labels"])
+    let labels = nodes(n, &["labels"])
         .iter()
-        .filter_map(|l| l.get("name").and_then(Value::as_str))
-        .collect();
-    let has = |l: &str| labels.iter().any(|x| x.eq_ignore_ascii_case(l));
-    if NOT_CLAIMABLE.iter().any(|l| has(l)) {
-        return None;
-    }
-    let priority = has(PRIORITY);
-    if !priority && !has(CLAIMABLE) {
-        return None;
-    }
+        .filter_map(|l| l["name"].as_str());
+    let priority = work.queue_class(labels)? == WorkLabel::Priority;
     let created = table::parse_time(n.get("createdAt")?.as_str()?)?;
     let title = n.get("title").and_then(Value::as_str).unwrap_or("");
     Some((number, priority, created, clean_title(title)))
@@ -321,7 +343,8 @@ fn count(v: &Value, path: &[&str]) -> Option<u64> {
 /// The reading of one batched response at `now` (the `# read` stamp, the samples' day and
 /// `taken_at`). A repository counts as missing unless its repository and both searches came;
 /// a response with none fails (an empty queue would say nothing is claimable).
-pub fn parse_batch(v: &Value, repos: &[String], now: DateTime<Utc>) -> Result<Reading> {
+fn parse_batch(v: &Value, s: &Settings, now: DateTime<Utc>) -> Result<Reading> {
+    let repos = &s.repos;
     let data = v.get("data").ok_or_else(|| resp("no data"))?;
     let rate = table::parse_rate(data)?;
     let read = utc_stamp(now);
@@ -366,11 +389,36 @@ pub fn parse_batch(v: &Value, repos: &[String], now: DateTime<Utc>) -> Result<Re
                 .filter_map(non_security_issue)
                 .map(|number| (repo.clone(), number)),
         );
-        for (alias, label) in [("priority", PRIORITY), ("claimable", CLAIMABLE)] {
+        let work = s.work_labels(repo);
+        for (alias, kind, label) in [
+            (
+                "priority",
+                WorkLabel::Priority,
+                work.name(WorkLabel::Priority),
+            ),
+            ("claimable", WorkLabel::Ready, work.name(WorkLabel::Ready)),
+            (
+                "legacyPriority",
+                WorkLabel::Priority,
+                WorkLabel::Priority.legacy(),
+            ),
+            ("legacyReady", WorkLabel::Ready, WorkLabel::Ready.legacy()),
+        ] {
+            if kind == WorkLabel::Ready {
+                b.unassigned.extend(
+                    nodes(r, &[alias])
+                        .iter()
+                        .filter_map(unassigned)
+                        .map(|number| (repo.clone(), number)),
+                );
+            }
             queue.extend(
-                nodes(r, &[alias]).iter().filter_map(candidate).map(
-                    |(number, priority, created, title)| (i, number, priority, created, title),
-                ),
+                nodes(r, &[alias])
+                    .iter()
+                    .filter_map(|n| candidate(n, work))
+                    .map(|(number, priority, created, title)| {
+                        (i, number, priority, created, title)
+                    }),
             );
             let page = r.get(alias).and_then(|c| c.get("pageInfo"));
             if page
@@ -381,7 +429,7 @@ pub fn parse_batch(v: &Value, repos: &[String], now: DateTime<Utc>) -> Result<Re
                     .and_then(|p| p.get("endCursor"))
                     .and_then(Value::as_str)
             {
-                more.push((repo.clone(), label, cur.to_string()));
+                more.push((repo.clone(), label.to_owned(), cur.to_string()));
             }
         }
         samples.push(MetricsSample {
@@ -422,9 +470,14 @@ fn non_security_issue(issue: &Value) -> Option<u64> {
     issue.get("number")?.as_u64()
 }
 
+fn unassigned(issue: &Value) -> Option<u64> {
+    let number = issue.get("number")?.as_u64()?;
+    (number > 0 && count(issue, &["assignees", "totalCount"]) == Some(0)).then_some(number)
+}
+
 type Candidate = (usize, u64, bool, DateTime<Utc>, String);
 
-/// The claimable queue: `codex-priority` first, then `codex`, each oldest first across
+/// The claimable queue: priority first, then ready, each oldest first across
 /// the repositories (ties in configured order, then number); an issue in both classes
 /// once, as priority.
 fn order(mut queue: Vec<Candidate>, repos: &[String]) -> Vec<QueueRow> {
@@ -444,7 +497,8 @@ fn order(mut queue: Vec<Candidate>, repos: &[String]) -> Vec<QueueRow> {
 }
 
 /// Add the later pages `read` fetched to the queue.
-pub fn add_pages(r: &mut Reading, repos: &[String], pages: &[(String, Vec<Value>)]) {
+fn add_pages(r: &mut Reading, s: &Settings, pages: &[(String, String, Vec<Value>)]) {
+    let repos = &s.repos;
     let index = |repo: &str| repos.iter().position(|x| x == repo);
     let mut queue: Vec<Candidate> = r
         .backlog
@@ -460,8 +514,9 @@ pub fn add_pages(r: &mut Reading, repos: &[String], pages: &[(String, Vec<Value>
             ))
         })
         .collect();
-    for (repo, pp) in pages {
+    for (repo, label, pp) in pages {
         let Some(i) = index(repo) else { continue };
+        let work = s.work_labels(repo);
         for p in pp {
             let conn = p.pointer("/data/repository/issues");
             for n in conn
@@ -470,7 +525,12 @@ pub fn add_pages(r: &mut Reading, repos: &[String], pages: &[(String, Vec<Value>
                 .into_iter()
                 .flatten()
             {
-                if let Some((number, priority, created, title)) = candidate(n) {
+                if work.kind(label) == Some(WorkLabel::Ready)
+                    && let Some(number) = unassigned(n)
+                {
+                    r.backlog.unassigned.insert((repo.clone(), number));
+                }
+                if let Some((number, priority, created, title)) = candidate(n, work) {
                     queue.push((i, number, priority, created, title));
                 }
             }
@@ -484,8 +544,8 @@ pub async fn read<G: Gh>(gh: &G, s: &Settings, now: DateTime<Utc>) -> Result<Rea
     let q = batch_query(s.repos.len(), s.screen_intake);
     let vars = variables(s, now);
     let vars: Vec<(&str, String)> = vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-    let pages = exec::graphql(gh, &q, &vars, false).await?;
-    let mut r = parse_batch(&pages[0], &s.repos, now)?;
+    let pages = exec::graphql_pages(gh, &q, &vars, false, Some(s.hold_below)).await?;
+    let mut r = parse_batch(&pages[0], s, now)?;
     // A class with more than a page: the rest, page by page, from after the first.
     let mut later = Vec::new();
     for (repo, label, cursor) in r.more.clone() {
@@ -495,9 +555,16 @@ pub async fn read<G: Gh>(gh: &G, s: &Settings, now: DateTime<Utc>) -> Result<Rea
             ("label", label.to_string()),
             ("endCursor", cursor),
         ];
-        later.push((repo, exec::graphql(gh, &page_query(), &vars, true).await?));
+        r.rate.before_next_page(s.hold_below)?;
+        let pages = exec::graphql_pages(gh, &page_query(), &vars, true, Some(s.hold_below)).await?;
+        for page in &pages {
+            let mut rate = table::parse_rate(&page["data"])?;
+            rate.cost += r.rate.cost;
+            r.rate = rate;
+        }
+        later.push((repo, label, pages));
     }
-    add_pages(&mut r, &s.repos, &later);
+    add_pages(&mut r, s, &later);
     prioritise(&mut r.backlog, &s.queue_priority);
     Ok(r)
 }
@@ -560,17 +627,23 @@ mod tests {
         table::parse_time("2026-01-05T12:00:00Z").unwrap()
     }
 
+    fn with_repos(repos: Vec<String>) -> Settings {
+        let mut s = settings();
+        s.repos = repos;
+        s
+    }
+
     fn reading() -> Reading {
-        parse_batch(&json("backlog-batch.json"), &repos(), now()).unwrap()
+        parse_batch(&json("backlog-batch.json"), &with_repos(repos()), now()).unwrap()
     }
 
     #[test]
     fn query_and_variables() {
         let q = batch_query(3, false);
         assert!(q.starts_with("query Backlog($owner: String!, $r0: String!, $opened0: String!"));
-        assert!(q.contains("$r2: String!, $opened2: String!, $closed2: String!)"));
+        assert!(q.contains("$r2: String!, $opened2: String!, $closed2: String!, $priority2: String!, $ready2: String!)"));
         assert!(!q.contains("$r3"));
-        assert!(q.contains("r2: repository(owner: $owner, name: $r2) { ...B }"));
+        assert!(q.contains("r2: repository(owner: $owner, name: $r2) {"));
         assert!(
             q.contains("opened2: search(query: $opened2, type: ISSUE, first: 1) { issueCount }")
         );
@@ -582,10 +655,10 @@ mod tests {
         // Each class has its own connection: newer priority issues are never crowded
         // out by a hundred older `codex` ones.
         assert!(q.contains(
-            "priority: issues(states: OPEN, labels: [\"codex-priority\"], first: 100, orderBy: {field: CREATED_AT, direction: ASC}) { ...Q }"
+            "legacyPriority: issues(states: OPEN, labels: [\"codex-priority\"], first: 100, orderBy: {field: CREATED_AT, direction: ASC}) { ...Q }"
         ));
         assert!(q.contains(
-            "claimable: issues(states: OPEN, labels: [\"codex\"], first: 100, orderBy: {field: CREATED_AT, direction: ASC}) { ...Q }"
+            "legacyReady: issues(states: OPEN, labels: [\"codex\"], first: 100, orderBy: {field: CREATED_AT, direction: ASC}) { ...Q }"
         ));
         assert!(q.contains("pageInfo { hasNextPage endCursor }"));
         assert!(!q.trim_start().starts_with("mutation"));
@@ -594,7 +667,7 @@ mod tests {
         s.repos = repos();
         let v = variables(&s, now());
         let get = |k: &str| v.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-        assert_eq!(v.len(), 1 + 3 * 3);
+        assert_eq!(v.len(), 1 + 5 * 3);
         assert_eq!(get("owner"), Some("hhenson"));
         assert_eq!(get("r1"), Some("beta"));
         assert_eq!(
@@ -613,6 +686,7 @@ mod tests {
         assert_eq!(
             r.rate,
             RateLimit {
+                limit: 5000,
                 cost: 10,
                 remaining: 4930,
                 reset_at: "2026-01-05T12:55:49Z".into()
@@ -646,11 +720,22 @@ mod tests {
     #[tokio::test]
     async fn a_long_queue_is_read_to_the_end() {
         let mut first = json("backlog-batch.json");
-        let alpha = first.pointer_mut("/data/r0/claimable/pageInfo").unwrap();
+        let items = first
+            .pointer_mut("/data/r0/legacyReady/nodes")
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        items[0]["assignees"] = serde_json::json!({ "totalCount": 0 });
+        items[1]["assignees"] = serde_json::json!({ "totalCount": 1 });
+        let first_unassigned = items[0]["number"].as_u64().unwrap();
+        first["data"]["r0"]["legacyPriority"]["nodes"][0]["assignees"] =
+            serde_json::json!({ "totalCount": 0 });
+        let alpha = first.pointer_mut("/data/r0/legacyReady/pageInfo").unwrap();
         *alpha = serde_json::json!({ "hasNextPage": true, "endCursor": "Y3Vyc29y" });
-        let page2 = serde_json::json!({ "data": { "repository": { "issues": {
+        let page2 = serde_json::json!({ "data": { "rateLimit": {"cost":1,"remaining":4929,"resetAt":"2026-01-05T12:55:49Z"}, "repository": { "issues": {
             "pageInfo": { "hasNextPage": false, "endCursor": null },
             "nodes": [{ "number": 999, "title": "Late", "createdAt": "2026-03-01T00:00:00Z",
+                        "assignees": { "totalCount": 0 },
                         "labels": { "nodes": [{ "name": "codex" }] } }]
         }}}});
         let mut s = settings();
@@ -661,10 +746,19 @@ mod tests {
         let r = read(&gh, &s, chrono::Utc::now()).await.unwrap();
         assert_eq!(
             r.more,
-            [("alpha".to_string(), CLAIMABLE, "Y3Vyc29y".to_string())]
+            [(
+                "alpha".to_string(),
+                "codex".to_string(),
+                "Y3Vyc29y".to_string()
+            )]
         );
         let last = r.backlog.queue.last().unwrap();
         assert_eq!((last.repo.as_str(), last.number), ("alpha", 999));
+        assert_eq!(
+            r.backlog.unassigned,
+            [("alpha".into(), first_unassigned), ("alpha".into(), 999)].into()
+        );
+        assert_eq!(Backlog::parse(&r.backlog.render()), r.backlog);
         let calls = gh.calls();
         let page = calls
             .iter()
@@ -686,6 +780,60 @@ mod tests {
         assert!(n > 1);
     }
 
+    #[tokio::test]
+    async fn configured_and_legacy_connections_share_one_queue() {
+        use serde_json::json;
+        let mut s = with_repos(repos());
+        s.work_labels.insert(
+            "alpha".into(),
+            serde_json::from_value(json!({
+                "ready": "Up next", "priority": "First", "blocked": "Waiting"
+            }))
+            .unwrap(),
+        );
+        let mut batch = json("backlog-batch.json");
+        let row = |number: u64, labels: &[&str]| {
+            json!({
+                "number": number, "createdAt": "2026-01-01T00:00:00Z",
+                "labels": {"nodes": labels.iter().map(|name| json!({"name": name})).collect::<Vec<_>>()},
+                "assignees": {"totalCount": 0}
+            })
+        };
+        batch["data"]["r0"]["priority"] = json!({"nodes": [row(105, &["First", "codex"])]});
+        batch["data"]["r0"]["claimable"] = json!({
+            "nodes": [row(201, &["Up next"]), row(202, &["Up next", "codex-ready"]),
+                      row(203, &["Up next", "Waiting"])],
+            "pageInfo": {"hasNextPage": true, "endCursor": "more"}
+        });
+        batch["data"]["r1"]["claimable"] = json!({"nodes": [row(204, &["READY"])]});
+        let page = json!({"data": {"rateLimit": {"cost":1,"remaining":4929},
+            "repository": {"issues": {"nodes": [row(205, &["up next"])]}}}});
+        let gh = crate::exec::fake::FakeGh::default()
+            .on("query=query Page", &page.to_string())
+            .on("query=query Backlog", &batch.to_string());
+        let result = read(&gh, &s, now()).await.unwrap();
+        let calls = gh.calls();
+        assert!(calls[0].contains("-f ready0=Up next") && calls[0].contains("-f priority0=First"));
+        assert!(calls[0].contains("-f ready1=ready"));
+        assert!(
+            calls[0].contains("labels: [$ready0]") && calls[0].contains("labels: [$priority1]")
+        );
+        assert!(calls[1].contains("-f label=Up next"));
+        let queue = &result.backlog.queue;
+        assert_eq!(
+            queue
+                .iter()
+                .filter(|q| q.number == 105 && q.priority)
+                .count(),
+            1
+        );
+        for number in [101, 201, 204, 205] {
+            assert!(queue.iter().any(|q| q.number == number && !q.priority));
+        }
+        assert!(!queue.iter().any(|q| matches!(q.number, 202 | 203)));
+        assert!(result.backlog.unassigned.contains(&("alpha".into(), 205)));
+    }
+
     #[test]
     fn the_queue_in_order() {
         let r = reading();
@@ -700,12 +848,12 @@ mod tests {
         assert_eq!(
             q,
             [
-                ("alpha", 105, "codex-priority"),
-                ("beta", 8, "codex-priority"),
-                ("alpha", 101, "codex"),
-                ("beta", 3, "codex"),
-                ("gamma", 21, "codex"),
-                ("alpha", 107, "codex"),
+                ("alpha", 105, "priority"),
+                ("beta", 8, "priority"),
+                ("alpha", 101, "ready"),
+                ("beta", 3, "ready"),
+                ("gamma", 21, "ready"),
+                ("alpha", 107, "ready"),
             ]
         );
         let first = &r.backlog.queue[2];
@@ -719,7 +867,7 @@ mod tests {
         let (r0, r1) = (d["r0"].clone(), d["r1"].clone());
         d.insert("r0".into(), r1);
         d.insert("r1".into(), r0);
-        let r = parse_batch(&v, &swapped, now()).unwrap();
+        let r = parse_batch(&v, &with_repos(swapped), now()).unwrap();
         let tie: Vec<(&str, u64)> = r.backlog.queue[2..5]
             .iter()
             .map(|x| (x.repo.as_str(), x.number))
@@ -774,6 +922,10 @@ mod tests {
         assert_eq!(b.render(), text);
         assert_eq!(b.queue.len(), 6);
         assert_eq!(b.read, "20260105T120000Z");
+        let legacy = text
+            .replace("\tready\t", "\tcodex\t")
+            .replace("\tpriority\t", "\tcodex-priority\t");
+        assert_eq!(Backlog::parse(&legacy), b);
         let junk = "garbage\n# open alpha\n# label alpha 3\nalpha\tx\tcodex\tt\tx\nalpha\t1\tother\tt\tx\n";
         let j = Backlog::parse(junk);
         assert!(
@@ -817,14 +969,14 @@ mod tests {
         let mut v = json("backlog-batch.json");
         v["data"]["r1"] = Value::Null;
         v["data"].as_object_mut().unwrap().remove("closed2");
-        let r = parse_batch(&v, &repos(), now()).unwrap();
+        let r = parse_batch(&v, &with_repos(repos()), now()).unwrap();
         assert_eq!(r.missing, ["beta", "gamma"]);
         assert_eq!(r.samples.len(), 1);
         assert!(r.backlog.queue.iter().all(|q| q.repo == "alpha"));
         assert_eq!(r.backlog.open.keys().collect::<Vec<_>>(), ["alpha"]);
-        assert!(parse_batch(&serde_json::json!({}), &repos(), now()).is_err());
+        assert!(parse_batch(&serde_json::json!({}), &with_repos(repos()), now()).is_err());
         // A pull request batch answers none of it.
-        assert!(parse_batch(&json("coord-batch.json"), &repos(), now()).is_err());
+        assert!(parse_batch(&json("coord-batch.json"), &with_repos(repos()), now()).is_err());
     }
 
     #[test]

@@ -6,16 +6,30 @@ Roles and gates are in `docs/roles.md`; notes and worktrees in `docs/protocol.md
 
 ## 1. Issues and labels
 
+The names below are defaults. See the effective names with `hgl-ai gh labels show REPO`.
+Override individual names in the installation configuration, for example:
+
+```toml
+[github.work_labels.demo]
+ready = "up next"
+pr-ready = "ready for review"
+```
+
+For one release, readers also recognize `codex`, `codex-priority`, `codex-claimed`,
+`codex-blocked` and `codex-ready`. Write only the configured names. Preview the in-place
+renames with `hgl-ai gh labels migrate REPO --dry-run`, then run with `--apply` to
+preserve label history. If both names exist, resolve the collision before applying.
+
 - **WORK-1 — Readiness** (one per open issue, set by triage):
-  - `codex`: claimable now.
+  - `ready`: claimable now.
   - `needs-owner`: waits on a decision only the owner makes; the comment names it.
-  - `codex-blocked`: waits on another issue, repository or condition; the comment names it.
-  - `codex-claimed`: a seat holds it. `codex-ready`: its pull request is Ready at a head, awaiting the controller.
-  - `codex-priority`: taken before other `codex` issues.
+  - `blocked`: waits on another issue, repository or condition; the comment names it.
+  - `claimed`: a seat holds it. `pr-ready`: its pull request is Ready at a head, awaiting the controller.
+  - `priority`: taken before other `ready` issues.
 - **WORK-2 — Kind** (one per open issue): `wrong-acceptance`, `wrong-rejection`,
   `wrong-behaviour`, `target-gap`, `diagnostic`, `performance`, `enhancement`,
   `documentation`, `tooling`, `meta`; at most one root cause `arch-F1`..`arch-F5`.
-- **WORK-3 — Order.** Triage assigns with an `assign` note: `codex-priority` first, then
+- **WORK-3 — Order.** Triage assigns with an `assign` note: `priority` first, then
   the repositories of `[github] queue_priority` in its order, then oldest first. `After #N` waits until #N is closed; `Start when …` waits for that.
 - **WORK-4 — Who wrote it.** Agent comments start with their runtime tag (`[codex]`,
   `[claude]`, `[agy]`) and, for a seat, its name (`[codex] (w2)`). An untagged comment
@@ -25,7 +39,7 @@ Roles and gates are in `docs/roles.md`; notes and worktrees in `docs/protocol.md
 ## 2. A task
 
 1. The bridge makes the worktree (`docs/protocol.md` §5). Comment `[…] Claimed (w2).`
-   and add `codex-claimed`. Read every comment of the issue first.
+   and add `claimed`. Read every comment of the issue first.
 2. Read the `AGENTS.md` of every repository the task touches; they bind. The
    specification and Core are the authority: language behaviour is never decided in code
    or in a case.
@@ -49,7 +63,7 @@ Roles and gates are in `docs/roles.md`; notes and worktrees in `docs/protocol.md
 7. Address open P0 and P1 bot threads at the current head or along its receipt-carry chain.
    Fix defects in the change or link a follow-up issue and resolve the thread.
 8. Take it out of draft, comment `[…] Ready:` with the links, the exact head and the
-   check counts, add `codex-ready`, and send a `ready` note with the head. Do not merge.
+   check counts, add `pr-ready`, and send a `ready` note with the head. Do not merge.
    A `sendback` makes the task yours again; answer it with new commits.
 
 A task with no pull request (a review, an investigation) ends with `[…] Done:`, its
@@ -69,11 +83,18 @@ findings, and a `done` note.
   `Approved` naming another head cleared it; failing such a comment, of the latest `ready`
   note at that exact head after any clearing comment. Where
   `[github.gate.<repo>] coordinator_lands` opts in (explicit configuration only), the
-  coordinator takes them as landing candidates in this order; it is never on for `hgl_spec`,
-  `hgl_core` or a repository in `github.spec_repos`.
-  On hgl-ai a clean reviewer receipt carries through merges of `main` with no
-  conflict outside documentation files once the checks pass at the new head
-  (ROLE-10, ROLE-11). A conflict resolved outside `docs/**` and `*.md` gets a
+  coordinator takes them as landing candidates in this order. Repositories in
+  `github.spec_repos` require `owner_bar = true` to opt into coordinator landing or the train.
+  An owner-bar PR needs architect sign-off or the owner's approval at its head.
+  The PR and its associated issues must have no open owner questions (PROTO-19).
+  The gate checks configured labels and open questions in `HGL_THREADS` under the landing lock.
+  The owner bar applies to the specification and Core. The standard library uses
+  the independent review receipt.
+  On hgl-ai a clean reviewer receipt carries through merges of `main` that change no
+  file the pull request changed and have no conflict outside documentation files once
+  the checks pass at the new head
+  (ROLE-10, ROLE-11). A conflict resolved outside `docs/**` and `*.md`, or main's change
+  to a file the pull request changed, gets a
   review of the resolution if a clean receipt covers the work before the merge.
   Otherwise the whole change needs review.
   On hgl-ai approved pull requests land as a train (HPH 2026-11-29). The first one is
@@ -82,10 +103,15 @@ findings, and a `done` note.
   into the base branch. Write `Stacked on #N; lands after it` in the PR body and
   review only the delta over the car ahead (HPH, 2026-11-30, "Since you intend to
   merge 329 next you may as well start the stack onto 327", hgl-ai#342).
+  In every repository the gate blocks a PR that would land commits from another
+  open PR. The train skips the dependent until its predecessor is ahead. A stack
+  delta receipt counts once its exact `review_base` is reachable from `main`.
   The author seat pushes every merge into its PR branch using the fleet bot account
   (gated_main requires approval of the last push; hgl-ai#323).
-  A code conflict goes to the author. The controller may prepare the resolution
-  if its family differs from the original reviewer's (ROLE-11).
+  A code conflict goes to the author. For a new front-car conflict with a busy
+  author, the coordinator can hand off the merge to an idle implementor and
+  tell the author to stand down. The controller may prepare the resolution if
+  its family differs from the original reviewer's (ROLE-11).
   They land in that order, so `main` only gains a pull request that
   contains every one ahead of it. A car's merge of the car ahead with no conflict carries
   its receipt once the car ahead's head is reachable from `main` (ROLE-11, HPH 2026-11-29).
@@ -94,9 +120,15 @@ findings, and a `done` note.
   `main`. If the proposed base is still the head of a car ahead, let the cars ahead land
   and retry against current `main`. Verify exit 0 and each platform's `pass` for the
   required commits and recipe revision (BUILD-15). A car removed because its build
-  did not run can re-enter with its standing Ready when the gate clears. A failed
-  build or review block requires a newer Ready. The train considers open Ready
-  PRs in Ready order, with `train.order.<repo>` overriding priority. If it left with a built or
+  did not run or a failed hosted check can re-enter with its standing Ready when
+  the gate clears. A failed build or review block requires a newer Ready.
+  The train also accepts a Ready at the author's head through verified train merges.
+  The train considers open Ready
+  PRs in Ready order, with `train.order.<repo>` overriding priority. Edits to `gh train order`
+  also sort admitted cars behind the last active build, build verdict (including a reusable
+  pass), merge request or landing. A failed verdict stays at its base for the train to process.
+  Unlisted cars keep their relative order. A changed base goes through the gate again,
+  with existing train merges subject to the usual reset checks. If a car left with a built or
   uncertain merge, its head must not contain an unlanded predecessor;
   `gh train status` shows the recorded barriers and who to contact if blocked.
   A pull request that fails leaves the train, and the ones behind it are rebuilt: only the
@@ -107,6 +139,9 @@ findings, and a `done` note.
   threads and the receipt (`approved`). With `[github.gate.<repo>] train = true`,
   `hgl-ai gh train REPO --dry-run` previews a pass. A live pass can land one built
   front through `gh land`. Run the train again after WAIT or PARTIAL to resume it.
+  A stalled merge-only request can yield the front after the configured wait.
+  A fresh Ready and the readmission checks restore its place. `gh train status`
+  shows the assignee and elapsed wait.
   In `hosted = "advisory"` mode, a train can request local builds while hosted
   checks are failing. The front still needs every configured verdict for its head
   on current `main` before it can land (ROLE-20).
@@ -120,7 +155,7 @@ findings, and a `done` note.
 
 A question the pinned specification, Core or the issue does not settle; a check failing
 for a reason outside the task; a refused action. Stop that task: comment `[…] Blocked:`
-with the question or the output (quote the rule's text), add `codex-blocked`, send a
+with the question or the output (quote the rule's text), add `blocked`, send a
 `blocked` note, take the next task. Never work around a refusal. Never settle a language
 question yourself.
 

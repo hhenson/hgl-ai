@@ -56,7 +56,7 @@
           }
         ]
       },
-      "priority": {
+      "legacyPriority": {
         "pageInfo": {
           "hasNextPage": false,
           "endCursor": null
@@ -79,7 +79,7 @@
           }
         ]
       },
-      "claimable": {
+      "legacyReady": {
         "pageInfo": {
           "hasNextPage": false,
           "endCursor": null
@@ -189,7 +189,7 @@
           }
         ]
       },
-      "priority": {
+      "legacyPriority": {
         "pageInfo": {
           "hasNextPage": false,
           "endCursor": null
@@ -224,7 +224,7 @@
           }
         ]
       },
-      "claimable": {
+      "legacyReady": {
         "pageInfo": {
           "hasNextPage": false,
           "endCursor": null
@@ -286,14 +286,14 @@
           }
         ]
       },
-      "priority": {
+      "legacyPriority": {
         "pageInfo": {
           "hasNextPage": false,
           "endCursor": null
         },
         "nodes": []
       },
-      "claimable": {
+      "legacyReady": {
         "pageInfo": {
           "hasNextPage": false,
           "endCursor": null

@@ -18,6 +18,13 @@ mod handover;
 #[path = "bridge_cli/precheck.rs"]
 mod precheck;
 
+#[cfg(feature = "integration-tests")]
+#[path = "bridge_cli/relabel.rs"]
+mod relabel;
+
+#[path = "bridge_cli/work.rs"]
+mod work;
+
 /// A scratch directory under cargo's target tmp dir, removed on drop.
 struct Scratch(PathBuf);
 
@@ -112,7 +119,15 @@ fn fake_gh(bin: &Path) {
     let gh = bin.join("gh");
     std::fs::write(
         &gh,
-        "#!/bin/sh\ncase \"$1 $2\" in 'pr list') echo '[]';; *) exit 1;; esac\n",
+        r###"#!/bin/sh
+# A plain GET: the runner may add `--include` and `-H`; the path is last.
+for path; do :; done
+case "$1 $path" in
+  'api repos/'*'/pulls'|'api repos/'*'/pulls?'*) echo '[]';;
+  'api repos/'*'/issues/'*) printf '{"number":%s,"state":"open"}\n' "${path##*/}";;
+  *) exit 1;;
+esac
+"###,
     )
     .unwrap();
     std::fs::set_permissions(gh, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -121,6 +136,74 @@ fn fake_gh(bin: &Path) {
 fn isolate(c: &mut Command, dir: &Path) {
     c.env("GIT_CONFIG_GLOBAL", dir.join("gitconfig"))
         .env("GIT_CONFIG_NOSYSTEM", "1");
+}
+
+#[test]
+fn seat_add_rejects_invalid_profiles_without_writing_config() {
+    let d = Scratch::new("profile-seat");
+    let (mut cfg, path) = config(&d.0, "nats://127.0.0.1:1", &d.0.join("none.token"));
+    cfg.profile.insert(
+        "vendor".into(),
+        hgl_ai_config::Profile {
+            runtime: Runtime::Claude,
+            family: Some("vendor".parse().unwrap()),
+            env_file: Some("/missing.env".into()),
+            config_dir: None,
+        },
+    );
+    cfg.save(&path).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    for args in [
+        vec![
+            "--runtime",
+            "claude",
+            "--profile",
+            "missing",
+            "--model",
+            "m",
+        ],
+        vec!["--runtime", "codex", "--profile", "vendor", "--model", "m"],
+        vec![
+            "--runtime",
+            "claude",
+            "--profile",
+            "vendor",
+            "--tier",
+            "frontier",
+        ],
+    ] {
+        let mut cmd = vec!["seat", "add", "w1", "--role", "implementor"];
+        cmd.extend(args);
+        let output = hgl(&path, &cmd).output().unwrap();
+        assert!(!output.status.success());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    let output = hgl(
+        &path,
+        &[
+            "seat",
+            "add",
+            "w1",
+            "--role",
+            "implementor",
+            "--runtime",
+            "claude",
+            "--profile",
+            "vendor",
+            "--model",
+            "m",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(output.status.success(), "{}", err(&output));
+    assert_eq!(
+        Config::load(&path).unwrap().seats[0]
+            .binding
+            .profile
+            .as_deref(),
+        Some("vendor")
+    );
 }
 
 #[test]
@@ -468,6 +551,7 @@ fn the_bridge_serves_a_seat_against_a_live_hub() {
         name: Seat::new("w1").unwrap(),
         role: Role::Implementor,
         binding: Binding {
+            profile: None,
             runtime: Runtime::Codex,
             family: None,
             tier: Some(Tier::Fast),
@@ -573,7 +657,67 @@ fn the_bridge_serves_a_seat_against_a_live_hub() {
         err(&o)
     );
 
-    send("landed", "[claude] Landed: demo#7");
+    let task = hgl_ai_tree::read_task(&d.0.join("work/w1/demo-7")).unwrap();
+    let branch = task.branch.unwrap();
+    let other = hgl(
+        &p,
+        &[
+            "note",
+            "send",
+            "--from",
+            "claude",
+            "--to",
+            "w1",
+            "--kind",
+            "landed",
+            "--repo",
+            "demo",
+            "--issue",
+            "7",
+            "--branch",
+            "codex/q7-other",
+            "--body",
+            "[claude] Landed: demo#8",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(other.status.success(), "{}", err(&other));
+    send("question", "[claude] Question: continue demo#7");
+    until(
+        "the note after the unrelated landing ran",
+        30,
+        &bridge_log,
+        || std::fs::read_to_string(&calls).is_ok_and(|c| c.lines().count() == 2),
+    );
+    assert!(
+        d.0.join("work/w1/demo-7/src").exists(),
+        "another PR's tree remains"
+    );
+    let o = hgl(
+        &p,
+        &[
+            "note",
+            "send",
+            "--from",
+            "claude",
+            "--to",
+            "w1",
+            "--kind",
+            "landed",
+            "--repo",
+            "demo",
+            "--issue",
+            "7",
+            "--branch",
+            &branch,
+            "--body",
+            "[claude] Landed: demo#7",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(o.status.success(), "{}", err(&o));
     let mut seen = String::new();
     until("a cleanup receipt reaches claude", 30, &bridge_log, || {
         let o = hgl(&p, &["note", "wait", "claude", "--timeout", "2s"])
@@ -589,7 +733,7 @@ fn the_bridge_serves_a_seat_against_a_live_hub() {
     assert!(!d.0.join("work/w1/demo-7").exists());
     assert_eq!(
         std::fs::read_to_string(&calls).unwrap().lines().count(),
-        1,
+        2,
         "no turn for `landed`\n{}",
         bridge_log()
     );
@@ -643,6 +787,7 @@ fn two_bridges_for_one_seat_only_one_serves() {
             name: Seat::new("w1").unwrap(),
             role: Role::Implementor,
             binding: Binding {
+                profile: None,
                 runtime: Runtime::Codex,
                 family: None,
                 tier: Some(Tier::Fast),
@@ -769,6 +914,7 @@ fn seat_host(root: &Path, hub: &Hub, token: &Path, name: &str, body: &str) -> (P
         name: Seat::new("w1").unwrap(),
         role: Role::Implementor,
         binding: Binding {
+            profile: None,
             runtime: Runtime::Codex,
             family: None,
             tier: Some(Tier::Fast),
@@ -873,7 +1019,7 @@ fn a_seat_moved_to_another_host_keeps_its_ended_tasks() {
     until("host-a ran and failed the turn", 30, &logs, || {
         call_count(&a_dir) == 1 && log_of(&a_dir).contains("turn ended")
     });
-    send_w1(&a_cfg, "landed", "5", "[claude] Landed: demo#5");
+    send_w1(&a_cfg, "closed", "5", "[claude] Closed: demo#5");
     let mut seen = String::new();
     until("host-a's cleanup receipt reaches claude", 30, &logs, || {
         let o = hgl(&a_cfg, &["note", "wait", "claude", "--timeout", "2s"])
@@ -1151,6 +1297,7 @@ fn pending_review_priority_orders_live_turns() {
         name: Seat::new("r1").unwrap(),
         role: Role::Reviewer,
         binding: Binding {
+            profile: None,
             runtime: Runtime::Codex,
             family: None,
             tier: Some(Tier::Fast),
@@ -1264,6 +1411,7 @@ fn startup_drains_live_backlog_before_dispatch() {
         name: Seat::new("r1").unwrap(),
         role: Role::Reviewer,
         binding: Binding {
+            profile: None,
             runtime: Runtime::Codex,
             family: None,
             tier: Some(Tier::Fast),

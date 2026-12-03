@@ -1,6 +1,7 @@
 //! The screen is a separate bridge service. It consumes a shadow feed and publishes
 //! evidence for the controller, while the controller retains its own original delivery.
 
+pub(super) mod delivery;
 mod policy;
 mod runtime;
 
@@ -51,6 +52,7 @@ impl Bridge<Bus> {
                 .flat_map(|s| &s.bindings)
                 .map(|b| b.runtime)
                 .filter(|r| *r == hgl_ai_proto::Runtime::Claude),
+            true,
             &mut collectors,
             stopped,
         );
@@ -232,6 +234,11 @@ impl Screen<'_> {
                 ScreenAction::Close => "would close",
                 ScreenAction::Answer => "would answer",
                 ScreenAction::Forward => "forward",
+                ScreenAction::Defer => {
+                    return Err(BridgeError::Invalid(
+                        "delivery rule in shadow digest".into(),
+                    ));
+                }
             };
             let _ = write!(
                 body,

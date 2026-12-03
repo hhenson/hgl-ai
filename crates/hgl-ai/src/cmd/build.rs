@@ -607,7 +607,12 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
         ))
         .into());
     }
-    let cfg = if ctx.config_path()?.try_exists()? {
+    let config_guard = ctx
+        .config_path()?
+        .try_exists()?
+        .then(|| super::client::relabel::guard_client(ctx))
+        .transpose()?;
+    let cfg = if config_guard.is_some() {
         Some(ctx.load_config()?)
     } else {
         None
@@ -615,7 +620,7 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     if let Some(cfg) = &cfg {
         super::client::require_legacy_mode(cfg)?;
     }
-    let src = source_dir(a.dir.clone())?;
+    let src = source_dir(a.dir.clone())?.canonicalize()?;
     let repo = repo_name(a.repo.clone(), &src)?;
     let id = match &a.id {
         Some(i) => {
@@ -680,7 +685,8 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
             "--ignore-submodules=none",
         ],
     );
-    let dirty = status.as_ref().is_some_and(|s| !s.is_empty());
+    // A failed status check cannot establish that HEAD describes the sources.
+    let dirty = head.is_some() && status.as_deref() != Some("");
     let task = task_dir();
     let build = a
         .build_dir
@@ -725,10 +731,7 @@ async fn run_local(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     };
     let cargo = if let Some(task) = task {
         let home = cargo_home::prepare(&task, &src).context("preparing the task Cargo home")?;
-        Some(CargoPaths::Task {
-            home,
-            build: std::path::absolute(task.join("build"))?,
-        })
+        Some(CargoPaths::Task { home })
     } else {
         None
     };
@@ -861,6 +864,7 @@ async fn run_remote(ctx: &Ctx, a: RunArgs) -> anyhow::Result<i32> {
     let id = new_build_id();
     let reply = reply_seat(&id)?;
     let job = BuildJob {
+        train_base: Vec::new(),
         v: BUILD_VERSION,
         id: id.clone(),
         repo: repo.clone(),
@@ -1359,6 +1363,7 @@ async fn shell(ctx: &Ctx, a: ShellArgs) -> anyhow::Result<i32> {
     hgl_ai_proto::check_head(&head)?;
     let id = new_build_id();
     let c = Checkout {
+        train_base: Vec::new(),
         id: id.clone(),
         repo: repo.clone(),
         url: cfg.github.clone_url_for(&repo),
@@ -1680,6 +1685,7 @@ mod tests {
 
     fn rec(label: &str, platform: Platform, reachable: bool, busy: u32) -> BuilderRecord {
         BuilderRecord {
+            projected_bases: true,
             power: Default::default(),
             label: label.into(),
             inbox: Seat::new(format!("builder-{label}")).unwrap(),

@@ -28,6 +28,9 @@ pub const BROADCAST: &str = "all";
 /// The owner channel (docs/owner.md §4): status reports, thread events, no age limit.
 pub const STREAM_OWNER: &str = "HGL_OWNER";
 
+/// One immutable record per completed turn (hgl-ai#728), read by the console.
+pub const STREAM_TURNS: &str = "HGL_TURNS";
+
 /// One record per owner thread; only the console writes it.
 pub const KV_THREADS: &str = "HGL_THREADS";
 
@@ -57,9 +60,12 @@ pub const HUB_API_PREFIX: &str = "JS.HUB.API";
 /// sees another client's replies on `_INBOX.>`. The page uses the same (`web/src/hub.ts`).
 pub const VIEWER_INBOX: &str = "_INBOX_VIEWER";
 
+pub const DISPATCH_IDLE_STATE_KEY: &str = "dispatch.idle";
+
 /// The `HGL_STATE` keys the console's page reads (`web/src/tables.ts`, `STATE_KEYS`);
-/// the `viewer` user may read no other.
-pub const VIEWER_STATE_KEYS: [&str; 7] = [
+/// the `viewer` user may read no other. `train.*` is one token: each repository's train
+/// state (`train.<repo>`), never the `train.order.<repo>` preference beside it.
+pub const VIEWER_STATE_KEYS: [&str; 9] = [
     "prs",
     "backlog",
     "landed.log",
@@ -67,6 +73,8 @@ pub const VIEWER_STATE_KEYS: [&str; 7] = [
     "mode",
     "hold",
     "power",
+    DISPATCH_IDLE_STATE_KEY,
+    "train.*",
 ];
 
 /// The Slack adapter's delivery state and thread mappings.

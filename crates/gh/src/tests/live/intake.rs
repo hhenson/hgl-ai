@@ -27,6 +27,7 @@ async fn intake_suppresses_handled_items_and_only_announces_a_later_reopen() {
         class_seq: None,
         seq: None,
         handoff_seq: None,
+        assign_done_seq: None,
     })
     .await
     .unwrap();
@@ -43,6 +44,12 @@ async fn intake_suppresses_handled_items_and_only_announces_a_later_reopen() {
     b.send(&handoff).await.unwrap();
     let mut labelled = intake_node(22, recent, recent);
     labelled["labels"]["nodes"] = json!([{ "name": "codex-priority" }]);
+    s.work_labels.insert(
+        "alpha".into(),
+        serde_json::from_value(json!({"claimed":"In progress"})).unwrap(),
+    );
+    let mut claimed = intake_node(27, recent, recent);
+    claimed["labels"]["nodes"] = json!([{ "name": "In progress" }]);
     let mut assigned = intake_node(23, recent, recent);
     assigned["assignees"]["totalCount"] = json!(1);
     let mut external = intake_node(24, old, recent);
@@ -60,6 +67,7 @@ async fn intake_suppresses_handled_items_and_only_announces_a_later_reopen() {
     response["data"]["r0"]["items"]["nodes"] = json!([
         intake_node(21, recent, recent),
         labelled,
+        claimed,
         assigned,
         intake_node(26, recent, recent)
     ]);

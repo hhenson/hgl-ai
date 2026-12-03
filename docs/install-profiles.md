@@ -142,18 +142,39 @@ controller-login ALL=(hgl-lander) NOPASSWD: NOSETENV: HGL_LAND
 number, head and current main SHA. The helper resets the environment and working
 directory and authorizes the target against `[github] repos` in the root-owned
 landing config. It checks the registered task and applies the repository's gate
-under its landing lock. For each train repository, set
-`[github.gate.<repo>] train = true` in both configurations, give the lander
-access to the train state, and run one train timer for that repository.
-The helper rechecks the queued front under the lock.
+under its landing lock. Any `[github.gate.<repo>]` table replaces the entire
+built-in gate map. In the lander's `landing.toml`, the coordinator config and
+the controller config, include an explicit table for every repository in use.
+Set `train = true` for each train repository.
+
+```toml
+[github.gate.hgl-ai]
+verdicts = ["macos", "linux"]
+hosted = "advisory"
+train = true
+```
+
+Set `train_wait_minutes` in the same table to change the 20-minute limit
+for a front car waiting on a merge-only Ready. With coordinator landing,
+an idle seat from `github.implementor_pool` can handle a new front-car conflict
+if the author is running another task. A timed-out car yields its place until
+a fresh Ready passes readmission.
+
+Where configured, require the repository's builder verdicts at the PR head on
+current `main`. Keep hosted checks running on PRs and `main`. Triage a failure
+on `main` and fix forward. Revert only if the change is fundamentally wrong.
+
+Give the lander access to the train state.
+Run `hgl-ai doctor` from the train login to verify each repository's opt-in
+through the installed helper. The helper rechecks the queued front under the lock.
+The train logs the helper's diagnostics and exit status.
+After manually landing a car with `hgl-ai gh land`,
+run `hgl-ai gh train drop <repo> <pr>` so the train advances.
+
 Automatic landings exclude PRs labelled `risk-high`, `hold`, or
 `needs-native-check` by default. Configure `auto_land_block_labels` in the
 repository's gate table in both the coordinator and lander. `risk-high` on the
 PR or a linked issue always blocks auto-landing.
-Set `hosted = "advisory"` in explicit hgl-ai gate tables after deploying the
-updated binary to both the coordinator and lander. The gate reports non-passing
-hosted checks after every configured local verdict passes for the head on current
-`main`. Required status checks in the GitHub ruleset still apply.
 Dry runs use the agent's bot account locally.
 During setup, verify from the agent login that the token file is unreadable
 and that `sudo -l` grants only the intended landing command as this user.
@@ -178,18 +199,56 @@ on the hub after upgrading to apply the five-minute lease expiry.
 
 For each repository, merge an agent-authored PR adding `.github/CODEOWNERS`
 on `main` with a catch-all `* @<owner>` entry. Add the repository to the
-lander PAT and `[github] repos` in the landing config. Set its gate and turn
-on its train as above. The owner can run the script below to install
-`gated_main`. Pass the owner, repository and a JSON array of required status
-checks. Omit the array for a repository with no required status checks.
+lander PAT and `[github] repos` in `landing.toml`. For the specification and
+Core, deploy the owner-bar gate to the controller, coordinator and lander.
+Add the repositories to `[github] repos` on the controller and coordinator as
+well. Merge these settings into all three configurations before starting the
+[train timers](#landing-train-timer).
+
+```toml
+[github]
+spec_repos = ["hgl_spec", "hgl_core"]
+
+[github.gate.hgl_spec]
+owner_bar = true
+review_receipt = true
+train = true
+checks = []
+verdicts = []
+
+[github.gate.hgl_core]
+owner_bar = true
+review_receipt = true
+train = true
+checks = []
+verdicts = []
+
+[github.gate.hgl_std]
+owner_bar = false
+review_receipt = true
+train = true
+checks = []
+verdicts = []
+```
+
+Keep any additional entries in `spec_repos`. The default owner-question label
+is `needs-owner`. Create it in each owner-bar repository, or set
+`owner_question_labels` to the labels used there. The controller routes the
+independent review for the specification and Core to Astra high, falling back
+to Carbon high under ROLE-11. Both repositories need architect sign-off or
+owner approval, and every associated owner question must be cleared.
+
+Before the first helper landing, install `gated_main` with code-owner and
+last-push approval and no required hosted checks, disable `merge_by_admin`,
+and install the [train timers](#landing-train-timer). The owner can install `gated_main`
+with the following script. Apply the same payload to each repository and
+enable merge commits in its GitHub settings.
 
 ```sh
 set -eu
 owner=${1:?owner login required}
 repo=${2:?repository name required}
-checks=${3:-'[]'}
-
-jq -n --argjson checks "$checks" '
+gh api --method POST "repos/$owner/$repo/rulesets" --input - <<'JSON'
 {
   "name": "gated_main",
   "target": "branch",
@@ -203,24 +262,18 @@ jq -n --argjson checks "$checks" '
       "require_extra_approval_for_unattributed_changes": true,
       "required_review_thread_resolution": false, "allowed_merge_methods": ["merge"]
     }}
-  ] + (if ($checks | length) == 0 then [] else [
-    {"type": "required_status_checks", "parameters": {
-      "strict_required_status_checks_policy": false,
-      "required_status_checks": $checks
-    }}
-  ] end)
+  ]
 }
-' | gh api --method POST "repos/$owner/$repo/rulesets" --input -
+JSON
 ```
 
-For `hgl-ai`, pass the `lint`, `test (ubuntu-latest)` and `web` contexts with
-`"integration_id": 15368` on each. The specification repositories
-(`hgl_spec`, `hgl_core`, `hgl_std`) require a review receipt, with no named
-checks or local build verdicts. The gate still judges hosted checks that run.
-`hgraph` gates on hosted checks while its builders are being
-provisioned (#636). See the [gate tables](design.md#3-configuration) for the
-other repositories. Keep `protect_main` active for deletion and force-push
-protection and strict up-to-date checks disabled.
+The specification, Core and standard library require an independent review
+receipt, with no named checks or local build verdicts. The gate still judges
+hosted checks that run. See the [gate tables](design.md#3-configuration) for
+the other repositories.
+
+Keep `protect_main` active for deletion and force-push protection and strict
+up-to-date checks disabled.
 
 The owner is the single code owner. Only the owner's approval satisfies the
 code-owner requirement; the lander supplies that approval at the exact head.
@@ -233,8 +286,6 @@ satisfies it. GitHub requires approval from someone other than the last pusher.
 Verify that a new bot push requires fresh approval, including when the old head
 received its approval after the push. On the first merged PR, verify the
 approval's `commit_id`, the PR's `merged_by.login` and the merge commit.
-Verify the required status checks in the ruleset and retire `merge_by_admin`
-after a test PR lands through the helper.
 
 During the intake cutover, deploy and verify the coordinator's triage delivery
 before disabling the interim `hgl-intakewatch` timer.
@@ -256,6 +307,62 @@ pre-Ready author builds stay with the author. The cursor is on the hub.
 
 The server user's own commands run with `sudo -u hgl-ai env HOME=/var/lib/hgl-ai
 hgl-ai ...` (`server user add`, `doctor`).
+
+### Landing train timer
+
+Linux. A systemd user timer per repository with a train, so landing runs
+without an operator. Run it as the account the sudoers rule above allows
+(`controller-login`), with `[github.gate.<repo>] train = true` in its
+configuration and `gh` and `git` on its `PATH`:
+
+```sh
+hgl-ai client train install --token-file <bot-token-file> --linger
+```
+
+It writes `~/.config/systemd/user/hgl-ai-train@.service` and
+`hgl-ai-train@.timer` (replacing hand-made ones) and enables
+`hgl-ai-train@<repo>.timer` for each repository in `[github] repos` with
+`train = true` in its gate table. Timers enabled by hand for those repositories
+are kept as they are; one for a repository without `train = true` is disabled. Each runs
+`hgl-ai gh train <repo>` 3 minutes after the last step ended. `--dry-run`
+previews; rerun after changing the repositories or moving a program. Change a
+unit with `systemctl --user edit`, which a reinstall keeps. The lander's
+configuration enables the same trains (above).
+
+**Identity.** The train's merges, pushes and comments must be the **fleet
+bot's**: the owner approves, and `gated_main` refuses the last pusher's
+approval. The install refuses a token that signs in as `[github] owner`.
+
+- With `[github] token_file`, the train uses that token.
+- Otherwise `--token-file` (mode 0600) is copied into
+  `~/.config/hgl-ai/train-gh.env` (`GH_TOKEN=...`, mode 0600), which the service
+  loads; Git pushes use it too. A rerun without the flag keeps the file; pass the
+  flag again to rotate.
+
+**One runner per repository.** No timer is installed for a repository with
+`coordinator_lands` (the coordinator advances its train). Overlapping passes
+are refused by the repository's landing lock (exit 3). Do not also run a script
+or a second host's timer.
+
+**Order** is the state key `train.order.<repo>` (`hgl-ai gh train order`). PRs
+inside an integration PR carry `hold`.
+
+| `gh train` exit | Meaning | Unit result |
+| --- | --- | --- |
+| 0 | the pass finished; its lines may show cars waiting | success |
+| 1 | a car is blocked, or the step failed | success (`doctor` warns) |
+| 3 | waiting or deferred: gate, hold or lock | success |
+| 10 | hub unreachable | failed |
+| other, timeout (25 min) | usage error or killed | failed |
+
+Logs: `journalctl --user -u hgl-ai-train@<repo>.service`. `doctor`, run as this
+account, checks that each timer is active, the last run's result and the train's
+GitHub login (not the owner; listed in `note_authors` when that is set). It
+reports a timer beside `coordinator_lands`, and another host's pass while that
+holds the lock; a second runner idle at that moment is not seen.
+
+Remove with `hgl-ai client train uninstall` (`--purge` also removes
+`train-gh.env`); `client uninstall` removes the timers too.
 
 ### Slack Q&A, design and status
 
@@ -337,16 +444,16 @@ hgl-ai server user ...`).
 
 | Role | May publish |
 | --- | --- |
-| `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
+| `seat` | `hgl.notes.<seat>`, `hgl.console.>`, `hgl.turns.record.>`, `HGL_STATE`, `HGL_HOSTS`, `HGL_TREES`, `HGL_LOCKS`, `HGL_ENDED`, `HGL_SCREEN/intake.>`, `HGL_BUILD/run.*`, `HGL_USAGE`, `hgl.usage.>`; never `hgl.owner.>`, `hgl.notes.owner.>`, `HGL_THREADS`, recipes (`HGL_BUILD/recipe.*`), verdicts (`HGL_STATE/verdict.*`, `HGL_VERDICTS`), stream changes |
 | `coord` | a seat's, `HGL_METRICS`, `HGL_PRECHECK/counter.>`, and judgement requests in `HGL_PRECHECK_REQUESTS` |
 | `builder` | a seat's, and the local build verdicts `HGL_STATE/verdict.*` and `HGL_VERDICTS` (BUILD-15) |
-| `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log` |
+| `console` | `hgl.owner.thread.<id>`, `hgl.owner.digest.<team>.<channel>`, `hgl.notes.owner.<seat>`, `tick` notes, `HGL_THREADS`, `decisions.log`; reads `HGL_TURNS` |
 | `slack` | `hgl.owner.thread.<id>.slack.<team>.<channel>.<source>`, `HGL_SLACK`, and `HGL_STATE/slack.startup` |
 | `screen` | publishes `hgl.notes.screen.<seat>`; reads and writes `HGL_SCREEN/log.>`; pulls and acknowledges `inbox-screen`; reads `HGL_STATE`, `HGL_TREES`, `HGL_SCREEN/rule.>` and `HGL_PRECHECK` rules and counters |
-| `screen-rules` | reads and writes `HGL_SCREEN/rule.>` and `HGL_STATE/decisions.log`; lists and reads `HGL_SCREEN/log.>` |
+| `screen-rules` | reads and writes `HGL_SCREEN/rule.>` and `HGL_STATE/decisions.log`; lists and reads `HGL_SCREEN/log.>` and `intake.>` |
 | `precheck-rules` | reads and writes `HGL_PRECHECK/rules` only |
 | `precheck` | lists and reads `HGL_PRECHECK_REQUESTS` and creates claims and replies in `HGL_PRECHECK_RUNS` |
-| `viewer` | nothing by subject (replies are not enforced until hgl-ai#141): reads and watches `HGL_HOSTS`, `HGL_METRICS`, `HGL_BUILD`, `HGL_USAGE`, and of `HGL_STATE` only `prs`, `backlog`, `landed.log`, `tasks`, `mode`, `hold` (the console's page, docs/owner.md §3); consumers only in the filtered create form; subscribes to `_INBOX_VIEWER.>` only; no other stream or bucket, no consumer delete (docs/design.md §9) |
+| `viewer` | nothing by subject (replies are not enforced until hgl-ai#141): reads and watches `HGL_HOSTS`, `HGL_METRICS`, `HGL_BUILD`, `HGL_USAGE`, and of `HGL_STATE` only `prs`, `backlog`, `landed.log`, `tasks`, `mode`, `hold`, `power`, `dispatch.idle` and the one-token `train.*` (each repository's train state; the console's page, docs/owner.md §3); consumers only in the filtered create form; subscribes to `_INBOX_VIEWER.>` only; no other stream or bucket, no consumer delete (docs/design.md §9) |
 | `admin` | everything (`hgl-ai init`, `server install`, `build recipe import`) |
 
 The console keeps session state in `HGL_CONSOLE`. The Slack adapter reads its own
@@ -410,6 +517,64 @@ Rerun `hgl-ai server install` on an existing hub to load the updated grants.
 Use that key as `HGL_AI_HUB_CREDENTIAL` with `hgl-ai screen rule add FILE`,
 `rule retire ID`, `rule list`, `rule show ID` and `screen log [--since SEQ]`.
 
+A headless controller screens each original delivery locally. Inspect its
+configuration with `hgl-ai screen rule list --delivery` or
+`screen rule show ID --delivery`. The defaults defer applied automatic Ready
+and receipt routes, routing and shadow digests, bridge disk and mode notices,
+and triage completions (including build watch). Owner, operator, escalation,
+alert and unrecognized deliveries wake the seat. A missing routing decision or
+a routing lookup failure wakes it too.
+
+On the controller host, set `[controller] wake` to give additional kinds
+precedence. An explicit `defer` list replaces the defaults. For example:
+
+```toml
+[controller]
+wake = ["done"]
+operators = ["operator"]
+defer = [{ id = "routed-ready", kind = "ready", source = "routed" }]
+```
+
+The bridge holds deferred originals on the durable inbox until a successful
+console tick turn. Restarting or moving the seat replays outstanding deliveries.
+For the inbox watchdog, the bridge keeps a record in `HGL_STATE/inbox.held.<seat>`.
+It lists held deliveries and owed ones (queued, deferred or running). The bridge
+acks or terminates a delivery only after a confirmed write has dropped it from
+the record. Until then the delivery waits where no turn can start it; a stop before the
+ack replays it after the restart. The record only dates watchdog alerts and
+never decides what happens to a delivery. A dead letter, or the notice for notes
+that cannot start, is sent once the notes are terminated. Before a tick's acks, the record moves the batch to settling,
+which is owed from the tick's publish time. If that write fails, nothing is acked
+and the tick returns. An ack whose confirmation is lost stays settling. A later
+handle of a note whose ack was confirmed is not held again while handles fetched
+before the ack can still arrive. A write that fails may still have committed, so
+the next write repeats it in full. A restarted bridge writes and removes nothing
+until it has read the previous record. It then treats the previous holds as
+settling, and keeps each adopted entry until its own delivery is handled, held
+again or six hours pass. The record lists at most the 1,024 oldest owed
+deliveries. If a record left near the KV limit cannot take the adoption, its
+adopted dates move to the latest of them, so none moves earlier. Settling sequences are stored as gaps under
+one timestamp, so a restarted bridge can always rewrite a full record. The bridge
+stops holding notes when the record nears the KV value limit.
+
+JetStream reports how many deliveries are unacknowledged, but not which. The
+watchdog subtracts held deliveries from that count. An owed delivery in the
+record is a known unread note. Otherwise the watchdog dates the remaining count
+from the latest unheld notes that could account for it, or, if its listing is
+cut short, from the newest note or settling time. An overdue alert may come late,
+but never early. It names a note only when that note is known to be unread;
+otherwise it reports only how long a note has waited. If the record (or its
+deletion) changes during every read, the check fails instead of guessing. Owed
+deliveries are read before the listing. The whole check has a time budget, and
+when it runs out the evidence already found stands. If the budget leaves pending
+work undated, the check is unavailable rather than clear. A stopped controller leaves
+its next tick unread, and that tick raises the alert.
+
+The host credential writes delivery evidence under `HGL_SCREEN/intake.>`.
+`screen log` shows delivery and shadow decisions for the same sequence.
+`screen log --turns [--since SEQ]` counts controller runs by trigger. A coalesced
+turn counts once under the console tick, otherwise under its oldest waking kind.
+
 Set `[github] screen_intake = "screen"` and provision the hub to subscribe the
 screen to the controller's notes. Give `[screen] credential_file` the screen
 role's NKey credential and run `hgl-ai bridge run --seat screen` alongside
@@ -442,6 +607,30 @@ A hub installed before hub users keeps its shared token (`[server] auth =
 4. `hgl-ai doctor` everywhere: `hub auth` is `ok`.
 
 ## Multi-host and builders: clients
+
+### Renaming a host
+
+Wait for turns and builds to finish, then stop the bridge and builder services
+for the host. Keep them stopped until every client config has been relabelled.
+Run these commands as the bridge user, or the user running both services.
+
+```sh
+hgl-ai client relabel NEW --dry-run
+hgl-ai client relabel NEW
+```
+
+Run the same commands with `--builder-only` as any separate builder user.
+Use the global `--config` option for a service with a private config path.
+Restart with the new label after both edits. If interrupted, rerun the same
+command before restarting. Allow any abandoned hub lease to expire first.
+
+The command moves the tree registrations and retires the old client heartbeats,
+including their main-node reports. Pending owner alerts are preserved.
+The worktrees stay on disk, with their task sequences and metadata intact.
+JetStream assigns new revisions to the new keys. Past build records keep
+their original labels. New disk readings use the new label, idle tracking
+uses seat names, and Landings uses repository and PR numbers. The server
+and coordinator can keep their own config and service label.
 
 ### macOS seat host and builder
 
@@ -502,6 +691,18 @@ the fetch cache's root. Inside the profile the proxy cannot read a fallback
 settings file under `/opt/homebrew/etc` (Homebrew's wrapper names one), so it
 would find no default. A proxy with no rustup home or no default stops the
 build at planning, naming it.
+
+Before the fetch, where `cargo` is a rustup proxy and the checkout has a
+`rust-toolchain(.toml)`, the builder installs the pinned toolchain itself,
+outside every profile (hgl-ai#703): steps cannot write the rustup home, so a
+pin that is not installed would fail the first step. It reads the file, not
+rustup, and names to rustup only a channel (`stable`, `beta`, `nightly[-date]`
+or a release), components and targets of a bounded form; any other name, or a
+`path`, stops the build, named. A warm toolchain with `rustfmt`, `clippy` and
+the listed components is only looked at. Otherwise it runs
+`rustup toolchain install CHANNEL --profile minimal --no-self-update -c ...`,
+one install at a time per builder (a lock in the fetch cache root). Logs:
+`rustup-*.log` beside the fetch logs. Linux builders have the pins in their image.
 
 The builder never writes `cargo/` or `npm/`. Steps read `cargo/` and `npm/`
 read-only. The steps' own Cargo home, `~/.cache/hgl-ai/seatbelt-builder/cargo`,
@@ -759,6 +960,14 @@ bridge PID for each seat and how many turns the outgoing bridge is waiting for.
 Doctor also reports the selected service unit. If an install is attempted during
 handover, retry it after the outgoing bridge exits.
 
+Operator drop-ins (`<unit>.d/*.conf`, such as a `toolchain.conf` that extends `PATH`)
+are copied from the running unit to the incoming one at each handover, replacing
+those of the same name; `90-hgl-ai-retirement.conf` is not copied. Drop-ins only the
+incoming unit has are kept and named. `doctor` warns (`bridge slots`) while the two
+units' drop-ins set different environments, and (`bridge PATH`) when a seat's CLI is
+not on the `PATH` the selected unit gives the bridge. At startup the bridge tells the
+controller which seat runtimes it cannot start, before a turn drops a note for them.
+
 For bridges managed outside these systemd units, start the replacement with the
 same configuration and seats under a separate supervisor job and send SIGHUP to
 the old bridge PID. Use separate jobs on macOS too. `bridge run` waits up to
@@ -956,3 +1165,12 @@ required for the write boundary.
    service credential for the mailbox. Run `hgl-ai doctor` as the bridge user
    to check the credential and saved CLI logins. Restart the bridge service and
    coordinator after changing their bindings.
+
+A Claude provider profile reads its private env file as the bridge user. Set its
+mode to `0600`, use a separate Claude configuration directory, and keep the env
+file outside task and clone writable roots. `hgl-ai doctor` validates the file
+and sends a one-token request to the configured provider; it does not print the
+provider response. Add a seat with `hgl-ai seat add --profile NAME` alongside
+its runtime and model or tier. For a separate Claude account use a login profile with `config_dir`; `doctor`
+checks its private directory and prints sign-in commands. Login profiles require
+Linux. See the profile examples in `docs/design.md`.

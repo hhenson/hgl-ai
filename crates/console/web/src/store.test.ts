@@ -1,6 +1,8 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { Transaction } from "./diff";
-import { columnDefs } from "./Grid";
+import { columnDefs, LinkedText } from "./Grid";
 import { Store } from "./store";
 import { SCHEDULED, TABLES } from "./tables";
 
@@ -18,6 +20,58 @@ const tree = (seat: string, issue: number, review = false, last = "-\t-\t-\t-") 
   `# tree\tlab1\t${seat}\talpha\t${issue}\t${review ? "review" : "implement"}\t20261128T080000Z\t${last}\n`;
 
 describe("Store", () => {
+  it("links a task's issue and pull request separately", () => {
+    const html = renderToStaticMarkup(createElement(LinkedText, {
+      text: "alpha #552", url: "https://github.com/o/alpha/issues/552",
+      secondary: "PR #554", secondaryUrl: "https://github.com/o/alpha/pull/554",
+    }));
+    expect(html).toContain('href="https://github.com/o/alpha/issues/552"');
+    expect(html).toContain('href="https://github.com/o/alpha/pull/554"');
+    expect(html).toContain("alpha #552");
+    expect(html).toContain("PR #554");
+    expect(html).toContain("→");
+  });
+
+  it("links a review seat and tree through its implementor task", () => {
+    const { s } = store();
+    s.put("HGL_HOSTS", "lab1", JSON.stringify({
+      host: "lab1", memcap_gb: 64, work_root_free_gb: 500, updated_at: "x",
+      seats: [{ seat: "r1", role: "reviewer", runtime: "codex", family: "gpt", model: "g", turn: {
+        task: { repo: "alpha", issue: 12 }, review: true, started_at: "20261128T095900Z",
+      } }],
+    }));
+    s.put("HGL_STATE", "tasks", tree("r1", 12, true));
+    s.put("HGL_STATE", "prs", "# taskpr\talpha\t7\t12\n");
+    s.setContext({ githubOwner: "o" });
+    s.flush();
+    expect(s.rows("hosts")[0]).toMatchObject({
+      doing: "alpha #7 (review)", doing_url: "https://github.com/o/alpha/issues/7",
+      doing_pr: "PR #12", doing_pr_url: "https://github.com/o/alpha/pull/12",
+    });
+    expect(s.rows("tasks")[0]).toMatchObject({
+      task: "alpha #7", task_url: "https://github.com/o/alpha/issues/7",
+      task_pr: "PR #12", task_pr_url: "https://github.com/o/alpha/pull/12",
+    });
+  });
+
+  it("shows idle implementors and unassigned issues from coordinator snapshots", () => {
+    const { s } = store();
+    s.setContext({ githubOwner: "o", workLabels: { alpha: { ready: "Up next" } } });
+    s.put("HGL_STATE", "backlog", "# unassigned alpha 12\n# unassigned bad/repo 13\nalpha\t14\tcodex\t20261128T080000Z\tClaimable\n");
+    s.put("HGL_STATE", "dispatch.idle", JSON.stringify({
+      seats: { w2: { since: "20261128T090000Z" }, "bad/seat": { since: "20261128T080000Z" }, w3: { since: 42 } },
+    }));
+    s.flush();
+    expect(s.rows("unassigned")).toEqual([
+      { id: "alpha#12", issue: "alpha #12", issue_url: "https://github.com/o/alpha/issues/12" },
+    ]);
+    expect(s.rows("queue")).toMatchObject([{ id: "alpha#14", class: "Up next" }]);
+    expect(s.rows("idle_implementors")).toEqual([{ id: "w2", seat: "w2", since: "20261128T090000Z" }]);
+    s.put("HGL_STATE", "dispatch.idle", '{"seats":{}}');
+    s.flush();
+    expect(s.rows("idle_implementors")).toEqual([]);
+  });
+
   it("shows the preferred train order and rejects malformed rows", () => {
     const { s } = store();
     s.put("HGL_STATE", "prs", "# train\talpha\t7\t1\tready\n# train\talpha\t9\t2\tauthor-working\n# train\tbad/repo\t1\t3\tready\n");
@@ -29,39 +83,98 @@ describe("Store", () => {
   it("shows what is scheduled to land, and a build job as its run record has it", () => {
     const { s } = store();
     const car = (pr: number, position: number, more: object) =>
-      `# car\t${JSON.stringify({ repo: "alpha", pr, position, head: "1111", state: "waiting for build", since: "20261128T090000Z", ...more })}\n`;
+      `# car\t${JSON.stringify({ repo: "alpha", pr, position, head: "1111", base: "aaaa", state: "waiting for build", since: "20261128T090000Z", ...more })}\n`;
     s.put("HGL_STATE", "prs",
       "# read 20261128T095500Z\n# pipeline 20261128T095600Z\n" +
       car(9, 1, { car: true, tier: 2, why: "macos queued", bot: "clean", builds: [
         { platform: "linux", state: "pass", builder: "lin1", job: "b-1" },
         { platform: "macos", state: "queued", builder: "mac1", job: "b-2" },
       ] }) +
-      car(7, 2, { state: "held", receipt: "r1 (gpt): clean" }) +
+      car(8, 2, { car: true, state: "would merge" }) +
+      car(7, 3, { state: "held", preference: 1, receipt: "r1 (gpt): clean" }) +
       car(3, 1, { repo: "beta", car: true, state: "would merge" }) +
-      "# car\tnot json\n# car\t{\"repo\":\"bad/repo\",\"pr\":1}\n");
+      "# taskpr\talpha\t552\t9\n# car\tnot json\n# car\t{\"repo\":\"bad/repo\",\"pr\":1}\n");
     s.setContext({ githubOwner: "o" });
     s.flush();
     // Each repository's own order, and the cars told from those waiting to enter.
-    expect(s.rows("scheduled").map((r) => [r.repo, r.position, r.place, r.pr, r.state, r.builds, r.receipt])).toEqual([
-      ["alpha", 1, "in train", "alpha #9", "waiting for build", "linux: pass; macos: queued on mac1", "none at this head"],
-      ["alpha", 2, "waiting", "alpha #7", "held", null, "r1 (gpt): clean"],
-      ["beta", 1, "in train", "beta #3", "would merge", null, "none at this head"],
+    expect(s.rows("scheduled").map((r) => [r.pr, r.position, r.rides, r.state, r.eta])).toEqual([
+      ["alpha #552", 1, "main", "waiting for build", "Unknown"],
+      ["alpha #8", 2, "main + #9", "would merge", "Unknown"],
+      ["beta #3", 1, "main", "would merge", "Builds complete"],
     ]);
+    expect(s.rows("admission")).toMatchObject([{ pr: "alpha #7", position: 1, preference: 1, state: "held" }]);
     const sorted = columnDefs(SCHEDULED, [], "UTC").filter((c) => c.sort).map((c) => [c.field, c.sort, c.sortIndex]);
     expect(sorted).toEqual([["repo", "asc", 0], ["position", "asc", 1]]);
-    expect(s.rows("scheduled")[0].pr_url).toBe("https://github.com/o/alpha/pull/9");
+    expect(s.rows("scheduled")[0]).toMatchObject({
+      pr_url: "https://github.com/o/alpha/issues/552", task_pr: "PR #9", task_pr_url: "https://github.com/o/alpha/pull/9",
+    });
+    const taskFilter = columnDefs(SCHEDULED, [], "UTC").find((c) => c.field === "pr")!.filterValueGetter;
+    if (typeof taskFilter !== "function") throw new Error("task column has no filter text");
+    expect(taskFilter({ data: s.rows("scheduled")[0] } as never)).toBe("alpha #552 → PR #9");
     expect(s.rows("prs")).toEqual([]);
     expect(s.getMeta().notes.landings.readAt).toBe(Date.UTC(2026, 10, 28, 9, 56));
 
     // The job starts: the run record says so before the coordinator reads again.
     const built = () => s.rows("scheduled")[0].builds;
-    s.put("HGL_BUILD", "run.b-2", JSON.stringify({ id: "b-2", head: "1111", status: "running" }));
+    s.put("HGL_BUILD", "run.last", JSON.stringify({ repo: "alpha", platform: "macos", status: "pass", wall_ms: 10 * 60000 }));
+    s.put("HGL_BUILD", "run.other", JSON.stringify({ repo: "beta", platform: "macos", status: "pass", wall_ms: 60 * 60000 }));
+    s.put("HGL_BUILD", "run.b-2", JSON.stringify({ id: "b-2", repo: "alpha", base: "aaaa", platform: "macos", host: "mac1", head: "1111", status: "running", started_at: "20261128T095800Z" }));
     s.flush();
     expect(built()).toBe("linux: pass; macos: building on mac1");
-    // A run of another head says nothing of this one.
-    s.put("HGL_BUILD", "run.b-2", JSON.stringify({ id: "b-2", head: "2222", status: "fail" }));
+    expect(s.rows("scheduled")[0]).toMatchObject({ state: "building on macos", eta: "~8m" });
+    expect(s.rows("scheduled")[1].eta).toBe("~8m");
+    s.put("HGL_STATE", "power", JSON.stringify([{ builder: { label: "mac1", power: { state: "asleep" } } }]));
+    s.flush();
+    expect(s.rows("scheduled")[0]).toMatchObject({ state: "build paused on macos", eta: "Unknown" });
+    expect(s.rows("runs").find((r) => r.run === "b-2")?.status).toBe("paused");
+    for (const [status, step] of [["fail", "build failed on macos"], ["pass", "waiting for gate"]]) {
+      s.put("HGL_BUILD", "run.b-2", JSON.stringify({ id: "b-2", repo: "alpha", base: "aaaa", platform: "macos", head: "1111", status }));
+      s.flush();
+      expect(s.rows("scheduled")[0].state).toBe(step);
+    }
+    s.put("HGL_STATE", "power", null);
+    s.put("HGL_BUILD", "run.b-2", JSON.stringify({ id: "b-2", repo: "alpha", base: "bbbb", platform: "macos", head: "1111", status: "fail" }));
     s.flush();
     expect(built()).toBe("linux: pass; macos: queued on mac1");
+    // A run of another head says nothing of this one.
+    s.put("HGL_BUILD", "run.b-2", JSON.stringify({ id: "b-2", repo: "alpha", base: "aaaa", platform: "macos", head: "2222", status: "fail" }));
+    s.flush();
+    expect(built()).toBe("linux: pass; macos: queued on mac1");
+    // The next published sequence moves #8 to the front in the existing grid.
+    s.put("HGL_STATE", "prs", car(8, 1, { car: true }) + car(9, 2, { car: true }));
+    s.flush();
+    expect(s.rows("scheduled").map((r) => [r.pr, r.position, r.rides])).toEqual([
+      ["alpha #8", 1, "main"], ["alpha #9", 2, "main + #8"],
+    ]);
+  });
+
+  it("tracks a projected follower's build between pipeline snapshots", () => {
+    const { s } = store();
+    const car = (pr: number, position: number, state: string, more = {}) =>
+      `# car\t${JSON.stringify({ repo: "alpha", car: true, head: "2222", base: "bbbb", since: "20261128T090000Z", pr, position, state, ...more })}\n`;
+    s.put("HGL_STATE", "prs", car(7, 1, "would merge") +
+      car(8, 2, "building ahead", { why: "macos queued", builds: [{ platform: "macos", state: "queued", builder: "mac1", job: "b-8" }] }) +
+      car(9, 3, "would merge"));
+    s.put("HGL_BUILD", "run.last", JSON.stringify({ repo: "alpha", platform: "macos", status: "pass", wall_ms: 10 * 60000 }));
+    const run = (status: string) => s.put("HGL_BUILD", "run.b-8", JSON.stringify({
+      id: "b-8", repo: "alpha", platform: "macos", host: "mac1", head: "2222", base: "bbbb", started_at: "20261128T095800Z", status,
+    }));
+    const check = (state: string, eta: string, why: string | null = null) => {
+      s.flush();
+      expect(s.rows("scheduled")[1]).toMatchObject({ state, eta, why });
+      expect(s.rows("scheduled")[2].eta).toBe(eta);
+    };
+    check("building ahead", "~10m", "macos queued");
+    run("running");
+    check("building on macos", "~8m");
+    s.put("HGL_STATE", "power", JSON.stringify([{ builder: { label: "mac1", power: { state: "asleep" } } }]));
+    check("build paused on macos", "Unknown");
+    run("fail");
+    check("build failed on macos", "Unknown");
+    run("not-run");
+    check("build did not run on macos", "Unknown");
+    run("pass");
+    check("waiting for gate", "Builds complete");
   });
 
   it("turns a put or delete into one transaction of the rows that changed", () => {
@@ -74,6 +187,8 @@ describe("Store", () => {
         id: "lab1.w1.alpha-7",
         task: "alpha #7",
         task_url: null,
+        task_pr: null,
+        task_pr_url: null,
         seat: "w1",
         work: "implement",
         stage: "assigned",
@@ -133,6 +248,80 @@ describe("Store", () => {
     expect(seen.hosts[1]).toEqual({ add: [], update: [], remove: [expect.objectContaining({ id: "a" })] });
   });
 
+  it("shows a train's published step without a snapshot refresh, marked with each source's age", () => {
+    const { s } = store();
+    s.setContext({ githubOwner: "o", githubRepos: ["alpha"] });
+    const head = "a".repeat(40);
+    const row = (state: string) => ({
+      repo: "alpha", pr: 7, position: 1, car: true, head, state, since: "20261128T095800Z",
+      builds: [{ platform: "linux", state: "building", builder: "lin1", job: "b-7" }],
+    });
+    const train = (rows: object[]) => JSON.stringify({
+      cars: [{ pr: 7, head }], pending: null, left: [], view: { rows },
+    });
+    // The coordinator's row for the same pull request, five minutes older: it carries
+    // the tier and author the train's read does not.
+    s.put("HGL_STATE", "prs",
+      "# pipeline 20261128T095500Z\n# car\t" +
+      JSON.stringify({ repo: "alpha", pr: 7, position: 1, car: true, head, state: "would merge", since: "20261128T095000Z", tier: 2, author: "w1 (gpt)" }) + "\n");
+    s.put("HGL_STATE", "train.alpha", train([row("building")]), NOW - 60_000);
+    s.flush();
+    expect(s.rows("scheduled")).toMatchObject([{
+      pr: "alpha #7", state: "building", tier: 2, author: "w1 (gpt)",
+      source: "train, read 1m ago + coordinator, read 5m ago",
+    }]);
+    // The train publishes a new step; nothing else changes.
+    s.put("HGL_STATE", "train.alpha", train([row("would merge")]));
+    s.flush();
+    expect(s.rows("scheduled")[0]).toMatchObject({ state: "would merge", source: expect.stringContaining("train") });
+    // A row only the coordinator has keeps its age.
+    s.put("HGL_STATE", "prs",
+      "# pipeline 20261128T095500Z\n# car\t" +
+      JSON.stringify({ repo: "alpha", pr: 8, position: 2, car: false, head, state: "not entered", since: "20261128T095000Z" }) + "\n");
+    s.flush();
+    expect(s.rows("admission")).toMatchObject([{ pr: "alpha #8", source: "coordinator, read 5m ago" }]);
+  });
+
+  it("removes a train's car as soon as landed.log names it", () => {
+    const { s } = store();
+    s.setContext({ githubOwner: "o", githubRepos: ["alpha"] });
+    const head = "a".repeat(40);
+    s.put("HGL_STATE", "train.alpha", JSON.stringify({
+      cars: [{ pr: 7, head }], pending: null, left: [],
+      view: { rows: [{ repo: "alpha", pr: 7, position: 1, car: true, head, state: "would merge", since: "20261128T095800Z" }] },
+    }));
+    s.flush();
+    expect(s.rows("scheduled").map((r) => r.pr)).toEqual(["alpha #7"]);
+    // The train's next pass has not run: the key still lists the car, but the log line
+    // lands it now.
+    s.put("HGL_STATE", "landed.log", "20261128T095900Z alpha #7 0123abcd\n");
+    s.flush();
+    expect(s.rows("scheduled")).toEqual([]);
+    expect(s.rows("landings").map((r) => [r.pr, r.merge])).toEqual([["alpha #7", "0123abcd"]]);
+  });
+
+  it("resynchronises the train keys after their watch restarts", () => {
+    const { s } = store();
+    const head = "a".repeat(40);
+    const train = (pr: number) => JSON.stringify({
+      cars: [{ pr, head }], pending: null, left: [],
+      view: { rows: [{ repo: "alpha", pr, position: 1, car: true, head, state: "would merge", since: "20261128T095800Z" }] },
+    });
+    s.put("HGL_STATE", "train.alpha", train(7));
+    s.put("HGL_STATE", "train.beta", train(8));
+    s.setContext({ githubRepos: ["alpha", "beta"] });
+    s.flush();
+    expect(s.rows("scheduled").map((r) => r.repo).sort()).toEqual(["alpha", "beta"]);
+    // The watch starts again and delivers only beta: alpha's train went.
+    const trainBeta = s.rows("scheduled").find((r) => r.repo === "beta");
+    expect(trainBeta).toBeDefined();
+    s.resync({ bucket: "HGL_STATE", key: "train.*" });
+    s.put("HGL_STATE", "train.beta", train(8));
+    s.synced({ bucket: "HGL_STATE", key: "train.*" });
+    s.flush();
+    expect(s.rows("scheduled").map((r) => r.repo)).toEqual(["beta"]);
+  });
+
   it("resynchronises one key of HGL_STATE without touching the others", () => {
     const { s } = store();
     s.put("HGL_STATE", "mode", "drain");
@@ -158,7 +347,7 @@ describe("Store", () => {
     s.put("HGL_HOSTS", "lab1", JSON.stringify({
       host: "lab1",
       seats: [
-        { seat: "w1", role: "implementor", runtime: "claude", family: "claude", model: "m", effort: "high", turn },
+        { seat: "w1", role: "implementor", runtime: "claude", profile: "example", family: "vendor", model: "m", effort: "high", turn },
         { seat: "w2", role: "implementor", runtime: "codex", family: "gpt", model: "g" },
         { seat: "r1", role: "reviewer", runtime: "codex", family: "gpt", model: "g", turn: { started_at: "20261128T095900Z" } },
       ],
@@ -174,15 +363,19 @@ describe("Store", () => {
       // A retained review tree of a landed task, and a task whose notes aged out.
       tree("r1", 8, true, "landed\tcontroller\tall\t20261128T090000Z") +
       tree("w2", 9));
-    s.put("HGL_STATE", "prs", "# read 20261128T095500Z\nalpha\t12\t2222\topen\tfindings\t1\tfail\tx\n# pr\talpha\t12\t2\t3\n");
+    s.put("HGL_STATE", "prs", "# read 20261128T095500Z\nalpha\t12\t2222\topen\tfindings\t1\tfail\tx\n# pr\talpha\t12\t2\t3\n# taskpr\talpha\t7\t12\n");
     s.put("HGL_STATE", "landed.log", "20261127T040000Z alpha #5 0123abcd\n");
     s.put("HGL_STATE", "backlog", "# read 20261128T094500Z\n# priority beta\nalpha\t9\tcodex\t20261101T000000Z\tNine\nalpha\t7\tcodex\t20261101T000000Z\tNine\n");
     s.setContext({ githubOwner: "o", githubRepos: ["alpha", "beta"] });
     s.flush();
+    expect(s.rows("hosts").find((r) => r.seat === "w1")?.runtime).toBe("claude@example");
     expect(s.rows("hosts").map((r) => [r.seat, r.doing, r.doing_url, r.since])).toEqual([
       ["w1", "alpha #7", "https://github.com/o/alpha/issues/7", "20261128T094000Z"],
       ["w2", "idle", null, null],
       ["r1", "inbox: notes outside a task", null, "20261128T095900Z"],
+    ]);
+    expect(s.rows("hosts").map((r) => [r.doing_pr, r.doing_pr_url])).toEqual([
+      ["PR #12", "https://github.com/o/alpha/pull/12"], [null, null], [null, null],
     ]);
     expect(s.rows("hosts").map((r) => r.effort)).toEqual(["high", null, null]);
     const tasks = Object.fromEntries(s.rows("tasks").map((r) => [r.id, [r.task, r.stage, r.turn]]));
@@ -195,6 +388,11 @@ describe("Store", () => {
       "lab1.r1.alpha-8-review": ["alpha #8", "done", "idle"],
       "lab1.w2.alpha-9": ["alpha #9", "in progress", "idle"],
     });
+    expect(s.rows("tasks").find((r) => r.id === "lab1.w1.alpha-7")).toMatchObject({
+      task: "alpha #7", task_url: "https://github.com/o/alpha/issues/7",
+      task_pr: "PR #12", task_pr_url: "https://github.com/o/alpha/pull/12",
+    });
+    expect(s.rows("tasks").find((r) => r.id === "lab1.w2.alpha-9")).toMatchObject({ task_pr: null, task_pr_url: null });
     // The queue's title (as on main) reaches no other table.
     for (const t of ["hosts", "tasks", "prs", "landings"]) expect(JSON.stringify(s.rows(t))).not.toContain("Nine");
     expect(s.rows("prs")[0]).toMatchObject({
@@ -205,7 +403,7 @@ describe("Store", () => {
       merge: "0123abcd", merge_url: "https://github.com/o/alpha/commit/0123abcd",
     });
     expect(s.rows("queue")[0]).toMatchObject({ issue: "alpha #9", issue_url: "https://github.com/o/alpha/issues/9", class: "ready", title: "Nine" });
-    expect(s.getMeta().notes.queue.prefix).toContain("within each, beta first, then the other repositories; then oldest first");
+    expect(s.getMeta().notes.queue.prefix).toContain("Within each class, beta comes first, followed by the other repositories. Ties go to the oldest issue.");
     expect(s.openByRepo().size).toBe(0);
     expect(s.githubOwner()).toBe("o");
   });

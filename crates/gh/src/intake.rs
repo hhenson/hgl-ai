@@ -11,7 +11,7 @@ use hgl_ai_bus::{Bus, BusError, NOTES_DUPLICATE_WINDOW};
 use hgl_ai_proto::{Kind, Note, STREAM_NOTES, Seat, TaskKey, TreeRecord, parse_stamp};
 use serde::{Deserialize, Serialize};
 
-use crate::backlog::{BACKLOG_EVERY, CLAIMABLE, NOT_CLAIMABLE, PRIORITY, clean_title};
+use crate::backlog::{BACKLOG_EVERY, clean_title};
 use crate::exec::{self, Gh};
 use crate::table::{self, RateLimit};
 use crate::{Error, Result, Settings};
@@ -88,7 +88,8 @@ impl Round {
             {
                 continue;
             }
-            if item.handled(&trees) || assigned.get(&item.task()).is_some_and(|at| *at >= event.at)
+            if item.handled(s, &trees)
+                || assigned.get(&item.task()).is_some_and(|at| *at >= event.at)
             {
                 continue;
             }
@@ -280,7 +281,7 @@ impl Item {
             .unwrap_or(&self.node.created)
     }
 
-    fn handled(&self, trees: &[TreeRecord]) -> bool {
+    fn handled(&self, s: &Settings, trees: &[TreeRecord]) -> bool {
         self.node.assignees.total_count > 0
             || self
                 .node
@@ -289,7 +290,8 @@ impl Item {
                 .is_some_and(|r| r.total_count > 0)
             || self.node.labels.nodes.iter().any(|label| {
                 let name = label.name.as_str();
-                name == CLAIMABLE || name == PRIORITY || NOT_CLAIMABLE.contains(&name)
+                s.work_labels(&self.repo).kind(name).is_some()
+                    || name.eq_ignore_ascii_case("needs-owner")
             })
             || trees.iter().any(|tree| {
                 tree.task.repo == self.repo
@@ -399,7 +401,7 @@ fn query(scans: &[Scan<'_>]) -> String {
             }
         );
     }
-    format!("query Intake({vars}) {{\n  rateLimit {{ cost remaining resetAt }}\n{fields}}}")
+    format!("query Intake({vars}) {{\n  rateLimit {{ cost remaining resetAt limit }}\n{fields}}}")
 }
 
 pub(crate) struct Reading {
@@ -423,6 +425,7 @@ pub(crate) async fn read<G: Gh>(gh: &G, s: &Settings, from: DateTime<Utc>) -> Re
         })
         .collect();
     let mut items = BTreeMap::new();
+    let mut cost = 0;
     loop {
         let q = query(&scans);
         let mut vars = vec![("owner".to_string(), s.owner.clone())];
@@ -433,9 +436,11 @@ pub(crate) async fn read<G: Gh>(gh: &G, s: &Settings, from: DateTime<Utc>) -> Re
             }
         }
         let vars: Vec<_> = vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-        let pages = exec::graphql(gh, &q, &vars, false).await?;
+        let pages = exec::graphql_pages(gh, &q, &vars, false, Some(s.hold_below)).await?;
         let data = &pages[0]["data"];
-        let rate = table::parse_rate(data)?;
+        let mut rate = table::parse_rate(data)?;
+        cost += rate.cost;
+        rate.cost = cost;
         let mut next = Vec::new();
         for (i, mut scan) in scans.into_iter().enumerate() {
             let response = |msg: String| Error::Response {
@@ -464,7 +469,7 @@ pub(crate) async fn read<G: Gh>(gh: &G, s: &Settings, from: DateTime<Utc>) -> Re
                 next.push(scan);
             }
         }
-        if next.is_empty() || rate.remaining <= s.hold_below {
+        if next.is_empty() || rate.low(s.hold_below) {
             return Ok(Reading {
                 rate,
                 items: next.is_empty().then(|| items.into_values().collect()),

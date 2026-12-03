@@ -333,9 +333,32 @@ impl Summary {
     }
 }
 
+/// Maximum number of source commits in one projected build base.
+pub const MAX_TRAIN_BASE: usize = 64;
+
+/// Reproduce a projected commit on Git executors (including SSH). Git appends
+/// the tree and parent arguments as positional parameters to this fixed alias.
+pub fn train_commit_args<'a>(tree: &'a str, head: &'a str, ahead: &'a str) -> [&'a str; 10] {
+    [
+        "-c",
+        "alias.hgl-train-commit=!GIT_AUTHOR_NAME=hgl-ai GIT_COMMITTER_NAME=hgl-ai GIT_AUTHOR_EMAIL=train@example.invalid GIT_COMMITTER_EMAIL=train@example.invalid GIT_AUTHOR_DATE=2000-01-01T00:00:00Z GIT_COMMITTER_DATE=2000-01-01T00:00:00Z git -c commit.gpgsign=false commit-tree",
+        "hgl-train-commit",
+        tree,
+        "-p",
+        head,
+        "-p",
+        ahead,
+        "-m",
+        "Train build base",
+    ]
+}
+
 /// The body of a `build` note to `builder-<label>` (BUILD-6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildJob {
+    /// Fetchable commits used to reconstruct a projected train base, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub train_base: Vec<String>,
     pub v: u32,
     pub id: String,
     pub repo: String,
@@ -373,6 +396,9 @@ pub struct BuildJob {
 /// `proxy` the proxy's host label.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuilderRecord {
+    /// The builder can reconstruct and verify the ordered train_base of a job.
+    #[serde(default)]
+    pub projected_bases: bool,
     #[serde(default, skip_serializing_if = "crate::Power::awake")]
     pub power: crate::Power,
     pub label: String,
@@ -498,6 +524,16 @@ impl BuildJob {
             || n.issue != self.issue
         {
             return Err("the job's repo, head, base or issue differ from its note's".into());
+        }
+        if !self.train_base.is_empty()
+            && (self.verdict.is_none()
+                || !(2..=MAX_TRAIN_BASE).contains(&self.train_base.len())
+                || self
+                    .train_base
+                    .iter()
+                    .any(|sha| super::check_head(sha).is_err()))
+        {
+            return Err("invalid projected train base".into());
         }
         if let Some(v) = &self.verdict {
             if self.issue == 0 || self.base.is_none() {
@@ -885,6 +921,7 @@ mod tests {
         let id = new_build_id();
         let head = "8a5c3d264c2edbbdaa61530d810bff276c3eebba";
         let job = BuildJob {
+            train_base: Vec::new(),
             v: BUILD_VERSION,
             id: id.clone(),
             repo: "demo".into(),

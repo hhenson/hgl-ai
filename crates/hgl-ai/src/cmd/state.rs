@@ -220,9 +220,13 @@ fn host_line(h: &HostRecord) -> String {
                 .as_ref()
                 .map(|e| format!(" effort {e}"))
                 .unwrap_or_default();
+            let runtime = s
+                .profile
+                .as_ref()
+                .map_or_else(|| s.runtime.to_string(), |p| format!("{}@{p}", s.runtime));
             format!(
                 "{} {}/{}/{}{effort}{turn}",
-                s.seat, s.role, s.runtime, s.model
+                s.seat, s.role, runtime, s.model
             )
         })
         .collect();
@@ -275,6 +279,7 @@ mod tests {
             power: Default::default(),
             host: "build-1".into(),
             seats: vec![SeatRecord {
+                profile: None,
                 seat: Seat::new("w3").unwrap(),
                 role: Role::Implementor,
                 runtime: Runtime::Codex,
@@ -309,6 +314,7 @@ mod tests {
             }),
             review: false,
             started_at: "20261127T082900Z".into(),
+            runbook: None,
         });
         assert!(host_line(&h).ends_with("gpt-6.1-sol (in a turn: alpha#7)"));
         h.seats.clear();

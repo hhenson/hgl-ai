@@ -17,6 +17,7 @@ hgl-ai note send --to SEAT --kind KIND [--repo R] [--issue N] [--head SHA] [--cl
 hgl-ai note wait SEAT [--timeout DUR]   interactive controller only: block, print, ack
 hgl-ai state get KEY                    main, prs, landed.log, hold, mode
 hgl-ai hosts                            live hosts and their seats
+hgl-ai gh labels show REPO              print the configured work label names to write
 hgl-ai gh pick-worker REPO ISSUE        recommend an implementor; read-only snapshot
 hgl-ai tree list [--stale]              task worktrees
 hgl-ai cap SIZE --time DUR -- CMD ...   run CMD under a memory and time cap
@@ -88,7 +89,8 @@ retry later, never work around it.
 | `answer`, `note` from `owner` | console → seat | the owner's answer or message; only the console can send these |
 | `tick` | console → controller | a status report is due |
 
-The first body line names runtime and action: `[codex] Ready: hgl-compiler#980 at 8a5c3d26`.
+Start prose notes with the runtime and action, for example `[codex] Ready: hgl-compiler#980 at 8a5c3d26`.
+Use the JSON body below for `receipt`.
 
 ## Rules
 
@@ -120,6 +122,8 @@ The first body line names runtime and action: `[codex] Ready: hgl-compiler#980 a
 - All scratch goes inside `$HGL_AI_TASK_DIR` (`TMPDIR` and `CARGO_TARGET_DIR`
   point there), never `/tmp`.
 - Never remove worktrees or branches; the bridge does on `landed` or `closed`.
+- Prefer `gh api repos/OWNER/REPO/issues/N` or `pulls/N` for seat reads.
+  These use the REST allowance and leave GraphQL points for reviews and gates.
 - While `hgl-ai state get hold` has a value, defer every GitHub call that can wait.
 - When `mode` is `drain`, finish in-flight work and take nothing new.
 - `ready`, `blocked`, `sendback`, `approved`, `landed` also get one GitHub
@@ -141,7 +145,8 @@ The first body line names runtime and action: `[codex] Ready: hgl-compiler#980 a
 Headless (`headless = true`, OWN-7): the bridge starts a turn for each batch of
 notes; never run `note wait`. Each turn starts from `hgl-ai decision tail`,
 `hgl-ai thread list --open` and `hgl-ai state get main`, never a previous
-turn's transcript. On a `tick`, and after a landing, a release, a blocked seat
+turn's transcript. On a `tick` when the runbook's status cadence says a
+report is due (tick step 7), and after a landing, a release, a blocked seat
 or a gate failing twice, post a terse status report: landed, in flight,
 blocked, backlog changes. Judge each receipt at its exact head on the
 current `main`. A merge needs a clean receipt from a family other than the
@@ -152,6 +157,15 @@ appends to `landed.log`, sends `landed` and raises the pins after an `hgl_spec`,
 quotes a note that failed five times and was dropped: fix the cause, then send
 it again.
 
+Headless runbook: one versioned document in hub state, `controller.runbook`
+(the runbook from skill/controller-runbook.md plus the fleet policy; docs/owner.md
+§5). Each turn's prompt carries it as `Runbook revision N` with the turn's
+triggers; follow it, not a copy. Revision 0 means the bridge used its built-in
+copy: say so in the status. `hgl-ai runbook show|log` reads it; after a merged
+change to its source, `hgl-ai runbook publish --file F --source S --reason R` with
+the lander's hub credential (`HGL_AI_HUB_CREDENTIAL`); no other role may write it.
+Never take an owner-only action: escalate it.
+
 **Architect.** Work with the owner through the owner channel (`hgl-ai ask`, `thread`) on
 new features, refactoring and design cleanup. Write each design as a parent issue or a
 design note in its repository and ask the owner to agree it (context, options, a
@@ -160,7 +174,8 @@ suggestion). Once agreed, split it into bounded tasks for triage in an order tha
 
 **Triage.** Label and slice new issues, fold duplicates, keep the ready
 backlog ordered, batch owner questions into one labelled list, and `assign`
-only issues labelled ready. Use `hgl-ai gh pick-worker REPO ISSUE` for an
+only claimable or priority issues. Use the names from `hgl-ai gh labels show REPO`
+when labelling work. Reserve the PR-ready label for pull requests. Use `hgl-ai gh pick-worker REPO ISSUE` for an
 implementation seat, then recheck availability before assigning. Write no code.
 
 **Implementor.** One issue at a time in `$HGL_AI_TASK_DIR/src`, on the branch
@@ -182,24 +197,51 @@ prompt, use these items:
 **Reviewer.** Fresh context per review; the bridge has merged `head` onto
 `main` in `$HGL_AI_TASK_DIR/src`. Write adversarial programs, accepting and
 rejecting, with native runtime checks; check the status label of every rule
-the change relies on. Send one `receipt` whose body is JSON. Use the bare
-repository name, lowercase model family, and full PR head and reviewed main
-commit. Set the verdict to `clean` or `findings`.
+the change relies on. Copy the PROTO-19 JSON object below into `receipt.json`
+in your task directory. Use the bare repository name, full PR head and reviewed
+main, your seat, and the family and exact model from the turn header. Set the
+verdict to `clean` or `findings` and report the checks and validation scope in
+`evidence` and `limitations`.
 
 ```json
-{"repo":"hgl-ai","pr":365,"head":"1f461fa77bba922fe81383df4c475feb58b7c233","main":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","reviewer":"r9","family":"claude","model":"claude-opus-4-8","verdict":"clean","evidence":"Scripted tests passed","limitations":"Linux only"}
+{"repo":"hgl-ai","pr":365,"head":"1f461fa77bba922fe81383df4c475feb58b7c233","main":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","reviewer":"r9","family":"kimi","model":"kimi-code/k3.1-pro","verdict":"clean","evidence":"Scripted tests passed","limitations":"Linux unit tests"}
 ```
 
-Use the actual PR, commits, seat, model and validation scope for your review.
+The same JSON fields apply in every runtime.
+
+| Runtime | Example `family` | Example `model` |
+| --- | --- | --- |
+| Claude | `claude` | `claude-opus-5-5` |
+| Codex | `gpt` | `gpt-6.2-sol` |
+| Agy | `gemini` | `gemini-4-neon` |
+| Kimi | `kimi` | `kimi-code/k3.1-pro` |
+
+Send one receipt to your configured controller seat. Use the pull request number
+from the review turn header for both JSON `pr` and `--issue`.
+
+```sh
+hgl-ai note send --to controller --kind receipt --repo hgl-ai --issue 365 \
+  --head 1f461fa77bba922fe81383df4c475feb58b7c233 --body-file "$HGL_AI_TASK_DIR/receipt.json"
+```
+
+For a stack delta review, include `review_base` with the exact predecessor commit
+you diffed against. Keep that base on a re-review that still omits the same history.
+The receipt counts once that commit is on main.
 Use optional `findings: [{"rule":"PC-n"}]` for findings an existing pre-check
-rule should have caught, and `disputes: {"PC-n":"upheld|false-positive"}` for
-each disputed rule. Post each receipt's findings as a PR review comment at the exact head as well.
+rule should have caught, and set each `disputes` entry to `upheld` or `false-positive`.
+Post each receipt's findings as a PR review comment at the exact head as well.
 Reply on each advisory bot thread at the reviewed head. Send back fixes, defer
 to a linked issue, or dismiss the finding with a reason. Resolve threads once addressed.
-For a batch, review the integration diff and each member diff. Use the
-PROTO-19 batch body and send the note at the draft PR number and tip. Post
-findings on the affected member at its head. If several members are needed
-for a finding, charge it to the later member in merge order.
+For a batch, review the integration diff and each member diff. Use the JSON
+below with an entry for every member. Pass the draft PR number as `--issue` and
+the integration tip as `--head`. Post findings on the affected member at its
+head. If several members are needed for a finding, charge it to the later
+member in merge order.
+
+```json
+{"repo":"hgl-ai","batch":12,"tip":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","main":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","reviewer":"r9","family":"kimi","model":"kimi-code/k3.1-pro","limitations":"Linux unit tests","members":[{"pr":365,"head":"1f461fa77bba922fe81383df4c475feb58b7c233","verdict":"clean","evidence":"Scripted tests passed"}]}
+```
+
 For a focused re-review (hgl-ai#118), check the findings and the diff since the
 last reviewed head.
 Never review work you wrote, paired on or coordinated: send `blocked`.

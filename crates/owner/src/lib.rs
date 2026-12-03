@@ -117,13 +117,23 @@ pub async fn withdraw(bus: &Bus, sender: &Seat, id: &str, reason: &str) -> Resul
 
 /// Post a status report (OWN-1).
 pub async fn status_post(bus: &Bus, sender: &Seat, body: &str) -> Result<u64> {
+    status_post_with_id(bus, sender, body, None).await
+}
+
+/// Post a retryable status while preserving the preceding review checkpoint.
+pub async fn status_post_with_id(
+    bus: &Bus,
+    sender: &Seat,
+    body: &str,
+    id: Option<&str>,
+) -> Result<u64> {
     let mut status = new_status(sender, body, None)?;
     let subject = event::status_subject();
     for _ in 0..8 {
         let last = bus.owner_event_last(&subject).await?;
         let previous = last.as_ref().map_or(0, |message| message.seq);
         status.review_checkpoint = last.and_then(|message| Status::checkpoint(&message.payload));
-        match publish_status_after(bus, &status, previous).await {
+        match publish_status_after(bus, &status, previous, id).await {
             Err(Error::Bus(BusError::Conflict { .. })) => continue,
             result => return result,
         }
@@ -140,13 +150,18 @@ pub async fn status_post_after(
     previous: u64,
 ) -> Result<u64> {
     let status = new_status(sender, body, review_checkpoint)?;
-    publish_status_after(bus, &status, previous).await
+    publish_status_after(bus, &status, previous, None).await
 }
 
-async fn publish_status_after(bus: &Bus, status: &Status, previous: u64) -> Result<u64> {
+async fn publish_status_after(
+    bus: &Bus,
+    status: &Status,
+    previous: u64,
+    id: Option<&str>,
+) -> Result<u64> {
     let payload = serde_json::to_vec(status).map_err(|e| invalid(e.to_string()))?;
     Ok(bus
-        .publish_event_after(&event::status_subject(), &payload, previous)
+        .publish_event_after_with_id(&event::status_subject(), &payload, previous, id)
         .await?
         .seq)
 }
@@ -190,6 +205,197 @@ pub async fn statuses(
         .collect();
     out.reverse();
     Ok(out)
+}
+
+/// The periodic report for `interval` (tick step 7), if one was posted: every report since
+/// `start` (the interval's beginning, less a minute for clock skew) is matched as it is read,
+/// so no number of later reports can push it out of reach. A failed read is an error, never
+/// an absence.
+pub async fn periodic_status(
+    bus: &Bus,
+    start: chrono::DateTime<chrono::Utc>,
+    interval: &str,
+) -> Result<Option<(u64, Status)>> {
+    let since = start - chrono::Duration::minutes(1);
+    let mut unreadable = None;
+    let hit = bus
+        .history_find(
+            STREAM_OWNER,
+            &event::status_subject(),
+            since,
+            |m| match periodic_match(&m.payload, interval) {
+                Some(found) => found,
+                None => {
+                    unreadable.get_or_insert(m.seq);
+                    false
+                }
+            },
+        )
+        .await?;
+    periodic_result(
+        hit.map(|m| {
+            let status = serde_json::from_slice::<Status>(&m.payload).ok();
+            (m.seq, status)
+        }),
+        unreadable,
+        interval,
+    )
+}
+
+/// Whether a stored report is the periodic one for `interval`, read from its `body` field
+/// alone, so another field it cannot decode does not hide the heading; `None` when not even
+/// the body can be read.
+fn periodic_match(payload: &[u8], interval: &str) -> Option<bool> {
+    // Valid UTF-8 throughout first: a skipped field is not otherwise checked, and a record
+    // that is not text is no readable report.
+    let text = std::str::from_utf8(payload).ok()?;
+    let b: PeriodicBody = serde_json::from_str(text).ok()?;
+    Some(hgl_ai_proto::runbook::is_periodic_for(&b.0, interval))
+}
+
+/// A stored report's `body`, read the way an ordinary status read accepts the record:
+/// an object only (a sequence or scalar is refused; serde would otherwise read a sequence
+/// positionally), exactly one string `body` (a duplicate is refused), and every other
+/// field skipped unparsed, so metadata a `Value` would reject (`1e400`, deep nesting)
+/// does not make a readable report unreadable.
+struct PeriodicBody(String);
+
+impl<'de> serde::Deserialize<'de> for PeriodicBody {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = PeriodicBody;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a status report object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<PeriodicBody, A::Error> {
+                let mut body: Option<String> = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key == "body" {
+                        if body.is_some() {
+                            return Err(serde::de::Error::duplicate_field("body"));
+                        }
+                        body = Some(map.next_value()?);
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                body.map(PeriodicBody)
+                    .ok_or_else(|| serde::de::Error::missing_field("body"))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// The lookup's answer: a readable match; a confirmed absence only when every report in
+/// the window was read; otherwise a failed read, never an absence, so no duplicate is
+/// authorized (r6 on hgl-ai#726).
+fn periodic_result(
+    hit: Option<(u64, Option<Status>)>,
+    unreadable: Option<u64>,
+    interval: &str,
+) -> Result<Option<(u64, Status)>> {
+    match (hit, unreadable) {
+        (Some((seq, Some(s))), _) => Ok(Some((seq, s))),
+        (Some((seq, None)), _) => Err(invalid(format!(
+            "the periodic status for {interval} (seq {seq}) is unreadable"
+        ))),
+        (None, Some(seq)) => Err(invalid(format!(
+            "status report seq {seq} is unreadable; it may be the periodic status for {interval}"
+        ))),
+        (None, None) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod periodic_tests {
+    use super::*;
+
+    const I: &str = "20261202T030000Z";
+
+    fn report(body: &str, checkpoint: serde_json::Value) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "v": 1, "sender": "controller", "at": "20261202T030500Z",
+            "body": body, "review_checkpoint": checkpoint,
+        }))
+        .unwrap()
+    }
+
+    /// r6: an exact heading whose `review_checkpoint` did not decode returned absent.
+    #[test]
+    fn an_unreadable_periodic_report_is_a_failed_read_not_an_absence() {
+        let heading = format!("Periodic status for {I}\n## Landed");
+        let bad = report(&heading, serde_json::json!({"not": "a checkpoint"}));
+        assert!(serde_json::from_slice::<Status>(&bad).is_err());
+        assert_eq!(periodic_match(&bad, I), Some(true));
+        let status = serde_json::from_slice::<Status>(&bad).ok();
+        assert!(periodic_result(Some((2, status)), None, I).is_err());
+        // An undecodable report in the window, the match unknown: a failed read too.
+        assert_eq!(periodic_match(b"not json", I), None);
+        assert_eq!(periodic_match(br#"{"v":1}"#, I), None);
+        // r6: duplicate body fields, the heading first and an ordinary body last (or the
+        // reverse), or a body that is not a string: unreadable, so a failed read.
+        let dup = format!(
+            r###"{{"v":1,"sender":"controller","at":"20261202T030500Z","body":"Periodic status for {I}","body":"## Landed"}}"###
+        );
+        assert_eq!(periodic_match(dup.as_bytes(), I), None);
+        let rev = format!(r###"{{"body":"## Landed","body":"Periodic status for {I}"}}"###);
+        assert_eq!(periodic_match(rev.as_bytes(), I), None);
+        assert_eq!(periodic_match(br#"{"body":7}"#, I), None);
+        // r6: a top-level array was read positionally as a body; only an object is a report.
+        // r6: metadata an ordinary status read skips (an out-of-range number, 130 nested
+        // arrays) leaves the report readable: a match, or a non-match that is no error.
+        let deep = format!("{}{}", "[".repeat(130), "]".repeat(130));
+        for extra in ["1e400".to_string(), deep] {
+            let matching = format!(r#"{{"v":1,"x":{extra},"body":"Periodic status for {I}"}}"#);
+            assert_eq!(
+                periodic_match(matching.as_bytes(), I),
+                Some(true),
+                "{extra:.20}"
+            );
+            let ordinary = format!(r#"{{"body":"landed","x":{extra}}}"#);
+            assert_eq!(
+                periodic_match(ordinary.as_bytes(), I),
+                Some(false),
+                "{extra:.20}"
+            );
+        }
+        // r6: an invalid byte in an ignored string makes the record unreadable, matching
+        // or not, so absence is never confirmed past it.
+        let mut bad = br#"{"body":"landed","x":""}"#.to_vec();
+        bad.insert(bad.len() - 2, 0xff);
+        assert!(std::str::from_utf8(&bad).is_err());
+        assert_eq!(periodic_match(&bad, I), None);
+        let mut bad_heading =
+            format!(r#"{{"body":"Periodic status for {I}","x":""}}"#).into_bytes();
+        bad_heading.insert(bad_heading.len() - 2, 0xff);
+        assert_eq!(periodic_match(&bad_heading, I), None);
+        assert_eq!(periodic_match(br#"["landed"]"#, I), None);
+        let heading_array = format!(r#"["Periodic status for {I}"]"#);
+        assert_eq!(periodic_match(heading_array.as_bytes(), I), None);
+        assert_eq!(periodic_match(br#""landed""#, I), None);
+        assert!(periodic_result(None, Some(5), I).is_err());
+        // A readable match is found, and only a fully read window is an absence.
+        let good = report(&heading, serde_json::Value::Null);
+        let s = serde_json::from_slice::<Status>(&good).ok();
+        assert!(s.is_some());
+        assert_eq!(
+            periodic_result(Some((3, s)), Some(9), I)
+                .unwrap()
+                .unwrap()
+                .0,
+            3
+        );
+        assert!(periodic_result(None, None, I).unwrap().is_none());
+        assert_eq!(
+            periodic_match(&report("## Landed", serde_json::Value::Null), I),
+            Some(false)
+        );
+    }
 }
 
 /// Every thread, newest first.

@@ -1,7 +1,7 @@
 //! An in-memory bus for the loop tests: per-seat queues, redelivery after `nak`, leases,
 //! and a record of every ack, nak and in-progress.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use hgl_ai_bus::{BusError, Result};
 use hgl_ai_proto::{
-    HostRecord, Kind, Note, QuotaRefusal, Seat, TaskKey, TreeRecord, UsageRecord, ended_key,
+    HostRecord, Kind, Note, ProviderTurnUsage, QuotaRefusal, Seat, TaskKey, TreeRecord,
+    UsageRecord, ended_key,
 };
 use hgl_ai_tree::Registry;
 use tokio::sync::Notify;
@@ -19,6 +20,9 @@ use crate::disk::DiskProbe;
 
 /// JetStream's `max_deliver` of an inbox (docs/protocol.md §3): unlimited.
 const MAX_DELIVER: u64 = u64::MAX;
+
+/// A watchdog record the bridge wrote, and every sequence acked by then.
+pub type HeldRecord = (hgl_ai_bus::InboxHeld, BTreeSet<u64>);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ev {
@@ -36,7 +40,27 @@ struct Inner {
     queues: Mutex<HashMap<Seat, VecDeque<Queued>>>,
     notify: Notify,
     sent: Mutex<Vec<Note>>,
+    sent_ids: Mutex<std::collections::HashSet<String>>,
+    routes: Mutex<HashMap<u64, hgl_ai_proto::routing::RoutingEvent>>,
+    decisions: Mutex<Vec<hgl_ai_proto::screen::ScreenLog>>,
+    controller_turns: Mutex<Vec<(Kind, u64)>>,
+    /// Each held set recorded per seat, with the sequences acked by then.
+    held: Mutex<HashMap<Seat, Vec<HeldRecord>>>,
+    held_now: Mutex<HashMap<Seat, hgl_ai_bus::InboxHeld>>,
+    /// Held-record writes that would settle the given sequence, failed so many times.
+    settle_failures: Mutex<Option<(u64, usize)>>,
+    /// Held-record writes that would drop the given sequence from `owed`, failed so
+    /// many times.
+    removal_failures: Mutex<Option<(u64, usize)>>,
+    held_refused: std::sync::atomic::AtomicBool,
+    /// Held-record writes that commit but lose their reply.
+    held_lost_replies: Mutex<usize>,
+    held_read_failures: Mutex<usize>,
+    /// Acks the hub takes but whose confirmation is lost, once each.
+    lost_acks: Mutex<std::collections::HashSet<u64>>,
     quota_refusals: Mutex<Vec<QuotaRefusal>>,
+    provider_turns: Mutex<Vec<ProviderTurnUsage>>,
+    turns: Mutex<Vec<hgl_ai_proto::turns::TurnRecord>>,
     usage: Mutex<Vec<UsageRecord>>,
     state: Mutex<HashMap<String, String>>,
     precheck_rules: Mutex<Option<(String, u64)>>,
@@ -63,6 +87,7 @@ struct Inner {
     /// Make the `HGL_ENDED` reads, or writes, fail.
     ended_reads_down: AtomicBool,
     ended_writes_down: AtomicBool,
+    ended_put_attempts: AtomicU64,
     ended_read_delay: Mutex<Duration>,
     /// The next inbox fetch panics.
     inbox_broken: AtomicBool,
@@ -86,6 +111,64 @@ fn g<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl FakeBus {
+    pub fn queued(&self, seat: &str) -> usize {
+        g(&self.0.queues)
+            .get(&Seat::new(seat).unwrap())
+            .map_or(0, VecDeque::len)
+    }
+    pub fn set_route(&self, event: hgl_ai_proto::routing::RoutingEvent) {
+        g(&self.0.routes).insert(event.trigger, event);
+    }
+    pub fn delivery_decisions(&self) -> Vec<hgl_ai_proto::screen::ScreenLog> {
+        g(&self.0.decisions).clone()
+    }
+    pub fn controller_turns(&self) -> Vec<(Kind, u64)> {
+        g(&self.0.controller_turns).clone()
+    }
+    pub fn turns(&self) -> Vec<hgl_ai_proto::turns::TurnRecord> {
+        g(&self.0.turns).clone()
+    }
+    /// Every held set recorded for `seat`, oldest first, with the sequences acked then.
+    pub fn held_records(&self, seat: &str) -> Vec<HeldRecord> {
+        g(&self.0.held)
+            .get(&Seat::new(seat).unwrap())
+            .cloned()
+            .unwrap_or_default()
+    }
+    /// Seed the watchdog record a previous bridge left for `seat`.
+    pub fn set_held_record(&self, seat: &str, rec: hgl_ai_bus::InboxHeld) {
+        g(&self.0.held_now).insert(Seat::new(seat).unwrap(), rec);
+    }
+    /// Refuse every held-record write while `on`.
+    pub fn refuse_held_records(&self, on: bool) {
+        self.0
+            .held_refused
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Fail the next `n` held-record writes that drop `seq` from `owed`.
+    pub fn fail_removal(&self, seq: u64, n: usize) {
+        *g(&self.0.removal_failures) = Some((seq, n));
+    }
+    /// Fail the next `n` held-record writes that settle `seq`.
+    pub fn fail_settling(&self, seq: u64, n: usize) {
+        *g(&self.0.settle_failures) = Some((seq, n));
+    }
+    /// Commit the next `n` held-record writes but report them failed.
+    pub fn lose_held_record_replies(&self, n: usize) {
+        *g(&self.0.held_lost_replies) = n;
+    }
+    /// Fail the next `n` held-record reads.
+    pub fn fail_held_reads(&self, n: usize) {
+        *g(&self.0.held_read_failures) = n;
+    }
+    /// Take the ack of `seq` but report it failed, once.
+    pub fn lose_ack_reply(&self, seq: u64) {
+        g(&self.0.lost_acks).insert(seq);
+    }
+    /// The held record as the hub holds it.
+    pub fn held_record(&self, seat: &str) -> Option<hgl_ai_bus::InboxHeld> {
+        g(&self.0.held_now).get(&Seat::new(seat).unwrap()).cloned()
+    }
     pub fn set_precheck_rules(&self, value: String, revision: u64) {
         *g(&self.0.precheck_rules) = Some((value, revision));
     }
@@ -179,6 +262,11 @@ impl FakeBus {
         g(&self.0.sent).clone()
     }
 
+    #[cfg(feature = "integration-tests")]
+    pub fn provider_turns(&self) -> Vec<ProviderTurnUsage> {
+        g(&self.0.provider_turns).clone()
+    }
+
     pub fn quota_refusals(&self) -> Vec<QuotaRefusal> {
         g(&self.0.quota_refusals).clone()
     }
@@ -269,6 +357,10 @@ impl FakeBus {
     pub fn ended_down(&self, reads: bool, writes: bool) {
         self.0.ended_reads_down.store(reads, Ordering::SeqCst);
         self.0.ended_writes_down.store(writes, Ordering::SeqCst);
+    }
+
+    pub fn ended_put_attempts(&self) -> u64 {
+        self.0.ended_put_attempts.load(Ordering::SeqCst)
     }
 
     pub fn delay_ended_reads(&self, delay: Duration) {
@@ -387,6 +479,69 @@ impl BusApi for FakeBus {
             seat: seat.clone(),
         })
     }
+    async fn routing_last(&self, seq: u64) -> Result<Option<hgl_ai_proto::routing::RoutingEvent>> {
+        Ok(g(&self.0.routes).get(&seq).cloned())
+    }
+    async fn screen_delivery(&self, log: &hgl_ai_proto::screen::ScreenLog) -> Result<()> {
+        g(&self.0.decisions).push(log.clone());
+        Ok(())
+    }
+    async fn screen_turn(&self, trigger: Kind, seq: u64) -> Result<()> {
+        g(&self.0.controller_turns).push((trigger, seq));
+        Ok(())
+    }
+    async fn inbox_held(&self, seat: &Seat, rec: &hgl_ai_bus::InboxHeld) -> Result<()> {
+        if self
+            .0
+            .held_refused
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(BusError::Nats("held record refused".into()));
+        }
+        let listed = g(&self.0.held_now).get(seat).is_some_and(|now| {
+            g(&self.0.removal_failures).is_some_and(|(seq, n)| {
+                n > 0 && now.owed.contains(&seq) && !rec.owed.contains(&seq)
+            })
+        });
+        if listed {
+            if let Some((_, n)) = g(&self.0.removal_failures).as_mut() {
+                *n -= 1;
+            }
+            return Err(BusError::Nats("removal refused".into()));
+        }
+        if let Some((seq, n)) = g(&self.0.settle_failures).as_mut()
+            && *n > 0
+            && rec.settling.contains_key(seq)
+        {
+            *n -= 1;
+            return Err(BusError::Nats("settling refused".into()));
+        }
+        let acked = g(&self.0.events)
+            .iter()
+            .filter(|(_, e)| *e == Ev::Ack)
+            .map(|(s, _)| *s)
+            .collect();
+        g(&self.0.held)
+            .entry(seat.clone())
+            .or_default()
+            .push((rec.clone(), acked));
+        g(&self.0.held_now).insert(seat.clone(), rec.clone());
+        let mut lost = g(&self.0.held_lost_replies);
+        if *lost > 0 {
+            *lost -= 1;
+            return Err(BusError::Nats("held record reply lost".into()));
+        }
+        Ok(())
+    }
+    async fn inbox_held_get(&self, seat: &Seat) -> Result<hgl_ai_bus::InboxHeld> {
+        let mut failures = g(&self.0.held_read_failures);
+        if *failures > 0 {
+            *failures -= 1;
+            return Err(BusError::Nats("held record unreadable".into()));
+        }
+        drop(failures);
+        Ok(g(&self.0.held_now).get(seat).cloned().unwrap_or_default())
+    }
     async fn send(&self, note: &Note) -> Result<()> {
         note.validate().map_err(BusError::Proto)?;
         if let Some(n) = g(&self.0.send_failures)
@@ -400,6 +555,23 @@ impl BusApi for FakeBus {
             });
         }
         g(&self.0.sent).push(note.clone());
+        Ok(())
+    }
+    async fn send_with_id(&self, note: &Note, id: &str) -> Result<()> {
+        note.validate().map_err(BusError::Proto)?;
+        if let Some(n) = g(&self.0.send_failures)
+            .get_mut(&note.kind)
+            .filter(|n| **n > 0)
+        {
+            *n -= 1;
+            return Err(BusError::Unreachable {
+                url: "fake".into(),
+                reason: "send failed".into(),
+            });
+        }
+        if g(&self.0.sent_ids).insert(id.to_string()) {
+            g(&self.0.sent).push(note.clone());
+        }
         Ok(())
     }
     async fn state_get(&self, key: &str) -> Result<Option<String>> {
@@ -478,6 +650,15 @@ impl BusApi for FakeBus {
         g(&self.0.usage).push(rec);
         Ok(())
     }
+    async fn provider_turn(&self, event: &ProviderTurnUsage, _turn_id: &str) -> Result<()> {
+        g(&self.0.provider_turns).push(event.clone());
+        Ok(())
+    }
+    async fn turn_put(&self, rec: &hgl_ai_proto::turns::TurnRecord) -> Result<()> {
+        rec.validate().map_err(BusError::Nats)?;
+        g(&self.0.turns).push(rec.clone());
+        Ok(())
+    }
     async fn quota_refusal(&self, event: &QuotaRefusal, _: &str) -> Result<()> {
         g(&self.0.quota_refusals).push(event.clone());
         Ok(())
@@ -497,6 +678,7 @@ impl BusApi for FakeBus {
         Ok(g(&self.0.ended).get(&ended_key(seat, task)).copied())
     }
     async fn ended_put(&self, seat: &Seat, task: &TaskKey, seq: u64) -> Result<()> {
+        self.0.ended_put_attempts.fetch_add(1, Ordering::SeqCst);
         self.ended_up(&self.0.ended_writes_down)?;
         let mut e = g(&self.0.ended);
         let v = e.entry(ended_key(seat, task)).or_insert(seq);
@@ -636,6 +818,9 @@ impl DeliveryApi for FakeDelivery {
     }
     async fn ack(&self) -> Result<()> {
         self.record(Ev::Ack);
+        if g(&self.bus.0.lost_acks).remove(&self.seq) {
+            return Err(BusError::Nats("ack confirmation lost".into()));
+        }
         Ok(())
     }
     async fn nak(&self, delay: Duration) -> Result<()> {

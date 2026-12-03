@@ -30,6 +30,11 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Cmd {
+    /// Inspect or migrate the repository's configured work labels.
+    Labels {
+        #[command(subcommand)]
+        cmd: LabelsCmd,
+    },
     /// Recommend an available implementor for an open issue (does not reserve or assign).
     PickWorker {
         #[arg(value_parser = crate::cmd::repo_arg)]
@@ -80,6 +85,9 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Read the installed helper's train opt-in for doctor.
+    #[command(hide = true)]
+    CheckTrainLocal { repo: String },
     /// Open or rebuild a draft for batch review.
     Batch {
         #[arg(long, global = true)]
@@ -117,6 +125,28 @@ enum Cmd {
     Approve(VerdictArgs),
     /// Send findings back on an exact head: one GitHub comment, then a `sendback` note.
     Sendback(VerdictArgs),
+    /// Record the architect's design sign-off at an exact head.
+    Signoff(SignoffArgs),
+}
+
+#[derive(clap::Subcommand)]
+enum LabelsCmd {
+    /// Show the work label names to write in this repository.
+    Show {
+        #[arg(value_parser = crate::cmd::repo_arg)]
+        repo: String,
+        #[arg(long = "dry-run")]
+        _dry_run: bool,
+    },
+    /// Preview in-place GitHub label renames. Pass --apply to perform them.
+    Migrate {
+        #[arg(value_parser = crate::cmd::repo_arg)]
+        repo: String,
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(clap::Subcommand)]
@@ -125,7 +155,7 @@ enum TrainCmd {
     Status { repo: String },
     /// Remove a car and mark following cars for rebuild.
     Drop { repo: String, pr: u64 },
-    /// Show or edit the preferred order.
+    /// Show the admission preference, or apply it to waiting train cars.
     Order {
         repo: String,
         #[command(subcommand)]
@@ -268,6 +298,19 @@ struct VerdictArgs {
     /// Send the note only (the comment is already on GitHub).
     #[arg(long)]
     no_comment: bool,
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(clap::Args)]
+struct SignoffArgs {
+    #[arg(value_parser = crate::cmd::repo_arg)]
+    repo: String,
+    pr: u64,
+    head: String,
+    /// Sign-off evidence as Markdown. `-` reads standard input.
+    #[arg(long)]
+    body_file: PathBuf,
     #[arg(long)]
     dry_run: bool,
 }
@@ -554,6 +597,19 @@ fn train_error(e: hgl_ai_gh::Error) -> anyhow::Error {
         hgl_ai_gh::Error::Locked(_) | hgl_ai_gh::Error::LeaseLost(_) => {
             NotReady("train deferred; check its status".into()).into()
         }
+        hgl_ai_gh::Error::Held { .. } => {
+            NotReady("train deferred; GitHub is on hold".into()).into()
+        }
+        hgl_ai_gh::Error::Train(classified) => anyhow::anyhow!("{classified}"),
+        hgl_ai_gh::Error::RateLimited(_) => {
+            anyhow::anyhow!("train operation failed: GitHub API rate limit reached")
+        }
+        hgl_ai_gh::Error::GraphqlReserve(_) => {
+            anyhow::anyhow!("train operation failed: GitHub GraphQL reserve reached")
+        }
+        hgl_ai_gh::Error::Auth(_) => {
+            anyhow::anyhow!("train operation failed: GitHub authentication failed")
+        }
         _ => anyhow::anyhow!("train operation failed; check the gate and repository state"),
     }
 }
@@ -618,9 +674,77 @@ async fn coordinator_train_round(
                     }
                 }
             }
-            Err(_) => tracing::warn!("train pass deferred for {repo}"),
+            Err(e) => tracing::warn!("train pass deferred for {repo}: {}", train_error(e)),
         }
     }
+}
+
+/// A GitHub write a command makes, for the turn record (hgl-ai#728): only mutating
+/// commands, and only when they are not a dry run.
+struct GhAudit {
+    op: &'static str,
+    repo: String,
+    issue: u64,
+    head: Option<String>,
+}
+
+fn audit_gh(cmd: &Cmd) -> Option<GhAudit> {
+    let a = |op, repo: &str, issue: u64, head: Option<&str>| {
+        Some(GhAudit {
+            op,
+            repo: repo.to_string(),
+            issue,
+            head: head.map(String::from),
+        })
+    };
+    match cmd {
+        Cmd::Approve(v) | Cmd::Sendback(v) if !v.dry_run && !v.no_comment => {
+            a("comment", &v.repo, v.pr, Some(&v.head))
+        }
+        Cmd::Signoff(v) if !v.dry_run => a("comment", &v.repo, v.pr, Some(&v.head)),
+        Cmd::Land(l) if !l.gate.dry_run => a("merge", &l.gate.repo, l.gate.pr, Some(&l.gate.head)),
+        Cmd::MergeIfClean(g) if !g.dry_run => a("merge", &g.repo, g.pr, Some(&g.head)),
+        Cmd::ApproveAndMerge { repo, pr, head, .. } => a("merge", repo, *pr, Some(head)),
+        Cmd::Batch { dry_run, cmd } if !*dry_run => match cmd {
+            BatchCmd::Open { repo, .. } => a("batch", repo, 0, None),
+            BatchCmd::Drop { repo, .. } => a("batch", repo, 0, None),
+        },
+        Cmd::Train {
+            dry_run,
+            cmd: Some(cmd),
+            ..
+        } if !*dry_run => match cmd {
+            TrainCmd::Drop { repo, pr } => a("train", repo, *pr, None),
+            TrainCmd::Order { repo, .. } => a("train", repo, 0, None),
+            TrainCmd::Status { .. } => None,
+        },
+        Cmd::Labels {
+            cmd: LabelsCmd::Migrate { repo, apply, .. },
+        } if *apply => a("label", repo, 0, None),
+        Cmd::Bot {
+            cmd:
+                BotCmd::Request {
+                    repo,
+                    pr,
+                    head,
+                    dry_run,
+                },
+        } if !*dry_run => a("review-request", repo, *pr, Some(head)),
+        Cmd::Pins {
+            cmd: PinsCmd::Sync { dry_run: false, .. },
+        } => a("pins", "", 0, None),
+        // Bump and release import are dispatched before `run_github`; their audit happens
+        // where they run (see `run`).
+        Cmd::Tap {
+            cmd: TapCmd::Release { dry_run, .. },
+        } if !*dry_run => a("tap", "", 0, None),
+        _ => None,
+    }
+}
+
+/// Whether a dispatched mutating command wrote and so earns its turn-record action.
+fn recorded(result: &anyhow::Result<i32>, dry_run: bool) -> bool {
+    !dry_run && result.as_ref().is_ok_and(|code| *code == EXIT_OK)
 }
 
 fn batch_error(e: hgl_ai_gh::Error) -> anyhow::Error {
@@ -654,10 +778,35 @@ pub fn run(
         cmd @ (Cmd::Land(_) | Cmd::MergeIfClean(_) | Cmd::ApproveAndMerge { .. }) => {
             Box::pin(run_landing(ctx, cmd))
         }
-        Cmd::Bump(args) => Box::pin(bump::run(ctx, args)),
+        // Bump and import do not pass through `run_github`: record their write here.
+        Cmd::Bump(args) => {
+            let dry_run = args.dry_run;
+            let repo = args
+                .release
+                .as_deref()
+                .and_then(|selector| selector.split(':').next())
+                .map(String::from);
+            Box::pin(async move {
+                let result = Box::pin(bump::run(ctx, args)).await;
+                if recorded(&result, dry_run) {
+                    super::audit::github("release", repo.as_deref().unwrap_or(""), 0, None);
+                }
+                result
+            })
+        }
         Cmd::Release {
             cmd: ReleaseCmd::Import(args),
-        } => Box::pin(bump::import(ctx, args)),
+        } => {
+            let dry_run = args.dry_run;
+            let repo = args.repo.split(':').next().unwrap_or("").to_string();
+            Box::pin(async move {
+                let result = Box::pin(bump::import(ctx, args)).await;
+                if recorded(&result, dry_run) {
+                    super::audit::github("release", &repo, 0, None);
+                }
+                result
+            })
+        }
         _ => Box::pin(run_github(ctx, args)),
     }
 }
@@ -741,7 +890,8 @@ async fn run_landing(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<i32> {
         GhLaunch::Operator
     };
     let gh = configured_gh(&cfg, launch)?;
-    match cmd {
+    let audit = audit_gh(&cmd);
+    let result = match cmd {
         Cmd::MergeIfClean(a) => {
             Box::pin(crossing::run(
                 ctx,
@@ -775,10 +925,27 @@ async fn run_landing(ctx: &Ctx, cmd: Cmd) -> anyhow::Result<i32> {
             }
         },
         _ => unreachable!("landing command"),
+    };
+    if recorded(&result, false)
+        && let Some(a) = audit
+    {
+        super::audit::github(a.op, &a.repo, a.issue, a.head.as_deref());
     }
+    result
 }
 
 async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
+    let audit = audit_gh(&args.cmd);
+    let result = Box::pin(run_github_inner(ctx, args)).await;
+    if recorded(&result, false)
+        && let Some(a) = audit
+    {
+        super::audit::github(a.op, &a.repo, a.issue, a.head.as_deref());
+    }
+    result
+}
+
+async fn run_github_inner(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     if let Cmd::Tap {
         cmd:
             TapCmd::Formula {
@@ -800,6 +967,33 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     }
     let cfg = ctx.load_config()?;
     let s = Settings::from_config(&cfg)?;
+    if let Cmd::Labels {
+        cmd: LabelsCmd::Show { repo, .. },
+    } = args.cmd.as_ref()
+    {
+        anyhow::ensure!(s.repos.contains(repo), "expected a configured repository");
+        let labels = s.work_labels(repo);
+        let names =
+            hgl_ai_config::WorkLabel::ALL.map(|kind| (kind.default_name(), labels.name(kind)));
+        if ctx.json {
+            println!(
+                "{}",
+                serde_json::to_string(&std::collections::BTreeMap::from(names))?
+            );
+        } else {
+            for (kind, name) in names {
+                println!("{kind}\t{name}");
+            }
+        }
+        return Ok(EXIT_OK);
+    }
+    if let Cmd::CheckTrainLocal { repo } = args.cmd.as_ref() {
+        return Ok(if s.train_allowed(repo) {
+            EXIT_OK
+        } else {
+            super::EXIT_NOT_READY
+        });
+    }
     if let Cmd::ReleaseStaleLand { repo, dry_run } = args.cmd.as_ref() {
         return crossing::release_stale(ctx, &cfg, repo, *dry_run).await;
     }
@@ -821,6 +1015,27 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         _ => gh_client(&cfg, GhLaunch::Operator).await?,
     };
     match *args.cmd {
+        Cmd::Labels {
+            cmd: LabelsCmd::Show { .. },
+        } => unreachable!("handled before GitHub authentication"),
+        Cmd::Labels {
+            cmd: LabelsCmd::Migrate { repo, apply, .. },
+        } => {
+            let plan = hgl_ai_gh::labels::migrate(&gh, &s, &repo, apply)
+                .await
+                .map_err(lift)?;
+            if ctx.json {
+                println!("{}", serde_json::to_string(&plan)?);
+            } else if plan.is_empty() {
+                println!("No legacy labels to rename.");
+            } else {
+                let action = if apply { "renamed" } else { "would rename" };
+                for rename in plan {
+                    println!("{action} {} -> {}", rename.from, rename.to);
+                }
+            }
+            Ok(EXIT_OK)
+        }
         Cmd::PickWorker { repo, issue, .. } => {
             let bus = Bus::connect(&cfg).await?;
             let result =
@@ -1001,7 +1216,9 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             }
             Ok(EXIT_OK)
         }
-        Cmd::ReleaseStaleLand { .. } | Cmd::ReleaseStaleLocal { .. } => {
+        Cmd::ReleaseStaleLand { .. }
+        | Cmd::ReleaseStaleLocal { .. }
+        | Cmd::CheckTrainLocal { .. } => {
             unreachable!("handled before GitHub auth")
         }
         Cmd::Batch { dry_run, cmd } => {
@@ -1107,7 +1324,11 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     }
                 }
                 Some(TrainCmd::Status { repo }) => {
-                    let lines = hgl_ai_gh::train::status(&ReadOnly(gh), &s, &bus, &repo)
+                    use tracing::Instrument;
+                    let lines = Box::pin(hgl_ai_gh::train::status(&ReadOnly(gh), &s, &bus, &repo))
+                        .instrument(
+                            tracing::info_span!(target: "hgl_ai_gh::budget", "train_status", repo),
+                        )
                         .await
                         .map_err(train_error)?;
                     if lines.is_empty() {
@@ -1141,17 +1362,21 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                     let order = match cmd {
                         OrderCmd::Show => preferred_order(&bus, &repo).await.map_err(lift)?,
                         _ if dry_run => anyhow::bail!("order edits do not support dry-run"),
-                        OrderCmd::Set { prs } => edit_order(&bus, &repo, OrderEdit::Set(prs))
-                            .await
-                            .map_err(lift)?,
-                        OrderCmd::Move { pr, before } => {
-                            edit_order(&bus, &repo, OrderEdit::Move { pr, before })
+                        OrderCmd::Set { prs } => {
+                            edit_order(&gh, &s, &bus, &repo, OrderEdit::Set(prs))
                                 .await
                                 .map_err(lift)?
                         }
-                        OrderCmd::Remove { pr } => edit_order(&bus, &repo, OrderEdit::Remove(pr))
-                            .await
-                            .map_err(lift)?,
+                        OrderCmd::Move { pr, before } => {
+                            edit_order(&gh, &s, &bus, &repo, OrderEdit::Move { pr, before })
+                                .await
+                                .map_err(lift)?
+                        }
+                        OrderCmd::Remove { pr } => {
+                            edit_order(&gh, &s, &bus, &repo, OrderEdit::Remove(pr))
+                                .await
+                                .map_err(lift)?
+                        }
                     };
                     println!(
                         "{}",
@@ -1276,6 +1501,47 @@ async fn run_github(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         } => unreachable!("handled before the configuration is read"),
         Cmd::Approve(a) => verdict(&cfg, &s, gh, a, hgl_ai_proto::Kind::Approved).await,
         Cmd::Sendback(a) => verdict(&cfg, &s, gh, a, hgl_ai_proto::Kind::Sendback).await,
+        Cmd::Signoff(a) => signoff(&cfg, &s, gh, a).await,
+    }
+}
+
+async fn signoff(
+    cfg: &hgl_ai_config::Config,
+    s: &Settings,
+    gh: GhCli,
+    a: SignoffArgs,
+) -> anyhow::Result<i32> {
+    let caller = std::env::var("HGL_AI_SEAT").unwrap_or_default();
+    let seat = cfg
+        .seat(&caller)
+        .filter(|seat| seat.role == hgl_ai_proto::Role::Architect)
+        .ok_or_else(|| NotReady("sign-off requires the architect role".into()))?;
+    let read = |reader: &mut dyn std::io::Read| {
+        super::note::read_bounded(reader, "sign-off body", 32 * 1024)
+    };
+    let evidence = if a.body_file.as_os_str() == "-" {
+        read(&mut std::io::stdin().lock())?
+    } else {
+        read(&mut std::fs::File::open(a.body_file)?)?
+    };
+    let bus = Bus::connect(cfg).await?;
+    let request = verdict::SignoffRequest {
+        repo: &a.repo,
+        pr: a.pr,
+        head: &a.head,
+        seat: &seat.name,
+        evidence: &evidence,
+        dry_run: a.dry_run,
+    };
+    match verdict::signoff(&gh, s, &bus, request)
+        .await
+        .map_err(lift)?
+    {
+        verdict::VerdictOutcome::Sent(line) | verdict::VerdictOutcome::Would(line) => {
+            println!("{line}");
+            Ok(EXIT_OK)
+        }
+        verdict::VerdictOutcome::Refused(line) => Err(NotReady(line).into()),
     }
 }
 
@@ -1567,6 +1833,49 @@ mod tests {
         assert!(shown.len() < 200);
     }
 
+    #[test]
+    fn train_error_surfaces_classified_reason_safely() {
+        let cases = [
+            (
+                hgl_ai_gh::Error::Train(hgl_ai_gh::train::ClassifiedError::for_pr(
+                    "reset",
+                    1962,
+                    "no push access",
+                )),
+                "reset of #1962 refused: no push access",
+            ),
+            (
+                hgl_ai_gh::Error::Train(hgl_ai_gh::train::ClassifiedError::for_pr(
+                    "reset",
+                    1962,
+                    "lease mismatch",
+                )),
+                "reset of #1962 refused: lease mismatch",
+            ),
+            (
+                hgl_ai_gh::Error::Train(hgl_ai_gh::train::ClassifiedError::for_pr(
+                    "reset",
+                    1962,
+                    "workflow scope required",
+                )),
+                "reset of #1962 refused: workflow scope required",
+            ),
+            (
+                hgl_ai_gh::Error::RateLimited("secret-body".into()),
+                "train operation failed: GitHub API rate limit reached",
+            ),
+            (
+                hgl_ai_gh::Error::Auth("secret-token".into()),
+                "train operation failed: GitHub authentication failed",
+            ),
+        ];
+        for (error, expected) in cases {
+            let shown = train_error(error).to_string();
+            assert_eq!(shown, expected);
+            assert!(!shown.contains("secret"));
+        }
+    }
+
     /// hgl-ai#133: a `PARTIAL` at the command line keeps the lines of the steps done.
     #[test]
     fn a_partial_keeps_its_lines() {
@@ -1591,6 +1900,40 @@ mod tests {
             not_ready_line(&l, true),
             l.outcome.line,
             "--json has `after`"
+        );
+    }
+
+    /// hgl-ai#728 r13: a dry run writes nothing, so it earns no turn-record action.
+    #[test]
+    fn only_a_dispatched_write_is_recorded() {
+        assert!(recorded(&Ok(EXIT_OK), false));
+        assert!(!recorded(&Ok(EXIT_OK), true), "a dry run");
+        assert!(!recorded(&Ok(4), false), "a failed gate");
+        assert!(!recorded(&Err(anyhow::anyhow!("failed")), false));
+        let tap = |dry_run| Cmd::Tap {
+            cmd: TapCmd::Release {
+                version: "1.0.0".into(),
+                pr: None,
+                sha: None,
+                skip_review_wait: false,
+                trailer: None,
+                dry_run,
+            },
+        };
+        assert!(audit_gh(&tap(true)).is_none(), "tap release --dry-run");
+        assert_eq!(audit_gh(&tap(false)).map(|a| a.op), Some("tap"));
+        // Bump and import are dispatched before `run_github`; their audit is there, so
+        // this second one must not record them again.
+        assert!(audit_gh(&Cmd::Bump(bump::Args::for_test(false))).is_none());
+        assert!(
+            audit_gh(&Cmd::Release {
+                cmd: ReleaseCmd::Import(bump::ImportArgs {
+                    repo: "alpha".into(),
+                    file: "release.toml".into(),
+                    dry_run: false,
+                }),
+            })
+            .is_none()
         );
     }
 }

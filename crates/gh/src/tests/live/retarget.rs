@@ -31,6 +31,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
         seats: [(&r1, Family::Claude), (&r2, Family::Gemini)]
             .into_iter()
             .map(|(reviewer, family)| SeatRecord {
+                profile: None,
                 seat: reviewer.clone(),
                 role: Role::Reviewer,
                 runtime: Runtime::Agy,
@@ -67,6 +68,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
             class_seq: None,
             seq: Some(1),
             handoff_seq: Some(1),
+            assign_done_seq: None,
         })
         .await
         .unwrap();
@@ -104,10 +106,12 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
     let ready = |repo, head| note(Kind::Ready, &w1, repo, 980, head, "Ready to review");
     let receipt = |head: &str| {
         let body = serde_json::to_string(&ReviewReceipt {
+            kind: hgl_ai_proto::ReceiptKind::Review,
             repo: "alpha".into(),
             pr: 7,
             head: head.into(),
             main: "a".repeat(40),
+            review_base: None,
             reviewer: r1.clone(),
             family: Family::Claude,
             model: "claude-test".into(),
@@ -136,6 +140,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
         }
     };
     let no_gh = FakeGh::default();
+    let nonmerge = FakeGh::default().on("git/commits/", "{}");
 
     // The first review goes to r1 (both idle; the lower seat).
     let first = b.send(&ready("alpha", &old)).await.unwrap().seq;
@@ -371,10 +376,12 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
     };
     let answer = |by: &Seat, family, body: &str| {
         let receipt = ReviewReceipt {
+            kind: hgl_ai_proto::ReceiptKind::Review,
             repo: "alpha".into(),
             pr: 7,
             head: latest.clone(),
             main: "a".repeat(40),
+            review_base: None,
             reviewer: by.clone(),
             family,
             model: family.to_string(),
@@ -407,7 +414,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
     }
     let renewed = "f".repeat(40);
     let seq = b.send(&ready("alpha", &renewed)).await.unwrap().seq;
-    crate::routing::round(&no_gh, &s, &b, &read(&renewed))
+    crate::routing::round(&nonmerge, &s, &b, &read(&renewed))
         .await
         .unwrap();
     let notes = after(seq).await;
@@ -514,7 +521,7 @@ async fn coordinator_drops_superseded_heads_and_retargets_reviews() {
             .unwrap();
         b.send(&second).await.unwrap();
         let seq = b.send(&ready("alpha", next)).await.unwrap().seq;
-        crate::routing::round(&no_gh, &s, &b, &read_pr(pr, next))
+        crate::routing::round(&nonmerge, &s, &b, &read_pr(pr, next))
             .await
             .unwrap();
         let notes = after(seq).await;

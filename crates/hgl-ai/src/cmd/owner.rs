@@ -1,7 +1,7 @@
 //! `hgl-ai ask`, `thread`, `status`, `decision`: the agents' side of the owner channel
 //! (docs/owner.md §6). The owner answers in the console, never here.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
 use hgl_ai_bus::{Bus, MAX_NOTE_BYTES};
@@ -38,7 +38,7 @@ pub struct AskArgs {
     /// p1 blocks work now, p2 blocks work soon, p3 whenever.
     #[arg(long)]
     priority: Priority,
-    /// The issue it concerns (`repo#number`) or another identifier.
+    /// Defaults to the current task issue (`repo#number`) when run in a task tree.
     #[arg(long, value_name = "R#N")]
     issue: Option<String>,
     #[arg(long)]
@@ -68,7 +68,12 @@ pub async fn ask(ctx: &Ctx, a: AskArgs) -> anyhow::Result<i32> {
     let q = Ask {
         title: a.title,
         priority: a.priority,
-        issue: a.issue,
+        issue: ask_issue(
+            a.issue,
+            std::env::var_os("HGL_AI_TASK_DIR")
+                .as_deref()
+                .map(Path::new),
+        )?,
         context,
         question: a.question,
         options: a.options,
@@ -82,6 +87,85 @@ pub async fn ask(ctx: &Ctx, a: AskArgs) -> anyhow::Result<i32> {
         println!("{id}");
     }
     Ok(EXIT_OK)
+}
+
+fn ask_issue(issue: Option<String>, task_dir: Option<&Path>) -> anyhow::Result<Option<String>> {
+    match (issue, task_dir) {
+        (Some(issue), _) => Ok(Some(issue)),
+        (None, Some(dir)) => {
+            let task =
+                hgl_ai_tree::read_task(dir).context("reading the current task for --issue")?;
+            Ok(Some(format!("{}#{}", task.repo, task.issue)))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// r6: a failed `HGL_OWNER` read and a confirmed absence both exited 1. Only a
+    /// confirmed absence prints `absent:`; a failed read is an error with no output.
+    #[tokio::test]
+    async fn only_a_confirmed_absence_says_absent() {
+        let i = "20261202T030000Z";
+        let id = |s: &str| s.to_string();
+        let failed = periodic_outcome(
+            async { Err::<Option<(u64, owner::Status)>, _>(anyhow::anyhow!("hub read failed")) },
+            i,
+            false,
+            id,
+        )
+        .await;
+        let err = failed.unwrap_err().to_string();
+        assert!(err.contains("do not post this tick"), "{err}");
+        let absent = periodic_outcome(async { Ok::<_, anyhow::Error>(None) }, i, false, id)
+            .await
+            .unwrap();
+        assert_eq!(absent, "absent: no periodic status for 20261202T030000Z");
+        let status: owner::Status = serde_json::from_value(serde_json::json!({
+            "v": 1, "at": "20261202T030500Z", "sender": "controller",
+            "body": "Periodic status for 20261202T030000Z\n## Landed"
+        }))
+        .unwrap();
+        let found = periodic_outcome(
+            async { Ok::<_, anyhow::Error>(Some((7, status))) },
+            i,
+            false,
+            id,
+        )
+        .await
+        .unwrap();
+        assert!(found.starts_with("found: periodic status for 20261202T030000Z (seq 7)"));
+        assert!(!found.contains("absent"));
+        let json = periodic_outcome(async { Ok::<_, anyhow::Error>(None) }, i, true, id)
+            .await
+            .unwrap();
+        assert_eq!(json, r#"{"found":false,"periodic":"20261202T030000Z"}"#);
+    }
+
+    #[test]
+    fn ask_defaults_to_the_current_task_and_preserves_an_explicit_issue() {
+        let dir = tempfile::tempdir().unwrap();
+        let task = serde_json::from_value(serde_json::json!({
+            "seat": "w1", "repo": "example", "issue": 42, "base": "origin/main",
+            "start": "0".repeat(40), "created_at": "20261201T000000Z"
+        }))
+        .unwrap();
+        hgl_ai_tree::write_task(dir.path(), &task).unwrap();
+        assert_eq!(
+            ask_issue(None, Some(dir.path())).unwrap().as_deref(),
+            Some("example#42")
+        );
+        assert_eq!(
+            ask_issue(Some("elsewhere#7".into()), Some(dir.path()))
+                .unwrap()
+                .as_deref(),
+            Some("elsewhere#7")
+        );
+        assert_eq!(ask_issue(None, None).unwrap(), None);
+    }
 }
 
 #[derive(clap::Args)]
@@ -199,6 +283,13 @@ enum StatusCmd {
         days: i64,
         #[arg(long, default_value_t = 20)]
         max: usize,
+        /// Only the periodic report for this interval (`YYYYMMDDTHHMMSSZ`, tick step 7),
+        /// read from every report since it began. Prints `found: …` or, a confirmed
+        /// absence, `absent: …`; both exit 0. A failed or incomplete read (an unreachable
+        /// hub, an unreadable report) exits non-zero and prints neither: post only on
+        /// `absent:`.
+        #[arg(long, value_name = "INTERVAL", conflicts_with_all = ["days", "max"])]
+        periodic: Option<String>,
     },
 }
 
@@ -251,9 +342,28 @@ pub async fn status(ctx: &Ctx, a: StatusArgs) -> anyhow::Result<i32> {
             } else {
                 owner::status_post(&bus, &from, &body).await?
             };
+            super::audit::status();
             println!("seq {seq}");
         }
-        StatusCmd::List { days, max } => {
+        StatusCmd::List {
+            periodic: Some(interval),
+            ..
+        } => {
+            let start = hgl_ai_proto::parse_stamp(&interval)
+                .ok_or_else(|| anyhow::anyhow!("--periodic: use a UTC stamp, YYYYMMDDTHHMMSSZ"))?;
+            let cfg = ctx.load_config()?;
+            let bus = Bus::connect(&cfg).await?;
+            let tz = cfg.owner.timezone;
+            let out = periodic_outcome(
+                owner::periodic_status(&bus, start, &interval),
+                &interval,
+                ctx.json,
+                |at| tz.stamp(at),
+            )
+            .await?;
+            println!("{out}");
+        }
+        StatusCmd::List { days, max, .. } => {
             let cfg = ctx.load_config()?;
             let bus = Bus::connect(&cfg).await?;
             let since = chrono::Utc::now() - chrono::Duration::days(days.max(1));
@@ -272,6 +382,34 @@ pub async fn status(ctx: &Ctx, a: StatusArgs) -> anyhow::Result<i32> {
         }
     }
     Ok(EXIT_OK)
+}
+
+/// Tick step 7's lookup as printed: `found: …` or `absent: …`, both exit 0. A read that
+/// fails is an error (a non-zero exit, nothing on standard output), never an absence, so
+/// only a confirmed `absent:` lets the controller post the periodic report.
+async fn periodic_outcome<E: Into<anyhow::Error>>(
+    lookup: impl std::future::Future<Output = Result<Option<(u64, owner::Status)>, E>>,
+    interval: &str,
+    json: bool,
+    stamp: impl Fn(&str) -> String,
+) -> anyhow::Result<String> {
+    let found = lookup.await.map_err(Into::into).with_context(|| {
+        format!("could not read the status reports for {interval}; do not post this tick")
+    })?;
+    Ok(match (found, json) {
+        (Some((seq, s)), true) => {
+            serde_json::json!({"periodic": interval, "found": true, "seq": seq, "status": s})
+                .to_string()
+        }
+        (None, true) => serde_json::json!({"periodic": interval, "found": false}).to_string(),
+        (Some((seq, s)), false) => format!(
+            "found: periodic status for {interval} (seq {seq})\n--- {} from {} ---\n{}",
+            stamp(&s.at),
+            s.sender,
+            s.body.trim_end()
+        ),
+        (None, false) => format!("absent: no periodic status for {interval}"),
+    })
 }
 
 #[derive(clap::Args)]
@@ -308,6 +446,7 @@ pub async fn decision(ctx: &Ctx, a: DecisionArgs) -> anyhow::Result<i32> {
             }
             let stamped = format!("{} {from}: {}", hgl_ai_proto::utc_now_stamp(), line.trim());
             owner::decision_append(&connect(ctx).await?, &stamped).await?;
+            super::audit::decision(line.trim());
         }
         DecisionCmd::Tail { n } => {
             let cfg = ctx.load_config()?;

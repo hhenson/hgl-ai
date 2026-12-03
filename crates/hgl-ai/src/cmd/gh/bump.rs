@@ -19,10 +19,10 @@ use crate::cmd::{Ctx, EXIT_OK, NotReady, build, note::read_bounded};
 pub(super) struct Args {
     /// Default: the repository of this task or checkout.
     #[arg(value_name = "REPO[:NAME]")]
-    release: Option<String>,
+    pub(super) release: Option<String>,
     /// Preview the release without writing to GitHub or the hub.
     #[arg(long)]
-    dry_run: bool,
+    pub(super) dry_run: bool,
     /// Component to bump for semver releases (default: patch).
     #[arg(long, value_name = "major|minor|patch")]
     part: Option<bump::Part>,
@@ -36,11 +36,25 @@ pub(super) struct Args {
 
 #[derive(clap::Args)]
 pub(super) struct ImportArgs {
-    repo: String,
-    file: PathBuf,
+    pub(super) repo: String,
+    pub(super) file: PathBuf,
     /// Validate the file without connecting to the hub.
     #[arg(long)]
-    dry_run: bool,
+    pub(super) dry_run: bool,
+}
+
+#[cfg(test)]
+impl Args {
+    /// The smallest parsed invocation, for the dispatch path's audit tests.
+    pub(super) fn for_test(dry_run: bool) -> Self {
+        Args {
+            release: Some("alpha".into()),
+            dry_run,
+            part: None,
+            merge: None,
+            merge_tap: false,
+        }
+    }
 }
 
 pub(super) async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {

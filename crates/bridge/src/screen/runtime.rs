@@ -40,7 +40,7 @@ impl Screen<'_> {
             let mut events = Events::default();
             let mut parser = Parser::new(model.runtime);
             let (_stop, stopped) = watch::channel(Stop::None);
-            let marker = self.bridge.next_marker(&Seat::screen());
+            let marker = self.bridge.next_turn_id(&Seat::screen());
             let limits = Limits {
                 mem_bytes: self.bridge.cfg.limits.memcap_gb.saturating_mul(1 << 30),
                 timeout: time_left.min(Duration::from_secs(60)),
@@ -55,6 +55,8 @@ impl Screen<'_> {
                 &path,
                 None,
                 true,
+                None,
+                None,
             ) {
                 Ok(sandbox) => sandbox,
                 Err(e) => {
@@ -65,7 +67,7 @@ impl Screen<'_> {
             let spec = command(bin, &model, prompt, &path, &marker, sandbox.as_ref());
             let outcome = proc::run_agent(
                 model.runtime,
-                &self.bridge.opts.usage_sources.credentials.screen(),
+                proc::Auth::Native(&self.bridge.opts.usage_sources.credentials.screen()),
                 &spec,
                 &proc::Masker::default(),
                 proc::AgentLaunch::Screen(sandbox.as_ref()),
@@ -87,6 +89,7 @@ impl Screen<'_> {
                 usage.after_turn(
                     model.runtime,
                     parsed.quota.then(|| RefusedTurn {
+                        profile: None,
                         seat: Seat::screen(),
                         family: model.family,
                         model: model.model.clone(),

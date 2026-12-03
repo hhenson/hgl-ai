@@ -15,6 +15,9 @@ fn car() -> Car {
         merge: None,
         asked: None,
         asked_at: None,
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
         review_asked: None,
         rebuild: false,
         unproven: false,
@@ -33,6 +36,7 @@ fn seen(kind: Kind, line: &str, retry: bool, approved: bool) -> Seen {
 fn facts<'a>(car: Option<(usize, &'a Car)>, seen: Option<&'a Seen>) -> Facts<'a> {
     Facts {
         car,
+        ahead_rebuilding: false,
         head: HEAD,
         pending: None,
         landing: false,
@@ -108,6 +112,17 @@ fn each_state_of_a_car() {
     );
     assert_eq!(state_of(&facts(at, Some(&review))).0, "waiting for review");
 
+    let hosted = seen(
+        Kind::Wait,
+        "alpha #7 checks-not-done: lint WAIT",
+        true,
+        true,
+    );
+    assert_eq!(
+        state_of(&facts(at, Some(&hosted))).0,
+        "waiting for hosted checks"
+    );
+
     let mut building = seen(Kind::Wait, "alpha #7 no verdict WAIT", true, true);
     building.building = true;
     let builds = [
@@ -145,17 +160,57 @@ fn each_state_of_a_car() {
     assert_eq!(state_of(&f).0, "merging");
 
     let mut f = facts(at, Some(&merge));
-    f.pending = Some(Operation::Merge);
+    let pending_merge = Pending {
+        op: Operation::Merge,
+        pr: 7,
+        from: HEAD.into(),
+        to: BASE.into(),
+        notes: vec![],
+        result: None,
+        tree: None,
+        at: None,
+        refused: false,
+        failures: 0,
+        last_error: None,
+        last_error_at: None,
+        alerted: false,
+        reset_asked_of: None,
+    };
+    f.pending = Some(&pending_merge);
     assert_eq!(state_of(&f).0, "merging");
+
+    let pending_reset = Pending {
+        op: Operation::Reset,
+        last_error: Some("reset of #7 refused: workflow scope required".into()),
+        failures: 2,
+        ..pending_merge.clone()
+    };
+    f.pending = Some(&pending_reset);
+    assert_eq!(
+        state_of(&f),
+        (
+            "rebuilding",
+            "resetting the branch (reset of #7 refused: workflow scope required)".into()
+        )
+    );
+    let pending_reset_asked = Pending {
+        reset_asked_of: Some(hgl_ai_proto::Seat::new("w1").unwrap()),
+        ..pending_reset.clone()
+    };
+    f.pending = Some(&pending_reset_asked);
+    assert_eq!(
+        state_of(&f),
+        (
+            "waiting for author",
+            "from w1: reset branch to 33333333 with lease".into()
+        )
+    );
 
     let mut asked = car.clone();
     asked.asked = Some(BASE.into());
     assert_eq!(
         state_of(&facts(Some((0, &asked)), None)),
-        (
-            "merge-only requested",
-            "from w1: merge 33333333 only".into()
-        )
+        ("waiting for author", "from w1: merge 33333333 only".into())
     );
 
     assert_eq!(state_of(&facts(at, None)).0, "entered");
@@ -256,6 +311,7 @@ fn the_gates_own_lines_read_as_states_and_reasons() {
             main: Some(BASE.into()),
             threads: Some(Default::default()),
             behind: Some(0),
+            predecessor: Some(None),
             parents: Some(vec![BASE.into()]),
             checks: Some(Vec::new()),
             authors: Some(Ok(vec![Family::Claude])),

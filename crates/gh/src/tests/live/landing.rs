@@ -145,6 +145,61 @@ async fn landing_imports_merged_configuration_once_across_restart() {
 }
 
 #[tokio::test]
+async fn hgl_ai_landing_activates_another_repositorys_recipe_and_reports_its_revision() {
+    for configured in [true, false] {
+        let Some(h) = hub() else { return };
+        let b = bus(&h).await;
+        let previous = b.build_put("recipe.alpha", b"previous").await.unwrap();
+        let mut s = settings();
+        s.repos = vec!["hgl-ai".into(), "beta".into()];
+        if configured {
+            s.repos.insert(1, "alpha".into());
+        }
+        s.pins.clear();
+        let parent = "a".repeat(40);
+        let gh = FakeGh::default()
+            .on("issues/7/comments", "[]")
+            .on("pulls/7", &fixture("pr-merged.json"))
+            .on(
+                "git/ref/heads/main",
+                &serde_json::json!({"object":{"sha":MERGE}}).to_string(),
+            )
+            .on(
+                &format!("git/commits/{MERGE}"),
+                &serde_json::json!({"parents": [{"sha": parent}]}).to_string(),
+            )
+            .on(
+                &format!("contents/recipes/alpha.toml?ref={MERGE}"),
+                &config_file('b', LAND_RECIPE),
+            )
+            .on(
+                &format!("contents/recipes/alpha.toml?ref={parent}"),
+                &config_file('c', "previous recipe"),
+            );
+        let opts = land::LandOpts {
+            notify: false,
+            comment: false,
+            ..Default::default()
+        };
+
+        let landed = land::land(&gh, &s, &b, "hgl-ai", 7, HEAD, &opts)
+            .await
+            .unwrap();
+        let recipe = b.build_get("recipe.alpha").await.unwrap().unwrap();
+        assert_eq!(
+            recipe.value,
+            LAND_RECIPE.as_bytes(),
+            "configured={configured}"
+        );
+        assert!(recipe.revision > previous);
+        let line = format!("Imported recipe.alpha revision {}.", recipe.revision);
+        assert!(landed.after.contains(&line), "{:?}", landed.after);
+        assert!(b.build_get("recipe.hgl-ai").await.unwrap().is_none());
+        assert!(b.build_get("recipe.beta").await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
 async fn landing_leaves_unchanged_or_superseded_configuration_alone() {
     for unchanged in [true, false] {
         let Some(h) = hub() else { return };
@@ -464,6 +519,10 @@ async fn both_landing_commands_merge_tier_one_with_a_receipt_and_no_bot() {
         .unwrap();
         let gh = FakeGh::default()
             .approved_landing(&s.full(repo), HEAD, main, &pr)
+            .on(
+                &format!("git/commits/{TEST_MERGE}"),
+                &serde_json::json!({"parents":[{"sha":main},{"sha":HEAD}]}).to_string(),
+            )
             .on("pulls/7/merge-async", MERGED_ASYNC)
             .on("pulls/7/files", &fixture("pr-files.json"))
             .on("Accept: application/vnd.github.v3.diff", &fixture("pr.diff"))
@@ -1661,7 +1720,7 @@ async fn a_landing_whose_comment_failed_is_partial_and_finished_by_its_retry() {
             .iter()
             .rfind(|call| call.contains("POST") && call.contains("issues/7/comments"))
             .unwrap()
-            .contains("Closes #980.")
+            .contains("Heads are in state/main.")
     );
     assert_eq!(landed_notes(&b).await.len(), 3, "no note sent again");
     assert!(
@@ -3918,6 +3977,10 @@ async fn delegated_landing_finishes_its_own_branch_update() {
         let tree = git(path, &["rev-parse", &format!("{candidate}^{{tree}}")]);
         let gh = FakeGh::default()
             .on("git/ref/heads/main", &serde_json::json!({"object":{"sha":main}}).to_string())
+            .on(
+                &format!("git/commits/{TEST_MERGE}"),
+                &serde_json::json!({"parents":[{"sha":main},{"sha":candidate}]}).to_string(),
+            )
             .on("git/commits/", &serde_json::json!({"sha":candidate, "tree":{"sha":tree}, "parents":[{"sha":head},{"sha":main}]}).to_string())
             .on("pulls/7/files", &fixture("pr-files.json"))
             .on("v3.diff", &fixture("pr.diff"))
@@ -4017,7 +4080,7 @@ async fn delegated_build_rig() -> Option<(GateRig, Bus)> {
         connect(&lander).await,
     );
     admin.provision().await.unwrap();
-    Some((GateRig::with_hub(h, admin, Some(builder)).await, lander))
+    Some((GateRig::with_hub(h, admin, Some(builder), 1).await, lander))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

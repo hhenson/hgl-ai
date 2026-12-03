@@ -8,7 +8,10 @@ check_repo() {
 
 # The binary authorizes the repository using the fixed configuration below.
 export LC_ALL=C
-if [ "$#" = 4 ] && [ "$1" = --release-stale ]; then
+if [ "$#" = 2 ] && [ "$1" = --check-train ]; then
+    check_repo "$2"
+    set -- gh check-train-local "$2"
+elif [ "$#" = 4 ] && [ "$1" = --release-stale ]; then
     check_repo "$2"
     action=$3
     output=$4

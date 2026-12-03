@@ -39,6 +39,12 @@ const FILE_TREE_TIMEOUT: Duration = Duration::from_secs(600);
 const ARTIFACT_TIMEOUT: Duration = Duration::from_secs(600);
 const PID_MARK: &[u8] = b"hgl-ai-pid ";
 
+/// Refresh PowerShell's `PATH` from Windows's Machine and User registry environments
+/// (plus `%USERPROFILE%\.cargo\bin` if present), because a persistent OpenSSH master
+/// keeps its startup environment and non-interactive sessions may omit User `PATH`
+/// entries where `rustup` installs Cargo.
+const PS_REFRESH_PATH: &str = "& { $p = New-Object System.Collections.Generic.List[string]; $c = if ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.cargo\\bin' }; foreach ($v in @($env:PATH) + @(foreach ($t in 'Machine','User') { try { [Environment]::GetEnvironmentVariable('Path', $t) } catch {} }) + @(if ($c -and (Test-Path -LiteralPath $c -PathType Container)) { $c })) { foreach ($e in ($v -split ';')) { if ($e -and $p -notcontains $e) { $p.Add($e) } } }; $env:PATH = $p -join ';' }";
+
 /// The remote's shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
@@ -100,8 +106,8 @@ impl Dialect {
     pub fn step(self, dir: &str, env: &[(String, String)], run: &str) -> String {
         match self {
             Dialect::PowerShell => {
-                let mut s = String::from(
-                    "$ErrorActionPreference = 'Continue'\nWrite-Output ('hgl-ai-pid ' + $PID)\n",
+                let mut s = format!(
+                    "$ErrorActionPreference = 'Continue'\nWrite-Output ('hgl-ai-pid ' + $PID)\n{PS_REFRESH_PATH}\n"
                 );
                 for (k, v) in env {
                     s.push_str(&format!("$env:{k} = {}\n", self.quote(v)));
@@ -177,7 +183,7 @@ impl Dialect {
     pub fn has_tool(self, t: &str) -> String {
         match self {
             Dialect::PowerShell => format!(
-                "if (Get-Command {} -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}",
+                "{PS_REFRESH_PATH}\nif (Get-Command {} -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}",
                 self.quote(t)
             ),
             Dialect::Posix => format!("command -v {} >/dev/null 2>&1", self.quote(t)),
@@ -187,7 +193,7 @@ impl Dialect {
     pub fn version(self, t: &str) -> String {
         match self {
             Dialect::PowerShell => format!(
-                "if (Get-Command {0} -ErrorAction SilentlyContinue) {{ & {0} --version 2>&1 | Select-Object -First 1 }}",
+                "{PS_REFRESH_PATH}\nif (Get-Command {0} -ErrorAction SilentlyContinue) {{ & {0} --version 2>&1 | Select-Object -First 1 }}",
                 self.quote(t)
             ),
             Dialect::Posix => format!(
@@ -274,7 +280,7 @@ impl Dialect {
     pub fn interactive(self, dir: &str, env: &[(String, String)]) -> String {
         match self {
             Dialect::PowerShell => {
-                let mut s = String::new();
+                let mut s = format!("{PS_REFRESH_PATH}\n");
                 for (k, v) in env {
                     s.push_str(&format!("$env:{k} = {}\n", self.quote(v)));
                 }
@@ -1640,6 +1646,46 @@ mod tests {
             "git -C 'C:/w/clones/x' 'fetch' 'origin'\nexit $LASTEXITCODE"
         );
         assert!(d.command(&"x".repeat(MAX_COMMAND)).is_err());
+    }
+
+    #[test]
+    fn powershell_refreshes_path_for_tool_lookup_and_steps() {
+        let d = Dialect::PowerShell;
+        let step = d.step(
+            "C:/w/jobs/1/src/.",
+            &[("PATH".into(), "C:/custom".into())],
+            "cargo fmt --check",
+        );
+        let refresh = step
+            .find(PS_REFRESH_PATH)
+            .expect("step refreshes PATH from Windows environment");
+        let env_set = step
+            .find("$env:PATH = 'C:/custom'")
+            .expect("step env overrides PATH");
+        assert!(refresh < env_set, "refresh runs before step env overrides");
+        assert!(d.command(&step).is_ok());
+
+        let has_cargo = d.has_tool("cargo");
+        assert!(has_cargo.starts_with(PS_REFRESH_PATH));
+        assert!(has_cargo.contains("Get-Command 'cargo'"));
+        assert!(d.command(&has_cargo).is_ok());
+
+        let ver = d.version("cargo");
+        assert!(ver.starts_with(PS_REFRESH_PATH));
+        assert!(ver.contains("Get-Command 'cargo'"));
+        assert!(d.command(&ver).is_ok());
+
+        let shell = d.interactive("C:/w/shells/1/src", &[]);
+        let b64 = shell.rsplit(' ').next().unwrap();
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        let back: Vec<u16> = raw
+            .chunks(2)
+            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .collect();
+        let decoded = String::from_utf16(&back).unwrap();
+        assert!(decoded.starts_with(PS_REFRESH_PATH));
     }
 
     #[test]

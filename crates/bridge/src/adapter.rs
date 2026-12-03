@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::proc::CmdSpec;
 
+pub(crate) mod capture;
 pub(crate) mod kimi;
 
 /// What one turn needs from its seat and task.
@@ -36,6 +37,15 @@ pub fn command(program: &Path, t: &TurnInput) -> CmdSpec {
 }
 
 pub(crate) fn command_with_policy(program: &Path, t: &TurnInput, seatbelt: bool) -> CmdSpec {
+    command_with_env(program, t, seatbelt, |key| std::env::var_os(key))
+}
+
+fn command_with_env(
+    program: &Path,
+    t: &TurnInput,
+    seatbelt: bool,
+    var: impl Fn(&str) -> Option<OsString>,
+) -> CmdSpec {
     let mut a: Vec<OsString> = Vec::new();
     let mut input = t.prompt.as_bytes().to_vec();
     let s = |a: &mut Vec<OsString>, v: &[&str]| a.extend(v.iter().map(OsString::from));
@@ -125,17 +135,9 @@ pub(crate) fn command_with_policy(program: &Path, t: &TurnInput, seatbelt: bool)
             add_dirs(&mut a);
         }
     }
-    let mut env = if t.resolved.runtime == Runtime::Agy {
-        agy_path(
-            std::env::var_os("PATH"),
-            std::env::var_os("CARGO_HOME"),
-            std::env::var_os("HOME"),
-        )
+    let mut env = cargo_path(var("PATH"), var("CARGO_HOME"), var("HOME"))
         .map(|path| vec![("PATH".into(), path)])
-        .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+        .unwrap_or_default();
     if let Some((key, value)) = hgl_ai_config::model_env(t.resolved) {
         env.push((key.into(), value.into()));
     }
@@ -152,9 +154,15 @@ pub(crate) fn command_with_policy(program: &Path, t: &TurnInput, seatbelt: bool)
     }
 }
 
-// Codex adds Cargo's bin directory to its shell PATH; agy inherits the bridge's
-// service PATH, which may have been installed without the Rust toolchain.
-fn agy_path(
+/// The `PATH` a turn's runtime is looked up on: the service's, with Cargo's `bin`.
+pub(crate) fn turn_path() -> Option<OsString> {
+    let var = |key: &str| std::env::var_os(key);
+    cargo_path(var("PATH"), var("CARGO_HOME"), var("HOME")).or_else(|| var("PATH"))
+}
+
+// Supply Cargo before the runtime starts so tool shells can inherit it without
+// relying on a login profile. Keep the service's tool search order.
+fn cargo_path(
     path: Option<OsString>,
     cargo_home: Option<OsString>,
     home: Option<OsString>,
@@ -200,6 +208,8 @@ pub struct Parsed {
     /// Any output beyond the known refusal protocol may represent work.
     pub activity: bool,
     pub error: Option<String>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
 }
 
 /// Incremental parser of one runtime's stream.
@@ -260,6 +270,8 @@ impl Parser {
                 }
             }
             Some("result") => {
+                self.p.input_tokens = v["usage"]["input_tokens"].as_u64();
+                self.p.output_tokens = v["usage"]["output_tokens"].as_u64();
                 let is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                 self.p.result_ok = Some(!is_error);
                 if is_error {
@@ -529,6 +541,7 @@ mod tests {
 
     fn resolved(runtime: Runtime, family: Family, model: &str, effort: Option<&str>) -> Resolved {
         Resolved {
+            profile: None,
             runtime,
             family,
             model: model.into(),
@@ -750,8 +763,8 @@ mod tests {
     }
 
     #[test]
-    fn agy_path_keeps_service_tools_and_adds_cargo() {
-        let path = agy_path(Some("/usr/bin:/bin".into()), None, Some("/user".into())).unwrap();
+    fn cargo_path_keeps_service_tools_and_adds_cargo() {
+        let path = cargo_path(Some("/usr/bin:/bin".into()), None, Some("/user".into())).unwrap();
         assert_eq!(
             std::env::split_paths(&path).collect::<Vec<_>>(),
             [
@@ -760,16 +773,45 @@ mod tests {
                 PathBuf::from("/user/.cargo/bin")
             ]
         );
-        let path = agy_path(Some(path), Some("/opt/rust".into()), Some("/user".into())).unwrap();
+        let path = cargo_path(Some(path), Some("/opt/rust".into()), Some("/user".into())).unwrap();
         assert!(std::env::split_paths(&path).any(|p| p == Path::new("/opt/rust/bin")));
-        let path = agy_path(
+        let path = cargo_path(
             Some("/user/.cargo/bin:/bin".into()),
             None,
             Some("/user".into()),
         )
         .unwrap();
         assert_eq!(std::env::split_paths(&path).count(), 2);
-        assert!(agy_path(None, None, Some("/user".into())).is_none());
+        assert!(cargo_path(None, None, Some("/user".into())).is_none());
+    }
+
+    #[test]
+    fn kimi_turn_gets_the_same_cargo_path_as_other_runtimes() {
+        for (runtime, family, model) in [
+            (Runtime::Kimi, Family::Kimi, "kimi-code/k3.1-pro"),
+            (Runtime::Agy, Family::Gemini, "gemini-4-carbon"),
+            (Runtime::Claude, Family::Claude, "claude-opus-5-5"),
+            (Runtime::Codex, Family::Gpt, "gpt-6.2-sol"),
+        ] {
+            let r = resolved(runtime, family, model, None);
+            let t = TurnInput {
+                prompt: "PROMPT",
+                resolved: &r,
+                resume: None,
+                cwd: Path::new("/x"),
+                writable: &[],
+            };
+            let c = command_with_env(Path::new(runtime.as_str()), &t, false, |key| match key {
+                "PATH" => Some("/usr/bin:/bin".into()),
+                "HOME" => Some("/user".into()),
+                _ => None,
+            });
+            assert!(
+                c.env
+                    .contains(&("PATH".into(), "/usr/bin:/bin:/user/.cargo/bin".into())),
+                "{runtime} turn is missing its Cargo-aware PATH"
+            );
+        }
     }
 
     #[test]
@@ -790,13 +832,6 @@ mod tests {
             writable: &w,
         };
         let c = command(Path::new("agy"), &t);
-        if let Some(expected) = agy_path(
-            std::env::var_os("PATH"),
-            std::env::var_os("CARGO_HOME"),
-            std::env::var_os("HOME"),
-        ) {
-            assert!(c.env.contains(&("PATH".into(), expected)));
-        }
         let line = std::str::from_utf8(&c.input).unwrap();
         assert!(
             line.ends_with('\n') && line.lines().count() == 1,

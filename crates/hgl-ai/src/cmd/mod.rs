@@ -2,6 +2,7 @@
 //! 3 a gate not satisfied, 10 hub unreachable.
 
 pub mod agent;
+mod audit;
 pub mod bridge;
 pub mod build;
 pub mod builder;
@@ -14,6 +15,7 @@ pub mod note;
 pub mod owner;
 pub mod precheck;
 pub mod route;
+pub mod runbook;
 pub mod screen;
 pub mod seat;
 pub mod server;
@@ -21,6 +23,7 @@ pub mod slack;
 pub mod state;
 pub mod tree;
 pub mod usage;
+pub mod work;
 
 use std::path::PathBuf;
 

@@ -12,11 +12,12 @@ use sha2::{Digest, Sha256};
 pub mod precheck;
 pub mod redact;
 pub mod routing;
+pub mod runbook;
 pub mod screen;
 pub mod usage;
 pub use usage::{
-    KV_USAGE, QuotaRefusal, STREAM_USAGE, USAGE_PREFIX, UsageBucket, UsageLabel, UsageRecord,
-    account_fingerprint, check_account, check_label, usage_key, usage_label_key,
+    KV_USAGE, ProviderTurnUsage, QuotaRefusal, STREAM_USAGE, USAGE_PREFIX, UsageBucket, UsageLabel,
+    UsageRecord, account_fingerprint, check_account, check_label, usage_key, usage_label_key,
 };
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -64,6 +65,7 @@ mod power;
 mod records;
 pub use power::{NodePolicy, Power};
 mod seat;
+pub mod turns;
 
 pub use kinds::*;
 pub use names::*;
@@ -399,12 +401,14 @@ mod tests {
             class_seq: Some(3),
             seq: Some(3),
             handoff_seq: Some(3),
+            assign_done_seq: None,
         };
         let mut held = listed.clone();
         held.families = vec![Family::Claude, Family::Gpt];
         held.class = Some(TaskClass::Standard);
         held.class_seq = Some(9);
         held.handoff_seq = Some(9);
+        held.assign_done_seq = Some(3);
         held.size_bytes = 1;
 
         let mut m = listed.clone();
@@ -412,6 +416,7 @@ mod tests {
         assert_eq!(m.families, [Family::Gpt, Family::Claude]);
         assert_eq!((m.class, m.class_seq), (Some(TaskClass::Standard), Some(9)));
         assert_eq!(m.handoff_seq, Some(9));
+        assert_eq!(m.assign_done_seq, Some(3));
         assert_eq!(m.size_bytes, 7, "the listing measures the size");
 
         // A fresher listing is kept whole.

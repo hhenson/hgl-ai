@@ -8,10 +8,7 @@ async fn a_note_sent_before_its_task_ended_is_acked_without_a_turn() {
     let assign = note(Kind::Assign, "w1", 20, "[claude] Assign: demo#20 Twenty");
     let a = h.bus.push("w1", assign.clone());
     eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
-    let l = h.bus.push(
-        "w1",
-        note(Kind::Landed, "w1", 20, "[claude] Landed: demo#20"),
-    );
+    let l = h.bus.push("w1", landed_for(&h, "w1", 20, false));
     eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
     let dir = h.work().join("w1/demo-20");
     assert!(!dir.exists());
@@ -53,10 +50,7 @@ async fn a_seat_moved_to_another_host_keeps_its_ended_tasks() {
     );
     let a = h.bus.push("w1", assign.clone());
     eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
-    let l = h.bus.push(
-        "w1",
-        note(Kind::Landed, "w1", 21, "[claude] Landed: demo#21"),
-    );
+    let l = h.bus.push("w1", landed_for(&h, "w1", 21, false));
     eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
     assert_eq!(
         h.bus.ended("w1", "demo", 21),
@@ -119,10 +113,7 @@ async fn ended_tasks_wait_for_the_hub() {
 
     // The end cannot be recorded: the tree goes at once, the note is held and done again.
     h.bus.ended_down(false, true);
-    let l = h.bus.push(
-        "w1",
-        note(Kind::Landed, "w1", 22, "[claude] Landed: demo#22"),
-    );
+    let l = h.bus.push("w1", landed_for(&h, "w1", 22, false));
     eventually("landed held", || {
         h.bus.progressed(l) && !h.work().join("w1/demo-22").exists()
     })
@@ -152,7 +143,7 @@ async fn a_redelivered_end_leaves_a_restarted_task_running() {
     let assign = note(Kind::Assign, "w1", 40, "[claude] Assign: demo#40 Forty");
     let a = h.bus.push("w1", assign.clone());
     eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
-    let landed = note(Kind::Landed, "w1", 40, "[claude] Landed: demo#40");
+    let landed = landed_for(&h, "w1", 40, false);
     let l = h.bus.push("w1", landed.clone());
     eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
     let dir = h.work().join("w1/demo-40");
@@ -187,10 +178,7 @@ async fn an_end_redelivered_before_it_was_recorded_leaves_a_restart_alone() {
     let a = h.bus.push("w1", assign.clone());
     eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
     h.bus.ended_down(false, true);
-    let l = h.bus.push(
-        "w1",
-        note(Kind::Landed, "w1", 41, "[claude] Landed: demo#41"),
-    );
+    let l = h.bus.push("w1", landed_for(&h, "w1", 41, false));
     let dir = h.work().join("w1/demo-41");
     eventually("landed held, its tree removed", || !dir.exists()).await;
     assert!(h.bus.events(l).is_empty(), "{:?}", h.bus.events(l));
@@ -232,7 +220,7 @@ async fn a_late_end_hands_back_the_newer_notes_of_the_turn_it_stops() {
     );
     eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
     // Sent next, delivered after the question below.
-    let landed = note(Kind::Landed, "w1", 50, "[claude] Landed: demo#50");
+    let landed = landed_for(&h, "w1", 50, false);
     let l = h.bus.push("nobody", landed.clone());
     let q = h.bus.push(
         "w1",
@@ -252,6 +240,545 @@ async fn a_late_end_hands_back_the_newer_notes_of_the_turn_it_stops() {
     assert_eq!(
         calls[2].cwd,
         h.work().join("w1/_inbox").display().to_string()
+    );
+    stop(tx, j).await;
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn landing_one_branch_keeps_another_tree_for_the_same_issue() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let mut cfg = h.cfg.clone();
+    let mut second_seat = cfg.seats[0].clone();
+    second_seat.name = seat("w2");
+    cfg.seats.push(second_seat);
+    let (tx, j) = h.start_with(&cfg, &["w1", "w2"]);
+    for seat in ["w1", "w2"] {
+        let a = h.bus.push(
+            seat,
+            note(Kind::Assign, seat, 626, "[codex] Assign: demo#626 Fix"),
+        );
+        eventually("assign acked", || h.bus.events(a) == [Ev::Ack]).await;
+    }
+    let first = h.work().join("w1/demo-626");
+    let second = h.work().join("w2/demo-626");
+    let branch = hgl_ai_tree::read_task(&first).unwrap().branch.unwrap();
+    let mut other = hgl_ai_tree::read_task(&second).unwrap();
+    other.branch = Some("codex/q626-other-pr".into());
+    hgl_ai_tree::write_task(&second, &other).unwrap();
+    for seat in ["w1", "w2"] {
+        let mut landed = note(Kind::Landed, seat, 626, "[codex] Landed: demo#7");
+        landed.branch = Some(branch.clone());
+        landed.head = Some("a".repeat(40));
+        let l = h.bus.push(seat, landed);
+        eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
+    }
+    assert!(!first.exists());
+    assert!(second.exists(), "the other PR's tree must remain");
+    assert_eq!(h.bus.ended("w2", "demo", 626), None);
+    stop(tx, j).await;
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn branchless_landing_does_not_remove_an_unidentified_tree() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 627, "[codex] Assign: demo#627"),
+    );
+    eventually("assigned", || h.bus.events(a) == [Ev::Ack]).await;
+    let l = h.bus.push(
+        "w1",
+        note(Kind::Landed, "w1", 627, "[codex] Landed: demo#20"),
+    );
+    eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
+    assert!(h.work().join("w1/demo-627").exists());
+    assert_eq!(h.bus.ended("w1", "demo", 627), None);
+    stop(tx, j).await;
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn landing_leaves_a_tree_checked_out_on_another_branch() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 628, "[codex] Assign: demo#628"),
+    );
+    eventually("assigned", || h.bus.events(a) == [Ev::Ack]).await;
+    let dir = h.work().join("w1/demo-628");
+    let landed = landed_for(&h, "w1", 628, false);
+    h.git
+        .run(&dir.join("src"), ["checkout", "-b", "claude/other-pr"])
+        .unwrap();
+    let l = h.bus.push("w1", landed);
+    eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
+    assert!(dir.join("src").exists());
+    assert_eq!(h.bus.ended("w1", "demo", 628), None);
+    stop(tx, j).await;
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn landing_resumes_a_removal_with_its_record_set_aside() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 629, "[codex] Assign: demo#629"),
+    );
+    eventually("assigned", || h.bus.events(a) == [Ev::Ack]).await;
+    let dir = h.work().join("w1/demo-629");
+    let landed = landed_for(&h, "w1", 629, false);
+    std::fs::rename(
+        dir.join(hgl_ai_tree::TASK_FILE),
+        dir.join(hgl_ai_tree::REMOVING_FILE),
+    )
+    .unwrap();
+    std::fs::write(dir.join(hgl_ai_tree::TASK_FILE), "invalid").unwrap();
+    assert!(hgl_ai_tree::read_task_or_removing(&dir).is_err());
+    std::fs::remove_file(dir.join(hgl_ai_tree::TASK_FILE)).unwrap();
+    let l = h.bus.push("w1", landed);
+    eventually("landed acked", || h.bus.events(l) == [Ev::Ack]).await;
+    assert!(!dir.exists());
+    stop(tx, j).await;
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_controller_or_coordinator_can_end_a_task() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 630, "[claude] Assign: demo#630"),
+    );
+    eventually("assigned", || h.bus.events(a) == [Ev::Ack]).await;
+    let dir = h.work().join("w1/demo-630");
+    for kind in [Kind::Closed, Kind::Landed] {
+        let mut forged = note(kind, "w1", 630, "[w2] task ended");
+        forged.sender = seat("w2");
+        let n = h.bus.push("w1", forged);
+        eventually("foreign end terminated", || h.bus.events(n) == [Ev::Term]).await;
+        assert!(dir.exists());
+        assert_eq!(h.bus.ended("w1", "demo", 630), None);
+    }
+    let n = h.bus.push(
+        "w1",
+        note(Kind::Closed, "w1", 630, "[claude] Closed: demo#630"),
+    );
+    eventually("controller end acked", || h.bus.events(n) == [Ev::Ack]).await;
+    assert!(!dir.exists());
+    assert_eq!(h.bus.ended("w1", "demo", 630), Some(n));
+    let a = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 631, "[claude] Assign: demo#631"),
+    );
+    eventually("second assignment", || h.bus.events(a) == [Ev::Ack]).await;
+    let mut closed = note(Kind::Closed, "w1", 631, "[coord] Closed: demo#631");
+    closed.sender = seat("coord");
+    let n = h.bus.push("w1", closed);
+    eventually("coordinator end acked", || h.bus.events(n) == [Ev::Ack]).await;
+    assert!(!h.work().join("w1/demo-631").exists());
+    assert_eq!(h.bus.ended("w1", "demo", 631), Some(n));
+    stop(tx, j).await;
+}
+
+#[cfg(feature = "integration-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retried_landing_records_its_end_before_ack_with_a_different_restart() {
+    let mut h = harness();
+    h.opts.hub_retry = Duration::from_millis(100);
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let (tx, j) = h.start(&["w1"]);
+    let assign = note(Kind::Assign, "w1", 632, "[claude] Assign: demo#632");
+    let a = h.bus.push("w1", assign.clone());
+    eventually("initial assignment", || h.bus.events(a) == [Ev::Ack]).await;
+    h.bus.ended_down(false, true);
+    let l = h.bus.push("w1", landed_for(&h, "w1", 632, false));
+    let dir = h.work().join("w1/demo-632");
+    eventually("removal and failed end write", || {
+        !dir.exists() && h.bus.ended_put_attempts() > 0
+    })
+    .await;
+    assert!(h.bus.events(l).is_empty());
+    let again = h.bus.push("w1", assign);
+    eventually("restart assigned", || h.bus.events(again) == [Ev::Ack]).await;
+    let src = dir.join("src");
+    h.git
+        .run(&src, ["checkout", "-b", "claude/other-pr"])
+        .unwrap();
+    let mut file = hgl_ai_tree::read_task(&dir).unwrap();
+    file.branch = Some("claude/other-pr".into());
+    file.local_branch = None;
+    hgl_ai_tree::write_task(&dir, &file).unwrap();
+    let before = h.bus.ended_put_attempts();
+    eventually("retry attempts the hub write or acks", || {
+        h.bus.ended_put_attempts() > before || h.bus.events(l).contains(&Ev::Ack)
+    })
+    .await;
+    assert!(
+        h.bus.events(l).is_empty(),
+        "no ack before the hub records the end"
+    );
+    assert!(h.bus.ended_put_attempts() > before);
+    assert!(dir.exists());
+    h.bus.ended_down(false, false);
+    eventually("end recorded and acked", || h.bus.events(l) == [Ev::Ack]).await;
+    assert_eq!(h.bus.ended("w1", "demo", 632), Some(l));
+    assert_eq!(
+        hgl_ai_tree::read_task(&dir).unwrap().branch.as_deref(),
+        Some("claude/other-pr")
+    );
+    assert_eq!(hgl_ai_tree::read_task(&dir).unwrap().seq, Some(again));
+    stop(tx, j).await;
+}
+
+/// hgl-ai#467 (PC-10): duplicate `assign` and `closed` deliveries in `assign`-then-`closed`
+/// order across bridge restarts produce one turn, one tree, one duplicate report per dropped
+/// `assign` to its sender, one cleanup receipt, and allow a genuine later reassignment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplicate_assign_then_closed_across_restart_runs_once_and_allows_reassignment() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let dir = h.work().join("w1/demo-467");
+
+    let mut assign = note(Kind::Assign, "w1", 467, "[triage] Assign: demo#467 Fix dup");
+    assign.sender = seat("triage");
+    let closed = note(Kind::Closed, "w1", 467, "[claude] Closed: demo#467");
+
+    // Bridge #1: initial assign succeeds; duplicate assign while held is dropped and reported once.
+    let (tx, j) = h.start(&["w1"]);
+    let a1 = h.bus.push("w1", assign.clone());
+    eventually("initial assign acked", || h.bus.events(a1) == [Ev::Ack]).await;
+    assert_eq!(h.calls("codex").len(), 1);
+    assert!(dir.exists());
+    assert_eq!(
+        hgl_ai_tree::read_task(&dir).unwrap().assign_done_seq,
+        Some(a1)
+    );
+    assert_eq!(
+        h.bus.trees()["build-1.w1.demo-467"].assign_done_seq,
+        Some(a1)
+    );
+
+    let a2 = h.bus.push("w1", assign.clone());
+    eventually("duplicate assign acked", || h.bus.events(a2) == [Ev::Ack]).await;
+    // Redelivering the duplicate assign reports nothing a second time.
+    h.bus.redeliver("w1", a2, assign.clone());
+    eventually("duplicate assign redelivery acked", || {
+        h.bus.events(a2) == [Ev::Ack, Ev::Ack]
+    })
+    .await;
+    assert_eq!(h.calls("codex").len(), 1, "no second turn while held");
+    let drops_a2: Vec<_> = h
+        .bus
+        .sent_containing(&format!("dropped duplicate `assign` (seq {a2})"))
+        .into_iter()
+        .collect();
+    assert_eq!(drops_a2.len(), 1, "reported once to sender: {drops_a2:?}");
+    assert_eq!(drops_a2[0].recipient.as_str(), "triage");
+    stop(tx, j).await;
+
+    // Bridge #2 (restart between assign and closed): redelivered a1 (lost ack) and a new
+    // duplicate assign before closed are both dropped without a second turn; closed ends once.
+    let (tx, j) = h.start(&["w1"]);
+    h.bus.redeliver("w1", a1, assign.clone());
+    eventually("redelivered completed assign acked", || {
+        h.bus.events(a1) == [Ev::Ack, Ev::Ack]
+    })
+    .await;
+    let a3 = h.bus.push("w1", assign.clone());
+    eventually("post-restart duplicate assign acked", || {
+        h.bus.events(a3) == [Ev::Ack]
+    })
+    .await;
+    assert_eq!(h.calls("codex").len(), 1, "still one turn across restart");
+    assert_eq!(
+        h.bus
+            .sent_containing(&format!("dropped duplicate `assign` (seq {a1})"))
+            .len(),
+        1
+    );
+    assert_eq!(
+        h.bus
+            .sent_containing(&format!("dropped duplicate `assign` (seq {a3})"))
+            .len(),
+        1
+    );
+
+    let c1 = h.bus.push("w1", closed.clone());
+    eventually("closed acked", || h.bus.events(c1) == [Ev::Ack]).await;
+    assert!(!dir.exists(), "tree removed on closed");
+    assert!(!h.bus.trees().contains_key("build-1.w1.demo-467"));
+    assert_eq!(h.bus.ended("w1", "demo", 467), Some(c1));
+    assert_eq!(
+        h.bus.sent_containing("Cleanup: demo#467").len(),
+        1,
+        "one cleanup receipt"
+    );
+
+    // Duplicate delivery of closed and a second closed note are idempotent.
+    h.bus.redeliver("w1", c1, closed.clone());
+    eventually("redelivered closed acked", || {
+        h.bus.events(c1) == [Ev::Ack, Ev::Ack]
+    })
+    .await;
+    let c2 = h.bus.push("w1", closed);
+    eventually("second closed acked", || h.bus.events(c2) == [Ev::Ack]).await;
+    assert_eq!(
+        h.bus.sent_containing("Cleanup: demo#467").len(),
+        1,
+        "still one cleanup receipt"
+    );
+    stop(tx, j).await;
+
+    // Bridge #3 (restart after closed): older assign stays dropped with no extra report,
+    // and a genuinely later reassignment starts a fresh turn and tree.
+    let (tx, j) = h.start(&["w1"]);
+    h.bus.redeliver("w1", a1, assign.clone());
+    eventually("stale assign acked after restart", || {
+        h.bus.events(a1).len() == 3
+    })
+    .await;
+    assert_eq!(h.calls("codex").len(), 1, "no turn for stale assign");
+    assert!(!dir.exists(), "no tree for stale assign");
+    assert_eq!(
+        h.bus
+            .sent_containing(&format!("dropped duplicate `assign` (seq {a1})"))
+            .len(),
+        1,
+        "not reported a second time across restart"
+    );
+
+    let a4 = h.bus.push("w1", assign);
+    eventually("genuine reassignment runs", || {
+        h.bus.events(a4) == [Ev::Ack]
+    })
+    .await;
+    assert_eq!(h.calls("codex").len(), 2, "genuine reassignment ran");
+    assert!(dir.exists(), "fresh tree created");
+    assert_eq!(hgl_ai_tree::read_task(&dir).unwrap().seq, Some(a4));
+    assert_eq!(
+        hgl_ai_tree::read_task(&dir).unwrap().assign_done_seq,
+        Some(a4)
+    );
+    stop(tx, j).await;
+}
+
+/// hgl-ai#467 (PC-10): `closed` arrives BEFORE an older `assign`, with a bridge restart in
+/// between: zero turns and zero trees for the older `assign`, reported once to its sender,
+/// and a genuine later reassignment still runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closed_before_older_assign_across_restart_runs_no_turn_and_allows_reassignment() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let dir = h.work().join("w1/demo-468");
+
+    let mut assign = note(Kind::Assign, "w1", 468, "[triage] Assign: demo#468 Order");
+    assign.sender = seat("triage");
+    // Assign gets the lower stream sequence, but closed is delivered first.
+    let a1 = h.bus.push("nobody", assign.clone());
+    let closed = note(Kind::Closed, "w1", 468, "[claude] Closed: demo#468");
+
+    let (tx, j) = h.start(&["w1"]);
+    let c1 = h.bus.push("w1", closed.clone());
+    eventually("closed acked first", || h.bus.events(c1) == [Ev::Ack]).await;
+    assert_eq!(h.bus.ended("w1", "demo", 468), Some(c1));
+    assert!(!dir.exists());
+    assert!(h.calls("codex").is_empty());
+    // Duplicate delivery of closed before restart.
+    h.bus.redeliver("w1", c1, closed);
+    eventually("closed redelivery acked", || {
+        h.bus.events(c1) == [Ev::Ack, Ev::Ack]
+    })
+    .await;
+    stop(tx, j).await;
+
+    // Bridge #2 (restart between closed and older assign): older assign is dropped without a
+    // turn or tree and reported once to sender; genuine later reassignment runs.
+    let (tx, j) = h.start(&["w1"]);
+    h.bus.redeliver("w1", a1, assign.clone());
+    eventually("older assign dropped", || h.bus.events(a1) == [Ev::Ack]).await;
+    h.bus.redeliver("w1", a1, assign.clone());
+    eventually("older assign redelivery dropped", || {
+        h.bus.events(a1) == [Ev::Ack, Ev::Ack]
+    })
+    .await;
+    assert!(h.calls("codex").is_empty(), "no turn for older assign");
+    assert!(!dir.exists(), "no tree for older assign");
+    let drops = h
+        .bus
+        .sent_containing(&format!("dropped duplicate `assign` (seq {a1})"));
+    assert_eq!(drops.len(), 1, "reported once: {drops:?}");
+    assert_eq!(drops[0].recipient.as_str(), "triage");
+    assert!(
+        drops[0].body.contains(&format!("end at seq {c1}")),
+        "{}",
+        drops[0].body
+    );
+
+    let a2 = h.bus.push("w1", assign);
+    eventually("later reassignment acked", || h.bus.events(a2) == [Ev::Ack]).await;
+    assert_eq!(h.calls("codex").len(), 1, "reassignment ran once");
+    assert!(dir.exists());
+    assert_eq!(hgl_ai_tree::read_task(&dir).unwrap().seq, Some(a2));
+    stop(tx, j).await;
+}
+
+/// hgl-ai#467: a duplicate `assign` arriving while the first is running or queued is dropped
+/// immediately without starting a second turn; an unfinished `assign` interrupted before
+/// clean completion still retries, unless `closed` arrives across the restart first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplicate_assign_while_active_or_queued_and_midturn_restart_with_closed() {
+    let h = harness();
+    let gate = h.calls.join("go");
+    h.script(
+        "codex",
+        &format!(
+            "case \"$(pwd)\" in *demo-469*) while [ ! -e '{g}' ]; do sleep 0.05; done;; esac\ncat '{f}'",
+            g = gate.display(),
+            f = fixture("codex-ok.jsonl")
+        ),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let a1 = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 469, "[claude] Assign: demo#469 Active"),
+    );
+    eventually("active turn started", || h.calls("codex").len() == 1).await;
+
+    // Duplicate assign while turn is running.
+    let dup_running = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 469, "[claude] Assign: demo#469 Dup"),
+    );
+    eventually("running duplicate acked", || {
+        h.bus.events(dup_running) == [Ev::Ack]
+    })
+    .await;
+
+    // Two assigns for a second issue queued while w1 is busy: second is dropped immediately.
+    let q1 = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 470, "[claude] Assign: demo#470 First"),
+    );
+    let q2 = h.bus.push(
+        "w1",
+        note(Kind::Assign, "w1", 470, "[claude] Assign: demo#470 Second"),
+    );
+    eventually("queued duplicate acked", || h.bus.events(q2) == [Ev::Ack]).await;
+    assert_eq!(
+        h.bus
+            .sent_containing(&format!("dropped duplicate `assign` (seq {dup_running})"))
+            .len(),
+        1
+    );
+    assert_eq!(
+        h.bus
+            .sent_containing(&format!("dropped duplicate `assign` (seq {q2})"))
+            .len(),
+        1
+    );
+
+    // Release demo#469: demo#469 finishes once, demo#470 runs once.
+    std::fs::write(&gate, "").unwrap();
+    eventually("both tasks finish", || {
+        h.bus.events(a1) == [Ev::Ack] && h.bus.events(q1) == [Ev::Ack]
+    })
+    .await;
+    assert_eq!(h.calls("codex").len(), 2, "one turn per issue");
+    stop(tx, j).await;
+
+    // Mid-turn shutdown on demo#471 -> tree exists with assign_done_seq == None.
+    // Restart + closed before redelivery removes tree and drops the redelivered assign.
+    let gate2 = h.calls.join("go2");
+    let pid = h.calls.join("pid471");
+    h.script(
+        "codex",
+        &format!(
+            "if [ \"$n\" -eq 3 ]; then echo $$ > '{p}.new' && mv '{p}.new' '{p}'; while [ ! -e '{g}' ]; do sleep 0.05; done; fi\ncat '{f}'",
+            p = pid.display(),
+            g = gate2.display(),
+            f = fixture("codex-ok.jsonl")
+        ),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    let assign_471 = note(Kind::Assign, "w1", 471, "[claude] Assign: demo#471 Mid");
+    let a471 = h.bus.push("w1", assign_471.clone());
+    eventually("471 running", || pid.exists()).await;
+    let dir471 = h.work().join("w1/demo-471");
+    assert_eq!(
+        hgl_ai_tree::read_task(&dir471).unwrap().assign_done_seq,
+        None
+    );
+    // Stop bridge mid-turn: a471 is naked, not acked.
+    stop(tx, j).await;
+    assert!(dir471.exists());
+
+    // Push closed before restart (so closed arrives while a471 is awaiting redelivery).
+    let c471 = h.bus.push(
+        "w1",
+        note(Kind::Closed, "w1", 471, "[claude] Closed: demo#471"),
+    );
+    let (tx, j) = h.start(&["w1"]);
+    eventually("closed removes mid-turn tree", || {
+        h.bus.events(c471) == [Ev::Ack] && !dir471.exists()
+    })
+    .await;
+    // Redelivering a471 now must drop without running a second turn.
+    h.bus.redeliver("w1", a471, assign_471.clone());
+    eventually("redelivered a471 dropped", || {
+        h.bus.events(a471).last() == Some(&Ev::Ack)
+    })
+    .await;
+    assert_eq!(h.calls("codex").len(), 3, "no second turn for 471");
+    assert!(!dir471.exists());
+    // Genuine later reassignment runs.
+    let a471_new = h.bus.push("w1", assign_471);
+    eventually("471 reassigned", || h.bus.events(a471_new) == [Ev::Ack]).await;
+    assert_eq!(h.calls("codex").len(), 4);
+    assert!(dir471.exists());
+    stop(tx, j).await;
+}
+
+/// hgl-ai#467: a seat moved to another host sees its live tree in `HGL_TREES` and drops a
+/// duplicate `assign` without creating a second tree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplicate_assign_on_another_host_is_dropped_via_tree_registry() {
+    let h = harness();
+    h.script("codex", &format!("cat '{}'", fixture("codex-ok.jsonl")));
+    let assign = note(Kind::Assign, "w1", 472, "[claude] Assign: demo#472 Moved");
+
+    let (tx, j) = h.start(&["w1"]);
+    let a1 = h.bus.push("w1", assign.clone());
+    eventually("a1 acked", || h.bus.events(a1) == [Ev::Ack]).await;
+    assert_eq!(h.calls("codex").len(), 1);
+    stop(tx, j).await;
+
+    // Move w1 to build-2 (no local tree under build-2/work/w1/demo-472).
+    let b = h.other_host("build-2");
+    let (tx, j) = h.start_with(&b, &["w1"]);
+    let a2 = h.bus.push("w1", assign);
+    eventually("a2 dropped on build-2", || h.bus.events(a2) == [Ev::Ack]).await;
+    assert_eq!(h.calls("codex").len(), 1, "no second turn on build-2");
+    assert!(
+        !h.root.join("build-2/work/w1/demo-472").exists(),
+        "no second tree on build-2"
+    );
+    assert_eq!(
+        h.bus
+            .sent_containing(&format!("dropped duplicate `assign` (seq {a2})"))
+            .len(),
+        1
     );
     stop(tx, j).await;
 }

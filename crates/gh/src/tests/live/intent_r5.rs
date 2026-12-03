@@ -1142,8 +1142,14 @@ async fn r2_a_later_failure_keeps_an_earlier_unanswered_request() {
     let l = land::merge_once(&gh, &s, &b, "alpha", 7, HEAD, &k)
         .await
         .unwrap();
+    assert_eq!(
+        l.outcome.kind(),
+        G::Blocked,
+        "{}; calls: {:?}",
+        l.outcome.line,
+        gh.calls()
+    );
     assert_polled_once(&gh);
-    assert_eq!(l.outcome.kind(), G::Blocked, "{}", l.outcome.line);
     let rec = record(&b).await.expect("kept");
     assert_eq!(
         (rec.sent, rec.uuid.as_deref(), rec.by),
@@ -1843,6 +1849,15 @@ fn retirement_reads_only_the_record() {
         intent.mark(s);
     }
     assert!(!crate::intent::retirable(&intent), "no merge");
+    // A train landing is the coordinator's; retire leaves the lander to discharge (hgl-ai#715).
+    let mut train = Progress::recorded(HEAD, Some(MERGE)).of(Lander::Coordinator);
+    for s in crate::intent::STEPS {
+        train.mark(s);
+    }
+    assert!(
+        crate::intent::retirable(&train),
+        "any lander's finished record"
+    );
 }
 
 /// Section 2, I4: every GitHub call under the lock, reads included, comes after the lease

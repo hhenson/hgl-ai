@@ -64,7 +64,7 @@ In practice:
   issues, folds duplicates, keeps the claimable backlog ordered, and batches
   questions for the owner into one labelled list. Gives every task its class
   (simple, standard or complex, §3), which picks the seat, and so the model, that does it. Writes no
-  code. Workers claim only what triage labelled ready.
+  code. Workers claim issues with the repository’s ready or priority label.
 - **ROLE-4 — Architect** (seat `architect`). Works with the owner, through the owner
   channel (`docs/owner.md`), to expand features and to engineer refactoring and design
   cleanup: makes the code more efficient and the design simpler. Writes the design
@@ -73,6 +73,8 @@ In practice:
   is agreed splits it into bounded tasks for triage, in an order that keeps `main` working
   (quiet windows on hot files). Does not approve or merge; implements only a spike that
   proves a design, never on `main` directly (HPH, 2026-11-27).
+  Records that an owner-bar PR matches the agreed design with
+  `hgl-ai gh signoff REPO PR HEAD --body-file FILE`.
 - **ROLE-5 — Implementor** (`w1`..`wN`). One bounded issue at a time in the
   worktree its bridge made. Runs formatting, lints and tests under the memory
   cap before `ready` with the exact head. Answers a `sendback` with new
@@ -102,6 +104,28 @@ In practice:
   changes the code under build. It gets no seat role while seats share their host's
   hub credential (hgl-ai#16); until then a build that is *not run* goes to the
   controller.
+
+- **ROLE-21 — No direct GitHub access** (the rule is agreed; its mechanism is
+  proposed and not implemented, [design.md](design.md) §11, hgl-ai#755). HPH,
+  2026-12-02: "Github access is not meant to be available directly to agents. The
+  bridge is meant to handle checkout and check-in of branches. Status checks etc.
+  should be going through the bridge / hub." GitHub is reached only by the bridge, the
+  hub services and the builders. No agent, in a bridge turn or an interactive session,
+  holds a GitHub credential. An agent reads GitHub from hub state and writes by
+  asking: each write is one operation the bridge or a hub service carries out,
+  stamped with the asking seat and recorded.
+
+  | Role | Reads from hub state | Asks for |
+  | --- | --- | --- |
+  | Implementor | its issue and pull request, their threads and checks | checkpoint, description, Ready, Blocked, a thread reply, a re-run on its own pull request |
+  | Reviewer | the pull request, its threads and checks | the review at its exact head with the receipt, thread replies and dismissals |
+  | Triage | the backlog, issues and their comments | labels, issue edits, slices, duplicates closed |
+  | Architect | issues, pull requests and reviews | design issues and slices, the sign-off; on an assigned design, the work verbs of an implementor |
+  | Controller | all of it | approve, sendback, bot request, tier and other labels, re-runs, landing, batches, pins, releases |
+  | Every seat | every mirrored item | a stamped comment, a new unlabelled issue (ROLE-13), `risk-high` |
+
+  Until a role's cut-over (design.md §11.6) the text of ROLE-2 to ROLE-6 and the skill
+  describe what that role still does itself.
 
 ## 2. Gates
 
@@ -133,9 +157,10 @@ In practice:
   at its exact head from a model family that did not work on the task, or a
   receipt that carries from a reviewed parent. The bridges record the authors'
   families in `HGL_TREES`. Set `[github.gate.<repo>] review_receipt = false` to
-  exempt a repository. When the optional review bot is configured, its open P0 and P1
-  threads at the landing head or along the verified receipt-carry chain also
-  block. Set `[github] review_bot = ""` to
+  exempt a repository. An architect can sign off on an owner-bar PR they authored.
+  The sign-off family counts among the author families. When the optional review
+  bot is configured, its open P0 and P1 threads at the landing head or along the
+  verified receipt-carry chain also block. Set `[github] review_bot = ""` to
   disable it. The coordinator sends the open threads at the current head to the
   reviewer, who replies to each thread and sends back fixes, defers to an issue,
   or dismisses the finding. For hgl-ai a receipt carries from a first-parent
@@ -144,7 +169,10 @@ In practice:
   `main`, or the head of the train car ahead once that car has landed (HPH
   2026-11-29, hgl-ai#231; CI still runs at the new head); an empty
   remerge-diff, or one that touches only the conflicting documentation files (HPH
-  2026-11-28, hgl-ai#215). Any other merge edit needs review. A conflict resolved in any other file (code, tests,
+  2026-11-28, hgl-ai#215). A merge carries only if main's changes since the merge base
+  touch no file the pull request changed, documentation excepted: a conflict-free merge
+  can still change what a reviewed edit means (hgl-ai#606), and such a merge needs a
+  merge-only review. Any other merge edit needs review. A conflict resolved in any other file (code, tests,
   `Cargo.lock`, configuration) needs a receipt for that merge covering the resolution
   only, and only when a clean receipt already covers the work before the merge; an
   intervening non-merge commit needs a fresh receipt. A findings receipt at any merge
@@ -279,6 +307,7 @@ Assignment agreed with the owner, 2026-11-27 (HPH: "lets use that for now"), fro
 | Implementation, cross-cutting refactors (analyser, IR) | Opus high | Astra 6.2 xhigh | Terra |
 | Implementation, tooling (hgl-ai, scripts, CI) | Opus high | Sol 6.2 xhigh | — |
 | Review (gate) | Neon xhigh or Carbon high | Astra 6.2 xhigh (fast) | Opus (lenient verdicts) |
+| Review (specification and Core) | Astra 6.2 high | Carbon high | — |
 | Review (design, code, logic) | Carbon high | Neon xhigh | — |
 | Build agent, mechanical | Sol 6.2 high | Hydrogen high | — |
 | Coordinator, bridge, builder, merge queue | no model | — | — |
@@ -303,23 +332,29 @@ bridge records the class with the task and names it in the prompt (PROTO-21). A 
 to a seat for a higher class in one step, `hgl-ai gh sendback REPO PR HEAD --class C --to
 SEAT` (ROLE-15); no `assign` follows.
 
-Triage and the controller use `hgl-ai gh pick-worker REPO ISSUE` before an
+Triage and the controller use `hgl-ai gh labels show REPO` for the repository’s work
+labels and `hgl-ai gh pick-worker REPO ISSUE` before an
 implementation assignment. Configure `[github.implementor_pool]` with an allowlist,
 exclusions and optional `prefer_balanced`. A free seat has one live implementor
 heartbeat, no running turn and fewer than `max_active` active tasks (default 2).
 Each distinct task with a current implementor tree counts once. A task with a
 standing Ready at the head of its open PR doesn't count unless `count_in_review`
 is enabled. `--json` lists every pool seat in order, with `excluded_by` naming its
-first exclusion rule or `null` if eligible. With tier preference enabled, routine
+first exclusion rule or `null` if eligible, and the live record's `family` and
+`model` when it has one (for the controller's `[[fleet.prefer]]` rows). With tier preference enabled, routine
 issues prefer a balanced model and complex, tier-3 or risk-high issues prefer
 frontier. Pool order decides ties and provides the fallback. Model
 tiers are matched to `[models]` by family and active model slug, or to the pool's
-explicit `balanced_models` and `frontier_models` slug lists. The command reads
-live seats and registered trees, but reserves nothing: recheck availability before
+explicit `balanced_models` and `frontier_models` slug lists. The command reads live seats and registered trees, refuses an issue with a live
+implementor tree or active implementor turn (naming the holding seat; `hgl-ai note send
+--kind assign` applies the same check), and reserves nothing: recheck availability before
 sending the assignment. An empty pool chooses none.
 
 When ROLE-11 requires a receipt, its reviewer is never of the author's family.
 A change a GPT model wrote needs a Neon or Carbon receipt in that case.
+The controller routes specification and Core reviews by hand, following the
+owner's 2026-12-01 preference in [#641](https://github.com/hhenson/hgl-ai/issues/641)
+within ROLE-11's eligibility rules.
 
 - **ROLE-14 — Spread by subscription.** The table spreads work over the three
   subscriptions (GPT implements runtime work, Claude refactors and tooling, Gemini

@@ -136,6 +136,29 @@ pub fn role_services(role: Role) -> Vec<Service> {
     out.into_iter().collect()
 }
 
+/// Keys whose rows narrow a bucket some roles write whole. Account imports only add, so
+/// a role whose row does not write such a key has it denied on its publish permission
+/// (a deny wins over its bucket-wide allow): the per-PR author ledgers, which only the
+/// coordinator writes (hgl-ai#736), and the controller's runbook and its history, which
+/// only the lander publishes (hgl-ai#721).
+pub const WRITE_NARROWED: &[&str] = &["authors.>", "controller.runbook", "controller.runbook.>"];
+
+/// The local subjects `role`'s users may not publish although an import allows them:
+/// each [`WRITE_NARROWED`] key of `HGL_STATE` that its row does not let the role write.
+pub fn publish_deny(role: Role) -> Vec<String> {
+    let mut out = Vec::new();
+    for row in access_table() {
+        if let Target::Keys { bucket, keys } = &row.target
+            && bucket == hgl_ai_proto::KV_STATE
+            && WRITE_NARROWED.contains(&keys.as_str())
+            && !row.of(role).writes()
+        {
+            out.push(local_subject(&format!("$KV.{bucket}.{keys}")));
+        }
+    }
+    out
+}
+
 /// What `HUB` exports to the role accounts: each service once, with the accounts it is
 /// for. Every service names at least one account (an export naming none would be open to
 /// every account).
@@ -177,11 +200,21 @@ pub fn render_accounts(reg: &Registry) -> String {
             .iter()
             .map(|x| local_subject(&x.subject))
             .collect();
-        s.push_str(&format!(
-            "{}_PUBLISH = {{ allow = {} }}\n",
-            role.account(),
-            conf_list(&local)
-        ));
+        let deny = publish_deny(*role);
+        if deny.is_empty() {
+            s.push_str(&format!(
+                "{}_PUBLISH = {{ allow = {} }}\n",
+                role.account(),
+                conf_list(&local)
+            ));
+        } else {
+            s.push_str(&format!(
+                "{}_PUBLISH = {{ allow = {}, deny = {} }}\n",
+                role.account(),
+                conf_list(&local),
+                conf_list(&deny)
+            ));
+        }
     }
     s.push_str(&format!(
         "accounts {{\n  {HUB_ACCOUNT} {{\n    jetstream: enabled\n    users: [\n"

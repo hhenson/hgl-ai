@@ -72,7 +72,7 @@ impl Entry {
         })
     }
 
-    fn report(s: &Settings, body: String) -> Self {
+    pub(super) fn report(s: &Settings, body: String) -> Self {
         Self {
             note: Note::new(s.coord_seat.clone(), s.controller.clone(), Kind::Note, body),
             finding: None,
@@ -288,6 +288,7 @@ mod tests {
         Alert {
             repo: "alpha".into(),
             number: 11,
+            task: None,
             head: "1".repeat(40),
             note: NoteState::Ready,
             finding: true,

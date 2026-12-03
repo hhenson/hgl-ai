@@ -5,6 +5,7 @@ use crate::{Error, Result, Settings, invalid};
 use hgl_ai_build::{driver, request, store};
 use hgl_ai_bus::{
     Bus,
+    main_node::COORDINATOR_REPORTER,
     power::{ActiveBuild, DisplacedTree, PowerEntry, ServiceRecord},
 };
 use hgl_ai_proto::{
@@ -19,7 +20,7 @@ pub async fn run(bus: &Bus, settings: &Settings, hub: Option<(&str, bool)>) {
                 .main_event(
                     host,
                     portable,
-                    "coordinator",
+                    COORDINATOR_REPORTER,
                     hgl_ai_bus::power::PowerEvent::Heartbeat,
                     chrono::Utc::now().timestamp(),
                 )
@@ -373,7 +374,9 @@ pub(crate) async fn prepare_handoff(
         return Ok(None);
     }
     let mut builders = bus.builders().await?;
-    builders.retain(|b| b.label != old.label && b.reachable);
+    builders.retain(|b| {
+        b.label != old.label && b.reachable && (job.train_base.is_empty() || b.projected_bases)
+    });
     let selected = match &replay {
         Some(m) => m.to.as_ref().map(|dest| {
             // The persisted destination can be offline at restart.

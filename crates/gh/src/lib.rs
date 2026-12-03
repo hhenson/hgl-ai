@@ -37,10 +37,12 @@ pub mod gate;
 pub mod guard;
 mod intake;
 pub mod intent;
+pub mod labels;
 pub mod land;
 pub mod landing;
 pub mod lock;
 pub mod merge;
+pub mod meter;
 pub mod pins;
 mod pipeline;
 pub mod power;
@@ -63,7 +65,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use hgl_ai_config::{Config, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap, parse_duration};
+use hgl_ai_config::{
+    Config, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap, WorkLabels, parse_duration,
+};
 use hgl_ai_proto::Seat;
 use regex::Regex;
 
@@ -73,6 +77,8 @@ pub enum Error {
     Command { args: String, msg: String },
     #[error("GitHub API rate limit reached: {0}")]
     RateLimited(String),
+    #[error("GraphQL reserve reached during discovery, retry after {}", .0.reset_at)]
+    GraphqlReserve(table::RateLimit),
     /// Another landing holds the repository's landing lock: try again later.
     #[error("{0}")]
     Locked(String),
@@ -96,6 +102,9 @@ pub enum Error {
     Response { what: String, msg: String },
     #[error("{0}")]
     Invalid(String),
+    /// Classified train failure whose text is static and safe to display (hgl-ai#762).
+    #[error("{0}")]
+    Train(train::ClassifiedError),
     #[error("cannot verify the landing tier: comparison reached GitHub's 300-file limit")]
     TierComparisonLimit,
     #[error("hgl-ai#{number}: could not write the Ready review tier label")]
@@ -145,6 +154,8 @@ pub fn short(sha: &str) -> &str {
 pub struct GateRules {
     /// A clean review receipt from another family is required (ROLE-11).
     pub receipt: bool,
+    pub owner_bar: bool,
+    pub owner_question_labels: Vec<String>,
     pub global_paths: Vec<String>,
     pub tier3_paths: Vec<String>,
     pub tier3_new_exceptions: Vec<String>,
@@ -195,12 +206,15 @@ pub struct Settings {
     pub hold_below: u64,
     /// `github.queue_priority`: repositories first in the backlog's queue.
     pub queue_priority: Vec<String>,
+    work_labels: BTreeMap<String, WorkLabels>,
     review_pools: BTreeMap<String, ReviewPool>,
     spec_repos: Vec<String>,
     global_paths: Vec<String>,
     hygiene_files: Vec<Regex>,
     hygiene_lines: Vec<Regex>,
     gates: BTreeMap<String, RepoGate>,
+    implementor_pool: hgl_ai_config::ImplementorPool,
+    models: BTreeMap<hgl_ai_proto::Family, hgl_ai_config::TierModels>,
     pub pins: Vec<Pin>,
     pub pin_title: String,
     pub pin_branch: String,
@@ -225,6 +239,7 @@ impl Settings {
     pub fn from_config(cfg: &Config) -> Result<Settings> {
         let g = &cfg.github;
         g.validate_repo_names().map_err(invalid)?;
+        hgl_ai_config::github::validate_gates(&g.gate, &g.spec_repos).map_err(invalid)?;
         let dur = |what: &str, s: &str| {
             parse_duration(s).ok_or_else(|| invalid(format!("{what}: duration {s:?}")))
         };
@@ -292,12 +307,15 @@ impl Settings {
             coord_interval: dur("github.coord_interval", &g.coord_interval)?,
             hold_below: g.hold_below,
             queue_priority: g.queue_priority.clone(),
+            work_labels: g.work_labels.clone(),
             review_pools: g.review_pools.clone(),
             spec_repos: g.spec_repos.clone(),
             global_paths: g.global_paths.clone(),
             hygiene_files: regexes("github.hygiene_files", &g.hygiene_files)?,
             hygiene_lines: regexes("github.hygiene_lines", &g.hygiene_lines)?,
             gates: g.gate.clone(),
+            implementor_pool: g.implementor_pool.clone(),
+            models: cfg.models.clone(),
             pins: g.pins.clone(),
             pin_title: g.pin_title.clone(),
             pin_branch: g.pin_branch.clone(),
@@ -310,6 +328,12 @@ impl Settings {
         })
     }
 
+    pub fn work_labels(&self, repo: &str) -> &WorkLabels {
+        self.work_labels
+            .get(&self.repo_name(repo))
+            .unwrap_or(WorkLabels::defaults())
+    }
+
     /// The compiled gate rules of `repo`.
     pub fn gate_rules(&self, repo: &str) -> GateRules {
         let repo = &self.repo_name(repo);
@@ -318,6 +342,8 @@ impl Settings {
         global_paths.extend(r.global_paths.iter().cloned());
         GateRules {
             receipt: r.review_receipt,
+            owner_bar: r.owner_bar,
+            owner_question_labels: r.owner_question_labels,
             global_paths,
             tier3_paths: r
                 .tier3_paths
@@ -339,12 +365,11 @@ impl Settings {
     }
 
     /// Whether the coordinator lands `repo`'s pull requests (`[github.gate.<repo>]
-    /// coordinator_lands`). Specification repositories, including `github.spec_repos`,
-    /// are excluded from this coordinator path.
+    /// coordinator_lands`).
     pub fn coordinator_lands(&self, repo: &str) -> bool {
-        let repo = &self.repo_name(repo);
-        !hgl_ai_config::github::owner_merged(repo, &self.spec_repos)
-            && self.gates.get(repo).is_some_and(|g| g.coordinator_lands)
+        self.gates
+            .get(&self.repo_name(repo))
+            .is_some_and(|g| g.coordinator_lands)
     }
 
     pub(crate) fn auto_land_block_labels(&self, repo: &str) -> Vec<String> {
@@ -358,6 +383,13 @@ impl Settings {
     /// Whether the train is allowed to operate on this configured repository.
     pub fn train_allowed(&self, repo: &str) -> bool {
         self.repos.iter().any(|r| r == repo) && self.gates.get(repo).is_some_and(|g| g.train)
+    }
+
+    fn train_wait_minutes(&self, repo: &str) -> u32 {
+        self.gates.get(repo).map_or_else(
+            || RepoGate::default().train_wait_minutes,
+            |gate| gate.train_wait_minutes,
+        )
     }
 
     /// `owner/name`
@@ -431,8 +463,7 @@ pub(crate) mod testutil {
         s
     }
 
-    /// `s` with `coordinator_lands` set to `on` for `repos`, bypassing the configuration's
-    /// check, as a hand-edited `[github.gate.<repo>]` would.
+    /// `s` with `coordinator_lands` set to `on` for `repos`.
     pub fn with_coordinator_lands(mut s: Settings, repos: &[&str], on: bool) -> Settings {
         for r in repos {
             s.gates.entry(r.to_string()).or_default().coordinator_lands = on;
@@ -485,16 +516,36 @@ mod tests {
     #[test]
     fn train_requires_explicit_repo_opt_in() {
         let mut s = testutil::settings();
-        s.spec_repos.push("another-spec".into());
-        for repo in ["hgl_spec", "hgl_core", "another-spec"] {
-            assert!(!s.train_allowed(repo));
-            s.gates.entry(repo.into()).or_default().train = true;
-            s.repos.retain(|r| r != repo);
-            assert!(!s.train_allowed(repo));
-            s.repos.push(repo.into());
-            assert!(s.train_allowed(repo));
-            assert!(!s.coordinator_lands(repo));
-        }
+        let repo = "another-repo";
+        s.repos.push(repo.into());
+        assert!(!s.train_allowed(repo));
+        s.gates.entry(repo.into()).or_default().train = true;
+        assert!(s.train_allowed(repo));
+        s.repos.retain(|r| r != repo);
+        assert!(!s.train_allowed(repo));
+    }
+
+    #[test]
+    fn a_configured_spec_repo_with_owner_bar_can_opt_into_automation() {
+        let repo = "another-spec";
+        let mut cfg = Config::new("test");
+        cfg.github.repos.push(repo.into());
+        cfg.github.spec_repos.push(repo.into());
+        cfg.github.gate.insert(
+            repo.into(),
+            RepoGate {
+                coordinator_lands: true,
+                train: true,
+                ..RepoGate::default()
+            },
+        );
+        assert!(cfg.validate().is_err());
+        assert!(Settings::from_config(&cfg).is_err());
+        cfg.github.gate.get_mut(repo).unwrap().owner_bar = true;
+        cfg.validate().unwrap();
+        let s = Settings::from_config(&cfg).unwrap();
+        assert!(s.coordinator_lands("Another-Spec"));
+        assert!(s.train_allowed(repo));
     }
 
     #[test]

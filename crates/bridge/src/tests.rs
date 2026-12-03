@@ -63,6 +63,24 @@ impl hgl_ai_tree::clean::GitHubPulls for FakePulls {
     }
 }
 
+fn landed_for(h: &H, seat_name: &str, issue: u64, review: bool) -> Note {
+    let dir = h.work().join(seat_name).join(format!(
+        "demo-{issue}{}",
+        if review { "-review" } else { "" }
+    ));
+    let f = hgl_ai_tree::read_task(&dir).unwrap();
+    let mut n = note(
+        Kind::Landed,
+        seat_name,
+        issue,
+        &format!("[claude] Landed: demo#{issue}"),
+    );
+    n.sender = seat(&h.cfg.github.controller);
+    n.branch = f.branch.or_else(|| Some("review/pr".into()));
+    n.head = f.head;
+    n
+}
+
 struct Call {
     args: Vec<String>,
     cwd: String,
@@ -107,6 +125,7 @@ fn harness() -> H {
     cfg.paths.data_dir = root.join("data").display().to_string();
     cfg.github.clone_url = format!("{}/{{repo}}.git", root.display());
     let b = |runtime, family, tier, effort: Option<&str>| Binding {
+        profile: None,
         runtime,
         family,
         tier: Some(tier),
@@ -164,6 +183,7 @@ fn harness() -> H {
     )
     .unwrap();
     opts.usage_sources = hgl_ai_usage::Sources {
+        claude_dir: None,
         credentials: hgl_ai_usage::auth::ProbeCredentials::new(Some(&root), |_| None),
         claude: bin.join("claude-usage"),
         agy: bin.join("agy-usage"),
@@ -237,7 +257,7 @@ printf '%s\n' "$@" > "$d/args"
 pwd > "$d/cwd"
 printf '%s\n' "TMPDIR=$TMPDIR" "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
     "HGL_AI_TASK_DIR=$HGL_AI_TASK_DIR" "HGL_AI_SEAT=$HGL_AI_SEAT" \
-    "HGL_AI_ROLE=$HGL_AI_ROLE" > "$d/env"
+    "HGL_AI_ROLE=$HGL_AI_ROLE" "HGL_AI_RUNBOOK_REVISION=${{HGL_AI_RUNBOOK_REVISION-}}" > "$d/env"
 cat > "$d/stdin" && touch "$d/ready" || exit 1
 {body}
 "#,
@@ -535,6 +555,8 @@ mod reuse;
 
 mod class;
 mod clean;
+#[cfg(feature = "integration-tests")]
+mod controller;
 mod disk;
 mod ends;
 mod failover;
@@ -544,5 +566,12 @@ mod leases;
 mod registry;
 mod trees;
 mod turns;
+mod work;
 
 mod priority;
+
+#[cfg(feature = "integration-tests")]
+mod provider;
+
+#[cfg(feature = "integration-tests")]
+mod controller_delivery;

@@ -10,7 +10,8 @@ GitHub stays the record (PROTO-1).
 ## 1. Interactions
 
 - **OWN-1 — Status.** The controller posts a status report on a schedule
-  (`[console] status_every`, 2 h) and after a notable event (a landing, a
+  (`[fleet] status_post_every` when set, else every `[console] status_every` tick,
+  2 h; tick step 7 of the runbook revision decides) and after a notable event (a landing, a
   release, a blocked seat, a gate failing twice). A report is terse Markdown: what
   landed, what is in flight, what is blocked, what changed in the backlog. Reports
   are kept; the console shows the newest first.
@@ -176,21 +177,52 @@ on unix a file open to group or others is refused.
 
 ## 3. Telemetry
 
-The signed-in SPA serves status at `/`, questions at `/questions`, conversations at
-`/conversations` and individual threads at `/t/<id>`. It reads reports, decisions and
-threads through the console's JSON API. Starting a conversation, answering, messaging
-and closing send JSON with the session's CSRF token. The console publishes the event
-under the signed-in owner's identity.
+The signed-in SPA serves an overview at `/`, status reports at `/status`, questions at
+`/questions`, conversations at `/conversations`, individual threads at `/t/<id>`, the
+controller log at `/decisions` and the runbook at `/runbook`. It reads reports,
+decisions, the runbook and threads through the console's JSON API. Starting a
+conversation, answering, messaging and closing send JSON with the session's CSRF token.
+The console publishes the event under the signed-in owner's identity.
+
+The controller log (`/decisions`) lists `decisions.log` newest first, parsed into its
+source (an owner ruling, the configured controller's judgement, or other), author,
+thread and issue. The source, date, issue and text filters are in the URL; it shows 50
+rows at a time, two lines each until expanded. An owner ruling links to its thread, and
+a `repo#number` token links to GitHub. It reads `GET /api/decisions`. The runbook page
+(`/runbook`) shows the controller's current runbook and fleet policy
+(`HGL_STATE/controller.runbook`) and each kept revision (`controller.runbook.r<N>`)
+with a diff from the one before it; it reads `GET /api/runbook` and
+`GET /api/runbook/<revision>`. Both pages are read-only, behind sign-in, and every
+field is redacted and bounded before display. The lander writes the runbook with
+`hgl-ai runbook publish` (hgl-ai#721); the page never edits it.
+
+Agent activity (`/turns`) lists the completed controller, architect and triage turns
+from the `HGL_TURNS` stream, newest first: the seat, runtime and model, task, duration,
+outcome and closing summary, filtered by seat, outcome, task and text in the URL. A
+turn's page (`/turns/<id>`) shows its trigger notes, its actions (notes, GitHub writes,
+commands, judgements and status posts), its summary and error, and the runbook revision
+it ran under. Reading is the console hub user's only; every field is redacted again
+before it is served. `[turns] seats` adds seats to the three captured roles. Thinking
+summaries are not captured yet.
+
+Every page shares one shell: a sidebar with the owner sections and the operations
+sections, a breadcrumb bar, and the signed-in user's account. The theme follows the OS
+until the owner chooses System, Light or Dark; the choice is kept in the browser, and a
+small same-origin script applies it before first paint. On a narrow screen the sidebar
+is a drawer; wide telemetry tables scroll sideways.
 
 The telemetry page (`/telemetry`, React, TypeScript and AG Grid) reads the hub itself:
 it watches the telemetry buckets over the hub's WebSocket
 listener, at `<console url>/nats` on the console's own origin, as the hub user
 `viewer`. `viewer` reads five buckets, `HGL_HOSTS`, `HGL_STATE` (only the keys the page
-shows), `HGL_METRICS`, `HGL_BUILD` and `HGL_USAGE`, and nothing else (not `HGL_TREES`:
+shows: `train.*` is each repository's `train.<repo>` state, one token), `HGL_METRICS`,
+`HGL_BUILD` and `HGL_USAGE`, and nothing else (not `HGL_TREES`:
 its records hold paths), and sees no other client's replies. The page shows no titles
 but one exception: an issue or pull request is `repo #N` and a link to it on GitHub
-(`[github] owner`, from `GET /api/session`), save on the Queue tab, which still shows the
-titles `backlog` stores, those of private repositories included, as before this page
+(`[github] owner`, from `GET /api/session`). A task with an open PR shows
+`repo #ISSUE → PR #N`, with the issue and PR linked separately; without one it shows only the
+issue. The Queue tab still shows the titles `backlog` stores, those of private
+repositories included, as before this page
 (titles of public repositories only follow in hgl-ai#173). The header names
 the user by handle only. Its subject permissions are read-only, but replies are not enforced until hgl-ai#141 (docs/install-profiles.md, Hub users;
 docs/design.md §9). The console hands its credential to a signed-in page
@@ -199,12 +231,12 @@ is the URL fragment (`/telemetry#prs`):
 
 | Tab | Shows | Source |
 | --- | --- | --- |
-| Hosts and seats | live hosts: seat, what it does now (idle, or the task of its running turn), role, runtime, model, memory cap, free disk | `HGL_HOSTS`, `HGL_STATE/tasks` |
-| Tasks | issue, seat, implement or review, stage (assigned, in progress, ready, in review, sent back, approved, blocked, done), whether a turn runs now, the seat's last note and when, tree age, stale | `HGL_STATE/tasks`, `HGL_HOSTS` |
+| Hosts and seats | live hosts: seat, what it does now (idle, or the task of its running turn), with its open PR beside the issue when one exists, role, runtime, model, memory cap, free disk | `HGL_HOSTS`, `HGL_STATE/tasks`, `HGL_STATE/prs` |
+| Tasks | issue and its open PR, seat, implement or review, stage (assigned, in progress, ready, in review, sent back, approved, blocked, done), whether a turn runs now, the seat's last note and when, tree age, stale | `HGL_STATE/tasks`, `HGL_HOSTS`, `HGL_STATE/prs` |
 | Pull requests | number, draft, review bot, unresolved threads, checks passed of all; when read | `HGL_STATE/prs` |
-| Queue | claimable issues in the order work is handed out (`codex-priority`, then `queue_priority`, then oldest), with the titles `backlog` stores (every repository's, private ones too, until hgl-ai#173) | `HGL_STATE/backlog` |
+| Queue | ordered claimable issues, open ready-labelled issues without a GitHub assignee, and idle implementor seats | `HGL_STATE/backlog`, `HGL_STATE/dispatch.idle` |
 | Backlog | open issues per repository and label as bars; open, opened, closed and net per day (burndown, 14 days) | `HGL_STATE/backlog`, `HGL_METRICS` |
-| Landings | Scheduled to land: per repository with a train, its cars in order, then the pull requests of the preferred order not entered: tier, author seat and family, state and why in one line (waiting for review or build, merge-only requested, would merge, merging, blocked, held, not entered), receipt at the head, local builds per platform, advisory review bot, time in state and since Ready; no titles (hgl-ai#173). Below, Landed: the newest 50 well-formed lines of `[github] repos`; the merge commit on a row's detail | `HGL_STATE/prs`, `HGL_BUILD/run.*`, `HGL_STATE/landed.log` |
+| Landings | Admitted cars in train order with their proposed main, current step and estimated landing from typical platform build times. A separate queue shows admission preferences, Ready candidates and departures. Both show the issue beside its PR when the task association is known, tier, author seat and family, state and why in one line (waiting for review or build, merge-only requested, would merge, merging, blocked, held, not entered), receipt at the head, local builds per platform, advisory review bot, time in state and since Ready; no titles (hgl-ai#173). The rows are the train's own, published with its state as each step changes (`view.rows` in `train.<repo>`), so a step appears at once; the coordinator's snapshot fills only the fields a train's read lacks (tier, author), and each row's Source column gives the age of that part. A car disappears as soon as `landed.log` names it. Below, Landed: the newest 50 well-formed lines of `[github] repos`; the merge commit on a row's detail | `HGL_STATE/train.<repo>`, `HGL_BUILD/run.*`, `HGL_STATE/landed.log`; `HGL_STATE/prs` for fields a train does not carry and for repositories without a train |
 | Conversations | Recent conversation threads, including Slack design threads, with links to reply | Authenticated `GET /api/conversations?kind=conversation` |
 | Status reports | Recent reports with formatted Markdown | Authenticated `GET /api/reports` |
 | Fleet | `mode`, `hold`, stale trees, open questions by priority | `HGL_STATE`, `GET /api/session` |
@@ -224,9 +256,15 @@ label, the ordered claimable queue) every 15 min, and one `HGL_METRICS` sample p
 repository per day.
 
 - `backlog`: `# read <UTC>`, `# open <repo> <n>`, `# label <repo> <label> <n>`, then
-  rows `REPO NUMBER CLASS CREATED TITLE`: `codex-priority` issues, then `codex`, each
-  oldest first; `codex-claimed`, `codex-blocked`, `needs-owner`, `codex-ready` left out.
+  rows `REPO NUMBER CLASS CREATED TITLE` use the configured labels and emit two classes: `priority` issues, then `ready`, each
+  oldest first; `claimed`, `blocked`, `needs-owner`, `pr-ready` left out.
   Each class is its own connection, read to its last page.
+- The Queue tab shows the open ready-labelled issues without a GitHub assignee and
+  live implementor seats without a running turn or current implementation tree.
+  When the latest backlog reading still shows unassigned issues, the coordinator
+  alerts the controller at 30 minutes of observed seat idleness and posts an
+  owner status report at 60 minutes. Alerts wait during `hold` or `drain`.
+  The console viewer needs read access to `HGL_STATE/dispatch.idle`.
 - `HGL_METRICS/<repo>.<YYYYMMDD>`: `{repo, date, open, opened, closed, labels,
   taken_at}`, rewritten each backlog round; the day's last write is its sample.
 - A tree's stage is the kind of its seat's last note about the task (sent, got, or to
@@ -277,12 +315,89 @@ repository per day.
 ## 5. The controller
 
 - **OWN-7 — Seat.** The controller is seat `controller` by default (configurable via `[github] controller`), served by a bridge like any other
-  (`role = "controller"`, `headless = true`; without it the controller stays
-  interactive, PROTO-6, until a controller runbook exists). Its turns start on notes,
+  (`role = "controller"`, `headless = true`; without it the controller is
+  interactive, PROTO-6). Its turns start on notes,
   on owner answers and messages, and on the status schedule (a `tick` note from the
-  console).
+  console). Each turn's prompt names its triggers and carries the runbook and fleet
+  policy it runs under, with that document's revision.
   - Ticks fall on multiples of `status_every` since the epoch, so a restarted console
     resends the same tick and the hub drops it.
+
+### Headless controller runbook
+
+The runbook's one source is [skill/controller-runbook.md](../skill/controller-runbook.md): what a
+turn does for each trigger, the tick checklist (routing, sendbacks, trains, stuck
+cars, capacity, stale labels, status, tracked programmes) and the note rules.
+
+**Hub document.** The runbook and the fleet policy run as one versioned document in
+`HGL_STATE`, which the console's Runbook page shows (hgl-ai#728). `controller.runbook`
+holds the current revision as JSON: `v`, `revision`, `author`, `date`, `source`,
+`reason`, `text` (the runbook, then the rendered fleet policy; at most 32 KiB), and
+optional `status_post_secs` (the periodic status cadence).
+`controller.runbook.r<N>` keeps each revision unchanged.
+
+```
+HGL_AI_HUB_CREDENTIAL=<lander credential> hgl-ai runbook publish --file skill/controller-runbook.md \
+    --source "hgl-ai@<merged sha> skill/controller-runbook.md" --reason R [--dry-run]
+hgl-ai runbook show [--revision N]
+hgl-ai runbook log
+```
+
+Only the lander's hub user writes `controller.runbook` and `controller.runbook.>`;
+every other role reads them. The single layout denies the keys to other roles; the
+accounts layout adds a publish deny (`accounts::WRITE_NARROWED`) because imports only add. `publish` refuses an empty source,
+then renders this host's `[fleet]` policy after it. It numbers the next revision after
+both the current key and the newest archive, refuses a current key that differs from its
+archive or trails the history, compare-and-sets `controller.runbook` on its revision
+(exit 3 when another publish won), then archives create-only (an existing archive must
+match). A real publish, an unchanged one included, archives a current revision the last
+publish did not; `--dry-run` writes nothing. Edits go through pull requests on the
+source; publish from the merged commit.
+
+Each headless controller turn reads `controller.runbook` and uses it only when its
+archive `controller.runbook.r<N>` holds the same document. The prompt states
+`Runbook revision N` and the turn's environment carries `HGL_AI_RUNBOOK_REVISION=N`
+for its turn record (hgl-ai#728). With no readable document the bridge uses the
+built-in source with the local fleet policy as revision 0, and warns. The status cadence
+is the published policy's: the console's tick orders no post. For each tick the bridge
+names its periodic interval (the tick's UTC time rounded down to a multiple of the cadence
+since the epoch; the tick itself without one), and the periodic report for it starts
+`Periodic status for <interval>`, so a landing report never counts as periodic.
+
+**Owner-only.** The controller escalates `[fleet] owner_only` and never does it.
+Default: specification and language rulings, release tags, force-merges of
+owner-authored PRs (prepare the exact command), installs and credentials, budget and
+mode changes, and deploys that need host sudo (the operator session's).
+
+**Fleet policy.** `[fleet]` holds what has no other home; the policy also renders
+`[github.implementor_pool]`, `[github.review_pools]`, the gates' family rules and
+`[console] status_every`. Owner-only actions and family rules come first and are never
+cut; the policy's tail (work preferences last) is cut at 8 KiB. The HGL values are in
+`examples/hgl-fleet.toml`.
+
+```toml
+[fleet]
+status_post_every = "3h"      # default: every tick
+owner_only = ["..."]          # default: the list above
+[fleet.open_prs]
+repo-a = 4                    # a repository not listed has no cap
+[[fleet.track]]               # tick step 8: a phased programme
+issue = "repo-a#12"           # its parent issue, with the phase plan
+through = 6                   # optional: last phase tracked
+[[fleet.prefer]]              # first matching row wins
+class = "simple"              # optional: simple, standard, complex
+work = "docs"                 # optional: triage's kind of work
+hours = "22:00-06:00"         # optional, [owner] timezone; may wrap midnight
+seats = ["w1"]                # seats and/or models, in order
+models = ["model-a"]
+note = "metered: off-peak"    # optional
+```
+
+**Cutover.** Publish the runbook; add the seat with `headless = true`; the operator
+session stops consuming the controller inbox; the operator reviews `decisions.log`
+for the first day and corrects by note; measure against hgl-ai#189. Interim, until the
+document is published: an `AGENTS.md` in the controller seat's inbox directory.
+
 - **OWN-8 — Memory.** The controller keeps a decision log: every owner ruling and
   every controller judgement that a later turn needs, appended to `HGL_STATE`
   `decisions.log` (newest kept, the full text mirrored to the owning issues). Each
@@ -299,14 +414,31 @@ repository per day.
   decision-log failure to recover the record.
 - A fresh session reads the skill, `decision tail`, open threads, `main`, the rule
   list and the screen log since the last digest. Machine memory is not a record.
-- After deploying the advisory gate, set `hosted = "advisory"` in any explicit
-  `[github.gate.hgl-ai]` tables on the coordinator and lander. Wait for the local
-  verdicts at the exact head and current `main` before landing. The landed note
-  links hosted checks that were still pending or failed. GitHub still enforces
-  the repository ruleset.
 - In shadow, compare each digest with the originals and use
   `hgl-ai screen log --since SEQ` to inspect the suggested replies. Originals
   still arrive on the controller inbox on their usual schedule.
+
+### Landing gates
+
+1. Require the repository's builder verdicts for the PR head on current `main`
+   (macOS and Linux for `hgl-ai`). Hosted checks run on PRs and `main` as
+   advisory checks. Triage failures on `main` and fix forward. Revert only
+   when the change is fundamentally wrong.
+2. Any `[github.gate.<repo>]` table replaces the entire built-in gate map.
+   List every repository in use explicitly on the lander, coordinator and
+   controller. Set `train = true` for each repository using the train.
+3. Before the first helper landing, add `CODEOWNERS`, require code-owner and
+   last-push approval in `gated_main`, leave hosted checks out of its required
+   checks, and disable `merge_by_admin`. List the repository in `landing.toml`
+   and install the train timers (`hgl-ai client train install`, install-profiles.md, Landing train timer).
+4. After manually landing a train car with `hgl-ai gh land`, run
+   `hgl-ai gh train drop <repo> <pr>` so the train advances.
+5. For `hgl_spec` and `hgl_core`, set `owner_bar = true` and keep independent
+   review. Route review to Astra high, falling back to Carbon high. Require
+   architect sign-off or exact-head owner approval and clear every associated
+   owner question. The architect can sign off on their own PR. Independent review
+   excludes every author family and the family of the architect who signs off.
+   `hgl_std` keeps the independent review gate.
 
 ## 6. Commands
 

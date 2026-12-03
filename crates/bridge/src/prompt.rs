@@ -14,6 +14,8 @@ use crate::bus::BusApi;
 pub const MAX_PROMPT: usize = hgl_ai_bus::MAX_NOTE_BYTES + (64 << 10);
 
 pub struct Context<'a> {
+    /// Informational deliveries carried by a console tick, excluded from its triggers.
+    pub deferred: &'a [Item<'a>],
     pub host: &'a str,
     pub seat: &'a Seat,
     /// The controller's seat (`[github] controller`), named so replies reach it.
@@ -34,6 +36,170 @@ pub struct Context<'a> {
     pub mode: Option<&'a str>,
     /// The rendered active rules for this implementor turn, or the fallback on absence.
     pub author_checklist: Option<&'a str>,
+    /// The runbook and fleet policy of a headless controller turn
+    /// ([`load_controller_runbook`]).
+    pub controller_runbook: Option<&'a str>,
+    /// The periodic status cadence of that runbook, in seconds; absent: every tick.
+    pub status_post_secs: Option<u64>,
+    /// An implementor tree whose branch the bridge commits and pushes (`[bridge] work`).
+    pub work: Option<Work<'a>>,
+}
+
+/// The built-in runbook, the fallback when the hub holds no readable `controller.runbook`
+/// (OWN-7). `hgl-ai runbook publish` publishes the same source with the fleet policy.
+pub const BUILTIN_RUNBOOK: &str = include_str!("../../../skill/controller-runbook.md");
+
+pub use hgl_ai_config::fleet::{MAX_POLICY, render as fleet_policy};
+
+/// The runbook text of a controller turn and the revision it runs under: the hub's
+/// `controller.runbook` (one versioned document, OWN-7), or revision 0, the built-in
+/// runbook with this host's fleet policy, when the hub has none or it is unreadable.
+pub fn controller_runbook(
+    hub: Option<&hgl_ai_proto::runbook::Runbook>,
+    cfg: &hgl_ai_config::Config,
+) -> ControllerRunbook {
+    let (text, revision) = match hub {
+        Some(r) => (
+            format!(
+                "Runbook revision {} from hub state `{}` (by {}, {}; {}):\n{}\n",
+                r.revision,
+                hgl_ai_proto::runbook::KEY,
+                single_line(&r.author, 128),
+                r.date,
+                single_line(&r.source, 256),
+                r.text.trim_end()
+            ),
+            r.revision,
+        ),
+        None => (
+            format!(
+                "Runbook revision 0: the bridge's built-in fallback (no readable hub `{}`); \
+                 say so in your status.\n{}{}",
+                hgl_ai_proto::runbook::KEY,
+                BUILTIN_RUNBOOK,
+                fleet_policy(cfg)
+            ),
+            0,
+        ),
+    };
+    let status_post_secs = match hub {
+        Some(r) => r.status_post_secs,
+        None => cfg
+            .fleet
+            .status_post_every
+            .as_deref()
+            .and_then(hgl_ai_config::parse_duration)
+            .map(|d| d.as_secs()),
+    };
+    ControllerRunbook {
+        text,
+        revision,
+        status_post_secs,
+    }
+}
+
+/// What a controller turn runs under: the runbook text, its revision (0: built-in) and
+/// its periodic status cadence in seconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControllerRunbook {
+    pub text: String,
+    pub revision: u64,
+    pub status_post_secs: Option<u64>,
+}
+
+/// Each tick's periodic status interval (tick step 7), computed here so the decision does
+/// not depend on telling a periodic report from a landing report by its time.
+fn tick_lines(notes: &[Item], cadence: Option<u64>) -> String {
+    let mut s = String::new();
+    for (_, _, n) in notes {
+        if n.kind != hgl_ai_proto::Kind::Tick {
+            continue;
+        }
+        let Some(at) = hgl_ai_proto::parse_stamp(&n.created_at) else {
+            continue;
+        };
+        let interval = hgl_ai_proto::runbook::periodic_interval(at, cadence);
+        let _ = writeln!(
+            s,
+            "Tick {}: its periodic status interval is {interval}. Run \
+             `hgl-ai status list --periodic {interval}`. Only when it prints `absent:` (and \
+             exits 0) post the periodic report with the first line \
+             `Periodic status for {interval}`. On `found:` do not post; on any error or \
+             non-zero exit do not post either (the next tick asks again). Other reports (a \
+             landing, a blocked seat) never count, however many there are.",
+            n.created_at
+        );
+    }
+    s
+}
+
+/// Read the hub's runbook for a controller turn; a missing, unreadable or invalid one
+/// falls back to the built-in runbook (revision 0) with a warning.
+pub(super) async fn load_controller_runbook(
+    bus: &impl BusApi,
+    seat: &Seat,
+    cfg: &hgl_ai_config::Config,
+) -> ControllerRunbook {
+    let hub = match bus.state_get(hgl_ai_proto::runbook::KEY).await {
+        Ok(Some(v)) => match hgl_ai_proto::runbook::Runbook::parse(&v) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                tracing::warn!(%seat, error = %single_line(&e, 256), "invalid hub runbook; using the built-in runbook");
+                None
+            }
+        },
+        Ok(None) => {
+            tracing::warn!(%seat, "no hub runbook; using the built-in runbook");
+            None
+        }
+        Err(_) => {
+            tracing::warn!(%seat, "could not read the hub runbook; using the built-in runbook");
+            None
+        }
+    };
+    // The revision a turn records must name its archived text (hgl-ai#728): a current
+    // document without a matching archive is not used.
+    let hub = match hub {
+        Some(r) => {
+            let key = hgl_ai_proto::runbook::revision_key(r.revision);
+            match bus.state_get(&key).await {
+                Ok(Some(v)) if hgl_ai_proto::runbook::Runbook::parse(&v).is_ok_and(|a| a == r) => {
+                    Some(r)
+                }
+                _ => {
+                    tracing::warn!(%seat, revision = r.revision, "hub runbook does not match its archive; using the built-in runbook");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let runbook = controller_runbook(hub.as_ref(), cfg);
+    tracing::info!(%seat, revision = runbook.revision, "controller turn runbook");
+    runbook
+}
+
+/// The distinct note kinds of a batch, in order: the runbook lines this turn follows.
+fn triggers(notes: &[Item]) -> String {
+    let mut kinds: Vec<String> = Vec::new();
+    for (_, _, n) in notes {
+        let k = if n.sender.is_owner() {
+            format!("{} from the owner", n.kind)
+        } else {
+            n.kind.to_string()
+        };
+        if !kinds.contains(&k) {
+            kinds.push(k);
+        }
+    }
+    kinds.join(", ")
+}
+
+/// The bridge's commit steps in this tree (docs/protocol.md PROTO-28).
+#[derive(Debug, Clone, Copy)]
+pub struct Work<'a> {
+    /// Why the last step left the tree as it was or kept its commit local (`work.json`).
+    pub held: Option<&'a str>,
 }
 
 const CHECKLIST_INTRO: &str =
@@ -108,6 +274,7 @@ fn author_checklist(value: &str, revision: u64, repo: Option<(&str, &str)>) -> R
 pub type Item<'a> = (u64, u64, &'a Note);
 
 pub fn build(c: &Context, notes: &[Item]) -> String {
+    let deferred = c.deferred;
     let mut s = String::new();
     let _ = writeln!(
         s,
@@ -167,6 +334,23 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
             let _ = writeln!(s, "No task: this turn runs in the seat's inbox directory.");
         }
     }
+    if let Some(w) = c.work {
+        s.push_str(
+            "The bridge commits and pushes this branch: what the turn leaves is committed \
+             (`wip:` subject) and pushed when it ends. `hgl-ai work checkpoint --message-file F` \
+             commits every change now with your message and pushes; `hgl-ai work status` shows \
+             the branch, the heads and the changed files. Commits and pushes you make yourself \
+             are kept.\n",
+        );
+        if let Some(held) = w.held {
+            let _ = writeln!(
+                s,
+                "The bridge's last commit step left this tree as it was: {}. Fix that in the files; \
+                 the next checkpoint or turn end commits.",
+                single_line(held, 2048)
+            );
+        }
+    }
     if let Some(class) = c.class {
         let _ = writeln!(s, "Task class: {class}.");
     }
@@ -174,10 +358,20 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
         let _ = writeln!(s, "The controller is seat `{c}`.");
     }
     match c.role {
-        Role::Controller => s.push_str(
-            "You are the headless controller (OWN-7): this turn handles the notes below, \
-             then ends; never run `hgl-ai note wait`. Start from `hgl-ai decision tail`, \
-             `hgl-ai thread list --open` and `hgl-ai state get main` (OWN-8).\n",
+        Role::Controller => {
+            s.push_str(
+                "You are the headless controller (OWN-7): this turn handles the notes below, \
+                 then ends; never run `hgl-ai note wait`. Start from `hgl-ai decision tail`, \
+                 `hgl-ai thread list --open` and `hgl-ai state get main` (OWN-8).\n",
+            );
+            let _ = writeln!(s, "Triggers in this turn: {}.", triggers(notes));
+            if let Some(runbook) = c.controller_runbook {
+                s.push_str(runbook);
+            }
+            s.push_str(&tick_lines(notes, c.status_post_secs));
+        }
+        Role::Triage => s.push_str(
+            "Read the repository’s work labels with `hgl-ai gh labels show REPO`. Write the names it reports. Assign claimable or priority issues only. The PR-ready label belongs on a pull request at its Ready head.\n",
         ),
         Role::Implementor => {
             s.push_str(
@@ -193,16 +387,29 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
         }
         Role::Reviewer => s.push_str(
             "Post each receipt's findings as a PR review comment at the exact head \
-             and send the receipt note. For a focused re-review (hgl-ai#118), check \
+             and send the receipt note. Put only the PROTO-19 JSON object from the \
+             skill's Reviewer section in the body file. Use the seat, family and model above. \
+             If note send rejects the receipt, correct the body and resend it. \
+             For a focused re-review (hgl-ai#118), check \
              the findings and the diff since the last reviewed head.\n",
         ),
         _ => {}
     }
     s.push_str(
         "The `hgl-ai` skill describes the commands. Reply with `hgl-ai note send`.\n\
-         Never request `@codex review`; the bot is advisory. If it posts a P0/P1 thread, \
-         fix or answer it like a reviewer finding. P2/P3 bot threads go to the reviewer.\n\
-         Report failures that match known open issues as validation limits and continue.\n\
+         Never request `@codex review`; the bot is advisory. ",
+    );
+    // The controller's runbook and fleet policy may give bot threads their own
+    // disposition (hgl-ai#756); the generic rule must not override it.
+    s.push_str(if c.role == Role::Controller {
+        "Where the runbook or fleet policy gives a bot thread a disposition, follow it; \
+         otherwise a P0/P1 bot thread is a reviewer finding and P2/P3 bot threads go to the reviewer.\n"
+    } else {
+        "If it posts a P0/P1 thread, \
+         fix or answer it like a reviewer finding. P2/P3 bot threads go to the reviewer.\n"
+    });
+    s.push_str(
+        "Report failures that match known open issues as validation limits and continue.\n\
          Do not remove worktrees; the bridge does that. Keep all scratch inside $HGL_AI_TASK_DIR \
          (TMPDIR and CARGO_TARGET_DIR point there), never /tmp.\n",
     );
@@ -223,14 +430,24 @@ pub fn build(c: &Context, notes: &[Item]) -> String {
         let _ = writeln!(s, "State mode: {m}{what}.");
     }
     let header_budget = if c.pushed_pr_head.is_some() { 360 } else { 200 };
+    let count = notes.len() + deferred.len();
+    let deferred_heading = "\nDeferred until this tick. These notes report work already handled or informational updates.\n";
+    let heading_bytes = if deferred.is_empty() {
+        0
+    } else {
+        deferred_heading.len()
+    };
     let budget =
-        MAX_PROMPT.saturating_sub(s.len() + header_budget * notes.len()) / notes.len().max(1);
-    for (i, (seq, delivered, n)) in notes.iter().enumerate() {
+        MAX_PROMPT.saturating_sub(s.len() + header_budget * count + heading_bytes) / count.max(1);
+    for (i, (seq, delivered, n)) in notes.iter().chain(deferred).enumerate() {
+        if i == notes.len() {
+            s.push_str(deferred_heading);
+        }
         let _ = write!(
             s,
             "\n--- Note {} of {}: {} from {} to {}",
             i + 1,
-            notes.len(),
+            count,
             n.kind,
             n.sender,
             n.recipient
@@ -337,6 +554,7 @@ mod tests {
             sessions: BTreeMap::new(),
             seq: None,
             handoff_seq: None,
+            assign_done_seq: None,
             families: Vec::new(),
             class: None,
             class_seq: None,
@@ -346,6 +564,7 @@ mod tests {
 
     fn ctx<'a>(t: Option<&'a TaskFile>, s: &'a Seat) -> Context<'a> {
         Context {
+            deferred: &[],
             host: "build-1",
             seat: s,
             controller: None,
@@ -359,7 +578,33 @@ mod tests {
             hold: None,
             mode: None,
             author_checklist: None,
+            work: None,
+            controller_runbook: None,
+            status_post_secs: None,
         }
+    }
+
+    /// hgl-ai#498: a tree the bridge commits in says so, and opens with what was held.
+    #[test]
+    fn the_bridges_commit_steps_and_what_they_held_are_said() {
+        let (s, t) = (seat("w1"), task(false));
+        let mut c = ctx(Some(&t), &s);
+        assert!(!build(&c, &[]).contains("work checkpoint"));
+        c.work = Some(Work { held: None });
+        let p = build(&c, &[]);
+        assert!(
+            p.contains("`hgl-ai work checkpoint --message-file F`"),
+            "{p}"
+        );
+        assert!(!p.contains("left this tree as it was"));
+        c.work = Some(Work {
+            held: Some("no commit: hygiene: x.orig\n\u{1b}[31m"),
+        });
+        let p = build(&c, &[]);
+        assert!(
+            p.contains("left this tree as it was: no commit: hygiene: x.orig\\n\\u{1b}[31m. Fix"),
+            "{p}"
+        );
     }
 
     #[test]
@@ -546,6 +791,300 @@ mod tests {
         assert!(!build(&ctx(None, &s), &[(1, 1, &n)]).contains("headless controller"));
     }
 
+    fn policy_config() -> hgl_ai_config::Config {
+        let mut c = hgl_ai_config::Config::new("hub");
+        c.owner = toml::from_str("timezone = \"Asia/Dubai\"").unwrap();
+        c.console = Some(hgl_ai_config::Console {
+            status_every: "1h".into(),
+            ..Default::default()
+        });
+        c.github.spec_repos = vec!["spec".into()];
+        c.github.implementor_pool =
+            toml::from_str("seats = [\"w1\", \"w2\"]\nexclude = [\"w3\"]").unwrap();
+        c.github.review_pools =
+            toml::from_str("[demo]\ntier1 = [\"r1\"]\nseats = [\"r2\"]").unwrap();
+        c.github.gate =
+            toml::from_str("[demo]\n[spec]\nowner_bar = true\n[notes]\nreview_receipt = false")
+                .unwrap();
+        c.fleet = toml::from_str(
+            r#"status_post_every = "3h"
+owner_only = ["release tags", "password=hunter2hunter2hunter2 \u001b"]
+[open_prs]
+demo = 4
+[[prefer]]
+class = "simple"
+work = "docs"
+seats = ["w2"]
+models = ["m-light"]
+hours = "22:00-06:00"
+note = "off-peak metered"
+[[track]]
+issue = "demo#9"
+through = 6
+note = "console phases"
+"#,
+        )
+        .unwrap();
+        c
+    }
+
+    #[test]
+    fn the_fleet_policy_renders_every_source_bounded_and_redacted() {
+        let mut cfg = policy_config();
+        let p = fleet_policy(&cfg);
+        for needle in [
+            "- Ticks: every 1h (`[console] status_every`); status post every 3h (tick step 7 decides from `hgl-ai status list`).",
+            "- Open-PR caps: demo 4; other repositories uncapped.",
+            "  - class simple, work docs, 22:00-06:00 Asia/Dubai: seats w2; models m-light (off-peak metered)",
+            "- Worker pool: w1, w2; free below 2 active tasks; excluded w3.",
+            "  - demo: tier1 r1; fallback r2",
+            "family other than the author's (ROLE-11)",
+            "owner bar, also excluding the signing architect's family: spec",
+            "no receipt required: notes",
+            "routed by hand: spec",
+            "- Owner-only (escalate; never do): release tags; ",
+            "- Tracked programmes (tick step 8): demo#9 through phase 6.",
+            "- Tracked programme notes: demo#9: console phases.",
+        ] {
+            assert!(p.contains(needle), "missing {needle:?} in\n{p}");
+        }
+        assert!(!p.contains("hunter2") && !p.contains('\u{1b}'), "{p}");
+        cfg.console = None;
+        cfg.fleet = Default::default();
+        cfg.github.review_pools.clear();
+        cfg.github.implementor_pool = Default::default();
+        let p = fleet_policy(&cfg);
+        for needle in [
+            "the console's `status_every`; status post at every tick",
+            "Open-PR caps: none configured",
+            "Work preferences: none",
+            "Worker pool: none",
+            "Reviewer pools: none; route every review by hand",
+            "specification and language rulings",
+            "force-merges of owner-authored pull requests (prepare the exact command)",
+        ] {
+            assert!(p.contains(needle), "missing {needle:?} in\n{p}");
+        }
+        cfg.github.spec_repos = vec!["s".repeat(4 * MAX_POLICY)];
+        assert!(fleet_policy(&cfg).len() <= MAX_POLICY);
+    }
+
+    #[test]
+    fn a_full_preference_list_never_hides_owner_only_actions_or_family_rules() {
+        let mut cfg = policy_config();
+        let long = "w".repeat(150);
+        let row = hgl_ai_config::Preference {
+            work: Some(long.clone()),
+            note: Some(long),
+            seats: vec![seat("w1"), seat("w2")],
+            ..Default::default()
+        };
+        cfg.fleet.prefer = vec![row; hgl_ai_config::fleet::MAX_ROWS];
+        cfg.fleet.owner_only = hgl_ai_config::fleet::default_owner_only();
+        cfg.fleet.owner_only.push("rotate the custom vault".into());
+        cfg.validate().unwrap();
+        let p = fleet_policy(&cfg);
+        assert!(
+            p.contains("[... truncated by the bridge"),
+            "the tail is cut"
+        );
+        for needle in [
+            "rotate the custom vault",
+            "- Family rules: a merge needs a clean receipt",
+            "owner bar, also excluding the signing architect's family: spec",
+            "- Open-PR caps: demo 4",
+            "- Reviewer pools:",
+        ] {
+            assert!(p.contains(needle), "missing {needle:?} in\n{p}");
+        }
+        assert!(p.len() <= MAX_POLICY, "{}", p.len());
+    }
+
+    #[tokio::test]
+    async fn a_controller_turn_runs_under_the_hub_runbook_revision_or_the_builtin() {
+        let bus = crate::fake::FakeBus::default();
+        let s = seat("controller");
+        let cfg = policy_config();
+        let doc = hgl_ai_proto::runbook::Runbook {
+            v: 1,
+            revision: 7,
+            author: "controller".into(),
+            date: "20261202T140000Z".into(),
+            source: "hgl-ai@0123abcd skill/controller-runbook.md".into(),
+            reason: "phase tracking".into(),
+            text: "HUB RUNBOOK TEXT\n- tick: hub checklist\n".into(),
+            status_post_secs: Some(3 * 3600),
+        };
+        // Missing, invalid, then valid; a hub outage falls back too.
+        let rb = load_controller_runbook(&bus, &s, &cfg).await;
+        let (text, rev) = (rb.text, rb.revision);
+        assert_eq!(rev, 0);
+        assert!(text.starts_with("Runbook revision 0: the bridge's built-in fallback"));
+        assert!(text.contains("Controller runbook (OWN-7") && text.contains("Fleet policy"));
+        bus.set_state(hgl_ai_proto::runbook::KEY, "{\"v\":1}");
+        assert_eq!(load_controller_runbook(&bus, &s, &cfg).await.revision, 0);
+        bus.set_state(hgl_ai_proto::runbook::KEY, &doc.to_json());
+        // Without its archive, or with a different one, the document is not used.
+        assert_eq!(load_controller_runbook(&bus, &s, &cfg).await.revision, 0);
+        let mut other = doc.clone();
+        other.text = "REWRITTEN".into();
+        bus.set_state(&hgl_ai_proto::runbook::revision_key(7), &other.to_json());
+        assert_eq!(load_controller_runbook(&bus, &s, &cfg).await.revision, 0);
+        bus.set_state(&hgl_ai_proto::runbook::revision_key(7), &doc.to_json());
+        let rb = load_controller_runbook(&bus, &s, &cfg).await;
+        let (text, rev) = (rb.text, rb.revision);
+        assert_eq!(rev, 7);
+        assert!(
+            text.starts_with(
+                "Runbook revision 7 from hub state `controller.runbook` (by controller, \
+                 20261202T140000Z; hgl-ai@0123abcd skill/controller-runbook.md):\nHUB RUNBOOK TEXT"
+            ),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Controller runbook (OWN-7"),
+            "one document, not two"
+        );
+        bus.set_state_down(true);
+        assert_eq!(load_controller_runbook(&bus, &s, &cfg).await.revision, 0);
+    }
+
+    /// r6: with hourly ticks and a three-hour cadence, a 00:00 periodic report and a 02:00
+    /// landing report must leave 03:00 due; the tick line names the interval to check.
+    #[test]
+    fn each_tick_names_the_periodic_interval_it_serves() {
+        let s = seat("controller");
+        let mut c = ctx(None, &s);
+        c.role = Role::Controller;
+        c.status_post_secs = Some(3 * 3600);
+        let tick = |stamp: &str| {
+            let mut n = Note::new(Seat::console(), s.clone(), Kind::Tick, "[console] Tick");
+            n.created_at = stamp.into();
+            n
+        };
+        let (two, three) = (tick("20261202T020000Z"), tick("20261202T030000Z"));
+        let p = build(&c, &[(1, 1, &two), (2, 1, &three)]);
+        for needle in [
+            "Tick 20261202T020000Z: its periodic status interval is 20261202T000000Z.",
+            "Tick 20261202T030000Z: its periodic status interval is 20261202T030000Z.",
+            "`Periodic status for 20261202T030000Z`",
+            "`hgl-ai status list --periodic 20261202T030000Z`. Only when it prints `absent:`",
+            "on any error or non-zero exit do not post either",
+            "Other reports (a landing, a blocked seat) never count",
+        ] {
+            assert!(p.contains(needle), "missing {needle:?} in\n{p}");
+        }
+        // Without a cadence every tick is its own interval; other roles get no tick line.
+        c.status_post_secs = None;
+        assert!(build(&c, &[(1, 1, &two)]).contains("interval is 20261202T020000Z."));
+        let w = ctx(None, &s);
+        assert!(!build(&w, &[(1, 1, &two)]).contains("periodic status interval"));
+    }
+
+    #[tokio::test]
+    async fn the_hub_documents_cadence_wins_over_the_local_one() {
+        let mut cfg = policy_config();
+        cfg.fleet.status_post_every = Some("1h".into());
+        let mut doc = hgl_ai_proto::runbook::Runbook {
+            v: 1,
+            revision: 2,
+            author: "controller".into(),
+            date: "20261202T140000Z".into(),
+            source: "src".into(),
+            reason: "r".into(),
+            text: "T".into(),
+            status_post_secs: Some(3 * 3600),
+        };
+        assert_eq!(
+            controller_runbook(Some(&doc), &cfg).status_post_secs,
+            Some(3 * 3600)
+        );
+        doc.status_post_secs = None;
+        assert_eq!(controller_runbook(Some(&doc), &cfg).status_post_secs, None);
+        assert_eq!(controller_runbook(None, &cfg).status_post_secs, Some(3600));
+    }
+
+    #[test]
+    fn a_controller_turn_names_its_triggers_and_carries_runbook_and_policy() {
+        let s = seat("claude");
+        let cfg = policy_config();
+        let rb = controller_runbook(None, &cfg);
+        assert_eq!(rb.revision, 0);
+        let policy = rb.text;
+        let mut c = ctx(None, &s);
+        c.role = Role::Controller;
+        c.controller_runbook = Some(&policy);
+        let ready = Note::new(seat("w1"), seat("claude"), Kind::Ready, "[codex] Ready");
+        let receipt = Note::new(seat("r1"), seat("claude"), Kind::Receipt, "{}");
+        let tick = Note::new(
+            seat("console"),
+            seat("claude"),
+            Kind::Tick,
+            "[console] Tick",
+        );
+        let answer = Note::new(Seat::owner(), seat("claude"), Kind::Answer, "a");
+        let p = build(
+            &c,
+            &[
+                (1, 1, &ready),
+                (2, 1, &receipt),
+                (3, 1, &ready),
+                (4, 1, &tick),
+                (5, 1, &answer),
+            ],
+        );
+        for needle in [
+            "Triggers in this turn: ready, receipt, tick, answer from the owner.\n",
+            "Controller runbook (OWN-7",
+            "Tick checklist:",
+            "take the first matching work preference's first eligible seat",
+            "one whose action is `escalate`, or from a seat whose bridge bypasses the coordinator",
+            "a hand-written Ready comment",
+            "Call `gh` only for a fact the hub lacks, at most once per fact per turn",
+            "Never the author's family.",
+            "prepare the owner's exact force-merge command",
+            "for the interval each tick line below names",
+            "exactly one canonical Ready comment at the full current head",
+            "not `train status`",
+            "Never record a ruling from a non-answer",
+            "Fleet policy (this host's configuration):",
+            "Open-PR caps: demo 4",
+        ] {
+            assert!(p.contains(needle), "missing {needle:?} in\n{p}");
+        }
+        let mut w = ctx(None, &s);
+        w.controller_runbook = Some(&policy);
+        let p = build(&w, &[(1, 1, &tick)]);
+        assert!(!p.contains("Controller runbook") && !p.contains("Fleet policy"));
+    }
+
+    #[test]
+    fn the_hgl_controller_prompt_gives_old_bot_threads_one_disposition() {
+        let s = seat("claude");
+        let mut cfg = policy_config();
+        let example: toml::Table =
+            toml::from_str(include_str!("../../../examples/hgl-fleet.toml")).unwrap();
+        cfg.fleet = example["fleet"].clone().try_into().unwrap();
+        let policy = controller_runbook(None, &cfg).text;
+        let mut c = ctx(None, &s);
+        c.role = Role::Controller;
+        c.controller_runbook = Some(&policy);
+        let ready = Note::new(seat("w1"), seat("claude"), Kind::Ready, "[codex] Ready");
+        let p = build(&c, &[(1, 1, &ready)]);
+        for needle in [
+            "old bot threads on every PR, routine or substantive, go where any `review:` row's note says",
+            "routine changes and merge checks: models kimi-code/k3.1-pro (prefer DeepSeek off-peak (hgl-ai#545); review bot off: old bot threads go to hgl-ai#756)",
+            "old bot threads go to hgl-ai#756",
+            "land on architect sign-off or exact-head owner approval, all its owner questions cleared",
+            "Where the runbook or fleet policy gives a bot thread a disposition, follow it; \
+             otherwise a P0/P1 bot thread is a reviewer finding",
+        ] {
+            assert!(p.contains(needle), "missing {needle:?} in\n{p}");
+        }
+        // The unscoped seat rule would override the #756 deferral.
+        assert!(!p.contains("If it posts a P0/P1 thread"), "{p}");
+    }
+
     #[test]
     fn review_preamble_names_head_main_and_conflicts() {
         let s = seat("r1");
@@ -565,6 +1104,12 @@ mod tests {
         assert!(p.contains("Never request `@codex review`; the bot is advisory"));
         assert!(!p.contains("Run local builds in the foreground"));
         assert!(!p.contains("PC-10 Restart:"));
+        for &runtime in Runtime::ALL {
+            c.runtime = runtime;
+            let prompt = build(&c, &[(1, 1, &n)]);
+            assert!(prompt.contains("Put only the PROTO-19 JSON object"));
+            assert!(prompt.contains("correct the body and resend it"));
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use super::*;
+use crate::inbox_record::Release;
 
 impl<B: BusApi> Bridge<B> {
     /// Start the next turn from `pending`: the first group of notes sharing a target that
@@ -192,6 +193,21 @@ impl<B: BusApi> Bridge<B> {
             }
         };
         let (binding_idx, _) = seat.current();
+        let tick = group
+            .iter()
+            .filter(|d| {
+                seat.cfg.headless
+                    && d.note().kind == Kind::Tick
+                    && d.note().sender == Seat::console()
+            })
+            .map(|d| d.seq())
+            .max();
+        let tick_notes: Vec<_> = tick
+            .into_iter()
+            .flat_map(|seq| st.tick_batch.range(..seq))
+            .map(|(_, d)| (d.seq(), d.delivered(), d.note().clone()))
+            .collect();
+        let tick_seqs = tick_notes.iter().map(|(seq, _, _)| *seq).collect();
         let notes = group
             .iter()
             .map(|d| (d.seq(), d.delivered(), d.note().clone()))
@@ -203,6 +219,7 @@ impl<B: BusApi> Bridge<B> {
             target: target.clone(),
             create,
             notes,
+            tick_notes,
             hold,
             mode,
             binding_idx,
@@ -213,6 +230,7 @@ impl<B: BusApi> Bridge<B> {
         drop(lost);
         drop(state);
         Some(Running {
+            tick_seqs,
             target,
             start,
             deliveries: Arc::new(Mutex::new(group)),
@@ -249,7 +267,7 @@ impl<B: BusApi> Bridge<B> {
                     seat = %seat.name(), "turn task failed: {e}"
                 );
                 return self
-                    .failed(seat, &ds, &format!("the turn task failed: {e}"))
+                    .failed(seat, st, &ds, &format!("the turn task failed: {e}"))
                     .await;
             }
         };
@@ -270,26 +288,76 @@ impl<B: BusApi> Bridge<B> {
             lock(&seat.prep_told).remove(&r.target);
             lock(&seat.blocked_told).remove(&r.target);
         }
+        // When an ending note stopped this turn, notes sent before the end are moot
+        // regardless of how the turn exited (e.g. non-zero exit on SIGTERM).
+        let ds = if let Some(e) = end
+            && !matches!(out.outcome, Outcome::Clean | Outcome::Stopped)
+        {
+            let mut keep = Vec::new();
+            let mut moot = Vec::new();
+            for d in ds {
+                if d.seq() < e {
+                    lock(&seat.failures).clear(d.seq());
+                    moot.push((d, Release::Ack));
+                } else {
+                    keep.push(d);
+                }
+            }
+            // Acked once the watchdog record drops them, retiring their adopted dates.
+            self.release(seat, st, moot).await;
+            if keep.is_empty() {
+                return;
+            }
+            keep
+        } else {
+            ds
+        };
         match out.outcome {
             Outcome::Clean => {
                 seat.exhausted_told.store(false, Ordering::Relaxed);
-                for d in &ds {
-                    let _ = d.ack().await;
+                if end.is_none()
+                    && let Target::Tree {
+                        task,
+                        review: false,
+                    } = &r.target
+                    && let Some(assign_seq) = ds
+                        .iter()
+                        .filter(|d| d.note().kind == Kind::Assign)
+                        .map(|d| d.seq())
+                        .max()
+                {
+                    self.mark_assign_done(seat.name(), task, assign_seq).await;
                 }
+                // Complete the batch before acknowledging the tick. A crash or a
+                // lost ack leaves the remaining originals and their tick replayable.
+                let complete = self.settle_tick_batch(seat, st, &r.tick_seqs, &ds).await;
+                // The turn's notes have left the loop's state: acked once the record
+                // drops them.
+                let mut done = Vec::new();
+                for d in &ds {
+                    if !complete && d.note().kind == Kind::Tick {
+                        let _ = d.nak(self.opts.nak_delay).await;
+                    } else {
+                        done.push((d.clone(), Release::Ack));
+                    }
+                }
+                self.release(seat, st, done).await;
                 let mut f = lock(&seat.failures);
                 seqs.iter().for_each(|s| f.clear(*s));
             }
             Outcome::Stopped => {
                 // Its task ended (`landed`, `closed`): the notes sent before the end are moot;
                 // later ones are newer intent and run again.
+                let mut moot = Vec::new();
                 for d in ds {
                     if end.is_none_or(|e| d.seq() < e) {
-                        let _ = d.ack().await;
                         lock(&seat.failures).clear(d.seq());
+                        moot.push((d, Release::Ack));
                     } else {
                         let _ = d.nak(self.opts.nak_delay).await;
                     }
                 }
+                self.release(seat, st, moot).await;
             }
             Outcome::Quota(msg) => {
                 // Held, not naked: a quota refusal is no failure of the notes.
@@ -339,7 +407,6 @@ impl<B: BusApi> Bridge<B> {
             Outcome::CannotStart(msg) => {
                 // A retry fails alike: drop the notes at once and say which.
                 for d in &ds {
-                    let _ = d.term().await;
                     lock(&seat.failures).clear(d.seq());
                 }
                 let notes: Vec<String> = ds
@@ -353,10 +420,20 @@ impl<B: BusApi> Bridge<B> {
                     r.target,
                     notes.join("; ")
                 );
-                self.tell(seat.name(), Kind::Note, r.target.task(), body)
-                    .await;
+                // Said once the notes are terminated, so the notice matches what happened.
+                let tell = Arc::new(crate::inbox_record::Tell {
+                    task: r.target.task().cloned(),
+                    body,
+                });
+                self.release(
+                    seat,
+                    st,
+                    ds.iter()
+                        .map(|d| (d.clone(), Release::TermThenTell(tell.clone()))),
+                )
+                .await;
             }
-            Outcome::Failed(msg) => self.failed(seat, &ds, &msg).await,
+            Outcome::Failed(msg) => self.failed(seat, st, &ds, &msg).await,
             Outcome::Shutdown => nak_all(&ds, self.opts.nak_delay).await,
             Outcome::Busy(who) => {
                 // Another process holds the task's turn lock: wait, do not start a second turn.
@@ -377,18 +454,70 @@ impl<B: BusApi> Bridge<B> {
         }
     }
 
+    /// Record on disk and in `HGL_TREES` that the `assign` at `seq` completed cleanly so a
+    /// redelivery after a lost ack or restart starts no second turn (hgl-ai#467).
+    async fn mark_assign_done(&self, seat: &Seat, task: &TaskKey, seq: u64) {
+        let Ok(dir) = self.trees.layout().task_dir(seat, task, false) else {
+            return;
+        };
+        let key = hgl_ai_proto::tree_key(self.trees.host(), seat, task, false);
+        let _reg = self.registry_lock(&key).await;
+        let Ok(mut f) = hgl_ai_tree::read_task(&dir) else {
+            return;
+        };
+        if f.assign_done_seq.is_some_and(|done| done >= seq) {
+            return;
+        }
+        f.assign_done_seq = Some(seq);
+        if let Err(e) = hgl_ai_tree::write_task(&dir, &f) {
+            tracing::warn!(target: "hgl_ai_bridge", %seat, %task, seq, "recording completed assign: {e}");
+            return;
+        }
+        let size_dir = dir.clone();
+        let size = tokio::task::spawn_blocking(move || hgl_ai_tree::dir_size(&size_dir))
+            .await
+            .unwrap_or(0);
+        let rec = self.trees.record(&dir, &f, size);
+        if let Err(e) = self.bus.tree_put(&rec).await {
+            tracing::warn!(target: "hgl_ai_bridge", %seat, %task, seq, "registering completed assign: {e}");
+        }
+    }
+
     /// A real failure of a turn (PROTO-8): count it for each of its notes; nak a note below
     /// [`Options::max_failures`], dead-letter one that reached it.
-    async fn failed(&self, seat: &Arc<SeatRt>, ds: &[Arc<B::Delivery>], why: &str) {
+    async fn failed(
+        &self,
+        seat: &Arc<SeatRt>,
+        st: &mut SeatState<B::Delivery>,
+        ds: &[Arc<B::Delivery>],
+        why: &str,
+    ) {
         let mut done: Vec<u64> = Vec::new();
+        let mut dead = Vec::new();
         for d in newest(ds.to_vec()) {
             let n = lock(&seat.failures).record(d.seq(), why);
             if n < self.opts.max_failures {
                 continue;
             }
             done.push(d.seq());
-            self.dead_letter(seat, &d, n, why).await;
+            dead.push((d, n));
         }
+        // Reported once terminated, so a note that runs again after a restart is
+        // reported once.
+        self.release(
+            seat,
+            st,
+            dead.into_iter().map(|(d, failures)| {
+                (
+                    d,
+                    Release::DeadLetter {
+                        failures,
+                        why: why.to_owned(),
+                    },
+                )
+            }),
+        )
+        .await;
         for d in ds {
             if !done.contains(&d.seq()) {
                 let _ = d.nak(self.opts.nak_delay).await;
@@ -428,6 +557,16 @@ impl<B: BusApi> Bridge<B> {
     /// PROTO-17: move the seat to its next binding after a quota refusal on `used`, skipping
     /// one whose family would break ROLE-11 for the refused turn's task. Whether it moved
     /// (or another refusal moved it already).
+    fn login_source(&self, binding: &hgl_ai_config::Binding) -> Option<hgl_ai_usage::Sources> {
+        let source = &self.opts.usage_sources;
+        match binding.profile.as_ref() {
+            None => Some(source.clone()),
+            Some(name) => crate::seatbelt::checked_login_dir(&self.cfg, name)
+                .ok()
+                .map(|dir| source.claude_login(&dir)),
+        }
+    }
+
     async fn failover(
         &self,
         seat: &Arc<SeatRt>,
@@ -441,6 +580,24 @@ impl<B: BusApi> Bridge<B> {
             .resolve(&seat.binding_at(used))
             .ok()
             .map(|r| r.family);
+        let current_binding = seat.binding_at(used);
+        let current_source = self.login_source(&current_binding);
+        let compare_accounts = current_binding.runtime == Runtime::Claude
+            && (current_binding.profile.is_some()
+                || seat
+                    .cfg
+                    .fallback
+                    .iter()
+                    .skip(used)
+                    .any(|b| b.runtime == Runtime::Claude && b.profile.is_some()));
+        let current_account =
+            if let Some(source) = current_source.as_ref().filter(|_| compare_accounts) {
+                hgl_ai_usage::fingerprint(source, current_binding.runtime)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
         let mut skipped = Vec::new();
         let mut to = None;
         for i in used + 1..=seat.cfg.fallback.len() {
@@ -452,6 +609,45 @@ impl<B: BusApi> Bridge<B> {
                     continue;
                 }
             };
+            if b.runtime == Runtime::Claude
+                && current_binding.runtime == Runtime::Claude
+                && current_binding.profile.as_ref().is_some_and(|name| {
+                    self.cfg
+                        .profile
+                        .get(name)
+                        .is_some_and(|p| p.config_dir.is_some())
+                })
+                && current_source.is_none()
+                && self.login_source(&b).is_some()
+            {
+                skipped.push(format!("{} (refused login unavailable)", self.describe(&b)));
+                continue;
+            }
+            if b.profile.as_ref().is_some_and(|name| {
+                self.cfg
+                    .profile
+                    .get(name)
+                    .is_some_and(|p| p.config_dir.is_some())
+            }) && self.login_source(&b).is_none()
+            {
+                skipped.push(format!("{} (invalid login directory)", self.describe(&b)));
+                continue;
+            }
+            if b.runtime == Runtime::Claude
+                && b.runtime == current_binding.runtime
+                && (b.profile.is_some() || current_binding.profile.is_some())
+                && current_source.is_some()
+                && let Some(source) = self.login_source(&b)
+            {
+                let other = hgl_ai_usage::fingerprint(&source, b.runtime).await.ok();
+                if current_account.is_none() || other.is_none() || other == current_account {
+                    skipped.push(format!(
+                        "{} (same or unresolved account)",
+                        self.describe(&b)
+                    ));
+                    continue;
+                }
+            }
             match self.role9_block(seat, target, cur, family).await {
                 None => {
                     to = Some(i);

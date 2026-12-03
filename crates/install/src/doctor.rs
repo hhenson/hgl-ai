@@ -97,13 +97,45 @@ mod macos;
 mod podman;
 pub use macos::record_bridge_sign_in;
 pub use podman::podman_checks;
+mod recipes;
+use recipes::checks as recipe_checks;
 mod separation;
 mod single_user;
+mod train;
 
 pub use codex::*;
 use console::*;
 pub use host::*;
 use separation::*;
+
+// Never retain or report an endpoint response: providers may echo credentials in errors.
+async fn provider_probe(env: &hgl_ai_config::provider::ProviderEnv, model: &str) -> bool {
+    let Some(base) = env.get("ANTHROPIC_BASE_URL") else {
+        return false;
+    };
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(PROBE)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return false;
+    };
+    let body = serde_json::json!({"model": model, "max_tokens": 1, "messages": [{"role":"user", "content":"Hi"}]}).to_string();
+    let mut request = client
+        .post(format!("{}/v1/messages", base.trim_end_matches('/')))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .body(body);
+    request = if let Some(token) = env.get("ANTHROPIC_AUTH_TOKEN") {
+        request.bearer_auth(token)
+    } else if let Some(token) = env.get("ANTHROPIC_API_KEY") {
+        request.header("x-api-key", token)
+    } else {
+        return false;
+    };
+    request.send().await.is_ok_and(|r| r.status().is_success())
+}
 
 /// Run every check. Checks that need the configuration are skipped when it
 /// does not load.
@@ -163,6 +195,13 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             }
             if let Ok(text) = sys.read_to_string(&env.config_path) {
                 out.push(github_defaults_check(&text, &c));
+            }
+            if c.github.landing_via_sudo {
+                for repo in &c.github.repos {
+                    if c.github.gate.get(repo).is_some_and(|gate| gate.train) {
+                        out.push(landing_train_check(sys, repo));
+                    }
+                }
             }
             Some(c)
         }
@@ -369,11 +408,18 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                         InboxCheckResult::Clear => Check::ok(name, format!("clear at {at}")),
                         InboxCheckResult::Overdue(note) => Check::warn(
                             name,
-                            format!(
-                                "overdue at {at}. Oldest unread note #{} queued at {}",
-                                note.seq,
-                                hgl_ai_proto::utc_stamp(note.published_at)
-                            ),
+                            if note.known {
+                                format!(
+                                    "overdue at {at}. Oldest unread note #{} queued at {}",
+                                    note.seq,
+                                    hgl_ai_proto::utc_stamp(note.published_at)
+                                )
+                            } else {
+                                format!(
+                                    "overdue at {at}. A note unread since at least {}",
+                                    hgl_ai_proto::utc_stamp(note.published_at)
+                                )
+                            },
                             "check the controller inbox watcher",
                         ),
                         InboxCheckResult::Unavailable => {
@@ -667,21 +713,36 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             ));
             continue;
         };
-        out.push(match signed_in(sys, rt, &bin) {
-            Some(true) => {
-                if rt == Runtime::Codex {
-                    signed_in_codex = Some(bin.clone());
+        let provider_only = rt == Runtime::Claude
+            && cfg.as_ref().is_some_and(|c| {
+                c.seats
+                    .iter()
+                    .flat_map(|s| std::iter::once(&s.binding).chain(&s.fallback))
+                    .filter(|b| b.runtime == rt)
+                    .all(|b| b.profile.is_some())
+            });
+        if provider_only {
+            out.push(Check::ok(
+                &name,
+                "installed; profile authentication checked separately",
+            ));
+        } else {
+            out.push(match signed_in(sys, rt, &bin) {
+                Some(true) => {
+                    if rt == Runtime::Codex {
+                        signed_in_codex = Some(bin.clone());
+                    }
+                    Check::ok(name, format!("{} (signed in)", bin.display()))
                 }
-                Check::ok(name, format!("{} (signed in)", bin.display()))
-            }
-            Some(false) => Check::fail(name, "not signed in; a seat uses it", sign_in_fix(rt)),
-            None => Check::new(
-                name,
-                Level::Warn,
-                format!("{} (sign-in unknown)", bin.display()),
-                None,
-            ),
-        });
+                Some(false) => Check::fail(name, "not signed in; a seat uses it", sign_in_fix(rt)),
+                None => Check::new(
+                    name,
+                    Level::Warn,
+                    format!("{} (sign-in unknown)", bin.display()),
+                    None,
+                ),
+            });
+        }
         let sp = env.contract(&skill::skill_path(env, rt));
         out.push(match skill::status(sys, rt) {
             Status::Current => Check::ok(format!("skill {rt}"), sp),
@@ -694,6 +755,116 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
                 Check::fail(format!("skill {rt}"), format!("no {sp}"), reinstall.clone())
             }
         });
+    }
+    if !no_client {
+        let used: Vec<Runtime> = Runtime::ALL
+            .iter()
+            .copied()
+            .filter(|&rt| seat_uses(cfg.as_ref(), rt))
+            .collect();
+        out.extend(bridge_service_checks(sys, &used));
+    }
+
+    if !no_client && let Some(cfg) = &cfg {
+        // Match the bridge: ignore unresolvable hints from unrelated profiles.
+        let profile_dirs: Vec<_> = cfg
+            .profile
+            .iter()
+            .filter_map(|(name, profile)| {
+                let path = if let Some(dir) = &profile.config_dir {
+                    hgl_ai_config::provider::canonical_or_missing(&env.expand(dir)).ok()?
+                } else {
+                    hgl_ai_config::provider::state_path_hint(
+                        &env.expand(profile.env_file.as_deref()?),
+                    )?
+                };
+                Some((name, path))
+            })
+            .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        for binding in cfg
+            .seats
+            .iter()
+            .flat_map(|s| std::iter::once(&s.binding).chain(&s.fallback))
+        {
+            let Some(profile_name) = &binding.profile else {
+                continue;
+            };
+            if !seen.insert(profile_name.clone()) {
+                continue;
+            }
+            let name = format!("profile {profile_name}");
+            let profile = &cfg.profile[profile_name];
+            let check = if let Some(file) = &profile.env_file {
+                let path = env.expand(file);
+                let writable = [env.expand(&cfg.paths.work_root)];
+                match (
+                    hgl_ai_config::provider::load(&path, &writable),
+                    cfg.resolve(binding),
+                ) {
+                    (Err(why), _) => Check::fail(&name, why, "fix the profile env file"),
+                    (_, Err(_)) => {
+                        Check::fail(&name, "invalid profile binding", "fix the profile binding")
+                    }
+                    (Ok(values), Ok(resolved)) => {
+                        let selected = std::path::Path::new(values.config_dir());
+                        if profile_dirs.iter().any(|(other, dir)| {
+                            *other != profile_name
+                                && (dir.starts_with(selected) || selected.starts_with(dir))
+                        }) {
+                            Check::fail(
+                                &name,
+                                "profile directories must be separate",
+                                "fix the profile directory",
+                            )
+                        } else if provider_probe(&values, &resolved.model).await {
+                            Check::ok(&name, "private env file and one-token probe passed")
+                        } else {
+                            Check::fail(
+                                &name,
+                                "one-token provider probe failed",
+                                "check provider connectivity and credentials",
+                            )
+                        }
+                    }
+                }
+            } else if let Some(dir) = &profile.config_dir {
+                let path = env.expand(dir);
+                let others = profile_dirs
+                    .iter()
+                    .filter_map(|(n, path)| (*n != profile_name).then_some(path.clone()))
+                    .collect::<Vec<_>>();
+                let credentials =
+                    hgl_ai_usage::auth::ProbeCredentials::new(None, |_| None).claude_login(&path);
+                if env.os != crate::Os::Linux {
+                    Check::fail(
+                        &name,
+                        "Claude login profiles require Linux",
+                        "use this login on a Linux host",
+                    )
+                } else if let Err(why) = hgl_ai_config::provider::login_dir(&path, &others) {
+                    Check::fail(&name, why, "fix the login directory")
+                } else if !credentials.present(Runtime::Claude) {
+                    let quoted = path.to_string_lossy().replace('\'', "'\\''");
+                    let prefix = format!(
+                        "env -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_API_KEY -u ANTHROPIC_AUTH_TOKEN CLAUDE_CONFIG_DIR='{quoted}' claude auth"
+                    );
+                    Check::fail(
+                        &name,
+                        "not signed in",
+                        format!("run {prefix} login; then {prefix} status"),
+                    )
+                } else {
+                    Check::ok(
+                        &name,
+                        "private login directory and saved credentials present",
+                    )
+                }
+            } else {
+                Check::fail(&name, "invalid profile", "fix the profile configuration")
+            };
+            out.push(check);
+        }
     }
 
     if let Some(c) = &cfg {
@@ -966,6 +1137,9 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
             su.as_ref(),
             client_user.is_none(),
         ));
+        if !server_side && client_user.is_none() {
+            out.extend(train::train_checks(sys, hub, c).await);
+        }
         // Lingering keeps the client's user services up: none here on the server side,
         // nor for an installer whose client is another user.
         if !server_side
@@ -1130,6 +1304,9 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     };
     let authenticated = check.level == Level::Ok;
     out.push(check);
+    if authenticated && let Some(cfg) = &cfg {
+        out.extend(recipe_checks(sys, hub, cfg, &gh, gh_token.as_deref()).await);
+    }
     if authenticated
         && let (Some(cfg), Some(token)) = (&cfg, gh_token)
         && cfg
@@ -1141,6 +1318,38 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
         out.push(github_tier_labels(sys, &gh, &cfg.github.owner, token));
     }
     out
+}
+
+// The lander's private config is readable by the installed helper.
+fn landing_train_check(sys: &dyn System, repo: &str) -> Check {
+    let name = format!("landing train {repo}");
+    let cmd = Cmd::new("/usr/bin/sudo")
+        .args([
+            "-n",
+            "-u",
+            "hgl-lander",
+            "--",
+            crate::LANDING_HELPER,
+            "--check-train",
+            repo,
+        ])
+        .timeout(PROBE)
+        .bounded_output(1024);
+    match sys.query(&cmd) {
+        Ok(out) if out.ok() => Check::ok(name, "enabled in the landing configuration"),
+        Ok(out) if out.code == Some(3) => Check::fail(
+            name,
+            "repository is not enabled for train landing",
+            format!(
+                "in landing.toml, list {repo} in github.repos and set train = true in [github.gate.\"{repo}\"]"
+            ),
+        ),
+        _ => Check::fail(
+            name,
+            "could not check the landing configuration",
+            "verify the installed landing helper, binary, configuration and sudo access",
+        ),
+    }
 }
 
 // Inspect presence, not values: an explicitly configured empty map disables defaults.
@@ -1403,6 +1612,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn doctor_checks_only_delegated_train_repositories() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = healthy(dir.path());
+        let mut cfg = Config::load(&f.env.config_path).unwrap();
+        cfg.github.repos = vec!["alpha".into(), "beta".into()];
+        cfg.github.gate.entry("alpha".into()).or_default().train = true;
+        let hub = FakeHub::up();
+        for (sudo, code, expected) in [
+            (false, 0, None),
+            (true, 0, Some(Level::Ok)),
+            (true, 3, Some(Level::Fail)),
+            (true, 1, Some(Level::Fail)),
+        ] {
+            cfg.github.landing_via_sudo = sudo;
+            crate::save_config(&f, &f.env, &cfg).unwrap();
+            f.on(move |cmd| {
+                if cmd.args.iter().any(|arg| arg == "--check-train") {
+                    assert!(sudo);
+                    assert_eq!(cmd.program, "/usr/bin/sudo");
+                    assert_eq!(
+                        cmd.args,
+                        [
+                            "-n",
+                            "-u",
+                            "hgl-lander",
+                            "--",
+                            crate::LANDING_HELPER,
+                            "--check-train",
+                            "alpha"
+                        ]
+                    );
+                    return Output::failure(code, "private marker");
+                }
+                Output::success("")
+            });
+            let checks = run(&f, &hub).await;
+            let train = check(&checks, "landing train alpha");
+            assert_eq!(train.map(|c| c.level), expected);
+            if let Some(train) = train {
+                assert!(!train.line().contains("private marker"));
+                assert_eq!(train.line().contains("train = true"), code == 3);
+            }
+            assert!(check(&checks, "landing train beta").is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn seat_git_checks_version_on_bridge_path() {
         let d = tempfile::tempdir().unwrap();
         let mut f = healthy(d.path());
@@ -1487,7 +1743,7 @@ mod tests {
     }
 
     /// A host where everything is in order, then broken one piece at a time.
-    fn healthy(d: &Path) -> Fake {
+    pub(super) fn healthy(d: &Path) -> Fake {
         let f = Fake::new(d, Os::Linux);
         for t in ["claude", "codex", "tmux", "git", "gh"] {
             f.tool(t);
@@ -1552,6 +1808,159 @@ mod tests {
             }
         });
         f
+    }
+
+    #[tokio::test]
+    async fn profile_doctor_checks_auth_and_preserves_native_fallback() {
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.profile.insert(
+            "demo".into(),
+            hgl_ai_config::Profile {
+                runtime: Runtime::Claude,
+                family: Some("vendor".parse().unwrap()),
+                env_file: Some(d.path().join("missing.env").display().to_string()),
+                config_dir: None,
+            },
+        );
+        let binding = hgl_ai_config::Binding {
+            runtime: Runtime::Claude,
+            profile: Some("demo".into()),
+            family: None,
+            tier: None,
+            model: Some("model".into()),
+            effort: None,
+        };
+        cfg.seats[0].binding = binding.clone();
+        cfg.seats[0].fallback.clear();
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let checks = run(&f, &FakeHub::up()).await;
+        assert!(checks.iter().any(|c| c.name == "profile demo"
+            && c.level == Level::Fail
+            && c.detail.contains("cannot open")));
+        assert!(checks.iter().any(|c| c.name == "cli claude"
+            && c.level == Level::Ok
+            && c.detail.contains("checked separately")));
+        cfg.seats[0].fallback.push(hgl_ai_config::Binding {
+            profile: None,
+            family: None,
+            ..binding
+        });
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let checks = run(&f, &FakeHub::up()).await;
+        assert!(checks.iter().any(|c| c.name == "cli claude"
+            && c.level == Level::Ok
+            && c.detail.contains("signed in")));
+    }
+
+    #[tokio::test]
+    async fn login_doctor_gives_sign_in_commands() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let f = healthy(d.path());
+        let dir = d.path().join("login");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.profile.insert(
+            "login".into(),
+            hgl_ai_config::Profile {
+                runtime: Runtime::Claude,
+                family: None,
+                env_file: None,
+                config_dir: Some(dir.display().to_string()),
+            },
+        );
+        cfg.seats[0].binding = hgl_ai_config::Binding {
+            runtime: Runtime::Claude,
+            profile: Some("login".into()),
+            family: None,
+            tier: Some(hgl_ai_proto::Tier::Frontier),
+            model: None,
+            effort: None,
+        };
+        cfg.seats[0].fallback.clear();
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let checks = run(&f, &FakeHub::up()).await;
+        let c = checks.iter().find(|c| c.name == "profile login").unwrap();
+        assert_eq!(c.level, Level::Fail);
+        assert!(c.fix.as_deref().unwrap().contains("claude auth login"));
+        assert!(c.fix.as_deref().unwrap().contains("claude auth status"));
+    }
+
+    #[tokio::test]
+    async fn profile_doctor_matches_bridge_directory_isolation() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let mut f = healthy(d.path());
+        let dir = d.path().join("private");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = d.path().join("provider.env");
+        std::fs::write(&file, format!("ANTHROPIC_BASE_URL=http://127.0.0.1:1\nANTHROPIC_AUTH_TOKEN=fake-token-123456789\nCLAUDE_CONFIG_DIR={}\n", dir.display())).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.profile.insert(
+            "endpoint".into(),
+            hgl_ai_config::Profile {
+                runtime: Runtime::Claude,
+                family: Some("vendor".parse().unwrap()),
+                env_file: Some(file.display().to_string()),
+                config_dir: None,
+            },
+        );
+        cfg.profile.insert(
+            "login".into(),
+            hgl_ai_config::Profile {
+                runtime: Runtime::Claude,
+                family: None,
+                env_file: None,
+                config_dir: Some(dir.display().to_string()),
+            },
+        );
+        let endpoint = hgl_ai_config::Binding {
+            runtime: Runtime::Claude,
+            profile: Some("endpoint".into()),
+            family: None,
+            tier: None,
+            model: Some("demo".into()),
+            effort: None,
+        };
+        let login = hgl_ai_config::Binding {
+            profile: Some("login".into()),
+            tier: Some(hgl_ai_proto::Tier::Frontier),
+            model: None,
+            ..endpoint.clone()
+        };
+        cfg.seats[0].binding = endpoint;
+        cfg.seats[0].fallback = vec![login];
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let checks = run(&f, &FakeHub::up()).await;
+        for name in ["profile endpoint", "profile login"] {
+            let c = checks.iter().find(|c| c.name == name).unwrap();
+            assert_eq!(c.level, Level::Fail);
+            assert!(c.detail.contains("separate"), "{c:?}");
+        }
+        cfg.profile.remove("endpoint");
+        cfg.profile.insert(
+            "bad".into(),
+            hgl_ai_config::Profile {
+                runtime: Runtime::Claude,
+                family: None,
+                env_file: None,
+                config_dir: Some("relative".into()),
+            },
+        );
+        cfg.seats[0].binding = cfg.seats[0].fallback.remove(0);
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let checks = run(&f, &FakeHub::up()).await;
+        let c = checks.iter().find(|c| c.name == "profile login").unwrap();
+        assert_eq!(c.detail, "not signed in");
+        f.env.os = crate::Os::MacOs;
+        let checks = run(&f, &FakeHub::up()).await;
+        let c = checks.iter().find(|c| c.name == "profile login").unwrap();
+        assert_eq!(c.detail, "Claude login profiles require Linux");
     }
 
     /// codex 0.172.0 for the two probes: `exec resume` with no prompt, and `sandbox`.
@@ -2941,6 +3350,7 @@ mod tests {
             upgrading: true,
         });
         old.seats.push(hgl_ai_proto::SeatRecord {
+            profile: None,
             seat: hgl_ai_proto::Seat::new("w1").unwrap(),
             role: hgl_ai_proto::Role::Implementor,
             runtime: hgl_ai_proto::Runtime::Codex,
@@ -2952,6 +3362,7 @@ mod tests {
                 task: None,
                 review: false,
                 started_at: String::new(),
+                runbook: None,
             }),
         });
         let detail = bridge_running_detail(&f, &[old], "example");
@@ -2963,6 +3374,67 @@ mod tests {
             detail.contains("Bridge PID 12 upgrading, 1 turns left serves w1"),
             "{detail}"
         );
+    }
+
+    /// hgl-ai#713: the slots' drop-ins must agree, and a seat's CLI must be on the PATH
+    /// the selected unit gives the bridge, whatever the caller's own PATH finds.
+    #[test]
+    fn bridge_service_checks_compare_slots_and_the_service_path() {
+        let d = tempfile::tempdir().unwrap();
+        let mut f = Fake::new(d.path(), crate::Os::Linux);
+        f.env.path_var = "/opt/claude/bin:/usr/bin".into();
+        f.tool_at("claude", Path::new("/opt/claude/bin"));
+        f.tool_at("codex", Path::new("/usr/bin"));
+        let used = [Runtime::Claude, Runtime::Codex];
+        let unit = service::unit_path(&f.env, Service::Bridge);
+        let next = unit.with_file_name("hgl-ai-bridge-next.service");
+        let slot = unit.with_file_name("hgl-ai-bridge.slot");
+        let base = "[Service]\nEnvironment=\"PATH=/usr/bin\"\n";
+        let toolchain = b"[Service]\nEnvironment=PATH=/opt/claude/bin:/usr/bin\n";
+        f.write(&unit, base.as_bytes(), 0o644).unwrap();
+        f.write(&slot, b"a\n", 0o600).unwrap();
+        f.write(
+            &unit.with_file_name("hgl-ai-bridge.service.d/toolchain.conf"),
+            toolchain,
+            0o644,
+        )
+        .unwrap();
+        let at = |cs: &[Check], name: &str| {
+            let c = check(cs, name).unwrap_or_else(|| panic!("{name}: {cs:?}"));
+            (c.level, c.detail.clone())
+        };
+        // One unit: nothing to compare yet; the drop-in's PATH has both CLIs.
+        let cs = bridge_service_checks(&f, &used);
+        assert!(check(&cs, "bridge slots").is_none());
+        assert_eq!(at(&cs, "bridge PATH").0, Level::Ok);
+
+        // The standby unit lacks the drop-in: a warning naming the variable.
+        f.write(&next, base.as_bytes(), 0o644).unwrap();
+        let cs = bridge_service_checks(&f, &used);
+        let (level, detail) = at(&cs, "bridge slots");
+        assert_eq!(level, Level::Warn);
+        assert!(detail.contains("set PATH differently"), "{detail}");
+        assert_eq!(at(&cs, "bridge PATH").0, Level::Ok);
+
+        // After a handover onto it, the bridge's PATH lacks claude, though the
+        // caller's PATH has it.
+        f.write(&slot, b"b\n", 0o600).unwrap();
+        let cs = bridge_service_checks(&f, &used);
+        let (level, detail) = at(&cs, "bridge PATH");
+        assert_eq!(level, Level::Warn);
+        assert!(detail.contains(": claude;"), "{detail}");
+        assert!(!detail.contains("codex"), "{detail}");
+
+        // With the drop-in on both, both checks pass.
+        f.write(
+            &next.with_file_name("hgl-ai-bridge-next.service.d/toolchain.conf"),
+            toolchain,
+            0o644,
+        )
+        .unwrap();
+        let cs = bridge_service_checks(&f, &used);
+        assert_eq!(at(&cs, "bridge slots").0, Level::Ok);
+        assert_eq!(at(&cs, "bridge PATH").0, Level::Ok);
     }
 
     /// On the hub's host: `hub accounts` reads `nats.conf` against the registry, and
@@ -3195,6 +3667,7 @@ mod tests {
             result: InboxCheckResult::Overdue(hgl_ai_bus::InboxNote {
                 seq: 42,
                 published_at,
+                known: true,
             }),
         });
         let overdue = row(run(&f, &hub).await);
@@ -3425,5 +3898,116 @@ mod tests {
             assert_eq!(v.level, level, "{version}: {v:?}");
             assert!(v.detail.contains(version), "{v:?}");
         }
+    }
+}
+
+#[cfg(all(test, feature = "integration-tests", unix))]
+mod provider_probe_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn refused_provider_probe_does_not_echo_credentials_in_doctor() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 4096];
+            let _ = stream.read(&mut buffer).await.unwrap();
+            let body = "fake-token-123456789";
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 401 Unauthorized\r\ncontent-length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let f = super::tests::healthy(dir.path());
+        let state = dir.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = dir.path().join("fake.env");
+        std::fs::write(&file, format!("ANTHROPIC_BASE_URL=http://{address}\nANTHROPIC_AUTH_TOKEN=fake-token-123456789\nCLAUDE_CONFIG_DIR={}\n", state.display())).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut cfg = crate::load_config(&f, &f.env).unwrap().unwrap();
+        cfg.profile.insert(
+            "demo".into(),
+            hgl_ai_config::Profile {
+                runtime: Runtime::Claude,
+                family: Some("vendor".parse().unwrap()),
+                env_file: Some(file.display().to_string()),
+                config_dir: None,
+            },
+        );
+        cfg.seats[0].binding = hgl_ai_config::Binding {
+            runtime: Runtime::Claude,
+            profile: Some("demo".into()),
+            family: None,
+            tier: None,
+            model: Some("demo-model".into()),
+            effort: None,
+        };
+        cfg.seats[0].fallback.clear();
+        crate::save_config(&f, &f.env, &cfg).unwrap();
+        let checks = run(&f, &crate::hub::fake::FakeHub::up()).await;
+        server.await.unwrap();
+        assert!(checks.iter().any(|c| c.name == "profile demo"
+            && c.level == Level::Fail
+            && c.detail.contains("probe failed")));
+        assert!(
+            checks
+                .iter()
+                .all(|c| !c.line().contains("fake-token-123456789"))
+        );
+    }
+
+    #[tokio::test]
+    async fn one_token_probe_sends_the_fake_provider_credentials() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let mut chunk = [0; 2048];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&bytes);
+                if text.contains("\r\n\r\n") && text.contains("\"max_tokens\":1") {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            bytes
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("fake.env");
+        std::fs::write(&path, format!("ANTHROPIC_BASE_URL=http://{address}\nANTHROPIC_AUTH_TOKEN=fake-token-123456789\nCLAUDE_CONFIG_DIR={}\n", state.display())).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let env = hgl_ai_config::provider::load(&path, &[]).ok().unwrap();
+        assert!(provider_probe(&env, "fake-model").await);
+        let request = String::from_utf8(server.await.unwrap()).unwrap();
+        assert!(request.contains("POST /v1/messages"));
+        assert!(
+            request
+                .to_lowercase()
+                .contains("authorization: bearer fake-token-123456789")
+        );
+        assert!(request.contains("\"max_tokens\":1"));
     }
 }

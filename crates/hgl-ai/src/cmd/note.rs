@@ -8,7 +8,7 @@ use anyhow::{Context as _, bail};
 use hgl_ai_bridge::holder;
 use hgl_ai_bridge::lock::{self, FileLock};
 use hgl_ai_bus::{Bus, BusError, Delivery, Lease, MAX_NOTE_BYTES, StreamNote};
-use hgl_ai_proto::{Kind, Note, NotePriority, Seat, TaskClass, seat_lock_key};
+use hgl_ai_proto::{Kind, Note, NotePriority, Seat, TaskClass, TaskKey, seat_lock_key};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
@@ -64,6 +64,9 @@ struct SendArgs {
     /// Full 40-character commit the note is about.
     #[arg(long, value_name = "SHA")]
     head: Option<String>,
+    /// PR head branch for a verdict or landed note.
+    #[arg(long, value_name = "BRANCH")]
+    branch: Option<String>,
     /// Base for `assign`; merge commit for `landed`.
     #[arg(long, value_name = "B")]
     base: Option<String>,
@@ -131,9 +134,18 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
     }
 }
 
-fn stamp_ready(note: &mut Note, task_dir: &Path) -> anyhow::Result<()> {
-    let task =
-        hgl_ai_tree::read_task(task_dir).context("reading implementor task.json for Ready")?;
+fn stamp_ready(note: &mut Note, task_dir: Option<&Path>) -> anyhow::Result<bool> {
+    let Some(task_dir) = task_dir else {
+        return Ok(false);
+    };
+    let task = match hgl_ai_tree::read_task(task_dir) {
+        Err(hgl_ai_tree::TreeError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(false);
+        }
+        result => result.context("reading implementor task.json for Ready")?,
+    };
     if task.seat != note.sender || note.repo.as_ref() != Some(&task.repo) {
         bail!("Ready sender and repository must match the implementor task.json");
     }
@@ -147,7 +159,42 @@ fn stamp_ready(note: &mut Note, task_dir: &Path) -> anyhow::Result<()> {
         },
         families,
     });
+    Ok(true)
+}
+
+async fn check_retry_ready(
+    gh: &impl hgl_ai_gh::exec::Gh,
+    settings: &hgl_ai_gh::Settings,
+    note: &Note,
+) -> anyhow::Result<()> {
+    let Some(repo) = note.repo.as_deref().filter(|_| note.issue != 0) else {
+        bail!("Ready without a task tree needs --repo and the open pull request number as --issue");
+    };
+    let pr = hgl_ai_gh::gate::fetch_pr(gh, settings, repo, note.issue)
+        .await
+        .map_err(|_| anyhow::anyhow!("could not verify the open pull request for Ready"))?;
+    if pr.state != "open" {
+        bail!("Ready without a task tree needs an open pull request");
+    }
     Ok(())
+}
+
+fn receipt_review_task(sender: &Seat, task_dir: &Path) -> anyhow::Result<Option<TaskKey>> {
+    let task = match hgl_ai_tree::read_task(task_dir) {
+        Err(hgl_ai_tree::TreeError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(None);
+        }
+        result => result.context("reading review task.json for receipt")?,
+    };
+    if !task.review {
+        return Ok(None);
+    }
+    if &task.seat != sender {
+        bail!("receipt sender must match the reviewer assigned to this task");
+    }
+    Ok(Some(task.task()))
 }
 
 async fn send(ctx: &Ctx, a: SendArgs) -> anyhow::Result<i32> {
@@ -179,18 +226,29 @@ async fn send(ctx: &Ctx, a: SendArgs) -> anyhow::Result<i32> {
     note.repo = a.repo;
     note.issue = a.issue.unwrap_or(0);
     note.head = a.head;
+    note.branch = a.branch;
     note.base = a.base;
     note.class = a.class;
     note.validate()?;
-    if note.kind == Kind::Ready && std::env::var("HGL_AI_ROLE").as_deref() == Ok("implementor") {
-        let dir = std::env::var_os("HGL_AI_TASK_DIR")
-            .filter(|dir| !dir.is_empty())
-            .context("implementor Ready needs HGL_AI_TASK_DIR")?;
-        stamp_ready(&mut note, Path::new(&dir))?;
-    }
+    let task_dir = std::env::var_os("HGL_AI_TASK_DIR").filter(|dir| !dir.is_empty());
+    let retry_ready = note.kind == Kind::Ready
+        && std::env::var("HGL_AI_ROLE").as_deref() == Ok("implementor")
+        && !stamp_ready(&mut note, task_dir.as_deref().map(Path::new))?;
     note.validate()?;
     let cfg = ctx.load_config()?;
-    hgl_ai_gh::routing::redirect(&cfg.github, &mut note)?;
+    if retry_ready {
+        let settings = hgl_ai_gh::Settings::from_config(&cfg)?;
+        let gh = super::gh::configured_gh(&cfg, hgl_ai_gh::exec::GhLaunch::Operator)?;
+        check_retry_ready(&gh, &settings, &note).await?;
+    }
+    let review_task = if note.kind == Kind::Receipt
+        && let Some(dir) = task_dir
+    {
+        receipt_review_task(&note.sender, Path::new(&dir))?
+    } else {
+        None
+    };
+    hgl_ai_gh::routing::redirect(&cfg.github, &mut note, review_task.as_ref())?;
     if note.priority == NotePriority::High && note.sender == note.recipient {
         bail!("high priority cannot be sent to yourself");
     }
@@ -199,6 +257,24 @@ async fn send(ctx: &Ctx, a: SendArgs) -> anyhow::Result<i32> {
         let hosts = bus.hosts().await?;
         if hgl_ai_proto::HostRecord::sleeping_seat(&hosts, &note.recipient) {
             bail!("seat {} is asleep; select an awake host", note.recipient);
+        }
+        if note.kind == Kind::Assign
+            && let Some(task) = note.task()
+        {
+            let trees = bus.trees().await?;
+            let held_by = hgl_ai_gh::routing::worker::live_holders(
+                &bus, &trees, &hosts, &task.repo, task.issue,
+            )
+            .await?;
+            if !held_by.is_empty() {
+                let names: Vec<&str> = held_by.iter().map(Seat::as_str).collect();
+                bail!(
+                    "task {}#{} is already held by {} (live worktree registered); send `closed` first or use `hgl-ai gh sendback --to` to move it",
+                    task.repo,
+                    task.issue,
+                    names.join(", ")
+                );
+            }
         }
     }
     if note.priority == NotePriority::High {
@@ -224,6 +300,7 @@ async fn send(ctx: &Ctx, a: SendArgs) -> anyhow::Result<i32> {
         }
     }
     let r = bus.send(&note).await?;
+    super::audit::note(&note);
     if ctx.json {
         println!(
             "{}",
@@ -676,7 +753,7 @@ mod tests {
         note.repo = Some("alpha".into());
         note.issue = 7;
         note.head = Some("8a5c3d264c2edbbdaa61530d810bff276c3eebba".into());
-        stamp_ready(&mut note, dir.path()).unwrap();
+        assert!(stamp_ready(&mut note, Some(dir.path())).unwrap());
         note.validate().unwrap();
         let stamp = note.ready_authors.unwrap();
         assert_eq!(stamp.task.issue, 980);
@@ -684,6 +761,64 @@ mod tests {
             stamp.families,
             [hgl_ai_proto::Family::Claude, hgl_ai_proto::Family::Gpt]
         );
+    }
+
+    #[tokio::test]
+    async fn ready_without_a_task_tree_needs_an_open_pull_request() {
+        use hgl_ai_gh::exec::{Gh, Output};
+        use serde_json::json;
+
+        struct PrReply(&'static str);
+        impl Gh for PrReply {
+            async fn exec(
+                &self,
+                args: Vec<String>,
+                _: Option<Vec<u8>>,
+            ) -> hgl_ai_gh::Result<Output> {
+                assert!(args.iter().any(|arg| arg == "repos/test/alpha/pulls/981"));
+                Ok(Output {
+                    ok: true,
+                    stdout: json!({
+                        "number": 981, "state": self.0, "merged": false, "draft": false,
+                        "mergeable": true, "mergeable_state": "clean", "merge_commit_sha": null,
+                        "head": {"sha": "b".repeat(40), "ref": "work"},
+                        "base": {"ref": "main"}
+                    })
+                    .to_string(),
+                    ..Default::default()
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = hgl_ai_config::Config::new("test");
+        cfg.github.owner = "test".into();
+        let settings = hgl_ai_gh::Settings::from_config(&cfg).unwrap();
+        let mut note = Note::new(seat("w4"), seat("coord"), Kind::Ready, "[codex] Ready");
+        note.repo = Some("alpha".into());
+        note.issue = 981;
+        note.head = Some("a".repeat(40));
+        for task_dir in [None, Some(dir.path())] {
+            assert!(!stamp_ready(&mut note, task_dir).unwrap());
+            check_retry_ready(&PrReply("open"), &settings, &note)
+                .await
+                .unwrap();
+            assert!(note.ready_authors.is_none());
+            note.validate().unwrap();
+        }
+        assert!(
+            check_retry_ready(&PrReply("closed"), &settings, &note)
+                .await
+                .is_err()
+        );
+        note.issue = 0;
+        assert!(
+            check_retry_ready(&PrReply("open"), &settings, &note)
+                .await
+                .is_err()
+        );
+        std::fs::write(dir.path().join("task.json"), "{}").unwrap();
+        assert!(stamp_ready(&mut note, Some(dir.path())).is_err());
     }
 
     #[test]

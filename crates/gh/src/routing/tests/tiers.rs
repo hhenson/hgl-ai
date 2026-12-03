@@ -56,6 +56,7 @@ fn script(gh: FakeGh, s: &Settings, head: &str, path: &str, labels: &[&str]) -> 
     .on("closingIssuesReferences", &links.to_string())
     .on("/events?per_page=100", "[]")
     .on("issues/980", &issue.to_string())
+    .on("git/commits/", "{}")
 }
 
 #[tokio::test]
@@ -101,7 +102,7 @@ async fn a_raised_tier_retargets_the_review_at_the_new_head() {
         let mut f = facts(&mut s, &mut infos, &[(7, FIRST, BRANCH)], &[(980, BRANCH)]);
         let n = ready(980, FIRST);
         let action = f.plan(&first, &n).await.unwrap();
-        let request = review_note(&action, &n, "");
+        let request = review_note(&f.settings.coord_seat, &action, &n, "");
         assert_eq!(request.recipient.as_str(), "r2");
         f.history.record(
             StreamNote {
@@ -135,7 +136,7 @@ async fn a_raised_tier_retargets_the_review_at_the_new_head() {
             panic!("expected a review, got {action:?}");
         };
         assert_eq!(*retargets, (!answered).then(|| (prior_seat, FIRST.into())));
-        let request = review_note(&action, &n, "");
+        let request = review_note(&f.settings.coord_seat, &action, &n, "");
         assert_eq!(request.head.as_deref(), Some(SECOND));
         assert_eq!(request.recipient.as_str(), expected);
     }
