@@ -30,7 +30,7 @@ use crate::bot::Comment;
 use crate::exec::Gh;
 use crate::guard::Guard;
 use crate::merge::{Merge, Submission};
-use crate::{Result, Settings};
+use crate::{Error, Result, Settings};
 
 /// Supported forge providers behind the functional [`Forge`] port (FORGE-2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

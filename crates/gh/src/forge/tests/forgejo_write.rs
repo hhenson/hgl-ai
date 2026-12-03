@@ -70,6 +70,8 @@ struct State {
     review_elsewhere: Option<String>,
     /// A submitted review is recorded as an approval, whatever was asked.
     review_as_approval: bool,
+    /// A submitted review is recorded as still pending.
+    review_pending: bool,
     comment_status: u16,
     comment_time: Option<&'static str>,
     writes: Vec<(String, Option<Value>)>,
@@ -108,6 +110,7 @@ impl Fake {
                 review_answer: Answer::Ok,
                 review_elsewhere: None,
                 review_as_approval: false,
+                review_pending: false,
                 comment_status: 201,
                 comment_time: Some("2026-12-03T10:00:00Z"),
                 writes: Vec::new(),
@@ -302,7 +305,7 @@ impl Fake {
                 Ok(Self::json(
                     200,
                     json!({"id": review,
-                           "state": if s.review_as_approval { json!("APPROVED") } else { b["event"].clone() },
+                           "state": if s.review_as_approval { json!("APPROVED") } else if s.review_pending { json!("PENDING") } else { b["event"].clone() },
                            "commit_id": commit,
                            "body": b["body"], "user": {"login": "bridge-host"}}),
                 ))
@@ -541,6 +544,10 @@ impl Run for ForgejoRun {
         0
     }
 
+    fn removals(&self) -> usize {
+        0
+    }
+
     fn thread(&self) -> String {
         tid(self.thread)
     }
@@ -627,6 +634,13 @@ impl Harness for Forgejo {
             }
             Fact::ReviewRecorded(_) => {}
             Fact::ReviewRecordedAsApproval => fx.fake.set(|s| s.review_as_approval = true),
+            Fact::ReviewRecordedPending => fx.fake.set(|s| s.review_pending = true),
+            Fact::IssueFooterOfAnotherKey { number } => fx.fake.set(|s| {
+                s.repo_labels = vec![(1, "priority".into())];
+                s.issues = vec![json!({"number": number, "title": "Follow up",
+                    "user": {"login": "bridge-host"},
+                    "body": format!("body\n<!-- hgl-ai-key:{} -->\nmore\n\n<!-- hgl-ai-key:other/key -->\n", wc::KEY)})];
+            }),
             Fact::ReviewRecordedElsewhere => {
                 fx.fake.set(|s| s.review_elsewhere = Some(wc::OTHER.into()))
             }

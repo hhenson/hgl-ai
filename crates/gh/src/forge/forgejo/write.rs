@@ -20,7 +20,7 @@ use crate::forge::Fence;
 use crate::forge::{
     BranchMerge, BranchMergeOutcome, CommentOutcome, CreatedIssue, ForgeWrite, GitlinkCommit,
     IssueRef, NewIssue, NewPullRequest, OpenedPullRequest, PostedComment, PublishedBranch, Rerun,
-    ReviewState, ReviewSubmission, ReviewVerdict, ThreadReply, ThreadResolution,
+    ReviewSubmission, ReviewVerdict, ThreadReply, ThreadResolution,
 };
 use crate::{Error, Result, invalid};
 
@@ -691,13 +691,15 @@ impl ForgeWrite for ForgejoForge<'_> {
         {
             return Err(resp("review", "recorded on another commit"));
         }
-        // What was recorded is what was asked for: an approval is not a request for changes.
-        let asked = match verdict {
-            ReviewVerdict::Approve => ReviewState::Approved,
-            ReviewVerdict::RequestChanges => ReviewState::ChangesRequested,
-            ReviewVerdict::Comment => ReviewState::Other,
-        };
-        if review.state != asked {
+        // What was recorded is what was asked for, by the state Forgejo reports: an approval
+        // is not a request for changes, and a pending review is not a published comment.
+        let recorded = matches!(
+            (verdict, made.get("state").and_then(Value::as_str)),
+            (ReviewVerdict::Approve, Some("APPROVED"))
+                | (ReviewVerdict::RequestChanges, Some("REQUEST_CHANGES"))
+                | (ReviewVerdict::Comment, Some("COMMENT"))
+        );
+        if !recorded {
             return Err(resp("review", "recorded with another verdict"));
         }
         Ok(ReviewSubmission::Submitted(review))
@@ -742,7 +744,10 @@ impl ForgeWrite for ForgejoForge<'_> {
                 .is_some_and(|login| login.eq_ignore_ascii_case(&writer));
             let marked = item["body"]
                 .as_str()
-                .is_some_and(|b| b.lines().any(|line| line.trim_end() == marker));
+                // The footer this provider appended: the last line, not a quotation.
+                .is_some_and(|b| {
+                    b.trim_end().lines().next_back().map(str::trim_end) == Some(marker.as_str())
+                });
             if mine && marked {
                 let number = item["number"]
                     .as_u64()
