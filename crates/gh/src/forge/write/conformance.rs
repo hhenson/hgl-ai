@@ -4,7 +4,7 @@
 //! [`Fact`] says, calls the port, and checks the result and how much was written. A
 //! provider supplies a [`Harness`] that turns each fact into what its own transport would
 //! answer, and runs [`all`] unchanged. The GitHub provider's harness is in
-//! `forge/write_tests.rs` (over the scripted executor); a second provider adds its own and
+//! `tests/forge/write_tests.rs` (over the scripted executor); a second provider adds its own and
 //! must pass the same cases.
 
 use chrono::{TimeZone, Utc};
