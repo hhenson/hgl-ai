@@ -147,6 +147,40 @@ impl Bus {
         expected_stale: Option<&str>,
         fork_url: Option<&str>,
     ) -> Result<ReleaseBackFence> {
+        self.release_back_epoch_advance_with_hook(
+            claim,
+            repo,
+            holder,
+            min_epoch,
+            expected_stale,
+            fork_url,
+            || async {},
+        )
+        .await
+    }
+
+    /// Testable variant of [`Self::release_back_epoch_advance`] allowing a hook between the
+    /// initial claim check and the destination snapshot so tests can recreate `HGL_LOCKS` and
+    /// verify that post-snapshot claim revalidation stops the conditional write.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn release_back_epoch_advance_with_hook<F, Fut>(
+        &self,
+        claim: &mut Lease,
+        repo: &str,
+        holder: &str,
+        min_epoch: u64,
+        expected_stale: Option<&str>,
+        fork_url: Option<&str>,
+        mut before_snapshot: F,
+    ) -> Result<ReleaseBackFence>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        if let Some(u) = fork_url {
+            validate_credential_free_fork_binding(u)?;
+        }
         let repo_k = repo_key(repo);
         let expected_claim = release_back_claim_key(&repo_k);
         if claim.name() != expected_claim {
@@ -166,6 +200,8 @@ impl Bus {
 
         for _ in 0..STEP_ATTEMPTS {
             claim.refresh().await?;
+
+            before_snapshot().await;
 
             if let Some(held) = self.lock_get(&lease_name).await?
                 && expected_stale != Some(held.holder.as_str())
@@ -200,10 +236,15 @@ impl Bus {
                     && fork_url != Some(bound)
                 {
                     return Err(BusError::Nats(format!(
-                        "release lease for {repo_k} is bound to fork {bound}; successor must fence the bound fork"
+                        "release lease for {repo_k} is bound to a fork endpoint; successor must fence the matching bound fork"
                     )));
                 }
             }
+
+            // Revalidate transition claim (including `HGL_LOCKS` bucket identity) AFTER taking
+            // the destination snapshot and BEFORE dispatching the conditional publish so a
+            // bucket recreation between pre-check and snapshot cannot supersede a successor.
+            claim.refresh().await?;
 
             let current_epoch_num = existing.as_ref().map_or(0, |e| e.epoch);
             let next_epoch_num = current_epoch_num.saturating_add(1).max(min_epoch.max(1));
@@ -391,6 +432,24 @@ async fn read_entry(bus: &Bus, store: &kv::Store, key: &str) -> Result<Option<En
         value: (entry.operation == kv::Operation::Put).then(|| entry.value.to_vec()),
         revision: entry.revision,
     }))
+}
+
+fn validate_credential_free_fork_binding(binding: &str) -> Result<()> {
+    if binding.trim().is_empty() || binding.chars().any(char::is_control) {
+        return Err(BusError::Nats(
+            "fork binding identifier must be non-empty without control characters".into(),
+        ));
+    }
+    if binding.starts_with("file:") {
+        return Ok(());
+    }
+    if binding.contains('@') || binding.contains('?') || binding.contains('#') {
+        return Err(BusError::Nats(
+            "fork binding identifier must be credential-free without userinfo, query, or fragment"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 fn sequence_conflict(key: &str, sequence: u64) -> BusError {
