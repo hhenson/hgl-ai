@@ -1587,8 +1587,8 @@ async fn conformance_complete_and_incomplete_gate_evidence() {
         "GitHub 300-file cap must return TierComparisonLimit"
     );
 
-    // ReviewThread opaque provider id (FORGE-5 / #831 / #833): decoded when present,
-    // malformed non-string id rejected.
+    // ReviewThread opaque provider id (FORGE-5 / #831 / #833): decoded when non-empty;
+    // missing, null, empty, and non-string IDs all fail closed.
     let gh_thread_id = FakeGh::default().on(
         "reviewThreads",
         &json!({"data": {"repository": {"pullRequest": {"reviewThreads": {
@@ -1603,21 +1603,40 @@ async fn conformance_complete_and_incomplete_gate_evidence() {
         .unwrap();
     assert_eq!(parsed_threads.len(), 1);
     assert_eq!(parsed_threads[0].id, "PRRT_kwDO_example");
-    let gh_bad_thread_id = FakeGh::default().on(
-        "reviewThreads",
-        &json!({"data": {"repository": {"pullRequest": {"reviewThreads": {
-            "pageInfo": {"hasNextPage": false},
-            "nodes": [{"id": 12345, "isResolved": false, "comments": {"nodes": []}}]
-        }}}}})
-        .to_string(),
-    );
-    assert!(
-        GithubForge::new(&gh_bad_thread_id, "org-alpha")
-            .review_threads("alpha", 7)
-            .await
-            .is_err(),
-        "non-string reviewThread id must fail closed"
-    );
+    for (label, node) in [
+        (
+            "missing id",
+            json!({"isResolved": false, "comments": {"nodes": []}}),
+        ),
+        (
+            "null id",
+            json!({"id": null, "isResolved": false, "comments": {"nodes": []}}),
+        ),
+        (
+            "empty id",
+            json!({"id": "", "isResolved": false, "comments": {"nodes": []}}),
+        ),
+        (
+            "non-string id",
+            json!({"id": 12345, "isResolved": false, "comments": {"nodes": []}}),
+        ),
+    ] {
+        let gh_bad_thread_id = FakeGh::default().on(
+            "reviewThreads",
+            &json!({"data": {"repository": {"pullRequest": {"reviewThreads": {
+                "pageInfo": {"hasNextPage": false},
+                "nodes": [node]
+            }}}}})
+            .to_string(),
+        );
+        assert!(
+            GithubForge::new(&gh_bad_thread_id, "org-alpha")
+                .review_threads("alpha", 7)
+                .await
+                .is_err(),
+            "{label} on reviewThread must fail closed"
+        );
+    }
 
     // Incomplete pages (empty HTTP continuation body, short total_count, missing/null total_count, missing pageInfo)
     let empty_cont_p1 = format!(
@@ -2557,6 +2576,326 @@ esac
                 && l.contains("repos/org-owner/alpha/pulls/7/merge-async")
         }),
         "github.com merge write must set only GH_TOKEN with pub-merge-secret:\n{pub_log}"
+    );
+}
+
+/// Real process-launch test for `bot_request`: verifies that owner verification, comment/review
+/// reads, exact-head PR check, and the eventual comment write all bind to the resolved host and
+/// its owner login, preserve owner credentials (never loading coordinator `role_credential` /
+/// `repo_credentials` token files, and selecting `GH_ENTERPRISE_TOKEN` vs `GH_TOKEN` when an
+/// explicit owner token is given), and refuse non-GitHub forge profiles before any CLI call.
+#[tokio::test]
+async fn bot_request_binds_host_owner_and_credentials_in_real_cli_launches() {
+    use crate::bot_request::{self, Request};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let log_path = dir.path().join("bot-invocations.log");
+    let pull_path = dir.path().join("pull.json");
+    std::fs::write(&pull_path, fixture("pr-open.json")).unwrap();
+    let draft = dir.path().join("gh.draft");
+    let program = dir.path().join("gh");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+printf 'GH_TOKEN=%s|GH_ENTERPRISE_TOKEN=%s|ARGV=%s\n' "${{GH_TOKEN:-}}" "${{GH_ENTERPRISE_TOKEN:-}}" "$(printf '%s' "$*" | tr '\n' ' ')" >> "{log}"
+case "$*" in
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/user")
+    printf '{{"login":"ent-owner"}}'
+    ;;
+  *"--hostname github.com"*" user")
+    printf '{{"login":"pub-owner"}}'
+    ;;
+  *"--hostname forge-ent.example.test"*"-X POST"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/issues/7/comments"*)
+    printf '{{"created_at":"2026-12-03T15:00:00Z"}}'
+    ;;
+  *"--hostname github.com"*"-X POST"*"repos/pub-owner/alpha/issues/7/comments"*)
+    printf '{{"created_at":"2026-12-03T15:00:01Z"}}'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/issues/7/comments?per_page=100"*)
+    printf 'HTTP/2.0 200 OK\r\n\r\n[]'
+    ;;
+  *"--hostname github.com"*"repos/pub-owner/alpha/issues/7/comments?per_page=100"*)
+    printf 'HTTP/2.0 200 OK\r\n\r\n[]'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/pulls/7/reviews?per_page=100"*)
+    printf 'HTTP/2.0 200 OK\r\n\r\n[]'
+    ;;
+  *"--hostname github.com"*"repos/pub-owner/alpha/pulls/7/reviews?per_page=100"*)
+    printf 'HTTP/2.0 200 OK\r\n\r\n[]'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/pulls/7")
+    cat "{pull}"
+    ;;
+  *"--hostname github.com"*"repos/pub-owner/alpha/pulls/7")
+    cat "{pull}"
+    ;;
+  *)
+    echo "unexpected gh invocation: $*" >&2
+    exit 1
+    ;;
+esac
+"#,
+        log = log_path.display(),
+        pull = pull_path.display(),
+    );
+    std::fs::write(&draft, script).unwrap();
+    assert!(
+        std::process::Command::new("cp")
+            .args([&draft, &program])
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Seed coordinator role credentials that bot_request must NEVER inject.
+    let coord_pub = dir.path().join("coord-pub.tok");
+    let coord_ent = dir.path().join("coord-ent.tok");
+    for (p, v) in [
+        (&coord_pub, "coord-pub-secret"),
+        (&coord_ent, "coord-ent-secret"),
+    ] {
+        std::fs::write(p, format!("{v}\n")).unwrap();
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let mut s = settings();
+    s.owner = "pub-owner".into();
+    s.review_bot = "chatgpt-codex-connector".into();
+    s.repos = vec!["alpha".into(), "beta".into(), "gamma".into()];
+    s.role_credential = RoleCredential {
+        role: Some("controller".into()),
+        token_file: Some(coord_pub),
+        landing_token_file: None,
+    };
+    s.repo_credentials.insert(
+        "beta".into(),
+        RoleCredential {
+            role: Some("controller".into()),
+            token_file: Some(coord_ent),
+            landing_token_file: None,
+        },
+    );
+    s.resolved_repos.insert(
+        "alpha".into(),
+        ResolvedRepo::from_legacy_github(
+            "pub-owner",
+            "alpha",
+            "https://github.com/pub-owner/alpha.git",
+        ),
+    );
+    s.resolved_repos.insert(
+        "beta".into(),
+        ResolvedRepo::new(
+            "beta",
+            ForgeProvider::Github,
+            "ent-owner",
+            "https://forge-ent.example.test/service",
+            "https://forge-ent.example.test/service/v3",
+            "https://forge-ent.example.test/service/ent-owner/beta.git",
+        ),
+    );
+    s.resolved_repos.insert(
+        "gamma".into(),
+        ResolvedRepo::new(
+            "gamma",
+            ForgeProvider::Forgejo,
+            "fj-owner",
+            "https://forgejo.example.test/forge",
+            "https://forgejo.example.test/forge/api/v1",
+            "https://forgejo.example.test/forge/fj-owner/gamma.git",
+        ),
+    );
+
+    let owner_keyring_gh = exec::GhCli {
+        launch: exec::GhLaunch::Operator,
+        program: program.display().to_string(),
+        timeout: Duration::from_secs(10),
+        token: None,
+        merge_token_file: None,
+        etags: Default::default(),
+    };
+
+    // 1. Enterprise repo `beta` with owner keyring login: verify_owner, check, and (when
+    // JetStream is available) full request including POST comment all stay on the enterprise
+    // host with empty GH_TOKEN and GH_ENTERPRISE_TOKEN (never leaking coordinator tokens).
+    bot_request::verify_owner(&owner_keyring_gh, &s, "beta")
+        .await
+        .unwrap();
+    assert_eq!(
+        bot_request::check(&owner_keyring_gh, &s, "beta", 7, HEAD)
+            .await
+            .unwrap(),
+        Request::Needed
+    );
+    let hub_opt = crate::live_tests::hub();
+    if let Some(h) = &hub_opt {
+        let bus: Bus = crate::live_tests::bus(h).await;
+        assert_eq!(
+            bot_request::request(&owner_keyring_gh, &s, &bus, "beta", 7, HEAD)
+                .await
+                .unwrap(),
+            Request::Posted
+        );
+    }
+    let ent_log = std::fs::read_to_string(&log_path).unwrap();
+    let ent_lines: Vec<&str> = ent_log.lines().collect();
+    assert!(
+        ent_lines.len() >= 4,
+        "expected enterprise bot_request launches:\n{ent_log}"
+    );
+    for (idx, line) in ent_lines.iter().enumerate() {
+        assert!(
+            line.contains("--hostname forge-ent.example.test")
+                && !line.contains("--hostname github.com"),
+            "enterprise bot launch #{idx} must pin forge-ent.example.test: {line}"
+        );
+        assert!(
+            line.starts_with("GH_TOKEN=|GH_ENTERPRISE_TOKEN=|"),
+            "owner keyring launch #{idx} must not inject coordinator token_file: {line}"
+        );
+    }
+    assert!(
+        ent_lines
+            .iter()
+            .any(|l| { l.contains("https://forge-ent.example.test/service/v3/user") }),
+        "enterprise verify_owner must query resolved host /user:\n{ent_log}"
+    );
+    assert!(
+        ent_lines.iter().any(|l| {
+            l.contains("https://forge-ent.example.test/service/v3/repos/ent-owner/beta/issues/7/comments?per_page=100")
+        }),
+        "enterprise comment read must use resolved host and owner:\n{ent_log}"
+    );
+    assert!(
+        ent_lines.iter().any(|l| {
+            l.contains("https://forge-ent.example.test/service/v3/repos/ent-owner/beta/pulls/7/reviews?per_page=100")
+        }),
+        "enterprise review read must use resolved host and owner:\n{ent_log}"
+    );
+    if hub_opt.is_some() {
+        assert!(
+            ent_lines.iter().any(|l| {
+                l.contains("-X POST")
+                    && l.contains("https://forge-ent.example.test/service/v3/repos/ent-owner/beta/issues/7/comments")
+            }),
+            "enterprise comment write must POST to resolved host and owner:\n{ent_log}"
+        );
+    }
+
+    // 2. Public repo `alpha` with owner keyring login: all launches pin github.com and never
+    // leak coordinator tokens.
+    std::fs::write(&log_path, "").unwrap();
+    bot_request::verify_owner(&owner_keyring_gh, &s, "alpha")
+        .await
+        .unwrap();
+    assert_eq!(
+        bot_request::check(&owner_keyring_gh, &s, "alpha", 7, HEAD)
+            .await
+            .unwrap(),
+        Request::Needed
+    );
+    if let Some(h) = &hub_opt {
+        let bus: Bus = crate::live_tests::bus(h).await;
+        assert_eq!(
+            bot_request::request(&owner_keyring_gh, &s, &bus, "alpha", 7, HEAD)
+                .await
+                .unwrap(),
+            Request::Posted
+        );
+    }
+    let pub_log = std::fs::read_to_string(&log_path).unwrap();
+    let pub_lines: Vec<&str> = pub_log.lines().collect();
+    assert!(
+        pub_lines.len() >= 4,
+        "expected public bot_request launches:\n{pub_log}"
+    );
+    for (idx, line) in pub_lines.iter().enumerate() {
+        assert!(
+            line.contains("--hostname github.com")
+                && !line.contains("--hostname forge-ent.example.test"),
+            "public bot launch #{idx} must pin github.com: {line}"
+        );
+        assert!(
+            line.starts_with("GH_TOKEN=|GH_ENTERPRISE_TOKEN=|"),
+            "public owner keyring launch #{idx} must not inject coordinator token_file: {line}"
+        );
+    }
+
+    // 3. Explicit owner token selects the matching credential slot per resolved host.
+    let mut owner_token_gh = owner_keyring_gh.clone();
+    owner_token_gh.token = Some("owner-explicit-secret".into());
+    std::fs::write(&log_path, "").unwrap();
+    bot_request::verify_owner(&owner_token_gh, &s, "beta")
+        .await
+        .unwrap();
+    assert_eq!(
+        bot_request::check(&owner_token_gh, &s, "beta", 7, HEAD)
+            .await
+            .unwrap(),
+        Request::Needed
+    );
+    let tok_ent_log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        tok_ent_log.lines().all(|l| {
+            l.starts_with("GH_TOKEN=|GH_ENTERPRISE_TOKEN=owner-explicit-secret|")
+                && l.contains("--hostname forge-ent.example.test")
+        }),
+        "enterprise explicit owner token must use GH_ENTERPRISE_TOKEN only:\n{tok_ent_log}"
+    );
+
+    std::fs::write(&log_path, "").unwrap();
+    bot_request::verify_owner(&owner_token_gh, &s, "alpha")
+        .await
+        .unwrap();
+    assert_eq!(
+        bot_request::check(&owner_token_gh, &s, "alpha", 7, HEAD)
+            .await
+            .unwrap(),
+        Request::Needed
+    );
+    let tok_pub_log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        tok_pub_log.lines().all(|l| {
+            l.starts_with("GH_TOKEN=owner-explicit-secret|GH_ENTERPRISE_TOKEN=|")
+                && l.contains("--hostname github.com")
+        }),
+        "public explicit owner token must use GH_TOKEN only:\n{tok_pub_log}"
+    );
+
+    // 4. Owner login mismatch on the resolved enterprise host is rejected.
+    let mut wrong_owner_s = s.clone();
+    wrong_owner_s.resolved_repos.get_mut("beta").unwrap().owner = "other-owner".into();
+    assert!(
+        bot_request::verify_owner(&owner_keyring_gh, &wrong_owner_s, "beta")
+            .await
+            .is_err(),
+        "verify_owner must reject a login that does not match the resolved profile owner"
+    );
+
+    // 5. Non-GitHub forge profile (`gamma`, Forgejo) is refused BEFORE any CLI invocation.
+    std::fs::write(&log_path, "").unwrap();
+    assert!(matches!(
+        bot_request::verify_owner(&owner_keyring_gh, &s, "gamma").await,
+        Err(Error::Unsupported(ref op)) if op == "bot_request"
+    ));
+    assert!(matches!(
+        bot_request::check(&owner_keyring_gh, &s, "gamma", 7, HEAD).await,
+        Err(Error::Unsupported(ref op)) if op == "bot_request"
+    ));
+    if let Some(h) = &hub_opt {
+        let bus: Bus = crate::live_tests::bus(h).await;
+        assert!(matches!(
+            bot_request::request(&owner_keyring_gh, &s, &bus, "gamma", 7, HEAD).await,
+            Err(Error::Unsupported(ref op)) if op == "bot_request"
+        ));
+    }
+    let fj_log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        fj_log.is_empty(),
+        "unsupported Forgejo profile must not invoke gh before refusing:\n{fj_log}"
     );
 }
 
