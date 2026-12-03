@@ -1084,8 +1084,12 @@ file = "~/.config/hgl-ai/forge.token"
    can replace its entries, and a service-owned parent is named as such. The install refuses before it writes anything
    otherwise, and also when metadata or a link cannot be read, or when the binary that runs now
    has a path no command line can carry (not valid UTF-8): it is refused, never altered. One
-   install or upgrade runs at a time per host: the lock is taken before the install decides
-   whether the host is fresh or adopted, so a second installer sees what the first made.
+   install or upgrade runs at a time per unit and per INI: two lock files in `unit_dir` (root's,
+   under checked parents; their names come from the unit and the INI path, not from
+   `bin_dir`) are taken before the install decides whether the host is fresh or adopted, so a
+   second installer, whatever its release directory, sees what the first made. Nothing that
+   already exists (the release directory, `unit_dir`) is changed until the locks are held and
+   the preflight has passed; a directory the install itself creates is made 0755.
    `--dry-run` lists every step.
    - **Adoption.** A forge that already runs has an `app.ini` the install never rewrites.
      It checks that the file says what `[forge_install]` says (run user, work path, address,
@@ -1102,7 +1106,11 @@ file = "~/.config/hgl-ai/forge.token"
      answer is not a unit that is absent: the install refuses. The running process must have been
      started with the same `--config`. The files on disk with their drop-ins (`systemctl cat`,
      which a reload would load) must say it too: a pending drop-in that changes the profile is
-     refused before any write, and nothing staged is written over. The
+     refused before any write, and nothing staged is written over. The effective command is read
+     as systemd reads a unit: only `[Service]`, white space around `=`, continuation lines, comment
+     lines, the `@-:+!` prefixes, quoting, a reset by an empty `ExecStart=`; a command that
+     cannot be read with certainty (a `%` specifier or `$` variable in the path, unbalanced
+     quotes) is refused. The
      binary that runs now is copied once to `bin_dir` as `<product>-previous`, which is the
      rollback target.
    - **Restart owed.** Before the link or the unit of a running forge changes, a marker
