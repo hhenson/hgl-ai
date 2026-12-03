@@ -380,7 +380,7 @@ async fn run<G: Gh>(
             saved = None;
         }
     }
-    let mut r = if let Some(r) = saved.filter(|r| !r.done) {
+    let (mut r, resumed) = if let Some(r) = saved.filter(|r| !r.done) {
         if r.name != name || (r.revision != req.revision && !r.tag_intent && r.report.is_none()) {
             return Err(invalid(
                 "an unfinished release requires its original named configuration and revision",
@@ -393,7 +393,7 @@ async fn run<G: Gh>(
                 "tap merge choice differs from the recorded release",
             ));
         }
-        r
+        (r, true)
     } else {
         let plan = plan_snapshot(gh, s, req).await?;
         let r = Record {
@@ -429,14 +429,13 @@ async fn run<G: Gh>(
                 "active release configuration differs from release.toml at current main",
             ));
         }
-        publish::validate_targets(gh, target, s, release, &r).await?;
+        publish::validate_targets(gh, target, s, release, &r, &r.base).await?;
         publish::preflight(gh, &api, release).await?;
         guard.check("saving release intent").await?;
         journal.save(&r).await?;
-        r
+        (r, false)
     };
     if r.report.is_none() {
-        let pr = prepare(author, target, guard, &mut journal, &mut r, repo, release).await?;
         let pinned_config;
         let release = if r.revision != configuration_revision {
             let text = super::file_contents(gh, &api, &r.base, "release.toml").await?;
@@ -449,6 +448,18 @@ async fn run<G: Gh>(
         } else {
             release
         };
+        if resumed {
+            publish::validate_targets(
+                gh,
+                target,
+                s,
+                release,
+                &r,
+                r.landed.as_deref().unwrap_or(&r.base),
+            )
+            .await?;
+        }
+        let pr = prepare(author, target, guard, &mut journal, &mut r, repo, release).await?;
         let operation = Operation {
             gh,
             author: &author.login,
@@ -685,6 +696,7 @@ impl<G: Gh> Operation<'_, G> {
                     }
                 }
                 check_config(bus, repo, r.revision).await?;
+                publish::validate_targets(gh, target, s, release, r, &merged).await?;
                 publish::preflight(gh, api, release).await?;
                 owner(gh, target).await?;
                 if target.main_head(gh).await? != tip {

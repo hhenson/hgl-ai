@@ -77,14 +77,15 @@ fn resolve_authorized_tap<G: Gh>(
 }
 
 /// Check the full set of names, authorize every tap destination, and render the tagged template
-/// before creating a bump PR. A configuration or profile error can then be fixed without
-/// publishing a tag.
+/// before creating a bump PR, landing a resumed release, or pushing a tag. A configuration or
+/// profile error can then be fixed without publishing a tag.
 pub(super) async fn validate_targets<G: Gh>(
     gh: &G,
     repo_target: &BumpRepo,
     s: &Settings,
     release: &Release,
     r: &Record,
+    ref_sha: &str,
 ) -> Result<()> {
     let api = repo_target.api();
     let mut names = BTreeSet::new();
@@ -118,16 +119,24 @@ pub(super) async fn validate_targets<G: Gh>(
                 template,
                 formula: formula_name,
                 flow,
+                branch,
                 ..
             } => {
                 if !matches!(flow, TapFlow::WorkflowPr) {
                     return Err(invalid("no execution adapter for this publish target"));
                 }
                 let _ = resolve_authorized_tap(gh, repo_target, s, repo)?;
+                let branch = branch
+                    .as_ref()
+                    .map(|b| b.replace("{version}", &r.next))
+                    .unwrap_or_else(|| format!("{}{formula_name}-{}", s.branch_prefix, r.next));
+                if !branch.split('/').all(component) {
+                    return Err(invalid("invalid tap branch"));
+                }
                 let path = template
                     .clone()
                     .unwrap_or_else(|| format!("packaging/{formula_name}.rb.tmpl"));
-                let text = file_contents(gh, &api, &r.base, &path).await?;
+                let text = file_contents(gh, &api, ref_sha, &path).await?;
                 formula(&text, repo_target, r, &outputs)?;
             }
         }
