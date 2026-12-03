@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 
 use crate::forge::adopt::Ini;
 use crate::forge::api::{Http, Req};
-use crate::forge::backup::{restore_marker_archived_by_restore, restore_marker_path};
+use crate::forge::backup::{
+    clear_restore_archive_marker, restore_marker_archived_by_restore, restore_marker_path,
+};
 use crate::forge::scopes::database_file;
 use crate::forge::staging::{
     self, ForgeLease, bump_max_number, clear_reconcile_fence, delete_staged_ref, list_staged_refs,
@@ -766,10 +768,18 @@ struct ForgePull {
     number: u64,
     head_sha: String,
     head_ref: String,
+    base_ref: String,
     head_label: String,
     head_repo_full: Option<String>,
     merge_commit_sha: Option<String>,
     merged: bool,
+}
+
+fn is_same_repo_pr(pr: &ForgePull, owner: &str, repo: &str) -> bool {
+    let expected_full = format!("{owner}/{repo}");
+    let label_owner = pr.head_label.split_once(':').map(|(o, _)| o);
+    pr.head_repo_full.as_deref() == Some(expected_full.as_str())
+        && label_owner.is_none_or(|o| o == owner)
 }
 
 async fn paginate_pulls(
@@ -818,6 +828,7 @@ async fn paginate_pulls(
                     .to_string()
             };
             let merged = item["merged"].as_bool().unwrap_or(false);
+            let base_ref = item["base"]["ref"].as_str().unwrap_or_default().to_string();
             let head_repo_full = item["head"]["repo"]["full_name"]
                 .as_str()
                 .map(str::to_string);
@@ -826,6 +837,7 @@ async fn paginate_pulls(
                 number,
                 head_sha,
                 head_ref,
+                base_ref,
                 head_label: head_label.to_string(),
                 head_repo_full,
                 merge_commit_sha,
@@ -1103,6 +1115,23 @@ struct ReleasePlan {
     rel_key: String,
     rev: u64,
     updated_record: Option<ReleaseBackRecord>,
+    post_delete_record: Option<ReleaseBackRecord>,
+}
+
+fn parse_pending_cutover(record: &ReleaseBackRecord) -> Option<(String, String)> {
+    let p = record.extra.get("pending")?;
+    let from = p
+        .get("from")
+        .or_else(|| p.get("source"))
+        .and_then(Value::as_str)
+        .filter(|s| check_head(s).is_ok())?;
+    let to = p
+        .get("to")
+        .or_else(|| p.get("target"))
+        .and_then(Value::as_str)
+        .or(record.baseline.as_deref())
+        .filter(|s| check_head(s).is_ok())?;
+    Some((from.to_string(), to.to_string()))
 }
 
 impl ReleasePlan {
@@ -1252,7 +1281,23 @@ async fn plan_public_and_release_reconcile(
         (None, None) => None,
     };
 
-    if cutover.is_some() && closing.is_some() {
+    let pending_cutover = parse_pending_cutover(&record);
+    if let (Some((cg, cb)), Some((pg, pb))) = (&cutover, &pending_cutover)
+        && (cg != pg || cb != pb)
+    {
+        return Err(release_stopped(
+            cfg,
+            format!("conflicting cutover ref {cg}->{cb} and pending {pg}->{pb}"),
+            "conflicting cutover and pending state".into(),
+        ));
+    }
+    let effective_cutover = cutover.or_else(|| {
+        (cfg.survivor == SurvivingHost::SecondHostLost)
+            .then_some(pending_cutover)
+            .flatten()
+    });
+
+    if effective_cutover.is_some() && closing.is_some() {
         return Err(release_stopped(
             cfg,
             format!("conflicting cutover and closing markers for {}", cfg.repo),
@@ -1282,10 +1327,20 @@ async fn plan_public_and_release_reconcile(
         rel_key,
         rev,
         updated_record: None,
+        post_delete_record: None,
     };
 
-    // 1. Repeat cut-over intent (`refs/release/cutover/<G>` at `B`): Updates 8 & 9.
-    if let Some((g, b)) = cutover {
+    // 1. Repeat cut-over intent (`refs/release/cutover/<G>` at `B` or `SecondHostLost` pending(G, B)): Updates 8, 9 & 11.
+    if let Some((g, b)) = effective_cutover {
+        if let Some(c) = &closed
+            && c != &g
+        {
+            return Err(release_stopped(
+                cfg,
+                format!("cutover/{g}->{b} conflicts with closed marker {c}"),
+                format!("cutover/{g} conflicts with closed marker {c}"),
+            ));
+        }
         if !git_is_ancestor(sys, git_dir, &b, survivor_main) {
             return Err(release_stopped(
                 cfg,
@@ -1322,32 +1377,46 @@ async fn plan_public_and_release_reconcile(
                 "surviving host missing public for cutover".into(),
             ));
         }
-        if forge_public.as_deref() != Some(b.as_str()) {
+        let mirror_had_cutover =
+            mirror_rel.cutovers.get(&g).map(String::as_str) == Some(b.as_str());
+        let mirror_needs_public = mirror_public.as_deref() != Some(b.as_str());
+        let forge_needs_public = forge_public.as_deref() != Some(b.as_str());
+        if mirror_needs_public && !mirror_had_cutover {
+            // Update 11: reseed `refs/release/cutover/<G>` on mirror before mutating either `public`.
+            plan.mirror_push_release
+                .push((format!("cutover/{g}"), b.clone()));
+            plan.mirror_delete_release.push(format!("cutover/{g}"));
+        } else if mirror_rel.cutovers.contains_key(&g) {
+            plan.mirror_delete_release.push(format!("cutover/{g}"));
+        }
+        if forge_needs_public {
             plan.forge_push_public = Some(b.clone());
         }
-        if mirror_public.as_deref() != Some(b.as_str()) {
+        if mirror_needs_public {
             plan.mirror_push_public = Some(b.clone());
         }
         if forge_rel.cutovers.contains_key(&g) {
             plan.forge_delete_release.push(format!("cutover/{g}"));
         }
-        if mirror_rel.cutovers.contains_key(&g) {
-            plan.mirror_delete_release.push(format!("cutover/{g}"));
-        }
-        if forge_rel.closed.is_some() {
+        if forge_rel.closed.as_deref() == Some(g.as_str()) {
             plan.forge_delete_release.push("closed".into());
         }
-        if mirror_rel.closed.is_some() {
+        if mirror_rel.closed.as_deref() == Some(g.as_str()) {
             plan.mirror_delete_release.push("closed".into());
         }
         record.baseline = Some(b.clone());
         record.initial_public = Some(b.clone());
         record.confirmed = None;
         record.closed_at = None;
-        record.extra.remove("pending");
         record.extra.remove("closing");
         record.extra.remove("closed_from");
-        plan.updated_record = Some(record);
+        record
+            .extra
+            .insert("pending".into(), json!({ "from": g, "to": b }));
+        plan.updated_record = Some(record.clone());
+        let mut final_rec = record;
+        final_rec.extra.remove("pending");
+        plan.post_delete_record = Some(final_rec);
         plan.target_public = Some(b);
         return Ok(plan);
     }
@@ -1514,8 +1583,8 @@ async fn plan_public_and_release_reconcile(
         return Ok(plan);
     }
 
-    // 4a. Provider already switched to GitHub (Update 8): recover `closed` at `public` without
-    // demanding `GitHub's main == public`.
+    // 4a. Provider already switched to GitHub (Updates 8 & 10): preserve an open step-3
+    // baseline awaiting step 4 when tips agree at B, and otherwise reconcile to `closed` at `public`.
     if cfg.release_provider == ReleaseProvider::GitHub {
         let Some(p) = survivor_public.map(str::to_string) else {
             return Ok(plan);
@@ -1545,20 +1614,29 @@ async fn plan_public_and_release_reconcile(
         if mirror_public.as_deref() != Some(p.as_str()) {
             plan.mirror_push_public = Some(p.clone());
         }
-        if record.closed_at.is_none() {
-            record.closed_at = Some(commit_utc_stamp(sys, git_dir, &p));
+        let open_step3_baseline = record.baseline.as_deref() == Some(p.as_str())
+            && record.confirmed.is_none()
+            && record.closed_at.is_none()
+            && !record.extra.contains_key("closing")
+            && !record.extra.contains_key("closed_from")
+            && gh_main.as_deref() == Some(p.as_str())
+            && git_is_ancestor(sys, git_dir, &p, survivor_main);
+        if !open_step3_baseline {
+            if record.closed_at.is_none() {
+                record.closed_at = Some(commit_utc_stamp(sys, git_dir, &p));
+            }
+            record.extra.remove("closing");
+            record.extra.insert("closed_from".into(), json!(p));
+            plan.updated_record = Some(record);
         }
-        record.extra.remove("closing");
-        record.extra.insert("closed_from".into(), json!(p));
-        plan.updated_record = Some(record);
         plan.target_public = Some(p);
         return Ok(plan);
     }
 
-    // 4b. Active `Forge` provider without intent markers (Update 7 & Update 10 #2).
+    // 4b. Active `Forge` provider without intent markers (Updates 7, 10 & 11).
     let target: Option<String> = match (forge_public.as_deref(), mirror_public.as_deref()) {
         (Some(r), Some(p)) if r != p => {
-            // Check interrupted §12.6 step 7 pair `(forge = R, second-host = P)` or reverse on survivor.
+            // Check interrupted §12.6 step 7 pair `(forge = R, second-host = P)` or `PrimaryLost` inverse.
             let (newer, older, mirror_needs) = if git_parents(sys, git_dir, r)
                 .map(|ps| ps.first().map(String::as_str) == Some(p))
                 .unwrap_or(false)
@@ -1611,26 +1689,61 @@ async fn plan_public_and_release_reconcile(
             }
             Some(newer.to_string())
         }
-        _ => {
-            if let Some(g) = &gh_main {
-                for (side, val) in [("forge", &forge_public), ("mirror", &mirror_public)] {
-                    if let Some(p) = val
-                        && p != g
-                        && !git_is_ancestor(sys, git_dir, p, g)
-                    {
+        (None, Some(_)) if cfg.survivor == SurvivingHost::SecondHostLost => {
+            return Err(release_stopped(
+                cfg,
+                format!(
+                    "surviving forge lacks public branch while mirror holds it for {}",
+                    cfg.repo
+                ),
+                "surviving host missing public".into(),
+            ));
+        }
+        (Some(_), None) if cfg.survivor == SurvivingHost::PrimaryLost => {
+            return Err(release_stopped(
+                cfg,
+                format!(
+                    "surviving mirror lacks public branch while forge holds it for {}",
+                    cfg.repo
+                ),
+                "surviving host missing public".into(),
+            ));
+        }
+        (None, None) => {
+            if !record_empty || gh_main.is_some() {
+                return Err(release_stopped(
+                    cfg,
+                    format!(
+                        "both forge and mirror lack public branch while upstream={gh_main:?} / release record exists for {}",
+                        cfg.repo
+                    ),
+                    "missing public branch on both hosts".into(),
+                ));
+            }
+            None
+        }
+        (Some(_), _) | (_, Some(_)) => {
+            let s = survivor_public.expect("one public side is Some");
+            match gh_main.as_deref() {
+                None => Some(s.to_string()),
+                Some(u) if u == s => Some(s.to_string()),
+                Some(u) => {
+                    let is_next_release = git_parents(sys, git_dir, u)
+                        .map(|ps| ps.first().map(String::as_str) == Some(s))
+                        .unwrap_or(false)
+                        && !git_is_ancestor(sys, git_dir, u, survivor_main);
+                    if !is_next_release {
                         return Err(release_stopped(
                             cfg,
                             format!(
-                                "{side} public {p} is not an ancestor of GitHub main {g} for {}",
+                                "public {s} disagrees with GitHub main {u} for {} without first-parent release",
                                 cfg.repo
                             ),
-                            format!("{side} public {p} diverged from GitHub main {g}"),
+                            format!("public {s} disagrees with GitHub main {u}"),
                         ));
                     }
+                    Some(u.to_string())
                 }
-                Some(g.clone())
-            } else {
-                survivor_public.map(str::to_string)
             }
         }
     };
@@ -1729,6 +1842,34 @@ async fn apply_release_plan(
     cfg: &ReconcileRepoConfig<'_>,
     plan: &ReleasePlan,
 ) -> Result<Option<String>> {
+    // 1. Seed/reseed intent refs BEFORE mutating either `public` branch (Update 11).
+    for (rel, sha) in &plan.forge_push_release {
+        run_git(
+            sys,
+            git_dir,
+            Some((cfg.lander_user, cfg.lander_token)),
+            &[
+                "push",
+                "--force",
+                cfg.forge_git_url,
+                &format!("{sha}:refs/release/{rel}"),
+            ],
+        )?;
+    }
+    for (rel, sha) in &plan.mirror_push_release {
+        run_git(
+            sys,
+            git_dir,
+            None,
+            &[
+                "push",
+                "--force",
+                cfg.mirror_url,
+                &format!("{sha}:refs/release/{rel}"),
+            ],
+        )?;
+    }
+    // 2. Move/reseed `public` with compare-and-swap `--force-with-lease`.
     if let Some(sha) = &plan.forge_push_public {
         let lease_arg = plan.forge_expected_public.as_deref().map_or_else(
             || "--force-with-lease=refs/heads/public:".to_string(),
@@ -1763,37 +1904,14 @@ async fn apply_release_plan(
             ],
         )?;
     }
-    for (rel, sha) in &plan.forge_push_release {
-        run_git(
-            sys,
-            git_dir,
-            Some((cfg.lander_user, cfg.lander_token)),
-            &[
-                "push",
-                "--force",
-                cfg.forge_git_url,
-                &format!("{sha}:refs/release/{rel}"),
-            ],
-        )?;
-    }
-    for (rel, sha) in &plan.mirror_push_release {
-        run_git(
-            sys,
-            git_dir,
-            None,
-            &[
-                "push",
-                "--force",
-                cfg.mirror_url,
-                &format!("{sha}:refs/release/{rel}"),
-            ],
-        )?;
-    }
+    // 3. Persist intermediate record (retaining `pending` across marker deletion).
+    let mut current_rev = plan.rev;
     if let Some(rec) = &plan.updated_record {
         let bytes = serde_json::to_vec(rec)
             .map_err(|e| other(format!("serializing {}: {e}", plan.rel_key)))?;
-        bus.build_update(&plan.rel_key, &bytes, plan.rev).await?;
+        current_rev = bus.build_update(&plan.rel_key, &bytes, current_rev).await?;
     }
+    // 4. Delete retired intent/closed markers on both hosts.
     for rel in &plan.forge_delete_release {
         run_git(
             sys,
@@ -1809,6 +1927,12 @@ async fn apply_release_plan(
             None,
             &["push", cfg.mirror_url, &format!(":refs/release/{rel}")],
         )?;
+    }
+    // 5. Clear `pending` ONLY AFTER backup/forge release markers are deleted (Update 11).
+    if let Some(rec) = &plan.post_delete_record {
+        let bytes = serde_json::to_vec(rec)
+            .map_err(|e| other(format!("serializing {}: {e}", plan.rel_key)))?;
+        bus.build_update(&plan.rel_key, &bytes, current_rev).await?;
     }
     Ok(plan.target_public.clone())
 }
@@ -2447,6 +2571,7 @@ pub async fn reconcile_repo(
         && restore_marker_archived_by_restore(sys, dir, cfg.repo)?
     {
         bus.state_put(&ra_key, "1").await?;
+        clear_restore_archive_marker(sys, dir, cfg.repo)?;
     }
     if bus.state_get(&ra_key).await?.is_some() {
         ensure_repo_unarchived(http, cfg).await?;
@@ -2889,32 +3014,22 @@ async fn reconcile_locked(
         }
         let head_sha = parents[1].clone();
         let rec_branch = recovered_branch(change)?;
-        if let Some(closed_rec) = closed_prs
-            .iter()
-            .find(|p| p.head_ref == rec_branch && !p.merged)
-        {
-            // Operator or gate closed the recovered PR without landing it: retire staged ref.
-            let _ = closed_rec;
-            lease.confirm("retire closed recovered staged ref").await?;
-            delete_staged_ref(sys, &git_dir, cfg.mirror_url, change)?;
-            deleted_staged_refs.insert(change.clone());
-            continue;
-        }
         let existing = open_prs.iter().find(|p| p.head_ref == rec_branch);
         if let Some(open_rec) = existing {
-            let expected_full = format!("{}/{}", cfg.owner, cfg.repo);
-            let label_owner = open_rec.head_label.split_once(':').map(|(owner, _)| owner);
-            let same_repo = open_rec.head_repo_full.as_deref() == Some(expected_full.as_str())
-                && label_owner.is_none_or(|o| o == cfg.owner);
-            if !same_repo {
+            let same_repo = is_same_repo_pr(open_rec, cfg.owner, cfg.repo);
+            if !same_repo || open_rec.base_ref != cfg.main_branch {
                 return Err(ReconcileError::Stopped {
                     reason: format!(
-                        "recovered PR #{} has fork or ambiguous source branch {:?} ({:?}) for {}",
-                        open_rec.number, open_rec.head_label, open_rec.head_repo_full, cfg.repo
+                        "recovered PR #{} has fork/wrong-base/ambiguous source branch {:?} ({:?} -> {:?}) for {}",
+                        open_rec.number,
+                        open_rec.head_label,
+                        open_rec.head_repo_full,
+                        open_rec.base_ref,
+                        cfg.repo
                     ),
                     controller_lines: vec![format!(
-                        "reconcile stopped ({}): recovered PR #{} source repo is missing or a fork",
-                        cfg.repo, open_rec.number
+                        "reconcile stopped ({}): recovered PR #{} source repo or base {} is unexpected",
+                        cfg.repo, open_rec.number, open_rec.base_ref
                     )],
                 });
             }
@@ -2930,6 +3045,18 @@ async fn reconcile_locked(
                     )],
                 });
             }
+        } else if closed_prs.iter().any(|p| {
+            !p.merged
+                && is_same_repo_pr(p, cfg.owner, cfg.repo)
+                && p.head_ref == rec_branch
+                && p.base_ref == cfg.main_branch
+                && p.head_sha == head_sha
+        }) {
+            // Operator or gate closed the matching recovered PR without landing it: retire staged ref.
+            lease.confirm("retire closed recovered staged ref").await?;
+            delete_staged_ref(sys, &git_dir, cfg.mirror_url, change)?;
+            deleted_staged_refs.insert(change.clone());
+            continue;
         }
 
         let remote_rec_head =
@@ -2950,12 +3077,14 @@ async fn reconcile_locked(
             None => {
                 check_operator_archive(&format!("push recovered branch {rec_branch}"))?;
                 lease.confirm("push missing recovered branch").await?;
+                let absent_lease = format!("--force-with-lease=refs/heads/{rec_branch}:");
                 run_git(
                     sys,
                     &git_dir,
                     Some((cfg.lander_user, cfg.lander_token)),
                     &[
                         "push",
+                        &absent_lease,
                         cfg.forge_git_url,
                         &format!("{head_sha}:refs/heads/{rec_branch}"),
                     ],
@@ -3339,6 +3468,7 @@ admin_token_file = "{d}/admin.token"
                 number: 5,
                 head_sha: h1.clone(),
                 head_ref: "feat/x".to_string(),
+                base_ref: "main".to_string(),
                 head_label: "fleet:feat/x".to_string(),
                 head_repo_full: Some("fleet/one".to_string()),
                 merge_commit_sha: None,
@@ -3348,6 +3478,7 @@ admin_token_file = "{d}/admin.token"
                 number: 6,
                 head_sha: h1.clone(),
                 head_ref: "recovered/5".to_string(),
+                base_ref: "main".to_string(),
                 head_label: "fleet:recovered/5".to_string(),
                 head_repo_full: Some("fleet/one".to_string()),
                 merge_commit_sha: Some(m1.clone()),

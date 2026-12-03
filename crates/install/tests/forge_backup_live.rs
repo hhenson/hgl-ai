@@ -39,6 +39,24 @@ impl Drop for Running {
     }
 }
 
+fn run_reconcile<'a>(
+    sys: &'a dyn System,
+    bus: &'a Bus,
+    client: &'a Client,
+    numbering: &'a dyn reconcile::NumberingProvider,
+    cfg: &'a reconcile::ReconcileRepoConfig<'a>,
+) -> std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = std::result::Result<reconcile::ReconcileReport, reconcile::ReconcileError>,
+            > + 'a,
+    >,
+> {
+    Box::pin(hgl_ai_install::forge::reconcile::reconcile_repo(
+        sys, bus, client, numbering, cfg,
+    ))
+}
+
 fn on_path(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|d| d.join(name))
@@ -690,7 +708,7 @@ max_dump_age_secs = 7200
         .unwrap();
 
     let numbering = reconcile::default_numbering(&sys, &f);
-    let rep1 = reconcile::reconcile_repo(
+    let rep1 = run_reconcile(
         &sys,
         &bus,
         &client,
@@ -815,7 +833,7 @@ max_dump_age_secs = 7200
     let client = Client::new(&f.url).unwrap();
 
     let numbering = reconcile::default_numbering(&sys, &f);
-    let rep2 = reconcile::reconcile_repo(
+    let rep2 = run_reconcile(
         &sys,
         &bus,
         &client,
@@ -913,7 +931,7 @@ max_dump_age_secs = 7200
 
     // Reconcile resets protected forge main back to m2 without breaking branch protection AND
     // recovers closed-merged pr2b as `recovered/<pr2b>`.
-    let rep2b = reconcile::reconcile_repo(
+    let rep2b = run_reconcile(
         &sys,
         &bus,
         &client,
@@ -984,7 +1002,7 @@ max_dump_age_secs = 7200
         .unwrap();
     assert!(del_prot.ok(), "{}", del_prot.status);
     let cant_prot = reconcile::CannotSatisfyNumbering::new("stop after early protection restore");
-    let prot_stopped = reconcile::reconcile_repo(
+    let prot_stopped = run_reconcile(
         &sys,
         &bus,
         &client,
@@ -1054,7 +1072,7 @@ max_dump_age_secs = 7200
         .await
         .unwrap();
     assert!(close_rec.ok(), "{}", close_rec.status);
-    let rep2b_retire = reconcile::reconcile_repo(
+    let rep2b_retire = run_reconcile(
         &sys,
         &bus,
         &client,
@@ -1175,7 +1193,7 @@ max_dump_age_secs = 7200
     let client = Client::new(&f.url).unwrap();
 
     let numbering = reconcile::default_numbering(&sys, &f);
-    let rep3 = reconcile::reconcile_repo(
+    let rep3 = run_reconcile(
         &sys,
         &bus,
         &client,
@@ -1216,7 +1234,7 @@ max_dump_age_secs = 7200
     );
 
     // PC-10 restart: re-running reconcile while recovered PR is still open must NOT open a second PR.
-    let rep3_again = reconcile::reconcile_repo(
+    let rep3_again = run_reconcile(
         &sys,
         &bus,
         &client,
@@ -1257,7 +1275,7 @@ max_dump_age_secs = 7200
         Some(&bridge_tok),
         &["push", &forge_git_url, &rec.branch],
     );
-    let rec_conflict = reconcile::reconcile_repo(
+    let rec_conflict = run_reconcile(
         &sys,
         &bus,
         &client,
@@ -1734,7 +1752,7 @@ max_dump_age_secs = 7200
 
     let numbering = reconcile::default_numbering(&sys, &f);
     // Missing `public_remote_url` while `public` exists must STOP reconcile with fence held!
-    let missing_pub_err = reconcile::reconcile_repo(
+    let missing_pub_err = run_reconcile(
         &sys,
         &bus,
         &client,
@@ -1768,7 +1786,7 @@ max_dump_age_secs = 7200
             .is_some()
     );
 
-    let rep4 = reconcile::reconcile_repo(
+    let rep4 = run_reconcile(
         &sys,
         &bus,
         &client,
@@ -1894,7 +1912,7 @@ max_dump_age_secs = 7200
         None,
         &["init", "--bare", "--initial-branch=main"],
     );
-    let missing_pub_mirror_only = reconcile::reconcile_repo(
+    let missing_pub_mirror_only = run_reconcile(
         &sys,
         &bus,
         &client,
@@ -1922,7 +1940,7 @@ max_dump_age_secs = 7200
         "{missing_pub_mirror_only:?}"
     );
     staging::clear_reconcile_fence(&bus, "one").await.unwrap();
-    let rep_pub_restore = reconcile::reconcile_repo(
+    let rep_pub_restore = run_reconcile(
         &sys,
         &bus,
         &client,
@@ -1969,7 +1987,7 @@ max_dump_age_secs = 7200
         Some(&bridge_tok),
         &["push", &forge_git_url, "feat-4c"],
     );
-    let conflict_err = reconcile::reconcile_repo(
+    let conflict_err = run_reconcile(
         &sys,
         &bus,
         &client,
@@ -2081,7 +2099,7 @@ max_dump_age_secs = 7200
         ],
     );
     // Upstream main still points to `g1` (`!= b_trailer`), so reconcile MUST stop cleanly!
-    let cutover_stop = reconcile::reconcile_repo(
+    let cutover_stop = run_reconcile(
         &sys,
         &bus,
         &client,
@@ -2117,8 +2135,8 @@ max_dump_age_secs = 7200
         .starts_with(&g1),
         "failed cutover prevalidation must leave forge public at g1"
     );
-    // Align GitHub main to `b_trailer`: cutover moves `public` G1 -> B, clears `confirmed`, deletes cutover ref,
-    // ignores `refs/release/attempt-1`, and keeps old-trailer baseline as `baseline` (not `confirmed`)!
+    // Align GitHub main to `b_trailer`, but plant a conflicting `refs/release/closed` at `c0` (`!= g1`):
+    // cutover reconcile MUST stop WITHOUT deleting the conflicting `closed` ref or changing `public`!
     git(
         &work,
         None,
@@ -2129,8 +2147,75 @@ max_dump_age_secs = 7200
             &format!("{b_trailer}:refs/heads/main"),
         ],
     );
+    git(
+        &work,
+        Some(&lander_tok),
+        &[
+            "push",
+            "--force",
+            &forge_git_url,
+            &format!("{c0}:refs/release/closed"),
+        ],
+    );
     staging::clear_reconcile_fence(&bus, "one").await.unwrap();
-    let rep_cutover = reconcile::reconcile_repo(
+    let conflicting_closed_stop = run_reconcile(
+        &sys,
+        &bus,
+        &client,
+        numbering.as_ref(),
+        &reconcile::ReconcileRepoConfig {
+            repo: "one",
+            owner: "fleet",
+            main_branch: "main",
+            forge_git_url: &forge_git_url,
+            lander_user: "lander",
+            lander_token: &lander_tok,
+            admin_token: &admin,
+            mirror_url: &mirror_url,
+            public_remote_url: Some(&github_remote.display().to_string()),
+            work_root: &work_root,
+            data_dir: Some(&data),
+            survivor: reconcile::SurvivingHost::PrimaryLost,
+            release_provider: reconcile::ReleaseProvider::Forge,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            conflicting_closed_stop,
+            reconcile::ReconcileError::Stopped { .. }
+        ),
+        "{conflicting_closed_stop:?}"
+    );
+    assert!(
+        git(
+            &work,
+            Some(&lander_tok),
+            &["ls-remote", &forge_git_url, "refs/release/closed"]
+        )
+        .starts_with(&c0),
+        "conflicting closed marker must be preserved when cutover stops"
+    );
+    assert!(
+        git(
+            &work,
+            Some(&lander_tok),
+            &["ls-remote", &forge_git_url, "refs/heads/public"]
+        )
+        .starts_with(&g1),
+        "forge public must stay at g1 on conflicting closed stop"
+    );
+    git(
+        &work,
+        Some(&lander_tok),
+        &["push", &forge_git_url, ":refs/release/closed"],
+    );
+
+    // Clear fence and run valid cutover: moves `public` G1 -> B, clears `confirmed`, deletes cutover ref,
+    // ignores `refs/release/attempt-1`, and keeps old-trailer baseline as `baseline` (not `confirmed`)!
+    staging::clear_reconcile_fence(&bus, "one").await.unwrap();
+    let rep_cutover = run_reconcile(
         &sys,
         &bus,
         &client,
@@ -2197,14 +2282,38 @@ max_dump_age_secs = 7200
         "old trailer baseline must not set confirmed: {rb_cutover}"
     );
 
-    // 2) SecondHostLost reseeds missing second-host mirror `main` and `public` from primary!
+    // 2) Update 11 cutover restart boundary & SecondHostLost reseeding from hub `pending` + missing mirror!
+    // Seed both `public` refs = b_trailer with `cutover/{g1}` still present on forge/mirror and `pending`
+    // retained in `release-back.one`, then delete mirror `main`+`public`+`cutover` (`SecondHostLost`).
+    let mut rb_pending: serde_json::Value = serde_json::from_slice(
+        &bus.build_get("release-back.one")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+    )
+    .unwrap();
+    let rev_before_pend = bus
+        .build_get("release-back.one")
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    rb_pending["pending"] = serde_json::json!({ "from": g1, "to": b_trailer });
+    bus.build_update(
+        "release-back.one",
+        &serde_json::to_vec(&rb_pending).unwrap(),
+        rev_before_pend,
+    )
+    .await
+    .unwrap();
     git(&mirror_dir, None, &["update-ref", "-d", "refs/heads/main"]);
     git(
         &mirror_dir,
         None,
         &["update-ref", "-d", "refs/heads/public"],
     );
-    let rep_sec_lost = reconcile::reconcile_repo(
+    let rep_sec_lost = run_reconcile(
         &sys,
         &bus,
         &client,
@@ -2239,9 +2348,146 @@ max_dump_age_secs = 7200
         )
         .starts_with(&b_trailer)
     );
+    let rb_after_pend: serde_json::Value = serde_json::from_slice(
+        &bus.build_get("release-back.one")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+    )
+    .unwrap();
+    assert!(
+        rb_after_pend.get("pending").is_none(),
+        "pending must be cleared only after markers are gone: {rb_after_pend}"
+    );
 
-    // 3) Operator archives repo independently: reconcile preserves `archived == true`!
-    let arch_set = client
+    // 2b) Active GitHub provider preserves open step-3 baseline awaiting step 4 when tips agree at B.
+    let rep_gh_open_base = run_reconcile(
+        &sys,
+        &bus,
+        &client,
+        numbering.as_ref(),
+        &reconcile::ReconcileRepoConfig {
+            repo: "one",
+            owner: "fleet",
+            main_branch: "main",
+            forge_git_url: &forge_git_url,
+            lander_user: "lander",
+            lander_token: &lander_tok,
+            admin_token: &admin,
+            mirror_url: &mirror_url,
+            public_remote_url: Some(&github_remote.display().to_string()),
+            work_root: &work_root,
+            data_dir: Some(&data),
+            survivor: reconcile::SurvivingHost::PrimaryLost,
+            release_provider: reconcile::ReleaseProvider::GitHub,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rep_gh_open_base.public_sha.as_deref(),
+        Some(b_trailer.as_str())
+    );
+    let rb_gh_open: serde_json::Value = serde_json::from_slice(
+        &bus.build_get("release-back.one")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+    )
+    .unwrap();
+    assert!(
+        rb_gh_open["closed_at"].is_null() && rb_gh_open.get("closed_from").is_none(),
+        "open step-3 baseline must survive until step 4 under GitHub provider: {rb_gh_open}"
+    );
+
+    // 2c) Under Forge provider with no markers, arbitrary upstream descendant in fork main must STOP!
+    git(&work, None, &["checkout", "-B", "main", &b_trailer]);
+    let b_extra = make_commit(
+        &work,
+        "extra-descendant",
+        "extra.txt",
+        "extra in fork main\n",
+        "extra baseline commit",
+    );
+    git(
+        &work,
+        Some(&lander_tok),
+        &[
+            "push",
+            &forge_git_url,
+            &format!("{b_extra}:refs/heads/main"),
+        ],
+    );
+    git(
+        &work,
+        None,
+        &["push", &mirror_url, &format!("{b_extra}:refs/heads/main")],
+    );
+    git(
+        &work,
+        None,
+        &[
+            "push",
+            &github_remote.display().to_string(),
+            &format!("{b_extra}:refs/heads/main"),
+        ],
+    );
+    let desc_stop = run_reconcile(
+        &sys,
+        &bus,
+        &client,
+        numbering.as_ref(),
+        &reconcile::ReconcileRepoConfig {
+            repo: "one",
+            owner: "fleet",
+            main_branch: "main",
+            forge_git_url: &forge_git_url,
+            lander_user: "lander",
+            lander_token: &lander_tok,
+            admin_token: &admin,
+            mirror_url: &mirror_url,
+            public_remote_url: Some(&github_remote.display().to_string()),
+            work_root: &work_root,
+            data_dir: Some(&data),
+            survivor: reconcile::SurvivingHost::PrimaryLost,
+            release_provider: reconcile::ReleaseProvider::Forge,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(desc_stop, reconcile::ReconcileError::Stopped { .. }),
+        "{desc_stop:?}"
+    );
+    assert!(
+        git(
+            &work,
+            Some(&lander_tok),
+            &["ls-remote", &forge_git_url, "refs/heads/public"]
+        )
+        .starts_with(&b_trailer),
+        "no-marker Forge check must not advance public to arbitrary descendant"
+    );
+    // Restore github_remote main to `b_trailer` and clear fence.
+    git(
+        &work,
+        None,
+        &[
+            "push",
+            "--force",
+            &github_remote.display().to_string(),
+            &format!("{b_trailer}:refs/heads/main"),
+        ],
+    );
+    staging::clear_reconcile_fence(&bus, "one").await.unwrap();
+
+    // 3) Interrupted restore-archive authorization consumed once: operator archive applied after a
+    // numbering stop must NOT be cleared on retry!
+    let marker_file = backup::restore_marker_path(&data, "one");
+    std::fs::write(&marker_file, br#"{"archived_by_restore":true}"#).unwrap();
+    client
         .send(Req::with(
             "PATCH",
             "/repos/fleet/one",
@@ -2250,9 +2496,8 @@ max_dump_age_secs = 7200
         ))
         .await
         .unwrap();
-    assert_eq!(arch_set.json().unwrap()["archived"], true);
     let cant_arch = reconcile::CannotSatisfyNumbering::new("stop with operator archive intact");
-    let _ = reconcile::reconcile_repo(
+    let _ = run_reconcile(
         &sys,
         &bus,
         &client,
@@ -2282,8 +2527,57 @@ max_dump_age_secs = 7200
             .unwrap()
             .json()
             .unwrap()["archived"],
+        false,
+        "first reconcile pass must unarchive restore-owned archive"
+    );
+    assert!(
+        !backup::restore_marker_archived_by_restore(&sys, &data, "one").unwrap(),
+        "restore archive authorization must be consumed durably on pass 1"
+    );
+
+    // Operator now archives repo independently before retry!
+    let arch_set = client
+        .send(Req::with(
+            "PATCH",
+            "/repos/fleet/one",
+            &admin,
+            r#"{"archived":true}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(arch_set.json().unwrap()["archived"], true);
+    let _ = run_reconcile(
+        &sys,
+        &bus,
+        &client,
+        numbering.as_ref(),
+        &reconcile::ReconcileRepoConfig {
+            repo: "one",
+            owner: "fleet",
+            main_branch: "main",
+            forge_git_url: &forge_git_url,
+            lander_user: "lander",
+            lander_token: &lander_tok,
+            admin_token: &admin,
+            mirror_url: &mirror_url,
+            public_remote_url: Some(&github_remote.display().to_string()),
+            work_root: &work_root,
+            data_dir: Some(&data),
+            survivor: reconcile::SurvivingHost::PrimaryLost,
+            release_provider: reconcile::ReleaseProvider::Forge,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        client
+            .send(Req::get("/repos/fleet/one", &admin))
+            .await
+            .unwrap()
+            .json()
+            .unwrap()["archived"],
         true,
-        "reconcile must preserve an operator's independent repository archive"
+        "reconcile retry must preserve operator's independent archive after pass-1 unarchive"
     );
     client
         .send(Req::with(
@@ -2294,7 +2588,161 @@ max_dump_age_secs = 7200
         ))
         .await
         .unwrap();
+    let _ = std::fs::remove_file(&marker_file);
     staging::clear_reconcile_fence(&bus, "one").await.unwrap();
+
+    // 3b) Unrelated closed PR (different base/head) must NOT retire a staged ref.
+    git(&work, None, &["checkout", "-B", "other-base", &b_extra]);
+    git(
+        &work,
+        Some(&lander_tok),
+        &[
+            "push",
+            &forge_git_url,
+            &format!("{b_extra}:refs/heads/other-base"),
+        ],
+    );
+    git(
+        &work,
+        None,
+        &["checkout", "-B", "recovered/99901", &b_extra],
+    );
+    let old_unrelated = make_commit(
+        &work,
+        "recovered/99901",
+        "unrelated.txt",
+        "closed wrong-base commit\n",
+        "unrelated closed pr commit",
+    );
+    git(
+        &work,
+        Some(&bridge_tok),
+        &[
+            "push",
+            &forge_git_url,
+            &format!("{old_unrelated}:refs/heads/recovered/99901"),
+        ],
+    );
+    let wrong_base_pr = client
+        .send(Req::with(
+            "POST",
+            "/repos/fleet/one/pulls",
+            &bridge_tok,
+            &serde_json::json!({
+                "title": "Unrelated wrong-base PR",
+                "head": "recovered/99901",
+                "base": "other-base",
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap()
+        .json()
+        .unwrap()["number"]
+        .as_u64()
+        .unwrap();
+    client
+        .send(Req::with(
+            "PATCH",
+            format!("/repos/fleet/one/pulls/{wrong_base_pr}"),
+            &admin,
+            r#"{"state":"closed"}"#,
+        ))
+        .await
+        .unwrap();
+    git(
+        &work,
+        Some(&admin),
+        &["push", &forge_git_url, ":refs/heads/recovered/99901"],
+    );
+    git(&work, None, &["checkout", "-B", "staged-99901", &b_extra]);
+    let head_99901 = make_commit(
+        &work,
+        "staged-99901",
+        "s99901.txt",
+        "staged 99901\n",
+        "staged 99901 commit",
+    );
+    let staged_99901 = make_merge(&work, &b_extra, &head_99901, "Staged 99901");
+    git(
+        &work,
+        None,
+        &[
+            "push",
+            &mirror_url,
+            &format!("{staged_99901}:refs/landing/99901"),
+        ],
+    );
+    let rep_99901 = run_reconcile(
+        &sys,
+        &bus,
+        &client,
+        numbering.as_ref(),
+        &reconcile::ReconcileRepoConfig {
+            repo: "one",
+            owner: "fleet",
+            main_branch: "main",
+            forge_git_url: &forge_git_url,
+            lander_user: "lander",
+            lander_token: &lander_tok,
+            admin_token: &admin,
+            mirror_url: &mirror_url,
+            public_remote_url: Some(&github_remote.display().to_string()),
+            work_root: &work_root,
+            data_dir: Some(&data),
+            survivor: reconcile::SurvivingHost::PrimaryLost,
+            release_provider: reconcile::ReleaseProvider::Forge,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        !rep_99901.deleted_staged_refs.contains(&"99901".to_string()),
+        "unrelated closed PR must not retire staged ref 99901: {rep_99901:?}"
+    );
+    assert!(
+        git(
+            &work,
+            None,
+            &["ls-remote", &mirror_url, "refs/landing/99901"]
+        )
+        .starts_with(&staged_99901),
+        "staged ref 99901 must stay intact and be recovered"
+    );
+    assert!(
+        git(
+            &work,
+            Some(&lander_tok),
+            &["ls-remote", &forge_git_url, "refs/heads/recovered/99901"]
+        )
+        .starts_with(&head_99901),
+        "expected-absent branch creation must succeed cleanly once"
+    );
+    // Clean up test PR/branch/staged ref 99901.
+    for pr in &rep_99901.recovered_prs {
+        if pr.branch == "recovered/99901" {
+            client
+                .send(Req::with(
+                    "PATCH",
+                    format!("/repos/fleet/one/pulls/{}", pr.pr),
+                    &admin,
+                    r#"{"state":"closed"}"#,
+                ))
+                .await
+                .unwrap();
+        }
+    }
+    git(&work, None, &["push", &mirror_url, ":refs/landing/99901"]);
+    git(
+        &work,
+        Some(&admin),
+        &["push", &forge_git_url, ":refs/heads/recovered/99901"],
+    );
+    git(
+        &work,
+        Some(&admin),
+        &["push", &forge_git_url, ":refs/heads/other-base"],
+    );
 
     // 4) Isolated live `nats-server` with PID file outside `store_dir`: `backup_at` must REFUSE
     // rather than publishing an unquiesced manifest!
@@ -2339,12 +2787,44 @@ max_dump_age_secs = 7200
     );
     drop(iso_guard);
 
+    // 4b) Stale/recycled non-`nats-server` PID in `nats.pid` must be refused BEFORE `SIGSTOP`!
+    let recycled_store = root.join("recycled-pid-store");
+    std::fs::create_dir_all(&recycled_store).unwrap();
+    let mut decoy = Command::new("sleep").arg("10").spawn().unwrap();
+    let decoy_pid = decoy.id().to_string();
+    std::fs::write(nats::pid_path(&recycled_store), format!("{decoy_pid}\n")).unwrap();
+    let recycled_err = backup::backup_at(
+        &sys,
+        &f,
+        Some(&recycled_store),
+        t0 + chrono::Duration::minutes(46),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        recycled_err.contains("not nats-server") || recycled_err.contains("recycled PID"),
+        "{recycled_err}"
+    );
+    let decoy_stat = Command::new("ps")
+        .args(["-o", "stat=", "-p", &decoy_pid])
+        .output()
+        .unwrap();
+    let decoy_stat_str = String::from_utf8_lossy(&decoy_stat.stdout)
+        .trim()
+        .to_string();
+    assert!(
+        !decoy_stat_str.starts_with('T'),
+        "recycled decoy PID must never be SIGSTOPped: stat={decoy_stat_str}"
+    );
+    let _ = decoy.kill();
+    let _ = decoy.wait();
+
     // ---- 6. `cannot satisfy` stops the pass and keeps the fence ----
     staging::set_reconcile_fence(&bus, "one", "recheck cannot satisfy")
         .await
         .unwrap();
     let cant = reconcile::CannotSatisfyNumbering::new("provider cannot raise counter");
-    let stopped = reconcile::reconcile_repo(
+    let stopped = run_reconcile(
         &sys,
         &bus,
         &client,
@@ -2387,7 +2867,7 @@ max_dump_age_secs = 7200
     )
     .await
     .unwrap();
-    let stopped_missing = reconcile::reconcile_repo(
+    let stopped_missing = run_reconcile(
         &sys,
         &bus,
         &client,
@@ -2507,7 +2987,82 @@ max_dump_age_secs = 7200
 
     drop(nats_proc);
 
-    // Verify independent quiesce watchdog resumes a SIGSTOPped target if the backup process is SIGKILLed.
+    // Verify independent quiesce watchdog resumes a SIGSTOPped target if the backup process is SIGKILLed,
+    // AND verify `backup_service()` `ExecStopPost` + durable `dump_dir/hub-quiesce.state` retry recovery
+    // recover a real suspended `nats-server` even when BOTH backup and watchdog are killed (unit stop).
+    let nats_proc2 = start_nats(&nats_bin, &nats_conf, &hub_store, nats_port);
+    let nats_pid2: u32 = std::fs::read_to_string(nats::pid_path(&hub_store))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        Command::new("kill")
+            .args(["-STOP", &nats_pid2.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Simulate mid-backup `systemctl kill --kill-who=all` leaving durable state outside `.staging`:
+    let svc_text =
+        backup::backup_service(&root.join("bin/hgl-ai"), &root.join("config.toml"), &f, s);
+    assert!(svc_text.contains("KillMode=process"), "{svc_text}");
+    let exec_stop_cmd = svc_text
+        .lines()
+        .find_map(|l| l.strip_prefix("ExecStopPost=-/bin/sh -c "))
+        .expect("backup_service must render ExecStopPost")
+        .trim();
+    // Unquote systemd word (`"..."` or `'...'`):
+    let unquoted_cmd = if exec_stop_cmd.starts_with('"') && exec_stop_cmd.ends_with('"') {
+        exec_stop_cmd[1..exec_stop_cmd.len() - 1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+    } else {
+        exec_stop_cmd.to_string()
+    };
+    std::fs::write(
+        b.dump_dir_for(s).join("hub-quiesce.state"),
+        format!("{nats_pid2}\n"),
+    )
+    .unwrap();
+    let stop_status = Command::new("/bin/sh")
+        .args(["-c", &unquoted_cmd])
+        .status()
+        .unwrap();
+    assert!(stop_status.success(), "{stop_status}");
+    assert!(!b.dump_dir_for(s).join("hub-quiesce.state").exists());
+    let resumed_bus2 = connect_bus(nats_port).await;
+    resumed_bus2
+        .state_put("post-execstop-resume", "ok")
+        .await
+        .unwrap();
+
+    // Also verify retry `backup_at` consumes durable `dump_dir/hub-quiesce.state` BEFORE removing `.staging`!
+    assert!(
+        Command::new("kill")
+            .args(["-STOP", &nats_pid2.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(
+        b.dump_dir_for(s).join("hub-quiesce.state"),
+        format!("{nats_pid2}\n"),
+    )
+    .unwrap();
+    backup::backup_at(
+        &sys,
+        &f,
+        Some(&hub_store),
+        t0 + chrono::Duration::minutes(50),
+    )
+    .unwrap();
+    resumed_bus2
+        .state_put("post-retry-recover", "ok")
+        .await
+        .unwrap();
+    drop(nats_proc2);
+
     let watchdog_td = tempfile::tempdir().unwrap();
     let watchdog_staging = watchdog_td.path().join("watchdog-staging");
     std::fs::create_dir_all(&watchdog_staging).unwrap();

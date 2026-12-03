@@ -70,9 +70,9 @@ enum Sub {
         /// Which host survived a loss (`primary-lost` by default, or `second-host-lost`).
         #[arg(long, value_enum, default_value_t = CliSurvivor::PrimaryLost)]
         survivor: CliSurvivor,
-        /// Active release provider configured for this repository (`forge` or `github`).
-        #[arg(long, value_enum, default_value_t = CliReleaseProvider::Forge)]
-        release_provider: CliReleaseProvider,
+        /// Active release provider for this repository (`forge` or `github`; default: resolved per repository from `[forge]`).
+        #[arg(long, value_enum)]
+        release_provider: Option<CliReleaseProvider>,
     },
 }
 
@@ -239,6 +239,8 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                 let public_url =
                     resolve_public_remote(public_remote.as_deref(), b, f.owner(), &r, multi_repo)
                         .map_err(anyhow::Error::msg)?;
+                let repo_provider =
+                    resolve_release_provider(&cfg, release_provider, &r, multi_repo)?;
                 let report = forge::reconcile::reconcile_repo(
                     &real,
                     &bus,
@@ -264,10 +266,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                                 forge::reconcile::SurvivingHost::SecondHostLost
                             }
                         },
-                        release_provider: match release_provider {
-                            CliReleaseProvider::Forge => forge::reconcile::ReleaseProvider::Forge,
-                            CliReleaseProvider::Github => forge::reconcile::ReleaseProvider::GitHub,
-                        },
+                        release_provider: repo_provider,
                     },
                 )
                 .await?;
@@ -290,6 +289,44 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
         }
     }
     Ok(EXIT_OK)
+}
+
+fn resolve_release_provider(
+    cfg: &hgl_ai_config::Config,
+    cli_provider: Option<CliReleaseProvider>,
+    repo: &str,
+    multi_repo: bool,
+) -> anyhow::Result<forge::reconcile::ReleaseProvider> {
+    if let Some(cli) = cli_provider {
+        if multi_repo {
+            anyhow::bail!(
+                "`--release-provider` cannot apply a single override across multiple repositories; pass `--repo <name>` or omit it to use each repository's `[forge]` provider"
+            );
+        }
+        return Ok(match cli {
+            CliReleaseProvider::Forge => forge::reconcile::ReleaseProvider::Forge,
+            CliReleaseProvider::Github => forge::reconcile::ReleaseProvider::GitHub,
+        });
+    }
+    let key = hgl_ai_proto::repo_key(repo);
+    let provider = if cfg.github.repos.contains(&key) {
+        Some(cfg.resolve_forge_repo(&key)?.provider)
+    } else if let Some(forge) = &cfg.forge {
+        Some(
+            forge
+                .resolve_repo(&key)
+                .map_err(anyhow::Error::msg)?
+                .provider,
+        )
+    } else {
+        None
+    };
+    Ok(match provider {
+        Some(hgl_ai_config::ForgeProvider::Github) => forge::reconcile::ReleaseProvider::GitHub,
+        Some(hgl_ai_config::ForgeProvider::Forgejo) | None => {
+            forge::reconcile::ReleaseProvider::Forge
+        }
+    })
 }
 
 fn resolve_public_remote(
@@ -339,6 +376,53 @@ mod tests {
         assert_eq!(
             resolve_public_remote(Some("/srv/pub/one.git"), &b, "fleet", "one", false).unwrap(),
             Some("/srv/pub/one.git".into())
+        );
+    }
+
+    #[test]
+    fn release_provider_resolves_per_repo_and_rejects_fixed_multi_repo() {
+        let cfg: hgl_ai_config::Config = toml::from_str(
+            r#"
+[github]
+repos = ["alpha", "beta"]
+
+[forge]
+default_profile = "internal"
+
+[forge.profiles.internal]
+provider = "forgejo"
+owner = "fleet"
+web_base = "https://forge.example"
+api_base = "https://forge.example/api/v1"
+clone_url = "https://forge.example/{owner}/{repo}.git"
+
+[forge.profiles.upstream]
+provider = "github"
+owner = "hhenson"
+web_base = "https://github.com"
+api_base = "https://api.github.com"
+clone_url = "https://github.com/{owner}/{repo}.git"
+
+[forge.repos.beta]
+profile = "upstream"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_release_provider(&cfg, None, "alpha", true).unwrap(),
+            forge::reconcile::ReleaseProvider::Forge
+        );
+        assert_eq!(
+            resolve_release_provider(&cfg, None, "beta", true).unwrap(),
+            forge::reconcile::ReleaseProvider::GitHub
+        );
+        assert!(
+            resolve_release_provider(&cfg, Some(CliReleaseProvider::Forge), "alpha", true).is_err()
+        );
+        assert_eq!(
+            resolve_release_provider(&cfg, Some(CliReleaseProvider::Github), "alpha", false)
+                .unwrap(),
+            forge::reconcile::ReleaseProvider::GitHub
         );
     }
 }

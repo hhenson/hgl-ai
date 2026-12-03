@@ -47,6 +47,17 @@ pub fn restore_marker_archived_by_restore(
     Ok(false)
 }
 
+/// Consume the one-shot restore unarchive authorization in `reconcile-pending.<repo>` while
+/// keeping the disk reconcile marker intact until reconciliation finishes.
+pub fn clear_restore_archive_marker(sys: &dyn System, data_dir: &Path, repo: &str) -> Result<()> {
+    let marker = restore_marker_path(data_dir, repo);
+    if sys.exists(&marker) {
+        sys.write(&marker, br#"{"archived_by_restore":false}"#, 0o600)
+            .map_err(io_at(&marker))?;
+    }
+    Ok(())
+}
+
 /// Metadata of the newest confirmed off-host backup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LatestDump {
@@ -141,25 +152,25 @@ impl Drop for WatchdogGuard {
 }
 
 fn spawn_quiesce_watchdog(
-    staging: &Path,
+    quiesce_dir: &Path,
     nats_pid: u32,
 ) -> Result<Option<(WatchdogGuard, PathBuf)>> {
-    spawn_quiesce_watchdog_for(staging, std::process::id(), nats_pid)
+    spawn_quiesce_watchdog_for(quiesce_dir, std::process::id(), nats_pid)
 }
 
 /// Spawn an independent detached watchdog that sends `SIGCONT` to `nats_pid` and writes
 /// `hub-quiesce.tripped` if `backup_pid` exits before releasing `hub-quiesce.active`.
 pub fn spawn_quiesce_watchdog_for(
-    staging: &Path,
+    quiesce_dir: &Path,
     backup_pid: u32,
     nats_pid: u32,
 ) -> Result<Option<(WatchdogGuard, PathBuf)>> {
-    if !staging.exists() {
+    if !quiesce_dir.exists() {
         return Ok(None);
     }
-    let state_file = staging.join("hub-quiesce.state");
-    let active_file = staging.join("hub-quiesce.active");
-    let tripped_file = staging.join("hub-quiesce.tripped");
+    let state_file = quiesce_dir.join("hub-quiesce.state");
+    let active_file = quiesce_dir.join("hub-quiesce.active");
+    let tripped_file = quiesce_dir.join("hub-quiesce.tripped");
     let _ = std::fs::remove_file(&tripped_file);
     std::fs::write(&state_file, format!("{nats_pid}\n")).map_err(io_at(&state_file))?;
     std::fs::write(&active_file, format!("{backup_pid}\n")).map_err(io_at(&active_file))?;
@@ -201,59 +212,257 @@ pub fn spawn_quiesce_watchdog_for(
     )))
 }
 
-fn recover_stale_quiesce_state(sys: &dyn System, staging: &Path) {
-    let state_file = staging.join("hub-quiesce.state");
-    if sys.exists(&state_file)
-        && let Ok(txt) = sys.read_to_string(&state_file)
-        && let Ok(pid) = txt.trim().parse::<u32>()
-    {
-        let _ = sys.run(&Cmd::new("kill").args(["-CONT", &pid.to_string()]));
+fn recover_stale_quiesce_state(sys: &dyn System, quiesce_dir: &Path) {
+    let state_file = quiesce_dir.join("hub-quiesce.state");
+    if sys.exists(&state_file) {
+        if let Ok(txt) = sys.read_to_string(&state_file)
+            && let Some(pid_tok) = txt.split_whitespace().next()
+            && let Ok(pid) = pid_tok.parse::<u32>()
+            && proc_pid_is_nats_or_absent(Path::new("/proc"), pid)
+        {
+            let _ = sys.run(&Cmd::new("kill").args(["-CONT", &pid.to_string()]));
+        }
+        let _ = sys.remove_file(&state_file);
     }
-    let _ = sys.remove_file(&state_file);
-    let _ = sys.remove_file(&staging.join("hub-quiesce.active"));
-    let _ = sys.remove_file(&staging.join("hub-quiesce.tripped"));
+    let _ = sys.remove_file(&quiesce_dir.join("hub-quiesce.active"));
+    let _ = sys.remove_file(&quiesce_dir.join("hub-quiesce.tripped"));
 }
 
-/// Return PIDs of live processes (other than self) holding open file descriptors inside `store`.
-fn open_store_pids(store: &Path) -> Result<Vec<u32>> {
-    let Ok(canon_store) = std::fs::canonicalize(store) else {
-        return Ok(Vec::new());
-    };
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Ok(Vec::new());
-    };
-    let self_pid = std::process::id();
-    let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(s) = name.to_str() else { continue };
-        let Ok(pid) = s.parse::<u32>() else { continue };
-        if pid == self_pid {
-            continue;
+fn read_proc_comm_and_cmdline(proc_pid: &Path) -> std::io::Result<(String, Vec<String>)> {
+    let comm = std::fs::read_to_string(proc_pid.join("comm"))?
+        .trim()
+        .to_string();
+    let raw_cmd = std::fs::read(proc_pid.join("cmdline"))?;
+    let cmdline = raw_cmd
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    Ok((comm, cmdline))
+}
+
+fn is_nats_cmd(comm: &str, cmdline: &[String]) -> bool {
+    comm == "nats-server"
+        || cmdline
+            .first()
+            .and_then(|a| Path::new(a).file_name())
+            .and_then(|n| n.to_str())
+            == Some("nats-server")
+}
+
+fn proc_pid_is_nats_or_absent(proc_root: &Path, pid: u32) -> bool {
+    let proc_pid = proc_root.join(pid.to_string());
+    if !proc_pid.exists() {
+        return false;
+    }
+    read_proc_comm_and_cmdline(&proc_pid).is_ok_and(|(comm, cmdline)| is_nats_cmd(&comm, &cmdline))
+}
+
+fn extract_nats_store_dir(cmdline: &[String]) -> Option<PathBuf> {
+    let mut conf_path: Option<PathBuf> = None;
+    let mut iter = cmdline.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if matches!(arg.as_str(), "-sd" | "--store_dir") {
+            if let Some(val) = iter.next() {
+                return Some(PathBuf::from(val));
+            }
+        } else if let Some(val) = arg.strip_prefix("--store_dir=") {
+            return Some(PathBuf::from(val));
+        } else if matches!(arg.as_str(), "-c" | "--config") {
+            conf_path = iter.next().map(PathBuf::from);
+        } else if let Some(val) = arg.strip_prefix("--config=") {
+            conf_path = Some(PathBuf::from(val));
         }
-        let fd_dir = entry.path().join("fd");
-        let Ok(fds) = std::fs::read_dir(&fd_dir) else {
-            continue;
-        };
-        for fd in fds.flatten() {
-            if let Ok(target) = std::fs::read_link(fd.path())
-                && target.starts_with(&canon_store)
-            {
-                found.push(pid);
-                break;
+    }
+    let conf = conf_path?;
+    let text = std::fs::read_to_string(&conf).ok()?;
+    for line in text.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if let Some(rest) = trimmed.strip_prefix("store_dir:") {
+            let unquoted = rest.trim().trim_matches('"').trim_matches('\'');
+            if !unquoted.is_empty() {
+                return Some(PathBuf::from(unquoted));
             }
         }
     }
-    Ok(found)
+    None
+}
+
+#[cfg(unix)]
+fn proc_owner(proc_pid: &Path) -> Option<(u32, u32)> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(proc_pid).ok().map(|m| (m.uid(), m.gid()))
+}
+
+#[cfg(unix)]
+fn store_blocks_foreign_uid(
+    canon_store: &Path,
+    proc_uid: u32,
+    proc_gid: u32,
+    self_uid: u32,
+) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    if proc_uid == 0 || proc_uid == self_uid {
+        return false;
+    }
+    for anc in canon_store.ancestors() {
+        if let Ok(m) = std::fs::metadata(anc)
+            && m.uid() == self_uid
+        {
+            let mode = m.mode() & 0o777;
+            let other_blocked = (mode & 0o007) == 0;
+            let group_blocked = m.gid() != proc_gid || (mode & 0o070) == 0;
+            if other_blocked && group_blocked {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Positively verify `pid` from `<store>/nats.pid` is a `nats-server` owning `store`.
+fn verify_pid_is_store_nats_server(proc_root: &Path, pid: u32, store: &Path) -> Result<()> {
+    let canon_store = std::fs::canonicalize(store).map_err(|e| {
+        other(format!(
+            "cannot canonicalize hub store {}: {e}",
+            store.display()
+        ))
+    })?;
+    let proc_pid = proc_root.join(pid.to_string());
+    let (comm, cmdline) = read_proc_comm_and_cmdline(&proc_pid).map_err(|e| {
+        other(format!(
+            "cannot verify PID {pid} from nats.pid against {}: {e}",
+            proc_pid.display()
+        ))
+    })?;
+    if !is_nats_cmd(&comm, &cmdline) {
+        return Err(other(format!(
+            "PID {pid} in nats.pid is {comm:?}, not nats-server; refusing stale or recycled PID"
+        )));
+    }
+    let has_open_fd = std::fs::read_dir(proc_pid.join("fd"))
+        .ok()
+        .is_some_and(|fds| {
+            fds.flatten().any(|fd| {
+                std::fs::read_link(fd.path()).is_ok_and(|target| target.starts_with(&canon_store))
+            })
+        });
+    let cmd_owns_store = extract_nats_store_dir(&cmdline)
+        .and_then(|sd| std::fs::canonicalize(sd).ok())
+        .is_some_and(|canon_sd| canon_sd == canon_store);
+    if !has_open_fd && !cmd_owns_store {
+        return Err(other(format!(
+            "nats-server PID {pid} cannot be positively matched to hub store {}",
+            store.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Verify via `proc_root` (`/proc`) that no other process holds descriptors or could be writing to `store`.
+fn verify_cold_store_via_proc(
+    proc_root: &Path,
+    store: &Path,
+    allowed_pid: Option<u32>,
+) -> Result<()> {
+    let canon_store = std::fs::canonicalize(store).map_err(|e| {
+        other(format!(
+            "cannot canonicalize hub store {}: {e}",
+            store.display()
+        ))
+    })?;
+    let entries = std::fs::read_dir(proc_root).map_err(|e| {
+        other(format!(
+            "cannot inspect {} to verify cold hub store {}: {e}",
+            proc_root.display(),
+            store.display()
+        ))
+    })?;
+    let self_pid = std::process::id();
+    #[cfg(unix)]
+    let self_uid = proc_owner(&proc_root.join(self_pid.to_string())).map(|(u, _)| u);
+    let mut active = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Ok(pid) = s.parse::<u32>() else { continue };
+        if pid == self_pid || allowed_pid == Some(pid) {
+            continue;
+        }
+        let fd_dir = entry.path().join("fd");
+        match std::fs::read_dir(&fd_dir) {
+            Ok(fds) => {
+                for fd in fds.flatten() {
+                    if let Ok(target) = std::fs::read_link(fd.path())
+                        && target.starts_with(&canon_store)
+                    {
+                        active.push(pid);
+                        break;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                let (comm, cmdline) = match read_proc_comm_and_cmdline(&entry.path()) {
+                    Ok(v) => v,
+                    Err(ie) if ie.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(ie) => {
+                        return Err(other(format!(
+                            "cannot inspect PID {pid} identity/descriptors for cold hub store {}: {ie}",
+                            store.display()
+                        )));
+                    }
+                };
+                if is_nats_cmd(&comm, &cmdline) {
+                    let configured = extract_nats_store_dir(&cmdline);
+                    let canon_other = configured
+                        .as_deref()
+                        .and_then(|p| std::fs::canonicalize(p).ok());
+                    if let Some(other_sd) = &canon_other {
+                        if other_sd == &canon_store {
+                            active.push(pid);
+                        }
+                        continue;
+                    }
+                    #[cfg(unix)]
+                    let disjoint_foreign = !configured
+                        .as_deref()
+                        .is_some_and(|sd| sd.starts_with(&canon_store))
+                        && self_uid.is_some_and(|su| {
+                            proc_owner(&entry.path()).is_some_and(|(pu, pg)| {
+                                store_blocks_foreign_uid(&canon_store, pu, pg, su)
+                            })
+                        });
+                    #[cfg(not(unix))]
+                    let disjoint_foreign = false;
+                    if !disjoint_foreign {
+                        return Err(other(format!(
+                            "cannot verify inaccessible descriptors of nats-server PID {pid} ({e}) for hub store {}",
+                            store.display()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    if !active.is_empty() {
+        return Err(other(format!(
+            "refusing unquiesced tar of active hub store {} (open by pids {active:?})",
+            store.display(),
+        )));
+    }
+    Ok(())
 }
 
 fn snapshot_hub_store(
     sys: &dyn System,
+    quiesce_dir: &Path,
     staging: &Path,
     archive: &Path,
     store: &Path,
 ) -> Result<()> {
-    recover_stale_quiesce_state(sys, staging);
+    recover_stale_quiesce_state(sys, quiesce_dir);
     let pid_file = crate::nats::pid_path(store);
     if sys.exists(&pid_file) {
         let pid_text = sys.read_to_string(&pid_file).map_err(io_at(&pid_file))?;
@@ -263,14 +472,19 @@ fn snapshot_hub_store(
             .map_err(|_| other(format!("unreadable {} PID", pid_file.display())))?;
         let pid_str = pid.to_string();
         run_ok(sys, &Cmd::new("kill").args(["-0", &pid_str]))?;
+        #[cfg(target_os = "linux")]
+        {
+            verify_pid_is_store_nats_server(Path::new("/proc"), pid, store)?;
+            verify_cold_store_via_proc(Path::new("/proc"), store, Some(pid))?;
+        }
         let snap_dir = staging.join("hub-snapshot");
         sys.remove_dir_all(&snap_dir).map_err(io_at(&snap_dir))?;
         sys.mkdir(&snap_dir).map_err(io_at(&snap_dir))?;
         sys.chmod(&snap_dir, 0o700).map_err(io_at(&snap_dir))?;
 
-        // Arm independent recovery watchdog before sending SIGSTOP so terminating this backup
-        // process mid-copy never leaves NATS stopped.
-        let watchdog = spawn_quiesce_watchdog(staging, pid)?;
+        // Arm independent recovery watchdog outside staging before SIGSTOP so unit or process
+        // termination never loses recovery state or leaves NATS suspended.
+        let watchdog = spawn_quiesce_watchdog(quiesce_dir, pid)?;
         run_ok(sys, &Cmd::new("kill").args(["-STOP", &pid_str]))?;
         let guard = ResumePid {
             sys,
@@ -287,8 +501,10 @@ fn snapshot_hub_store(
         let resume_res = guard.resume();
         let tripped = watchdog.as_ref().is_some_and(|(_, tri)| tri.exists());
         drop(watchdog);
-        let _ = sys.remove_file(&staging.join("hub-quiesce.state"));
-        let _ = sys.remove_file(&staging.join("hub-quiesce.tripped"));
+        if resume_res.is_ok() {
+            let _ = sys.remove_file(&quiesce_dir.join("hub-quiesce.state"));
+        }
+        let _ = sys.remove_file(&quiesce_dir.join("hub-quiesce.tripped"));
         copy_res?;
         resume_res?;
         if tripped {
@@ -311,14 +527,25 @@ fn snapshot_hub_store(
         let _ = sys.remove_dir_all(&snap_dir);
         return Ok(());
     }
-    let active_pids = open_store_pids(store)?;
-    if !active_pids.is_empty() {
-        return Err(other(format!(
-            "refusing unquiesced tar of active hub store {} (open by pids {:?}) without {}",
-            store.display(),
-            active_pids,
-            pid_file.display()
-        )));
+    #[cfg(target_os = "linux")]
+    verify_cold_store_via_proc(Path::new("/proc"), store, None)?;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = sys
+            .query(&Cmd::new("lsof").args(["+D", &store.display().to_string()]))
+            .map_err(|e| {
+                other(format!(
+                    "cannot run lsof to verify cold hub store: {}",
+                    e.kind()
+                ))
+            })?;
+        if !out.stdout.trim().is_empty() {
+            return Err(other(format!(
+                "refusing unquiesced tar of active hub store {} without {}",
+                store.display(),
+                pid_file.display()
+            )));
+        }
     }
     strict_tar_cold_store(sys, archive, store)
 }
@@ -422,6 +649,7 @@ pub fn backup_at(
         )));
     }
 
+    recover_stale_quiesce_state(sys, &dump_dir);
     sys.remove_dir_all(&staging).map_err(io_at(&staging))?;
     sys.mkdir(&staging).map_err(io_at(&staging))?;
     sys.chmod(&staging, 0o700).map_err(io_at(&staging))?;
@@ -513,7 +741,7 @@ pub fn backup_at(
 
     let (hub_dump_name, hub_sha) = if let Some(store) = hub_store.as_deref() {
         let staged_hub = staging.join(&hub_name);
-        snapshot_hub_store(sys, &staging, &staged_hub, store)?;
+        snapshot_hub_store(sys, &dump_dir, &staging, &staged_hub, store)?;
         sys.chmod(&staged_hub, 0o600).map_err(io_at(&staged_hub))?;
         let sha = sha256_file(sys, &staged_hub)?;
         let local_hub = dump_dir.join(&hub_name);
@@ -1066,6 +1294,21 @@ pub fn backup_unit_names(f: &ForgeInstall) -> (String, String) {
 /// Systemd oneshot service unit for hourly forge backups.
 pub fn backup_service(exe: &Path, config: &Path, f: &ForgeInstall, s: &ForgeServer) -> String {
     let data = s.data_dir.trim_end_matches('/');
+    let dump_dir = f
+        .backup
+        .as_ref()
+        .map_or_else(|| PathBuf::from(data).join("backup"), |b| b.dump_dir_for(s));
+    let state_file = dump_dir.join("hub-quiesce.state");
+    let active_file = dump_dir.join("hub-quiesce.active");
+    let recover_sh = format!(
+        "f={st}; if [ -s \"$f\" ]; then read -r pid _ < \"$f\"; \
+         case \"$pid\" in ''|*[!0-9]*) ;; *) \
+         if [ ! -e \"/proc/$pid/comm\" ] || [ \"$(cat \"/proc/$pid/comm\" 2>/dev/null)\" = \"nats-server\" ]; then \
+         kill -CONT \"$pid\" 2>/dev/null || true; fi;; esac; \
+         rm -f \"$f\" {act}; fi",
+        st = sh_quote(&state_file.display().to_string()),
+        act = sh_quote(&active_file.display().to_string()),
+    );
     format!(
         "[Unit]\n\
          Description={product} hourly off-host backup\n\
@@ -1073,16 +1316,19 @@ pub fn backup_service(exe: &Path, config: &Path, f: &ForgeInstall, s: &ForgeServ
          \n\
          [Service]\n\
          Type=oneshot\n\
+         KillMode=process\n\
          User={user}\n\
          Group={user}\n\
          WorkingDirectory={data}\n\
          {env_cfg}\
-         ExecStart={exe} --config {cfg} forge backup\n",
+         ExecStart={exe} --config {cfg} forge backup\n\
+         ExecStopPost=-/bin/sh -c {rec}\n",
         product = f.product,
         user = s.run_user,
         env_cfg = systemd_env("HGL_AI_CONFIG", &config.display().to_string()),
         exe = systemd_word(&exe.display().to_string()),
         cfg = systemd_word(&config.display().to_string()),
+        rec = systemd_word(&recover_sh),
     )
 }
 
@@ -1409,9 +1655,94 @@ hub_store_dir = "{d}/hub-store"
         let svc = std::fs::read_to_string(dir.path().join("units/forgejo-backup.service")).unwrap();
         assert!(svc.contains("User=forgejo"));
         assert!(svc.contains("forge backup"));
+        assert!(svc.contains("KillMode=process"), "{svc}");
+        assert!(svc.contains("ExecStopPost=-/bin/sh -c"), "{svc}");
+        assert!(svc.contains("hub-quiesce.state"), "{svc}");
         let tmr = std::fs::read_to_string(dir.path().join("units/forgejo-backup.timer")).unwrap();
         assert!(tmr.contains("OnCalendar=hourly"));
         assert!(tmr.contains("Persistent=true"));
         let _ = s;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proc_quiesce_verification_rejects_recycled_pids_inaccessible_nats_and_hidepid() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("hub-store");
+        let other_store = dir.path().join("other-store");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::create_dir_all(&other_store).unwrap();
+
+        // Missing /proc must fail closed on cold check.
+        assert!(
+            verify_cold_store_via_proc(&dir.path().join("missing-proc"), &store, None).is_err()
+        );
+
+        let proc_root = dir.path().join("proc");
+        let p_sleep = proc_root.join("4242");
+        std::fs::create_dir_all(p_sleep.join("fd")).unwrap();
+        std::fs::write(p_sleep.join("comm"), b"sleep\n").unwrap();
+        std::fs::write(p_sleep.join("cmdline"), b"sleep\x0010\0").unwrap();
+        // Reused PID belonging to `sleep` must fail positive nats-server check.
+        let recycled = verify_pid_is_store_nats_server(&proc_root, 4242, &store).unwrap_err();
+        assert!(
+            recycled.to_string().contains("not nats-server"),
+            "{recycled}"
+        );
+
+        // nats-server for another store must fail positive nats.pid check.
+        let p_other = proc_root.join("4243");
+        std::fs::create_dir_all(p_other.join("fd")).unwrap();
+        std::fs::write(p_other.join("comm"), b"nats-server\n").unwrap();
+        std::fs::write(
+            p_other.join("cmdline"),
+            format!(
+                "/usr/local/bin/nats-server\0-sd\0{}\0",
+                other_store.display()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let wrong_store = verify_pid_is_store_nats_server(&proc_root, 4243, &store).unwrap_err();
+        assert!(
+            wrong_store
+                .to_string()
+                .contains("cannot be positively matched"),
+            "{wrong_store}"
+        );
+
+        // Positive nats-server owning `store` succeeds.
+        let p_own = proc_root.join("4244");
+        std::fs::create_dir_all(p_own.join("fd")).unwrap();
+        std::fs::write(p_own.join("comm"), b"nats-server\n").unwrap();
+        std::fs::write(
+            p_own.join("cmdline"),
+            format!("/usr/local/bin/nats-server\0-sd\0{}\0", store.display()).as_bytes(),
+        )
+        .unwrap();
+        symlink(store.join("jetstream.lck"), p_own.join("fd/3")).unwrap();
+        verify_pid_is_store_nats_server(&proc_root, 4244, &store).unwrap();
+
+        // Active open FD under another PID must fail cold verification.
+        assert!(verify_cold_store_via_proc(&proc_root, &store, None).is_err());
+
+        // Inaccessible fd dir on nats-server with ambiguous store_dir must fail cold verification.
+        std::fs::remove_dir_all(&p_own).unwrap();
+        std::fs::remove_dir_all(&p_sleep).unwrap();
+        let p_inacc = proc_root.join("4245");
+        std::fs::create_dir_all(p_inacc.join("fd")).unwrap();
+        std::fs::write(p_inacc.join("comm"), b"nats-server\n").unwrap();
+        std::fs::write(p_inacc.join("cmdline"), b"/usr/local/bin/nats-server\0").unwrap();
+        // Make `store` world-accessible so even UID checks don't treat it as isolated, and chmod fd 0o000.
+        std::fs::set_permissions(p_inacc.join("fd"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        // Note: as root (uid 0) chmod 0o000 still allows read_dir; skip chmod failure check when euid == 0.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(verify_cold_store_via_proc(&proc_root, &store, None).is_err());
+        }
+        let _ =
+            std::fs::set_permissions(p_inacc.join("fd"), std::fs::Permissions::from_mode(0o700));
     }
 }
