@@ -451,8 +451,10 @@ struct SeatState<D> {
     tick_batch: std::collections::BTreeMap<u64, Arc<D>>,
     /// The inbox watchdog's record beside `tick_batch` (hgl-ai#731).
     watch: inbox_record::WatchRecord,
-    /// Deliveries done with, waiting for the record to drop them before their ack.
-    releasing: Vec<(Arc<D>, inbox_record::Release)>,
+    /// Durable, authenticated release decisions and pending notices (hgl-ai#764).
+    release: inbox_record::ReleaseRecord,
+    /// Deliveries done with, waiting for their release decision and watchdog record update.
+    releasing: Vec<inbox_record::PendingRelease<D>>,
     running: Option<Running<D>>,
     /// Targets not started before the time: a turn lock held elsewhere, a tree that could
     /// not be prepared.
@@ -469,6 +471,7 @@ impl<D> SeatState<D> {
             pending: Vec::new(),
             tick_batch: Default::default(),
             watch: Default::default(),
+            release: Default::default(),
             releasing: Vec::new(),
             running: None,
             busy: HashMap::new(),
@@ -853,8 +856,10 @@ impl<B: BusApi> Bridge<B> {
         let mut fetch_deadline = None;
         let mut st: SeatState<B::Delivery> = SeatState::new();
         if seat.cfg.headless {
-            // Adopt the previous bridge's record before taking any delivery.
+            // Adopt the previous bridge's watchdog and durable release records before
+            // taking any delivery, and flush any notices already ready to send.
             let _ = self.sync_watch_record(seat.name(), &mut st).await;
+            self.recover_release_state(seat, &mut st).await;
         }
         let mut stopping = false;
         let mut forced = false;
@@ -941,7 +946,7 @@ impl<B: BusApi> Bridge<B> {
             }
             // When an idle seat may start something it holds: a target no longer busy, the
             // end of a quota hold.
-            if seat.cfg.headless && !forced {
+            if seat.cfg.headless && !forced && !*lost.borrow() {
                 self.refresh_watch_record(seat.name(), &mut st).await;
                 self.flush_releasing(seat, &mut st, 1).await;
             }
@@ -952,6 +957,11 @@ impl<B: BusApi> Bridge<B> {
                 None
             };
             let due = st.deferred.iter().map(|(_, t)| *t).min();
+            let release_due = if seat.cfg.headless && !forced && !stopping {
+                st.release.retry_at
+            } else {
+                None
+            };
             let owed = !lock(&seat.cleanup).is_empty();
             tokio::select! {
                 _ = control.changed(), if control_open => {}
@@ -1002,6 +1012,9 @@ impl<B: BusApi> Bridge<B> {
                         self.on_delivery(seat, d, &mut st, &control).await;
                     }
                 }
+                _ = tokio::time::sleep_until(release_due.unwrap_or_else(Instant::now)), if release_due.is_some() => {
+                    self.tick_release_retry(seat, &mut st).await;
+                }
                 _ = tokio::time::sleep_until(cleanup_at), if owed && !stopping => {
                     if *control.borrow() != RunState::Serving {
                         continue;
@@ -1022,7 +1035,7 @@ impl<B: BusApi> Bridge<B> {
             .drain(..)
             .chain(st.deferred.drain(..).map(|(d, _)| d))
             .chain(st.tick_batch.into_values())
-            .chain(st.releasing.drain(..).map(|(d, _)| d));
+            .chain(st.releasing.drain(..).map(|r| r.delivery));
         let nak_delay = if matches!(*control.borrow(), RunState::Handover(_)) {
             Duration::ZERO
         } else {
