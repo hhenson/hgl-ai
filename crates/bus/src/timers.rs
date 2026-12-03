@@ -205,7 +205,7 @@ impl Bus {
     /// server version is below [`crate::FENCE_MIN_SERVER`].
     pub async fn timers_fence_check(&self) -> Result<()> {
         let store = self.timers_store().await?;
-        self.stream_fence_check(store, KV_TIMERS, TIMER_PROBE_KEY, TIMER_EPOCH_KEY)
+        self.stream_fence_check(store, KV_TIMERS, TIMER_PROBE_KEY)
             .await
     }
 }

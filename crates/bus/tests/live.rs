@@ -350,12 +350,25 @@ impl SlowAck {
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
     ) {
+        self.hold_nth_outbound_prefix(prefix, 0)
+    }
+
+    /// Pause the `skip`-th (0-indexed) outbound PUB/HPUB frame whose subject starts with
+    /// `prefix`.
+    fn hold_nth_outbound_prefix(
+        &self,
+        prefix: String,
+        skip: usize,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
         let (intercepted_tx, intercepted_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         self.state.lock().unwrap().outbound_gate = Some(OutboundGate {
             pattern: prefix,
             is_prefix: true,
-            skip: 0,
+            skip,
             intercepted: intercepted_tx,
             release: release_rx,
         });
