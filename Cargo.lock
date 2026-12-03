@@ -1486,6 +1486,8 @@ dependencies = [
  "hgl-ai-usage",
  "libc",
  "regex",
+ "reqwest",
+ "rustls",
  "semver",
  "serde",
  "serde_json",

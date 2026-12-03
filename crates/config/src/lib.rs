@@ -13,6 +13,7 @@ pub mod fleet;
 pub mod forge;
 pub mod forge_install;
 pub mod github;
+pub mod release;
 pub mod turns;
 mod work_labels;
 pub use work_labels::{WorkLabel, WorkLabels};
@@ -35,6 +36,7 @@ pub use forge_install::{
 };
 pub use github::{ImplementorPool, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap};
 pub use owner::{Owner, OwnerTimeZone};
+pub use release::{CommitIdentity, ReleaseCheck, ReleaseConfig, ReleaseRepoConfig};
 pub use turns::Turns;
 
 #[derive(Debug, thiserror::Error)]
@@ -122,6 +124,8 @@ pub struct Config {
     /// Named forge destinations and per-repository selection. Absent retains legacy `[github]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forge: Option<Forge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<ReleaseConfig>,
     #[serde(default, skip_serializing_if = "Precheck::is_default")]
     pub precheck: Precheck,
     #[serde(default = "default_models")]
@@ -1098,6 +1102,7 @@ impl Config {
             power: Power::default(),
             github: Github::default(),
             forge: None,
+            release: None,
             precheck: Precheck::default(),
             models: default_models(),
             profile: BTreeMap::new(),
@@ -1237,6 +1242,29 @@ impl Config {
             }
         }
         self.fleet.validate().map_err(ConfigError::Invalid)?;
+        if let Some(release) = &self.release {
+            release.validate().map_err(ConfigError::Invalid)?;
+            if let Some(profile_id) = &release.profile {
+                let exists = self
+                    .forge
+                    .as_ref()
+                    .is_some_and(|f| f.profiles.contains_key(profile_id));
+                if !exists {
+                    return Err(ConfigError::Invalid(format!(
+                        "release.profile references unknown forge profile {profile_id:?}"
+                    )));
+                }
+            }
+            if let Some(forge) = &self.forge {
+                for profile_id in release.credentials.keys() {
+                    if !forge.profiles.contains_key(profile_id) {
+                        return Err(ConfigError::Invalid(format!(
+                            "release.credentials.{profile_id} references unknown forge profile {profile_id:?}"
+                        )));
+                    }
+                }
+            }
+        }
         self.turns.validate().map_err(ConfigError::Invalid)?;
         fleet::check_head(self).map_err(ConfigError::Invalid)?;
         let mut seen = std::collections::BTreeSet::new();
