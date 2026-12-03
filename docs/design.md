@@ -2020,7 +2020,7 @@ duplicate pushes.
   | --- | --- |
   | A host's seat user `U` (bridge and turn) | publish `hgl.gh.read.U`; in `HGL_GH`, direct get of the public prefixes and of `rr.U.>`; in `HGL_GH_OPS`, write `op.U.>` and `sh.U.>`; read and write its own `run.U`, and `rerun.>`, `id.>`, `it.>`, `pend.>` and `cm.>`, with the stream info their compare-and-set needs; direct get of every `op.` and of `q.>`; publish `hgl.gh.led.U.>` on `HGL_GH_LEDGER`, and nothing else there: no holder reads the log |
   | `coord` | pull and acknowledge on the provisioned `gh-reads` of `HGL_GH_REQ`; read and write all of `HGL_GH`; in `HGL_GH_OPS`, write `q.>` and list and read `sh.>`; publish its own `hgl.gh.led.<coord>.>`; read `HGL_GH_LEDGER` by direct get of a sequence, alone; read and write its own checkpoints `lc.>`, by direct get of the named key; direct get of `it.>`, from step 4 to admit a decision note and from step 8 for the look at wanted state (ACCESS-12). No grant on `id.` or `pend.`, and no write of `it.` |
-  | The train runner's user, the lander's | publish their own `hgl.gh.led.<user>.>`; in `HGL_GH`, direct get of the public prefixes; nothing in `HGL_GH_OPS` (a reset's result is delivered, ACCESS-14) |
+  | The train runner's user, the lander's | publish their own `hgl.gh.led.<user>.>`; in `HGL_GH`, direct get of the public prefixes |
   | `console` | read `HGL_GH_OPS` and the public prefixes through its own API (hgl-ai#148) |
   | `builder` | in `HGL_GH`, direct get of the public prefixes only. From step 2 until step 8 takes its token away it still calls GitHub (`pr_ended`), so for that interval it publishes its own `hgl.gh.led.<user>.>`, and reads nothing of the log: its restart needs only `start` (ACCESS-18) |
   | `viewer`, `slack`, `screen`, `screen-rules`, `precheck`, `precheck-rules` | nothing here |
@@ -2309,9 +2309,6 @@ duplicate pushes.
   | Re-run checks at a head; close a pull request | `gh rerun REPO PR HEAD [CHECK]`, `gh close REPO PR` | controller | |
   | Batch open and drop, pins, release watch, tap, the dry run of a bump | `gh batch`, `gh pins`, `gh release`, `gh tap`, `gh bump --dry-run` (exist) | controller | |
   | Land, merge-if-clean, the train's edits | `gh land`, `gh merge-if-clean`, `gh train` (exist) | controller | its bridge, through the lander's helper |
-  | Reset the task branch to the task's own head after the train's failed reset, by exact lease (ACCESS-14) | (the train's reset request) | — | the author seat's bridge |
-  | Confirm a reset to an approved head the author seat's bridge did not push (ACCESS-14) | (the `reset-confirm` note, on the signed refusal) | — | the controller's bridge |
-  | Take a car out whose pull request is on a branch outside the repository and whose reset was refused for it (ACCESS-14) | `gh train release REPO PR REQUEST` (on the signed refusal) | — | the controller's bridge, through the lander's helper |
   | A train step on a timer; the merge handoff | (a train pass) | — | train runner (§10.6); the coordinator where the repository has `coordinator_lands` |
   | Bot request | `gh bot request` (exists) | controller | owner bot worker (unchanged) |
   | Tier label | (each Ready) | — | coordinator |
@@ -2354,7 +2351,7 @@ duplicate pushes.
   not a workaround.
 - **ACCESS-14 — A push** (the bridge's direct push is *agreed*, #498; the four
   states are *proposed*). The bridge pushes the task branch from its
-  tree, never forced but for the one rewind below, as a compare-and-set from the head it last pushed (`old`, or
+  tree, never forced, as a compare-and-set from the head it last pushed (`old`, or
   `none` for a new branch) to the new commit:
 
   | Remote branch | Result |
@@ -2364,248 +2361,22 @@ duplicate pushes.
   | absent, and `old` is `none` | created by the same form with an empty expected value, so only while it is still absent |
   | anything else, an existing branch for `none` included | refused, naming `old`, `new` and the remote commit |
 
-  **One rewind, bound to the train.** After three failed resets the train asks
-  the author's seat to move the branch from the train-built head back to the
-  car's own head with an exact lease, and waits for the read-back
-  (`ask_author_for_reset`, `reset_asked_of`, crates/gh/src/train.rs, #782). An
-  author in `deny` cannot push, and the table above refuses a rewind. So the
-  author seat's bridge performs it, with no agent and no new Ready, on the
-  train's request note, and only when every one of these holds:
-  - the note is signed by the acting train's key and its id is the train's
-    reset request id for this seat;
-  - the train's record for the repository names a pending reset of this pull
-    request from `from` to `to`, for this seat. The train writes that seat
-    into the record as its intent *before* it publishes the note, and marks
-    it asked after; today it publishes first and records `reset_asked_of`
-    after, and a quick recipient would refuse the only request the retained
-    note lets the train send. A train restarted between the two writes finds
-    the intent and publishes under the same request id. The bridge takes
-    either mark;
-  - where the record names the pending reset and no seat yet (a train of the
-    earlier order), the bridge does not refuse: it keeps the request in its
-    task record and reads the train's record again each minute. Time alone
-    never ends the wait: a train that stopped after publishing may resume
-    much later, find its retained note, publish nothing more, record the seat
-    and wait for the read-back, and a request refused meanwhile would leave
-    the branch at `from` for good. The deferred request ends in one of two
-    ways only, decided by the record as the bridge reads it and by nothing
-    else; the bridge does not look at the branch to choose between them:
-    - *confirmed*: the record read names this seat, `from` and `to`. The
-      bridge goes on, whenever that is, to the lease, which alone answers
-      for the branch: one that moved is `refused` (below), whether it moved
-      before that read or after it;
-    - *invalidated*: the record read names another seat, holds no pending
-      reset, or differs in `from` or `to`. The request is dropped with no
-      push and the result is `invalidated`.
-
-    So a branch at a third head ends by whichever the bridge reads. A train
-    that ran first has cleared its pending reset (crates/gh/src/train.rs):
-    `invalidated`, no push. A train that marked the seat while the branch
-    was at `from` and has not run since still names the reset: confirmed,
-    then `refused` by the lease. Either way the third head stands and one
-    result is recorded.
-
-    After 10 min still deferred the controller gets one alert naming the pull
-    request; the request stays deferred;
-  - `to` is the head this bridge last pushed for the task, and an ancestor of
-    `from`;
-  - the pull request is open, not a draft, on a branch of the same repository.
-
-  It pushes `to` with `--force-with-lease=refs/heads/<branch>:<from>`, the exact
-  lease the train names, and reads the branch back.
-
-  | Remote branch | Result |
-  | --- | --- |
-  | at `from` | moved to `to`; read back at `to`: `done`, and the train's next pass recovers |
-  | at `to` already | `done`, nothing pushed |
-  | anything else | `refused` by the lease, reason `moved`, with the remote commit; nothing is rewritten |
-
-  **The result is delivered, not looked up.** One record is the authority
-  for an attempt at a request: the author seat's bridge's own
-  `op.<user>.reset.<request id>.<attempt>` in `HGL_GH_OPS` (ACCESS-24: its
-  own write, and the console's read). The attempt is `first`, on the
-  train's request, or `confirmed`, on the controller's (below). The task
-  record holds a copy and decides nothing, and nothing is recovered from
-  it.
-
-  The bridge finds its attempts through one named key of its own,
-  `op.<user>.resets`: for each attempt not yet finished, its request id and
-  attempt with everything `deferred` holds. Every change of that key is a
-  write at the revision just read, read again and applied again when the
-  revision has moved, so an entry added while another is taken off is
-  never lost. The order is: add the entry, write `deferred`, and only then
-  acknowledge the note that asked; the entry is taken off last, when the
-  restart table says. The entry carries the request whole, so nothing
-  waits on a note being delivered again, and the 14 days `HGL_NOTES` keeps
-  a note bound nothing here. The record moves by revision through:
-
-  | State | Written | Holds |
-  | --- | --- | --- |
-  | `deferred` | when the request is taken up | the request id, repository, pull request, seat, `from`, `to` |
-  | `pushing` | after the confirming read, before the push | the same |
-  | `done`, `refused` or `invalidated`, with `note` | at the end, in one write | the same, and the outcome, its reason, the remote commit read where one was, and `note`: `owed` for `refused` and `invalidated`, `none` for `done` |
-  | the same, `note: sent` | after the publish | |
-
-  The terminal write is the one write that records both the outcome and the
-  owed note. Nothing else records either: the task record's copy and the
-  note follow from it. Reasons: for `refused`, `moved` (the lease, with the
-  remote commit), `not-last-pushed` (with the head this bridge last pushed),
-  `not-open`, `draft`, `foreign-branch`; for `invalidated`, `no-pending`,
-  `other-seat`, `commits-differ`.
-
-  **Restart.** With no new input the bridge reads `op.<user>.resets` by
-  name, then each listed record, and the train's record only where the
-  table says:
-
-  | Found | The bridge |
-  | --- | --- |
-  | terminal, `note: owed` | copies it to the task record, publishes the note, writes `note: sent`, takes the entry off the list. It reads neither the branch nor the train's record again, so an outcome once written is never judged a second time, whatever the train has cleared since |
-  | terminal, `note: sent` or `none` | takes the entry off the list; nothing more, but for a `confirmed` `done` (below) |
-  | `pushing` | reads the branch. At `to`: `done`. Otherwise it judges as at the first time and in the same order: the train's record (not confirmed: `invalidated` with the remote commit read), then every condition of the list above, read again now: the pull request open, not a draft, on a branch of the same repository, and `to` this bridge's last pushed head and an ancestor of `from`. One that fails is `refused` with its reason and nothing is pushed. Only with all of them does it push by the lease again |
-  | `deferred` | goes on deferring |
-  | an entry with no record | writes `deferred` from the entry, whatever became of the note |
-
-  Before an entry of a `confirmed` attempt that ended `done` is taken off,
-  the bridge sets the head it last pushed (below).
-
-  No push, first or repeated, is made on a check older than the write of
-  `pushing` that precedes it.
-
-  A stop after the lease refused and before the terminal write leaves
-  `pushing` and nothing pushed: the restart judges again from the branch and
-  the record and may end `invalidated` where the lost attempt would have
-  written `refused`. No outcome had been recorded, the third head stands
-  either way, and one note is sent. A stop after a push that moved the
-  branch leaves `pushing` with the branch at `to`: `done`, though the train
-  has recovered and cleared its record meanwhile.
-
-  **The note.** It is built from the terminal `op.` record alone, so a
-  restart sends the same payload, and it is signed with the bridge's key
-  over all of it as every note is. Kind `note` to the controller, send id
-  derived from the request id, the attempt and the outcome, with as fields:
-  the request id, the attempt, repository, pull request, seat, `from`,
-  `to`, the outcome, the reason, and the remote commit (for `moved`, and
-  for `invalidated` where the branch was read) or the bridge's last pushed
-  head (for `not-last-pushed`). So a `first` attempt refused for
-  `not-last-pushed` and its `confirmed` attempt refused for another reason
-  are two notes with two ids, and neither hides the other, on the bus or
-  at the controller's bridge. A stop between the publish and `note: sent`
-  publishes again under the same id. Within the bus's 24 h window (PROTO-9)
-  the repeat is dropped. A bridge restarted later than that delivers it a
-  second time, and the design does not claim otherwise: the controller's
-  bridge keeps its own record per request id, attempt and outcome (below)
-  and finishes each once, however often the note arrives.
-
-  The request's own fields are those stored at `deferred`. From step 3 the
-  train's request note carries the two commits as fields. A note of the
-  earlier order has them in its text only (`ask_author_for_reset`), so
-  there the bridge takes them from the pending reset it read when it
-  deferred, and takes the request up only if the id it computes from them
-  and its own seat (`reset_request_id`) is the note's id.
-
-  **A refusal with the branch still at `from`.** `moved` leaves a third
-  head, and `not-open` and `draft` a pull request the train does not count
-  as open: its own next pass clears the pending reset in each
-  (crates/gh/src/train.rs). Two reasons leave an open pull request at
-  `from` and a train that, having asked a seat, waits for a read-back that
-  will not come: `not-last-pushed` and `foreign-branch`. The controller's
-  bridge resolves both on admitting the signed refusal, of either attempt,
-  with no agent.
-
-  *The controller's record.* What the controller's bridge owes for a
-  refusal is in its own
-  `op.<user>.reset-act.<request id>.<attempt>.<outcome>`, a key no author
-  record shares, so a controller and an author seat under one host's seat
-  user never read or write each other's. It is found through its own named
-  list `op.<user>.reset-acts`, kept by the rules of `op.<user>.resets`:
-  entry with the note's fields first, then the record, then the
-  acknowledgement of the note. The record is written `owed` with the
-  action (`confirm`, `release` or `none`) before anything is done, and
-  `completed` after the effect is confirmed: the `reset-confirm`
-  published, or the release's result read from the train's record. A
-  restart, and a repeat of the note, that finds `owed` does the action
-  again, which each action bears: the `reset-confirm` goes out under the
-  same send id and the author's bridge takes it once whatever its age, and
-  a release that has already taken the car out changes nothing. One that
-  finds `completed` does nothing. Only `completed` takes the entry off the
-  list.
-
-  *`not-last-pushed`: the controller's second word.* The train's word alone
-  moves the branch only to a head this seat pushed. For any other `to` the
-  controller's bridge, under the landing lock, checks that the train's
-  pending operation is that reset (pull request, `from`, `to`, the refusing
-  seat, the request id computed from them, the note under that seat's key),
-  that the pull request is open, not a draft, on a branch of the same
-  repository and at `from`, and that `to` is the car's own head and is
-  approved now. Approved now is read, not remembered, and a marker alone
-  is never enough, since one survives an approval that was not finished
-  or was overtaken (ACCESS-12): the approval is the controller's, by an
-  author the gate accepts (`note_authors`), names that pull request and
-  exactly `to`, and no sendback or blocked decision for the pull request
-  is later than it. In step 3, before markers and claims exist, that is the
-  gate's own reading of the approval (crates/gh/src/gate.rs), made at this
-  moment for head `to`. From step 4 it is also the approval's claim ended
-  `done`, not `superseded`, `indeterminate` or unfinished, and the pull
-  request's `it.` naming that approval as its latest decision. It then sends the seat one `reset-confirm` under its own
-  key: kind `note`, a reserved first line (ACCESS-11) and as fields the
-  request id, `from` and `to`, under a send id from the request id. With
-  any check failing it sends nothing, its record ends `completed` with
-  action `none` and the failed check, and it tells the controller once.
-
-  The author seat's bridge takes a `reset-confirm` only for a request its
-  own record ended `refused`, `not-last-pushed`, with the same `from` and
-  `to`. It then makes the same rewind under the same list of conditions,
-  the controller's signature standing in for the last-pushed one, and the
-  same lease. Its states, restart and note are those above, in the
-  `confirmed` record of that request, entered in `op.<user>.resets` before
-  it is written; a `reset-confirm` that finds that record or its entry
-  does nothing, so a repeat at any age makes no second push. The train's
-  next pass reads the branch at `to` and recovers as after any reset.
-
-  The head the bridge last pushed must follow the branch, or its next
-  ordinary push would expect the old one and be refused. The `pushing`
-  write of a `confirmed` attempt stores the head last pushed at that
-  moment, `prior`. After `done`, and at every restart that finds that
-  record `done` with its entry still listed, the bridge sets the head it
-  last pushed to `to` when it is still `prior`, and leaves it when it is
-  already `to` or a later head. Only then is the entry taken off. A stop
-  anywhere between the read-back and that removal is finished by the next
-  restart. The branch holds the car's own
-  history and nothing of a car ahead, so the car stays in the train and no
-  new Ready, and no admission, is needed. A lease that refuses is `moved`,
-  and the train's pass clears.
-
-  *`foreign-branch`: the car leaves.* No seat's bridge writes a branch
-  outside the task's repository, and the controller's sendback refuses such
-  a pull request too (crates/gh/src/verdict.rs), so none is made. The
-  controller's bridge runs `gh train release REPO PR REQUEST` as the
-  train's other edits run (catalogue). Under the landing lock, and only
-  while the train's pending operation is that reset, asked of the refusing
-  seat, with the pull request open at `from` and its head outside the
-  repository, it takes the car out as a drop does (the cars behind
-  rebuild), clears the pending reset and writes the train's record once,
-  the departed car marked `reset refused` with the request id. In any other
-  state, a replay included, it changes nothing. That is the end: no branch
-  is written, no sendback and no Ready follow, the train's next pass finds
-  no pending reset and steps the car behind, and the controller, told by
-  the refusal and by the release's result, closes the pull request or
-  leaves it (`gh close`).
-
-  The producer reads no result and has no key to find. `done` it learns
-  from its own read of the branch, as today. After `invalidated`, or a
-  refusal for `moved`, `not-open` or `draft`, its own next pass settles
-  the pending reset as today: a third head, a pull request no longer open
-  or its own change of target has cleared it or will. After
-  `not-last-pushed` the confirmed rewind is read back like any other, and
-  after `foreign-branch` the release settles it. A train restarted after clearing its pending reset holds nothing that
-  waits on the bridge. There is no result key in `HGL_GH_OPS`
-  for a train to read, so no grant for one and no claim that such a key
-  cannot be rewritten: a KV create is a conditional write on the subject an
-  update uses, and a subject grant cannot require the condition
-  (crates/install/src/users/accounts.rs).
-
-  No other forced push exists. The train's note then tells the seat what the
-  bridge did, not a command to run.
+  **No forced push, and so no rewind.** After three failed resets the train
+  asks the author's seat to move the branch from the train-built head back
+  to the car's own head with an exact lease (`ask_author_for_reset`,
+  crates/gh/src/train.rs, #782). An author in `deny` cannot push, and the
+  table above refuses a rewind, so that request has no one to carry it out.
+  This design does not answer it. The protocol is its own design, hgl-ai#860
+  with docs/design-train-reset.md, not agreed, and it needs the decision
+  records of step 4 (ACCESS-12's claims and `it.`) as the authenticated
+  history of what the controller approved. Until #860 is agreed and live:
+  - no implementor role of a repository with a train switches to `deny`
+    (step 10). `doctor` reports such a role in `deny` as an error and its
+    bridge does not start turns for it;
+  - those roles stay in `observe`, where the agent still makes the train's
+    reset as today;
+  - nothing in this design makes a forced push, reads a reset's result or
+    adds a grant for one.
 - **ACCESS-15 — GitHub steps are a library** (*proposed*). Every GitHub step of
   #498 to #502 and of this catalogue is a function in `crates/gh` over the `Gh`
   executor, called by the bridge. A later change of carrier (ACCESS-28) then
@@ -2638,14 +2409,14 @@ step 14. The design of step 12 may start at once; only its rollout waits.
 | | **Phase 1: bridge operations** | |
 | 1 | The rule in docs/roles.md (ROLE-21) and here (landed, PR #758) | — |
 | 2 | The canary in `observe` (ACCESS-17, ACCESS-18). `HGL_GH_OPS` and `HGL_GH_LEDGER` are provisioned with it: the `gh` shim counts by seat and verb (`sh.`); services, bridges and, until step 8, builders publish their requests and samples to the log; the coordinator writes the selected sample (`q.`) and compares, measuring only. It needs no mirror. It measures hgl-ai#753 and lists what the catalogue must cover | hgl-ai#749 for provisioning |
-| 3 | Implementor: #475, then #498 to #502 as agreed; `work rerun`; the bridge's reset on the train's request (ACCESS-14), without which no implementor role of a repository with a train switches at step 10; #504 | #497's slices |
+| 3 | Implementor: #475, then #498 to #502 as agreed; `work rerun`; #504 | #497's slices |
 | 4 | The catalogue for every seat, through the endpoint: `comment`, `issue new`, `label`, `thread post`; the markers, the claims, the comment slots and the result record (ACCESS-11 to ACCESS-13); the turn audit sent to the endpoint (ACCESS-27) | #475; 2 |
 | 5 | Reviewer: the review with the receipt, `work reply`. A batch's findings on its members wait for the member list in the signed `review` note (ACCESS-19); until then they are admitted on the draft alone | 4 |
 | 6 | Triage and architect: `issue edit\|close`, `signoff` | 4 |
 | 7 | Controller: its verbs run in its bridge (ACCESS-20); the token leaves its process | 4 |
 | 8 | The mirror: `HGL_GH`, the 60 s pass, read requests (ACCESS-23), `gh show`, `list`, `log`; every row of ACCESS-25. Beside steps 3 to 7, not after them | hgl-ai#749; hgl-ai#141 for `rr.` |
 | 9 | Per role, as soon as its row of 3 to 7 and step 8 are live on every host: the skill and prompt for that role stop naming `gh` and Git remotes and name the `hgl-ai` verbs. Order: reviewer, triage, implementor, architect, controller | 3–8 |
-| 10 | Per role and host, when the role has had step 9 and its two shim counts (ACCESS-17) have then been zero for 3 days: `deny` (ACCESS-16). When every role of a login is in `deny`, the login's own `gh` sign-in and Git credential entry are removed and the token is in the bridge's `token_file` alone. #503 is replaced by this step | 9 for the role |
+| 10 | Per role and host, when the role has had step 9 and its two shim counts (ACCESS-17) have then been zero for 3 days: `deny` (ACCESS-16). An implementor role of a repository with a train also waits for hgl-ai#860, agreed and live, which itself needs step 4's decision records (ACCESS-14); until then it stays in `observe` and `doctor` refuses it `deny`. When every role of a login is in `deny`, the login's own `gh` sign-in and Git credential entry are removed and the token is in the bridge's `token_file` alone. #503 is replaced by this step | 9 for the role |
 | | **Phase 2: isolation**, per host once every role there is in `deny` | |
 | 11 | macOS: the seat profile drops its grants of the `gh` directory and `token_file` and denies the bridge's private state (ACCESS-27) | 10 on that Mac; hgl-ai#404; hgl-ai#479 or an equal turn credential |
 | 12 | Design: Linux seat containers under rootless Podman with a file system the bridge supplies; revises hgl-ai#384 and hgl-ai#390 (ACCESS-27) | — |
@@ -3060,7 +2831,7 @@ integration tier (hgl-ai#305).
 | ACCESS-26 | stopped after each of the four marks, with the turn ended: the restarted bridge finishes with one GitHub step and one note; the note's body is byte for byte the posted text; with task 755 and pull request 758, a Ready and a receipt carry 758 and the receipt binds, a sendback and an approval carry 755; a repeat of a delivered note, after PROTO-9's day, is dropped by the receiving bridge |
 | ACCESS-12 | stop after each GitHub call and restart: one comment, one review, one issue (PC-10); a head that moved is refused (PC-1); a free comment starting `Ready:` is refused; Ready twice at one head by two commands is one comment and one note; two reviewers assigned one head, and one reviewer assigned twice at different mains: each publishes its own review and receipt, and a replay of either adds nothing; two sendbacks at one head are two comments and two notes; re-run recovery by stored state, with a counter on the scripted executor's calls: stopped in `intended`, one call is made; stopped in `sending` before the call and stopped after the call with its response lost both end `indeterminate` with no further call; stopped in `accepted`, no call is made and the result is `done`; a refused call is `refused` and a new command may call; `indeterminate` counts one toward the limit; a head with failed Actions jobs in two workflow runs: recovery calls the run still `intended` once and the other never; two commands from two bridges (the work seat's and the controller's) arriving together with one slot used admit one (live for the compare-and-set); a named commit status and another application's check are refused before any record; a named check re-runs that job alone; `work rerun` at a head with no failed Actions job is refused and counts nothing. The claim, live for the create: two bridges asked for one Ready at one head during a transfer, neither marker yet posted: one creates `id.`, posts once and writes `done`, the other posts nothing and is answered with that result; the holder stopped in `claimed`: the successor takes the claim and posts once, and the old holder, resumed, fails its write of `sending` and makes no call; a Ready that set its body and posted its comment, stopped before its label, then a `work describe` with another body: recovery applies the label, leaves the later body, writes `done` and publishes one note; the same stop, then the controller's `sendback` at that head: recovery applies no label, leaves the draft state, ends the claim `superseded` and publishes no Ready note; a removal of a `pend.` entry decided before a takeover and delayed: landing before the new holder's write it is undone by that write, landing after it fails on the revision, before `sending` and after it, and with the new holder then stopped the owed note is still found and published; the six interleavings of a reconciler's check and label write with a sendback's registration and label removal: in each the final state is the sendback's, draft and no label; in the one where the sendback completes between the reconciler's last check and its write, the obsolete label lands and the reconciler's look removes it; with the reconciler stopped after that write, the sendback's bridge removes it at its 2 min look; under scripted time, before step 8: the sendback removes the label at 0 and completes, the Ready's delayed write restores it at +60 s and its writer stops, the sendback's bridge is restarted at +90 s: the successor finds the check in `pend.`, makes it at +120 s and removes the label; restarted at +150 s instead, it makes the overdue check at once; a delayed answer: the sendback's write is sent at 0 and confirmed at +110 s, so its check is armed for +230 s, an older Ready's write restores the label at +130 s and stops, and the look at +230 s removes it; a check is never made or cleared while unarmed; the writer stopped after its write was sent and before arming: the successor applies the wanted value again and arms from its own answer, and the same later restore is removed; a Ready stopped after its last field step was recorded and before `done`, then a same-head sendback: the restart ends the claim `superseded` and publishes no Ready note; stopped after `done` with the note `owed`, then the sendback, then the Ready note published late: it carries the lower sequence and the controller's bridge drops it as stale; with two filtered consumers, sendback 2 delivered to the worker before Ready 1 reaches the controller, whose inbox has seen no decision for that pull request: the controller's bridge reads sequence 2 in `it.` and drops Ready 1; the same with sendback 2 registered and its own note not yet delivered to anyone; by producer, each input with one result. The train's merge handoff, with no sequence, by producer and with distinct runner, lander, coordinator and controller keys: signed by the runner where the runner is the acting train, by the lander where the lander is, and by the coordinator on a coordinator-run train, each is admitted, and a receiver that refuses the lander's fails; signed by the controller's key it is refused; delivered with the car marked as asked it is admitted and acted on once; read by the receiver after the note is published and before `remember_sendback`, when only `pending` names it, it is admitted once, also with the train restarted in that interval, and the train then finds its car asked and waits for the merge-only Ready; delivered after the train's record moved to another target, or after the car left with no matching yielded entry and no matching `pending`, it is stale; replayed, it is dropped by its id; signed by a seat's key, or carrying neither sequence nor train id, it is refused. A batch drop, signed by the controller: with distinct controller, runner and lander keys it is admitted at first delivery while the batch's state names the drop and dropped at replay; signed by the runner's or the lander's key it is refused. A yielded handoff: a front car that timed out and yielded while the recipient's bridge was away: the handoff's first delivery after the yield matches the yielded entry and is admitted once, its replay is dropped, and with the yield cancelled or its head or target changed it is stale; a controller's sendback and a handoff at one head are each admitted by their own record; a Ready stopped after its comment and before its label, and an approval likewise: the serving bridge finds the marker, applies the missing label, and only then writes `done` and publishes, leaving one comment, the required label and one note; stops between the durable writes, each recovered with no third command: after the `pend.` entry and before the claim, the entry is dropped after 2 min; the creator dead after the claim, a second bridge takes it over, confirms its own seat's `pend.` entry before `sending`, posts and dies: its seat's serving bridge finds the entry and completes; stopped after `done` with the note `owed`: the entry is still listed and the note is published once; the holder stopped in `sending` after its post: the successor finds the marker, writes `done` and posts nothing; the holder's call still in flight at takeover, held by the scripted executor: the successor finds `sending` and no marker and posts nothing, the delayed call then completes, the serving bridge's next minute's look finds its marker, writes `done`, clears `pend.` and publishes the note, with no new command and under the bridge's own grants alone (live), and there is one comment and one note; the holder paused after writing `sending`, 10 min of scripted time pass, one alert is raised and the result is `indeterminate`, a second command at that identity is refused a dispatch, and the holder then resumes and posts: one Ready, recognized as `done`; with the call never completing the identity stays closed, and a Ready at a new head is made; the coordinator's user can neither read nor write `id.` or `pend.`, nor write `it.` (live) |
 | ACCESS-13 | the table as data: every operation against every role, allowed and refused; `risk-high` added by a worker, removed by none; `thread post` text equals the thread record; a worker's comment on another task's issue is posted, stamped with its seat, and the eleventh in an hour on one item is refused; with nine slots taken, two commands at once (live for the compare-and-set): one posts the tenth and the other is refused with nothing posted; a bridge stopped after reserving and before posting, replaced by another: the command asked again posts once on the reserved slot, and stopped after posting it finds the marker and posts nothing; under scripted time: a slot reserved at minute 0 and posted at minute 9 counts until minute 69, so with ten such an eleventh command at minute 61 is refused and one at minute 70 is admitted; a `reserved` slot never sent is gone after 10 min and its command reserves again; a `sending` slot counts while unresolved, with one alert at 10 min, and becomes `posted` at the comment's creation time when the marker is found; with nine posted and the tenth `sending` from minute 0, a command at minute 11 is refused, the original is published at minute 12, and the seat has ten comments in the hour, not eleven; that slot frees at minute 72; one `released` by a refused call does not count; an architect assigned a design, with `deny` on, goes from the bridge's checkout through `work checkpoint`, `describe` and `ready` to an open pull request, and an architect without the assignment is refused the same verbs; `work reply` and `work rerun` from a seat holding two trees act on the turn's task; a batch receipt whose signed `review` note lists two members posts findings on both at their listed heads; a finding naming a pull request the note does not list, a listed member at another head, a second pull request at a listed member's commit, and a member written into the batch's state by a seat user and absent from the note are each refused; with a note that lists no members, findings are admitted on the draft alone |
-| ACCESS-14 | the train's reset in `deny`, before any implementor role switches: with the train's record naming a pending reset asked of this seat and the branch at `from`, the bridge moves it to `to` by the exact lease, reads it back at `to`, and the train's next pass recovers with no Ready sent; with the head moved to a third commit the lease refuses, nothing is rewritten and the controller is told; both orders of the train's two writes: with the intent written first the note is admitted on arrival; a train restarted between intent and note publishes once under the same id and the reset is made once; from a train of the earlier order the note arrives before any seat is named, the bridge defers it, and goes on when the record names this seat, or drops it when the record names another seat or the reset is gone; a train of the earlier order that stops after publishing and resumes at minute 11: the bridge alerted once at 10 min and still holds the request, the train finds its retained note, publishes nothing, records the seat, and the bridge's next read confirms and makes the reset, read back at `to`, result `done`, and no note is owed; three orderings of a move to a third head, each with a counter on the scripted push and on the notes the controller receives: (a) seen by that train on its minute-11 resume before it records any seat: the train clears its pending reset, the bridge's next read finds none and ends `invalidated`, zero pushes, the branch left at the third head, one `invalidated` note; (b) the train marks the seat with the branch at `from`, the branch then moves, and the bridge reads the record before the train runs again: the record still names the reset, the bridge confirms, the lease refuses, nothing is rewritten, the result is `refused` with `from`, `to` and the remote commit, one `refused` note, and the train's next pass clears its pending reset with no second note; (c) the move after the bridge confirmed and before its push: as (b); the gap after cancellation, for a record of the earlier order that never held a seat: the train clears its pending reset, the bridge writes `invalidated` with the note owed and is stopped before publishing, and both are restarted: the bridge publishes once under the same id with the request id, pull request, `from` and `to` stored at deferral, the id recomputed from them and this seat matching the note's, and a note whose id does not match never taken up, the restarted train reads no result and waits on nothing, and a second restart of the bridge publishes nothing; the two stores, by a stop after each write of the `op.` record: stopped in `pushing` after the lease refused, the train then clears its pending reset: the restart reads the branch at the third head and no pending reset and ends `invalidated` with that remote commit, one note, zero pushes; stopped in `pushing` after a push that moved the branch, the train recovers and clears its record: `done`, no note, no second push; stopped after the terminal write of `refused` and before the task record's copy and the publish, the train then clears its pending reset: the restart copies `refused`, publishes it and writes `note: sent`, reads neither the branch nor the train's record, and never reports `invalidated`; stopped after the publish and before `note: sent`: the second publish is dropped by its id; no new input: the train's pending reset cleared, the request note acknowledged and the task record removed, with the `op.` record terminal and its note owed: the restarted bridge finds the id in `op.<user>.resets`, publishes the note once and takes the id off; stopped after adding the entry and before `deferred`, the request note then expired from `HGL_NOTES` after 15 days of scripted time: the restart writes `deferred` from the entry and the request goes on; two attempts of one bridge, one finishing while the other is taken up, live for the revision: the removal and the addition both read revision n, one write fails, is read again and applied, and the list holds exactly the new entry; with the check removed the new entry is lost, which fails the case; stopped after `deferred` and before the acknowledgement: the redelivered note finds the record and writes nothing; the retry from `pushing`, branch still at `from` and the train's record still naming the reset: with the pull request turned draft while the bridge was down, `refused`, `draft`, zero pushes by the counter; the same for a pull request closed, for its head moved outside the repository, and for a last pushed head that is no longer `to`; with every condition still true, one push; a bridge stopped between the publish and `note: sent` and restarted after 25 h of scripted time: the note is delivered a second time, and the controller's bridge, finding its own record for that request id, attempt and outcome `completed`, sends no second `reset-confirm` and runs no second release; the payload the controller receives after such a restart, checked field by field under the bridge's signature: for `refused` by the lease the request id, repository, pull request, seat, `from`, `to`, outcome `refused`, reason `moved` and the third commit; for `refused` before any push reason `not-last-pushed` and the bridge's last pushed head; for `invalidated` reason `no-pending`, `other-seat` or `commits-differ`, and the remote commit where the branch was read; a note with one field altered fails its signature; the blocked reset, `not-last-pushed`: the train's record names the reset asked of this seat, the branch is at `from` and `to` is not the bridge's last pushed head: `refused`, `not-last-pushed`, no push; the controller's bridge admits the note, finds the controller's approval at `to` and sends one `reset-confirm`; the author's bridge moves the branch from `from` to `to` by the lease and reads it back, `done` in the `confirmed` record; the train's next pass reads `to` and recovers, the car still in the train, with no Ready sent; with a car ahead still unlanded, the branch at `to` holds none of its commits and production Ready admission of the pull request at `to` passes its ancestry check, the guard unchanged; without the `reset-confirm` the train's pass at unchanged `from` waits on the seat, which fails the case; no approval at `to`, a `to` that is not the car's own head, a refusal under another seat's key, a request id that does not match the pending reset, and a branch at a third head: no `reset-confirm`, one note to the controller; a `reset-confirm` under a key that is not the controller's, one for a request the bridge did not end `not-last-pushed`, and one with other commits: refused before any push; a `reset-confirm` delivered twice, the second after 25 h: one push; the bridge stopped in `pushing` of the `confirmed` record with the pull request then made a draft: `refused`, `draft`, zero further pushes; the branch moved before the confirmed push: `moved`, nothing rewritten; the blocked reset, `foreign-branch`: an open pull request at `from` whose head is outside the repository: `refused`, `foreign-branch`, no push, no `reset-confirm` and no sendback attempted; `gh train release` takes the car out and clears the pending reset; the train's next pass at unchanged `from` reports no wait on a seat and steps the car behind; the release replayed, and replayed after 25 h, changes nothing and sends nothing; a release asked for a pull request inside the repository is refused; a `moved`, `draft` or `not-open` refusal and an `invalidated` note send no `reset-confirm` and run no release, and the train's own pass clears each; the two attempts: `first` refused `not-last-pushed`, confirmed, and the `confirmed` attempt then refused `foreign-branch` because the head moved outside the repository meanwhile: the second note has its own send id and is delivered within 24 h of the first and after 25 h alike, the controller's bridge holds two records, and the release runs; with the attempt left out of the id the second note is suppressed and the train waits, which fails the case; the controller's action, stopped on each side of its effect: after `owed` and before the `reset-confirm` is published, the restart finds the entry and publishes it; after the publish and before `completed`, the restart publishes under the same id and the author's bridge pushes once; the same two stops around the release: one car leaves; a repeat of the refusal note arriving while the record is `owed` does the action, and while `completed` does nothing; the co-hosted layout, live: the controller's bridge and the author seat's bridge under one host's seat user: the author's `first` record still reads `refused`, `not-last-pushed` after the controller's bridge has handled the note, the `reset-confirm` is taken up, and neither bridge's list names the other's record; the approval: a marker at `to` left by an approval stopped before its label, one whose claim ended `superseded` by a later sendback, and an approval at another head: no `reset-confirm` in each, the record `completed` with action `none`, one note to the controller; in step 3 with no marker or claim in existence, the gate's reading of a complete approval at `to` confirms, and the same with a later sendback on the pull request does not; an approval comment by an author outside `note_authors` does not; the head last pushed: stopped after the read-back and the `done` write and before it is set: the restart sets it to `to`, takes the entry off, and a later ordinary push from a tree that descends from `to` is accepted unforced; stopped after it is set and before the entry is taken off: the restart leaves it and takes the entry off; with an ordinary push already made from `to`, the restart leaves the later head; live, for the grants: the bridge writes its result under its own user alone, the console reads it, and the runner's and the lander's users have no read or write in `HGL_GH_OPS`; before any push: a request whose `to` is not the bridge's last pushed head is `refused`, `not-last-pushed`; one the train's record does not name is `invalidated`; one signed by a seat's key is never taken up and leaves no `op.` record; each of the four states: a new branch created; a retry after the push succeeded and before the result was stored is `done` with nothing pushed; an existing branch at `old` advanced; an unrelated tip, and an existing branch for `none`, refused with the three commits |
+| ACCESS-14 | each of the four states: a new branch created; a retry after the push succeeded and before the result was stored is `done` with nothing pushed; an existing branch at `old` advanced; an unrelated tip, and an existing branch for `none`, refused with the three commits; a push whose new commit does not descend from `old` is refused in every state, and no command of the catalogue rewinds a branch; an implementor role of a repository with a train set to `deny`: `doctor` reports an error naming hgl-ai#860 and the bridge starts no turn for it, while the same role in `observe` and a reviewer in `deny` on that host start; the same role of a repository with no train starts in `deny`; the reset's own cases are hgl-ai#860's (docs/design-train-reset.md) |
 | ACCESS-19 | an `assign` with a bad signature makes no task record; a turn cannot name another task's pull request in a task operation; after a sendback to another seat and that seat's first push, the former seat's bridge's push is refused, reported to the controller, and the branch is not rewritten |
 | ACCESS-20 | with no GitHub credential in the controller's process: `approve`, `sendback`, `pins sync` and `train status` give today's results through the endpoint; a bridge restart during `land` after the merge finishes the remaining steps once; `--detach` and `gh wait ID` return a `release watch`'s result; a detached watch with its turn ended: a draining bridge exits only after it; a killed bridge's successor finds it in `run.`, takes the runner field once (two successors: one), watches to the original deadline under scripted time and writes the result `gh wait ID` then returns; the old bridge alive at its successor's first look and killed after it: the successor's next minute's look takes the watch, with no third bridge started, and `gh wait ID` does not stay `started` past the deadline; live, under the bridge's own grant: it reads its `run.` key, and a watch starting while another completes leaves exactly the running ids in the list; a deadline that passed with no runner is `failed` with one alert; a live `bump` is refused by the bridge and `bump --dry-run` runs; on a single-user install `land` is refused, naming the reason |
 | ACCESS-16 | `AgentEnv::Seat(rt).allows("GH_TOKEN")` is false for every runtime in `deny` and the Linux filter runs (today's test asserts the opposite); `git push` in a tree fails without a prompt. A login with a reviewer in `deny` and an implementor in `observe`: the reviewer's launch has an empty `GH_CONFIG_DIR` and fails `gh auth token`, the implementor's still works. Linux provider launch: with `SSH_AUTH_SOCK`, `GIT_ASKPASS`, `XDG_CONFIG_HOME` and `HGL_AI_HUB_CREDENTIAL` in the bridge's environment the turn holds none of them; with a system Git configuration naming a credential helper, `git credential fill` in the launch still gives nothing |
