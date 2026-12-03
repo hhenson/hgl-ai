@@ -24,15 +24,33 @@ pub struct Outcome {
     /// The forge's address answers at all (any HTTP status, no credential): reachability,
     /// apart from whether this context can authenticate.
     pub route_ok: bool,
+    /// No endpoint connected, and at least one is of a kind this probe cannot test: whether
+    /// this context has a route is not known. A confined host cannot pass on that.
+    pub route_unknown: bool,
 }
 
-/// The host and port of an `http(s)://host[:port]/...` address.
+/// The host and port of an `http(s)://`, `ssh://` or `git://` address (user and port as given,
+/// else the scheme's own), or of an scp-style `[user@]host:path` Git address (port 22). `None`
+/// for anything else: the address is of a kind this probe cannot test.
 pub fn host_port(url: &str) -> Option<(String, u16)> {
-    let (scheme, rest) = url.split_once("://")?;
+    let Some((scheme, rest)) = url.split_once("://") else {
+        // `[user@]host:path`: no scheme, a host, a colon, a path; not a path or a drive.
+        let (host, path) = url.split_once(':')?;
+        let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+        let plain = !host.is_empty()
+            && !path.is_empty()
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+        return plain.then(|| (host.to_string(), 22));
+    };
     let authority = rest.split('/').next()?;
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
     let default = match scheme {
         "https" => 443,
         "http" => 80,
+        "ssh" => 22,
+        "git" => 9418,
         _ => return None,
     };
     if let Some(inner) = authority.strip_prefix('[') {
@@ -56,11 +74,27 @@ pub async fn run(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> String 
     // does not count as "no route"; a context that can connect but cannot log in is not a
     // context with no route.
     let repo = f.repos.first().map(String::as_str).unwrap_or_default();
-    // The API and each repository's Git route are separate addresses; a connection to any one of
-    // them is a route (a confined turn must have none).
-    let route = std::iter::once(f.api_url())
-        .chain(f.repos.iter().map(|r| f.clone_url(r)))
-        .any(|u| host_port(&u).is_some_and(|(host, port)| sys.port_open(&host, port)));
+    // The web, the API and each repository's Git route (HTTP or SSH) are separate addresses; a
+    // connection to any one of them is a route (a confined turn must have none). An address of a
+    // kind that cannot be tested leaves the answer unknown unless another connects.
+    let mut endpoints = vec![f.service_url().to_string(), f.api_url()];
+    endpoints.extend(f.repos.iter().map(|r| f.clone_url(r)));
+    endpoints.dedup();
+    let mut unknown = false;
+    let mut connected = false;
+    for u in &endpoints {
+        match host_port(u) {
+            Some((host, port)) => connected |= sys.port_open(&host, port),
+            None => unknown = true,
+        }
+    }
+    let route = if connected {
+        "route ok"
+    } else if unknown {
+        "route UNKNOWN"
+    } else {
+        "route FAIL"
+    };
     let credential = file.as_deref().is_some_and(|p| sys.can_read(p));
     let token = file.as_deref().and_then(|p| read_token(sys, p).ok());
     // One fetch: the repository's head by Git, with the host's own configuration.
@@ -86,12 +120,11 @@ pub async fn run(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> String 
         if ok { yes } else { no }
     }
     format!(
-        "credential {}\ntoken {}\nfetch {}\nport {}\nroute {}\n",
+        "credential {}\ntoken {}\nfetch {}\nport {}\n{route}\n",
         word(credential, "readable", "unreadable"),
         word(token.is_some(), "ok", "invalid"),
         word(fetch, "ok", "FAIL"),
         word(port, "ok", "FAIL"),
-        word(route, "ok", "FAIL"),
     )
 }
 
@@ -102,6 +135,7 @@ pub fn parse(stdout: &str) -> Option<Outcome> {
     let mut fetch = None;
     let mut port = None;
     let mut route = None;
+    let mut unknown = false;
     for l in stdout.lines() {
         match l.trim() {
             "credential readable" => credential = Some(true),
@@ -114,6 +148,7 @@ pub fn parse(stdout: &str) -> Option<Outcome> {
             "port FAIL" => port = Some(false),
             "route ok" => route = Some(true),
             "route FAIL" => route = Some(false),
+            "route UNKNOWN" => unknown = true,
             _ => {}
         }
     }
@@ -122,7 +157,8 @@ pub fn parse(stdout: &str) -> Option<Outcome> {
         token_valid: token?,
         fetch_ok: fetch?,
         port_ok: port?,
-        route_ok: route?,
+        route_ok: if unknown { false } else { route? },
+        route_unknown: unknown,
     })
 }
 
@@ -144,7 +180,29 @@ mod tests {
             host_port("https://[::1]:8443/x"),
             Some(("::1".into(), 8443))
         );
+        // Git over SSH, with its user and port or in scp form, and the git protocol.
+        assert_eq!(
+            host_port("ssh://git@git.example/g/one.git"),
+            Some(("git.example".into(), 22))
+        );
+        assert_eq!(
+            host_port("ssh://git@git.example:2222/g/one.git"),
+            Some(("git.example".into(), 2222))
+        );
+        assert_eq!(
+            host_port("git@git.example:g/one.git"),
+            Some(("git.example".into(), 22))
+        );
+        assert_eq!(
+            host_port("git://g.example/x"),
+            Some(("g.example".into(), 9418))
+        );
+        assert_eq!(
+            host_port("https://u:p@f.example/x"),
+            Some(("f.example".into(), 443))
+        );
         assert_eq!(host_port("ftp://x"), None);
+        assert_eq!(host_port("/srv/git/one.git"), None);
         assert_eq!(host_port("nonsense"), None);
     }
 
@@ -152,6 +210,10 @@ mod tests {
     fn the_probes_lines_read_back_and_nothing_else_does() {
         let o =
             parse("credential readable\ntoken invalid\nfetch ok\nport FAIL\nroute ok\n").unwrap();
+        // A route of a kind that cannot be tested is its own word, and no word is not an outcome.
+        let u = parse("credential readable\ntoken ok\nfetch ok\nport ok\nroute UNKNOWN\n").unwrap();
+        assert!(!u.route_ok && u.route_unknown);
+        assert!(parse("credential readable\ntoken ok\nfetch ok\nport ok\n").is_none());
         assert_eq!(
             o,
             Outcome {
@@ -159,7 +221,8 @@ mod tests {
                 token_valid: false,
                 fetch_ok: true,
                 port_ok: false,
-                route_ok: true
+                route_ok: true,
+                route_unknown: false,
             }
         );
         assert!(parse("credential readable\nfetch ok\nport ok\n").is_none());
@@ -199,8 +262,8 @@ binary = "/usr/local/bin/forgejo"
         sys.ports_open.set(false);
         let out = run(&sys, &forge(), &broken).await;
         assert!(out.contains("route FAIL"), "{out}");
-        // A profile keeps the API and the Git routes on different hosts: a connection to either
-        // is a route, and neither is none.
+        // A profile keeps the web, the API and the Git routes on different hosts: a connection
+        // to any is a route, and none is none.
         let mut f = forge();
         f.api_base = "https://api.example/v1".into();
         f.clone_urls = [(
@@ -212,12 +275,29 @@ binary = "/usr/local/bin/forgejo"
         for (open, want) in [
             (vec!["api.example"], "route ok"),
             (vec!["git.example"], "route ok"),
+            (vec!["forge.example"], "route ok"),
             (vec!["elsewhere.example"], "route FAIL"),
         ] {
             *sys.only_hosts.borrow_mut() = Some(open.iter().map(|h| h.to_string()).collect());
             let out = run(&sys, &f, &broken).await;
             assert!(out.contains(want), "{open:?}: {out}");
         }
+        // Git over SSH is a route too, and an address of a kind that cannot be tested makes the
+        // answer unknown rather than "no route".
+        f.clone_urls = [(
+            "one".to_string(),
+            "ssh://git@ssh.example/fleet/one.git".to_string(),
+        )]
+        .into();
+        *sys.only_hosts.borrow_mut() = Some(vec!["ssh.example".to_string()]);
+        assert!(run(&sys, &f, &broken).await.contains("route ok"));
+        *sys.only_hosts.borrow_mut() = Some(vec!["elsewhere.example".to_string()]);
+        f.clone_urls = [("one".to_string(), "/srv/git/fleet/one.git".to_string())].into();
+        let out = run(&sys, &f, &broken).await;
+        assert!(out.contains("route UNKNOWN"), "{out}");
+        // ... unless another endpoint connects, which is a route.
+        *sys.only_hosts.borrow_mut() = Some(vec!["api.example".to_string()]);
+        assert!(run(&sys, &f, &broken).await.contains("route ok"));
         // The connection was made to the forge's own host and port, not to a proxy's.
         assert!(sys.queries().iter().all(|q| !q.contains("curl")));
     }
