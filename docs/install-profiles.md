@@ -1076,7 +1076,11 @@ file = "~/.config/hgl-ai/forge.token"
    space is part of the name); a dangling link, an unreadable link and unreadable metadata are
    refused, not skipped. Whoever owns or can write a directory
    can replace its entries, and a service-owned parent is named as such. The install refuses before it writes anything
-   otherwise, and also when metadata or a link cannot be read. `--dry-run` lists every step.
+   otherwise, and also when metadata or a link cannot be read, or when the binary that runs now
+   has a path no command line can carry (not valid UTF-8): it is refused, never altered. One
+   install or upgrade runs at a time per host: the lock is taken before the install decides
+   whether the host is fresh or adopted, so a second installer sees what the first made.
+   `--dry-run` lists every step.
    - **Adoption.** A forge that already runs has an `app.ini` the install never rewrites.
      It checks that the file says what `[forge_install]` says (run user, work path, address,
      `ROOT_URL`, database type, a locked, closed service, every secret present as a value or a
@@ -1090,7 +1094,9 @@ file = "~/.config/hgl-ai/forge.token"
      manager has loaded (`systemctl show`: its state, its `ExecStart` with drop-ins merged,
      and the command line of the running process), not the files on disk. A manager that cannot
      answer is not a unit that is absent: the install refuses. The running process must have been
-     started with the same `--config`. The
+     started with the same `--config`. The files on disk with their drop-ins (`systemctl cat`,
+     which a reload would load) must say it too: a pending drop-in that changes the profile is
+     refused before any write, and nothing staged is written over. The
      binary that runs now is copied once to `bin_dir` as `<product>-previous`, which is the
      rollback target.
    - **Restart owed.** Before the link or the unit of a running forge changes, a marker

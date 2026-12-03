@@ -143,7 +143,12 @@ async fn a_real_forge_holds_each_row_and_doctor_sees_a_departure() {
     // install is right to refuse it. The fixture asks a manager that has no such unit; the
     // production refusal is the unit tests' (the_unit_the_service_manager_has_loaded_...).
     let stub = root.join("no-service-manager");
-    std::fs::write(&stub, "#!/bin/sh\nprintf 'not-found\\n'\n").unwrap();
+    // `show` says the unit is not loaded; `cat` finds no files, as a manager with no such unit does.
+    std::fs::write(
+        &stub,
+        "#!/bin/sh\ncase \"$1\" in\n  cat) echo 'No files found for forgejo.service.' >&2; exit 1 ;;\n  *) printf 'not-found\\n' ;;\nesac\n",
+    )
+    .unwrap();
     std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let f: ForgeInstall = toml::from_str(&format!(
         r#"

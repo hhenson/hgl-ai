@@ -384,12 +384,32 @@ pub fn fetch_release(
     Ok(dest)
 }
 
-/// Where `f.binary` points now, or `f.binary` itself when it is a file; `None` when absent.
-fn current_binary(sys: &dyn System, f: &ForgeInstall) -> Option<PathBuf> {
+/// A path as a command argument. Commands take text, so a path that is not valid UTF-8 cannot be
+/// handed to one without becoming another path (U+FFFD in its place): it is refused, and never
+/// altered.
+fn utf8_arg(p: &Path) -> Result<String> {
+    p.to_str().map(str::to_string).ok_or_else(|| {
+        other(format!(
+            "{} is not valid UTF-8 and cannot be passed to a command without becoming another path; \
+             rename it or move the binary",
+            p.display()
+        ))
+    })
+}
+
+/// Where `f.binary` points now, or `f.binary` itself when it is a file; `None` when absent. The
+/// path is exactly the one the system resolves, and one a command line cannot carry is an error.
+fn current_binary(sys: &dyn System, f: &ForgeInstall) -> Result<Option<PathBuf>> {
     if !sys.exists(Path::new(&f.binary)) {
-        return None;
+        return Ok(None);
     }
-    sys.canonicalize(Path::new(&f.binary)).ok()
+    match sys.canonicalize(Path::new(&f.binary)) {
+        Ok(p) => {
+            utf8_arg(&p)?;
+            Ok(Some(p))
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 /// Keep what runs now where a rollback can find it: a binary that is not one of ours (a regular
@@ -399,7 +419,7 @@ fn preserve_current(
     f: &ForgeInstall,
     s: &ForgeServer,
 ) -> Result<Option<PathBuf>> {
-    let Some(cur) = current_binary(sys, f) else {
+    let Some(cur) = current_binary(sys, f)? else {
         return Ok(None);
     };
     if cur.starts_with(resolved(sys, &bin_dir(f, s))?) {
@@ -416,8 +436,8 @@ fn preserve_current(
                 "root",
                 "-g",
                 "root",
-                &cur.display().to_string(),
-                &keep.display().to_string(),
+                &utf8_arg(&cur)?,
+                &utf8_arg(&keep)?,
             ]),
         )?;
     }
@@ -431,7 +451,7 @@ fn link_binary(sys: &dyn System, f: &ForgeInstall, target: &Path) -> Result<()> 
         sys,
         &Cmd::new("ln")
             .args(["-sfn"])
-            .arg(target.display().to_string())
+            .arg(utf8_arg(target)?)
             .arg(tmp.clone()),
     )?;
     run_ok(sys, &Cmd::new("mv").args(["-T", &tmp, &f.binary]))?;
@@ -620,6 +640,35 @@ fn unit_state(sys: &dyn System, f: &ForgeInstall, s: &ForgeServer) -> Result<Uni
     Ok(UnitState::Loaded { config, running })
 }
 
+/// The unit as it stands on disk with its drop-ins, merged as the manager would (`systemctl cat`,
+/// which reads the files, not what is loaded): the `--config` of its last `ExecStart`. `None`
+/// when there are no files; an error when the manager cannot say.
+fn staged_config(
+    sys: &dyn System,
+    f: &ForgeInstall,
+    s: &ForgeServer,
+) -> Result<Option<Option<String>>> {
+    let name = render::unit_name(f);
+    let o = sys
+        .query(&Cmd::new(s.manager()).args(["cat", &name]))
+        .map_err(|e| {
+            other(format!(
+                "cannot ask the service manager to show {name}: {}",
+                e.kind()
+            ))
+        })?;
+    if o.ok() {
+        return Ok((!o.stdout.trim().is_empty()).then(|| unit_config_path(&o.stdout)));
+    }
+    if o.stderr.contains("No files found") {
+        return Ok(None);
+    }
+    Err(other(format!(
+        "the service manager answered {} when asked for the files of {name}: what is staged cannot be established",
+        o.status_text()
+    )))
+}
+
 /// What the install checks before its first write. Returns whether it adopts a forge that
 /// already runs (its `app.ini` exists). It refuses when the service manager cannot say whether
 /// the unit exists, when the unit as loaded runs from another configuration file or names none
@@ -668,6 +717,13 @@ pub fn adoption_check(sys: &dyn System, f: &ForgeInstall) -> Result<bool> {
     } else {
         None
     };
+    // What is staged: the files on disk with their drop-ins, which a reload would load. It must
+    // say what this profile says, or the install stops and leaves it for its author.
+    let staged = match staged_config(sys, f, s) {
+        Ok(c) => c,
+        Err(_) if sys.dry_run() => None,
+        Err(e) => return Err(e),
+    };
     // A file staged beside a loaded unit is a replacement the install would write over: it must
     // say what the loaded one says, or the install stops and leaves it for its author.
     if let (UnitState::Loaded { .. }, Some(staged)) = (&state, &on_disk) {
@@ -690,7 +746,7 @@ pub fn adoption_check(sys: &dyn System, f: &ForgeInstall) -> Result<bool> {
         }
     }
     let installed = match &state {
-        UnitState::Absent => on_disk.map(|c| (c, None)),
+        UnitState::Absent => staged.clone().or(on_disk).map(|c| (c, None)),
         UnitState::Loaded { config, running } => Some((config.clone(), running.clone())),
     };
     if let Some((config, running)) = installed {
@@ -719,6 +775,15 @@ pub fn adoption_check(sys: &dyn System, f: &ForgeInstall) -> Result<bool> {
                 "the installed {unit_name} names {ours} and that file is missing; this is not a fresh install"
             )));
         }
+    }
+    if let (UnitState::Loaded { .. }, Some(effective)) = (&state, &staged)
+        && effective.as_deref() != Some(ours.as_str())
+    {
+        return Err(other(format!(
+            "the unit files of {unit_name} with their drop-ins, as a reload would load them, run from {}, not {ours}; \
+             the install will not write over what is pending. Reload or remove it first",
+            effective.as_deref().unwrap_or("no --config")
+        )));
     }
     if adopting {
         let text = sys.read_to_string(&ini).map_err(io_at(&ini))?;
@@ -776,10 +841,20 @@ pub fn install(sys: &dyn System, f: &ForgeInstall) -> Result<Vec<String>> {
         ));
     }
     root_required(sys)?;
-    // Everything that can refuse does so before the first write.
+    // Everything that can refuse does so before the first write. The one write before the lock is
+    // the empty release directory the lock lives in (root's, under checked parents).
     let ini = PathBuf::from(render::ini_path(s));
-    let adopting = adoption_check(sys, f)?;
     executables_are_roots(sys, f, s)?;
+    let bin = bin_dir(f, s);
+    sys.mkdir(&bin).map_err(io_at(&bin))?;
+    sys.chmod(&bin, 0o755).map_err(io_at(&bin))?;
+    // One installer at a time, and the decision whether this host is fresh or adopted is made
+    // under the lock, not before it: an installer that waited must see what the first one made.
+    let _lock = installer_lock(sys, f, s)?;
+    let adopting = adoption_check(sys, f)?;
+    // The binary that runs now must be representable as a command argument before anything
+    // is changed.
+    current_binary(sys, f)?;
     let mut out = Vec::new();
     let data = Path::new(&s.data_dir);
     // The service account: no login, its home is the data directory.
@@ -815,16 +890,10 @@ pub fn install(sys: &dyn System, f: &ForgeInstall) -> Result<Vec<String>> {
         sys.chmod(data, 0o750).map_err(io_at(data))?;
     }
     // The releases are root's, apart from the service's data.
-    let bin = bin_dir(f, s);
-    sys.mkdir(&bin).map_err(io_at(&bin))?;
     run_ok(
         sys,
         &Cmd::new("chown").args(["root:root", &bin.display().to_string()]),
     )?;
-    sys.chmod(&bin, 0o755).map_err(io_at(&bin))?;
-    // Everything that reads, decides and writes from here on (the release, the link, the unit,
-    // the owner's token) is one installer's at a time.
-    let _lock = installer_lock(sys, f, s)?;
     let release = fetch_release(sys, f, s, &f.version)?;
     let before = preserve_current(sys, f, s)?;
     let relinked = before.as_deref() != Some(resolved(sys, &release)?.as_path());
@@ -1105,6 +1174,7 @@ pub fn upgrade(sys: &dyn System, f: &ForgeInstall, to: &str) -> Result<Vec<Strin
     executables_are_roots(sys, f, s)?;
     let mut out = Vec::new();
     let _lock = installer_lock(sys, f, s)?;
+    current_binary(sys, f)?;
     let release = fetch_release(sys, f, s, to)?;
     // The rollback target exists before the service stops, or nothing stops.
     let previous = preserve_current(sys, f, s)?;
@@ -1233,6 +1303,9 @@ unit_dir = "{d}/units"
         /// The command line the running main process was started with (NUL-separated on the
         /// wire); default: the unit's.
         running_cmdline: Option<String>,
+        /// What `systemctl cat` prints: the unit files with their drop-ins as they stand on disk.
+        /// Default: the loaded unit's command; none (no files found) when nothing is loaded.
+        staged_cat: Option<String>,
         /// The service manager answers with a failure to every question.
         manager_fails: bool,
         /// `readlink -f` fails for every path.
@@ -1278,6 +1351,7 @@ unit_dir = "{d}/units"
             running,
             unit_exec,
             running_cmdline,
+            staged_cat,
             manager_fails,
             unresolvable,
         } = o;
@@ -1311,6 +1385,21 @@ unit_dir = "{d}/units"
                         unit_exec.clone().unwrap_or_default()
                     )),
                     _ => Output::success("777\n"),
+                };
+            }
+            if line.starts_with("systemctl cat") {
+                let text = staged_cat.clone().or_else(|| {
+                    unit_exec
+                        .as_ref()
+                        .map(|e| format!("[Service]\nExecStart={e}\n"))
+                });
+                return match text {
+                    Some(t) => Output::success(t),
+                    None => {
+                        let mut o = Output::failure(1, "No files found for forgejo.service.");
+                        o.code = Some(1);
+                        o
+                    }
                 };
             }
             if line == "cat /proc/777/cmdline" {
@@ -1587,7 +1676,11 @@ unit_dir = "{d}/units"
             "{e}"
         );
         assert!(sys.runs().is_empty(), "{:?}", sys.runs());
-        assert!(!dir.path().join("bin").exists());
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("bin")).unwrap().count(),
+            0,
+            "only the empty release directory the lock lives in exists"
+        );
         assert_eq!(
             std::fs::read_to_string(ini_path(dir.path())).unwrap(),
             changed
@@ -2223,6 +2316,10 @@ unit_dir = "{d}/units"
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
+            // Completion during the last sleep is still completion.
+            if watch.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
             eprintln!("install blocked on a FIFO");
             std::process::abort();
         });
@@ -2375,7 +2472,7 @@ unit_dir = "{d}/units"
         let sys = host_with(dir.path(), b"binary", sha(b"binary", "15.0.12"), Some(4242));
         std::os::unix::fs::symlink("../real/fg ", dir.path().join("links/forgejo")).unwrap();
         let want = std::fs::canonicalize(real.join("fg ")).unwrap();
-        assert_eq!(current_binary(&sys, &f), Some(want.clone()));
+        assert_eq!(current_binary(&sys, &f).unwrap(), Some(want.clone()));
         // The rollback copy is made from that exact file.
         let s = f.server.as_ref().unwrap();
         let keep = preserve_current(&sys, &f, s).unwrap().unwrap();
@@ -2417,6 +2514,88 @@ unit_dir = "{d}/units"
         assert!(e.contains("another `forge install`"), "{e}");
         assert!(sys.runs().iter().all(|r| !r.contains("systemctl stop")));
         drop(held);
+    }
+
+    #[test]
+    fn the_adoption_decision_is_made_under_the_installer_lock_not_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, _, ini) = populated(dir.path());
+        // An INI the configuration does not describe would make the decision an error; with the
+        // lock held by another installer the answer must be "another installer", which proves the
+        // lock is taken first and nothing was read or decided before it.
+        let changed = String::from_utf8(ini)
+            .unwrap()
+            .replace("HTTP_PORT = 3000", "HTTP_PORT = 8080");
+        std::fs::write(ini_path(dir.path()), &changed).unwrap();
+        let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
+        let held = sys
+            .lock_exclusive(&dir.path().join("bin/.install.lock"))
+            .unwrap();
+        let e = install(&sys, &f).unwrap_err().to_string();
+        assert!(e.contains("another `forge install`"), "{e}");
+        assert!(sys.runs().is_empty(), "{:?}", sys.runs());
+        drop(held);
+        // The first installer's INI survives byte for byte whichever installer comes second.
+        std::fs::remove_file(ini_path(dir.path())).unwrap();
+        let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
+        install(&sys, &f).unwrap();
+        let first = std::fs::read(ini_path(dir.path())).unwrap();
+        let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
+        install(&sys, &f).unwrap();
+        assert_eq!(std::fs::read(ini_path(dir.path())).unwrap(), first);
+    }
+
+    #[test]
+    fn a_pending_drop_in_that_changes_the_profile_is_refused_before_any_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, _, _) = populated(dir.path());
+        let ours = format!("{}/data/custom/conf/app.ini", dir.path().display());
+        // The base unit and the running command name this profile's INI; a drop-in written and
+        // not yet loaded resets ExecStart to another.
+        let staged = format!(
+            "[Service]\nExecStart=/x web --config {ours}\n# /etc/systemd/system/forgejo.service.d/override.conf\n[Service]\nExecStart=\nExecStart=/x web --config /etc/other.ini\n"
+        );
+        let sys = host_opts(
+            dir.path(),
+            b"binary",
+            sha(b"binary", "15.0.12"),
+            HostOpts {
+                service_uid: Some(4242),
+                unit_exec: Some(format!("/x web --config {ours}")),
+                staged_cat: Some(staged),
+                ..HostOpts::default()
+            },
+        );
+        let e = install(&sys, &f).unwrap_err().to_string();
+        assert!(
+            e.contains("with their drop-ins") && e.contains("/etc/other.ini"),
+            "{e}"
+        );
+        assert!(sys.runs().is_empty(), "{:?}", sys.runs());
+        // Not loaded at all, only staged: the effective staged command decides the same way.
+        let staged = "[Service]\nExecStart=/x web --config /etc/other.ini\n".to_string();
+        let sys = host_opts(
+            dir.path(),
+            b"binary",
+            sha(b"binary", "15.0.12"),
+            HostOpts {
+                staged_cat: Some(staged),
+                ..HostOpts::default()
+            },
+        );
+        let e = install(&sys, &f).unwrap_err().to_string();
+        assert!(e.contains("runs from /etc/other.ini"), "{e}");
+        assert!(sys.runs().is_empty(), "{:?}", sys.runs());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_valid_utf8_is_refused_not_altered() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let odd = Path::new(std::ffi::OsStr::from_bytes(b"/opt/forgejo/fg\xff"));
+        let e = utf8_arg(odd).unwrap_err().to_string();
+        assert!(e.contains("not valid UTF-8"), "{e}");
+        assert_eq!(utf8_arg(Path::new("/opt/fg ")).unwrap(), "/opt/fg ");
     }
 
     #[test]
