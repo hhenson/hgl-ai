@@ -37,20 +37,12 @@ pub struct ForgeProfile {
 
 impl ForgeProfile {
     fn validate(&self, field: &str) -> std::result::Result<(), String> {
-        for (name, value, required) in [
-            ("owner", &self.owner, true),
-            ("web_base", &self.web_base, false),
-            ("api_base", &self.api_base, true),
-            ("clone_url", &self.clone_url, true),
-        ] {
-            if (required && value.trim().is_empty()) || value.chars().any(char::is_control) {
-                return Err(format!(
-                    "{field}.{name} must be {}without control characters",
-                    if required { "non-empty and " } else { "" }
-                ));
-            }
+        validate_owner(&format!("{field}.owner"), &self.owner)?;
+        if !self.web_base.is_empty() {
+            validate_http_base(&format!("{field}.web_base"), &self.web_base)?;
         }
-        Ok(())
+        validate_http_base(&format!("{field}.api_base"), &self.api_base)?;
+        validate_clone_template(&format!("{field}.clone_url"), &self.clone_url)
     }
 
     fn resolved(&self, id: &str) -> ResolvedProfile {
@@ -64,6 +56,55 @@ impl ForgeProfile {
             legacy_github: false,
         }
     }
+}
+
+fn validate_owner(field: &str, value: &str) -> std::result::Result<(), String> {
+    let safe = !value.is_empty()
+        && value != "."
+        && value != ".."
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if safe {
+        Ok(())
+    } else {
+        Err(format!(
+            "{field} must be one non-empty ASCII alphanumeric path segment using only '-', '_' or '.'"
+        ))
+    }
+}
+
+fn validate_http_base(field: &str, value: &str) -> std::result::Result<(), String> {
+    if value.trim() != value || normalize_base(value).is_empty() {
+        return Err(format!("{field} must be a non-empty normalized URL root"));
+    }
+    let url =
+        url::Url::parse(value).map_err(|_| format!("{field} must be an absolute HTTP(S) URL"))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(format!(
+            "{field} must be an HTTP(S) URL with a host and no userinfo, query or fragment"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_clone_template(field: &str, value: &str) -> std::result::Result<(), String> {
+    if value.trim().is_empty() || value.trim() != value || value.chars().any(char::is_control) {
+        return Err(format!(
+            "{field} must be non-empty, without surrounding whitespace or control characters"
+        ));
+    }
+    let lower = value.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        validate_http_base(field, value)?;
+    }
+    Ok(())
 }
 
 /// Optional repository-specific selection under `[forge.repos.<repo>]`.
@@ -136,7 +177,7 @@ pub struct ResolvedRepo {
 impl Forge {
     pub fn validate(&self) -> std::result::Result<(), String> {
         for (id, profile) in &self.profiles {
-            if id.trim().is_empty() || id.chars().any(char::is_control) {
+            if id.trim().is_empty() || id.trim() != id || id.chars().any(char::is_control) {
                 return Err(
                     "forge.profiles: profile id must be non-empty without control characters"
                         .into(),
@@ -156,15 +197,15 @@ impl Forge {
                 return Err("forge.repos: repository names must be lower case".into());
             }
             let field = format!("forge.repos.{repo}");
-            for (name, value) in [("profile", &override_.profile), ("owner", &override_.owner)] {
-                if value
-                    .as_ref()
-                    .is_some_and(|v| v.trim().is_empty() || v.chars().any(char::is_control))
-                {
-                    return Err(format!(
-                        "{field}.{name} must be non-empty without control characters"
-                    ));
-                }
+            if let Some(id) = &override_.profile
+                && (id.trim().is_empty() || id.trim() != id || id.chars().any(char::is_control))
+            {
+                return Err(format!(
+                    "{field}.profile must be non-empty without surrounding whitespace or control characters"
+                ));
+            }
+            if let Some(owner) = &override_.owner {
+                validate_owner(&format!("{field}.owner"), owner)?;
             }
             if let Some(id) = &override_.profile
                 && !self.profiles.contains_key(id)
@@ -222,7 +263,9 @@ impl Config {
                 self.validate_legacy_forge_migration()?;
                 forge.resolve_repo(&key).map_err(ConfigError::Invalid)
             }
-            None => Ok(legacy_profile(&self.github).for_repo(&key, None)),
+            None => legacy_profile(&self.github)
+                .map(|profile| profile.for_repo(&key, None))
+                .map_err(ConfigError::Invalid),
         }
     }
 
@@ -236,6 +279,7 @@ impl Config {
 
     pub(crate) fn validate_forge(&self) -> Result<()> {
         let Some(forge) = &self.forge else {
+            legacy_profile(&self.github).map_err(ConfigError::Invalid)?;
             return Ok(());
         };
         forge.validate().map_err(ConfigError::Invalid)?;
@@ -254,45 +298,49 @@ impl Config {
         let Some(forge) = &self.forge else {
             return Ok(());
         };
-        let Some(default_id) = &forge.default_profile else {
+        let owner_explicit =
+            self.github.legacy_presence.owner || self.github.owner != crate::default_legacy_owner();
+        let clone_explicit = self.github.legacy_presence.clone_url
+            || self.github.clone_url != crate::default_clone_url();
+        let web_explicit = self.github.legacy_presence.web_url || !self.github.web_url.is_empty();
+        if !owner_explicit && !clone_explicit && !web_explicit {
             return Ok(());
-        };
-        let profile = forge.profiles.get(default_id).ok_or_else(|| {
-            ConfigError::Invalid(format!(
-                "forge.default_profile references unknown profile {default_id:?}"
-            ))
-        })?;
-        for (legacy_key, legacy, new_key, new, normalize) in [
-            (
-                "github.owner",
-                self.github.owner.as_str(),
-                "owner",
-                profile.owner.as_str(),
-                false,
-            ),
-            (
-                "github.clone_url",
-                self.github.clone_url.as_str(),
-                "clone_url",
-                profile.clone_url.as_str(),
-                false,
-            ),
-            (
-                "github.web_url",
-                self.github.web_url.as_str(),
-                "web_base",
-                profile.web_base.as_str(),
-                true,
-            ),
-        ] {
-            let equal = if normalize {
-                normalize_base(legacy) == normalize_base(new)
-            } else {
-                legacy == new
-            };
-            if !legacy.is_empty() && !equal {
+        }
+        for repo in &self.github.repos {
+            let override_ = forge.repos.get(repo);
+            let id = override_
+                .and_then(|o| o.profile.as_deref())
+                .or(forge.default_profile.as_deref())
+                .ok_or_else(|| {
+                    ConfigError::Invalid(format!(
+                        "no forge profile configured for repository {repo:?}; set forge.default_profile or forge.repos.{repo}.profile"
+                    ))
+                })?;
+            let profile = forge
+                .profiles
+                .get(id)
+                .ok_or_else(|| ConfigError::Invalid(format!("unknown forge profile {id:?}")))?;
+            if owner_explicit {
+                let (owner, new_key) = match override_.and_then(|o| o.owner.as_deref()) {
+                    Some(owner) => (owner, format!("forge.repos.{repo}.owner")),
+                    None => (profile.owner.as_str(), format!("forge.profiles.{id}.owner")),
+                };
+                if self.github.owner != owner {
+                    return Err(ConfigError::Invalid(format!(
+                        "conflicting forge settings: github.owner and {new_key}"
+                    )));
+                }
+            }
+            if clone_explicit && self.github.clone_url != profile.clone_url {
                 return Err(ConfigError::Invalid(format!(
-                    "conflicting forge settings: {legacy_key} and forge.profiles.{default_id}.{new_key}"
+                    "conflicting forge settings: github.clone_url and forge.profiles.{id}.clone_url"
+                )));
+            }
+            if web_explicit
+                && normalize_base(&self.github.web_url) != normalize_base(&profile.web_base)
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "conflicting forge settings: github.web_url and forge.profiles.{id}.web_base"
                 )));
             }
         }
@@ -300,8 +348,14 @@ impl Config {
     }
 }
 
-fn legacy_profile(github: &Github) -> ResolvedProfile {
-    ResolvedProfile {
+fn legacy_profile(github: &Github) -> std::result::Result<ResolvedProfile, String> {
+    if github.owner.trim().is_empty() {
+        return Err("github.owner must be non-empty or supplied by [forge]".into());
+    }
+    if github.clone_url.trim().is_empty() {
+        return Err("github.clone_url must be non-empty or supplied by [forge]".into());
+    }
+    Ok(ResolvedProfile {
         profile_id: "legacy".into(),
         provider: ForgeProvider::Github,
         owner: github.owner.clone(),
@@ -309,7 +363,7 @@ fn legacy_profile(github: &Github) -> ResolvedProfile {
         api_base: String::new(),
         clone_url: github.clone_url.clone(),
         legacy_github: true,
-    }
+    })
 }
 
 fn normalize_base(value: &str) -> String {
@@ -415,6 +469,71 @@ web_url = "https://legacy.example.test/root/"
     }
 
     #[test]
+    fn omitted_legacy_keys_keep_legacy_clone_and_owner_defaults() {
+        let cfg: Config = toml::from_str(
+            r#"
+host = "test"
+[github]
+owner = "legacy-owner"
+repos = ["alpha"]
+branch_prefix = ""
+wrapper = "w"
+"#,
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.github.clone_url_for("alpha"),
+            "https://github.com/legacy-owner/alpha.git"
+        );
+        assert_eq!(
+            cfg.resolve_forge_repo("alpha").unwrap().clone_url,
+            "https://github.com/legacy-owner/alpha.git"
+        );
+
+        let cfg: Config = toml::from_str("host = \"test\"\n").unwrap();
+        cfg.validate().unwrap();
+        let resolved = cfg.resolve_forge_repo("hgl-compiler").unwrap();
+        assert_eq!(resolved.owner, crate::default_legacy_owner());
+        assert_eq!(
+            resolved.clone_url,
+            "https://github.com/hhenson/hgl-compiler.git"
+        );
+    }
+
+    #[test]
+    fn save_preserves_legacy_defaults_and_omits_unselected_legacy_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let legacy: Config = toml::from_str(
+            r#"
+host = "test"
+[github]
+owner = "legacy-owner"
+repos = ["alpha"]
+branch_prefix = ""
+wrapper = "w"
+"#,
+        )
+        .unwrap();
+        legacy.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("clone_url = \"https://github.com/{owner}/{repo}.git\""));
+        Config::load(&path).unwrap();
+
+        let named: Config = toml::from_str(MIXED).unwrap();
+        named.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("owner = \"hhenson\""));
+        assert!(!text.contains("clone_url = \"https://github.com/{owner}/{repo}.git\""));
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(
+            loaded.resolve_forge_repo("alpha").unwrap().owner,
+            "fork-owner"
+        );
+    }
+
+    #[test]
     fn omitted_legacy_values_are_upgraded_from_the_deployment_example() {
         let cfg: Config = toml::from_str(&format!(
             "host = \"test\"\n{}",
@@ -422,8 +541,8 @@ web_url = "https://legacy.example.test/root/"
         ))
         .unwrap();
         cfg.validate().unwrap();
-        assert_eq!(cfg.github.owner, "");
-        assert_eq!(cfg.github.clone_url, "");
+        assert_eq!(cfg.github.owner, crate::default_legacy_owner());
+        assert_eq!(cfg.github.clone_url, crate::default_clone_url());
         let resolved = cfg.resolve_forge_repo("hgl-compiler").unwrap();
         assert_eq!(resolved.owner, "hhenson");
         assert_eq!(
@@ -451,8 +570,8 @@ clone_url = "https://forge.example.test/root/{owner}/{repo}.git"
         )
         .unwrap();
         cfg.validate().unwrap();
-        assert_eq!(cfg.github.owner, "");
-        assert_eq!(cfg.github.clone_url, "");
+        assert_eq!(cfg.github.owner, crate::default_legacy_owner());
+        assert_eq!(cfg.github.clone_url, crate::default_clone_url());
         assert_eq!(
             cfg.resolve_forge_repo("hgl-compiler").unwrap().owner,
             "acme"
@@ -530,6 +649,90 @@ clone_url = "https://new.example.test/root/{{owner}}/{{repo}}.git"
     }
 
     #[test]
+    fn conflicts_are_checked_without_a_default_profile() {
+        for (legacy, legacy_key, new_key) in [
+            ("owner = \"hhenson\"", "owner", "owner"),
+            (
+                "clone_url = \"https://old.example.test/{owner}/{repo}.git\"",
+                "clone_url",
+                "clone_url",
+            ),
+            (
+                "web_url = \"https://old.example.test/root\"",
+                "web_url",
+                "web_base",
+            ),
+        ] {
+            let cfg: Config = toml::from_str(&format!(
+                r#"
+host = "test"
+[github]
+repos = ["alpha"]
+branch_prefix = ""
+wrapper = "w"
+{legacy}
+[forge.profiles.main]
+provider = "forgejo"
+owner = "new-owner"
+web_base = "https://new.example.test/root"
+api_base = "https://new.example.test/root/api/v1"
+clone_url = "https://new.example.test/root/{{owner}}/{{repo}}.git"
+[forge.repos.alpha]
+profile = "main"
+"#
+            ))
+            .unwrap();
+            let error = cfg.validate().unwrap_err().to_string();
+            assert!(error.contains(&format!("github.{legacy_key}")), "{error}");
+            assert!(
+                error.contains(&format!("forge.profiles.main.{new_key}")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_user_bot_differs_from_every_resolved_owner() {
+        let mut cfg = Config::new("test");
+        cfg.github.repos = vec!["alpha".into(), "beta".into()];
+        cfg.forge = Some(Forge {
+            default_profile: Some("main".into()),
+            profiles: BTreeMap::from([(
+                "main".into(),
+                ForgeProfile {
+                    provider: ForgeProvider::Forgejo,
+                    owner: "acme".into(),
+                    web_base: "https://forge.example.test/root".into(),
+                    api_base: "https://forge.example.test/root/api/v1".into(),
+                    clone_url: "https://forge.example.test/root/{owner}/{repo}.git".into(),
+                },
+            )]),
+            repos: BTreeMap::from([(
+                "beta".into(),
+                ForgeRepoOverride {
+                    profile: None,
+                    owner: Some("beta-owner".into()),
+                },
+            )]),
+        });
+        for bot in ["acme", "beta-owner"] {
+            cfg.github.note_authors = vec![bot.into()];
+            cfg.single_user = Some(crate::SingleUser {
+                fleet_bot: bot.into(),
+                ..Default::default()
+            });
+            let error = cfg.validate().unwrap_err().to_string();
+            assert!(error.contains("separate fleet bot"), "{error}");
+        }
+        cfg.github.note_authors = vec!["separate-bot".into()];
+        cfg.single_user = Some(crate::SingleUser {
+            fleet_bot: "separate-bot".into(),
+            ..Default::default()
+        });
+        cfg.validate().unwrap();
+    }
+
+    #[test]
     fn public_profiles_reject_credentials_and_unknown_repo_overrides() {
         assert!(
             toml::from_str::<Config>(
@@ -553,5 +756,67 @@ token_file = "secret"
             .repos
             .insert("unknown".into(), ForgeRepoOverride::default());
         assert!(cfg.validate().unwrap_err().to_string().contains("unknown"));
+    }
+
+    #[test]
+    fn profile_and_override_validation_rejects_unsafe_owners_and_urls() {
+        let profile = ForgeProfile {
+            provider: ForgeProvider::Forgejo,
+            owner: "acme".into(),
+            web_base: "https://forge.example.test/root".into(),
+            api_base: "https://forge.example.test/root/api/v1".into(),
+            clone_url: "https://forge.example.test/root/{owner}/{repo}.git".into(),
+        };
+        for owner in ["", ".", "..", "../evil", "a/b", " acme", "acme ", "{repo}"] {
+            let mut bad = profile.clone();
+            bad.owner = owner.into();
+            assert!(bad.validate("forge.profiles.main").is_err(), "{owner}");
+        }
+        for api_base in [
+            "///",
+            "ftp://forge.example.test/api",
+            "https://user:secret@forge.example.test/api",
+            "https://forge.example.test/api?token=secret",
+            "https://forge.example.test/api#fragment",
+        ] {
+            let mut bad = profile.clone();
+            bad.api_base = api_base.into();
+            assert!(bad.validate("forge.profiles.main").is_err(), "{api_base}");
+        }
+        for (field, value) in [
+            ("web_base", "https://user:secret@forge.example.test/root"),
+            (
+                "clone_url",
+                "https://user:secret@forge.example.test/{owner}/{repo}.git",
+            ),
+            (
+                "clone_url",
+                "https://forge.example.test/{owner}/{repo}.git?token=secret",
+            ),
+            (
+                "clone_url",
+                "https://forge.example.test/{owner}/{repo}.git#fragment",
+            ),
+        ] {
+            let mut bad = profile.clone();
+            match field {
+                "web_base" => bad.web_base = value.into(),
+                _ => bad.clone_url = value.into(),
+            }
+            assert!(bad.validate("forge.profiles.main").is_err(), "{value}");
+        }
+        let mut ssh = profile.clone();
+        ssh.clone_url = "ssh://git@forge.example.test/{owner}/{repo}.git".into();
+        ssh.validate("forge.profiles.main").unwrap();
+
+        let mut cfg: Config = toml::from_str(MIXED).unwrap();
+        cfg.forge
+            .as_mut()
+            .unwrap()
+            .repos
+            .get_mut("beta")
+            .unwrap()
+            .owner = Some("../evil".into());
+        assert!(cfg.validate().is_err());
     }
 }
