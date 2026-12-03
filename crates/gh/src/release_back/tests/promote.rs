@@ -1055,8 +1055,8 @@ async fn squash_then_record_loss_then_full_through_the_candidate_path() {
 /// runs, replies) uses the fleet App's token, with no fallback to the release credential.
 #[test]
 fn release_git_and_public_api_use_separate_credentials() {
-    use hgl_ai_config::{Config, Forge, ForgeProfile, ForgeProvider, ReleaseConfig};
     use super::super::port::ReleaseForgePort as _;
+    use hgl_ai_config::{Config, Forge, ForgeProfile, ForgeProvider, ReleaseConfig};
 
     let dir = tempfile::tempdir().unwrap();
     let release_tok = dir.path().join("release.tok");
