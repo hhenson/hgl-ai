@@ -1956,6 +1956,7 @@ mod tests {
                 history: hgl_ai_gh::release_back::History::Full,
                 dry_run: true,
                 write_baseline: None,
+                once: false,
             }))
             .is_none()
         );

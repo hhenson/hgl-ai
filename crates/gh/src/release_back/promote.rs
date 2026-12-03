@@ -1,0 +1,917 @@
+//! Release back, steps 3 to 7 of §12.6, and its recovery table (FORGE-9; #836).
+//!
+//! One pass takes the per-repository release lease, fences the record against a displaced
+//! holder, and drives the stored attempt as far as it can go:
+//!
+//! - `prepared`: `R` is stored; keep it on the fork under `refs/release/<attempt>`.
+//! - `checking`: push `R` to the public repository as `release/candidate-<attempt>`; judge
+//!   its required jobs (FORGE-9).
+//! - `promoting`: stored before the public `main` update, which is refused unless `main` is P.
+//! - `confirmed`: stored once the public `main` reads R; the owed steps follow, each stored.
+//! - `failed`: alert once, delete the candidate, close the attempt.
+//!
+//! Recovery reads the stored attempt and the public `main` (PC-10). A `main` that is neither P
+//! nor R alerts and nothing is pushed or forced.
+
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use hgl_ai_bus::Bus;
+use hgl_ai_config::ReleaseCheck;
+use hgl_ai_proto::{Kind, Note, repo_key};
+use serde::{Deserialize, Serialize};
+
+use super::checks::{self, CheckVerdict};
+use super::git::{GitEndpoint, ReleaseWorkspace};
+use super::port::{BoxFuture, ReleaseForgePort};
+use super::public::ReleasePublicPort;
+use super::replies::{self, ReplyNext, ReplyRecord};
+use super::store::{ReleaseLease, ReleaseStore, acquire_release_lease_waiting};
+use super::{
+    AttemptState, ConfirmedRelease, PrepareOpts, ReleaseAttempt, ReleaseBackRecord,
+    ensure_baseline_held, prepare_release,
+};
+use crate::{Error, Result, Settings, invalid, short};
+
+/// FORGE-9: after this many failed attempts within a day the repository's releases hold.
+pub const MAX_FAILURES_PER_DAY: usize = 3;
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+const LEASE_WAIT: Duration = Duration::from_secs(5);
+const ALERT_TEXT_MAX: usize = 600;
+
+/// Check an attempt id before it names a ref (`refs/release/<id>`, `release/candidate-<id>`).
+pub fn check_attempt_id(id: &str) -> Result<()> {
+    let ok = !id.is_empty()
+        && id.len() <= 64
+        && !id.starts_with('-')
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid("release attempt id is not a safe ref component"))
+    }
+}
+
+/// The fork ref that keeps an attempt's `R` (§12.6 step 4).
+pub fn fork_release_ref(attempt_id: &str) -> String {
+    format!("refs/release/{attempt_id}")
+}
+
+/// Step 7's owed steps, each stored when done.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwedSteps {
+    #[serde(default)]
+    pub public_moved: bool,
+    #[serde(default)]
+    pub candidate_deleted: bool,
+    #[serde(default)]
+    pub replies_queued: bool,
+}
+
+/// A failed attempt, kept for a day for FORGE-9's hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedAttempt {
+    pub id: String,
+    pub at: String,
+    pub reason: String,
+}
+
+/// A confirmed version tag handed to FORGE-12 and FORGE-17 (slice 4c consumes and removes it).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagHandoff {
+    pub tag: String,
+    pub attempt: String,
+    pub fork_commit: String,
+    pub release_commit: String,
+}
+
+impl TagHandoff {
+    pub fn validate(&self) -> Result<()> {
+        check_attempt_id(&self.attempt)?;
+        hgl_ai_proto::check_head(&self.fork_commit)?;
+        hgl_ai_proto::check_head(&self.release_commit)?;
+        Ok(())
+    }
+}
+
+/// Where alerts go (the controller). One call per alert; callers make each alert once.
+pub trait ReleaseAlerts: Send + Sync {
+    fn alert<'a>(&'a self, repo: &'a str, body: &'a str) -> BoxFuture<'a, Result<()>>;
+}
+
+/// Alerts sent as notes to the controller.
+pub struct BusAlerts<'a> {
+    pub bus: &'a Bus,
+    pub settings: &'a Settings,
+}
+
+impl ReleaseAlerts for BusAlerts<'_> {
+    fn alert<'a>(&'a self, repo: &'a str, body: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut note = Note::new(
+                self.settings.coord_seat.clone(),
+                self.settings.controller.clone(),
+                Kind::Note,
+                format!("[release-back] Alert: {repo}: {body}"),
+            );
+            note.repo = Some(repo.to_string());
+            self.bus.send(&note).await?;
+            Ok(())
+        })
+    }
+}
+
+/// Inputs of one release pass.
+pub struct PassOpts<'a> {
+    pub prepare: PrepareOpts<'a>,
+    /// FORGE-9: `[release.repos.<repo>] checks`.
+    pub checks: &'a [ReleaseCheck],
+    /// FORGE-11: the login whose comments carry release replies.
+    pub reply_author: Option<&'a str>,
+    pub holder: &'a str,
+}
+
+/// What one pass ended with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PassOutcome {
+    /// The attempt is confirmed and every owed step is stored.
+    Released {
+        attempt: String,
+        release_commit: String,
+    },
+    /// Waiting on hosted checks or on a reply's time limit; run again later.
+    Waiting(String),
+    /// The attempt failed (FORGE-9) and is closed; the next pass starts a new one on P.
+    Failed { attempt: String, reason: String },
+    /// Stopped and alerted; nothing was pushed or forced.
+    Stopped(String),
+    /// FORGE-9's hold: too many failed attempts within a day.
+    Held(String),
+    /// Nothing to release.
+    Nothing(String),
+}
+
+/// Bound and clean untrusted text before it goes into an alert or an error (PC-4).
+fn clean(text: &str) -> String {
+    let mut out: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if out.len() > ALERT_TEXT_MAX {
+        let mut cut = ALERT_TEXT_MAX;
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+        out.push('…');
+    }
+    out
+}
+
+fn since(t: &str, now: DateTime<Utc>) -> Result<Duration> {
+    Ok((now - replies::parse_time(t)?).to_std().unwrap_or_default())
+}
+
+/// The state one pass works on: the record, its revision, and the lease that fences writes.
+struct Pass<'a> {
+    lease: &'a ReleaseLease,
+    store: &'a dyn ReleaseStore,
+    alerts: &'a dyn ReleaseAlerts,
+    repo: String,
+    rec: ReleaseBackRecord,
+    rev: u64,
+}
+
+impl Pass<'_> {
+    async fn save(&mut self, step: &str) -> Result<()> {
+        self.lease.confirm(step).await?;
+        self.rev = self
+            .store
+            .save_record(&self.repo, &self.rec, self.rev)
+            .await?;
+        Ok(())
+    }
+
+    fn attempt(&self) -> &ReleaseAttempt {
+        self.rec
+            .attempt
+            .as_ref()
+            .expect("pass works on a stored attempt")
+    }
+
+    fn attempt_mut(&mut self) -> &mut ReleaseAttempt {
+        self.rec
+            .attempt
+            .as_mut()
+            .expect("pass works on a stored attempt")
+    }
+
+    /// Alert once per `key` on the attempt; the key is stored after the alert is sent.
+    async fn alert_once(&mut self, key: &str, body: &str) -> Result<()> {
+        if self.attempt().alerted.iter().any(|k| k == key) {
+            return Ok(());
+        }
+        let repo = self.repo.clone();
+        self.alerts.alert(&repo, &clean(body)).await?;
+        self.attempt_mut().alerted.push(key.to_string());
+        self.save("recording a release alert").await
+    }
+
+    async fn alert_record_once(&mut self, key: &str, body: &str) -> Result<()> {
+        if self.rec.alerted.iter().any(|k| k == key) {
+            return Ok(());
+        }
+        let repo = self.repo.clone();
+        self.alerts.alert(&repo, &clean(body)).await?;
+        self.rec.alerted.push(key.to_string());
+        self.save("recording a release alert").await
+    }
+
+    /// Stop for a public `main` that is neither P nor R: alert once, push nothing.
+    async fn foreign_main(&mut self, observed: Option<&str>) -> Result<PassOutcome> {
+        let a = self.attempt();
+        let seen = observed.map_or("<absent>".to_string(), |s| short(s).to_string());
+        let msg = format!(
+            "public main is {seen}, neither P {} nor R {} of attempt {}; nothing is pushed or forced",
+            short(&a.base_release),
+            a.release_commit.as_deref().map_or("-", short),
+            a.id
+        );
+        self.alert_once(&format!("foreign-main:{seen}"), &msg)
+            .await?;
+        Ok(PassOutcome::Stopped(msg))
+    }
+
+    /// End the attempt as failed (FORGE-9) and store it before anything else.
+    async fn fail(&mut self, reason: String) -> Result<()> {
+        let a = self.attempt_mut();
+        a.state = AttemptState::Failed;
+        a.failure = Some(clean(&reason));
+        self.save("storing a failed attempt").await
+    }
+}
+
+/// Endpoints and the workspace a pass pushes from.
+struct Remotes<'a> {
+    fork: GitEndpoint,
+    public: GitEndpoint,
+    ws: Option<ReleaseWorkspace>,
+    opts: &'a PassOpts<'a>,
+}
+
+impl Remotes<'_> {
+    async fn ws(&mut self) -> Result<&ReleaseWorkspace> {
+        if self.ws.is_none() {
+            self.ws = Some(ReleaseWorkspace::new().await?);
+        }
+        Ok(self.ws.as_ref().expect("set above"))
+    }
+
+    async fn public_main(&mut self) -> Result<Option<String>> {
+        let ep = self.public.clone();
+        let branch = format!("refs/heads/{}", self.opts.prepare.branch);
+        self.ws().await?.remote_ref(&ep, &branch).await
+    }
+
+    /// Make sure the workspace holds `R`: fetch it from the fork's release ref, or rebuild it
+    /// from the stored attempt and check it is the same commit.
+    async fn ensure_release_commit(&mut self, a: &ReleaseAttempt) -> Result<String> {
+        let r = a
+            .release_commit
+            .clone()
+            .ok_or_else(|| invalid("attempt has no release commit"))?;
+        let fork = self.fork.clone();
+        let public = self.public.clone();
+        let branch = self.opts.prepare.branch;
+        let identity = self.opts.prepare.identity;
+        let ws = self.ws().await?;
+        if ws.commit_exists(&r).await? {
+            return Ok(r);
+        }
+        if ws
+            .fetch_ref(&fork, &fork_release_ref(&a.id), "refs/remotes/fork/release")
+            .await?
+            .as_deref()
+            == Some(r.as_str())
+        {
+            return Ok(r);
+        }
+        ws.fetch_branch(&public, branch, "refs/remotes/public/main")
+            .await?;
+        ws.fetch_branch(&fork, branch, "refs/remotes/fork/main")
+            .await?;
+        let message = a
+            .message
+            .as_deref()
+            .ok_or_else(|| invalid("attempt has no stored message for R"))?;
+        let created = replies::parse_time(
+            a.created_at
+                .as_deref()
+                .ok_or_else(|| invalid("attempt has no creation time"))?,
+        )?;
+        let parents: Vec<&str> = a.parents.iter().map(String::as_str).collect();
+        let rebuilt = ws
+            .commit_tree(&a.tree, &parents, message, identity, created)
+            .await?;
+        if rebuilt != r {
+            return Err(invalid(format!(
+                "rebuilt release commit {} differs from stored R {}",
+                short(&rebuilt),
+                short(&r)
+            )));
+        }
+        Ok(r)
+    }
+}
+
+/// Run one release pass for `opts.prepare.repo` (§12.6). Safe to run again at any point.
+pub async fn release_pass(
+    fork_port: &dyn ReleaseForgePort,
+    public_port: &dyn ReleaseForgePort,
+    public_api: &dyn ReleasePublicPort,
+    store: &dyn ReleaseStore,
+    alerts: &dyn ReleaseAlerts,
+    opts: &PassOpts<'_>,
+) -> Result<PassOutcome> {
+    crate::bump::check_repo(opts.prepare.repo)?;
+    let repo = repo_key(opts.prepare.repo);
+    let lease = acquire_release_lease_waiting(store, &repo, opts.holder, LEASE_WAIT).await?;
+    let out = pass_held(
+        &lease,
+        fork_port,
+        public_port,
+        public_api,
+        store,
+        alerts,
+        opts,
+        &repo,
+    )
+    .await;
+    let _ = lease.release().await;
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pass_held(
+    lease: &ReleaseLease,
+    fork_port: &dyn ReleaseForgePort,
+    public_port: &dyn ReleaseForgePort,
+    public_api: &dyn ReleasePublicPort,
+    store: &dyn ReleaseStore,
+    alerts: &dyn ReleaseAlerts,
+    opts: &PassOpts<'_>,
+    repo: &str,
+) -> Result<PassOutcome> {
+    let now = opts.prepare.now;
+    let (rec, rev) = store.load_record(repo).await?.unwrap_or_default();
+    let mut pass = Pass {
+        lease,
+        store,
+        alerts,
+        repo: repo.to_string(),
+        rec,
+        rev,
+    };
+    // Fence: a write of the record under this lease moves its revision, so any write a
+    // displaced holder dispatched against the revision it read is refused (review 5859).
+    if pass.rev != 0 {
+        pass.save("fencing the release record").await?;
+    }
+    let mut remotes = Remotes {
+        fork: fork_port.git_endpoint(repo)?,
+        public: public_port.git_endpoint(repo)?,
+        ws: None,
+        opts,
+    };
+
+    let outcome = if pass.rec.attempt.is_some() {
+        drive(&mut pass, &mut remotes, public_api, now).await?
+    } else {
+        match start_attempt(&mut pass, &mut remotes, fork_port, public_port, opts).await? {
+            Some(stop) => stop,
+            None => drive(&mut pass, &mut remotes, public_api, now).await?,
+        }
+    };
+
+    // Replies are reconciled on every pass. Trouble with them never hides what happened to
+    // the attempt; the next pass reconciles again.
+    let replies = settle_replies(&mut pass, public_api, opts.reply_author, now).await;
+    match (outcome, replies) {
+        (o @ (PassOutcome::Nothing(_) | PassOutcome::Waiting(_)), Err(e)) => {
+            drop(o);
+            Err(e)
+        }
+        (PassOutcome::Nothing(_), Ok(Some(wait))) => Ok(PassOutcome::Waiting(wait)),
+        (o, _) => Ok(o),
+    }
+}
+
+/// Steps 1 to 4 for a new attempt. Returns an outcome when the pass stops before one exists.
+async fn start_attempt(
+    pass: &mut Pass<'_>,
+    remotes: &mut Remotes<'_>,
+    fork_port: &dyn ReleaseForgePort,
+    public_port: &dyn ReleaseForgePort,
+    opts: &PassOpts<'_>,
+) -> Result<Option<PassOutcome>> {
+    let now = opts.prepare.now;
+    // FORGE-9: after three failed attempts in a day, releases hold for the controller.
+    let recent = |rec: &ReleaseBackRecord| -> Vec<FailedAttempt> {
+        rec.failures
+            .iter()
+            .filter(|f| since(&f.at, now).is_ok_and(|d| d < DAY))
+            .cloned()
+            .collect()
+    };
+    let failures = recent(&pass.rec);
+    if failures.len() >= MAX_FAILURES_PER_DAY {
+        let first = &failures[0];
+        let msg = format!(
+            "{} failed attempts within a day (first {}); releases hold for the controller",
+            failures.len(),
+            first.id
+        );
+        pass.alert_record_once(&format!("hold:{}", first.id), &msg)
+            .await?;
+        return Ok(Some(PassOutcome::Held(msg)));
+    }
+    if opts.checks.is_empty() {
+        return Err(invalid(format!(
+            "FORGE-9: configure [release.repos.{}] checks before releasing back",
+            pass.repo
+        )));
+    }
+
+    // Step 1: make sure of the baseline under the lease already held.
+    ensure_baseline_held(
+        pass.lease,
+        fork_port,
+        public_port,
+        pass.store,
+        &pass.repo,
+        opts.prepare.branch,
+        opts.prepare.legacy_archive,
+    )
+    .await?;
+    let (rec, rev) = pass
+        .store
+        .load_record(&pass.repo)
+        .await?
+        .unwrap_or_default();
+    pass.rec = rec;
+    pass.rev = rev;
+    // Failures older than a day, and their hold alerts, leave the record with the next attempt.
+    pass.rec.failures = recent(&pass.rec);
+    let live: Vec<String> = pass
+        .rec
+        .failures
+        .iter()
+        .map(|f| format!("hold:{}", f.id))
+        .collect();
+    pass.rec
+        .alerted
+        .retain(|k| !k.starts_with("hold:") || live.contains(k));
+
+    // Steps 1 and 2: P, M-prev, M, FORGE-8 and the manifest; step 4's R is built in memory.
+    let prepared = match prepare_release(fork_port, public_port, pass.store, &opts.prepare).await {
+        Ok(p) => p,
+        Err(Error::Invalid(msg)) if msg.starts_with("nothing to release") => {
+            return Ok(Some(PassOutcome::Nothing(msg)));
+        }
+        Err(e) => return Err(e),
+    };
+    let plan = &prepared.plan;
+    if !plan.manifest.fixes_public_issues.is_empty() && opts.reply_author.is_none() {
+        return Err(invalid(
+            "FORGE-11: configure [release] reply_author before a release that closes public issues",
+        ));
+    }
+    // Steps 3 and 4: the attempt with R, stored before anything is pushed.
+    pass.rec.attempt = Some(ReleaseAttempt {
+        id: plan.attempt_id.clone(),
+        base_release: plan.base_release.clone(),
+        base_fork_commit: plan.base_fork_commit.clone(),
+        fork_commit: plan.fork_commit.clone(),
+        tree: plan.tree.clone(),
+        history: plan.history,
+        tag: plan.version.as_ref().map(|v| v.tag.clone()),
+        release_commit: Some(plan.release_commit.clone()),
+        manifest: plan.manifest.clone(),
+        state: AttemptState::Prepared,
+        created_at: Some(now.to_rfc3339()),
+        parents: plan.parents.clone(),
+        message: Some(plan.message.clone()),
+        candidate_seen_at: None,
+        failure: None,
+        alerted: Vec::new(),
+        owed: None,
+    });
+    pass.save("storing the release attempt").await?;
+    remotes.ws = Some(prepared.workspace);
+    Ok(None)
+}
+
+/// Drive the stored attempt through the recovery table until it waits, stops or is done.
+async fn drive(
+    pass: &mut Pass<'_>,
+    remotes: &mut Remotes<'_>,
+    public_api: &dyn ReleasePublicPort,
+    now: DateTime<Utc>,
+) -> Result<PassOutcome> {
+    loop {
+        let a = pass.attempt().clone();
+        let p = a.base_release.clone();
+        let r = a
+            .release_commit
+            .clone()
+            .ok_or_else(|| invalid("stored attempt has no release commit"))?;
+        match a.state {
+            AttemptState::Prepared => {
+                let main = remotes.public_main().await?;
+                if main.as_deref() != Some(p.as_str()) {
+                    return pass.foreign_main(main.as_deref()).await;
+                }
+                let fork = remotes.fork.clone();
+                let fork_ref = fork_release_ref(&a.id);
+                let current = remotes.ws().await?.remote_ref(&fork, &fork_ref).await?;
+                match current.as_deref() {
+                    Some(c) if c == r => {}
+                    None => {
+                        remotes.ensure_release_commit(&a).await?;
+                        pass.lease.confirm("keeping R on the fork").await?;
+                        remotes
+                            .ws()
+                            .await?
+                            .push_ref(&fork, &r, &fork_ref, Some(""))
+                            .await?;
+                    }
+                    Some(other) => {
+                        pass.fail(format!(
+                            "fork {fork_ref} names {}, not R {}",
+                            short(other),
+                            short(&r)
+                        ))
+                        .await?;
+                        continue;
+                    }
+                }
+                pass.attempt_mut().state = AttemptState::Checking;
+                pass.save("storing checking").await?;
+            }
+            AttemptState::Checking => {
+                let main = remotes.public_main().await?;
+                if main.as_deref() != Some(p.as_str()) {
+                    return pass.foreign_main(main.as_deref()).await;
+                }
+                let branch = checks::candidate_branch(&a.id);
+                let full = format!("refs/heads/{branch}");
+                let public = remotes.public.clone();
+                let current = remotes.ws().await?.remote_ref(&public, &full).await?;
+                match current.as_deref() {
+                    Some(c) if c == r => {}
+                    None if a.candidate_seen_at.is_some() => {
+                        pass.fail(format!(
+                            "candidate {branch} was deleted before its checks ended"
+                        ))
+                        .await?;
+                        continue;
+                    }
+                    None => {
+                        remotes.ensure_release_commit(&a).await?;
+                        pass.lease.confirm("pushing the release candidate").await?;
+                        remotes
+                            .ws()
+                            .await?
+                            .push_ref(&public, &r, &full, Some(""))
+                            .await?;
+                    }
+                    Some(other) => {
+                        pass.fail(format!(
+                            "candidate {branch} names {}, not R {}",
+                            short(other),
+                            short(&r)
+                        ))
+                        .await?;
+                        continue;
+                    }
+                }
+                if a.candidate_seen_at.is_none() {
+                    pass.attempt_mut().candidate_seen_at = Some(now.to_rfc3339());
+                    pass.save("storing the candidate push").await?;
+                }
+                let seen = pass
+                    .attempt()
+                    .candidate_seen_at
+                    .clone()
+                    .expect("stored above");
+                let runs = match public_api.runs_at(&pass.repo, &r).await {
+                    Ok(runs) => runs,
+                    Err(Error::Unsupported(msg)) => {
+                        let msg = format!("FORGE-9 checks: {msg}");
+                        pass.alert_once("checks-unsupported", &msg).await?;
+                        return Ok(PassOutcome::Stopped(msg));
+                    }
+                    Err(e) => return Err(e),
+                };
+                let checks = remotes.opts.checks;
+                match checks::judge(checks, &runs, &branch, &r, since(&seen, now)?) {
+                    CheckVerdict::Pending(left) => {
+                        return Ok(PassOutcome::Waiting(clean(&format!(
+                            "attempt {} candidate checks pending: {}",
+                            a.id,
+                            left.join(", ")
+                        ))));
+                    }
+                    CheckVerdict::Failed(why) => {
+                        pass.fail(format!("candidate checks failed: {}", why.join(", ")))
+                            .await?;
+                    }
+                    CheckVerdict::Passed => {
+                        // Step 6: `promoting` is stored before the update is sent.
+                        pass.attempt_mut().state = AttemptState::Promoting;
+                        pass.save("storing promoting").await?;
+                    }
+                }
+            }
+            AttemptState::Promoting => {
+                let mut main = remotes.public_main().await?;
+                if main.as_deref() == Some(p.as_str()) {
+                    // The update did not arrive: send the same conditional update again.
+                    remotes.ensure_release_commit(&a).await?;
+                    pass.lease.confirm("updating the public main").await?;
+                    let public = remotes.public.clone();
+                    let target = format!("refs/heads/{}", remotes.opts.prepare.branch);
+                    let sent = remotes
+                        .ws()
+                        .await?
+                        .push_ref(&public, &r, &target, Some(&p))
+                        .await;
+                    main = remotes.public_main().await?;
+                    if main.as_deref() == Some(p.as_str()) {
+                        sent?;
+                        return Err(invalid(format!(
+                            "public main stayed at P {} after the update to R {}; the attempt stays promoting",
+                            short(&p),
+                            short(&r)
+                        )));
+                    }
+                }
+                if main.as_deref() != Some(r.as_str()) {
+                    return pass.foreign_main(main.as_deref()).await;
+                }
+                // Step 7: it arrived; store `confirmed` with M as the new M-prev.
+                let confirmed = ConfirmedRelease {
+                    release_commit: r.clone(),
+                    fork_commit: a.fork_commit.clone(),
+                    tree: a.tree.clone(),
+                    history: a.history,
+                    attempt_id: Some(a.id.clone()),
+                    tag: a.tag.clone(),
+                    manifest: a.manifest.clone(),
+                    confirmed_at: Some(now.to_rfc3339()),
+                };
+                pass.rec.confirmed = Some(confirmed);
+                if let Some(tag) = &a.tag
+                    && !pass.rec.tag_handoffs.iter().any(|h| h.attempt == a.id)
+                {
+                    pass.rec.tag_handoffs.push(TagHandoff {
+                        tag: tag.clone(),
+                        attempt: a.id.clone(),
+                        fork_commit: a.fork_commit.clone(),
+                        release_commit: r.clone(),
+                    });
+                }
+                let am = pass.attempt_mut();
+                am.state = AttemptState::Confirmed;
+                am.owed = Some(OwedSteps::default());
+                pass.save("storing confirmed").await?;
+            }
+            AttemptState::Confirmed => {
+                return finish_owed(pass, remotes, &a, &p, &r).await;
+            }
+            AttemptState::Failed => {
+                return close_failed(pass, remotes, &a, &r, now).await;
+            }
+        }
+    }
+}
+
+/// Step 7's owed steps, each done once and stored.
+async fn finish_owed(
+    pass: &mut Pass<'_>,
+    remotes: &mut Remotes<'_>,
+    a: &ReleaseAttempt,
+    p: &str,
+    r: &str,
+) -> Result<PassOutcome> {
+    let owed = a.owed.clone().unwrap_or_default();
+    if !owed.public_moved {
+        // `public` never names a commit the public `main` lacks.
+        let main = remotes.public_main().await?;
+        let contains = match main.as_deref() {
+            Some(m) if m == r => true,
+            Some(_) => {
+                let public = remotes.public.clone();
+                let branch = remotes.opts.prepare.branch;
+                let ws = remotes.ws().await?;
+                ws.fetch_branch(&public, branch, "refs/remotes/public/main")
+                    .await?;
+                ws.commit_exists(r).await? && ws.is_ancestor(r, "refs/remotes/public/main").await?
+            }
+            None => false,
+        };
+        if !contains {
+            return pass.foreign_main(main.as_deref()).await;
+        }
+        let fork = remotes.fork.clone();
+        let current = remotes
+            .ws()
+            .await?
+            .remote_ref(&fork, "refs/heads/public")
+            .await?;
+        match current.as_deref() {
+            Some(c) if c == r => {}
+            Some(c) if c == p => {
+                remotes.ensure_release_commit(a).await?;
+                pass.lease.confirm("moving the fork's public").await?;
+                remotes
+                    .ws()
+                    .await?
+                    .push_ref(&fork, r, "refs/heads/public", Some(p))
+                    .await?;
+            }
+            other => {
+                let seen = other.map_or("<absent>".to_string(), |s| short(s).to_string());
+                let msg = format!(
+                    "fork public is {seen}, neither P {} nor R {}; not moved",
+                    short(p),
+                    short(r)
+                );
+                pass.alert_once(&format!("fork-public:{seen}"), &msg)
+                    .await?;
+                return Ok(PassOutcome::Stopped(msg));
+            }
+        }
+        pass.attempt_mut().owed.get_or_insert_default().public_moved = true;
+        pass.save("storing the moved public").await?;
+    }
+    if !owed.candidate_deleted {
+        delete_candidate(pass, remotes, a, r).await?;
+        pass.attempt_mut()
+            .owed
+            .get_or_insert_default()
+            .candidate_deleted = true;
+        pass.save("storing the deleted candidate").await?;
+    }
+    if !owed.replies_queued {
+        let repo = pass.repo.clone();
+        let body_for = |n: u64| {
+            format!(
+                "Released in {r} ({repo} release attempt {}).\n\n{}",
+                a.id,
+                replies::marker(&repo, n, "released")
+            )
+        };
+        let mut queued = Vec::new();
+        for &n in &a.manifest.fixes_public_issues {
+            if pass
+                .rec
+                .replies
+                .iter()
+                .any(|x| x.number == n && x.kind == "released")
+            {
+                continue;
+            }
+            queued.push(ReplyRecord {
+                number: n,
+                kind: "released".into(),
+                attempt: a.id.clone(),
+                body: body_for(n),
+                requests: Vec::new(),
+                kept: None,
+                settled: false,
+                closed_at: None,
+            });
+        }
+        pass.rec.replies.extend(queued);
+        pass.attempt_mut()
+            .owed
+            .get_or_insert_default()
+            .replies_queued = true;
+        pass.save("queueing release replies").await?;
+    }
+    pass.rec.attempt = None;
+    pass.save("closing the confirmed attempt").await?;
+    Ok(PassOutcome::Released {
+        attempt: a.id.clone(),
+        release_commit: r.to_string(),
+    })
+}
+
+/// Delete the attempt's candidate branch, only while it still names R.
+async fn delete_candidate(
+    pass: &mut Pass<'_>,
+    remotes: &mut Remotes<'_>,
+    a: &ReleaseAttempt,
+    r: &str,
+) -> Result<()> {
+    let full = format!("refs/heads/{}", checks::candidate_branch(&a.id));
+    let public = remotes.public.clone();
+    let current = remotes.ws().await?.remote_ref(&public, &full).await?;
+    match current.as_deref() {
+        None => Ok(()),
+        Some(c) if c == r => {
+            pass.lease.confirm("deleting the release candidate").await?;
+            remotes.ws().await?.delete_ref(&public, &full, r).await
+        }
+        Some(other) => {
+            let msg = format!(
+                "candidate {full} names {}, not R {}; left in place",
+                short(other),
+                short(r)
+            );
+            pass.alert_once("candidate-moved", &msg).await
+        }
+    }
+}
+
+/// A failed attempt: alert once, delete its candidate, record the failure, close it.
+async fn close_failed(
+    pass: &mut Pass<'_>,
+    remotes: &mut Remotes<'_>,
+    a: &ReleaseAttempt,
+    r: &str,
+    now: DateTime<Utc>,
+) -> Result<PassOutcome> {
+    let reason = a.failure.clone().unwrap_or_else(|| "failed".into());
+    pass.alert_once(
+        "failed",
+        &format!(
+            "attempt {} failed; public main stays at {}: {reason}. The fix lands on the fork.",
+            a.id,
+            short(&a.base_release)
+        ),
+    )
+    .await?;
+    delete_candidate(pass, remotes, a, r).await?;
+    pass.rec.failures.push(FailedAttempt {
+        id: a.id.clone(),
+        at: now.to_rfc3339(),
+        reason: reason.clone(),
+    });
+    pass.rec.attempt = None;
+    pass.save("closing the failed attempt").await?;
+    Ok(PassOutcome::Failed {
+        attempt: a.id.clone(),
+        reason,
+    })
+}
+
+/// Reconcile every stored reply (FORGE-11). Returns a wait reason while any reply is unsettled.
+async fn settle_replies(
+    pass: &mut Pass<'_>,
+    public_api: &dyn ReleasePublicPort,
+    author: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Option<String>> {
+    if pass.rec.replies.is_empty() {
+        return Ok(None);
+    }
+    let author = author.ok_or_else(|| {
+        invalid("FORGE-11: configure [release] reply_author to reconcile release replies")
+    })?;
+    let mut i = 0;
+    while i < pass.rec.replies.len() {
+        let mut reply = pass.rec.replies[i].clone();
+        let repo = pass.repo.clone();
+        let next =
+            replies::reconcile(public_api, pass.lease, &repo, author, &mut reply, now).await?;
+        match next {
+            ReplyNext::Done => {
+                pass.rec.replies.remove(i);
+                pass.save("ending a settled reply").await?;
+                continue;
+            }
+            ReplyNext::Wait => {
+                if reply != pass.rec.replies[i] {
+                    pass.rec.replies[i] = reply;
+                    pass.save("recording a reply scan").await?;
+                }
+            }
+            ReplyNext::Send => {
+                // The send is stored, with its time, before the request.
+                reply.requests.push(now.to_rfc3339());
+                pass.rec.replies[i] = reply.clone();
+                pass.save("storing a reply request").await?;
+                // A lost or failed request is covered by the stored time: the next pass waits
+                // out the limit, scans, and sends again only if no reply is visible.
+                let _ = public_api
+                    .post_comment(&repo, reply.number, &reply.body)
+                    .await;
+            }
+        }
+        i += 1;
+    }
+    let open = pass.rec.replies.iter().filter(|r| !r.settled).count();
+    Ok((open > 0).then(|| format!("{open} release replies not yet settled")))
+}

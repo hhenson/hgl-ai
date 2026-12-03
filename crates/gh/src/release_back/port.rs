@@ -98,7 +98,7 @@ fn basic_git_auth(token: &str) -> GitAuth {
     GitAuth::HttpAuthHeader(format!("Basic {encoded}"))
 }
 
-fn build_http_client() -> Result<reqwest::Client> {
+pub(super) fn build_http_client() -> Result<reqwest::Client> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
         .timeout(HTTP_TIMEOUT)
@@ -280,7 +280,7 @@ where
     Ok(next_url)
 }
 
-fn extract_next_link_from_headers(
+pub(super) fn extract_next_link_from_headers(
     headers: &reqwest::header::HeaderMap,
     api_base: &str,
 ) -> Result<Option<String>> {
@@ -294,7 +294,7 @@ fn extract_next_link_from_headers(
     parse_next_link_headers(values, api_base)
 }
 
-async fn read_bounded_body(mut resp: reqwest::Response) -> Result<Vec<u8>> {
+pub(super) async fn read_bounded_body(mut resp: reqwest::Response) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     while let Some(chunk) = resp
         .chunk()
@@ -1099,6 +1099,17 @@ impl ProfileRoutingPort {
                 })
             }
         }
+    }
+
+    /// The resolved API target and private token for `repo` on this side (slice 4b's
+    /// public reads and replies, `release_back::public`).
+    pub(crate) fn api_target(&self, repo: &str) -> Result<(ResolvedForge, Option<String>)> {
+        let resolved = self.resolve_target(&repo_key(repo))?;
+        let token = self
+            .credential_file_for(&resolved)
+            .map(read_token_file)
+            .transpose()?;
+        Ok((resolved, token))
     }
 
     fn credential_file_for(&self, resolved: &ResolvedForge) -> Option<&str> {
