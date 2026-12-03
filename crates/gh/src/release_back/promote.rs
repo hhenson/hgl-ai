@@ -789,7 +789,7 @@ async fn drive(
                 pass.save("storing confirmed").await?;
             }
             AttemptState::Confirmed => {
-                return finish_owed(pass, remotes, &a, &p, &r, now).await;
+                return finish_owed(pass, remotes, &a, &p, &r).await;
             }
             AttemptState::Failed => {
                 return close_failed(pass, remotes, &a, &r, now).await;
@@ -865,7 +865,6 @@ async fn finish_owed(
     a: &ReleaseAttempt,
     p: &str,
     r: &str,
-    now: DateTime<Utc>,
 ) -> Result<PassOutcome> {
     let owed = a.owed.clone().unwrap_or_default();
     // The table's row for `confirmed` is main at R exactly; anything else stops before each
