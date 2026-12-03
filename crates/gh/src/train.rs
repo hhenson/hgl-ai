@@ -606,6 +606,10 @@ pub(crate) fn prioritize(candidates: &mut [crate::candidates::Candidate], order:
 }
 
 pub async fn read(bus: &Bus, repo: &str) -> Result<Snapshot> {
+    Box::pin(read_inner(bus, repo)).await
+}
+
+async fn read_inner(bus: &Bus, repo: &str) -> Result<Snapshot> {
     let fenced = key(repo)?;
     let (entry, rev) = match bus.state_last(&fenced).await {
         Ok(last) => last,
@@ -930,9 +934,12 @@ pub(crate) async fn mirror_fenced_write(
 /// Commits `landing.<repo>.t` under the `landing.<repo>.*` fence and mirrors to
 /// `train.<repo>` under the same fence for the console.
 pub async fn write(bus: &Bus, repo: &str, lock: &LandLock, snapshot: &mut Snapshot) -> Result<()> {
-    let (fenced, legacy, value) = prepare_write(bus, repo, lock, snapshot).await?;
-    commit_fenced_write(bus, lock, snapshot, &fenced, &value).await?;
-    mirror_fenced_write(bus, lock, &legacy, &value).await
+    Box::pin(async move {
+        let (fenced, legacy, value) = prepare_write(bus, repo, lock, snapshot).await?;
+        commit_fenced_write(bus, lock, snapshot, &fenced, &value).await?;
+        mirror_fenced_write(bus, lock, &legacy, &value).await
+    })
+    .await
 }
 
 /// Adapter for the gate's admission verdict; its implementation must evaluate the
