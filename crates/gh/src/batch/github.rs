@@ -329,6 +329,7 @@ impl<G: Gh> Service<'_, G> {
                 Error::Response { .. } => invalid("could not identify the new batch draft"),
                 e => open(e),
             })
+            .map(|opened| opened.number)
     }
 
     pub(super) async fn rename_draft(&self, batch: &Batch) -> Result<()> {

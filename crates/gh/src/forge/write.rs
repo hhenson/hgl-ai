@@ -1,18 +1,30 @@
 //! The write half of the forge port (docs/design.md §12, FORGE-2).
 //!
-//! Each entry is a result: what is to be true afterwards, or why not. Entries name no REST
-//! path, flag or transport. A provider owns how it gets there, including the reads it needs
-//! to answer. Who may call an entry, and the once-only record around it (lease, intent,
-//! read-back), stays above the port; [`super::Guarded`] adds the lease and hold check right
-//! before each entry.
+//! Each entry is a result: what is to be true afterwards, at which exact head, or why not.
+//! Entries name no request path, flag or transport. A provider owns how it gets there,
+//! including the reads it needs to answer. Who may call an entry (who may resolve a thread,
+//! who may approve) is checked above the port, and so is the once-only record around it
+//! (lease, intent, read-back). The port itself keeps two promises:
+//!
+//! - **Fence.** An entry that reads and then writes, or writes more than once, takes a
+//!   [`Guard`] and checks it right before each write. [`Guarded`] supplies its own.
+//! - **Exact head.** An entry that depends on a head names it and reports `HeadMoved`
+//!   (nothing written) when the forge holds another.
+//!
+//! A write whose answer cannot be trusted is an error, never a partial result: a missing
+//! number, a commit ID that is not 40 hex digits.
 //!
 //! Release, `bump` and `tap` writes stay inside the GitHub provider (FORGE-12).
+//! `docs/design.md` says a provider that cannot meet an entry returns `Error::Unsupported`.
 
 use std::future::Future;
 
-use super::{Adapter, Forge, Guarded};
+use chrono::{DateTime, Utc};
+
+use super::{Adapter, Forge, Guarded, PullReview};
 use crate::Result;
 use crate::exec::Gh;
+use crate::guard::Guard;
 
 /// A comment the forge accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +53,15 @@ pub struct NewPullRequest {
     pub draft: bool,
 }
 
+/// A pull request the forge opened, at the head it observed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenedPullRequest {
+    pub number: u64,
+    /// The head the new pull request holds (40 hex digits). A caller that opened it for a
+    /// commit compares this with the commit it meant.
+    pub head: String,
+}
+
 /// A submodule path that holds `commit`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gitlink {
@@ -61,16 +82,18 @@ pub struct GitlinkCommit {
 /// What a branch holds after [`ForgeWrite::publish_gitlink_commit`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishedBranch {
-    /// The branch's tip: the commit asked for.
+    /// The branch's tip: the commit asked for (40 hex digits).
     pub head: String,
     /// The branch already held that commit from an earlier attempt; nothing was made.
     pub reused: bool,
 }
 
-/// Merge `commit` into the head of `branch` (a merge commit on that branch).
+/// Merge `commit` into `branch`, which must hold `expected_head`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchMerge {
     pub branch: String,
+    /// The head the branch must hold. A merge made on another head is never reported as done.
+    pub expected_head: String,
     pub commit: String,
     pub message: String,
 }
@@ -78,21 +101,102 @@ pub struct BranchMerge {
 /// What a branch merge did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchMergeOutcome {
-    /// The branch now ends in this merge commit.
+    /// The branch now ends in this merge commit, whose parents are exactly the expected head
+    /// and the merged commit.
     Merged { commit: String },
     /// The forge would not make the merge (a conflict, or a branch or commit that is gone).
     /// Nothing was written.
     Refused,
+    /// The branch held another head than expected. Nothing was written.
+    Moved,
+    /// The forge has no conditional update, and a push came between the check and the merge:
+    /// the merge was written on another head. The caller re-reads the branch and does not
+    /// treat it as its own merge.
+    Diverged { commit: String },
+}
+
+/// What resolving a review thread did. The thread is named by its opening comment's link
+/// ([`super::ReviewThreadComment::discussion_url`]), and the pull request must hold the head
+/// the finding was judged at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadResolution {
+    Resolved,
+    /// A retry: the thread was already resolved. Nothing was written.
+    AlreadyResolved,
+    /// The pull request holds another head. Nothing was written.
+    HeadMoved {
+        head: String,
+    },
+    /// No such thread on this pull request. Nothing was written.
+    NotFound,
+}
+
+/// What replying to a review thread did (named as for [`ThreadResolution`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadReply {
+    Posted(PostedComment),
+    HeadMoved { head: String },
+    NotFound,
+}
+
+/// The verdict of a pull request review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewVerdict {
+    Approve,
+    RequestChanges,
+    Comment,
+}
+
+/// What submitting a review at an exact head did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewSubmission {
+    /// Recorded at the expected head.
+    Submitted(PullReview),
+    /// The pull request holds another head. Nothing was written.
+    HeadMoved { head: String },
+}
+
+/// An issue to open once. `key` names the operation, and a retry passes the same one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewIssue {
+    /// Stable identity of this operation (1 to 128 of letters, digits and `._:/-`).
+    pub key: String,
+    /// A time at or before the first attempt, so a retry can find what an attempt made.
+    pub first_attempt: DateTime<Utc>,
+    pub title: String,
+    pub body: String,
+    pub labels: Vec<String>,
+}
+
+/// The issue an operation key stands for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedIssue {
+    pub number: u64,
+    /// `false` when an earlier attempt had made it: nothing was written now.
+    pub created: bool,
+}
+
+/// What asking for a check to run again did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rerun {
+    Requested,
+    /// The latest run of that name has not finished. Nothing was written.
+    AlreadyRunning,
+    /// The latest run is a plain status, which cannot be run again. Nothing was written.
+    NotRerunnable,
+    /// No check of that name at that commit.
+    NotFound,
 }
 
 /// The write half of the forge port.
 pub trait ForgeWrite: Forge {
-    /// Merge a commit into a branch, or report that the forge refused (nothing written).
-    /// Any other failure is an error.
+    /// Merge a commit into a branch that holds `merge.expected_head`, or say why not. The
+    /// result is [`BranchMergeOutcome::Merged`] only for a merge on that head.
     fn merge_into_branch(
         &self,
         repo: &str,
         merge: &BranchMerge,
+        fence: &Guard<'_>,
     ) -> impl Future<Output = Result<BranchMergeOutcome>> + Send;
 
     /// Post a comment, or report that the forge declined this identity (nothing written).
@@ -131,12 +235,12 @@ pub trait ForgeWrite: Forge {
         to: &str,
     ) -> impl Future<Output = Result<()>> + Send;
 
-    /// Open a pull request; its number.
+    /// Open a pull request; its number and the head it holds.
     fn open_pull_request(
         &self,
         repo: &str,
         request: &NewPullRequest,
-    ) -> impl Future<Output = Result<u64>> + Send;
+    ) -> impl Future<Output = Result<OpenedPullRequest>> + Send;
 
     /// Change the title of pull request `number`.
     fn retitle_pull_request(
@@ -149,12 +253,64 @@ pub trait ForgeWrite: Forge {
     /// Make `commit.branch` hold exactly one commit on `commit.main` that sets the gitlinks.
     /// A branch an earlier attempt left holding that very commit is reused. One that holds
     /// anything else is moved only as a fast-forward, never forced; if it cannot be, the
-    /// error says so and the branch is not overwritten.
+    /// error says so and the branch is not overwritten. The commit ID returned is checked.
     fn publish_gitlink_commit(
         &self,
         repo: &str,
         commit: &GitlinkCommit,
+        fence: &Guard<'_>,
     ) -> impl Future<Output = Result<PublishedBranch>> + Send;
+
+    /// Mark a review thread resolved, if the pull request still holds `expected_head`.
+    /// A retry on a resolved thread writes nothing. Who may resolve is the caller's to check.
+    fn resolve_review_thread(
+        &self,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+        thread: &str,
+        fence: &Guard<'_>,
+    ) -> impl Future<Output = Result<ThreadResolution>> + Send;
+
+    /// Reply on a review thread, if the pull request still holds `expected_head`.
+    fn reply_to_review_thread(
+        &self,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+        thread: &str,
+        body: &str,
+        fence: &Guard<'_>,
+    ) -> impl Future<Output = Result<ThreadReply>> + Send;
+
+    /// Record a review of the pull request at `expected_head`, or say it moved. A review the
+    /// forge records on another commit is an error.
+    fn submit_review(
+        &self,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+        verdict: ReviewVerdict,
+        body: &str,
+        fence: &Guard<'_>,
+    ) -> impl Future<Output = Result<ReviewSubmission>> + Send;
+
+    /// Open an issue for an operation key, or find the one an earlier attempt opened.
+    fn create_issue(
+        &self,
+        repo: &str,
+        issue: &NewIssue,
+        fence: &Guard<'_>,
+    ) -> impl Future<Output = Result<CreatedIssue>> + Send;
+
+    /// Ask for the latest run of check `name` at `head` to run again.
+    fn rerun_check(
+        &self,
+        repo: &str,
+        head: &str,
+        name: &str,
+        fence: &Guard<'_>,
+    ) -> impl Future<Output = Result<Rerun>> + Send;
 }
 
 impl<G: Gh> ForgeWrite for Adapter<'_, G> {
@@ -162,9 +318,10 @@ impl<G: Gh> ForgeWrite for Adapter<'_, G> {
         &self,
         repo: &str,
         merge: &BranchMerge,
+        fence: &Guard<'_>,
     ) -> Result<BranchMergeOutcome> {
         match self {
-            Self::Github(f) => f.merge_into_branch(repo, merge).await,
+            Self::Github(f) => f.merge_into_branch(repo, merge, fence).await,
         }
     }
 
@@ -203,7 +360,11 @@ impl<G: Gh> ForgeWrite for Adapter<'_, G> {
         }
     }
 
-    async fn open_pull_request(&self, repo: &str, request: &NewPullRequest) -> Result<u64> {
+    async fn open_pull_request(
+        &self,
+        repo: &str,
+        request: &NewPullRequest,
+    ) -> Result<OpenedPullRequest> {
         match self {
             Self::Github(f) => f.open_pull_request(repo, request).await,
         }
@@ -219,21 +380,102 @@ impl<G: Gh> ForgeWrite for Adapter<'_, G> {
         &self,
         repo: &str,
         commit: &GitlinkCommit,
+        fence: &Guard<'_>,
     ) -> Result<PublishedBranch> {
         match self {
-            Self::Github(f) => f.publish_gitlink_commit(repo, commit).await,
+            Self::Github(f) => f.publish_gitlink_commit(repo, commit, fence).await,
+        }
+    }
+
+    async fn resolve_review_thread(
+        &self,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+        thread: &str,
+        fence: &Guard<'_>,
+    ) -> Result<ThreadResolution> {
+        match self {
+            Self::Github(f) => {
+                f.resolve_review_thread(repo, number, expected_head, thread, fence)
+                    .await
+            }
+        }
+    }
+
+    async fn reply_to_review_thread(
+        &self,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+        thread: &str,
+        body: &str,
+        fence: &Guard<'_>,
+    ) -> Result<ThreadReply> {
+        match self {
+            Self::Github(f) => {
+                f.reply_to_review_thread(repo, number, expected_head, thread, body, fence)
+                    .await
+            }
+        }
+    }
+
+    async fn submit_review(
+        &self,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+        verdict: ReviewVerdict,
+        body: &str,
+        fence: &Guard<'_>,
+    ) -> Result<ReviewSubmission> {
+        match self {
+            Self::Github(f) => {
+                f.submit_review(repo, number, expected_head, verdict, body, fence)
+                    .await
+            }
+        }
+    }
+
+    async fn create_issue(
+        &self,
+        repo: &str,
+        issue: &NewIssue,
+        fence: &Guard<'_>,
+    ) -> Result<CreatedIssue> {
+        match self {
+            Self::Github(f) => f.create_issue(repo, issue, fence).await,
+        }
+    }
+
+    async fn rerun_check(
+        &self,
+        repo: &str,
+        head: &str,
+        name: &str,
+        fence: &Guard<'_>,
+    ) -> Result<Rerun> {
+        match self {
+            Self::Github(f) => f.rerun_check(repo, head, name, fence).await,
         }
     }
 }
 
+/// [`Guarded`] checks the lease and hold at entry and hands its own guard to the provider,
+/// which checks it again right before each write of an entry that reads first or writes
+/// more than once. The guard a caller passes is checked once at entry and then replaced.
 impl<F: ForgeWrite> ForgeWrite for Guarded<'_, F> {
     async fn merge_into_branch(
         &self,
         repo: &str,
         merge: &BranchMerge,
+        fence: &Guard<'_>,
     ) -> Result<BranchMergeOutcome> {
+        fence.check("merging into branch").await?;
         self.guard().check("merging into branch").await?;
-        self.forge().merge_into_branch(repo, merge).await
+        self.forge()
+            .merge_into_branch(repo, merge, self.guard())
+            .await
     }
 
     async fn post_comment_unless_declined(
@@ -268,7 +510,11 @@ impl<F: ForgeWrite> ForgeWrite for Guarded<'_, F> {
         self.forge().rename_label(repo, from, to).await
     }
 
-    async fn open_pull_request(&self, repo: &str, request: &NewPullRequest) -> Result<u64> {
+    async fn open_pull_request(
+        &self,
+        repo: &str,
+        request: &NewPullRequest,
+    ) -> Result<OpenedPullRequest> {
         self.guard().check("opening pull request").await?;
         self.forge().open_pull_request(repo, request).await
     }
@@ -282,12 +528,90 @@ impl<F: ForgeWrite> ForgeWrite for Guarded<'_, F> {
         &self,
         repo: &str,
         commit: &GitlinkCommit,
+        fence: &Guard<'_>,
     ) -> Result<PublishedBranch> {
+        fence.check("publishing branch commit").await?;
         self.guard().check("publishing branch commit").await?;
-        self.forge().publish_gitlink_commit(repo, commit).await
+        self.forge()
+            .publish_gitlink_commit(repo, commit, self.guard())
+            .await
+    }
+
+    async fn resolve_review_thread(
+        &self,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+        thread: &str,
+        fence: &Guard<'_>,
+    ) -> Result<ThreadResolution> {
+        fence.check("resolving review thread").await?;
+        self.guard().check("resolving review thread").await?;
+        self.forge()
+            .resolve_review_thread(repo, number, expected_head, thread, self.guard())
+            .await
+    }
+
+    async fn reply_to_review_thread(
+        &self,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+        thread: &str,
+        body: &str,
+        fence: &Guard<'_>,
+    ) -> Result<ThreadReply> {
+        fence.check("replying on review thread").await?;
+        self.guard().check("replying on review thread").await?;
+        self.forge()
+            .reply_to_review_thread(repo, number, expected_head, thread, body, self.guard())
+            .await
+    }
+
+    async fn submit_review(
+        &self,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+        verdict: ReviewVerdict,
+        body: &str,
+        fence: &Guard<'_>,
+    ) -> Result<ReviewSubmission> {
+        fence.check("submitting review").await?;
+        self.guard().check("submitting review").await?;
+        self.forge()
+            .submit_review(repo, number, expected_head, verdict, body, self.guard())
+            .await
+    }
+
+    async fn create_issue(
+        &self,
+        repo: &str,
+        issue: &NewIssue,
+        fence: &Guard<'_>,
+    ) -> Result<CreatedIssue> {
+        fence.check("creating issue").await?;
+        self.guard().check("creating issue").await?;
+        self.forge().create_issue(repo, issue, self.guard()).await
+    }
+
+    async fn rerun_check(
+        &self,
+        repo: &str,
+        head: &str,
+        name: &str,
+        fence: &Guard<'_>,
+    ) -> Result<Rerun> {
+        fence.check("re-running check").await?;
+        self.guard().check("re-running check").await?;
+        self.forge()
+            .rerun_check(repo, head, name, self.guard())
+            .await
     }
 }
 
 #[cfg(test)]
+pub(crate) mod conformance;
+#[cfg(test)]
 #[path = "write_tests.rs"]
-mod tests;
+pub(crate) mod tests;

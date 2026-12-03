@@ -1,16 +1,37 @@
 //! The GitHub provider's writes (FORGE-2): REST paths, request bodies, and the reads a write
 //! needs to answer. The once-only record around each (lease, intent, read-back) is the
-//! caller's; the provider only makes the result true or says why not.
+//! caller's; the provider only makes the result true or says why not. Every commit ID it
+//! returns was checked to be 40 hex digits before anything was done with it.
 
+use chrono::Duration;
+use hgl_ai_proto::{check_branch, check_head};
 use serde_json::{Value, json};
 
-use super::{GithubForge, resp};
+use super::{GithubForge, parse_pull_review, resp};
 use crate::exec::{self, Gh};
 use crate::forge::{
-    BranchMerge, BranchMergeOutcome, CommentOutcome, ForgeWrite, GitlinkCommit, NewPullRequest,
-    PostedComment, PublishedBranch,
+    BranchMerge, BranchMergeOutcome, CommentOutcome, CreatedIssue, Forge, ForgeWrite,
+    GitlinkCommit, NewIssue, NewPullRequest, OpenedPullRequest, PostedComment, PublishedBranch,
+    Rerun, ReviewSubmission, ReviewVerdict, ThreadReply, ThreadResolution,
 };
+use crate::guard::Guard;
 use crate::{Error, Result, invalid, short};
+
+const THREAD_IDS_QUERY: &str =
+    "query ThreadIds($owner: String!, $name: String!, $endCursor: String) {
+  rateLimit { cost remaining resetAt limit }
+  repository(owner: $owner, name: $name) { pullRequest(number: NUMBER) {
+    reviewThreads(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes {
+      id
+      isResolved
+      comments(first: 1) { nodes { url } }
+    } }
+  } }
+}";
+
+const RESOLVE_THREAD: &str = "mutation ResolveThread($threadId: ID!) {
+  resolveReviewThread(input: {threadId: $threadId}) { thread { id isResolved } }
+}";
 
 /// A label name that is one safe path segment: no separator, query, fragment or escape.
 fn label_segment(label: &str) -> Result<&str> {
@@ -26,13 +47,39 @@ fn label_segment(label: &str) -> Result<&str> {
     Ok(label)
 }
 
+fn commit_id<'v>(what: &str, v: Option<&'v str>) -> Result<&'v str> {
+    v.filter(|sha| check_head(sha).is_ok())
+        .ok_or_else(|| resp(what, "malformed commit ID"))
+}
+
+fn input_head(head: &str) -> Result<()> {
+    check_head(head).map_err(|_| invalid("invalid commit ID"))
+}
+
+fn input_branch(branch: &str) -> Result<()> {
+    check_branch(branch).map_err(|_| invalid("invalid branch name"))
+}
+
 /// The commit a ref names, if the branch exists.
 fn tip_of(value: &Value) -> Option<String> {
     value
         .pointer("/object/sha")
         .and_then(Value::as_str)
         .map(String::from)
-        .filter(|t| hgl_ai_proto::check_head(t).is_ok())
+        .filter(|t| check_head(t).is_ok())
+}
+
+/// The operation key's marker line, which a retry finds again.
+fn key_marker(key: &str) -> Result<String> {
+    if key.is_empty()
+        || key.len() > 128
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._:/-".contains(c))
+    {
+        return Err(invalid("invalid operation key"));
+    }
+    Ok(format!("<!-- hgl-ai-key:{key} -->"))
 }
 
 impl<G: Gh> GithubForge<'_, G> {
@@ -78,13 +125,20 @@ impl<G: Gh> GithubForge<'_, G> {
     /// there only as a fast-forward, never forced, so an older sync cannot replace a newer
     /// tip (r5's finding 7 on #257); one that does not fast-forward (another sync moved it,
     /// or a closed attempt's) is refused, to be assessed again by the next sync. Else it is
-    /// made.
-    async fn point_branch(&self, full: &str, branch: &str, sha: &str) -> Result<()> {
+    /// made. The fence is checked right before the ref is written.
+    async fn point_branch(
+        &self,
+        full: &str,
+        branch: &str,
+        sha: &str,
+        fence: &Guard<'_>,
+    ) -> Result<()> {
         match self
             .get(&format!("repos/{full}/git/ref/heads/{branch}"))
             .await
         {
             Ok(_) => {
+                fence.check("moving the branch").await?;
                 match self
                     .write_json(
                         "PATCH",
@@ -105,6 +159,7 @@ impl<G: Gh> GithubForge<'_, G> {
                 }
             }
             Err(e) if exec::is_not_found(&e) => {
+                fence.check("making the branch").await?;
                 self.write_json(
                     "POST",
                     &format!("repos/{full}/git/refs"),
@@ -116,6 +171,62 @@ impl<G: Gh> GithubForge<'_, G> {
         }
         Ok(())
     }
+
+    /// The opening comment's link of the thread asked for, which must be on this pull
+    /// request: the thread's node ID, whether it is resolved and the comment's ID. `None`
+    /// when no thread of the pull request opens with that comment.
+    async fn find_thread(
+        &self,
+        repo: &str,
+        number: u64,
+        thread: &str,
+    ) -> Result<Option<(String, bool, u64)>> {
+        let pr_url = format!("{}/{}/pull/{number}", self.web_base(), self.full(repo));
+        let comment_id = thread
+            .strip_prefix(&pr_url)
+            .and_then(|rest| rest.strip_prefix("#discussion_r"))
+            .and_then(|id| id.parse::<u64>().ok())
+            .filter(|id| *id != 0)
+            .ok_or_else(|| invalid("not a thread of this pull request"))?;
+        let scoped = self.scoped_gh();
+        let vars = [
+            ("owner", self.owner().to_owned()),
+            ("name", repo.to_owned()),
+        ];
+        let query = THREAD_IDS_QUERY.replace("NUMBER", &number.to_string());
+        let endpoint = self.graphql_endpoint()?;
+        let pages = exec::graphql_at(&scoped, &endpoint, &query, &vars, true).await?;
+        if pages.is_empty() {
+            return Err(resp("review threads", "missing GraphQL page"));
+        }
+        let mut found = None;
+        for page in &pages {
+            let nodes = page
+                .pointer("/data/repository/pullRequest/reviewThreads/nodes")
+                .and_then(Value::as_array)
+                .ok_or_else(|| resp("review threads", "missing reviewThreads.nodes array"))?;
+            for node in nodes {
+                let id = node
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| resp("review threads", "missing review thread id"))?;
+                let resolved = node
+                    .get("isResolved")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| resp("review threads", "missing review thread isResolved"))?;
+                let first = node
+                    .pointer("/comments/nodes/0/url")
+                    .and_then(Value::as_str)
+                    .and_then(|url| url.rsplit_once("#discussion_r"))
+                    .and_then(|(_, id)| id.parse::<u64>().ok());
+                if first == Some(comment_id) && found.is_none() {
+                    found = Some((id.to_owned(), resolved, comment_id));
+                }
+            }
+        }
+        Ok(found)
+    }
 }
 
 impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
@@ -123,9 +234,29 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         &self,
         repo: &str,
         merge: &BranchMerge,
+        fence: &Guard<'_>,
     ) -> Result<BranchMergeOutcome> {
+        input_head(&merge.expected_head)?;
+        input_head(&merge.commit)?;
+        input_branch(&merge.branch)?;
+        let full = self.full(repo);
+        // GitHub's merge has no expected-head parameter. Read the branch right before it, and
+        // check the merge commit's parents after it, so a merge on another head is never
+        // reported as ours.
+        let tip = match self
+            .get(&format!("repos/{full}/git/ref/heads/{}", merge.branch))
+            .await
+        {
+            Ok(v) => tip_of(&v).ok_or_else(|| resp("branch", "malformed branch head"))?,
+            Err(e) if exec::is_not_found(&e) => return Ok(BranchMergeOutcome::Refused),
+            Err(e) => return Err(e),
+        };
+        if tip != merge.expected_head {
+            return Ok(BranchMergeOutcome::Moved);
+        }
+        fence.check("merging into the branch").await?;
         let scoped = self.scoped_gh();
-        let path = self.endpoint(&format!("repos/{}/merges", self.full(repo)));
+        let path = self.endpoint(&format!("repos/{full}/merges"));
         let body = json!({
             "base": merge.branch,
             "head": merge.commit,
@@ -145,16 +276,19 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         if refused {
             return Ok(BranchMergeOutcome::Refused);
         }
-        let json: Value = serde_json::from_str(&out.stdout)
+        let made: Value = serde_json::from_str(&out.stdout)
             .map_err(|_| Error::Invalid("train merge response invalid".into()))?;
-        let sha = json
-            .get("sha")
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::Invalid("train merge did not return a commit".into()))?;
-        hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
-        Ok(BranchMergeOutcome::Merged {
-            commit: sha.to_string(),
-        })
+        let sha = commit_id("merge", made.get("sha").and_then(Value::as_str))
+            .map_err(|_| Error::Invalid("train merge did not return a commit".into()))?
+            .to_owned();
+        let parents = match made.get("parents") {
+            Some(_) => super::parse_commit_parents(&made, "merge")?,
+            None => self.commit_parents(repo, &sha).await?,
+        };
+        if parents != [merge.expected_head.clone(), merge.commit.clone()] {
+            return Ok(BranchMergeOutcome::Diverged { commit: sha });
+        }
+        Ok(BranchMergeOutcome::Merged { commit: sha })
     }
 
     async fn post_comment_unless_declined(
@@ -229,7 +363,12 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         Ok(())
     }
 
-    async fn open_pull_request(&self, repo: &str, request: &NewPullRequest) -> Result<u64> {
+    async fn open_pull_request(
+        &self,
+        repo: &str,
+        request: &NewPullRequest,
+    ) -> Result<OpenedPullRequest> {
+        input_branch(&request.branch)?;
         let mut body = json!({
             "title": request.title,
             "body": request.body,
@@ -242,10 +381,22 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         let made = self
             .write_json("POST", &format!("repos/{}/pulls", self.full(repo)), &body)
             .await?;
-        made.get("number")
+        let number = made
+            .get("number")
             .and_then(Value::as_u64)
             .filter(|n| *n != 0)
-            .ok_or_else(|| resp("pull request", "no pull request number"))
+            .ok_or_else(|| resp("pull request", "no pull request number"))?;
+        let head = commit_id(
+            "pull request",
+            made.pointer("/head/sha").and_then(Value::as_str),
+        )?
+        .to_owned();
+        if let Some(branch) = made.pointer("/head/ref").and_then(Value::as_str)
+            && branch != request.branch
+        {
+            return Err(resp("pull request", "opened for another branch"));
+        }
+        Ok(OpenedPullRequest { number, head })
     }
 
     async fn retitle_pull_request(&self, repo: &str, number: u64, title: &str) -> Result<()> {
@@ -262,7 +413,13 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         &self,
         repo: &str,
         commit: &GitlinkCommit,
+        fence: &Guard<'_>,
     ) -> Result<PublishedBranch> {
+        input_head(&commit.main)?;
+        input_branch(&commit.branch)?;
+        for g in &commit.gitlinks {
+            input_head(&g.commit)?;
+        }
         let full = self.full(repo);
         let main = &commit.main;
         let parent = self
@@ -277,6 +434,7 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
             .iter()
             .map(|g| json!({"path": g.path, "mode": "160000", "type": "commit", "sha": g.commit}))
             .collect();
+        fence.check("making the tree").await?;
         let tree = self
             .write_json(
                 "POST",
@@ -287,7 +445,7 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         let tree = tree
             .get("sha")
             .and_then(Value::as_str)
-            .filter(|sha| hgl_ai_proto::check_head(sha).is_ok())
+            .filter(|sha| check_head(sha).is_ok())
             .ok_or_else(|| invalid("invalid pin tree sha"))?;
         // A branch an earlier attempt made (its pull request not opened): reused when its
         // tip is the commit this would make (r5's F7 at b8b0ef2b on #257).
@@ -297,6 +455,7 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
                 reused: true,
             });
         }
+        fence.check("making the commit").await?;
         let made = self
             .write_json(
                 "POST",
@@ -304,15 +463,212 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
                 &json!({"message": commit.message, "tree": tree, "parents": [main]}),
             )
             .await?;
-        let sha = made
-            .get("sha")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid("no commit sha"))?
-            .to_string();
-        self.point_branch(&full, &commit.branch, &sha).await?;
+        let sha = commit_id("commit", made.get("sha").and_then(Value::as_str))
+            .map_err(|_| invalid("no commit sha"))?
+            .to_owned();
+        self.point_branch(&full, &commit.branch, &sha, fence)
+            .await?;
         Ok(PublishedBranch {
             head: sha,
             reused: false,
         })
+    }
+
+    async fn resolve_review_thread(
+        &self,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+        thread: &str,
+        fence: &Guard<'_>,
+    ) -> Result<ThreadResolution> {
+        input_head(expected_head)?;
+        let current = self.fetch_pr(repo, number).await?;
+        if current.head != expected_head {
+            return Ok(ThreadResolution::HeadMoved { head: current.head });
+        }
+        let Some((id, resolved, _)) = self.find_thread(repo, number, thread).await? else {
+            return Ok(ThreadResolution::NotFound);
+        };
+        if resolved {
+            return Ok(ThreadResolution::AlreadyResolved);
+        }
+        fence.check("resolving the review thread").await?;
+        let scoped = self.scoped_gh();
+        let endpoint = self.graphql_endpoint()?;
+        let answer = exec::write(
+            &scoped,
+            "POST",
+            endpoint.as_str(),
+            &[("query", RESOLVE_THREAD), ("threadId", &id)],
+        )
+        .await?;
+        if answer.get("errors").is_some()
+            || answer
+                .pointer("/data/resolveReviewThread/thread/isResolved")
+                .and_then(Value::as_bool)
+                != Some(true)
+        {
+            return Err(resp("resolve review thread", "the thread is not resolved"));
+        }
+        Ok(ThreadResolution::Resolved)
+    }
+
+    async fn reply_to_review_thread(
+        &self,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+        thread: &str,
+        body: &str,
+        fence: &Guard<'_>,
+    ) -> Result<ThreadReply> {
+        input_head(expected_head)?;
+        let current = self.fetch_pr(repo, number).await?;
+        if current.head != expected_head {
+            return Ok(ThreadReply::HeadMoved { head: current.head });
+        }
+        let Some((_, _, comment)) = self.find_thread(repo, number, thread).await? else {
+            return Ok(ThreadReply::NotFound);
+        };
+        fence.check("replying on the review thread").await?;
+        let posted = self
+            .write_json(
+                "POST",
+                &format!(
+                    "repos/{}/pulls/{number}/comments/{comment}/replies",
+                    self.full(repo)
+                ),
+                &json!({"body": body}),
+            )
+            .await?;
+        Ok(ThreadReply::Posted(PostedComment {
+            created_at: posted["created_at"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        }))
+    }
+
+    async fn submit_review(
+        &self,
+        repo: &str,
+        number: u64,
+        expected_head: &str,
+        verdict: ReviewVerdict,
+        body: &str,
+        fence: &Guard<'_>,
+    ) -> Result<ReviewSubmission> {
+        input_head(expected_head)?;
+        let current = self.fetch_pr(repo, number).await?;
+        if current.head != expected_head {
+            return Ok(ReviewSubmission::HeadMoved { head: current.head });
+        }
+        let event = match verdict {
+            ReviewVerdict::Approve => "APPROVE",
+            ReviewVerdict::RequestChanges => "REQUEST_CHANGES",
+            ReviewVerdict::Comment => "COMMENT",
+        };
+        fence.check("submitting the review").await?;
+        let made = self
+            .write_json(
+                "POST",
+                &format!("repos/{}/pulls/{number}/reviews", self.full(repo)),
+                &json!({"commit_id": expected_head, "event": event, "body": body}),
+            )
+            .await?;
+        let review = parse_pull_review(&made);
+        if review.id == 0 || review.commit.as_deref() != Some(expected_head) {
+            return Err(resp("review", "recorded on another commit"));
+        }
+        Ok(ReviewSubmission::Submitted(review))
+    }
+
+    async fn create_issue(
+        &self,
+        repo: &str,
+        issue: &NewIssue,
+        fence: &Guard<'_>,
+    ) -> Result<CreatedIssue> {
+        let marker = key_marker(&issue.key)?;
+        let full = self.full(repo);
+        // An issue updated since a little before the first attempt: complete, whatever the
+        // clocks say about when it was made.
+        let since = (issue.first_attempt - Duration::minutes(10))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let pages = self
+            .get_pages(&format!(
+                "repos/{full}/issues?state=all&since={since}&per_page=100"
+            ))
+            .await?;
+        if !pages.iter().all(Value::is_array) {
+            return Err(resp("issues", "malformed issues page"));
+        }
+        for item in exec::flatten(pages) {
+            if item.get("pull_request").is_some() {
+                continue;
+            }
+            if item["body"].as_str().is_some_and(|b| b.contains(&marker)) {
+                let number = item["number"]
+                    .as_u64()
+                    .filter(|n| *n != 0)
+                    .ok_or_else(|| resp("issues", "issue without a number"))?;
+                return Ok(CreatedIssue {
+                    number,
+                    created: false,
+                });
+            }
+        }
+        fence.check("creating the issue").await?;
+        let made = self
+            .write_json(
+                "POST",
+                &format!("repos/{full}/issues"),
+                &json!({
+                    "title": issue.title,
+                    "body": format!("{}\n\n{marker}\n", issue.body.trim_end()),
+                    "labels": issue.labels,
+                }),
+            )
+            .await?;
+        let number = made
+            .get("number")
+            .and_then(Value::as_u64)
+            .filter(|n| *n != 0)
+            .ok_or_else(|| resp("issue", "no issue number"))?;
+        Ok(CreatedIssue {
+            number,
+            created: true,
+        })
+    }
+
+    async fn rerun_check(
+        &self,
+        repo: &str,
+        head: &str,
+        name: &str,
+        fence: &Guard<'_>,
+    ) -> Result<Rerun> {
+        input_head(head)?;
+        let checks = self.commit_checks(repo, head).await?;
+        let Some(check) = checks.iter().find(|c| c.name == name) else {
+            return Ok(Rerun::NotFound);
+        };
+        if check.is_commit_status() {
+            return Ok(Rerun::NotRerunnable);
+        }
+        if check.status != "completed" {
+            return Ok(Rerun::AlreadyRunning);
+        }
+        fence.check("asking for the check to run again").await?;
+        let scoped = self.scoped_gh();
+        let path = self.endpoint(&format!(
+            "repos/{}/check-runs/{}/rerequest",
+            self.full(repo),
+            check.id
+        ));
+        exec::write(&scoped, "POST", &path, &[]).await?;
+        Ok(Rerun::Requested)
     }
 }
