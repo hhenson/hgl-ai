@@ -522,12 +522,49 @@ impl ReleaseWorkspace {
         locks: &str,
         claim_generation: u64,
         min_epoch: u64,
+        confirm_claim: C,
+        before_push: H,
+    ) -> Result<(String, u64)>
+    where
+        C: FnMut() -> CFut,
+        CFut: std::future::Future<Output = Result<()>>,
+        H: FnMut() -> HFut,
+        HFut: std::future::Future<Output = ()>,
+    {
+        self.advance_fork_epoch_with_hooks(
+            endpoint,
+            holder,
+            locks,
+            claim_generation,
+            min_epoch,
+            confirm_claim,
+            || async {},
+            before_push,
+        )
+        .await
+    }
+
+    /// Testable variant of [`Self::advance_fork_epoch`] exposing hooks both between the initial
+    /// claim check and the destination snapshot (`before_snapshot`) and immediately before
+    /// `git push --force-with-lease` (`before_push`).
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn advance_fork_epoch_with_hooks<C, CFut, S, SFut, H, HFut>(
+        &self,
+        endpoint: &GitEndpoint,
+        holder: &str,
+        locks: &str,
+        claim_generation: u64,
+        min_epoch: u64,
         mut confirm_claim: C,
+        mut before_snapshot: S,
         mut before_push: H,
     ) -> Result<(String, u64)>
     where
         C: FnMut() -> CFut,
         CFut: std::future::Future<Output = Result<()>>,
+        S: FnMut() -> SFut,
+        SFut: std::future::Future<Output = ()>,
         H: FnMut() -> HFut,
         HFut: std::future::Future<Output = ()>,
     {
@@ -537,6 +574,8 @@ impl ReleaseWorkspace {
 
         for _ in 0..8 {
             confirm_claim().await?;
+            before_snapshot().await;
+
             let current = self.read_fork_epoch(endpoint).await?;
             if let Some((_, Some(ref existing))) = current
                 && existing.locks == locks
@@ -573,6 +612,10 @@ impl ReleaseWorkspace {
                 .await?;
             let expected_old = current.as_ref().map(|(sha, _)| sha.as_str()).unwrap_or("");
 
+            // Revalidate the transition claim (including `HGL_LOCKS` bucket identity) AFTER
+            // taking the destination snapshot and BEFORE dispatching the conditional Git push,
+            // so a bucket recreation between pre-check and snapshot cannot supersede a successor.
+            confirm_claim().await?;
             before_push().await;
 
             if self

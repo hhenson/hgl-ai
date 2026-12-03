@@ -68,6 +68,30 @@ pub struct ReleaseRepoConfig {
     pub checks: Vec<ReleaseCheck>,
 }
 
+fn reject_credential_or_query_url(field: &str, name: &str, value: &str) -> Result<(), String> {
+    let trimmed = value.trim();
+    if let Some(after_scheme) = trimmed.find("://").map(|i| &trimmed[i + 3..]) {
+        let authority_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        if after_scheme[..authority_end].contains('@') {
+            return Err(format!(
+                "{field}.{name} must not embed credentials or userinfo in the URL"
+            ));
+        }
+        if after_scheme.contains('?') || after_scheme.contains('#') {
+            return Err(format!(
+                "{field}.{name} must not contain a URL query or fragment"
+            ));
+        }
+    } else if trimmed.contains('@') && trimmed.contains(':') && !trimmed.starts_with('/') {
+        return Err(format!(
+            "{field}.{name} must not embed credentials or userinfo in the remote address"
+        ));
+    }
+    Ok(())
+}
+
 impl ReleaseRepoConfig {
     pub fn validate(&self, field: &str) -> Result<(), String> {
         for (name, value) in [
@@ -75,12 +99,13 @@ impl ReleaseRepoConfig {
             ("public_url", &self.public_url),
             ("legacy_archive", &self.legacy_archive),
         ] {
-            if let Some(v) = value
-                && (v.trim().is_empty() || v.chars().any(char::is_control))
-            {
-                return Err(format!(
-                    "{field}.{name} must be non-empty without control characters"
-                ));
+            if let Some(v) = value {
+                if v.trim().is_empty() || v.chars().any(char::is_control) {
+                    return Err(format!(
+                        "{field}.{name} must be non-empty without control characters"
+                    ));
+                }
+                reject_credential_or_query_url(field, name, v)?;
             }
         }
         for (path, target) in &self.pins {
@@ -177,6 +202,24 @@ pins = { "deps/lib" = "lib" }
                 .and_then(|r| r.legacy_archive.as_deref()),
             Some("/var/lib/fleet/archive/app.git")
         );
+
+        // Reject embedded credentials, queries, and fragments on repository URL overrides.
+        for bad in [
+            "https://user:supersecret@forge.example.invalid/org/app.git",
+            "https://forge.example.invalid/org/app.git?token=topsecret",
+            "https://forge.example.invalid/org/app.git#frag",
+            "git@forge.example.invalid:org/app.git",
+        ] {
+            let repo_cfg = ReleaseRepoConfig {
+                fork_url: Some(bad.into()),
+                ..Default::default()
+            };
+            let err = repo_cfg.validate("release.repos.app").unwrap_err();
+            assert!(
+                !err.contains("supersecret") && !err.contains("topsecret"),
+                "{err}"
+            );
+        }
         assert_eq!(
             parsed.credentials.get("internal").map(String::as_str),
             Some("/var/lib/fleet/forgejo.token")

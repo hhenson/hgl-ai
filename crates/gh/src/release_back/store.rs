@@ -655,7 +655,9 @@ impl<'a> BusReleaseStore<'a> {
         let repo_k = repo_key(repo);
         let lkey = lease_key(&repo_k);
         let ckey = claim_key(&repo_k);
-        let supplied_fork = fork_ep.map(|ep| super::normalize_endpoint_url(&ep.url));
+        let supplied_fork = fork_ep
+            .map(|ep| super::canonical_fork_identity(&ep.url))
+            .transpose()?;
 
         // Fast eligibility & fork-binding check before touching the claim lock or any epoch.
         if let Some(held) = self.bus.lock_get(&lkey).await?
@@ -672,7 +674,7 @@ impl<'a> BusReleaseStore<'a> {
             && supplied_fork.as_deref() != Some(bound)
         {
             return Err(invalid(format!(
-                "FORGE-16: release lease for {repo_k} is bound to fork {bound}; successor must fence the bound fork endpoint"
+                "FORGE-16: release lease for {repo_k} is bound to a fork endpoint; successor must fence the matching bound fork"
             )));
         }
 
@@ -712,7 +714,7 @@ impl<'a> BusReleaseStore<'a> {
                         && supplied_fork.as_deref() != Some(bound)
                     {
                         return Err(invalid(format!(
-                            "FORGE-16: release lease for {repo_k} is bound to fork {bound}; successor must fence the bound fork endpoint"
+                            "FORGE-16: release lease for {repo_k} is bound to a fork endpoint; successor must fence the matching bound fork"
                         )));
                     }
                 }
@@ -1013,12 +1015,14 @@ impl MemoryReleaseStore {
 
     fn check_and_record_bound_fork(&self, repo: &str, fork_ep: Option<&GitEndpoint>) -> Result<()> {
         let rkey = repo_key(repo);
-        let supplied = fork_ep.map(|ep| super::normalize_endpoint_url(&ep.url));
+        let supplied = fork_ep
+            .map(|ep| super::canonical_fork_identity(&ep.url))
+            .transpose()?;
         let mut guard = self.bound_forks.lock().expect("lock poisoned");
         if let Some(bound) = guard.get(&rkey) {
             if supplied.as_deref() != Some(bound.as_str()) {
                 return Err(invalid(format!(
-                    "FORGE-16: release lease for {rkey} is bound to fork {bound}; successor must fence the bound fork endpoint"
+                    "FORGE-16: release lease for {rkey} is bound to a fork endpoint; successor must fence the matching bound fork"
                 )));
             }
         } else if let Some(url) = supplied {

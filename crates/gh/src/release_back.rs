@@ -504,7 +504,7 @@ pub async fn prepare_release(
     let ws = ReleaseWorkspace::new().await?;
     let public_ep = public_port.git_endpoint(&repo)?;
     let fork_ep = fork_port.git_endpoint(&repo)?;
-    if normalize_endpoint_url(&fork_ep.url) == normalize_endpoint_url(&public_ep.url) {
+    if canonical_fork_identity(&fork_ep.url)? == canonical_fork_identity(&public_ep.url)? {
         return Err(invalid(format!(
             "fork and public endpoints for {repo} must be distinct repositories"
         )));
@@ -726,7 +726,7 @@ pub async fn write_baseline(
     let repo_k = repo_key(repo);
     let public_ep = public_port.git_endpoint(&repo_k)?;
     let fork_ep = fork_port.git_endpoint(&repo_k)?;
-    if normalize_endpoint_url(&fork_ep.url) == normalize_endpoint_url(&public_ep.url) {
+    if canonical_fork_identity(&fork_ep.url)? == canonical_fork_identity(&public_ep.url)? {
         return Err(invalid(format!(
             "fork and public endpoints for {repo_k} must be distinct repositories"
         )));
@@ -990,7 +990,7 @@ pub async fn ensure_baseline(
     let repo_k = repo_key(repo);
     let public_ep = public_port.git_endpoint(&repo_k)?;
     let fork_ep = fork_port.git_endpoint(&repo_k)?;
-    if normalize_endpoint_url(&fork_ep.url) == normalize_endpoint_url(&public_ep.url) {
+    if canonical_fork_identity(&fork_ep.url)? == canonical_fork_identity(&public_ep.url)? {
         return Err(invalid(format!(
             "fork and public endpoints for {repo_k} must be distinct repositories"
         )));
@@ -1648,12 +1648,143 @@ pub fn render_message(
     out
 }
 
-pub(crate) fn normalize_endpoint_url(url: &str) -> String {
-    let trimmed = url.trim().trim_end_matches('/');
-    trimmed
-        .strip_suffix(".git")
-        .unwrap_or(trimmed)
-        .to_ascii_lowercase()
+/// Derive a transport-specific, credential-free canonical repository identifier for fork
+/// lease bindings and fork-vs-public distinctness checks.
+///
+/// - Rejects embedded URL credentials/userinfo, query parameters, fragments, and ambiguous
+///   relative or traversal paths BEFORE mutating any lock or epoch.
+/// - Preserves repository path case and `.git` suffixes so distinct repositories (such as
+///   `Alpha.git`, `alpha.git`, and `alpha`) never alias to the same binding.
+pub(crate) fn canonical_fork_identity(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(invalid(
+            "FORGE-16: repository endpoint must be non-empty without control characters",
+        ));
+    }
+    if let Some(scheme_end) = trimmed.find("://") {
+        let parsed = reqwest::Url::parse(trimmed)
+            .map_err(|_| invalid("FORGE-16: repository endpoint is not a valid URL"))?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(invalid(
+                "FORGE-16: repository endpoint must not embed credentials or userinfo in the URL",
+            ));
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err(invalid(
+                "FORGE-16: repository endpoint must not contain a URL query or fragment",
+            ));
+        }
+        match parsed.scheme() {
+            "file" => {
+                if let Some(host) = parsed.host_str()
+                    && !host.is_empty()
+                    && !host.eq_ignore_ascii_case("localhost")
+                {
+                    return Err(invalid(
+                        "FORGE-16: file:// repository endpoint must reference a local path",
+                    ));
+                }
+                let path = parsed
+                    .to_file_path()
+                    .map_err(|_| invalid("FORGE-16: invalid file:// repository endpoint path"))?;
+                canonical_local_path(&path)
+            }
+            scheme @ ("http" | "https" | "ssh" | "git") => {
+                let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+                    return Err(invalid("FORGE-16: repository URL must include a host"));
+                };
+                // Inspect raw path before `url::Url` normalizes `.` or `..` segments away.
+                let after_scheme = &trimmed[scheme_end + 3..];
+                let raw_path = after_scheme
+                    .find('/')
+                    .map(|i| &after_scheme[i..])
+                    .unwrap_or("");
+                if raw_path.is_empty()
+                    || raw_path == "/"
+                    || raw_path.contains('\\')
+                    || raw_path.contains("//")
+                    || raw_path.split('/').any(|seg| seg == "." || seg == "..")
+                {
+                    return Err(invalid(
+                        "FORGE-16: repository URL has an empty or ambiguous repository path",
+                    ));
+                }
+                let path = raw_path.trim_end_matches('/');
+                if path.is_empty() {
+                    return Err(invalid(
+                        "FORGE-16: repository URL has an empty repository path",
+                    ));
+                }
+                let port_suffix = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+                Ok(format!(
+                    "{scheme}://{}{port_suffix}{path}",
+                    host.to_ascii_lowercase()
+                ))
+            }
+            _ => Err(invalid(
+                "FORGE-16: unsupported repository endpoint URL scheme",
+            )),
+        }
+    } else if !trimmed.starts_with('/') && !trimmed.starts_with('.') && trimmed.contains(':') {
+        if trimmed.contains('@') || trimmed.contains('?') || trimmed.contains('#') {
+            return Err(invalid(
+                "FORGE-16: remote repository address must not embed credentials, userinfo, query, or fragment",
+            ));
+        }
+        let Some((host, raw_path)) = trimmed.split_once(':') else {
+            return Err(invalid("FORGE-16: invalid remote repository address"));
+        };
+        let path = raw_path.trim_end_matches('/');
+        if host.is_empty()
+            || path.is_empty()
+            || host.chars().any(char::is_whitespace)
+            || path.contains('\\')
+            || path.contains("//")
+            || path.split('/').any(|seg| seg == "." || seg == "..")
+        {
+            return Err(invalid(
+                "FORGE-16: remote repository address has an empty or ambiguous path",
+            ));
+        }
+        let path = path.strip_prefix('/').unwrap_or(path);
+        Ok(format!("ssh://{}/{path}", host.to_ascii_lowercase()))
+    } else {
+        canonical_local_path(std::path::Path::new(trimmed))
+    }
+}
+
+fn canonical_local_path(path: &std::path::Path) -> Result<String> {
+    if !path.is_absolute() {
+        return Err(invalid(
+            "FORGE-16: local repository endpoint must be an absolute path",
+        ));
+    }
+    let resolved = if path.exists() {
+        std::fs::canonicalize(path)
+            .map_err(|_| invalid("FORGE-16: could not canonicalize local repository path"))?
+    } else {
+        for comp in path.components() {
+            if matches!(
+                comp,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            ) {
+                return Err(invalid(
+                    "FORGE-16: non-existent local repository path must not contain '.' or '..'",
+                ));
+            }
+        }
+        path.to_path_buf()
+    };
+    let s = resolved
+        .to_str()
+        .ok_or_else(|| invalid("FORGE-16: local repository path must be valid UTF-8"))?;
+    let trimmed = if s.len() > 1 {
+        s.trim_end_matches('/')
+    } else {
+        s
+    };
+    Ok(format!("file:{trimmed}"))
 }
 
 /// Rewrite bare `#<n>` references inside a fork title to `<repo>!<n>` (FORGE-11) so only

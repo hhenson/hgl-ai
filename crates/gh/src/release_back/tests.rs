@@ -4721,9 +4721,21 @@ async fn expired_claim_fork_push_cannot_overwrite_successor_epoch_after_ttl() {
     });
 
     // Wait until Claimant 1 has acquired the transition claim and is paused right before its
-    // first fork-epoch Git push, then let Claimant 1's claim expire past `locks_max_age = 1s`.
+    // first fork-epoch Git push, then wait for Claimant 1's claim to expire past `locks_max_age = 1s`.
     entered_rx.await.unwrap();
-    tokio::time::sleep(Duration::from_millis(1250)).await;
+    let expiry_deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while bus
+        .lock_get(&super::store::claim_key("claim-ttl"))
+        .await
+        .unwrap()
+        .is_some()
+    {
+        assert!(
+            std::time::Instant::now() < expiry_deadline,
+            "claimant-1 transition claim did not expire within 4s"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     // Claimant 2 acquires the expired transition claim and completes takeover cleanly.
     let l2 = store
@@ -4818,14 +4830,14 @@ async fn fork_bound_lease_rejects_none_or_wrong_fork_across_takeover_and_expiry(
         .err()
         .expect("None takeover of fork-bound memory lease must fail")
         .to_string();
-    assert!(err.contains("is bound to fork"), "{err}");
+    assert!(err.contains("is bound to a fork endpoint"), "{err}");
     let err = mem
         .take_over_release_lease("bound-mem", "h2", "h1", Some(&other_ep))
         .await
         .err()
         .expect("wrong-fork takeover of fork-bound memory lease must fail")
         .to_string();
-    assert!(err.contains("is bound to fork"), "{err}");
+    assert!(err.contains("is bound to a fork endpoint"), "{err}");
     m1.release().await.unwrap();
     let err = mem
         .acquire_release_lease("bound-mem", "h2", None)
@@ -4833,7 +4845,7 @@ async fn fork_bound_lease_rejects_none_or_wrong_fork_across_takeover_and_expiry(
         .err()
         .expect("None acquire after fork-bound memory lease must fail")
         .to_string();
-    assert!(err.contains("is bound to fork"), "{err}");
+    assert!(err.contains("is bound to a fork endpoint"), "{err}");
     let m2 = mem
         .acquire_release_lease("bound-mem", "h2", Some(&fork_ep))
         .await
@@ -4864,7 +4876,10 @@ async fn fork_bound_lease_rejects_none_or_wrong_fork_across_takeover_and_expiry(
         .err()
         .expect("takeover with None on fork-bound lease must be refused")
         .to_string();
-    assert!(none_err.contains("is bound to fork"), "{none_err}");
+    assert!(
+        none_err.contains("is bound to a fork endpoint"),
+        "{none_err}"
+    );
     assert_eq!(
         bus.lock_get(&lease_key("fork-bound"))
             .await
@@ -4882,7 +4897,10 @@ async fn fork_bound_lease_rejects_none_or_wrong_fork_across_takeover_and_expiry(
         .err()
         .expect("takeover with different fork endpoint must be refused")
         .to_string();
-    assert!(wrong_err.contains("is bound to fork"), "{wrong_err}");
+    assert!(
+        wrong_err.contains("is bound to a fork endpoint"),
+        "{wrong_err}"
+    );
     assert_eq!(
         bus.lock_get(&lease_key("fork-bound"))
             .await
@@ -4939,7 +4957,7 @@ async fn fork_bound_lease_rejects_none_or_wrong_fork_across_takeover_and_expiry(
         .expect("re-acquire with None after fork-bound lease must be refused")
         .to_string();
     assert!(
-        reacquire_none.contains("is bound to fork"),
+        reacquire_none.contains("is bound to a fork endpoint"),
         "{reacquire_none}"
     );
     let reacquire_wrong = store
@@ -4949,7 +4967,7 @@ async fn fork_bound_lease_rejects_none_or_wrong_fork_across_takeover_and_expiry(
         .expect("re-acquire with wrong fork must be refused")
         .to_string();
     assert!(
-        reacquire_wrong.contains("is bound to fork"),
+        reacquire_wrong.contains("is bound to a fork endpoint"),
         "{reacquire_wrong}"
     );
     assert!(
@@ -4966,4 +4984,344 @@ async fn fork_bound_lease_rejects_none_or_wrong_fork_across_takeover_and_expiry(
         .await
         .unwrap();
     l3.release().await.unwrap();
+}
+
+/// Review 5955 P1 #1 (`store.rs:658`), P1 #2 (`store.rs:675`, `release_fence.rs:219`), and
+/// P2 (`git.rs:539-542`, `release_fence.rs:168-196`):
+/// 1. Transport-specific repository identity: distinct bare repos `Alpha.git`, `alpha.git`, and
+///    `alpha` produce distinct fork bindings; a successor passing `alpha.git` against a lease
+///    bound to `Alpha.git` is refused without mutating either fork or `HGL_BUILD` / `HGL_LOCKS`.
+///    HTTPS paths also preserve case and `.git` while host/default-port fold per RFC 3986.
+/// 2. Credential-free durable bindings & diagnostics: URLs with embedded credentials/userinfo,
+///    query parameters, or fragments are rejected before acquisition/takeover, and neither
+///    secrets nor raw URLs leak into errors or `HGL_BUILD/release-back-epoch.<repo>`.
+/// 3. Post-snapshot claim revalidation across `HGL_LOCKS` bucket recreation: deleting and
+///    recreating `HGL_LOCKS` between pre-check and destination snapshot (with a successor
+///    taking ownership in the new bucket) causes BOTH `advance_fork_epoch` AND
+///    `Bus::release_back_epoch_advance` to fail with `LeaseLost` before dispatching their
+///    conditional writes, leaving the successor's fork ref and hub epoch untouched.
+#[tokio::test]
+async fn fork_identity_preserves_case_rejects_credentials_and_revalidates_claim_across_bucket_recreation()
+ {
+    use super::canonical_fork_identity;
+    use super::git::ReleaseWorkspace;
+    use super::store::{claim_key, lease_key};
+    use crate::Error;
+
+    // 1. Transport-specific repository identity (local case + `.git` + HTTPS).
+    let dir = tempfile::tempdir().unwrap();
+    let upper_git = dir.path().join("Alpha.git");
+    let lower_git = dir.path().join("alpha.git");
+    let lower_plain = dir.path().join("alpha");
+    for p in [&upper_git, &lower_git, &lower_plain] {
+        run_git(dir.path(), &["init", "--bare", "-q", p.to_str().unwrap()]);
+    }
+    let id_upper = canonical_fork_identity(upper_git.to_str().unwrap()).unwrap();
+    let id_lower = canonical_fork_identity(lower_git.to_str().unwrap()).unwrap();
+    let id_plain = canonical_fork_identity(lower_plain.to_str().unwrap()).unwrap();
+    let id_upper_file_url =
+        canonical_fork_identity(&format!("file://{}", upper_git.display())).unwrap();
+    assert_eq!(id_upper, id_upper_file_url);
+    assert_ne!(
+        id_upper, id_lower,
+        "Alpha.git and alpha.git must have distinct identities"
+    );
+    assert_ne!(
+        id_lower, id_plain,
+        "alpha.git and alpha must have distinct identities"
+    );
+
+    // HTTPS preserves exact path case and `.git`, while folding host & default port.
+    assert_eq!(
+        canonical_fork_identity("https://FORGE.EXAMPLE.INVALID:443/Org/Alpha.git/").unwrap(),
+        canonical_fork_identity("https://forge.example.invalid/Org/Alpha.git").unwrap()
+    );
+    assert_ne!(
+        canonical_fork_identity("https://forge.example.invalid/Org/Alpha.git").unwrap(),
+        canonical_fork_identity("https://forge.example.invalid/Org/alpha.git").unwrap()
+    );
+    assert_ne!(
+        canonical_fork_identity("https://forge.example.invalid/Org/alpha.git").unwrap(),
+        canonical_fork_identity("https://forge.example.invalid/Org/alpha").unwrap()
+    );
+    // Ambiguous traversal & relative paths are rejected.
+    assert!(canonical_fork_identity("https://forge.example.invalid/org/../other/a.git").is_err());
+    assert!(canonical_fork_identity("./relative/alpha.git").is_err());
+
+    // 2. Credential-bearing URLs rejected without leaking secrets into errors or durable state.
+    let secret_urls = [
+        "https://bot:super-secret-pw@forge.example.invalid/org/alpha.git",
+        "https://forge.example.invalid/org/alpha.git?token=top-secret-tok",
+        "https://forge.example.invalid/org/alpha.git#frag-secret",
+        "ssh://user:ssh-secret@forge.example.invalid/org/alpha.git",
+        "git@forge.example.invalid:org/alpha.git",
+    ];
+    for bad in secret_urls {
+        let err = canonical_fork_identity(bad).unwrap_err().to_string();
+        assert!(
+            !err.contains("super-secret-pw")
+                && !err.contains("top-secret-tok")
+                && !err.contains("frag-secret")
+                && !err.contains("ssh-secret"),
+            "error leaked URL secret: {err}"
+        );
+    }
+
+    let Some(hub) = crate::live_tests::hub() else {
+        return;
+    };
+    let bus = hgl_ai_bus::Bus::connect_url(hub.url_for_test(), None)
+        .await
+        .unwrap();
+    bus.provision().await.unwrap();
+    let store = BusReleaseStore::new(&bus);
+
+    // Acquire with `Alpha.git`; takeover with `alpha.git` MUST FAIL, preserving `Alpha.git`!
+    let ep_upper = GitEndpoint::unauthenticated(format!("file://{}", upper_git.display()));
+    let ep_lower = GitEndpoint::unauthenticated(format!("file://{}", lower_git.display()));
+    let l_upper = store
+        .acquire_release_lease("case-id", "holder-1", Some(&ep_upper))
+        .await
+        .unwrap();
+    let ws_check = ReleaseWorkspace::new().await.unwrap();
+    let (upper_epoch_before, _) = ws_check.read_fork_epoch(&ep_upper).await.unwrap().unwrap();
+    assert!(ws_check.read_fork_epoch(&ep_lower).await.unwrap().is_none());
+
+    let mismatch_err = store
+        .take_over_release_lease("case-id", "holder-2", "holder-1", Some(&ep_lower))
+        .await
+        .err()
+        .expect("takeover with alpha.git against Alpha.git binding must fail")
+        .to_string();
+    assert!(
+        mismatch_err.contains("is bound to a fork endpoint"),
+        "{mismatch_err}"
+    );
+    assert!(
+        !mismatch_err.contains(upper_git.to_str().unwrap()),
+        "mismatch diagnostic must not interpolate bound URL/path: {mismatch_err}"
+    );
+    assert_eq!(
+        bus.lock_get(&lease_key("case-id"))
+            .await
+            .unwrap()
+            .unwrap()
+            .holder,
+        "holder-1"
+    );
+    assert_eq!(
+        ws_check
+            .read_fork_epoch(&ep_upper)
+            .await
+            .unwrap()
+            .unwrap()
+            .0,
+        upper_epoch_before
+    );
+    assert!(ws_check.read_fork_epoch(&ep_lower).await.unwrap().is_none());
+
+    // Credential-bearing URL passed to acquire or takeover fails BEFORE mutating bus/locks.
+    let cred_ep = GitEndpoint::unauthenticated(
+        "https://bot:super-secret-pw@forge.example.invalid/org/alpha.git",
+    );
+    let cred_err = store
+        .acquire_release_lease("cred-repo", "holder-1", Some(&cred_ep))
+        .await
+        .err()
+        .expect("credential-bearing fork URL must be rejected")
+        .to_string();
+    assert!(!cred_err.contains("super-secret-pw"), "{cred_err}");
+    assert!(
+        bus.release_back_epoch_current("cred-repo")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        bus.lock_get(&lease_key("cred-repo"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let _ = l_upper.release().await;
+
+    // 3a. Bucket recreation during `advance_fork_epoch` (`git.rs:539-542`):
+    //     Old claimant holds `claim1` in bucket I1, passes pre-check, then `HGL_LOCKS` is deleted
+    //     and recreated as bucket I2 where successor installs `E2 (locks = I2)`. When old claimant
+    //     resumes, it reads `E2 (locks = I2)` as its snapshot, then post-snapshot `confirm_claim()`
+    //     detects bucket recreation (`I1 != I2`) and aborts BEFORE `git push`, leaving `E2` intact!
+    let fork_recreate = GitFixture::new("recreate-git-fork");
+    fork_recreate.commit_file("a.txt", "0\n", "init");
+    let fork_recreate_ep = GitEndpoint::unauthenticated(fork_recreate.url());
+
+    let claim1 = tokio::sync::Mutex::new(
+        bus.lock_acquire(&claim_key("recreate-git"), "old-claimant")
+            .await
+            .unwrap(),
+    );
+    let (old_locks_id, old_claim_gen) = {
+        let g = claim1.lock().await;
+        (g.identity().to_string(), g.generation())
+    };
+    let (snap_entered_tx, snap_entered_rx) = tokio::sync::oneshot::channel();
+    let (snap_go_tx, snap_go_rx) = tokio::sync::oneshot::channel();
+    let ep_bg = fork_recreate_ep.clone();
+    let mut snap_entered_tx = Some(snap_entered_tx);
+    let mut snap_go_rx = Some(snap_go_rx);
+    let git_task = tokio::spawn(async move {
+        let ws = ReleaseWorkspace::new().await.unwrap();
+        ws.advance_fork_epoch_with_hooks(
+            &ep_bg,
+            "old-claimant",
+            &old_locks_id,
+            old_claim_gen,
+            1,
+            || async {
+                let mut g = claim1.lock().await;
+                g.refresh()
+                    .await
+                    .map_err(|e| Error::LeaseLost(e.to_string()))
+            },
+            move || {
+                let tx = snap_entered_tx.take();
+                let rx = snap_go_rx.take();
+                async move {
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+            },
+            || async {},
+        )
+        .await
+    });
+
+    snap_entered_rx.await.unwrap();
+
+    // Delete & recreate `HGL_LOCKS` (brand-new bucket identity I2 != I1) and let successor win.
+    let nc = async_nats::connect(hub.url_for_test()).await.unwrap();
+    let js = async_nats::jetstream::new(nc);
+    js.delete_key_value(hgl_ai_proto::KV_LOCKS).await.unwrap();
+
+    let bus2 = hgl_ai_bus::Bus::connect_url(hub.url_for_test(), None)
+        .await
+        .unwrap();
+    bus2.provision().await.unwrap();
+    let store2 = BusReleaseStore::new(&bus2);
+    let l_succ = store2
+        .acquire_release_lease("recreate-git", "successor", Some(&fork_recreate_ep))
+        .await
+        .unwrap();
+    let succ_fork_epoch = l_succ.fork_epoch().unwrap();
+
+    // Resume old claimant: reads `succ_fork_epoch` (from bucket I2), then post-snapshot
+    // `confirm_claim()` fails BEFORE dispatching `git push`, leaving `succ_fork_epoch` untouched!
+    let _ = snap_go_tx.send(());
+    let old_git_err = git_task
+        .await
+        .unwrap()
+        .expect_err("old claimant must fail after HGL_LOCKS recreation");
+    assert!(
+        matches!(old_git_err, Error::LeaseLost(_)),
+        "expected Error::LeaseLost on bucket recreation, got {old_git_err:?}"
+    );
+    assert_eq!(
+        ws_check
+            .read_fork_epoch(&fork_recreate_ep)
+            .await
+            .unwrap()
+            .unwrap()
+            .0,
+        succ_fork_epoch,
+        "post-snapshot revalidation must prevent overwriting successor's fork epoch"
+    );
+    let _ = l_succ.release().await;
+
+    // 3b. Bucket recreation during `Bus::release_back_epoch_advance` (`release_fence.rs:168-196`):
+    //     Old claimant holds `claim2` in bucket I2, passes pre-check, then `HGL_LOCKS` is deleted
+    //     and recreated as bucket I3 where successor installs `HGL_BUILD/release-back-epoch.recreate-hub`.
+    //     Old claimant resumes, reads successor's snapshot, then post-snapshot `claim.refresh()`
+    //     fails BEFORE `publish_build_fenced`, leaving successor's hub epoch untouched!
+    let mut hub_claim = bus2
+        .lock_acquire(&claim_key("recreate-hub"), "old-hub-claimant")
+        .await
+        .unwrap();
+    let (h_entered_tx, h_entered_rx) = tokio::sync::oneshot::channel();
+    let (h_go_tx, h_go_rx) = tokio::sync::oneshot::channel();
+    let bus2_bg = hgl_ai_bus::Bus::connect_url(hub.url_for_test(), None)
+        .await
+        .unwrap();
+    let mut h_entered_tx = Some(h_entered_tx);
+    let mut h_go_rx = Some(h_go_rx);
+    let hub_task = tokio::spawn(async move {
+        bus2_bg
+            .release_back_epoch_advance_with_hook(
+                &mut hub_claim,
+                "recreate-hub",
+                "old-hub-claimant",
+                1,
+                None,
+                None,
+                move || {
+                    let tx = h_entered_tx.take();
+                    let rx = h_go_rx.take();
+                    async move {
+                        if let Some(tx) = tx {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                    }
+                },
+            )
+            .await
+    });
+
+    h_entered_rx.await.unwrap();
+
+    // Recreate `HGL_LOCKS` again (bucket I3 != I2) and let successor acquire & write hub epoch.
+    js.delete_key_value(hgl_ai_proto::KV_LOCKS).await.unwrap();
+    let bus3 = hgl_ai_bus::Bus::connect_url(hub.url_for_test(), None)
+        .await
+        .unwrap();
+    bus3.provision().await.unwrap();
+    let store3 = BusReleaseStore::new(&bus3);
+    let l_hub_succ = store3
+        .acquire_release_lease("recreate-hub", "hub-successor", None)
+        .await
+        .unwrap();
+    let succ_hub_epoch = bus3
+        .release_back_epoch_current("recreate-hub")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(succ_hub_epoch.holder, "hub-successor");
+    // Release the successor's lock so `lock_get` sees `None` and the old claimant MUST actually
+    // reach the destination snapshot and be stopped by post-snapshot `claim.refresh()`!
+    l_hub_succ.release().await.unwrap();
+
+    // Resume old hub claimant: reads successor's snapshot, then post-snapshot `claim.refresh()`
+    // fails with `BusError::LeaseLost` BEFORE publishing, preserving `succ_hub_epoch`!
+    let _ = h_go_tx.send(());
+    let old_hub_err = hub_task
+        .await
+        .unwrap()
+        .expect_err("old hub claimant must fail after HGL_LOCKS recreation");
+    assert!(
+        matches!(old_hub_err, hgl_ai_bus::BusError::LeaseLost { .. }),
+        "expected BusError::LeaseLost on bucket recreation, got {old_hub_err:?}"
+    );
+    assert_eq!(
+        bus3.release_back_epoch_current("recreate-hub")
+            .await
+            .unwrap()
+            .unwrap(),
+        succ_hub_epoch,
+        "post-snapshot revalidation must prevent overwriting successor's HGL_BUILD epoch"
+    );
 }
