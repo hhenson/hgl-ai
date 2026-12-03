@@ -54,12 +54,23 @@ impl<B: BusApi> Bridge<B> {
             return;
         }
         let seq = d.seq();
+        // A handle buffered before this bridge's confirmed ack of the same note: the
+        // note is done, and must not be held or run again (hgl-ai#731).
+        if seat.cfg.headless && st.watch.was_acked(seq) {
+            let _ = d.ack().await;
+            return;
+        }
         // A redelivery of a note already held: keep the newest handle, run it once.
         if let Some(p) = st.pending.iter_mut().find(|p| p.seq() == seq) {
             *p = d;
             return;
         }
+        if let Some((p, _)) = st.releasing.iter_mut().find(|(p, _)| p.seq() == seq) {
+            *p = d;
+            return;
+        }
         if let Some(p) = st.tick_batch.get_mut(&seq) {
+            // A settling entry stays: its ack may have been taken even so.
             *p = d;
             return;
         }
@@ -77,6 +88,22 @@ impl<B: BusApi> Bridge<B> {
         if !*self.power_awake.borrow() {
             st.deferred.push((d, Instant::now() + self.opts.hub_retry));
             return;
+        }
+        // The watchdog record may list this delivery from an earlier pass: drop it there
+        // before any path below acknowledges it (hgl-ai#731). The previous bridge's
+        // record is adopted first, so the removal is not undone by adopting it later.
+        if seat.cfg.headless {
+            let removed = match self.adopt_watch_record(seat.name(), st).await {
+                Ok(()) => {
+                    st.watch.adopted_owed.remove(&seq);
+                    !st.watch_lists(seq) || self.release_watch(seat, st).await
+                }
+                Err(_) => false,
+            };
+            if !removed {
+                st.deferred.push((d, Instant::now() + self.opts.hub_retry));
+                return;
+            }
         }
         tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %d.note().kind, from = %d.note().sender, "note");
         if (d.note().kind.ends_task() || d.note().branch.is_some() || d.note().pr.is_some())
@@ -107,7 +134,7 @@ impl<B: BusApi> Bridge<B> {
                         self.drop_assign(seat, d, &task, &why, st).await;
                         return;
                     }
-                    let _ = d.ack().await;
+                    self.ack_direct(seat, st, &d).await;
                     lock(&seat.failures).clear(seq);
                     return;
                 }
@@ -115,7 +142,7 @@ impl<B: BusApi> Bridge<B> {
                     // The end it made is recorded: a redelivery after a lost ack. Whatever
                     // runs in the task now is a restart, newer than this note.
                     tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %d.note().kind, %task, "an ending note whose end is recorded already; acked");
-                    let _ = d.ack().await;
+                    self.ack_direct(seat, st, &d).await;
                     return;
                 }
                 Ok(end) => {
@@ -152,7 +179,7 @@ impl<B: BusApi> Bridge<B> {
                 Ok(None) => {
                     if *control.borrow() != RunState::Serving || *seat.lost.borrow() {
                         st.pending.push(d);
-                    } else if seat.cfg.headless && self.defer_delivery(&d).await {
+                    } else if seat.cfg.headless && self.defer_delivery(st, &d).await {
                         st.tick_batch.insert(seq, d);
                     } else {
                         st.pending.push(d);
@@ -163,7 +190,7 @@ impl<B: BusApi> Bridge<B> {
                     st.deferred.push((d, Instant::now() + self.opts.hub_retry));
                 }
             }
-        } else if seat.cfg.headless && self.defer_delivery(&d).await {
+        } else if seat.cfg.headless && self.defer_delivery(st, &d).await {
             st.tick_batch.insert(seq, d);
         } else {
             st.pending.push(d);
@@ -294,7 +321,7 @@ impl<B: BusApi> Bridge<B> {
                             %task,
                             "reporting dropped assign: {e}"
                         );
-                        let _ = d.ack().await;
+                        self.ack_direct(seat, st, &d).await;
                         lock(&seat.failures).clear(seq);
                         return;
                     }
@@ -333,7 +360,7 @@ impl<B: BusApi> Bridge<B> {
             }
             lock(&seat.assign_drops).record(seq);
         }
-        let _ = d.ack().await;
+        self.ack_direct(seat, st, &d).await;
         lock(&seat.failures).clear(seq);
     }
 
@@ -373,7 +400,7 @@ impl<B: BusApi> Bridge<B> {
                 "a `{}` note without a task; acked",
                 note.kind
             );
-            let _ = d.ack().await;
+            self.ack_direct(seat, st, &d).await;
             return;
         };
         // A branch recorded in task.json is not enough: a turn may have checked out
@@ -421,7 +448,7 @@ impl<B: BusApi> Bridge<B> {
                 st.deferred.push((d, Instant::now() + self.opts.hub_retry));
                 return;
             }
-            let _ = d.ack().await;
+            self.ack_direct(seat, st, &d).await;
             lock(&seat.failures).clear(d.seq());
             return;
         }
@@ -494,7 +521,7 @@ impl<B: BusApi> Bridge<B> {
                 st.deferred.push((d, Instant::now() + self.opts.hub_retry));
                 return;
             }
-            let _ = d.ack().await;
+            self.ack_direct(seat, st, &d).await;
             lock(&seat.failures).clear(d.seq());
             return;
         }
@@ -513,11 +540,18 @@ impl<B: BusApi> Bridge<B> {
                 !protected && p.seq() < d.seq() && p.note().task().as_ref() == Some(&task)
             });
         st.pending = rest;
-        for p in moot {
+        for p in &moot {
             tracing::info!(target: "hgl_ai_bridge", seat = %seat.name(), seq = p.seq(), kind = %p.note().kind, %task, "a queued note of an ended task; acked");
-            let _ = p.ack().await;
             lock(&seat.failures).clear(p.seq());
         }
+        // Acked once the watchdog record drops them; until then no turn can start them.
+        self.release(
+            seat,
+            st,
+            moot.into_iter()
+                .map(|p| (p, crate::inbox_record::Release::Ack)),
+        )
+        .await;
         let mut removed = Vec::new();
         let mut errors = Vec::new();
         let mut cleared = Vec::new();
@@ -623,7 +657,7 @@ impl<B: BusApi> Bridge<B> {
         }
         match recorded {
             Ok(()) => {
-                let _ = d.ack().await;
+                self.ack_direct(seat, st, &d).await;
                 lock(&seat.failures).clear(d.seq());
             }
             Err(e) => {
@@ -772,8 +806,8 @@ impl<B: BusApi> Bridge<B> {
         }
     }
 
-    /// Terminate a note that failed `n` times and send it, with the reason, to the
-    /// controller as a `note`.
+    /// Report a note that failed `n` times, with the reason, to the controller as a
+    /// `note`. The caller terminates it.
     pub(super) async fn dead_letter(
         &self,
         seat: &Arc<SeatRt>,
@@ -783,7 +817,6 @@ impl<B: BusApi> Bridge<B> {
     ) {
         let note = d.note();
         let seq = d.seq();
-        let _ = d.term().await;
         lock(&seat.failures).clear(seq);
         tracing::error!(target: "hgl_ai_bridge", seat = %seat.name(), seq, kind = %note.kind, failures = n, "dead letter: {why}");
         if note.kind == Kind::Note && note.body.starts_with(DEAD_LETTER) {
