@@ -980,12 +980,12 @@ fn a_head_moved_mid_step_is_never_the_one_recorded_or_pushed() {
     assert_eq!((done.commit, done.head.as_str()), (None, owed.as_str()));
     assert_eq!(e.origin().as_deref(), Some(owed.as_str()));
     assert_eq!(e.record().pending, None);
-    // With changes: the commit's compare-and-set refuses the moved branch.
+    // With changes: the branch moved in the compare-and-set's window refuses it.
     e.git
         .run(&e.src(), ["reset", "--quiet", "--hard", &owed])
         .unwrap();
     e.write("b.txt", "two\n");
-    e.on_diff(&e.move_branch(&e.file.start));
+    e.at("--create-reflog", &e.move_branch(&e.file.start));
     match e.checkpoint("B").unwrap_err() {
         Refused::Blocked(why) => assert!(why.starts_with("HEAD moved"), "{why}"),
         other => panic!("{other:?}"),
@@ -1245,7 +1245,7 @@ fn the_index_is_installed_only_under_its_lock() {
     owned("another writer");
     let head = e.head();
     match e.checkpoint("B").unwrap_err() {
-        Refused::Blocked(why) => assert!(why.contains("index is locked"), "{why}"),
+        Refused::Blocked(why) => assert!(why.contains("locked by a running git"), "{why}"),
         other => panic!("{other:?}"),
     }
     assert_eq!(e.head(), head, "not committed");
@@ -1453,74 +1453,107 @@ impl Env {
     }
 }
 
-/// Review 16151 P1: a checkout switched to another branch as the step reads its head: the
-/// task branch's own tip is the one read, the side branch's commit is never pushed to the
-/// task branch, and its changes are not committed there.
+/// Review 16151/16264 P1: a checkout switch tried while the step reads its head and stages
+/// cannot run (the step holds `index.lock` and `HEAD.lock`): the task branch's own tip and
+/// tree are the ones committed and pushed.
 #[test]
 fn a_switched_checkout_lends_neither_its_commit_nor_its_changes() {
     let e = env();
     let own = commit(&e.git, &e.src(), "a.txt", "one\n", "agent commit");
-    let s_txt = e.src().join("s.txt");
+    e.git
+        .run(&e.src(), ["branch", "side", &e.file.start])
+        .unwrap();
+    e.at("update-ref", &e.tried("checkout -q side", "tried-1"));
+    let done = e.turn_end().unwrap();
+    e.failed_on_a_lock("tried-1");
+    assert_eq!((done.head.as_str(), done.pushed), (own.as_str(), true));
+    let on = e.git.run(&e.src(), ["symbolic-ref", "HEAD"]).unwrap();
+    assert_eq!(on.trim(), format!("refs/heads/{}", e.file.local().unwrap()));
+    // While staging, too: a same-commit switch cannot run, the commit is the task tree's.
+    e.git.run(&e.src(), ["branch", "-f", "side", &own]).unwrap();
+    e.write("b.txt", "two\n");
+    e.at("add", &e.tried("checkout -q side", "tried-2"));
+    let done = e.checkpoint("B").unwrap();
+    e.failed_on_a_lock("tried-2");
+    assert_eq!(e.rev(&e.src(), &format!("{}^", done.head)), own);
+    assert_eq!(e.branch_tip(), done.head);
+    assert_eq!(e.status(), "");
+    // A switch that needs only HEAD (`symbolic-ref`) cannot run while the step stages.
+    e.write("c.txt", "three\n");
     e.at(
-        "update-ref",
-        &format!(
-            "{}echo side > '{}'\n{}{}",
-            e.user_git("checkout -q -b side"),
-            s_txt.display(),
-            e.user_git("add s.txt"),
-            e.user_git("commit -q -m side")
-        ),
+        "add",
+        &e.tried("symbolic-ref HEAD refs/heads/side", "tried-5"),
     );
-    match e.turn_end().unwrap_err() {
-        Refused::Blocked(why) => assert!(why.contains("no longer on the task branch"), "{why}"),
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(e.branch_tip(), own);
-    assert_eq!((e.origin(), e.pushes()), (None, 0));
+    let done = e.checkpoint("C").unwrap();
+    e.failed_on_a_lock("tried-5");
+    assert_eq!(e.branch_tip(), done.head);
+    let on = e.git.run(&e.src(), ["symbolic-ref", "HEAD"]).unwrap();
+    assert_eq!(on.trim(), format!("refs/heads/{}", e.file.local().unwrap()));
 }
 
-/// Review 16151 P1: a same-commit switch with changes in the tree: the commit is refused
-/// and the side branch's index is not replaced.
+/// Review 16264 P1/P2: the one window where `HEAD.lock` is let go, the branch's
+/// compare-and-set: HEAD switched there (at the same commit) fails the step with the
+/// journal kept and the other branch's index untouched; back on the task branch, the next
+/// step finishes the commit.
 #[test]
 fn a_same_commit_switch_keeps_the_commit_out_of_the_other_index() {
     let e = env();
+    let index = e.git_dir().join("index");
+    e.git.run(&e.src(), ["branch", "side"]).unwrap();
     e.write("b.txt", "two\n");
-    e.at("update-ref", &e.user_git("checkout -q -b side"));
-    let tip = e.branch_tip();
-    match e.turn_end().unwrap_err() {
-        Refused::Blocked(why) => assert!(why.contains("no longer on the task branch"), "{why}"),
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(e.branch_tip(), tip);
-    assert_eq!(e.status(), "?? b.txt\n", "nothing staged in side's index");
-    assert_eq!(e.record().committing, None);
+    let before = std::fs::read(&index).unwrap();
+    e.at(
+        "--create-reflog",
+        &e.user_git("symbolic-ref HEAD refs/heads/side"),
+    );
+    let err = e
+        .trees
+        .work_turn_end(&e.dir, &e.file, &rules())
+        .unwrap_err();
+    assert!(err.to_string().contains("the journal is kept"), "{err}");
+    let made = e.branch_tip();
+    assert_eq!(
+        std::fs::read(&index).unwrap(),
+        before,
+        "side's index untouched"
+    );
+    assert_eq!(e.record().committing.map(|j| j.commit), Some(made.clone()));
     assert_eq!(e.pushes(), 0);
+    // Still off the branch: refused, the journal kept.
+    assert!(matches!(e.turn_end().unwrap_err(), Refused::Blocked(_)));
+    assert!(e.record().committing.is_some());
+    let local = e.file.local().unwrap().to_string();
+    e.git
+        .run(
+            &e.src(),
+            ["symbolic-ref", "HEAD", &format!("refs/heads/{local}")],
+        )
+        .unwrap();
+    let done = e.turn_end().unwrap();
+    assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
+    assert_eq!(e.status(), "");
+    assert_eq!(e.record().committing, None);
 }
 
-/// Review 16151 P1: recovery does not install a journaled commit's index into a checkout
-/// switched (at the same commit) to another branch.
+/// Review 16151/16264 P1: a switch tried while recovery holds the checkout cannot run;
+/// recovery finishes the journaled commit on the task branch.
 #[test]
 fn recovery_keeps_the_index_of_a_switched_checkout() {
     let e = env();
     e.write("a.txt", "one\n");
     e.stopped_at(Until::Ref);
     let made = e.head();
-    let index = e.git_dir().join("index");
-    let before = std::fs::read(&index).unwrap();
-    e.at("rev-parse", &e.user_git("checkout -q -b side"));
+    e.at("rev-parse", &e.tried("checkout -q -b side", "tried-3"));
     let done = e.turn_end().unwrap();
+    e.failed_on_a_lock("tried-3");
     assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
     let on = e.git.run(&e.src(), ["symbolic-ref", "HEAD"]).unwrap();
-    assert_eq!(on.trim(), "refs/heads/side");
-    assert_eq!(
-        std::fs::read(&index).unwrap(),
-        before,
-        "side's index was not replaced"
-    );
+    assert_eq!(on.trim(), format!("refs/heads/{}", e.file.local().unwrap()));
+    assert_eq!(e.status(), "");
 }
 
-/// Review 16151 P1: a merge aborted between the commit's preparation and the branch move is
-/// not committed.
+/// Review 16151/16264 P1: a merge abort tried while the step stages cannot run, and a merge
+/// state that disappears in the branch move's window (not by git) leaves the index as it is.
 #[test]
 fn an_aborted_merge_is_not_committed() {
     let e = env();
@@ -1540,19 +1573,33 @@ fn an_aborted_merge_is_not_committed() {
     e.git
         .run(&src, ["commit", "--quiet", "-am", "ours"])
         .unwrap();
-    let parent = e.head();
     assert!(!e.git.output(&src, ["merge", "side"]).unwrap().ok);
     e.write("c.txt", "both\n");
     e.git.run(&src, ["add", "c.txt"]).unwrap();
-    let pushed = e.pushes();
-    e.at("commit-tree", &e.user_git("merge --abort"));
-    match e.turn_end().unwrap_err() {
-        Refused::Blocked(why) => assert!(why.contains("merge state changed"), "{why}"),
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(e.branch_tip(), parent);
-    assert!(!e.git_dir().join("MERGE_HEAD").exists());
-    assert_eq!(e.pushes(), pushed);
+    e.at("commit-tree", &e.tried("merge --abort", "tried-4"));
+    let index = e.git_dir().join("index");
+    let merge_head = e.git_dir().join("MERGE_HEAD");
+    e.at(
+        "--create-reflog",
+        &format!("rm -f '{}'\n", merge_head.display()),
+    );
+    let before = std::fs::read(&index).unwrap();
+    let done = e.turn_end().unwrap();
+    e.failed_on_a_lock("tried-4");
+    let parents = e
+        .git
+        .run(&src, ["rev-list", "--parents", "-n1", &done.head])
+        .unwrap();
+    assert_eq!(
+        parents.split_whitespace().count(),
+        3,
+        "the merge, as staged"
+    );
+    assert_eq!(
+        std::fs::read(&index).unwrap(),
+        before,
+        "not installed: its merge state went"
+    );
 }
 
 /// Review 16151 P2: a step killed holding its own `index.lock` (here, before installing the
@@ -1561,17 +1608,38 @@ fn an_aborted_merge_is_not_committed() {
 fn a_steps_own_abandoned_index_lock_is_recovered() {
     let e = env();
     let lock = e.git_dir().join("index.lock");
+    let head_lock = e.git_dir().join("HEAD.lock");
     e.write("a.txt", "one\n");
     e.stopped_at(Until::Locked);
     let made = e.head();
-    assert!(lock.exists(), "left by the killed step");
+    // Review 16264 P2: both locks the killed step held carry its mark from the moment
+    // they appeared (published whole by a hard link).
+    for l in [&lock, &head_lock] {
+        assert!(
+            is_marked(l),
+            "{} left by the killed step, marked",
+            l.display()
+        );
+    }
     let done = e.turn_end().unwrap();
     assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
-    assert!(!lock.exists());
+    assert!(!lock.exists() && !head_lock.exists());
     assert_eq!(e.status(), "");
     let again = e.turn_end().unwrap();
     assert_eq!((again.commit, again.pushed), (None, false));
     assert_eq!(e.pushes(), 1);
+    // Git's own locks (an empty index.lock just created, a HEAD.lock naming a ref) are kept.
+    for (l, text) in [(&lock, ""), (&head_lock, "ref: refs/heads/other\n")] {
+        std::fs::write(l, text).unwrap();
+        e.write("b.txt", "two\n");
+        match e.checkpoint("B").unwrap_err() {
+            Refused::Blocked(why) => assert!(why.contains("locked by a running git"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(l).unwrap(), text, "git's lock kept");
+        std::fs::remove_file(l).unwrap();
+    }
+    assert!(e.checkpoint("B").unwrap().pushed);
 }
 
 /// Review 16151 P2: a merge made with `--autostash`: the commit's cleanup keeps the stashed
@@ -1643,4 +1711,28 @@ fn recovery_keeps_the_journal_until_its_ancestry_lookups_succeed() {
     assert_eq!(rec.pushed.as_deref(), Some(pushed.as_str()));
     let done = e.turn_end().unwrap();
     assert_eq!((done.head.as_str(), done.pushed), (made.as_str(), true));
+}
+
+impl Env {
+    /// A script that runs `cmd` as a user would and records its exit code in `<name>` and
+    /// its stderr in `<name>.err`; and the check that it failed on one of git's locks.
+    fn tried(&self, cmd: &str, name: &str) -> String {
+        let out = self.root.join(name);
+        format!(
+            "{} 2>'{}.err'; echo $? > '{}'\n",
+            self.user_git(cmd).trim_end(),
+            out.display(),
+            out.display()
+        )
+    }
+    fn failed_on_a_lock(&self, name: &str) {
+        let out = self.root.join(name);
+        let code = std::fs::read_to_string(&out).unwrap();
+        let err = std::fs::read_to_string(out.with_extension("err")).unwrap_or_default();
+        assert_ne!(code.trim(), "0", "{name} ran: {err}");
+        assert!(
+            err.contains(".lock': File exists"),
+            "{name} failed otherwise: {err}"
+        );
+    }
 }

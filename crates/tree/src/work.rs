@@ -248,7 +248,7 @@ pub(crate) enum Until {
     /// After the branch moved, before the index and the debt are written.
     #[cfg(test)]
     Ref,
-    /// After the branch moved, holding the index lock, before the index is replaced.
+    /// After the branch moved, holding both locks, before the index is replaced.
     #[cfg(test)]
     Locked,
     /// After the index was replaced, before the debt is written.
@@ -532,11 +532,34 @@ impl Trees {
             rec.pending = None;
             rec.committing = None;
         }
+        // The checkout is the step's from here: git's own `index.lock` and `HEAD.lock` are
+        // held through the checks, the staging, the branch move and the index installation,
+        // so no checkout, branch switch, merge, abort or staging of anyone else's runs
+        // between them. Only `HEAD.lock` is let go, for the branch's compare-and-set (git
+        // locks HEAD to log it), and taken again before HEAD is trusted.
+        let Some(mut locks) = CheckoutLocks::take(&git_dir)? else {
+            let why = "the index or HEAD is locked by a running git";
+            return if rec.committing.is_some() {
+                Err(TreeError::Invalid(format!("{why}; the journal is kept")))
+            } else {
+                Ok(Err(Refused::Blocked(why.into())))
+            };
+        };
+        if !locks.on_branch(local)? {
+            // A journal stays: back on the branch, the next step resumes it.
+            return Ok(Err(Refused::Blocked(format!(
+                "HEAD is not on the tree's own branch {}",
+                single_line(local, MAX_LABEL)
+            ))));
+        }
         // A commit a stopped step journaled: finished, or found never applied.
         if let Some(j) = rec.committing.clone() {
-            self.finish_journal(dir, &src, &git_dir, local, &j, rec)?;
+            self.finish_journal(dir, &src, &git_dir, local, &j, rec, &mut locks)?;
         }
-        let merging = git_dir.join("MERGE_HEAD").is_file();
+        // The merge state, read once under the locks: the commit is made of it and the
+        // branch moves only while it is exactly this.
+        let merge = merge_heads(&git_dir)?;
+        let merging = merge.is_some();
         if let Some(op) = operation(&git_dir).filter(|op| *op != "merge") {
             return Ok(Err(Refused::Blocked(format!("a {op} is in progress"))));
         }
@@ -552,12 +575,9 @@ impl Trees {
         if !unmerged.is_empty() {
             return Ok(Err(Refused::Conflict(unmerged)));
         }
-        // The head every later check and the commit are made on, pinned as it is read (one
-        // ref update resolves HEAD and writes the pin), so a rewind and a gc meanwhile
-        // cannot prune it; HEAD is not read again.
+        // The task branch's own tip, pinned as it is read (one ref update): a rewind and a
+        // gc meanwhile cannot prune it, and HEAD (verified above, held since) lends nothing.
         let pin = format!("{HEAD_REF}/{local}");
-        // The task branch's own tip, never HEAD: a checkout switched meanwhile (to another
-        // branch, even at the same commit) cannot lend its commit.
         self.git.run(
             &src,
             args(&[
@@ -598,9 +618,16 @@ impl Trees {
         let head = match &journal {
             None => {
                 let _ = std::fs::remove_file(&staged);
+                drop(locks);
                 before
             }
             Some(j) => {
+                if j.merged != merge.clone().unwrap_or_default() {
+                    let _ = std::fs::remove_file(&staged);
+                    return Ok(Err(Refused::Blocked(
+                        "the merge state changed during the step".into(),
+                    )));
+                }
                 // Pinned and journaled before the branch moves (PC-10): a step stopped from
                 // here on finds it, and the pin keeps it reachable until it is paid.
                 self.keep(&src, local, Some(&j.commit))?;
@@ -610,18 +637,32 @@ impl Trees {
                 if until == Until::Journal {
                     return Err(TreeError::Invalid("stopped after the journal".into()));
                 }
-                let applied = self.apply(&src, &git_dir, local, j, Some(&staged), true, until);
-                let _ = std::fs::remove_file(&staged);
-                match applied? {
-                    Ok(()) => {}
-                    Err(why) => {
+                let moved = self.move_branch(&src, &git_dir, local, j, &mut locks, false, until);
+                match moved {
+                    Ok(Ok(())) => {}
+                    Ok(Err(why)) => {
                         // Never applied: the branch did not move. The changes are still in
                         // the tree; the journal and its pin go.
+                        let _ = std::fs::remove_file(&staged);
                         rec.committing = None;
                         write_work(dir, rec)?;
                         return Ok(Err(Refused::Blocked(why)));
                     }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&staged);
+                        return Err(e);
+                    }
                 }
+                #[cfg(test)]
+                if until == Until::Locked {
+                    // Killed holding both locks: they are left, as a dead process leaves them.
+                    std::mem::forget(locks);
+                    return Err(TreeError::Invalid("stopped holding the locks".into()));
+                }
+                let finished = self.finish_moved(&src, &git_dir, j, Some(&staged), &locks, until);
+                let _ = std::fs::remove_file(&staged);
+                finished?;
+                drop(locks);
                 j.commit.clone()
             }
         };
@@ -671,95 +712,100 @@ impl Trees {
         Ok(None)
     }
 
-    /// Move the branch to `j` and finish it, all under git's `index.lock`, taken
-    /// exclusively first, so no merge, checkout or staging runs between the checks and the
-    /// writes. Refused (`Ok(Err)`, nothing changed) when the lock is anyone else's, the
-    /// index has unmerged entries, a merge not `j`'s is in progress, or the branch is no
-    /// longer at `j`'s parent (`fresh`: the step that made `j`; else a recovery, which also
-    /// needs every path `j` changed to be in the tree as `j` left it). Then: compare-and-set
-    /// of the branch, `j`'s own merge state removed, and its own index (unchanged since, by
-    /// digest) replaced by `staged` or `j`'s tree.
+    /// Move the task branch from `j`'s parent to `j`, with both locks held: refused
+    /// (`Ok(Err)`, nothing changed) with unmerged entries, a merge state other than exactly
+    /// `j`'s, the branch no longer at `j`'s parent, or (`replay`, a recovery) a tree that no
+    /// longer holds every path `j` changed. `HEAD.lock` is let go for the compare-and-set
+    /// and taken again; HEAD no longer on the task branch then, or its lock busy, fails the
+    /// step with the journal kept.
     #[allow(clippy::too_many_arguments)]
-    fn apply(
+    fn move_branch(
         &self,
         src: &Path,
         git_dir: &Path,
         local: &str,
         j: &Journal,
-        staged: Option<&Path>,
-        fresh: bool,
+        locks: &mut CheckoutLocks,
+        replay: bool,
         until: Until,
     ) -> Result<std::result::Result<(), String>> {
         let _ = until;
-        let Some(lock) = IndexLock::take(git_dir)? else {
-            return Ok(Err("the index is locked by a running git".into()));
-        };
-        // The checkout is still the task branch's: its index is the one to replace.
-        let on = self.git.output(src, ["symbolic-ref", "--quiet", "HEAD"])?;
-        if on.stdout.trim() != format!("refs/heads/{local}") {
-            return Ok(Err("HEAD is no longer on the task branch".into()));
-        }
         if self.has_unmerged(src)? {
             return Ok(Err("the index has unmerged entries".into()));
         }
-        let merge = merge_heads(git_dir)?;
-        if merge.as_ref().is_some_and(|m| *m != j.merged) {
-            return Ok(Err("a merge other than the commit's is in progress".into()));
+        let expected = (!j.merged.is_empty()).then(|| j.merged.clone());
+        if merge_heads(git_dir)? != expected {
+            return Ok(Err("the merge state changed during the step".into()));
         }
         let head = self.rev(src, format!("refs/heads/{local}"))?;
-        if head != j.commit {
-            // Moving the branch needs the commit's own merge state, exactly: a merge
-            // aborted meanwhile is not committed.
-            let expected = (!j.merged.is_empty()).then(|| j.merged.clone());
-            if merge != expected {
-                return Ok(Err("the merge state changed during the commit".into()));
-            }
-            if head != j.parent {
-                return Ok(Err(format!(
-                    "HEAD moved from {} during the commit",
-                    j.parent
-                )));
-            }
-            if !fresh && !self.tree_holds(src, git_dir, j)? {
-                return Ok(Err("the tree no longer holds the commit's changes".into()));
-            }
-            let moved = self.git.output(
-                src,
-                args(&[
-                    "update-ref",
-                    "--create-reflog",
-                    "-m",
-                    "hgl-ai work: commit",
-                    &format!("refs/heads/{local}"),
-                    &j.commit,
-                    &j.parent,
-                ]),
-            )?;
-            if !moved.ok {
-                return Ok(Err(format!(
-                    "HEAD moved from {} during the commit",
-                    j.parent
-                )));
-            }
+        if head != j.parent {
+            return Ok(Err(format!(
+                "HEAD moved from {} during the commit",
+                j.parent
+            )));
+        }
+        if replay && !self.tree_holds(src, git_dir, j)? {
+            return Ok(Err("the tree no longer holds the commit's changes".into()));
+        }
+        locks.release_head();
+        let moved = self.git.output(
+            src,
+            args(&[
+                "update-ref",
+                "--create-reflog",
+                "-m",
+                "hgl-ai work: commit",
+                &format!("refs/heads/{local}"),
+                &j.commit,
+                &j.parent,
+            ]),
+        )?;
+        if !moved.ok {
+            return Ok(Err(format!(
+                "HEAD moved from {} during the commit",
+                j.parent
+            )));
         }
         #[cfg(test)]
         if until == Until::Ref {
             return Err(TreeError::Invalid("stopped after the branch moved".into()));
         }
-        if !j.merged.is_empty() && merge_heads(git_dir)?.as_ref() == Some(&j.merged) {
-            // As `git merge --quit`: an autostash goes to the stash list, then the state.
-            self.save_autostash(src, git_dir)?;
-            for f in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"] {
-                let _ = std::fs::remove_file(git_dir.join(f));
-            }
+        if !locks.retake_head()? {
+            return Err(TreeError::Invalid(
+                "HEAD is locked by a running git after the branch moved; the journal is kept"
+                    .into(),
+            ));
         }
-        #[cfg(test)]
-        if until == Until::Locked {
-            // Killed holding its lock: the lock is left behind, as a dead process leaves it.
-            std::mem::forget(lock);
-            return Err(TreeError::Invalid("stopped holding the index lock".into()));
+        if !locks.on_branch(local)? {
+            return Err(TreeError::Invalid(
+                "HEAD left the task branch while it moved; the journal is kept".into(),
+            ));
         }
-        if file_hash(&git_dir.join("index"))? == j.index {
+        Ok(Ok(()))
+    }
+
+    /// The branch is at `j`, HEAD on it, both locks held: `j`'s index is installed (when
+    /// the index is still the one it was made from, by digest, and the merge state is still
+    /// exactly `j`'s), then `j`'s own merge state removed (a `MERGE_AUTOSTASH` saved to the
+    /// stash list first, as `git merge --quit` saves it). A merge state changed or gone, or
+    /// an index changed, is someone else's: left.
+    fn finish_moved(
+        &self,
+        src: &Path,
+        git_dir: &Path,
+        j: &Journal,
+        staged: Option<&Path>,
+        locks: &CheckoutLocks,
+        until: Until,
+    ) -> Result<()> {
+        let _ = until;
+        if self.has_unmerged(src)? {
+            return Ok(());
+        }
+        let merge = merge_heads(git_dir)?;
+        let own_merge = !j.merged.is_empty() && merge.as_ref() == Some(&j.merged);
+        let merge_as_made = own_merge || (j.merged.is_empty() && merge.is_none());
+        if merge_as_made && file_hash(&git_dir.join("index"))? == j.index {
             let read = private_index(git_dir, "read");
             let new = match staged {
                 Some(s) => s.to_path_buf(),
@@ -772,23 +818,31 @@ impl Trees {
                     read.clone()
                 }
             };
-            let installed = lock.install(&new);
+            let installed = locks.install(&new);
             let _ = std::fs::remove_file(&read);
             installed?;
+        }
+        if own_merge {
+            self.save_autostash(src, git_dir)?;
+            for f in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"] {
+                let _ = std::fs::remove_file(git_dir.join(f));
+            }
         }
         #[cfg(test)]
         if until == Until::Installed {
             return Err(TreeError::Invalid("stopped after the index".into()));
         }
-        Ok(Ok(()))
+        Ok(())
     }
 
-    /// Finish a journaled commit; it is owed in every case but one: refused while HEAD is
-    /// still at its parent (never applied, its changes gone or a merge of someone else's
-    /// in the way) it stays owed too, and a HEAD lacking it is then refused as rewritten
-    /// history. On the branch, or applied now ([`Trees::apply`]), its merge state and index
-    /// are finished. A lock busy with another git, or an ancestry lookup that fails, fails
-    /// the step and keeps the journal for the next one.
+    /// Finish a journaled commit, both locks held and HEAD on the task branch. On the
+    /// branch: its index and merge state are finished ([`Trees::finish_moved`]). At its
+    /// parent: applied again ([`Trees::move_branch`], with every path it changed still in
+    /// the tree) and finished, or left. It is owed in every case, and a HEAD lacking it is
+    /// then refused as rewritten history. A lock busy with another git, HEAD leaving the
+    /// branch while it moves, or an ancestry lookup that fails, fails the step and keeps the
+    /// journal for the next one.
+    #[allow(clippy::too_many_arguments)]
     fn finish_journal(
         &self,
         dir: &Path,
@@ -797,16 +851,17 @@ impl Trees {
         local: &str,
         j: &Journal,
         rec: &mut WorkRecord,
+        locks: &mut CheckoutLocks,
     ) -> Result<()> {
-        let head = self.rev(src, "HEAD")?;
-        if head == j.commit || head == j.parent {
-            match self.apply(src, git_dir, local, j, None, false, Until::Push)? {
-                Ok(()) => {}
-                Err(why) if why.starts_with("the index is locked") => {
-                    return Err(TreeError::Invalid(format!("{why}; the journal is kept")));
-                }
-                Err(_) => {}
-            }
+        let head = self.rev(src, format!("refs/heads/{local}"))?;
+        // On the branch already, or applied again now from its parent.
+        let on_branch = head == j.commit
+            || (head == j.parent
+                && self
+                    .move_branch(src, git_dir, local, j, locks, true, Until::Push)?
+                    .is_ok());
+        if on_branch {
+            self.finish_moved(src, git_dir, j, None, locks, Until::Push)?;
         }
         // Every ancestry lookup the record needs succeeds before the journal goes.
         let replaces = match &rec.pending {
@@ -1304,69 +1359,102 @@ impl Trees {
     }
 }
 
-/// What a step writes into the `index.lock` it holds; git's own start with `DIRC`.
-const LOCK_MARK: &[u8] = b"hgl-ai work step index lock\n";
+/// What a step's lock files hold; git's own `index.lock` holds index bytes (`DIRC`) and its
+/// `HEAD.lock` a ref or an object name.
+const LOCK_MARK: &[u8] = b"hgl-ai work step lock\n";
 
-/// Git's `index.lock` of a checkout, taken by this step exclusively (`O_CREAT|O_EXCL`,
-/// as git takes it). Removed on drop unless installed; never one of anyone else's.
-struct IndexLock {
-    lock: PathBuf,
-    index: PathBuf,
-    installed: bool,
-    _file: std::fs::File,
+/// One of git's lock files (`index.lock`, `HEAD.lock`) taken by the step. It is published
+/// whole, already carrying [`LOCK_MARK`]: written to a private file, then hard-linked to
+/// the lock's path, which fails when the path exists (as git's `O_EXCL` create fails).
+/// A lock carrying the mark is a dead step's (steps run one at a time under `work.lock`,
+/// which the caller holds) and is removed; any other is left. Removed on drop.
+struct MarkedLock {
+    path: PathBuf,
 }
 
-impl IndexLock {
-    /// `None` when anyone else holds it. One a step of this tree left (it carries
-    /// [`LOCK_MARK`]) is that dead step's: steps run one at a time under `work.lock`, which
-    /// the caller holds, so it is removed first. Any other is left as it is.
-    fn take(git_dir: &Path) -> Result<Option<IndexLock>> {
-        use std::io::{Read as _, Write as _};
-        let lock = git_dir.join("index.lock");
-        let mut head = [0u8; LOCK_MARK.len()];
-        if let Ok(mut f) = std::fs::File::open(&lock)
-            && f.read_exact(&mut head).is_ok()
-            && head == *LOCK_MARK
-        {
-            let _ = std::fs::remove_file(&lock);
+impl MarkedLock {
+    /// `None` when anyone else holds it.
+    fn take(git_dir: &Path, name: &str) -> Result<Option<MarkedLock>> {
+        let path = git_dir.join(name);
+        if is_marked(&path) {
+            let _ = std::fs::remove_file(&path);
         }
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            o.custom_flags(libc::O_NOFOLLOW);
-        }
-        match o.open(&lock) {
-            Ok(mut f) => {
-                f.write_all(LOCK_MARK)
-                    .map_err(|e| TreeError::io(&lock, e))?;
-                Ok(Some(IndexLock {
-                    index: git_dir.join("index"),
-                    lock,
-                    installed: false,
-                    _file: f,
-                }))
-            }
+        let tmp = private_index(git_dir, "lock");
+        write_new(&tmp, LOCK_MARK)?;
+        let linked = std::fs::hard_link(&tmp, &path);
+        let _ = std::fs::remove_file(&tmp);
+        match linked {
+            Ok(()) => Ok(Some(MarkedLock { path })),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(None),
-            Err(e) => Err(TreeError::io(&lock, e)),
+            Err(e) => Err(TreeError::io(&path, e)),
         }
-    }
-
-    /// `new` onto the lock, then the lock onto the index, as git commits a lock.
-    fn install(mut self, new: &Path) -> Result<()> {
-        std::fs::rename(new, &self.lock).map_err(|e| TreeError::io(&self.lock, e))?;
-        std::fs::rename(&self.lock, &self.index).map_err(|e| TreeError::io(&self.index, e))?;
-        self.installed = true;
-        Ok(())
     }
 }
 
-impl Drop for IndexLock {
+impl Drop for MarkedLock {
     fn drop(&mut self) {
-        if !self.installed {
-            let _ = std::fs::remove_file(&self.lock);
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Whether the file at `p` is a lock a step published.
+fn is_marked(p: &Path) -> bool {
+    use std::io::Read as _;
+    let mut head = [0u8; LOCK_MARK.len()];
+    std::fs::File::open(p)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_ok()
+        && head == *LOCK_MARK
+}
+
+/// The checkout's `index.lock` and `HEAD.lock`, held by the step.
+struct CheckoutLocks {
+    git_dir: PathBuf,
+    _index: MarkedLock,
+    head: Option<MarkedLock>,
+}
+
+impl CheckoutLocks {
+    /// Both, or `None` (and neither) when anyone else holds either.
+    fn take(git_dir: &Path) -> Result<Option<CheckoutLocks>> {
+        let Some(index) = MarkedLock::take(git_dir, "index.lock")? else {
+            return Ok(None);
+        };
+        let Some(head) = MarkedLock::take(git_dir, "HEAD.lock")? else {
+            return Ok(None);
+        };
+        Ok(Some(CheckoutLocks {
+            git_dir: git_dir.to_path_buf(),
+            _index: index,
+            head: Some(head),
+        }))
+    }
+
+    /// Whether HEAD names the task branch, read from the file while `HEAD.lock` is ours.
+    fn on_branch(&self, local: &str) -> Result<bool> {
+        if self.head.is_none() {
+            return Ok(false);
         }
+        let p = self.git_dir.join("HEAD");
+        let text = crate::read_regular(&p).map_err(|e| TreeError::io(&p, e))?;
+        Ok(text.trim_end() == format!("ref: refs/heads/{local}"))
+    }
+
+    fn release_head(&mut self) {
+        self.head = None;
+    }
+
+    /// Take `HEAD.lock` again; `false` when anyone else holds it.
+    fn retake_head(&mut self) -> Result<bool> {
+        self.head = MarkedLock::take(&self.git_dir, "HEAD.lock")?;
+        Ok(self.head.is_some())
+    }
+
+    /// `new` becomes the index, by one rename, while the step's `index.lock` keeps every
+    /// other writer out.
+    fn install(&self, new: &Path) -> Result<()> {
+        let index = self.git_dir.join("index");
+        std::fs::rename(new, &index).map_err(|e| TreeError::io(&index, e))
     }
 }
 
