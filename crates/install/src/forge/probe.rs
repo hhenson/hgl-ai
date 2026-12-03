@@ -68,6 +68,93 @@ pub fn host_port(url: &str) -> Option<(String, u16)> {
     }
 }
 
+/// The user, host and explicit port of an SSH Git address (`ssh://` or scp-style).
+fn ssh_parts(url: &str) -> Option<(Option<&str>, String, Option<u16>)> {
+    let (authority, scp) = match url.split_once("://") {
+        Some(("ssh", rest)) => (rest.split('/').next()?, false),
+        Some(_) => return None,
+        None => (url.split_once(':')?.0, true),
+    };
+    let (user, hostport) = match authority.rsplit_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, authority),
+    };
+    let (host, port) = if scp {
+        (hostport.to_string(), None)
+    } else if let Some(inner) = hostport.strip_prefix('[') {
+        let (h, tail) = inner.split_once(']')?;
+        (
+            h.to_string(),
+            tail.strip_prefix(':')
+                .map(|p| p.parse::<u16>())
+                .transpose()
+                .ok()?,
+        )
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), Some(p.parse().ok()?)),
+            None => (hostport.to_string(), None),
+        }
+    };
+    // A host that starts with a dash would be read by ssh as an option.
+    (!host.is_empty() && !host.starts_with('-') && user.is_none_or(|u| !u.starts_with('-')))
+        .then_some((user, host, port))
+}
+
+/// Where SSH would connect for an SSH Git address in this context: its own configuration decides
+/// the host and port (`HostName`, `Port`), read with `ssh -G`. `None` when that cannot be
+/// established: the ssh program is replaced (`GIT_SSH`, `GIT_SSH_COMMAND`, `core.sshCommand`), a
+/// jump host or proxy command stands between, or `ssh -G` does not answer.
+fn ssh_destination(sys: &dyn System, url: &str) -> Option<(String, u16)> {
+    let (user, host, port) = ssh_parts(url)?;
+    if ["GIT_SSH", "GIT_SSH_COMMAND"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()))
+    {
+        return None;
+    }
+    let o = sys
+        .query(&Cmd::new("git").args(["config", "--get", "core.sshCommand"]))
+        .ok()?;
+    let unset = (o.ok() || o.code == Some(1)) && o.stdout.trim().is_empty();
+    if !unset {
+        return None;
+    }
+    let mut cmd = Cmd::new("ssh").arg("-G");
+    if let Some(p) = port {
+        cmd = cmd.args(["-p".to_string(), p.to_string()]);
+    }
+    let target = user.map_or(host.clone(), |u| format!("{u}@{host}"));
+    let o = sys.query(&cmd.arg(target)).ok()?;
+    if !o.ok() || o.stdout_invalid {
+        return None;
+    }
+    let (mut hostname, mut dport) = (None, None);
+    for l in o.stdout.lines() {
+        let (k, v) = l.split_once(' ').unwrap_or((l, ""));
+        let v = v.trim();
+        match k.to_ascii_lowercase().as_str() {
+            "hostname" => hostname = Some(v.to_string()),
+            "port" => dport = v.parse::<u16>().ok(),
+            "proxycommand" | "proxyjump" if !v.is_empty() && !v.eq_ignore_ascii_case("none") => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    Some((hostname.filter(|h| !h.is_empty())?, dport?))
+}
+
+/// The host and port a connection to `url` would reach in this context, or `None`: an HTTP(S) or
+/// `git://` address is its own; an SSH one is wherever SSH's configuration takes it.
+fn destination(sys: &dyn System, url: &str) -> Option<(String, u16)> {
+    let own = host_port(url)?;
+    if ssh_parts(url).is_some() || url.starts_with("ssh://") {
+        return ssh_destination(sys, url);
+    }
+    Some(own)
+}
+
 /// The URL Git would use for `url` in this context: its `url.<base>.insteadOf` rewrites applied
 /// (`git ls-remote --get-url`). `None` when Git does not say, so the destination is not known.
 fn effective_git_url(sys: &dyn System, url: &str) -> Option<String> {
@@ -91,7 +178,8 @@ pub async fn run(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> String 
     // connection to any one of them is a route (a confined turn must have none). An address of a
     // kind that cannot be tested leaves the answer unknown unless another connects.
     // A Git address is measured where Git would go: this context's own URL rewrites applied,
-    // and when Git does not say, or the destination is a remote helper's, it is unknown.
+    // and, for SSH, where its configuration takes the connection. When Git or SSH does not say,
+    // or the destination is a remote helper's, it is unknown.
     let mut endpoints = vec![Some(f.service_url().to_string()), Some(f.api_url())];
     endpoints.extend(
         f.repos
@@ -101,7 +189,7 @@ pub async fn run(sys: &dyn System, f: &ForgeInstall, http: &dyn Http) -> String 
     let mut unknown = false;
     let mut connected = false;
     for u in &endpoints {
-        match u.as_deref().and_then(host_port) {
+        match u.as_deref().and_then(|u| destination(sys, u)) {
             Some((host, port)) => connected |= sys.port_open(&host, port),
             None => unknown = true,
         }
@@ -274,10 +362,21 @@ binary = "/usr/local/bin/forgejo"
         use crate::forge::api::fake::Scripted;
         let dir = tempfile::tempdir().unwrap();
         let sys = crate::sys::fake::Fake::new(dir.path(), crate::Os::Linux);
-        // Git expands a URL to itself unless the host rewrites it.
+        // Git expands a URL to itself unless the host rewrites it, and ssh connects where the
+        // address says unless its configuration says otherwise.
         sys.on(|c| {
-            if c.line().contains("ls-remote --get-url") {
+            let line = c.line();
+            if line.contains("ls-remote --get-url") {
                 Output::success(format!("{}\n", c.args.last().unwrap()))
+            } else if line.starts_with("ssh -G") {
+                let target = c.args.last().unwrap();
+                let host = target.rsplit_once('@').map_or(target.as_str(), |(_, h)| h);
+                let port = c
+                    .args
+                    .iter()
+                    .position(|a| a == "-p")
+                    .map_or("22", |i| c.args[i + 1].as_str());
+                Output::success(format!("user git\nhostname {host}\nport {port}\n"))
             } else {
                 Output::success("")
             }
@@ -371,6 +470,71 @@ binary = "/usr/local/bin/forgejo"
             }
         });
         assert!(run(&sys, &f, &broken).await.contains("route UNKNOWN"));
+        // SSH's own configuration decides where an SSH address goes: a `HostName` that differs
+        // is the one measured, not the name in the URL; a jump host, a proxy command, a replaced
+        // ssh program or an `ssh -G` that does not answer leave it unknown.
+        f.clone_urls = [(
+            "one".to_string(),
+            "ssh://git@alias.example:2222/fleet/one.git".to_string(),
+        )]
+        .into();
+        sys.on(|c| {
+            let line = c.line();
+            if line.contains("ls-remote --get-url") {
+                Output::success(format!("{}\n", c.args.last().unwrap()))
+            } else if line.starts_with("ssh -G") {
+                assert!(
+                    line.contains("-p 2222") && line.ends_with("git@alias.example"),
+                    "{line}"
+                );
+                Output::success("hostname real.example\nport 2200\n")
+            } else {
+                Output::success("")
+            }
+        });
+        *sys.only_hosts.borrow_mut() = Some(vec!["alias.example".to_string()]);
+        let out = run(&sys, &f, &broken).await;
+        assert!(
+            out.contains("route FAIL"),
+            "the alias is not where ssh goes: {out}"
+        );
+        *sys.only_hosts.borrow_mut() = Some(vec!["real.example".to_string()]);
+        assert!(run(&sys, &f, &broken).await.contains("route ok"));
+        for said in [
+            Output::success("hostname real.example\nport 22\nproxyjump bastion.example\n"),
+            Output::success("hostname real.example\nport 22\nproxycommand nc %h %p\n"),
+            Output::success("hostname real.example\n"),
+            Output::failure(255, "ssh: unknown option"),
+        ] {
+            let said = std::cell::RefCell::new(said);
+            sys.on(move |c| {
+                if c.line().starts_with("ssh -G") {
+                    said.borrow().clone()
+                } else if c.line().contains("ls-remote --get-url") {
+                    Output::success(format!("{}\n", c.args.last().unwrap()))
+                } else {
+                    Output::success("")
+                }
+            });
+            *sys.only_hosts.borrow_mut() = Some(vec!["real.example".to_string()]);
+            let out = run(&sys, &f, &broken).await;
+            assert!(out.contains("route UNKNOWN"), "{out}");
+        }
+        // A replaced ssh program decides the destination, not ssh's configuration.
+        sys.on(|c| {
+            let line = c.line();
+            if line.contains("ls-remote --get-url") {
+                Output::success(format!("{}\n", c.args.last().unwrap()))
+            } else if line.contains("core.sshCommand") {
+                Output::success("/opt/wrapper -F /x\n")
+            } else if line.starts_with("ssh -G") {
+                Output::success("hostname real.example\nport 22\n")
+            } else {
+                Output::success("")
+            }
+        });
+        let out = run(&sys, &f, &broken).await;
+        assert!(out.contains("route UNKNOWN"), "{out}");
         // The connection was made to the forge's own host and port, not to a proxy's.
         assert!(sys.queries().iter().all(|q| !q.contains("curl")));
     }

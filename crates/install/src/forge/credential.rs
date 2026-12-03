@@ -98,14 +98,57 @@ fn split_include(text: &str) -> Option<(&str, Vec<String>)> {
             return None;
         }
     }
-    Some((head, sections))
+    sections
+        .iter()
+        .all(|s| helper_values(s).is_some())
+        .then_some((head, sections))
 }
 
-/// Whether the new include replaces `section`: it is for one of this install's origins, or its
-/// helper reads this token file.
+/// The value of a Git configuration line's right-hand side, read as Git reads it: quotes group,
+/// `\\`, `\"`, `\n`, `\t` and `\b` escape inside them, and an unquoted `;` or `#` starts a
+/// comment. `None` for a value this does not understand (another escape, an open quote).
+fn git_value(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut quoted = false;
+    let mut chars = raw.trim_start().chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => quoted = !quoted,
+            '\\' => out.push(match chars.next()? {
+                '\\' => '\\',
+                '"' => '"',
+                'n' => '\n',
+                't' => '\t',
+                'b' => '\u{8}',
+                _ => return None,
+            }),
+            ';' | '#' if !quoted => break,
+            c => out.push(c),
+        }
+    }
+    (!quoted).then(|| out.trim_end().to_string())
+}
+
+/// The `helper` values of a section, parsed. `None` when one cannot be.
+fn helper_values(section: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for l in section.lines().skip(1) {
+        if let Some((k, v)) = l.split_once('=')
+            && k.trim().eq_ignore_ascii_case("helper")
+        {
+            out.push(git_value(v)?);
+        }
+    }
+    Some(out)
+}
+
+/// Whether the new include replaces `section`: it is for one of this install's origins, or a
+/// `helper` of it, as Git reads the value (a comment on another line or key does not count),
+/// reads this token file. A helper this cannot parse is no match, and is refused by the caller.
 fn replaced_by_new(section: &str, ours: &[String], reads: &str) -> bool {
     let first = section.lines().next().unwrap_or_default().trim();
-    ours.iter().any(|o| o == first) || section.contains(reads)
+    ours.iter().any(|o| o == first)
+        || helper_values(section).is_some_and(|hs| hs.iter().any(|h| h.contains(reads)))
 }
 
 /// Decide, for each listed include this command wrote earlier, which of its sections the new
@@ -125,16 +168,34 @@ fn plan_retirement(
     let ours: Vec<String> = f.git_origins().iter().map(|o| section_for(o)).collect();
     let mut plan = Vec::new();
     for prior in listed.lines().map(str::trim) {
-        if prior == want || prior.is_empty() {
+        if prior.is_empty() || prior == want {
             continue;
         }
-        let Some(text) = sys
-            .read_to_string(Path::new(prior))
-            .ok()
-            .filter(|t| t.starts_with(INCLUDE_HEADER))
-        else {
+        // Git reads `~/` and an absolute path; anything else is relative to a configuration file
+        // this command did not write, so it is none of its own.
+        let path = sys.env().expand(prior);
+        if !path.is_absolute() {
             continue;
+        }
+        // The destination, however it is spelled: one file, kept, not retired.
+        if sys.same_file(&path, Path::new(want)).unwrap_or(false) {
+            continue;
+        }
+        let text = match sys.read_to_string(&path) {
+            Ok(t) => t,
+            // Git skips an include that is not there.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(other(format!(
+                    "not installed: cannot read {prior}, which the global Git configuration \
+                     includes ({}); fix or unlist it, then run this again",
+                    e.kind()
+                )));
+            }
         };
+        if !text.starts_with(INCLUDE_HEADER) {
+            continue;
+        }
         let Some((head, sections)) = split_include(&text) else {
             return Err(other(format!(
                 "not installed: {prior} was written by this command but holds lines it cannot split \
@@ -282,7 +343,13 @@ pub async fn install_credential(
             carried.len()
         ));
     }
-    if listed.lines().any(|l| l.trim() == want) {
+    if listed.lines().map(str::trim).any(|l| {
+        l == want
+            || (!l.is_empty()
+                && sys
+                    .same_file(&sys.env().expand(l), &include)
+                    .unwrap_or(false))
+    }) {
         out.push(format!("git: {want} already included"));
     } else {
         crate::run_ok(
@@ -293,7 +360,8 @@ pub async fn install_credential(
     }
     // Only now, with the new include in place, are the earlier ones retired.
     for (prior, action) in plan {
-        let path = Path::new(&prior);
+        let expanded = sys.env().expand(&prior);
+        let path = expanded.as_path();
         match action {
             Retire::Whole => {
                 crate::run_ok(
@@ -307,7 +375,13 @@ pub async fn install_credential(
                         &prior,
                     ]),
                 )?;
-                sys.remove_file(path).map_err(io_at(path))?;
+                // Two listed spellings of one file: the second finds it already gone.
+                match sys.remove_file(path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(io_at(path)(e));
+                    }
+                    _ => {}
+                }
                 out.push(format!("git: {prior} replaced by {want} and removed"));
             }
             Retire::Sections(kept, n) => {
@@ -980,6 +1054,146 @@ file = "{d}/cred/forge.token"
                 .is_err()
         );
         assert!(!file.exists());
+    }
+
+    /// A configuration that lists `listed` (one per line) as `include.path`.
+    fn lists(sys: &Fake, listed: String) {
+        sys.on(move |c| {
+            if c.line().contains("--get-all") {
+                Output::success(listed.clone())
+            } else {
+                Output::success("")
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn the_destination_listed_by_another_spelling_is_kept_not_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let file = dir.path().join("cred/forge.token");
+        std::fs::create_dir_all(dir.path().join("cred")).unwrap();
+        let dest = include_path(&file);
+        // First delivery writes the destination; the second finds it listed as `dir/./name`.
+        let sys = Fake::new(dir.path(), crate::Os::Linux);
+        lists(&sys, String::new());
+        let http = forge_of(ForgeRole::Bridge, "", "bridge-a");
+        install_credential(&sys, &f, &http, "tok", &att("tok"))
+            .await
+            .unwrap();
+        let spelled = format!(
+            "{}/./forge.token.git-include",
+            dir.path().join("cred").display()
+        );
+        assert_ne!(spelled, dest.display().to_string());
+        lists(&sys, format!("{spelled}\n"));
+        let before = sys.runs().len();
+        let out = install_credential(&sys, &f, &http, "tok", &att("tok"))
+            .await
+            .unwrap();
+        assert!(dest.exists(), "the destination was retired: {out:?}");
+        assert!(
+            sys.runs()[before..]
+                .iter()
+                .all(|r| !r.contains("--unset-all") && !r.contains("--add")),
+            "{:?}",
+            sys.runs()
+        );
+        assert!(
+            out.iter().any(|l| l.contains("already included")),
+            "{out:?}"
+        );
+        // Two spellings of an earlier include of ours go once and without error.
+        let prior = dir.path().join("cred/older.git-include");
+        std::fs::write(
+            &prior,
+            format!(
+                "{INCLUDE_HEADER}; holds no token.\n[credential \"https://old.example\"]\n\thelper = \"!f() {{ cat '{}'; }}; f\"\n",
+                file.display()
+            ),
+        )
+        .unwrap();
+        let again = format!("{}/./older.git-include", dir.path().join("cred").display());
+        lists(&sys, format!("{}\n{again}\n", prior.display()));
+        install_credential(&sys, &f, &http, "tok", &att("tok"))
+            .await
+            .unwrap();
+        assert!(!prior.exists());
+    }
+
+    #[tokio::test]
+    async fn a_comment_on_another_line_is_not_the_helper_that_reads_this_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let file = dir.path().join("cred/forge.token");
+        std::fs::create_dir_all(dir.path().join("cred")).unwrap();
+        let other = dir.path().join("cred/other.git-include");
+        // Native Git reads the username and ignores the comment: this section is not ours.
+        std::fs::write(
+            &other,
+            format!(
+                "{INCLUDE_HEADER}; holds no token.\n[credential \"https://elsewhere.example\"]\n\tusername = x ; helper = cat '{}'\n\thelper = \"!f() {{ cat '/home/o/other.token'; }}; f\" # cat '{}'\n",
+                file.display(),
+                file.display()
+            ),
+        )
+        .unwrap();
+        let sys = Fake::new(dir.path(), crate::Os::Linux);
+        lists(&sys, format!("{}\n", other.display()));
+        install_credential(
+            &sys,
+            &f,
+            &forge_of(ForgeRole::Bridge, "", "bridge-a"),
+            "tok",
+            &att("tok"),
+        )
+        .await
+        .unwrap();
+        assert!(other.exists());
+        assert!(
+            sys.runs().iter().all(|r| !r.contains("--unset-all")),
+            "{:?}",
+            sys.runs()
+        );
+        // The parsed values: quotes, escapes and comments as Git reads them.
+        assert_eq!(
+            git_value(r#" "!f() { test \"$1\" = get; }; f" ; c"#).unwrap(),
+            r#"!f() { test "$1" = get; }; f"#
+        );
+        assert_eq!(git_value("a # b").unwrap(), "a");
+        assert_eq!(git_value("\"a ; b\"").unwrap(), "a ; b");
+        assert!(git_value("\"open").is_none() && git_value("a\\q").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_listed_include_that_cannot_be_read_stops_the_install_before_placement() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let file = dir.path().join("cred/forge.token");
+        std::fs::create_dir_all(dir.path().join("cred")).unwrap();
+        // Absent: Git skips it, and so does this. Not UTF-8 or a directory: it cannot be inspected.
+        let absent = dir.path().join("cred/none.git-include");
+        let binary = dir.path().join("cred/binary.git-include");
+        std::fs::write(&binary, [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        let dir_include = dir.path().join("cred/dir.git-include");
+        std::fs::create_dir_all(&dir_include).unwrap();
+        let http = forge_of(ForgeRole::Bridge, "", "bridge-a");
+        let sys = Fake::new(dir.path(), crate::Os::Linux);
+        lists(&sys, format!("{}\n", absent.display()));
+        install_credential(&sys, &f, &http, "tok", &att("tok"))
+            .await
+            .unwrap();
+        assert!(file.exists());
+        std::fs::remove_file(&file).unwrap();
+        for bad in [&binary, &dir_include] {
+            lists(&sys, format!("{}\n", bad.display()));
+            let e = install_credential(&sys, &f, &http, "tok", &att("tok"))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("cannot read"), "{bad:?}: {e}");
+            assert!(!file.exists(), "{bad:?}: a token was placed");
+        }
     }
 
     #[tokio::test]
