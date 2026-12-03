@@ -2188,3 +2188,108 @@ async fn a_claim_that_expires_during_the_last_wait_posts_nothing() {
     assert!(err.to_string().contains("claim aged"), "{err}");
     assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 0);
 }
+
+// ---------------------------------------------------------------------------------------
+// Review 6099
+// ---------------------------------------------------------------------------------------
+
+/// 6099.1 (live hub): the fence is checked after the reads that follow the claim. A hold
+/// raised while the thread is read again after the claim stops the post, and the claim is
+/// released. Scope: live NATS JetStream for the hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fence_revoked_during_the_post_claim_read_posts_nothing() {
+    let Some(h) = crate::live_tests::hub() else {
+        return;
+    };
+    let bus = Arc::new(crate::live_tests::bus(&h).await);
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx
+        .fake
+        .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 3);
+    // Reads of the reviews in a reply: the thread before the claim (1), after it (2).
+    let before = fx.fake.state.lock().unwrap().reviews_reads;
+    let hub = bus.clone();
+    fx.fake.set(move |s| {
+        s.on_reviews_read = Some((
+            before + 2,
+            Box::new(move || {
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        hub.state_put("hold", "20990101T000000Z held")
+                            .await
+                            .unwrap();
+                    })
+                })
+            }),
+        ))
+    });
+    let fence = Fence::new(crate::guard::Guard::new(Some(bus.as_ref()), None));
+    let err = fx
+        .forge(Some(&store))
+        .reply_to_review_thread("alpha", 7, HEAD, &tid(t), "fixed", &fence)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Held { .. }), "{err}");
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 0);
+    let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+    assert_eq!(record.pending, None, "the claim is released");
+}
+
+/// 6099.2: a restart with changed reply text. The first reply was posted and its answer
+/// lost; the retry says it differently. The earlier reply is remembered as the provider's
+/// own in the write that claims the new one, so once resolved the thread stays resolved:
+/// the provider's own reply is not a later question.
+#[tokio::test]
+async fn a_restart_with_changed_reply_text_keeps_the_earlier_reply_its_own() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let s = settings();
+    let t = fx
+        .fake
+        .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 3);
+    let asker = Asker::Seat(seat("r5"));
+    fx.fake.set(|s| s.review_answer = Answer::Lost);
+    let mut first = fx.request(t, HEAD);
+    first.reply = "Fixed at first.".into();
+    assert!(
+        thread_resolve::resolve(
+            &fx.forge(Some(&store)),
+            &s,
+            "alpha",
+            &asker,
+            &first,
+            &none()
+        )
+        .await
+        .is_err()
+    );
+    fx.fake.set(|s| s.review_answer = Answer::Ok);
+    let mut again = fx.request(t, HEAD);
+    again.reply = "Fixed, said differently.".into();
+    assert_eq!(
+        thread_resolve::resolve(
+            &fx.forge(Some(&store)),
+            &s,
+            "alpha",
+            &asker,
+            &again,
+            &none()
+        )
+        .await
+        .unwrap(),
+        ThreadResolution::Resolved
+    );
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 2);
+    let threads = fx
+        .forge(Some(&store))
+        .review_threads("alpha", 7)
+        .await
+        .unwrap();
+    assert!(
+        threads[0].resolved,
+        "the provider's own earlier reply opens nothing"
+    );
+    let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+    assert_eq!(record.replies.len(), 2, "{:?}", record.replies);
+}

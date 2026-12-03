@@ -660,7 +660,8 @@ impl ForgeWrite for ForgejoForge<'_> {
         if let Some(p) = record.pending.clone() {
             let theirs = findings::reply_marker(&record, &p.head, &p.reply);
             let age = self.now().saturating_sub(p.at);
-            if carrying(&c, &theirs).is_none() && age <= findings::CLAIM_TTL {
+            let on_thread = carrying(&c, &theirs);
+            if on_thread.is_none() && age <= findings::CLAIM_TTL {
                 return Err(resp(
                     "thread reply",
                     &format!(
@@ -669,6 +670,12 @@ impl ForgeWrite for ForgejoForge<'_> {
                         findings::CLAIM_TTL
                     ),
                 ));
+            }
+            // That reply is the provider's own: its comment is remembered in the same
+            // revision-checked write that installs this claim, so it never reads as a later
+            // question once its claim is gone.
+            if let Some(id) = on_thread.and_then(id_of) {
+                record.add_reply(id);
             }
             record.pending = None;
         }
@@ -689,10 +696,10 @@ impl ForgeWrite for ForgejoForge<'_> {
             record.pending = None;
             let _ = findings::replace(store, claimed, &record, revision).await;
         };
-        // Every wait comes before the last checks: the fence, the head, and the thread read
-        // again now that the claim is ours (an identical reply that posted and settled between
-        // this attempt's first read and its claim is found here, not posted twice).
-        fence.check("replying on the review thread").await?;
+        // The reads come first: the head, and the thread read again now that the claim is
+        // ours (an identical reply that posted and settled between this attempt's first read
+        // and its claim is found here, not posted twice). Then the fence, the claim's owner and
+        // its age, with nothing awaited between the last of them and the request.
         let head = self.head_now(repo, number).await?;
         if head != expected_head {
             release(record).await;
@@ -706,6 +713,11 @@ impl ForgeWrite for ForgejoForge<'_> {
             self.settle(store, &key, &expected_head, &digest, id_of(made))
                 .await?;
             return Ok(posted(made));
+        }
+        if let Err(e) = fence.check("replying on the review thread").await {
+            // Nothing was posted: the claim is released.
+            release(record).await;
+            return Err(e);
         }
         // Still the owner, and the claim young enough that nobody may yet treat it as
         // abandoned; nothing is awaited between this and the request, whose own time limit
