@@ -176,20 +176,58 @@ def document_kind(path):
     return "empty"
 
 
+BLOCK_HEADER = re.compile(r"^[|>](?:[1-9][+-]?|[+-][1-9]?)?\s*(?:#.*)?$")
+
+
+def read_inline(key, raw):
+    """What the value after `key:` (or after a list dash) is: (kind, text, open_quote), or the
+    reason it is not read. Kinds: quoted, plain, null, block, empty (`[]` or `{}`)."""
+    raw = raw.strip()
+    if raw[:1] in ("'", '"'):
+        end = quote_end(raw, raw[0], 1)
+        if end < 0:
+            return ("quoted", "", raw[0])  # continues on the next lines
+        rest = raw[end + 1:].strip()
+        if rest and not rest.startswith("#"):
+            return f"has text after a closing quote for `{key}`"
+        return ("quoted", raw[1:end], None)
+    cut = raw.find(" #")
+    value = (raw[:cut] if cut >= 0 else raw).strip()
+    if raw.startswith("#"):
+        value = ""
+    if value == "":
+        return ("null", "", None)
+    if value[0] in "|>":
+        if not BLOCK_HEADER.match(raw):
+            return f"has a malformed block header for `{key}`"
+        return ("block", "", None)
+    if value in ("[]", "{}"):
+        return ("empty", value, None)
+    if value[0] in "[{":
+        return f"uses a flow collection for `{key}`, which this check does not read (write it in block form)"
+    if value[0] in "&*!%@`":
+        return f"uses an anchor, alias, tag or directive for `{key}`, which this check does not read"
+    return ("plain", value, None)
+
+
 def metadata_problem(text):
     """Why a repository metadata mapping is not usable, or None.
 
-    Reads a deliberate subset of YAML and refuses what it does not read, rather than guessing: a
-    flat mapping of `key: value` lines whose values are a quoted string (closed, possibly over
+    Reads a deliberate subset of YAML and refuses what it does not read, rather than guessing. The
+    document is a mapping of `key: value` lines. A value is a quoted string (closed, possibly over
     several lines, with at most a comment after it), a plain scalar (an inline ` # comment` is not
-    part of it), `[]`, `{}`, an empty value (null) or a block scalar (`|`, `>`) with its indented
-    lines. Any other flow collection, an anchor, alias or tag, or text after a closed quote is
-    unsupported and named. The mapping must have a `name` that is a nonempty plain or quoted scalar:
-    not null, not a comment, not a block, not a collection.
+    part of it), `[]`, `{}`, a block scalar (`|` or `>` with an optional indentation and chomping
+    indicator, and its indented lines), or empty (null), under which a block list of such values
+    (or of `key: value` pairs) may follow, each read by the same rules. Any other flow collection,
+    an anchor, alias or tag, a malformed block header, text after a closed quote, or a stray line is
+    unsupported and named. The mapping must have a `name` that is a nonempty scalar: quoted (any
+    text, so a repository literally called `null` is `name: 'null'`) or plain and not a null
+    spelling; not a comment, a block or a collection.
     """
     name = None  # (kind, text) of the last `name:`
     open_quote = None
-    nested = False  # the previous key's value is empty or a block: indented lines belong to it
+    nested = None  # after a null-valued key: "null" (entries follow); after a block scalar header: "block"
+    top = ""
     for line in text.split("\n"):
         if open_quote:
             end = quote_end(line, open_quote, 0)
@@ -201,42 +239,39 @@ def metadata_problem(text):
             continue
         if not line.strip() or line.lstrip().startswith("#"):
             continue
-        if line[0] in " \t" or (nested and line.startswith("- ")):
-            if not nested:
+        indented = line[0] in " \t"
+        if nested == "block" and indented:
+            continue  # the content of a block scalar is free text
+        body = line.strip()
+        if indented or (nested == "null" and (body.startswith("- ") or body == "-")):
+            if nested != "null":
                 return "has an indented line that belongs to no key"
+            if body.startswith("- ") or body == "-":
+                entry = body[1:].strip()
+                m = KEY.match(entry)
+                res = read_inline(m.group(1) if m else top, (m.group(2) or "") if m else entry) if entry else ("null", "", None)
+            else:
+                m = KEY.match(body)
+                if not m:
+                    return f"has a line that is neither a list entry nor `key: value` under `{top}`: {body[:40]!r}"
+                res = read_inline(m.group(1), m.group(2) or "")
+            if isinstance(res, str):
+                return res
+            if res[0] == "block":
+                return f"uses a block scalar inside the list under `{top}`, which this check does not read"
+            open_quote = res[2]
             continue
+        nested = None
         m = KEY.match(line)
         if not m:
             return f"has a line that is not `key: value`: {line[:40]!r}"
-        key, raw = m.group(1), (m.group(2) or "").strip()
-        nested = False
-        if raw[:1] in ("'", '"'):
-            end = quote_end(raw, raw[0], 1)
-            if end < 0:
-                open_quote = raw[0]
-                kind, value = "quoted", ""  # its text continues; a name cannot be judged complete here
-            else:
-                rest = raw[end + 1:].strip()
-                if rest and not rest.startswith("#"):
-                    return f"has text after a closing quote for `{key}`"
-                kind, value = "quoted", raw[1:end]
-        else:
-            cut = raw.find(" #")
-            value = (raw[:cut] if cut >= 0 else raw).strip()
-            if raw.startswith("#"):
-                value = ""
-            if value == "":
-                kind, nested = "null", True
-            elif value[0] in "|>":
-                kind, nested = "block", True
-            elif value in ("[]", "{}"):
-                kind = "empty"
-            elif value[0] in "[{":
-                return f"uses a flow collection for `{key}`, which this check does not read (write it in block form)"
-            elif value[0] in "&*!%@`":
-                return f"uses an anchor, alias, tag or directive for `{key}`, which this check does not read"
-            else:
-                kind = "plain"
+        key = top = m.group(1)
+        res = read_inline(key, m.group(2) or "")
+        if isinstance(res, str):
+            return res
+        kind, value, open_quote = res
+        if kind in ("null", "block"):
+            nested = kind
         if key == "name":
             name = (kind, value)
     if open_quote:
@@ -244,9 +279,11 @@ def metadata_problem(text):
     if name is None:
         return "names no repository (no `name:`)"
     kind, value = name
-    if kind not in ("plain", "quoted") or not value.strip() or value.strip() in ("~", "null", "Null", "NULL"):
-        return "has no usable repository name (it must be a nonempty scalar)"
-    return None
+    if kind == "quoted":
+        usable = bool(value.strip())
+    else:
+        usable = kind == "plain" and value not in ("~", "null", "Null", "NULL")
+    return None if usable else "has no usable repository name (it must be a nonempty scalar)"
 
 
 def number(item, where, problems):

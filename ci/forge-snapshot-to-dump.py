@@ -87,7 +87,7 @@ def work_area(out):
     return os.path.join(parent, "." + base + WORK_SUFFIX)
 
 
-WORK_ENTRIES = {"lock", "owner", "staging", "previous"}
+WORK_ENTRIES = {"lock", "owner", "staging", "previous", "discard"}
 
 
 def check_work(out):
@@ -125,6 +125,21 @@ def check_work(out):
     return work
 
 
+def discard_dir(work):
+    """Delete the set-aside copy of a dump that a swap has replaced.
+
+    It is renamed to `discard` first, in one step, before any of it is deleted: a mark inside it
+    goes while the directory is emptied, so `previous` could no longer be told from a stranger's
+    directory, but `discard` is only ever made from a verified `previous`, in a work area that is
+    this tool's, and a later run deletes what remains of it.
+    """
+    path = os.path.join(work, "discard")
+    if os.path.islink(path):
+        os.unlink(path)
+    elif os.path.lexists(path):
+        shutil.rmtree(path)
+
+
 def lock_and_recover(out):
     """One conversion of an output at a time, and the state an interrupted one left, put right.
 
@@ -149,6 +164,7 @@ def lock_and_recover(out):
         with open(os.path.join(work, "owner"), "w") as f:
             json.dump({"tool": MARK_TOOL, "output": out}, f)
     previous, staging = os.path.join(work, "previous"), os.path.join(work, "staging")
+    discard_dir(work)  # the remains of a finished dump whose deletion a run was cut off in
     if os.path.lexists(previous):
         if os.path.islink(previous) or not marked(previous):
             refuse(f"{previous} is not a finished dump of this tool; not discarding it")
@@ -158,7 +174,8 @@ def lock_and_recover(out):
             os.rename(previous, out)
             print(f"forge-snapshot-to-dump: put back the dump at {OUT} that an interrupted run had set aside", file=sys.stderr)
         elif marked(out):
-            shutil.rmtree(previous)  # left over after a swap that finished
+            os.rename(previous, os.path.join(work, "discard"))  # left over after a swap that finished
+            discard_dir(work)
     if os.path.lexists(staging):
         if os.path.islink(staging):
             os.unlink(staging)
@@ -330,22 +347,37 @@ for rc in review_comments:
     by_review.setdefault(rc.get("pull_request_review_id"), []).append(rc)
 STATE = {"APPROVED": "APPROVED", "CHANGES_REQUESTED": "CHANGES_REQUESTED", "COMMENTED": "COMMENTED", "DISMISSED": "COMMENTED"}
 reviews = {}
-short = []  # pull requests whose reviews are fewer than their row declares
+short = []  # pull requests whose reviews are not what their row declares, and why
+seen_rows = set()
 for r in reviews_gql:
     n = r["number"]
-    nodes = r["reviews"]["nodes"]
+    if n in seen_rows:
+        short.append(f"#{n} (two rows)")
+    seen_rows.add(n)
+    bulk = r["reviews"]["nodes"]
+    nodes = bulk
     if n in full_reviews:  # more than the bulk query's 100
         nodes = [{"databaseId": x["id"], "author": {"login": (x.get("user") or {}).get("login")}, "state": x["state"],
                   "body": x.get("body"), "submittedAt": x.get("submitted_at"), "commit": {"oid": x.get("commit_id")}} for x in full_reviews[n]]
-    # The bulk query takes the first 100 reviews of a pull request and declares the total. A row whose
-    # distinct review ids are fewer than that total lost reviews (the full list, reviews-pr-N-full.json,
-    # was not taken or is cut off): it must not replace a dump that has them.
+    # The bulk query takes the first 100 reviews of a pull request and declares the total. What is
+    # written must be that set: every review has an id and appears once, the full list (taken for a
+    # pull request of more than 100) holds every review the bulk page had, and the distinct ids are at
+    # least the declared total. Anything else is an incomplete or inconsistent export, and must not
+    # replace a dump that has the reviews.
     declared = (r.get("reviews") or {}).get("totalCount")
-    have = len({v.get("databaseId") for v in nodes})
-    if not isinstance(declared, int):
+    rids = [v.get("databaseId") for v in nodes]
+    if None in rids:
+        short.append(f"#{n} (a review without an id)")
+    elif len(set(rids)) != len(rids):
+        again = sorted({i for i in rids if rids.count(i) > 1})[0]
+        short.append(f"#{n} (review id {again} appears more than once)")
+    elif n in full_reviews and not {v.get("databaseId") for v in bulk} <= set(rids):
+        gone = len({v.get("databaseId") for v in bulk} - set(rids))
+        short.append(f"#{n} (the full list lacks {gone} review(s) of the bulk page)")
+    elif not isinstance(declared, int):
         short.append(f"#{n} (no totalCount)")
-    elif have < declared:
-        short.append(f"#{n} ({have} of {declared})")
+    elif len(rids) < declared:
+        short.append(f"#{n} ({len(rids)} of {declared})")
     for v in nodes:
         if v.get("state") not in STATE or not v.get("submittedAt"):
             continue
@@ -365,8 +397,8 @@ for r in reviews_gql:
                                           "state": STATE[v["state"]], "comments": rcs})
 
 if short:
-    refuse(f"reviews.jsonl has fewer reviews than it declares for {len(short)} pull request(s): "
-           f"{', '.join(short[:8])}{', ...' if len(short) > 8 else ''}; take reviews-pr-N-full.json for them. Nothing was changed")
+    refuse(f"reviews.jsonl is incomplete or inconsistent for {len(short)} pull request(s): "
+           f"{', '.join(short[:8])}{', ...' if len(short) > 8 else ''}; see reviews-pr-N-full.json. Nothing was changed")
 
 # ---- write: into the staging directory of OUT's private work area, published only when complete
 STAGE = os.path.join(WORK, "staging")
@@ -397,7 +429,8 @@ def publish():
             os.rename(backup, OUT_REAL)
         raise
     if backup:
-        shutil.rmtree(backup)
+        os.rename(backup, os.path.join(WORK, "discard"))  # recorded as being deleted: a cut-off run can finish it
+        discard_dir(WORK)
 
 
 try:

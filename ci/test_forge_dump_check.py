@@ -317,7 +317,15 @@ class DumpRoot(unittest.TestCase):
                           ('name: "x" junk\n', "text after a closing quote"),
                           ("name: r\n  stray: 1\n", "indented line that belongs to no key"),
                           ("name: r\n- item\n", "not `key: value`"),
-                          ("name: &a r\n", "anchor, alias, tag")):
+                          ("name: &a r\n", "anchor, alias, tag"),
+                          ("name: null\n", "no usable repository name"),
+                          ("name: r\ntopics:\n- [one\n", "flow collection"),
+                          ("name: r\ntopics:\n  - [one\n", "flow collection"),
+                          ("name: r\ndescription: |oops\n", "malformed block header"),
+                          ("name: r\ndescription: >>\n", "malformed block header"),
+                          ("name: r\ntopics:\n  - &x a\n", "anchor, alias, tag"),
+                          ("name: r\ntopics:\n  - 'open\n", "ends inside a quoted value"),
+                          ("name: r\ntopics:\n  stray line\n", "neither a list entry")):
             with dump({**GOOD, "repo.yml": text}) as d:
                 code, out = run([d])
             self.assertEqual(code, 1, text)
@@ -327,7 +335,10 @@ class DumpRoot(unittest.TestCase):
         for text in ("name: r\n", 'name: "my repo"\nowner: o\ndescription: "a, b: c"\n', "name: r\ntopics: []\n",
                      "name: r # the repository\n", 'name: "r" # the repository\n',
                      'name: r\ndescription: "one\n  two"\n', "name: r\ndescription: |\n  a\n  - b: c\n",
-                     "name: r\ntopics:\n- a\n- b\n"):
+                     "name: r\ntopics:\n- a\n- b\n",
+                     "name: 'null'\n", 'name: "null"\n', "name: 'Null'\n", "name: '~'\n",
+                     "name: r\ndescription: |-\n  t\n", "name: r\ndescription: >2+ # c\n  t\n",
+                     "name: r\ntopics:\n  - a\n  - 'b c'\n  - k: v\n  -\n"):
             with dump({**GOOD, "repo.yml": text}) as d:
                 code, out = run([d])
             self.assertEqual(code, 0, (text, out))

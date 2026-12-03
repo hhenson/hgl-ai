@@ -563,6 +563,106 @@ class Converter(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(out, "issue.yml")))
             self.assertEqual(sorted(os.listdir(os.path.join(root, ".dump.fsd"))), ["lock", "owner"])
 
+    def test_the_full_review_list_must_hold_every_bulk_review_once(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            out = os.path.join(root, "dump")
+            self.many_reviews(src, 101, 100, full=101)
+            self.assertEqual(self.run_converter(src, out).returncode, 0)
+            before = self.tree(out)
+            full_path = os.path.join(src, "reviews-pr-2-full.json")
+            with open(full_path) as f:
+                good = json.load(f)
+            # A different id in place of one the bulk page has: still 101 distinct, a known review lost.
+            swapped = [dict(x) for x in good]
+            swapped[5]["id"] = 5000
+            # The right 101 with one appended again: 102 entries, one id twice.
+            doubled = good + [dict(good[7])]
+            # Two entries for one review in place of the 101st.
+            twice = good[:100] + [dict(good[3])]
+            # A bulk page that itself repeats a review (no full list).
+            for label, content, why in (("substituted", swapped, "lacks 1 review(s) of the bulk page"),
+                                        ("duplicate appended", doubled, "appears more than once"),
+                                        ("duplicate in place", twice, "appears more than once")):
+                with open(full_path, "w") as f:
+                    json.dump(content, f)
+                run = self.run_converter(src, out)
+                self.assertNotEqual(run.returncode, 0, label)
+                self.assertIn(why, run.stderr, label)
+                self.assertEqual(self.tree(out), before, label)
+            with open(full_path, "w") as f:
+                json.dump(good, f)
+            self.assertEqual(self.run_converter(src, out).returncode, 0)
+            # No full list, the bulk page repeating one review.
+            os.remove(full_path)
+            self.many_reviews(src, 3, 3)
+            with open(os.path.join(src, "reviews.jsonl")) as f:
+                row = json.loads(f.read())
+            row["reviews"]["nodes"][2]["databaseId"] = row["reviews"]["nodes"][1]["databaseId"]
+            with open(os.path.join(src, "reviews.jsonl"), "w") as f:
+                f.write(json.dumps(row) + "\n")
+            run = self.run_converter(src, out)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("appears more than once", run.stderr)
+
+    def test_a_pull_request_listed_in_two_review_rows_is_refused(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            with open(os.path.join(src, "reviews.jsonl")) as f:
+                line = f.read()
+            with open(os.path.join(src, "reviews.jsonl"), "w") as f:
+                f.write(line + line)
+            run = self.run_converter(src, os.path.join(root, "dump"))
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("#2 (two rows)", run.stderr)
+
+    def test_a_deletion_of_the_set_aside_dump_that_was_cut_off_is_finished_by_the_next_run(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            out = os.path.join(root, "dump")
+            self.assertEqual(self.run_converter(src, out).returncode, 0)
+            self.assertEqual(self.run_converter(src, out).returncode, 0)
+            work = os.path.join(root, ".dump.fsd")
+            before = self.tree(out)
+            # The state after the swap and a deletion cut off part way: the set-aside copy was
+            # renamed to `discard` first, then emptied of its files, its mark among them.
+            os.makedirs(os.path.join(work, "discard", "comments"))
+            with open(os.path.join(work, "discard", "issue.yml"), "w") as f:
+                f.write("- number: 1\n")
+            for _ in range(2):  # and every retry, not only the first
+                run = self.run_converter(src, out)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertFalse(os.path.exists(os.path.join(work, "discard")))
+            self.assertEqual(sorted(os.listdir(work)), ["lock", "owner"])
+            self.assertEqual(self.tree(out), before)
+
+    def test_an_unmarked_previous_is_still_protected_when_a_discard_is_pending(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            out = os.path.join(root, "dump")
+            self.assertEqual(self.run_converter(src, out).returncode, 0)
+            work = os.path.join(root, ".dump.fsd")
+            os.makedirs(os.path.join(work, "discard"))
+            os.makedirs(os.path.join(work, "previous"))
+            with open(os.path.join(work, "previous", "theirs.txt"), "w") as f:
+                f.write("not ours")
+            run = self.run_converter(src, out)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("not a finished dump", run.stderr)
+            self.assertTrue(os.path.isfile(os.path.join(work, "previous", "theirs.txt")))
+
+    def test_the_converters_repository_metadata_passes_the_check_for_awkward_names(self):
+        # PyYAML quotes what would otherwise read as something else; the check must read all of it.
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            for i, repo in enumerate(("null", "true", "1.5", "a: b", "x #y", "[z]", "-", "yes", "it's", "a\"b")):
+                out = os.path.join(root, f"dump{i}")
+                run = subprocess.run([sys.executable, os.path.join(HERE, "forge-snapshot-to-dump.py"), src, out,
+                                      "owner", repo], capture_output=True, text=True, env={**os.environ, **GIT_ENV})
+                self.assertEqual(run.returncode, 0, (repo, run.stderr))
+                code, result = check_main([out])
+                self.assertEqual(code, 0, (repo, result))
+
     def test_a_directory_that_is_not_a_snapshot_is_refused(self):
         with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as elsewhere:
             run = subprocess.run([sys.executable, os.path.join(HERE, "forge-snapshot-to-dump.py"), root,

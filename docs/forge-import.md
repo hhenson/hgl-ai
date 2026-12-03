@@ -49,11 +49,16 @@ one into place; a kill between the two leaves no dump at `NAME` and the last com
 `.NAME.fsd/previous`. A reader that finds no dump but a marked `.NAME.fsd/previous` is looking at
 an interrupted swap. The next run of the tool puts that dump back first, before it looks at the
 snapshot, so a run that then refuses or cannot read the mirror still leaves the dump in place.
+Once the new dump is in place the old one is renamed to `.NAME.fsd/discard` in one step and then
+deleted; a run cut off in the deletion leaves `discard` (its mark may already be gone), and the
+next run finishes it. A `previous` that is not a finished dump is never touched.
 
 The check refuses a directory whose `repo.yml` is not a flat `key: value` mapping with a nonempty
-scalar `name` (a comment, null, block or collection is not a name; an inline ` # comment` is not
-part of a value), or that uses what the check does not read (a flow collection other than `[]`
-and `{}`, an anchor, alias or tag, text after a closed quote, a quote left open), or whose `issue.yml` or `pull_request.yml` is empty or not a list. An explicit
+scalar `name` (a comment, a null spelling, a block or a collection is not a name; an inline
+` # comment` is not part of a value; a quoted name is any text, so a repository called `null` is
+`name: 'null'`), or that uses what the check does not read (a flow collection other than `[]` and
+`{}`, an anchor, alias or tag, a malformed block header, text after a closed quote, a quote left
+open). Block lists under an empty key are read entry by entry by the same rules. Or whose `issue.yml` or `pull_request.yml` is empty or not a list. An explicit
 `[]` is an empty collection (a repository's files, a parent's comments or reviews file); a
 zero-byte file is not a document.
 
