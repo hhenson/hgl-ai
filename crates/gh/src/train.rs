@@ -2275,11 +2275,7 @@ async fn rebuild_reset_inner<G: crate::exec::Gh>(
     }
     let pr = gate::fetch_pr(gh, settings, repo, car.pr).await?;
     *failed_pr = Some(pr.clone());
-    if !pr.head_is_on(&settings.full(repo))
-        || pr.state != "open"
-        || pr.draft
-        || pr.merged
-    {
+    if !pr.head_is_on(&settings.full(repo)) || pr.state != "open" || pr.draft || pr.merged {
         return Err(Error::Train(ClassifiedError::for_pr(
             "reset",
             car.pr,
@@ -4175,16 +4171,9 @@ async fn resume_inner<G: crate::exec::Gh>(
                 || crate::gate::main_head(gh, settings, repo).await? != pending.to
         }
         Operation::Sendback | Operation::Leave | Operation::GateLeave { .. } => {
-            let path = format!(
-                "repos/{}/issues/{}/comments?per_page=100",
-                settings.full(repo),
-                car.pr
-            );
-            let comments: Vec<_> = crate::exec::get_list(gh, &path)
-                .await?
-                .iter()
-                .map(crate::bot::Comment::from_rest)
-                .collect();
+            let comments = crate::forge::for_repo(gh, settings, repo)?
+                .issue_comments(repo, car.pr)
+                .await?;
             let first = pending.notes.first().and_then(|n| n.body.lines().next());
             let posted = crate::bot::by_note_authors(&comments, &settings.note_authors)
                 .iter()
@@ -4319,13 +4308,9 @@ async fn external_departure<G: crate::exec::Gh>(
     repo: &str,
     car: &Car,
 ) -> Result<bool> {
-    let path = format!(
-        "repos/{}/issues/{}/comments?per_page=100",
-        settings.full(repo),
-        car.pr
-    );
-    let raw = crate::exec::get_list(gh, &path).await?;
-    let comments: Vec<_> = raw.iter().map(crate::bot::Comment::from_rest).collect();
+    let comments = crate::forge::for_repo(gh, settings, repo)?
+        .issue_comments(repo, car.pr)
+        .await?;
     let latest = crate::bot::by_note_authors(&comments, &settings.note_authors)
         .into_iter()
         .filter(|c| {
@@ -4946,11 +4931,15 @@ async fn verified_train_own(
         if &parent == own {
             return Ok(Some(own.clone()));
         }
-        let Some(prior) =
-            crate::table::TrainMerge::read(&forge, settings, &info.row.repo, info.row.number, &parent)
-                .await?
-                .filter(|prior| &prior.own == own)
-        else {
+        let Some(prior) = crate::table::TrainMerge::read(
+            &forge,
+            settings,
+            &info.row.repo,
+            info.row.number,
+            &parent,
+        )
+        .await?
+        .filter(|prior| &prior.own == own) else {
             break;
         };
         parent = prior.parent;

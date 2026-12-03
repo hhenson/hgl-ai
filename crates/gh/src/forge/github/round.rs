@@ -379,8 +379,15 @@ pub(crate) async fn train_pulls(
     reserve: Option<u64>,
 ) -> Result<Vec<OpenPullEvidence>> {
     let vars = [("owner", owner.to_owned()), ("r0", repo.to_owned())];
-    let pages =
-        Box::pin(exec::graphql_pages_at(gh, endpoint, &train_query(), &vars, true, reserve)).await?;
+    let pages = Box::pin(exec::graphql_pages_at(
+        gh,
+        endpoint,
+        &train_query(),
+        &vars,
+        true,
+        reserve,
+    ))
+    .await?;
     let mut out = Vec::new();
     for page in pages {
         if !page["data"]["r0"]["pullRequests"]["nodes"].is_array() {
@@ -389,7 +396,11 @@ pub(crate) async fn train_pulls(
             ));
         }
         parse_rate(page.get("data").ok_or_else(|| resp("no data"))?)?;
-        out.extend(nodes(&page["data"]["r0"], &["pullRequests"]).iter().filter_map(evidence));
+        out.extend(
+            nodes(&page["data"]["r0"], &["pullRequests"])
+                .iter()
+                .filter_map(evidence),
+        );
     }
     Ok(out)
 }

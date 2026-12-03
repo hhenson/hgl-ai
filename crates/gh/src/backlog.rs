@@ -28,12 +28,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use crate::table::RateLimit;
+use crate::{Result, state, store};
 use chrono::{DateTime, Utc};
 use hgl_ai_bus::Bus;
 use hgl_ai_config::{WorkLabel, WorkLabels};
 use hgl_ai_proto::{KV_METRICS, MetricsSample, utc_stamp};
-use crate::table::RateLimit;
-use crate::{Result, state, store};
 
 /// How often the backlog round runs (docs/owner.md §3).
 pub const BACKLOG_EVERY: Duration = Duration::from_secs(15 * 60);
@@ -256,4 +256,3 @@ pub async fn publish(b: &Bus, r: &Reading) -> Result<()> {
 pub fn due(last: Option<Instant>, now: Instant, every: Duration) -> bool {
     last.is_none_or(|t| now.saturating_duration_since(t) >= every)
 }
-

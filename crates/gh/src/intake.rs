@@ -380,9 +380,12 @@ mod tests {
             .on("after0=second", &second.to_string())
             .on("query Intake", &first.to_string());
         let round = Round::load(None, now).await.unwrap();
-        let result = crate::forge::FleetReads::changed_since(&crate::forge::for_fleet(&gh, &s).unwrap(), round.from().unwrap())
-            .await
-            .unwrap();
+        let result = crate::forge::FleetReads::changed_since(
+            &crate::forge::for_fleet(&gh, &s).unwrap(),
+            round.from().unwrap(),
+        )
+        .await
+        .unwrap();
         let mut out = Vec::new();
         round
             .finish(None, &s, result.items.unwrap(), &mut out)
@@ -402,9 +405,12 @@ mod tests {
 
         first["data"]["rateLimit"]["remaining"] = json!(s.hold_below);
         let gh = FakeGh::default().on("query Intake", &first.to_string());
-        let result = crate::forge::FleetReads::changed_since(&crate::forge::for_fleet(&gh, &s).unwrap(), now - LOOKBACK)
-            .await
-            .unwrap();
+        let result = crate::forge::FleetReads::changed_since(
+            &crate::forge::for_fleet(&gh, &s).unwrap(),
+            now - LOOKBACK,
+        )
+        .await
+        .unwrap();
         assert!(result.items.is_none());
         assert_eq!(gh.calls().len(), 1);
     }

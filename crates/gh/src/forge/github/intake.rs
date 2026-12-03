@@ -141,4 +141,3 @@ pub(crate) async fn read<G: Gh>(gh: &G, s: &Settings, from: DateTime<Utc>) -> Re
         scans = next;
     }
 }
-

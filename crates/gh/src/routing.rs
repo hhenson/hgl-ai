@@ -1764,7 +1764,11 @@ async fn merge_chain(
             Ok(None) => return Err(invalid("invalid merge-only Ready commit response")),
             // A commit the forge describes incompletely proves no merge-only step.
             Err(Error::Response { .. }) => return Ok(None),
-            Err(e) => return Err(crate::redacted_gh_error("reading merge-only Ready commit")(e)),
+            Err(e) => {
+                return Err(crate::redacted_gh_error("reading merge-only Ready commit")(
+                    e,
+                ));
+            }
         };
         let [first, second] = commit.parents.as_slice() else {
             return Ok(None);
@@ -1796,12 +1800,9 @@ async fn merge_chain(
                     }
                     continue;
                 }
-                let ahead = forge
-                    .is_ancestor(repo, base, &main)
-                    .await
-                    .map_err(crate::redacted_gh_error(
-                        "checking an intermediate merge-only base",
-                    ))?;
+                let ahead = forge.is_ancestor(repo, base, &main).await.map_err(
+                    crate::redacted_gh_error("checking an intermediate merge-only base"),
+                )?;
                 if !ahead {
                     return Ok(None);
                 }

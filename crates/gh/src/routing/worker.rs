@@ -309,8 +309,7 @@ fn refuse_held(repo: &str, issue: u64, held_by: Vec<Seat>) -> Recommendation {
     }
 }
 
-const LIST_ERROR: &str =
-    "could not read pull requests or review comments for the worker picker";
+const LIST_ERROR: &str = "could not read pull requests or review comments for the worker picker";
 
 fn matches_branch(pr: &OpenPull, full: &str, branch: &str) -> bool {
     !pr.draft

@@ -247,10 +247,10 @@ fn parse_batch(v: &Value, s: &Settings, now: DateTime<Utc>) -> Result<(Reading, 
     b.queue = order(queue, repos);
     Ok((
         Reading {
-        backlog: b,
-        samples,
-        rate,
-        missing,
+            backlog: b,
+            samples,
+            rate,
+            missing,
         },
         more,
     ))
@@ -357,14 +357,13 @@ async fn read_with_more<G: Gh>(
     Ok((r, more))
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::backlog::*;
-    use std::time::{Duration, Instant};
     use crate::table::RateLimit;
     use crate::testutil::{fixture, json, settings};
+    use std::time::{Duration, Instant};
 
     fn repos() -> Vec<String> {
         ["alpha", "beta", "gamma"].map(String::from).to_vec()
@@ -404,7 +403,9 @@ mod tests {
     }
 
     fn reading() -> Reading {
-        parse_batch(&json("backlog-batch.json"), &with_repos(repos()), now()).unwrap().0
+        parse_batch(&json("backlog-batch.json"), &with_repos(repos()), now())
+            .unwrap()
+            .0
     }
 
     #[test]

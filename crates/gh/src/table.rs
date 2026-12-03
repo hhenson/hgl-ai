@@ -22,9 +22,7 @@ use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use hgl_ai_proto::Family;
 use regex::Regex;
 
-use crate::bot::{
-    BotState, BotView, NoteState, by_note_authors, note_state, ready_mark_across,
-};
+use crate::bot::{BotState, BotView, NoteState, by_note_authors, note_state, ready_mark_across};
 use hgl_ai_proto::TreeRecord;
 
 use crate::forge::{Forge, HeadCommit, OpenPullEvidence, Round};
@@ -539,8 +537,7 @@ pub(crate) fn pr_info(
             draft: p.draft,
             bot: match view.state_at(&head) {
                 BotState::None
-                    if !bot.is_empty()
-                        && crate::bot_request::requested(comments, owner, &head) =>
+                    if !bot.is_empty() && crate::bot_request::requested(comments, owner, &head) =>
                 {
                     BotState::Requested
                 }
@@ -787,8 +784,8 @@ pub fn table_word(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{fixture, json};
     use crate::forge::github::round::{check_counts, evidence};
+    use crate::testutil::{fixture, json};
     use serde_json::Value;
 
     /// A pull request node of a round as its row.

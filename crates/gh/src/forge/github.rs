@@ -2153,7 +2153,14 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
 
     async fn open_pull_evidence(&self, repo: &str) -> Result<Vec<super::OpenPullEvidence>> {
         let endpoint = self.graphql_endpoint()?;
-        round::train_pulls(&self.scoped_gh(), &endpoint, self.owner(), repo, self.reserve).await
+        round::train_pulls(
+            &self.scoped_gh(),
+            &endpoint,
+            self.owner(),
+            repo,
+            self.reserve,
+        )
+        .await
     }
 
     async fn head_commit(&self, repo: &str, sha: &str) -> Result<Option<super::HeadCommit>> {

@@ -615,9 +615,16 @@ mod tests {
                 .unwrap()
         );
         assert!(
-            branch_pr_head(&forge_of(&gh, "o", "r"), "o", "r", "codex/q328-old", BranchPulls::Open, None)
-                .await
-                .is_err()
+            branch_pr_head(
+                &forge_of(&gh, "o", "r"),
+                "o",
+                "r",
+                "codex/q328-old",
+                BranchPulls::Open,
+                None
+            )
+            .await
+            .is_err()
         );
     }
 
@@ -643,19 +650,27 @@ mod tests {
         );
         let branch = "claude/spec-place-assignment";
         assert_eq!(
-            task_branch_head(&forge_of(&gh, "o", "r"), "o", "r", 283, branch).await.unwrap(),
+            task_branch_head(&forge_of(&gh, "o", "r"), "o", "r", 283, branch)
+                .await
+                .unwrap(),
             Some("a".repeat(40))
         );
         assert_eq!(
-            task_branch_head(&forge_of(&gh, "o", "r"), "o", "r", 41, branch).await.unwrap(),
+            task_branch_head(&forge_of(&gh, "o", "r"), "o", "r", 41, branch)
+                .await
+                .unwrap(),
             Some("a".repeat(40))
         );
         assert_eq!(
-            task_branch_head(&forge_of(&gh, "o", "r"), "o", "r", 999, branch).await.unwrap(),
+            task_branch_head(&forge_of(&gh, "o", "r"), "o", "r", 999, branch)
+                .await
+                .unwrap(),
             None
         );
         assert_eq!(
-            task_branch_head(&forge_of(&gh, "o", "r"), "o", "r", 283, "other").await.unwrap(),
+            task_branch_head(&forge_of(&gh, "o", "r"), "o", "r", 283, "other")
+                .await
+                .unwrap(),
             None
         );
     }
@@ -668,9 +683,21 @@ mod tests {
             d.path(),
             r#"echo '{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[{"number":283,"repository":{"nameWithOwner":"o/r"}}],"pageInfo":{"hasNextPage":false}}}}}}'"#,
         );
-        assert!(pr_closes_issue(&forge_of(&gh, "o", "r"), "o", "r", 41, 283).await.unwrap());
-        assert!(!pr_closes_issue(&forge_of(&gh, "o", "other"), "o", "other", 41, 283).await.unwrap());
-        assert!(!pr_closes_issue(&forge_of(&gh, "o", "r"), "o", "r", 41, 284).await.unwrap());
+        assert!(
+            pr_closes_issue(&forge_of(&gh, "o", "r"), "o", "r", 41, 283)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !pr_closes_issue(&forge_of(&gh, "o", "other"), "o", "other", 41, 283)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !pr_closes_issue(&forge_of(&gh, "o", "r"), "o", "r", 41, 284)
+                .await
+                .unwrap()
+        );
     }
 
     #[cfg(feature = "integration-tests")]
@@ -685,10 +712,17 @@ mod tests {
           *) exit 1;; esac"#,
         );
         assert_eq!(
-            task_pr(&forge_of(&gh, "o", "r"), "o", "r", 41).await.unwrap(),
+            task_pr(&forge_of(&gh, "o", "r"), "o", "r", 41)
+                .await
+                .unwrap(),
             Some(("claude/spec-place-assignment".into(), "a".repeat(40)))
         );
-        assert_eq!(task_pr(&forge_of(&gh, "other", "r"), "other", "r", 41).await.unwrap(), None);
+        assert_eq!(
+            task_pr(&forge_of(&gh, "other", "r"), "other", "r", 41)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
@@ -699,9 +733,16 @@ mod tests {
             r#"echo '[{"number":5,"merged_at":null,"head":{"ref":"codex/q231-new","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"foreign/r"}}}]'"#,
         );
         assert_eq!(
-            branch_pr_head(&forge_of(&gh, "o", "r"), "o", "r", "codex/q231-new", BranchPulls::Open, None)
-                .await
-                .unwrap(),
+            branch_pr_head(
+                &forge_of(&gh, "o", "r"),
+                "o",
+                "r",
+                "codex/q231-new",
+                BranchPulls::Open,
+                None
+            )
+            .await
+            .unwrap(),
             None
         );
         let gh = fake_gh(
@@ -709,15 +750,29 @@ mod tests {
             r#"echo '[{"number":5,"merged_at":null,"head":{"ref":"codex/q231-new","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","repo":{"full_name":"o/r"}}}]'"#,
         );
         assert_eq!(
-            branch_pr_head(&forge_of(&gh, "o", "r"), "o", "r", "codex/q231-new", BranchPulls::Open, None)
-                .await
-                .unwrap(),
+            branch_pr_head(
+                &forge_of(&gh, "o", "r"),
+                "o",
+                "r",
+                "codex/q231-new",
+                BranchPulls::Open,
+                None
+            )
+            .await
+            .unwrap(),
             Some("a".repeat(40))
         );
         assert_eq!(
-            branch_pr_head(&forge_of(&gh, "o", "r"), "o", "r", "codex/q231-other", BranchPulls::Open, None)
-                .await
-                .unwrap(),
+            branch_pr_head(
+                &forge_of(&gh, "o", "r"),
+                "o",
+                "r",
+                "codex/q231-other",
+                BranchPulls::Open,
+                None
+            )
+            .await
+            .unwrap(),
             None
         );
     }
@@ -725,9 +780,14 @@ mod tests {
     #[tokio::test]
     async fn the_title_from_the_rest_issue() {
         let d = tempfile::tempdir().unwrap();
-        let gh = fake_gh(d.path(), r#"echo '{"number":27,"state":"open","title":"[T; N] array literals"}'"#);
+        let gh = fake_gh(
+            d.path(),
+            r#"echo '{"number":27,"state":"open","title":"[T; N] array literals"}'"#,
+        );
         assert_eq!(
-            issue_title(&forge_of(&gh, "o", "hgl-ai"), "hgl-ai", 27).await.unwrap(),
+            issue_title(&forge_of(&gh, "o", "hgl-ai"), "hgl-ai", 27)
+                .await
+                .unwrap(),
             "[T; N] array literals"
         );
         let args = std::fs::read_to_string(d.path().join("args")).unwrap();
@@ -752,7 +812,9 @@ mod tests {
             d.path(),
             "echo 'GraphQL: Could not resolve to an Issue with the number of 27.' >&2; exit 1",
         );
-        let why = issue_title(&forge_of(&gh, "o", "hgl-ai"), "hgl-ai", 27).await.unwrap_err();
+        let why = issue_title(&forge_of(&gh, "o", "hgl-ai"), "hgl-ai", 27)
+            .await
+            .unwrap_err();
         assert!(why.contains("Could not resolve to an Issue"), "{why}");
     }
 
@@ -760,10 +822,14 @@ mod tests {
     async fn bad_json_and_a_missing_title_are_reasons() {
         let d = tempfile::tempdir().unwrap();
         let gh = fake_gh(d.path(), "echo 'not json'");
-        let why = issue_title(&forge_of(&gh, "o", "r"), "r", 1).await.unwrap_err();
+        let why = issue_title(&forge_of(&gh, "o", "r"), "r", 1)
+            .await
+            .unwrap_err();
         assert!(why.contains("repos/o/r/issues/1"), "{why}");
         let gh = fake_gh(d.path(), r#"echo '{"number":1,"state":"open","title":7}'"#);
-        let why = issue_title(&forge_of(&gh, "o", "r"), "r", 1).await.unwrap_err();
+        let why = issue_title(&forge_of(&gh, "o", "r"), "r", 1)
+            .await
+            .unwrap_err();
         assert!(why.contains("no title"), "{why}");
     }
 
@@ -773,7 +839,9 @@ mod tests {
         let mut gh = fake_gh(d.path(), "exec sleep 30");
         gh.timeout = Duration::from_millis(200);
         let start = std::time::Instant::now();
-        let why = issue_title(&forge_of(&gh, "o", "r"), "r", 1).await.unwrap_err();
+        let why = issue_title(&forge_of(&gh, "o", "r"), "r", 1)
+            .await
+            .unwrap_err();
         assert!(why.contains("no answer"), "{why}");
         assert!(start.elapsed() < Duration::from_secs(10));
     }
@@ -786,7 +854,10 @@ mod tests {
         let mut owner = Config::new("h");
         owner.github.owner = "o".into();
         let t = GhTitle {
-            gh: Ok(fake_gh(d.path(), r#"echo '{"number":3,"state":"open","title":"Hello"}'"#)),
+            gh: Ok(fake_gh(
+                d.path(),
+                r#"echo '{"number":3,"state":"open","title":"Hello"}'"#,
+            )),
             settings: Ok(Settings::from_config(&owner).unwrap()),
             rt: tokio::runtime::Handle::current(),
         };

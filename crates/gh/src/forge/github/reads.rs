@@ -7,9 +7,7 @@ use serde_json::Value;
 use super::{GithubForge, parse_pr};
 use crate::bot::Comment;
 use crate::exec::{self, Gh};
-use crate::forge::{
-    BranchPull, BranchPulls, CommentRecord, IssueSummary, OpenPull, PullIdentity,
-};
+use crate::forge::{BranchPull, BranchPulls, CommentRecord, IssueSummary, OpenPull, PullIdentity};
 use crate::{Result, invalid};
 
 /// The most a listing of open pull requests or comments may read.

@@ -65,7 +65,7 @@ fn rows(s: &Settings, round: &Round) -> Vec<PrInfo> {
 }
 
 /// When the forge's reads may resume after a refused round, if it says.
-pub async fn graphql_reset<G: Gh>(gh: &G, s: &Settings) -> Option<DateTime<Utc>> {
+pub async fn read_resume_at<G: Gh>(gh: &G, s: &Settings) -> Option<DateTime<Utc>> {
     forge::for_fleet(gh, s).ok()?.read_resume_at().await
 }
 
@@ -244,7 +244,7 @@ async fn on_rate_limit<G: Gh>(
     now: DateTime<Utc>,
     out: &mut impl Write,
 ) -> String {
-    let v = table::hold_on_limit(graphql_reset(gh, s).await, last_rate, now);
+    let v = table::hold_on_limit(read_resume_at(gh, s).await, last_rate, now);
     tracing::warn!("rate limited ({msg}): hold until {v}");
     match bus {
         Some(b) => {
@@ -489,7 +489,8 @@ where
             continue;
         }
         let read = async {
-            let round = meter::stage("batch", forge::for_fleet(gh, s)?.open_pull_requests()).await?;
+            let round =
+                meter::stage("batch", forge::for_fleet(gh, s)?.open_pull_requests()).await?;
             let infos = rows(s, &round);
             let (rate, missing) = (round.allowance.clone(), round.missing.clone());
             Ok((round, infos, rate, missing))
@@ -723,8 +724,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::forge::github::round::read_batch;
     use crate::exec::fake::FakeGh;
+    use crate::forge::github::round::read_batch;
     use crate::testutil::{empty_intake, fixture, settings};
 
     fn three() -> Settings {

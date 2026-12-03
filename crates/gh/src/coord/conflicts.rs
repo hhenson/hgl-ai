@@ -65,10 +65,7 @@ async fn check_repo(
             prs.insert(pr.number, pr.head);
         }
     }
-    if reading
-        .total
-        .is_some_and(|total| total > prs.len() as u64)
-    {
+    if reading.total.is_some_and(|total| total > prs.len() as u64) {
         return Err(invalid("incomplete open PR heads"));
     }
     if cache.main != main {

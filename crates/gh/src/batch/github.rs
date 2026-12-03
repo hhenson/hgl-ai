@@ -43,7 +43,9 @@ impl<G: Gh> Service<'_, G> {
         self.forge()?
             .main_head(self.repo)
             .await
-            .map_err(redacted_gh_error("could not verify the current main commit"))
+            .map_err(redacted_gh_error(
+                "could not verify the current main commit",
+            ))
     }
 
     async fn pull(&self, number: u64) -> Result<(gate::Pr, PullIdentity)> {
