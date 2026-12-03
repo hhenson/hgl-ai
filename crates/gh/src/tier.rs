@@ -391,7 +391,7 @@ async fn assess_with_forge<F: Forge>(
         && current
             .author
             .as_deref()
-            .is_some_and(|u| crate::bump::allowed_bump_author(u, s))
+            .is_some_and(|u| crate::bump::allowed_bump_author(u, repo, s))
         && forge
             .is_version_only_bump(repo, base, head, &current.head_branch)
             .await?

@@ -183,6 +183,94 @@ async fn session_projects_only_public_forge_links() {
 }
 
 #[tokio::test]
+async fn session_projects_mixed_resolved_profiles_without_private_settings() {
+    let (pem, public) = apple_key();
+    let p = Providers::start(public).await;
+    let mut h = Harness::new(&p, &pem);
+    h.cfg.github.web_url.clear();
+    h.cfg.github.repos = vec!["alpha".into(), "beta".into()];
+    let profile = |provider: hgl_ai_config::ForgeProvider,
+                   owner: &str,
+                   web_base: &str,
+                   api_base: &str| hgl_ai_config::ForgeProfile {
+        provider,
+        owner: owner.into(),
+        web_base: web_base.into(),
+        api_base: api_base.into(),
+        clone_url: format!("{web_base}/{{owner}}/{{repo}}.git"),
+    };
+    h.cfg.forge = Some(hgl_ai_config::Forge {
+        default_profile: Some("private-working-id".into()),
+        profiles: std::collections::BTreeMap::from([
+            (
+                "private-working-id".into(),
+                profile(
+                    hgl_ai_config::ForgeProvider::Forgejo,
+                    "fork-owner",
+                    "https://forge.invalid/root",
+                    "https://forge.invalid/root/api/v1",
+                ),
+            ),
+            (
+                "private-partner-id".into(),
+                profile(
+                    hgl_ai_config::ForgeProvider::Github,
+                    "partner-owner",
+                    "https://ghe.invalid/git",
+                    "https://ghe.invalid/git/api/v3",
+                ),
+            ),
+            (
+                "private-release-id".into(),
+                profile(
+                    hgl_ai_config::ForgeProvider::Github,
+                    "release-owner",
+                    "https://public.invalid/releases",
+                    "https://public.invalid/releases/api/v3",
+                ),
+            ),
+        ]),
+        repos: std::collections::BTreeMap::from([(
+            "beta".into(),
+            hgl_ai_config::ForgeRepoOverride {
+                profile: Some("private-partner-id".into()),
+                owner: Some("beta-owner".into()),
+            },
+        )]),
+    });
+    let app = Arc::new(App::new(h.cfg.clone()).unwrap());
+    let base = serve(app).await;
+    let (mut b, _key) = signed_in(&base).await;
+    let info: serde_json::Value = b.get("/api/session").await.json().await.unwrap();
+    assert_eq!(info["forge_links"].as_object().unwrap().len(), 2);
+    assert_eq!(info["forge_links"]["alpha"]["owner"], "fork-owner");
+    assert_eq!(
+        info["forge_links"]["alpha"]["web_base"],
+        "https://forge.invalid/root"
+    );
+    assert_eq!(info["forge_links"]["beta"]["owner"], "beta-owner");
+    assert_eq!(
+        info["forge_links"]["beta"]["web_base"],
+        "https://ghe.invalid/git"
+    );
+    assert!(info["forge_links"].get("private-release-id").is_none());
+    let text = info.to_string();
+    for private in [
+        "private-working-id",
+        "private-partner-id",
+        "private-release-id",
+        "api/v1",
+        "api/v3",
+        ".git",
+        "provider",
+        "api_base",
+        "clone_url",
+    ] {
+        assert!(!text.contains(private), "{private}: {text}");
+    }
+}
+
+#[tokio::test]
 async fn refusals() {
     let (_p, _h, base) = setup().await;
 
