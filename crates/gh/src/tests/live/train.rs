@@ -72,7 +72,7 @@ async fn train_step_admits_listed_ready_before_unlisted_and_skips_nonready() {
             "late": {"nodes": [{"author":{"login":author}, "body":format!("[codex] Ready: demo#{number} at {}", r.head), "createdAt":format!("2026-11-29T00:00:0{}Z", number - 7)}]}
         })
     };
-    let batch = json!({"data":{"rateLimit":{"remaining":4900}, "r0":{"pullRequests":{"nodes":[node(7,"octo"),node(8,"octo"),node(9,"foreign")]}}}}).to_string();
+    let batch = json!({"data":{"rateLimit":{"remaining":4900}, "r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[node(7,"octo"),node(8,"octo"),node(9,"foreign")]}}}}).to_string();
     let pr = |number| {
         json!({"number":number,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":r.head,"ref":"feature","repo":{"full_name":s.full("demo")}},"base":{"ref":"main"},"draft":false}).to_string()
     };
@@ -272,7 +272,7 @@ async fn departed_follower_alerts_once_and_reuses_ready_when_predecessor_lands()
         "mergeable_state":"clean","head":{"sha":merged,"ref":branch},"base":{"ref":"main"},"draft":false});
     let batch = |main: &str| {
         json!({"data":{"rateLimit":{"remaining":4900},"r0":{
-        "main":{"target":{"oid":main}}, "pullRequests":{"nodes":[{"number":7,"headRefOid":merged,"headRefName":branch,"baseRefName":"main",
+        "main":{"target":{"oid":main}}, "pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[{"number":7,"headRefOid":merged,"headRefName":branch,"baseRefName":"main",
         "late":{"nodes":[{"createdAt":t1,"author":{"login":"octo"},"body":format!("[codex] Ready: demo#7 at {own}")},
             {"createdAt":"2026-11-29T00:01:00Z","author":{"login":"octo"},"body":format!("[codex] Approved at {own}")}]}}]}}}})
     };
@@ -415,7 +415,7 @@ async fn conflicting_train_pair() {
     };
     let batch = json!({"data":{
         "rateLimit":{"remaining":4900},
-        "r0":{"pullRequests":{"nodes":[
+        "r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[
             node(7, &r.head, "2026-11-29T00:00:00Z"),
             node(8, &follower, "2026-11-29T00:00:01Z")
         ]}}
@@ -681,7 +681,7 @@ async fn busy_author_front_handoff_yields_and_returns_to_its_position() {
         .to_string()
     };
     let github = |head: &str, observed: &str, at: &str| {
-        let batch = json!({"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{
+        let batch = json!({"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},
             "nodes":[node(7,observed,at),node(8,&tail,start)]}}}})
         .to_string();
         auto_land_fixture(
@@ -1127,8 +1127,7 @@ async fn train_rechecks_transient_departure(failure: crate::gate::GateFailure) {
     }));
     let node = json!({"number":7, "headRefOid":r.head, "headRefName":"feature", "baseRefName":"main",
         "late":{"nodes":[{"author":{"login":"octo"}, "body":format!("[codex] Ready: demo#7 at {}", r.head), "createdAt":"2026-11-29T00:00:00Z"}]}});
-    let batch =
-        json!({"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{"nodes":[node]}}}});
+    let batch = json!({"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[node]}}}});
     let github = |recovered: bool| {
         let conclusion = if checks && !recovered {
             "failure"
@@ -1323,7 +1322,7 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
                 &fixture("comments-clean.json").replace(HEAD, &head),
             );
     }
-    let batch = json!({"data":{"rateLimit":{"remaining":4900},"r0":{"main":{"target":{"oid":r.m1}},"pullRequests":{"nodes":nodes}}}});
+    let batch = json!({"data":{"rateLimit":{"remaining":4900},"r0":{"main":{"target":{"oid":r.m1}},"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":nodes}}}});
     let gh = auto_land_fixture(
         gh.on("api graphql", &batch.to_string()),
         &s.full("demo"),
@@ -1574,7 +1573,7 @@ async fn train_requests_gate_builds_for_candidates_and_cars() {
     let batch = json!({
         "data": {
             "rateLimit": {"remaining": 4900, "resetAt":"2100-01-01T00:00:00Z"},
-            "r0": {"pullRequests": {"nodes": [
+            "r0": {"pullRequests": {"pageInfo": {"hasNextPage": false}, "nodes": [
                 node(7, &r.head, "octo"),
                 node(8, &follower, "octo"),
                 node(11, &third, "octo"),
@@ -3461,7 +3460,7 @@ async fn excluded_proven_car_resets_before_departure_and_recovers() {
             )
             .on(
                 "api graphql",
-                r#"{"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{"nodes":[]}}}}"#,
+                r#"{"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}"#,
             ),
         &s.full("alpha"),
         &ahead,
@@ -4786,7 +4785,8 @@ async fn dry_run_predicts_three_car_train_without_writes() {
     let main_json = serde_json::json!({"object":{"sha":main}}).to_string();
     let mut batch = serde_json::json!({"data":{"rateLimit":{"remaining":4900}}});
     for i in 0..s.repos.len() {
-        batch["data"][format!("r{i}")] = serde_json::json!({"pullRequests":{"nodes":[]}});
+        batch["data"][format!("r{i}")] =
+            serde_json::json!({"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[]}});
     }
     let batch = batch.to_string();
     let gh = FakeGh::default()
@@ -5004,7 +5004,8 @@ async fn inactive_changed_head_with_deleted_branch_leaves_in_live_and_dry_run() 
         let main = serde_json::json!({"object":{"sha":new}}).to_string();
         let mut batch = serde_json::json!({"data":{"rateLimit":{"remaining":4900}}});
         for i in 0..s.repos.len() {
-            batch["data"][format!("r{i}")] = serde_json::json!({"pullRequests":{"nodes":[]}});
+            batch["data"][format!("r{i}")] =
+                serde_json::json!({"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[]}});
         }
         let gh = FakeGh::default()
             .on("pulls/7", &pr)
@@ -6609,7 +6610,7 @@ async fn worker_observed_idle_skips_non_yielded_left_while_dry_run_and_yielded_s
     lock.release().await;
 
     let gh = FakeGh::default()
-        .on("api graphql", r#"{"data":{"rateLimit":{"remaining":4900,"resetAt":"2100-01-01T00:00:00Z"},"r0":{"pullRequests":{"nodes":[]}}}}"#)
+        .on("api graphql", r#"{"data":{"rateLimit":{"remaining":4900,"resetAt":"2100-01-01T00:00:00Z"},"r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}"#)
         .on("git/ref/heads/main", &format!("{{\"object\":{{\"sha\":\"{}\"}}}}", r.m1));
 
     let worker = train::step(&gh, s, &r.b, "demo", url, false, None)
@@ -6646,7 +6647,7 @@ async fn worker_observed_idle_skips_non_yielded_left_while_dry_run_and_yielded_s
     lock.release().await;
 
     let gh_yielded = FakeGh::default()
-        .on("api graphql", r#"{"data":{"rateLimit":{"remaining":4900,"resetAt":"2100-01-01T00:00:00Z"},"r0":{"pullRequests":{"nodes":[]}}}}"#)
+        .on("api graphql", r#"{"data":{"rateLimit":{"remaining":4900,"resetAt":"2100-01-01T00:00:00Z"},"r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}"#)
         .on("git/ref/heads/main", &format!("{{\"object\":{{\"sha\":\"{}\"}}}}", r.m1));
     let _ = train::step(&gh_yielded, s, &r.b, "demo", url, false, None)
         .await
@@ -6699,7 +6700,7 @@ async fn admission_defers_auto_land_block_and_pass_cache_deduplicates_without_sk
     let batch = json!({
         "data": {
             "rateLimit": {"remaining": 4900, "resetAt": "2100-01-01T00:00:00Z"},
-            "r0": {"pullRequests": {"nodes": [
+            "r0": {"pullRequests": {"pageInfo": {"hasNextPage": false}, "nodes": [
                 node(7, &r.head, 0),
                 node(8, &unresolved_head, 1),
                 node(9, &risk_head, 2),

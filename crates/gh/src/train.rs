@@ -6668,7 +6668,7 @@ mod tests {
             ),
         ] {
             let batch = json!({"data":{"rateLimit":{"remaining":4900},
-                "r0":{"pullRequests":{"nodes":[{
+                "r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[{
                     "number":11, "headRefOid":head, "baseRefName":"main",
                     "commits":{"nodes":[{"commit":tip}]}, "late":{"nodes":comments}
                 }]}}
@@ -6787,7 +6787,11 @@ mod tests {
     async fn only_allowed_github_authors_can_supply_ready() {
         let mut settings = crate::testutil::settings();
         settings.repos = ["alpha", "beta", "gamma"].map(String::from).to_vec();
-        let fixture = crate::testutil::fixture("coord-batch.json");
+        // One complete page of the train's read.
+        let mut page: serde_json::Value =
+            serde_json::from_str(&crate::testutil::fixture("coord-batch.json")).unwrap();
+        page["data"]["r0"]["pullRequests"]["pageInfo"] = serde_json::json!({"hasNextPage": false});
+        let fixture = page.to_string();
         let allowed = crate::exec::fake::FakeGh::default().on("api graphql", &fixture);
         let (_, ready) = ready_candidates(&allowed, &settings, "alpha", &[])
             .await
@@ -6796,7 +6800,7 @@ mod tests {
         let call = &allowed.calls()[0];
         assert!(call.contains("query TrainReady") && call.contains("r0=alpha"));
         assert!(!call.contains("r1=") && !call.contains("reviewThreads"));
-        let forged = fixture.replace("\"login\": \"octo\"", "\"login\": \"stranger\"");
+        let forged = fixture.replace("\"login\":\"octo\"", "\"login\":\"stranger\"");
         let foreign = crate::exec::fake::FakeGh::default().on("api graphql", &forged);
         let (_, ready) = ready_candidates(&foreign, &settings, "alpha", &[])
             .await

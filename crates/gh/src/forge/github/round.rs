@@ -262,7 +262,13 @@ fn repo_round(repo: &str, r: &Value) -> RepoRound {
             .map(String::from),
         pulls: listed.map(|nodes| nodes.iter().filter_map(evidence).collect()),
         listed: listed.map_or(0, Vec::len),
-        complete: connection["pageInfo"]["hasNextPage"] == false,
+        // Complete only when the forge says so and every listed pull request was readable
+        // and the list holds as many as the forge counts.
+        complete: connection["pageInfo"]["hasNextPage"] == false
+            && listed.is_some_and(|nodes| nodes.iter().all(|n| evidence(n).is_some()))
+            && connection["totalCount"]
+                .as_u64()
+                .is_none_or(|total| listed.is_some_and(|nodes| nodes.len() as u64 == total)),
         more: connection["pageInfo"]["hasNextPage"].as_bool() == Some(true),
         total: connection["totalCount"].as_u64(),
     }
@@ -389,6 +395,7 @@ pub(crate) async fn train_pulls(
     ))
     .await?;
     let mut out = Vec::new();
+    let mut more = None;
     for page in pages {
         if !page["data"]["r0"]["pullRequests"]["nodes"].is_array() {
             return Err(Error::Invalid(
@@ -396,11 +403,19 @@ pub(crate) async fn train_pulls(
             ));
         }
         parse_rate(page.get("data").ok_or_else(|| resp("no data"))?)?;
-        out.extend(
-            nodes(&page["data"]["r0"], &["pullRequests"])
-                .iter()
-                .filter_map(evidence),
-        );
+        let connection = &page["data"]["r0"]["pullRequests"];
+        more = connection["pageInfo"]["hasNextPage"].as_bool();
+        if more.is_none() {
+            return Err(resp("train read without page information"));
+        }
+        for node in nodes(&page["data"]["r0"], &["pullRequests"]) {
+            out.push(
+                evidence(node).ok_or_else(|| resp("train read with an unreadable pull request"))?,
+            );
+        }
+    }
+    if more != Some(false) {
+        return Err(resp("train read stopped before its last page"));
     }
     Ok(out)
 }

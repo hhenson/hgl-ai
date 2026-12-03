@@ -56,7 +56,7 @@ fn info(number: u64, head: &str, ready: bool) -> PrInfo {
 fn batch(held: u64) -> Value {
     json!({"data":{"rateLimit":{"remaining":1000},"r0":{
         "main":{"target":{"oid":MAIN}},
-        "pullRequests":{"nodes":[
+        "pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[
             {"number":7,"headRefOid":HEAD,"labels":{"nodes":[{"name":"tier-2"}]}},
             {"number":held,"headRefOid":HEAD,"labels":{"nodes":[{"name":"hold"}]}}
         ]}

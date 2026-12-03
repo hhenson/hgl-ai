@@ -62,7 +62,7 @@ fn front_github(
             )
             .on(
                 "api graphql",
-                r#"{"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{"nodes":[]}}}}"#,
+                r#"{"data":{"rateLimit":{"remaining":4900},"r0":{"pullRequests":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}"#,
             )
             .on("pulls/7/files", &fixture("pr-files.json"))
             .on("pulls/8/files", "[]")

@@ -224,10 +224,12 @@ fn parse_batch(v: &Value, s: &Settings, now: DateTime<Utc>) -> Result<(Reading, 
                 .and_then(|p| p.get("hasNextPage"))
                 .and_then(Value::as_bool)
                 == Some(true)
-                && let Some(cur) = page
+            {
+                let cur = page
                     .and_then(|p| p.get("endCursor"))
                     .and_then(Value::as_str)
-            {
+                    .filter(|c| !c.is_empty())
+                    .ok_or_else(|| resp("a queue page promised more without a cursor"))?;
                 more.push((repo.clone(), label.to_owned(), cur.to_string()));
             }
         }
@@ -277,7 +279,7 @@ fn unassigned(issue: &Value) -> Option<u64> {
 }
 
 /// Add the later pages `read` fetched to the queue.
-fn add_pages(r: &mut Reading, s: &Settings, pages: &[(String, String, Vec<Value>)]) {
+fn add_pages(r: &mut Reading, s: &Settings, pages: &[(String, String, Vec<Value>)]) -> Result<()> {
     let repos = &s.repos;
     let index = |repo: &str| repos.iter().position(|x| x == repo);
     let mut queue: Vec<Candidate> = r
@@ -297,14 +299,19 @@ fn add_pages(r: &mut Reading, s: &Settings, pages: &[(String, String, Vec<Value>
     for (repo, label, pp) in pages {
         let Some(i) = index(repo) else { continue };
         let work = s.work_labels(repo);
+        let mut more = None;
         for p in pp {
-            let conn = p.pointer("/data/repository/issues");
-            for n in conn
-                .and_then(|c| c.get("nodes"))
+            let conn = p
+                .pointer("/data/repository/issues")
+                .ok_or_else(|| resp("a later queue page without its repository"))?;
+            more = conn
+                .pointer("/pageInfo/hasNextPage")
+                .and_then(Value::as_bool);
+            let listed = conn
+                .get("nodes")
                 .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
+                .ok_or_else(|| resp("a later queue page without its issues"))?;
+            for n in listed {
                 if work.kind(label) == Some(WorkLabel::Ready)
                     && let Some(number) = unassigned(n)
                 {
@@ -315,8 +322,12 @@ fn add_pages(r: &mut Reading, s: &Settings, pages: &[(String, String, Vec<Value>
                 }
             }
         }
+        if more != Some(false) {
+            return Err(resp("a queue stopped before its last page"));
+        }
     }
     r.backlog.queue = order(queue, repos);
+    Ok(())
 }
 
 /// Read the backlog of every configured repository from GitHub, as at `now`.
@@ -352,7 +363,7 @@ async fn read_with_more<G: Gh>(
         }
         later.push((repo, label, pages));
     }
-    add_pages(&mut r, s, &later);
+    add_pages(&mut r, s, &later)?;
     prioritise(&mut r.backlog, &s.queue_priority);
     Ok((r, more))
 }
@@ -578,7 +589,8 @@ mod tests {
         });
         batch["data"]["r1"]["claimable"] = json!({"nodes": [row(204, &["READY"])]});
         let page = json!({"data": {"rateLimit": {"cost":1,"remaining":4929},
-            "repository": {"issues": {"nodes": [row(205, &["up next"])]}}}});
+            "repository": {"issues": {"nodes": [row(205, &["up next"])],
+                "pageInfo": {"hasNextPage": false}}}}});
         let gh = crate::exec::fake::FakeGh::default()
             .on("query=query Page", &page.to_string())
             .on("query=query Backlog", &batch.to_string());
