@@ -1,4 +1,5 @@
 use super::*;
+use crate::inbox_record::Release;
 
 impl<B: BusApi> Bridge<B> {
     /// Start the next turn from `pending`: the first group of notes sharing a target that
@@ -266,7 +267,7 @@ impl<B: BusApi> Bridge<B> {
                     seat = %seat.name(), "turn task failed: {e}"
                 );
                 return self
-                    .failed(seat, &ds, &format!("the turn task failed: {e}"))
+                    .failed(seat, st, &ds, &format!("the turn task failed: {e}"))
                     .await;
             }
         };
@@ -293,14 +294,17 @@ impl<B: BusApi> Bridge<B> {
             && !matches!(out.outcome, Outcome::Clean | Outcome::Stopped)
         {
             let mut keep = Vec::new();
+            let mut moot = Vec::new();
             for d in ds {
                 if d.seq() < e {
-                    let _ = d.ack().await;
                     lock(&seat.failures).clear(d.seq());
+                    moot.push((d, Release::Ack));
                 } else {
                     keep.push(d);
                 }
             }
+            // Acked once the watchdog record drops them, retiring their adopted dates.
+            self.release(seat, st, moot).await;
             if keep.is_empty() {
                 return;
             }
@@ -326,35 +330,34 @@ impl<B: BusApi> Bridge<B> {
                 }
                 // Complete the batch before acknowledging the tick. A crash or a
                 // lost ack leaves the remaining originals and their tick replayable.
-                let mut complete = true;
-                for seq in r.tick_seqs {
-                    if st.tick_batch[&seq].ack().await.is_ok() {
-                        st.tick_batch.remove(&seq);
-                    } else {
-                        complete = false;
-                    }
-                }
+                let complete = self.settle_tick_batch(seat, st, &r.tick_seqs, &ds).await;
+                // The turn's notes have left the loop's state: acked once the record
+                // drops them.
+                let mut done = Vec::new();
                 for d in &ds {
                     if !complete && d.note().kind == Kind::Tick {
                         let _ = d.nak(self.opts.nak_delay).await;
                     } else {
-                        let _ = d.ack().await;
+                        done.push((d.clone(), Release::Ack));
                     }
                 }
+                self.release(seat, st, done).await;
                 let mut f = lock(&seat.failures);
                 seqs.iter().for_each(|s| f.clear(*s));
             }
             Outcome::Stopped => {
                 // Its task ended (`landed`, `closed`): the notes sent before the end are moot;
                 // later ones are newer intent and run again.
+                let mut moot = Vec::new();
                 for d in ds {
                     if end.is_none_or(|e| d.seq() < e) {
-                        let _ = d.ack().await;
                         lock(&seat.failures).clear(d.seq());
+                        moot.push((d, Release::Ack));
                     } else {
                         let _ = d.nak(self.opts.nak_delay).await;
                     }
                 }
+                self.release(seat, st, moot).await;
             }
             Outcome::Quota(msg) => {
                 // Held, not naked: a quota refusal is no failure of the notes.
@@ -404,7 +407,6 @@ impl<B: BusApi> Bridge<B> {
             Outcome::CannotStart(msg) => {
                 // A retry fails alike: drop the notes at once and say which.
                 for d in &ds {
-                    let _ = d.term().await;
                     lock(&seat.failures).clear(d.seq());
                 }
                 let notes: Vec<String> = ds
@@ -418,10 +420,20 @@ impl<B: BusApi> Bridge<B> {
                     r.target,
                     notes.join("; ")
                 );
-                self.tell(seat.name(), Kind::Note, r.target.task(), body)
-                    .await;
+                // Said once the notes are terminated, so the notice matches what happened.
+                let tell = Arc::new(crate::inbox_record::Tell {
+                    task: r.target.task().cloned(),
+                    body,
+                });
+                self.release(
+                    seat,
+                    st,
+                    ds.iter()
+                        .map(|d| (d.clone(), Release::TermThenTell(tell.clone()))),
+                )
+                .await;
             }
-            Outcome::Failed(msg) => self.failed(seat, &ds, &msg).await,
+            Outcome::Failed(msg) => self.failed(seat, st, &ds, &msg).await,
             Outcome::Shutdown => nak_all(&ds, self.opts.nak_delay).await,
             Outcome::Busy(who) => {
                 // Another process holds the task's turn lock: wait, do not start a second turn.
@@ -473,16 +485,39 @@ impl<B: BusApi> Bridge<B> {
 
     /// A real failure of a turn (PROTO-8): count it for each of its notes; nak a note below
     /// [`Options::max_failures`], dead-letter one that reached it.
-    async fn failed(&self, seat: &Arc<SeatRt>, ds: &[Arc<B::Delivery>], why: &str) {
+    async fn failed(
+        &self,
+        seat: &Arc<SeatRt>,
+        st: &mut SeatState<B::Delivery>,
+        ds: &[Arc<B::Delivery>],
+        why: &str,
+    ) {
         let mut done: Vec<u64> = Vec::new();
+        let mut dead = Vec::new();
         for d in newest(ds.to_vec()) {
             let n = lock(&seat.failures).record(d.seq(), why);
             if n < self.opts.max_failures {
                 continue;
             }
             done.push(d.seq());
-            self.dead_letter(seat, &d, n, why).await;
+            dead.push((d, n));
         }
+        // Reported once terminated, so a note that runs again after a restart is
+        // reported once.
+        self.release(
+            seat,
+            st,
+            dead.into_iter().map(|(d, failures)| {
+                (
+                    d,
+                    Release::DeadLetter {
+                        failures,
+                        why: why.to_owned(),
+                    },
+                )
+            }),
+        )
+        .await;
         for d in ds {
             if !done.contains(&d.seq()) {
                 let _ = d.nak(self.opts.nak_delay).await;
