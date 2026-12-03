@@ -1,7 +1,9 @@
 //! Read the managed OAuth login and the same endpoints as Kimi's `/usage` view.
 //!
 //! Requests go only to the trusted regional origins named in `[usage.kimi]`
-//! (hgl-ai#850); a saved login naming any other origin is not used.
+//! (hgl-ai#850). A saved login whose base is not a configured region is not
+//! used; a login without a base (or with an unrecognized OAuth host) uses the
+//! configured default region.
 
 use std::path::Path;
 use std::time::Duration;

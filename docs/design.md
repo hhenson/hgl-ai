@@ -251,11 +251,6 @@ frontier = "gemini-4-neon"
 balanced = "gemini-4-hydrogen"
 fast = "gemini-3.8-flash"
 
-[models.kimi]
-frontier = "kimi-code/k3.1-pro"
-balanced = "kimi-code/k3"
-fast = "kimi-code/kimi-for-coding"
-
 [[seat]]
 name = "w1"
 role = "implementor"                   # controller|architect|triage|implementor|reviewer

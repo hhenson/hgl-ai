@@ -1,7 +1,8 @@
 //! `[usage]`: subscription-usage collector settings (PROTO-23, PROTO-24).
 //!
 //! The collector only calls providers through origins named here. A saved
-//! provider login that names any other origin is not used.
+//! login whose base is not a configured region is not used; a login without a
+//! base (or with an unrecognized OAuth host) uses the configured default region.
 
 use serde::{Deserialize, Serialize};
 
