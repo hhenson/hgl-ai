@@ -4,7 +4,7 @@ use std::time::Duration;
 use crate::{
     Error, Result, Settings,
     bot::{self, BotView, Comment, Review},
-    exec::Gh,
+    exec::{self, Gh},
     forge::{Forge as _, ForgeProvider, RoleCredential, github::GithubForge},
     invalid,
     lock::{LandLock, holder},
@@ -70,11 +70,28 @@ fn fleet_repo<'a>(s: &'a Settings, repo: &str) -> Result<&'a str> {
 }
 
 /// Build an owner-authenticated GitHub adapter bound to `repo`'s resolved host and owner,
-/// refusing non-GitHub forge profiles before any CLI call.
+/// refusing non-GitHub forge profiles or host-mismatched/unbound explicit owner credentials
+/// before any CLI call.
 fn owner_forge<'a, G: Gh>(gh: &'a G, s: &Settings, repo: &str) -> Result<GithubForge<'a, G>> {
     let resolved = s.resolved_repo(repo);
     if resolved.provider != ForgeProvider::Github {
         return Err(Error::Unsupported("bot_request".into()));
+    }
+    let target_host = exec::host_for_resolved(&resolved)?;
+    if gh.git_read_token().is_some() {
+        match gh.token_host() {
+            Some(bound) if bound.eq_ignore_ascii_case(target_host) => {}
+            Some(bound) => {
+                return Err(Error::Auth(format!(
+                    "pinned owner GitHub credential for {bound} cannot be used for {target_host}"
+                )));
+            }
+            None => {
+                return Err(Error::Auth(format!(
+                    "explicit owner GitHub credential must be bound to {target_host}"
+                )));
+            }
+        }
     }
     // Bot requests intentionally use the owner's `gh` login rather than the coordinator role token.
     GithubForge::from_resolved(gh, resolved, RoleCredential::default())

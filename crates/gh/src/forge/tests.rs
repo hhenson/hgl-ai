@@ -2312,7 +2312,22 @@ async fn real_cli_launches_select_host_and_matching_credential_slot() {
     let script = format!(
         r#"#!/bin/sh
 set -eu
-printf 'GH_TOKEN=%s|GH_ENTERPRISE_TOKEN=%s|ARGV=%s\n' "${{GH_TOKEN:-}}" "${{GH_ENTERPRISE_TOKEN:-}}" "$(printf '%s' "$*" | tr '\n' ' ')" >> "{log}"
+classify_slot() {{
+  case "${{1:-}}" in
+    "") printf 'empty' ;;
+    "ent-read-secret") printf 'ent-read' ;;
+    "ent-merge-secret") printf 'ent-merge' ;;
+    "pub-read-secret") printf 'pub-read' ;;
+    "pub-merge-secret") printf 'pub-merge' ;;
+    *) printf 'nonempty-other' ;;
+  esac
+}}
+printf 'GH_TOKEN=%s|GH_ENTERPRISE_TOKEN=%s|GITHUB_TOKEN=%s|GITHUB_ENTERPRISE_TOKEN=%s|ARGV=%s\n' \
+  "$(classify_slot "${{GH_TOKEN:-}}")" \
+  "$(classify_slot "${{GH_ENTERPRISE_TOKEN:-}}")" \
+  "$(classify_slot "${{GITHUB_TOKEN:-}}")" \
+  "$(classify_slot "${{GITHUB_ENTERPRISE_TOKEN:-}}")" \
+  "$(printf '%s' "$*" | tr '\n' ' ')" >> "{log}"
 inc=0
 inm=""
 for arg in "$@"; do
@@ -2387,9 +2402,14 @@ esac
         launch: exec::GhLaunch::Unattended,
         program: program.display().to_string(),
         timeout: Duration::from_secs(10),
-        token: None,
-        merge_token_file: None,
-        etags: Default::default(),
+        scrub_env: vec![
+            "GH_TOKEN".into(),
+            "GH_ENTERPRISE_TOKEN".into(),
+            "GITHUB_TOKEN".into(),
+            "GITHUB_ENTERPRISE_TOKEN".into(),
+            "GH_HOST".into(),
+        ],
+        ..exec::GhCli::default()
     };
     struct RootedCli<'a>(&'a exec::GhCli, &'a std::path::Path);
     impl Gh for RootedCli<'_> {
@@ -2491,8 +2511,9 @@ esac
             "enterprise launch #{idx} must pin --hostname forge-ent.example.test: {line}"
         );
         assert!(
-            line.starts_with("GH_TOKEN=|GH_ENTERPRISE_TOKEN="),
-            "enterprise launch #{idx} must populate only GH_ENTERPRISE_TOKEN: {line}"
+            line.starts_with("GH_TOKEN=empty|GH_ENTERPRISE_TOKEN=ent-")
+                && line.contains("|GITHUB_TOKEN=empty|GITHUB_ENTERPRISE_TOKEN=empty|"),
+            "enterprise launch #{idx} must populate only GH_ENTERPRISE_TOKEN with empty fallbacks: {line}"
         );
     }
     assert!(
@@ -2502,17 +2523,17 @@ esac
     );
     assert!(
         ent_lines.iter().any(|l| {
-            l.contains("GH_TOKEN=|GH_ENTERPRISE_TOKEN=ent-merge-secret|")
+            l.contains("GH_TOKEN=empty|GH_ENTERPRISE_TOKEN=ent-merge|GITHUB_TOKEN=empty|GITHUB_ENTERPRISE_TOKEN=empty|")
                 && l.contains("https://forge-ent.example.test/service/v3/repos/org-owner/beta/pulls/7/reviews")
         }),
-        "enterprise approval write must use ent-merge-secret:\n{ent_log}"
+        "enterprise approval write must use ent-merge credential:\n{ent_log}"
     );
     assert!(
         ent_lines.iter().any(|l| {
-            l.contains("GH_TOKEN=|GH_ENTERPRISE_TOKEN=ent-merge-secret|")
+            l.contains("GH_TOKEN=empty|GH_ENTERPRISE_TOKEN=ent-merge|GITHUB_TOKEN=empty|GITHUB_ENTERPRISE_TOKEN=empty|")
                 && l.contains("https://forge-ent.example.test/service/v3/repos/org-owner/beta/pulls/7/merge-async")
         }),
-        "enterprise merge write must use ent-merge-secret:\n{ent_log}"
+        "enterprise merge write must use ent-merge credential:\n{ent_log}"
     );
 
     // 2. Default github.com host: every launch (including public GraphQL review_threads!)
@@ -2557,25 +2578,27 @@ esac
             "github.com launch #{idx} must pin --hostname github.com (immune to GH_HOST): {line}"
         );
         assert!(
-            line.contains("|GH_ENTERPRISE_TOKEN=|"),
-            "github.com launch #{idx} must leave GH_ENTERPRISE_TOKEN empty: {line}"
+            line.contains(
+                "|GH_ENTERPRISE_TOKEN=empty|GITHUB_TOKEN=empty|GITHUB_ENTERPRISE_TOKEN=empty|"
+            ),
+            "github.com launch #{idx} must leave enterprise and fallback token slots empty: {line}"
         );
     }
     assert!(
         pub_lines.iter().any(|l| {
-            l.contains("GH_TOKEN=pub-read-secret|GH_ENTERPRISE_TOKEN=|")
+            l.contains("GH_TOKEN=pub-read|GH_ENTERPRISE_TOKEN=empty|GITHUB_TOKEN=empty|GITHUB_ENTERPRISE_TOKEN=empty|")
                 && l.contains("--hostname github.com")
                 && l.contains("graphql")
         }),
-        "public GraphQL review_threads must pin --hostname github.com with pub-read-secret:\n{pub_log}"
+        "public GraphQL review_threads must pin --hostname github.com with pub-read credential:\n{pub_log}"
     );
     assert!(
         pub_lines.iter().any(|l| {
-            l.contains("GH_TOKEN=pub-merge-secret|GH_ENTERPRISE_TOKEN=|")
+            l.contains("GH_TOKEN=pub-merge|GH_ENTERPRISE_TOKEN=empty|GITHUB_TOKEN=empty|GITHUB_ENTERPRISE_TOKEN=empty|")
                 && l.contains("--hostname github.com")
                 && l.contains("repos/org-owner/alpha/pulls/7/merge-async")
         }),
-        "github.com merge write must set only GH_TOKEN with pub-merge-secret:\n{pub_log}"
+        "github.com merge write must set only GH_TOKEN with pub-merge credential:\n{pub_log}"
     );
 }
 
@@ -2599,7 +2622,22 @@ async fn bot_request_binds_host_owner_and_credentials_in_real_cli_launches() {
     let script = format!(
         r#"#!/bin/sh
 set -eu
-printf 'GH_TOKEN=%s|GH_ENTERPRISE_TOKEN=%s|ARGV=%s\n' "${{GH_TOKEN:-}}" "${{GH_ENTERPRISE_TOKEN:-}}" "$(printf '%s' "$*" | tr '\n' ' ')" >> "{log}"
+classify_slot() {{
+  case "${{1:-}}" in
+    "") printf 'empty' ;;
+    "owner-pub-secret") printf 'owner-pub' ;;
+    "owner-ent-secret") printf 'owner-ent' ;;
+    "coord-pub-secret") printf 'coord-pub' ;;
+    "coord-ent-secret") printf 'coord-ent' ;;
+    *) printf 'nonempty-other' ;;
+  esac
+}}
+printf 'GH_TOKEN=%s|GH_ENTERPRISE_TOKEN=%s|GITHUB_TOKEN=%s|GITHUB_ENTERPRISE_TOKEN=%s|ARGV=%s\n' \
+  "$(classify_slot "${{GH_TOKEN:-}}")" \
+  "$(classify_slot "${{GH_ENTERPRISE_TOKEN:-}}")" \
+  "$(classify_slot "${{GITHUB_TOKEN:-}}")" \
+  "$(classify_slot "${{GITHUB_ENTERPRISE_TOKEN:-}}")" \
+  "$(printf '%s' "$*" | tr '\n' ' ')" >> "{log}"
 case "$*" in
   *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/user")
     printf '{{"login":"ent-owner"}}'
@@ -2713,9 +2751,14 @@ esac
         launch: exec::GhLaunch::Operator,
         program: program.display().to_string(),
         timeout: Duration::from_secs(10),
-        token: None,
-        merge_token_file: None,
-        etags: Default::default(),
+        scrub_env: vec![
+            "GH_TOKEN".into(),
+            "GH_ENTERPRISE_TOKEN".into(),
+            "GITHUB_TOKEN".into(),
+            "GITHUB_ENTERPRISE_TOKEN".into(),
+            "GH_HOST".into(),
+        ],
+        ..exec::GhCli::default()
     };
 
     // 1. Enterprise repo `beta` with owner keyring login: verify_owner, check, and (when
@@ -2753,8 +2796,10 @@ esac
             "enterprise bot launch #{idx} must pin forge-ent.example.test: {line}"
         );
         assert!(
-            line.starts_with("GH_TOKEN=|GH_ENTERPRISE_TOKEN=|"),
-            "owner keyring launch #{idx} must not inject coordinator token_file: {line}"
+            line.starts_with(
+                "GH_TOKEN=empty|GH_ENTERPRISE_TOKEN=empty|GITHUB_TOKEN=empty|GITHUB_ENTERPRISE_TOKEN=empty|"
+            ),
+            "owner keyring launch #{idx} must leave all credential slots empty: {line}"
         );
     }
     assert!(
@@ -2819,20 +2864,29 @@ esac
             "public bot launch #{idx} must pin github.com: {line}"
         );
         assert!(
-            line.starts_with("GH_TOKEN=|GH_ENTERPRISE_TOKEN=|"),
-            "public owner keyring launch #{idx} must not inject coordinator token_file: {line}"
+            line.starts_with(
+                "GH_TOKEN=empty|GH_ENTERPRISE_TOKEN=empty|GITHUB_TOKEN=empty|GITHUB_ENTERPRISE_TOKEN=empty|"
+            ),
+            "public owner keyring launch #{idx} must leave all credential slots empty: {line}"
         );
     }
 
-    // 3. Explicit owner token selects the matching credential slot per resolved host.
-    let mut owner_token_gh = owner_keyring_gh.clone();
-    owner_token_gh.token = Some("owner-explicit-secret".into());
+    // 3. Explicit owner credentials must be bound to their issuing host: matching-host
+    // credentials select the matching slot; cross-host and unbound tokens are refused before
+    // any CLI launch.
+    let ent_owner_gh = owner_keyring_gh
+        .clone()
+        .with_host_token("forge-ent.example.test", "owner-ent-secret");
+    let pub_owner_gh = owner_keyring_gh
+        .clone()
+        .with_host_token("github.com", "owner-pub-secret");
+
     std::fs::write(&log_path, "").unwrap();
-    bot_request::verify_owner(&owner_token_gh, &s, "beta")
+    bot_request::verify_owner(&ent_owner_gh, &s, "beta")
         .await
         .unwrap();
     assert_eq!(
-        bot_request::check(&owner_token_gh, &s, "beta", 7, HEAD)
+        bot_request::check(&ent_owner_gh, &s, "beta", 7, HEAD)
             .await
             .unwrap(),
         Request::Needed
@@ -2840,18 +2894,19 @@ esac
     let tok_ent_log = std::fs::read_to_string(&log_path).unwrap();
     assert!(
         tok_ent_log.lines().all(|l| {
-            l.starts_with("GH_TOKEN=|GH_ENTERPRISE_TOKEN=owner-explicit-secret|")
-                && l.contains("--hostname forge-ent.example.test")
+            l.starts_with(
+                "GH_TOKEN=empty|GH_ENTERPRISE_TOKEN=owner-ent|GITHUB_TOKEN=empty|GITHUB_ENTERPRISE_TOKEN=empty|"
+            ) && l.contains("--hostname forge-ent.example.test")
         }),
         "enterprise explicit owner token must use GH_ENTERPRISE_TOKEN only:\n{tok_ent_log}"
     );
 
     std::fs::write(&log_path, "").unwrap();
-    bot_request::verify_owner(&owner_token_gh, &s, "alpha")
+    bot_request::verify_owner(&pub_owner_gh, &s, "alpha")
         .await
         .unwrap();
     assert_eq!(
-        bot_request::check(&owner_token_gh, &s, "alpha", 7, HEAD)
+        bot_request::check(&pub_owner_gh, &s, "alpha", 7, HEAD)
             .await
             .unwrap(),
         Request::Needed
@@ -2859,10 +2914,45 @@ esac
     let tok_pub_log = std::fs::read_to_string(&log_path).unwrap();
     assert!(
         tok_pub_log.lines().all(|l| {
-            l.starts_with("GH_TOKEN=owner-explicit-secret|GH_ENTERPRISE_TOKEN=|")
-                && l.contains("--hostname github.com")
+            l.starts_with(
+                "GH_TOKEN=owner-pub|GH_ENTERPRISE_TOKEN=empty|GITHUB_TOKEN=empty|GITHUB_ENTERPRISE_TOKEN=empty|"
+            ) && l.contains("--hostname github.com")
         }),
         "public explicit owner token must use GH_TOKEN only:\n{tok_pub_log}"
+    );
+
+    // Cross-host reuse and unbound explicit tokens fail closed BEFORE any gh invocation.
+    std::fs::write(&log_path, "").unwrap();
+    assert!(matches!(
+        bot_request::verify_owner(&pub_owner_gh, &s, "beta").await,
+        Err(Error::Auth(_))
+    ));
+    assert!(matches!(
+        bot_request::check(&pub_owner_gh, &s, "beta", 7, HEAD).await,
+        Err(Error::Auth(_))
+    ));
+    assert!(matches!(
+        bot_request::verify_owner(&ent_owner_gh, &s, "alpha").await,
+        Err(Error::Auth(_))
+    ));
+    assert!(matches!(
+        bot_request::check(&ent_owner_gh, &s, "alpha", 7, HEAD).await,
+        Err(Error::Auth(_))
+    ));
+    let mut unbound_owner_gh = owner_keyring_gh.clone();
+    unbound_owner_gh.token = Some("owner-pub-secret".into());
+    assert!(matches!(
+        bot_request::verify_owner(&unbound_owner_gh, &s, "beta").await,
+        Err(Error::Auth(_))
+    ));
+    assert!(matches!(
+        bot_request::check(&unbound_owner_gh, &s, "alpha", 7, HEAD).await,
+        Err(Error::Auth(_))
+    ));
+    let refused_log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        refused_log.is_empty(),
+        "host-mismatched or unbound explicit owner tokens must not invoke gh:\n{refused_log}"
     );
 
     // 4. Owner login mismatch on the resolved enterprise host is rejected.
@@ -2896,6 +2986,449 @@ esac
     assert!(
         fj_log.is_empty(),
         "unsupported Forgejo profile must not invoke gh before refusing:\n{fj_log}"
+    );
+}
+
+/// Real process-launch + live JetStream test exercising the production `bump::execute` entry path
+/// and `bump::push_owner_tag` credential/host binding on an enterprise GitHub profile with
+/// distinct synthetic owner and fleet credentials.
+#[tokio::test]
+async fn bump_execute_and_tag_push_bind_resolved_host_owner_and_credentials() {
+    use base64::Engine as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let release_toml = r#"[[release]]
+[release.version]
+scheme="semver"
+tag="v{version}"
+sources=[{kind="file",path="VERSION"}]
+[release.trigger]
+kind="tag"
+workflows=["Ship"]
+timeout="10m"
+[[release.target]]
+name="archive"
+kind="github-release"
+assets=["beta-{version}.zip"]
+checksums="sha256"
+"#;
+    let version_text = "1.2.3\n";
+    let b64 = |text: &str| base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    let release_content = json!({
+        "type": "file",
+        "encoding": "base64",
+        "content": b64(release_toml),
+    })
+    .to_string();
+    let version_content = json!({
+        "type": "file",
+        "encoding": "base64",
+        "content": b64(version_text),
+    })
+    .to_string();
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let log_path = dir.path().join("bump-execute.log");
+    let release_json_path = dir.path().join("release.json");
+    let version_json_path = dir.path().join("version.json");
+    let pull_json_path = dir.path().join("pull.json");
+    std::fs::write(&release_json_path, &release_content).unwrap();
+    std::fs::write(&version_json_path, &version_content).unwrap();
+
+    let branch = format!("release-bump/beta/1.2.4/{MAIN}");
+    let pull_json = json!({
+        "number": 7,
+        "state": "open",
+        "merged": false,
+        "mergeable": true,
+        "mergeable_state": "clean",
+        "draft": false,
+        "title": "Release 1.2.4",
+        "html_url": "https://forge-ent.example.test/service/ent-owner/beta/pull/7",
+        "user": {"login": "fleet-bot"},
+        "head": {
+            "sha": HEAD,
+            "ref": branch,
+            "repo": {"full_name": "ent-owner/beta"}
+        },
+        "base": {
+            "sha": MAIN,
+            "ref": "main",
+            "repo": {"full_name": "ent-owner/beta"}
+        },
+        "merge_commit_sha": null,
+        "labels": [{"name": "tier-1"}]
+    })
+    .to_string();
+    std::fs::write(&pull_json_path, &pull_json).unwrap();
+
+    let draft = dir.path().join("gh.draft");
+    let program = dir.path().join("gh");
+    let tree_sha = "3333333333333333333333333333333333333333";
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+classify_slot() {{
+  case "${{1:-}}" in
+    "") printf 'empty' ;;
+    "release-ent-owner-tok") printf 'ent-owner' ;;
+    "release-ent-fleet-tok") printf 'ent-fleet' ;;
+    "release-pub-owner-tok") printf 'pub-owner' ;;
+    *) printf 'nonempty-other' ;;
+  esac
+}}
+ent_slot="$(classify_slot "${{GH_ENTERPRISE_TOKEN:-}}")"
+printf 'GH_TOKEN=%s|GH_ENTERPRISE_TOKEN=%s|GITHUB_TOKEN=%s|GITHUB_ENTERPRISE_TOKEN=%s|ARGV=%s\n' \
+  "$(classify_slot "${{GH_TOKEN:-}}")" \
+  "$ent_slot" \
+  "$(classify_slot "${{GITHUB_TOKEN:-}}")" \
+  "$(classify_slot "${{GITHUB_ENTERPRISE_TOKEN:-}}")" \
+  "$(printf '%s' "$*" | tr '\n' ' ')" >> "{log}"
+inc=0
+for arg in "$@"; do
+  [ "$arg" = "--include" ] && inc=1
+done
+hdr() {{
+  [ "$inc" = 1 ] && printf 'HTTP/2.0 200 OK\r\n\r\n'
+  return 0
+}}
+case "$*" in
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/user")
+    hdr
+    if [ "$ent_slot" = "ent-owner" ]; then
+      printf '{{"login":"ent-owner"}}'
+    elif [ "$ent_slot" = "ent-fleet" ]; then
+      printf '{{"login":"fleet-bot"}}'
+    else
+      echo "unexpected token slot on /user" >&2
+      exit 1
+    fi
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/git/ref/heads/main")
+    hdr
+    printf '{{"object":{{"sha":"{main}"}}}}'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/contents/VERSION?ref={main}")
+    hdr
+    cat "{version_json}"
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/contents/release.toml?ref={main}")
+    hdr
+    cat "{release_json}"
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/tags?per_page=100")
+    hdr
+    printf '[]'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/issues?state=open&labels=release-blocker&per_page=1")
+    hdr
+    printf '[]'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/actions/workflows?per_page=100")
+    hdr
+    printf '{{"workflows":[{{"id":1,"name":"Ship","state":"active"}}]}}'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/actions/workflows/1/runs?"*)
+    hdr
+    printf '{{"workflow_runs":[]}}'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/git/trees/{main}?recursive=1")
+    hdr
+    printf '{{"truncated":false,"tree":[{{"path":"VERSION","mode":"100644","type":"blob","sha":"{tree}"}}]}}'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/git/commits/{main}")
+    hdr
+    printf '{{"tree":{{"sha":"{tree}"}}}}'
+    ;;
+  *"--hostname forge-ent.example.test"*"-X POST"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/git/trees"*)
+    cat >/dev/null
+    printf '{{"sha":"{tree}"}}'
+    ;;
+  *"--hostname forge-ent.example.test"*"-X POST"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/git/commits"*)
+    cat >/dev/null
+    printf '{{"sha":"{head}"}}'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/git/ref/heads/release-bump/"*)
+    hdr
+    printf '{{"object":{{"sha":"{head}"}}}}'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/pulls?state=all"*)
+    hdr
+    printf '['
+    cat "{pull_json}"
+    printf ']'
+    ;;
+  *"--hostname forge-ent.example.test"*"-X POST"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/issues/7/comments"*)
+    printf '{{"created_at":"2026-12-03T16:30:00Z"}}'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/issues/7/comments?per_page=100"*)
+    hdr
+    printf '[]'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/pulls/7/reviews?per_page=100"*)
+    hdr
+    printf '[]'
+    ;;
+  *"--hostname forge-ent.example.test"*"https://forge-ent.example.test/service/v3/repos/ent-owner/beta/pulls/7")
+    hdr
+    cat "{pull_json}"
+    ;;
+  *)
+    echo "unexpected gh invocation: $*" >&2
+    exit 1
+    ;;
+esac
+"#,
+        log = log_path.display(),
+        main = MAIN,
+        head = HEAD,
+        tree = tree_sha,
+        version_json = version_json_path.display(),
+        release_json = release_json_path.display(),
+        pull_json = pull_json_path.display(),
+    );
+    std::fs::write(&draft, script).unwrap();
+    assert!(
+        std::process::Command::new("cp")
+            .args([&draft, &program])
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut s = settings();
+    s.owner = "pub-owner".into();
+    s.note_authors = vec!["fleet-bot".into()];
+    s.review_bot = "chatgpt-codex-connector".into();
+    s.repos = vec!["beta".into(), "gamma".into()];
+    let ent_resolved = ResolvedRepo::new(
+        "beta",
+        ForgeProvider::Github,
+        "ent-owner",
+        "https://forge-ent.example.test/service",
+        "https://forge-ent.example.test/service/v3",
+        "https://forge-ent.example.test/service/ent-owner/beta.git",
+    );
+    let fj_resolved = ResolvedRepo::new(
+        "gamma",
+        ForgeProvider::Forgejo,
+        "fj-owner",
+        "https://forgejo.example.test/forge",
+        "https://forgejo.example.test/forge/api/v1",
+        "https://forgejo.example.test/forge/fj-owner/gamma.git",
+    );
+    s.resolved_repos.insert("beta".into(), ent_resolved.clone());
+    s.resolved_repos.insert("gamma".into(), fj_resolved.clone());
+
+    let base_cli = exec::GhCli {
+        launch: exec::GhLaunch::Release,
+        program: program.display().to_string(),
+        timeout: Duration::from_secs(10),
+        scrub_env: vec![
+            "GH_TOKEN".into(),
+            "GH_ENTERPRISE_TOKEN".into(),
+            "GITHUB_TOKEN".into(),
+            "GITHUB_ENTERPRISE_TOKEN".into(),
+            "GH_HOST".into(),
+        ],
+        ..exec::GhCli::default()
+    };
+    let ent_owner_gh = base_cli
+        .clone()
+        .with_host_token("forge-ent.example.test", "release-ent-owner-tok");
+    let ent_fleet_gh = base_cli
+        .clone()
+        .with_host_token("forge-ent.example.test", "release-ent-fleet-tok");
+    let pub_owner_gh = base_cli
+        .clone()
+        .with_host_token("github.com", "release-pub-owner-tok");
+
+    // 1. Tag remote URL resolution & binding refusals (run even without JetStream).
+    assert_eq!(
+        crate::bump::resolved_git_url(&ent_resolved, "forge-ent.example.test").unwrap(),
+        "https://forge-ent.example.test/service/ent-owner/beta.git"
+    );
+    let mut bad_clone = ent_resolved.clone();
+    bad_clone.clone_url = "https://evil.example.test/ent-owner/beta.git".into();
+    assert!(crate::bump::resolved_git_url(&bad_clone, "forge-ent.example.test").is_err());
+
+    assert!(matches!(
+        crate::bump::push_owner_tag(
+            &pub_owner_gh,
+            &ent_resolved,
+            "v1.2.4",
+            HEAD,
+            MAIN,
+            Guard::new(None, None),
+        )
+        .await,
+        Err(Error::Auth(_))
+    ));
+    let mut unbound_gh = base_cli.clone();
+    unbound_gh.token = Some("release-ent-owner-tok".into());
+    assert!(matches!(
+        crate::bump::push_owner_tag(
+            &unbound_gh,
+            &ent_resolved,
+            "v1.2.4",
+            HEAD,
+            MAIN,
+            Guard::new(None, None),
+        )
+        .await,
+        Err(Error::Auth(_))
+    ));
+    assert!(matches!(
+        crate::bump::push_owner_tag(
+            &ent_owner_gh,
+            &bad_clone,
+            "v1.2.4",
+            HEAD,
+            MAIN,
+            Guard::new(None, None),
+        )
+        .await,
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        crate::bump::push_owner_tag(
+            &ent_owner_gh,
+            &fj_resolved,
+            "v1.2.4",
+            HEAD,
+            MAIN,
+            Guard::new(None, None),
+        )
+        .await,
+        Err(Error::Unsupported(ref op)) if op == "push_release_tag"
+    ));
+
+    // 2. Production `bump::execute` entry path with live isolated JetStream.
+    let Some(h) = crate::live_tests::hub() else {
+        return;
+    };
+    let bus: Bus = crate::live_tests::bus(&h).await;
+    let cfg_parsed = crate::release::Config::parse("beta", release_toml).unwrap();
+    let crate::release::Entry::Sources(release) = cfg_parsed.select("beta", None).unwrap() else {
+        panic!("expected release sources");
+    };
+    let revision = crate::release::import_config(&bus, "beta", release_toml, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let make_exec = |repo_name: &'static str| crate::bump::Execution {
+        plan: crate::bump::PlanOpts {
+            repo: repo_name,
+            release,
+            revision,
+            today: chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+            part: None,
+            merge: None,
+        },
+        interval: Duration::from_millis(10),
+    };
+
+    // 2a. Cross-host pinned owner token is refused at `bump::execute` entry with zero gh calls.
+    std::fs::write(&log_path, "").unwrap();
+    assert!(
+        crate::bump::execute(
+            &pub_owner_gh,
+            &ent_fleet_gh,
+            &s,
+            &bus,
+            make_exec("beta"),
+            async |_, _| Ok(false),
+        )
+        .await
+        .is_err(),
+        "github.com-pinned owner client must be refused on enterprise bump::execute"
+    );
+    assert!(
+        std::fs::read_to_string(&log_path).unwrap().is_empty(),
+        "cross-host owner credential must not spawn gh during bump::execute"
+    );
+
+    // 2b. Non-GitHub profile is refused at `bump::execute` entry with zero gh calls.
+    assert!(matches!(
+        crate::bump::execute(
+            &ent_owner_gh,
+            &ent_fleet_gh,
+            &s,
+            &bus,
+            make_exec("gamma"),
+            async |_, _| Ok(false),
+        )
+        .await,
+        Err(Error::Unsupported(ref op)) if op == "bump"
+    ));
+    assert!(
+        std::fs::read_to_string(&log_path).unwrap().is_empty(),
+        "Forgejo profile must not spawn gh during bump::execute"
+    );
+
+    // 2c. Full production enterprise entry path runs owner(), fleet /user, main_head, plan_snapshot,
+    // preflight, prepare, await_landing, and bot_request::request all on forge-ent.example.test.
+    let err = crate::bump::execute(
+        &ent_owner_gh,
+        &ent_fleet_gh,
+        &s,
+        &bus,
+        make_exec("beta"),
+        async |pr, head| {
+            assert_eq!(pr, 7);
+            assert_eq!(head, HEAD);
+            Err(Error::LandingStopped("stop-after-bot-request".into()))
+        },
+    )
+    .await
+    .unwrap_err();
+    let exec_log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        matches!(err, Error::LandingStopped(_)),
+        "expected LandingStopped after enterprise bot_request, got {err}\nlog:\n{exec_log}"
+    );
+    let exec_lines: Vec<&str> = exec_log.lines().collect();
+    assert!(
+        exec_lines.len() >= 10,
+        "expected full enterprise bump::execute sequence:\n{exec_log}"
+    );
+    for (idx, line) in exec_lines.iter().enumerate() {
+        assert!(
+            line.contains("--hostname forge-ent.example.test")
+                && !line.contains("--hostname github.com"),
+            "bump::execute launch #{idx} must pin forge-ent.example.test: {line}"
+        );
+        assert!(
+            line.starts_with("GH_TOKEN=empty|GH_ENTERPRISE_TOKEN=ent-")
+                && line.contains("|GITHUB_TOKEN=empty|GITHUB_ENTERPRISE_TOKEN=empty|"),
+            "bump::execute launch #{idx} must isolate all credential slots: {line}"
+        );
+    }
+    assert!(
+        exec_lines.iter().any(|l| {
+            l.starts_with("GH_TOKEN=empty|GH_ENTERPRISE_TOKEN=ent-owner|")
+                && l.contains("https://forge-ent.example.test/service/v3/user")
+        }),
+        "bump::execute owner() must verify on resolved enterprise /user:\n{exec_log}"
+    );
+    assert!(
+        exec_lines.iter().any(|l| {
+            l.starts_with("GH_TOKEN=empty|GH_ENTERPRISE_TOKEN=ent-fleet|")
+                && l.contains("https://forge-ent.example.test/service/v3/user")
+        }),
+        "bump::execute fleet login must verify on resolved enterprise /user:\n{exec_log}"
+    );
+    assert!(
+        exec_lines.iter().any(|l| {
+            l.starts_with("GH_TOKEN=empty|GH_ENTERPRISE_TOKEN=ent-owner|")
+                && l.contains("-X POST")
+                && l.contains(
+                    "https://forge-ent.example.test/service/v3/repos/ent-owner/beta/issues/7/comments"
+                )
+        }),
+        "bump::execute must reach bot_request comment POST on resolved enterprise host:\n{exec_log}"
     );
 }
 

@@ -102,18 +102,24 @@ impl<'a, G> Checked<'a, G> {
 impl<G: Gh> Gh for Checked<'_, G> {
     async fn push_release_tag(
         &self,
-        full: &str,
+        resolved: &crate::forge::ResolvedRepo,
         tag: &str,
         sha: &str,
         main: &str,
         guard: Guard<'_>,
     ) -> Result<()> {
         self.g.check("pushing owner-authorised release tag").await?;
-        self.gh.push_release_tag(full, tag, sha, main, guard).await
+        self.gh
+            .push_release_tag(resolved, tag, sha, main, guard)
+            .await
     }
 
     fn git_read_token(&self) -> Option<&str> {
         self.gh.git_read_token()
+    }
+
+    fn token_host(&self) -> Option<&str> {
+        self.gh.token_host()
     }
 
     async fn landing_write(
