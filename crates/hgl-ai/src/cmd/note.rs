@@ -300,6 +300,7 @@ async fn send(ctx: &Ctx, a: SendArgs) -> anyhow::Result<i32> {
         }
     }
     let r = bus.send(&note).await?;
+    super::audit::note(&note);
     if ctx.json {
         println!(
             "{}",

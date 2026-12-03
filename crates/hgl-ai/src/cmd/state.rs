@@ -314,6 +314,7 @@ mod tests {
             }),
             review: false,
             started_at: "20261127T082900Z".into(),
+            runbook: None,
         });
         assert!(host_line(&h).ends_with("gpt-6.1-sol (in a turn: alpha#7)"));
         h.seats.clear();

@@ -9,7 +9,7 @@ use hgl_ai_proto::build::{KV_BUILD, KV_VERDICTS};
 use hgl_ai_proto::{
     HUB_API_PREFIX, HostRecord, KV_CANARY, KV_CONSOLE, KV_ENDED, KV_HOSTS, KV_LOCKS, KV_METRICS,
     KV_PRECHECK, KV_PRECHECK_REQUESTS, KV_PRECHECK_RUNS, KV_SCREEN, KV_SLACK, KV_STATE, KV_THREADS,
-    KV_TREES, KV_USAGE, STREAM_NOTES, STREAM_OWNER, STREAM_USAGE,
+    KV_TREES, KV_USAGE, STREAM_NOTES, STREAM_OWNER, STREAM_TURNS, STREAM_USAGE,
 };
 
 use crate::users::Role;
@@ -311,9 +311,10 @@ async fn jetstream_of(cfg: &Config) -> Result<async_nats::jetstream::Context, St
 }
 
 /// Every stream `doctor` looks for, and every bucket.
-const STREAMS: [&str; 4] = [
+const STREAMS: [&str; 5] = [
     STREAM_NOTES,
     STREAM_OWNER,
+    STREAM_TURNS,
     STREAM_USAGE,
     hgl_ai_proto::STREAM_ROUTING,
 ];

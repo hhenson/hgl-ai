@@ -11,6 +11,7 @@ pub mod builder;
 pub mod console;
 pub mod fleet;
 pub mod github;
+pub mod turns;
 mod work_labels;
 pub use work_labels::{WorkLabel, WorkLabels};
 mod owner;
@@ -25,6 +26,7 @@ pub use console::{
 pub use fleet::{Fleet, Preference};
 pub use github::{ImplementorPool, Pin, ReleaseWatch, RepoGate, ReviewPool, Tap};
 pub use owner::{Owner, OwnerTimeZone};
+pub use turns::Turns;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -128,6 +130,9 @@ pub struct Config {
     /// Fleet policy for a headless controller (OWN-7).
     #[serde(default, skip_serializing_if = "Fleet::is_default")]
     pub fleet: Fleet,
+    /// Turn capture scope for the console (hgl-ai#728 phase 3).
+    #[serde(default, skip_serializing_if = "Turns::is_default")]
+    pub turns: Turns,
     /// The owner's console (hub host only; docs/owner.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub console: Option<Console>,
@@ -917,6 +922,7 @@ impl Config {
             server: None,
             owner: Owner::default(),
             fleet: Fleet::default(),
+            turns: Turns::default(),
             console: None,
             slack: None,
             server_user: None,
@@ -1027,6 +1033,7 @@ impl Config {
             }
         }
         self.fleet.validate().map_err(ConfigError::Invalid)?;
+        self.turns.validate().map_err(ConfigError::Invalid)?;
         fleet::check_head(self).map_err(ConfigError::Invalid)?;
         let mut seen = std::collections::BTreeSet::new();
         for s in &self.seats {
