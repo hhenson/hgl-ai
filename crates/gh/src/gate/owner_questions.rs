@@ -320,8 +320,8 @@ mod tests {
             .on("git/ref/heads/main", &json!({"object":{"sha":MAIN}}).to_string())
             .on("reviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#)
             .on("compare/", r#"{"ahead_by":0,"files":[]}"#)
-            .on("check-runs", r#"{"check_runs":[]}"#)
-            .on("/status?per_page", r#"{"statuses":[]}"#)
+            .on("check-runs", r#"{"total_count":0,"check_runs":[]}"#)
+            .on("/status?per_page", r#"{"total_count":0,"statuses":[]}"#)
     }
 
     #[tokio::test]

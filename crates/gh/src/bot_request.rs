@@ -5,8 +5,8 @@ use crate::{
     Result, Settings,
     bot::{self, BotView, Comment, Review},
     exec::{self, Gh},
-    forge::{self, Forge},
-    gate, invalid,
+    forge::{self, Forge as _, ForgeWrite as _},
+    invalid,
     lock::{LandLock, holder},
 };
 use hgl_ai_bus::Bus;
@@ -108,8 +108,18 @@ pub(crate) async fn enqueue(
     }
 }
 
+/// The forge as the owner's own `gh` login: bot requests intentionally do not use the
+/// coordinator role token.
+fn owner_forge<'a, G: Gh>(gh: &'a G, s: &Settings, repo: &str) -> Result<forge::Adapter<'a, G>> {
+    forge::for_resolved(
+        Some(gh),
+        s.resolved_repo(repo),
+        forge::RoleCredential::default(),
+    )
+}
+
 async fn still_open<G: Gh>(gh: &G, s: &Settings, repo: &str, pr: u64, head: &str) -> Result<bool> {
-    let pull = gate::fetch_pr(gh, s, repo, pr).await?;
+    let pull = owner_forge(gh, s, repo)?.fetch_pr(repo, pr).await?;
     Ok(!pull.merged && pull.state == "open" && !pull.draft && pull.head == head)
 }
 
@@ -130,9 +140,7 @@ pub async fn check<G: Gh>(
         return Ok(Request::Refused("review bot is disabled".into()));
     }
     let repo = validate(s, repo, pr, head)?;
-    let comments: Vec<Comment> = forge::for_repo(gh, s, repo)?
-        .issue_comments(repo, pr)
-        .await?;
+    let comments: Vec<Comment> = owner_forge(gh, s, repo)?.issue_comments(repo, pr).await?;
     let marker = format!("<!-- hgl-ai-bot-request:v1 {head} -->");
     if let Some(c) = comments
         .iter()
@@ -211,7 +219,10 @@ pub async fn request<G: Gh>(
                 }
                 check_hold(bus).await?;
                 lock.confirm("bot review request").await?;
-                let posted = forge::for_repo(gh, s, repo)?.post_comment(repo, pr, &body(head)).await?;
+                let posted = match owner_forge(gh, s, repo)?.post_comment_unless_declined(repo, pr, &body(head)).await? {
+                    forge::CommentOutcome::Posted(posted) => posted,
+                    forge::CommentOutcome::Declined => return Err(invalid("the forge declined the bot review request comment")),
+                };
                 let created = posted.created_at
                     .ok_or_else(|| invalid("request posted but response lacks created_at; retry to recover its decision record"))?;
                 (created, Request::Posted)

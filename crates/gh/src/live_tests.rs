@@ -219,8 +219,8 @@ fn mergeable() -> FakeGh {
         .on("pulls/7", &fixture("pr-open.json"))
         .on("issues/7/comments", &fixture("comments-clean.json"))
         .on("compare/", "{\"ahead_by\":0,\"files\":[]}")
-        .on("check-runs", "{\"check_runs\":[]}")
-        .on("/status?per_page", "{\"statuses\":[]}")
+        .on("check-runs", "{\"total_count\":0,\"check_runs\":[]}")
+        .on("/status?per_page", "{\"total_count\":0,\"statuses\":[]}")
         .on(
             "git/ref/heads/main",
             "{\"object\":{\"sha\":\"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"}}",
@@ -402,8 +402,8 @@ fn entry_reads_gh(open: usize, after: impl FnOnce(FakeGh) -> FakeGh) -> FakeGh {
         )
         .on("issues/7/comments", &fixture("comments-clean.json"))
         .on("compare/", "{\"ahead_by\":0,\"files\":[]}")
-        .on("check-runs", "{\"check_runs\":[]}")
-        .on("/status?per_page", "{\"statuses\":[]}")
+        .on("check-runs", "{\"total_count\":0,\"check_runs\":[]}")
+        .on("/status?per_page", "{\"total_count\":0,\"statuses\":[]}")
         .on(
             "graphql",
             "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[]}}}}}",

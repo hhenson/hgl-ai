@@ -9,14 +9,15 @@ use serde_json::{Value, json};
 
 use crate::bot::Comment;
 use crate::exec::{self, Gh, LandingWrite, MergeRequest, Output, fake::FakeGh};
-use crate::forge::github::{COMPARE_FILE_LIMIT, GithubForge};
+use crate::forge::github::{APPROVAL_BODY, COMPARE_FILE_LIMIT, GithubForge};
 use crate::forge::{
-    self, ApprovalOutcome, ChangedFile, CheckRun, CommitMeta, Forge, ForgeProvider, IssueRef,
-    LabelHistoryEntry, LandingPullSnapshot, LandingTarget, MergePoll, OpenPrHead, PrFile,
-    PullRequest, PullReview, ResolvedRepo, ReviewState, ReviewThread, ReviewThreadComment,
-    RoleCredential, TierIssue, TierPullSnapshot,
+    self, ChangedPath, CheckRun, CommitMeta, DiffFileStat, Forge, ForgeProvider, IssueRef,
+    LabelHistoryEntry, LandingAttempt, LandingChecks, LandingPullSnapshot, LandingTarget,
+    MergePoll, NoLandingChecks, OpenPrHead, PrFile, PullRequest, PullReview, ResolvedRepo,
+    ReviewThread, ReviewThreadComment, RoleCredential, TierIssue, TierPullSnapshot,
 };
 use crate::gate::{self, Kind, Opts};
+use crate::guard::Guard;
 use crate::intent::{self, Lander};
 use crate::land::{self, LandOpts};
 use crate::lock::LandLock;
@@ -118,6 +119,7 @@ fn moved_modules_have_no_gh_args_or_graphql_outside_adapter() {
         "\"HTTP 409",
         "\"HTTP 422",
         "COMPARE_FILE_LIMIT",
+        "APPROVAL_BODY",
         "per_page=",
         "https://github.com",
         "https://api.github.com",
@@ -184,7 +186,9 @@ fn forge_port_carries_no_github_only_notions() {
 #[tokio::test]
 async fn read_only_enforces_http_method_and_verified_graphql_query() {
     let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-    // Genuine single-operation GraphQL queries on default `"graphql"` endpoint are allowed.
+    // Genuine single-operation GraphQL queries on default `"graphql"` endpoint are allowed
+    // (with no `--hostname` or explicit `--hostname github.com`), while binding `--hostname`
+    // to another host or repeating `--hostname` is refused.
     assert!(exec::is_read_only(&args(&[
         "api",
         "graphql",
@@ -194,9 +198,36 @@ async fn read_only_enforces_http_method_and_verified_graphql_query() {
     ])));
     assert!(exec::is_read_only(&args(&[
         "api",
+        "--hostname",
+        "github.com",
         "graphql",
         "-f",
         "query={ viewer { login } }",
+    ])));
+    assert!(!exec::is_read_only(&args(&[
+        "api",
+        "--hostname",
+        "other.example",
+        "graphql",
+        "-f",
+        "query=query { viewer { login } }",
+    ])));
+    assert!(!exec::is_read_only(&args(&[
+        "api",
+        "--hostname=other.example",
+        "graphql",
+        "-f",
+        "query=query { viewer { login } }",
+    ])));
+    assert!(!exec::is_read_only(&args(&[
+        "api",
+        "--hostname",
+        "github.com",
+        "--hostname",
+        "other.example",
+        "graphql",
+        "-f",
+        "query=query { viewer { login } }",
     ])));
     // Raw `gh api` GraphQL calls on arbitrary URL path suffixes are refused (resolved
     // non-default GraphQL endpoints must go through `Gh::graphql_read_with_token`).
@@ -374,8 +405,8 @@ struct StubForge {
     commit_meta: Mutex<Result<Option<CommitMeta>>>,
     commit_parents: Mutex<Result<Vec<String>>>,
     compare_files_res: Mutex<Result<Vec<String>>>,
-    compare_changes_res: Mutex<Result<Vec<ChangedFile>>>,
-    compare_diff_stats_res: Mutex<Result<Vec<ChangedFile>>>,
+    compare_changes_res: Mutex<Result<Vec<ChangedPath>>>,
+    pull_diff_stats_res: Mutex<Result<Vec<DiffFileStat>>>,
     checks_res: Mutex<Result<Vec<CheckRun>>>,
     threads_res: Mutex<Result<Vec<ReviewThread>>>,
     closing_issues_res: Mutex<Result<Vec<IssueRef>>>,
@@ -386,8 +417,6 @@ struct StubForge {
     poll_results: Mutex<Vec<Result<MergePoll>>>,
     post_comment_res: Mutex<Result<()>>,
     pr_files_calls: AtomicUsize,
-    approved_calls: AtomicUsize,
-    dismissed_calls: AtomicUsize,
     merge_calls: AtomicUsize,
     poll_calls: AtomicUsize,
     write_calls: AtomicUsize,
@@ -452,14 +481,12 @@ impl StubForge {
             }))),
             commit_parents: Mutex::new(Ok(vec![MAIN.into()])),
             compare_files_res: Mutex::new(Ok(vec!["crates/x/src/lib.rs".into()])),
-            compare_changes_res: Mutex::new(Ok(vec![ChangedFile {
+            compare_changes_res: Mutex::new(Ok(vec![ChangedPath {
                 path: "docs/guide.md".into(),
                 previous_path: None,
                 status: "modified".into(),
-                additions: 1,
-                deletions: 0,
             }])),
-            compare_diff_stats_res: Mutex::new(Ok(vec![ChangedFile {
+            pull_diff_stats_res: Mutex::new(Ok(vec![DiffFileStat {
                 path: "docs/guide.md".into(),
                 previous_path: None,
                 status: "modified".into(),
@@ -490,8 +517,6 @@ impl StubForge {
             poll_results: Mutex::new(Vec::new()),
             post_comment_res: Mutex::new(Ok(())),
             pr_files_calls: AtomicUsize::new(0),
-            approved_calls: AtomicUsize::new(0),
-            dismissed_calls: AtomicUsize::new(0),
             merge_calls: AtomicUsize::new(0),
             poll_calls: AtomicUsize::new(0),
             write_calls: AtomicUsize::new(0),
@@ -594,21 +619,21 @@ impl Forge for StubForge {
         _repo: &str,
         _base: &str,
         _head: &str,
-    ) -> Result<Vec<ChangedFile>> {
+    ) -> Result<Vec<ChangedPath>> {
         match &*self.compare_changes_res.lock().unwrap() {
             Ok(v) => Ok(v.clone()),
             Err(e) => Err(clone_err(e)),
         }
     }
 
-    async fn compare_diff_stats(
+    async fn pull_diff_stats(
         &self,
         _repo: &str,
+        _number: u64,
         _base: &str,
         _head: &str,
-        _expected_files: Option<usize>,
-    ) -> Result<Vec<ChangedFile>> {
-        match &*self.compare_diff_stats_res.lock().unwrap() {
+    ) -> Result<Vec<DiffFileStat>> {
+        match &*self.pull_diff_stats_res.lock().unwrap() {
             Ok(v) => Ok(v.clone()),
             Err(e) => Err(clone_err(e)),
         }
@@ -744,15 +769,10 @@ impl Forge for StubForge {
         Ok(Vec::new())
     }
 
-    async fn post_comment(
-        &self,
-        _repo: &str,
-        _number: u64,
-        _body: &str,
-    ) -> Result<forge::PostedComment> {
+    async fn post_comment(&self, _repo: &str, _number: u64, _body: &str) -> Result<()> {
         self.write_calls.fetch_add(1, Ordering::SeqCst);
         match &*self.post_comment_res.lock().unwrap() {
-            Ok(()) => Ok(forge::PostedComment { created_at: None }),
+            Ok(()) => Ok(()),
             Err(e) => Err(clone_err(e)),
         }
     }
@@ -784,56 +804,67 @@ impl Forge for StubForge {
         }
     }
 
-    async fn read_review(&self, target: &LandingTarget, review_id: u64) -> Result<PullReview> {
-        let dismissed = self.dismissed_calls.load(Ordering::SeqCst) > 0;
-        Ok(PullReview {
-            id: review_id,
-            author: target.owner.clone(),
-            state: if dismissed {
-                ReviewState::Dismissed
-            } else {
-                ReviewState::Approved
-            },
-            commit: Some(target.head.clone()),
-            body: merge::APPROVAL_BODY.into(),
-        })
+    async fn landing_merge_ready(
+        &self,
+        repo: &str,
+        pr: &PullRequest,
+        main: &str,
+        head: &str,
+    ) -> Result<bool> {
+        if let Some(sha) = pr.merge_commit.as_deref() {
+            let Some(meta) = self.commit_meta(repo, sha).await? else {
+                return Ok(false);
+            };
+            return Ok(matches!(
+                meta.parents.as_slice(),
+                [base, topic] if base == main && topic == head
+            ));
+        }
+        Ok(pr.mergeable == Some(true) && self.landing_main_head(repo).await? == main)
     }
 
-    async fn approve_landing(&self, target: &LandingTarget) -> Result<ApprovalOutcome> {
-        self.approved_calls.fetch_add(1, Ordering::SeqCst);
-        self.write_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(ApprovalOutcome::Approved(PullReview {
-            id: 42,
-            author: target.owner.clone(),
-            state: ReviewState::Approved,
-            commit: Some(target.head.clone()),
-            body: merge::APPROVAL_BODY.into(),
-        }))
-    }
-
-    async fn dismiss_landing_approval(
+    async fn merge_at_head<C: LandingChecks>(
         &self,
         target: &LandingTarget,
-        review_id: u64,
-    ) -> Result<Option<PullReview>> {
-        self.dismissed_calls.fetch_add(1, Ordering::SeqCst);
-        self.write_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(Some(PullReview {
-            id: review_id,
-            author: target.owner.clone(),
-            state: ReviewState::Dismissed,
-            commit: Some(target.head.clone()),
-            body: merge::APPROVAL_BODY.into(),
-        }))
-    }
-
-    async fn submit_merge(&self, _target: &LandingTarget) -> Result<Submission> {
+        main: &str,
+        guard: Guard<'_>,
+        checks: &C,
+    ) -> Result<(Submission, LandingAttempt)> {
+        if let Some(why) = checks.check_stack().await? {
+            return Ok((
+                Submission::new(Asked::Done(Merge::Refused { why, stop: None })),
+                LandingAttempt::default(),
+            ));
+        }
+        guard.check_hold("confirming the landing target").await?;
+        let pr = self.landing_pull(target).await?;
+        if pr.number != target.number
+            || !pr.open
+            || pr.draft
+            || pr.base != "main"
+            || pr.head != target.head
+            || self.landing_main_head(&target.repo).await? != main
+        {
+            return Err(crate::invalid(
+                "pull request or main changed after the gate",
+            ));
+        }
+        guard
+            .confirm_lock("approving or merging the gated head")
+            .await?;
+        if let Some(why) = checks.check_automatic().await? {
+            return Ok((
+                Submission::new(Asked::Done(Merge::Refused { why, stop: None })),
+                LandingAttempt::default(),
+            ));
+        }
         self.merge_calls.fetch_add(1, Ordering::SeqCst);
         self.write_calls.fetch_add(1, Ordering::SeqCst);
-        match &*self.submit_merge_res.lock().unwrap() {
-            Ok(s) => Ok(s.clone()),
-            Err(e) => Err(clone_err(e)),
-        }
+        let sub = match &*self.submit_merge_res.lock().unwrap() {
+            Ok(s) => s.clone(),
+            Err(e) => return Err(clone_err(e)),
+        };
+        Ok((sub, LandingAttempt::default()))
     }
 
     async fn poll_merge(&self, _repo: &str, _number: u64, _request_id: &str) -> Result<MergePoll> {
@@ -928,7 +959,7 @@ mod conformance {
     }
 
     /// Malformed parents (two valid SHAs followed by a null entry) must never satisfy
-    /// `test_merge_matches` or decode cleanly.
+    /// `landing_merge_ready` or decode cleanly.
     pub(super) async fn assert_malformed_parent_refused<F: Forge>(
         forge: &F,
         repo: &str,
@@ -940,12 +971,14 @@ mod conformance {
             forge.commit_meta(repo, commit_sha).await.is_err(),
             "commit_meta must reject malformed parent entries"
         );
+        let mut pr = StubForge::open_pr(7, head);
+        pr.merge_commit = Some(commit_sha.to_owned());
         assert!(
             !matches!(
-                merge::test_merge_matches(forge, repo, Some(commit_sha), main, head).await,
+                forge.landing_merge_ready(repo, &pr, main, head).await,
                 Ok(true)
             ),
-            "test_merge_matches must never accept a commit with a null parent"
+            "landing_merge_ready must never accept a commit with a null parent"
         );
     }
 
@@ -1009,13 +1042,11 @@ mod conformance {
         );
 
         assert!(
-            matches!(
-                tier_limit_forge
-                    .compare_diff_stats(repo, MOVED_MAIN, HEAD, None)
-                    .await,
-                Err(Error::TierComparisonLimit)
-            ),
-            "lagging PR at provider file cap must return TierComparisonLimit"
+            tier_limit_forge
+                .pull_diff_stats(repo, 7, MOVED_MAIN, HEAD)
+                .await
+                .is_err(),
+            "incomplete pull_diff_stats must return an error, never a partial list"
         );
     }
 
@@ -1338,12 +1369,12 @@ fn github_race_gh(owner: &str, repo: &str, second_head: &str, second_main: &str)
     let main_after = json!({"object": {"sha": second_main}}).to_string();
     let approved = json!({
         "id": 42, "state": "APPROVED", "commit_id": HEAD,
-        "body": merge::APPROVAL_BODY, "user": {"login": owner}
+        "body": APPROVAL_BODY, "user": {"login": owner}
     })
     .to_string();
     let dismissed = json!({
         "id": 42, "state": "DISMISSED", "commit_id": HEAD,
-        "body": merge::APPROVAL_BODY, "user": {"login": owner}
+        "body": APPROVAL_BODY, "user": {"login": owner}
     })
     .to_string();
     FakeGh::default()
@@ -1367,15 +1398,10 @@ async fn pc1_moved_head_refused_through_forge_port() {
     let gate_stub = StubForge::ready();
     *gate_stub.pr_res.lock().unwrap() = Ok(StubForge::open_pr(7, OTHER_HEAD));
     let race_stub = StubForge::ready();
-    *race_stub.landing_pulls.lock().unwrap() = vec![
-        StubForge::snapshot(7, HEAD),
-        StubForge::snapshot(7, OTHER_HEAD),
-    ];
+    *race_stub.landing_pulls.lock().unwrap() = vec![StubForge::snapshot(7, OTHER_HEAD)];
     let target = LandingTarget::from_full("org-alpha/alpha", 7, HEAD).unwrap();
     conformance::assert_pc1_moved_head_refused(&gate_stub, &race_stub, &target, MAIN, OTHER_HEAD)
         .await;
-    assert_eq!(race_stub.approved_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(race_stub.dismissed_calls.load(Ordering::SeqCst), 1);
     assert_eq!(race_stub.merge_calls.load(Ordering::SeqCst), 0);
 
     // 2. Run the exact same conformance check against scripted GithubForge over FakeGh.
@@ -1401,8 +1427,9 @@ async fn pc1_moved_head_refused_through_forge_port() {
         "https://github.com/org-alpha/alpha.git",
     );
     let gate_github =
-        forge::for_resolved(&gate_gh, resolved.clone(), RoleCredential::default()).unwrap();
-    let race_github = forge::for_resolved(&race_gh, resolved, RoleCredential::default()).unwrap();
+        forge::for_resolved(Some(&gate_gh), resolved.clone(), RoleCredential::default()).unwrap();
+    let race_github =
+        forge::for_resolved(Some(&race_gh), resolved, RoleCredential::default()).unwrap();
     conformance::assert_pc1_moved_head_refused(
         &gate_github,
         &race_github,
@@ -1416,6 +1443,15 @@ async fn pc1_moved_head_refused_through_forge_port() {
         "moved head must never submit a merge: {:?}",
         race_gh.calls()
     );
+    // GitHub-specific cleanup check: stale gate approval was dismissed on head move.
+    assert!(
+        race_gh
+            .calls()
+            .iter()
+            .any(|c| c.contains("/reviews/42/dismissals")),
+        "GitHub adapter must dismiss stale approval when head moves: {:?}",
+        race_gh.calls()
+    );
 }
 
 #[tokio::test]
@@ -1424,7 +1460,7 @@ async fn pc1_moved_base_refused_through_forge_port() {
 
     // 1. StubForge
     let stub = StubForge::ready();
-    *stub.landing_mains.lock().unwrap() = vec![MAIN.into(), MOVED_MAIN.into()];
+    *stub.landing_mains.lock().unwrap() = vec![MOVED_MAIN.into()];
     conformance::assert_pc1_moved_base_refused(&stub, &target, MAIN).await;
     assert_eq!(stub.merge_calls.load(Ordering::SeqCst), 0);
 
@@ -1438,7 +1474,7 @@ async fn pc1_moved_base_refused_through_forge_port() {
         "https://api.github.com",
         "https://github.com/org-alpha/alpha.git",
     );
-    let github = forge::for_resolved(&gh, resolved, RoleCredential::default()).unwrap();
+    let github = forge::for_resolved(Some(&gh), resolved, RoleCredential::default()).unwrap();
     conformance::assert_pc1_moved_base_refused(&github, &target, MAIN).await;
     assert!(
         gh.calls().iter().all(|c| !c.contains("merge-async")),
@@ -1542,8 +1578,48 @@ async fn conformance_complete_and_incomplete_gate_evidence() {
         &f_checks, &f_threads, &f_capped, &f_capped, &f_capped, "alpha",
     )
     .await;
+    // GitHub-specific 300-file tier cap returns Error::TierComparisonLimit.
+    assert!(
+        matches!(
+            f_capped.pull_diff_stats("alpha", 7, MOVED_MAIN, HEAD).await,
+            Err(Error::TierComparisonLimit)
+        ),
+        "GitHub 300-file cap must return TierComparisonLimit"
+    );
 
-    // Incomplete pages (empty HTTP continuation body, short total_count, missing pageInfo)
+    // ReviewThread opaque provider id (FORGE-5 / #831 / #833): decoded when present,
+    // malformed non-string id rejected.
+    let gh_thread_id = FakeGh::default().on(
+        "reviewThreads",
+        &json!({"data": {"repository": {"pullRequest": {"reviewThreads": {
+            "pageInfo": {"hasNextPage": false},
+            "nodes": [{"id": "PRRT_kwDO_example", "isResolved": false, "comments": {"nodes": []}}]
+        }}}}})
+        .to_string(),
+    );
+    let parsed_threads = GithubForge::new(&gh_thread_id, "org-alpha")
+        .review_threads("alpha", 7)
+        .await
+        .unwrap();
+    assert_eq!(parsed_threads.len(), 1);
+    assert_eq!(parsed_threads[0].id, "PRRT_kwDO_example");
+    let gh_bad_thread_id = FakeGh::default().on(
+        "reviewThreads",
+        &json!({"data": {"repository": {"pullRequest": {"reviewThreads": {
+            "pageInfo": {"hasNextPage": false},
+            "nodes": [{"id": 12345, "isResolved": false, "comments": {"nodes": []}}]
+        }}}}})
+        .to_string(),
+    );
+    assert!(
+        GithubForge::new(&gh_bad_thread_id, "org-alpha")
+            .review_threads("alpha", 7)
+            .await
+            .is_err(),
+        "non-string reviewThread id must fail closed"
+    );
+
+    // Incomplete pages (empty HTTP continuation body, short total_count, missing/null total_count, missing pageInfo)
     let empty_cont_p1 = format!(
         "HTTP/1.1 200 OK\r\nLink: <https://api.github.com/repos/org-alpha/alpha/commits/{HEAD}/status?per_page=100&page=2>; rel=\"next\"\r\n\r\n{}",
         json!({"total_count": 2, "statuses": [{"id": 1, "context": "ctx-1", "state": "success"}]})
@@ -1552,7 +1628,7 @@ async fn conformance_complete_and_incomplete_gate_evidence() {
     let gh_empty_cont = FakeGh::default()
         .on(
             &format!("commits/{HEAD}/check-runs?per_page=100&filter=all"),
-            &json!({"check_runs": []}).to_string(),
+            &json!({"total_count": 0, "check_runs": []}).to_string(),
         )
         .once(
             &format!("commits/{HEAD}/status?per_page=100"),
@@ -1569,8 +1645,45 @@ async fn conformance_complete_and_incomplete_gate_evidence() {
         )
         .on(
             &format!("commits/{HEAD}/status?per_page=100"),
-            &json!({"statuses": []}).to_string(),
+            &json!({"total_count": 0, "statuses": []}).to_string(),
         );
+    // Missing or null total_count on check-runs or status pages must fail closed even when empty.
+    for (checks_body, status_body, label) in [
+        (
+            json!({"check_runs": []}).to_string(),
+            json!({"total_count": 0, "statuses": []}).to_string(),
+            "check-runs missing total_count",
+        ),
+        (
+            json!({"total_count": null, "check_runs": []}).to_string(),
+            json!({"total_count": 0, "statuses": []}).to_string(),
+            "check-runs null total_count",
+        ),
+        (
+            json!({"total_count": 0, "check_runs": []}).to_string(),
+            json!({"statuses": []}).to_string(),
+            "status missing total_count",
+        ),
+        (
+            json!({"total_count": 0, "check_runs": []}).to_string(),
+            json!({"total_count": null, "statuses": []}).to_string(),
+            "status null total_count",
+        ),
+    ] {
+        let gh_missing_total = FakeGh::default()
+            .on(
+                &format!("commits/{HEAD}/check-runs?per_page=100&filter=all"),
+                &checks_body,
+            )
+            .on(&format!("commits/{HEAD}/status?per_page=100"), &status_body);
+        assert!(
+            GithubForge::new(&gh_missing_total, "org-alpha")
+                .commit_checks("alpha", HEAD)
+                .await
+                .is_err(),
+            "{label} must fail closed"
+        );
+    }
     let gh_no_thread_pi = FakeGh::default().on(
         "reviewThreads",
         &json!({"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}})
@@ -1760,7 +1873,8 @@ async fn conformance_complete_and_incomplete_gate_evidence() {
     });
     *stub.compare_files_res.lock().unwrap() = Err(Error::IncompleteComparison("capped".into()));
     *stub.compare_changes_res.lock().unwrap() = Err(Error::IncompleteComparison("capped".into()));
-    *stub.compare_diff_stats_res.lock().unwrap() = Err(Error::TierComparisonLimit);
+    *stub.pull_diff_stats_res.lock().unwrap() =
+        Err(Error::IncompleteComparison("incomplete diff stats".into()));
     conformance::assert_complete_gate_evidence(&stub, &stub, &stub, &stub, &stub, "alpha").await;
 
     let stub_incomplete = StubForge::ready();
@@ -1805,8 +1919,12 @@ async fn conformance_foreign_and_out_of_prefix_continuations_rejected() {
         json!([{"filename": "a.rs", "status": "modified"}])
     );
     let gh_foreign = FakeGh::default().on("pulls/7/files?per_page=100", &foreign_p1);
-    let f_foreign =
-        forge::for_resolved(&gh_foreign, resolved_b.clone(), RoleCredential::default()).unwrap();
+    let f_foreign = forge::for_resolved(
+        Some(&gh_foreign),
+        resolved_b.clone(),
+        RoleCredential::default(),
+    )
+    .unwrap();
     conformance::assert_continuation_rejected(
         &f_foreign,
         "beta",
@@ -1822,8 +1940,12 @@ async fn conformance_foreign_and_out_of_prefix_continuations_rejected() {
         json!([{"filename": "a.rs", "status": "modified"}])
     );
     let gh_wrong_prefix = FakeGh::default().on("pulls/7/files?per_page=100", &wrong_prefix_p1);
-    let f_wrong_prefix =
-        forge::for_resolved(&gh_wrong_prefix, resolved_b, RoleCredential::default()).unwrap();
+    let f_wrong_prefix = forge::for_resolved(
+        Some(&gh_wrong_prefix),
+        resolved_b,
+        RoleCredential::default(),
+    )
+    .unwrap();
     conformance::assert_continuation_rejected(
         &f_wrong_prefix,
         "beta",
@@ -2113,6 +2235,41 @@ async fn two_profiles_distinct_credentials_and_prefixed_bump_reads() {
         !msg.contains("oversized-secret-name") && !msg.contains("AAAA"),
         "credential error must redact path and contents: {msg}"
     );
+
+    // Non-GitHub adapter construction is decoupled from `Gh` (`for_resolved_http`).
+    let http_err = forge::for_resolved_http(resolved_forgejo.clone(), RoleCredential::default())
+        .err()
+        .unwrap();
+    assert!(matches!(http_err, Error::Unsupported(ref m) if m.contains("forgejo")));
+    let missing_gh = forge::for_resolved_http(resolved_a.clone(), RoleCredential::default())
+        .err()
+        .unwrap();
+    assert!(missing_gh.to_string().contains("Gh executor"));
+
+    // A FIFO configured as a role credential file must fail promptly without blocking open.
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+        let fifo = dir.path().join("role-fifo.tok");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c_path is a valid NUL-terminated path string.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let fifo_cred = RoleCredential {
+            role: Some("fifo".into()),
+            token_file: Some(fifo),
+            landing_token_file: None,
+        };
+        let fifo_err = tokio::time::timeout(Duration::from_secs(2), async {
+            GithubForge::from_resolved(&empty_gh, resolved_a.clone(), fifo_cred)
+        })
+        .await
+        .expect("opening FIFO credential must not block")
+        .err()
+        .unwrap();
+        assert!(matches!(fifo_err, Error::Auth(_)));
+        assert!(!fifo_err.to_string().contains("role-fifo"));
+    }
 }
 
 /// Real process-launch test with a local recording `gh` executable verifying that ordinary,
@@ -2153,9 +2310,20 @@ case "$*" in
   *"graphql"*)
     printf 'HTTP/2.0 200 OK\r\n\r\n{{"data":{{"repository":{{"pullRequest":{{"reviewThreads":{{"pageInfo":{{"hasNextPage":false}},"nodes":[]}}}}}}}}}}'
     ;;
+  *"/reviews?per_page=100"*)
+    printf 'HTTP/2.0 200 OK\r\n\r\n[]'
+    ;;
   *"/reviews"*)
     cat >/dev/null
-    printf '{{"id":99,"state":"APPROVED","commit_id":"{head}","user":{{"login":"controller"}}}}'
+    printf '{{"id":99,"state":"APPROVED","commit_id":"{head}","body":"{approval_body}","user":{{"login":"org-owner"}}}}'
+    ;;
+  *"/merge-async"*)
+    cat >/dev/null
+    printf '{{"status":"merged"}}'
+    ;;
+  *"/pulls/7"*)
+    [ "$inc" = 1 ] && printf 'HTTP/2.0 200 OK\r\n\r\n'
+    printf '{{"number":7,"state":"open","draft":false,"base":{{"ref":"main"}},"head":{{"sha":"{head}"}}}}'
     ;;
   *)
     printf '{{}}'
@@ -2165,6 +2333,7 @@ esac
         log = log_path.display(),
         main = MAIN,
         head = HEAD,
+        approval_body = APPROVAL_BODY,
     );
     std::fs::write(&draft, script).unwrap();
     assert!(
@@ -2257,10 +2426,10 @@ esac
     let ent_resolved = ResolvedRepo::new(
         "beta",
         ForgeProvider::Github,
-        "org-beta",
+        "org-owner",
         "https://forge-ent.example.test/service",
         "https://forge-ent.example.test/service/v3",
-        "https://forge-ent.example.test/service/org-beta/beta.git",
+        "https://forge-ent.example.test/service/org-owner/beta.git",
     );
     let ent_cred = RoleCredential {
         role: Some("controller".into()),
@@ -2278,28 +2447,28 @@ esac
             .unwrap()
             .is_empty()
     );
-    let target_ent = LandingTarget::from_full("org-beta/beta", 7, HEAD).unwrap();
-    let approved = ent_forge.approve_landing(&target_ent).await.unwrap();
-    assert!(matches!(approved, ApprovalOutcome::Approved(r) if r.id == 99));
+    let target_ent = LandingTarget::from_full("org-owner/beta", 7, HEAD).unwrap();
+    let (sub_ent, _) = ent_forge
+        .merge_at_head(&target_ent, MAIN, Guard::new(None, None), &NoLandingChecks)
+        .await
+        .unwrap();
+    assert!(matches!(sub_ent.asked, Asked::Done(Merge::Merged { .. })));
 
     let ent_log = std::fs::read_to_string(&log_path).unwrap();
     let ent_lines: Vec<&str> = ent_log.lines().collect();
-    assert_eq!(
-        ent_lines.len(),
-        5,
-        "expected 5 enterprise launches:\n{ent_log}"
+    assert!(
+        ent_lines.len() >= 6,
+        "expected read + approval + merge enterprise launches:\n{ent_log}"
     );
-    // First 4 are role-token calls: main_head (fresh), main_head (conditional 304),
-    // landing_main_head (bounded conditional), review_threads (GraphQL).
-    for (idx, line) in ent_lines[..4].iter().enumerate() {
-        assert!(
-            line.contains("GH_TOKEN=|GH_ENTERPRISE_TOKEN=ent-read-secret|"),
-            "enterprise read #{idx} must set only GH_ENTERPRISE_TOKEN: {line}"
-        );
+    for (idx, line) in ent_lines.iter().enumerate() {
         assert!(
             line.contains("--hostname forge-ent.example.test")
                 && !line.contains("--hostname github.com"),
-            "enterprise read #{idx} must pin --hostname forge-ent.example.test: {line}"
+            "enterprise launch #{idx} must pin --hostname forge-ent.example.test: {line}"
+        );
+        assert!(
+            line.starts_with("GH_TOKEN=|GH_ENTERPRISE_TOKEN="),
+            "enterprise launch #{idx} must populate only GH_ENTERPRISE_TOKEN: {line}"
         );
     }
     assert!(
@@ -2307,23 +2476,28 @@ esac
         "second main_head must revalidate with ETag: {}",
         ent_lines[1]
     );
-    // 5th is privileged landing write with merge token in GH_ENTERPRISE_TOKEN.
     assert!(
-        ent_lines[4].contains("GH_TOKEN=|GH_ENTERPRISE_TOKEN=ent-merge-secret|")
-            && ent_lines[4].contains("--hostname forge-ent.example.test")
-            && ent_lines[4].contains(
-                "https://forge-ent.example.test/service/v3/repos/org-beta/beta/pulls/7/reviews"
-            ),
-        "enterprise merge write must set GH_ENTERPRISE_TOKEN and enterprise hostname: {}",
-        ent_lines[4]
+        ent_lines.iter().any(|l| {
+            l.contains("GH_TOKEN=|GH_ENTERPRISE_TOKEN=ent-merge-secret|")
+                && l.contains("https://forge-ent.example.test/service/v3/repos/org-owner/beta/pulls/7/reviews")
+        }),
+        "enterprise approval write must use ent-merge-secret:\n{ent_log}"
+    );
+    assert!(
+        ent_lines.iter().any(|l| {
+            l.contains("GH_TOKEN=|GH_ENTERPRISE_TOKEN=ent-merge-secret|")
+                && l.contains("https://forge-ent.example.test/service/v3/repos/org-owner/beta/pulls/7/merge-async")
+        }),
+        "enterprise merge write must use ent-merge-secret:\n{ent_log}"
     );
 
-    // 2. Default github.com host: sets only GH_TOKEN (never GH_ENTERPRISE_TOKEN).
+    // 2. Default github.com host: every launch (including public GraphQL review_threads!)
+    // pins `--hostname github.com` and sets only GH_TOKEN (never GH_ENTERPRISE_TOKEN).
     std::fs::write(&log_path, "").unwrap();
     let pub_resolved = ResolvedRepo::from_legacy_github(
-        "org-alpha",
+        "org-owner",
         "alpha",
-        "https://github.com/org-alpha/alpha.git",
+        "https://github.com/org-owner/alpha.git",
     );
     let pub_cred = RoleCredential {
         role: Some("controller".into()),
@@ -2340,28 +2514,44 @@ esac
             .unwrap()
             .is_empty()
     );
-    let target_pub = LandingTarget::from_full("org-alpha/alpha", 7, HEAD).unwrap();
-    let approved_pub = pub_forge.approve_landing(&target_pub).await.unwrap();
-    assert!(matches!(approved_pub, ApprovalOutcome::Approved(r) if r.id == 99));
+    let target_pub = LandingTarget::from_full("org-owner/alpha", 7, HEAD).unwrap();
+    let (sub_pub, _) = pub_forge
+        .merge_at_head(&target_pub, MAIN, Guard::new(None, None), &NoLandingChecks)
+        .await
+        .unwrap();
+    assert!(matches!(sub_pub.asked, Asked::Done(Merge::Merged { .. })));
 
     let pub_log = std::fs::read_to_string(&log_path).unwrap();
     let pub_lines: Vec<&str> = pub_log.lines().collect();
-    assert_eq!(
-        pub_lines.len(),
-        4,
-        "expected 4 github.com launches:\n{pub_log}"
+    assert!(
+        pub_lines.len() >= 5,
+        "expected read + GraphQL + approval + merge github.com launches:\n{pub_log}"
     );
-    for (idx, line) in pub_lines[..3].iter().enumerate() {
+    for (idx, line) in pub_lines.iter().enumerate() {
         assert!(
-            line.contains("GH_TOKEN=pub-read-secret|GH_ENTERPRISE_TOKEN=|"),
-            "github.com read #{idx} must set only GH_TOKEN: {line}"
+            line.contains("--hostname github.com"),
+            "github.com launch #{idx} must pin --hostname github.com (immune to GH_HOST): {line}"
+        );
+        assert!(
+            line.contains("|GH_ENTERPRISE_TOKEN=|"),
+            "github.com launch #{idx} must leave GH_ENTERPRISE_TOKEN empty: {line}"
         );
     }
     assert!(
-        pub_lines[3].contains("GH_TOKEN=pub-merge-secret|GH_ENTERPRISE_TOKEN=|")
-            && pub_lines[3].contains("--hostname github.com"),
-        "github.com merge write must set only GH_TOKEN: {}",
-        pub_lines[3]
+        pub_lines.iter().any(|l| {
+            l.contains("GH_TOKEN=pub-read-secret|GH_ENTERPRISE_TOKEN=|")
+                && l.contains("--hostname github.com")
+                && l.contains("graphql")
+        }),
+        "public GraphQL review_threads must pin --hostname github.com with pub-read-secret:\n{pub_log}"
+    );
+    assert!(
+        pub_lines.iter().any(|l| {
+            l.contains("GH_TOKEN=pub-merge-secret|GH_ENTERPRISE_TOKEN=|")
+                && l.contains("--hostname github.com")
+                && l.contains("repos/org-owner/alpha/pulls/7/merge-async")
+        }),
+        "github.com merge write must set only GH_TOKEN with pub-merge-secret:\n{pub_log}"
     );
 }
 
@@ -2516,7 +2706,7 @@ async fn conformance_unsupported_refusals_and_alerts_in_jetstream() {
     let full = s.full("alpha");
     let approved = json!({
         "id": 99, "state": "APPROVED", "commit_id": HEAD,
-        "body": merge::APPROVAL_BODY, "user": {"login": s.owner}
+        "body": APPROVAL_BODY, "user": {"login": s.owner}
     })
     .to_string();
     let inner_poll = FakeGh::default()
@@ -2551,11 +2741,11 @@ async fn conformance_unsupported_refusals_and_alerts_in_jetstream() {
         .on("pulls?state=open&per_page=100", "[]")
         .on(
             &format!("commits/{HEAD}/check-runs?per_page=100&filter=all"),
-            &json!({"check_runs": []}).to_string(),
+            &json!({"total_count": 0, "check_runs": []}).to_string(),
         )
         .on(
             &format!("commits/{HEAD}/status?per_page=100"),
-            &json!({"statuses": []}).to_string(),
+            &json!({"total_count": 0, "statuses": []}).to_string(),
         );
     let gh_poll = InjectUnsupportedGh::new(inner_poll, "merge-async/gh-poll-202", "poll_merge");
     let github_poll = forge::for_repo(&gh_poll, &s, "alpha").unwrap();
@@ -2597,6 +2787,7 @@ async fn conformance_unsupported_refusals_and_alerts_in_jetstream() {
 async fn stub_forge_blocks_unresolved_threads_and_uses_adapter_urls_for_advisory_checks() {
     let stub = StubForge::ready();
     *stub.threads_res.lock().unwrap() = Ok(vec![ReviewThread {
+        id: "thread-1".into(),
         resolved: false,
         first_comment: Some(ReviewThreadComment {
             author: Some("reviewer".into()),

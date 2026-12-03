@@ -1042,7 +1042,7 @@ pub fn decide(f: &Facts, repo: &str, asked: &str, rules: &GateRules, opts: &Opts
         let what = if rules.verdicts.is_empty() {
             "checks failed"
         } else {
-            "local build passed but GitHub failed"
+            "local build passed but hosted checks failed"
         };
         return done(
             Kind::Blocked,
@@ -2368,7 +2368,7 @@ async fn evaluate_with<F: Forge>(
                 let r = crate::land::report_wait(
                     merging,
                     opts.pinned_main.is_some(),
-                    "GitHub approval and merge confirmation",
+                    "forge merge confirmation",
                 )
                 .await;
                 // Approved only about the head that passed: a verdict on another (a record
@@ -2426,20 +2426,18 @@ async fn merge_step<F: Forge>(
         Landing::Merge(_) => {}
         v => return v.outcome(repo, number, head),
     }
-    // A forge can dismiss an approval against an old merge base even when the
-    // reviewed head is unchanged. Observe the server's test merge for this pair
-    // before writing the landing intent or asking the owner to approve.
+    // Verify the forge is ready to accept a landing merge at this exact `(main, head)`
+    // before writing the landing intent (e.g. GitHub's speculative test merge commit, or
+    // Forgejo's mergeable state against live main).
     if s.train_allowed(repo) {
         let checked = Guarded::new(forge, g);
-        match merge::test_merge_matches(&checked, repo, pr.merge_commit.as_deref(), main, head)
-            .await
-        {
+        match checked.landing_merge_ready(repo, pr, main, head).await {
             Ok(true) => {}
             Ok(false) => {
                 return Ok(Outcome::new(
                     Kind::Wait,
                     format!(
-                        "{repo} #{number}: waiting for GitHub's test merge at current main and head WAIT"
+                        "{repo} #{number}: waiting for forge merge readiness at current main and head WAIT"
                     ),
                     true,
                     head,
@@ -2590,7 +2588,7 @@ async fn merge_step<F: Forge>(
     if let Merge::Held { until, .. } = &res {
         return held(until);
     }
-    let approval = merge::retire_stale_approval(forge, &target, lock, approval_id, &res).await;
+    let approval = merge::retire_stale_approval(forge, &target, bus, lock, approval_id, &res).await;
     if let Merge::Failed { why, uuid, .. } = &mut res
         && let Some(p) = &rec
     {
@@ -3989,7 +3987,7 @@ mod tests {
         let o = outcome(&f, &r, &Opts::default());
         assert!(
             o.line
-                .contains("local build passed but GitHub failed: test (windows-latest)"),
+                .contains("local build passed but hosted checks failed: test (windows-latest)"),
             "{}",
             o.line
         );
@@ -4157,9 +4155,9 @@ mod tests {
         let gh = FakeGh::default()
             .on(
                 "/status?per_page",
-                r#"{"state":"pending","statuses":[{"id":1,"context":"docs/readthedocs.org:hgl-project","state":"pending"}]}"#,
+                r#"{"total_count":1,"state":"pending","statuses":[{"id":1,"context":"docs/readthedocs.org:hgl-project","state":"pending"}]}"#,
             )
-            .on("check-runs", r#"{"check_runs":[]}"#);
+            .on("check-runs", r#"{"total_count":0,"check_runs":[]}"#);
         let gh = fake_with(gh, &["pr-open.json"]);
         let gh = crate::exec::ReadOnly(gh);
         let o = read_then_evaluate(
@@ -4381,8 +4379,8 @@ mod tests {
             .on("issues/7/comments", &fixture("comments-clean.json"))
             .on("compare/", "{\"ahead_by\":0,\"files\":[]}")
             .on("git/ref/heads/main", &format!("{{\"object\":{{\"sha\":\"{MAIN}\"}}}}"))
-            .on("check-runs", "{\"check_runs\":[]}")
-            .on("/status?per_page", "{\"statuses\":[]}")
+            .on("check-runs", "{\"total_count\":0,\"check_runs\":[]}")
+            .on("/status?per_page", "{\"total_count\":0,\"statuses\":[]}")
             .on("graphql", "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[{\"isResolved\":true}]}}}}}")
     }
 

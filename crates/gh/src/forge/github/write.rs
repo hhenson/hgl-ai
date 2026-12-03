@@ -17,18 +17,6 @@ use crate::forge::{
 use crate::guard::Guard;
 use crate::{Error, Result, invalid, short};
 
-const THREAD_IDS_QUERY: &str =
-    "query ThreadIds($owner: String!, $name: String!, $endCursor: String) {
-  rateLimit { cost remaining resetAt limit }
-  repository(owner: $owner, name: $name) { pullRequest(number: NUMBER) {
-    reviewThreads(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes {
-      id
-      isResolved
-      comments(first: 1) { nodes { url } }
-    } }
-  } }
-}";
-
 const RESOLVE_THREAD: &str = "mutation ResolveThread($threadId: ID!) {
   resolveReviewThread(input: {threadId: $threadId}) { thread { id isResolved } }
 }";
@@ -172,60 +160,26 @@ impl<G: Gh> GithubForge<'_, G> {
         Ok(())
     }
 
-    /// The opening comment's link of the thread asked for, which must be on this pull
-    /// request: the thread's node ID, whether it is resolved and the comment's ID. `None`
-    /// when no thread of the pull request opens with that comment.
+    /// The review thread `thread` (its [`crate::forge::ReviewThread::id`]) on this pull
+    /// request: whether it is resolved, and its opening comment's ID. `None` when no thread
+    /// of the pull request has that ID, so another pull request's thread is never touched.
     async fn find_thread(
         &self,
         repo: &str,
         number: u64,
         thread: &str,
-    ) -> Result<Option<(String, bool, u64)>> {
-        let pr_url = format!("{}/{}/pull/{number}", self.web_base(), self.full(repo));
-        let comment_id = thread
-            .strip_prefix(&pr_url)
-            .and_then(|rest| rest.strip_prefix("#discussion_r"))
-            .and_then(|id| id.parse::<u64>().ok())
-            .filter(|id| *id != 0)
-            .ok_or_else(|| invalid("not a thread of this pull request"))?;
-        let scoped = self.scoped_gh();
-        let vars = [
-            ("owner", self.owner().to_owned()),
-            ("name", repo.to_owned()),
-        ];
-        let query = THREAD_IDS_QUERY.replace("NUMBER", &number.to_string());
-        let endpoint = self.graphql_endpoint()?;
-        let pages = exec::graphql_at(&scoped, &endpoint, &query, &vars, true).await?;
-        if pages.is_empty() {
-            return Err(resp("review threads", "missing GraphQL page"));
-        }
-        let mut found = None;
-        for page in &pages {
-            let nodes = page
-                .pointer("/data/repository/pullRequest/reviewThreads/nodes")
-                .and_then(Value::as_array)
-                .ok_or_else(|| resp("review threads", "missing reviewThreads.nodes array"))?;
-            for node in nodes {
-                let id = node
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|id| !id.is_empty())
-                    .ok_or_else(|| resp("review threads", "missing review thread id"))?;
-                let resolved = node
-                    .get("isResolved")
-                    .and_then(Value::as_bool)
-                    .ok_or_else(|| resp("review threads", "missing review thread isResolved"))?;
-                let first = node
-                    .pointer("/comments/nodes/0/url")
-                    .and_then(Value::as_str)
-                    .and_then(|url| url.rsplit_once("#discussion_r"))
-                    .and_then(|(_, id)| id.parse::<u64>().ok());
-                if first == Some(comment_id) && found.is_none() {
-                    found = Some((id.to_owned(), resolved, comment_id));
-                }
-            }
-        }
-        Ok(found)
+    ) -> Result<Option<(bool, Option<u64>)>> {
+        let threads = self.review_threads(repo, number).await?;
+        Ok(threads.iter().find(|t| t.id == thread).map(|t| {
+            let comment = t
+                .first_comment
+                .as_ref()
+                .and_then(|c| c.discussion_url.as_deref())
+                .and_then(|url| url.rsplit_once("#discussion_r"))
+                .and_then(|(_, id)| id.parse::<u64>().ok())
+                .filter(|id| *id != 0);
+            (t.resolved, comment)
+        }))
     }
 }
 
@@ -487,7 +441,7 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         if current.head != expected_head {
             return Ok(ThreadResolution::HeadMoved { head: current.head });
         }
-        let Some((id, resolved, _)) = self.find_thread(repo, number, thread).await? else {
+        let Some((resolved, _)) = self.find_thread(repo, number, thread).await? else {
             return Ok(ThreadResolution::NotFound);
         };
         if resolved {
@@ -500,7 +454,7 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
             &scoped,
             "POST",
             endpoint.as_str(),
-            &[("query", RESOLVE_THREAD), ("threadId", &id)],
+            &[("query", RESOLVE_THREAD), ("threadId", thread)],
         )
         .await?;
         if answer.get("errors").is_some()
@@ -528,8 +482,12 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         if current.head != expected_head {
             return Ok(ThreadReply::HeadMoved { head: current.head });
         }
-        let Some((_, _, comment)) = self.find_thread(repo, number, thread).await? else {
-            return Ok(ThreadReply::NotFound);
+        let comment = match self.find_thread(repo, number, thread).await? {
+            None => return Ok(ThreadReply::NotFound),
+            Some((_, Some(comment))) => comment,
+            Some((_, None)) => {
+                return Err(resp("review threads", "thread without an opening comment"));
+            }
         };
         fence.check("replying on the review thread").await?;
         let posted = self

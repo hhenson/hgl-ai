@@ -67,7 +67,7 @@ async fn every_write(forge: &impl ForgeWrite) -> Vec<crate::Result<()>> {
         body: "b".into(),
         labels: vec![],
     };
-    let thread = format!("https://github.com/{OWNER}/{REPO}/pull/{NUMBER}#discussion_r55");
+    let thread = "T55".to_string();
     let f = none();
     vec![
         forge.post_comment(REPO, 7, "body").await.map(|_| ()),
@@ -152,7 +152,7 @@ async fn a_hold_raised_between_an_entrys_read_and_its_write_stops_the_write() {
             "/merges",
         ),
         // After the threads are read, before the mutation.
-        (Fact::ThreadOpen, "ThreadIds", "ResolveThread"),
+        (Fact::ThreadOpen, "ReviewThreads", "ResolveThread"),
         // After the pull request is read, before the review.
         (
             Fact::ReviewRecorded,
@@ -203,8 +203,7 @@ async fn a_hold_raised_between_an_entrys_read_and_its_write_stops_the_write() {
                 .await
                 .map(|_| ()),
             2 => {
-                let thread =
-                    format!("https://github.com/{OWNER}/{REPO}/pull/{NUMBER}#discussion_r55");
+                let thread = "T55".to_string();
                 guarded
                     .resolve_review_thread(REPO, NUMBER, HEAD, &thread, &none())
                     .await

@@ -110,9 +110,9 @@ pub(crate) trait Run {
     fn writes(&self) -> usize;
     /// Of those, requests that make or move a branch.
     fn branch_moves(&self) -> usize;
-    /// A thread of pull request [`NUMBER`] in this provider's own form.
+    /// The ID of an open or resolved thread of pull request [`NUMBER`] (`ReviewThread::id`).
     fn thread(&self) -> String;
-    /// A thread of another pull request in this provider's own form.
+    /// A thread ID that no thread of pull request [`NUMBER`] has (another pull request's).
     fn foreign_thread(&self) -> String;
 }
 
@@ -199,8 +199,13 @@ pub(crate) async fn comments<H: Harness>(h: &H) {
 
     // A forge that gives no time gives none: the caller decides what that means.
     let run = h.run(Fact::CommentAccepted(None));
-    let posted = run.forge().post_comment(REPO, NUMBER, "x").await.unwrap();
-    assert_eq!(posted.created_at, None);
+    let posted = run
+        .forge()
+        .post_comment_unless_declined(REPO, NUMBER, "x")
+        .await
+        .unwrap();
+    assert!(matches!(posted, CommentOutcome::Posted(p) if p.created_at.is_none()));
+    run.forge().post_comment(REPO, NUMBER, "x").await.unwrap();
 
     let run = h.run(Fact::CommentRefused);
     let outcome = run
@@ -452,12 +457,12 @@ pub(crate) async fn threads<H: Harness>(h: &H) {
 
     // A thread of another pull request is not this one's to resolve.
     let run = h.run(Fact::ThreadOpen);
-    assert!(
-        run.forge()
-            .resolve_review_thread(REPO, NUMBER, HEAD, &run.foreign_thread(), &none())
-            .await
-            .is_err()
-    );
+    let r = run
+        .forge()
+        .resolve_review_thread(REPO, NUMBER, HEAD, &run.foreign_thread(), &none())
+        .await
+        .unwrap();
+    assert_eq!(r, ThreadResolution::NotFound);
     assert_eq!(run.writes(), 0);
     assert!(
         run.forge()
