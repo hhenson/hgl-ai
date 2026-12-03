@@ -395,14 +395,25 @@ fn proc_exited(proc_pid: &Path) -> bool {
     ) {
         return true;
     }
-    if let Ok(status) = std::fs::read_to_string(proc_pid.join("status")) {
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("State:") {
-                return matches!(rest.trim_start().chars().next(), Some('Z' | 'X'));
+    let Ok(status) = std::fs::read_to_string(proc_pid.join("status")) else {
+        return false;
+    };
+    let mut state: Option<char> = None;
+    let mut threads: Option<u64> = None;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("State:") {
+            if state.is_some() {
+                return false;
             }
+            state = rest.trim_start().chars().next();
+        } else if let Some(rest) = line.strip_prefix("Threads:") {
+            if threads.is_some() {
+                return false;
+            }
+            threads = rest.trim().parse::<u64>().ok();
         }
     }
-    false
+    matches!(state, Some('Z' | 'X')) && threads == Some(1)
 }
 
 fn proc_disjoint_foreign(
@@ -1887,14 +1898,28 @@ hub_store_dir = "{d}/hub-store"
         if unsafe { libc::geteuid() } != 0 {
             std::fs::write(
                 p_inacc.join("status"),
-                b"Name:\tnats-server\nState:\tS (sleeping)\n",
+                b"Name:\tnats-server\nState:\tS (sleeping)\nThreads:\t1\n",
             )
             .unwrap();
             assert!(verify_cold_store_via_proc(&proc_root, &store, None).is_err());
-            // Zombie/dead processes lose their fd table and procfs turns fd/ to EACCES even for self UID.
+            // Ambiguous zombie status without Threads count must fail closed.
             std::fs::write(
                 p_inacc.join("status"),
                 b"Name:\tnats-server\nState:\tZ (zombie)\n",
+            )
+            .unwrap();
+            assert!(verify_cold_store_via_proc(&proc_root, &store, None).is_err());
+            // Dead leader with live sibling thread (Z/2) must fail closed.
+            std::fs::write(
+                p_inacc.join("status"),
+                b"Name:\tnats-server\nState:\tZ (zombie)\nThreads:\t2\n",
+            )
+            .unwrap();
+            assert!(verify_cold_store_via_proc(&proc_root, &store, None).is_err());
+            // Single remaining zombie leader thread (Z/1) lost all descriptors and is accepted.
+            std::fs::write(
+                p_inacc.join("status"),
+                b"Name:\tnats-server\nState:\tZ (zombie)\nThreads:\t1\n",
             )
             .unwrap();
             verify_cold_store_via_proc(&proc_root, &store, None).unwrap();
