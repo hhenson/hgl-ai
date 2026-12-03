@@ -8,6 +8,7 @@ import { Runbook } from "./Runbook";
 import { TurnDetail, Turns } from "./Turns";
 import { OwnerDrafts } from "./OwnerDrafts";
 import { OwnerTimeZone } from "./OwnerTime";
+import { ForgeLinksContext } from "./StatusReports";
 import { Link, usePage } from "./navigation";
 import { routeInfo, Shell } from "./Shell";
 import type { Store } from "./store";
@@ -77,7 +78,9 @@ export function App({ store }: { store: Store }) {
       {signedIn?.notification_warning && <p role="alert" className="banner">{signedIn.notification_warning}</p>}
       {signedIn && session.isError && <p role="status" className="banner">Reconnecting to the console…</p>}
       <OwnerTimeZone.Provider value={signedIn?.timezone ?? "UTC"}>
-        <OwnerDrafts key={signedIn?.csrf}>{content}</OwnerDrafts>
+        <ForgeLinksContext.Provider value={signedIn?.forge_links}>
+          <OwnerDrafts key={signedIn?.csrf}>{content}</OwnerDrafts>
+        </ForgeLinksContext.Provider>
       </OwnerTimeZone.Provider>
     </Shell>
   );

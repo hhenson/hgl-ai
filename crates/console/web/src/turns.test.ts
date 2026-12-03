@@ -9,7 +9,8 @@ import { TurnDetail, turnDuration, Turns, targetText } from "./Turns";
 const session: Session = {
   user: "HPH", csrf: "csrf-test", open_questions: null,
   stale_after_secs: 3 * 86_400, hosts_ttl_secs: 120,
-  timezone: "Asia/Dubai", github_owner: "hhenson", github_repos: ["hgl-ai"],
+  timezone: "Asia/Dubai",
+  forge_links: { "hgl-ai": { owner: "acme", web_base: "https://forge.example/root" } },
 };
 
 const record: TurnRecord = {
@@ -94,6 +95,7 @@ it("lists turns newest first with their seat, outcome, task and summary", () => 
   expect(html).toContain(">failed</span>");
   expect(html).toContain("exit 1");
   expect(html).toContain("1 trigger · 5 actions");
+  expect(html).toContain('href="https://forge.example/root/acme/hgl-ai/issues/728"');
   expect(html).toContain("1–50 of 120");
   expect(html).toContain('href="/turns?page=1"');
 });
