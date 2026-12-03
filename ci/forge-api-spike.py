@@ -299,6 +299,10 @@ def probe_counter(f):
     for name in ("label.yml", "milestone.yml", "pull_request.yml"):
         with open(os.path.join(dump, name), "w") as out:
             out.write("[]\n")
+    # The converter marks a finished dump with this file (ci/forge-snapshot-to-dump.py); the
+    # restore below shows whether the forge's restore ignores it, as the dump's other files go.
+    with open(os.path.join(dump, ".forge-snapshot-to-dump"), "w") as out:
+        out.write('{"tool": "forge-snapshot-to-dump"}')
     for d in ("comments", "reviews"):
         os.makedirs(os.path.join(dump, d))
     restore = ["restore-repo", "--repo_dir", dump, "--owner_name", user, "--repo_name", "restored",
