@@ -91,7 +91,7 @@ impl MergeRequest {
 
     pub(crate) fn body(&self, write: LandingWrite) -> Vec<u8> {
         match write {
-            LandingWrite::Approve => serde_json::json!({"event":"APPROVE", "commit_id": self.head, "body": crate::merge::APPROVAL_BODY}),
+            LandingWrite::Approve => serde_json::json!({"event":"APPROVE", "commit_id": self.head, "body": crate::forge::github::APPROVAL_BODY}),
             LandingWrite::Dismiss(_) => serde_json::json!({"message":"Gated head changed before landing."}),
             LandingWrite::Merge => crate::forge::github::merge_body(&self.head),
         }

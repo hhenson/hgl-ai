@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use hgl_ai_bus::Bus;
 use serde::Serialize;
 
-use crate::forge::{self, ChangedFile, Forge, ForgeWrite, IssueRef, LabelAction, TierPullSnapshot};
+use crate::forge::{
+    self, DiffFileStat, Forge, ForgeWrite, IssueRef, LabelAction, TierPullSnapshot,
+};
 use crate::lock::LandLock;
 use crate::table::PrInfo;
 use crate::{Error, GateRules, Result, Settings, exec, invalid, state};
@@ -88,11 +90,11 @@ fn docs_or_tests(path: &str) -> bool {
 fn classify<'a>(
     repo: &str,
     rules: &GateRules,
-    files: &'a [ChangedFile],
+    files: &'a [DiffFileStat],
     risk_high: bool,
     bug: bool,
 ) -> (u8, BTreeSet<&'a str>) {
-    let paths = || files.iter().flat_map(ChangedFile::paths);
+    let paths = || files.iter().flat_map(DiffFileStat::paths);
     let mut high: BTreeSet<_> = paths()
         .filter(|path| {
             rules
@@ -344,17 +346,7 @@ async fn assess_with_forge<F: Forge>(
     }
     let base = main.unwrap_or(&pr.base_sha);
     hgl_ai_proto::check_head(base)?;
-    let expected_files = (base == pr.base_sha).then_some(pr.changed_files);
-    let files = forge
-        .compare_diff_stats(repo, base, head, expected_files)
-        .await?;
-    if base == pr.base_sha && files.len() != pr.changed_files {
-        return Err(invalid(format!(
-            "{repo} #{number} has an incomplete comparison at {head} ({} of {} files)",
-            files.len(),
-            pr.changed_files
-        )));
-    }
+    let files = forge.pull_diff_stats(repo, number, base, head).await?;
     if files.iter().any(|file| {
         file.path.is_empty()
             || (file.status == "renamed" && file.previous_path.as_deref().is_none_or(str::is_empty))
@@ -684,8 +676,8 @@ mod tests {
     const BASE: &str = "2222222222222222222222222222222222222222";
     const PR_PATH: &str = "pulls/7";
 
-    fn file(path: &str, changes: u64) -> ChangedFile {
-        ChangedFile {
+    fn file(path: &str, changes: u64) -> DiffFileStat {
+        DiffFileStat {
             path: path.into(),
             previous_path: None,
             status: "modified".into(),
@@ -698,7 +690,7 @@ mod tests {
     fn tier_paths_and_precedence() {
         let s = settings();
         let mut rules = s.gate_rules("hgl-ai");
-        let classify = |rules: &GateRules, files: &[ChangedFile]| {
+        let classify = |rules: &GateRules, files: &[DiffFileStat]| {
             let (tier, paths) = super::classify("hgl-ai", rules, files, false, true);
             (tier, paths.into_iter().collect::<Vec<_>>().join(" "))
         };
@@ -753,7 +745,7 @@ mod tests {
             file("tests/parser.rs", 200),
         ];
         fix[1].deletions = 1;
-        let tier = |files: &[ChangedFile], bug| classify("other", &rules, files, false, bug).0;
+        let tier = |files: &[DiffFileStat], bug| classify("other", &rules, files, false, bug).0;
         assert_eq!(tier(&fix, true), 1);
         assert_eq!(tier(&fix, false), 2);
         fix[1].deletions = 2;

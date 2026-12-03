@@ -5,8 +5,8 @@ use crate::{
     Result, Settings,
     bot::{self, BotView, Comment, Review},
     exec::{self, Gh},
-    forge::{self, Forge},
-    gate, invalid,
+    forge::{self, Forge as _, ForgeWrite as _},
+    invalid,
     lock::{LandLock, holder},
 };
 use hgl_ai_bus::Bus;
@@ -109,7 +109,13 @@ pub(crate) async fn enqueue(
 }
 
 async fn still_open<G: Gh>(gh: &G, s: &Settings, repo: &str, pr: u64, head: &str) -> Result<bool> {
-    let pull = gate::fetch_pr(gh, s, repo, pr).await?;
+    // Bot requests intentionally use the owner's `gh` login rather than the coordinator role token.
+    let forge = forge::for_resolved(
+        Some(gh),
+        s.resolved_repo(repo),
+        forge::RoleCredential::default(),
+    )?;
+    let pull = forge.fetch_pr(repo, pr).await?;
     Ok(!pull.merged && pull.state == "open" && !pull.draft && pull.head == head)
 }
 

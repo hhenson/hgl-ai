@@ -182,9 +182,17 @@ pub struct PrFile {
     pub status: String,
 }
 
-/// One changed file in a commit comparison, including rename source and line counts.
+/// One changed file path and status in a commit comparison (no line counts required).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChangedFile {
+pub struct ChangedPath {
+    pub path: String,
+    pub previous_path: Option<String>,
+    pub status: String,
+}
+
+/// One changed file with line counts for review-tier classification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffFileStat {
     pub path: String,
     pub previous_path: Option<String>,
     pub status: String,
@@ -192,7 +200,7 @@ pub struct ChangedFile {
     pub deletions: u64,
 }
 
-impl ChangedFile {
+impl DiffFileStat {
     pub(crate) fn paths(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.path.as_str()).chain(self.previous_path.as_deref())
     }
@@ -277,6 +285,8 @@ pub struct TierPullSnapshot {
 /// One review thread on a pull request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewThread {
+    /// Opaque provider thread identifier (GraphQL thread ID on GitHub; starter comment ID on Forgejo).
+    pub id: String,
     pub resolved: bool,
     pub first_comment: Option<ReviewThreadComment>,
 }
@@ -358,12 +368,37 @@ pub struct PullReview {
     pub body: String,
 }
 
-/// Result of submitting a landing approval at an exact head.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ApprovalOutcome {
-    Approved(PullReview),
-    Refused { why: String },
+/// Domain checks invoked by [`Forge::merge_at_head`] before submitting the merge write.
+///
+/// Providers run any provider-specific preparation (such as GitHub's landing gate approval)
+/// before `check_stack`, reconfirm `(pr, main)` under `guard`, run `check_automatic`, and
+/// roll back provider-specific preparation if a check refuses or the head moved (PC-1).
+pub trait LandingChecks: Sync {
+    /// Check whether `target` is blocked by an unlanded stacked predecessor.
+    /// Returning `Ok(Some(why))` refuses the merge and cleans up any provider preparation.
+    fn check_stack(&self) -> impl Future<Output = Result<Option<String>>> + Send {
+        async { Ok(None) }
+    }
+
+    /// Check whether an automatic (coordinator) landing is still eligible after target
+    /// confirmation. Returning `Ok(Some(why))` refuses the merge.
+    fn check_automatic(&self) -> impl Future<Output = Result<Option<String>>> + Send {
+        async { Ok(None) }
+    }
 }
+
+/// No-op [`LandingChecks`] for direct exact-head merges without extra domain checks.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoLandingChecks;
+
+impl LandingChecks for NoLandingChecks {}
+
+/// Opaque provider-owned post-merge cleanup handle returned by [`Forge::merge_at_head`].
+///
+/// Callers pass this handle back to [`Forge::finish_landing`] once the merge outcome is
+/// settled; providers without post-merge cleanup leave it empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LandingAttempt(pub(crate) Option<String>);
 
 /// One poll result for an in-flight asynchronous merge.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -441,25 +476,28 @@ pub trait Forge: Sync {
         head: &str,
     ) -> impl Future<Output = Result<Vec<String>>> + Send;
 
-    /// Complete list of changed files (with statuses and rename sources) between `base` and `head`.
+    /// Complete list of changed file paths (with statuses and rename sources) between `base` and `head`.
     /// Returns [`Error::IncompleteComparison`] if completeness cannot be established.
     fn compare_changes(
         &self,
         repo: &str,
         base: &str,
         head: &str,
-    ) -> impl Future<Output = Result<Vec<ChangedFile>>> + Send;
+    ) -> impl Future<Output = Result<Vec<ChangedPath>>> + Send;
 
-    /// Complete comparison file stats (paths, statuses, additions, deletions) for tier classification.
-    /// `expected_files` is `Some(n)` when `base` matches the pull request's exact base and `n`
-    /// changed files are expected, allowing a provider to verify completeness against its page cap.
-    fn compare_diff_stats(
+    /// Complete changed files with line counts of pull request `number` at exact `head`
+    /// against `base` (for review-tier classification).
+    ///
+    /// Providers own completeness verification (e.g. GitHub enforces its 300-file comparison
+    /// limit against the PR's changed-file count; Forgejo uses PR file stats on matching
+    /// merge bases or bounded blob diffs / [`Error::IncompleteComparison`]).
+    fn pull_diff_stats(
         &self,
         repo: &str,
+        number: u64,
         base: &str,
         head: &str,
-        expected_files: Option<usize>,
-    ) -> impl Future<Output = Result<Vec<ChangedFile>>> + Send;
+    ) -> impl Future<Output = Result<Vec<DiffFileStat>>> + Send;
 
     /// Changed files of pull request `number`.
     fn pr_files(&self, repo: &str, number: u64)
@@ -578,7 +616,10 @@ pub trait Forge: Sync {
         expected_head: &str,
     ) -> impl Future<Output = Result<()>> + Send;
 
-    /// The repository owner's latest decisive review on `target`, if any.
+    /// The repository owner's latest genuine decisive review on `target`, if any.
+    ///
+    /// Providers filter out any provider-internal landing-gate approval reviews so callers
+    /// observe only genuine owner sign-offs and `ChangesRequested` blocks.
     fn latest_owner_review(
         &self,
         target: &LandingTarget,
@@ -590,31 +631,46 @@ pub trait Forge: Sync {
         target: &LandingTarget,
     ) -> impl Future<Output = Result<LandingPullSnapshot>> + Send;
 
-    /// Bounded read of a single pull request review by ID.
-    fn read_review(
+    /// Whether the forge is ready to accept a landing merge of `pr` at exact `(main, head)`
+    /// before writing the landing intent.
+    ///
+    /// `GithubForge` checks its speculative test merge commit (`pr.merge_commit`) against
+    /// `(main, head)`; `ForgejoForge` checks `pr.mergeable == Some(true)` against live `main`.
+    fn landing_merge_ready(
         &self,
-        target: &LandingTarget,
-        review_id: u64,
-    ) -> impl Future<Output = Result<PullReview>> + Send;
+        repo: &str,
+        pr: &PullRequest,
+        main: &str,
+        head: &str,
+    ) -> impl Future<Output = Result<bool>> + Send;
 
-    /// Submit the landing gate's approval on `target` at its exact head.
-    fn approve_landing(
+    /// Merge `target` at its exact head against `main`, running `checks` before submitting.
+    ///
+    /// Providers own all branch-protection and merge transport mechanics (GitHub checks owner
+    /// review, posts/reuses its gate approval, runs `checks`, confirms `(pr, main)` under
+    /// `guard`, dismisses stale approvals on head move/refusal, and submits `merge-async`;
+    /// Forgejo checks owner review, runs `checks`, confirms `(pr, main)` under `guard`, and
+    /// performs a synchronous exact-head merge).
+    fn merge_at_head<C: LandingChecks>(
         &self,
         target: &LandingTarget,
-    ) -> impl Future<Output = Result<ApprovalOutcome>> + Send;
+        main: &str,
+        guard: Guard<'_>,
+        checks: &C,
+    ) -> impl Future<Output = Result<(Submission, LandingAttempt)>> + Send;
 
-    /// Dismiss a stale landing approval on `target`; returns the confirmed review if immediate.
-    fn dismiss_landing_approval(
+    /// Complete provider-side landing cleanup once the merge outcome is settled (e.g.
+    /// dismissing a stale gate approval on GitHub if `result` is not `Merge::Merged` and the
+    /// head moved). Default implementation is a no-op for providers with no post-merge cleanup.
+    fn finish_landing(
         &self,
-        target: &LandingTarget,
-        review_id: u64,
-    ) -> impl Future<Output = Result<Option<PullReview>>> + Send;
-
-    /// Submit a merge of `target` at its exact head.
-    fn submit_merge(
-        &self,
-        target: &LandingTarget,
-    ) -> impl Future<Output = Result<Submission>> + Send;
+        _target: &LandingTarget,
+        _guard: Guard<'_>,
+        _attempt: LandingAttempt,
+        _result: &Merge,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async { Ok(()) }
+    }
 
     /// Poll an accepted asynchronous merge request.
     fn poll_merge(
@@ -626,26 +682,41 @@ pub trait Forge: Sync {
 }
 
 /// The configured forge adapter for a repository (FORGE-2).
-pub enum Adapter<'a, G> {
+///
+/// The `G` executor parameter is scoped to the `Github` variant (`GhCli` by default) so
+/// non-GitHub providers (`Forgejo`) can be constructed without any [`Gh`] executor.
+pub enum Adapter<'a, G = crate::exec::GhCli> {
     Github(github::GithubForge<'a, G>),
 }
 
 /// Construct a forge adapter from a resolved working repository and private role credential
-/// (`#847` contract, FORGE-2).
+/// (`#847` contract, FORGE-2). `gh` is required only for the `github` provider.
 pub fn for_resolved<'a, G: Gh>(
-    gh: &'a G,
+    gh: Option<&'a G>,
     resolved: ResolvedRepo,
     credential: RoleCredential,
 ) -> Result<Adapter<'a, G>> {
     match resolved.provider {
-        ForgeProvider::Github => Ok(Adapter::Github(github::GithubForge::from_resolved(
-            gh, resolved, credential,
-        )?)),
+        ForgeProvider::Github => {
+            let gh = gh.ok_or_else(|| crate::invalid("github provider requires a Gh executor"))?;
+            Ok(Adapter::Github(github::GithubForge::from_resolved(
+                gh, resolved, credential,
+            )?))
+        }
         ForgeProvider::Forgejo => Err(Error::Unsupported(format!(
             "provider:forgejo (repository {:?})",
             resolved.repo
         ))),
     }
+}
+
+/// Construct a non-GitHub forge adapter from a resolved working repository and private role
+/// credential without requiring a [`Gh`] CLI executor (`FORGE-19`).
+pub fn for_resolved_http(
+    resolved: ResolvedRepo,
+    credential: RoleCredential,
+) -> Result<Adapter<'static, crate::exec::GhCli>> {
+    for_resolved::<crate::exec::GhCli>(None, resolved, credential)
 }
 
 /// Resolve `repo` from [`Settings`] and construct its configured forge adapter.
@@ -655,7 +726,7 @@ pub fn for_repo<'a, G: Gh>(
     repo: &str,
 ) -> Result<Adapter<'a, G>> {
     for_resolved(
-        gh,
+        Some(gh),
         settings.resolved_repo(repo),
         settings.role_credential_for(repo),
     )
@@ -790,21 +861,21 @@ impl<G: Gh> Forge for Adapter<'_, G> {
         repo: &str,
         base: &str,
         head: &str,
-    ) -> Result<Vec<ChangedFile>> {
+    ) -> Result<Vec<ChangedPath>> {
         match self {
             Self::Github(f) => f.compare_changes(repo, base, head).await,
         }
     }
 
-    async fn compare_diff_stats(
+    async fn pull_diff_stats(
         &self,
         repo: &str,
+        number: u64,
         base: &str,
         head: &str,
-        expected_files: Option<usize>,
-    ) -> Result<Vec<ChangedFile>> {
+    ) -> Result<Vec<DiffFileStat>> {
         match self {
-            Self::Github(f) => f.compare_diff_stats(repo, base, head, expected_files).await,
+            Self::Github(f) => f.pull_diff_stats(repo, number, base, head).await,
         }
     }
 
@@ -939,31 +1010,39 @@ impl<G: Gh> Forge for Adapter<'_, G> {
         }
     }
 
-    async fn read_review(&self, target: &LandingTarget, review_id: u64) -> Result<PullReview> {
+    async fn landing_merge_ready(
+        &self,
+        repo: &str,
+        pr: &PullRequest,
+        main: &str,
+        head: &str,
+    ) -> Result<bool> {
         match self {
-            Self::Github(f) => f.read_review(target, review_id).await,
+            Self::Github(f) => f.landing_merge_ready(repo, pr, main, head).await,
         }
     }
 
-    async fn approve_landing(&self, target: &LandingTarget) -> Result<ApprovalOutcome> {
-        match self {
-            Self::Github(f) => f.approve_landing(target).await,
-        }
-    }
-
-    async fn dismiss_landing_approval(
+    async fn merge_at_head<C: LandingChecks>(
         &self,
         target: &LandingTarget,
-        review_id: u64,
-    ) -> Result<Option<PullReview>> {
+        main: &str,
+        guard: Guard<'_>,
+        checks: &C,
+    ) -> Result<(Submission, LandingAttempt)> {
         match self {
-            Self::Github(f) => f.dismiss_landing_approval(target, review_id).await,
+            Self::Github(f) => f.merge_at_head(target, main, guard, checks).await,
         }
     }
 
-    async fn submit_merge(&self, target: &LandingTarget) -> Result<Submission> {
+    async fn finish_landing(
+        &self,
+        target: &LandingTarget,
+        guard: Guard<'_>,
+        attempt: LandingAttempt,
+        result: &Merge,
+    ) -> Result<()> {
         match self {
-            Self::Github(f) => f.submit_merge(target).await,
+            Self::Github(f) => f.finish_landing(target, guard, attempt, result).await,
         }
     }
 
@@ -1056,22 +1135,20 @@ impl<F: Forge> Forge for Guarded<'_, F> {
         repo: &str,
         base: &str,
         head: &str,
-    ) -> Result<Vec<ChangedFile>> {
+    ) -> Result<Vec<ChangedPath>> {
         self.guard.check("comparing changed files").await?;
         self.forge.compare_changes(repo, base, head).await
     }
 
-    async fn compare_diff_stats(
+    async fn pull_diff_stats(
         &self,
         repo: &str,
+        number: u64,
         base: &str,
         head: &str,
-        expected_files: Option<usize>,
-    ) -> Result<Vec<ChangedFile>> {
+    ) -> Result<Vec<DiffFileStat>> {
         self.guard.check("comparing diff stats").await?;
-        self.forge
-            .compare_diff_stats(repo, base, head, expected_files)
-            .await
+        self.forge.pull_diff_stats(repo, number, base, head).await
     }
 
     async fn pr_files(&self, repo: &str, number: u64) -> Result<Vec<PrFile>> {
@@ -1187,28 +1264,39 @@ impl<F: Forge> Forge for Guarded<'_, F> {
         self.forge.landing_pull(target).await
     }
 
-    async fn read_review(&self, target: &LandingTarget, review_id: u64) -> Result<PullReview> {
-        self.guard.check("reading the landing target").await?;
-        self.forge.read_review(target, review_id).await
+    async fn landing_merge_ready(
+        &self,
+        repo: &str,
+        pr: &PullRequest,
+        main: &str,
+        head: &str,
+    ) -> Result<bool> {
+        self.guard.check("checking landing readiness").await?;
+        self.forge.landing_merge_ready(repo, pr, main, head).await
     }
 
-    async fn approve_landing(&self, target: &LandingTarget) -> Result<ApprovalOutcome> {
-        self.guard.check("writing the gated landing").await?;
-        self.forge.approve_landing(target).await
-    }
-
-    async fn dismiss_landing_approval(
+    async fn merge_at_head<C: LandingChecks>(
         &self,
         target: &LandingTarget,
-        review_id: u64,
-    ) -> Result<Option<PullReview>> {
+        main: &str,
+        guard: Guard<'_>,
+        checks: &C,
+    ) -> Result<(Submission, LandingAttempt)> {
         self.guard.check("writing the gated landing").await?;
-        self.forge.dismiss_landing_approval(target, review_id).await
+        self.forge.merge_at_head(target, main, guard, checks).await
     }
 
-    async fn submit_merge(&self, target: &LandingTarget) -> Result<Submission> {
-        self.guard.check("writing the gated landing").await?;
-        self.forge.submit_merge(target).await
+    async fn finish_landing(
+        &self,
+        target: &LandingTarget,
+        guard: Guard<'_>,
+        attempt: LandingAttempt,
+        result: &Merge,
+    ) -> Result<()> {
+        self.guard.check("finishing landing").await?;
+        self.forge
+            .finish_landing(target, guard, attempt, result)
+            .await
     }
 
     async fn poll_merge(&self, repo: &str, number: u64, request_id: &str) -> Result<MergePoll> {
