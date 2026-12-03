@@ -368,7 +368,8 @@ would need (the comment on hgl-ai#766). Each point, and where it went:
   1. Derive the id (BUILD-23) and read `sched.<id>`.
      - Present for this fire: go to 5. Nothing is read from the configuration or from
        `main` again.
-     - Present for another fire: `done`, `failed: build id in use`. Nothing is written.
+     - Present for another fire, or absent with a `run.<id>` present: `done`,
+       `failed: build id in use`. Nothing is written.
   2. The schedule's lane must be one this process serves, with its lease and epochs
      (BUILD-16). Otherwise `done`, `failed: lane not served`.
   3. Read `HGL_STATE/main` and take the repository's line, a 40-hex commit. The
@@ -390,23 +391,38 @@ would need (the comment on hgl-ai#766). Each point, and where it went:
     nothing and are not pinned: `lane not served` and `build id in use` can differ
     on a retry, until the generator has recorded a `done`.
   - **Completion** is the work of the process that owns the stored label: the action
-    in step 5, and the reconciler at lane start and each minute, which reads every
-    schedule record of its label. It needs no second admission. Progress is kept in
-    the record (`published_at`, `ended`), each by a BUILD-17 write, so what was done
-    is never inferred from `run.<id>`, which may be trimmed.
-    - **Ended**: nothing more is written, published or sent for it, whatever the run
-      shows or lacks.
-    - **To end without a build**: outcome `failed`; or `queued` with `now >=
-      expires` while the job is not running or final. This comes **before** any
-      publication, so a record first read at or after its expiry publishes no job,
-      with or without a queued run. The steps: write `run.<id>` final, `not-run`,
-      with the reason, unless it is final already; send the notice (below); set
-      `ended`.
-    - **To publish**: outcome `queued`, no `published_at`, not expired. Create
-      `run.<id>` queued, marked scheduled (BUILD-24), if it is absent; publish the
-      stored job to the stored inbox with `Nats-Msg-Id: build.<id>`; set
-      `published_at`.
-    - A build that ran sets `ended` after its ordinary end (BUILD-17's receipts).
+    in step 5, the lane holding the job's delivery, and the reconciler at lane start
+    and each minute, which reads every schedule record of its label. It needs no
+    second admission. Progress is kept in the record, each step by a BUILD-17 write
+    made **before** the work it names, so what was done or begun is never inferred
+    from `run.<id>`, which may be trimmed:
+
+    | Field | Set | Then |
+    | --- | --- | --- |
+    | `published_at` | after the job was published and its queued run written again | no further publish |
+    | `started` | by the lane, before its `running` write (BUILD-24) | the build is BUILD-17's; nothing here expires it |
+    | `ending: <cause>` | before a schedule is ended without a build | the final run, the notice, `ended`, in that order, resumed from here whatever the run shows |
+    | `ended` | last | nothing more is written, published or sent, whatever the run shows or lacks |
+
+    - **To end without a build**: outcome `failed`; or `queued`, not `started`, with
+      `now >= expires`; or a foreign run under the id (BUILD-23). This comes
+      **before** any publication, so a record first read at or after its expiry
+      publishes no job, with or without a queued run. Set `ending`; write `run.<id>`
+      final `not-run` (BUILD-24 gives its reason) unless it is final or foreign; send
+      the notice (below); set `ended`. A record with `ending` and no `ended` is
+      resumed at each scan: the run again if it is absent, the notice again, `ended`.
+    - **To publish**: outcome `queued`, no `published_at`, no `ending`, not expired.
+      Create `run.<id>` queued, marked scheduled (BUILD-24), if it is absent; publish
+      the stored job to the stored inbox with `Nats-Msg-Id: build.<id>`; write the
+      queued run again; set `published_at`.
+    - **A build that started** ends as any job does (BUILD-17: the owed receipt, the
+      final run, the receipts, `sent`, the confirmed acknowledgement). The lane sets
+      `ended` after the owed receipt is accepted and before the acknowledgement. For
+      a `started` record with no `ended`, the reconciler does not look at the clock:
+      with an owed record for the id, or with the run final or absent, it sets
+      `ended` and sends nothing; the receipts are the owed record's (BUILD-17), or
+      the refusal a redelivery gets for a run abandoned at restart. So a build that
+      ran is never turned into an expiry, also after its run was trimmed.
     - The record is deleted when it is `ended` and `now >= keep_until`. `keep_until`
       is the later of `expires` and the first admission plus `max_run` and one hour,
       so the decision outlives every admission of its fire.
@@ -439,11 +455,20 @@ would need (the comment on hgl-ai#766). Each point, and where it went:
   - **A scheduled id is in a space of its own.** It has the build id's form
     (`check_build_id`): the fire's `due` date, then its hour **plus 30**, minute and
     second, then the first 6 hex digits of the SHA-256 of the fire's id
-    (`20261203-320000-1a2b3c` for 02:00:00). Every other id comes from
-    `new_build_id`, a clock time, whose hour is below 24. So no ordinary request and
-    no scheduled one can meet in an id, and neither store has to reserve it for the
-    other. Ids order nothing (BUILD-15). Two fires meeting in one id is step 1's
-    refusal or step 4's refused create.
+    (`20261203-320000-1a2b3c` for 02:00:00). `new_build_id` is a clock time, whose
+    hour is below 24. Ids order nothing (BUILD-15). Two fires meeting in one id is
+    step 1's refusal or step 4's refused create.
+  - **Ordinary entry points refuse the scheduled space.** Every place that takes or
+    makes an id for an ordinary build checks it with one function that refuses an
+    hour of 24 or more: the foreground `build run --id`, the detached restart, the
+    sender (`request::send`), the gate's dispatch, `build cancel` and the lane for a
+    job with no schedule record.
+  - **When both exist all the same** (an older command line, a seat's direct write):
+    a run belongs to whoever created it. A schedule never writes a run that is not
+    its own (its fire as `requester` and the marker). Step 4 refuses when it reads a
+    foreign `run.<id>`, and completion that finds one ends the schedule without a
+    build, `build id in use`, leaving that run as it is. The two stores cannot be
+    written in one step, so this is arbitration after the fact, not a reservation.
   - `expires` is a field of the schedule record: `due` plus `expire`, a compact UTC
     time. `BuildJob` and its version do not change.
   - A job is expired when `now >= expires`.
@@ -466,7 +491,8 @@ would need (the comment on hgl-ai#766). Each point, and where it went:
   - **Expiry is decided at the queued-to-running write.** The lane reads its clock
     after every wait (a free slot, a wake, a reachable remote) and immediately before
     the write of `running`. With `now >= expires` it ends the schedule without a
-    build (BUILD-22: the final run, the notice, `ended`) and acknowledges. A job that
+    build (BUILD-22: `ending`, the final run, the notice, `ended`) and acknowledges.
+    Otherwise it sets `started` in the record, then writes `running`. A job that
     became `running` in time builds to its end. The clock is the host's, compared with
     the generator's `due`; skew moves the cut by the skew and decides only whether a
     late build runs.
@@ -483,12 +509,22 @@ would need (the comment on hgl-ai#766). Each point, and where it went:
       joining at any time, receives one, and the coordinator needs no change.
     - *A lane that does not know schedules* can serve the label only by a rollback
       of this builder. It must not build an outstanding scheduled job, since it would
-      ignore the expiry. The queued run is therefore written with `base:
-      "scheduled"`, which the job does not have. `run_job` at `main` today refuses a
-      delivery whose `base` differs from its run's ("existing run belongs to another
-      request"): it acknowledges and builds nothing. The lane that knows schedules
-      reads the marker as such. After the roll forward, the reconciler ends the run at
-      its expiry.
+      ignore the expiry. It builds only when `run.<id>` is absent, so the run is kept
+      for as long as the delivery can arrive, in a form that lane refuses:
+      - The run is written with `base: "scheduled"`, which the job does not have.
+        `run_job` at `main` today refuses a delivery whose `base` differs from its
+        run's ("existing run belongs to another request"): it acknowledges and
+        builds nothing. The lane that knows schedules reads the marker as such.
+      - Retention does not remove it first. `store::trim` at `main` keeps a run that
+        is not final, and a final `not-run` whose reason is `cancelled while queued`
+        or `abandoned after builder restart`, while it is younger than the notes'
+        `max_age`. So a schedule ended without a build writes its final run with the
+        reason `cancelled while queued` (the cause, `expired` or the missing commit,
+        is in the schedule record and the notice), and the queued run is written
+        again after the publish, so it is never older than its note. The run then
+        outlives the delivery, whatever is trimmed around it.
+      - A scheduled build that ran ends as any job. Between its final run and its
+        acknowledgement it is as exposed to a rollback as every job is today.
 - **BUILD-25 — Tests.** Scripted time; an admitted fire is a value handed to the
   action, so no generator runs in unit tests.
   - No line for the repository in `main`, a malformed line: a `failed` record, a final
@@ -515,7 +551,19 @@ would need (the comment on hgl-ai#766). Each point, and where it went:
     and the job builds.
   - *Expiry before first publication*: stop after step 4, resume at `expires`, once
     with no run and once with the queued run already created: in both no job is
-    published, the run ends `expired`, one notice with the one id `sched.<id>.end`.
+    published, the run ends, one notice with the one id `sched.<id>.end`.
+  - *Stop inside an expiry*: after `ending` and before the final run; after the final
+    run and before the notice; after the notice and before `ended`. Each restart, with
+    no delivery and no admission, finishes: one final run, one notice, `ended`.
+  - *A completed build is never reported expired*: stop after the receipts and the
+    acknowledgement and before `ended`; restart on a fresh root past `expires`, once
+    with the final run retained and once with it trimmed. The record is `started`, so
+    nothing is expired: it becomes `ended`, no run is recreated and no notice is sent.
+    The same stop before the acknowledgement: #770's owed record serves the
+    redelivery, one execution.
+  - *A build cut off*: `started`, no owed record, the service restarted: the run is
+    `abandoned` and the redelivery sends that refusal (BUILD-17); the record is
+    `ended` with no notice and no second build.
   - Takeover between steps 4 and 5: the former holder publishes after the successor's
     epoch, and the successor's reconciler publishes too. One job runs, the stored one.
     A former holder's step 4 after the epoch is refused and nothing is published.
@@ -525,10 +573,14 @@ would need (the comment on hgl-ai#766). Each point, and where it went:
   - *No record, no write*: a delivery with a timer `requester` or a scheduled id and
     no record, while a queued run with that id exists on the label: acknowledged, and
     that run is unchanged.
-  - *Disjoint ids*: `new_build_id` over a day of clock times never yields an hour of
-    24 or more; a scheduled id passes `check_build_id`. An ordinary create of
-    `run.<id>` interleaved between steps 1 and 4 cannot carry a scheduled id; two
-    fires colliding in the 6 digits: one record, the other `build id in use`.
+  - *Ids*: `new_build_id` over a day of clock times never yields an hour of 24 or
+    more; a scheduled id passes `check_build_id`. Each ordinary entry point refuses a
+    scheduled-space id, `build run --id` among them. Two fires colliding in the 6
+    digits: one record, the other `build id in use`.
+  - *Both exist*: a run with a scheduled-space id written straight to the store (an
+    older command line) between steps 1 and 4: the schedule ends `build id in use`
+    with its notice, publishes nothing, and that run is unchanged. Written before
+    step 1: step 4 refuses and nothing is created.
   - A lane not served: nothing is created.
   - A fire whose `data` carries extra fields, a `verdict` among them: the job has none.
   - Expiry: `now == expires` at the `running` write is `expired`; one tick earlier
@@ -541,9 +593,12 @@ would need (the comment on hgl-ai#766). Each point, and where it went:
     change hands that one off and releases the record (live NATS JetStream). A lane
     without schedules that joins later and is the sole replacement gets no scheduled
     job. The scheduled job is built or expired by the label's next owner.
-  - *Rollback*: the lane code at `main` before this change, serving the label with a
-    scheduled job outstanding and already past `expires`: it acknowledges the
-    delivery and runs no step. After the roll forward the run ends `expired`.
+  - *Rollback* (live NATS JetStream, the builder at `main` before this change), the
+    scheduled delivery outstanding in each: the run queued and marked; the schedule
+    ended by the reconciler while the delivery waits, then more than 1000 newer runs
+    written and `trim` run. In each the run is still there, the old builder
+    acknowledges the delivery and runs no step. After the roll forward a queued one
+    ends at its expiry.
   - A proxy lane: the job goes to the remote's label and waits while it is unreachable.
   - Live NATS JetStream: the duplicate publish is dropped; the job is taken from the
     inbox by the ordinary loop.
@@ -554,14 +609,15 @@ builder entry names BUILD-16 to BUILD-19 as the fence and says the build itself 
 later, outside the timer; the admin provisions a `timer-<user>` consumer and grants
 for each builder user (TIMER-19, TIMER-20). The service holds `timer.reg.<user>`.
 
-**Slices.** After §2b's slices 1 to 3 (the fenced step, the `builder` role, fenced run
-writes).
+**Slices.** After §2b's slices 1 to 4 (the fenced step, the `builder` role, fenced run
+writes, owed receipts).
 
-1. `crates/proto`, `crates/build`: the scheduled id; the schedule record, its
+1. `crates/proto`, `crates/build`, `crates/hgl-ai`, `crates/gh`: the scheduled id and
+   the check at ordinary entry points; the schedule record, its
    completion, the notice and the reconciler; the inbox loop's check, the expiry at
    the `running` write, the scheduled run's marker and the sleep record's omission.
-   Records are made by tests only. Needs no timer, and changes neither the job
-   envelope nor `crates/gh`.
+   Records are made by tests only. Needs no timer, and does not change the job
+   envelope or the handoff.
 2. `crates/config`, `crates/build`: `[[builder.schedule]]` and the action as a function
    of an admitted fire, with BUILD-25's scripted tests. Needs no generator.
 3. `crates/build`: the registrant (claims, `done`, the `act` list, registration and
