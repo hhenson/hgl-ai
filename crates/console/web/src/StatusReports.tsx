@@ -3,7 +3,7 @@ import { createContext, useContext, useEffect } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { getReports } from "./api";
-import { forgeRoots, forgeUrl, type ForgeLinks } from "./forge";
+import { forgeRepoRoots, forgeUrl, type ForgeLinks } from "./forge";
 import { Stamp } from "./OwnerTime";
 
 const elements = ["h1", "h2", "h3", "h4", "h5", "h6", "p", "br", "ul", "ol", "li",
@@ -19,7 +19,7 @@ const cells: Components = {
 export const ForgeLinksContext = createContext<ForgeLinks | undefined>(undefined);
 
 export function OwnerMarkdown({ children }: { children: string }) {
-  const roots = forgeRoots(useContext(ForgeLinksContext));
+  const roots = forgeRepoRoots(useContext(ForgeLinksContext));
   return (
     <Markdown
       remarkPlugins={[remarkGfm]}

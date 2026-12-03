@@ -148,14 +148,14 @@ async fn github_then_passkey_then_sign_out_and_in() {
 }
 
 #[tokio::test]
-async fn session_supplies_the_configured_forge_web_base() {
+async fn session_projects_only_public_forge_links() {
     let (pem, public) = apple_key();
     let p = Providers::start(public).await;
     let mut h = Harness::new(&p, &pem);
     // Fixture configuration, never a live forge: the page builds its links from these.
     h.cfg.github.owner = "acme".into();
     h.cfg.github.repos = vec!["widgets".into(), "gadgets".into()];
-    h.cfg.github.web_url = "https://forge.invalid/root".into();
+    h.cfg.github.web_url = "https://user:secret@forge.invalid/root/?token=secret#frag".into();
     let app = Arc::new(App::new(h.cfg.clone()).unwrap());
     let base = serve(app).await;
     let (mut b, _key) = signed_in(&base).await;
@@ -171,6 +171,11 @@ async fn session_supplies_the_configured_forge_web_base() {
             "{repo}"
         );
     }
+    let text = info.to_string();
+    assert!(
+        !text.contains("secret") && !text.contains("token="),
+        "{text}"
+    );
     assert!(
         info["forge_links"].get("hgl-ai").is_none(),
         "only configured repositories link"

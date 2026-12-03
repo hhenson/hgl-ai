@@ -9,6 +9,8 @@ import { TABS } from "./tables";
 
 const LINKS: ForgeLinks = {
   widgets: { owner: "acme", web_base: "https://forge.example/root" },
+  // A same-origin sibling with another owner: only the configured repository root links.
+  sprockets: { owner: "other", web_base: "https://forge.example/root" },
   gadgets: { owner: "beta", web_base: "https://public.example/base" },
 };
 
@@ -28,10 +30,10 @@ it("renders status Markdown, including GFM tables and disabled tasks", () => {
   }
 });
 
-it("renders raw HTML as text and only links under a repository's resolved root", () => {
-  const html = renderReport('<script>x</script>\n\n<style>x</style>\n\n<img src=x onerror=x>\n\n[ok](https://forge.example/root/acme/widgets/pull/7) [root](https://forge.example/root) [second](https://public.example/base/beta/gadgets/issues/9) [outside](https://forge.example/other) [sibling](https://forge.example/rootbound) [other-root](https://public.example/other) [web](http://forge.example/root/x) [other](https://forge.example.invalid/root/x) [user](https://forge.example@elsewhere.invalid/root/x) [relative](/x) [bad](javascript:alert(1)) ![img](https://forge.example/root/x)');
-  for (const bad of ["<script", "<style", "<img", "javascript:", 'href="https://forge.example/other"', 'href="https://forge.example/rootbound"', 'href="https://public.example/other"', "http://forge.example", "forge.example.invalid", "elsewhere.invalid", 'href="/x"']) expect(html).not.toContain(bad);
-  for (const ok of ['href="https://forge.example/root/acme/widgets/pull/7"', 'href="https://forge.example/root"', 'href="https://public.example/base/beta/gadgets/issues/9"']) expect(html).toContain(ok);
+it("renders raw HTML as text and only links at or below a complete repository root", () => {
+  const html = renderReport('<script>x</script>\n\n<style>x</style>\n\n<img src=x onerror=x>\n\n[ok](https://forge.example/root/acme/widgets/issues/7) [same](https://forge.example/root/other/sprockets/issues/3) [second](https://public.example/base/beta/gadgets/issues/9) [root](https://forge.example/root) [owner](https://forge.example/root/acme) [sibling](https://forge.example/root/acme/other/issues/1) [outside](https://forge.example/other) [rootbound](https://forge.example/rootbound) [other-root](https://public.example/other) [web](http://forge.example/root/acme/widgets/issues/7) [other](https://forge.example.invalid/root/acme/widgets/issues/7) [user](https://forge.example@elsewhere.invalid/root/acme/widgets/issues/7) [relative](/x) [bad](javascript:alert(1)) ![img](https://forge.example/root/acme/widgets/x)');
+  for (const bad of ["<script", "<style", "<img", "javascript:", 'href="https://forge.example/root"', 'href="https://forge.example/root/acme"', 'href="https://forge.example/root/acme/other/issues/1"', 'href="https://forge.example/other"', 'href="https://forge.example/rootbound"', 'href="https://public.example/other"', "http://forge.example", "forge.example.invalid", "elsewhere.invalid", 'href="/x"']) expect(html).not.toContain(bad);
+  for (const ok of ['href="https://forge.example/root/acme/widgets/issues/7"', 'href="https://forge.example/root/other/sprockets/issues/3"', 'href="https://public.example/base/beta/gadgets/issues/9"']) expect(html).toContain(ok);
   for (const literal of ["&lt;script&gt;", "&lt;style&gt;", "&lt;img", "outside", "other", "relative"]) expect(html).toContain(literal);
 });
 

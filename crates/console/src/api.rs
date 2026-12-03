@@ -77,21 +77,53 @@ pub struct SessionOut {
     pub timezone: &'static str,
 }
 
+/// A public HTTPS deployment root: only the origin and path, so credentials, query and
+/// fragment never reach the browser. Empty for anything but a parsed HTTPS URL.
+fn public_web_base(value: &str) -> String {
+    let Ok(url) = url::Url::parse(value) else {
+        return String::new();
+    };
+    if url.scheme() != "https" || url.host_str().is_none() {
+        return String::new();
+    }
+    let mut base = url.origin().ascii_serialization();
+    base.push_str(url.path().trim_end_matches('/'));
+    base
+}
+
+/// A URL path segment a forge owner or repository name may occupy.
+fn public_segment(value: &str) -> Option<&str> {
+    let safe = !value.is_empty()
+        && value != "."
+        && value != ".."
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    safe.then_some(value)
+}
+
 /// The page's public link metadata from the legacy `[github]` settings: every configured
-/// repository gets the same owner and web root. The shared `[forge]` resolver replaces
-/// this projection; the session shape stays the same.
+/// repository gets the same owner and web root, sanitized to what the page may link to.
+/// The shared `[forge]` resolver replaces this projection; the session shape stays the
+/// same.
 fn public_links(github: &hgl_ai_config::Github) -> std::collections::BTreeMap<String, ForgeLink> {
+    let web_base = public_web_base(&github.web_url);
+    let owner = public_segment(&github.owner);
     github
         .repos
         .iter()
         .map(|repo| {
-            (
-                repo.clone(),
-                ForgeLink {
-                    owner: github.owner.clone(),
-                    web_base: github.web_url.clone(),
+            let link = match (owner, public_segment(repo)) {
+                (Some(owner), Some(_)) => ForgeLink {
+                    owner: owner.to_owned(),
+                    web_base: web_base.clone(),
                 },
-            )
+                _ => ForgeLink {
+                    owner: String::new(),
+                    web_base: String::new(),
+                },
+            };
+            (repo.clone(), link)
         })
         .collect()
 }
@@ -205,5 +237,67 @@ pub async fn reports(State(app): AppState, h: HeaderMap) -> Result<Json<Vec<Valu
                 .collect::<Vec<_>>(),
         )),
         Err(_) => Err(unavailable()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn links(
+        owner: &str,
+        web_url: &str,
+        repos: &[&str],
+    ) -> std::collections::BTreeMap<String, ForgeLink> {
+        public_links(&hgl_ai_config::Github {
+            owner: owner.into(),
+            web_url: web_url.into(),
+            repos: repos.iter().map(|r| (*r).to_string()).collect(),
+            ..hgl_ai_config::Github::default()
+        })
+    }
+
+    #[test]
+    fn public_links_project_only_an_https_origin_and_path() {
+        let l = links(
+            "acme",
+            "https://user:secret@forge.invalid/root/?token=secret#frag",
+            &["widgets"],
+        );
+        assert_eq!(l["widgets"].owner, "acme");
+        assert_eq!(l["widgets"].web_base, "https://forge.invalid/root");
+        assert!(!serde_json::to_string(&l).unwrap().contains("secret"));
+
+        for bad in [
+            "http://forge.invalid/root",
+            "javascript:alert(1)",
+            "ftp://forge.invalid/root",
+            "not a url",
+            "",
+        ] {
+            assert_eq!(
+                links("acme", bad, &["widgets"])["widgets"].web_base,
+                "",
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            links("acme", "https://forge.invalid/", &["widgets"])["widgets"].web_base,
+            "https://forge.invalid"
+        );
+    }
+
+    #[test]
+    fn public_links_refuse_unsafe_owners_and_repositories() {
+        for owner in ["", ".", "..", "ac/me", "acme?x", "acme#x", "acme@evil"] {
+            let l = links(owner, "https://forge.invalid/root", &["widgets"]);
+            assert_eq!(l["widgets"].owner, "", "{owner}");
+            assert_eq!(l["widgets"].web_base, "", "{owner}");
+        }
+        for repo in ["bad/repo", "..", "widgets?x"] {
+            let l = links("acme", "https://forge.invalid/root", &[repo]);
+            assert_eq!(l[repo].owner, "", "{repo}");
+            assert_eq!(l[repo].web_base, "", "{repo}");
+        }
     }
 }

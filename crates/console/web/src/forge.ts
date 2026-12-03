@@ -7,50 +7,67 @@ import type { ForgeLink } from "./api";
 /** `<repo>` (lower case, as configured) -> its resolved public link metadata. */
 export type ForgeLinks = Record<string, ForgeLink>;
 
-/** The web root without trailing slashes; null when absent, not http(s), or with credentials. */
+/** A URL path segment an owner or repository name may occupy. */
+function segment(value: string | undefined): string | null {
+  return value && value !== "." && value !== ".." && /^[A-Za-z0-9_.-]+$/.test(value) ? value : null;
+}
+
+/** The public HTTPS deployment root without trailing slashes: origin and path only. */
 function webRoot(web: string | undefined): string | null {
   if (!web) return null;
   try {
     const url = new URL(web);
-    if ((url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password)
+    if (url.protocol === "https:" && !url.username && !url.password)
       return url.origin + url.pathname.replace(/\/+$/, "");
   } catch { /* A malformed base links nothing. */ }
   return null;
 }
 
+/** One repository's complete root: its deployment root, owner and name. */
+function repoRoot(links: ForgeLinks | undefined, repo: string): string | null {
+  const name = segment(repo.toLowerCase());
+  const meta = name ? links?.[name] : undefined;
+  const owner = segment(meta?.owner);
+  const root = webRoot(meta?.web_base);
+  return name && owner && root ? `${root}/${owner}/${name}` : null;
+}
+
 /** Builds a repository's forge links from its resolved public metadata; none while the
  *  repository, owner or a valid web root is not known. */
 export function forgeLinks(links: ForgeLinks | undefined) {
-  const base = (repo: string) => {
-    const name = repo.toLowerCase();
-    const meta = links?.[name];
-    const root = webRoot(meta?.web_base);
-    return meta && meta.owner && name && root ? `${root}/${meta.owner}/${name}` : null;
-  };
+  const base = (repo: string) => repoRoot(links, repo);
   return {
     /** An issue, or a pull request: the forge sends an issue link of a pull request on. */
     issue: (repo: string, n: number | string) => (base(repo) ? `${base(repo)}/issues/${n}` : null),
-    pull: (repo: string, n: number | string) => (base(repo) ? `${base(repo)}/pull/${n}` : null),
+    /** Pull requests share the issue route: GitHub and Forgejo both redirect it to their
+     *  own pull route, which differs (`/pull/N` and `/pulls/N`). */
+    pull: (repo: string, n: number | string) => (base(repo) ? `${base(repo)}/issues/${n}` : null),
     commit: (repo: string, sha: string) => (base(repo) && sha ? `${base(repo)}/commit/${sha}` : null),
   };
 }
 
-/** The distinct valid web roots of the metadata, for owner Markdown's link check. */
-export function forgeRoots(links: ForgeLinks | undefined): string[] {
-  const roots = Object.values(links ?? {}).map((l) => webRoot(l.web_base));
-  return [...new Set(roots.filter((r): r is string => r !== null))];
+/** The distinct complete repository roots of the metadata, for owner Markdown's link
+ *  check. A link must be one of these or below it, never a sibling on the same origin. */
+export function forgeRepoRoots(links: ForgeLinks | undefined): string[] {
+  const roots = Object.entries(links ?? {}).flatMap(([repo, meta]) => {
+    const root = webRoot(meta.web_base);
+    const owner = segment(meta.owner);
+    const name = segment(repo.toLowerCase());
+    return root && owner && name ? [`${root}/${owner}/${name}`] : [];
+  });
+  return [...new Set(roots)];
 }
 
-/** `value` when it is an http(s) URL under one of `roots`; else no href. */
+/** `value` when it is an HTTPS URL at or below one of `roots`; else no href. */
 export function forgeUrl(value: string, roots: readonly string[]): string | undefined {
   try {
     const url = new URL(value);
-    if (url.username || url.password) return undefined;
+    if (url.protocol !== "https:" || url.username || url.password) return undefined;
     for (const root of roots) {
       const base = new URL(root);
-      if (url.protocol !== base.protocol || url.origin !== base.origin) continue;
+      if (url.origin !== base.origin) continue;
       const path = base.pathname.replace(/\/+$/, "");
-      if (!path || url.pathname === path || url.pathname.startsWith(`${path}/`)) return url.href;
+      if (path && (url.pathname === path || url.pathname.startsWith(`${path}/`))) return url.href;
     }
   } catch { /* Relative and malformed destinations have no href. */ }
   return undefined;

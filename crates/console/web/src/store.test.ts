@@ -27,10 +27,10 @@ describe("Store", () => {
   it("links a task's issue and pull request separately", () => {
     const html = renderToStaticMarkup(createElement(LinkedText, {
       text: "alpha #552", url: "https://forge.example/o/alpha/issues/552",
-      secondary: "PR #554", secondaryUrl: "https://forge.example/o/alpha/pull/554",
+      secondary: "PR #554", secondaryUrl: "https://forge.example/o/alpha/issues/554",
     }));
     expect(html).toContain('href="https://forge.example/o/alpha/issues/552"');
-    expect(html).toContain('href="https://forge.example/o/alpha/pull/554"');
+    expect(html).toContain('href="https://forge.example/o/alpha/issues/554"');
     expect(html).toContain("alpha #552");
     expect(html).toContain("PR #554");
     expect(html).toContain("→");
@@ -50,11 +50,11 @@ describe("Store", () => {
     s.flush();
     expect(s.rows("hosts")[0]).toMatchObject({
       doing: "alpha #7 (review)", doing_url: "https://forge.example/o/alpha/issues/7",
-      doing_pr: "PR #12", doing_pr_url: "https://forge.example/o/alpha/pull/12",
+      doing_pr: "PR #12", doing_pr_url: "https://forge.example/o/alpha/issues/12",
     });
     expect(s.rows("tasks")[0]).toMatchObject({
       task: "alpha #7", task_url: "https://forge.example/o/alpha/issues/7",
-      task_pr: "PR #12", task_pr_url: "https://forge.example/o/alpha/pull/12",
+      task_pr: "PR #12", task_pr_url: "https://forge.example/o/alpha/issues/12",
     });
   });
 
@@ -110,7 +110,7 @@ describe("Store", () => {
     const sorted = columnDefs(SCHEDULED, [], "UTC").filter((c) => c.sort).map((c) => [c.field, c.sort, c.sortIndex]);
     expect(sorted).toEqual([["repo", "asc", 0], ["position", "asc", 1]]);
     expect(s.rows("scheduled")[0]).toMatchObject({
-      pr_url: "https://forge.example/o/alpha/issues/552", task_pr: "PR #9", task_pr_url: "https://forge.example/o/alpha/pull/9",
+      pr_url: "https://forge.example/o/alpha/issues/552", task_pr: "PR #9", task_pr_url: "https://forge.example/o/alpha/issues/9",
     });
     const taskFilter = columnDefs(SCHEDULED, [], "UTC").find((c) => c.field === "pr")!.filterValueGetter;
     if (typeof taskFilter !== "function") throw new Error("task column has no filter text");
@@ -379,7 +379,7 @@ describe("Store", () => {
       ["r1", "inbox: notes outside a task", null, "20261128T095900Z"],
     ]);
     expect(s.rows("hosts").map((r) => [r.doing_pr, r.doing_pr_url])).toEqual([
-      ["PR #12", "https://forge.example/o/alpha/pull/12"], [null, null], [null, null],
+      ["PR #12", "https://forge.example/o/alpha/issues/12"], [null, null], [null, null],
     ]);
     expect(s.rows("hosts").map((r) => r.effort)).toEqual(["high", null, null]);
     const tasks = Object.fromEntries(s.rows("tasks").map((r) => [r.id, [r.task, r.stage, r.turn]]));
@@ -394,16 +394,16 @@ describe("Store", () => {
     });
     expect(s.rows("tasks").find((r) => r.id === "lab1.w1.alpha-7")).toMatchObject({
       task: "alpha #7", task_url: "https://forge.example/o/alpha/issues/7",
-      task_pr: "PR #12", task_pr_url: "https://forge.example/o/alpha/pull/12",
+      task_pr: "PR #12", task_pr_url: "https://forge.example/o/alpha/issues/12",
     });
     expect(s.rows("tasks").find((r) => r.id === "lab1.w2.alpha-9")).toMatchObject({ task_pr: null, task_pr_url: null });
     // The queue's title (as on main) reaches no other table.
     for (const t of ["hosts", "tasks", "prs", "landings"]) expect(JSON.stringify(s.rows(t))).not.toContain("Nine");
     expect(s.rows("prs")[0]).toMatchObject({
-      pr: "alpha #12", pr_url: "https://forge.example/o/alpha/pull/12", bot: "⚠ findings", checks: "✗ 2 of 3", head: "2222",
+      pr: "alpha #12", pr_url: "https://forge.example/o/alpha/issues/12", bot: "⚠ findings", checks: "✗ 2 of 3", head: "2222",
     });
     expect(s.rows("landings")[0]).toMatchObject({
-      pr: "alpha #5", pr_url: "https://forge.example/o/alpha/pull/5",
+      pr: "alpha #5", pr_url: "https://forge.example/o/alpha/issues/5",
       merge: "0123abcd", merge_url: "https://forge.example/o/alpha/commit/0123abcd",
     });
     expect(s.rows("queue")[0]).toMatchObject({ issue: "alpha #9", issue_url: "https://forge.example/o/alpha/issues/9", class: "ready", title: "Nine" });
