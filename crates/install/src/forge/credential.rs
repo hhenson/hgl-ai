@@ -25,21 +25,30 @@ pub fn include_path(token_file: &Path) -> PathBuf {
 /// The first line of every include this command writes.
 const INCLUDE_HEADER: &str = "; Written by `hgl-ai forge credential install`";
 
-/// What the include says: for the forge's URL, this user, and the token read from its file.
-pub fn include_text(url: &str, user: &str, token_file: &Path) -> Result<String> {
+/// The credential section for one origin.
+fn section_for(origin: &str) -> String {
+    format!("[credential \"{}\"]", origin.trim_end_matches('/'))
+}
+
+/// What the include says: for each of the forge's origins, this user, and the token read from
+/// its file.
+pub fn include_text(origins: &[String], user: &str, token_file: &Path) -> Result<String> {
     let file = token_file.display().to_string();
     if !file.starts_with('/') || file.contains(['"', '\\', '\n', '\'', '$', '`']) {
         return Err(other(format!(
             "the credential file {file:?} must be an absolute path without quotes or shell characters"
         )));
     }
-    Ok(format!(
-        "{INCLUDE_HEADER}; holds no token.\n\
-         [credential \"{url}\"]\n\
-         \tusername = {user}\n\
-         \thelper = \"!f() {{ test \\\"$1\\\" = get && echo \\\"password=$(cat '{file}')\\\"; }}; f\"\n",
-        url = url.trim_end_matches('/'),
-    ))
+    let mut text = format!("{INCLUDE_HEADER}; holds no token.\n");
+    for origin in origins {
+        text.push_str(&format!(
+            "{}\n\
+             \tusername = {user}\n\
+             \thelper = \"!f() {{ test \\\"$1\\\" = get && echo \\\"password=$(cat '{file}')\\\"; }}; f\"\n",
+            section_for(origin),
+        ));
+    }
+    Ok(text)
 }
 
 /// Place `token` for this host's `[forge_install.credential]`. Nothing is written when the
@@ -88,7 +97,7 @@ pub async fn install_credential(
     let include = include_path(&file);
     sys.write(
         &include,
-        include_text(&f.git_origin(), &c.user, &file)?.as_bytes(),
+        include_text(&f.git_origins(), &c.user, &file)?.as_bytes(),
         0o644,
     )
     .map_err(io_at(&include))?;
@@ -110,10 +119,11 @@ pub async fn install_credential(
     // An include this command wrote earlier stays active beside the new one: an earlier version
     // named it differently, or the token moved to another path while the forge's URL stayed. Git
     // asks every helper of a URL, so an old one could still answer. Once the new include is in
-    // place, each other listed include this command wrote that sits beside this token or is for
-    // this origin is unlisted and removed; a listed file this command did not write is left alone.
-    let beside = file.display().to_string();
-    let section = format!("[credential \"{}\"]", f.git_origin().trim_end_matches('/'));
+    // place, each other listed include this command wrote that reads this token file or is for
+    // one of these origins is unlisted and removed; a listed file this command did not write, and
+    // one of its own for another token and origin that merely shares a name prefix, stay.
+    let reads = format!("cat '{}'", file.display());
+    let sections: Vec<String> = f.git_origins().iter().map(|o| section_for(o)).collect();
     for prior in listed.lines().map(str::trim) {
         let path = Path::new(prior);
         let ours = sys
@@ -121,7 +131,9 @@ pub async fn install_credential(
             .ok()
             .filter(|t| t.starts_with(INCLUDE_HEADER));
         let Some(text) = ours else { continue };
-        if prior == want || !(prior.starts_with(&beside) || text.contains(&section)) {
+        if prior == want
+            || !(text.contains(&reads) || sections.iter().any(|s| text.contains(s.as_str())))
+        {
             continue;
         }
         crate::run_ok(
@@ -316,7 +328,10 @@ file = "{d}/cred/forge.token"
         std::fs::create_dir_all(dir.path().join("cred")).unwrap();
         std::fs::write(
             &prior,
-            format!("{INCLUDE_HEADER}; holds no token.\n[credential \"https://old.example\"]\n"),
+            format!(
+                "{INCLUDE_HEADER}; holds no token.\n[credential \"https://old.example\"]\n\thelper = \"!f() {{ cat '{}'; }}; f\"\n",
+                file.display()
+            ),
         )
         .unwrap();
         let listed = format!("{}\n", prior.display());
@@ -415,6 +430,87 @@ file = "{d}/cred/forge.token"
         );
     }
 
+    #[test]
+    fn the_helper_is_scoped_to_the_origin_of_each_repository() {
+        let text = include_text(
+            &[
+                "https://git.example/g".to_string(),
+                "https://git2.example".to_string(),
+            ],
+            "u",
+            Path::new("/home/u/.config/forge.token"),
+        )
+        .unwrap();
+        assert_eq!(text.matches("[credential ").count(), 2, "{text}");
+        assert!(
+            text.contains("[credential \"https://git.example/g\"]"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[credential \"https://git2.example\"]"),
+            "{text}"
+        );
+        assert_eq!(text.matches("cat '/home/u/.config/forge.token'").count(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_independent_include_that_shares_a_filename_prefix_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let file = dir.path().join("cred/forge.token");
+        std::fs::create_dir_all(dir.path().join("cred")).unwrap();
+        // This command's include for another token (its name starts with this token's) at
+        // another origin: not this install's to retire.
+        let independent = dir.path().join("cred/forge.token-other.git-include");
+        std::fs::write(
+            &independent,
+            format!(
+                "{INCLUDE_HEADER}; holds no token.\n[credential \"https://elsewhere.example\"]\n\thelper = \"!f() {{ cat '{}-other'; }}; f\"\n",
+                file.display()
+            ),
+        )
+        .unwrap();
+        // And the include of this very token under an older name is still retired.
+        let older = dir.path().join("cred/forge.token.older");
+        std::fs::write(
+            &older,
+            format!(
+                "{INCLUDE_HEADER}; holds no token.\n[credential \"https://old.example\"]\n\thelper = \"!f() {{ cat '{}'; }}; f\"\n",
+                file.display()
+            ),
+        )
+        .unwrap();
+        let listed = format!("{}\n{}\n", independent.display(), older.display());
+        let sys = Fake::new(dir.path(), crate::Os::Linux);
+        sys.on(move |c| {
+            if c.line().contains("--get-all") {
+                Output::success(listed.clone())
+            } else {
+                Output::success("")
+            }
+        });
+        install_credential(
+            &sys,
+            &f,
+            &forge_of(ForgeRole::Bridge, "", "bridge-a"),
+            "tok",
+            &att("tok"),
+        )
+        .await
+        .unwrap();
+        assert!(independent.exists(), "{:?}", sys.runs());
+        assert!(!older.exists());
+        assert_eq!(
+            sys.runs()
+                .iter()
+                .filter(|r| r.contains("--unset-all"))
+                .count(),
+            1,
+            "{:?}",
+            sys.runs()
+        );
+    }
+
     #[tokio::test]
     async fn a_second_delivery_does_not_include_the_file_twice() {
         let dir = tempfile::tempdir().unwrap();
@@ -495,10 +591,17 @@ file = "{d}/cred/forge.token"
     fn a_credential_path_that_could_break_the_helper_is_refused() {
         for bad in ["/a/b\"c", "/a/b'c", "/a/$b", "rel/path", "/a/`x`"] {
             assert!(
-                include_text("https://h", "u", Path::new(bad)).is_err(),
+                include_text(&["https://h".to_string()], "u", Path::new(bad)).is_err(),
                 "{bad}"
             );
         }
-        assert!(include_text("https://h/", "u", Path::new("/home/u/.config/forge.token")).is_ok());
+        assert!(
+            include_text(
+                &["https://h/".to_string()],
+                "u",
+                Path::new("/home/u/.config/forge.token")
+            )
+            .is_ok()
+        );
     }
 }

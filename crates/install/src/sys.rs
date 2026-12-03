@@ -1072,6 +1072,8 @@ pub(crate) mod fake {
         /// of any other test until it execs, and would fail a sequential second holder now and then.
         pub held_locks: std::rc::Rc<RefCell<std::collections::BTreeSet<PathBuf>>>,
         pub ports_open: std::cell::Cell<bool>,
+        /// When set, only these hosts accept a connection (and only while `ports_open` is true).
+        pub only_hosts: RefCell<Option<Vec<String>>>,
         /// The answer to every confirmation.
         pub confirms: std::cell::Cell<bool>,
         /// How often [`System::sleep`] was asked for; nothing waits.
@@ -1107,6 +1109,7 @@ pub(crate) mod fake {
                 respond: RefCell::new(Box::new(|_| Output::success(""))),
                 held_locks: Default::default(),
                 ports_open: std::cell::Cell::new(true),
+                only_hosts: RefCell::new(None),
                 confirms: std::cell::Cell::new(true),
                 slept: Default::default(),
                 present: Default::default(),
@@ -1223,8 +1226,13 @@ pub(crate) mod fake {
             }
             true
         }
-        fn port_open(&self, _host: &str, _port: u16) -> bool {
+        fn port_open(&self, host: &str, _port: u16) -> bool {
             self.ports_open.get()
+                && self
+                    .only_hosts
+                    .borrow()
+                    .as_ref()
+                    .is_none_or(|hosts| hosts.iter().any(|h| h == host))
         }
         fn hub_serves(&self, url: &str, _seed: &str) -> bool {
             self.cmds

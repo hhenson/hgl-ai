@@ -636,17 +636,24 @@ impl ForgeInstall {
         })
     }
 
-    /// The origin or prefix Git credentials are keyed to: a repository's clone URL without its
-    /// `<owner>/<repo>.git` tail.
-    pub fn git_origin(&self) -> String {
-        let repo = self.repos.first().map(String::as_str).unwrap_or_default();
-        let clone = self.clone_url(repo);
-        let tail = format!("/{}/{repo}.git", self.owner());
-        clone
-            .strip_suffix(&tail)
-            .unwrap_or_else(|| clone.rsplit_once('/').map_or(&clone, |(a, _)| a))
-            .trim_end_matches('/')
-            .to_string()
+    /// The origins or prefixes Git credentials are keyed to: each served repository's clone URL
+    /// without its `<owner>/<repo>.git` tail, in repository order, each once. Repositories on
+    /// different hosts or prefixes each get their own.
+    pub fn git_origins(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for repo in &self.repos {
+            let clone = self.clone_url(repo);
+            let tail = format!("/{}/{repo}.git", self.owner());
+            let origin = clone
+                .strip_suffix(&tail)
+                .unwrap_or_else(|| clone.rsplit_once('/').map_or(&clone, |(a, _)| a))
+                .trim_end_matches('/')
+                .to_string();
+            if !out.contains(&origin) {
+                out.push(origin);
+            }
+        }
+        out
     }
 
     /// The owner, once resolved.
@@ -824,7 +831,7 @@ role = "bridge"
         assert_eq!(r.service_url(), "https://web.example/forge");
         assert_eq!(r.api_url(), "https://api.example/v1");
         assert_eq!(r.clone_url("one"), "https://git.example/g/fleet/one.git");
-        assert_eq!(r.git_origin(), "https://git.example/g");
+        assert_eq!(r.git_origins(), vec!["https://git.example/g".to_string()]);
         // An override is where this host connects, and it replaces the API and Git routes with
         // its own; the public URL (ROOT_URL) is still the profile's.
         f.url = "http://127.0.0.1:3000".into();
@@ -832,6 +839,25 @@ role = "bridge"
         assert_eq!(r.service_url(), "https://web.example/forge");
         assert_eq!(r.api_url(), "http://127.0.0.1:3000/api/v1");
         assert_eq!(r.clone_url("one"), "http://127.0.0.1:3000/fleet/one.git");
+        // Repositories on other hosts or prefixes each have their own origin, once each.
+        f.url.clear();
+        target
+            .clone_urls
+            .insert("two".into(), "https://git2.example/g2/fleet/two.git".into());
+        target.clone_urls.insert(
+            "three".into(),
+            "https://git.example/g/fleet/three.git".into(),
+        );
+        target.repos = vec!["one".into(), "two".into(), "three".into()];
+        let r = f.resolve(&target).unwrap();
+        assert_eq!(
+            r.git_origins(),
+            vec![
+                "https://git.example/g".to_string(),
+                "https://git2.example/g2".to_string()
+            ]
+        );
+        target.repos = vec!["one".into()];
         // A clone URL for a repository this installation does not serve is dropped.
         f.url.clear();
         target

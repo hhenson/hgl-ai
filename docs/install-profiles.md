@@ -1159,7 +1159,9 @@ off_host_dir = "backup@second-host:/srv/forge-backup/dumps"
      `ExecStart=`; a command that cannot be read with certainty is refused: a `%` specifier or
      `$` variable in the path (also one an escape spells), unbalanced quotes, an unknown or
      truncated escape, bytes that are not UTF-8, a second command after `;`, a comment that ends
-     in a backslash or sits inside a continuation, a continuation that ends the text. The
+     in a backslash or sits inside a continuation, a continuation that ends the text, and any
+     list of more than one start command (the loaded list and the staged files are each
+     validated whole). The
      binary that runs now is copied once to `bin_dir` as `<product>-previous`, which is the
      rollback target.
    - **Restart owed.** Before the link or the unit of a running forge changes, a marker
@@ -1207,12 +1209,14 @@ off_host_dir = "backup@second-host:/srv/forge-backup/dumps"
    has its row's rights and no others, and only then writes it to
    `[forge_install.credential] file` (mode 0600) and makes Git read it through a credential
    helper in an included configuration file: no token is in a Git configuration or a process
-   argument. The include is keyed to the Git origin of the profile's clone URLs. A host that
-   installed with an earlier version has its include beside the token under another name: once
-   the new one is in place, each other include listed beside that token, or for the same Git
-   origin, is unlisted from the global configuration and its file removed, when this command
-   wrote it (its first line says so), so a token moved to another path leaves no second helper
-   for the URL; any other file is left alone. A confined turn has neither the file nor the configuration.
+   argument. The include has one section for the Git origin of each configured
+   repository's clone URL (repositories on other hosts or prefixes each get their own). A host
+   that installed with an earlier version has its include under another name, and a token may
+   have moved to another path: once the new include is in place, each other listed include that
+   this command wrote (its first line says so) and that reads this token file or is for one of
+   these origins is unlisted from the global configuration and its file removed, so no second
+   helper answers for the URL. A file that merely shares a name prefix, an include for another
+   token and origin, and any file this command did not write stay. A confined turn has neither the file nor the configuration.
 4. **Check.** `hgl-ai doctor`. `forge upgrade --to X.Y.Z` stays on the line and goes
    forward: it keeps the running binary where a rollback finds it, dumps the data, stops the
    service, switches, restarts, and checks that the process answering is the new executable. On
@@ -1268,7 +1272,8 @@ A credential file that can be opened but holds no acceptable token (mode, form) 
 as that, not as unreadable; a turn that can open the file fails the confined host whatever the
 file holds. A host that configures the forge and has neither a server nor a credential fails.
 Reachability is measured on its own, so a turn that reaches a private forge but cannot log
-in is not mistaken for one with no route. A skill or a prompt names no forge address and no credential path; a test scans `skill/` and
+in is not mistaken for one with no route; a connection to the API address or to any
+ repository's Git address is a route, so a confined turn that reaches either fails. A skill or a prompt names no forge address and no credential path; a test scans `skill/` and
 the bridge's prompts for the install's keys, the credential's file names, the API path and
 the product's names. The real seat sandbox launchers (macOS Seatbelt, a Linux container) are
 wired through `seat_launcher` and are not exercised by this repository's tests.
