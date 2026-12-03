@@ -2918,14 +2918,14 @@ Size: S up to 3 pull requests, M up to 6, L more. Sizes are estimates from readi
 
 | Piece | Adopt | Build | Size |
 | --- | --- | --- | --- |
-| Forge | **Forgejo**, the LTS line (15.0, supported to 2027-07): Git, issues, pull requests, reviews, branch protection, commit statuses, webhooks; one binary; GPLv3; community-governed | an install profile, a `doctor` check, a nightly dump off the host, an upgrade step | M |
+| Forge | **Forgejo**, the LTS line (15.0, supported to 2027-07): Git, issues, pull requests, reviews, branch protection, commit statuses, webhooks; one binary; GPLv3; community-governed | an install profile, a `doctor` check, the backup, reconcile pass and restore drill of FORGE-15, an upgrade step | M |
 | Issue and pull-request migration | Forgejo's GitHub migration: issues, labels, milestones, pull requests, releases | a rehearsal on hgl-ai; a check that numbers are kept; re-pointing task records and trees. The bot's own items must be read with the bot's token (§12.8, slice 0) | M |
 | Mirroring | plain `git push` with a deploy key. Forgejo's push mirror is **not** used: it copies every landing, which is a mirror and not a release | nothing beyond the release back | — |
-| Release back | Git | the flow of §12.6: command, timer, both history modes, changelog, candidate checks, the pin check | M |
+| Release back | Git | the flow of §12.6: command, timer, both history modes, the attempt record and its recovery, the manifest, candidate checks, the pin check | M |
 | CI for the fleet's gate | the fleet's builders, which exist (Linux, macOS, Windows by proxy) and already give the gate's verdicts | posting each verdict to the forge as a commit status | S |
 | CI runner for workflows | not adopted. Forgejo's runner ships for Linux only and its workflow syntax is "familiar, not compatible"; hosted checks stay on GitHub Actions and run on a release candidate (FORGE-9) | workflows listen to the candidate branch | S |
-| Publishing | GitHub Actions on a tag, PyPI trusted publishing, GitHub Releases, the tap workflow: all as they are. PyPI and crates.io do not trust a self-hosted forge | the tag is made on the released commit; the release monitor of §8 reads GitHub as now | S |
-| hgl-ai forge adapter | nothing: `crates/gh` speaks to GitHub through the `gh` program and GraphQL | a forge port, and a Forgejo adapter over its REST API (close to GitHub's in shape): coordinator reads, the catalogue's writes, landing | L |
+| Publishing | GitHub Actions on a tag, PyPI trusted publishing, GitHub Releases, the tap workflow: all as they are. PyPI and crates.io do not trust a self-hosted forge | `bump` and the release monitor of §8 follow the release commit instead of the merge commit (FORGE-17): tag, confirmation, workflow watch, asset verification | M |
+| hgl-ai forge adapter | nothing: `crates/gh` speaks to GitHub through the `gh` program and GraphQL | a forge port, and a Forgejo adapter over its REST API (close to GitHub's in shape): coordinator reads, the catalogue's writes, landing, the thread records of FORGE-5 | L |
 | Outside intake | nothing | a coordinator pass over public issues and pull requests, and three replies | M |
 | Owner's view | Forgejo's pages | console links, and the console's sign-in in front of the forge | S |
 
@@ -2943,21 +2943,58 @@ far heavier service and another API). Forgejo is suggested (§12.10 A).
   `github` is today's behaviour and the default until the repository's cut-over.
 - **FORGE-3 — The forge service** (*proposed*). Forgejo on the hub's hardware, with no
   public address. It stays on an LTS line; a security release is applied within a day and
-  `doctor` fails on a version behind it. Its data is dumped nightly to another host. The
-  database is chosen in slice 1 (SQLite is supported; the fleet's write rate decides).
-- **FORGE-4 — Identities are the owner's** (*proposed*). Forge users: one per service
-  (bridges, coordinator, lander, release) and the owner as administrator; a seat is named
-  in the text as now. Tokens are held as §11 says, never by an agent. API limits are off
-  for these users. Branch protection lets only the lander's user move `main`, so the
-  owner's merge token and the code-owner approval leave the landing path.
-- **FORGE-5 — The gate on the forge** (*proposed*). Its inputs are unchanged. Builder
-  verdicts are also posted as commit statuses, so a pull request's page shows them.
-  Forgejo has no API to resolve a review thread: a finding is closed by the reviewer's
-  next receipt, and the gate's count of unresolved threads is not used with this adapter.
+  `doctor` fails on a version behind it. The database is chosen in slice 1 (SQLite is
+  supported; the fleet's write rate decides).
+- **FORGE-15 — Backup and restore** (*proposed*; the window is *open*, §12.10 G). The
+  lander pushes every fleet repository's refs to a second host after each landing, so no
+  landed commit is lost. The forge's database is dumped hourly to that host: up to an
+  hour of issues, comments and pull-request state can be lost. After a restore a
+  reconcile pass runs before anything lands: every landing the hub recorded has its
+  commit in Git; a pull request the database shows open whose head is in `main` is
+  closed as landed; a pull request or issue the hub's records name and the database
+  lacks is listed for the controller; `public` and the release record are set from
+  GitHub's `main` when GitHub is ahead. Receipts and verdicts are hub records keyed by
+  commit and survive a forge restore. A restore drill covering these four states passes
+  before a repository's first landing on the forge (§12.8).
+- **FORGE-4 — Identities and custody** (*proposed*). Forge users: one per bridge host,
+  one each for the coordinator, the lander and the release service, and the owner as
+  administrator; a seat is named in the text as now. API limits are off for them.
+  Branch protection lets only the lander's user move `main`, so the owner's merge token
+  and the code-owner approval leave the landing path.
+
+  | Token | Held by | Can |
+  | --- | --- | --- |
+  | bridge host | that host's bridge, as §11 places the GitHub credential (hgl-ai#755, decisions A and C) | push task branches; open and comment on pull requests and issues. Never `main` |
+  | coordinator | the coordinator's user on the hub | read; write `refs/changes/*` for intake (FORGE-11) |
+  | lander, release | their own users on the hub, as the lander's is today | move `main`; write `public` and release refs |
+
+  A repository is cut over only after §11's step in which the bridge carries every
+  write for the seats that work on it (ACCESS-10); no turn is given a forge token. The
+  bridge admits a write by the turn it started and the task record of ACCESS-19, so a
+  seat whose task was reassigned loses the write at once; the forge sees only the host.
+  Until turns are confined (hgl-ai#755, decision C, step 2) a turn on a shared
+  unconfined login can read its bridge's token. That is detected by the canary, not
+  prevented, exactly as §11 states for GitHub; such a token cannot land or release.
+- **FORGE-5 — The gate on the forge** (*proposed*). The gate reads the same facts from
+  the forge adapter as from GitHub: the pull request and its head, the tier evidence,
+  owner questions and open threads. Builder verdicts are also posted as commit statuses.
+  - Threads. A review thread opened by the owner, a reviewer or the controller blocks a
+    landing while it is open, as now. Forgejo has no API to resolve one, so the state is
+    a hub record keyed by the thread's first comment: opened when the mirror sees it,
+    closed by the operation `thread resolve` (its opener, the owner or the controller),
+    with a reply on the thread. A receipt closes nothing by itself. The gate reads the
+    current set at landing.
+  - Hosted checks. Under FORGE-9 they run on a release, not on a pull request. This
+    changes ROLE-20 for a repository that requires them, so each repository's cut-over
+    needs a coverage table: every check its gate requires today mapped to a builder
+    verdict, or to a policy change the owner approved for it (*open*, §12.10 H). Paths
+    that skip every local verdict today (BUILD-15, a docs-only change) get a local
+    step. A repository without that table stays on GitHub.
 - **FORGE-6 — A release back** (*agreed* in what it carries; the construction is
-  *proposed*). Each fleet repository has a branch `public` on the forge that equals
-  GitHub's `main`. A release back adds one commit to it whose tree is exactly the tree of
-  the fork's `main` at the released commit:
+  *proposed*). Each fleet repository has a branch `public` on the forge that equals the
+  last release GitHub's `main` was confirmed to hold; it moves only after GitHub's has.
+  A release back makes one commit on top of it whose tree is exactly the tree of the
+  fork's `main` at the released commit:
 
   | History | Parents of the release commit | GitHub then shows |
   | --- | --- | --- |
@@ -2966,27 +3003,54 @@ far heavier service and another API). Forgejo is suggested (§12.10 A).
 
   The commit is made directly from the tree, not by a merge, so it cannot conflict and
   the two modes can alternate. A full release after a squash also carries the commits
-  the squash left out. Its message is the changelog: each landed change since the last
-  release with its number, title and author seats, and `Fixes` lines for the public
-  issues it closes. `public` is written by nothing else.
+  the squash left out. `public` is written by nothing else.
+- **FORGE-16 — The changelog** (*proposed*). The release commit's message lists each
+  change released: the first-parent merges of the fork's `main` between the last
+  released commit and this one, each joined to its forge pull request for the title and
+  author seats, and to the intake record (FORGE-11) for the public issue it closes, as
+  a `Fixes` line with the public number. `landed.log` is not the source: it is bounded
+  and holds no titles. The list is stored with the release record as its manifest.
+  Text that would make GitHub skip a workflow (`[skip ci]` and its variants, a
+  `skip-checks` trailer) is removed from titles.
 - **FORGE-7 — When** (*open*, §12.10 B; suggested). A release back runs for every
   version tag (§8), daily by a hub timer (§10) when `main` has moved, and on the owner's
   command. The history is `full` unless the owner chooses `squash` for that release, by
   the command's option or in the console. The choice is recorded with the release.
+- **FORGE-17 — A version release is bound to its commit** (*proposed*). The request for
+  a version release carries the version, the exact commit M the version change landed
+  as (§8), and M's tree. It releases M, not the newest `main`, and no other release
+  back passes an M that is landed and not yet released. The tag is made on the release
+  commit R, whose tree is checked equal to M's. `HGL_BUILD/bump.<repo>` records M and R;
+  tag creation, confirmation, the workflow watch and asset verification of §8 use R
+  where they use the merge commit today.
 - **FORGE-8 — Pins must resolve in public** (*proposed*). A release is refused when its
   tree pins a commit of another fleet repository that is not reachable from that
-  repository's public `main`. Releases therefore run in pin order, and a repository
+  repository's last confirmed release on GitHub. Releases therefore run in pin order, and a repository
   that another pins by commit (hgl_spec, hgl_core, hgl-compiler today) cannot be
   squashed while the pin names a fork commit. This is the cost of a squash.
-- **FORGE-9 — Checked before it is public** (*proposed*). The release commit is first
-  pushed to GitHub as `release/candidate`. The repository's workflows run on that branch;
-  the release waits for them. A failure stops the release, raises an alert and is fixed
-  forward on the fork. Then `main` is fast-forwarded to the same commit and the tag, if
-  any, is pushed. Hosted checks thus gate a release, not each pull request; the
-  builders gate each pull request (ROLE-20).
-- **FORGE-10 — GitHub's `main` is closed** (*proposed*). Pushes use one deploy key per
-  repository, which belongs to the repository and not to a user. A ruleset lets only
-  that key update `main` and tags. Nothing is merged on GitHub.
+- **FORGE-9 — Checked before it is public** (*proposed*). Each attempt pushes its
+  release commit R to GitHub as a new branch `release/candidate-<attempt>`, never a
+  reused one. `[forge.release.<repo>] checks` names the workflow jobs that must pass.
+  A result counts only for R's own commit; R differs in every attempt, so an earlier
+  candidate's result cannot release a later one. A required job that has no run 30 min
+  after the push, was skipped or failed ends the attempt as failed: `main` is not
+  moved, one alert is raised, and the fix lands on the fork. After 3 failed attempts in
+  a day the repository's releases hold for the controller. Publishing workflows
+  listen to tags only, so a candidate publishes nothing. Hosted checks thus gate a
+  release; builders gate each pull request (FORGE-5).
+- **FORGE-10 — GitHub's refs are closed** (*proposed*; the identity is *open*, §12.10
+  E). A ruleset closes `main`, tags and `release/**` to everything but the release
+  identity. Nothing is merged on GitHub. Two identities fit:
+
+  | Identity | For | Against |
+  | --- | --- | --- |
+  | A deploy key | belongs to the repository, not to a user | a ruleset admits deploy keys as a class, not one key, so the repository must hold exactly one write key; that its pushes start workflows is not documented |
+  | A GitHub App owned by the owner | a ruleset names it; its pushes start workflows (documented) | one more thing GitHub can suspend |
+
+  With a deploy key, `doctor` under the owner's sign-in fails unless the repository has
+  exactly one write key with the configured fingerprint. Rotation adds the new key,
+  switches the configuration and removes the old in one owner step; `doctor` reports
+  the interval. Slice 4 tests a second writer being refused on each closed ref.
 - **FORGE-11 — What stays live on GitHub** (*open*, §12.10 D; suggested).
 
   | Item | State |
@@ -3001,9 +3065,11 @@ far heavier service and another API). Forgejo is suggested (§12.10 A).
   decision. Replies (taken in, released, declined) come from the reply identity
   (§12.10 E), a few a day.
 - **FORGE-12 — Publishing** (*proposed*). The version change lands on the fork as §8
-  says. The tag is made on the release commit, so the tag-triggered workflows, PyPI
-  trusted publishing, GitHub Releases and the tap run as they do now. The tap is a fleet
-  repository like the others.
+  says and is released by FORGE-17. The tag-triggered workflows, PyPI trusted
+  publishing, GitHub Releases and the tap run as they do now, on the release commit.
+  One tag is pushed at a time and its workflow run is confirmed before the release is
+  recorded as published; a tag with no run is an alert. The tap is a fleet repository
+  like the others.
 - **FORGE-13 — No outside identity can stop the fleet** (*proposed*).
 
   | Lost | Stops | Keeps working |
@@ -3011,7 +3077,7 @@ far heavier service and another API). Forgejo is suggested (§12.10 A).
   | A deploy key, or GitHub itself | releases back, hosted checks, publishing | assignment, review, builds, landing |
   | The owner's GitHub account | the same, and the public repositories | the same |
   | The reply identity | replies to outside contributors | everything else |
-  | The forge host | landing, until the dump is restored | the public repositories |
+  | The forge host | landing, until the restore and reconcile of FORGE-15 | the public repositories; receipts and verdicts on the hub |
 
 - **FORGE-14 — The owner's view** (*proposed*). The console keeps its pages and links
   each change to its forge page. The console's sign-in stands in front of the forge, so
@@ -3020,25 +3086,35 @@ far heavier service and another API). Forgejo is suggested (§12.10 A).
 
 ### 12.6 The release-back flow
 
-1. Take the per-repository release lease; read the fork's `main` at commit M and the
-   last release commit P.
-2. Check FORGE-8. Build the changelog from `landed.log` between the two releases.
-3. Make the release commit R (tree of M; parents by the chosen history) and move `public`
-   to it on the forge.
-4. Push R to GitHub as `release/candidate`; wait for its checks (FORGE-9).
-5. Fast-forward GitHub's `main` to R; push the tag when this is a version release.
-6. Record the release (M, R, history, checks) on the hub; reply on the public issues and
-   pull requests it carries.
+The release record `HGL_BUILD/release-back.<repo>` has no age limit. P is the last
+confirmed release, M the fork commit to release, R the release commit.
 
-Each step is recorded before the next, so a restart continues once (PC-10). A GitHub
-`main` that is not P is an alert and is never forced.
+1. Take the per-repository release lease. Read P from the record and check that
+   GitHub's `main` is P. Choose M (FORGE-17 for a version; else the fork's `main`).
+2. Check FORGE-8. Build the manifest (FORGE-16).
+3. Store the attempt: its number, P, M, M's tree, the history, the tag if any.
+4. Make R (tree of M; parents by the history) and store it in the attempt. Keep it on
+   the forge under `refs/release/<attempt>`; `public` does not move.
+5. Push R to GitHub as `release/candidate-<attempt>`; judge its checks (FORGE-9).
+6. Promote: update GitHub's `main` from P to R, refused unless it is P.
+7. Read GitHub's `main`. When it is R: store the release as confirmed, move `public`
+   to R, push the tag and confirm its run (FORGE-12), delete the candidate branch,
+   and reply on the public issues and pull requests it carries.
+
+Recovery reads the stored attempt and GitHub's `main` (PC-10):
+
+| GitHub's `main` | Attempt | Then |
+| --- | --- | --- |
+| P | before step 6 | continue from the stored step; a failed attempt is closed, its candidate deleted, and the next attempt starts at step 1 with a new R on P |
+| R | step 6 sent, not confirmed | the push arrived: continue at step 7 |
+| anything else | any | alert; nothing is pushed or forced |
 
 ### 12.7 Effect on §11
 
 | §11 | Under this section |
 | --- | --- |
 | The rule, the catalogue, task authority, `deny`, the canary, markers | unchanged; "GitHub" reads "the forge" |
-| ACCESS-10, the bridge carries every write | unchanged; the bridge's credential is a forge token |
+| ACCESS-10, the bridge carries every write | unchanged, and a condition of each cut-over; the bridge's credential is its host's forge token (FORGE-4) |
 | ACCESS-6 and 7, the mirror and its freshness | kept; the forge has no allowance to protect, and its webhooks can replace polling later |
 | ACCESS-8, the budget; ACCESS-18, the call ledger | not needed for the forge; kept only for the calls to GitHub that remain |
 
@@ -3053,18 +3129,33 @@ until a repository's cut-over.
 | # | Slice | Result | Size |
 | --- | --- | --- | --- |
 | 0 | Export now: mirror clones, and every issue, pull request, comment and review of each repository, read with the bot's token and kept on the hub | the bot's hidden items cannot be lost with the account | S |
-| 1 | The forge (FORGE-3, 4): install profile, users, protection, dump, `doctor`; a rehearsal import of hgl-ai; a spike of the API gaps listed in §12.11 | a forge with a copy of hgl-ai | M |
+| 1 | The forge (FORGE-3, 4, 15): install profile, users, protection, backup, `doctor`; a rehearsal import of hgl-ai; a spike of the API gaps listed in §12.11; the restore drill | a forge with a copy of hgl-ai, restored once from its backup | M |
 | 2 | The forge port (FORGE-2) over gate, land, train, batch and coordinator; no behaviour change | adapters can differ per repository | M |
-| 3 | The Forgejo adapter: reads, the catalogue's writes, landing, verdicts as statuses (FORGE-5) | hgl-ai can run on the forge in a test fleet | L |
-| 4 | The release back (FORGE-6 to 10, §12.6), full history first, then squash | a release reaches a test repository on GitHub | M |
-| 5 | Cut hgl-ai over: final import, bridges point at the forge, GitHub's `main` closed, first release back | hgl-ai lands with no GitHub call | S |
-| 6 | Publishing on the release commit (FORGE-12); the owner's view (FORGE-14) | a version of hgl-ai released from the fork | S |
+| 3 | The Forgejo adapter: reads, the catalogue's writes, landing, verdicts as statuses and thread records (FORGE-5) | hgl-ai can run on the forge in a test fleet | L |
+| 4 | The release back (FORGE-6 to 10, 16, §12.6), full history first, then squash; the live tests of the release identity | a release reaches a test repository on GitHub | M |
+| 5 | Cut hgl-ai over by the steps below. Needs slices 1 to 4, hgl-ai's coverage table (FORGE-5) and §11's ACCESS-10 for its seats | hgl-ai lands with no GitHub call | M |
+| 6 | Publishing on the release commit (FORGE-12, 17); the owner's view (FORGE-14) | a version of hgl-ai released from the fork | M |
 | 7 | Outside intake and replies (FORGE-11) | public issues and pull requests flow | M |
 | 8 | The other repositories in pin order, hgraph last | every repository on the forge | M |
 | 9 | Retire the bot account's credentials, the merge helper and the budget code; PROTO-1 and the install documents | | S |
 
 Slices 2 and 4 do not depend on slice 1 and can start at once. Slice 7 must land before
 hgraph is cut over, since hgraph has outside contributors.
+
+A repository's cut-over, in order:
+
+1. Its coverage table is agreed and the restore drill has passed. With GitHub
+   unreachable, a passing change lands on the rehearsal copy and a failing one does not.
+2. Fence the old writer: its train is stopped, the owner's interim script is retired
+   for it, and FORGE-10's ruleset closes GitHub's `main`. Nothing can land on GitHub
+   from here.
+3. Final import. Reconcile: the forge's `main` is GitHub's commit; every open pull
+   request has GitHub's head; task records and trees point at the forge. Receipts and
+   verdicts are keyed by commit and stay valid.
+4. Switch the repository's adapter. The first landing on the forge follows.
+
+Until that first landing, going back is reopening GitHub's `main` and switching the
+adapter back. After it, going back needs a release back first.
 
 ### 12.9 Tests
 
@@ -3075,11 +3166,16 @@ integration tier (hgl-ai#305).
 | Rule | Test |
 | --- | --- |
 | FORGE-2 | every catalogue operation against both adapters with one scripted outcome each |
-| FORGE-5 | a landing at a head that moved is refused (PC-1); a user other than the lander's cannot move `main` (integration) |
+| FORGE-5 | a landing at a head that moved is refused (PC-1); a user other than the lander's cannot move `main` (integration); a thread the owner opens after a clean receipt at the same head blocks the landing, a second reviewer's clean receipt does not close it, and `thread resolve` by another seat is refused; an open owner question blocks as now; a docs-only change is judged by its local step |
+| FORGE-4 | two seats on one bridge: each writes only its own task's branch; a reassigned seat's next push is refused by the bridge; a bridge host's token cannot move `main` or a release ref (integration); on a confined host the turn cannot read the token |
+| FORGE-15 | the drill: a landing after the dump, a pull request merged after the dump, an issue made after the dump, and a GitHub release newer than the dump are each reconciled as the rule says, and nothing lands before the pass ends |
 | FORGE-6 | full, squash, full again: each release commit's tree equals the fork's; after the third every fork commit is reachable from `public`; a fork change that would conflict in a merge still releases |
 | FORGE-8 | a pin to a commit that is not public refuses the release; a squash of a pinned repository is refused |
-| FORGE-9 | failing candidate checks leave GitHub's `main` unmoved and alert once |
-| §12.6 | stopped after each step, a restart finishes once (PC-10); two releases race for one lease (PC-11); a GitHub `main` that moved is not forced |
+| FORGE-9 | a failed, a skipped and an absent required job each leave GitHub's `main` unmoved and alert once; a green run on an earlier candidate does not release the next; a title containing `[skip ci]` still gets its run; the fourth attempt in a day waits |
+| FORGE-16 | a squash release after `landed.log` has rolled over lists every change with its title and the right public issue numbers |
+| FORGE-17 | a change lands after the version change and before its release, in both histories: the tag's tree is the version commit's, and the runs and assets are verified at the release commit; a daily release does not pass the unreleased version commit |
+| FORGE-10 | a second writer is refused on `main`, a tag and `release/**` (integration); with a deploy key, a second write key fails `doctor` |
+| §12.6 | stopped after each step, a restart finishes once (PC-10); two releases race for one lease (PC-11); a failed candidate, then a corrected one on the same P, releases; stopped after the promotion was sent and before it was confirmed, the restart finds R on GitHub and finishes without a second push; a GitHub `main` that is neither P nor R is not forced; `public` never names a commit GitHub's `main` lacks |
 | FORGE-11 | an outside comment starting `Ready:` decides nothing; a secret in outside text is masked (PC-4) |
 | FORGE-13 | with every GitHub call failing, a change goes from assign to landed |
 
@@ -3091,14 +3187,16 @@ integration tier (hgl-ai#305).
 | B | How often a release back runs | every version tag, daily when `main` moved, and on command |
 | C | The default history | full; squash by the owner's choice per release, within FORGE-8 |
 | D | What stays live on GitHub | FORGE-11's table: outside issues and pull requests stay open and are taken in |
-| E | Who replies to outside contributors on GitHub | a GitHub App owned by the owner's account; the owner's own token is the simpler alternative |
+| E | The GitHub identities: who pushes releases (FORGE-10) and who replies to outside contributors | a deploy key for pushes if slice 4's live tests pass, else the App; a GitHub App owned by the owner's account for replies |
 | F | The GitHub-side review bot | it cannot see the forge; a local advisory review turn of another family replaces it |
+| G | How much forge data a host loss may cost (FORGE-15) | no landed commit; up to an hour of issues, comments and pull-request state |
+| H | Hosted checks gate a release instead of each pull request (FORGE-5, 9), a change to ROLE-20 for repositories that require them | yes, per repository, once its coverage table maps every required check to a builder verdict |
 
 ### 12.11 Not verified
 
 - That a push by deploy key starts workflows on GitHub (documented for tokens other than
-  `GITHUB_TOKEN`; for deploy keys only second-hand), and that a ruleset can name a deploy
-  key as its only bypass. FORGE-9 and FORGE-10 rest on these; slice 4 tests them first.
+  `GITHUB_TOKEN`; for deploy keys only second-hand). A ruleset admits deploy keys as a
+  class (FORGE-10); that a second writer is then refused is slice 4's live test.
 - Forgejo: that its migration keeps issue and pull-request numbers and brings reviews;
   that it can read the bot's hidden items with the bot's token; that a review comment's
   resolved state can be read; that its reverse-proxy sign-in fits the console (FORGE-14);
