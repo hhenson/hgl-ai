@@ -90,4 +90,6 @@ steps `forge-dump-check`, `forge-snapshot-convert` and `forge-api-spike`; its pr
 no errors, p99 416, 264 and 1016 ms). The macOS builder has not run `forge-snapshot-convert`
 since it lacks PyYAML (owner thread q-28bafb44, pending); `forge-api-spike` runs on Linux only.
 What the fleet does with an unresolved finding is a design question for FORGE-5: the API reads
-it, and a flag can only be set through the web page.
+it after a web resolution, setting it by the API is not shown, and the web page is the only
+route that was seen to change it. The proposed FORGE-5 in #821 already describes a provider
+record for this case.
