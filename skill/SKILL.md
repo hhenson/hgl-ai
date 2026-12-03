@@ -284,6 +284,13 @@ member in merge order.
 {"repo":"hgl-ai","batch":12,"tip":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","main":"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a","reviewer":"r9","family":"kimi","model":"kimi-code/k3.1-pro","limitations":"Linux unit tests","members":[{"pr":365,"head":"1f461fa77bba922fe81383df4c475feb58b7c233","verdict":"clean","evidence":"Scripted tests passed"}]}
 ```
 
+In a turn with no task record the bridge sets no draft PR or integration tip:
+name them, with the full tip as the head.
+
+```sh
+hgl-ai note send --to controller --kind receipt --repo REPO --issue DRAFT_PR --head TIP --body-file "$HGL_AI_TASK_DIR/receipt.json"
+```
+
 For a focused re-review (hgl-ai#118), check the findings and the diff since the
 last reviewed head.
 Never review work you wrote, paired on or coordinated: send `blocked`.

@@ -1667,6 +1667,110 @@ fn a_taskless_routed_receipt_carries_its_normalized_target() {
     drop(hub);
 }
 
+/// hgl-ai#876 r5 (5981): the skill's documented taskless batch command — `--repo REPO
+/// --issue DRAFT_PR` and the full integration tip as `--head` — sends a batch receipt
+/// the controller's intake binds against the draft PR.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_taskless_batch_receipt_runs_the_documented_command() {
+    let d = Scratch::new("taskless-batch-receipt");
+    let Some(hub) = Hub::start(&d.0) else { return };
+    let g = git(&d.0);
+    remote(&g, &d.0, "demo");
+    let token = d.0.join("hub.token");
+    std::fs::write(&token, format!("{}\n", hub.token)).unwrap();
+    let host = d.0.join("host-a");
+    let receipt = host.join("receipt.json");
+    std::fs::create_dir_all(&host).unwrap();
+    let tip = "3".repeat(40);
+    let member_head = "4".repeat(40);
+    std::fs::write(
+        &receipt,
+        serde_json::json!({
+            "repo": "demo", "batch": 12, "tip": tip, "main": "2".repeat(40),
+            "reviewer": "r1", "family": "gpt", "model": "gpt-test",
+            "members": [{
+                "pr": 7, "head": member_head, "verdict": "clean", "evidence": "fixture"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_hgl-ai");
+    let marker = codex_home(&host).join("sent");
+    // The documented command: the draft PR and the full tip, named in the envelope.
+    let body = format!(
+        r#""{bin}" --config "{cfg}" note send --to claude --kind receipt \
+--repo demo --issue 8 --head {tip} --body-file "{receipt}" && date > "{marker}""#,
+        cfg = host.join("config.toml").display(),
+        receipt = receipt.display(),
+        marker = marker.display(),
+    );
+    let (dir, p) = seat_host(&d.0, &hub, &token, "host-a", &body);
+    // A reviewer in an inbox turn with automatic routing for demo.
+    let mut cfg = Config::load(&p).unwrap();
+    cfg.seats[0].name = Seat::new("r1").unwrap();
+    cfg.seats[0].role = Role::Reviewer;
+    cfg.github.repos = vec!["demo".into()];
+    cfg.github.review_pools.insert(
+        "demo".into(),
+        hgl_ai_config::ReviewPool {
+            seats: vec![Seat::new("r1").unwrap()],
+            ..Default::default()
+        },
+    );
+    cfg.save(&p).unwrap();
+    assert!(hgl(&p, &["init"]).output().unwrap().status.success());
+    let log = || std::fs::read_to_string(dir.join("bridge.log")).unwrap_or_default();
+    let bridge = start_bridge_with(&d.0, &dir, &p, &["--seat", "r1"]);
+    let trigger = hgl(
+        &p,
+        &[
+            "note", "send", "--from", "claude", "--to", "r1", "--kind", "question", "--body", "go",
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(trigger.status.success(), "{}", err(&trigger));
+    until("the taskless batch receipt send ran", 60, &log, || {
+        marker.exists()
+    });
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let notes = rt.block_on(async {
+        let bus = hgl_ai_bus::Bus::connect_url(&hub.url, Some(hub.token.clone()))
+            .await
+            .unwrap();
+        bus.read_notes(&[Seat::new("claude").unwrap()], 0, 20, Duration::ZERO)
+            .await
+            .unwrap()
+    });
+    let sent = notes
+        .iter()
+        .find(|n| n.note.kind == hgl_ai_proto::Kind::Receipt)
+        .unwrap_or_else(|| panic!("no batch receipt: {notes:?}\n{}", log()));
+    assert_eq!(sent.note.sender, Seat::new("r1").unwrap());
+    assert_eq!(sent.note.recipient, Seat::new("claude").unwrap());
+    assert_eq!(sent.note.repo.as_deref(), Some("demo"));
+    assert_eq!(sent.note.issue, 8);
+    assert_eq!(sent.note.head.as_deref(), Some(tip.as_str()));
+    // The controller's intake binds the batch receipt to the draft PR and the tip.
+    let bound = hgl_ai_gh::state::routed_batch_receipt(&cfg.github.owner, &sent.note, 8)
+        .unwrap_or_else(|| {
+            panic!(
+                "intake cannot bind the batch receipt: {:?}\n{}",
+                sent.note,
+                log()
+            )
+        });
+    assert_eq!(bound.batch, 12);
+    assert_eq!(bound.tip, tip);
+    assert_eq!(bound.members.len(), 1);
+    assert_eq!(bound.members[0].pr, 7);
+    stop_bridge(bridge, &log);
+    drop(hub);
+}
+
 /// Whether `pid` runs: `kill -0` succeeds and it is no zombie.
 #[cfg(feature = "integration-tests")]
 fn running(pid: i32) -> bool {
