@@ -12,9 +12,8 @@ use hgl_ai_proto::{Kind, Note, STREAM_NOTES, Seat, TaskKey, TreeRecord, parse_st
 use serde::{Deserialize, Serialize};
 
 use crate::backlog::{BACKLOG_EVERY, clean_title};
-use crate::exec::{self, Gh};
-use crate::table::{self, RateLimit};
-use crate::{Error, Result, Settings};
+use crate::table::RateLimit;
+use crate::{Result, Settings};
 
 pub(crate) const KEY: &str = "coord.intake";
 const LOOKBACK: TimeDelta = TimeDelta::seconds(BACKLOG_EVERY.as_secs() as i64);
@@ -198,18 +197,9 @@ async fn already_published(bus: &Bus, note: &Note) -> Result<bool> {
 }
 
 #[derive(Clone, Copy)]
-enum ItemKind {
+pub(crate) enum ItemKind {
     Issue,
     Pr,
-}
-
-impl ItemKind {
-    fn connection(self) -> &'static str {
-        match self {
-            Self::Issue => "issues",
-            Self::Pr => "pullRequests",
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -243,12 +233,12 @@ struct Count {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Node {
+pub(crate) struct Node {
     #[serde(flatten)]
     created: Event,
-    number: u64,
+    pub(crate) number: u64,
     title: String,
-    updated_at: DateTime<Utc>,
+    pub(crate) updated_at: DateTime<Utc>,
     timeline_items: Nodes<Event>,
     labels: Nodes<Label>,
     assignees: Count,
@@ -260,9 +250,9 @@ struct Node {
 }
 
 pub(crate) struct Item {
-    repo: String,
-    kind: ItemKind,
-    node: Node,
+    pub(crate) repo: String,
+    pub(crate) kind: ItemKind,
+    pub(crate) node: Node,
 }
 
 impl Item {
@@ -351,132 +341,10 @@ impl Item {
     }
 }
 
-struct Scan<'a> {
-    repo: &'a str,
-    kind: ItemKind,
-    after: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PageInfo {
-    has_next_page: bool,
-    end_cursor: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Page {
-    page_info: PageInfo,
-    nodes: Vec<Node>,
-}
-
-fn query(scans: &[Scan<'_>]) -> String {
-    let mut vars = String::from("$owner: String!");
-    let mut fields = String::new();
-    for (i, scan) in scans.iter().enumerate() {
-        let _ = write!(vars, ", $repo{i}: String!");
-        let mut after = String::new();
-        if scan.after.is_some() {
-            let _ = write!(vars, ", $after{i}: String!");
-            after = format!(", after: $after{i}");
-        }
-        let _ = writeln!(
-            fields,
-            "  r{i}: repository(owner: $owner, name: $repo{i}) {{
-    items: {}(states: OPEN, first: 50, orderBy: {{field: UPDATED_AT, direction: DESC}}{after}) {{
-      pageInfo {{ hasNextPage endCursor }}
-      nodes {{
-        id number title createdAt updatedAt author {{ login }} {}
-        assignees {{ totalCount }}
-        labels(first: 100) {{ nodes {{ name }} }}
-        timelineItems(last: 1, itemTypes: [REOPENED_EVENT]) {{ nodes {{ ... on ReopenedEvent {{ id createdAt }} }} }}
-      }}
-    }}
-  }}",
-            scan.kind.connection(),
-            match scan.kind {
-                ItemKind::Issue => "",
-                ItemKind::Pr => "isCrossRepository headRefName reviewRequests { totalCount }",
-            }
-        );
-    }
-    format!("query Intake({vars}) {{\n  rateLimit {{ cost remaining resetAt limit }}\n{fields}}}")
-}
-
 pub(crate) struct Reading {
     pub(crate) rate: RateLimit,
     /// No complete scan when the allowance ran low mid-pagination.
     pub(crate) items: Option<Vec<Item>>,
-}
-
-/// Walk both connections down to the cursor, batching the first pages and any
-/// overflow. The cursor advances only after every configured repo was read.
-pub(crate) async fn read<G: Gh>(gh: &G, s: &Settings, from: DateTime<Utc>) -> Result<Reading> {
-    let mut scans: Vec<_> = s
-        .repos
-        .iter()
-        .flat_map(|repo| {
-            [ItemKind::Issue, ItemKind::Pr].map(|kind| Scan {
-                repo,
-                kind,
-                after: None,
-            })
-        })
-        .collect();
-    let mut items = BTreeMap::new();
-    let mut cost = 0;
-    loop {
-        let q = query(&scans);
-        let mut vars = vec![("owner".to_string(), s.owner.clone())];
-        for (i, scan) in scans.iter().enumerate() {
-            vars.push((format!("repo{i}"), scan.repo.to_string()));
-            if let Some(after) = &scan.after {
-                vars.push((format!("after{i}"), after.clone()));
-            }
-        }
-        let vars: Vec<_> = vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-        let pages = exec::graphql_pages(gh, &q, &vars, false, Some(s.hold_below)).await?;
-        let data = &pages[0]["data"];
-        let mut rate = table::parse_rate(data)?;
-        cost += rate.cost;
-        rate.cost = cost;
-        let mut next = Vec::new();
-        for (i, mut scan) in scans.into_iter().enumerate() {
-            let response = |msg: String| Error::Response {
-                what: format!("intake {} {}", s.full(scan.repo), scan.kind.connection()),
-                msg,
-            };
-            let page: Page = serde_json::from_value(data[format!("r{i}")]["items"].clone())
-                .map_err(|e| response(e.to_string()))?;
-            let recent = page.nodes.last().is_none_or(|n| n.updated_at >= from);
-            for node in page.nodes.into_iter().filter(|n| n.updated_at >= from) {
-                let key = (scan.repo, node.number);
-                let item = Item {
-                    repo: scan.repo.into(),
-                    kind: scan.kind,
-                    node,
-                };
-                items.entry(key).or_insert(item);
-            }
-            if recent && page.page_info.has_next_page {
-                let after = page
-                    .page_info
-                    .end_cursor
-                    .filter(|cursor| !cursor.is_empty() && scan.after.as_ref() != Some(cursor))
-                    .ok_or_else(|| response("pagination did not advance".into()))?;
-                scan.after = Some(after);
-                next.push(scan);
-            }
-        }
-        if next.is_empty() || rate.low(s.hold_below) {
-            return Ok(Reading {
-                rate,
-                items: next.is_empty().then(|| items.into_values().collect()),
-            });
-        }
-        scans = next;
-    }
 }
 
 #[cfg(test)]
@@ -490,7 +358,7 @@ mod tests {
     async fn follows_recent_pages_and_uses_open_and_reopen_events() {
         let mut s = settings();
         s.repos = vec!["alpha".into(), "beta".into()];
-        let now = table::parse_time("2026-11-28T12:00:00Z").unwrap();
+        let now = crate::table::parse_time("2026-11-28T12:00:00Z").unwrap();
         let recent = now - TimeDelta::minutes(1);
         let old = now - TimeDelta::hours(1);
         let mut first = empty_intake(2);
@@ -512,7 +380,9 @@ mod tests {
             .on("after0=second", &second.to_string())
             .on("query Intake", &first.to_string());
         let round = Round::load(None, now).await.unwrap();
-        let result = read(&gh, &s, round.from().unwrap()).await.unwrap();
+        let result = crate::forge::FleetReads::changed_since(&crate::forge::for_fleet(&gh, &s).unwrap(), round.from().unwrap())
+            .await
+            .unwrap();
         let mut out = Vec::new();
         round
             .finish(None, &s, result.items.unwrap(), &mut out)
@@ -532,7 +402,9 @@ mod tests {
 
         first["data"]["rateLimit"]["remaining"] = json!(s.hold_below);
         let gh = FakeGh::default().on("query Intake", &first.to_string());
-        let result = read(&gh, &s, now - LOOKBACK).await.unwrap();
+        let result = crate::forge::FleetReads::changed_since(&crate::forge::for_fleet(&gh, &s).unwrap(), now - LOOKBACK)
+            .await
+            .unwrap();
         assert!(result.items.is_none());
         assert_eq!(gh.calls().len(), 1);
     }

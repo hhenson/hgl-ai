@@ -842,6 +842,49 @@ impl Forge for StubForge {
             q.remove(0)
         }
     }
+
+    // Slice 2b entries this stub cannot satisfy: the 2b conformance cases use their own
+    // scripted providers (forge/conformance_2b.rs).
+    async fn open_pull_evidence(&self, _repo: &str) -> Result<Vec<forge::OpenPullEvidence>> {
+        Err(Error::Unsupported("open_pull_evidence".into()))
+    }
+
+    async fn head_commit(&self, _repo: &str, _sha: &str) -> Result<Option<forge::HeadCommit>> {
+        Err(Error::Unsupported("head_commit".into()))
+    }
+
+    async fn issue(&self, _repo: &str, _number: u64) -> Result<Option<forge::IssueSummary>> {
+        Err(Error::Unsupported("issue".into()))
+    }
+
+    async fn branch_pulls(
+        &self,
+        _repo: &str,
+        _branch: &str,
+        _which: forge::BranchPulls,
+    ) -> Result<Vec<forge::BranchPull>> {
+        Err(Error::Unsupported("branch_pulls".into()))
+    }
+
+    async fn open_pulls(&self, _repo: &str) -> Result<Vec<forge::OpenPull>> {
+        Err(Error::Unsupported("open_pulls".into()))
+    }
+
+    async fn comment_records(
+        &self,
+        _repo: &str,
+        _number: u64,
+    ) -> Result<Vec<forge::CommentRecord>> {
+        Err(Error::Unsupported("comment_records".into()))
+    }
+
+    async fn pull_identity(&self, _repo: &str, _number: u64) -> Result<forge::PullIdentity> {
+        Err(Error::Unsupported("pull_identity".into()))
+    }
+
+    async fn account(&self) -> Result<String> {
+        Err(Error::Unsupported("account".into()))
+    }
 }
 
 /// Reusable operation-level conformance cases runnable unchanged against any [`Forge`]

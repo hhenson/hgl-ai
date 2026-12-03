@@ -14,14 +14,14 @@
 use std::io::Write;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Utc};
 use hgl_ai_bus::Bus;
 use hgl_ai_proto::{Kind, Note, utc_now_stamp};
-use serde_json::Value;
 use tracing::Instrument;
 
 use crate::backlog::{self, BACKLOG_EVERY};
 use crate::exec::{self, Gh};
+use crate::forge::{self, FleetReads, Round};
 use crate::meter;
 use crate::routing;
 use crate::table::{self, Alert, HoldChange, PrInfo, RateLimit, Row, Table};
@@ -48,71 +48,15 @@ pub struct CoordOpts {
 
 /// One round's read: the pull requests, the allowance, and repositories with no answer.
 pub async fn round<G: Gh>(gh: &G, s: &Settings) -> Result<(Vec<PrInfo>, RateLimit, Vec<String>)> {
-    parse_batch(s, &read_batch(gh, s).await?)
+    let round = forge::for_fleet(gh, s)?.open_pull_requests().await?;
+    let infos = rows(s, &round);
+    Ok((infos, round.allowance, round.missing))
 }
 
-async fn read_batch(gh: &impl Gh, s: &Settings) -> Result<Value> {
-    let q = table::batch_query(s.repos.len());
-    let mut vars = vec![("owner".to_string(), s.owner.clone())];
-    for (i, r) in s.repos.iter().enumerate() {
-        vars.push((format!("r{i}"), r.clone()));
-    }
-    let vars: Vec<(&str, String)> = vars.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-    let mut pages = exec::graphql_pages(gh, &q, &vars, false, Some(s.hold_below)).await?;
-    let mut batch = pages.remove(0);
-    let mut cost = table::parse_rate(&batch["data"])?.cost;
-    for (i, repo) in s.repos.iter().enumerate() {
-        if !s.train_allowed(repo) {
-            continue;
-        }
-        let path = format!("/data/r{i}/pullRequests");
-        let Some(prs) = batch.pointer(&path) else {
-            continue;
-        };
-        if prs
-            .pointer("/pageInfo/hasNextPage")
-            .and_then(Value::as_bool)
-            != Some(true)
-        {
-            continue;
-        }
-        table::parse_rate(&batch["data"])?.before_next_page(s.hold_below)?;
-        let cursor = prs
-            .pointer("/pageInfo/endCursor")
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::Invalid("missing open PR page cursor".into()))?;
-        let vars = [
-            ("owner", s.owner.clone()),
-            ("r0", repo.clone()),
-            ("endCursor", cursor.into()),
-        ];
-        let pages =
-            exec::graphql_pages(gh, &table::batch_query(1), &vars, true, Some(s.hold_below))
-                .await?;
-        for page in pages {
-            let next = page
-                .pointer("/data/r0/pullRequests/nodes")
-                .and_then(Value::as_array)
-                .ok_or_else(|| Error::Invalid("missing open PR page".into()))?;
-            let nodes = batch
-                .pointer_mut(&path)
-                .and_then(|prs| prs["nodes"].as_array_mut())
-                .ok_or_else(|| Error::Invalid("missing open PR list".into()))?;
-            nodes.extend_from_slice(next);
-            batch["data"][format!("r{i}")]["pullRequests"]["pageInfo"] =
-                page["data"]["r0"]["pullRequests"]["pageInfo"].clone();
-            cost += table::parse_rate(&page["data"])?.cost;
-            batch["data"]["rateLimit"] = page["data"]["rateLimit"].clone();
-        }
-    }
-    batch["data"]["rateLimit"]["cost"] = cost.into();
-    Ok(batch)
-}
-
-fn parse_batch(s: &Settings, batch: &Value) -> Result<(Vec<PrInfo>, RateLimit, Vec<String>)> {
-    table::parse_batch(
-        batch,
-        &s.repos,
+/// The table rows of a round, read now.
+fn rows(s: &Settings, round: &Round) -> Vec<PrInfo> {
+    table::rows(
+        round,
         &s.review_bot,
         &s.note_authors,
         &s.owner,
@@ -120,12 +64,9 @@ fn parse_batch(s: &Settings, batch: &Value) -> Result<(Vec<PrInfo>, RateLimit, V
     )
 }
 
-/// The GraphQL reset time from the REST `rate_limit` endpoint (it costs nothing), when a
-/// round was refused and gave none.
-pub async fn graphql_reset<G: Gh>(gh: &G) -> Option<DateTime<Utc>> {
-    let v: Value = exec::get(gh, "rate_limit").await.ok()?;
-    let epoch = v.pointer("/resources/graphql/reset")?.as_i64()?;
-    Utc.timestamp_opt(epoch, 0).single()
+/// When the forge's reads may resume after a refused round, if it says.
+pub async fn graphql_reset<G: Gh>(gh: &G, s: &Settings) -> Option<DateTime<Utc>> {
+    forge::for_fleet(gh, s).ok()?.read_resume_at().await
 }
 
 fn alert_note(s: &Settings, a: &Alert) -> Note {
@@ -188,7 +129,7 @@ async fn publish(
     s: &Settings,
     t: &Table,
     infos: &[PrInfo],
-    batch: &Value,
+    round: &Round,
     pending: &mut Vec<alerts::Entry>,
 ) -> Result<()> {
     let (previous_table, revision) = b
@@ -209,18 +150,14 @@ async fn publish(
     for (repo, issue, pr) in table::task_prs(&trees, infos) {
         rendered.push_str(&format!("# taskpr\t{repo}\t{issue}\t{pr}\n"));
     }
-    for (index, repo) in s
-        .repos
-        .iter()
-        .enumerate()
-        .filter(|(_, repo)| s.train_allowed(repo))
-    {
+    for repo in s.repos.iter().filter(|repo| s.train_allowed(repo)) {
         // Only a complete observation may suppress the next idle train tick.
-        let prs = &batch["data"][format!("r{index}")]["pullRequests"];
-        if prs["pageInfo"]["hasNextPage"] == false
-            && prs["nodes"].as_array().is_some_and(|nodes| {
+        if let Some(read) = round.repo(repo)
+            && read.complete
+            && read.pulls.is_some()
+            && ({
                 let rows = infos.iter().filter(|i| &i.row.repo == repo);
-                rows.clone().count() == nodes.len()
+                rows.clone().count() == read.listed
                     && rows
                         .filter(|i| !i.row.draft)
                         .all(|i| i.ready_at.is_none() && i.train_merge.is_none())
@@ -279,7 +216,7 @@ async fn publish(
         }
     }
     // Written with the table, before this round's train pass moves anything.
-    match Box::pin(crate::pipeline::lines(b, s, infos, batch, &previous_table)).await {
+    match Box::pin(crate::pipeline::lines(b, s, infos, round, &previous_table)).await {
         Ok(lines) => rendered.push_str(&lines),
         Err(e) => {
             tracing::warn!("the landing pipeline stays as it was: {e}");
@@ -307,7 +244,7 @@ async fn on_rate_limit<G: Gh>(
     now: DateTime<Utc>,
     out: &mut impl Write,
 ) -> String {
-    let v = table::hold_on_limit(graphql_reset(gh).await, last_rate, now);
+    let v = table::hold_on_limit(graphql_reset(gh, s).await, last_rate, now);
     tracing::warn!("rate limited ({msg}): hold until {v}");
     match bus {
         Some(b) => {
@@ -365,7 +302,7 @@ async fn backlog_round<G: Gh>(
     out: &mut impl Write,
 ) -> Result<()> {
     let now = Utc::now();
-    let r = match backlog::read(gh, s, now).await {
+    let r = match forge::for_fleet(gh, s)?.backlog(now).await {
         Ok(r) => r,
         Err(Error::GraphqlReserve(rate)) => {
             *hold = Some(hold_incomplete(bus, s, &rate, out).await?);
@@ -423,7 +360,7 @@ async fn intake_round<G: Gh>(
         }
         return Ok(true);
     };
-    let reading = match intake::read(gh, s, from).await {
+    let reading = match forge::for_fleet(gh, s)?.changed_since(from).await {
         Ok(reading) => reading,
         Err(Error::GraphqlReserve(rate)) => {
             *hold = Some(hold_incomplete(bus, s, &rate, out).await?);
@@ -552,9 +489,10 @@ where
             continue;
         }
         let read = async {
-            let batch = meter::stage("batch", read_batch(gh, s)).await?;
-            let (infos, rate, missing) = parse_batch(s, &batch)?;
-            Ok((batch, infos, rate, missing))
+            let round = meter::stage("batch", forge::for_fleet(gh, s)?.open_pull_requests()).await?;
+            let infos = rows(s, &round);
+            let (rate, missing) = (round.allowance.clone(), round.missing.clone());
+            Ok((round, infos, rate, missing))
         }
         .await;
         if read.is_err()
@@ -563,7 +501,7 @@ where
             tracing::warn!("retrying coordinator alerts: {e}");
         }
         match read {
-            Ok((batch, infos, rate, missing)) => {
+            Ok((round, infos, rate, missing)) => {
                 for m in &missing {
                     tracing::warn!("{}: no answer for this repository", s.full(m));
                 }
@@ -574,7 +512,7 @@ where
                 } else {
                     match meter::stage(
                         "conflicts",
-                        conflicts::survey(gh, s, &batch, &mut conflict_cache),
+                        conflicts::survey(gh, s, &round, &mut conflict_cache),
                     )
                     .await
                     {
@@ -604,7 +542,7 @@ where
                         prev = t.rows;
                     }
                     Some(b) => {
-                        let published = publish(b, s, &t, &infos, &batch, &mut pending).await;
+                        let published = publish(b, s, &t, &infos, &round, &mut pending).await;
                         let held = write_hold(b, s, &change, &rate, hold.as_deref()).await;
                         let res = published.and(held);
                         if let Err(e) = res {
@@ -785,6 +723,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::forge::github::round::read_batch;
     use crate::exec::fake::FakeGh;
     use crate::testutil::{empty_intake, fixture, settings};
 

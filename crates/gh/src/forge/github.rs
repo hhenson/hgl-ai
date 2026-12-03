@@ -22,6 +22,11 @@ use super::{
     RoleCredential, TierIssue, TierPullSnapshot,
 };
 
+mod backlog;
+mod intake;
+mod reads;
+pub(crate) mod round;
+
 /// GitHub's first comparison page lists at most this many files.
 pub const COMPARE_FILE_LIMIT: usize = 300;
 
@@ -807,12 +812,46 @@ impl<G: Gh> Gh for ScopedGh<'_, G> {
     }
 }
 
+/// The GitHub provider's fleet-wide reads (FORGE-2, 2b): one batched GraphQL query per
+/// round across the configured repositories, under the coordinator's reserve.
+pub(crate) struct GithubFleet<'a, G> {
+    gh: &'a G,
+    settings: &'a crate::Settings,
+}
+
+impl<'a, G> GithubFleet<'a, G> {
+    pub(crate) fn new(gh: &'a G, settings: &'a crate::Settings) -> Self {
+        Self { gh, settings }
+    }
+}
+
+impl<G: Gh> super::FleetReads for GithubFleet<'_, G> {
+    async fn open_pull_requests(&self) -> Result<super::Round> {
+        let batch = round::read_batch(self.gh, self.settings).await?;
+        round::parse_round(&batch, &self.settings.repos)
+    }
+
+    async fn backlog(&self, now: DateTime<Utc>) -> Result<crate::backlog::Reading> {
+        backlog::read(self.gh, self.settings, now).await
+    }
+
+    async fn changed_since(&self, from: DateTime<Utc>) -> Result<crate::intake::Reading> {
+        intake::read(self.gh, self.settings, from).await
+    }
+
+    async fn read_resume_at(&self) -> Option<DateTime<Utc>> {
+        round::graphql_reset(self.gh).await
+    }
+}
+
 /// GitHub adapter over any [`Gh`] executor (real CLI, `ReadOnly`, `Checked`, or scripted `FakeGh`).
 pub struct GithubForge<'a, G> {
     gh: &'a G,
     resolved: ResolvedRepo,
     credential: RoleCredential,
     read_token: Option<String>,
+    /// The read allowance kept back from paginated GraphQL reads.
+    reserve: Option<u64>,
 }
 
 impl<'a, G> GithubForge<'a, G> {
@@ -844,7 +883,14 @@ impl<'a, G> GithubForge<'a, G> {
             ),
             credential,
             read_token,
+            reserve: None,
         })
+    }
+
+    /// Keep `floor` of the read allowance back from paginated reads.
+    pub fn with_reserve(mut self, floor: u64) -> Self {
+        self.reserve = Some(floor);
+        self
     }
 
     #[cfg(test)]
@@ -855,6 +901,7 @@ impl<'a, G> GithubForge<'a, G> {
             resolved: legacy_resolved_repo(owner, "repo", &clone_url),
             credential: RoleCredential::default(),
             read_token: None,
+            reserve: None,
         }
     }
 
@@ -2102,5 +2149,44 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
                 status: safe_merge_status(&v).into(),
             },
         })
+    }
+
+    async fn open_pull_evidence(&self, repo: &str) -> Result<Vec<super::OpenPullEvidence>> {
+        let endpoint = self.graphql_endpoint()?;
+        round::train_pulls(&self.scoped_gh(), &endpoint, self.owner(), repo, self.reserve).await
+    }
+
+    async fn head_commit(&self, repo: &str, sha: &str) -> Result<Option<super::HeadCommit>> {
+        let endpoint = self.graphql_endpoint()?;
+        round::commit_evidence(&self.scoped_gh(), &endpoint, self.owner(), repo, sha).await
+    }
+
+    async fn issue(&self, repo: &str, number: u64) -> Result<Option<super::IssueSummary>> {
+        reads::issue(self, repo, number).await
+    }
+
+    async fn branch_pulls(
+        &self,
+        repo: &str,
+        branch: &str,
+        which: super::BranchPulls,
+    ) -> Result<Vec<super::BranchPull>> {
+        reads::branch_pulls(self, repo, branch, which).await
+    }
+
+    async fn open_pulls(&self, repo: &str) -> Result<Vec<super::OpenPull>> {
+        reads::open_pulls(self, repo).await
+    }
+
+    async fn comment_records(&self, repo: &str, number: u64) -> Result<Vec<super::CommentRecord>> {
+        reads::comment_records(self, repo, number).await
+    }
+
+    async fn pull_identity(&self, repo: &str, number: u64) -> Result<super::PullIdentity> {
+        reads::pull_identity(self, repo, number).await
+    }
+
+    async fn account(&self) -> Result<String> {
+        reads::account(self).await
     }
 }
