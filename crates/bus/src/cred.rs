@@ -79,6 +79,16 @@ impl Credential {
         matches!(self, Credential::Token(_))
     }
 
+    /// Parse this credential's NKey seed into its Ed25519 keypair, if it is an NKey.
+    pub fn nkey_keypair(&self) -> Result<Option<nkeys::KeyPair>> {
+        match self {
+            Credential::Token(_) => Ok(None),
+            Credential::Nkey { seed, .. } => nkeys::KeyPair::from_seed(seed)
+                .map(Some)
+                .map_err(|_| BusError::Nats("invalid NKey seed".into())),
+        }
+    }
+
     /// The file text for a hub user's credential.
     pub fn render_nkey(user: &str, role: &str, seed: &str) -> String {
         format!(

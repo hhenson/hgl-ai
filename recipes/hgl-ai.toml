@@ -118,6 +118,21 @@ parser = "lines"
 needs = ["tool:cargo", "tool:nats-server"]
 
 [[step]]
+name = "controller-release-authority-integration"
+# Live nats-server, both layouts + shared-token hub: only controller-bridge writes
+# `inbox.release.>` and headless controller bridges enforce an isolated release signer (hgl-ai#764).
+run = """
+cargo test -p hgl-ai-install --locked --features integration-tests --test users_live inbox_release_writes_require_the_controller_bridge -- --exact &&
+cargo test -p hgl-ai --locked --features integration-tests --test bridge_cli headless_controller_bridge_enforces_release_authority_in_both_layouts -- --exact
+"""
+platforms = ["linux", "macos"]
+paths = ["crates/hgl-ai/**", "crates/install/**", "crates/bridge/**", "crates/bus/**", "crates/config/**", "crates/proto/**", "Cargo.toml", "Cargo.lock", "recipes/hgl-ai.toml", ".github/workflows/ci.yml"]
+memcap_gb = 64
+time = "10m"
+parser = "lines"
+needs = ["tool:cargo", "tool:nats-server"]
+
+[[step]]
 name = "build-handoff-integration"
 run = "cargo test -p hgl-ai --locked --features integration-tests --test build_cli handoff::"
 platforms = ["linux", "macos"]
@@ -238,7 +253,7 @@ paths = ["crates/bridge/**", "crates/bus/**", "crates/config/**", "crates/proto/
 memcap_gb = 64
 time = "10m"
 parser = "cargo"
-needs = ["tool:cargo"]
+needs = ["tool:cargo", "tool:nats-server"]
 
 [[step]]
 name = "bridge-kimi-integration"

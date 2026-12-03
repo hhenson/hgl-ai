@@ -453,6 +453,7 @@ hgl-ai server user ...`).
 | `screen-rules` | reads and writes `HGL_SCREEN/rule.>` and `HGL_STATE/decisions.log`; lists and reads `HGL_SCREEN/log.>` and `intake.>` |
 | `precheck-rules` | reads and writes `HGL_PRECHECK/rules` only |
 | `precheck` | lists and reads `HGL_PRECHECK_REQUESTS` and creates claims and replies in `HGL_PRECHECK_RUNS` |
+| `controller-bridge` | reads and writes `HGL_STATE/inbox.release.>` only (durable, signed release decisions and pending termination notices for headless controller seats) |
 | `viewer` | nothing by subject (replies are not enforced until hgl-ai#141): reads and watches `HGL_HOSTS`, `HGL_METRICS`, `HGL_BUILD`, `HGL_USAGE`, and of `HGL_STATE` only `prs`, `backlog`, `landed.log`, `tasks`, `mode`, `hold`, `power`, `dispatch.idle` and the one-token `train.*` (each repository's train state; the console's page, docs/owner.md §3); consumers only in the filtered create form; subscribes to `_INBOX_VIEWER.>` only; no other stream or bucket, no consumer delete (docs/design.md §9) |
 | `admin` | everything (`hgl-ai init`, `server install`, `build recipe import`) |
 
@@ -538,12 +539,30 @@ defer = [{ id = "routed-ready", kind = "ready", source = "routed" }]
 The bridge holds deferred originals on the durable inbox until a successful
 console tick turn. Restarting or moving the seat replays outstanding deliveries.
 For the inbox watchdog, the bridge keeps a record in `HGL_STATE/inbox.held.<seat>`.
-It lists held deliveries and owed ones (queued, deferred or running). The bridge
-acks or terminates a delivery only after a confirmed write has dropped it from
-the record. Until then the delivery waits where no turn can start it; a stop before the
-ack replays it after the restart. The record only dates watchdog alerts and
-never decides what happens to a delivery. A dead letter, or the notice for notes
-that cannot start, is sent once the notes are terminated. Before a tick's acks, the record moves the batch to settling,
+It lists held deliveries and owed ones (queued, deferred or running). The watchdog
+record only dates watchdog alerts and never authorizes discarding a delivery.
+Durable release decisions and pending dead-letter or cannot-start notices live
+separately in `HGL_STATE/inbox.release.>`, writable only by the dedicated
+`controller-bridge` hub role (`[controller] credential_file`) in both NKey hub layouts
+and always authenticated with an isolated Ed25519 NKey signature (including on legacy
+shared-token hubs). Only bridge processes serving a headless controller seat load
+`[controller] credential_file`, which must be isolated from the bridge's ordinary hub
+credential. The seat index (`inbox.release.<seat>`) is fenced by the active seat lease
+generation and updated with JetStream compare-and-set so a paused predecessor cannot
+overwrite a replacement bridge's confirmed decisions; each pending notice payload lives
+in its own signed reusable slot (`inbox.release.<seat>.n.<slot>`) so large dead-letter
+batches stay within the KV value limit and completed slots are purged via subject rollup
+to reclaim stream storage. Before a handled delivery leaves the watchdog record or
+is acknowledged or terminated, the bridge persists its release decision (and any pending
+notice, with a stable message ID) to `inbox.release.>`. Until both writes succeed, the
+delivery waits where no turn can start it. Both acknowledgements and terminations wait
+for consumer confirmation before clearing their decision; a failed or unconfirmed
+settlement keeps its decision pending for redelivery, restart, or ongoing consumer
+`ack_floor` reconciliation without running the note again. Dead-letter and cannot-start
+reasons stay distinct; each pending notice stays persisted across termination and
+restart until publication is confirmed, reconciling prior publication against
+`HGL_NOTES` retention beyond the 24-hour duplicate window.
+Before a tick's acks, the record moves the batch to settling,
 which is owed from the tick's publish time. If that write fails, nothing is acked
 and the tick returns. An ack whose confirmation is lost stays settling. A later
 handle of a note whose ack was confirmed is not held again while handles fetched
