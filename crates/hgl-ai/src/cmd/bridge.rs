@@ -371,11 +371,9 @@ async fn task_pr(
     if pr.state != "open" {
         return Ok(None);
     }
-    if !pr
-        .head_repo
-        .as_deref()
-        .is_some_and(|source| source.eq_ignore_ascii_case(&format!("{owner}/{repo}")))
-    {
+    // Absence only for a verified other source; an unreadable source is an error.
+    let source = pr.head_repo.as_deref().ok_or("invalid PR response")?;
+    if !source.eq_ignore_ascii_case(&format!("{owner}/{repo}")) {
         return Ok(None);
     }
     hgl_ai_proto::check_branch(&pr.branch).map_err(|_| "invalid PR response")?;
@@ -725,6 +723,43 @@ mod tests {
         );
     }
 
+    /// A task PR from a verified other repository is absent; one whose source the forge does
+    /// not report is an error, so the bridge never creates the task branch past it.
+    #[tokio::test]
+    async fn task_pr_tells_a_foreign_source_from_an_unreadable_one() {
+        let d = tempfile::tempdir().unwrap();
+        let script = |head: &str| {
+            format!(
+                r#"case "$*" in
+          */issues/*) echo '{{"number":41,"state":"open","pull_request":{{}}}}';;
+          */pulls/*) echo '{{"number":41,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":null,"draft":false,"mergeable_state":"unknown","base":{{"ref":"main"}},"head":{head}}}';;
+          *) exit 1;; esac"#
+            )
+        };
+        let sha = "a".repeat(40);
+        let gh = fake_gh(
+            d.path(),
+            &script(&format!(
+                r#"{{"ref":"b","sha":"{sha}","repo":{{"full_name":"fork/r"}}}}"#
+            )),
+        );
+        assert_eq!(
+            task_pr(&forge_of(&gh, "o", "r"), "o", "r", 41)
+                .await
+                .unwrap(),
+            None
+        );
+        let gh = fake_gh(
+            d.path(),
+            &script(&format!(r#"{{"ref":"b","sha":"{sha}"}}"#)),
+        );
+        assert!(
+            task_pr(&forge_of(&gh, "o", "r"), "o", "r", 41)
+                .await
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn open_branch_head_requires_exact_branch_and_source_repository() {
         let d = tempfile::tempdir().unwrap();
@@ -795,9 +830,12 @@ mod tests {
             args.lines().collect::<Vec<_>>(),
             [
                 "api",
+                "--include",
+                "--method",
+                "GET",
                 "--hostname",
                 "github.com",
-                "--include",
+                "--",
                 "repos/o/hgl-ai/issues/27"
             ]
         );
@@ -806,7 +844,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_gh_gives_its_stderr() {
+    async fn a_failed_gh_gives_a_bounded_reason_without_its_output() {
         let d = tempfile::tempdir().unwrap();
         let gh = fake_gh(
             d.path(),
@@ -815,7 +853,11 @@ mod tests {
         let why = issue_title(&forge_of(&gh, "o", "hgl-ai"), "hgl-ai", 27)
             .await
             .unwrap_err();
-        assert!(why.contains("Could not resolve to an Issue"), "{why}");
+        assert!(
+            why.contains("could not read bounded GitHub response"),
+            "{why}"
+        );
+        assert!(!why.contains("Could not resolve"), "{why}");
     }
 
     #[tokio::test]
@@ -842,7 +884,10 @@ mod tests {
         let why = issue_title(&forge_of(&gh, "o", "r"), "r", 1)
             .await
             .unwrap_err();
-        assert!(why.contains("no answer"), "{why}");
+        assert!(
+            why.contains("could not read bounded GitHub response"),
+            "{why}"
+        );
         assert!(start.elapsed() < Duration::from_secs(10));
     }
 

@@ -8,10 +8,12 @@ use super::{GithubForge, parse_pr};
 use crate::bot::Comment;
 use crate::exec::{self, Gh};
 use crate::forge::{BranchPull, BranchPulls, CommentRecord, IssueSummary, OpenPull, PullIdentity};
-use crate::{Result, invalid};
+use crate::{Error, Result, invalid};
 
 /// The most a listing of open pull requests or comments may read.
 const LIST_MAX: usize = 16 << 20;
+/// The most an issue read may read.
+const ISSUE_MAX: usize = 1 << 20;
 /// The most a single issue or pull request read may read.
 const ITEM_MAX: usize = 8 << 20;
 
@@ -42,10 +44,12 @@ pub(super) async fn issue<G: Gh>(
     number: u64,
 ) -> Result<Option<IssueSummary>> {
     let path = format!("repos/{}/issues/{number}", forge.full(repo));
-    let v = match forge.get(&path).await {
-        Err(e) if exec::is_not_found(&e) => return Ok(None),
+    let text = match forge.read_bounded(&path, ISSUE_MAX).await {
+        Err(Error::BoundedReadNotFound) => return Ok(None),
         other => other?,
     };
+    let v: Value = serde_json::from_str(&text)
+        .map_err(|_| invalid(format!("invalid issue response from {path}")))?;
     let state = v["state"]
         .as_str()
         .filter(|s| matches!(*s, "open" | "closed"))
@@ -87,23 +91,19 @@ pub(super) async fn branch_pulls<G: Gh>(
         BranchPulls::Merged => "closed",
         BranchPulls::Any => "all",
     };
-    // A plain GET with every value percent-encoded (the head ref is untrusted), so the
-    // runner can revalidate it with an ETag: a retried read costs nothing.
+    // Every value percent-encoded: the head ref is untrusted.
     let path = format!(
         "repos/{slug}/pulls?head={}&state={}&per_page=100",
         percent_encode(&format!("{}:{branch}", forge.owner())),
         percent_encode(state)
     );
-    let scoped = forge.scoped_gh();
-    let out = exec::text(&scoped, vec!["api".to_string(), forge.endpoint(&path)])
+    // Every page, followed to the end within the bound: absence is proven only by the
+    // whole list.
+    let text = forge
+        .read_bounded_pages(&path, LIST_MAX)
         .await
         .map_err(|_| invalid("PR lookup failed"))?;
-    let pulls: Vec<Value> =
-        serde_json::from_str(&out).map_err(|_| invalid("invalid PR response"))?;
-    // A truncated response cannot prove absence.
-    if pulls.len() >= 100 {
-        return Err(invalid("too many matching PRs"));
-    }
+    let pulls = stream("PR", &text).map_err(|_| invalid("invalid PR response"))?;
     let mut found = Vec::new();
     for pull in pulls {
         if which == BranchPulls::Merged {
@@ -131,7 +131,7 @@ pub(super) async fn branch_pulls<G: Gh>(
             head: head.to_owned(),
             branch: branch.to_owned(),
             head_repo: Some(head_repo.to_owned()),
-            base: pull["base"]["ref"].as_str().unwrap_or("").to_owned(),
+            base: pull["base"]["ref"].as_str().map(String::from),
             body: pull["body"].as_str().unwrap_or("").to_owned(),
         });
     }

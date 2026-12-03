@@ -66,6 +66,9 @@ const CLOSING_ISSUES: &str =
   } }
 }";
 
+/// The most every page of one check listing may read together.
+const CHECKS_MAX: usize = 8 << 20;
+
 /// Characters of a GitHub error message shown in a merge diagnostic line.
 const SHOWN: usize = 200;
 
@@ -1069,6 +1072,12 @@ impl<G: Gh> GithubForge<'_, G> {
         Err(Error::ResponseTooLarge)
     }
 
+    /// Every page of a bounded paginated read, each as returned.
+    async fn bounded_value_pages(&self, relative: &str, max: usize) -> Result<Vec<Value>> {
+        let body = self.read_bounded_pages(relative, max).await?;
+        exec::parse_stream(relative, &body)
+    }
+
     async fn bounded_pages<T: DeserializeOwned>(&self, relative: &str) -> Result<Vec<T>> {
         let body = self.read_bounded_pages(relative, 32 * 1024 * 1024).await?;
         serde_json::Deserializer::from_str(&body)
@@ -1669,16 +1678,40 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
             other => other,
         };
         let pages = self
-            .get_pages(&format!(
-                "repos/{r}/commits/{head}/check-runs?per_page=100&filter=all"
-            ))
+            .bounded_value_pages(
+                &format!("repos/{r}/commits/{head}/check-runs?per_page=100&filter=all"),
+                CHECKS_MAX,
+            )
             .await
             .map_err(safe_error)?;
+        // Checks at `head` are checks of `head`: a run or status page naming another commit
+        // is refused.
+        if pages.iter().any(|page| {
+            page["check_runs"].as_array().is_some_and(|runs| {
+                runs.iter().any(|run| {
+                    run["head_sha"]
+                        .as_str()
+                        .is_some_and(|sha| !sha.eq_ignore_ascii_case(head))
+                })
+            })
+        }) {
+            return Err(resp("check runs", "a check run of another commit"));
+        }
         let mut checks = parse_latest_checks_pages(&pages).map_err(safe_error)?;
         let status_pages = self
-            .get_pages(&format!("repos/{r}/commits/{head}/status?per_page=100"))
+            .bounded_value_pages(
+                &format!("repos/{r}/commits/{head}/status?per_page=100"),
+                CHECKS_MAX,
+            )
             .await
             .map_err(safe_error)?;
+        if status_pages.iter().any(|page| {
+            page["sha"]
+                .as_str()
+                .is_some_and(|sha| !sha.eq_ignore_ascii_case(head))
+        }) {
+            return Err(resp("commit status", "a status page of another commit"));
+        }
         checks.extend(parse_commit_statuses_pages(&status_pages).map_err(safe_error)?);
         Ok(checks)
     }

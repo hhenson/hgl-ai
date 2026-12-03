@@ -504,8 +504,8 @@ pub struct BranchPull {
     pub head: String,
     pub branch: String,
     pub head_repo: Option<String>,
-    /// The base branch.
-    pub base: String,
+    /// The base branch, when the forge reported it.
+    pub base: Option<String>,
     pub body: String,
 }
 

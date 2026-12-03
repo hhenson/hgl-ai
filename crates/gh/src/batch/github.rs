@@ -241,13 +241,18 @@ impl<G: Gh> Service<'_, G> {
 
     pub(super) async fn find_draft(&self, batch: &Batch) -> Result<Option<u64>> {
         let branch = batch.branch(self.repo);
-        let existing: Vec<_> = self
+        let listed = self
             .forge()?
             .branch_pulls(self.repo, &branch, BranchPulls::Any)
             .await
-            .map_err(redacted_gh_error("invalid batch GitHub list"))?
+            .map_err(redacted_gh_error("invalid batch GitHub list"))?;
+        // A pull request of unknown base could be the draft: never report absence past it.
+        if listed.iter().any(|pr| pr.base.is_none()) {
+            return Err(invalid("could not identify the existing batch draft"));
+        }
+        let existing: Vec<_> = listed
             .into_iter()
-            .filter(|pr| pr.base == "main")
+            .filter(|pr| pr.base.as_deref() == Some("main"))
             .collect();
         match existing.as_slice() {
             [] => Ok(None),
