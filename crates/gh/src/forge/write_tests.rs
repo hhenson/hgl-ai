@@ -10,10 +10,9 @@ use super::conformance::{
     self, BRANCH, BRANCH_HEAD, CHECK, Fact, HEAD, Harness, KEY, MAIN, MERGE_BRANCH, NUMBER, OTHER,
     REPO, Run, sha,
 };
-use super::{BranchMerge, Forge as _, ForgeWrite, GitlinkCommit};
+use super::{BranchMerge, Fence, Forge as _, ForgeWrite, GitlinkCommit, ReviewVerdict};
 use crate::exec::fake::FakeGh;
 use crate::forge::github::GithubForge;
-use crate::guard::Guard;
 use crate::testutil::fixture;
 
 pub(crate) const OWNER: &str = "hhenson";
@@ -78,25 +77,57 @@ fn branch(gh: FakeGh, held: Option<(&str, &str, &str)>, made: &str, fast_forward
     }
 }
 
-fn merging(gh: FakeGh, branch_head: &str, answer: Result<Value, &str>) -> FakeGh {
+/// The login the scripted forge reports for the writer's own credential.
+const WRITER: &str = "hgl-bot";
+
+/// A merge: the branch is read, a temporary branch is made at the expected head, the merge
+/// is made on it, the destination is moved to the result (or refused as no fast-forward when
+/// `moves` is false) and the temporary branch is removed.
+fn merging(gh: FakeGh, branch_head: &str, answer: Result<Value, &str>, moves: bool) -> FakeGh {
     let w = format!("{OWNER}/{REPO}");
-    let gh = gh.on(
-        &format!("git/ref/heads/{MERGE_BRANCH}"),
-        &json!({"object": {"sha": branch_head}}).to_string(),
-    );
+    let gh = gh
+        .on(
+            &format!("git/ref/heads/{MERGE_BRANCH}"),
+            &json!({"object": {"sha": branch_head}}).to_string(),
+        )
+        .on(&format!("-X POST repos/{w}/git/refs"), "{}")
+        .on("-X DELETE", "");
+    let gh = if moves {
+        gh.on("-X PATCH", "{}")
+    } else {
+        gh.fail("-X PATCH", "gh: Update is not a fast forward (HTTP 422)")
+    };
     match answer {
         Ok(v) => gh.on(&format!("-X POST repos/{w}/merges"), &v.to_string()),
         Err(stderr) => gh.fail(&format!("-X POST repos/{w}/merges"), stderr),
     }
 }
 
-fn marked(number: u64, pull: bool) -> Value {
-    let mut item =
-        json!({"number": number, "body": format!("text\n\n<!-- hgl-ai-key:{KEY} -->\n")});
+/// An issue carrying the operation's marker, made by `author`; the marker is on a line of its
+/// own unless `quoted`.
+fn marked(number: u64, pull: bool, author: &str, quoted: bool) -> Value {
+    let body = if quoted {
+        format!("see <!-- hgl-ai-key:{KEY} --> in the text")
+    } else {
+        format!("text\n\n<!-- hgl-ai-key:{KEY} -->\n")
+    };
+    let mut item = json!({"number": number, "user": {"login": author}, "body": body});
     if pull {
         item["pull_request"] = json!({});
     }
     item
+}
+
+/// The listing a retry reads, the writer's identity, and what creating answers.
+fn issues(gh: FakeGh, listed: Value, created: Option<Value>) -> FakeGh {
+    let w = format!("{OWNER}/{REPO}");
+    let gh = gh
+        .on("issues?state=all", &listed.to_string())
+        .on("api user", &json!({"login": WRITER}).to_string());
+    match created {
+        Some(v) => gh.on(&format!("-X POST repos/{w}/issues"), &v.to_string()),
+        None => gh,
+    }
 }
 
 fn checks(runs: Value, statuses: Value) -> FakeGh {
@@ -130,8 +161,8 @@ pub(crate) fn scripted(fact: &Fact) -> FakeGh {
         .on("ReviewThreads", &threads(resolved, ids))
         .on(&format!("{w}/pulls/{NUMBER}"), &pr(head))
     };
-    let review = |commit: &str| {
-        json!({"id": 900, "user": {"login": OWNER}, "state": "APPROVED", "commit_id": commit, "body": "x"})
+    let review = |commit: &str, state: &str| {
+        json!({"id": 900, "user": {"login": OWNER}, "state": state, "commit_id": commit, "body": "x"})
             .to_string()
     };
     match fact {
@@ -176,47 +207,70 @@ pub(crate) fn scripted(fact: &Fact) -> FakeGh {
             gh,
             BRANCH_HEAD,
             Ok(json!({"sha": commit, "parents": [{"sha": BRANCH_HEAD}, {"sha": sha('9')}]})),
+            true,
         ),
-        Fact::MergeRefused => merging(gh, BRANCH_HEAD, Err("gh: Conflict (HTTP 409)")),
-        Fact::MergeDestinationMoved => merging(gh, OTHER, Ok(json!({}))),
-        Fact::MergeLandedOnAnotherHead { commit } => merging(
+        Fact::MergeRefused => merging(gh, BRANCH_HEAD, Err("gh: Conflict (HTTP 409)"), true),
+        Fact::MergeDestinationMoved => merging(gh, OTHER, Ok(json!({})), true),
+        Fact::MergeDestinationMovesDuringMerge => merging(
             gh,
             BRANCH_HEAD,
-            Ok(json!({"sha": commit, "parents": [{"sha": OTHER}, {"sha": sha('9')}]})),
+            Ok(json!({"sha": sha('e'), "parents": [{"sha": BRANCH_HEAD}, {"sha": sha('9')}]})),
+            false,
         ),
-        Fact::MergeAnsweredWithoutCommit => merging(gh, BRANCH_HEAD, Ok(json!({"parents": []}))),
-        Fact::ThreadOpen => thread_gh(gh, false, &[55], HEAD),
+        Fact::MergeAnsweredWithoutCommit => {
+            merging(gh, BRANCH_HEAD, Ok(json!({"parents": []})), true)
+        }
+        Fact::ThreadOpen | Fact::ThreadHeadMovesAfterRead => thread_gh(gh, false, &[55], HEAD),
         Fact::ThreadResolved => thread_gh(gh, true, &[55], HEAD),
         Fact::ThreadMissing => thread_gh(gh, false, &[], HEAD),
         Fact::PullHoldsAnotherHead => thread_gh(gh, false, &[55], OTHER).on(
             &format!("-X POST repos/{w}/pulls/{NUMBER}/reviews"),
-            &review(OTHER),
+            &review(OTHER, "APPROVED"),
         ),
-        Fact::ReviewRecorded => gh
+        Fact::ReviewRecorded(verdict) => gh
             .on(
                 &format!("-X POST repos/{w}/pulls/{NUMBER}/reviews"),
-                &review(HEAD),
+                &review(
+                    HEAD,
+                    match verdict {
+                        ReviewVerdict::Approve => "APPROVED",
+                        ReviewVerdict::RequestChanges => "CHANGES_REQUESTED",
+                        ReviewVerdict::Comment => "COMMENTED",
+                    },
+                ),
+            )
+            .on(&format!("{w}/pulls/{NUMBER}"), &pr(HEAD)),
+        Fact::ReviewRecordedAsApproval => gh
+            .on(
+                &format!("-X POST repos/{w}/pulls/{NUMBER}/reviews"),
+                &review(HEAD, "APPROVED"),
             )
             .on(&format!("{w}/pulls/{NUMBER}"), &pr(HEAD)),
         Fact::ReviewRecordedElsewhere => gh
             .on(
                 &format!("-X POST repos/{w}/pulls/{NUMBER}/reviews"),
-                &review(OTHER),
+                &review(OTHER, "APPROVED"),
             )
             .on(&format!("{w}/pulls/{NUMBER}"), &pr(HEAD)),
-        Fact::IssueNew { number } => gh
-            .on("issues?state=all", &json!([marked(3, true)]).to_string())
-            .on(
-                &format!("-X POST repos/{w}/issues"),
-                &json!({"number": number}).to_string(),
-            ),
-        Fact::IssueEarlier { number } => gh.on(
-            "issues?state=all",
-            &json!([marked(*number, false)]).to_string(),
+        Fact::IssueNew { number } => issues(
+            gh,
+            json!([marked(3, true, WRITER, false)]),
+            Some(json!({"number": number})),
         ),
-        Fact::IssueAnsweredWithoutNumber => gh
-            .on("issues?state=all", "[]")
-            .on(&format!("-X POST repos/{w}/issues"), "{}"),
+        Fact::IssueEarlier { number } => {
+            issues(gh, json!([marked(*number, false, WRITER, false)]), None)
+        }
+        Fact::IssueEarlierByAnotherAuthor { number } => issues(
+            gh,
+            json!([marked(*number, false, "stranger", false)]),
+            Some(json!({"number": 10})),
+        ),
+        Fact::IssueQuotingTheMarker { number } => issues(
+            gh,
+            json!([marked(*number, false, WRITER, true)]),
+            Some(json!({"number": 10})),
+        ),
+        Fact::IssueAnsweredWithoutNumber => issues(gh, json!([]), Some(json!({}))),
         Fact::CheckFinished => checks(
             json!([{"id": 77, "name": CHECK, "status": "completed", "conclusion": "failure"}]),
             json!([]),
@@ -235,9 +289,18 @@ pub(crate) fn scripted(fact: &Fact) -> FakeGh {
 
 pub(crate) struct GithubRun {
     pub gh: FakeGh,
+    /// The scripted forge refuses to move the merge destination.
+    refuses_destination: bool,
 }
 
 impl GithubRun {
+    pub(crate) fn new(fact: &Fact) -> GithubRun {
+        GithubRun {
+            gh: scripted(fact),
+            refuses_destination: matches!(fact, Fact::MergeDestinationMovesDuringMerge),
+        }
+    }
+
     fn count(&self, matches: impl Fn(&str) -> bool) -> usize {
         self.gh.calls().iter().filter(|c| matches(c)).count()
     }
@@ -262,6 +325,15 @@ impl Run for GithubRun {
         self.count(|c| c.contains("git/refs") && (c.contains("-X POST") || c.contains("-X PATCH")))
     }
 
+    fn destination_updates(&self) -> usize {
+        if self.refuses_destination {
+            return 0;
+        }
+        self.count(|c| {
+            c.contains("-X PATCH") && c.contains(&format!("git/refs/heads/{MERGE_BRANCH}"))
+        })
+    }
+
     fn thread(&self) -> String {
         "T55".into()
     }
@@ -276,9 +348,7 @@ pub(crate) struct Github;
 impl Harness for Github {
     type R = GithubRun;
     fn run(&self, fact: Fact) -> GithubRun {
-        GithubRun {
-            gh: scripted(&fact),
-        }
+        GithubRun::new(&fact)
     }
 }
 
@@ -288,8 +358,8 @@ async fn the_github_provider_meets_the_write_conformance_cases() {
     conformance::all(&Github).await;
 }
 
-fn none() -> Guard<'static> {
-    Guard::new(None, None)
+fn none() -> Fence<'static> {
+    Fence::none()
 }
 
 fn sent(gh: &FakeGh) -> Vec<(String, Value)> {
@@ -488,31 +558,86 @@ async fn a_failure_reading_the_branch_stops_the_publication_before_any_ref_write
 }
 
 #[tokio::test]
-async fn a_merge_names_both_ends_and_a_rate_limit_is_not_a_refusal() {
+async fn a_merge_is_made_on_a_temporary_branch_and_the_destination_is_fast_forwarded() {
+    let merge = BranchMerge {
+        branch: MERGE_BRANCH.into(),
+        expected_head: BRANCH_HEAD.into(),
+        commit: sha('9'),
+        message: "Train merge".into(),
+    };
     let run = Github.run(Fact::MergeClean { commit: sha('e') });
     run.forge()
-        .merge_into_branch(
-            REPO,
-            &BranchMerge {
-                branch: MERGE_BRANCH.into(),
-                expected_head: BRANCH_HEAD.into(),
-                commit: sha('9'),
-                message: "Train merge".into(),
-            },
-            &none(),
-        )
+        .merge_into_branch(REPO, &merge, &none())
         .await
         .unwrap();
+    let temp = format!("hgl-merge/{}-{}", &BRANCH_HEAD[..12], &sha('9')[..12]);
+    let sent = sent(&run.gh);
+    let by = |needle: &str| {
+        sent.iter()
+            .find(|(c, _)| c.contains(needle))
+            .unwrap()
+            .1
+            .clone()
+    };
+    // The temporary branch starts at the expected head; the merge is made on it, so its
+    // parents are the expected head and the commit whatever the destination does meanwhile.
     assert_eq!(
-        sent(&run.gh)[0].1,
-        json!({"base": MERGE_BRANCH, "head": sha('9'), "commit_message": "Train merge"})
+        by("git/refs --input"),
+        json!({"ref": format!("refs/heads/{temp}"), "sha": BRANCH_HEAD})
     );
+    assert_eq!(
+        by("/merges"),
+        json!({"base": temp, "head": sha('9'), "commit_message": "Train merge"})
+    );
+    // The destination moves only as a fast-forward, never forced; the temporary branch goes.
+    assert_eq!(
+        by(&format!("git/refs/heads/{MERGE_BRANCH}")),
+        json!({"sha": sha('e'), "force": false})
+    );
+    let calls = run.gh.calls();
+    assert!(
+        calls.last().unwrap().contains(&format!(
+            "-X DELETE repos/{OWNER}/{REPO}/git/refs/heads/{temp}"
+        )),
+        "{calls:?}"
+    );
+
+    // A rate limit is not a refusal, and the temporary branch is still removed.
     let gh = merging(
         FakeGh::default(),
         BRANCH_HEAD,
         Err("gh: API rate limit exceeded (HTTP 403)"),
+        true,
     );
     let e = GithubForge::new(&gh, OWNER)
+        .merge_into_branch(REPO, &merge, &none())
+        .await
+        .unwrap_err();
+    assert!(matches!(e, crate::Error::RateLimited(_)), "{e}");
+    assert!(gh.calls().last().unwrap().contains("-X DELETE"));
+}
+
+#[tokio::test]
+async fn a_leftover_temporary_branch_is_replaced_not_reused() {
+    let w = format!("{OWNER}/{REPO}");
+    let gh = FakeGh::default()
+        .on(
+            &format!("git/ref/heads/{MERGE_BRANCH}"),
+            &json!({"object": {"sha": BRANCH_HEAD}}).to_string(),
+        )
+        .push_fail_once(
+            &format!("-X POST repos/{w}/git/refs"),
+            "gh: Reference already exists (HTTP 422)",
+        )
+        .on(&format!("-X POST repos/{w}/git/refs"), "{}")
+        .on("-X DELETE", "")
+        .on("-X PATCH", "{}")
+        .on(
+            &format!("-X POST repos/{w}/merges"),
+            &json!({"sha": sha('e'), "parents": [{"sha": BRANCH_HEAD}, {"sha": sha('9')}]})
+                .to_string(),
+        );
+    let outcome = GithubForge::new(&gh, OWNER)
         .merge_into_branch(
             REPO,
             &BranchMerge {
@@ -524,13 +649,20 @@ async fn a_merge_names_both_ends_and_a_rate_limit_is_not_a_refusal() {
             &none(),
         )
         .await
-        .unwrap_err();
-    assert!(matches!(e, crate::Error::RateLimited(_)), "{e}");
+        .unwrap();
+    assert!(matches!(outcome, super::BranchMergeOutcome::Merged { .. }));
+    let calls = gh.calls();
+    let deleted = calls.iter().position(|c| c.contains("-X DELETE")).unwrap();
+    let made_again = calls
+        .iter()
+        .rposition(|c| c.contains("-X POST") && c.contains("git/refs"))
+        .unwrap();
+    assert!(deleted < made_again, "{calls:?}");
 }
 
 #[tokio::test]
-async fn a_review_is_recorded_at_the_head_and_a_thread_is_resolved_by_its_node() {
-    let run = Github.run(Fact::ReviewRecorded);
+async fn a_review_is_recorded_at_the_head_with_the_verdict_asked() {
+    let run = Github.run(Fact::ReviewRecorded(super::ReviewVerdict::RequestChanges));
     run.forge()
         .submit_review(
             REPO,
@@ -548,53 +680,47 @@ async fn a_review_is_recorded_at_the_head_and_a_thread_is_resolved_by_its_node()
         review.1,
         json!({"commit_id": HEAD, "event": "REQUEST_CHANGES", "body": "no"})
     );
+}
 
+/// GitHub cannot hold the head at a thread mutation, so it says so before any call.
+#[tokio::test]
+async fn thread_mutations_are_refused_before_any_request_on_github() {
     let run = Github.run(Fact::ThreadOpen);
-    run.forge()
+    let calls_before = run.gh.calls().len();
+    let r = run
+        .forge()
         .resolve_review_thread(REPO, NUMBER, HEAD, &run.thread(), &none())
-        .await
-        .unwrap();
-    let mutation = run
-        .gh
-        .calls()
-        .into_iter()
-        .find(|c| c.contains("ResolveThread"))
-        .expect("the mutation");
-    assert!(mutation.contains("-X POST"), "{mutation}");
-    assert!(mutation.ends_with("-f threadId=T55"), "{mutation}");
-    assert!(
-        run.gh
-            .calls()
-            .iter()
-            .all(|c| !c.contains("mutation") || c.contains("-X POST")),
-        "a mutation is never sent as a read"
-    );
+        .await;
+    assert!(matches!(r, Err(crate::Error::Unsupported(_))), "{r:?}");
+    let r = run
+        .forge()
+        .reply_to_review_thread(REPO, NUMBER, HEAD, &run.thread(), "x", &none())
+        .await;
+    assert!(matches!(r, Err(crate::Error::Unsupported(_))), "{r:?}");
+    assert_eq!(run.gh.calls().len(), calls_before);
 }
 
 #[tokio::test]
-async fn an_issue_carries_its_key_and_is_found_again_by_it() {
+async fn an_issue_carries_its_key_and_is_found_again_only_by_its_writer() {
+    let new = super::NewIssue {
+        key: KEY.into(),
+        first_attempt: chrono::Utc::now(),
+        title: "t".into(),
+        body: "b".into(),
+        labels: vec![],
+    };
     let run = Github.run(Fact::IssueNew { number: 9 });
-    run.forge()
-        .create_issue(
-            REPO,
-            &super::NewIssue {
-                key: KEY.into(),
-                first_attempt: chrono::Utc::now(),
-                title: "t".into(),
-                body: "b".into(),
-                labels: vec![],
-            },
-            &none(),
-        )
-        .await
-        .unwrap();
+    run.forge().create_issue(REPO, &new, &none()).await.unwrap();
     let made = sent(&run.gh).pop().unwrap();
     assert!(
         made.1["body"]
             .as_str()
             .unwrap()
-            .contains(&format!("<!-- hgl-ai-key:{KEY} -->"))
+            .lines()
+            .any(|line| line == format!("<!-- hgl-ai-key:{KEY} -->"))
     );
+    // The writer's own listing is read with the same credential the issue is made with.
+    assert!(run.gh.calls().iter().any(|c| c.ends_with("api user")));
 }
 
 // ---- the boundary

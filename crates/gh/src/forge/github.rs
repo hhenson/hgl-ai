@@ -605,11 +605,12 @@ pub(crate) fn parse_review_threads_for(
             if !thread.is_object() {
                 return Err(resp("review threads", "malformed review thread node"));
             }
-            let id = match thread.get("id") {
-                None | Some(Value::Null) => String::new(),
-                Some(Value::String(s)) => s.clone(),
-                Some(_) => return Err(resp("review threads", "malformed review thread id")),
-            };
+            let id = thread
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| resp("review threads", "missing or empty review thread id"))?
+                .to_owned();
             let resolved = thread
                 .get("isResolved")
                 .and_then(Value::as_bool)
@@ -965,6 +966,47 @@ impl<G: Gh> GithubForge<'_, G> {
             }
         }
         Ok(pages)
+    }
+
+    pub(crate) async fn authenticated_login(&self) -> Result<String> {
+        let user = self.get("user").await?;
+        Ok(user["login"].as_str().unwrap_or("").to_owned())
+    }
+
+    pub(crate) async fn issue_comments_raw(&self, repo: &str, number: u64) -> Result<Vec<Value>> {
+        let path = format!(
+            "repos/{}/issues/{number}/comments?per_page=100",
+            self.full(repo)
+        );
+        Ok(exec::flatten(self.get_pages(&path).await?))
+    }
+
+    pub(crate) async fn pull_reviews_raw(&self, repo: &str, number: u64) -> Result<Vec<Value>> {
+        let path = format!(
+            "repos/{}/pulls/{number}/reviews?per_page=100",
+            self.full(repo)
+        );
+        Ok(exec::flatten(self.get_pages(&path).await?))
+    }
+
+    pub(crate) async fn post_issue_comment_created_at(
+        &self,
+        repo: &str,
+        number: u64,
+        body: &str,
+    ) -> Result<String> {
+        let path = format!("repos/{}/issues/{number}/comments", self.full(repo));
+        let scoped = self.scoped_gh();
+        let posted = exec::write(&scoped, "POST", &self.endpoint(&path), &[("body", body)]).await?;
+        posted["created_at"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                invalid(
+                    "request posted but response lacks created_at; retry to recover its decision record",
+                )
+            })
     }
 
     async fn read_bounded(&self, relative: &str, max: usize) -> Result<String> {

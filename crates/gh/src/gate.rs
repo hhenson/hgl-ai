@@ -3347,7 +3347,7 @@ mod tests {
             s.review_bot = if disabled { String::new() } else { bot.clone() };
             let response = serde_json::json!({"data":{"repository":{"pullRequest":{"reviewThreads":{
                 "pageInfo":{"hasNextPage":false},
-                "nodes":[{"isResolved":resolved,"comments":{"nodes":[{
+                "nodes":[{"id":"PRRT_gate_1","isResolved":resolved,"comments":{"nodes":[{
                     "author":{"login":login,"__typename":author_type},
                     "body":format!("**<sub><sub>![{priority} Badge](https://img.shields.io/badge/{priority}-orange?style=flat)</sub></sub> A finding**"),
                     "originalCommit":{"oid":original},
@@ -4381,7 +4381,7 @@ mod tests {
             .on("git/ref/heads/main", &format!("{{\"object\":{{\"sha\":\"{MAIN}\"}}}}"))
             .on("check-runs", "{\"total_count\":0,\"check_runs\":[]}")
             .on("/status?per_page", "{\"total_count\":0,\"statuses\":[]}")
-            .on("graphql", "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[{\"isResolved\":true}]}}}}}")
+            .on("graphql", "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":false},\"nodes\":[{\"id\":\"PRRT_gate_2\",\"isResolved\":true}]}}}}}")
     }
 
     #[tokio::test]

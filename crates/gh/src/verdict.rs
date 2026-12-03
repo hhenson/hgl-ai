@@ -129,6 +129,8 @@ pub async fn signoff<G: Gh>(
         s,
         &repo,
         number,
+        "signoff",
+        head,
         &comment,
     )
     .await
@@ -139,26 +141,38 @@ pub async fn signoff<G: Gh>(
     )))
 }
 
-/// Post `body` on the pull request unless a note author's comment with exactly this text is
-/// there already. The text names the repository, pull request and head, so it is the
-/// operation's identity: a retry after an answer that was lost (a truncated response, a
-/// timeout) finds what the first attempt made instead of posting a second comment.
+/// The line that names an operation on a pull request: the action, the pull request and the
+/// exact head, independent of the human-readable text around it.
+fn operation_marker(action: &str, repo: &str, number: u64, head: &str) -> String {
+    format!("<!-- hgl-ai-op:{action}:{repo}#{number}:{head} -->")
+}
+
+/// Post `body` on the pull request once for this operation (`action` at `head`). The
+/// comment carries the operation's marker; a note author's comment with that marker is the
+/// operation already done, so a retry after an answer that was lost (a truncated response, a
+/// timeout) finds what the first attempt made instead of posting a second comment. Two
+/// verdicts at different heads, or of different kinds, never stand for one another, whatever
+/// their text says.
 async fn post_once(
     forge: &impl Forge,
     s: &Settings,
     repo: &str,
     number: u64,
+    action: &str,
+    head: &str,
     body: &str,
 ) -> Result<()> {
+    let marker = operation_marker(action, repo, number, head);
     let comments = forge.issue_comments(repo, number).await?;
-    let want = body.trim_end();
     if crate::bot::by_note_authors(&comments, &s.note_authors)
         .iter()
-        .any(|c| c.body.trim_end() == want)
+        .any(|c| c.body.lines().any(|line| line.trim_end() == marker))
     {
         return Ok(());
     }
-    forge.post_comment(repo, number, body).await?;
+    forge
+        .post_comment(repo, number, &format!("{}\n{marker}\n", body.trim_end()))
+        .await?;
     Ok(())
 }
 
@@ -302,7 +316,16 @@ pub async fn verdict<G: Gh>(
         )));
     }
     if o.comment {
-        post_once(&forge::for_repo(gh, s, repo)?, s, repo, number, &body).await?;
+        post_once(
+            &forge::for_repo(gh, s, repo)?,
+            s,
+            repo,
+            number,
+            &o.kind.to_string(),
+            head,
+            &body,
+        )
+        .await?;
     }
     let mut sent = Vec::new();
     for seat in &to {
@@ -336,40 +359,56 @@ mod tests {
         gh.calls().iter().filter(|c| c.contains("-X POST")).count()
     }
 
-    /// Review finding 2 on #869: the forge kept the comment but the answer was lost (a
-    /// truncated response). The retry of the same verdict finds it and posts no second one.
+    /// The forge kept the comment but the answer was lost (a truncated response). The retry
+    /// of the same operation finds it and posts no second one; an operation is its action
+    /// and exact head, never the text around it.
     #[tokio::test]
     async fn a_retry_after_a_lost_answer_finds_the_comment_the_first_attempt_made() {
         let s = settings();
-        let text = with_first_line("Read in full.", "claude", Kind::Approved, "alpha", 7, HEAD);
+        let other_head = "2".repeat(40);
+        // The same caller-supplied first line at two heads: the text is identical.
+        let text = "[claude] Approved: read in full";
         let first = FakeGh::default()
             .on("issues/7/comments?", "[]")
             .on("-X POST", "{\"id\":");
         let forge = crate::forge::for_repo(&first, &s, "alpha").unwrap();
-        assert!(post_once(&forge, &s, "alpha", 7, &text).await.is_err());
+        let attempt = post_once(&forge, &s, "alpha", 7, "Approved", HEAD, text).await;
+        assert!(attempt.is_err());
         assert_eq!(writes(&first), 1);
+        let posted = first.sent_bodies("issues/7/comments").pop().unwrap();
+        assert!(posted.starts_with(text), "{posted}");
+        assert!(posted.contains(&format!("hgl-ai-op:Approved:alpha#7:{HEAD}")));
 
         // The forge persisted it: the retry reads it back and writes nothing.
-        let ours = serde_json::json!([{"user": {"login": s.note_authors[0]}, "body": text}]);
+        let ours = serde_json::json!([{"user": {"login": s.note_authors[0]}, "body": posted}]);
+        let script = |login: &str| {
+            let list = serde_json::json!([{"user": {"login": login}, "body": posted}]);
+            FakeGh::default()
+                .on("issues/7/comments?", &list.to_string())
+                .on("-X POST", "{}")
+        };
         let retry = FakeGh::default()
             .on("issues/7/comments?", &ours.to_string())
             .on("-X POST", "{}");
         let forge = crate::forge::for_repo(&retry, &s, "alpha").unwrap();
-        post_once(&forge, &s, "alpha", 7, &text).await.unwrap();
+        post_once(&forge, &s, "alpha", 7, "Approved", HEAD, text)
+            .await
+            .unwrap();
         assert_eq!(writes(&retry), 0);
 
-        // The same text from anyone else is not ours; and other text is not this verdict.
-        for (login, body) in [
-            ("stranger", text.as_str()),
-            (s.note_authors[0].as_str(), "other"),
+        // Not the same operation: another head with identical text, another action at the
+        // same head, a marker from anyone but a note author.
+        for (login, action, head) in [
+            (s.note_authors[0].as_str(), "Approved", other_head.as_str()),
+            (s.note_authors[0].as_str(), "Sent back", HEAD),
+            ("stranger", "Approved", HEAD),
         ] {
-            let list = serde_json::json!([{"user": {"login": login}, "body": body}]);
-            let gh = FakeGh::default()
-                .on("issues/7/comments?", &list.to_string())
-                .on("-X POST", "{}");
+            let gh = script(login);
             let forge = crate::forge::for_repo(&gh, &s, "alpha").unwrap();
-            post_once(&forge, &s, "alpha", 7, &text).await.unwrap();
-            assert_eq!(writes(&gh), 1, "{login}");
+            post_once(&forge, &s, "alpha", 7, action, head, text)
+                .await
+                .unwrap();
+            assert_eq!(writes(&gh), 1, "{login} {action} {head}");
         }
     }
 

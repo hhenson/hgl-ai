@@ -13,7 +13,7 @@ pub mod github;
 pub(crate) mod write;
 
 pub use write::{
-    BranchMerge, BranchMergeOutcome, CommentOutcome, CreatedIssue, ForgeWrite, Gitlink,
+    BranchMerge, BranchMergeOutcome, CommentOutcome, CreatedIssue, Fence, ForgeWrite, Gitlink,
     GitlinkCommit, NewIssue, NewPullRequest, OpenedPullRequest, PostedComment, PublishedBranch,
     Rerun, ReviewSubmission, ReviewVerdict, ThreadReply, ThreadResolution,
 };

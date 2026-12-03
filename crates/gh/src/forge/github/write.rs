@@ -10,16 +10,17 @@ use serde_json::{Value, json};
 use super::{GithubForge, parse_pull_review, resp};
 use crate::exec::{self, Gh};
 use crate::forge::{
-    BranchMerge, BranchMergeOutcome, CommentOutcome, CreatedIssue, Forge, ForgeWrite,
+    BranchMerge, BranchMergeOutcome, CommentOutcome, CreatedIssue, Fence, Forge, ForgeWrite,
     GitlinkCommit, NewIssue, NewPullRequest, OpenedPullRequest, PostedComment, PublishedBranch,
-    Rerun, ReviewSubmission, ReviewVerdict, ThreadReply, ThreadResolution,
+    Rerun, ReviewState, ReviewSubmission, ReviewVerdict, ThreadReply, ThreadResolution,
 };
-use crate::guard::Guard;
+
 use crate::{Error, Result, invalid, short};
 
-const RESOLVE_THREAD: &str = "mutation ResolveThread($threadId: ID!) {
-  resolveReviewThread(input: {threadId: $threadId}) { thread { id isResolved } }
-}";
+/// The first twelve characters of a commit ID, for a temporary branch name.
+fn short12(sha: &str) -> &str {
+    &sha[..sha.len().min(12)]
+}
 
 /// A label name that is one safe path segment: no separator, query, fragment or escape.
 fn label_segment(label: &str) -> Result<&str> {
@@ -119,7 +120,7 @@ impl<G: Gh> GithubForge<'_, G> {
         full: &str,
         branch: &str,
         sha: &str,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<()> {
         match self
             .get(&format!("repos/{full}/git/ref/heads/{branch}"))
@@ -160,65 +161,44 @@ impl<G: Gh> GithubForge<'_, G> {
         Ok(())
     }
 
-    /// The review thread `thread` (its [`crate::forge::ReviewThread::id`]) on this pull
-    /// request: whether it is resolved, and its opening comment's ID. `None` when no thread
-    /// of the pull request has that ID, so another pull request's thread is never touched.
-    async fn find_thread(
+    /// The merge of [`ForgeWrite::merge_into_branch`] on the temporary branch `temp`, and the
+    /// conditional fast-forward of the destination to its result.
+    async fn merge_on(
         &self,
-        repo: &str,
-        number: u64,
-        thread: &str,
-    ) -> Result<Option<(bool, Option<u64>)>> {
-        let threads = self.review_threads(repo, number).await?;
-        Ok(threads.iter().find(|t| t.id == thread).map(|t| {
-            let comment = t
-                .first_comment
-                .as_ref()
-                .and_then(|c| c.discussion_url.as_deref())
-                .and_then(|url| url.rsplit_once("#discussion_r"))
-                .and_then(|(_, id)| id.parse::<u64>().ok())
-                .filter(|id| *id != 0);
-            (t.resolved, comment)
-        }))
-    }
-}
-
-impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
-    async fn merge_into_branch(
-        &self,
-        repo: &str,
+        full: &str,
         merge: &BranchMerge,
-        fence: &Guard<'_>,
+        temp: &str,
+        fence: &Fence<'_>,
     ) -> Result<BranchMergeOutcome> {
-        input_head(&merge.expected_head)?;
-        input_head(&merge.commit)?;
-        input_branch(&merge.branch)?;
-        let full = self.full(repo);
-        // GitHub's merge has no expected-head parameter. Read the branch right before it, and
-        // check the merge commit's parents after it, so a merge on another head is never
-        // reported as ours.
-        let tip = match self
-            .get(&format!("repos/{full}/git/ref/heads/{}", merge.branch))
-            .await
-        {
-            Ok(v) => tip_of(&v).ok_or_else(|| resp("branch", "malformed branch head"))?,
-            Err(e) if exec::is_not_found(&e) => return Ok(BranchMergeOutcome::Refused),
+        let refs = format!("repos/{full}/git/refs");
+        let start = json!({"ref": format!("refs/heads/{temp}"), "sha": merge.expected_head});
+        let make = || self.write_json("POST", &refs, &start);
+        fence.check("making the temporary branch").await?;
+        match make().await {
+            Ok(_) => {}
+            Err(e) if crate::guard::stopped(&e) => return Err(e),
+            Err(e) if exec::http_status(&e.to_string()) == Some(422) => {
+                // Left by an attempt that stopped: replaced, so it starts at the expected head.
+                fence.check("replacing the temporary branch").await?;
+                let scoped = self.scoped_gh();
+                let path = self.endpoint(&format!("repos/{full}/git/refs/heads/{temp}"));
+                exec::write(&scoped, "DELETE", &path, &[]).await?;
+                fence.check("making the temporary branch").await?;
+                make().await?;
+            }
             Err(e) => return Err(e),
-        };
-        if tip != merge.expected_head {
-            return Ok(BranchMergeOutcome::Moved);
         }
-        fence.check("merging into the branch").await?;
+        fence.check("merging on the temporary branch").await?;
         let scoped = self.scoped_gh();
         let path = self.endpoint(&format!("repos/{full}/merges"));
         let body = json!({
-            "base": merge.branch,
+            "base": temp,
             "head": merge.commit,
             "commit_message": merge.message,
         });
         let (out, shown) = exec::send_json(&scoped, "POST", &path, &body).await?;
-        // 204 (already contained) and 404, 409, 422 (a conflict, or a branch or commit that
-        // is gone) are the forge's refusal; nothing was written.
+        // 204 (already contained) and 404, 409, 422 (a conflict, or a commit that is gone)
+        // are the forge's refusal; nothing was changed on the destination.
         let refused = (out.ok && out.stdout.trim().is_empty())
             || (!out.ok
                 && ["HTTP 404", "HTTP 409", "HTTP 422"]
@@ -235,14 +215,80 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         let sha = commit_id("merge", made.get("sha").and_then(Value::as_str))
             .map_err(|_| Error::Invalid("train merge did not return a commit".into()))?
             .to_owned();
-        let parents = match made.get("parents") {
-            Some(_) => super::parse_commit_parents(&made, "merge")?,
-            None => self.commit_parents(repo, &sha).await?,
-        };
+        let parents = super::parse_commit_parents(&made, "merge")?;
         if parents != [merge.expected_head.clone(), merge.commit.clone()] {
-            return Ok(BranchMergeOutcome::Diverged { commit: sha });
+            return Err(resp(
+                "merge",
+                "not a merge of the expected head and the commit",
+            ));
         }
-        Ok(BranchMergeOutcome::Merged { commit: sha })
+        fence.check("moving the branch to the merge").await?;
+        match self
+            .write_json(
+                "PATCH",
+                &format!("repos/{full}/git/refs/heads/{}", merge.branch),
+                &json!({"sha": sha, "force": false}),
+            )
+            .await
+        {
+            Ok(_) => Ok(BranchMergeOutcome::Merged { commit: sha }),
+            Err(e) if crate::guard::stopped(&e) => Err(e),
+            // Not a fast-forward: the branch holds something the merge does not contain.
+            Err(e) if exec::http_status(&e.to_string()) == Some(422) => {
+                Ok(BranchMergeOutcome::Moved)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
+    /// GitHub's merge has no expected-head parameter, so the update of the destination is
+    /// made conditional another way: the merge is made on a temporary branch that starts at the
+    /// expected head, and the destination is then fast-forwarded to the result. The
+    /// fast-forward is refused when the destination holds anything the merge does not
+    /// contain, so a push in between leaves the destination as it was ([`Moved`]), never
+    /// merged on another head.
+    ///
+    /// [`Moved`]: BranchMergeOutcome::Moved
+    async fn merge_into_branch(
+        &self,
+        repo: &str,
+        merge: &BranchMerge,
+        fence: &Fence<'_>,
+    ) -> Result<BranchMergeOutcome> {
+        input_head(&merge.expected_head)?;
+        input_head(&merge.commit)?;
+        input_branch(&merge.branch)?;
+        let full = self.full(repo);
+        let tip = match self
+            .get(&format!("repos/{full}/git/ref/heads/{}", merge.branch))
+            .await
+        {
+            Ok(v) => tip_of(&v).ok_or_else(|| resp("branch", "malformed branch head"))?,
+            Err(e) if exec::is_not_found(&e) => return Ok(BranchMergeOutcome::Refused),
+            Err(e) => return Err(e),
+        };
+        if tip != merge.expected_head {
+            return Ok(BranchMergeOutcome::Moved);
+        }
+        let temp = format!(
+            "hgl-merge/{}-{}",
+            short12(&merge.expected_head),
+            short12(&merge.commit)
+        );
+        let result = self.merge_on(&full, merge, &temp, fence).await;
+        // The temporary branch is ours alone and is not needed once the destination moved or
+        // the merge was refused. A failed cleanup is not the merge's failure: the next attempt
+        // removes a leftover before making its own.
+        if fence.check("removing the temporary branch").await.is_ok() {
+            let scoped = self.scoped_gh();
+            let path = self.endpoint(&format!("repos/{full}/git/refs/heads/{temp}"));
+            if let Err(e) = exec::write(&scoped, "DELETE", &path, &[]).await {
+                tracing::warn!("{repo}: could not remove the temporary merge branch: {e}");
+            }
+        }
+        result
     }
 
     async fn post_comment_unless_declined(
@@ -367,7 +413,7 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         &self,
         repo: &str,
         commit: &GitlinkCommit,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<PublishedBranch> {
         input_head(&commit.main)?;
         input_branch(&commit.branch)?;
@@ -428,84 +474,38 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         })
     }
 
+    /// GitHub has no mutation of a review thread that is conditional on the pull request's
+    /// head: a push between any check and the mutation would resolve a finding of a head the
+    /// caller never judged. FORGE-2: a provider that cannot meet an entry returns the typed
+    /// error before writing, and the caller fails closed.
     async fn resolve_review_thread(
         &self,
-        repo: &str,
-        number: u64,
+        _repo: &str,
+        _number: u64,
         expected_head: &str,
-        thread: &str,
-        fence: &Guard<'_>,
+        _thread: &str,
+        _fence: &Fence<'_>,
     ) -> Result<ThreadResolution> {
         input_head(expected_head)?;
-        let current = self.fetch_pr(repo, number).await?;
-        if current.head != expected_head {
-            return Ok(ThreadResolution::HeadMoved { head: current.head });
-        }
-        let Some((resolved, _)) = self.find_thread(repo, number, thread).await? else {
-            return Ok(ThreadResolution::NotFound);
-        };
-        if resolved {
-            return Ok(ThreadResolution::AlreadyResolved);
-        }
-        fence.check("resolving the review thread").await?;
-        let scoped = self.scoped_gh();
-        let endpoint = self.graphql_endpoint()?;
-        let answer = exec::write(
-            &scoped,
-            "POST",
-            endpoint.as_str(),
-            &[("query", RESOLVE_THREAD), ("threadId", thread)],
-        )
-        .await?;
-        if answer.get("errors").is_some()
-            || answer
-                .pointer("/data/resolveReviewThread/thread/isResolved")
-                .and_then(Value::as_bool)
-                != Some(true)
-        {
-            return Err(resp("resolve review thread", "the thread is not resolved"));
-        }
-        Ok(ThreadResolution::Resolved)
+        Err(Error::Unsupported(
+            "resolve_review_thread (GitHub cannot hold the head at the mutation)".into(),
+        ))
     }
 
+    /// As [`Self::resolve_review_thread`]: no reply on GitHub is conditional on the head.
     async fn reply_to_review_thread(
         &self,
-        repo: &str,
-        number: u64,
+        _repo: &str,
+        _number: u64,
         expected_head: &str,
-        thread: &str,
-        body: &str,
-        fence: &Guard<'_>,
+        _thread: &str,
+        _body: &str,
+        _fence: &Fence<'_>,
     ) -> Result<ThreadReply> {
         input_head(expected_head)?;
-        let current = self.fetch_pr(repo, number).await?;
-        if current.head != expected_head {
-            return Ok(ThreadReply::HeadMoved { head: current.head });
-        }
-        let comment = match self.find_thread(repo, number, thread).await? {
-            None => return Ok(ThreadReply::NotFound),
-            Some((_, Some(comment))) => comment,
-            Some((_, None)) => {
-                return Err(resp("review threads", "thread without an opening comment"));
-            }
-        };
-        fence.check("replying on the review thread").await?;
-        let posted = self
-            .write_json(
-                "POST",
-                &format!(
-                    "repos/{}/pulls/{number}/comments/{comment}/replies",
-                    self.full(repo)
-                ),
-                &json!({"body": body}),
-            )
-            .await?;
-        Ok(ThreadReply::Posted(PostedComment {
-            created_at: posted["created_at"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-        }))
+        Err(Error::Unsupported(
+            "reply_to_review_thread (GitHub cannot hold the head at the reply)".into(),
+        ))
     }
 
     async fn submit_review(
@@ -515,7 +515,7 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         expected_head: &str,
         verdict: ReviewVerdict,
         body: &str,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<ReviewSubmission> {
         input_head(expected_head)?;
         let current = self.fetch_pr(repo, number).await?;
@@ -539,6 +539,15 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         if review.id == 0 || review.commit.as_deref() != Some(expected_head) {
             return Err(resp("review", "recorded on another commit"));
         }
+        // What was recorded is what was asked for: an approval is not a request for changes.
+        let recorded = match verdict {
+            ReviewVerdict::Approve => review.state == ReviewState::Approved,
+            ReviewVerdict::RequestChanges => review.state == ReviewState::ChangesRequested,
+            ReviewVerdict::Comment => review.state == ReviewState::Other,
+        };
+        if !recorded {
+            return Err(resp("review", "recorded with another verdict"));
+        }
         Ok(ReviewSubmission::Submitted(review))
     }
 
@@ -546,7 +555,7 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         &self,
         repo: &str,
         issue: &NewIssue,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<CreatedIssue> {
         let marker = key_marker(&issue.key)?;
         let full = self.full(repo);
@@ -563,11 +572,25 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         if !pages.iter().all(Value::is_array) {
             return Err(resp("issues", "malformed issues page"));
         }
+        // An earlier attempt's issue is one this provider's writer made, carrying the
+        // operation's marker on a line of its own: not a quotation of it by someone else.
+        let writer = self.get("user").await?["login"]
+            .as_str()
+            .filter(|login| !login.is_empty())
+            .ok_or_else(|| resp("user", "no login"))?
+            .to_owned();
         for item in exec::flatten(pages) {
             if item.get("pull_request").is_some() {
                 continue;
             }
-            if item["body"].as_str().is_some_and(|b| b.contains(&marker)) {
+            let ours = item
+                .pointer("/user/login")
+                .and_then(Value::as_str)
+                .is_some_and(|login| login.eq_ignore_ascii_case(&writer));
+            let marked = item["body"]
+                .as_str()
+                .is_some_and(|b| b.lines().any(|line| line.trim_end() == marker));
+            if ours && marked {
                 let number = item["number"]
                     .as_u64()
                     .filter(|n| *n != 0)
@@ -606,7 +629,7 @@ impl<G: Gh> ForgeWrite for GithubForge<'_, G> {
         repo: &str,
         head: &str,
         name: &str,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<Rerun> {
         input_head(head)?;
         let checks = self.commit_checks(repo, head).await?;
