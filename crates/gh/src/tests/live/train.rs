@@ -323,9 +323,15 @@ async fn departed_follower_alerts_once_and_reuses_ready_when_predecessor_lands()
     assert!(notes[0].note.body.contains(&r.head));
     assert!(notes[0].note.body.contains("new Ready"));
     let (infos, _, _) = crate::coord::round(&before, &s).await.unwrap();
-    let lines = crate::pipeline::lines(&r.b, &s, &infos, &batch(&r.m1), "")
-        .await
-        .unwrap();
+    let lines = crate::pipeline::lines(
+        &r.b,
+        &s,
+        &infos,
+        &crate::forge::github::round::parse_round(&batch(&r.m1), &s.repos).unwrap(),
+        "",
+    )
+    .await
+    .unwrap();
     assert!(
         lines.contains("checking readmission history") && lines.contains(&r.head),
         "{lines}"
@@ -1419,7 +1425,8 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
             .collect::<Vec<_>>()
     );
     let (mut infos, _, _) = crate::coord::round(&gh, &s).await.unwrap();
-    let table = crate::pipeline::lines(&r.b, &s, &infos, &batch, "")
+    let round = crate::forge::github::round::parse_round(&batch, &s.repos).unwrap();
+    let table = crate::pipeline::lines(&r.b, &s, &infos, &round, "")
         .await
         .unwrap();
     let rows: Vec<Value> = table
@@ -1438,7 +1445,7 @@ async fn queued_cars_build_the_entire_prefix_up_to_free_slots() {
         .unwrap()
         .row
         .head = r.m1.clone();
-    let moved = crate::pipeline::lines(&r.b, &s, &infos, &batch, "")
+    let moved = crate::pipeline::lines(&r.b, &s, &infos, &round, "")
         .await
         .unwrap();
     assert!(
