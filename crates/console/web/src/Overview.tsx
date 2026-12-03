@@ -8,6 +8,7 @@ import { Link } from "./navigation";
 import { Stamp } from "./OwnerTime";
 import { OwnerMarkdown } from "./StatusReports";
 import { ThreadList } from "./ThreadList";
+import { GROUPS, TABS } from "./tables";
 import { PageHeader } from "./ui";
 
 function Stat({ href, label, value, detail }: {
@@ -109,6 +110,28 @@ export function Overview() {
               ))}
             </ul>
           ) : null}
+        </section>
+
+        <section className="card card-wide" aria-labelledby="overview-fleet">
+          <div className="card-heading">
+            <h2 id="overview-fleet">Fleet</h2>
+            <Link href="/telemetry">Open telemetry</Link>
+          </div>
+          <dl className="overview-fleet">
+            {GROUPS.map((group) => (
+              <div key={group} className="contents">
+                <dt>{group}</dt>
+                <dd>
+                  {TABS.filter((t) => t.group === group).map((t, i) => (
+                    <span key={t.id}>
+                      {i > 0 ? " · " : ""}
+                      <Link href={`/telemetry#${t.id}`}>{t.label}</Link>
+                    </span>
+                  ))}
+                </dd>
+              </div>
+            ))}
+          </dl>
         </section>
       </div>
     </>

@@ -333,6 +333,9 @@
   .stat-detail { color: var(--ink-2); font-size: .8125rem; }
   .overview-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; align-items: start; }
   .overview-grid .card { margin-bottom: 0; }
+  .overview-fleet { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .5rem 1rem; margin: 0; }
+  .overview-fleet dt { color: var(--ink-2); font-size: .6875rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; padding-top: .2rem; }
+  .overview-fleet dd { margin: 0; min-width: 0; }
 
   /* The controller log: source filter, day groups, two-line rows that expand. */
   .segmented { display: flex; flex-wrap: wrap; gap: .25rem; margin: 0 0 1rem; }
@@ -415,8 +418,15 @@
   .diff-del { background: var(--surface-2); color: var(--critical-text); }
   .diff-mark { display: inline-block; width: 1ch; user-select: none; }
 
-  /* Telemetry tabs: the strip stays under the topbar while a table scrolls. */
+  /* Telemetry tabs: the strip stays under the topbar while a table scrolls. Group
+     labels separate Fleet, Delivery and Insight within the one scrolling strip. */
   .tabs { position: sticky; top: var(--topbar-h); z-index: 10; }
+  .tab-group {
+    align-self: center; margin: 0 .6rem 0 .75rem;
+    color: var(--ink-2); font-size: .6875rem; font-weight: 700;
+    letter-spacing: .08em; text-transform: uppercase; white-space: nowrap;
+  }
+  .tab-group:first-child { margin-left: 0; }
   .tab {
     white-space: nowrap; min-height: 2.75rem; padding: .6rem .85rem; cursor: pointer;
     background: none; border: 0; border-bottom: 3px solid transparent; color: var(--ink-1);
