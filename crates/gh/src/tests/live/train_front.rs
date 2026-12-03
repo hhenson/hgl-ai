@@ -618,6 +618,7 @@ async fn advanced_main_refreshes_a_clean_front_before_helper_approval() {
                 "-X POST",
                 &json!({"sha":refreshed,"parents":[{"sha":head},{"sha":main}]}).to_string(),
             )
+            .on("-X PATCH", "{}")
             .on(
                 "git/ref/heads/codex/980-format-patterns",
                 &json!({"object":{"sha":head}}).to_string(),

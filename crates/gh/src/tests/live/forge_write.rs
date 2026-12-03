@@ -6,9 +6,9 @@
 use super::*;
 use crate::exec::{Gh, Output};
 use crate::forge::write::conformance::{BRANCH_HEAD, Fact, HEAD, MERGE_BRANCH, NUMBER, REPO, sha};
-use crate::forge::write::tests::{GithubRun, OWNER, scripted};
+use crate::forge::write::tests::{GithubRun, OWNER};
 use crate::forge::{
-    BranchMerge, ForgeWrite, Gitlink, GitlinkCommit, Guarded, NewIssue, NewPullRequest,
+    BranchMerge, Fence, ForgeWrite, Gitlink, GitlinkCommit, Guarded, NewIssue, NewPullRequest,
     ReviewVerdict, github::GithubForge,
 };
 use crate::guard::Guard;
@@ -32,8 +32,8 @@ impl Gh for HoldAfter<'_> {
     }
 }
 
-fn none() -> Guard<'static> {
-    Guard::new(None, None)
+fn none() -> Fence<'static> {
+    Fence::none()
 }
 
 /// Every write entry of the port, once, through `forge`.
@@ -129,50 +129,91 @@ async fn a_hold_stops_every_write_entry_before_it_reaches_the_forge() {
             .all(|r| !matches!(r, Err(Error::Held { .. }))),
         "{results:?}"
     );
-    assert!(gh.calls().len() >= results.len(), "{:?}", gh.calls());
+    // Each entry reached the forge, but the two thread mutations, which GitHub refuses
+    // before any request (it cannot hold the head there).
+    let refused = results
+        .iter()
+        .filter(|r| matches!(r, Err(Error::Unsupported(_))))
+        .count();
+    assert_eq!(refused, 2, "{results:?}");
+    assert!(
+        gh.calls().len() >= results.len() - refused,
+        "{:?}",
+        gh.calls()
+    );
 }
 
-/// Review finding 4 on #869: the guard is checked right before each write of an entry that
-/// reads first or writes more than once, not once at entry.
+/// The guard is checked right before each write of an entry that reads first or writes more
+/// than once, not once at entry; and the guard a caller supplies is checked as well as the
+/// wrapper's, each time.
 #[tokio::test]
 async fn a_hold_raised_between_an_entrys_read_and_its_write_stops_the_write() {
     let Some(h) = hub() else { return };
     let b = bus(&h).await;
-    let cases: [(Fact, &'static str, &'static str); 4] = [
-        // After the commit is made, before the branch is made.
+    // (what the forge says, the call after which the hold rises, the write that must not
+    // follow, which operation, whether the wrapper's guard is empty and the caller's holds)
+    let cases: [(Fact, &'static str, &'static str, usize, bool); 6] = [
         (
             Fact::BranchNew { made: sha('e') },
             "-X POST repos/hhenson/alpha/git/commits",
             "git/refs",
+            0,
+            false,
         ),
-        // After the branch is read, before the merge.
         (
             Fact::MergeClean { commit: sha('e') },
             "git/ref/heads/codex/q1-x",
-            "/merges",
+            "git/refs",
+            1,
+            false,
         ),
-        // After the threads are read, before the mutation.
-        (Fact::ThreadOpen, "ReviewThreads", "ResolveThread"),
-        // After the pull request is read, before the review.
         (
-            Fact::ReviewRecorded,
+            Fact::MergeClean { commit: sha('e') },
+            "-X POST repos/hhenson/alpha/git/refs",
+            "/merges",
+            1,
+            false,
+        ),
+        (
+            Fact::MergeClean { commit: sha('e') },
+            "-X POST repos/hhenson/alpha/merges",
+            "-X PATCH",
+            1,
+            false,
+        ),
+        (
+            Fact::ReviewRecorded(ReviewVerdict::Approve),
             "repos/hhenson/alpha/pulls/7",
             "/reviews",
+            2,
+            false,
+        ),
+        // The wrapper's guard sees nothing; the one the caller supplied sees the hold.
+        (
+            Fact::MergeClean { commit: sha('e') },
+            "git/ref/heads/codex/q1-x",
+            "git/refs",
+            1,
+            true,
         ),
     ];
-    for (i, (fact, after, stopped)) in cases.into_iter().enumerate() {
+    for (i, (fact, after, stopped, op, caller_only)) in cases.into_iter().enumerate() {
         b.state_del(state::KEY_HOLD).await.unwrap();
-        let run = GithubRun {
-            gh: scripted(&fact),
-        };
+        let run = GithubRun::new(&fact);
         let gh = HoldAfter {
             gh: run.gh,
             bus: &b,
             after,
         };
         let forge = GithubForge::new(&gh, OWNER);
-        let guarded = Guarded::new(&forge, Guard::new(Some(&b), None));
-        let result: crate::Result<()> = match i {
+        let bus_guard = Guard::new(Some(&b), None);
+        let (wrapper, supplied) = if caller_only {
+            (Guard::new(None, None), Fence::new(bus_guard))
+        } else {
+            (bus_guard, Fence::none())
+        };
+        let guarded = Guarded::new(&forge, wrapper);
+        let result: crate::Result<()> = match op {
             0 => guarded
                 .publish_gitlink_commit(
                     REPO,
@@ -185,7 +226,7 @@ async fn a_hold_raised_between_an_entrys_read_and_its_write_stops_the_write() {
                             commit: sha('c'),
                         }],
                     },
-                    &none(),
+                    &supplied,
                 )
                 .await
                 .map(|_| ()),
@@ -198,19 +239,12 @@ async fn a_hold_raised_between_an_entrys_read_and_its_write_stops_the_write() {
                         commit: sha('9'),
                         message: "m".into(),
                     },
-                    &none(),
+                    &supplied,
                 )
                 .await
                 .map(|_| ()),
-            2 => {
-                let thread = "T55".to_string();
-                guarded
-                    .resolve_review_thread(REPO, NUMBER, HEAD, &thread, &none())
-                    .await
-                    .map(|_| ())
-            }
             _ => guarded
-                .submit_review(REPO, NUMBER, HEAD, ReviewVerdict::Approve, "ok", &none())
+                .submit_review(REPO, NUMBER, HEAD, ReviewVerdict::Approve, "ok", &supplied)
                 .await
                 .map(|_| ()),
         };
@@ -226,6 +260,8 @@ async fn a_hold_raised_between_an_entrys_read_and_its_write_stops_the_write() {
         assert!(
             !calls
                 .iter()
+                .skip_while(|c| !c.contains(after))
+                .skip(1)
                 .any(|c| c.contains(stopped) && c.contains("-X ")),
             "case {i}: no write after the hold: {calls:?}"
         );

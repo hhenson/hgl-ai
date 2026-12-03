@@ -2196,7 +2196,9 @@ async fn refused_merge_response_is_durable_and_cancels_immediately() {
     let pr = serde_json::json!({"number":7,"state":"open","merged":false,"merge_commit_sha":null,"mergeable":true,"mergeable_state":"clean","head":{"sha":own,"ref":"car","repo":{"full_name":s.full("alpha")}},"base":{"ref":"main"},"draft":false}).to_string();
     let main = serde_json::json!({"object":{"sha":ahead}}).to_string();
     let gh = FakeGh::default()
+        .on("git/refs --input", "{}")
         .on("-X POST", "")
+        .on("-X PATCH", "{}")
         .on(
             "git/ref/heads/car",
             &serde_json::json!({"object":{"sha":own}}).to_string(),
@@ -2298,6 +2300,7 @@ async fn a_car_branch_that_moved_before_the_merge_is_not_merged_into() {
     let main = serde_json::json!({"object":{"sha":ahead}}).to_string();
     let gh = FakeGh::default()
         .on("-X POST", "")
+        .on("-X PATCH", "{}")
         .on(
             "git/ref/heads/car",
             &serde_json::json!({"object":{"sha":ahead}}).to_string(),
@@ -3060,6 +3063,7 @@ async fn merge_recovery_proves_tree_parents_and_recorded_response() {
             "-X POST",
             &serde_json::json!({"sha":merged,"parents":[{"sha":own},{"sha":ahead}]}).to_string(),
         )
+        .on("-X PATCH", "{}")
         .on(
             "git/ref/heads/car",
             &serde_json::json!({"object":{"sha":own}}).to_string(),
@@ -3195,6 +3199,7 @@ async fn unproven_merge_is_never_reset_or_propagated() {
             "-X POST",
             &serde_json::json!({"sha":merged,"parents":[{"sha":own},{"sha":ahead}]}).to_string(),
         )
+        .on("-X PATCH", "{}")
         .on(
             "git/ref/heads/car",
             &serde_json::json!({"object":{"sha":own}}).to_string(),
@@ -5508,6 +5513,7 @@ async fn three_car_step_builds_then_detects_conflict_after_restart() {
             "-X POST",
             &serde_json::json!({"sha":merged,"parents":[{"sha":one},{"sha":main}]}).to_string(),
         )
+        .on("-X PATCH", "{}")
         .on(
             "git/ref/heads/one",
             &serde_json::json!({"object":{"sha":one}}).to_string(),
@@ -5700,6 +5706,7 @@ async fn changed_gate_refuses_merge_before_post() {
             "-X POST",
             &serde_json::json!({"sha":merged,"parents":[{"sha":one},{"sha":main}]}).to_string(),
         )
+        .on("-X PATCH", "{}")
         .on(
             "git/ref/heads/car",
             &serde_json::json!({"object":{"sha":one}}).to_string(),
@@ -6111,6 +6118,7 @@ async fn one_pass_builds_successive_clean_cars_after_read_back() {
         serde_json::json!({"tree":{"sha":tree_two},"parents":[{"sha":two},{"sha":merge_one}]})
             .to_string();
     let mut gh = FakeGh::default()
+        .on("git/refs --input", "{}")
         .once(
             "-X POST",
             &serde_json::json!({"sha":merge_one,"parents":[{"sha":one},{"sha":main}]}).to_string(),
@@ -6120,10 +6128,12 @@ async fn one_pass_builds_successive_clean_cars_after_read_back() {
             &serde_json::json!({"sha":merge_two,"parents":[{"sha":two},{"sha":merge_one}]})
                 .to_string(),
         )
+        .on("-X PATCH", "{}")
         .on(
             "git/ref/heads/one",
             &serde_json::json!({"object":{"sha":one}}).to_string(),
         )
+        .on("-X PATCH", "{}")
         .on(
             "git/ref/heads/two",
             &serde_json::json!({"object":{"sha":two}}).to_string(),
@@ -6206,8 +6216,12 @@ async fn one_pass_builds_successive_clean_cars_after_read_back() {
     assert_eq!(snap.train.cars[0].head, merge_one);
     assert_eq!(snap.train.cars[1].head, merge_two);
     assert_eq!(
-        gh.calls().iter().filter(|c| c.contains("-X POST")).count(),
-        2
+        gh.calls()
+            .iter()
+            .filter(|c| c.contains("-X POST") && c.ends_with("/merges --input -"))
+            .count(),
+        2,
+        "one merge request for each car, however often the pass was resumed"
     );
     lock.release().await;
 }

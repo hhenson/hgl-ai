@@ -10,12 +10,11 @@
 use chrono::{TimeZone, Utc};
 
 use super::{
-    BranchMerge, BranchMergeOutcome, CommentOutcome, Forge as _, ForgeWrite, Gitlink,
+    BranchMerge, BranchMergeOutcome, CommentOutcome, Fence, Forge as _, ForgeWrite, Gitlink,
     GitlinkCommit, NewIssue, NewPullRequest, Rerun, ReviewSubmission, ReviewVerdict, ThreadReply,
     ThreadResolution,
 };
 use crate::Error;
-use crate::guard::Guard;
 
 pub(crate) const REPO: &str = "alpha";
 pub(crate) const NUMBER: u64 = 7;
@@ -73,17 +72,21 @@ pub(crate) enum Fact {
     },
     MergeRefused,
     MergeDestinationMoved,
-    /// A push came between the check and the merge: it lands on another head.
-    MergeLandedOnAnotherHead {
-        commit: String,
-    },
+    /// A push comes after the branch was read and before the merge is applied to it: the
+    /// branch then holds something the merge does not contain.
+    MergeDestinationMovesDuringMerge,
     MergeAnsweredWithoutCommit,
     ThreadOpen,
     ThreadResolved,
     ThreadMissing,
     /// The thread is open and the pull request holds [`OTHER`].
     PullHoldsAnotherHead,
-    ReviewRecorded,
+    /// A push lands after the pull request and its threads were read.
+    ThreadHeadMovesAfterRead,
+    /// The forge records the review as asked.
+    ReviewRecorded(ReviewVerdict),
+    /// The forge records an approval whatever was asked.
+    ReviewRecordedAsApproval,
     /// The forge records the review on another commit than asked.
     ReviewRecordedElsewhere,
     IssueNew {
@@ -91,6 +94,14 @@ pub(crate) enum Fact {
     },
     /// An earlier attempt with the same key made this issue.
     IssueEarlier {
+        number: u64,
+    },
+    /// Another author's issue carries the same marker line.
+    IssueEarlierByAnotherAuthor {
+        number: u64,
+    },
+    /// The writer's issue quotes the marker inside a sentence, not on a line of its own.
+    IssueQuotingTheMarker {
         number: u64,
     },
     IssueAnsweredWithoutNumber,
@@ -110,6 +121,8 @@ pub(crate) trait Run {
     fn writes(&self) -> usize;
     /// Of those, requests that make or move a branch.
     fn branch_moves(&self) -> usize;
+    /// Requests that changed the merge destination ([`MERGE_BRANCH`]) and were accepted.
+    fn destination_updates(&self) -> usize;
     /// The ID of an open or resolved thread of pull request [`NUMBER`] (`ReviewThread::id`).
     fn thread(&self) -> String;
     /// A thread ID that no thread of pull request [`NUMBER`] has (another pull request's).
@@ -121,8 +134,8 @@ pub(crate) trait Harness {
     fn run(&self, fact: Fact) -> Self::R;
 }
 
-fn none() -> Guard<'static> {
-    Guard::new(None, None)
+fn none() -> Fence<'static> {
+    Fence::none()
 }
 
 fn new_pull() -> NewPullRequest {
@@ -367,7 +380,7 @@ pub(crate) async fn branch_merges<H: Harness>(h: &H) {
         .await
         .unwrap();
     assert_eq!(outcome, BranchMergeOutcome::Merged { commit: sha('e') });
-    assert_eq!(run.writes(), 1);
+    assert_eq!(run.destination_updates(), 1);
 
     let run = h.run(Fact::MergeRefused);
     let outcome = run
@@ -376,6 +389,7 @@ pub(crate) async fn branch_merges<H: Harness>(h: &H) {
         .await
         .unwrap();
     assert_eq!(outcome, BranchMergeOutcome::Refused);
+    assert_eq!(run.destination_updates(), 0);
 
     // The branch moved before the merge: nothing is written.
     let run = h.run(Fact::MergeDestinationMoved);
@@ -387,14 +401,16 @@ pub(crate) async fn branch_merges<H: Harness>(h: &H) {
     assert_eq!(outcome, BranchMergeOutcome::Moved);
     assert_eq!(run.writes(), 0);
 
-    // A push came between check and merge: never reported as the merge asked for.
-    let run = h.run(Fact::MergeLandedOnAnotherHead { commit: sha('e') });
+    // A push came after the branch was read: the update of the branch is conditional on the
+    // expected head, so the branch is left as the push made it, and the merge is not reported.
+    let run = h.run(Fact::MergeDestinationMovesDuringMerge);
     let outcome = run
         .forge()
         .merge_into_branch(REPO, &merge(), &none())
         .await
         .unwrap();
-    assert_eq!(outcome, BranchMergeOutcome::Diverged { commit: sha('e') });
+    assert_eq!(outcome, BranchMergeOutcome::Moved);
+    assert_eq!(run.destination_updates(), 0);
 
     let run = h.run(Fact::MergeAnsweredWithoutCommit);
     assert!(
@@ -403,6 +419,7 @@ pub(crate) async fn branch_merges<H: Harness>(h: &H) {
             .await
             .is_err()
     );
+    assert_eq!(run.destination_updates(), 0);
 
     let run = h.run(Fact::MergeClean { commit: sha('e') });
     let mut bad = merge();
@@ -416,43 +433,45 @@ pub(crate) async fn branch_merges<H: Harness>(h: &H) {
     assert_eq!(run.writes(), 0);
 }
 
+/// A provider that cannot make a thread mutation conditional on the head returns the typed
+/// refusal before writing (FORGE-2); one that can returns the result the fact stands for.
+fn refused<T: std::fmt::Debug>(r: &crate::Result<T>) -> bool {
+    matches!(r, Err(Error::Unsupported(_)))
+}
+
 pub(crate) async fn threads<H: Harness>(h: &H) {
     let run = h.run(Fact::ThreadOpen);
     let r = run
         .forge()
         .resolve_review_thread(REPO, NUMBER, HEAD, &run.thread(), &none())
-        .await
-        .unwrap();
-    assert_eq!(r, ThreadResolution::Resolved);
-    assert_eq!(run.writes(), 1);
+        .await;
+    assert!(
+        refused(&r) && run.writes() == 0
+            || matches!(r, Ok(ThreadResolution::Resolved)) && run.writes() == 1,
+        "{r:?}"
+    );
 
     // A retry on a resolved thread writes nothing.
     let run = h.run(Fact::ThreadResolved);
     let r = run
         .forge()
         .resolve_review_thread(REPO, NUMBER, HEAD, &run.thread(), &none())
-        .await
-        .unwrap();
-    assert_eq!(r, ThreadResolution::AlreadyResolved);
+        .await;
+    assert!(
+        refused(&r) || matches!(r, Ok(ThreadResolution::AlreadyResolved)),
+        "{r:?}"
+    );
     assert_eq!(run.writes(), 0);
 
     let run = h.run(Fact::ThreadMissing);
     let r = run
         .forge()
         .resolve_review_thread(REPO, NUMBER, HEAD, &run.thread(), &none())
-        .await
-        .unwrap();
-    assert_eq!(r, ThreadResolution::NotFound);
-    assert_eq!(run.writes(), 0);
-
-    // Exact head: another head is not the finding's, and nothing is written.
-    let run = h.run(Fact::PullHoldsAnotherHead);
-    let r = run
-        .forge()
-        .resolve_review_thread(REPO, NUMBER, HEAD, &run.thread(), &none())
-        .await
-        .unwrap();
-    assert_eq!(r, ThreadResolution::HeadMoved { head: OTHER.into() });
+        .await;
+    assert!(
+        refused(&r) || matches!(r, Ok(ThreadResolution::NotFound)),
+        "{r:?}"
+    );
     assert_eq!(run.writes(), 0);
 
     // A thread of another pull request is not this one's to resolve.
@@ -460,9 +479,11 @@ pub(crate) async fn threads<H: Harness>(h: &H) {
     let r = run
         .forge()
         .resolve_review_thread(REPO, NUMBER, HEAD, &run.foreign_thread(), &none())
-        .await
-        .unwrap();
-    assert_eq!(r, ThreadResolution::NotFound);
+        .await;
+    assert!(
+        refused(&r) || matches!(r, Ok(ThreadResolution::NotFound)),
+        "{r:?}"
+    );
     assert_eq!(run.writes(), 0);
     assert!(
         run.forge()
@@ -472,28 +493,49 @@ pub(crate) async fn threads<H: Harness>(h: &H) {
     );
     assert_eq!(run.writes(), 0);
 
+    // Exact head: another head is not the finding's, whether it was held already or came
+    // after the pull request and its threads were read. Nothing is written either way.
+    for fact in [Fact::PullHoldsAnotherHead, Fact::ThreadHeadMovesAfterRead] {
+        let run = h.run(fact.clone());
+        let r = run
+            .forge()
+            .resolve_review_thread(REPO, NUMBER, HEAD, &run.thread(), &none())
+            .await;
+        assert!(
+            refused(&r) || matches!(&r, Ok(ThreadResolution::HeadMoved { .. })),
+            "{fact:?}: {r:?}"
+        );
+        assert_eq!(run.writes(), 0, "{fact:?}");
+        let r = run
+            .forge()
+            .reply_to_review_thread(REPO, NUMBER, HEAD, &run.thread(), "fixed", &none())
+            .await;
+        assert!(
+            refused(&r) || matches!(&r, Ok(ThreadReply::HeadMoved { .. })),
+            "{fact:?}: {r:?}"
+        );
+        assert_eq!(run.writes(), 0, "{fact:?}");
+    }
+
     let run = h.run(Fact::ThreadOpen);
     let r = run
         .forge()
         .reply_to_review_thread(REPO, NUMBER, HEAD, &run.thread(), "fixed", &none())
-        .await
-        .unwrap();
-    assert!(matches!(r, ThreadReply::Posted(_)), "{r:?}");
-    assert_eq!(run.writes(), 1);
+        .await;
+    assert!(
+        refused(&r) && run.writes() == 0
+            || matches!(r, Ok(ThreadReply::Posted(_))) && run.writes() == 1,
+        "{r:?}"
+    );
     let run = h.run(Fact::ThreadMissing);
     let r = run
         .forge()
         .reply_to_review_thread(REPO, NUMBER, HEAD, &run.thread(), "fixed", &none())
-        .await
-        .unwrap();
-    assert_eq!(r, ThreadReply::NotFound);
-    let run = h.run(Fact::PullHoldsAnotherHead);
-    let r = run
-        .forge()
-        .reply_to_review_thread(REPO, NUMBER, HEAD, &run.thread(), "fixed", &none())
-        .await
-        .unwrap();
-    assert_eq!(r, ThreadReply::HeadMoved { head: OTHER.into() });
+        .await;
+    assert!(
+        refused(&r) || matches!(r, Ok(ThreadReply::NotFound)),
+        "{r:?}"
+    );
     assert_eq!(run.writes(), 0);
 }
 
@@ -503,7 +545,7 @@ pub(crate) async fn reviews<H: Harness>(h: &H) {
         (ReviewVerdict::RequestChanges, "findings"),
         (ReviewVerdict::Comment, "note"),
     ] {
-        let run = h.run(Fact::ReviewRecorded);
+        let run = h.run(Fact::ReviewRecorded(verdict));
         let r = run
             .forge()
             .submit_review(REPO, NUMBER, HEAD, verdict, body, &none())
@@ -514,6 +556,17 @@ pub(crate) async fn reviews<H: Harness>(h: &H) {
             "{verdict:?}: {r:?}"
         );
         assert_eq!(run.writes(), 1);
+    }
+    // What was recorded is what was asked for: an approval is not a request for changes.
+    for verdict in [ReviewVerdict::RequestChanges, ReviewVerdict::Comment] {
+        let run = h.run(Fact::ReviewRecordedAsApproval);
+        assert!(
+            run.forge()
+                .submit_review(REPO, NUMBER, HEAD, verdict, "findings", &none())
+                .await
+                .is_err(),
+            "{verdict:?} recorded as an approval is not submitted"
+        );
     }
     let run = h.run(Fact::ReviewRecordedElsewhere);
     assert!(
@@ -552,6 +605,22 @@ pub(crate) async fn issues<H: Harness>(h: &H) {
         .unwrap();
     assert_eq!((made.number, made.created), (9, false));
     assert_eq!(run.writes(), 0);
+
+    // But only one this writer made, with the marker on a line of its own: another author's
+    // issue, or a quotation of the marker, is not an earlier attempt.
+    for fact in [
+        Fact::IssueEarlierByAnotherAuthor { number: 9 },
+        Fact::IssueQuotingTheMarker { number: 9 },
+    ] {
+        let run = h.run(fact.clone());
+        let made = run
+            .forge()
+            .create_issue(REPO, &issue(), &none())
+            .await
+            .unwrap();
+        assert!(made.created, "{fact:?}");
+        assert_eq!(run.writes(), 1, "{fact:?}");
+    }
 
     let run = h.run(Fact::IssueAnsweredWithoutNumber);
     assert!(

@@ -26,6 +26,45 @@ use crate::Result;
 use crate::exec::Gh;
 use crate::guard::Guard;
 
+/// The checks made right before each write of an entry that reads first or writes more than
+/// once: every guard in it must pass, each time. A caller passes the guard of the landing or
+/// operation it runs in; [`Guarded`] adds its own, so neither is replaced by the other.
+#[derive(Clone, Default)]
+pub struct Fence<'a> {
+    guards: Vec<Guard<'a>>,
+}
+
+impl<'a> Fence<'a> {
+    /// Nothing to check (a dry run, or a write outside a landing).
+    pub fn none() -> Fence<'static> {
+        Fence { guards: Vec::new() }
+    }
+
+    pub fn new(guard: Guard<'a>) -> Fence<'a> {
+        Fence {
+            guards: vec![guard],
+        }
+    }
+
+    /// This fence and `guard` too.
+    pub fn with<'b>(&self, guard: Guard<'b>) -> Fence<'b>
+    where
+        'a: 'b,
+    {
+        let mut guards: Vec<Guard<'b>> = self.guards.to_vec();
+        guards.push(guard);
+        Fence { guards }
+    }
+
+    /// Right before the write `before`: each guard's lease confirmed ours, then its hold read.
+    pub async fn check(&self, before: &str) -> Result<()> {
+        for guard in &self.guards {
+            guard.check(before).await?;
+        }
+        Ok(())
+    }
+}
+
 /// A comment the forge accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostedComment {
@@ -107,12 +146,9 @@ pub enum BranchMergeOutcome {
     /// The forge would not make the merge (a conflict, or a branch or commit that is gone).
     /// Nothing was written.
     Refused,
-    /// The branch held another head than expected. Nothing was written.
+    /// The branch held another head than expected, before or during the merge. The branch
+    /// was not changed: the update to it is conditional on the expected head.
     Moved,
-    /// The forge has no conditional update, and a push came between the check and the merge:
-    /// the merge was written on another head. The caller re-reads the branch and does not
-    /// treat it as its own merge.
-    Diverged { commit: String },
 }
 
 /// What resolving a review thread did. The thread is named by its [`super::ReviewThread::id`]
@@ -196,7 +232,7 @@ pub trait ForgeWrite: Forge {
         &self,
         repo: &str,
         merge: &BranchMerge,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> impl Future<Output = Result<BranchMergeOutcome>> + Send;
 
     /// Post a comment, or report that the forge declined this identity (nothing written).
@@ -258,21 +294,26 @@ pub trait ForgeWrite: Forge {
         &self,
         repo: &str,
         commit: &GitlinkCommit,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> impl Future<Output = Result<PublishedBranch>> + Send;
 
-    /// Mark a review thread resolved, if the pull request still holds `expected_head`.
-    /// A retry on a resolved thread writes nothing. Who may resolve is the caller's to check.
+    /// Mark a review thread resolved, if the pull request still holds `expected_head` at the
+    /// moment of the mutation. A provider that cannot make the mutation conditional on the
+    /// head returns `Error::Unsupported` before writing anything (FORGE-2); it never reports
+    /// success for a thread resolved on a moved head. A retry on a resolved thread writes
+    /// nothing. Who may resolve is the caller's to check.
     fn resolve_review_thread(
         &self,
         repo: &str,
         number: u64,
         expected_head: &str,
         thread: &str,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> impl Future<Output = Result<ThreadResolution>> + Send;
 
-    /// Reply on a review thread, if the pull request still holds `expected_head`.
+    /// Reply on a review thread, if the pull request still holds `expected_head` at the
+    /// moment of the reply; `Error::Unsupported`, before writing, where a provider cannot
+    /// make that condition part of the write (as for resolving).
     fn reply_to_review_thread(
         &self,
         repo: &str,
@@ -280,7 +321,7 @@ pub trait ForgeWrite: Forge {
         expected_head: &str,
         thread: &str,
         body: &str,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> impl Future<Output = Result<ThreadReply>> + Send;
 
     /// Record a review of the pull request at `expected_head`, or say it moved. A review the
@@ -292,7 +333,7 @@ pub trait ForgeWrite: Forge {
         expected_head: &str,
         verdict: ReviewVerdict,
         body: &str,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> impl Future<Output = Result<ReviewSubmission>> + Send;
 
     /// Open an issue for an operation key, or find the one an earlier attempt opened.
@@ -300,7 +341,7 @@ pub trait ForgeWrite: Forge {
         &self,
         repo: &str,
         issue: &NewIssue,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> impl Future<Output = Result<CreatedIssue>> + Send;
 
     /// Ask for the latest run of check `name` at `head` to run again.
@@ -309,7 +350,7 @@ pub trait ForgeWrite: Forge {
         repo: &str,
         head: &str,
         name: &str,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> impl Future<Output = Result<Rerun>> + Send;
 }
 
@@ -318,7 +359,7 @@ impl<G: Gh> ForgeWrite for Adapter<'_, G> {
         &self,
         repo: &str,
         merge: &BranchMerge,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<BranchMergeOutcome> {
         match self {
             Self::Github(f) => f.merge_into_branch(repo, merge, fence).await,
@@ -380,7 +421,7 @@ impl<G: Gh> ForgeWrite for Adapter<'_, G> {
         &self,
         repo: &str,
         commit: &GitlinkCommit,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<PublishedBranch> {
         match self {
             Self::Github(f) => f.publish_gitlink_commit(repo, commit, fence).await,
@@ -393,7 +434,7 @@ impl<G: Gh> ForgeWrite for Adapter<'_, G> {
         number: u64,
         expected_head: &str,
         thread: &str,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<ThreadResolution> {
         match self {
             Self::Github(f) => {
@@ -410,7 +451,7 @@ impl<G: Gh> ForgeWrite for Adapter<'_, G> {
         expected_head: &str,
         thread: &str,
         body: &str,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<ThreadReply> {
         match self {
             Self::Github(f) => {
@@ -427,7 +468,7 @@ impl<G: Gh> ForgeWrite for Adapter<'_, G> {
         expected_head: &str,
         verdict: ReviewVerdict,
         body: &str,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<ReviewSubmission> {
         match self {
             Self::Github(f) => {
@@ -441,7 +482,7 @@ impl<G: Gh> ForgeWrite for Adapter<'_, G> {
         &self,
         repo: &str,
         issue: &NewIssue,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<CreatedIssue> {
         match self {
             Self::Github(f) => f.create_issue(repo, issue, fence).await,
@@ -453,7 +494,7 @@ impl<G: Gh> ForgeWrite for Adapter<'_, G> {
         repo: &str,
         head: &str,
         name: &str,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<Rerun> {
         match self {
             Self::Github(f) => f.rerun_check(repo, head, name, fence).await,
@@ -461,20 +502,20 @@ impl<G: Gh> ForgeWrite for Adapter<'_, G> {
     }
 }
 
-/// [`Guarded`] checks the lease and hold at entry and hands its own guard to the provider,
-/// which checks it again right before each write of an entry that reads first or writes
-/// more than once. The guard a caller passes is checked once at entry and then replaced.
+/// [`Guarded`] checks the lease and hold at entry and hands its own guard to the provider
+/// with the caller's fence, so the provider checks both right before each write of an entry
+/// that reads first or writes more than once; neither guard replaces the other.
 impl<F: ForgeWrite> ForgeWrite for Guarded<'_, F> {
     async fn merge_into_branch(
         &self,
         repo: &str,
         merge: &BranchMerge,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<BranchMergeOutcome> {
         fence.check("merging into branch").await?;
         self.guard().check("merging into branch").await?;
         self.forge()
-            .merge_into_branch(repo, merge, self.guard())
+            .merge_into_branch(repo, merge, &fence.with(*self.guard()))
             .await
     }
 
@@ -528,12 +569,12 @@ impl<F: ForgeWrite> ForgeWrite for Guarded<'_, F> {
         &self,
         repo: &str,
         commit: &GitlinkCommit,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<PublishedBranch> {
         fence.check("publishing branch commit").await?;
         self.guard().check("publishing branch commit").await?;
         self.forge()
-            .publish_gitlink_commit(repo, commit, self.guard())
+            .publish_gitlink_commit(repo, commit, &fence.with(*self.guard()))
             .await
     }
 
@@ -543,12 +584,18 @@ impl<F: ForgeWrite> ForgeWrite for Guarded<'_, F> {
         number: u64,
         expected_head: &str,
         thread: &str,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<ThreadResolution> {
         fence.check("resolving review thread").await?;
         self.guard().check("resolving review thread").await?;
         self.forge()
-            .resolve_review_thread(repo, number, expected_head, thread, self.guard())
+            .resolve_review_thread(
+                repo,
+                number,
+                expected_head,
+                thread,
+                &fence.with(*self.guard()),
+            )
             .await
     }
 
@@ -559,12 +606,19 @@ impl<F: ForgeWrite> ForgeWrite for Guarded<'_, F> {
         expected_head: &str,
         thread: &str,
         body: &str,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<ThreadReply> {
         fence.check("replying on review thread").await?;
         self.guard().check("replying on review thread").await?;
         self.forge()
-            .reply_to_review_thread(repo, number, expected_head, thread, body, self.guard())
+            .reply_to_review_thread(
+                repo,
+                number,
+                expected_head,
+                thread,
+                body,
+                &fence.with(*self.guard()),
+            )
             .await
     }
 
@@ -575,12 +629,19 @@ impl<F: ForgeWrite> ForgeWrite for Guarded<'_, F> {
         expected_head: &str,
         verdict: ReviewVerdict,
         body: &str,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<ReviewSubmission> {
         fence.check("submitting review").await?;
         self.guard().check("submitting review").await?;
         self.forge()
-            .submit_review(repo, number, expected_head, verdict, body, self.guard())
+            .submit_review(
+                repo,
+                number,
+                expected_head,
+                verdict,
+                body,
+                &fence.with(*self.guard()),
+            )
             .await
     }
 
@@ -588,11 +649,13 @@ impl<F: ForgeWrite> ForgeWrite for Guarded<'_, F> {
         &self,
         repo: &str,
         issue: &NewIssue,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<CreatedIssue> {
         fence.check("creating issue").await?;
         self.guard().check("creating issue").await?;
-        self.forge().create_issue(repo, issue, self.guard()).await
+        self.forge()
+            .create_issue(repo, issue, &fence.with(*self.guard()))
+            .await
     }
 
     async fn rerun_check(
@@ -600,12 +663,12 @@ impl<F: ForgeWrite> ForgeWrite for Guarded<'_, F> {
         repo: &str,
         head: &str,
         name: &str,
-        fence: &Guard<'_>,
+        fence: &Fence<'_>,
     ) -> Result<Rerun> {
         fence.check("re-running check").await?;
         self.guard().check("re-running check").await?;
         self.forge()
-            .rerun_check(repo, head, name, self.guard())
+            .rerun_check(repo, head, name, &fence.with(*self.guard()))
             .await
     }
 }

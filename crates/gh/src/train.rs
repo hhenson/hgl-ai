@@ -1891,7 +1891,7 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
                 commit: ahead.to_string(),
                 message: format!("Train merge for #{} (own {})", car.pr, car.own),
             },
-            &crate::guard::Guard::new(Some(bus), Some(lock)),
+            &crate::forge::Fence::new(crate::guard::Guard::new(Some(bus), Some(lock))),
         )
         .await?;
     let refused = matches!(merged, crate::forge::BranchMergeOutcome::Refused);
@@ -1900,11 +1900,6 @@ pub async fn merge_car<G: crate::exec::Gh, I: Inspect>(
         crate::forge::BranchMergeOutcome::Refused => None,
         crate::forge::BranchMergeOutcome::Moved => {
             return Err(Error::Invalid("train heads changed before merge".into()));
-        }
-        crate::forge::BranchMergeOutcome::Diverged { .. } => {
-            return Err(Error::Invalid(
-                "train car head changed during the merge".into(),
-            ));
         }
     };
     let pending = snapshot.train.pending.as_mut().expect("intent recorded");
