@@ -385,3 +385,28 @@ memcap_gb = 32
 time = "10m"
 parser = "lines"
 needs = ["tool:cargo", "tool:nats-server", "tool:git"]
+
+[[step]]
+name = "forge-dump-check"
+# The offline count and number check of a Forgejo dump, on synthetic fixtures (hgl-ai#827).
+run = "python3 -I -B -W error::ResourceWarning -m unittest discover -s ci -p test_forge_dump_check.py"
+platforms = ["linux", "macos"]
+paths = ["ci/forge-dump-check.py", "ci/test_forge_dump_check.py", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "5m"
+parser = "lines"
+needs = ["tool:python3"]
+
+[[step]]
+name = "forge-api-spike"
+# The points of design 12.11 on a disposable local forge (hgl-ai#827): its own scratch
+# directory under TMPDIR, a loopback port, nothing outside it. One JSON line per probe is the
+# evidence; a probe that finds the forge lacks a feature is a result, not a failed step.
+# Forgejo ships Linux builds only.
+run = 'rm -rf "$TMPDIR/forge-api-spike" && python3 -I ci/forge-api-spike.py "$TMPDIR/forge-api-spike"'
+platforms = ["linux"]
+paths = ["ci/forge-api-spike.py", "recipes/hgl-ai.toml"]
+memcap_gb = 32
+time = "15m"
+parser = "lines"
+needs = ["tool:python3", "tool:forgejo", "tool:git"]

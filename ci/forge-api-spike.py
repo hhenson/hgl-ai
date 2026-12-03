@@ -17,7 +17,8 @@ this host, loopback, no TLS; it says nothing about the fleet's own forge or its 
 
     python3 -I ci/forge-api-spike.py DIR [--forgejo BIN] [--seconds 5] [--writers 1,4,16]
 
-DIR must be empty or absent. Nothing outside it is written. The pull-request, review and
+DIR must not exist. Exit 0 once the probes ran, whatever they found (`--strict`: 1 when one
+is `failed`); 3 with no `forgejo` binary. Nothing outside it is written. The pull-request, review and
 issue probes call only the API; `resolved` also signs in as a browser would, because the
 forge's web page is the only place a conversation is resolved.
 """
@@ -319,6 +320,7 @@ def main():
     ap.add_argument("--forgejo", default=shutil.which("forgejo"))
     ap.add_argument("--seconds", type=float, default=5)
     ap.add_argument("--writers", default="1,4,16")
+    ap.add_argument("--strict", action="store_true", help="exit 1 when a probe's result is failed")
     a = ap.parse_args()
     if not a.forgejo:
         print(json.dumps({"probe": "all", "result": "unverified", "evidence": "no forgejo binary"}))
@@ -342,7 +344,9 @@ def main():
             print(json.dumps({"probe": name, "result": result, "evidence": ev}), flush=True)
     finally:
         f.stop()
-    return worst
+    # A `failed` probe is a finding the forge gave, not a broken run: only --strict turns it
+    # into an exit status. A forge that did not start, or no binary, never gets here.
+    return worst if a.strict else 0
 
 
 if __name__ == "__main__":
