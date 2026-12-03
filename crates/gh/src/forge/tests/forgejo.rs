@@ -7,9 +7,10 @@ use std::sync::Arc;
 use base64::Engine as _;
 
 use super::*;
-use crate::forge::LabelAction;
 use crate::forge::forgejo::ForgejoForge;
 use crate::forge::forgejo::transport::scripted::Scripted;
+use crate::forge::{DiffFileStat, LabelAction, NoLandingChecks, ReviewState};
+use crate::guard::Guard;
 
 const WEB: &str = "https://forge.example.test/forge";
 const API: &str = "https://forge.example.test/forge/api/v1";
@@ -123,11 +124,12 @@ fn sha(c: char) -> String {
 // Shared conformance cases (super::conformance), unchanged
 // ---------------------------------------------------------------------------------------
 
-/// PC-1 through the port: a moved head is refused at gate entry and at landing before any
-/// write; an advanced `main` is refused the same way. A push after an existing owner
-/// approval stops at the dismissal, which this slice cannot make, before any merge.
+/// PC-1, the read half (architect ruling B on #832): a moved head is refused at gate entry
+/// through the Forgejo provider. The landing half needs `merge_at_head` (slice 3c): until
+/// then a landing on Forgejo stops at `cannot satisfy merge_at_head` with no request at all,
+/// whether the head or `main` moved. The shared end-to-end cases run in 3c.
 #[tokio::test]
-async fn forgejo_conformance_pc1_moved_head_and_base() {
+async fn forgejo_pc1_moved_head_refused_at_the_gate_and_landing_fails_closed() {
     let target = LandingTarget::from_full("org-alpha/alpha", 7, HEAD).unwrap();
     let gate = forgejo(
         script()
@@ -138,70 +140,47 @@ async fn forgejo_conformance_pc1_moved_head_and_base() {
                 &commit(OTHER_HEAD, &[MAIN]).to_string(),
             ),
     );
-    // Seen at the first confirmation: no approval exists yet.
-    let race_first = forgejo(
-        script()
-            .page(&format!("{R}/pulls/7/reviews?limit=50"), "[]", 0, None)
-            .ok(&format!("{R}/pulls/7"), &pr(7, OTHER_HEAD).to_string())
-            .ok(&format!("{R}/branches/main"), &branch(MAIN)),
-    );
-    conformance::assert_pc1_moved_head_refused(&gate.f, &race_first.f, &target, MAIN, OTHER_HEAD)
-        .await;
-    // After the owner's approval at HEAD: the predecessor check passes, then the
-    // confirmation before merging sees the push and must dismiss the approval.
-    let approval = json!([{
-        "id": 42, "state": "APPROVED", "dismissed": false, "commit_id": HEAD,
-        "body": merge::APPROVAL_BODY, "user": {"login": "org-alpha"}
-    }]);
-    let race_after = forgejo(
-        script()
-            .page(
-                &format!("{R}/pulls/7/reviews?limit=50"),
-                &approval.to_string(),
-                1,
-                None,
-            )
-            .page(&format!("{R}/pulls?state=open&limit=50"), "[]", 0, None)
-            .ok(&format!("{R}/pulls/7/reviews/42"), &approval[0].to_string())
-            .ok(&format!("{R}/pulls/7"), &pr(7, OTHER_HEAD).to_string())
-            .ok(&format!("{R}/branches/main"), &branch(MAIN)),
-    );
-    // NOT THE SHARED CASE (slice 3c): dismissing that stale approval is a landing write, so
-    // the provider cannot satisfy it and the landing stops there, before any merge.
-    let err = merge::approve_and_merge_with_forge(
-        &race_after.f,
-        &target,
-        MAIN,
+    let s = without_receipts(settings(), &["alpha"]);
+    let moved = gate.f.fetch_pr("alpha", 7).await.unwrap();
+    assert_eq!(moved.head, OTHER_HEAD);
+    let out = gate::evaluate_with_forge(
+        &gate.f,
+        &s,
+        None,
+        "alpha",
+        7,
+        HEAD,
+        moved,
+        &Opts::default(),
+        false,
         None,
         None,
-        tokio::time::Instant::now() + Duration::from_secs(1),
-        Duration::from_millis(10),
     )
     .await
-    .unwrap_err();
-    assert!(
-        matches!(err, Error::Unsupported(ref op) if op == "dismiss_landing_approval"),
-        "{err}"
-    );
+    .unwrap();
+    assert_eq!(out.kind(), Kind::Blocked);
+    assert!(out.line.contains("head moved"), "{}", out.line);
 
-    let moved_main = forgejo(
-        script()
-            .page(&format!("{R}/pulls/7/reviews?limit=50"), "[]", 0, None)
-            .ok(&format!("{R}/pulls/7"), &pr(7, HEAD).to_string())
-            .ok(&format!("{R}/branches/main"), &branch(MOVED_MAIN)),
-    );
-    conformance::assert_pc1_moved_base_refused(&moved_main.f, &target, MAIN).await;
-
-    for fx in [&gate, &race_first, &race_after, &moved_main] {
-        assert!(fx.t.all_authenticated());
+    for main in [MAIN, MOVED_MAIN] {
+        let landing = forgejo(script());
+        let err = merge::approve_and_merge_with_forge(
+            &landing.f,
+            &target,
+            main,
+            None,
+            None,
+            tokio::time::Instant::now() + Duration::from_secs(1),
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap_err();
         assert!(
-            fx.t.calls()
-                .iter()
-                .all(|c| !c.contains("/merge") && !c.contains("dismissals")),
-            "a moved head or base must reach no landing write: {:?}",
-            fx.t.calls()
+            matches!(err, Error::Unsupported(ref op) if op == "merge_at_head"),
+            "{err}"
         );
+        assert!(landing.t.calls().is_empty(), "{:?}", landing.t.calls());
     }
+    assert!(gate.t.all_authenticated());
 }
 
 /// Malformed parents never decode or match; a malformed tree entry never waives builds.
@@ -287,16 +266,36 @@ async fn forgejo_conformance_complete_and_incomplete_gate_evidence() {
             )
             .ok(&tree_url(MAIN, 2, true), &tree(MAIN, 2, 3, &[])),
     );
-    // STUBBED SLOT (#829 comment 28725, item 1): TierComparisonLimit is GitHub's 300-file
-    // comparison cap, which Forgejo does not have. Forgejo's `compare_diff_stats` answers
-    // from a matching pull request or is `cannot satisfy`
-    // (`diff_stats_from_the_matching_pull_request`). The stub fills only that slot.
-    let stub = StubForge::ready();
-    *stub.compare_diff_stats_res.lock().unwrap() = Err(Error::TierComparisonLimit);
+    // The tier slot (#859 at 520a4778): pull_diff_stats against a moved `main` whose merge
+    // base differs from the pull request's is incomplete, never a partial list.
+    let tier = forgejo(
+        script()
+            .page(
+                &range_url(MOVED_MAIN, HEAD),
+                &json!([commit(HEAD, &[&sha('9')])]).to_string(),
+                1,
+                None,
+            )
+            .ok(&format!("{R}/pulls/7"), &pr(7, HEAD).to_string())
+            .page(
+                &format!("{R}/pulls/7/files?limit=50"),
+                &json!([
+                    {"filename": "a.rs", "status": "changed", "additions": 2, "deletions": 1},
+                    {"filename": "b.rs", "status": "added", "additions": 1, "deletions": 0}
+                ])
+                .to_string(),
+                2,
+                None,
+            ),
+    );
     conformance::assert_complete_gate_evidence(
-        &checks.f, &threads.f, &capped.f, &capped.f, &stub, "alpha",
+        &checks.f, &threads.f, &capped.f, &capped.f, &tier.f, "alpha",
     )
     .await;
+    assert!(matches!(
+        tier.f.pull_diff_stats("alpha", 7, MOVED_MAIN, HEAD).await,
+        Err(Error::IncompleteComparison(_))
+    ));
 
     let empty_cont = forgejo(
         script()
@@ -728,27 +727,21 @@ async fn pull_request_files_are_complete_and_match_changed_files() {
     assert!(e.to_string().contains("moved"), "{e}");
 }
 
-/// Line counts come from an open pull request with the same head and merge base, checked
-/// against its totals; with none, the entry is not satisfied.
+/// Ruling A on #832: line counts come from the pull request's own diff when the requested
+/// comparison has its merge base, checked against its totals and bound to its head.
 #[tokio::test]
-async fn diff_stats_from_the_matching_pull_request() {
+async fn diff_stats_from_the_pull_request_with_the_same_merge_base() {
     let files = json!([
         {"filename": "a.rs", "status": "changed", "additions": 2, "deletions": 1},
         {"filename": "new.rs", "status": "renamed", "previous_filename": "old.rs",
          "additions": 1, "deletions": 0}
     ]);
-    let open = json!([pr(9, OTHER_HEAD), pr(7, HEAD)]);
+    // `main` moved ahead of the pull request's base; the merge base is still MAIN.
     let base = |s: Scripted| {
         s.page(
             &range_url(MOVED_MAIN, HEAD),
             &json!([commit(HEAD, &[MAIN])]).to_string(),
             1,
-            None,
-        )
-        .page(
-            &format!("{R}/pulls?state=open&limit=50"),
-            &open.to_string(),
-            2,
             None,
         )
         .page(
@@ -760,12 +753,12 @@ async fn diff_stats_from_the_matching_pull_request() {
     };
     let fx = forgejo(base(script()).ok(&format!("{R}/pulls/7"), &pr(7, HEAD).to_string()));
     let got =
-        fx.f.compare_diff_stats("alpha", MOVED_MAIN, HEAD, None)
+        fx.f.pull_diff_stats("alpha", 7, MOVED_MAIN, HEAD)
             .await
             .unwrap();
     assert_eq!(
         got[1],
-        ChangedFile {
+        DiffFileStat {
             path: "new.rs".into(),
             previous_path: Some("old.rs".into()),
             status: "renamed".into(),
@@ -775,277 +768,57 @@ async fn diff_stats_from_the_matching_pull_request() {
     );
     assert_eq!(got[0].status, "modified");
 
+    // Counts that do not sum to the pull request's totals are refused.
     let mut short = pr(7, HEAD);
     short["additions"] = json!(4);
     let fx = forgejo(base(script()).ok(&format!("{R}/pulls/7"), &short.to_string()));
     assert!(
-        fx.f.compare_diff_stats("alpha", MOVED_MAIN, HEAD, None)
+        fx.f.pull_diff_stats("alpha", 7, MOVED_MAIN, HEAD)
             .await
             .is_err()
     );
-}
 
-fn blob(id: &str, bytes: &[u8]) -> String {
-    json!({"sha": id, "encoding": "base64", "size": bytes.len(),
-           "content": base64::engine::general_purpose::STANDARD.encode(bytes)})
-    .to_string()
-}
-
-/// Architect ruling Q1 / r5 5877: with no open pull request making the same comparison, the
-/// line counts come from the merge-base tree diff and the changed files' blobs, as Git
-/// counts them, within budgets; past a budget the comparison is incomplete.
-#[tokio::test]
-async fn diff_stats_without_a_matching_pull_request_count_blobs() {
-    let (old_a, new_a, added, bin_old, bin_new, sub_old, sub_new) = (
-        sha('a'),
-        sha('b'),
-        sha('c'),
-        sha('d'),
-        sha('e'),
-        sha('1'),
-        sha('2'),
-    );
-    let base_tree = tree(
-        MAIN,
-        1,
-        3,
-        &[
-            ("a.rs", "100644", "blob", &old_a),
-            ("logo.png", "100644", "blob", &bin_old),
-            ("vendor", "160000", "commit", &sub_old),
-        ],
-    );
-    let head_tree = tree(
-        HEAD,
-        1,
-        4,
-        &[
-            ("a.rs", "100644", "blob", &new_a),
-            ("b.rs", "100644", "blob", &added),
-            ("logo.png", "100644", "blob", &bin_new),
-            ("vendor", "160000", "commit", &sub_new),
-        ],
-    );
-    let setup = |s: Scripted| {
-        s.page(
-            &range_url(MOVED_MAIN, HEAD),
-            &json!([commit(HEAD, &[MAIN])]).to_string(),
-            1,
-            None,
-        )
-        .page(&format!("{R}/pulls?state=open&limit=50"), "[]", 0, None)
-        .ok(&tree_url(MAIN, 1, true), &base_tree)
-        .ok(&tree_url(HEAD, 1, true), &head_tree)
-    };
-    let fx = forgejo(
-        setup(script())
-            .ok(
-                &format!("{R}/git/blobs/{old_a}"),
-                &blob(&old_a, b"one\ntwo\nthree"),
-            )
-            .ok(
-                &format!("{R}/git/blobs/{new_a}"),
-                &blob(&new_a, b"one\n2\nthree\nfour\n"),
-            )
-            .ok(&format!("{R}/git/blobs/{added}"), &blob(&added, b"x\ny\n"))
-            .ok(
-                &format!("{R}/git/blobs/{bin_old}"),
-                &blob(&bin_old, b"\x89PNG\0a\n"),
-            )
-            .ok(
-                &format!("{R}/git/blobs/{bin_new}"),
-                &blob(&bin_new, b"\x89PNG\0b\n"),
-            ),
-    );
-    let got =
-        fx.f.compare_diff_stats("alpha", MOVED_MAIN, HEAD, None)
-            .await
-            .unwrap();
-    let counts: Vec<_> = got
-        .iter()
-        .map(|f| (f.path.as_str(), f.status.as_str(), f.additions, f.deletions))
-        .collect();
-    // `git diff --numstat`: a.rs 3 2 (line 2 and the unterminated last line change, one
-    // added), b.rs 2 0, logo.png binary (counted as nothing), vendor 1 1.
-    assert_eq!(
-        counts,
-        [
-            ("a.rs", "modified", 3, 2),
-            ("b.rs", "added", 2, 0),
-            ("logo.png", "modified", 0, 0),
-            ("vendor", "modified", 1, 1),
-        ]
-    );
-
-    // A blob reply naming another blob, or one over the byte budget, is refused.
-    let wrong =
-        forgejo(setup(script()).ok(&format!("{R}/git/blobs/{old_a}"), &blob(&new_a, b"one\n")));
+    // The pull request is at another head: refused.
+    let fx = forgejo(base(script()).ok(&format!("{R}/pulls/7"), &pr(7, OTHER_HEAD).to_string()));
     assert!(
-        wrong
-            .f
-            .compare_diff_stats("alpha", MOVED_MAIN, HEAD, None)
+        fx.f.pull_diff_stats("alpha", 7, MOVED_MAIN, HEAD)
             .await
             .is_err()
     );
-    let big = json!({"sha": old_a, "encoding": "base64", "size": (4u64 << 20) + 1, "content": ""});
-    let over = forgejo(setup(script()).ok(&format!("{R}/git/blobs/{old_a}"), &big.to_string()));
-    assert!(matches!(
-        over.f
-            .compare_diff_stats("alpha", MOVED_MAIN, HEAD, None)
-            .await,
-        Err(Error::IncompleteComparison(_))
-    ));
 }
 
-/// r5 5891: the blob fallback gives Git's default counts or refuses, and applies the
-/// path's `diff` attribute from both trees. These are r5's three controls.
+/// Ruling A on #832 (and r5 5891): with another merge base Forgejo has no Git line counts,
+/// so the comparison is incomplete; no blob is read and nothing is counted here, so Git's
+/// diff heuristics and `.gitattributes` are never approximated (tier fails closed).
 #[tokio::test]
-async fn blob_counts_follow_git_default_diff_and_diff_attributes() {
-    // One changed file `path` (old blob `o`, new blob `n`, either absent) beside a
-    // `.gitattributes` with `attrs_before` / `attrs_after` (None: no file), compared with
-    // no matching open pull request.
-    async fn stats(
-        path: &str,
-        old: Option<&[u8]>,
-        new: Option<&[u8]>,
-        attrs_before: Option<&str>,
-        attrs_after: Option<&str>,
-    ) -> Result<Vec<ChangedFile>> {
-        let (o, n, ga) = (sha('a'), sha('b'), sha('c'));
-        // An unchanged `.gitattributes` keeps its blob.
-        let gb = if attrs_before == attrs_after {
-            ga.clone()
-        } else {
-            sha('d')
-        };
-        let listing = |at: &str, file: Option<&String>, attrs: Option<&String>| {
-            let mut e: Vec<(&str, &str, &str, &str)> = Vec::new();
-            if let Some(id) = attrs {
-                e.push((".gitattributes", "100644", "blob", id));
-            }
-            if let Some(id) = file {
-                e.push((path, "100644", "blob", id));
-            }
-            tree(at, 1, e.len(), &e)
-        };
-        let mut s = script()
+async fn diff_stats_for_another_merge_base_are_incomplete() {
+    let merged = sha('9');
+    let fx = forgejo(
+        script()
             .page(
                 &range_url(MOVED_MAIN, HEAD),
-                &json!([commit(HEAD, &[MAIN])]).to_string(),
+                &json!([commit(HEAD, &[&merged])]).to_string(),
                 1,
                 None,
             )
-            .page(&format!("{R}/pulls?state=open&limit=50"), "[]", 0, None)
-            .ok(
-                &tree_url(MAIN, 1, true),
-                &listing(MAIN, old.map(|_| &o), attrs_before.map(|_| &ga)),
-            )
-            .ok(
-                &tree_url(HEAD, 1, true),
-                &listing(HEAD, new.map(|_| &n), attrs_after.map(|_| &gb)),
-            );
-        for (id, bytes) in [
-            (&o, old),
-            (&n, new),
-            (&ga, attrs_before.map(str::as_bytes)),
-            (&gb, attrs_after.map(str::as_bytes)),
-        ] {
-            if let Some(bytes) = bytes {
-                s = s.ok(&format!("{R}/git/blobs/{id}"), &blob(id, bytes));
-            }
-        }
-        let files = forgejo(s)
-            .f
-            .compare_diff_stats("alpha", MOVED_MAIN, HEAD, None)
-            .await?;
-        Ok(files.into_iter().filter(|f| f.path == path).collect())
-    }
-    let lines = |n: usize, tag: &str| (0..n).map(|i| format!("{tag}{i}\n")).collect::<String>();
-
-    // Control 1: repeated lines where Git's default diff (33/9) is not minimal (32/8):
-    // Git's own discards are reproduced, so the count is Git's.
-    let old = "old\n".repeat(4) + "common\n" + &"old\n".repeat(4);
-    let new = "new\n".to_owned() + &"common\n".repeat(4) + "new\n" + &lines(27, "extra");
-    let got = stats(
-        "src/a.rs",
-        Some(old.as_bytes()),
-        Some(new.as_bytes()),
-        None,
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!((got[0].additions, got[0].deletions), (33, 9));
-    // A kept-line edit of 256 or more cannot be shown equal to Git's: refused.
-    let up = lines(200, "l");
-    let down: String = (0..200).rev().map(|i| format!("l{i}\n")).collect();
-    let got = stats(
-        "src/b.rs",
-        Some(up.as_bytes()),
-        Some(down.as_bytes()),
-        None,
-        None,
-    )
-    .await;
+            .page(&format!("{R}/pulls/7/files?limit=50"), "[]", 0, None)
+            .ok(&format!("{R}/pulls/7"), &{
+                let mut p = pr(7, HEAD);
+                p["changed_files"] = json!(0);
+                p["additions"] = json!(0);
+                p["deletions"] = json!(0);
+                p.to_string()
+            }),
+    );
+    let got = fx.f.pull_diff_stats("alpha", 7, MOVED_MAIN, HEAD).await;
     assert!(
         matches!(got, Err(Error::IncompleteComparison(_))),
         "{got:?}"
     );
-
-    // Control 2: `source.dat diff` makes an added NUL-containing file text: 41 lines.
-    let dat = "\0".to_owned() + &lines(41, "row");
-    let attrs = "source.dat diff\n";
-    let got = stats(
-        "source.dat",
-        None,
-        Some(dat.as_bytes()),
-        Some(attrs),
-        Some(attrs),
-    )
-    .await
-    .unwrap();
-    assert_eq!((got[0].additions, got[0].deletions), (41, 0));
-
-    // Control 3: this repository's `crates/console/web/dist/** ... -diff` makes a bundle
-    // binary: replacing 41 text lines counts nothing.
-    let dist = "crates/console/web/dist/** linguist-generated -diff\n";
-    let got = stats(
-        "crates/console/web/dist/assets/index.js",
-        Some(lines(41, "a").as_bytes()),
-        Some(lines(41, "b").as_bytes()),
-        Some(dist),
-        Some(dist),
-    )
-    .await
-    .unwrap();
-    assert_eq!((got[0].additions, got[0].deletions), (0, 0));
-
-    // The attribute differs between the two trees: which one the forge applies is not known.
-    let got = stats(
-        "source.dat",
-        Some(b"a\n"),
-        Some(b"b\n"),
-        Some("source.dat -diff\n"),
-        Some("source.dat diff\n"),
-    )
-    .await;
     assert!(
-        matches!(got, Err(Error::IncompleteComparison(_))),
-        "{got:?}"
-    );
-    // A diff driver cannot be reproduced.
-    let driver = "*.rs diff=rust\n";
-    let got = stats(
-        "a.rs",
-        Some(b"a\n"),
-        Some(b"b\n"),
-        Some(driver),
-        Some(driver),
-    )
-    .await;
-    assert!(
-        matches!(got, Err(Error::IncompleteComparison(_))),
-        "{got:?}"
+        !fx.t.calls().iter().any(|c| c.contains("/git/blobs/")),
+        "{:?}",
+        fx.t.calls()
     );
 }
 
@@ -1299,14 +1072,11 @@ async fn landing_reads_reviews_and_snapshots() {
                 5,
                 None,
             )
-            .ok(&format!("{R}/pulls/7/reviews/6"), &reviews[2].to_string())
             .ok(&format!("{R}/pulls/7"), &pr(7, HEAD).to_string())
             .ok(&format!("{R}/branches/main"), &branch(MAIN)),
     );
     let latest = fx.f.latest_owner_review(&target).await.unwrap().unwrap();
     assert_eq!((latest.id, latest.state), (7, ReviewState::Dismissed));
-    let six = fx.f.read_review(&target, 6).await.unwrap();
-    assert_eq!(six.state, ReviewState::ChangesRequested);
     let snap = fx.f.landing_pull(&target).await.unwrap();
     assert_eq!(
         (
@@ -1428,9 +1198,9 @@ async fn writes_and_landing_are_not_satisfied_in_this_slice() {
     let names = [
         fx.f.post_comment("alpha", 7, "x").await.unwrap_err(),
         fx.f.update_branch("alpha", 7, HEAD).await.unwrap_err(),
-        fx.f.approve_landing(&target).await.unwrap_err(),
-        fx.f.dismiss_landing_approval(&target, 1).await.unwrap_err(),
-        fx.f.submit_merge(&target).await.unwrap_err(),
+        fx.f.merge_at_head(&target, MAIN, Guard::new(None, None), &NoLandingChecks)
+            .await
+            .unwrap_err(),
         fx.f.poll_merge("alpha", 7, "u").await.unwrap_err(),
     ];
     let names: Vec<_> = names
@@ -1445,9 +1215,7 @@ async fn writes_and_landing_are_not_satisfied_in_this_slice() {
         [
             "post_comment",
             "update_branch",
-            "approve_landing",
-            "dismiss_landing_approval",
-            "submit_merge",
+            "merge_at_head",
             "poll_merge"
         ]
     );
@@ -1740,8 +1508,7 @@ async fn repeated_disagreeing_and_partial_replies_are_refused() {
 /// `HGL_FORGEJO_WEB`, `HGL_FORGEJO_API`, `HGL_FORGEJO_OWNER`, `HGL_FORGEJO_REPO`,
 /// `HGL_FORGEJO_TOKEN_FILE` (mode 0600), `HGL_FORGEJO_PR` (an open pull request),
 /// `HGL_FORGEJO_THREADS_PR` (one with code comments), `HGL_FORGEJO_LABELLED_ISSUE`,
-/// `HGL_FORGEJO_CLOSES` (an issue the pull request closes), `HGL_FORGEJO_STATS_BASE` and
-/// `HGL_FORGEJO_STATS_HEAD` (a comparison no open pull request makes), and
+/// `HGL_FORGEJO_CLOSES` (an issue the pull request closes), and
 /// `HGL_FORGEJO_CHECKOUT` (a clone holding both commits of the pull request).
 #[cfg(feature = "integration-tests")]
 #[tokio::test]
@@ -1857,10 +1624,7 @@ async fn live_forgejo_reads_agree_with_git() {
         );
     }
     // Line counts from the pull request's own diff agree with Git's.
-    let stats = f
-        .compare_diff_stats(&repo, &base, &head, None)
-        .await
-        .unwrap();
+    let stats = f.pull_diff_stats(&repo, pr, &base, &head).await.unwrap();
     assert_eq!(stats.len(), tier.changed_files);
     let (mut adds, mut dels) = (0u64, 0u64);
     for l in git(&["diff", "--numstat", "-M", &format!("{base}...{head}")]).lines() {
@@ -1875,30 +1639,14 @@ async fn live_forgejo_reads_agree_with_git() {
         ),
         (adds, dels)
     );
-    // Ruling Q1: line counts from blobs, per file, against `git diff --numstat`.
-    if let (Some(b), Some(h)) = (var("HGL_FORGEJO_STATS_BASE"), var("HGL_FORGEJO_STATS_HEAD")) {
-        let got: Vec<(String, u64, u64)> = f
-            .compare_diff_stats(&repo, &b, &h, None)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|c| (c.path, c.additions, c.deletions))
-            .collect();
-        let mut want: Vec<(String, u64, u64)> =
-            git(&["diff", "--numstat", "--no-renames", &format!("{b}...{h}")])
-                .lines()
-                .map(|l| {
-                    let c: Vec<&str> = l.splitn(3, '\t').collect();
-                    (
-                        c[2].to_owned(),
-                        c[0].parse().unwrap_or(0),
-                        c[1].parse().unwrap_or(0),
-                    )
-                })
-                .collect();
-        want.sort();
-        assert!(!want.is_empty());
-        assert_eq!(got, want);
+    // Ruling A: a comparison whose merge base is not the pull request's has no Forgejo line
+    // counts: the pull request's head against its own parent, when that is not the merge base.
+    let parent = git(&["rev-parse", &format!("{head}^")]).trim().to_owned();
+    if parent != merge_base {
+        assert!(matches!(
+            f.pull_diff_stats(&repo, pr, &parent, &head).await,
+            Err(Error::IncompleteComparison(_))
+        ));
     }
     let target = LandingTarget::from_full(&format!("{owner}/{repo}"), pr, &head).unwrap();
     assert_eq!(f.landing_pull(&target).await.unwrap().head, head);

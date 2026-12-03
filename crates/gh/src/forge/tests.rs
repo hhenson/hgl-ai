@@ -2237,10 +2237,15 @@ async fn two_profiles_distinct_credentials_and_prefixed_bump_reads() {
     );
 
     // Non-GitHub adapter construction is decoupled from `Gh` (`for_resolved_http`).
-    let http_err = forge::for_resolved_http(resolved_forgejo.clone(), RoleCredential::default())
-        .err()
-        .unwrap();
-    assert!(matches!(http_err, Error::Unsupported(ref m) if m.contains("forgejo")));
+    // Forgejo (slice 3a) is built with no executor; with no credential a read is refused
+    // before any request.
+    let http =
+        forge::for_resolved_http(resolved_forgejo.clone(), RoleCredential::default()).unwrap();
+    assert!(matches!(http, forge::Adapter::Forgejo(_)));
+    assert!(matches!(
+        http.fetch_pr("gamma", 1).await,
+        Err(Error::Auth(_))
+    ));
     let missing_gh = forge::for_resolved_http(resolved_a.clone(), RoleCredential::default())
         .err()
         .unwrap();
