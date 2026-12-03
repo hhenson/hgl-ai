@@ -149,7 +149,7 @@ turn_timeout = "2h"
 failover_cooldown = "1h"               # back to the primary binding after a failover
 disk_alert_every = "1h"                # a low or critical disk alert repeats this often (PROTO-26)
 reclaim = "dry-run"                    # the daily reclaim pass of build output (PROTO-27): dry-run or off
-target_budget_gb = 50                  # decimal GB an idle task tree's build dir may use
+target_budget_gb = 50                  # decimal GB before a task tree's build dir is named in disk alerts
 
 # [bridge]
 # work = "agent"                       # who commits and pushes a task branch (PROTO-28): agent, assist, bridge

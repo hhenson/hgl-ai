@@ -422,9 +422,10 @@ standing Ready while it is retained.
      most once per `[limits] disk_alert_every` (default 1 h) while a low or critical level
      holds. No reading of free space is no alert; the heartbeat says whether
      `work_root_free_gb` is one (`free_measured`) and carries `min_free_gb`.
-  2. The bridge tells the controller, naming the largest directories under `work_root`.
-     The alert is recorded in `<data_dir>/bridge/disk-alert.json` before it is sent and
-     marked delivered once the hub took it; a failed send is sent again, a failed write
+  2. The bridge tells the controller, naming the largest directories under `work_root` and
+     the task trees whose `build` directory exceeds `[limits] target_budget_gb`, largest
+     first. The alert is recorded in `<data_dir>/bridge/disk-alert.json` before it is sent
+     and marked delivered once the hub took it; a failed send is sent again, a failed write
      of the record is written again at every beat, and a restart sends a recorded alert as
      the same message. The alert goes out even when the record cannot be written.
   3. The coordinator checks the heartbeats every minute and posts the same levels as

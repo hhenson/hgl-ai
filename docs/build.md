@@ -74,10 +74,11 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   see `HGL_SDK_NAME`); `tool:NAME` by a command on `PATH`; `step:NAME` by that earlier step
   passing. A missing SDK or tool is *not run*, not a failure.
 - Steps see `HGL_AI_BUILD_ID`, `HGL_AI_SRC`, `HGL_AI_BUILD_DIR` (CMake trees go there),
-  `CARGO_TARGET_DIR` and `TMPDIR`. The runner sets both `CARGO_TARGET_DIR` and
-  `CARGO_BUILD_BUILD_DIR` per checkout path and Git tree. Dirty and unidentified
-  local checkouts start cold. Local Cargo outputs live under `--build-dir`
-  (by default the task build directory). Values in `env` expand `$VAR` from these variables.
+  `CARGO_TARGET_DIR` and `TMPDIR`. Local task runs reuse one Cargo target and intermediate
+  directory per checkout path and selected toolchain, across commits and dirty edits.
+  Cargo fingerprints source changes and locks outputs shared by concurrent runs. Local
+  Cargo outputs live under `--build-dir` (by default the task build directory). Values in
+  `env` expand `$VAR` from these variables.
 - The hgl-ai workspace test step logs libtest case names. When Cargo reuses a test
   executable it compares one reused harness's test list with a cold build, and fails
   on a difference.

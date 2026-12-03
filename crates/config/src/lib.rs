@@ -361,7 +361,8 @@ pub struct Limits {
     /// dry first.
     #[serde(default)]
     pub reclaim: Reclaim,
-    /// Decimal GB a task tree's idle `build` directory may use before the pass selects it.
+    /// Decimal GB a task tree's `build` directory may use before disk alerts name it and
+    /// the idle reclaim pass selects it.
     #[serde(default = "default_target_budget_gb")]
     pub target_budget_gb: u64,
 }
