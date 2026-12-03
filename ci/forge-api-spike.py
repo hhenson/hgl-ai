@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+"""The Forgejo points of design §12.11 (hgl-ai#827), measured on a scratch forge.
+
+Starts its own Forgejo (the `forgejo` binary, SQLite in WAL as the install profile sets it,
+a free loopback port, a scratch directory) and answers four questions, one JSON line each:
+
+  resolved   can a review comment's resolved state be read, and set, by the API?
+  counter    can the issue counter be raised by a supported means, and is a number reused
+             after a delete?
+  openid     does the forge take an OpenID Connect source by discovery URL, and does its
+             sign-in page offer it?  (The console side is read from the source: see the doc.)
+  rate       how many API writes a second, and how many fail, at 1, 4 and 16 writers.
+
+Each line has `probe`, `result` (`verified`, `failed` or `unverified`) and `evidence`. A probe
+that raises is `failed` with its error: nothing here is assumed. Scope: one scratch forge on
+this host, loopback, no TLS; it says nothing about the fleet's own forge or its disk.
+
+    python3 -I ci/forge-api-spike.py DIR [--forgejo BIN] [--seconds 5] [--writers 1,4,16]
+
+DIR must be empty or absent. Nothing outside it is written. The pull-request, review and
+issue probes call only the API; `resolved` also signs in as a browser would, because the
+forge's web page is the only place a conversation is resolved.
+"""
+
+import argparse
+import base64
+import http.cookiejar
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+PASSWORD = "scratch-Password-0"
+ADMIN = "spike"
+
+
+class Forge:
+    def __init__(self, binary, root):
+        self.bin = binary
+        self.root = os.path.abspath(root)
+        self.ini = os.path.join(self.root, "app.ini")
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        self.port = s.getsockname()[1]
+        s.close()
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.proc = None
+        self.token = None
+
+    def run(self, *args):
+        cmd = [self.bin, "--config", self.ini, "--work-path", self.root, *args]
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=300, cwd=self.root)
+        if out.returncode != 0:
+            raise RuntimeError(f"forgejo {' '.join(args[:3])}: {out.stderr.strip()[-400:]}")
+        return out.stdout.strip()
+
+    def secret(self, kind):
+        return self.run("generate", "secret", kind)
+
+    def setup(self):
+        os.makedirs(self.root)
+        open(self.ini, "w").write(
+            f"""APP_NAME = spike
+RUN_MODE = prod
+WORK_PATH = {self.root}
+[server]
+PROTOCOL = http
+HTTP_ADDR = 127.0.0.1
+HTTP_PORT = {self.port}
+ROOT_URL = {self.url}/
+DISABLE_SSH = true
+OFFLINE_MODE = true
+LFS_START_SERVER = false
+APP_DATA_PATH = {self.root}/data
+[database]
+DB_TYPE = sqlite3
+PATH = {self.root}/data/forge.db
+SQLITE_JOURNAL_MODE = WAL
+SQLITE_TIMEOUT = 30000
+[repository]
+ROOT = {self.root}/repos
+DEFAULT_BRANCH = main
+[security]
+INSTALL_LOCK = true
+SECRET_KEY = {self.secret("SECRET_KEY")}
+INTERNAL_TOKEN = {self.secret("INTERNAL_TOKEN")}
+[oauth2]
+JWT_SECRET = {self.secret("JWT_SECRET")}
+[service]
+DISABLE_REGISTRATION = true
+ENABLE_NOTIFY_MAIL = false
+[mailer]
+ENABLED = false
+[actions]
+ENABLED = false
+[quota]
+ENABLED = false
+[session]
+PROVIDER = file
+[log]
+MODE = console
+LEVEL = warn
+"""
+        )
+        self.run("migrate")
+        self.run(
+            "admin", "user", "create", "--admin", "--username", ADMIN,
+            "--email", f"{ADMIN}@users.invalid", "--password", PASSWORD,
+            "--must-change-password=false",
+        )
+        self.token = self.run(
+            "admin", "user", "generate-access-token", "--username", ADMIN,
+            "--token-name", "spike", "--scopes", "all", "--raw",
+        )
+        self.proc = subprocess.Popen(
+            [self.bin, "--config", self.ini, "--work-path", self.root, "web"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=self.root,
+        )
+        end = time.monotonic() + 90
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
+                return
+            except OSError:
+                if time.monotonic() > end or self.proc.poll() is not None:
+                    raise RuntimeError("the forge did not start")
+                time.sleep(0.25)
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(20)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+    def api(self, method, path, body=None):
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(
+            f"{self.url}/api/v1{path}", data=data, method=method,
+            headers={"Authorization": f"token {self.token}", "Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                raw = r.read()
+                return r.status, (json.loads(raw) if raw else None)
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            try:
+                return e.code, json.loads(raw)
+            except ValueError:
+                return e.code, raw.decode("utf-8", "replace")[:200]
+
+
+def must(reply, *ok):
+    status, body = reply
+    if status not in ok:
+        raise RuntimeError(f"HTTP {status}: {str(body)[:200]}")
+    return body
+
+
+def make_pull(f, repo):
+    """A repository with one pull request carrying one inline review comment."""
+    must(f.api("POST", "/user/repos", {"name": repo, "auto_init": True, "default_branch": "main"}), 201)
+    must(f.api("POST", f"/repos/{ADMIN}/{repo}/branches",
+               {"new_branch_name": "topic", "old_branch_name": "main"}), 201)
+    must(f.api("POST", f"/repos/{ADMIN}/{repo}/contents/a.txt", {
+        "branch": "topic", "message": "a",
+        "content": base64.b64encode(b"one\ntwo\n").decode()}), 201)
+    pr = must(f.api("POST", f"/repos/{ADMIN}/{repo}/pulls",
+                    {"head": "topic", "base": "main", "title": "t"}), 201)
+    n = pr["number"]
+    review = must(f.api("POST", f"/repos/{ADMIN}/{repo}/pulls/{n}/reviews", {
+        "event": "COMMENT", "body": "r", "commit_id": pr["head"]["sha"],
+        "comments": [{"path": "a.txt", "body": "inline", "new_position": 1}]}), 200)
+    comments = must(f.api("GET", f"/repos/{ADMIN}/{repo}/pulls/{n}/reviews/{review['id']}/comments"), 200)
+    return n, review["id"], comments[0]
+
+
+def probe_resolved(f):
+    n, rid, c = make_pull(f, "resolved")
+    ev = {"read": "resolver" in c, "resolver_before": c.get("resolver")}
+    swagger = json.load(urllib.request.urlopen(f"{f.url}/swagger.v1.json"))
+    ev["swagger_paths_naming_resolve"] = [p for p in swagger["paths"] if "resol" in p.lower()]
+    base = f"/repos/{ADMIN}/resolved"
+    tries = {}
+    for method, path, body in [
+        ("PATCH", f"{base}/pulls/{n}/reviews/{rid}/comments/{c['id']}", {"resolved": True}),
+        ("POST", f"{base}/pulls/comments/{c['id']}/resolve", {}),
+        ("POST", f"{base}/pulls/{n}/reviews/{rid}/comments/{c['id']}/resolve", {}),
+        ("PATCH", f"{base}/issues/comments/{c['id']}", {"resolved": True}),
+    ]:
+        tries[f"{method} {path}"] = f.api(method, path, body)[0]
+    ev["api_write_attempts"] = tries
+    # The web route, signed in as a browser: the only place the forge resolves a conversation.
+    jar = http.cookiejar.CookieJar()
+    op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+    def csrf(page):
+        return re.search(r'name="_csrf"\s+value="([^"]+)"', page).group(1)
+
+    page = op.open(f"{f.url}/user/login", timeout=30).read().decode()
+    form = urllib.parse.urlencode({"_csrf": csrf(page), "user_name": ADMIN, "password": PASSWORD})
+    op.open(f"{f.url}/user/login", form.encode(), timeout=30).read()
+    pull_page = op.open(f"{f.url}/{ADMIN}/resolved/pulls/{n}/files", timeout=30).read().decode()
+    form = urllib.parse.urlencode({
+        "_csrf": csrf(pull_page), "origin": "diff", "action": "Resolve", "comment_id": c["id"]})
+    try:
+        ev["web_resolve_status"] = op.open(
+            f"{f.url}/{ADMIN}/resolved/issues/resolve_conversation", form.encode(), timeout=30).status
+    except urllib.error.HTTPError as e:
+        ev["web_resolve_status"] = e.code
+    after = must(f.api("GET", f"{base}/pulls/{n}/reviews/{rid}/comments"), 200)[0]
+    ev["resolver_after_web"] = (after.get("resolver") or {}).get("login")
+    ev["settable_by_api"] = not all(s in (404, 405) for s in tries.values())
+    ok = ev["read"] and ev["resolver_after_web"] == ADMIN
+    return ("verified" if ok else "failed"), ev
+
+
+def probe_counter(f):
+    user = ADMIN
+    must(f.api("POST", "/user/repos", {"name": "counter", "auto_init": True}), 201)
+    nums = [must(f.api("POST", f"/repos/{user}/counter/issues", {"title": f"i{i}"}), 201)["number"]
+            for i in range(3)]
+    deleted = must(f.api("DELETE", f"/repos/{user}/counter/issues/{nums[-1]}"), 204)
+    after = must(f.api("POST", f"/repos/{user}/counter/issues", {"title": "after"}), 201)["number"]
+    ev = {"created": nums, "deleted": nums[-1], "next_after_delete": after,
+          "number_reused_after_delete": after == nums[-1]}
+    # A dump with a high number, loaded by the supported command (the converter's target).
+    dump = os.path.join(f.root, "dump")
+    os.makedirs(dump)
+    open(os.path.join(dump, "issue.yml"), "w").write(
+        "- number: 500\n  poster_id: 0\n  poster_name: ghost\n  title: placeholder\n"
+        "  content: from a dump\n  state: closed\n  is_locked: false\n"
+        "  created: 2026-01-01T00:00:00Z\n  updated: 2026-01-01T00:00:00Z\n"
+        "  closed: 2026-01-01T00:00:00Z\n")
+    must(f.api("POST", "/user/repos", {"name": "restored", "auto_init": True}), 201)
+    try:
+        f.run("admin", "restore-repo", "--repo_dir", dump, "--owner_name", user,
+              "--repo_name", "restored", "--units", "issues")
+        ev["restore_repo"] = "ok"
+    except RuntimeError as e:
+        ev["restore_repo"] = str(e)
+    nxt = must(f.api("POST", f"/repos/{user}/restored/issues", {"title": "next"}), 201)["number"]
+    ev["next_after_restore_of_500"] = nxt
+    ev["raised_by_restore"] = nxt > 500
+    ok = (not ev["number_reused_after_delete"]) and ev["raised_by_restore"]
+    return ("verified" if ok else "failed"), ev
+
+
+def probe_openid(f):
+    ev = {}
+    stub = "http://127.0.0.1:9/console"  # a discovery URL nothing answers: the source must still be accepted or refused, not crash
+    try:
+        out = f.run("admin", "auth", "add-oauth", "--name", "console", "--provider", "openidConnect",
+                    "--key", "spike", "--secret", "spike",
+                    "--auto-discover-url", f"{stub}/.well-known/openid-configuration")
+        ev["add_oauth_unreachable_discovery"] = out[:120] or "accepted"
+    except RuntimeError as e:
+        ev["add_oauth_unreachable_discovery"] = str(e)[-200:]
+    ev["auth_list"] = f.run("admin", "auth", "list")[:300]
+    page = urllib.request.urlopen(f"{f.url}/user/login", timeout=30).read().decode()
+    ev["login_page_offers_source"] = "oauth2/console" in page
+    ev["note"] = ("not an end-to-end sign-in: that needs a provider that answers; the console "
+                  "has none (it is a relying party only; docs/owner.md, crates/console routes)")
+    return "unverified", ev
+
+
+def probe_rate(f, seconds, writers):
+    user = ADMIN
+    must(f.api("POST", "/user/repos", {"name": "rate", "auto_init": True}), 201)
+    issue = must(f.api("POST", f"/repos/{user}/rate/issues", {"title": "t"}), 201)["number"]
+    cases = []
+    for w in writers:
+        lat, errors, codes = [], [0], {}
+        lock = threading.Lock()
+        end = time.monotonic() + seconds
+
+        def work():
+            while time.monotonic() < end:
+                t0 = time.monotonic()
+                status, _ = f.api("POST", f"/repos/{user}/rate/issues/{issue}/comments", {"body": "c" * 400})
+                dt = time.monotonic() - t0
+                with lock:
+                    lat.append(dt)
+                    codes[status] = codes.get(status, 0) + 1
+                    if status != 201:
+                        errors[0] += 1
+
+        t0 = time.monotonic()
+        ts = [threading.Thread(target=work) for _ in range(w)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        wall = time.monotonic() - t0
+        lat.sort()
+        cases.append({"writers": w, "writes": len(lat), "per_second": round(len(lat) / wall, 1),
+                      "p50_ms": round(lat[len(lat) // 2] * 1000, 1),
+                      "p99_ms": round(lat[min(len(lat) - 1, int(len(lat) * 0.99))] * 1000, 1),
+                      "errors": errors[0], "status": codes})
+    # The fleet's volume: about 80 pull requests and several hundred comments a day.
+    need_per_second = 1000 / 86400
+    ok = all(c["errors"] == 0 and c["per_second"] > 100 * need_per_second for c in cases)
+    return ("verified" if ok else "failed"), {
+        "cases": cases, "fleet_volume_per_second": round(need_per_second, 4),
+        "scope": "loopback, scratch SQLite WAL on this host's disk, the API's own writes"}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("dir")
+    ap.add_argument("--forgejo", default=shutil.which("forgejo"))
+    ap.add_argument("--seconds", type=float, default=5)
+    ap.add_argument("--writers", default="1,4,16")
+    a = ap.parse_args()
+    if not a.forgejo:
+        print(json.dumps({"probe": "all", "result": "unverified", "evidence": "no forgejo binary"}))
+        return 3
+    f = Forge(a.forgejo, a.dir)
+    f.setup()
+    worst = 0
+    try:
+        for name, fn in [
+            ("resolved", lambda: probe_resolved(f)),
+            ("counter", lambda: probe_counter(f)),
+            ("openid", lambda: probe_openid(f)),
+            ("rate", lambda: probe_rate(f, a.seconds, [int(x) for x in a.writers.split(",")])),
+        ]:
+            try:
+                result, ev = fn()
+            except Exception as e:  # a probe that breaks is a finding, not a crash
+                result, ev = "failed", f"{type(e).__name__}: {e}"
+            if result == "failed":
+                worst = 1
+            print(json.dumps({"probe": name, "result": result, "evidence": ev}), flush=True)
+    finally:
+        f.stop()
+    return worst
+
+
+if __name__ == "__main__":
+    sys.exit(main())
