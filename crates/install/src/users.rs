@@ -135,8 +135,9 @@ fn conf_list(items: &[String]) -> String {
 }
 
 /// The roles with an account of their own, in access-table order. The lander
-/// inherits the seat column except for its dedicated configuration writes.
-pub const ACCOUNT_ROLES: [Role; 10] = [
+/// inherits the seat column except for its dedicated configuration writes; the
+/// controller bridge owns only `HGL_STATE/inbox.release.>`.
+pub const ACCOUNT_ROLES: [Role; 11] = [
     Role::Seat,
     Role::Coord,
     Role::Builder,
@@ -147,6 +148,7 @@ pub const ACCOUNT_ROLES: [Role; 10] = [
     Role::PrecheckRules,
     Role::Precheck,
     Role::Lander,
+    Role::ControllerBridge,
 ];
 
 /// What a role may do with a [`Target`].
@@ -198,14 +200,18 @@ pub enum Target {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub target: Target,
-    pub access: [Access; ACCOUNT_ROLES.len() - 1],
+    pub access: [Access; ACCOUNT_ROLES.len() - 2],
     lander: Access,
+    controller_bridge: Access,
 }
 
 impl Row {
     pub fn of(&self, role: Role) -> Access {
         if role == Role::Lander {
             return self.lander;
+        }
+        if role == Role::ControllerBridge {
+            return self.controller_bridge;
         }
         ACCOUNT_ROLES
             .iter()
@@ -241,10 +247,11 @@ fn subj(s: String) -> Target {
     Target::Subjects(s)
 }
 
-fn row(target: Target, access: [Access; ACCOUNT_ROLES.len() - 1]) -> Row {
+fn row(target: Target, access: [Access; ACCOUNT_ROLES.len() - 2]) -> Row {
     Row {
         target,
         lander: access[0],
+        controller_bridge: Access::No,
         access,
     }
 }
@@ -422,6 +429,24 @@ mod tests {
         }
         let lander = permissions(Role::Lander).unwrap();
         assert!(!lander.publish_deny.iter().any(|d| d.contains("runbook")));
+        // Only the controller bridge writes durable release decisions (hgl-ai#764).
+        let release_key = format!("$KV.HGL_STATE.{}", hgl_ai_proto::INBOX_RELEASE_KEYS);
+        for role in [Role::Seat, Role::Lander, Role::Coord, Role::Builder] {
+            let p = permissions(role).unwrap();
+            assert!(
+                p.publish_deny.iter().any(|d| d == &release_key),
+                "{role:?} {release_key}"
+            );
+        }
+        let cb = permissions(Role::ControllerBridge).unwrap();
+        assert_eq!(
+            cb.publish_allow,
+            [
+                "$JS.API.DIRECT.GET.KV_HGL_STATE.$KV.HGL_STATE.inbox.release.>",
+                "$KV.HGL_STATE.inbox.release.>"
+            ]
+        );
+        assert!(cb.publish_deny.is_empty());
         assert!(
             !permissions(Role::Console)
                 .unwrap()
@@ -707,6 +732,7 @@ mod tests {
             ("screen-rules", Role::ScreenRules),
             ("precheck-rules", Role::PrecheckRules),
             ("precheck", Role::Precheck),
+            ("controller-bridge", Role::ControllerBridge),
             ("hub-admin", Role::Admin),
         ] {
             reg.issue(n, r, false).unwrap();
@@ -845,6 +871,12 @@ mod tests {
             assert_eq!(
                 deny.iter().any(|d| d.ends_with("controller.runbook")),
                 !writes_runbook,
+                "{account}"
+            );
+            let writes_release = role == Role::ControllerBridge;
+            assert_eq!(
+                deny.iter().any(|d| d.ends_with("inbox.release.>")),
+                !writes_release,
                 "{account}"
             );
         }
@@ -1008,6 +1040,16 @@ mod tests {
                 "$KV.HGL_PRECHECK_RUNS.precheck.reply.*.*",
             ]
         );
+        assert_eq!(
+            role_services(Role::ControllerBridge)
+                .iter()
+                .map(|service| service.subject.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "$JS.API.DIRECT.GET.KV_HGL_STATE.$KV.HGL_STATE.inbox.release.>",
+                "$KV.HGL_STATE.inbox.release.>",
+            ]
+        );
         // Seats read `HGL_OWNER` by sequence: no consumer, no feed, no ack.
         for r in [Role::Seat, Role::Coord, Role::Builder] {
             assert!(has(r, "$JS.API.STREAM.MSG.GET.HGL_OWNER"));
@@ -1090,6 +1132,7 @@ mod tests {
                     | Role::ScreenRules
                     | Role::PrecheckRules
                     | Role::Precheck
+                    | Role::ControllerBridge
             ) {
                 for b in VIEWER_BUCKETS {
                     assert!(has(r, &format!("$JS.API.CONSUMER.LIST.KV_{b}")), "{r}: {b}");
@@ -1124,6 +1167,7 @@ mod tests {
             Role::ScreenRules,
             Role::PrecheckRules,
             Role::Precheck,
+            Role::ControllerBridge,
         ] {
             assert!(!conf.contains(&format!("{}_PUBLISH", r.account())), "{r}");
         }
@@ -1171,7 +1215,12 @@ mod tests {
             crate::nats::render_conf("127.0.0.1", 4222, Path::new("/s"), auth)
         };
         let users = audit(&conf(&crate::nats::Auth::Users(&reg)), &reg).unwrap();
-        assert_eq!(users.layout, Layout::OneAccount { users: 12 });
+        assert_eq!(
+            users.layout,
+            Layout::OneAccount {
+                users: reg.users.len()
+            }
+        );
         let token = audit(&conf(&crate::nats::Auth::Token("t")), &reg).unwrap();
         assert_eq!(token.layout, Layout::Token);
         let text = conf(&crate::nats::Auth::Accounts(&reg));
