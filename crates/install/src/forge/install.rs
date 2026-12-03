@@ -300,7 +300,8 @@ fn executables_are_roots(sys: &dyn System, f: &ForgeInstall, s: &ForgeServer) ->
         .map(Path::to_path_buf)
         .unwrap_or_default();
     chain_is_root_controlled(sys, &bin_dir(f, s), s)?;
-    chain_is_root_controlled(sys, &link_dir, s)
+    chain_is_root_controlled(sys, &link_dir, s)?;
+    chain_is_root_controlled(sys, Path::new(&s.unit_dir), s)
 }
 
 /// Download `version` into its own empty directory, check it against the published hash and
@@ -518,22 +519,50 @@ fn wait_listening(sys: &dyn System, s: &ForgeServer) -> Result<()> {
     )))
 }
 
-/// One install or upgrade at a time on a host: the lock is a file in `bin_dir` (root's; the
-/// service user cannot hold it), kept until the guard drops. Two overlapping runs would each
-/// decide from what they read and the later could discard what the earlier published.
+/// Where the installer locks are: next to the unit file, in `unit_dir` (root's, under checked
+/// parents), one for the unit and one for the INI it names. Two configurations that share either,
+/// whatever their release directories, share a lock.
+fn installer_lock_paths(f: &ForgeInstall, s: &ForgeServer) -> [PathBuf; 2] {
+    let dir = Path::new(&s.unit_dir);
+    let ini = hex::encode(Sha256::digest(render::ini_path(s).as_bytes()));
+    let mut paths = [
+        dir.join(format!(".hgl-ai-{}.lock", render::unit_name(f))),
+        dir.join(format!(".hgl-ai-ini-{}.lock", &ini[..16])),
+    ];
+    paths.sort();
+    paths
+}
+
+/// One install or upgrade at a time per unit and per INI on a host, kept until the guards drop.
+/// Two overlapping runs would each decide from what they read and the later could discard what the
+/// earlier published; `bin_dir` is not part of the identity, so two configurations that differ
+/// only in it cannot both decide that the same INI is fresh.
 fn installer_lock(
     sys: &dyn System,
     f: &ForgeInstall,
     s: &ForgeServer,
-) -> Result<Box<dyn std::any::Any>> {
-    let path = bin_dir(f, s).join(".install.lock");
-    sys.lock_exclusive(&path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::WouldBlock {
-            other("another `forge install` or `forge upgrade` is running on this host")
-        } else {
-            io_at(&path)(e)
-        }
-    })
+) -> Result<Vec<Box<dyn std::any::Any>>> {
+    let mut guards = Vec::new();
+    for path in installer_lock_paths(f, s) {
+        guards.push(sys.lock_exclusive(&path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock {
+                other("another `forge install` or `forge upgrade` is running for this unit or this INI")
+            } else {
+                io_at(&path)(e)
+            }
+        })?);
+    }
+    Ok(guards)
+}
+
+/// A directory the install needs to exist before it can lock: made when absent (and given its
+/// mode then, as there is nothing to preserve); an existing one is left exactly as it is.
+fn ensure_new_dir(sys: &dyn System, dir: &Path) -> Result<()> {
+    if sys.exists(dir) {
+        return Ok(());
+    }
+    sys.mkdir(dir).map_err(io_at(dir))?;
+    sys.chmod(dir, 0o755).map_err(io_at(dir))
 }
 
 /// The marker that says the running service has not been restarted onto the files on disk: it
@@ -543,30 +572,131 @@ fn restart_marker(f: &ForgeInstall, s: &ForgeServer) -> PathBuf {
     bin_dir(f, s).join(".restart-pending")
 }
 
-/// `--config <path>` among a command line's words.
-fn config_arg(words: &[&str]) -> Option<String> {
-    let mut it = words.iter();
-    while let Some(w) = it.next() {
-        if matches!(*w, "--config" | "-c") {
-            return it.next().map(|v| v.to_string());
-        }
-        if let Some(v) = w.strip_prefix("--config=") {
-            return Some(v.to_string());
+/// The words of a command line as systemd splits them: white space separates, single and double
+/// quotes group (and a backslash escapes inside double quotes and outside). `None` when quoting
+/// is unbalanced: the command cannot be established.
+fn exec_words(v: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut have = false;
+    let mut quote: Option<char> = None;
+    let mut chars = v.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None, c) if c.is_whitespace() => {
+                if have {
+                    words.push(std::mem::take(&mut cur));
+                    have = false;
+                }
+            }
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                have = true;
+            }
+            (Some(q), c) if c == q => quote = None,
+            (_, '\\') if quote != Some('\'') => {
+                cur.push(chars.next()?);
+                have = true;
+            }
+            (_, c) => {
+                cur.push(c);
+                have = true;
+            }
         }
     }
-    None
+    if quote.is_some() {
+        return None;
+    }
+    if have {
+        words.push(cur);
+    }
+    Some(words)
 }
 
-/// `--config <path>` of the last `ExecStart` in a unit file's text (an empty `ExecStart=` clears
-/// the earlier ones, as a drop-in does).
-fn unit_config_path(unit_text: &str) -> Option<String> {
-    let mut last: Option<&str> = None;
-    for l in unit_text.lines().map(str::trim) {
-        if let Some(v) = l.strip_prefix("ExecStart=") {
-            last = (!v.trim().is_empty()).then_some(v);
+/// `--config <path>` among a command's words; the last one wins, as the forge reads its flags. A
+/// path that holds a specifier (`%`) or a variable (`$`) is not a path the install can compare:
+/// `None`, which every caller treats as "cannot be established".
+fn config_from_words(words: &[String]) -> Option<String> {
+    let mut found = None;
+    let mut it = words.iter();
+    while let Some(w) = it.next() {
+        if matches!(w.as_str(), "--config" | "-c") {
+            found = it.next().cloned();
+        } else if let Some(v) = w.strip_prefix("--config=") {
+            found = Some(v.to_string());
         }
     }
-    config_arg(&last?.split_whitespace().collect::<Vec<_>>())
+    found.filter(|p| !p.is_empty() && !p.contains(['%', '$']))
+}
+
+/// `--config <path>` among a command line's words, as split on white space.
+fn config_arg(words: &[&str]) -> Option<String> {
+    config_from_words(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>())
+}
+
+/// `--config <path>` of the effective `ExecStart` of a unit's text, files and drop-ins in order,
+/// read as systemd reads them: only `[Service]` counts, a key may have white space before and
+/// after its `=`, a backslash at the end of a line continues it, `#` and `;` start comment
+/// lines, an empty `ExecStart=` clears the commands before it, and a command's prefix
+/// characters (`@-:+!`) are not part of it (`@` also names an argv[0] that is not the program).
+/// `None` when any of that cannot be established.
+fn unit_config_path(unit_text: &str) -> Option<String> {
+    // Logical lines: continuations joined.
+    let mut logical: Vec<String> = Vec::new();
+    let mut carry: Option<String> = None;
+    for raw in unit_text.lines() {
+        let line = raw.trim_end();
+        let (text, continues) = match line.strip_suffix('\\') {
+            Some(t) => (t.to_string(), true),
+            None => (line.to_string(), false),
+        };
+        let joined = match carry.take() {
+            Some(mut c) => {
+                c.push(' ');
+                c.push_str(text.trim_start());
+                c
+            }
+            None => text,
+        };
+        if continues {
+            carry = Some(joined);
+        } else {
+            logical.push(joined);
+        }
+    }
+    if let Some(c) = carry {
+        logical.push(c);
+    }
+    let mut section = String::new();
+    let mut command: Option<String> = None;
+    for l in logical.iter().map(|l| l.trim()) {
+        if l.is_empty() || l.starts_with(['#', ';']) {
+            continue;
+        }
+        if let Some(name) = l.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+            section = name.trim().to_string();
+            continue;
+        }
+        if section != "Service" {
+            continue;
+        }
+        if let Some((key, value)) = l.split_once('=')
+            && key.trim() == "ExecStart"
+        {
+            let v = value.trim();
+            command = (!v.is_empty()).then(|| v.to_string());
+        }
+    }
+    let command = command?;
+    let prefix_end = command
+        .find(|c: char| !"@-:+!".contains(c))
+        .unwrap_or(command.len());
+    let (prefix, rest) = command.split_at(prefix_end);
+    let mut words = exec_words(rest)?;
+    if prefix.contains('@') && words.len() >= 2 {
+        words.remove(1);
+    }
+    config_from_words(&words)
 }
 
 /// What the service manager has for the forge's unit.
@@ -842,12 +972,11 @@ pub fn install(sys: &dyn System, f: &ForgeInstall) -> Result<Vec<String>> {
     }
     root_required(sys)?;
     // Everything that can refuse does so before the first write. The one write before the lock is
-    // the empty release directory the lock lives in (root's, under checked parents).
+    // the unit directory the locks live in, and only when it is absent; an existing directory
+    // is not touched until the lock is held and the preflight has passed.
     let ini = PathBuf::from(render::ini_path(s));
     executables_are_roots(sys, f, s)?;
-    let bin = bin_dir(f, s);
-    sys.mkdir(&bin).map_err(io_at(&bin))?;
-    sys.chmod(&bin, 0o755).map_err(io_at(&bin))?;
+    ensure_new_dir(sys, Path::new(&s.unit_dir))?;
     // One installer at a time, and the decision whether this host is fresh or adopted is made
     // under the lock, not before it: an installer that waited must see what the first one made.
     let _lock = installer_lock(sys, f, s)?;
@@ -889,11 +1018,15 @@ pub fn install(sys: &dyn System, f: &ForgeInstall) -> Result<Vec<String>> {
         }
         sys.chmod(data, 0o750).map_err(io_at(data))?;
     }
-    // The releases are root's, apart from the service's data.
+    // The releases are root's, apart from the service's data. Only now, with the lock held and
+    // the preflight passed, is the release directory made or its mode set.
+    let bin = bin_dir(f, s);
+    sys.mkdir(&bin).map_err(io_at(&bin))?;
     run_ok(
         sys,
         &Cmd::new("chown").args(["root:root", &bin.display().to_string()]),
     )?;
+    sys.chmod(&bin, 0o755).map_err(io_at(&bin))?;
     let release = fetch_release(sys, f, s, &f.version)?;
     let before = preserve_current(sys, f, s)?;
     let relinked = before.as_deref() != Some(resolved(sys, &release)?.as_path());
@@ -1173,6 +1306,7 @@ pub fn upgrade(sys: &dyn System, f: &ForgeInstall, to: &str) -> Result<Vec<Strin
     root_required(sys)?;
     executables_are_roots(sys, f, s)?;
     let mut out = Vec::new();
+    ensure_new_dir(sys, Path::new(&s.unit_dir))?;
     let _lock = installer_lock(sys, f, s)?;
     current_binary(sys, f)?;
     let release = fetch_release(sys, f, s, to)?;
@@ -1676,10 +1810,9 @@ unit_dir = "{d}/units"
             "{e}"
         );
         assert!(sys.runs().is_empty(), "{:?}", sys.runs());
-        assert_eq!(
-            std::fs::read_dir(dir.path().join("bin")).unwrap().count(),
-            0,
-            "only the empty release directory the lock lives in exists"
+        assert!(
+            !dir.path().join("bin").exists(),
+            "a refused install makes no release directory"
         );
         assert_eq!(
             std::fs::read_to_string(ini_path(dir.path())).unwrap(),
@@ -2073,7 +2206,7 @@ unit_dir = "{d}/units"
         let f = forge(dir.path());
         let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
         let unit = dir.path().join("units/forgejo.service");
-        std::fs::create_dir_all(dir.path().join("units")).unwrap();
+        mkdir755(&dir.path().join("units"));
         std::fs::write(
             &unit,
             "[Service]\nExecStart=/usr/local/bin/forgejo web --config /etc/forgejo/app.ini\n",
@@ -2244,7 +2377,7 @@ unit_dir = "{d}/units"
         let dir = tempfile::tempdir().unwrap();
         let f = forge(dir.path());
         let units = dir.path().join("units");
-        std::fs::create_dir_all(&units).unwrap();
+        mkdir755(&units);
         let unit = units.join("forgejo.service");
         // Written and awaiting a daemon-reload (the manager says not-found), with no --config.
         std::fs::write(
@@ -2418,7 +2551,7 @@ unit_dir = "{d}/units"
             )
         };
         let units = dir.path().join("units");
-        std::fs::create_dir_all(&units).unwrap();
+        mkdir755(&units);
         let unit = units.join("forgejo.service");
         // The loaded unit, the running command and the profile agree. The replacement staged
         // on disk names another INI (or none): the install stops and leaves it alone.
@@ -2454,7 +2587,7 @@ unit_dir = "{d}/units"
         let dir = tempfile::tempdir().unwrap();
         let f = forge(dir.path());
         let units = dir.path().join("units");
-        std::fs::create_dir_all(&units).unwrap();
+        mkdir755(&units);
         std::os::unix::fs::symlink("nowhere", units.join("forgejo.service")).unwrap();
         let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
         let e = install(&sys, &f).unwrap_err().to_string();
@@ -2495,7 +2628,7 @@ unit_dir = "{d}/units"
         // One installer is in its read-decide-publish; another that arrives is refused, and it
         // takes over when the first has finished.
         let held = sys
-            .lock_exclusive(&dir.path().join("bin/.install.lock"))
+            .lock_exclusive(&installer_lock_paths(&f, f.server.as_ref().unwrap())[0])
             .unwrap();
         let e = install(&sys, &f).unwrap_err().to_string();
         assert!(e.contains("another `forge install`"), "{e}");
@@ -2508,7 +2641,7 @@ unit_dir = "{d}/units"
         // An upgrade is one of them too.
         let (f, sys) = upgradable(dir.path(), "", false, false);
         let held = sys
-            .lock_exclusive(&dir.path().join("bin/.install.lock"))
+            .lock_exclusive(&installer_lock_paths(&f, f.server.as_ref().unwrap())[0])
             .unwrap();
         let e = upgrade(&sys, &f, "15.0.13").unwrap_err().to_string();
         assert!(e.contains("another `forge install`"), "{e}");
@@ -2529,7 +2662,7 @@ unit_dir = "{d}/units"
         std::fs::write(ini_path(dir.path()), &changed).unwrap();
         let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
         let held = sys
-            .lock_exclusive(&dir.path().join("bin/.install.lock"))
+            .lock_exclusive(&installer_lock_paths(&f, f.server.as_ref().unwrap())[0])
             .unwrap();
         let e = install(&sys, &f).unwrap_err().to_string();
         assert!(e.contains("another `forge install`"), "{e}");
@@ -2596,6 +2729,168 @@ unit_dir = "{d}/units"
         let e = utf8_arg(odd).unwrap_err().to_string();
         assert!(e.contains("not valid UTF-8"), "{e}");
         assert_eq!(utf8_arg(Path::new("/opt/fg ")).unwrap(), "/opt/fg ");
+    }
+
+    #[test]
+    fn the_exec_start_is_read_as_systemd_reads_it() {
+        let cfg = |text: &str| unit_config_path(text);
+        let svc = |body: &str| format!("[Unit]\nDescription=x\n[Service]\n{body}\n");
+        // Plain, with the option before or after, and `=` form.
+        assert_eq!(
+            cfg(&svc("ExecStart=/x web --config /a/app.ini")),
+            Some("/a/app.ini".into())
+        );
+        assert_eq!(
+            cfg(&svc("ExecStart=/x web --config=/a/app.ini --x")),
+            Some("/a/app.ini".into())
+        );
+        // White space around the `=`, and a reset written the same way.
+        assert_eq!(
+            cfg(&svc(
+                "ExecStart=/x web --config /a/app.ini\nExecStart  =\nExecStart   =   /x web --config /b/app.ini"
+            )),
+            Some("/b/app.ini".into())
+        );
+        assert_eq!(
+            cfg(&svc("ExecStart=/x web --config /a/app.ini\nExecStart =")),
+            None,
+            "reset to nothing"
+        );
+        // Continuation lines, comments, and a command's prefix characters.
+        assert_eq!(
+            cfg(&svc("ExecStart=/x web \\\n   --config /a/app.ini")),
+            Some("/a/app.ini".into())
+        );
+        assert_eq!(
+            cfg(&svc(
+                "# ExecStart=/x --config /no\n; ExecStart=/x --config /no2\nExecStart=-/x web --config /a/app.ini"
+            )),
+            Some("/a/app.ini".into())
+        );
+        assert_eq!(
+            cfg(&svc("ExecStart=@/x argv0 web --config /a/app.ini")),
+            Some("/a/app.ini".into())
+        );
+        // Quotes group; the last --config wins; other keys and other sections do not count.
+        assert_eq!(
+            cfg(&svc("ExecStart=/x web --config \"/a b/app.ini\"")),
+            Some("/a b/app.ini".into())
+        );
+        assert_eq!(
+            cfg(&svc("ExecStart=/x --config /a/1.ini --config /a/2.ini")),
+            Some("/a/2.ini".into())
+        );
+        assert_eq!(cfg(&svc("ExecStartPre=/x --config /pre.ini")), None);
+        assert_eq!(cfg("[Install]\nExecStart=/x --config /a/app.ini\n"), None);
+        // What cannot be established is None: a specifier or variable in the path, bad quoting.
+        assert_eq!(cfg(&svc("ExecStart=/x --config %h/app.ini")), None);
+        assert_eq!(cfg(&svc("ExecStart=/x --config $CONF")), None);
+        assert_eq!(cfg(&svc("ExecStart=/x --config \"/a/app.ini")), None);
+    }
+
+    #[test]
+    fn a_pending_drop_in_written_with_spaces_around_the_equals_is_still_a_pending_drop_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let (f, _, _) = populated(dir.path());
+        let ours = format!("{}/data/custom/conf/app.ini", dir.path().display());
+        let staged = format!(
+            "[Service]\nExecStart=/x web --config {ours}\n[Service]\nExecStart   =\nExecStart   =   /x web --config /etc/other.ini\n"
+        );
+        let sys = host_opts(
+            dir.path(),
+            b"binary",
+            sha(b"binary", "15.0.12"),
+            HostOpts {
+                service_uid: Some(4242),
+                unit_exec: Some(format!("/x web --config {ours}")),
+                staged_cat: Some(staged),
+                ..HostOpts::default()
+            },
+        );
+        let e = install(&sys, &f).unwrap_err().to_string();
+        assert!(e.contains("/etc/other.ini"), "{e}");
+        assert!(sys.runs().is_empty(), "{:?}", sys.runs());
+        // A command that cannot be read with certainty (a specifier in the path) is refused too.
+        let staged = "[Service]\nExecStart=/x web --config %h/app.ini\n".to_string();
+        let sys = host_opts(
+            dir.path(),
+            b"binary",
+            sha(b"binary", "15.0.12"),
+            HostOpts {
+                service_uid: Some(4242),
+                unit_exec: Some(format!("/x web --config {ours}")),
+                staged_cat: Some(staged),
+                ..HostOpts::default()
+            },
+        );
+        let e = install(&sys, &f).unwrap_err().to_string();
+        assert!(e.contains("no --config"), "{e}");
+        assert!(sys.runs().is_empty(), "{:?}", sys.runs());
+    }
+
+    #[test]
+    fn configurations_that_share_a_unit_or_an_ini_share_a_lock_whatever_their_release_directories()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        // The same unit, binary and INI; only the release directory differs.
+        let mut other = f.clone();
+        other.server.as_mut().unwrap().bin_dir =
+            Some(dir.path().join("bin-two").display().to_string());
+        assert_ne!(
+            bin_dir(&f, f.server.as_ref().unwrap()),
+            bin_dir(&other, other.server.as_ref().unwrap())
+        );
+        let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
+        let held = installer_lock(&sys, &f, f.server.as_ref().unwrap()).unwrap();
+        let e = install(&sys, &other).unwrap_err().to_string();
+        assert!(e.contains("another `forge install`"), "{e}");
+        assert!(sys.runs().is_empty(), "{:?}", sys.runs());
+        assert!(!dir.path().join("data/custom/conf/app.ini").exists());
+        drop(held);
+        // The lock paths of two configurations that share a unit_dir and INI share a file.
+        let shared = installer_lock_paths(&f, f.server.as_ref().unwrap());
+        let also = installer_lock_paths(&other, other.server.as_ref().unwrap());
+        assert_eq!(shared, also);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_install_leaves_existing_directory_modes_as_it_found_them() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let bin = dir.path().join("bin");
+        let units = dir.path().join("units");
+        for d in [&bin, &units] {
+            mkdir755(d);
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        // Refused by the lock.
+        let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
+        let held = installer_lock(&sys, &f, f.server.as_ref().unwrap()).unwrap();
+        assert!(install(&sys, &f).is_err());
+        drop(held);
+        assert_eq!((mode(&bin), mode(&units)), (0o700, 0o700));
+        // Refused by the preflight: an INI the configuration does not describe.
+        let (f, sys, ini) = {
+            let (f, sys, ini) = populated(dir.path());
+            (f, sys, ini)
+        };
+        let changed = String::from_utf8(ini)
+            .unwrap()
+            .replace("HTTP_PORT = 3000", "HTTP_PORT = 8080");
+        std::fs::write(ini_path(dir.path()), changed).unwrap();
+        assert!(install(&sys, &f).is_err());
+        assert_eq!((mode(&bin), mode(&units)), (0o700, 0o700));
+        // A directory the install makes itself, because it was absent, is made with its mode.
+        let fresh = tempfile::tempdir().unwrap();
+        let f = forge(fresh.path());
+        let sys = host(fresh.path(), b"binary", sha(b"binary", "15.0.12"));
+        install(&sys, &f).unwrap();
+        assert_eq!(mode(&fresh.path().join("bin")), 0o755);
+        assert_eq!(mode(&fresh.path().join("units")), 0o755);
     }
 
     #[test]
