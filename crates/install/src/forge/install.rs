@@ -519,15 +519,14 @@ fn wait_listening(sys: &dyn System, s: &ForgeServer) -> Result<()> {
     )))
 }
 
-/// Where the installer locks are: next to the unit file, in `unit_dir` (root's, under checked
-/// parents), one for the unit and one for the INI it names. Two configurations that share either,
-/// whatever their release directories, share a lock.
+/// Where the installer locks are: a file next to the unit file, in `unit_dir` (root's, under
+/// checked parents), for the unit; and `data_dir` itself, as a directory, for the INI (which lives
+/// under it). The INI's lock does not depend on where a configuration keeps its unit files, so two
+/// configurations that name the same INI share it whatever their unit or release directories.
 fn installer_lock_paths(f: &ForgeInstall, s: &ForgeServer) -> [PathBuf; 2] {
-    let dir = Path::new(&s.unit_dir);
-    let ini = hex::encode(Sha256::digest(render::ini_path(s).as_bytes()));
     let mut paths = [
-        dir.join(format!(".hgl-ai-{}.lock", render::unit_name(f))),
-        dir.join(format!(".hgl-ai-ini-{}.lock", &ini[..16])),
+        Path::new(&s.unit_dir).join(format!(".hgl-ai-{}.lock", render::unit_name(f))),
+        PathBuf::from(s.data_dir.trim_end_matches('/')),
     ];
     paths.sort();
     paths
@@ -535,8 +534,8 @@ fn installer_lock_paths(f: &ForgeInstall, s: &ForgeServer) -> [PathBuf; 2] {
 
 /// One install or upgrade at a time per unit and per INI on a host, kept until the guards drop.
 /// Two overlapping runs would each decide from what they read and the later could discard what the
-/// earlier published; `bin_dir` is not part of the identity, so two configurations that differ
-/// only in it cannot both decide that the same INI is fresh.
+/// earlier published; neither `bin_dir` nor `unit_dir` is part of the INI's identity, so two
+/// configurations that differ only in them cannot both decide that the same INI is fresh.
 fn installer_lock(
     sys: &dyn System,
     f: &ForgeInstall,
@@ -573,11 +572,20 @@ fn restart_marker(f: &ForgeInstall, s: &ForgeServer) -> PathBuf {
 }
 
 /// The words of a command line as systemd splits them: white space separates, single and double
-/// quotes group (and a backslash escapes inside double quotes and outside). `None` when quoting
-/// is unbalanced: the command cannot be established.
+/// quotes group, and a backslash escapes (inside quotes of either kind and outside): `\a \b \f \n
+/// \r \t \v \s \\ \" \'`, `\xNN`, `\NNN` (octal), `\uNNNN` and `\UNNNNNNNN`. `None` when quoting is
+/// unbalanced, an escape is not one of those, a word is not UTF-8 or holds a NUL, or a lone `;`
+/// separates a second command: the command cannot be established.
 fn exec_words(v: &str) -> Option<Vec<String>> {
-    let mut words = Vec::new();
-    let mut cur = String::new();
+    fn hex(chars: &mut std::str::Chars<'_>, n: usize) -> Option<u32> {
+        let mut x = 0u32;
+        for _ in 0..n {
+            x = x.checked_mul(16)? + chars.next()?.to_digit(16)?;
+        }
+        Some(x)
+    }
+    let mut words: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
     let mut have = false;
     let mut quote: Option<char> = None;
     let mut chars = v.chars();
@@ -594,12 +602,38 @@ fn exec_words(v: &str) -> Option<Vec<String>> {
                 have = true;
             }
             (Some(q), c) if c == q => quote = None,
-            (_, '\\') if quote != Some('\'') => {
-                cur.push(chars.next()?);
+            (_, '\\') => {
                 have = true;
+                let e = chars.next()?;
+                match e {
+                    'a' => cur.push(7),
+                    'b' => cur.push(8),
+                    'f' => cur.push(12),
+                    'n' => cur.push(10),
+                    'r' => cur.push(13),
+                    't' => cur.push(9),
+                    'v' => cur.push(11),
+                    's' => cur.push(b' '),
+                    '\\' | '"' | '\'' => cur.push(e as u8),
+                    'x' => cur.push(u8::try_from(hex(&mut chars, 2)?).ok()?),
+                    '0'..='7' => {
+                        let mut n = e.to_digit(8)?;
+                        for _ in 0..2 {
+                            n = n * 8 + chars.next()?.to_digit(8)?;
+                        }
+                        cur.push(u8::try_from(n).ok()?);
+                    }
+                    'u' | 'U' => {
+                        let ch = char::from_u32(hex(&mut chars, if e == 'u' { 4 } else { 8 })?)?;
+                        let mut buf = [0u8; 4];
+                        cur.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                    _ => return None,
+                }
             }
             (_, c) => {
-                cur.push(c);
+                let mut buf = [0u8; 4];
+                cur.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
                 have = true;
             }
         }
@@ -610,7 +644,11 @@ fn exec_words(v: &str) -> Option<Vec<String>> {
     if have {
         words.push(cur);
     }
-    Some(words)
+    let words = words
+        .into_iter()
+        .map(|w| String::from_utf8(w).ok().filter(|w| !w.contains('\0')))
+        .collect::<Option<Vec<_>>>()?;
+    (!words.iter().any(|w| w == ";")).then_some(words)
 }
 
 /// `--config <path>` among a command's words; the last one wins, as the forge reads its flags. A
@@ -641,22 +679,28 @@ fn config_arg(words: &[&str]) -> Option<String> {
 /// characters (`@-:+!`) are not part of it (`@` also names an argv[0] that is not the program).
 /// `None` when any of that cannot be established.
 fn unit_config_path(unit_text: &str) -> Option<String> {
-    // Logical lines: continuations joined.
+    // Logical lines: a backslash that ends a line joins the next line (as one space, the next
+    // line's own white space kept). A comment line that ends in a backslash, a comment line inside
+    // a continuation, and a continuation that ends the text are read differently by different
+    // systemd versions: refused.
     let mut logical: Vec<String> = Vec::new();
     let mut carry: Option<String> = None;
     for raw in unit_text.lines() {
-        let line = raw.trim_end();
-        let (text, continues) = match line.strip_suffix('\\') {
-            Some(t) => (t.to_string(), true),
-            None => (line.to_string(), false),
+        let comment = raw.trim_start().starts_with(['#', ';']);
+        if comment && (raw.ends_with('\\') || carry.is_some()) {
+            return None;
+        }
+        let (text, continues) = match raw.strip_suffix('\\') {
+            Some(t) => (t, true),
+            None => (raw, false),
         };
         let joined = match carry.take() {
             Some(mut c) => {
                 c.push(' ');
-                c.push_str(text.trim_start());
+                c.push_str(text);
                 c
             }
-            None => text,
+            None => text.to_string(),
         };
         if continues {
             carry = Some(joined);
@@ -664,8 +708,8 @@ fn unit_config_path(unit_text: &str) -> Option<String> {
             logical.push(joined);
         }
     }
-    if let Some(c) = carry {
-        logical.push(c);
+    if carry.is_some() {
+        return None;
     }
     let mut section = String::new();
     let mut command: Option<String> = None;
@@ -971,12 +1015,13 @@ pub fn install(sys: &dyn System, f: &ForgeInstall) -> Result<Vec<String>> {
         ));
     }
     root_required(sys)?;
-    // Everything that can refuse does so before the first write. The one write before the lock is
-    // the unit directory the locks live in, and only when it is absent; an existing directory
+    // Everything that can refuse does so before the first write. The only writes before the lock
+    // are the unit and data directories the locks live in, and only when one is absent; an existing directory
     // is not touched until the lock is held and the preflight has passed.
     let ini = PathBuf::from(render::ini_path(s));
     executables_are_roots(sys, f, s)?;
     ensure_new_dir(sys, Path::new(&s.unit_dir))?;
+    ensure_new_dir(sys, Path::new(&s.data_dir))?;
     // One installer at a time, and the decision whether this host is fresh or adopted is made
     // under the lock, not before it: an installer that waited must see what the first one made.
     let _lock = installer_lock(sys, f, s)?;
@@ -1307,6 +1352,7 @@ pub fn upgrade(sys: &dyn System, f: &ForgeInstall, to: &str) -> Result<Vec<Strin
     executables_are_roots(sys, f, s)?;
     let mut out = Vec::new();
     ensure_new_dir(sys, Path::new(&s.unit_dir))?;
+    ensure_new_dir(sys, Path::new(&s.data_dir))?;
     let _lock = installer_lock(sys, f, s)?;
     current_binary(sys, f)?;
     let release = fetch_release(sys, f, s, to)?;
@@ -2789,6 +2835,74 @@ unit_dir = "{d}/units"
     }
 
     #[test]
+    fn systemd_escapes_and_continued_lines_are_decoded_or_refused() {
+        let cfg = |text: &str| unit_config_path(text);
+        let svc = |body: &str| format!("[Service]\n{body}\n");
+        // Escapes decode the way systemd decodes them, in either kind of quote or none.
+        assert_eq!(
+            cfg(&svc(r"ExecStart=/x --config /a\x2fapp.ini")),
+            Some("/a/app.ini".into())
+        );
+        assert_eq!(
+            cfg(&svc(r"ExecStart=/x --config '/a\057app.ini'")),
+            Some("/a/app.ini".into())
+        );
+        assert_eq!(
+            cfg(&svc(r#"ExecStart=/x --config "/a\sb/app.ini""#)),
+            Some("/a b/app.ini".into())
+        );
+        assert_eq!(
+            cfg(&svc(r"ExecStart=/x --config /aé/app.ini")),
+            Some("/a\u{e9}/app.ini".into())
+        );
+        // An escaped quote or backslash is a character, not syntax; an escaped space is one word.
+        assert_eq!(
+            cfg(&svc(r"ExecStart=/x --config /a\\b.ini")),
+            Some(r"/a\b.ini".into())
+        );
+        assert_eq!(
+            cfg(&svc(r"ExecStart=/x --config /a\sb.ini")),
+            Some("/a b.ini".into())
+        );
+        // An escape that hides a `%` or `$` is still a specifier or variable to the service.
+        assert_eq!(cfg(&svc(r"ExecStart=/x --config \x25h/app.ini")), None);
+        // What is not a path or not decodable is refused: an unknown escape, a truncated one, a
+        // byte that is not UTF-8, a NUL, a second command.
+        for bad in [
+            r"ExecStart=/x --config /a\qb.ini",
+            r"ExecStart=/x --config /a\x2",
+            r"ExecStart=/x --config /a\xffb.ini",
+            r"ExecStart=/x --config /a\000b.ini",
+            r"ExecStart=/x --config /a/app.ini ; /y --config /b/app.ini",
+        ] {
+            assert_eq!(cfg(&svc(bad)), None, "{bad}");
+        }
+        // A continuation keeps the next line's own white space (inside quotes it is part of the
+        // word), and a trailing backslash with white space after it continues nothing.
+        assert_eq!(
+            cfg(&svc("ExecStart=/x --config \"/a\\\n b/app.ini\"")),
+            Some("/a  b/app.ini".into())
+        );
+        assert_eq!(
+            cfg(&svc(
+                "ExecStart=/x --config /a/app.ini \\ \nExecStart=/x --config /b/app.ini"
+            )),
+            Some("/b/app.ini".into()),
+            "a backslash that is followed by a space continues nothing: the next line is its own"
+        );
+        // A comment that ends in a backslash, a comment inside a continuation, and a
+        // continuation that ends the text are read differently by different systemd versions.
+        for bad in [
+            "# note \\\nExecStart=/x --config /a/app.ini",
+            "ExecStart=/x \\\n# note\n  --config /a/app.ini",
+            "ExecStart=/x --config /a/app.ini \\",
+            "; x \\\nExecStart=/x --config /a/app.ini",
+        ] {
+            assert_eq!(cfg(&svc(bad)), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn a_pending_drop_in_written_with_spaces_around_the_equals_is_still_a_pending_drop_in() {
         let dir = tempfile::tempdir().unwrap();
         let (f, _, _) = populated(dir.path());
@@ -2852,6 +2966,50 @@ unit_dir = "{d}/units"
         let shared = installer_lock_paths(&f, f.server.as_ref().unwrap());
         let also = installer_lock_paths(&other, other.server.as_ref().unwrap());
         assert_eq!(shared, also);
+    }
+
+    #[test]
+    fn the_same_ini_is_one_lock_whatever_directory_holds_the_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        // Another configuration for the same INI (the same data_dir), with its own unit
+        // directory, so none of the unit-side lock paths is shared.
+        let mut other = f.clone();
+        other.server.as_mut().unwrap().unit_dir =
+            dir.path().join("units-two").display().to_string();
+        let (a, b) = (
+            installer_lock_paths(&f, f.server.as_ref().unwrap()),
+            installer_lock_paths(&other, other.server.as_ref().unwrap()),
+        );
+        assert_eq!(a.iter().filter(|p| b.contains(p)).count(), 1, "{a:?} {b:?}");
+        let sys = host(dir.path(), b"binary", sha(b"binary", "15.0.12"));
+        let held = installer_lock(&sys, &f, f.server.as_ref().unwrap()).unwrap();
+        let e = install(&sys, &other).unwrap_err().to_string();
+        assert!(e.contains("another `forge install`"), "{e}");
+        assert!(!dir.path().join("data/custom/conf/app.ini").exists());
+        drop(held);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_lock_is_held_on_the_directory_by_whichever_path_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().join("d");
+        std::fs::create_dir(&d).unwrap();
+        let sys =
+            crate::sys::RealSystem::new(crate::sys::fake::env(dir.path(), crate::env::Os::Linux));
+        let held = sys.lock_exclusive(&d).unwrap();
+        let again = sys
+            .lock_exclusive(&dir.path().join("d/../d"))
+            .err()
+            .unwrap();
+        assert_eq!(again.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(
+            std::fs::read_dir(&d).unwrap().next().is_none(),
+            "no file was made in it"
+        );
+        drop(held);
+        sys.lock_exclusive(&d).unwrap();
     }
 
     #[cfg(unix)]

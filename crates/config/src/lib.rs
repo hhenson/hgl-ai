@@ -1039,6 +1039,7 @@ impl Config {
                     )));
                 }
                 let mut repos = Vec::new();
+                let mut clone_urls = std::collections::BTreeMap::new();
                 for repo in &self.github.repos {
                     let r = self.resolve_forge_repo(repo)?;
                     if r.profile_id != *id {
@@ -1050,12 +1051,16 @@ impl Config {
                             r.owner, p.owner
                         )));
                     }
+                    clone_urls.insert(repo.clone(), r.clone_url.clone());
                     repos.push(repo.clone());
                 }
                 forge_install::InstallTarget {
                     owner: p.owner,
                     web_base: p.web_base,
+                    api_base: p.api_base,
+                    clone_urls,
                     repos,
+                    bounded: true,
                 }
             }
             (Some(id), None) => {
@@ -1070,8 +1075,8 @@ impl Config {
             }
             (None, None) => forge_install::InstallTarget {
                 owner: self.github.owner.clone(),
-                web_base: String::new(),
                 repos: self.github.repos.clone(),
+                ..forge_install::InstallTarget::default()
             },
         };
         f.resolve(&target).map(Some).map_err(ConfigError::Invalid)

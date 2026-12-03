@@ -129,7 +129,7 @@ pub fn problems(text: &str, f: &ForgeInstall, s: &ForgeServer) -> Vec<String> {
     };
     want("RUN_USER", ini.get("", "RUN_USER"), &s.run_user);
     want("WORK_PATH", ini.get("", "WORK_PATH"), &s.data_dir);
-    want("ROOT_URL", ini.get("server", "ROOT_URL"), &f.url);
+    want("ROOT_URL", ini.get("server", "ROOT_URL"), f.service_url());
     if let Some((host, port)) = split_listen(&s.listen) {
         want("HTTP_ADDR", ini.get("server", "HTTP_ADDR"), host);
         want(

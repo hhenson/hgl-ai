@@ -85,7 +85,7 @@ pub async fn install_credential(
     let include = include_path(&file);
     sys.write(
         &include,
-        include_text(&f.url, &c.user, &file)?.as_bytes(),
+        include_text(&f.git_origin(), &c.user, &file)?.as_bytes(),
         0o644,
     )
     .map_err(io_at(&include))?;

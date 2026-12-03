@@ -1026,9 +1026,13 @@ provisions and checks the forge, and which token it holds. The shared `[forge]` 
 owner and `web_base` are this forge's owner and address, and its repositories are those of
 `[github] repos` that resolve to it (`forge.repos.<repo>.profile`), or the subset `repos`
 names. A repository of that profile with another owner is refused: one installation, one
-owner. `url`, when given, is the address the install and its checks use instead of the
-profile's `web_base`. With no `[forge]` table (the legacy fleet), `owner`, `url` and
-`[github] repos` are what remain. A `[forge]` table with no `profile` here, or a `profile`
+owner, and a `[forge_install] owner` that differs from the profile's is refused too. The web,
+API and Git routes stay the profile's own, each used for what it serves: the service's
+`ROOT_URL` is the profile's `web_base`, the API checks use its `api_base`, and Git (the probe's
+fetch, the credential helper's origin) uses each repository's clone URL. `url`, when given, is
+the one address this host connects to: it replaces the API and Git routes, never `ROOT_URL`.
+With no `[forge]` table (the legacy fleet), `owner`, `url` and `[github] repos` are what
+remain, and an explicit `repos` list stands as given. A `[forge]` table with no `profile` here, or a `profile`
 with no `[forge]`, or a GitHub profile, is refused.
 
 ```toml
@@ -1084,12 +1088,13 @@ file = "<home>/.config/<name>/forge.token"
    can replace its entries, and a service-owned parent is named as such. The install refuses before it writes anything
    otherwise, and also when metadata or a link cannot be read, or when the binary that runs now
    has a path no command line can carry (not valid UTF-8): it is refused, never altered. One
-   install or upgrade runs at a time per unit and per INI: two lock files in `unit_dir` (root's,
-   under checked parents; their names come from the unit and the INI path, not from
+   install or upgrade runs at a time per unit and per INI: a lock file in `unit_dir` (root's,
+   under checked parents; named for the unit) and a lock on `data_dir` itself (the INI lives
+   under it, so two configurations that name one INI share the lock whatever their `unit_dir` or
    `bin_dir`) are taken before the install decides whether the host is fresh or adopted, so a
-   second installer, whatever its release directory, sees what the first made. Nothing that
-   already exists (the release directory, `unit_dir`) is changed until the locks are held and
-   the preflight has passed; a directory the install itself creates is made 0755.
+   second installer sees what the first made. Nothing that already exists (the release
+   directory, `unit_dir`, `data_dir`) is changed until the locks are held and the preflight has
+   passed; a directory the install itself creates is made 0755.
    `--dry-run` lists every step.
    - **Adoption.** A forge that already runs has an `app.ini` the install never rewrites.
      It checks that the file says what `[forge_install]` says (run user, work path, address,
@@ -1107,10 +1112,13 @@ file = "<home>/.config/<name>/forge.token"
      started with the same `--config`. The files on disk with their drop-ins (`systemctl cat`,
      which a reload would load) must say it too: a pending drop-in that changes the profile is
      refused before any write, and nothing staged is written over. The effective command is read
-     as systemd reads a unit: only `[Service]`, white space around `=`, continuation lines, comment
-     lines, the `@-:+!` prefixes, quoting, a reset by an empty `ExecStart=`; a command that
-     cannot be read with certainty (a `%` specifier or `$` variable in the path, unbalanced
-     quotes) is refused. The
+     as systemd reads a unit: only `[Service]`, white space around `=`, continuation lines (the
+     next line's white space kept), comment lines, the `@-:+!` prefixes, quoting, C escapes
+     (`\x2f`, `\057`, `\s`, `\u00e9`, ...) decoded as systemd decodes them, a reset by an empty
+     `ExecStart=`; a command that cannot be read with certainty is refused: a `%` specifier or
+     `$` variable in the path (also one an escape spells), unbalanced quotes, an unknown or
+     truncated escape, bytes that are not UTF-8, a second command after `;`, a comment that ends
+     in a backslash or sits inside a continuation, a continuation that ends the text. The
      binary that runs now is copied once to `bin_dir` as `<product>-previous`, which is the
      rollback target.
    - **Restart owed.** Before the link or the unit of a running forge changes, a marker

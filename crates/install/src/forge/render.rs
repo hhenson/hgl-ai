@@ -135,7 +135,7 @@ pub fn app_ini(f: &ForgeInstall, s: &ForgeServer, secrets: &Secrets) -> Option<S
          LEVEL = info\n",
         product = f.product,
         user = s.run_user,
-        url = f.url.trim_end_matches('/'),
+        url = f.service_url().trim_end_matches('/'),
         branch = f.main_branch,
         secret_key = secrets.secret_key,
         internal_token = secrets.internal_token,
@@ -250,6 +250,21 @@ admin_token_file = "/var/lib/forgejo/admin.token"
         ] {
             assert!(ini.contains(want), "{want}\n{ini}");
         }
+    }
+
+    #[test]
+    fn the_service_is_told_its_public_address_not_the_one_this_host_connects_to() {
+        let mut f = forge();
+        // A profile's web base is the public address; `url` is where this host connects.
+        f.url = "http://127.0.0.1:3000".into();
+        f.public_url = "https://web.example/forge".into();
+        f.api_base = "https://api.example/v1".into();
+        let ini = app_ini(&f, f.server.as_ref().unwrap(), &secrets()).unwrap();
+        assert!(
+            ini.contains("ROOT_URL = https://web.example/forge/"),
+            "{ini}"
+        );
+        assert!(!ini.contains("127.0.0.1:3000/"), "{ini}");
     }
 
     #[test]
