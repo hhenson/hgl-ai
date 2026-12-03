@@ -750,6 +750,14 @@ impl<G: Gh> Gh for ScopedGh<'_, G> {
         self.token.or_else(|| self.gh.git_read_token())
     }
 
+    fn token_host(&self) -> Option<&str> {
+        if self.token.is_some() {
+            None
+        } else {
+            self.gh.token_host()
+        }
+    }
+
     async fn landing_write(
         &self,
         request: &MergeRequest,
