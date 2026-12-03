@@ -295,10 +295,19 @@ def metadata_problem(text):
                 if width is None:
                     lead_blank = max(lead_blank, len(line))
                 continue  # a genuine blank line
-            if rest.startswith("\t") and (width is None or ind < width):
-                return "has a tab where a block scalar's indentation is expected"
-            if rest.strip() == "":
-                continue  # spaces and tabs only, at or beyond the indentation: content
+            if rest.startswith("\t"):
+                if width is not None:
+                    if ind < width:
+                        return "has a tab where a block scalar's indentation is expected"
+                    continue  # at or beyond the indentation: content
+                if ind == 0:
+                    return "has a tab where a block scalar's indentation is expected"
+                if ind >= max(lead_blank, 1):
+                    block_indent = ind  # its leading spaces set the indentation; the tab is content
+                    continue
+                nested = None  # a longer leading blank line made the block empty; the tab is then stray
+            elif rest.strip() == "":
+                continue
             if ind == 0:
                 nested = None  # the block ended: this is the next key (or a comment)
             elif width is None:
@@ -313,6 +322,8 @@ def metadata_problem(text):
             else:
                 return f"has a block scalar line indented {ind} where {width} is required"
         if not line.strip():
+            if "\t" in line:
+                return "has a tab in its indentation"  # a line of whitespace with a tab is no blank line
             continue
         if line.lstrip().startswith("#"):
             continue

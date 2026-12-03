@@ -352,6 +352,9 @@ class DumpRoot(unittest.TestCase):
                           ("name: r\ndescription: |\n      \n  content\n", "indented line that belongs to no key"),
                           ("name: r\ndescription: |4\n  \t\n    content\n", "tab where a block scalar's indentation is expected"),
                           ("name: r\ndescription: |\n  a\n  \tb\n  c\n \td\n", "tab where a block scalar's indentation is expected"),
+                          ("name: r\n \t\nowner: o\n", "tab in its indentation"),
+                          ("name: r\n\t\nowner: o\n", "tab in its indentation"),
+                          ("name: r\ndescription: |\n    \n \ttext\nowner: o\n", "tab in its indentation"),
                           ("name: r\ndescription: |\n  a\n# comment\n  b\n", "indented line that belongs to no key"),
                           ("name: r\ndescription: |\n    a\n  # lower comment\n    b\n", "indented line that belongs to no key")):
             with dump({**GOOD, "repo.yml": text}) as d:
@@ -378,6 +381,8 @@ class DumpRoot(unittest.TestCase):
                      "name: r\ndescription: |\n      \n  # comment\nowner: o\n",
                      "name: r\ndescription: |2\n  \ttext\n", "name: r\ndescription: |\n  a\n    \tb\n",
                      "name: r\ndescription: |2\n  \t\n  c\n",
+                     "name: r\ndescription: |\n \t\nowner: o\n", "name: r\ndescription: |\n  \ttext\nowner: o\n",
+                     "name: r\ndescription: |\n  \ttext\n  more\nowner: o\n",
                      "name: r\ndescription: |\n  a\n# comment at column 0\nowner: o\n",
                      "name: r\ndescription: |\n\n  \n  content\n    deeper\n\n        \nowner: o\n",
                      "name: r\ndescription: |\n  text\nowner: o\n",

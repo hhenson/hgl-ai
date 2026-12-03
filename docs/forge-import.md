@@ -73,7 +73,7 @@ scalar `name` (a comment, a null spelling, a block or a collection is not a name
 `name: 'null'`), or that uses what the check does not read (a flow collection other than `[]` and
 `{}`, an anchor, alias or tag, a malformed block header, text after a closed quote, a quote left
 open, an invalid escape in a double-quoted value, block-scalar lines indented less than the header
-or the first line sets, a tab where a block scalar's indentation is still expected (at or beyond it a tab is content), content less indented than the leading blank lines that set an inferred indentation (the block is then empty, and a comment there is valid), a comment below the block's indentation or at column 0 that is followed by more block content, a block header with a comment not set off by a
+or the first line sets, a tab where a block scalar's indentation is still expected (at or beyond it a tab is content, and a first content line whose leading spaces set an inferred indentation may continue with a tab; a line of whitespace holding a tab is no blank line anywhere), content less indented than the leading blank lines that set an inferred indentation (the block is then empty, and a comment there is valid), a comment below the block's indentation or at column 0 that is followed by more block content, a block header with a comment not set off by a
 space, a plain value holding a colon followed by a space or ending in a colon, or one starting with
 a character YAML reserves; an indented `#` line is block content, not a comment). A block list or block mapping under an empty
 key is read entry by entry by the same rules, with the entries of one indentation and never mixed
