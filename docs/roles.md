@@ -105,6 +105,28 @@ In practice:
   hub credential (hgl-ai#16); until then a build that is *not run* goes to the
   controller.
 
+- **ROLE-21 — No direct GitHub access** (the rule is agreed; its mechanism is
+  proposed and not implemented, [design.md](design.md) §11, hgl-ai#755). HPH,
+  2026-12-02: "Github access is not meant to be available directly to agents. The
+  bridge is meant to handle checkout and check-in of branches. Status checks etc.
+  should be going through the bridge / hub." GitHub is reached only by the bridge, the
+  hub services and the builders. No agent, in a bridge turn or an interactive session,
+  holds a GitHub credential. An agent reads GitHub from hub state and writes by
+  asking: each write is one operation the bridge or a hub service carries out,
+  stamped with the asking seat and recorded.
+
+  | Role | Reads from hub state | Asks for |
+  | --- | --- | --- |
+  | Implementor | its issue and pull request, their threads and checks | checkpoint, description, Ready, Blocked, a thread reply, a re-run on its own pull request |
+  | Reviewer | the pull request, its threads and checks | the review at its exact head with the receipt, thread replies and dismissals |
+  | Triage | the backlog, issues and their comments | labels, issue edits, slices, duplicates closed |
+  | Architect | issues, pull requests and reviews | design issues and slices, the sign-off; on an assigned design, the work verbs of an implementor |
+  | Controller | all of it | approve, sendback, bot request, tier and other labels, re-runs, landing, batches, pins, releases |
+  | Every seat | every mirrored item | a stamped comment, a new unlabelled issue (ROLE-13), `risk-high` |
+
+  Until a role's cut-over (design.md §11.6) the text of ROLE-2 to ROLE-6 and the skill
+  describe what that role still does itself.
+
 ## 2. Gates
 
 - **ROLE-9 — Exact head.** Every receipt and verdict binds one 40-character
@@ -318,7 +340,8 @@ heartbeat, no running turn and fewer than `max_active` active tasks (default 2).
 Each distinct task with a current implementor tree counts once. A task with a
 standing Ready at the head of its open PR doesn't count unless `count_in_review`
 is enabled. `--json` lists every pool seat in order, with `excluded_by` naming its
-first exclusion rule or `null` if eligible. With tier preference enabled, routine
+first exclusion rule or `null` if eligible, and the live record's `family` and
+`model` when it has one (for the controller's `[[fleet.prefer]]` rows). With tier preference enabled, routine
 issues prefer a balanced model and complex, tier-3 or risk-high issues prefer
 frontier. Pool order decides ties and provides the fallback. Model
 tiers are matched to `[models]` by family and active model slug, or to the pool's

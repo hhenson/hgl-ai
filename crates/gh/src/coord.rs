@@ -22,6 +22,7 @@ use tracing::Instrument;
 
 use crate::backlog::{self, BACKLOG_EVERY};
 use crate::exec::{self, Gh};
+use crate::meter;
 use crate::routing;
 use crate::table::{self, Alert, HoldChange, PrInfo, RateLimit, Row, Table};
 use crate::{Error, Result, Settings, intake, state, store};
@@ -551,7 +552,7 @@ where
             continue;
         }
         let read = async {
-            let batch = read_batch(gh, s).await?;
+            let batch = meter::stage("batch", read_batch(gh, s)).await?;
             let (infos, rate, missing) = parse_batch(s, &batch)?;
             Ok((batch, infos, rate, missing))
         }
@@ -571,7 +572,12 @@ where
                 let conflicts = if matches!(change, HoldChange::Set(_)) {
                     None
                 } else {
-                    match conflicts::survey(gh, s, &batch, &mut conflict_cache).await {
+                    match meter::stage(
+                        "conflicts",
+                        conflicts::survey(gh, s, &batch, &mut conflict_cache),
+                    )
+                    .await
+                    {
                         Ok(counts) => counts,
                         Err(error) => {
                             scan_error = Some(error);
@@ -637,7 +643,7 @@ where
                         .as_deref()
                         .is_some_and(|h| table::hold_active(h, Utc::now()))
                 {
-                    match tiers::round(gh, s, b, &infos).await {
+                    match meter::stage("tiers", tiers::round(gh, s, b, &infos)).await {
                         Err(Error::RateLimited(m)) => {
                             hold = Some(
                                 on_rate_limit(gh, s, bus, last_rate.as_ref(), &m, Utc::now(), out)
@@ -658,11 +664,13 @@ where
                         .as_deref()
                         .is_some_and(|h| table::hold_active(h, Utc::now()))
                 {
-                    match Box::pin(routing::round_with(gh, s, b, &infos, judgement))
-                        .instrument(
+                    match meter::stage(
+                        "routing",
+                        Box::pin(routing::round_with(gh, s, b, &infos, judgement)).instrument(
                             tracing::info_span!(target: "hgl_ai_gh::budget", "review_routing"),
-                        )
-                        .await
+                        ),
+                    )
+                    .await
                     {
                         Err(Error::RateLimited(m)) => {
                             hold = Some(
@@ -683,7 +691,7 @@ where
                         .as_deref()
                         .is_some_and(|h| table::hold_active(h, Utc::now()))
                 {
-                    train().await;
+                    meter::stage("train", train()).await;
                 }
             }
             Err(Error::GraphqlReserve(rate)) => {
@@ -707,7 +715,12 @@ where
                 tracing::info!("hold until {}: no backlog round", h.trim());
             } else {
                 let started = Instant::now();
-                match backlog_round(gh, s, bus, &mut hold, &mut last_rate, out).await {
+                match meter::stage(
+                    "backlog",
+                    backlog_round(gh, s, bus, &mut hold, &mut last_rate, out),
+                )
+                .await
+                {
                     Ok(()) => last_backlog = Some(started),
                     Err(e @ Error::Auth(_)) => return Err(e),
                     Err(e) if o.once => return Err(e),
@@ -737,7 +750,12 @@ where
                 .as_deref()
                 .is_some_and(|h| table::hold_active(h, Utc::now()))
         {
-            match intake_round(gh, s, bus, &mut hold, &mut last_rate, out).await {
+            match meter::stage(
+                "intake",
+                intake_round(gh, s, bus, &mut hold, &mut last_rate, out),
+            )
+            .await
+            {
                 Ok(true) => last_intake = Some(started),
                 Ok(false) => {}
                 Err(e @ Error::Auth(_)) => return Err(e),
@@ -756,6 +774,7 @@ where
             }
             tracing::warn!("scheduling the pre-check harvest: {e}");
         }
+        meter::log_report(12);
         if o.once {
             return Ok(());
         }

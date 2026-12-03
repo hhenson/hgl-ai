@@ -467,20 +467,14 @@ async fn branch_pr_head<G: Gh>(
     issue: Option<u64>,
 ) -> std::result::Result<Option<String>, String> {
     let slug = format!("{owner}/{repo}");
-    // gh encodes the field values into the GET query (in particular the head ref).
-    let args = [
-        "api",
-        &format!("repos/{slug}/pulls"),
-        "-X",
-        "GET",
-        "-f",
-        &format!("head={owner}:{branch}"),
-        "-f",
-        &format!("state={state}"),
-        "-f",
-        "per_page=100",
-    ];
-    let out = exec::text(gh, args.map(String::from).to_vec())
+    // A plain GET with every value percent-encoded (the head ref is untrusted), so the
+    // runner can revalidate it with an ETag: a retried assignment re-reads it for free.
+    let path = format!(
+        "repos/{slug}/pulls?head={}&state={}&per_page=100",
+        percent_encode(&format!("{owner}:{branch}")),
+        percent_encode(state)
+    );
+    let out = exec::text(gh, vec!["api".to_string(), path])
         .await
         .map_err(|_| "PR lookup failed".to_string())?;
     let pulls: Vec<serde_json::Value> =
@@ -524,6 +518,19 @@ async fn branch_pr_head<G: Gh>(
         }
     }
     Ok(found)
+}
+
+/// `value` for a URL query: everything but unreserved characters as `%XX`.
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Read the issue title through REST during task startup.
@@ -608,9 +615,15 @@ mod tests {
                 .unwrap()
         );
         let args = std::fs::read_to_string(d.path().join("args")).unwrap();
-        assert!(args.contains("repos/o/r/pulls\n-X\nGET"));
-        assert!(args.contains("head=o:codex/q328-old\n"));
-        assert!(args.contains("state=closed\n"));
+        assert!(
+            args.contains("repos/o/r/pulls?head=o%3Acodex%2Fq328-old&state=closed&per_page=100\n")
+        );
+        assert!(!args.contains("-X"));
+        // An untrusted ref cannot add a parameter or end the query.
+        assert_eq!(
+            percent_encode("o:a&state=x#y z"),
+            "o%3Aa%26state%3Dx%23y%20z"
+        );
         let closed = fake_gh(d.path(), r#"echo '[{"merged_at":null}]'"#);
         assert!(
             !merged_branch(&closed, "o", "r", "codex/q328-old")
@@ -769,7 +782,13 @@ mod tests {
         let args = std::fs::read_to_string(d.path().join("args")).unwrap();
         assert_eq!(
             args.lines().collect::<Vec<_>>(),
-            ["api", "repos/o/hgl-ai/issues/27"]
+            [
+                "api",
+                "--hostname",
+                "github.com",
+                "--include",
+                "repos/o/hgl-ai/issues/27"
+            ]
         );
         let env = std::fs::read_to_string(d.path().join("env")).unwrap();
         assert_eq!(env.trim(), "prompt=1 token=t0k");
