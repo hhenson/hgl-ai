@@ -127,7 +127,7 @@ pub(crate) fn scripted(fact: &Fact) -> FakeGh {
             &json!({"data": {"resolveReviewThread": {"thread": {"id": "T55", "isResolved": true}}}})
                 .to_string(),
         )
-        .on("ThreadIds", &threads(resolved, ids))
+        .on("ReviewThreads", &threads(resolved, ids))
         .on(&format!("{w}/pulls/{NUMBER}"), &pr(head))
     };
     let review = |commit: &str| {
@@ -263,11 +263,11 @@ impl Run for GithubRun {
     }
 
     fn thread(&self) -> String {
-        format!("https://github.com/{OWNER}/{REPO}/pull/{NUMBER}#discussion_r55")
+        "T55".into()
     }
 
     fn foreign_thread(&self) -> String {
-        format!("https://github.com/{OWNER}/{REPO}/pull/8#discussion_r55")
+        "T999".into()
     }
 }
 

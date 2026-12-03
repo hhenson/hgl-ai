@@ -606,7 +606,7 @@ pub trait Forge: Sync {
         repo: &str,
         number: u64,
         body: &str,
-    ) -> impl Future<Output = Result<PostedComment>> + Send;
+    ) -> impl Future<Output = Result<()>> + Send;
 
     /// Ask the forge to merge the base branch into pull request `number` at `expected_head`.
     fn update_branch(
@@ -986,7 +986,7 @@ impl<G: Gh> Forge for Adapter<'_, G> {
         }
     }
 
-    async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<PostedComment> {
+    async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
         match self {
             Self::Github(f) => f.post_comment(repo, number, body).await,
         }
@@ -1244,7 +1244,7 @@ impl<F: Forge> Forge for Guarded<'_, F> {
         self.forge.issue_comments(repo, number).await
     }
 
-    async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<PostedComment> {
+    async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
         self.guard.check("posting comment").await?;
         self.forge.post_comment(repo, number, body).await
     }

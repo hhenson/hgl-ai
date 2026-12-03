@@ -1860,17 +1860,11 @@ impl<G: Gh> Forge for GithubForge<'_, G> {
         Ok(list.iter().map(Comment::from_rest).collect())
     }
 
-    async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<PostedComment> {
+    async fn post_comment(&self, repo: &str, number: u64, body: &str) -> Result<()> {
         let path = format!("repos/{}/issues/{number}/comments", self.full(repo));
-        let posted = self
-            .write_json("POST", &path, &serde_json::json!({"body": body}))
+        self.write_json("POST", &path, &serde_json::json!({"body": body}))
             .await?;
-        Ok(PostedComment {
-            created_at: posted["created_at"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-        })
+        Ok(())
     }
 
     async fn update_branch(&self, repo: &str, number: u64, expected_head: &str) -> Result<()> {

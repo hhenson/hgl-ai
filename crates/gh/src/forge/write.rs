@@ -115,8 +115,8 @@ pub enum BranchMergeOutcome {
     Diverged { commit: String },
 }
 
-/// What resolving a review thread did. The thread is named by its opening comment's link
-/// ([`super::ReviewThreadComment::discussion_url`]), and the pull request must hold the head
+/// What resolving a review thread did. The thread is named by its [`super::ReviewThread::id`]
+/// (a thread of another pull request is not found), and the pull request must hold the head
 /// the finding was judged at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadResolution {
