@@ -198,7 +198,7 @@ async fn coordinator_admits_unlisted_ready_on_next_page_after_clean_receipt() {
     };
     let rev = r.rev().await;
     r.b.verdict_put(&key, &verdict("fail", rev)).await.unwrap();
-    let train_rev = r.b.state_get("train.demo").await.unwrap().unwrap().revision;
+    let train_rev = train::read(&r.b, "demo").await.unwrap().revision();
     let posted = json!([{"user":{"login":"octo"}, "body":format!("[{}] Train: demo#7 at {} gate blocked (train revision {train_rev})",s.controller_runtime, r.head)}]);
     let gh = gh
         .once("issues/7/comments?", "[]")
@@ -1116,7 +1116,7 @@ async fn train_rechecks_transient_departure(failure: crate::gate::GateFailure) {
     let mut posted: Vec<Value> = serde_json::from_str(&reviewed).unwrap();
     posted.push(json!({
         "user":{"login":"octo"},
-        "body":format!("[{}] Train: demo#7 at {} gate blocked (train revision {})\n", s.controller_runtime, r.head, r.b.state_get("train.demo").await.unwrap().unwrap().revision)
+        "body":format!("[{}] Train: demo#7 at {} gate blocked (train revision {})\n", s.controller_runtime, r.head, train::read(&r.b, "demo").await.unwrap().revision())
     }));
     let node = json!({"number":7, "headRefOid":r.head, "headRefName":"feature", "baseRefName":"main",
         "late":{"nodes":[{"author":{"login":"octo"}, "body":format!("[codex] Ready: demo#7 at {}", r.head), "createdAt":"2026-11-29T00:00:00Z"}]}});
@@ -1246,12 +1246,7 @@ async fn train_rechecks_transient_departure(failure: crate::gate::GateFailure) {
         .unwrap();
     if unresolved {
         assert_eq!(pass.lines, ["#8: land front", "#7: entered train"]);
-        let revision = restarted
-            .state_get("train.demo")
-            .await
-            .unwrap()
-            .unwrap()
-            .revision;
+        let revision = train::read(&restarted, "demo").await.unwrap().revision();
         let front = serde_json::to_value(pass.front.unwrap()).unwrap();
         assert_eq!(front["revision"], revision);
     } else {
@@ -4550,7 +4545,7 @@ async fn failed_middle_car_comments_once_and_marks_followers_for_rebuild() {
         "[{}] Train: alpha#2 at {} gate blocked (train revision {})",
         s.controller_runtime,
         head,
-        b.state_get("train.alpha").await.unwrap().unwrap().revision
+        snap.revision()
     );
     let comment =
         serde_json::json!([{"user":{"login":s.note_authors[0]},"body":format!("{first}\n")}])
@@ -4763,7 +4758,7 @@ async fn dry_run_predicts_three_car_train_without_writes() {
     }
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     lock.release().await;
-    let before = b.state_get("train.alpha").await.unwrap().unwrap();
+    let before = train::read(&b, "alpha").await.unwrap().revision();
     let lines = train::step(
         &gh,
         &s,
@@ -4784,10 +4779,7 @@ async fn dry_run_predicts_three_car_train_without_writes() {
             "#3: waiting for car ahead"
         ]
     );
-    assert_eq!(
-        b.state_get("train.alpha").await.unwrap().unwrap().revision,
-        before.revision
-    );
+    assert_eq!(train::read(&b, "alpha").await.unwrap().revision(), before);
     assert!(!gh.calls().iter().any(|c| c.contains("-X POST")));
     let lock = LandLock::acquire(&b, "alpha", "setup", Duration::ZERO)
         .await
@@ -4868,7 +4860,7 @@ async fn failed_car_finishes_removal_if_gate_changes_after_comment() {
         "[{}] Train: alpha#2 at {} gate blocked (train revision {})",
         s.controller_runtime,
         head,
-        b.state_get("train.alpha").await.unwrap().unwrap().revision
+        snap.revision()
     );
     let comment =
         serde_json::json!([{"user":{"login":s.note_authors[0]},"body":format!("{first}\n")}])
@@ -5054,7 +5046,7 @@ async fn dry_runs_do_not_acquire_the_landing_lock() {
         refused: false,
     });
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
-    let before = b.state_get("train.alpha").await.unwrap().unwrap();
+    let before = train::read(&b, "alpha").await.unwrap().revision();
     let lines = train::step(&gh, &s, &b, "alpha", "unused", true, None)
         .await
         .unwrap()
@@ -5066,10 +5058,7 @@ async fn dry_runs_do_not_acquire_the_landing_lock() {
         .to_string();
     assert!(error.contains("RetireInactive"), "{error}");
     lock.confirm("test lock remains held").await.unwrap();
-    assert_eq!(
-        b.state_get("train.alpha").await.unwrap().unwrap().revision,
-        before.revision
-    );
+    assert_eq!(train::read(&b, "alpha").await.unwrap().revision(), before);
     assert!(!gh.0.calls().iter().any(|c| c.contains("-X POST")));
     snap.train.pending = None;
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
@@ -6127,6 +6116,373 @@ async fn stacked_pr_waits_for_predecessor_and_then_uses_its_delta_receipt() {
     let landed = evaluate(&github(&after, false)).await;
     assert_eq!(landed.kind(), gate::Kind::WouldMerge, "{}", landed.line);
     assert!(landed.line.contains("reviewed head receipt r1/claude"));
+}
+
+fn test_car(pr: u64, head: &str) -> train::Car {
+    train::Car {
+        pr,
+        own: head.into(),
+        ready_at: "20261201T000000Z".into(),
+        head: head.into(),
+        ahead: None,
+        merge: None,
+        asked: None,
+        asked_at: None,
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
+        review_asked: None,
+        rebuild: false,
+        unproven: false,
+        tool_merges: vec![],
+    }
+}
+
+/// hgl-ai#765 (r5's exact interleaving): a holder confirms the landing lock and passes
+/// the snapshot check, then pauses while its lease expires and a successor takes the lock
+/// and installs its epoch (without writing train state yet). The store-side landing fence
+/// refuses the former holder's train write (error 10071 -> LeaseLost), preserving both
+/// `landing.<repo>.t` and `train.<repo>`, and the successor can still advance the train.
+#[tokio::test]
+async fn a_former_lock_holder_cannot_commit_a_stale_train_update_after_confirm() {
+    let Some(h) = hub() else { return };
+    let (a, b) = (bus(&h).await, bus(&h).await);
+    a.provision_with(ProvisionOptions {
+        locks_max_age: Duration::from_secs(1),
+    })
+    .await
+    .unwrap();
+    let first = LandLock::acquire_every(
+        &a,
+        "lock.land.alpha",
+        "holder-a",
+        Duration::ZERO,
+        Duration::from_secs(100),
+    )
+    .await
+    .unwrap();
+    let mut snap_a = train::read(&a, "alpha").await.unwrap();
+    snap_a.train.cars.push(test_car(7, HEAD));
+    train::write(&a, "alpha", &first, &mut snap_a)
+        .await
+        .unwrap();
+
+    // Holder A prepares a second train update: confirms the lock and passes the snapshot
+    // check while the lease is still its own, then pauses right before committing.
+    snap_a.train.cars.push(test_car(8, &"b".repeat(40)));
+    let (fenced_key, legacy_key, stale_value) =
+        train::prepare_write(&a, "alpha", &first, &mut snap_a)
+            .await
+            .unwrap();
+    let rev_before = snap_a.revision();
+
+    // Holder A's lease expires; successor B acquires the lock and installs its epoch,
+    // without having written train state yet.
+    let second = LandLock::acquire(&b, "alpha", "holder-b", Duration::from_secs(10))
+        .await
+        .unwrap();
+
+    // Holder A resumes and attempts to commit: JetStream refuses it under the landing fence.
+    let err = train::commit_fenced_write(&a, &first, &mut snap_a, &fenced_key, &stale_value)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::LeaseLost(m) if m.contains("fenced") || m.contains("another holder")),
+        "expected fenced LeaseLost, got {err:?}"
+    );
+    assert_eq!(snap_a.revision(), rev_before);
+    // A subsequent attempt through `train::write` is also refused.
+    assert!(matches!(
+        train::write(&a, "alpha", &first, &mut snap_a).await,
+        Err(Error::LeaseLost(_))
+    ));
+    // Neither `landing.alpha.t` nor the console mirror `train.alpha` changed.
+    assert_eq!(
+        train::read(&b, "alpha")
+            .await
+            .unwrap()
+            .train
+            .cars
+            .iter()
+            .map(|c| c.pr)
+            .collect::<Vec<_>>(),
+        [7]
+    );
+    let mirror: train::Train =
+        serde_json::from_str(&b.state_get(&legacy_key).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(mirror.cars.iter().map(|c| c.pr).collect::<Vec<_>>(), [7]);
+
+    // Successor B reads the preserved state and advances the train cleanly.
+    let mut snap_b = train::read(&b, "alpha").await.unwrap();
+    snap_b.train.cars.push(test_car(9, &"c".repeat(40)));
+    train::write(&b, "alpha", &second, &mut snap_b)
+        .await
+        .unwrap();
+    assert_eq!(
+        train::read(&b, "alpha")
+            .await
+            .unwrap()
+            .train
+            .cars
+            .iter()
+            .map(|c| c.pr)
+            .collect::<Vec<_>>(),
+        [7, 9]
+    );
+    let mirror: train::Train =
+        serde_json::from_str(&b.state_get(&legacy_key).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(mirror.cars.iter().map(|c| c.pr).collect::<Vec<_>>(), [7, 9]);
+
+    first.release().await;
+    second.release().await;
+}
+
+/// Pausing between committing `landing.<repo>.t` and mirroring `train.<repo>` cannot let
+/// a superseded holder overwrite the console mirror after a successor takes the lease,
+/// and a crash in that gap preserves the committed authoritative state for the successor.
+#[tokio::test]
+async fn a_former_holder_cannot_overwrite_the_train_mirror_and_crash_preserves_state() {
+    let Some(h) = hub() else { return };
+    let (a, b) = (bus(&h).await, bus(&h).await);
+    a.provision_with(ProvisionOptions {
+        locks_max_age: Duration::from_secs(1),
+    })
+    .await
+    .unwrap();
+    let first = LandLock::acquire_every(
+        &a,
+        "lock.land.alpha",
+        "holder-a",
+        Duration::ZERO,
+        Duration::from_secs(100),
+    )
+    .await
+    .unwrap();
+    let mut snap_a = train::read(&a, "alpha").await.unwrap();
+    snap_a.train.cars.push(test_car(7, HEAD));
+    train::write(&a, "alpha", &first, &mut snap_a)
+        .await
+        .unwrap();
+
+    // A commits car #8 to authoritative `landing.alpha.t`, then pauses before mirroring `train.alpha`.
+    snap_a.train.cars.push(test_car(8, &"b".repeat(40)));
+    let (fenced_key, legacy_key, value_a) = train::prepare_write(&a, "alpha", &first, &mut snap_a)
+        .await
+        .unwrap();
+    train::commit_fenced_write(&a, &first, &mut snap_a, &fenced_key, &value_a)
+        .await
+        .unwrap();
+
+    // Successor B takes the lease: it reads A's committed authoritative state `[7, 8]`
+    // (not the lagging mirror `[7]`), advances to `[7, 8, 9]`, and mirrors `[7, 8, 9]`.
+    let second = LandLock::acquire(&b, "alpha", "holder-b", Duration::from_secs(10))
+        .await
+        .unwrap();
+    let mut snap_b = train::read(&b, "alpha").await.unwrap();
+    assert_eq!(
+        snap_b.train.cars.iter().map(|c| c.pr).collect::<Vec<_>>(),
+        [7, 8]
+    );
+    snap_b.train.cars.push(test_car(9, &"c".repeat(40)));
+    train::write(&b, "alpha", &second, &mut snap_b)
+        .await
+        .unwrap();
+
+    // A resumes and tries to mirror its older `[7, 8]` to `train.alpha`: refused by the fence.
+    let err = train::mirror_fenced_write(&a, &first, &legacy_key, &value_a)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::LeaseLost(_)), "{err:?}");
+    let mirror: train::Train =
+        serde_json::from_str(&b.state_get(&legacy_key).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(
+        mirror.cars.iter().map(|c| c.pr).collect::<Vec<_>>(),
+        [7, 8, 9]
+    );
+
+    first.release().await;
+    second.release().await;
+}
+
+/// Existing state stored in legacy `train.<repo>` before this change is preserved on read,
+/// migrated to fenced `landing.<repo>.t` on write, fenced against a superseded holder during
+/// migration, and never resurrected if `landing.<repo>.t` is later purged.
+#[tokio::test]
+async fn legacy_train_state_is_preserved_migrated_under_fence_and_rejects_stale_snapshots() {
+    let Some(h) = hub() else { return };
+    let (a, b) = (bus(&h).await, bus(&h).await);
+    a.provision_with(ProvisionOptions {
+        locks_max_age: Duration::from_secs(1),
+    })
+    .await
+    .unwrap();
+    let legacy = train::Train {
+        cars: vec![test_car(7, HEAD)],
+        pending: None,
+        left: vec![],
+        view: None,
+    };
+    let legacy_rev = a
+        .state_put("train.alpha", &serde_json::to_string(&legacy).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        a.state_get(&train::key("alpha").unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Read preserves legacy state and its revision; a second reader takes a stale copy.
+    let mut stale_legacy = train::read(&b, "alpha").await.unwrap();
+    assert_eq!(stale_legacy.revision(), legacy_rev);
+    assert_eq!(stale_legacy.train.cars.len(), 1);
+    assert_eq!(stale_legacy.train.cars[0].pr, 7);
+
+    // Holder A prepares a migration write and pauses; successor B takes the lease first.
+    let first = LandLock::acquire_every(
+        &a,
+        "lock.land.alpha",
+        "holder-a",
+        Duration::ZERO,
+        Duration::from_secs(100),
+    )
+    .await
+    .unwrap();
+    let mut snap_a = train::read(&a, "alpha").await.unwrap();
+    snap_a.train.cars.push(test_car(8, &"b".repeat(40)));
+    let (fenced_key, legacy_key, value_a) = train::prepare_write(&a, "alpha", &first, &mut snap_a)
+        .await
+        .unwrap();
+
+    let second = LandLock::acquire(&b, "alpha", "holder-b", Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(matches!(
+        train::commit_fenced_write(&a, &first, &mut snap_a, &fenced_key, &value_a).await,
+        Err(Error::LeaseLost(_))
+    ));
+    assert!(b.state_get(&fenced_key).await.unwrap().is_none());
+
+    // Successor B still sees the preserved legacy state and migrates it cleanly.
+    let mut snap_b = train::read(&b, "alpha").await.unwrap();
+    assert_eq!(
+        snap_b.train.cars.iter().map(|c| c.pr).collect::<Vec<_>>(),
+        [7]
+    );
+    snap_b.train.cars.push(test_car(9, &"c".repeat(40)));
+    train::write(&b, "alpha", &second, &mut snap_b)
+        .await
+        .unwrap();
+    assert!(b.state_get(&fenced_key).await.unwrap().is_some());
+    assert_eq!(
+        train::read(&b, "alpha")
+            .await
+            .unwrap()
+            .train
+            .cars
+            .iter()
+            .map(|c| c.pr)
+            .collect::<Vec<_>>(),
+        [7, 9]
+    );
+    let mirror: train::Train =
+        serde_json::from_str(&b.state_get(&legacy_key).await.unwrap().unwrap().value).unwrap();
+    assert_eq!(mirror.cars.iter().map(|c| c.pr).collect::<Vec<_>>(), [7, 9]);
+
+    // A stale snapshot read from legacy `train.alpha` before migration is refused even
+    // under a fresh lock.
+    second.release().await;
+    let third = LandLock::acquire(&b, "alpha", "holder-c", Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(
+        train::write(&b, "alpha", &third, &mut stale_legacy)
+            .await
+            .is_err()
+    );
+    third.release().await;
+
+    // Purging `landing.alpha.t` does not resurrect legacy `train.alpha`.
+    b.state_del(&fenced_key).await.unwrap();
+    let after_purge = train::read(&b, "alpha").await.unwrap();
+    assert!(after_purge.train.cars.is_empty());
+    assert!(after_purge.revision() > 0);
+
+    // Unreadable `landing.alpha.t` fails closed and never falls back to legacy `train.alpha`.
+    b.state_put(&fenced_key, "{").await.unwrap();
+    let unreadable = train::read(&b, "alpha").await.err().unwrap();
+    assert!(
+        unreadable.to_string().contains("unreadable train state"),
+        "{unreadable}"
+    );
+    first.release().await;
+}
+
+/// An out-of-band edit to `landing.<repo>.t` while the lock is held stops the holder's
+/// fenced write (even after `prepare_write` already passed), and a dotted repository's
+/// train key does not disturb its parent repository's fence.
+#[tokio::test]
+async fn out_of_band_train_edit_fences_holder_and_dotted_repo_is_isolated() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let lock_alpha = LandLock::acquire(&b, "alpha", "alpha-holder", Duration::ZERO)
+        .await
+        .unwrap();
+    let lock_docs = LandLock::acquire(&b, "alpha.docs", "docs-holder", Duration::ZERO)
+        .await
+        .unwrap();
+
+    // Writing `alpha.docs`'s train does not move `alpha`'s fence.
+    let mut docs_snap = train::read(&b, "alpha.docs").await.unwrap();
+    docs_snap.train.cars.push(test_car(11, HEAD));
+    train::write(&b, "alpha.docs", &lock_docs, &mut docs_snap)
+        .await
+        .unwrap();
+
+    let mut alpha_snap = train::read(&b, "alpha").await.unwrap();
+    alpha_snap.train.cars.push(test_car(7, HEAD));
+    train::write(&b, "alpha", &lock_alpha, &mut alpha_snap)
+        .await
+        .unwrap();
+
+    // `write_under_fence` rejects keys inside `landing.<repo>.` and non-landing locks.
+    assert!(matches!(
+        lock_alpha
+            .write_under_fence(&b, "landing.alpha.7", "{}")
+            .await,
+        Err(Error::Invalid(_))
+    ));
+    let non_landing = LandLock::acquire_named(&b, "lock.bot.alpha.7", "x", Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(matches!(
+        non_landing.write_under_fence(&b, "train.alpha", "{}").await,
+        Err(Error::Invalid(_))
+    ));
+    non_landing.release().await;
+
+    // Prepare a write for `alpha`, then mutate `landing.alpha.t` out of band.
+    alpha_snap.train.cars.push(test_car(8, &"b".repeat(40)));
+    let (fenced_key, _, value) = train::prepare_write(&b, "alpha", &lock_alpha, &mut alpha_snap)
+        .await
+        .unwrap();
+    b.state_put(&fenced_key, "{\"cars\":[],\"pending\":null,\"left\":[]}")
+        .await
+        .unwrap();
+    let err = train::commit_fenced_write(&b, &lock_alpha, &mut alpha_snap, &fenced_key, &value)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::LeaseLost(_)), "{err:?}");
+
+    // `alpha.docs`'s fence is unaffected.
+    docs_snap.train.cars.push(test_car(12, &"c".repeat(40)));
+    train::write(&b, "alpha.docs", &lock_docs, &mut docs_snap)
+        .await
+        .unwrap();
+
+    lock_alpha.release().await;
+    lock_docs.release().await;
 }
 
 #[tokio::test]

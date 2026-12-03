@@ -133,11 +133,12 @@ async fn a_built_front_lands_before_a_preferred_waiting_car() {
     // A preference already on the hub must let the ordinary departure path
     // consume a negative result at the base that produced it.
     r.b.state_put("train.order.alpha", "8 7").await.unwrap();
+    let train_key = train::key("alpha").unwrap();
     for (word, reason) in [
         ("fail", "local build failed"),
         ("not-run", "local build did not run"),
     ] {
-        let revision = r.b.state_put("train.alpha", &state).await.unwrap();
+        let revision = r.b.state_put(&train_key, &state).await.unwrap();
         r.b.verdict_put(
             &exact,
             &format!(
@@ -165,7 +166,7 @@ async fn a_built_front_lands_before_a_preferred_waiting_car() {
         assert_eq!(after.left[0].why, reason);
         assert_eq!(after.cars[0].pr, 8);
     }
-    r.b.state_put("train.alpha", &state).await.unwrap();
+    r.b.state_put(&train_key, &state).await.unwrap();
     let tree = git(&r.seed, &["rev-parse", "feature^{tree}"]);
     // The exact build, then a pass on a different base with the same landing tree.
     for base in [&r.m1, &r.head] {
@@ -529,7 +530,7 @@ async fn front_handoff_fences_the_merge_and_resumes_once() {
 }
 
 async fn assert_stale_pair_is_not_approved(s: &crate::Settings, b: &Bus, head: &str, main: &str) {
-    let revision = b.state_get("train.alpha").await.unwrap().unwrap().revision;
+    let revision = train::read(b, "alpha").await.unwrap().revision();
     let target: train::Front = serde_json::from_value(json!({
         "repo":"alpha","pr":7,"head":head,"main":main,"revision":revision
     }))
