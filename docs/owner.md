@@ -188,7 +188,10 @@ The controller log (`/decisions`) lists `decisions.log` newest first, parsed int
 source (an owner ruling, the configured controller's judgement, or other), author,
 thread and issue. The source, date, issue and text filters are in the URL; it shows 50
 rows at a time, two lines each until expanded. An owner ruling links to its thread, and
-a `repo#number` token links to GitHub. It reads `GET /api/decisions`. The runbook page
+a `repo#number` token links to GitHub. It reads `GET /api/decisions`. The list polls
+every 15 s while the tab is visible: new rows appear at once at the top; scrolled
+down, the list holds still and a New entries pill reveals them on click or scroll-up.
+The runbook page
 (`/runbook`) shows the controller's current runbook and fleet policy
 (`HGL_STATE/controller.runbook`) and each kept revision (`controller.runbook.r<N>`)
 with a diff from the one before it; it reads `GET /api/runbook` and
@@ -198,10 +201,11 @@ field is redacted and bounded before display. The lander writes the runbook with
 
 Agent activity (`/turns`) lists the completed controller, architect and triage turns
 from the `HGL_TURNS` stream, newest first: the seat, runtime and model, task, duration,
-outcome and closing summary, filtered by seat, outcome, task and text in the URL. A
-turn's page (`/turns/<id>`) shows its trigger notes, its actions (notes, GitHub writes,
-commands, judgements and status posts), its summary and error, and the runbook revision
-it ran under. A collapsed Thinking panel shows the thinking or reasoning text the
+outcome and closing summary, filtered by seat, outcome, task and text in the URL. Like
+the controller log it polls every 15 s and holds still behind a New entries pill while
+scrolled. A turn's page (`/turns/<id>`) shows its trigger notes, its actions (notes,
+GitHub writes, commands, judgements and status posts), its summary and error, and the
+runbook revision it ran under. A collapsed Thinking panel shows the thinking or reasoning text the
 runtime exposed: Claude thinking blocks, Codex reasoning summaries and, best effort,
 agy thinking steps; Kimi exposes none today, and the panel says so. It is labelled
 with the runtime, model and effort and described as a runtime-provided summary, not a
@@ -213,7 +217,8 @@ Every page shares one shell: a sidebar with the owner sections and the operation
 sections, a breadcrumb bar, and the signed-in user's account. The theme follows the OS
 until the owner chooses System, Light or Dark; the choice is kept in the browser, and a
 small same-origin script applies it before first paint. On a narrow screen the sidebar
-is a drawer; wide telemetry tables scroll sideways with their identity column pinned.
+is a drawer: focus stays inside it while it is open, Escape closes it back to the menu
+button, and wide telemetry tables scroll sideways with their identity column pinned.
 
 The telemetry page (`/telemetry`, React, TypeScript and AG Grid) reads the hub itself:
 it watches the telemetry buckets over the hub's WebSocket
