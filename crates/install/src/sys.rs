@@ -367,6 +367,13 @@ pub trait System {
             Ok(std::fs::canonicalize(a)? == std::fs::canonicalize(b)?)
         }
     }
+    /// Whether `a` and `b` name one directory entry once every link is resolved: a path that
+    /// follows a file through its atomic replacement (a spelling with `.` or `..`, a symbolic
+    /// link), as against a separate hard link, which is the same file today and not after the
+    /// replacement. An error when either does not exist.
+    fn same_entry(&self, a: &Path, b: &Path) -> io::Result<bool> {
+        Ok(std::fs::canonicalize(a)? == std::fs::canonicalize(b)?)
+    }
     /// `p` with every link resolved, as an OS path (no text decoding, no trimming); an error when
     /// it does not exist.
     fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {

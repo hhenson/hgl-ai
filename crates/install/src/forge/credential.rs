@@ -161,24 +161,22 @@ fn plan_retirement(
     sys: &dyn System,
     f: &ForgeInstall,
     file: &Path,
-    listed: &str,
+    listed: &[Listed],
     want: &str,
-) -> Result<Vec<(String, Retire)>> {
+) -> Result<Vec<(String, PathBuf, Retire)>> {
     let reads = format!("cat '{}'", file.display());
     let ours: Vec<String> = f.git_origins().iter().map(|o| section_for(o)).collect();
     let mut plan = Vec::new();
-    for prior in listed.lines().map(str::trim) {
-        if prior.is_empty() || prior == want {
+    for entry in listed {
+        let prior = entry.value.as_str();
+        if prior.trim().is_empty() || prior == want {
             continue;
         }
-        // Git reads `~/` and an absolute path; anything else is relative to a configuration file
-        // this command did not write, so it is none of its own.
-        let path = sys.env().expand(prior);
-        if !path.is_absolute() {
-            continue;
-        }
-        // The destination, however it is spelled: one file, kept, not retired.
-        if sys.same_file(&path, Path::new(want)).unwrap_or(false) {
+        let path = entry.path(sys)?;
+        // The destination, however it is spelled, is kept: a path that follows it through its
+        // atomic replacement. A separate hard link to it is the same file today and not after the
+        // replacement, so it is an earlier include like any other and is retired as one.
+        if sys.same_entry(&path, Path::new(want)).unwrap_or(false) {
             continue;
         }
         let text = match sys.read_to_string(&path) {
@@ -208,13 +206,13 @@ fn plan_retirement(
             continue;
         }
         if gone == sections.len() {
-            plan.push((prior.to_string(), Retire::Whole));
+            plan.push((prior.to_string(), path, Retire::Whole));
         } else {
             let mut kept = format!("{head}\n");
             for s in sections.iter().filter(|s| !replaced(s)) {
                 kept.push_str(s);
             }
-            plan.push((prior.to_string(), Retire::Sections(kept, gone)));
+            plan.push((prior.to_string(), path, Retire::Sections(kept, gone)));
         }
     }
     Ok(plan)
@@ -254,11 +252,52 @@ fn destination_keeps(
         .collect())
 }
 
-/// What `git config --global --get-all include.path` lists. A key that is not set is the one
-/// ordinary failure (exit 1, nothing said); any other failure, or a run that cannot happen,
-/// says nothing about what is included and stops the install.
-fn listed_includes(sys: &dyn System) -> Result<String> {
-    let cmd = Cmd::new("git").args(["config", "--global", "--get-all", "include.path"]);
+/// One `include.path` value as Git has it, with the directory of the configuration file that
+/// holds the directive: Git resolves a relative path against that file, not the working
+/// directory.
+struct Listed {
+    value: String,
+    base: Option<PathBuf>,
+}
+
+impl Listed {
+    /// The file Git reads for this value: `~/` is the home directory, an absolute path is itself,
+    /// and a relative one is under the containing file's directory. A relative path whose
+    /// configuration file is not known, or `~user/`, cannot be resolved: the install stops.
+    fn path(&self, sys: &dyn System) -> Result<PathBuf> {
+        let unresolved = || {
+            other(format!(
+                "not installed: cannot tell which file the global Git configuration's include.path \
+                 {:?} names; use an absolute path or unlist it",
+                self.value
+            ))
+        };
+        if self.value.starts_with('~') && self.value != "~" && !self.value.starts_with("~/") {
+            return Err(unresolved());
+        }
+        let p = sys.env().expand(&self.value);
+        if p.is_absolute() {
+            return Ok(p);
+        }
+        self.base
+            .as_ref()
+            .map(|b| b.join(&p))
+            .ok_or_else(unresolved)
+    }
+}
+
+/// What `git config --global --show-origin --get-all include.path` lists, each value with the
+/// file it is in (`file:<path>`, a tab, the value; a value with no origin has none). A key that
+/// is not set is the one ordinary failure (exit 1, nothing said); any other failure, or a run
+/// that cannot happen, says nothing about what is included and stops the install.
+fn listed_includes(sys: &dyn System) -> Result<Vec<Listed>> {
+    let cmd = Cmd::new("git").args([
+        "config",
+        "--global",
+        "--show-origin",
+        "--get-all",
+        "include.path",
+    ]);
     let cannot = |why: String| {
         other(format!(
             "not installed: cannot read the global Git configuration ({why}); fix it first"
@@ -266,14 +305,33 @@ fn listed_includes(sys: &dyn System) -> Result<String> {
     };
     match sys.query(&cmd) {
         Err(e) => Err(cannot(e.kind().to_string())),
-        Ok(o) if o.ok() && !o.stdout_invalid => Ok(o.stdout),
+        Ok(o) if o.ok() && !o.stdout_invalid => Ok(o
+            .stdout
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| match l.split_once('\t') {
+                Some((origin, value)) => Listed {
+                    value: value.to_string(),
+                    // A quoted origin (a path Git had to escape) is not read.
+                    base: origin
+                        .strip_prefix("file:")
+                        .filter(|p| !p.starts_with('"'))
+                        .and_then(|p| Path::new(p).parent())
+                        .map(Path::to_path_buf),
+                },
+                None => Listed {
+                    value: l.trim().to_string(),
+                    base: None,
+                },
+            })
+            .collect()),
         Ok(o)
             if o.code == Some(1)
                 && !o.timed_out
                 && o.stdout.trim().is_empty()
                 && o.stderr.trim().is_empty() =>
         {
-            Ok(String::new())
+            Ok(Vec::new())
         }
         Ok(o) => Err(cannot(o.status_text())),
     }
@@ -343,12 +401,10 @@ pub async fn install_credential(
             carried.len()
         ));
     }
-    if listed.lines().map(str::trim).any(|l| {
-        l == want
-            || (!l.is_empty()
-                && sys
-                    .same_file(&sys.env().expand(l), &include)
-                    .unwrap_or(false))
+    if listed.iter().any(|l| {
+        l.value == want
+            || l.path(sys)
+                .is_ok_and(|p| sys.same_entry(&p, &include).unwrap_or(false))
     }) {
         out.push(format!("git: {want} already included"));
     } else {
@@ -359,8 +415,7 @@ pub async fn install_credential(
         out.push(format!("git: {want} included in the global configuration"));
     }
     // Only now, with the new include in place, are the earlier ones retired.
-    for (prior, action) in plan {
-        let expanded = sys.env().expand(&prior);
+    for (prior, expanded, action) in plan {
         let path = expanded.as_path();
         match action {
             Retire::Whole => {
@@ -1194,6 +1249,141 @@ file = "{d}/cred/forge.token"
             assert!(e.contains("cannot read"), "{bad:?}: {e}");
             assert!(!file.exists(), "{bad:?}: a token was placed");
         }
+    }
+
+    #[tokio::test]
+    async fn a_separate_hard_link_to_the_destination_is_retired_after_the_rename_replaces_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let file = dir.path().join("cred/forge.token");
+        std::fs::create_dir_all(dir.path().join("cred")).unwrap();
+        let dest = include_path(&file);
+        // An earlier include of ours at the destination, and a second name for the same inode
+        // that is listed too: the atomic replacement leaves that name on the old text.
+        let old = format!(
+            "{INCLUDE_HEADER}; holds no token.\n[credential \"https://old.example\"]\n\thelper = \"!f() {{ cat '{}'; }}; f\"\n",
+            file.display()
+        );
+        std::fs::write(&dest, &old).unwrap();
+        let linked = dir.path().join("cred/second-name.git-include");
+        std::fs::hard_link(&dest, &linked).unwrap();
+        let via_link = dir.path().join("cred/link.git-include");
+        std::os::unix::fs::symlink(&dest, &via_link).unwrap();
+        let sys = Fake::new(dir.path(), crate::Os::Linux);
+        lists(
+            &sys,
+            format!(
+                "{}\n{}\n{}\n",
+                dest.display(),
+                linked.display(),
+                via_link.display()
+            ),
+        );
+        let http = forge_of(ForgeRole::Bridge, "", "bridge-a");
+        install_credential(&sys, &f, &http, "tok", &att("tok"))
+            .await
+            .unwrap();
+        // The destination has the new text; the symbolic link follows it and stays listed; the
+        // hard link, still the old text, is unlisted and removed.
+        let now = std::fs::read_to_string(&dest).unwrap();
+        assert!(
+            now.contains("username = bridge-a") && !now.contains("old.example"),
+            "{now}"
+        );
+        assert!(!linked.exists(), "the old name still answers");
+        let unset: Vec<_> = sys
+            .runs()
+            .into_iter()
+            .filter(|r| r.contains("--unset-all"))
+            .collect();
+        assert_eq!(unset.len(), 1, "{unset:?}");
+        assert!(
+            unset[0].ends_with(&linked.display().to_string()),
+            "{unset:?}"
+        );
+        assert!(via_link.exists());
+    }
+
+    #[tokio::test]
+    async fn a_relative_include_is_read_where_the_file_that_lists_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = forge(dir.path());
+        let file = dir.path().join("cred/forge.token");
+        std::fs::create_dir_all(dir.path().join("cred")).unwrap();
+        std::fs::create_dir_all(dir.path().join("home/cfg")).unwrap();
+        let dest = include_path(&file);
+        let http = forge_of(ForgeRole::Bridge, "", "bridge-a");
+        let origin = |p: &Path| format!("file:{}", p.display());
+        // An earlier include of ours, named relative to the configuration file that lists it.
+        let prior = dir.path().join("home/cfg/older.git-include");
+        std::fs::write(
+            &prior,
+            format!(
+                "{INCLUDE_HEADER}; holds no token.\n[credential \"https://old.example\"]\n\thelper = \"!f() {{ cat '{}'; }}; f\"\n",
+                file.display()
+            ),
+        )
+        .unwrap();
+        let sys = Fake::new(dir.path(), crate::Os::Linux);
+        lists(
+            &sys,
+            format!(
+                "{}\told.git-include\n",
+                origin(&dir.path().join("home/cfg/config"))
+            )
+            .replace("old.", "older."),
+        );
+        install_credential(&sys, &f, &http, "tok", &att("tok"))
+            .await
+            .unwrap();
+        assert!(!prior.exists(), "the relative earlier include was missed");
+        // One that cannot be read is found there too, and stops the install.
+        std::fs::create_dir_all(dir.path().join("home/cfg/dir.git-include")).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        lists(
+            &sys,
+            format!(
+                "{}\tdir.git-include\n",
+                origin(&dir.path().join("home/cfg/config"))
+            ),
+        );
+        let e = install_credential(&sys, &f, &http, "tok", &att("tok"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cannot read"), "{e}");
+        assert!(!file.exists());
+        // A relative value that happens to name the destination from the working directory is
+        // not the destination: it is registered as a new include.
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let sys = Fake::new(dir.path(), crate::Os::Linux);
+        lists(
+            &sys,
+            format!(
+                "{}\tforge.token.git-include\n",
+                origin(&elsewhere.join("config"))
+            ),
+        );
+        let out = install_credential(&sys, &f, &http, "tok", &att("tok"))
+            .await
+            .unwrap();
+        assert!(
+            sys.runs().iter().any(|r| r.contains("--add")),
+            "{out:?} {:?}",
+            sys.runs()
+        );
+        assert!(dest.exists());
+        // No known origin for a relative value: it cannot be resolved, so the install stops.
+        let sys = Fake::new(dir.path(), crate::Os::Linux);
+        lists(&sys, "relative.git-include\n".to_string());
+        std::fs::remove_file(&file).unwrap();
+        let e = install_credential(&sys, &f, &http, "tok", &att("tok"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cannot tell which file"), "{e}");
+        assert!(!file.exists());
     }
 
     #[tokio::test]

@@ -1216,9 +1216,13 @@ off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
    include that this command wrote (its first line says so) is retired when it is for one of
    these origins or its helper reads this token file; the include is unlisted and removed when
    every section goes, and rewritten with the rest when some are for other origins that read
-   other tokens. A listed include is one file however its path is spelled
-   (compared by device and inode; the destination listed as `dir/./name` is kept, not retired,
-   and the Git value that was listed is the one unset). A section is retired for its token
+   other tokens. A listed include is read where Git reads it: `~/` is the
+   home directory and a relative path is relative to the configuration file that lists it
+   (`git config --show-origin`), not the working directory; one whose file is not known, or
+   `~user/`, stops the install. A path that follows the destination through its atomic
+   replacement (`dir/./name`, a symbolic link) is the destination and is kept; a separate hard
+   link to it is the same file only until the replacement, so it is retired like any earlier
+   include. The Git value that was listed is the one unset. A section is retired for its token
    only when a `helper` value, parsed as Git parses it (quotes, escapes, comments), reads the
    token file: text in a comment or another key does not count. A listed include that is
    absent is skipped (Git skips it), and one that cannot be read or decoded stops the install
@@ -1292,9 +1296,11 @@ address or any repository's Git address (HTTP, `ssh://` or scp-style SSH, or `gi
 route, so a confined turn that reaches any of them fails; a Git address is measured where Git would go in
 that context (its `url.<base>.insteadOf` rewrites applied, read with `git ls-remote
 --get-url`); an SSH address is measured where SSH's own configuration
-takes it (`HostName` and `Port`, read with `ssh -G` in that context); one Git does not
-expand, a remote-helper address (`<transport>::<address>`), a replaced ssh program
-(`GIT_SSH`, `GIT_SSH_COMMAND`, `core.sshCommand`), a jump host or proxy command, or an
+takes it (`HostName` and `Port`, read with `ssh -G` in that context, given the port, the target and
+the remote command Git gives ssh, `git-upload-pack '<path>'`, so a `Match` on the command reads
+as it will in the fetch); one Git does not
+expand, a remote-helper address (`<transport>::<address>`), an ssh:// address with a `%` (Git decodes it before it splits it)
+or a `/~user` path, a replaced ssh program (`GIT_SSH`, `GIT_SSH_COMMAND`, `core.sshCommand`), a jump host or proxy command, or an
 `ssh -G` that does not answer, has no known destination. An address of a kind the probe cannot test, with nothing else
 connecting, is "route UNKNOWN", which fails a confined host as well. A skill or a prompt names no forge address and no credential path; a test scans `skill/` and
 the bridge's prompts for the install's keys, the credential's file names, the API path and
