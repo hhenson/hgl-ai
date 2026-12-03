@@ -405,13 +405,19 @@ impl<B: BusApi> Bridge<B> {
                 }
             }
             Outcome::CannotStart(msg) => {
-                // A retry fails alike: cap each cannot-start group to
+                // A retry fails alike: on headless seats, cap each cannot-start group to
                 // `MAX_CANNOT_START_GROUP` deliveries so even huge batches always fit
-                // inside the first release index chunk, share one `Arc<PendingNotice>`
-                // per group, and deliver each with its stable message ID once terminated.
+                // inside the first release index chunk. Ordinary seats have no durable
+                // release index and keep one cannot-start notice per failed turn.
                 let ds = newest(ds);
-                let releases =
-                    cannot_start_releases(&self.cfg.host, seat.name(), &r.target, &msg, ds);
+                let releases = cannot_start_releases(
+                    &self.cfg.host,
+                    seat.name(),
+                    &r.target,
+                    &msg,
+                    ds,
+                    seat.cfg.headless.then_some(MAX_CANNOT_START_GROUP),
+                );
                 self.release(seat, st, releases).await;
             }
             Outcome::Failed(msg) => self.failed(seat, st, &ds, &msg).await,
@@ -749,20 +755,24 @@ impl<B: BusApi> Bridge<B> {
 /// notice body always fit comfortably inside the first release index chunk (hgl-ai#764).
 pub(crate) const MAX_CANNOT_START_GROUP: usize = 256;
 
-/// Partition `ds` into bounded `CannotStart` groups of at most [`MAX_CANNOT_START_GROUP`]
-/// deliveries, each sharing one `Arc<PendingNotice>` with a deterministic message ID.
+/// Partition `ds` into `CannotStart` release items, optionally capping each notice group
+/// to `max_group` deliveries (used by headless seats so `wait_for` always fits inside the
+/// first release index chunk; ordinary seats pass `None` to keep one notice per failed
+/// turn).
 pub(crate) fn cannot_start_releases<D: DeliveryApi>(
     host: &str,
     seat: &Seat,
     target: &Target,
     msg: &str,
     mut ds: Vec<Arc<D>>,
+    max_group: Option<usize>,
 ) -> Vec<PendingRelease<D>> {
     ds.sort_by_key(|d| d.seq());
     let msg: String = msg.chars().take(500).collect();
     let now = chrono::Utc::now();
+    let chunk_size = max_group.unwrap_or_else(|| ds.len().max(1)).max(1);
     let mut out = Vec::with_capacity(ds.len());
-    for group in ds.chunks(MAX_CANNOT_START_GROUP) {
+    for group in ds.chunks(chunk_size) {
         let seqs: Vec<u64> = group.iter().map(|d| d.seq()).collect();
         let mut listed = String::new();
         let mut omitted = 0usize;

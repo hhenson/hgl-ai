@@ -2977,3 +2977,326 @@ async fn live_release_cas_boundary_and_chunking_on_jetstream() {
         (gen_max, rev3)
     );
 }
+
+/// r5 forge review 5569 (P1 · `inbox_record.rs:828`): the purge conflict handler reads the
+/// candidate slot revision FIRST, then confirms fence and seat-lease ownership, and
+/// CAS-purges only that exact revision. A takeover either BEFORE ownership confirmation
+/// (while inspecting the slot) or AFTER ownership confirmation (before the retry purge)
+/// stops the stale bridge and leaves the replacement's pending notice intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn purge_conflict_retry_is_fenced_against_takeover_before_and_after_ownership_check() {
+    use hgl_ai_bus::{InboxRelease, NoticeReason, PendingNotice, ReleaseFence};
+
+    let controller = seat("claude");
+    let make_notice = |seq: u64, label: &str| PendingNotice {
+        id: hgl_ai_proto::dead_letter_notice_id(&controller, seq),
+        reason: NoticeReason::DeadLetter,
+        wait_for: [seq].into(),
+        after_seq: seq,
+        from: controller.clone(),
+        task: None,
+        body: format!("[bridge] Dead letter: {label}"),
+        created_at: chrono::Utc::now(),
+    };
+
+    // Part A: initial purge at rev 0 conflicts because slot 0 holds an orphan at `a_rev`;
+    // takeover happens while Bridge A is paused at `inbox_release_notice_state`, installing
+    // Bridge B's pending notice at `b_rev`. Bridge A reads `b_rev` then confirms ownership,
+    // detects takeover (`LeaseLost`), and never purges B's notice.
+    let mut h = harness();
+    headless_controller(&mut h);
+    let a_orphan = make_notice(801, "orphan from prior run (Part A)");
+    let a_rev = h.bus.set_release_notice("claude", 0, a_orphan);
+    h.bus.set_release_record(
+        "claude",
+        InboxRelease {
+            fence: None,
+            decisions: Default::default(),
+            notices: Default::default(),
+            reserved_slots: [(0, 0)].into(),
+            purge_slots: Default::default(),
+        },
+    );
+    h.bus.hold_notice_states();
+    let (tx_a, j_a) = h.start(&["claude"]);
+    eventually(
+        "Bridge A hit purge Conflict and paused in inbox_release_notice_state",
+        || h.bus.notice_states_held() == 1,
+    )
+    .await;
+
+    h.bus
+        .steal_lease(&hgl_ai_proto::seat_lock_key(&controller), "replacement");
+    let purged_rev = h.bus.purge_release_notice_at("claude", 0, a_rev).unwrap();
+    let b_notice = make_notice(802, "replacement notice (Part A)");
+    let b_rev = h
+        .bus
+        .set_release_notice_at("claude", 0, purged_rev, b_notice.clone())
+        .unwrap();
+    let b_index = InboxRelease {
+        fence: Some(ReleaseFence {
+            generation: 2,
+            lease_token: "replacement-purge-retry-a".into(),
+        }),
+        decisions: Default::default(),
+        notices: [(b_notice.id.clone(), b_notice.meta(0, b_rev))].into(),
+        reserved_slots: Default::default(),
+        purge_slots: Default::default(),
+    };
+    h.bus.set_release_record("claude", b_index.clone());
+
+    h.bus.unblock_notice_states();
+    eventually(
+        "Bridge A stopped at confirm_fence_ownership without purging B's notice",
+        || h.bus.lease_stops().contains_key(&controller),
+    )
+    .await;
+    assert_eq!(
+        h.bus.release_notice("claude", 0),
+        Some(b_notice),
+        "Part A: replacement pending notice must survive stale purge conflict retry"
+    );
+    assert_eq!(
+        h.bus.release_record("claude"),
+        Some(b_index),
+        "Part A: replacement index stays intact"
+    );
+    stop(tx_a, j_a).await;
+
+    // Part B: Bridge A reads `a_rev` and confirms ownership, then pauses right before the
+    // retry CAS purge at `a_rev`. Replacement takes over, purges `a_rev`, and writes its
+    // own notice at `b2_rev`. Bridge A's retry CAS purge at `a_rev` conflicts and stops A.
+    let mut h = harness();
+    headless_controller(&mut h);
+    let a2_orphan = make_notice(803, "orphan from prior run (Part B)");
+    let a2_rev = h.bus.set_release_notice("claude", 0, a2_orphan);
+    h.bus.set_release_record(
+        "claude",
+        InboxRelease {
+            fence: None,
+            decisions: Default::default(),
+            notices: Default::default(),
+            reserved_slots: [(0, 0)].into(),
+            purge_slots: Default::default(),
+        },
+    );
+    h.bus.hold_notice_states();
+    let (tx_a, j_a) = h.start(&["claude"]);
+    eventually(
+        "Bridge A paused in inbox_release_notice_state (Part B)",
+        || h.bus.notice_states_held() == 1,
+    )
+    .await;
+    h.bus.hold_notice_purges();
+    h.bus.unblock_notice_states();
+    eventually(
+        "Bridge A confirmed ownership and paused before retry CAS purge at a2_rev",
+        || h.bus.notice_purges_held() == 1,
+    )
+    .await;
+
+    h.bus
+        .steal_lease(&hgl_ai_proto::seat_lock_key(&controller), "replacement");
+    let purged_rev = h.bus.purge_release_notice_at("claude", 0, a2_rev).unwrap();
+    let b2_notice = make_notice(804, "replacement notice (Part B)");
+    let b2_rev = h
+        .bus
+        .set_release_notice_at("claude", 0, purged_rev, b2_notice.clone())
+        .unwrap();
+    let b2_index = InboxRelease {
+        fence: Some(ReleaseFence {
+            generation: 2,
+            lease_token: "replacement-purge-retry-b".into(),
+        }),
+        decisions: Default::default(),
+        notices: [(b2_notice.id.clone(), b2_notice.meta(0, b2_rev))].into(),
+        reserved_slots: Default::default(),
+        purge_slots: Default::default(),
+    };
+    h.bus.set_release_record("claude", b2_index.clone());
+
+    h.bus.unblock_notice_purges();
+    eventually("Bridge A stopped after retry CAS purge Conflict", || {
+        h.bus.lease_stops().contains_key(&controller)
+    })
+    .await;
+    assert_eq!(
+        h.bus.release_notice("claude", 0),
+        Some(b2_notice),
+        "Part B: replacement pending notice must survive delayed retry CAS purge"
+    );
+    assert_eq!(
+        h.bus.release_record("claude"),
+        Some(b2_index),
+        "Part B: replacement index stays intact"
+    );
+    stop(tx_a, j_a).await;
+}
+
+/// r5 forge review 5569 (P1 · `inbox_record.rs:1625`): when Phase 3 commits the final
+/// decision and notice on the broker but loses its reply, and subsequent inline retries
+/// cannot read the hub, the retry timer reconciles the broker record BEFORE syncing dirty
+/// local state or purging slots. Stopping before TERM and restarting carries out the saved
+/// decision without re-running the handled delivery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retry_timer_reconciles_lost_phase3_reply_before_sync_or_purge_and_survives_restart() {
+    let mut h = harness();
+    headless_controller(&mut h);
+    h.opts.max_failures = 1;
+    h.opts.hub_retry = Duration::from_millis(50);
+    h.script("codex", "echo fail >&2; exit 9");
+
+    let (tx_a, j_a) = h.start(&["claude"]);
+    eventually("Bridge A adopted gen 1", || {
+        h.bus
+            .release_record("claude")
+            .and_then(|r| r.fence)
+            .is_some_and(|f| f.generation == 1)
+    })
+    .await;
+
+    h.bus.hold_notice_puts();
+    let seq = h.bus.push(
+        "claude",
+        message(Kind::Note, "coord", "[coord] Alert: lost phase 3 reply"),
+    );
+    eventually(
+        "Bridge A ran once, committed Phase 1 reservation, and paused before Phase 2 put",
+        || {
+            h.calls("codex").len() == 1
+                && h.bus.notice_puts_held() == 1
+                && h.bus
+                    .release_record("claude")
+                    .is_some_and(|r| r.reserved_slots.get(&0) == Some(&0))
+        },
+    )
+    .await;
+
+    // Phase 3 commits the final decision + notice and loses its reply; the next 3 reads
+    // fail (2 remaining attempts in `finish` + 1 inline `flush_releasing` in the loop),
+    // leaving recovery to `tick_release_retry`. Fail TERM so we can stop before TERM.
+    h.bus.lose_release_write_replies(1);
+    h.bus.fail_release_reads(3);
+    h.bus.fail_term(seq, usize::MAX);
+    h.bus.unblock_notice_puts();
+
+    eventually(
+        "retry timer reconciled committed Phase 3 record and dropped seq from owed",
+        || {
+            h.bus
+                .held_record("claude")
+                .is_some_and(|r| !r.owed.contains(&seq))
+        },
+    )
+    .await;
+    // Allow several retry ticks to run while TERM still fails.
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    assert!(
+        h.bus.events(seq).is_empty(),
+        "TERM is still blocked before restart"
+    );
+    let rec = h.bus.release_record("claude").unwrap();
+    assert!(
+        rec.decisions.contains_key(&seq),
+        "committed decision must stay intact on broker: {rec:?}"
+    );
+    assert_eq!(
+        rec.notices.len(),
+        1,
+        "committed notice metadata must stay intact on broker: {rec:?}"
+    );
+    assert!(
+        rec.reserved_slots.is_empty(),
+        "bare reservation must never overwrite committed decision: {rec:?}"
+    );
+    assert_eq!(
+        h.bus.release_notice_puts(),
+        1,
+        "notice slot payload must not be purged and rewritten"
+    );
+    assert!(
+        h.bus.release_notice_live("claude", 0),
+        "committed notice payload in slot 0 must stay live before TERM"
+    );
+    let history = h.bus.release_records("claude");
+    let first_committed = history
+        .iter()
+        .position(|r| r.decisions.contains_key(&seq) && r.notices.len() == 1)
+        .expect("Phase 3 decision+notice committed");
+    assert!(
+        history[first_committed + 1..].iter().all(|r| {
+            !(r.decisions.is_empty() && r.notices.is_empty() && !r.reserved_slots.is_empty())
+        }),
+        "broker record must never revert from committed decision+notice to bare reservation: {history:?}"
+    );
+
+    // Simulate crash before TERM, then restart a fresh bridge and redeliver `seq`.
+    stop(tx_a, j_a).await;
+    h.bus.fail_term(seq, 0);
+    let (tx_b, j_b) = h.start(&["claude"]);
+    h.bus.redeliver(
+        "claude",
+        seq,
+        message(Kind::Note, "coord", "[coord] Alert: lost phase 3 reply"),
+    );
+    eventually(
+        "restarted bridge terminated saved decision and sent dead-letter notice once",
+        || {
+            h.bus.events(seq) == [Ev::Term]
+                && h.bus.sent_containing("[bridge] Dead letter:").len() == 1
+                && h.bus.release_record("claude").is_some_and(|r| r.is_empty())
+                && !h.bus.release_notice_live("claude", 0)
+        },
+    )
+    .await;
+    assert_eq!(
+        h.calls("codex").len(),
+        1,
+        "handled delivery must never run a second turn after restart"
+    );
+    stop(tx_b, j_b).await;
+}
+
+/// r5 forge review 5569 (P2 · `completion.rs:414`): ordinary (non-headless) seats have no
+/// durable release index and keep one cannot-start notice per failed turn across the
+/// 256/257 delivery boundary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ordinary_seat_keeps_one_cannot_start_notice_across_256_257_boundary() {
+    for count in [256usize, 257usize] {
+        let mut h = harness();
+        h.opts
+            .bins
+            .insert(Runtime::Codex, h.bin.join("missing-codex"));
+        let seqs: Vec<u64> = (0..count)
+            .map(|i| {
+                h.bus.push(
+                    "w1",
+                    Note::new(seat("claude"), seat("w1"), Kind::Note, format!("note {i}")),
+                )
+            })
+            .collect();
+        let (tx, j) = h.start(&["w1"]);
+        eventually(
+            "all deliveries terminated and cannot-start notice sent",
+            || {
+                seqs.iter().all(|&s| h.bus.events(s) == [Ev::Term])
+                    && !h.bus.sent_containing("cannot start a turn in").is_empty()
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let notices = h.bus.sent_containing("cannot start a turn in");
+        assert_eq!(
+            notices.len(),
+            1,
+            "ordinary seat with {count} deliveries must send exactly one cannot-start notice"
+        );
+        assert!(
+            notices[0]
+                .body
+                .contains(&format!("seq {} note from claude", seqs[0])),
+            "notice must reference first delivery for count={count}"
+        );
+        stop(tx, j).await;
+    }
+}

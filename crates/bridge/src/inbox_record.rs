@@ -678,6 +678,9 @@ impl<B: BusApi> Bridge<B> {
         if !seat.cfg.headless || !st.release.adopted || *seat.lost.borrow() {
             return;
         }
+        if !self.ensure_release_reconciled(seat, st).await {
+            return;
+        }
         let changed = self.reconcile_settled_decisions(seat, st).await;
         if (changed || st.release.dirty())
             && self
@@ -749,13 +752,7 @@ impl<B: BusApi> Bridge<B> {
             st.release.state = remote.clone();
             st.release.revision = remote_rev;
             for item in &mut st.releasing {
-                if !item.persisted
-                    && st
-                        .release
-                        .state
-                        .decisions
-                        .contains_key(&item.delivery.seq())
-                {
+                if !item.persisted && st.release.state.decision_for(item.delivery.seq()).is_some() {
                     item.persisted = true;
                     newly_persisted += 1;
                 }
@@ -763,6 +760,33 @@ impl<B: BusApi> Bridge<B> {
         }
         st.release.written = Some(remote);
         Ok(newly_persisted)
+    }
+
+    /// If the prior release index write had an uncertain outcome (`written == None`),
+    /// reconcile against the hub before mutating, syncing, or purging local state.
+    /// Returns `true` when reconciled (or already known), `false` if displaced or if the
+    /// hub could not be read (scheduling a retry).
+    async fn ensure_release_reconciled(
+        &self,
+        seat: &Arc<SeatRt>,
+        st: &mut SeatState<B::Delivery>,
+    ) -> bool {
+        if !st.release.adopted || st.release.written.is_some() {
+            return true;
+        }
+        match self.reconcile_uncertain_release_write(seat, st).await {
+            Ok(_) => true,
+            Err(BusError::LeaseLost { .. }) => false,
+            Err(e) => {
+                tracing::warn!(
+                    target: "hgl_ai_bridge",
+                    seat = %seat.name(),
+                    "could not reconcile uncertain release state: {e}"
+                );
+                st.release.retry_at = Some(Instant::now() + self.opts.hub_retry);
+                false
+            }
+        }
     }
 
     /// CAS-purge every finished or interrupted notice payload slot listed in
@@ -778,24 +802,11 @@ impl<B: BusApi> Bridge<B> {
         {
             return;
         }
-        if st.release.written.is_none() {
-            match self.reconcile_uncertain_release_write(seat, st).await {
-                Ok(_) => {}
-                Err(BusError::LeaseLost { .. }) => return,
-                Err(e) => {
-                    tracing::warn!(
-                        target: "hgl_ai_bridge",
-                        seat = %seat.name(),
-                        "could not reconcile uncertain release state before slot purge: {e}"
-                    );
-                    st.release.retry_at = Some(Instant::now() + self.opts.hub_retry);
-                    return;
-                }
-            }
-            if st.release.state.purge_slots.is_empty() && st.release.state.reserved_slots.is_empty()
-            {
-                return;
-            }
+        if !self.ensure_release_reconciled(seat, st).await {
+            return;
+        }
+        if st.release.state.purge_slots.is_empty() && st.release.state.reserved_slots.is_empty() {
+            return;
         }
         let mut work: BTreeMap<u64, u64> = st.release.state.reserved_slots.clone();
         for (&slot, &rev) in &st.release.state.purge_slots {
@@ -818,47 +829,71 @@ impl<B: BusApi> Bridge<B> {
                     purged_any = true;
                 }
                 Err(BusError::Conflict { .. }) => {
-                    if self.confirm_fence_ownership(seat, st).await.is_err() {
-                        return;
+                    // Read the candidate slot revision BEFORE confirming ownership, then
+                    // CAS-purge only that exact revision:
+                    // - Takeover before or during ownership confirmation fails
+                    //   `confirm_fence_ownership` (`LeaseLost`) before any purge.
+                    // - Takeover after ownership confirmation advances the slot revision
+                    //   before reusing the slot, so the CAS purge at `cur_rev` conflicts.
+                    let (live, cur_rev) =
+                        match self.bus.inbox_release_notice_state(seat.name(), slot).await {
+                            Ok(state) => state,
+                            Err(e) => {
+                                tracing::warn!(
+                                    target: "hgl_ai_bridge",
+                                    seat = %seat.name(),
+                                    slot,
+                                    "could not inspect release notice slot after conflict: {e}"
+                                );
+                                failed_any = true;
+                                continue;
+                            }
+                        };
+                    match self.confirm_fence_ownership(seat, st).await {
+                        Ok(()) => {}
+                        Err(BusError::LeaseLost { .. }) => return,
+                        Err(e) => {
+                            tracing::warn!(
+                                target: "hgl_ai_bridge",
+                                seat = %seat.name(),
+                                slot,
+                                "could not confirm release fence after slot purge conflict: {e}"
+                            );
+                            failed_any = true;
+                            continue;
+                        }
                     }
-                    // Our fence still owns the seat: either our own prior purge lost its
-                    // reply, or a predecessor's delayed put landed right before our purge
-                    // (or a legacy/seeded slot had rev 0). Inspect the live slot and
-                    // CAS-purge at its current revision if still live.
-                    match self.bus.inbox_release_notice_state(seat.name(), slot).await {
-                        Ok((false, cur_rev)) if cur_rev > expected_rev => {
+                    if !live && cur_rev > expected_rev {
+                        st.release.state.purge_slots.remove(&slot);
+                        st.release.state.reserved_slots.remove(&slot);
+                        purged_any = true;
+                        continue;
+                    }
+                    match self
+                        .bus
+                        .inbox_release_notice_purge(seat.name(), slot, cur_rev)
+                        .await
+                    {
+                        Ok(_) => {
                             st.release.state.purge_slots.remove(&slot);
                             st.release.state.reserved_slots.remove(&slot);
                             purged_any = true;
                         }
-                        Ok((_, cur_rev)) => {
-                            match self
-                                .bus
-                                .inbox_release_notice_purge(seat.name(), slot, cur_rev)
-                                .await
-                            {
-                                Ok(_) => {
-                                    st.release.state.purge_slots.remove(&slot);
-                                    st.release.state.reserved_slots.remove(&slot);
-                                    purged_any = true;
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        target: "hgl_ai_bridge",
-                                        seat = %seat.name(),
-                                        slot,
-                                        "could not purge release notice slot at rev {cur_rev}: {e}"
-                                    );
-                                    failed_any = true;
-                                }
+                        Err(BusError::Conflict { .. }) => {
+                            if matches!(
+                                self.confirm_fence_ownership(seat, st).await,
+                                Err(BusError::LeaseLost { .. })
+                            ) {
+                                return;
                             }
+                            failed_any = true;
                         }
                         Err(e) => {
                             tracing::warn!(
                                 target: "hgl_ai_bridge",
                                 seat = %seat.name(),
                                 slot,
-                                "could not inspect release notice slot after conflict: {e}"
+                                "could not purge release notice slot at rev {cur_rev}: {e}"
                             );
                             failed_any = true;
                         }
@@ -970,43 +1005,18 @@ impl<B: BusApi> Bridge<B> {
                     .await;
                     return Err(BusError::LeaseLost { name: lock_name });
                 }
-                st.release.revision = remote_rev;
                 if remote == rec {
+                    st.release.revision = remote_rev;
                     st.release.written = Some(rec);
                     return Ok(());
                 }
-                match self
-                    .bus
-                    .inbox_release_update(seat.name(), &rec, remote_rev)
-                    .await
-                {
-                    Ok(new_rev) => {
-                        st.release.revision = new_rev;
-                        st.release.written = Some(rec);
-                        Ok(())
-                    }
-                    Err(BusError::Conflict { .. }) => {
-                        let (remote2, _) = self.bus.inbox_release_get(seat.name()).await?;
-                        self.confirm_seat_lease(seat).await?;
-                        if remote2.fence.as_ref() != Some(&my_fence) {
-                            self.mark_seat_displaced(
-                                seat,
-                                format!(
-                                    "release record fence changed from generation {} to {:?}",
-                                    my_fence.generation,
-                                    remote2.fence.as_ref().map(|f| f.generation)
-                                ),
-                            )
-                            .await;
-                            return Err(BusError::LeaseLost { name: lock_name });
-                        }
-                        Err(BusError::Conflict {
-                            key: hgl_ai_bus::inbox_release_key(seat.name()),
-                            expected: remote_rev,
-                        })
-                    }
-                    Err(e) => Err(e),
-                }
+                // Our fence owns a different committed revision (e.g., an earlier Phase 3
+                // write whose reply was lost). Refuse to overwrite it blindly; callers
+                // reconcile via `reconcile_uncertain_release_write` first.
+                Err(BusError::Conflict {
+                    key: hgl_ai_bus::inbox_release_key(seat.name()),
+                    expected: st.release.revision,
+                })
             }
             Err(e) => Err(e),
         }
@@ -1376,6 +1386,9 @@ impl<B: BusApi> Bridge<B> {
     ) {
         while !st.releasing.is_empty() && !*seat.lost.borrow() {
             if seat.cfg.headless {
+                if st.release.adopted && !self.ensure_release_reconciled(seat, st).await {
+                    return;
+                }
                 if !st.releasing.iter().any(|r| r.persisted)
                     && self
                         .persist_pending_releases(seat, st, tries)
@@ -1479,6 +1492,9 @@ impl<B: BusApi> Bridge<B> {
         st: &mut SeatState<B::Delivery>,
     ) {
         if !seat.cfg.headless || !st.release.adopted || *seat.lost.borrow() {
+            return;
+        }
+        if !self.ensure_release_reconciled(seat, st).await {
             return;
         }
         let ready: Vec<(String, u64, u64)> = st
@@ -1618,6 +1634,9 @@ impl<B: BusApi> Bridge<B> {
         st.release.retry_at = None;
         if !st.release.adopted {
             self.recover_release_state(seat, st).await;
+            return;
+        }
+        if !self.ensure_release_reconciled(seat, st).await {
             return;
         }
         let reconciled = self.reconcile_settled_decisions(seat, st).await;
@@ -1827,7 +1846,14 @@ mod tests {
                 Arc::new(hgl_ai_bus::Delivery::detached(seq, 1, n))
             })
             .collect();
-        let releases = cannot_start_releases("host", &seat, &Target::Inbox, "missing bin", ds);
+        let releases = cannot_start_releases(
+            "host",
+            &seat,
+            &Target::Inbox,
+            "missing bin",
+            ds,
+            Some(MAX_CANNOT_START_GROUP),
+        );
         assert_eq!(releases.len(), 131_000);
         assert!(
             releases
@@ -1844,6 +1870,31 @@ mod tests {
         assert!(
             size <= RELEASE_ADMIT_LIMIT,
             "first chunk fits within RELEASE_ADMIT_LIMIT: {size}"
+        );
+
+        // Ordinary seats pass `max_group = None` and keep one shared notice across the
+        // 256/257 boundary.
+        let ordinary_ds: Vec<Arc<hgl_ai_bus::Delivery>> = (1..=257u64)
+            .map(|seq| {
+                let n = Note::new(seat.clone(), seat.clone(), Kind::Note, "x");
+                Arc::new(hgl_ai_bus::Delivery::detached(seq, 1, n))
+            })
+            .collect();
+        let ordinary = cannot_start_releases(
+            "host",
+            &seat,
+            &Target::Inbox,
+            "missing bin",
+            ordinary_ds,
+            None,
+        );
+        assert_eq!(ordinary.len(), 257);
+        let first_id = &ordinary[0].notice.as_ref().unwrap().id;
+        assert!(
+            ordinary
+                .iter()
+                .all(|r| &r.notice.as_ref().unwrap().id == first_id),
+            "ordinary seat shares one notice across 257 deliveries"
         );
     }
 }

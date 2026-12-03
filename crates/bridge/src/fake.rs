@@ -59,10 +59,15 @@ struct Inner {
     held_now: Mutex<HashMap<Seat, hgl_ai_bus::InboxHeld>>,
     /// Durable release record and CAS revision per seat (hgl-ai#764).
     release_now: Mutex<HashMap<Seat, (hgl_ai_bus::InboxRelease, u64)>>,
+    /// Every committed durable release record per seat, oldest first.
+    release_history: Mutex<HashMap<Seat, Vec<hgl_ai_bus::InboxRelease>>>,
     /// Per-slot signed KV payloads and CAS revision: `(seat, slot) -> (live payload, rev)`.
     release_notices: Mutex<HashMap<(Seat, u64), NoticeSlotState>>,
     release_notice_puts: AtomicU64,
     release_notice_purge_failures: Mutex<usize>,
+    /// Pause `inbox_release_notice_state` before reading the slot revision.
+    notice_state_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    notice_states_held: AtomicU64,
     /// Pause `inbox_release_notice_put` before applying the slot CAS write.
     notice_put_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     notice_puts_held: AtomicU64,
@@ -228,6 +233,14 @@ impl FakeBus {
             .get(&Seat::new(seat).unwrap())
             .map(|(rec, _)| rec.clone())
     }
+    /// Every committed durable release record written for `seat`, oldest first.
+    #[cfg(feature = "integration-tests")]
+    pub fn release_records(&self, seat: &str) -> Vec<hgl_ai_bus::InboxRelease> {
+        g(&self.0.release_history)
+            .get(&Seat::new(seat).unwrap())
+            .cloned()
+            .unwrap_or_default()
+    }
     /// Seed the durable release record a previous bridge left for `seat`, advancing its
     /// CAS revision.
     #[cfg(feature = "integration-tests")]
@@ -310,6 +323,21 @@ impl FakeBus {
     #[cfg(feature = "integration-tests")]
     pub fn fail_notice_purges(&self, n: usize) {
         *g(&self.0.release_notice_purge_failures) = n;
+    }
+    /// Hold every `inbox_release_notice_state` until [`FakeBus::unblock_notice_states`].
+    #[cfg(feature = "integration-tests")]
+    pub fn hold_notice_states(&self) {
+        *g(&self.0.notice_state_gate) = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+    }
+    #[cfg(feature = "integration-tests")]
+    pub fn unblock_notice_states(&self) {
+        if let Some(s) = g(&self.0.notice_state_gate).take() {
+            s.close();
+        }
+    }
+    #[cfg(feature = "integration-tests")]
+    pub fn notice_states_held(&self) -> u64 {
+        self.0.notice_states_held.load(Ordering::SeqCst)
     }
     /// Hold every `inbox_release_notice_put` until [`FakeBus::unblock_notice_puts`].
     #[cfg(feature = "integration-tests")]
@@ -833,6 +861,10 @@ impl BusApi for FakeBus {
         let new_rev = self.0.revision.fetch_add(1, Ordering::SeqCst) + 1;
         map.insert(seat.clone(), (rec.clone(), new_rev));
         drop(map);
+        g(&self.0.release_history)
+            .entry(seat.clone())
+            .or_default()
+            .push(rec.clone());
         let mut lost = g(&self.0.release_lost_replies);
         if *lost > 0 {
             *lost -= 1;
@@ -861,6 +893,12 @@ impl BusApi for FakeBus {
         Ok(snapshot)
     }
     async fn inbox_release_notice_state(&self, seat: &Seat, slot: u64) -> Result<(bool, u64)> {
+        let gate = g(&self.0.notice_state_gate).clone();
+        if let Some(s) = gate {
+            self.0.notice_states_held.fetch_add(1, Ordering::SeqCst);
+            let _ = s.acquire().await;
+            self.0.notice_states_held.fetch_sub(1, Ordering::SeqCst);
+        }
         Ok(g(&self.0.release_notices)
             .get(&(seat.clone(), slot))
             .map_or((false, 0), |(n, rev)| (n.is_some(), *rev)))
