@@ -389,10 +389,20 @@ fn verify_pid_is_store_nats_server(proc_root: &Path, pid: u32, store: &Path) -> 
 }
 
 fn proc_exited(proc_pid: &Path) -> bool {
-    matches!(
+    if matches!(
         std::fs::metadata(proc_pid),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound
-    )
+    ) {
+        return true;
+    }
+    if let Ok(status) = std::fs::read_to_string(proc_pid.join("status")) {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("State:") {
+                return matches!(rest.trim_start().chars().next(), Some('Z' | 'X'));
+            }
+        }
+    }
+    false
 }
 
 fn proc_disjoint_foreign(
@@ -1875,7 +1885,19 @@ hub_store_dir = "{d}/hub-store"
             .unwrap();
         // Note: as root (uid 0) chmod 0o000 still allows read_dir; skip chmod failure check when euid == 0.
         if unsafe { libc::geteuid() } != 0 {
+            std::fs::write(
+                p_inacc.join("status"),
+                b"Name:\tnats-server\nState:\tS (sleeping)\n",
+            )
+            .unwrap();
             assert!(verify_cold_store_via_proc(&proc_root, &store, None).is_err());
+            // Zombie/dead processes lose their fd table and procfs turns fd/ to EACCES even for self UID.
+            std::fs::write(
+                p_inacc.join("status"),
+                b"Name:\tnats-server\nState:\tZ (zombie)\n",
+            )
+            .unwrap();
+            verify_cold_store_via_proc(&proc_root, &store, None).unwrap();
         }
         let _ =
             std::fs::set_permissions(p_inacc.join("fd"), std::fs::Permissions::from_mode(0o700));
