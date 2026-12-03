@@ -498,7 +498,7 @@ async fn f11_each_page_is_checked() {
         let program = dir.path().join("gh");
         std::fs::write(
             &draft,
-            "#!/bin/sh\nset -eu\n[ \"${1:-}\" = api ] && [ \"${2:-}\" = --include ] && [ \"$#\" -eq 3 ]\nexec curl --noproxy '*' -fsSi \"$3\"\n",
+            "#!/bin/sh\nset -eu\n[ \"${1:-}\" = api ] && [ \"${2:-}\" = --hostname ] && [ \"${3:-}\" = 127.0.0.1 ] && [ \"${4:-}\" = --include ] && [ \"$#\" -eq 5 ]\nexec curl --noproxy '*' -fsSi \"$5\"\n",
         )
         .unwrap();
         // Avoid a parallel fork inheriting an open writer to the executable.
