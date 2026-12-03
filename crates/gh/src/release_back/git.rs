@@ -22,11 +22,11 @@ use crate::{Error, Result, invalid};
 pub const RELEASE_EPOCH_REF: &str = "refs/release/epoch";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct GitReleaseEpoch {
-    holder: String,
-    generation: u64,
-    locks: String,
-    step: String,
+pub struct GitReleaseEpoch {
+    pub holder: String,
+    pub epoch: u64,
+    pub locks: String,
+    pub step: String,
 }
 
 fn epoch_commit_identity() -> CommitIdentity {
@@ -441,40 +441,108 @@ impl ReleaseWorkspace {
             .await
     }
 
-    /// Install or verify this lease holder's ownership epoch on `endpoint` at `refs/release/epoch`.
+    /// Write and return Git's universal empty tree object in this isolated workspace.
+    pub async fn empty_tree(&self) -> Result<String> {
+        let out = self.run_checked(&["mktree"], None, Some(b"")).await?;
+        let sha = out.trim().to_string();
+        hgl_ai_proto::check_head(&sha)?;
+        Ok(sha)
+    }
+
+    /// Read the current `refs/release/epoch` commit SHA and parsed payload on `endpoint`, if any.
+    pub async fn read_fork_epoch(
+        &self,
+        endpoint: &GitEndpoint,
+    ) -> Result<Option<(String, Option<GitReleaseEpoch>)>> {
+        let Some(cur_sha) = self
+            .fetch_ref(
+                endpoint,
+                RELEASE_EPOCH_REF,
+                "refs/remotes/fork/release-epoch",
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let parsed = self
+            .read_commit_message(&cur_sha)
+            .await
+            .ok()
+            .and_then(|msg| serde_json::from_str::<GitReleaseEpoch>(msg.trim()).ok());
+        Ok(Some((cur_sha, parsed)))
+    }
+
+    /// Advance `refs/release/epoch` on `endpoint` to a strictly newer monotonic epoch
+    /// (`>= min_epoch` and `> current.epoch`) using compare-and-set (`--force-with-lease`).
     ///
-    /// Returns [`Error::LeaseLost`] if a newer generation in the same `HGL_LOCKS` bucket already
-    /// owns `refs/release/epoch`. Returns the installed epoch commit SHA.
+    /// Called BEFORE committing ownership transfer on `HGL_LOCKS` so any already-dispatched
+    /// `refs/heads/public` push from a displaced holder is already fenced before ownership changes.
+    /// Returns `(installed_epoch_sha, installed_epoch_number)`.
+    pub async fn advance_fork_epoch(
+        &self,
+        endpoint: &GitEndpoint,
+        holder: &str,
+        locks: &str,
+        min_epoch: u64,
+    ) -> Result<(String, u64)> {
+        let tree = self.empty_tree().await?;
+        let epoch_id = epoch_commit_identity();
+        let epoch_time = DateTime::from_timestamp(0, 0).expect("valid unix epoch");
+
+        for _ in 0..8 {
+            let current = self.read_fork_epoch(endpoint).await?;
+            let current_num = current
+                .as_ref()
+                .and_then(|(_, parsed)| parsed.as_ref().map(|e| e.epoch))
+                .unwrap_or(0);
+            let next_num = current_num.saturating_add(1).max(min_epoch.max(1));
+            let payload = serde_json::to_string(&GitReleaseEpoch {
+                holder: holder.to_string(),
+                epoch: next_num,
+                locks: locks.to_string(),
+                step: "fenced".into(),
+            })
+            .map_err(|_| invalid("cannot encode fork release epoch"))?;
+            let epoch_sha = self
+                .commit_tree(&tree, &[], &payload, &epoch_id, epoch_time)
+                .await?;
+            let expected_old = current.as_ref().map(|(sha, _)| sha.as_str()).unwrap_or("");
+            if self
+                .push_ref(endpoint, &epoch_sha, RELEASE_EPOCH_REF, Some(expected_old))
+                .await
+                .is_ok()
+            {
+                return Ok((epoch_sha, next_num));
+            }
+        }
+        Err(Error::LeaseLost(format!(
+            "fork {RELEASE_EPOCH_REF} moved concurrently while advancing epoch"
+        )))
+    }
+
+    /// Install or verify a specific ownership epoch on `endpoint` at `refs/release/epoch`.
+    ///
+    /// Returns [`Error::LeaseLost`] if a newer epoch already owns `refs/release/epoch`.
     pub async fn install_fork_epoch(
         &self,
         endpoint: &GitEndpoint,
         owner: &LeaseIdentity,
-        tree_commit: &str,
     ) -> Result<String> {
-        let tree = self.tree_of(tree_commit).await?;
+        let tree = self.empty_tree().await?;
         let epoch_id = epoch_commit_identity();
         let epoch_time = DateTime::from_timestamp(0, 0).expect("valid unix epoch");
 
         for _ in 0..4 {
-            let current = self
-                .fetch_ref(
-                    endpoint,
-                    RELEASE_EPOCH_REF,
-                    "refs/remotes/fork/release-epoch",
-                )
-                .await?;
-            if let Some(ref cur_sha) = current
-                && let Ok(msg) = self.read_commit_message(cur_sha).await
-                && let Ok(existing) = serde_json::from_str::<GitReleaseEpoch>(msg.trim())
-            {
-                if existing.locks == owner.locks && existing.generation > owner.generation {
+            let current = self.read_fork_epoch(endpoint).await?;
+            if let Some((ref cur_sha, Some(ref existing))) = current {
+                if existing.locks == owner.locks && existing.epoch > owner.epoch {
                     return Err(Error::LeaseLost(format!(
-                        "fork {RELEASE_EPOCH_REF} already advanced to generation {} (ours is {})",
-                        existing.generation, owner.generation
+                        "fork {RELEASE_EPOCH_REF} already advanced to epoch {} (ours is {})",
+                        existing.epoch, owner.epoch
                     )));
                 }
                 if existing.locks == owner.locks
-                    && existing.generation == owner.generation
+                    && existing.epoch == owner.epoch
                     && existing.holder == owner.holder
                 {
                     return Ok(cur_sha.clone());
@@ -483,15 +551,15 @@ impl ReleaseWorkspace {
 
             let payload = serde_json::to_string(&GitReleaseEpoch {
                 holder: owner.holder.clone(),
-                generation: owner.generation,
+                epoch: owner.epoch,
                 locks: owner.locks.clone(),
-                step: "acquired".into(),
+                step: "fenced".into(),
             })
             .map_err(|_| invalid("cannot encode fork release epoch"))?;
             let epoch_sha = self
                 .commit_tree(&tree, &[], &payload, &epoch_id, epoch_time)
                 .await?;
-            let expected_old = current.as_deref().unwrap_or("");
+            let expected_old = current.as_ref().map(|(sha, _)| sha.as_str()).unwrap_or("");
             if self
                 .push_ref(endpoint, &epoch_sha, RELEASE_EPOCH_REF, Some(expected_old))
                 .await
@@ -501,8 +569,8 @@ impl ReleaseWorkspace {
             }
         }
         Err(Error::LeaseLost(format!(
-            "fork {RELEASE_EPOCH_REF} moved concurrently while installing generation {}",
-            owner.generation
+            "fork {RELEASE_EPOCH_REF} moved concurrently while installing epoch {}",
+            owner.epoch
         )))
     }
 
@@ -510,8 +578,8 @@ impl ReleaseWorkspace {
     /// `expected_epoch` in a single `git push --atomic` transaction.
     ///
     /// If another lease holder took over and advanced `refs/release/epoch`, Git atomically
-    /// rejects BOTH ref updates (leaving even an empty `target_ref` absent) and this returns
-    /// [`Error::LeaseLost`].
+    /// rejects BOTH ref updates (leaving even an empty or unchanged `target_ref` untouched)
+    /// and this returns [`Error::LeaseLost`].
     pub async fn push_ref_fenced(
         &self,
         endpoint: &GitEndpoint,
@@ -526,18 +594,18 @@ impl ReleaseWorkspace {
         if !expected_old.is_empty() {
             hgl_ai_proto::check_head(expected_old)?;
         }
-        let tree = self.tree_of(commit).await?;
+        let tree = self.empty_tree().await?;
         let epoch_id = epoch_commit_identity();
         let epoch_time = DateTime::from_timestamp(0, 0).expect("valid unix epoch");
         let payload = serde_json::to_string(&GitReleaseEpoch {
             holder: owner.holder.clone(),
-            generation: owner.generation,
+            epoch: owner.epoch,
             locks: owner.locks.clone(),
-            step: format!("commit:{target_ref}:{commit}"),
+            step: format!("commit:{target_ref}:{commit}:{expected_epoch}"),
         })
         .map_err(|_| invalid("cannot encode fork release epoch commit"))?;
         let next_epoch = self
-            .commit_tree(&tree, &[expected_epoch], &payload, &epoch_id, epoch_time)
+            .commit_tree(&tree, &[], &payload, &epoch_id, epoch_time)
             .await?;
 
         let target_lease = format!("--force-with-lease={target_ref}:{expected_old}");
@@ -570,8 +638,8 @@ impl ReleaseWorkspace {
                     && cur_epoch != expected_epoch
                 {
                     return Err(Error::LeaseLost(format!(
-                        "fork {RELEASE_EPOCH_REF} moved away from generation {} during atomic push of {target_ref}",
-                        owner.generation
+                        "fork {RELEASE_EPOCH_REF} moved away from epoch {} during atomic push of {target_ref}",
+                        owner.epoch
                     )));
                 }
                 Err(push_err)

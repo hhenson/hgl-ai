@@ -3074,8 +3074,9 @@ async fn live_release_lease_renews_past_max_age_and_fences_displaced_writer() {
             &'a self,
             repo: &'a str,
             holder: &'a str,
+            fork_ep: Option<&'a GitEndpoint>,
         ) -> BoxFuture<'a, Result<ReleaseLease>> {
-            self.inner.acquire_release_lease(repo, holder)
+            self.inner.acquire_release_lease(repo, holder, fork_ep)
         }
 
         fn load_bump<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<Option<BumpBinding>>> {
@@ -3130,8 +3131,9 @@ async fn live_release_lease_renews_past_max_age_and_fences_displaced_writer() {
                 &'a self,
                 repo: &'a str,
                 holder: &'a str,
+                fork_ep: Option<&'a GitEndpoint>,
             ) -> BoxFuture<'a, Result<ReleaseLease>> {
-                self.0.acquire_release_lease(repo, holder)
+                self.0.acquire_release_lease(repo, holder, fork_ep)
             }
             fn load_bump<'a>(
                 &'a self,
@@ -3206,7 +3208,7 @@ async fn live_release_lease_renews_past_max_age_and_fences_displaced_writer() {
     let store = BusReleaseStore::new(&bus);
 
     let lease = store
-        .acquire_release_lease("lease-renew", "holder-1")
+        .acquire_release_lease("lease-renew", "holder-1", None)
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(1350)).await;
@@ -3236,6 +3238,7 @@ async fn live_release_lease_renews_past_max_age_and_fences_displaced_writer() {
 
     struct LiveDisplacingStore<'a> {
         inner: BusReleaseStore<'a>,
+        fork_ep: GitEndpoint,
         transferred: AtomicBool,
         replacement: Mutex<Option<ReleaseLease>>,
     }
@@ -3250,7 +3253,12 @@ async fn live_release_lease_renews_past_max_age_and_fences_displaced_writer() {
                 if !self.transferred.swap(true, Ordering::SeqCst) {
                     let replacement = self
                         .inner
-                        .take_over_release_lease(repo, "replacement", "orig-live")
+                        .take_over_release_lease(
+                            repo,
+                            "replacement",
+                            "orig-live",
+                            Some(&self.fork_ep),
+                        )
                         .await
                         .unwrap();
                     *self.replacement.lock().unwrap() = Some(replacement);
@@ -3282,8 +3290,9 @@ async fn live_release_lease_renews_past_max_age_and_fences_displaced_writer() {
             &'a self,
             repo: &'a str,
             holder: &'a str,
+            fork_ep: Option<&'a GitEndpoint>,
         ) -> BoxFuture<'a, Result<ReleaseLease>> {
-            self.inner.acquire_release_lease(repo, holder)
+            self.inner.acquire_release_lease(repo, holder, fork_ep)
         }
 
         fn load_bump<'a>(&'a self, repo: &'a str) -> BoxFuture<'a, Result<Option<BumpBinding>>> {
@@ -3297,6 +3306,7 @@ async fn live_release_lease_renews_past_max_age_and_fences_displaced_writer() {
 
     let live_disp = LiveDisplacingStore {
         inner: BusReleaseStore::new(&bus),
+        fork_ep: GitEndpoint::unauthenticated(fork.url()),
         transferred: AtomicBool::new(false),
         replacement: Mutex::new(None),
     };
@@ -4004,17 +4014,17 @@ async fn fenced_inflight_record_write_and_atomic_git_push_reject_displaced_holde
 
     let id1 = LeaseIdentity {
         holder: "holder-1".into(),
-        generation: 1,
+        epoch: 1,
         locks: "test-locks".into(),
     };
     let id2 = LeaseIdentity {
         holder: "holder-2".into(),
-        generation: 2,
+        epoch: 2,
         locks: "test-locks".into(),
     };
 
-    let e1 = ws1.install_fork_epoch(&fork_ep, &id1, &c0).await.unwrap();
-    let e2 = ws2.install_fork_epoch(&fork_ep, &id2, &c0).await.unwrap();
+    let e1 = ws1.install_fork_epoch(&fork_ep, &id1).await.unwrap();
+    let e2 = ws2.install_fork_epoch(&fork_ep, &id2).await.unwrap();
     assert_ne!(e1, e2);
 
     // Stale Holder 1's already-dispatched atomic push on an empty `refs/heads/public` MUST fail.
@@ -4031,14 +4041,11 @@ async fn fenced_inflight_record_write_and_atomic_git_push_reject_displaced_holde
         "displaced atomic push must leave empty refs/heads/public untouched"
     );
 
-    // Stale Holder 1 attempting to re-install gen 1 over gen 2 MUST also be refused.
-    let reinstall_err = ws1
-        .install_fork_epoch(&fork_ep, &id1, &c0)
-        .await
-        .unwrap_err();
+    // Stale Holder 1 attempting to re-install epoch 1 over epoch 2 MUST also be refused.
+    let reinstall_err = ws1.install_fork_epoch(&fork_ep, &id1).await.unwrap_err();
     assert!(
         matches!(reinstall_err, Error::LeaseLost(_)),
-        "stale gen 1 install over gen 2 must fail with Error::LeaseLost, got {reinstall_err:?}"
+        "stale epoch 1 install over epoch 2 must fail with Error::LeaseLost, got {reinstall_err:?}"
     );
 
     // Active Holder 2 succeeds cleanly with E2.
@@ -4048,7 +4055,7 @@ async fn fenced_inflight_record_write_and_atomic_git_push_reject_displaced_holde
     assert_eq!(fork.public_ref().as_deref(), Some(c0.as_str()));
 
     // Part B: Live JetStream `HGL_BUILD` fenced publish paused AFTER confirm/snapshot and
-    // RIGHT BEFORE JetStream publish while Holder 2 takes over the lease and installs gen 2.
+    // RIGHT BEFORE JetStream publish while Holder 2 takes over the lease and installs epoch 2.
     let Some(hub) = crate::live_tests::hub() else {
         return;
     };
@@ -4059,7 +4066,7 @@ async fn fenced_inflight_record_write_and_atomic_git_push_reject_displaced_holde
     let store = BusReleaseStore::new(&bus);
 
     let l1 = store
-        .acquire_release_lease("fenced-rec", "holder-1")
+        .acquire_release_lease("fenced-rec", "holder-1", None)
         .await
         .unwrap();
     let fence1 = l1
@@ -4080,7 +4087,7 @@ async fn fenced_inflight_record_write_and_atomic_git_push_reject_displaced_holde
     let mut resume_rx = Some(resume_rx);
     let writer_task = tokio::spawn(async move {
         bus_writer
-            .release_build_fenced_put_with_hook(&fence1, &key_writer, &bytes1, 0, move || {
+            .release_back_build_fenced_put_with_hook(&fence1, &key_writer, &bytes1, 0, move || {
                 let tx = entered_tx.take();
                 let rx = resume_rx.take();
                 async move {
@@ -4098,9 +4105,10 @@ async fn fenced_inflight_record_write_and_atomic_git_push_reject_displaced_holde
     // Wait until Holder 1 has verified its epoch + empty destination and is poised to publish.
     entered_rx.await.unwrap();
 
-    // Holder 2 takes over the lease -> installs generation 2 epoch in `HGL_BUILD/release-back.e.fenced-rec`.
+    // Holder 2 takes over the lease -> installs epoch 2 in `HGL_BUILD/release-back-epoch.fenced-rec`
+    // BEFORE `HGL_LOCKS` transfers.
     let l2 = store
-        .take_over_release_lease("fenced-rec", "holder-2", "holder-1")
+        .take_over_release_lease("fenced-rec", "holder-2", "holder-1", None)
         .await
         .unwrap();
 
@@ -4249,4 +4257,369 @@ async fn squash_after_fast_forward_to_full_release_round_trips_through_restore()
     assert_eq!(conf.release_commit, r_sha);
     assert_eq!(conf.fork_commit, p_sha);
     assert_eq!(conf.history, History::Squash);
+}
+
+/// Review 5886 P1 (`store.rs:487`, `release_back.rs:760`) & P2 (`release_fence.rs:21`):
+/// 1. Disjoint namespaces: `alpha`'s epoch (`HGL_BUILD/release-back-epoch.alpha`) and `e.alpha`'s
+///    record (`HGL_BUILD/release-back.e.alpha`) coexist cleanly on live JetStream.
+/// 2. Fence-before-transfer on BOTH empty destinations AND existing destinations (with expected
+///    prior revision/ref):
+///    - Fork `refs/release/epoch` is fenced FIRST while `HGL_LOCKS` still names the old holder;
+///      old holder's Git push fails immediately.
+///    - `HGL_BUILD/release-back-epoch.<repo>` is fenced SECOND while `HGL_LOCKS` STILL names
+///      the old holder; old holder's in-flight `HGL_BUILD` write fails immediately.
+///    - `HGL_LOCKS/release-back.<repo>` transfers LAST, so there is ZERO window where `HGL_LOCKS`
+///      names the successor while the displaced holder can still commit to either destination.
+#[tokio::test]
+async fn fence_before_transfer_blocks_empty_and_existing_writes_before_lock_moves_and_disjoint_e_repo()
+ {
+    use super::git::ReleaseWorkspace;
+    use super::store::{epoch_key, lease_key, record_key};
+    use crate::Error;
+
+    // Namespace check (pure unit check even if hub unavailable).
+    assert_ne!(epoch_key("alpha"), record_key("e.alpha"));
+
+    let Some(hub) = crate::live_tests::hub() else {
+        return;
+    };
+    let bus = hgl_ai_bus::Bus::connect_url(hub.url_for_test(), None)
+        .await
+        .unwrap();
+    bus.provision().await.unwrap();
+    let store = BusReleaseStore::new(&bus);
+
+    // 1. Disjoint key namespaces on live JetStream: `alpha` and `e.alpha` both run `write_baseline`
+    //    and preserve their distinct schemas and baseline commits without colliding!
+    let fork_a = GitFixture::new("disjoint-a-fork");
+    let pub_a = GitFixture::new("disjoint-a-pub");
+    let ca = fork_a.commit_file("a.txt", "alpha\n", "alpha baseline");
+    pub_a.seed_from(&fork_a);
+
+    let fork_ea = GitFixture::new("disjoint-ea-fork");
+    let pub_ea = GitFixture::new("disjoint-ea-pub");
+    let cea = fork_ea.commit_file("ea.txt", "e-alpha\n", "e.alpha baseline");
+    pub_ea.seed_from(&fork_ea);
+
+    let fork_port_ns = ScriptedPort::new([("alpha", fork_a.url()), ("e.alpha", fork_ea.url())]);
+    let pub_port_ns = ScriptedPort::new([("alpha", pub_a.url()), ("e.alpha", pub_ea.url())]);
+
+    let rec_a = write_baseline(
+        &fork_port_ns,
+        &pub_port_ns,
+        &store,
+        "alpha",
+        "main",
+        &ca,
+        "h-alpha",
+    )
+    .await
+    .unwrap();
+    let rec_ea = write_baseline(
+        &fork_port_ns,
+        &pub_port_ns,
+        &store,
+        "e.alpha",
+        "main",
+        &cea,
+        "h-e-alpha",
+    )
+    .await
+    .unwrap();
+    assert_eq!(rec_a.baseline.as_deref(), Some(ca.as_str()));
+    assert_eq!(rec_ea.baseline.as_deref(), Some(cea.as_str()));
+    assert_eq!(store.load_record("alpha").await.unwrap().unwrap().0, rec_a);
+    assert_eq!(
+        store.load_record("e.alpha").await.unwrap().unwrap().0,
+        rec_ea
+    );
+
+    // 2. Fence-before-transfer on EMPTY destinations (`fbt-empty`):
+    //    Inspect `HGL_LOCKS`, fork Git push, and `HGL_BUILD` write at BOTH intermediate hooks
+    //    (`after_fork_fence` and `after_build_fence`) BEFORE `HGL_LOCKS` transfers.
+    let fork_empty = GitFixture::new("fbt-empty-fork");
+    let c0_empty = fork_empty.commit_file("x.txt", "0\n", "init");
+    let fork_empty_ep = GitEndpoint::unauthenticated(fork_empty.url());
+
+    let l1_empty = store
+        .acquire_release_lease("fbt-empty", "holder-1", Some(&fork_empty_ep))
+        .await
+        .unwrap();
+    let id1_empty = l1_empty.identity().unwrap();
+    let e1_empty = l1_empty.fork_epoch().expect("fork epoch pre-installed");
+    let fence1_empty = l1_empty.bus_fence().unwrap().clone();
+    let ws1_empty = ReleaseWorkspace::new().await.unwrap();
+    ws1_empty
+        .fetch_branch(&fork_empty_ep, "main", "refs/remotes/fork/main")
+        .await
+        .unwrap();
+
+    let (fork_hook_tx, fork_hook_rx) = tokio::sync::oneshot::channel();
+    let (fork_go_tx, fork_go_rx) = tokio::sync::oneshot::channel();
+    let (build_hook_tx, build_hook_rx) = tokio::sync::oneshot::channel();
+    let (build_go_tx, build_go_rx) = tokio::sync::oneshot::channel();
+
+    let bus_takeover = hgl_ai_bus::Bus::connect_url(hub.url_for_test(), None)
+        .await
+        .unwrap();
+    let ep_takeover = fork_empty_ep.clone();
+    let mut fork_hook_tx = Some(fork_hook_tx);
+    let mut fork_go_rx = Some(fork_go_rx);
+    let mut build_hook_tx = Some(build_hook_tx);
+    let mut build_go_rx = Some(build_go_rx);
+    let takeover_task = tokio::spawn(async move {
+        let store2 = BusReleaseStore::new(&bus_takeover);
+        store2
+            .take_over_release_lease_with_hooks(
+                "fbt-empty",
+                "holder-2",
+                "holder-1",
+                Some(&ep_takeover),
+                move || {
+                    let tx = fork_hook_tx.take();
+                    let rx = fork_go_rx.take();
+                    async move {
+                        if let Some(tx) = tx {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                    }
+                },
+                move || {
+                    let tx = build_hook_tx.take();
+                    let rx = build_go_rx.take();
+                    async move {
+                        if let Some(tx) = tx {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                    }
+                },
+            )
+            .await
+    });
+
+    // Pause 1: right AFTER fork epoch fenced, BEFORE `HGL_BUILD` fenced and BEFORE `HGL_LOCKS` transferred.
+    fork_hook_rx.await.unwrap();
+    assert_eq!(
+        bus.lock_get(&lease_key("fbt-empty"))
+            .await
+            .unwrap()
+            .unwrap()
+            .holder,
+        "holder-1",
+        "HGL_LOCKS must still name holder-1 before ownership transfer commits"
+    );
+    let git_err = ws1_empty
+        .push_ref_fenced(
+            &fork_empty_ep,
+            &c0_empty,
+            "refs/heads/public",
+            "",
+            &id1_empty,
+            &e1_empty,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(git_err, Error::LeaseLost(_)),
+        "old holder's empty-dest Git push must already be fenced before HGL_LOCKS moves: {git_err:?}"
+    );
+    assert!(fork_empty.public_ref().is_none());
+
+    // Advance to Pause 2: right AFTER `HGL_BUILD` epoch fenced, STILL BEFORE `HGL_LOCKS` transferred.
+    let _ = fork_go_tx.send(());
+    build_hook_rx.await.unwrap();
+    assert_eq!(
+        bus.lock_get(&lease_key("fbt-empty"))
+            .await
+            .unwrap()
+            .unwrap()
+            .holder,
+        "holder-1",
+        "HGL_LOCKS must STILL name holder-1 until BOTH destinations are fenced"
+    );
+    let rec_empty = ReleaseBackRecord::from_baseline(&c0_empty);
+    let bytes_empty = serde_json::to_vec(&rec_empty).unwrap();
+    let rec_err = bus
+        .release_back_build_fenced_put(&fence1_empty, &record_key("fbt-empty"), &bytes_empty, 0)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(rec_err, hgl_ai_bus::BusError::LeaseLost { .. }),
+        "old holder's empty-dest HGL_BUILD write must already be fenced before HGL_LOCKS moves: {rec_err:?}"
+    );
+    assert!(store.load_record("fbt-empty").await.unwrap().is_none());
+
+    // Complete Step 3: `HGL_LOCKS` transfers to holder-2.
+    let _ = build_go_tx.send(());
+    let l2_empty = takeover_task.await.unwrap().unwrap();
+    assert_eq!(
+        bus.lock_get(&lease_key("fbt-empty"))
+            .await
+            .unwrap()
+            .unwrap()
+            .holder,
+        "holder-2"
+    );
+    // Holder 2 commits cleanly to both empty destinations.
+    store
+        .save_record_fenced("fbt-empty", &rec_empty, 0, &l2_empty)
+        .await
+        .unwrap();
+    let e2_empty = l2_empty.fork_epoch().unwrap();
+    ws1_empty
+        .push_ref_fenced(
+            &fork_empty_ep,
+            &c0_empty,
+            "refs/heads/public",
+            "",
+            &l2_empty.identity().unwrap(),
+            &e2_empty,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fork_empty.public_ref().as_deref(), Some(c0_empty.as_str()));
+    let _ = l1_empty.release().await;
+    let _ = l2_empty.release().await;
+
+    // 3. Fence-before-transfer on EXISTING destinations (`fbt-existing`) with matching expected
+    //    revision (`rev1`) and expected ref (`c0`): paused in-flight `HGL_BUILD` update AND
+    //    bare-Git ref move from holder-1 MUST BOTH fail with `LeaseLost`, preserving `c0`/`rev1`!
+    let fork_ex = GitFixture::new("fbt-existing-fork");
+    let c0_ex = fork_ex.commit_file("y.txt", "0\n", "v0");
+    let c1_ex = fork_ex.commit_file("y.txt", "1\n", "v1");
+    let fork_ex_ep = GitEndpoint::unauthenticated(fork_ex.url());
+
+    let l1_ex = store
+        .acquire_release_lease("fbt-existing", "holder-1", Some(&fork_ex_ep))
+        .await
+        .unwrap();
+    let rec0 = ReleaseBackRecord::from_baseline(&c0_ex);
+    let rev1 = store
+        .save_record_fenced("fbt-existing", &rec0, 0, &l1_ex)
+        .await
+        .unwrap();
+    let ws_ex = ReleaseWorkspace::new().await.unwrap();
+    ws_ex
+        .fetch_branch(&fork_ex_ep, "main", "refs/remotes/fork/main")
+        .await
+        .unwrap();
+    let e1_ex_initial = l1_ex.fork_epoch().unwrap();
+    let id1_ex = l1_ex.identity().unwrap();
+    let e1_ex_after_c0 = ws_ex
+        .push_ref_fenced(
+            &fork_ex_ep,
+            &c0_ex,
+            "refs/heads/public",
+            "",
+            &id1_ex,
+            &e1_ex_initial,
+        )
+        .await
+        .unwrap();
+    l1_ex.set_fork_epoch(e1_ex_after_c0.clone());
+    assert_eq!(fork_ex.public_ref().as_deref(), Some(c0_ex.as_str()));
+
+    // Pause Holder 1's in-flight update targeting EXISTING `rev1` (`c0 -> c1`).
+    let rec1 = ReleaseBackRecord::from_baseline(&c1_ex);
+    let bytes_rec1 = serde_json::to_vec(&rec1).unwrap();
+    let fence1_ex = l1_ex.bus_fence().unwrap().clone();
+    let (ex_entered_tx, ex_entered_rx) = tokio::sync::oneshot::channel();
+    let (ex_resume_tx, ex_resume_rx) = tokio::sync::oneshot::channel();
+    let bus_ex_writer = hgl_ai_bus::Bus::connect_url(hub.url_for_test(), None)
+        .await
+        .unwrap();
+    let mut ex_entered_tx = Some(ex_entered_tx);
+    let mut ex_resume_rx = Some(ex_resume_rx);
+    let ex_writer_task = tokio::spawn(async move {
+        bus_ex_writer
+            .release_back_build_fenced_put_with_hook(
+                &fence1_ex,
+                &record_key("fbt-existing"),
+                &bytes_rec1,
+                rev1,
+                move || {
+                    let tx = ex_entered_tx.take();
+                    let rx = ex_resume_rx.take();
+                    async move {
+                        if let Some(tx) = tx {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                    }
+                },
+            )
+            .await
+    });
+    ex_entered_rx.await.unwrap();
+
+    // Holder 2 takes over with `Some(&fork_ex_ep)` -> fences fork Git AND `HGL_BUILD` BEFORE
+    // `HGL_LOCKS` transfers.
+    let l2_ex = store
+        .take_over_release_lease("fbt-existing", "holder-2", "holder-1", Some(&fork_ex_ep))
+        .await
+        .unwrap();
+
+    // Resume Holder 1's in-flight existing-record CAS AND run Holder 1's existing-ref Git push:
+    // BOTH MUST fail with `LeaseLost`, leaving BOTH destinations at `c0` / `rev1`!
+    let _ = ex_resume_tx.send(());
+    let ex_put_res = ex_writer_task.await.unwrap();
+    assert!(
+        matches!(ex_put_res, Err(hgl_ai_bus::BusError::LeaseLost { .. })),
+        "displaced existing-record CAS must fail with LeaseLost, got {ex_put_res:?}"
+    );
+    let (loaded_rec, loaded_rev) = store.load_record("fbt-existing").await.unwrap().unwrap();
+    assert_eq!(loaded_rec, rec0);
+    assert_eq!(loaded_rev, rev1);
+
+    let ex_git_err = ws_ex
+        .push_ref_fenced(
+            &fork_ex_ep,
+            &c1_ex,
+            "refs/heads/public",
+            &c0_ex,
+            &id1_ex,
+            &e1_ex_after_c0,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(ex_git_err, Error::LeaseLost(_)),
+        "displaced existing-ref Git push must fail with LeaseLost, got {ex_git_err:?}"
+    );
+    assert_eq!(fork_ex.public_ref().as_deref(), Some(c0_ex.as_str()));
+
+    // Holder 2 updates BOTH existing destinations cleanly to `c1`.
+    let rev2 = store
+        .save_record_fenced("fbt-existing", &rec1, rev1, &l2_ex)
+        .await
+        .unwrap();
+    assert!(rev2 > rev1);
+    let e2_ex = l2_ex.fork_epoch().unwrap();
+    ws_ex
+        .push_ref_fenced(
+            &fork_ex_ep,
+            &c1_ex,
+            "refs/heads/public",
+            &c0_ex,
+            &l2_ex.identity().unwrap(),
+            &e2_ex,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fork_ex.public_ref().as_deref(), Some(c1_ex.as_str()));
+    assert_eq!(
+        store.load_record("fbt-existing").await.unwrap().unwrap().0,
+        rec1
+    );
+
+    let _ = l1_ex.release().await;
+    let _ = l2_ex.release().await;
 }
