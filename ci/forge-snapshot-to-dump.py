@@ -18,7 +18,7 @@ existed is removed by hand first.
 Taken from the operator's converter of 2026-12-03 (wip/operator-forge-import-tooling, 2e11d089),
 the one that loaded the forge; changed only to check its arguments and inputs, and to name the
 orphan comments' issue numbers."""
-import datetime as dt, json, os, shutil, subprocess, sys, tempfile
+import datetime as dt, fcntl, glob, json, os, shutil, subprocess, sys, tempfile
 
 try:
     import yaml
@@ -60,19 +60,60 @@ def check_output():
             refuse(f"{OUT} overlaps {name}; nothing was changed")
     if os.path.isdir(out) and not os.path.islink(out) and not os.listdir(out):
         return out  # an empty directory holds nothing to lose
-    if os.path.lexists(out):
-        mark = os.path.join(out, MARK)
-        try:
-            with open(mark) as f:
-                owned = (not os.path.islink(mark)) and json.load(f).get("tool") == MARK_TOOL
-        except (OSError, ValueError, AttributeError):
-            owned = False
-        if not owned:
-            refuse(f"{OUT} exists and is not a finished dump of this tool (no {MARK}); not replacing it")
+    if os.path.lexists(out) and not marked(out):
+        refuse(f"{OUT} exists and is not a finished dump of this tool (no {MARK}); not replacing it")
     return out
 
 
+def marked(path):
+    """True when `path` is a real directory holding this tool's mark."""
+    mark = os.path.join(path, MARK)
+    try:
+        if os.path.islink(path) or os.path.islink(mark):
+            return False
+        with open(mark) as f:
+            return json.load(f).get("tool") == MARK_TOOL
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+STAGING_MARK = ".staging-of-forge-snapshot-to-dump"
+
+
+def lock_and_recover(out):
+    """One conversion of an output at a time, and the state an interrupted one left, put right.
+
+    Publication renames the old dump aside and the new one into place; a kill between the two
+    leaves no dump at `out` and the last complete one at `out.previous-*`. The contract: a reader
+    that finds no dump but a marked `.previous-*` sibling is looking at an interrupted swap, and
+    the next run of this tool (any run, even one that then refuses or fails) puts that dump back
+    first. Marked leftovers beside a dump, and staging directories this tool made, are removed.
+    Returns the lock's descriptor, to be kept open.
+    """
+    parent, base = os.path.split(out)
+    fd = os.open(os.path.join(parent, "." + base + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        refuse(f"another conversion into {OUT} is running")
+    backups = [p for p in glob.glob(glob.escape(out) + ".previous-*") if os.path.isdir(p) and marked(p)]
+    if not os.path.lexists(out) and backups:
+        newest = max(backups, key=os.path.getmtime)
+        os.rename(newest, out)
+        backups.remove(newest)
+        print(f"forge-snapshot-to-dump: put back the dump at {OUT} that an interrupted run had set aside", file=sys.stderr)
+    if marked(out) or not os.path.lexists(out):
+        for p in backups:
+            shutil.rmtree(p, ignore_errors=True)
+    for p in glob.glob(glob.escape(out) + ".staging-*"):
+        if os.path.isdir(p) and not os.path.islink(p) and (
+                os.path.isfile(os.path.join(p, STAGING_MARK)) or marked(p)):
+            shutil.rmtree(p, ignore_errors=True)
+    return fd
+
+
 OUT_REAL = check_output()
+LOCK = lock_and_recover(OUT_REAL)
 
 
 class TS(str):
@@ -88,22 +129,30 @@ def ts(s):
     return TS(dt.datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
 
 
-def load(name, default):
+def load(name, default, required=False):
+    """A snapshot file. A primary listing (`required`) the exporter always writes, even for an
+    empty repository, must be there: a missing one is an incomplete snapshot, not an empty list,
+    and refusing happens before any output is touched. Supplements stay optional."""
     p = os.path.join(SRC, name)
     if not os.path.exists(p):
+        if required:
+            refuse(f"{SRC} has no {name}, which the exporter always writes: an incomplete snapshot; nothing was changed")
         return default
-    with open(p) as f:
-        if name.endswith(".jsonl"):
-            return [json.loads(line) for line in f if line.strip()]
-        return json.load(f)
+    try:
+        with open(p) as f:
+            if name.endswith(".jsonl"):
+                return [json.loads(line) for line in f if line.strip()]
+            return json.load(f)
+    except ValueError as e:
+        refuse(f"{name} is not valid JSON ({str(e)[:80]}); nothing was changed")
 
 
-issues_rest = load("issues.json", []) + load("missing-issues.json", [])
-pulls_rest = load("pulls.json", [])
+issues_rest = load("issues.json", [], True) + load("missing-issues.json", [])
+pulls_rest = load("pulls.json", [], True)
 gql = load("missing-issues-gql.json", [])
-comments_rest = load("issue-comments.json", []) + load("missing-issue-comments.json", [])
-review_comments = load("review-comments.json", [])
-reviews_gql = load("reviews.jsonl", [])
+comments_rest = load("issue-comments.json", [], True) + load("missing-issue-comments.json", [])
+review_comments = load("review-comments.json", [], True)
+reviews_gql = load("reviews.jsonl", [], True)
 full_reviews = {}
 for fn in os.listdir(SRC):
     if fn.startswith("reviews-pr-") and fn.endswith("-full.json"):
@@ -240,6 +289,8 @@ for r in reviews_gql:
 
 # ---- write: into a staging directory beside OUT, published only when complete
 STAGE = tempfile.mkdtemp(prefix=os.path.basename(OUT_REAL) + ".staging-", dir=os.path.dirname(OUT_REAL))
+with open(os.path.join(STAGE, STAGING_MARK), "w") as _f:
+    _f.write(json.dumps({"tool": MARK_TOOL}))
 
 
 def dump(path, obj):
@@ -256,7 +307,7 @@ def publish():
         os.rename(OUT_REAL, backup)
     try:
         os.rename(STAGE, OUT_REAL)
-    except OSError:
+    except BaseException:  # an interrupt too: put the old dump back (a kill is recovered by the next run)
         if backup:
             os.rename(backup, OUT_REAL)
         raise
@@ -315,6 +366,7 @@ try:
     # The mark of ownership, written last: a directory without it is never replaced.
     with open(os.path.join(STAGE, MARK), "w") as f:
         json.dump({"tool": MARK_TOOL, "repo": REPO, "owner": OWNER}, f)
+    os.unlink(os.path.join(STAGE, STAGING_MARK))  # the finished dump carries only its own mark
     publish()
 except BaseException:
     shutil.rmtree(STAGE, ignore_errors=True)

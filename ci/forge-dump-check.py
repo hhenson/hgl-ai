@@ -157,6 +157,25 @@ def opens_scalar(body, indent):
     return None, None
 
 
+def open_text(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def document_kind(path):
+    """`empty`, `list`, `mapping` or `other`: what a YAML file is, by its first content line."""
+    for line in open_text(path).split("\n"):
+        s = line.strip()
+        if not s or s.startswith("#") or s in ("---", "..."):
+            continue
+        if line.startswith("- ") or s in ("-", "[]"):
+            return "list"
+        if KEY.match(line):
+            return "mapping"
+        return "other"
+    return "empty"
+
+
 def number(item, where, problems):
     try:
         n = int(item["number"])
@@ -170,15 +189,27 @@ def number(item, where, problems):
 
 
 def read_dump(root, problems):
+    unreadable = set()  # documents whose shape is wrong are reported, not scanned
+
     def load(name):
         p = os.path.join(root, name)
-        return scan(p) if os.path.isfile(p) else []
+        return scan(p) if os.path.isfile(p) and name not in unreadable else []
 
     # A dump has these three files, however few items they hold (`[]` is an empty repository); a
     # directory without them is not a dump, and its absent collections must not read as empty.
-    for name in ("repo.yml", "issue.yml", "pull_request.yml"):
-        if not os.path.isfile(os.path.join(root, name)):
+    for name, want in (("repo.yml", "mapping"), ("issue.yml", "list"), ("pull_request.yml", "list")):
+        path = os.path.join(root, name)
+        if not os.path.isfile(path):
             problems.append(f"{root}: not a dump: {name} is missing")
+            continue
+        # A zero-byte or cut-off file is not a document: an explicit `[]` is an empty collection.
+        kind = document_kind(path)
+        if kind != want:
+            unreadable.add(name)
+            problems.append(f"{root}: not a dump: {name} is {'empty' if kind == 'empty' else 'not a ' + want}"
+                            f" (a {want} document is expected; `[]` is an empty collection)")
+        elif want == "mapping" and not re.search(r"^name:", open_text(path), re.M):
+            problems.append(f"{root}: not a dump: {name} names no repository (no `name:`)")
     issues = load("issue.yml")
     pulls = load("pull_request.yml")
     numbers = {}
@@ -202,6 +233,8 @@ def read_dump(root, problems):
             continue
         n = int(m.group(1))
         items = scan(os.path.join(cdir, name))
+        if not items:
+            problems.append(f"comments/{name}: no comments in it (a file that holds none is not written)")
         for it in items:
             idx = it.get("issue_index")
             if idx is not None and str(idx) != str(n):
@@ -218,6 +251,8 @@ def read_dump(root, problems):
             continue
         n = int(m.group(1))
         items = scan(os.path.join(rdir, name))
+        if not items:
+            problems.append(f"reviews/{name}: no reviews in it (a file that holds none is not written)")
         if n not in pr_numbers:
             problems.append(f"reviews/{name}: no pull request {n} in the dump")
         reviews[n] = len(items)

@@ -25,8 +25,21 @@ run leaves an earlier dump as it was. It replaces an existing directory only if 
 mark the tool writes last (`.forge-snapshot-to-dump`), and never one that overlaps the snapshot
 or its mirror; a dump made before the mark existed is removed by hand first. Its counts are what
 it wrote: reviews of a pull request the snapshot lacks are listed under `dropped_review_groups`.
-The check refuses a directory with no `repo.yml`, `issue.yml` or `pull_request.yml` (an empty
-repository's files hold `[]`).
+
+It needs the exporter's primary listings (`issues.json`, `pulls.json`, `issue-comments.json`,
+`review-comments.json`, `reviews.jsonl`, all written even for an empty repository) and refuses a
+snapshot without one, or with one that is not valid JSON, before touching the output; the
+`missing-*` supplements and `reviews-pr-N-full.json` stay optional. One conversion into an output
+runs at a time (a lock beside it). **Recovery contract:** the swap renames the old dump to
+`DUMP/REPO.previous-ID` and the new one into place; a kill between the two leaves no dump at the
+path and the last complete one at `.previous-ID`. A reader that finds no dump but a marked
+`.previous-ID` sibling is looking at an interrupted swap. The next run of the tool, whatever it
+then does (even refusing), puts that dump back first, and removes marked leftovers and the
+staging directories of dead runs.
+
+The check refuses a directory whose `repo.yml` is not a mapping naming the repository, or whose
+`issue.yml` or `pull_request.yml` is empty or not a list (an empty repository's files hold `[]`;
+a zero-byte file is not an empty collection), and names a comments or reviews file with nothing in it.
 
 Exit of the check: 0 pass, 1 problems (JSON), 2 unreadable. The spike exits 0 once its
 probes ran, so read its last line: `{"probe":"summary","results":{...}}` gives each probe

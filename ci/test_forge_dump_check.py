@@ -281,6 +281,30 @@ class DumpRoot(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertTrue(any("pull_request.yml is missing" in p for p in out["problems"]), out)
 
+    def test_zero_byte_required_files_are_not_a_dump(self):
+        with dump({"repo.yml": "", "issue.yml": "", "pull_request.yml": ""}) as d:
+            code, out = run([d])
+        self.assertEqual(code, 1)
+        self.assertFalse(out["ok"])
+        for name in ("repo.yml", "issue.yml", "pull_request.yml"):
+            self.assertTrue(any(f"{name} is empty" in p for p in out["problems"]), (name, out))
+
+    def test_a_document_of_the_wrong_shape_or_without_a_name_is_not_a_dump(self):
+        files = {**GOOD, "repo.yml": "description: x\n", "issue.yml": "title: not a list\n"}
+        with dump(files) as d:
+            code, out = run([d])
+        self.assertEqual(code, 1)
+        self.assertTrue(any("repo.yml names no repository" in p for p in out["problems"]), out)
+        self.assertTrue(any("issue.yml is not a list" in p for p in out["problems"]), out)
+
+    def test_an_empty_comment_or_review_file_is_named(self):
+        files = {**GOOD, "comments/1.yml": "", "reviews/3.yml": ""}
+        with dump(files) as d:
+            code, out = run([d])
+        self.assertEqual(code, 1)
+        self.assertTrue(any("comments/1.yml: no comments" in p for p in out["problems"]), out)
+        self.assertTrue(any("reviews/3.yml: no reviews" in p for p in out["problems"]), out)
+
     def test_an_empty_repository_is_a_dump(self):
         with dump({"repo.yml": "name: r\n", "issue.yml": "[]\n", "pull_request.yml": "[]\n"}) as d:
             code, out = run([d])
@@ -345,6 +369,22 @@ class RateProbe(unittest.TestCase):
         result, ev = load_spike().probe_rate(RateFakeForge(status=500), 1, [1], clock=scripted_clock())
         self.assertEqual(result, "failed", ev)
         self.assertGreater(ev["cases"][0]["errors"], 0)
+
+    def test_every_worker_is_counted_and_makes_a_write(self):
+        result, ev = load_spike().probe_rate(RateFakeForge(), 1, [3], clock=scripted_clock())
+        case = ev["cases"][0]
+        self.assertEqual(len(case["writes_per_worker"]), 3)
+        self.assertTrue(all(n >= 1 for n in case["writes_per_worker"]), case)
+        self.assertEqual(sum(case["writes_per_worker"]), case["writes"])
+
+    def test_a_verdict_cannot_rest_on_the_aggregate_while_a_worker_wrote_nothing(self):
+        spike = load_spike()
+        case = {"writers": 2, "errors": 0, "failed_workers": [], "per_second": 50.0}
+        self.assertTrue(spike.rate_ok([{**case, "writes_per_worker": [3, 1]}], 0.0116))
+        # The first worker used the whole interval before the second started: three writes in all.
+        self.assertFalse(spike.rate_ok([{**case, "writes_per_worker": [3, 0]}], 0.0116))
+        self.assertFalse(spike.rate_ok([{**case, "writes_per_worker": [3]}], 0.0116))  # a worker unaccounted for
+        self.assertFalse(spike.rate_ok([{**case, "writes_per_worker": [3, 1], "per_second": 0.5}], 0.0116))
 
     def test_no_writes_at_all_fail_the_probe(self):
         result, ev = load_spike().probe_rate(RateFakeForge(ok_each=0), 1, [1], clock=scripted_clock())

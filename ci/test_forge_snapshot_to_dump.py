@@ -245,6 +245,107 @@ class Converter(unittest.TestCase):
             code, result = check_main([out])
             self.assertEqual((result["counts"]["reviews"], result["counts"]["review_comments"]), (2, 2))
 
+    def siblings(self, root):
+        return sorted(n for n in os.listdir(root) if n.startswith("dump"))
+
+    def test_an_incomplete_or_malformed_snapshot_does_not_replace_a_complete_dump(self):
+        for gone in ("issues.json", "pulls.json", "issue-comments.json", "review-comments.json", "reviews.jsonl"):
+            with tempfile.TemporaryDirectory() as root:
+                src = snapshot(root)
+                out = os.path.join(root, "dump")
+                self.assertEqual(self.run_converter(src, out).returncode, 0)
+                with open(os.path.join(out, "issue.yml")) as f:
+                    first = f.read()
+                os.rename(os.path.join(src, gone), os.path.join(root, "moved-aside"))
+                run = self.run_converter(src, out)
+                self.assertNotEqual(run.returncode, 0, gone)
+                self.assertIn(f"no {gone}", run.stderr)
+                with open(os.path.join(out, "issue.yml")) as f:
+                    self.assertEqual(f.read(), first, gone)
+                self.assertEqual(self.siblings(root), ["dump"], gone)
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            out = os.path.join(root, "dump")
+            self.assertEqual(self.run_converter(src, out).returncode, 0)
+            with open(os.path.join(src, "issues.json"), "r+") as f:
+                text = f.read()
+                f.seek(0)
+                f.truncate()
+                f.write(text[: len(text) // 2])  # cut part way
+            run = self.run_converter(src, out)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("issues.json is not valid JSON", run.stderr)
+            self.assertEqual(self.siblings(root), ["dump"])
+
+    def test_an_optional_supplement_may_be_absent(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            # The fixture has no missing-issues.json or missing-issue-comments.json already; the
+            # GraphQL supplement of hidden issues is taken away too.
+            os.remove(os.path.join(src, "missing-issues-gql.json"))
+            run = self.run_converter(src, os.path.join(root, "dump"))
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(json.loads(run.stdout.strip().splitlines()[-1])["issues"], 2)
+
+    def test_an_interrupted_swap_is_put_right_by_the_next_run(self):
+        # The state a kill leaves between the two renames: the last complete dump aside, no dump at
+        # the path, and a staging directory of the dead run.
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            out = os.path.join(root, "dump")
+            self.assertEqual(self.run_converter(src, out).returncode, 0)
+            with open(os.path.join(out, "issue.yml")) as f:
+                first = f.read()
+            os.rename(out, os.path.join(root, "dump.previous-abc12345"))
+            stale = os.path.join(root, "dump.staging-dead0000")
+            os.makedirs(stale)
+            with open(os.path.join(stale, ".staging-of-forge-snapshot-to-dump"), "w") as f:
+                f.write("{}")
+            # A run that then fails (an incomplete snapshot) still puts the dump back first.
+            os.rename(os.path.join(src, "issues.json"), os.path.join(root, "moved-aside"))
+            run = self.run_converter(src, out)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("put back the dump", run.stderr)
+            with open(os.path.join(out, "issue.yml")) as f:
+                self.assertEqual(f.read(), first)
+            self.assertEqual(self.siblings(root), ["dump"])
+            # And a run that succeeds leaves no leftover of the interruption.
+            os.rename(os.path.join(root, "moved-aside"), os.path.join(src, "issues.json"))
+            os.rename(out, os.path.join(root, "dump.previous-abc12345"))
+            os.makedirs(stale)
+            with open(os.path.join(stale, ".staging-of-forge-snapshot-to-dump"), "w") as f:
+                f.write("{}")
+            self.assertEqual(self.run_converter(src, out).returncode, 0)
+            self.assertEqual(self.siblings(root), ["dump"])
+            code, result = check_main([out])
+            self.assertEqual(code, 0, result)
+
+    def test_a_directory_that_only_looks_like_a_leftover_is_not_removed(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            out = os.path.join(root, "dump")
+            theirs = os.path.join(root, "dump.previous-mine")
+            os.makedirs(theirs)
+            with open(os.path.join(theirs, "keep.txt"), "w") as f:
+                f.write("someone's")
+            self.assertEqual(self.run_converter(src, out).returncode, 0)
+            self.assertTrue(os.path.isfile(os.path.join(theirs, "keep.txt")))
+
+    def test_two_conversions_into_one_output_are_refused(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as root:
+            src = snapshot(root)
+            out = os.path.join(root, "dump")
+            fd = os.open(os.path.join(root, ".dump.lock"), os.O_CREAT | os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                run = self.run_converter(src, out)
+            finally:
+                os.close(fd)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("another conversion", run.stderr)
+            self.assertFalse(os.path.exists(out))
+
     def test_a_directory_that_is_not_a_snapshot_is_refused(self):
         with tempfile.TemporaryDirectory() as root:
             run = subprocess.run([sys.executable, os.path.join(HERE, "forge-snapshot-to-dump.py"), root,

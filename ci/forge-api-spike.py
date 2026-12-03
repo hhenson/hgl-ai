@@ -393,6 +393,14 @@ def probe_openid(f):
     return "unverified", ev
 
 
+def rate_ok(cases, need_per_second):
+    """The verdict: every case had no failed request or worker, every worker wrote at least once
+    (an aggregate can hide a worker that never ran), and the rate clears the need a hundredfold."""
+    return all(c["errors"] == 0 and not c["failed_workers"] and len(c["writes_per_worker"]) == c["writers"]
+               and all(n > 0 for n in c["writes_per_worker"]) and c["per_second"] > 100 * need_per_second
+               for c in cases)
+
+
 def probe_rate(f, seconds, writers, clock=time.monotonic):
     user = ADMIN
     must(f.api("POST", "/user/repos", {"name": "rate", "auto_init": True}), 201)
@@ -400,42 +408,53 @@ def probe_rate(f, seconds, writers, clock=time.monotonic):
     cases = []
     for w in writers:
         lat, codes, failed = [], {}, []
+        per_worker = [0] * w
         lock = threading.Lock()
-        end = clock() + seconds
+        window = {}
 
-        def work():
+        def open_window():
+            # Runs once, when every worker is ready: the interval starts for all of them together.
+            window["start"] = clock()
+            window["end"] = window["start"] + seconds
+
+        gate = threading.Barrier(w, action=open_window)
+
+        def work(i):
             # A worker that cannot make its request (a lost connection, a timeout) is recorded
-            # and fails the case: Thread.join would not carry its exception back.
+            # and fails the case: Thread.join would not carry its exception back. Each worker
+            # makes at least one write, whatever the schedule gave the others.
             try:
-                while clock() < end:
+                gate.wait(timeout=60)
+                first = True
+                while first or clock() < window["end"]:
+                    first = False
                     t0 = clock()
                     status, _ = f.api("POST", f"/repos/{user}/rate/issues/{issue}/comments", {"body": "c" * 400})
                     dt = clock() - t0
                     with lock:
                         lat.append(dt)
+                        per_worker[i] += 1
                         codes[status] = codes.get(status, 0) + 1
             except Exception as e:
                 with lock:
                     failed.append(f"{type(e).__name__}: {str(e)[:120]}")
 
-        t0 = clock()
-        ts = [threading.Thread(target=work) for _ in range(w)]
+        ts = [threading.Thread(target=work, args=(i,)) for i in range(w)]
         [t.start() for t in ts]
         [t.join() for t in ts]
-        wall = max(clock() - t0, 1e-9)
+        wall = max(clock() - window.get("start", clock()), 1e-9)
         lat.sort()
         errors = sum(n for s, n in codes.items() if s != 201)
-        case = {"writers": w, "writes": len(lat), "per_second": round(len(lat) / wall, 1),
-                "errors": errors, "failed_workers": failed, "status": codes}
+        case = {"writers": w, "writes": len(lat), "writes_per_worker": per_worker,
+                "per_second": round(len(lat) / wall, 1), "errors": errors, "failed_workers": failed, "status": codes}
         if lat:
             case["p50_ms"] = round(lat[len(lat) // 2] * 1000, 1)
             case["p99_ms"] = round(lat[min(len(lat) - 1, int(len(lat) * 0.99))] * 1000, 1)
         cases.append(case)
     # The fleet's volume: about 80 pull requests and several hundred comments a day. A case counts
-    # only if every worker ran to the end of the interval, made no failed request, and wrote.
+    # only if every worker made a write, no request failed, and the rate clears the need.
     need_per_second = 1000 / 86400
-    ok = all(c["errors"] == 0 and not c["failed_workers"] and c["writes"] > 0
-             and c["per_second"] > 100 * need_per_second for c in cases)
+    ok = rate_ok(cases, need_per_second)
     return ("verified" if ok else "failed"), {
         "cases": cases, "fleet_volume_per_second": round(need_per_second, 4),
         "scope": "loopback, scratch SQLite WAL on this host's disk, the API's own writes"}
