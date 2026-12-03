@@ -353,6 +353,20 @@ pub trait System {
             Err(e) => Err(e),
         }
     }
+    /// Whether `a` and `b` are one file: the same device and inode (links followed), however
+    /// each is spelled. An error when either cannot be looked at.
+    fn same_file(&self, a: &Path, b: &Path) -> io::Result<bool> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let (a, b) = (std::fs::metadata(a)?, std::fs::metadata(b)?);
+            Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(std::fs::canonicalize(a)? == std::fs::canonicalize(b)?)
+        }
+    }
     /// `p` with every link resolved, as an OS path (no text decoding, no trimming); an error when
     /// it does not exist.
     fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {

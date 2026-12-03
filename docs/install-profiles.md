@@ -1216,7 +1216,13 @@ off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
    include that this command wrote (its first line says so) is retired when it is for one of
    these origins or its helper reads this token file; the include is unlisted and removed when
    every section goes, and rewritten with the rest when some are for other origins that read
-   other tokens. Sections are split as Git reads them: a line that starts (indented or not) with
+   other tokens. A listed include is one file however its path is spelled
+   (compared by device and inode; the destination listed as `dir/./name` is kept, not retired,
+   and the Git value that was listed is the one unset). A section is retired for its token
+   only when a `helper` value, parsed as Git parses it (quotes, escapes, comments), reads the
+   token file: text in a comment or another key does not count. A listed include that is
+   absent is skipped (Git skips it), and one that cannot be read or decoded stops the install
+   before the token is placed. Sections are split as Git reads them: a line that starts (indented or not) with
    `[` opens one, and only `[credential "<origin>"]` sections of `name = value` lines are
    understood. A file this command wrote that holds anything else (another section, a comment,
    a continued line) refuses the install before anything is written, naming the file. The
@@ -1285,8 +1291,11 @@ in is not mistaken for one with no route; a connection to the web address, the A
 address or any repository's Git address (HTTP, `ssh://` or scp-style SSH, or `git://`) is a
 route, so a confined turn that reaches any of them fails; a Git address is measured where Git would go in
 that context (its `url.<base>.insteadOf` rewrites applied, read with `git ls-remote
---get-url`); one Git does not expand, or a remote-helper address (`<transport>::<address>`),
-has no known destination. An address of a kind the probe cannot test, with nothing else
+--get-url`); an SSH address is measured where SSH's own configuration
+takes it (`HostName` and `Port`, read with `ssh -G` in that context); one Git does not
+expand, a remote-helper address (`<transport>::<address>`), a replaced ssh program
+(`GIT_SSH`, `GIT_SSH_COMMAND`, `core.sshCommand`), a jump host or proxy command, or an
+`ssh -G` that does not answer, has no known destination. An address of a kind the probe cannot test, with nothing else
 connecting, is "route UNKNOWN", which fails a confined host as well. A skill or a prompt names no forge address and no credential path; a test scans `skill/` and
 the bridge's prompts for the install's keys, the credential's file names, the API path and
 the product's names. The real seat sandbox launchers (macOS Seatbelt, a Linux container) are
