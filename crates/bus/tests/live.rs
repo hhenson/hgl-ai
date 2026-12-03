@@ -281,6 +281,8 @@ struct SlowAckState {
     armed: Option<(String, Duration)>,
     /// Reply subjects to hold back, with their delay.
     held: Vec<(String, Duration)>,
+    /// Answers whose delay started.
+    delayed: usize,
     /// Answers held back and then passed on.
     late: usize,
     /// One-shot outbound frame gate: when `skip` hits 0, the proxy notifies `intercepted`
@@ -300,7 +302,9 @@ impl SlowAck {
         let st = state.clone();
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
-                let server = tokio::net::TcpStream::connect(&hub).await.unwrap();
+                let Ok(server) = tokio::net::TcpStream::connect(&hub).await else {
+                    continue;
+                };
                 tokio::spawn(Self::serve(client, server, st.clone()));
             }
         });
@@ -309,7 +313,11 @@ impl SlowAck {
 
     /// Hold back the hub's answer to the next write to this lease.
     fn delay_next_lease_write(&self, layout: Layout, name: &str, delay: Duration) {
-        let subject = format!("$KV.{KV_LOCKS}.{name}");
+        self.delay_next_kv_write(layout, KV_LOCKS, name, delay);
+    }
+
+    fn delay_next_kv_write(&self, layout: Layout, bucket: &str, key: &str, delay: Duration) {
+        let subject = format!("$KV.{bucket}.{key}");
         let subject = match layout {
             Layout::Accounts => format!("{HUB_API_PREFIX}.{subject}"),
             _ => subject,
@@ -382,6 +390,10 @@ impl SlowAck {
         self.state.lock().unwrap().strip_header = Some((subject, header_name));
     }
 
+    fn delayed(&self) -> usize {
+        self.state.lock().unwrap().delayed
+    }
+
     fn late(&self) -> usize {
         self.state.lock().unwrap().late
     }
@@ -451,7 +463,9 @@ impl SlowAck {
                     .then(|| {
                         let mut s = st.lock().unwrap();
                         let i = s.held.iter().position(|(r, _)| *r == words[1])?;
-                        Some(s.held.remove(i).1)
+                        let delay = s.held.remove(i).1;
+                        s.delayed += 1;
+                        Some(delay)
                     })
                     .flatten();
                 match held {
@@ -557,6 +571,8 @@ fn strip_hpub_header(frame: &[u8], header_name: &str) -> Vec<u8> {
 
 #[path = "live/accounts.rs"]
 mod accounts;
+#[path = "live/builder.rs"]
+mod builder;
 #[path = "live/feeds.rs"]
 mod feeds;
 #[path = "live/hub.rs"]

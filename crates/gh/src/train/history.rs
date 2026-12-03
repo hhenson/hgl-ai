@@ -653,13 +653,152 @@ pub async fn reset_proven(
     reset_proven_with_token(url, own, head, merges, None).await
 }
 
-pub(super) async fn reset_proven_with_token(
+/// Classified, safe reason a `git push` failed (hgl-ai#762). Never contains
+/// untrusted remote bodies, branch names, URLs, or Git stderr.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushFailure {
+    /// `--force-with-lease` rejected because the remote branch moved.
+    LeaseMismatch,
+    /// GitHub refused an update touching `.github/workflows/` without `workflow` scope.
+    WorkflowScope,
+    /// Remote refused push due to missing write permission (HTTP 403 / denied).
+    NoPushAccess,
+    /// Missing credentials or authentication failure (HTTP 401 / terminal prompts disabled).
+    AuthFailed,
+    /// Branch protection, repository ruleset, or remote hook declined the push.
+    ProtectedBranch,
+    /// Remote repository or ref was not found (HTTP 404).
+    RepoNotFound,
+    /// Remote rate limited the push (HTTP 429).
+    RateLimited,
+    /// Network or remote server error (DNS, connection failure, HTTP 5xx).
+    RemoteUnavailable,
+    /// `git push` exceeded its timeout.
+    TimedOut,
+    /// Could not spawn `git push`.
+    SpawnFailed,
+    /// Remote rejected the ref update for another reason.
+    RemoteRejected,
+    /// Any other `git push` failure.
+    PushFailed,
+}
+
+impl PushFailure {
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::LeaseMismatch => "lease mismatch",
+            Self::WorkflowScope => "workflow scope required",
+            Self::NoPushAccess => "no push access",
+            Self::AuthFailed => "authentication failed",
+            Self::ProtectedBranch => "protected branch or ruleset",
+            Self::RepoNotFound => "repository not found",
+            Self::RateLimited => "rate limited",
+            Self::RemoteUnavailable => "remote unreachable or server error",
+            Self::TimedOut => "git push timed out",
+            Self::SpawnFailed => "could not run git push",
+            Self::RemoteRejected => "refused by remote",
+            Self::PushFailed => "git push failed",
+        }
+    }
+}
+
+pub(crate) fn classify_push_stderr(stderr: &[u8]) -> PushFailure {
+    let lower =
+        String::from_utf8_lossy(&stderr[..stderr.len().min(16 * 1024)]).to_ascii_lowercase();
+    if lower.contains("(stale info)")
+        || lower.contains("stale info")
+        || lower.contains("(fetch first)")
+        || lower.contains("(non-fast-forward)")
+    {
+        return PushFailure::LeaseMismatch;
+    }
+    if lower.contains("workflow")
+        && (lower.contains("refusing to allow")
+            || lower.contains("without `workflow` scope")
+            || lower.contains("without `workflows` permission")
+            || lower.contains("workflow scope"))
+    {
+        return PushFailure::WorkflowScope;
+    }
+    if lower.contains("protected branch")
+        || lower.contains("gh006")
+        || lower.contains("gh013")
+        || lower.contains("repository rule")
+        || lower.contains("cannot force-push")
+        || lower.contains("cannot force push")
+    {
+        return PushFailure::ProtectedBranch;
+    }
+    if lower.contains("terminal prompts disabled")
+        || lower.contains("could not read username")
+        || lower.contains("could not read password")
+        || lower.contains("authentication failed")
+        || lower.contains("invalid username or")
+        || lower.contains("permission denied (publickey)")
+        || lower.contains("returned error: 401")
+    {
+        return PushFailure::AuthFailed;
+    }
+    if lower.contains("returned error: 403")
+        || lower.contains("write access to repository not granted")
+        || lower.contains("resource not accessible by")
+        || (lower.contains("permission to ") && lower.contains("denied"))
+        || (lower.contains("unable to access") && lower.contains("403"))
+    {
+        return PushFailure::NoPushAccess;
+    }
+    if lower.contains("repository not found") || lower.contains("returned error: 404") {
+        return PushFailure::RepoNotFound;
+    }
+    if lower.contains("returned error: 429") || lower.contains("rate limit") {
+        return PushFailure::RateLimited;
+    }
+    if lower.contains("could not resolve host")
+        || lower.contains("failed to connect")
+        || lower.contains("connection timed out")
+        || lower.contains("connection reset")
+        || lower.contains("returned error: 50")
+    {
+        return PushFailure::RemoteUnavailable;
+    }
+    if lower.contains("hook declined") {
+        return PushFailure::ProtectedBranch;
+    }
+    if lower.contains("[remote rejected]") || lower.contains("[rejected]") {
+        return PushFailure::RemoteRejected;
+    }
+    PushFailure::PushFailed
+}
+
+fn is_github_https(url: &str) -> bool {
+    url.starts_with("https://github.com/")
+}
+
+fn configure_git_auth(cmd: &mut tokio::process::Command, use_gh_helper: bool, token: Option<&str>) {
+    if let Some(token) = token {
+        cmd.env("GH_TOKEN", token).args([
+            "-c",
+            "credential.helper=",
+            "-c",
+            "credential.helper=!gh auth git-credential",
+        ]);
+    } else if use_gh_helper {
+        cmd.args([
+            "-c",
+            "credential.helper=",
+            "-c",
+            "credential.helper=!gh auth git-credential",
+        ]);
+    }
+}
+
+pub(super) async fn fetch_and_prove_reset(
     url: &str,
     own: &str,
     head: &str,
     merges: &[super::ToolMerge],
     token: Option<&str>,
-) -> Result<bool> {
+) -> Result<Option<tempfile::TempDir>> {
     for sha in [own, head] {
         hgl_ai_proto::check_head(sha).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     }
@@ -702,7 +841,7 @@ pub(super) async fn reset_proven_with_token(
     let mut current = own;
     for m in merges {
         if m.from != current {
-            return Ok(false);
+            return Ok(None);
         }
         let output = run(
             path,
@@ -711,20 +850,72 @@ pub(super) async fn reset_proven_with_token(
         )
         .await?;
         if !output.status.success() {
-            return Ok(false);
+            return Ok(None);
         }
         let parents = String::from_utf8(output.stdout)
             .map_err(|_| Error::Invalid("git show gave invalid output".into()))?;
         if parents.split_whitespace().collect::<Vec<_>>() != [m.from.as_str(), m.ahead.as_str()] {
-            return Ok(false);
+            return Ok(None);
         }
         current = &m.head;
     }
-    Ok(current == head)
+    if current != head || !has_commit(path, own).await? {
+        return Ok(None);
+    }
+    Ok(Some(dir))
+}
+
+pub(super) async fn reset_proven_with_token(
+    url: &str,
+    own: &str,
+    head: &str,
+    merges: &[super::ToolMerge],
+    token: Option<&str>,
+) -> Result<bool> {
+    Ok(fetch_and_prove_reset(url, own, head, merges, token)
+        .await?
+        .is_some())
+}
+
+/// Push a previously-proven reset from the scratch repository that already fetched
+/// `from` (and therefore contains `own`).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn push_reset_from_dir(
+    path: &Path,
+    url: &str,
+    branch: &str,
+    from: &str,
+    own: &str,
+    pr: Option<u64>,
+    guard: Option<(&hgl_ai_bus::Bus, &crate::lock::LandLock)>,
+    token: Option<&str>,
+) -> Result<()> {
+    hgl_ai_proto::build::check_base(branch)
+        .map_err(|_| Error::Invalid("invalid branch name".into()))?;
+    hgl_ai_proto::check_head(from).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    hgl_ai_proto::check_head(own).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
+    if let Some((bus, lock)) = guard {
+        if super::hold_now(bus).await?.is_some() {
+            return Err(Error::Locked(
+                "train deferred while GitHub is on hold".into(),
+            ));
+        }
+        lock.confirm("train branch reset").await?;
+    }
+    push_with_lease_classified(path, url, branch, from, own, token)
+        .await
+        .map_err(|failure| {
+            Error::Train(super::ClassifiedError {
+                op: "reset",
+                pr,
+                reason: failure.reason(),
+            })
+        })
 }
 
 /// Reset with an exact remote-head lease. The caller must have proved the train's
 /// ownership of the commits and durably recorded its intent first.
+#[cfg(test)]
 pub(super) async fn push_reset(
     url: &str,
     branch: &str,
@@ -738,48 +929,10 @@ pub(super) async fn push_reset(
         .map_err(|_| Error::Invalid("invalid branch name".into()))?;
     hgl_ai_proto::check_head(from).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
     hgl_ai_proto::check_head(own).map_err(|_| Error::Invalid("invalid commit ID".into()))?;
-    if !reset_proven_with_token(url, own, from, merges, token).await? {
+    let Some(dir) = fetch_and_prove_reset(url, own, from, merges, token).await? else {
         return Err(Error::Invalid("train reset provenance not proven".into()));
-    }
-    let dir = tempfile::tempdir().map_err(crate::io_err("create Git scratch"))?;
-    let path = dir.path();
-    success(
-        path,
-        &[
-            "init",
-            "--bare",
-            "--quiet",
-            "--template=",
-            "--object-format=sha1",
-        ],
-        None,
-    )
-    .await?;
-    success_authenticated(
-        path,
-        &[
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--no-auto-gc",
-            "--",
-            url,
-            own,
-        ],
-        None,
-        token,
-    )
-    .await?;
-    if let Some((bus, lock)) = guard {
-        if super::hold_now(bus).await?.is_some() {
-            return Err(Error::Locked(
-                "train deferred while GitHub is on hold".into(),
-            ));
-        }
-        lock.confirm("train branch reset").await?;
-    }
-    push_with_lease(path, url, branch, from, own, token).await
+    };
+    push_reset_from_dir(dir.path(), url, branch, from, own, None, guard, token).await
 }
 
 pub(crate) async fn push_with_lease(
@@ -790,19 +943,25 @@ pub(crate) async fn push_with_lease(
     to: &str,
     token: Option<&str>,
 ) -> Result<()> {
+    push_with_lease_classified(path, url, branch, from, to, token)
+        .await
+        .map_err(|failure| Error::Invalid(failure.reason().into()))
+}
+
+pub(crate) async fn push_with_lease_classified(
+    path: &Path,
+    url: &str,
+    branch: &str,
+    from: &str,
+    to: &str,
+    token: Option<&str>,
+) -> std::result::Result<(), PushFailure> {
     let target = format!("refs/heads/{branch}");
     let lease = format!("--force-with-lease={target}:{from}");
     let refspec = format!("{to}:{target}");
     // Fetch and push use host authentication; errors deliberately omit Git's output and URL.
     let mut cmd = tokio::process::Command::new("git");
-    if let Some(token) = token {
-        cmd.env("GH_TOKEN", token).args([
-            "-c",
-            "credential.helper=",
-            "-c",
-            "credential.helper=!gh auth git-credential",
-        ]);
-    }
+    configure_git_auth(&mut cmd, is_github_https(url), token);
     let result = tokio::time::timeout(
         Duration::from_secs(60),
         cmd.current_dir(path)
@@ -823,14 +982,12 @@ pub(crate) async fn push_with_lease(
             .output(),
     )
     .await
-    .map_err(|_| Error::Invalid("git push timed out".into()))?
-    .map_err(|_| Error::Invalid("could not run git push".into()))?;
+    .map_err(|_| PushFailure::TimedOut)?
+    .map_err(|_| PushFailure::SpawnFailed)?;
     if result.status.success() {
         Ok(())
     } else {
-        Err(Error::Invalid(
-            "git push refused by remote or branch moved".into(),
-        ))
+        Err(classify_push_stderr(&result.stderr))
     }
 }
 
@@ -883,14 +1040,9 @@ async fn run_authenticated(
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .kill_on_drop(true);
-    if let Some(token) = token {
-        cmd.env("GH_TOKEN", token).args([
-            "-c",
-            "credential.helper=",
-            "-c",
-            "credential.helper=!gh auth git-credential",
-        ]);
-    }
+    let github_remote = matches!(args.first().copied(), Some("fetch" | "ls-remote"))
+        && args.iter().any(|arg| is_github_https(arg));
+    configure_git_auth(&mut cmd, github_remote, token);
     if args[0] != "fetch" && args[0] != "ls-remote" {
         cmd.args(["-c", "core.attributesFile=/dev/null"])
             .env_remove("GIT_CONFIG_PARAMETERS")
@@ -1221,5 +1373,148 @@ mod tests {
             .to_string();
         assert!(!error.contains("private-value"));
         assert!(error.len() < 200);
+    }
+
+    #[test]
+    fn classifies_push_failures_without_echoing_untrusted_stderr() {
+        let cases: &[(&str, PushFailure)] = &[
+            (
+                "To https://github.com/o/r.git\n ! [rejected] deadbeef -> secret-branch (stale info)\n",
+                PushFailure::LeaseMismatch,
+            ),
+            (
+                "remote: refusing to allow a Personal Access Token to create or update workflow `.github/workflows/secret.yml` without `workflow` scope\n ! [remote rejected] deadbeef -> car (pre-receive hook declined)\n",
+                PushFailure::WorkflowScope,
+            ),
+            (
+                "remote: Permission to o/r.git denied to secret-bot.\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403\n",
+                PushFailure::NoPushAccess,
+            ),
+            (
+                "fatal: could not read Username for 'https://github.com': terminal prompts disabled\n",
+                PushFailure::AuthFailed,
+            ),
+            (
+                "remote: error: GH006: Protected branch update failed for refs/heads/secret.\n",
+                PushFailure::ProtectedBranch,
+            ),
+            (
+                "remote: Repository not found.\nfatal: repository 'https://github.com/o/secret.git/' not found\n",
+                PushFailure::RepoNotFound,
+            ),
+            (
+                "fatal: unable to access 'https://github.com/o/secret.git/': The requested URL returned error: 429\n",
+                PushFailure::RateLimited,
+            ),
+            (
+                "fatal: unable to access 'https://github.com/o/secret.git/': The requested URL returned error: 502\n",
+                PushFailure::RemoteUnavailable,
+            ),
+            (
+                " ! [remote rejected] deadbeef -> secret (pre-receive hook declined)\n",
+                PushFailure::ProtectedBranch,
+            ),
+            (
+                " ! [remote rejected] deadbeef -> secret (custom hook message)\n",
+                PushFailure::RemoteRejected,
+            ),
+            (
+                "fatal: unexpected secret failure\n",
+                PushFailure::PushFailed,
+            ),
+        ];
+        for (stderr, expected) in cases {
+            let classified = classify_push_stderr(stderr.as_bytes());
+            assert_eq!(classified, *expected, "stderr: {stderr}");
+            assert!(!classified.reason().contains("secret"));
+        }
+    }
+
+    #[tokio::test]
+    async fn github_https_configures_gh_credential_helper_without_explicit_token() {
+        let repo = Repo(tempfile::tempdir().unwrap());
+        repo.git(&["init", "--bare", "-q"]);
+        let mut cmd = tokio::process::Command::new("git");
+        configure_git_auth(
+            &mut cmd,
+            is_github_https("https://github.com/o/r.git"),
+            None,
+        );
+        let output = cmd
+            .current_dir(repo.0.path())
+            .args(["config", "--get", "credential.helper"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", repo.0.path().join("none"))
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            "!gh auth git-credential"
+        );
+        assert!(!is_github_https("/srv/git/r.git"));
+        assert!(!is_github_https("git@github.com:o/r.git"));
+    }
+
+    #[tokio::test]
+    async fn push_reset_classifies_lease_mismatch_and_remote_refusals() {
+        let repo = Repo(tempfile::tempdir().unwrap());
+        repo.git(&["init", "-q", "--template=", "-b", "main"]);
+        repo.commit("base", "base");
+        repo.git(&["switch", "-qc", "car"]);
+        let own = repo.commit("own", "own");
+        repo.git(&["switch", "-q", "main"]);
+        let ahead = repo.commit("ahead", "ahead");
+        repo.git(&["switch", "-q", "car"]);
+        repo.git(&["merge", "--no-ff", "-qm", "train", &ahead]);
+        let merged = repo.git(&["rev-parse", "HEAD"]);
+        let ledger = [super::super::ToolMerge {
+            from: own.clone(),
+            ahead,
+            head: merged.clone(),
+        }];
+        let remote = tempfile::tempdir().unwrap();
+        let remote_url = remote.path().to_str().unwrap();
+        repo.git(&["clone", "-q", "--bare", ".", remote_url]);
+
+        // Pre-receive hook simulating GitHub's workflow-scope refusal.
+        let hook = remote.path().join("hooks/pre-receive");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\necho 'refusing to allow a Personal Access Token to create or update workflow `.github/workflows/secret.yml` without `workflow` scope' >&2\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let err = push_reset(remote_url, "car", &merged, &own, &ledger, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "reset refused: workflow scope required");
+        assert!(!err.to_string().contains("secret"));
+
+        // Pre-receive hook simulating HTTP 403 / no push access.
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\necho 'Permission to o/r.git denied to secret-user.' >&2\nexit 1\n",
+        )
+        .unwrap();
+        let err = push_reset(remote_url, "car", &merged, &own, &ledger, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "reset refused: no push access");
+        assert!(!err.to_string().contains("secret"));
+
+        // Remove hook and advance remote branch so --force-with-lease fails with lease mismatch.
+        std::fs::remove_file(&hook).unwrap();
+        let _foreign = repo.commit("foreign", "foreign");
+        repo.git(&["push", "-q", remote_url, "car"]);
+        let err = push_reset(remote_url, "car", &merged, &own, &ledger, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "reset refused: lease mismatch");
     }
 }

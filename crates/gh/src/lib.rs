@@ -102,6 +102,9 @@ pub enum Error {
     Response { what: String, msg: String },
     #[error("{0}")]
     Invalid(String),
+    /// Classified train failure whose text is static and safe to display (hgl-ai#762).
+    #[error("{0}")]
+    Train(train::ClassifiedError),
     #[error("cannot verify the landing tier: comparison reached GitHub's 300-file limit")]
     TierComparisonLimit,
     #[error("hgl-ai#{number}: could not write the Ready review tier label")]

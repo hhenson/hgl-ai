@@ -1,0 +1,1757 @@
+//! The bridge's commits and pushes of an implementor tree (docs/protocol.md PROTO-28,
+//! hgl-ai#498): `hgl-ai work checkpoint`, the turn-end commit, `hgl-ai work status`.
+//!
+//! Every step runs under the tree's work lock (`<task_dir>/work.lock`), taken by the turn's
+//! own processes or, at turn end, by the bridge while it still holds the turn lock, and
+//! reads the head before it acts. A push is written down as owed (`work.json` `pending`)
+//! before it is made and cleared once origin has the commit; a step interrupted between the
+//! two finds origin holding the commit and pushes nothing again (PC-10). Pushes are
+//! fast-forward only, never forced. Commits use the host's git identity (the fleet bot),
+//! with the turn's seat, model and task as trailers; hooks do not run.
+
+use std::ffi::OsStr;
+use std::fmt;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use hgl_ai_proto::redact::single_line;
+use serde::{Deserialize, Serialize};
+
+use crate::{Result, TaskFile, TreeError, Trees};
+
+/// The work record beside `task.json`.
+pub const WORK_FILE: &str = "work.json";
+/// The name prefix of a step's private index files in the checkout's git directory.
+const PRIVATE_PREFIX: &str = "hgl-ai-work.";
+/// The ref that pins the head a step read, per local branch.
+pub const HEAD_REF: &str = "refs/hgl-ai/head";
+/// The ref that keeps an owed or journaled commit reachable, per local branch.
+pub const OWED_REF: &str = "refs/hgl-ai/owed";
+/// The lock every commit and push of the tree is made under.
+pub const WORK_LOCK: &str = "work.lock";
+/// The trailers a bridge commit carries. Lines of the agent's message that look like them
+/// are dropped: only the bridge stamps them.
+pub const TRAILERS: [&str; 3] = ["Hgl-Ai-Seat", "Hgl-Ai-Model", "Hgl-Ai-Task"];
+/// How long a step waits for another holder of the work lock.
+pub const LOCK_WAIT: Duration = Duration::from_secs(300);
+/// The largest commit message taken, in bytes.
+pub const MAX_MESSAGE: usize = 64 * 1024;
+/// How many files or lines a refusal names; the rest are counted.
+const MAX_NAMED: usize = 10;
+/// The longest label of one named file or line, in bytes.
+const MAX_LABEL: usize = 200;
+/// Git settings for every write: no repository hook or file monitor runs in the bridge.
+const SAFE: [&str; 6] = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.quotePath=false",
+];
+
+/// `work.json`: what the bridge knows about the tree's commits and pushes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkRecord {
+    /// The running or last turn's seat and model, written by the bridge at turn start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<Stamp>,
+    /// The branch on origin `pushed` and `pending` are of; another one clears them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The commit origin's branch was last seen at, after a push or a check. HEAD must
+    /// keep holding it: the bridge never rewrites what it pushed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed: Option<String>,
+    /// A commit whose push is owed: written after the commit and before any remote I/O,
+    /// replaced only by a commit holding it, cleared only once origin holds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<String>,
+    /// A commit made and about to become the branch head: written before the branch moves,
+    /// so the next step finishes it, or finds it never applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committing: Option<Journal>,
+    /// Why the last step left the tree as it was or kept its commit local; the next prompt
+    /// opens with it. Bounded and escaped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
+    /// When `held` was set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_at: Option<String>,
+}
+
+/// A commit and the head it was made on, journaled before the branch moves to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Journal {
+    pub commit: String,
+    pub parent: String,
+    /// The merge heads the commit took from `MERGE_HEAD`; empty for one parent. Only a
+    /// `MERGE_HEAD` naming exactly these is the commit's to finish.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged: Vec<String>,
+    /// SHA-256 of the tree's index when the commit was made: only that index is the
+    /// commit's to replace; one changed since is left as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<String>,
+}
+
+/// Who a commit is for: the turn's seat and model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stamp {
+    pub seat: String,
+    pub family: String,
+    pub model: String,
+}
+
+/// What a commit must not take (`[github] hygiene_*`, `[bridge] max_file_bytes`).
+#[derive(Debug, Clone)]
+pub struct Rules {
+    pub files: Vec<regex::Regex>,
+    pub lines: Vec<regex::Regex>,
+    pub max_file_bytes: u64,
+    /// Linux: the PID namespace in which every process that can touch the checkout is
+    /// visible, the bridge's (agents' processes run in it or below it). A step running in
+    /// any other, or with none given, cannot see every git writer: it defers.
+    pub pid_ns: Option<String>,
+}
+
+impl Rules {
+    pub fn new(cfg: &hgl_ai_config::Config) -> Result<Rules> {
+        let compile = |pats: &[String]| -> Result<Vec<regex::Regex>> {
+            pats.iter()
+                .map(|p| {
+                    regex::Regex::new(p)
+                        .map_err(|e| TreeError::Invalid(format!("hygiene pattern {p:?}: {e}")))
+                })
+                .collect()
+        };
+        Ok(Rules {
+            files: compile(&cfg.github.hygiene_files)?,
+            lines: compile(&cfg.github.hygiene_lines)?,
+            max_file_bytes: cfg.bridge.max_file_bytes,
+            pid_ns: own_pid_ns(),
+        })
+    }
+}
+
+/// Why a step made no commit or kept it local. Named files and lines are bounded, escaped
+/// and redacted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refused {
+    /// The message is empty, or too long.
+    Message(String),
+    /// HEAD is off the tree's branch, an operation is in progress, or the branch no longer
+    /// holds what origin has (rewritten history).
+    Blocked(String),
+    /// Unmerged paths, or conflict markers in a merge's resolution.
+    Conflict(Named),
+    /// Files or added lines `[github] hygiene_*` match.
+    Hygiene(Named),
+    /// Files over `[bridge] max_file_bytes`.
+    Size(Named),
+    /// Origin refused the push; the commit stays local.
+    Push {
+        local: String,
+        remote: Option<String>,
+        why: String,
+    },
+}
+
+/// A bounded list of labels and the count left out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Named {
+    pub items: Vec<String>,
+    pub omitted: usize,
+}
+
+impl Named {
+    fn push(&mut self, label: &str) {
+        if self.items.len() < MAX_NAMED {
+            self.items.push(single_line(label, MAX_LABEL));
+        } else {
+            self.omitted += 1;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.omitted == 0
+    }
+}
+
+impl fmt::Display for Named {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.items.join(", "))?;
+        if self.omitted > 0 {
+            write!(f, ", and {} more", self.omitted)?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Refused::Message(why) => write!(f, "no commit: {why}"),
+            Refused::Blocked(why) => write!(f, "no commit: {why}"),
+            Refused::Conflict(n) => write!(f, "no commit: unresolved conflict: {n}"),
+            Refused::Hygiene(n) => write!(
+                f,
+                "no commit: hygiene ([github] hygiene_files, hygiene_lines): {n}"
+            ),
+            Refused::Size(n) => write!(f, "no commit: over [bridge] max_file_bytes: {n}"),
+            Refused::Push { local, remote, why } => write!(
+                f,
+                "push refused, the commit stays local: local {local}, origin {}: {why}",
+                remote.as_deref().unwrap_or("(no branch)")
+            ),
+        }
+    }
+}
+
+/// What a step did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Done {
+    /// The commit it made, if any.
+    pub commit: Option<String>,
+    /// HEAD after the step: origin's branch has it.
+    pub head: String,
+    /// Whether it pushed (`false`: origin already had `head`).
+    pub pushed: bool,
+}
+
+/// `hgl-ai work status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    /// The branch on origin.
+    pub branch: String,
+    /// The local branch the tree should be on.
+    pub local: String,
+    /// The branch checked out; `None` when HEAD is detached.
+    pub on: Option<String>,
+    pub head: String,
+    /// Origin's branch: `Ok(None)` when it is not there yet, `Err` when it cannot be read.
+    pub pushed: std::result::Result<Option<String>, String>,
+    /// An operation in progress (`merge`, `rebase`, ...).
+    pub operation: Option<&'static str>,
+    /// `git status --porcelain` lines, bounded and escaped.
+    pub changed: Named,
+    pub record: WorkRecord,
+}
+
+/// What a turn-end or checkpoint step stops at (tests stop it between the commit and the
+/// push, as a bridge killed there would).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Until {
+    Push,
+    /// After the commit is the branch head and owed.
+    #[cfg(test)]
+    Commit,
+    /// After the journal is written, before the branch moves.
+    #[cfg(test)]
+    Journal,
+    /// After the branch moved, before the index and the debt are written.
+    #[cfg(test)]
+    Ref,
+    /// After the branch moved, holding both locks, before the index is replaced.
+    #[cfg(test)]
+    Locked,
+    /// After the index was replaced, before the debt is written.
+    #[cfg(test)]
+    Installed,
+}
+
+pub fn read_work(dir: &Path) -> Result<WorkRecord> {
+    let p = dir.join(WORK_FILE);
+    match crate::read_regular(&p) {
+        Ok(s) => serde_json::from_str(&s).map_err(|source| TreeError::Json { path: p, source }),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(WorkRecord::default()),
+        Err(e) => Err(TreeError::io(&p, e)),
+    }
+}
+
+/// Write the record through a fresh temporary file and a rename.
+pub fn write_work(dir: &Path, rec: &WorkRecord) -> Result<()> {
+    let p = dir.join(WORK_FILE);
+    // In the tree's scratch when it has one: a file left by a step stopped here is no
+    // entry that keeps the tree from a clean removal (PROTO-25).
+    let scratch = Some(dir.join("tmp"))
+        .filter(|t| std::fs::symlink_metadata(t).is_ok_and(|m| m.is_dir()))
+        .unwrap_or(dir.to_path_buf());
+    let tmp = scratch.join(format!(".{WORK_FILE}.{}.tmp", std::process::id()));
+    let text = serde_json::to_string_pretty(rec).map_err(|source| TreeError::Json {
+        path: p.clone(),
+        source,
+    })?;
+    let _ = std::fs::remove_file(&tmp);
+    write_new(&tmp, text.as_bytes())?;
+    std::fs::rename(&tmp, &p).map_err(|e| TreeError::io(&p, e))
+}
+
+fn write_new(p: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = o.open(p).map_err(|e| TreeError::io(p, e))?;
+    f.write_all(bytes).map_err(|e| TreeError::io(p, e))?;
+    f.sync_all().map_err(|e| TreeError::io(p, e))
+}
+
+/// The work lock, held until dropped.
+pub struct WorkLock(std::fs::File);
+
+impl WorkLock {
+    /// Take `<dir>/work.lock`, waiting up to `wait` for another holder. Never follows a
+    /// symlink at its path.
+    pub fn take(dir: &Path, wait: Duration) -> Result<WorkLock> {
+        let p = dir.join(WORK_LOCK);
+        let mut o = std::fs::OpenOptions::new();
+        o.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = o.open(&p).map_err(|e| TreeError::io(&p, e))?;
+        let until = Instant::now() + wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(WorkLock(file)),
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(TreeError::Invalid(format!(
+                        "the work lock is held by another step after {}s",
+                        wait.as_secs()
+                    )));
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(TreeError::io(&p, e)),
+            }
+        }
+    }
+}
+
+impl Drop for WorkLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// The commit message: the agent's text without trailer look-alikes, then the stamp.
+fn message(text: &str, stamp: &Stamp, file: &TaskFile) -> std::result::Result<String, Refused> {
+    if text.len() > MAX_MESSAGE {
+        return Err(Refused::Message(format!(
+            "the message is over {MAX_MESSAGE} bytes"
+        )));
+    }
+    let own = |l: &str| {
+        let l = l.trim_start().to_ascii_lowercase();
+        TRAILERS
+            .iter()
+            .any(|t| l.starts_with(&format!("{}:", t.to_ascii_lowercase())))
+    };
+    let body: Vec<&str> = text.lines().filter(|l| !own(l)).collect();
+    let body = body.join("\n");
+    let body = body.trim();
+    if body.is_empty() {
+        return Err(Refused::Message("the message is empty".into()));
+    }
+    Ok(format!(
+        "{body}\n\n{}: {}\n{}: {}/{}\n{}: {}#{}\n",
+        TRAILERS[0],
+        stamp.seat,
+        TRAILERS[1],
+        stamp.family,
+        stamp.model,
+        TRAILERS[2],
+        file.repo,
+        file.issue
+    ))
+}
+
+/// The turn-end subject when the agent gave none.
+pub fn wip_message(file: &TaskFile, seat: &str) -> String {
+    format!("wip: {}#{} turn end ({seat})", file.repo, file.issue)
+}
+
+/// Added lines of a `-U0` diff: (the file's section, counted from 0 in the order git lists
+/// them, line in the new file, text). Sections pair with `--name-only -z` names of the same
+/// diff, so a path is never read from a patch header (quoted, or with a trailing tab).
+fn added_lines(diff: &str) -> (Vec<(usize, u64, &str)>, usize) {
+    let mut out = Vec::new();
+    let mut section: Option<usize> = None;
+    let (mut old_left, mut new_left, mut line) = (0u64, 0u64, 0u64);
+    for l in diff.lines() {
+        if old_left > 0 || new_left > 0 {
+            if let Some(t) = l.strip_prefix('+') {
+                if let Some(i) = section {
+                    out.push((i, line, t));
+                }
+                line += 1;
+                new_left = new_left.saturating_sub(1);
+            } else if l.starts_with('-') {
+                old_left = old_left.saturating_sub(1);
+            } else if l.starts_with(' ') {
+                line += 1;
+                old_left = old_left.saturating_sub(1);
+                new_left = new_left.saturating_sub(1);
+            }
+            continue;
+        }
+        if l.starts_with("diff --git ") {
+            section = Some(section.map_or(0, |i| i + 1));
+        } else if let Some(h) = l.strip_prefix("@@ ") {
+            // `@@ -a[,b] +c[,d] @@`
+            let mut parts = h.split(' ');
+            let count = |s: Option<&str>, sign: char| -> (u64, u64) {
+                let s = s.and_then(|s| s.strip_prefix(sign)).unwrap_or("0");
+                let (start, n) = s.split_once(',').unwrap_or((s, "1"));
+                (start.parse().unwrap_or(0), n.parse().unwrap_or(0))
+            };
+            let (_, o) = count(parts.next(), '-');
+            let (start, n) = count(parts.next(), '+');
+            (old_left, new_left, line) = (o, n, start);
+        }
+    }
+    (out, section.map_or(0, |i| i + 1))
+}
+
+impl Trees {
+    /// Record the turn's stamp before the agent starts (assist and bridge modes), and return
+    /// the record: its `held` opens the prompt.
+    pub fn work_begin(&self, dir: &Path, stamp: Stamp) -> Result<WorkRecord> {
+        let _lock = WorkLock::take(dir, LOCK_WAIT)?;
+        let mut rec = read_work(dir)?;
+        if rec.stamp.as_ref() != Some(&stamp) {
+            rec.stamp = Some(stamp);
+            write_work(dir, &rec)?;
+        }
+        Ok(rec)
+    }
+
+    /// `hgl-ai work checkpoint`: commit every change with `text` as the message and push.
+    pub fn work_checkpoint(
+        &self,
+        dir: &Path,
+        file: &TaskFile,
+        text: &str,
+        rules: &Rules,
+    ) -> Result<std::result::Result<Done, Refused>> {
+        self.work_step(dir, file, Some(text), rules, Until::Push)
+    }
+
+    /// The turn end: commit what the turn left (`wip:` subject), adopt the agent's own
+    /// commits, push. A refusal leaves the tree as it is and is recorded for the next prompt.
+    pub fn work_turn_end(
+        &self,
+        dir: &Path,
+        file: &TaskFile,
+        rules: &Rules,
+    ) -> Result<std::result::Result<Done, Refused>> {
+        self.work_step(dir, file, None, rules, Until::Push)
+    }
+
+    pub(crate) fn work_step(
+        &self,
+        dir: &Path,
+        file: &TaskFile,
+        text: Option<&str>,
+        rules: &Rules,
+        until: Until,
+    ) -> Result<std::result::Result<Done, Refused>> {
+        let _lock = WorkLock::take(dir, LOCK_WAIT)?;
+        let mut rec = read_work(dir)?;
+        let out = self.step_locked(dir, file, text, rules, until, &mut rec);
+        // A test stop is a kill: nothing after it runs.
+        #[cfg(test)]
+        if matches!(&out, Err(TreeError::Invalid(m)) if m.starts_with("stopped ")) {
+            return out;
+        }
+        // The owed or journaled commit stays reachable until paid; the ref goes after.
+        if let Some(local) = file.local().filter(|_| !file.review) {
+            let owed = rec
+                .committing
+                .as_ref()
+                .map(|j| j.commit.as_str())
+                .or(rec.pending.as_deref());
+            if let Err(e) = self.keep(&dir.join("src"), local, owed) {
+                tracing::warn!("keeping the owed commit reachable: {e}");
+            }
+        }
+        match &out {
+            Ok(Ok(_)) => {
+                rec.held = None;
+                rec.held_at = None;
+            }
+            Ok(Err(why)) => {
+                rec.held = Some(single_line(&why.to_string(), 2048));
+                rec.held_at = Some(hgl_ai_proto::utc_now_stamp());
+            }
+            Err(e) => {
+                rec.held = Some(single_line(&format!("commit or push failed: {e}"), 2048));
+                rec.held_at = Some(hgl_ai_proto::utc_now_stamp());
+            }
+        }
+        write_work(dir, &rec)?;
+        out
+    }
+
+    fn step_locked(
+        &self,
+        dir: &Path,
+        file: &TaskFile,
+        text: Option<&str>,
+        rules: &Rules,
+        until: Until,
+        rec: &mut WorkRecord,
+    ) -> Result<std::result::Result<Done, Refused>> {
+        let (Some(branch), false) = (file.branch.as_deref(), file.review) else {
+            return Err(TreeError::Invalid("not an implementor tree".into()));
+        };
+        let Some(stamp) = rec.stamp.clone() else {
+            return Ok(Err(Refused::Blocked(
+                "no turn stamp in work.json: the bridge does not commit in this tree ([bridge] work = \"agent\")".into(),
+            )));
+        };
+        let local = file.local().unwrap_or(branch);
+        let src = dir.join("src");
+        let Some(git_dir) = self.git.checkout_git_dir(&src)? else {
+            return Err(TreeError::Invalid("the tree has no checkout".into()));
+        };
+        // The tree's `index.lock` is never removed here: a git waiting for its editor may own
+        // it with its descriptor closed. The bridge clears a stale one between turns.
+        clear_private_indexes(&git_dir);
+        // A dead step's locks (marked) go first, whatever this step does next.
+        reclaim_marked(&git_dir);
+        if let Some(why) = self.off_branch(&src, local)? {
+            return Ok(Err(Refused::Blocked(why)));
+        }
+        if rec.branch.as_deref() != Some(branch) {
+            // A tree moved to another branch (an adopted pull request): a new history.
+            rec.branch = Some(branch.to_string());
+            rec.pushed = None;
+            rec.pending = None;
+            rec.committing = None;
+        }
+        // The checkout is the step's from here: git's own `index.lock` is held through the
+        // checks, the staging, the branch move and the index installation, so no checkout,
+        // merge, abort or staging of anyone else's can start. One already past its index
+        // write (a checkout about to move HEAD, an abort about to drop `MERGE_HEAD`) finishes
+        // while the step stages: `HEAD.lock` is taken only after the staging, and HEAD and
+        // the merge state are verified then, before anything is written.
+        let Some(mut locks) = CheckoutLocks::take(&git_dir)? else {
+            let why = "the index is locked by a running git";
+            return if rec.committing.is_some() {
+                Err(TreeError::Invalid(format!("{why}; the journal is kept")))
+            } else {
+                Ok(Err(Refused::Blocked(why.into())))
+            };
+        };
+        // A commit a stopped step journaled: finished, or found never applied.
+        if let Some(j) = rec.committing.clone() {
+            self.finish_journal(dir, &src, &git_dir, local, &j, rec, &mut locks, rules)?;
+        }
+        // The merge state, read once under the locks: the commit is made of it and the
+        // branch moves only while it is exactly this.
+        let merge = merge_heads(&git_dir)?;
+        let merging = merge.is_some();
+        if let Some(op) = operation(&git_dir).filter(|op| *op != "merge") {
+            return Ok(Err(Refused::Blocked(format!("a {op} is in progress"))));
+        }
+        let mut unmerged = Named::default();
+        let out = self.git.run_bytes_env(
+            &src,
+            args(&["diff", "--name-only", "--diff-filter=U", "-z"]),
+            &[],
+        )?;
+        for p in crate::nul_paths(&out).filter(|p| !p.is_empty()) {
+            unmerged.push(&String::from_utf8_lossy(p));
+        }
+        if !unmerged.is_empty() {
+            return Ok(Err(Refused::Conflict(unmerged)));
+        }
+        // The task branch's own tip, pinned as it is read (one ref update): a rewind and a
+        // gc meanwhile cannot prune it, and HEAD (verified above, held since) lends nothing.
+        let pin = format!("{HEAD_REF}/{local}");
+        self.git.run(
+            &src,
+            args(&[
+                "update-ref",
+                "--no-deref",
+                &pin,
+                &format!("refs/heads/{local}"),
+            ]),
+        )?;
+        let before = self.rev(&src, &pin)?;
+        if let Some(why) = self.lacks_recorded(&src, &before, rec)? {
+            return Ok(Err(Refused::Blocked(why)));
+        }
+        let msg = match message(
+            text.map_or_else(|| wip_message(file, &stamp.seat), str::to_string)
+                .as_str(),
+            &stamp,
+            file,
+        ) {
+            Ok(m) => m,
+            Err(r) => return Ok(Err(r)),
+        };
+        let staged = private_index(&git_dir, "staged");
+        let prepared = self.prepare_commit(&src, &git_dir, &staged, &before, merging, &msg, rules);
+        let journal = match prepared {
+            Ok(Ok(Some(j))) => Some(j),
+            Ok(Ok(None)) => None,
+            Ok(Err(r)) => {
+                let _ = std::fs::remove_file(&staged);
+                return Ok(Err(r));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&staged);
+                return Err(e);
+            }
+        };
+        // After the staging, under `HEAD.lock`: HEAD still the task branch and the merge
+        // state still the one staged with, or nothing is written.
+        // A git still running in the checkout (a checkout or an abort past its index write,
+        // not yet done) may have changed what was staged and may yet move HEAD or drop the
+        // merge: nothing is published while one runs. The step lets the locks go, so the
+        // writer can finish, and is deferred to the next one.
+        let verified = if !locks.hold_head()? {
+            Some("HEAD is locked by a running git".to_string())
+        } else if !locks.on_branch(local)? {
+            Some("HEAD left the task branch during the step".to_string())
+        } else if merge_heads(&git_dir)? != merge {
+            Some("the merge state changed during the step".to_string())
+        } else {
+            git_running(&src, rules)?
+        };
+        if let Some(why) = verified {
+            let _ = std::fs::remove_file(&staged);
+            return Ok(Err(Refused::Blocked(why)));
+        }
+        let commit = journal.as_ref().map(|j| j.commit.clone());
+        let head = match &journal {
+            None => {
+                let _ = std::fs::remove_file(&staged);
+                drop(locks);
+                before
+            }
+            Some(j) => {
+                if j.merged != merge.clone().unwrap_or_default() {
+                    let _ = std::fs::remove_file(&staged);
+                    return Ok(Err(Refused::Blocked(
+                        "the merge state changed during the step".into(),
+                    )));
+                }
+                // Pinned and journaled before the branch moves (PC-10): a step stopped from
+                // here on finds it, and the pin keeps it reachable until it is paid.
+                self.keep(&src, local, Some(&j.commit))?;
+                rec.committing = Some(j.clone());
+                write_work(dir, rec)?;
+                #[cfg(test)]
+                if until == Until::Journal {
+                    return Err(TreeError::Invalid("stopped after the journal".into()));
+                }
+                let moved = self.move_branch(&src, &git_dir, local, j, &mut locks, false, until);
+                match moved {
+                    Ok(Ok(())) => {}
+                    Ok(Err(why)) => {
+                        // Never applied: the branch did not move. The changes are still in
+                        // the tree; the journal and its pin go.
+                        let _ = std::fs::remove_file(&staged);
+                        rec.committing = None;
+                        write_work(dir, rec)?;
+                        return Ok(Err(Refused::Blocked(why)));
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&staged);
+                        return Err(e);
+                    }
+                }
+                #[cfg(test)]
+                if until == Until::Locked {
+                    // Killed holding both locks: they are left, as a dead process leaves them.
+                    std::mem::forget(locks);
+                    return Err(TreeError::Invalid("stopped holding the locks".into()));
+                }
+                let finished = self.finish_moved(&src, &git_dir, j, Some(&staged), &locks, until);
+                let _ = std::fs::remove_file(&staged);
+                finished?;
+                drop(locks);
+                j.commit.clone()
+            }
+        };
+        // The exact commit selected must hold what was pushed and what is owed. The journal
+        // stays until the debt replaces it: a check that fails leaves both.
+        if let Some(why) = self.lacks_recorded(&src, &head, rec)? {
+            return Ok(Err(Refused::Blocked(why)));
+        }
+        // Pinned, then owed, before any remote I/O (PC-10).
+        if rec.pushed.as_deref() != Some(head.as_str()) {
+            self.keep(&src, local, Some(&head))?;
+            rec.pending = Some(head.clone());
+        } else {
+            rec.pending = None;
+        }
+        rec.committing = None;
+        write_work(dir, rec)?;
+        let _ = self.git.output(&src, args(&["update-ref", "-d", &pin]));
+        if until != Until::Push {
+            return Ok(Ok(Done {
+                commit,
+                head,
+                pushed: false,
+            }));
+        }
+        match self.push_owed(dir, &src, file, branch, &head, rec)? {
+            Ok(pushed) => Ok(Ok(Done {
+                commit,
+                head,
+                pushed,
+            })),
+            Err(r) => Ok(Err(r)),
+        }
+    }
+
+    /// Why `head` cannot carry the record: it lacks the commit on origin or the one owed.
+    fn lacks_recorded(&self, src: &Path, head: &str, rec: &WorkRecord) -> Result<Option<String>> {
+        for (what, at) in [("owed to origin", &rec.pending), ("on origin", &rec.pushed)] {
+            if let Some(at) = at
+                && !self.holds(src, head, at)?
+            {
+                return Ok(Some(format!(
+                    "history rewritten: HEAD {head} lacks {at}, the commit {what}; bring it back (git merge {at})"
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Move the task branch from `j`'s parent to `j`, with both locks held: refused
+    /// (`Ok(Err)`, nothing changed) with unmerged entries, a merge state other than exactly
+    /// `j`'s, the branch no longer at `j`'s parent, or (`replay`, a recovery) a tree that no
+    /// longer holds every path `j` changed. `HEAD.lock` is let go for the compare-and-set
+    /// and taken again; HEAD no longer on the task branch then, or its lock busy, fails the
+    /// step with the journal kept.
+    #[allow(clippy::too_many_arguments)]
+    fn move_branch(
+        &self,
+        src: &Path,
+        git_dir: &Path,
+        local: &str,
+        j: &Journal,
+        locks: &mut CheckoutLocks,
+        replay: bool,
+        until: Until,
+    ) -> Result<std::result::Result<(), String>> {
+        let _ = until;
+        if self.has_unmerged(src)? {
+            return Ok(Err("the index has unmerged entries".into()));
+        }
+        let expected = (!j.merged.is_empty()).then(|| j.merged.clone());
+        if merge_heads(git_dir)? != expected {
+            return Ok(Err("the merge state changed during the step".into()));
+        }
+        let head = self.rev(src, format!("refs/heads/{local}"))?;
+        if head != j.parent {
+            return Ok(Err(format!(
+                "HEAD moved from {} during the commit",
+                j.parent
+            )));
+        }
+        if replay && !self.tree_holds(src, git_dir, j)? {
+            return Ok(Err("the tree no longer holds the commit's changes".into()));
+        }
+        // A replay staged without `HEAD.lock`: HEAD is verified now, under it.
+        if !locks.hold_head()? || !locks.on_branch(local)? {
+            return Err(TreeError::Invalid(
+                "HEAD is locked or off the task branch; the journal is kept".into(),
+            ));
+        }
+        locks.release_head();
+        let moved = self.git.output(
+            src,
+            args(&[
+                "update-ref",
+                "--create-reflog",
+                "-m",
+                "hgl-ai work: commit",
+                &format!("refs/heads/{local}"),
+                &j.commit,
+                &j.parent,
+            ]),
+        )?;
+        if !moved.ok {
+            // Still at the parent: the ref was locked for a moment, not moved. Kept.
+            if self.rev(src, format!("refs/heads/{local}"))? == j.parent {
+                return Err(TreeError::Invalid(format!(
+                    "the branch could not be moved ({}); the journal is kept",
+                    single_line(moved.stderr.trim(), 300)
+                )));
+            }
+            return Ok(Err(format!(
+                "HEAD moved from {} during the commit",
+                j.parent
+            )));
+        }
+        #[cfg(test)]
+        if until == Until::Ref {
+            return Err(TreeError::Invalid("stopped after the branch moved".into()));
+        }
+        if !locks.retake_head()? {
+            return Err(TreeError::Invalid(
+                "HEAD is locked by a running git after the branch moved; the journal is kept"
+                    .into(),
+            ));
+        }
+        if !locks.on_branch(local)? {
+            return Err(TreeError::Invalid(
+                "HEAD left the task branch while it moved; the journal is kept".into(),
+            ));
+        }
+        Ok(Ok(()))
+    }
+
+    /// The branch is at `j`, HEAD on it, both locks held: `j`'s index is installed (when
+    /// the index is still the one it was made from, by digest, and the merge state is still
+    /// exactly `j`'s), then `j`'s own merge state removed (a `MERGE_AUTOSTASH` saved to the
+    /// stash list first, as `git merge --quit` saves it). A merge state changed or gone, or
+    /// an index changed, is someone else's: left.
+    fn finish_moved(
+        &self,
+        src: &Path,
+        git_dir: &Path,
+        j: &Journal,
+        staged: Option<&Path>,
+        locks: &CheckoutLocks,
+        until: Until,
+    ) -> Result<()> {
+        let _ = until;
+        if self.has_unmerged(src)? {
+            return Ok(());
+        }
+        let merge = merge_heads(git_dir)?;
+        let own_merge = !j.merged.is_empty() && merge.as_ref() == Some(&j.merged);
+        let merge_as_made = own_merge || (j.merged.is_empty() && merge.is_none());
+        if merge_as_made && file_hash(&git_dir.join("index"))? == j.index {
+            let read = private_index(git_dir, "read");
+            let new = match staged {
+                Some(s) => s.to_path_buf(),
+                None => {
+                    self.git.run_env(
+                        src,
+                        args(&["read-tree", &j.commit]),
+                        &[("GIT_INDEX_FILE", read.as_os_str())],
+                    )?;
+                    read.clone()
+                }
+            };
+            let installed = locks.install(&new);
+            let _ = std::fs::remove_file(&read);
+            installed?;
+        }
+        if own_merge {
+            self.save_autostash(src, git_dir)?;
+            for f in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"] {
+                let _ = std::fs::remove_file(git_dir.join(f));
+            }
+        }
+        #[cfg(test)]
+        if until == Until::Installed {
+            return Err(TreeError::Invalid("stopped after the index".into()));
+        }
+        Ok(())
+    }
+
+    /// Finish a journaled commit, both locks held and HEAD on the task branch. On the
+    /// branch: its index and merge state are finished ([`Trees::finish_moved`]). At its
+    /// parent: applied again ([`Trees::move_branch`], with every path it changed still in
+    /// the tree) and finished, or left. It is owed in every case, and a HEAD lacking it is
+    /// then refused as rewritten history. A lock busy with another git, HEAD leaving the
+    /// branch while it moves, or an ancestry lookup that fails, fails the step and keeps the
+    /// journal for the next one.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_journal(
+        &self,
+        dir: &Path,
+        src: &Path,
+        git_dir: &Path,
+        local: &str,
+        j: &Journal,
+        rec: &mut WorkRecord,
+        locks: &mut CheckoutLocks,
+        rules: &Rules,
+    ) -> Result<()> {
+        let head = self.rev(src, format!("refs/heads/{local}"))?;
+        if head == j.commit && (!locks.hold_head()? || !locks.on_branch(local)?) {
+            return Err(TreeError::Invalid(
+                "HEAD is locked or off the task branch; the journal is kept".into(),
+            ));
+        }
+        if let Some(why) = git_running(src, rules)? {
+            return Err(TreeError::Invalid(format!("{why}; the journal is kept")));
+        }
+        // On the branch already, or applied again now from its parent.
+        let on_branch = head == j.commit
+            || (head == j.parent
+                && self
+                    .move_branch(src, git_dir, local, j, locks, true, Until::Push)?
+                    .is_ok());
+        if on_branch {
+            self.finish_moved(src, git_dir, j, None, locks, Until::Push)?;
+        }
+        // Every ancestry lookup the record needs succeeds before the journal goes.
+        let replaces = match &rec.pending {
+            None => true,
+            Some(p) => self.holds(src, &j.commit, p)?,
+        };
+        if let Some(p) = &rec.pushed {
+            self.holds(src, &j.commit, p)?;
+        }
+        if !replaces {
+            return Err(TreeError::Invalid(format!(
+                "the journaled commit {} lacks the owed {}",
+                j.commit,
+                rec.pending.as_deref().unwrap_or_default()
+            )));
+        }
+        self.keep(src, local, Some(&j.commit))?;
+        rec.pending = Some(j.commit.clone());
+        rec.committing = None;
+        write_work(dir, rec)
+    }
+
+    /// Whether every path `j` changed is in the tree as `j` left it (staged in a private
+    /// index from the worktree).
+    fn tree_holds(&self, src: &Path, git_dir: &Path, j: &Journal) -> Result<bool> {
+        let changed = self.git.run_bytes_env(
+            src,
+            args(&[
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                &j.parent,
+                &j.commit,
+                "--",
+            ]),
+            &[],
+        )?;
+        let paths: Vec<&[u8]> = crate::nul_paths(&changed)
+            .filter(|p| !p.is_empty())
+            .collect();
+        let staged = private_index(git_dir, "holds");
+        staging_copy(git_dir, &staged)?;
+        let env = [
+            ("GIT_INDEX_FILE", staged.as_os_str()),
+            ("GIT_LITERAL_PATHSPECS", OsStr::new("1")),
+        ];
+        let out = (|| -> Result<bool> {
+            self.git.run_env(src, args(&["add", "--all"]), &env[..1])?;
+            for chunk in paths.chunks(200) {
+                let mut a: Vec<std::ffi::OsString> = args(&[
+                    "diff",
+                    "--cached",
+                    "--quiet",
+                    "--no-renames",
+                    &j.commit,
+                    "--",
+                ])
+                .into_iter()
+                .map(Into::into)
+                .collect();
+                a.extend(chunk.iter().map(|p| os_path(p).into_os_string()));
+                if !self.git.output_env(src, &a, &env)?.ok {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })();
+        let _ = std::fs::remove_file(&staged);
+        out
+    }
+
+    /// Why HEAD is not on the tree's own branch, if it is not.
+    fn off_branch(&self, src: &Path, local: &str) -> Result<Option<String>> {
+        let on = self.git.output(src, ["symbolic-ref", "--quiet", "HEAD"])?;
+        let label = |b: &str| single_line(b, MAX_LABEL);
+        Ok(match on.stdout.trim().strip_prefix("refs/heads/") {
+            Some(b) if b == local => None,
+            Some(b) => Some(format!(
+                "HEAD is on branch {}, not the tree's own {}",
+                label(b),
+                label(local)
+            )),
+            None => Some(format!(
+                "HEAD is detached, not on the tree's own branch {}",
+                label(local)
+            )),
+        })
+    }
+
+    /// Stage every change in `staged`, a private copy of the index, check it, and make the
+    /// commit object on `before` without moving any ref. `Ok(None)`: nothing to commit. The
+    /// tree's own index is not touched; the copy is left for [`Trees::apply`].
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_commit(
+        &self,
+        src: &Path,
+        git_dir: &Path,
+        staged: &Path,
+        before: &str,
+        merging: bool,
+        msg: &str,
+        rules: &Rules,
+    ) -> Result<std::result::Result<Option<Journal>, Refused>> {
+        let index_hash = file_hash(&git_dir.join("index"))?;
+        staging_copy(git_dir, staged)?;
+        let env = [("GIT_INDEX_FILE", staged.as_os_str())];
+        self.git.run_env(src, args(&["add", "--all"]), &env)?;
+        let changed = !self
+            .git
+            .output_env(
+                src,
+                args(&["diff", "--cached", "--quiet", before, "--"]),
+                &env,
+            )?
+            .ok;
+        if !changed && !merging {
+            return Ok(Ok(None));
+        }
+        if let Err(r) = self.check_staged(src, before, merging, rules, &env)? {
+            return Ok(Err(r));
+        }
+        let tree = self.git.run_env(src, args(&["write-tree"]), &env)?;
+        let mut a = args(&["commit-tree", tree.trim(), "-p", before]);
+        let merged = if merging {
+            merge_heads(git_dir)?.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for p in &merged {
+            a.extend(["-p".to_string(), p.clone()]);
+        }
+        let msg_file = git_dir.join("HGL_AI_WORK_MSG");
+        let _ = std::fs::remove_file(&msg_file);
+        write_new(&msg_file, msg.as_bytes())?;
+        a.extend(["-F".to_string(), msg_file.display().to_string()]);
+        let made = self.git.run(src, &a);
+        let _ = std::fs::remove_file(&msg_file);
+        let commit = made?.trim().to_string();
+        hgl_ai_proto::check_head(&commit)
+            .map_err(|_| TreeError::Invalid("commit-tree printed no commit".into()))?;
+        Ok(Ok(Some(Journal {
+            commit,
+            parent: before.to_string(),
+            merged,
+            index: index_hash,
+        })))
+    }
+
+    /// Whether `head` holds `commit` (is it or descends from it).
+    /// A lookup that fails is an error, never "not held": what is owed is kept.
+    fn holds(&self, src: &Path, head: &str, commit: &str) -> Result<bool> {
+        if head == commit {
+            return Ok(true);
+        }
+        let out = self
+            .git
+            .output(src, ["merge-base", "--is-ancestor", commit, head])?;
+        match out.code {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            code => Err(TreeError::Git {
+                args: "merge-base --is-ancestor".into(),
+                code,
+                stderr: single_line(out.stderr.trim(), 300),
+            }),
+        }
+    }
+
+    /// Keep the owed commit reachable (`refs/hgl-ai/owed/<local>`), or drop the ref when
+    /// nothing is owed.
+    fn keep(&self, src: &Path, local: &str, commit: Option<&str>) -> Result<()> {
+        let r = format!("{OWED_REF}/{local}");
+        match commit {
+            Some(c) => self.git.run(src, args(&["update-ref", &r, c])).map(|_| ()),
+            None => {
+                let _ = self.git.output(src, args(&["update-ref", "-d", &r]))?;
+                Ok(())
+            }
+        }
+    }
+
+    /// A merge's `MERGE_AUTOSTASH` saved to the stash list (as `git merge --quit` saves it),
+    /// then removed: the edit it holds is kept, and a later autostashing merge can run.
+    fn save_autostash(&self, src: &Path, git_dir: &Path) -> Result<()> {
+        let p = git_dir.join("MERGE_AUTOSTASH");
+        let oid = match crate::read_regular(&p) {
+            Ok(t) => t.trim().to_string(),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(TreeError::io(&p, e)),
+        };
+        hgl_ai_proto::check_head(&oid)
+            .map_err(|_| TreeError::Invalid("MERGE_AUTOSTASH holds an invalid commit".into()))?;
+        self.git
+            .run(src, args(&["stash", "store", "-m", "autostash", &oid]))?;
+        std::fs::remove_file(&p).map_err(|e| TreeError::io(&p, e))
+    }
+
+    /// Whether the tree's own index has unmerged entries.
+    fn has_unmerged(&self, src: &Path) -> Result<bool> {
+        let out = self
+            .git
+            .run_bytes_env(src, args(&["ls-files", "-u", "-z"]), &[])?;
+        Ok(!out.is_empty())
+    }
+
+    /// Each path's `conflict-marker-size` attribute (default 7), by exact path bytes.
+    fn marker_sizes(
+        &self,
+        src: &Path,
+        paths: &[&[u8]],
+        env: &[(&str, &OsStr)],
+    ) -> Result<std::collections::HashMap<Vec<u8>, usize>> {
+        let mut sizes = std::collections::HashMap::new();
+        for chunk in paths.chunks(200) {
+            let mut a: Vec<std::ffi::OsString> =
+                args(&["check-attr", "-z", "--cached", "conflict-marker-size", "--"])
+                    .into_iter()
+                    .map(Into::into)
+                    .collect();
+            a.extend(chunk.iter().map(|p| os_path(p).as_os_str().to_owned()));
+            let out = self.git.run_bytes_env(src, &a, env)?;
+            let fields: Vec<&[u8]> = out.split(|&b| b == 0).collect();
+            for f in fields.chunks(3) {
+                if let [path, _, value] = f {
+                    let n = std::str::from_utf8(value)
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .filter(|n| *n > 0)
+                        .unwrap_or(7);
+                    sizes.insert(path.to_vec(), n);
+                }
+            }
+        }
+        Ok(sizes)
+    }
+
+    /// The staged change against `base`: hygiene files and lines, sizes, conflict markers.
+    fn check_staged(
+        &self,
+        src: &Path,
+        base: &str,
+        merging: bool,
+        rules: &Rules,
+        env: &[(&str, &OsStr)],
+    ) -> Result<std::result::Result<(), Refused>> {
+        let listed = |filter: &[&str]| -> Result<Vec<Vec<u8>>> {
+            let mut a = args(&["diff", "--cached", "--name-only", "--no-renames", "-z"]);
+            a.extend(filter.iter().map(|f| f.to_string()));
+            a.extend([base.to_string(), "--".to_string()]);
+            let out = self.git.run_bytes_env(src, &a, env)?;
+            Ok(crate::nul_paths(&out)
+                .filter(|p| !p.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect())
+        };
+        let (mut hygiene, mut size) = (Named::default(), Named::default());
+        for p in listed(&["--diff-filter=AMT"])? {
+            let name = String::from_utf8_lossy(&p);
+            if rules.files.iter().any(|r| r.is_match(&name)) {
+                hygiene.push(&name);
+            }
+            // A file's bytes; a gitlink's directory is no file.
+            if let Ok(m) = std::fs::symlink_metadata(src.join(os_path(&p)))
+                && !m.is_dir()
+                && m.len() > rules.max_file_bytes
+            {
+                size.push(&format!("{name} ({} bytes)", m.len()));
+            }
+        }
+        // Every file section of the patch, in its order: section `i` is `names[i]`. A
+        // typechange (`T`, a file to a symlink, say) is two sections of one path.
+        let names: Vec<Vec<u8>> = {
+            let mut a = args(&["diff", "--cached", "--name-status", "--no-renames", "-z"]);
+            a.extend([base.to_string(), "--".to_string()]);
+            let out = self.git.run_bytes_env(src, &a, env)?;
+            let fields: Vec<&[u8]> = out.split(|&b| b == 0).collect();
+            let mut names = Vec::new();
+            for pair in fields.chunks(2) {
+                if let [status, path] = pair
+                    && !status.is_empty()
+                {
+                    let n = if status.first() == Some(&b'T') { 2 } else { 1 };
+                    names.extend(std::iter::repeat_n(path.to_vec(), n));
+                }
+            }
+            names
+        };
+        let diff = self.git.run_env(
+            src,
+            args(&[
+                "diff",
+                "--cached",
+                "-U0",
+                "--no-renames",
+                "--no-color",
+                "--no-ext-diff",
+                "--submodule=short",
+                "--no-prefix",
+                base,
+                "--",
+            ]),
+            env,
+        )?;
+        let (added, sections) = added_lines(&diff);
+        if sections != names.len() {
+            return Err(TreeError::Invalid(format!(
+                "the staged patch has {sections} file sections, its file list {}",
+                names.len()
+            )));
+        }
+        // In a merge, conflict markers of each path's own size (`conflict-marker-size`).
+        let sizes = if merging {
+            let mut sections: Vec<usize> = added.iter().map(|(i, _, _)| *i).collect();
+            sections.dedup();
+            let paths: Vec<&[u8]> = sections
+                .iter()
+                .filter_map(|i| names.get(*i).map(Vec::as_slice))
+                .collect();
+            self.marker_sizes(src, &paths, env)?
+        } else {
+            Default::default()
+        };
+        let mut markers = Named::default();
+        for (i, line, text) in &added {
+            let Some(path) = names.get(*i) else {
+                return Err(TreeError::Invalid(
+                    "the staged patch and its file list differ".into(),
+                ));
+            };
+            let label = || format!("{}:{line}", String::from_utf8_lossy(path));
+            if rules.lines.iter().any(|r| r.is_match(text)) {
+                hygiene.push(&label());
+            }
+            if merging && is_marker(text, sizes.get(path).copied().unwrap_or(7)) {
+                markers.push(&label());
+            }
+        }
+        Ok(if !markers.is_empty() {
+            Err(Refused::Conflict(markers))
+        } else if !hygiene.is_empty() {
+            Err(Refused::Hygiene(hygiene))
+        } else if !size.is_empty() {
+            Err(Refused::Size(size))
+        } else {
+            Ok(())
+        })
+    }
+
+    /// Origin's branch head, fetched into its tracking ref; `None` when origin has no such
+    /// branch. Exact name only. Without the clone lock, which a turn's sandbox cannot
+    /// write: the fetch names one ref, and git locks it.
+    fn origin_head(&self, file: &TaskFile, branch: &str) -> Result<Option<String>> {
+        let clone = self.layout.clone_dir(&file.repo)?;
+        let heads = format!("refs/heads/{branch}");
+        let listed = self
+            .git
+            .run_bytes_env(&clone, args(&["ls-remote", "origin", &heads]), &[])?;
+        let found = listed
+            .split(|&b| b == b'\n')
+            .filter_map(|line| {
+                let mut it = line.splitn(2, |&b| b == b'\t');
+                Some((it.next()?, it.next()?))
+            })
+            .find(|(_, name)| *name == heads.as_bytes())
+            .map(|(sha, _)| String::from_utf8_lossy(sha).trim().to_string());
+        let Some(sha) = found else {
+            return Ok(None);
+        };
+        hgl_ai_proto::check_head(&sha)
+            .map_err(|_| TreeError::Invalid("origin listed an invalid head".into()))?;
+        let tracking = format!("+{heads}:refs/remotes/origin/{branch}");
+        self.git
+            .run(&clone, args(&["fetch", "--quiet", "origin", &tracking]))?;
+        Ok(Some(sha))
+    }
+
+    /// Push `head` unless origin has it. Fast-forward only. `Ok(true)`: pushed now.
+    fn push_owed(
+        &self,
+        dir: &Path,
+        src: &Path,
+        file: &TaskFile,
+        branch: &str,
+        head: &str,
+        rec: &mut WorkRecord,
+    ) -> Result<std::result::Result<bool, Refused>> {
+        let is_ancestor = |a: &str, b: &str| self.holds(src, b, a);
+        let remote = self.origin_head(file, branch)?;
+        if let Some(r) = &remote {
+            if self.holds(src, r, head)? {
+                // Origin has it: pushed by an earlier step or by the agent itself.
+                rec.pushed = Some(r.clone());
+                rec.pending = None;
+                write_work(dir, rec)?;
+                return Ok(Ok(false));
+            }
+            if !is_ancestor(r, head)? {
+                let ours =
+                    rec.pushed.as_deref() == Some(r.as_str()) || is_ancestor(r, &file.start)?;
+                return Ok(Err(if ours {
+                    Refused::Blocked(format!(
+                        "history rewritten: HEAD {head} does not contain {r}, which origin's branch has"
+                    ))
+                } else {
+                    Refused::Push {
+                        local: head.to_string(),
+                        remote: Some(r.clone()),
+                        why: "origin's branch has commits this one lacks".into(),
+                    }
+                }));
+            }
+        }
+        // Owed: written before the remote was read, unless origin was thought to hold HEAD
+        // (it lost it since). HEAD holds any earlier debt (checked before staging).
+        if rec.pending.as_deref() != Some(head) {
+            rec.pending = Some(head.to_string());
+            write_work(dir, rec)?;
+        }
+        let mut a = args(&["push", "--porcelain", "--no-verify", "origin"]);
+        a.push(format!("{head}:refs/heads/{branch}"));
+        let out = self.git.output(src, &a)?;
+        if out.ok {
+            rec.pushed = Some(head.to_string());
+            rec.pending = None;
+            write_work(dir, rec)?;
+            return Ok(Ok(true));
+        }
+        let now = self.origin_head(file, branch).ok().flatten();
+        if now.as_deref() == Some(head) {
+            rec.pushed = Some(head.to_string());
+            rec.pending = None;
+            write_work(dir, rec)?;
+            return Ok(Ok(true));
+        }
+        let why = out
+            .stdout
+            .lines()
+            .find(|l| l.starts_with('!'))
+            .or_else(|| out.stderr.lines().find(|l| !l.trim().is_empty()))
+            .unwrap_or("no message");
+        Ok(Err(Refused::Push {
+            local: head.to_string(),
+            remote: now,
+            why: single_line(why.trim(), 300),
+        }))
+    }
+
+    /// Reclaim a dead step's locks in the tree's checkout, under `work.lock` (the turn start
+    /// runs it before it refreshes the branch).
+    pub fn reclaim_step_locks(&self, dir: &Path) -> Result<()> {
+        if !dir.join(WORK_LOCK).exists() {
+            return Ok(());
+        }
+        let _lock = WorkLock::take(dir, LOCK_WAIT)?;
+        if let Some(git_dir) = self.git.checkout_git_dir(&dir.join("src"))? {
+            reclaim_marked(&git_dir);
+        }
+        Ok(())
+    }
+
+    /// `hgl-ai work status`.
+    pub fn work_status(&self, dir: &Path, file: &TaskFile) -> Result<Status> {
+        let (Some(branch), false) = (file.branch.as_deref(), file.review) else {
+            return Err(TreeError::Invalid("not an implementor tree".into()));
+        };
+        let local = file.local().unwrap_or(branch).to_string();
+        let src = dir.join("src");
+        let Some(git_dir) = self.git.checkout_git_dir(&src)? else {
+            return Err(TreeError::Invalid("the tree has no checkout".into()));
+        };
+        let on = self.git.output(&src, ["symbolic-ref", "--quiet", "HEAD"])?;
+        let on = on
+            .stdout
+            .trim()
+            .strip_prefix("refs/heads/")
+            .map(|b| single_line(b, MAX_LABEL));
+        let head = self.rev(&src, "HEAD")?;
+        let pushed = self
+            .origin_head(file, branch)
+            .map_err(|e| single_line(&e.to_string(), 300));
+        let status = self.git.run_bytes_env(
+            &src,
+            args(&[
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--no-renames",
+            ]),
+            &[],
+        )?;
+        let mut changed = Named::default();
+        for e in crate::nul_paths(&status).filter(|p| !p.is_empty()) {
+            changed.push(&String::from_utf8_lossy(e));
+        }
+        Ok(Status {
+            branch: single_line(branch, MAX_LABEL),
+            local: single_line(&local, MAX_LABEL),
+            on,
+            head,
+            pushed,
+            operation: operation(&git_dir),
+            changed,
+            record: read_work(dir)?,
+        })
+    }
+}
+
+/// What a step's lock files hold; git's own `index.lock` holds index bytes (`DIRC`) and its
+/// `HEAD.lock` a ref or an object name.
+const LOCK_MARK: &[u8] = b"hgl-ai work step lock\n";
+
+/// One of git's lock files (`index.lock`, `HEAD.lock`) taken by the step. It is published
+/// whole, already carrying [`LOCK_MARK`]: written to a private file, then hard-linked to
+/// the lock's path, which fails when the path exists (as git's `O_EXCL` create fails).
+/// A lock carrying the mark is a dead step's (steps run one at a time under `work.lock`,
+/// which the caller holds) and is removed; any other is left. Removed on drop.
+struct MarkedLock {
+    path: PathBuf,
+}
+
+impl MarkedLock {
+    /// `None` when anyone else holds it.
+    fn take(git_dir: &Path, name: &str) -> Result<Option<MarkedLock>> {
+        let path = git_dir.join(name);
+        if is_marked(&path) {
+            let _ = std::fs::remove_file(&path);
+        }
+        let tmp = private_index(git_dir, "lock");
+        write_new(&tmp, LOCK_MARK)?;
+        let linked = std::fs::hard_link(&tmp, &path);
+        let _ = std::fs::remove_file(&tmp);
+        match linked {
+            Ok(()) => Ok(Some(MarkedLock { path })),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(None),
+            Err(e) => Err(TreeError::io(&path, e)),
+        }
+    }
+}
+
+impl Drop for MarkedLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Why the step defers: a git process whose working directory is in the checkout `src`
+/// (not this process). `None` when there is none. A listing that cannot be read is an
+/// error: the step defers then too.
+fn git_running(src: &Path, rules: &Rules) -> Result<Option<String>> {
+    // Linux: only in the bridge's PID namespace is every process of the checkout visible;
+    // a command sandboxed in a namespace of its own (Codex runs each in one) cannot see a
+    // sibling's git. The decision is then the bridge's, at turn end.
+    if cfg!(target_os = "linux") {
+        let own = own_pid_ns();
+        if own.is_none() || rules.pid_ns != own {
+            return Ok(Some(
+                "this command cannot see every process of the checkout (its PID namespace is not the bridge's); deferred to the bridge's step at turn end".into(),
+            ));
+        }
+    }
+    let pids = git_processes_in(src)?;
+    Ok(pids
+        .first()
+        .map(|pid| format!("a git (pid {pid}) is running in the checkout; deferred until it ends")))
+}
+
+/// The environment variable that gives a turn the bridge's PID namespace ([`Rules::pid_ns`]).
+pub const PIDNS_ENV: &str = "HGL_AI_PIDNS";
+
+/// This process's PID namespace (`pid:[<inode>]`), on Linux.
+pub fn own_pid_ns() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link("/proc/self/ns/pid")
+            .ok()
+            .map(|p| p.display().to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// The pids of `git*` processes whose working directory is inside `src`.
+fn git_processes_in(src: &Path) -> Result<Vec<u32>> {
+    let root = src.canonicalize().map_err(|e| TreeError::io(src, e))?;
+    let me = std::process::id();
+    let mut found = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        let procs = std::fs::read_dir("/proc").map_err(|e| TreeError::io(Path::new("/proc"), e))?;
+        for p in procs.flatten() {
+            let Some(pid) = p.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+                continue;
+            };
+            if pid == me {
+                continue;
+            }
+            let is_git = std::fs::read_to_string(p.path().join("comm"))
+                .is_ok_and(|c| c.trim_end().starts_with("git"));
+            if is_git
+                && std::fs::read_link(p.path().join("cwd")).is_ok_and(|cwd| cwd.starts_with(&root))
+            {
+                found.push(pid);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let run = |program: &str| {
+            std::process::Command::new(program)
+                .args(["-a", "-c", "git", "-d", "cwd", "-F", "pn"])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+        };
+        let out = run("/usr/sbin/lsof")
+            .or_else(|_| run("lsof"))
+            .map_err(|e| TreeError::Invalid(format!("listing git processes: {e}")))?;
+        // lsof exits 1 when nothing matches.
+        if !out.status.success() && !(out.status.code() == Some(1) && out.stdout.is_empty()) {
+            return Err(TreeError::Invalid(format!(
+                "listing git processes failed ({:?})",
+                out.status.code()
+            )));
+        }
+        let mut pid = None;
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some(p) = line.strip_prefix('p') {
+                pid = p.parse::<u32>().ok();
+            } else if let (Some(path), Some(p)) = (line.strip_prefix('n'), pid)
+                && p != me
+                && Path::new(path).starts_with(&root)
+            {
+                found.push(p);
+            }
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    Ok(found)
+}
+
+/// Remove the checkout's `index.lock` and `HEAD.lock` when a dead step left them (they
+/// carry the mark). The caller holds `work.lock`. Git's own are left.
+fn reclaim_marked(git_dir: &Path) {
+    for name in ["index.lock", "HEAD.lock"] {
+        let p = git_dir.join(name);
+        if is_marked(&p) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+/// Whether the file at `p` is a lock a step published.
+fn is_marked(p: &Path) -> bool {
+    use std::io::Read as _;
+    let mut head = [0u8; LOCK_MARK.len()];
+    std::fs::File::open(p)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_ok()
+        && head == *LOCK_MARK
+}
+
+/// The checkout's `index.lock` and `HEAD.lock`, held by the step.
+struct CheckoutLocks {
+    git_dir: PathBuf,
+    _index: MarkedLock,
+    head: Option<MarkedLock>,
+}
+
+impl CheckoutLocks {
+    /// `index.lock`, or `None` when anyone else holds it. `HEAD.lock` comes later
+    /// ([`CheckoutLocks::hold_head`]).
+    fn take(git_dir: &Path) -> Result<Option<CheckoutLocks>> {
+        let Some(index) = MarkedLock::take(git_dir, "index.lock")? else {
+            return Ok(None);
+        };
+        Ok(Some(CheckoutLocks {
+            git_dir: git_dir.to_path_buf(),
+            _index: index,
+            head: None,
+        }))
+    }
+
+    /// Hold `HEAD.lock` (already held: nothing to do); `false` when anyone else holds it.
+    fn hold_head(&mut self) -> Result<bool> {
+        if self.head.is_some() {
+            return Ok(true);
+        }
+        self.retake_head()
+    }
+
+    /// Whether HEAD names the task branch, read from the file while `HEAD.lock` is ours.
+    fn on_branch(&self, local: &str) -> Result<bool> {
+        if self.head.is_none() {
+            return Ok(false);
+        }
+        let p = self.git_dir.join("HEAD");
+        let text = crate::read_regular(&p).map_err(|e| TreeError::io(&p, e))?;
+        Ok(text.trim_end() == format!("ref: refs/heads/{local}"))
+    }
+
+    fn release_head(&mut self) {
+        self.head = None;
+    }
+
+    /// Take `HEAD.lock` again; `false` when anyone else holds it.
+    fn retake_head(&mut self) -> Result<bool> {
+        self.head = MarkedLock::take(&self.git_dir, "HEAD.lock")?;
+        Ok(self.head.is_some())
+    }
+
+    /// `new` becomes the index, by one rename, while the step's `index.lock` keeps every
+    /// other writer out.
+    fn install(&self, new: &Path) -> Result<()> {
+        let index = self.git_dir.join("index");
+        std::fs::rename(new, &index).map_err(|e| TreeError::io(&index, e))
+    }
+}
+
+/// A private index file of this step, named afresh.
+fn private_index(git_dir: &Path, tag: &str) -> PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    git_dir.join(format!(
+        "{PRIVATE_PREFIX}{tag}.{}.{n}.index",
+        std::process::id()
+    ))
+}
+
+/// Remove private index files (and their locks) left by stopped steps: only steps use
+/// them, under the work lock the caller holds, and each step names its own afresh.
+fn clear_private_indexes(git_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(git_dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(PRIVATE_PREFIX)
+            && (name.ends_with(".index") || name.ends_with(".index.lock"))
+            && e.file_type().is_ok_and(|t| t.is_file())
+        {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// `to`, a private index, as a copy of the tree's index.
+fn staging_copy(git_dir: &Path, to: &Path) -> Result<()> {
+    let index = git_dir.join("index");
+    let _ = std::fs::remove_file(to);
+    if index.is_file() {
+        std::fs::copy(&index, to).map_err(|e| TreeError::io(to, e))?;
+    }
+    Ok(())
+}
+
+/// The commits `MERGE_HEAD` names; `None` with no merge in progress.
+fn merge_heads(git_dir: &Path) -> Result<Option<Vec<String>>> {
+    let p = git_dir.join("MERGE_HEAD");
+    let text = match crate::read_regular(&p) {
+        Ok(t) => t,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(TreeError::io(&p, e)),
+    };
+    let heads: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+    for h in &heads {
+        hgl_ai_proto::check_head(h)
+            .map_err(|_| TreeError::Invalid("MERGE_HEAD holds an invalid commit".into()))?;
+    }
+    Ok(Some(heads))
+}
+
+/// SHA-256 of a file's bytes; `None` when it does not exist.
+fn file_hash(p: &Path) -> Result<Option<String>> {
+    use sha2::{Digest, Sha256};
+    match std::fs::read(p) {
+        Ok(b) => Ok(Some(hex::encode(Sha256::digest(&b)))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(TreeError::io(p, e)),
+    }
+}
+
+/// A path git printed, as the path it names.
+fn os_path(p: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        PathBuf::from(<OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(p))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(p).into_owned())
+    }
+}
+
+/// A conflict marker of `size`: that many `<`, `>` or `|`, then a space or the line end.
+fn is_marker(text: &str, size: usize) -> bool {
+    b"<>|".iter().any(|&c| {
+        let b = text.as_bytes();
+        b.len() >= size && b[..size].iter().all(|&x| x == c) && (b.len() == size || b[size] == b' ')
+    })
+}
+
+/// `git` arguments with the write-safety settings first.
+fn args(rest: &[&str]) -> Vec<String> {
+    SAFE.iter().chain(rest).map(|s| s.to_string()).collect()
+}
+
+/// The operation in progress in a checkout's git directory.
+pub(crate) fn operation(git_dir: &Path) -> Option<&'static str> {
+    [
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+        ("REVERT_HEAD", "revert"),
+        ("BISECT_LOG", "bisect"),
+    ]
+    .into_iter()
+    .find(|(f, _)| std::fs::symlink_metadata(git_dir.join(f)).is_ok())
+    .map(|(_, op)| op)
+}
+
+/// The task directory of the running turn: `HGL_AI_TASK_DIR`, which must hold a tree.
+pub fn task_dir_from_env() -> Result<PathBuf> {
+    let d = std::env::var_os("HGL_AI_TASK_DIR")
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            TreeError::Invalid("HGL_AI_TASK_DIR is not set: run inside a task turn".into())
+        })?;
+    if !d.join(crate::TASK_FILE).is_file() {
+        return Err(TreeError::Invalid(format!(
+            "{} holds no task tree",
+            single_line(&d.display().to_string(), 300)
+        )));
+    }
+    Ok(d)
+}
+
+#[cfg(test)]
+mod tests;

@@ -10,6 +10,7 @@ pub mod git;
 pub mod layout;
 pub mod slug;
 pub mod stale;
+pub mod work;
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
@@ -1451,7 +1452,10 @@ impl Trees {
         };
         let _guard = self.lock_clone(&f.repo)?;
         let src = dir.join("src");
-        // A git killed in an earlier turn may have left its lock behind.
+        // A dead bridge commit step's locks (PROTO-28), then a git killed in an earlier turn.
+        if let Err(e) = self.reclaim_step_locks(dir) {
+            tracing::warn!(dir = %dir.display(), "reclaiming a dead step's locks: {e}");
+        }
         clear_stale_index_lock(&src);
         let local = f.local().unwrap_or(branch);
         let on = self.git.output(&src, ["symbolic-ref", "--quiet", "HEAD"])?;
@@ -1805,20 +1809,26 @@ pub fn clear_stale_index_lock(src: &Path) -> bool {
     let Some(lock) = git_dir(src).map(|g| g.join("index.lock")) else {
         return false;
     };
+    clear_stale_lock(&lock)
+}
+
+/// Remove a git lock file no running process holds open (a killed git left it).
+pub(crate) fn clear_stale_lock(lock: &Path) -> bool {
+    let lock = lock.to_path_buf();
     let Ok(meta) = std::fs::metadata(&lock) else {
         return false;
     };
     if held_open(&lock, &meta) {
-        tracing::info!(lock = %lock.display(), "index.lock is held by a running process; left");
+        tracing::info!(lock = %lock.display(), "a git lock is held by a running process; left");
         return false;
     }
     match std::fs::remove_file(&lock) {
         Ok(()) => {
-            tracing::warn!(lock = %lock.display(), "removed a stale index.lock");
+            tracing::warn!(lock = %lock.display(), "removed a stale git lock");
             true
         }
         Err(e) => {
-            tracing::warn!(lock = %lock.display(), "removing a stale index.lock: {e}");
+            tracing::warn!(lock = %lock.display(), "removing a stale git lock: {e}");
             false
         }
     }
