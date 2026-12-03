@@ -359,7 +359,7 @@ mod tests {
             runtime: Runtime::Claude,
             text: format!(
                 "used ghp_abcdefghijklmnop under `{home}/my dir` and `/srv/private/my secret dir`; \
-                 `cargo run --dir /srv/command/file` and `cp \"/srv/quoted file\" /srv/out`"
+                 `cargo run --dir /srv/command/file`? and `cp \"/srv/quoted file\" /srv/out`!"
             ),
             truncated: false,
         });
@@ -383,8 +383,11 @@ mod tests {
             5,
             "quoted paths and command arguments are masked: {text}"
         );
-        assert!(thinking.text.contains("`cargo run --dir [path]`"), "{text}");
-        assert!(thinking.text.contains("`cp \"[path]\" [path]`"), "{text}");
+        assert!(
+            thinking.text.contains("`cargo run --dir [path]`?"),
+            "{text}"
+        );
+        assert!(thinking.text.contains("`cp \"[path]\" [path]`!"), "{text}");
         assert!(read(&payload, "hgl.turns.record.other", "20261202T150000Z").is_none());
         assert!(read(b"not json", &subject, "20261202T150000Z").is_none());
     }

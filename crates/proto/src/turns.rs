@@ -415,8 +415,10 @@ fn replace_task_dir(s: &str, task_dir: Option<&str>) -> String {
 /// Punctuation that can surround a word, outside its quote delimiters.
 const WORD_LEAD: [char; 4] = ['(', '[', '{', '<'];
 const WORD_TAIL: [char; 7] = [')', ']', '}', '>', ',', ';', '.'];
-/// Markdown inline code and quoted values.
-const QUOTES: [char; 3] = ['"', '\'', '`'];
+
+/// Rescanning nested delimiters stays bounded: past this depth the remainder is masked
+/// instead of parsed. Legitimate spans nest at most once per delimiter kind.
+const MASK_DEPTH_MAX: usize = 8;
 
 /// Absolute paths and file URIs become `[path]`; punctuation around a token and a
 /// leading `--key=` stay for readability. A quoted span (backticks included) keeps the
@@ -429,6 +431,14 @@ fn mask_paths(s: &str) -> String {
 }
 
 fn mask_into(out: &mut String, s: &str) {
+    mask_into_depth(out, s, 0);
+}
+
+fn mask_into_depth(out: &mut String, s: &str, depth: usize) {
+    if depth > MASK_DEPTH_MAX {
+        out.push_str("[path]");
+        return;
+    }
     let mut word_start = 0;
     let mut quote: Option<char> = None;
     for (i, c) in s.char_indices() {
@@ -440,7 +450,7 @@ fn mask_into(out: &mut String, s: &str) {
             }
             None if matches!(c, '"' | '\'' | '`') && opens_span(s, i) => quote = Some(c),
             None if c.is_whitespace() => {
-                mask_word(out, &s[word_start..i]);
+                mask_word(out, &s[word_start..i], depth);
                 out.push(c);
                 word_start = i + c.len_utf8();
             }
@@ -448,7 +458,7 @@ fn mask_into(out: &mut String, s: &str) {
         }
     }
     if word_start < s.len() {
-        mask_word(out, &s[word_start..]);
+        mask_word(out, &s[word_start..], depth);
     }
 }
 
@@ -460,7 +470,7 @@ fn opens_span(s: &str, i: usize) -> bool {
     })
 }
 
-fn mask_word(out: &mut String, word: &str) {
+fn mask_word(out: &mut String, word: &str, depth: usize) {
     let lead = word.len() - word.trim_start_matches(WORD_LEAD).len();
     let all = &word[lead..];
     let tail = all.len() - all.trim_end_matches(WORD_TAIL).len();
@@ -471,43 +481,43 @@ fn mask_word(out: &mut String, word: &str) {
         _ => ("", core),
     };
     out.push_str(prefix);
-    mask_value(out, value);
+    mask_value(out, value, depth);
     out.push_str(&all[all.len() - tail..]);
 }
 
-fn mask_value(out: &mut String, value: &str) {
-    if value.is_empty() {
-        return;
-    }
-    // A closed span: one path is masked whole, anything else (a command) is masked
-    // inside its delimiters.
-    if let Some(open) = value.chars().next()
-        && matches!(open, '"' | '\'' | '`')
-        && value.len() >= 2
-        && value.ends_with(open)
-    {
-        let inner = &value[1..value.len() - 1];
+fn mask_value(out: &mut String, mut value: &str, depth: usize) {
+    // Closed spans are found by delimiter, not by the last character, so prose
+    // punctuation after the closing quote stays outside the span. Adjacent spans are a
+    // loop, not recursion.
+    loop {
+        let Some(open) = value.chars().next() else {
+            return;
+        };
+        if !matches!(open, '"' | '\'' | '`') {
+            break;
+        }
+        let rest = &value[open.len_utf8()..];
+        let Some(close) = rest.find(open) else {
+            // Unterminated: keep the delimiter and mask what it would quote.
+            out.push(open);
+            mask_into_depth(out, rest, depth.saturating_add(1));
+            return;
+        };
+        let inner = &rest[..close];
         out.push(open);
         if is_absolute(inner) {
             out.push_str("[path]");
         } else {
-            mask_into(out, inner);
+            mask_into_depth(out, inner, depth.saturating_add(1));
         }
         out.push(open);
-        return;
+        value = &rest[close + open.len_utf8()..];
+        if value.is_empty() {
+            return;
+        }
     }
-    // Quote punctuation around a value that is not a closed span: judge what it quotes.
-    let lead = value.len() - value.trim_start_matches(QUOTES).len();
-    let tail = value.len() - value.trim_end_matches(QUOTES).len();
-    if lead + tail >= value.len() {
-        out.push_str(value);
-        return;
-    }
-    let bare = &value[lead..value.len() - tail];
-    if is_absolute(bare) {
-        out.push_str(&value[..lead]);
+    if is_absolute(value) {
         out.push_str("[path]");
-        out.push_str(&value[value.len() - tail..]);
     } else {
         out.push_str(value);
     }
@@ -753,13 +763,14 @@ mod tests {
     #[test]
     fn quoted_paths_with_spaces_are_masked_whole() {
         let home = format!("/{}/{}/My Documents", "home", "someone");
-        let text =
-            format!("see `{home}` and `--dir=\"/srv/other file\"`; `plain words` and `don't` stay");
+        let text = format!(
+            "see `{home}`? and `--dir=\"/srv/other file\"`!; `plain words` and `don't` stay"
+        );
         let s = sanitize_text(&text, None, 4096);
         assert!(!s.contains(&home) && !s.contains("Documents"), "{s}");
         assert!(!s.contains("/srv/other file"), "{s}");
-        assert!(s.contains("`[path]`"), "{s}");
-        assert!(s.contains("`--dir=\"[path]\"`"), "{s}");
+        assert!(s.contains("`[path]`?"), "{s}");
+        assert!(s.contains("`--dir=\"[path]\"`!"), "{s}");
         assert!(s.contains("`plain words`"), "{s}");
         assert!(s.contains("don't"), "an apostrophe is not a span: {s}");
     }
@@ -768,18 +779,36 @@ mod tests {
     /// argument with spaces; a span that is one path stays masked whole.
     #[test]
     fn commands_in_inline_code_have_their_paths_masked() {
-        let text = "run `cargo test -- --dir /srv/private/file --out=/srv/keyed/file` and \
-                    `cp \"/srv/my file\" /srv/out`";
+        // Prose punctuation after the closing delimiter must not hide the span.
+        let text = "run `cargo test -- --dir /srv/private/file --out=/srv/keyed/file`? and \
+                    `cp \"/srv/my file\" /srv/out`!";
         let s = sanitize_text(text, None, 4096);
         assert!(!s.contains("/srv/private/file"), "{s}");
         assert!(!s.contains("/srv/keyed/file"), "{s}");
         assert!(!s.contains("/srv/my file"), "{s}");
         assert!(!s.contains("/srv/out"), "{s}");
         assert!(
-            s.contains("`cargo test -- --dir [path] --out=[path]`"),
+            s.contains("`cargo test -- --dir [path] --out=[path]`?"),
             "{s}"
         );
-        assert!(s.contains("`cp \"[path]\" [path]`"), "{s}");
+        assert!(s.contains("`cp \"[path]\" [path]`!"), "{s}");
+    }
+
+    /// Deepest nesting the three delimiter kinds allow, then a long run of adjacent
+    /// spans: the bounded scan still masks every path.
+    #[test]
+    fn nested_delimiters_are_bounded_and_masked() {
+        let mut text = format!("\"`'{}'`\"", "/srv/private/nested");
+        for _ in 0..2000 {
+            text.push_str(" `a b`?");
+        }
+        let s = sanitize_text(&text, None, 1 << 20);
+        assert!(
+            !s.contains("/srv/private/nested"),
+            "{}",
+            &s[..s.len().min(120)]
+        );
+        assert!(s.contains("[path]"), "{}", &s[..s.len().min(120)]);
     }
 
     #[test]
