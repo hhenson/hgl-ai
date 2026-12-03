@@ -232,7 +232,12 @@ impl TreeGit {
         self.output_env(cwd, args, &[])
     }
 
-    fn output_env<I, S>(&self, cwd: &Path, args: I, env: &[(&str, &OsStr)]) -> Result<Out>
+    pub(crate) fn output_env<I, S>(
+        &self,
+        cwd: &Path,
+        args: I,
+        env: &[(&str, &OsStr)],
+    ) -> Result<Out>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,

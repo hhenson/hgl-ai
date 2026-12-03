@@ -160,8 +160,51 @@ fn each_state_of_a_car() {
     assert_eq!(state_of(&f).0, "merging");
 
     let mut f = facts(at, Some(&merge));
-    f.pending = Some(Operation::Merge);
+    let pending_merge = Pending {
+        op: Operation::Merge,
+        pr: 7,
+        from: HEAD.into(),
+        to: BASE.into(),
+        notes: vec![],
+        result: None,
+        tree: None,
+        at: None,
+        refused: false,
+        failures: 0,
+        last_error: None,
+        last_error_at: None,
+        alerted: false,
+        reset_asked_of: None,
+    };
+    f.pending = Some(&pending_merge);
     assert_eq!(state_of(&f).0, "merging");
+
+    let pending_reset = Pending {
+        op: Operation::Reset,
+        last_error: Some("reset of #7 refused: workflow scope required".into()),
+        failures: 2,
+        ..pending_merge.clone()
+    };
+    f.pending = Some(&pending_reset);
+    assert_eq!(
+        state_of(&f),
+        (
+            "rebuilding",
+            "resetting the branch (reset of #7 refused: workflow scope required)".into()
+        )
+    );
+    let pending_reset_asked = Pending {
+        reset_asked_of: Some(hgl_ai_proto::Seat::new("w1").unwrap()),
+        ..pending_reset.clone()
+    };
+    f.pending = Some(&pending_reset_asked);
+    assert_eq!(
+        state_of(&f),
+        (
+            "waiting for author",
+            "from w1: reset branch to 33333333 with lease".into()
+        )
+    );
 
     let mut asked = car.clone();
     asked.asked = Some(BASE.into());

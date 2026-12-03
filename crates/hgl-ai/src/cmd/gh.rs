@@ -597,6 +597,19 @@ fn train_error(e: hgl_ai_gh::Error) -> anyhow::Error {
         hgl_ai_gh::Error::Locked(_) | hgl_ai_gh::Error::LeaseLost(_) => {
             NotReady("train deferred; check its status".into()).into()
         }
+        hgl_ai_gh::Error::Held { .. } => {
+            NotReady("train deferred; GitHub is on hold".into()).into()
+        }
+        hgl_ai_gh::Error::Train(classified) => anyhow::anyhow!("{classified}"),
+        hgl_ai_gh::Error::RateLimited(_) => {
+            anyhow::anyhow!("train operation failed: GitHub API rate limit reached")
+        }
+        hgl_ai_gh::Error::GraphqlReserve(_) => {
+            anyhow::anyhow!("train operation failed: GitHub GraphQL reserve reached")
+        }
+        hgl_ai_gh::Error::Auth(_) => {
+            anyhow::anyhow!("train operation failed: GitHub authentication failed")
+        }
         _ => anyhow::anyhow!("train operation failed; check the gate and repository state"),
     }
 }
@@ -661,7 +674,7 @@ async fn coordinator_train_round(
                     }
                 }
             }
-            Err(_) => tracing::warn!("train pass deferred for {repo}"),
+            Err(e) => tracing::warn!("train pass deferred for {repo}: {}", train_error(e)),
         }
     }
 }
@@ -1818,6 +1831,49 @@ mod tests {
         let shown = train_error(error).to_string();
         assert!(!shown.contains("secret"));
         assert!(shown.len() < 200);
+    }
+
+    #[test]
+    fn train_error_surfaces_classified_reason_safely() {
+        let cases = [
+            (
+                hgl_ai_gh::Error::Train(hgl_ai_gh::train::ClassifiedError::for_pr(
+                    "reset",
+                    1962,
+                    "no push access",
+                )),
+                "reset of #1962 refused: no push access",
+            ),
+            (
+                hgl_ai_gh::Error::Train(hgl_ai_gh::train::ClassifiedError::for_pr(
+                    "reset",
+                    1962,
+                    "lease mismatch",
+                )),
+                "reset of #1962 refused: lease mismatch",
+            ),
+            (
+                hgl_ai_gh::Error::Train(hgl_ai_gh::train::ClassifiedError::for_pr(
+                    "reset",
+                    1962,
+                    "workflow scope required",
+                )),
+                "reset of #1962 refused: workflow scope required",
+            ),
+            (
+                hgl_ai_gh::Error::RateLimited("secret-body".into()),
+                "train operation failed: GitHub API rate limit reached",
+            ),
+            (
+                hgl_ai_gh::Error::Auth("secret-token".into()),
+                "train operation failed: GitHub authentication failed",
+            ),
+        ];
+        for (error, expected) in cases {
+            let shown = train_error(error).to_string();
+            assert_eq!(shown, expected);
+            assert!(!shown.contains("secret"));
+        }
     }
 
     /// hgl-ai#133: a `PARTIAL` at the command line keeps the lines of the steps done.

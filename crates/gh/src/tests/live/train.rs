@@ -1814,6 +1814,11 @@ async fn sendback_refuses_a_retargeted_predecessor_before_recording_or_posting()
         tree: None,
         at: None,
         refused: false,
+        failures: 0,
+        last_error: None,
+        last_error_at: None,
+        alerted: false,
+        reset_asked_of: None,
     });
     train::write(&b, "alpha", &lock, &mut snapshot)
         .await
@@ -1890,6 +1895,11 @@ async fn train_state_survives_restart_and_rejects_stale_writers() {
         tree: None,
         at: None,
         refused: false,
+        failures: 0,
+        last_error: None,
+        last_error_at: None,
+        alerted: false,
+        reset_asked_of: None,
     });
     train::write(&a, "alpha", &lock, &mut first).await.unwrap();
     assert!(matches!(
@@ -1985,6 +1995,11 @@ async fn recorded_merge_survives_lag_and_settles_without_rebuilding_followers() 
         tree: Some(tree.clone()),
         at: Some(hgl_ai_proto::utc_now_stamp()),
         refused: false,
+        failures: 0,
+        last_error: None,
+        last_error_at: None,
+        alerted: false,
+        reset_asked_of: None,
     });
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     lock.release().await;
@@ -2035,6 +2050,11 @@ async fn recorded_merge_survives_lag_and_settles_without_rebuilding_followers() 
         tree: Some("d".repeat(40)),
         at: Some("2000-01-01T00:00:00Z".into()),
         refused: false,
+        failures: 0,
+        last_error: None,
+        last_error_at: None,
+        alerted: false,
+        reset_asked_of: None,
     });
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     train::resume(&gh, &s, &b, "alpha", &lock, &mut snap, url)
@@ -2055,6 +2075,11 @@ async fn recorded_merge_survives_lag_and_settles_without_rebuilding_followers() 
         tree: Some("d".repeat(40)),
         at: Some("2000-01-01T00:00:00Z".into()),
         refused: false,
+        failures: 0,
+        last_error: None,
+        last_error_at: None,
+        alerted: false,
+        reset_asked_of: None,
     });
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     git(&["update-ref", "refs/heads/car", &from]);
@@ -2075,6 +2100,11 @@ async fn recorded_merge_survives_lag_and_settles_without_rebuilding_followers() 
         tree: Some("d".repeat(40)),
         at: Some(hgl_ai_proto::utc_now_stamp()),
         refused: false,
+        failures: 0,
+        last_error: None,
+        last_error_at: None,
+        alerted: false,
+        reset_asked_of: None,
     });
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     train::resume(&gh, &s, &b, "alpha", &lock, &mut snap, url)
@@ -2233,6 +2263,11 @@ async fn stale_review_intent_is_cancelled_after_restart() {
         tree: None,
         at: None,
         refused: false,
+        failures: 0,
+        last_error: None,
+        last_error_at: None,
+        alerted: false,
+        reset_asked_of: None,
     });
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     lock.release().await;
@@ -2307,6 +2342,11 @@ async fn dropping_a_car_marks_only_following_cars_and_refuses_pending() {
         tree: None,
         at: None,
         refused: false,
+        failures: 0,
+        last_error: None,
+        last_error_at: None,
+        alerted: false,
+        reset_asked_of: None,
     });
     train::write(&b, "alpha", &lock, &mut snapshot)
         .await
@@ -2766,6 +2806,11 @@ async fn sendback_ignores_foreign_copy_and_resumes_with_same_note() {
         tree: None,
         at: None,
         refused: false,
+        failures: 0,
+        last_error: None,
+        last_error_at: None,
+        alerted: false,
+        reset_asked_of: None,
     });
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     train::sendback(
@@ -2798,6 +2843,11 @@ async fn sendback_ignores_foreign_copy_and_resumes_with_same_note() {
         tree: None,
         at: None,
         refused: false,
+        failures: 0,
+        last_error: None,
+        last_error_at: None,
+        alerted: false,
+        reset_asked_of: None,
     });
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     let trusted = serde_json::json!([{"user":{"login":s.note_authors[0]},"body":body}]).to_string();
@@ -4158,6 +4208,11 @@ async fn merge_review_retry_reuses_persisted_note() {
         tree: None,
         at: None,
         refused: false,
+        failures: 0,
+        last_error: None,
+        last_error_at: None,
+        alerted: false,
+        reset_asked_of: None,
     };
     snap.train.pending = Some(pending.clone());
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
@@ -4653,6 +4708,11 @@ async fn failed_car_removal_resumes_after_comment() {
         tree: None,
         at: None,
         refused: false,
+        failures: 0,
+        last_error: None,
+        last_error_at: None,
+        alerted: false,
+        reset_asked_of: None,
     });
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     train::leave_failed(&gh, &s, &b, "alpha", &lock, &mut snap, 1, &Failed)
@@ -5044,6 +5104,11 @@ async fn dry_runs_do_not_acquire_the_landing_lock() {
         tree: Some("c".repeat(40)),
         at: Some(hgl_ai_proto::utc_now_stamp()),
         refused: false,
+        failures: 0,
+        last_error: None,
+        last_error_at: None,
+        alerted: false,
+        reset_asked_of: None,
     });
     train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
     let before = train::read(&b, "alpha").await.unwrap().revision();
@@ -5140,6 +5205,11 @@ async fn merged_built_departures_clear_history_in_both_paths() {
                 tree: Some("merge_departure".into()),
                 at: None,
                 refused: false,
+                failures: 0,
+                last_error: None,
+                last_error_at: None,
+                alerted: false,
+                reset_asked_of: None,
             });
         }
         train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
@@ -5782,6 +5852,11 @@ async fn inactive_and_moved_removals_resume_after_note_once() {
             tree: None,
             at: None,
             refused: false,
+            failures: 0,
+            last_error: None,
+            last_error_at: None,
+            alerted: false,
+            reset_asked_of: None,
         });
         train::write(&b, "alpha", &lock, &mut snap).await.unwrap();
         b.send(&note).await.unwrap();
@@ -6747,4 +6822,480 @@ async fn admission_defers_auto_land_block_and_pass_cache_deduplicates_without_sk
     );
 
     r.stop().await;
+}
+
+/// hgl-ai#762: a stacked car whose predecessor leaves fails to reset when the remote
+/// rejects the push (simulated via pre-receive hook). Each failure records the classified
+/// reason in `train.<repo>` without echoing untrusted text; after 3 consecutive failures
+/// the train alerts the controller and asks the author seat to reset with a lease, then
+/// recovers once the branch reaches the expected head.
+#[tokio::test]
+async fn stacked_car_failing_reset_records_classified_error_alerts_and_recovers_after_author_reset()
+{
+    let Some(h) = hub() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| -> String {
+        let o = Command::new("git")
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", dir.path().join("none"))
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stdout).unwrap().trim().into()
+    };
+    git(&["init", "-q", "--template=", "-b", "main"]);
+    std::fs::write(dir.path().join("base"), "base\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    let main_sha = git(&["rev-parse", "HEAD"]);
+
+    // Car #1 (predecessor) changes a workflow file.
+    git(&["switch", "-qc", "car1"]);
+    std::fs::create_dir_all(dir.path().join(".github/workflows")).unwrap();
+    std::fs::write(dir.path().join(".github/workflows/ci.yml"), "name: ci\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "car1 workflow"]);
+    let ahead_sha = git(&["rev-parse", "HEAD"]);
+
+    // Car #2 (stacked follower) starts from main, has its own commit, then receives a tool merge of car #1.
+    git(&["switch", "-q", "main"]);
+    git(&["switch", "-qc", "codex/q2-car2"]);
+    std::fs::write(dir.path().join("own"), "own\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "car2 own"]);
+    let own_sha = git(&["rev-parse", "HEAD"]);
+    git(&["merge", "--no-ff", "-qm", "Train merge for #2", &ahead_sha]);
+    let merged_sha = git(&["rev-parse", "HEAD"]);
+
+    let remote = tempfile::tempdir().unwrap();
+    let url = remote.path().to_str().unwrap();
+    git(&["clone", "-q", "--bare", ".", url]);
+
+    // Simulate GitHub rejecting the reset push due to missing `workflow` scope (with untrusted sentinel).
+    let hook = remote.path().join("hooks/pre-receive");
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\necho 'refusing to allow a Personal Access Token to create or update workflow `.github/workflows/secret-ci.yml` without `workflow` scope' >&2\nexit 1\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let b = bus(&h).await;
+    let repo = "alpha";
+    let mut s = settings();
+    s.repos = vec![repo.into()];
+    s.gates.entry(repo.into()).or_default().train = true;
+    let author_seat = Seat::new("w1").unwrap();
+    b.tree_put(&hgl_ai_proto::TreeRecord {
+        seat: author_seat.clone(),
+        host: "h1".into(),
+        task: hgl_ai_proto::TaskKey {
+            repo: repo.into(),
+            issue: 2,
+        },
+        review: false,
+        path: format!("/w/w1/{repo}-2"),
+        branch: Some("codex/q2-car2".into()),
+        created_at: "20261202T180000Z".into(),
+        size_bytes: 0,
+        families: vec![hgl_ai_proto::Family::Gpt],
+        class: None,
+        class_seq: None,
+        seq: Some(1),
+        handoff_seq: None,
+        assign_done_seq: None,
+    })
+    .await
+    .unwrap();
+
+    // Seed train with car #1 ahead of stacked car #2, then let car #1 leave on checks failure.
+    let lock = LandLock::acquire(&b, repo, "seed", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, repo).await.unwrap();
+    snap.train.cars = vec![
+        train::Car {
+            pr: 1,
+            own: ahead_sha.clone(),
+            ready_at: "2026-12-02T16:20:33+00:00".into(),
+            head: ahead_sha.clone(),
+            ahead: None,
+            merge: None,
+            asked: None,
+            asked_at: None,
+            waiting_on: None,
+            delegated: false,
+            yielded_at: None,
+            review_asked: None,
+            rebuild: false,
+            unproven: false,
+            tool_merges: vec![],
+        },
+        train::Car {
+            pr: 2,
+            own: own_sha.clone(),
+            ready_at: "2026-12-02T18:26:52+00:00".into(),
+            head: merged_sha.clone(),
+            ahead: Some(ahead_sha.clone()),
+            merge: Some(train::MergeKind::Tool),
+            asked: None,
+            asked_at: None,
+            waiting_on: None,
+            delegated: false,
+            yielded_at: None,
+            review_asked: None,
+            rebuild: false,
+            unproven: false,
+            tool_merges: vec![train::ToolMerge {
+                from: own_sha.clone(),
+                ahead: ahead_sha.clone(),
+                head: merged_sha.clone(),
+            }],
+        },
+    ];
+    train::write(&b, repo, &lock, &mut snap).await.unwrap();
+
+    // Car #1 leaves on checks failure -> car #2 is marked rebuild = true.
+    struct ChecksFailed;
+    impl train::Inspect for ChecksFailed {
+        async fn inspect(&self, _: &train::Car, _: &str) -> crate::Result<train::CarGate> {
+            Ok(train::CarGate::Failed(
+                crate::gate::GateFailure::ChecksFailed,
+            ))
+        }
+    }
+    let pr_json = |number: u64, branch: &str, sha: &str| {
+        serde_json::json!({
+            "number": number,
+            "state": "open",
+            "merged": false,
+            "merge_commit_sha": null,
+            "mergeable": true,
+            "mergeable_state": "clean",
+            "head": {"sha": sha, "ref": branch, "repo": {"full_name": s.full(repo)}},
+            "base": {"ref": "main"},
+            "draft": false
+        })
+        .to_string()
+    };
+    let main_ref = serde_json::json!({"object": {"sha": main_sha}}).to_string();
+    let leave_comment = format!(
+        "[{}] Train: {repo}#1 at {ahead_sha} gate blocked (train revision {})",
+        s.controller_runtime,
+        snap.revision()
+    );
+    let comments_with_leave =
+        serde_json::json!([{"user":{"login":s.note_authors[0]},"body":leave_comment}]).to_string();
+    let gh_leave = FakeGh::default()
+        .on("git/ref/heads/main", &main_ref)
+        .on("pulls/1", &pr_json(1, "car1", &ahead_sha))
+        .on("-X POST", "{}")
+        .on("issues/1/comments", &comments_with_leave);
+    train::leave_failed(&gh_leave, &s, &b, repo, &lock, &mut snap, 0, &ChecksFailed)
+        .await
+        .unwrap();
+    assert_eq!(snap.train.cars.len(), 1);
+    assert_eq!(snap.train.cars[0].pr, 2);
+    assert!(snap.train.cars[0].rebuild);
+    lock.release().await;
+
+    // Drain the car #1 departure note from controller inbox so we only inspect #2's alerts.
+    let controller_before = b
+        .read_notes(std::slice::from_ref(&s.controller), 1, 20, Duration::ZERO)
+        .await
+        .unwrap()
+        .len();
+
+    let empty_graphql = serde_json::json!({
+        "data": {
+            "rateLimit": {"cost": 1, "remaining": 4999, "resetAt": "2100-01-01T00:00:00Z", "limit": 5000},
+            "r0": {"pullRequests": {"nodes": [], "pageInfo": {"hasNextPage": false, "endCursor": null}}}
+        }
+    })
+    .to_string();
+    let full = s.full(repo);
+    let make_gh = |head_sha: &str| {
+        let gh = FakeGh::default()
+            .on("ClosingIssues", r#"{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}"#)
+            .on("ReviewThreads", r#"{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}}"#)
+            .on("api graphql", &empty_graphql)
+            .on("git/ref/heads/main", &main_ref)
+            .on("pulls/2/files", "[]")
+            .on("pulls/2", &pr_json(2, "codex/q2-car2", head_sha))
+            .on("issues/2/labels", "[]")
+            .on("issues/2/events", "[]")
+            .on("issues/2/comments", "[]")
+            .on(
+                "issues/2",
+                &serde_json::json!({"number":2,"labels":[],"pull_request":{},"repository_url":format!("https://api.github.com/repos/{full}")}).to_string(),
+            )
+            .on("compare/", r#"{"ahead_by":0,"commits":[],"files":[]}"#)
+            .on("/check-runs?", r#"{"check_runs":[]}"#)
+            .on("/status?", r#"{"statuses":[]}"#);
+        auto_land_fixture(gh, &full, &main_sha)
+    };
+    let gh_failing = make_gh(&merged_sha);
+
+    // Failures 1 and 2: classified error recorded in landing.<repo>.t & train.<repo>, no alerts yet.
+    for expected_failures in 1..=2 {
+        let err = train::step(&gh_failing, &s, &b, repo, url, false, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "reset of #2 refused: workflow scope required"
+        );
+        assert!(!err.to_string().contains("secret"));
+
+        let snap = train::read(&b, repo).await.unwrap();
+        let pending = snap.train.pending.as_ref().expect("pending reset recorded");
+        assert_eq!(pending.op, train::Operation::Reset);
+        assert_eq!(pending.failures, expected_failures);
+        assert_eq!(
+            pending.last_error.as_deref(),
+            Some("reset of #2 refused: workflow scope required")
+        );
+        assert!(pending.last_error_at.is_some());
+        assert!(!pending.alerted);
+        assert!(pending.reset_asked_of.is_none());
+
+        // Mirror key `train.<repo>` must carry the same classified reason and failure count.
+        let mirror: train::Train = serde_json::from_str(
+            &b.state_get(&train::legacy_key(repo).unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .value,
+        )
+        .unwrap();
+        assert_eq!(mirror.pending.as_ref().unwrap().failures, expected_failures);
+        assert_eq!(
+            mirror.pending.as_ref().unwrap().last_error.as_deref(),
+            Some("reset of #2 refused: workflow scope required")
+        );
+
+        let controller_notes = b
+            .read_notes(std::slice::from_ref(&s.controller), 1, 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(controller_notes.len(), controller_before);
+        let author_notes = b
+            .read_notes(std::slice::from_ref(&author_seat), 1, 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(author_notes.is_empty());
+    }
+
+    // Failure 3: alerts controller once AND asks author seat w1 to reset with a lease.
+    let err = train::step(&gh_failing, &s, &b, repo, url, false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "reset of #2 refused: workflow scope required"
+    );
+    let snap = train::read(&b, repo).await.unwrap();
+    let pending = snap.train.pending.as_ref().unwrap();
+    assert_eq!(pending.failures, 3);
+    assert!(pending.alerted);
+    assert_eq!(pending.reset_asked_of.as_ref(), Some(&author_seat));
+
+    let controller_notes = b
+        .read_notes(std::slice::from_ref(&s.controller), 1, 20, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(controller_notes.len(), controller_before + 1);
+    let alert_body = &controller_notes.last().unwrap().note.body;
+    assert!(
+        alert_body.contains("reset of #2 refused: workflow scope required")
+            && alert_body.contains("3 consecutive times")
+            && alert_body.contains("w1"),
+        "unexpected controller alert: {alert_body}"
+    );
+    assert!(!alert_body.contains("secret"));
+
+    let author_notes = b
+        .read_notes(std::slice::from_ref(&author_seat), 1, 20, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(author_notes.len(), 1);
+    let ask_note = &author_notes[0].note;
+    assert_eq!(ask_note.kind, hgl_ai_proto::Kind::Note);
+    assert_eq!(ask_note.issue, 2);
+    assert!(
+        ask_note.body.contains(&format!(
+            "--force-with-lease=refs/heads/codex/q2-car2:{merged_sha}"
+        )) && ask_note.body.contains(&own_sha)
+            && ask_note
+                .body
+                .contains("reset of #2 refused: workflow scope required"),
+        "unexpected author reset note: {}",
+        ask_note.body
+    );
+    assert!(!ask_note.body.contains("secret"));
+
+    // Status surfaces the classified reason and recovery state.
+    let status_lines = train::status(&gh_failing, &s, &b, repo).await.unwrap();
+    assert!(
+        status_lines
+            .iter()
+            .any(|l| l.contains("workflow scope required") && l.contains("asked w1 to reset")),
+        "unexpected status: {status_lines:?}"
+    );
+
+    // Step 4 while author has not yet pushed: waits cleanly without duplicating notes or hammering git push.
+    let waiting = train::step(&gh_failing, &s, &b, repo, url, false, None)
+        .await
+        .unwrap();
+    assert!(
+        waiting
+            .lines
+            .iter()
+            .any(|l| l.contains("waiting for w1 to reset branch")),
+        "unexpected wait lines: {:?}",
+        waiting.lines
+    );
+    assert_eq!(
+        b.read_notes(std::slice::from_ref(&s.controller), 1, 20, Duration::ZERO)
+            .await
+            .unwrap()
+            .len(),
+        controller_before + 1
+    );
+    assert_eq!(
+        b.read_notes(std::slice::from_ref(&author_seat), 1, 20, Duration::ZERO)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Author resets the branch with the requested lease (remove hook to simulate author token).
+    std::fs::remove_file(&hook).unwrap();
+    git(&[
+        "push",
+        "-q",
+        &format!("--force-with-lease=refs/heads/codex/q2-car2:{merged_sha}"),
+        url,
+        &format!("{own_sha}:refs/heads/codex/q2-car2"),
+    ]);
+
+    // Step 5 once GitHub shows the branch at own_sha: pending reset settles and rebuild clears.
+    let gh_recovered = make_gh(&own_sha);
+    train::step(&gh_recovered, &s, &b, repo, url, false, None)
+        .await
+        .unwrap();
+    let recovered = train::read(&b, repo).await.unwrap();
+    assert!(recovered.train.pending.is_none());
+    assert_eq!(recovered.train.cars.len(), 1);
+    assert_eq!(recovered.train.cars[0].head, own_sha);
+    assert!(!recovered.train.cars[0].rebuild);
+    assert!(recovered.train.cars[0].tool_merges.is_empty());
+    assert!(recovered.train.cars[0].ahead.is_none());
+}
+
+/// hgl-ai#762 (PC-10 restart + non-reset pending op): a crash after sending the failure
+/// alert and before committing `alerted: true` never sends a duplicate alert on restart,
+/// and non-reset pending operations also alert the controller after 3 consecutive failures.
+#[tokio::test]
+async fn pending_failure_alert_is_idempotent_across_restart_and_covers_non_reset_ops() {
+    let Some(h) = hub() else { return };
+    let b = bus(&h).await;
+    let repo = "alpha";
+    let mut s = settings();
+    s.repos = vec![repo.into()];
+    s.gates.entry(repo.into()).or_default().train = true;
+    let from = "a".repeat(40);
+    let to = "b".repeat(40);
+
+    let lock = LandLock::acquire(&b, repo, "seed", Duration::ZERO)
+        .await
+        .unwrap();
+    let mut snap = train::read(&b, repo).await.unwrap();
+    snap.train.cars.push(train::Car {
+        pr: 9,
+        own: from.clone(),
+        ready_at: "2026-12-02T00:00:00Z".into(),
+        head: from.clone(),
+        ahead: None,
+        merge: None,
+        asked: None,
+        asked_at: None,
+        waiting_on: None,
+        delegated: false,
+        yielded_at: None,
+        review_asked: None,
+        rebuild: false,
+        unproven: false,
+        tool_merges: vec![],
+    });
+    snap.train.pending = Some(train::Pending {
+        op: train::Operation::Merge,
+        pr: 9,
+        from: from.clone(),
+        to: to.clone(),
+        notes: vec![],
+        result: None,
+        tree: Some("c".repeat(40)),
+        at: Some("2026-12-02T00:00:00Z".into()),
+        refused: false,
+        failures: 0,
+        last_error: None,
+        last_error_at: None,
+        alerted: false,
+        reset_asked_of: None,
+    });
+    train::write(&b, repo, &lock, &mut snap).await.unwrap();
+
+    // Force `pulls/9` to fail with a GitHub API error carrying untrusted text.
+    let gh = FakeGh::default().fail("pulls/9", "HTTP 500 secret-github-body");
+    for expected in 1..=3 {
+        let err = train::resume(&gh, &s, &b, repo, &lock, &mut snap, "unused")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "merge of #9 refused: GitHub API request failed"
+        );
+        assert!(!err.to_string().contains("secret"));
+        assert_eq!(snap.train.pending.as_ref().unwrap().failures, expected);
+    }
+    assert!(snap.train.pending.as_ref().unwrap().alerted);
+    let notes = b
+        .read_notes(std::slice::from_ref(&s.controller), 1, 20, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(notes.len(), 1);
+    assert!(
+        notes[0]
+            .note
+            .body
+            .contains("merge of #9 refused: GitHub API request failed")
+    );
+
+    // Simulate a crash before `alerted: true` was persisted and retry: no duplicate alert.
+    snap.train.pending.as_mut().unwrap().alerted = false;
+    snap.train.pending.as_mut().unwrap().failures = 2;
+    train::write(&b, repo, &lock, &mut snap).await.unwrap();
+    let _ = train::resume(&gh, &s, &b, repo, &lock, &mut snap, "unused")
+        .await
+        .unwrap_err();
+    assert!(snap.train.pending.as_ref().unwrap().alerted);
+    let notes_after = b
+        .read_notes(std::slice::from_ref(&s.controller), 1, 20, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        notes_after.len(),
+        1,
+        "alert must not duplicate after restart"
+    );
+    lock.release().await;
 }
