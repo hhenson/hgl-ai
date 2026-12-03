@@ -22,14 +22,6 @@ pub fn include_path(token_file: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// The include an earlier version of this command wrote (`.gitconfig`), which a host that
-/// installed with it may still list in its global Git configuration.
-fn prior_include_path(token_file: &Path) -> PathBuf {
-    let mut name = token_file.as_os_str().to_os_string();
-    name.push(".gitconfig");
-    PathBuf::from(name)
-}
-
 /// The first line of every include this command writes.
 const INCLUDE_HEADER: &str = "; Written by `hgl-ai forge credential install`";
 
@@ -115,11 +107,20 @@ pub async fn install_credential(
         )?;
         out.push(format!("git: {want} included in the global configuration"));
     }
-    // An earlier version wrote its include under another name. Once this one is in place the
-    // old one goes: unlisted, and removed when it is one this command wrote.
-    let prior = prior_include_path(&file);
-    let prior_name = prior.display().to_string();
-    if listed.lines().any(|l| l.trim() == prior_name) {
+    // An earlier version wrote its include beside the token under another name. Once this one is
+    // in place, each other include listed beside this token that this command wrote is unlisted
+    // and removed; a listed file this command did not write is left alone.
+    let beside = file.display().to_string();
+    for prior in listed.lines().map(str::trim) {
+        let path = Path::new(prior);
+        if prior == want
+            || !prior.starts_with(&beside)
+            || !sys
+                .read_to_string(path)
+                .is_ok_and(|t| t.starts_with(INCLUDE_HEADER))
+        {
+            continue;
+        }
         crate::run_ok(
             sys,
             &Cmd::new("git").args([
@@ -128,19 +129,11 @@ pub async fn install_credential(
                 "--fixed-value",
                 "--unset-all",
                 "include.path",
-                &prior_name,
+                prior,
             ]),
         )?;
-        out.push(format!(
-            "git: {prior_name} no longer included (replaced by {want})"
-        ));
-    }
-    if sys
-        .read_to_string(&prior)
-        .is_ok_and(|t| t.starts_with(INCLUDE_HEADER))
-    {
-        sys.remove_file(&prior).map_err(io_at(&prior))?;
-        out.push(format!("removed the earlier include {prior_name}"));
+        sys.remove_file(path).map_err(io_at(path))?;
+        out.push(format!("git: {prior} replaced by {want} and removed"));
     }
     Ok(out)
 }
@@ -315,7 +308,7 @@ file = "{d}/cred/forge.token"
         let dir = tempfile::tempdir().unwrap();
         let f = forge(dir.path());
         let file = dir.path().join("cred/forge.token");
-        let prior = prior_include_path(&file);
+        let prior = dir.path().join("cred/forge.token.old-include");
         let sys = Fake::new(dir.path(), crate::Os::Linux);
         std::fs::create_dir_all(dir.path().join("cred")).unwrap();
         std::fs::write(
@@ -353,8 +346,9 @@ file = "{d}/cred/forge.token"
         );
         assert!(!prior.exists(), "{out:?}");
         assert!(include_path(&file).exists());
-        // A file of that name this command did not write is left alone.
+        // A listed file this command did not write is left alone, and so is its listing.
         std::fs::write(&prior, "[user]\n\tname = x\n").unwrap();
+        let before = sys.runs().len();
         install_credential(
             &sys,
             &f,
@@ -365,6 +359,13 @@ file = "{d}/cred/forge.token"
         .await
         .unwrap();
         assert!(prior.exists());
+        assert!(
+            sys.runs()[before..]
+                .iter()
+                .all(|r| !r.contains("--unset-all")),
+            "{:?}",
+            sys.runs()
+        );
     }
 
     #[tokio::test]
