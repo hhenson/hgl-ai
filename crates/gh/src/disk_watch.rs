@@ -5,7 +5,8 @@
 //! holds; a heartbeat without a reading is skipped. Each names the host's largest
 //! trees from `HGL_TREES`; the host's bridge tells the controller its largest directories.
 //! `HGL_STATE/coord.disk` holds each host's level and the reports not yet published; a
-//! report is published once, anchored to the status subject's last sequence.
+//! report is published once, anchored to the status subject's last sequence. Per-tree build
+//! budget pressure is measured and named by the bridge's alert (hgl-ai#884).
 
 use std::collections::BTreeMap;
 use std::time::Duration;
