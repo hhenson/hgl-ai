@@ -125,6 +125,64 @@ fn every_configured_sdk_reaches_a_step() {
     );
 }
 
+/// hgl-ai#883: a step the request names but the recipe does not define is marked as the
+/// requester's error; a valid step blocked by a missing need is not.
+#[test]
+fn a_rejected_step_request_is_marked_but_a_blocked_step_is_not() {
+    use hgl_ai_build::driver::{self, Meta, Options};
+    use hgl_ai_build::exec::{Cancel, Workspace};
+    use hgl_ai_proto::build::{BuildStatus, NotRunCause, StepStatus};
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let ex = Local::new(tmp.path().join("builder"), BTreeMap::new(), Git::default());
+    let recipe = hgl_ai_build::Recipe::parse(
+        "repo = \"demo\"\n[[step]]\nname = \"check\"\nrun = \"true\"\nmemcap_gb = 1\nneeds = [\"tool:no-such-tool-for-hgl-ai-tests\"]\n",
+    )
+    .unwrap();
+    let ws = Workspace {
+        src: src.display().to_string(),
+        build: tmp.path().join("build").display().to_string(),
+        tmp: tmp.path().display().to_string(),
+        job: None,
+        clone: None,
+        base_sha: None,
+    };
+    let drive = |only: &[&str]| {
+        let opts = Options {
+            only: Some(only.iter().map(|s| s.to_string()).collect()),
+            log_dir: tmp.path().join("logs"),
+            ..Options::default()
+        };
+        driver::drive(
+            &ex,
+            &ws,
+            &recipe,
+            &Meta::default(),
+            &opts,
+            &Cancel::default(),
+            &mut |_| {},
+        )
+        .summary
+    };
+    let rejected = drive(&["help"]);
+    assert_eq!(rejected.status, BuildStatus::NotRun);
+    assert_eq!(rejected.not_run_cause, Some(NotRunCause::InvalidRequest));
+    assert!(rejected.steps.is_empty());
+    assert!(
+        rejected
+            .reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("help")
+    );
+    let blocked = drive(&["check"]);
+    assert_eq!(blocked.status, BuildStatus::NotRun);
+    assert_eq!(blocked.not_run_cause, None);
+    assert_eq!(blocked.steps.len(), 1);
+    assert_eq!(blocked.steps[0].status, StepStatus::NotRun);
+}
+
 /// `Local`, but its dependency fetch fails as a builder without network does.
 struct OfflineFetch {
     inner: Local,

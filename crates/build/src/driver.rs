@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use hgl_ai_proto::build::{
-    BUILD_VERSION, BuildStatus, StepSelection, StepStatus, StepSummary, Summary, Tests,
+    BUILD_VERSION, BuildStatus, NotRunCause, StepSelection, StepStatus, StepSummary, Summary, Tests,
 };
 use hgl_ai_proto::utc_now_stamp;
 use sha2::{Digest, Sha256};
@@ -75,6 +75,7 @@ pub fn start(meta: &Meta, exec: &dyn Executor, log_dir: &Path, status: BuildStat
         requester: meta.requester.clone(),
         status,
         reason: None,
+        not_run_cause: None,
         recipe_rev: meta.recipe_rev,
         started_at: utc_now_stamp(),
         ended_at: None,
@@ -216,6 +217,11 @@ pub fn drive(
         }
         Ok(p) => p,
         Err(e) => {
+            // A rejected request names its own steps; a blocked valid step is a
+            // `StepStatus::NotRun` entry in `steps` instead.
+            if opts.only.is_some() {
+                s.not_run_cause = Some(NotRunCause::InvalidRequest);
+            }
             return Driven {
                 summary: not_run(
                     s,

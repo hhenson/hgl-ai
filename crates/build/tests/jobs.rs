@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use hgl_ai_build::service::{self, Settings};
 use hgl_ai_build::store;
 use hgl_ai_bus::Bus;
-use hgl_ai_proto::build::{BUILD_VERSION, BuildJob, BuildStatus, reply_seat};
+use hgl_ai_proto::build::{BUILD_VERSION, BuildJob, BuildStatus, NotRunCause, reply_seat};
 use hgl_ai_proto::{Kind, Note, Seat};
 
 struct Nats(Child, #[allow(dead_code)] tempfile::TempDir, String, String);
@@ -623,6 +623,7 @@ async fn review_import_runs_at_its_revision_and_cannot_replace_gate_checks() {
     send_pr(&r, &job).await;
     let unavailable = r.receipt(&job.id).await;
     assert_eq!(unavailable.status, BuildStatus::NotRun);
+    assert_eq!(unavailable.not_run_cause, Some(NotRunCause::InvalidRequest));
     assert!(
         unavailable
             .reason

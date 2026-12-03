@@ -131,7 +131,9 @@ artifacts = ["$HGL_AI_BUILD_DIR/report.xml"]
   --base BASE_SHA` to have a builder prepare the merge. Explicit revision selection
   runs the named steps even if their path filters would skip them. The summary records
   the checkout SHA, imported revision and step results. Use `build recipe show REPO
-  --rev REV` to inspect the import. An absent step reports `not-run`.
+  --rev REV` to inspect the import. An absent step reports `not-run` with
+  `not_run_cause: "invalid-request"`: the requester's error, which build watch leaves
+  out of triage. A valid step blocked by a missing need stays a `not-run` step.
   Gate jobs always read the current `recipe.<repo>` and refuse pinned revisions.
 
 - **BUILD-5 — Detached.** `--detach` returns a build id at once; `hgl-ai build status ID`
