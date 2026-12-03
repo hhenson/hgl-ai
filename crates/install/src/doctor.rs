@@ -59,13 +59,21 @@ impl Check {
             fix,
         }
     }
-    fn ok(name: impl Into<String>, detail: impl Into<String>) -> Self {
+    pub(crate) fn ok(name: impl Into<String>, detail: impl Into<String>) -> Self {
         Check::new(name, Level::Ok, detail, None)
     }
-    fn warn(name: impl Into<String>, detail: impl Into<String>, fix: impl Into<String>) -> Self {
+    pub(crate) fn warn(
+        name: impl Into<String>,
+        detail: impl Into<String>,
+        fix: impl Into<String>,
+    ) -> Self {
         Check::new(name, Level::Warn, detail, Some(fix.into()))
     }
-    fn fail(name: impl Into<String>, detail: impl Into<String>, fix: impl Into<String>) -> Self {
+    pub(crate) fn fail(
+        name: impl Into<String>,
+        detail: impl Into<String>,
+        fix: impl Into<String>,
+    ) -> Self {
         Check::new(name, Level::Fail, detail, Some(fix.into()))
     }
     pub fn line(&self) -> String {
@@ -93,7 +101,10 @@ mod codex;
 mod console;
 mod deps;
 mod forge;
-pub use forge::checks as forge_checks;
+pub use forge::{
+    checks as forge_checks, checks_at as forge_checks_at, checks_for as forge_checks_for,
+    checks_for_at as forge_checks_for_at,
+};
 mod host;
 mod macos;
 mod podman;
@@ -227,7 +238,13 @@ pub async fn run(sys: &dyn System, hub: &impl Hub) -> Vec<Check> {
     };
     match cfg.as_ref().map(|c| c.resolve_forge_install()) {
         Some(Ok(Some(f))) => match crate::forge::api::Client::for_install(&f) {
-            Ok(client) => out.extend(forge::checks(sys, &f, &client).await),
+            Ok(client) => {
+                let hub_store = cfg
+                    .as_ref()
+                    .and_then(|c| c.server.as_ref())
+                    .map(|srv| env.expand(&srv.store_dir));
+                out.extend(forge::checks_for(sys, &f, &client, hub_store.as_deref()).await);
+            }
             Err(e) => out.push(Check::fail("forge service", e, "check [forge_install] url")),
         },
         // A [forge_install] that does not resolve against the shared [forge] profiles is a

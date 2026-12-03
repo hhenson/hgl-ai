@@ -1103,6 +1103,14 @@ role = "bridge"
 user = "bridge-host1"
 role = "bridge"
 file = "<home>/.config/<name>/forge.token"
+
+[forge_install.backup]         # off-host backup, landing staging and reconcile (FORGE-15)
+mirror_url = "ssh://<backup-user>@<backup-host>/<backup-root>/{repo}.git"
+# public_url = "ssh://<public-user>@<public-host>/{owner}/{repo}.git"
+off_host_dir = "<backup-user>@<backup-host>:<dumps-dir>"
+# dump_dir = "<data_dir>/backup"
+# hub_store_dir = "<hub-store-dir>"
+# max_dump_age_secs = 7200
 ```
 
 1. **Install** (root, on the forge's host). `sudo hgl-ai forge install` makes the service
@@ -1238,6 +1246,23 @@ file = "<home>/.config/<name>/forge.token"
    process left running is replaced) and checks that the process answering is the previous
    executable; the error says whether that worked (`ROLLBACK FAILED` when it did not). A new LTS line is the owner's
    decision.
+5. **Backup and reconcile (FORGE-15).** When `[forge_install.backup]` is configured:
+   - `hgl-ai forge backup` takes a consistent database snapshot (and archives the hub's
+     JetStream store when on the same host), copies both to `off_host_dir`, and records
+     `latest.json`. `hgl-ai forge backup --install-timer` installs an hourly systemd timer
+     (`<product>-backup.timer`).
+   - `doctor` checks `latest.json` and fails when the newest dump is missing, corrupt,
+     or older than `max_dump_age_secs` (default two hours).
+   - Landing stages the merge commit on the second host (`mirror_url`) as `refs/landing/<change>`,
+     moves the forge's `main`, moves the second host's `main`, acknowledges (`landed.log`,
+     `landed`), and only then deletes `refs/landing/<change>`.
+   - After a restore, `hgl-ai forge reconcile` keeps landing fenced until it finishes:
+     ensures issue/PR numbering is above every hub record, task tree and staged ref (stopping
+     with `cannot satisfy` when the provider cannot), sets forge `main` to the second host's,
+     verifies recorded landings in Git, closes open PRs whose head is in `main`, reconciles
+     `public` and the release record against GitHub's `main`, takes up staged refs (opening
+     `recovered/<change>` PRs for orphans), and lists missing hub-recorded items for the
+     controller.
 
 What each user's token holds (FORGE-4). Every token also reads its own user.
 
