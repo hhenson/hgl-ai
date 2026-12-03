@@ -2,16 +2,20 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
+import type { ForgeLinks } from "./forge";
 import { OwnerTimeZone } from "./OwnerTime";
-import { ForgeWeb, StatusReports } from "./StatusReports";
+import { ForgeLinksContext, StatusReports } from "./StatusReports";
 import { TABS } from "./tables";
 
-const WEB = "https://forge.example/root";
+const LINKS: ForgeLinks = {
+  widgets: { owner: "acme", web_base: "https://forge.example/root" },
+  gadgets: { owner: "beta", web_base: "https://public.example/base" },
+};
 
-function renderReport(body: string, web: string | null = WEB) {
+function renderReport(body: string, links: ForgeLinks | null = LINKS) {
   const client = new QueryClient();
   client.setQueryData(["reports"], [{ seq: "7", at: "20261130T020000Z", sender: "controller", body }]);
-  return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(OwnerTimeZone.Provider, { value: "Asia/Dubai" }, createElement(ForgeWeb.Provider, { value: web ?? undefined }, createElement(StatusReports)))));
+  return renderToStaticMarkup(createElement(QueryClientProvider, { client }, createElement(OwnerTimeZone.Provider, { value: "Asia/Dubai" }, createElement(ForgeLinksContext.Provider, { value: links ?? undefined }, createElement(StatusReports)))));
 }
 
 it("renders status Markdown, including GFM tables and disabled tasks", () => {
@@ -24,14 +28,14 @@ it("renders status Markdown, including GFM tables and disabled tasks", () => {
   }
 });
 
-it("renders raw HTML as text and only links under the configured forge web root", () => {
-  const html = renderReport('<script>x</script>\n\n<style>x</style>\n\n<img src=x onerror=x>\n\n[ok](https://forge.example/root/acme/widgets/pull/7) [root](https://forge.example/root) [outside](https://forge.example/other) [sibling](https://forge.example/rootbound) [web](http://forge.example/root/x) [other](https://forge.example.invalid/root/x) [user](https://forge.example@elsewhere.invalid/root/x) [public](https://public.example/) [relative](/x) [bad](javascript:alert(1)) ![img](https://forge.example/root/x)');
-  for (const bad of ["<script", "<style", "<img", "javascript:", 'href="https://forge.example/other"', 'href="https://forge.example/rootbound"', "http://forge.example", "forge.example.invalid", "elsewhere.invalid", "public.example", 'href="/x"']) expect(html).not.toContain(bad);
-  for (const ok of ['href="https://forge.example/root/acme/widgets/pull/7"', 'href="https://forge.example/root"']) expect(html).toContain(ok);
-  for (const literal of ["&lt;script&gt;", "&lt;style&gt;", "&lt;img", "outside", "other", "public", "relative"]) expect(html).toContain(literal);
+it("renders raw HTML as text and only links under a repository's resolved root", () => {
+  const html = renderReport('<script>x</script>\n\n<style>x</style>\n\n<img src=x onerror=x>\n\n[ok](https://forge.example/root/acme/widgets/pull/7) [root](https://forge.example/root) [second](https://public.example/base/beta/gadgets/issues/9) [outside](https://forge.example/other) [sibling](https://forge.example/rootbound) [other-root](https://public.example/other) [web](http://forge.example/root/x) [other](https://forge.example.invalid/root/x) [user](https://forge.example@elsewhere.invalid/root/x) [relative](/x) [bad](javascript:alert(1)) ![img](https://forge.example/root/x)');
+  for (const bad of ["<script", "<style", "<img", "javascript:", 'href="https://forge.example/other"', 'href="https://forge.example/rootbound"', 'href="https://public.example/other"', "http://forge.example", "forge.example.invalid", "elsewhere.invalid", 'href="/x"']) expect(html).not.toContain(bad);
+  for (const ok of ['href="https://forge.example/root/acme/widgets/pull/7"', 'href="https://forge.example/root"', 'href="https://public.example/base/beta/gadgets/issues/9"']) expect(html).toContain(ok);
+  for (const literal of ["&lt;script&gt;", "&lt;style&gt;", "&lt;img", "outside", "other", "relative"]) expect(html).toContain(literal);
 });
 
-it("drops every link when no forge web root is configured", () => {
+it("drops every link when no repository has resolved link metadata", () => {
   const html = renderReport("[PR](https://forge.example/root/acme/widgets/pull/7)", null);
   expect(html).toContain("PR");
   expect(html).not.toContain("href=");

@@ -9,8 +9,11 @@ import { OwnerTimeZone } from "./OwnerTime";
 const session: Session = {
   user: "HPH", csrf: "csrf-test", open_questions: null,
   stale_after_secs: 3 * 86_400, hosts_ttl_secs: 120,
-  timezone: "Asia/Dubai", github_owner: "acme", github_repos: ["widgets"],
-  github_web_url: "https://forge.example/root",
+  timezone: "Asia/Dubai",
+  forge_links: {
+    widgets: { owner: "acme", web_base: "https://forge.example/root" },
+    gadgets: { owner: "beta", web_base: "https://public.example/base" },
+  },
 };
 
 const page: DecisionPage = {
@@ -67,13 +70,23 @@ it("lists decisions newest first, grouped by day, with sources and links", () =>
   expect(html).toContain("<details");
 });
 
-it("links only known repositories under the configured forge web root", () => {
+it("uses each repository's own resolved owner and web root", () => {
+  const mixed: DecisionPage = {
+    total: 1, page: 0, pages: 1, limit: 50,
+    entries: [{ ordinal: 1, source: "other", issue: "gadgets#9", body: "x" }],
+  };
+  const html = render("", mixed);
+  expect(html).toContain('href="https://public.example/base/beta/gadgets/issues/9"');
+  expect(html).not.toContain("forge.example");
+});
+
+it("links only repositories with resolved public link metadata", () => {
   const unknown: DecisionPage = {
     total: 1, page: 0, pages: 1, limit: 50,
     entries: [{ ordinal: 1, source: "other", issue: "elsewhere#5", body: "x" }],
   };
   expect(render("", unknown)).not.toContain("forge.example");
-  const unset = render("", page, { ...session, github_web_url: undefined });
+  const unset = render("", page, { ...session, forge_links: undefined });
   expect(unset).not.toContain("forge.example");
 });
 

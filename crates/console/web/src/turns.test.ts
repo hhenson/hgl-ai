@@ -9,8 +9,8 @@ import { TurnDetail, turnDuration, Turns, targetText } from "./Turns";
 const session: Session = {
   user: "HPH", csrf: "csrf-test", open_questions: null,
   stale_after_secs: 3 * 86_400, hosts_ttl_secs: 120,
-  timezone: "Asia/Dubai", github_owner: "acme", github_repos: ["hgl-ai"],
-  github_web_url: "https://forge.example/root",
+  timezone: "Asia/Dubai",
+  forge_links: { "hgl-ai": { owner: "acme", web_base: "https://forge.example/root" } },
 };
 
 const record: TurnRecord = {

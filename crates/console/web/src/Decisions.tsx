@@ -7,8 +7,8 @@ import { useQuery } from "@tanstack/react-query";
 import { getDecisions, type DecisionEntry, type Session } from "./api";
 import { Link, navigate } from "./navigation";
 import { OwnerTimeZone } from "./OwnerTime";
+import { forgeLinks } from "./forge";
 import { ownerClock, ownerDay, stampMs } from "./parse";
-import { github } from "./tables";
 import { Badge, PageHeader, type BadgeTone } from "./ui";
 
 const PAGE = 50;
@@ -61,9 +61,8 @@ function IssueLink({ issue, session }: { issue: string; session: Session | undef
   const match = /^([A-Za-z0-9_.-]+)#([1-9]\d*)$/.exec(issue);
   const repo = match?.[1];
   const n = match?.[2];
-  const known = repo !== undefined && (session?.github_repos ?? []).some((r) => r.toLowerCase() === repo.toLowerCase());
-  const href = match && repo && n ? github(session?.github_owner, session?.github_web_url).issue(repo, n) : null;
-  if (!href || !known) return <span className="decision-issue">{issue}</span>;
+  const href = match && repo && n ? forgeLinks(session?.forge_links).issue(repo, n) : null;
+  if (!href) return <span className="decision-issue">{issue}</span>;
   return (
     <a className="decision-issue" href={href}>
       {issue} <span aria-hidden="true">↗</span>

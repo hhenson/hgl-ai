@@ -43,6 +43,15 @@ pub(super) fn poster(app: &App, h: &HeaderMap, token: &str) -> Result<crate::Ses
     Ok(s)
 }
 
+/// One repository's resolved public link metadata: the owner and web root the console
+/// builds issue, pull request and commit links under. Credentials, API bases and clone
+/// URLs stay server-side.
+#[derive(Serialize)]
+pub struct ForgeLink {
+    pub owner: String,
+    pub web_base: String,
+}
+
 #[derive(Serialize)]
 pub struct SessionOut {
     /// The user's handle, never the email.
@@ -57,17 +66,34 @@ pub struct SessionOut {
     /// How long a host or builder record lives without a heartbeat. Its expiry sends a
     /// watch nothing, so the page drops a record older than this itself.
     pub hosts_ttl_secs: u64,
-    /// `[github] owner`: the page links issues and pull requests to its repositories.
-    pub github_owner: String,
     /// `[github] repos`: the page shows a landing only of one of these.
     pub github_repos: Vec<String>,
-    /// `[github] web_url`: the forge's web root; the page links issues, pull requests
-    /// and commits under it. Empty: no links.
-    pub github_web_url: String,
+    /// Resolved public per-repository link metadata (`<repo>` -> owner and web root).
+    /// Repositories absent here, or with an empty web root, link nothing.
+    pub forge_links: std::collections::BTreeMap<String, ForgeLink>,
     /// Configured names for the work classes in the backlog snapshot.
     pub work_labels: std::collections::BTreeMap<String, hgl_ai_config::WorkLabels>,
     /// `[owner] timezone`: IANA zone for display.
     pub timezone: &'static str,
+}
+
+/// The page's public link metadata from the legacy `[github]` settings: every configured
+/// repository gets the same owner and web root. The shared `[forge]` resolver replaces
+/// this projection; the session shape stays the same.
+fn public_links(github: &hgl_ai_config::Github) -> std::collections::BTreeMap<String, ForgeLink> {
+    github
+        .repos
+        .iter()
+        .map(|repo| {
+            (
+                repo.clone(),
+                ForgeLink {
+                    owner: github.owner.clone(),
+                    web_base: github.web_url.clone(),
+                },
+            )
+        })
+        .collect()
 }
 
 /// `GET /api/session`
@@ -101,9 +127,8 @@ pub async fn session_info(
             .map(|s| hgl_ai_proto::redact::single_line(&s, 2048)),
         stale_after_secs: app.cfg.stale_after().as_secs(),
         hosts_ttl_secs: hgl_ai_bus::HOSTS_TTL.as_secs(),
-        github_owner: app.cfg.github.owner.clone(),
         github_repos: app.cfg.github.repos.clone(),
-        github_web_url: app.cfg.github.web_url.clone(),
+        forge_links: public_links(&app.cfg.github),
         work_labels: app.cfg.github.work_labels.clone(),
         timezone: app.cfg.owner.timezone.name(),
     }))

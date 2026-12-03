@@ -3,6 +3,7 @@ import { createContext, useContext, useEffect } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { getReports } from "./api";
+import { forgeRoots, forgeUrl, type ForgeLinks } from "./forge";
 import { Stamp } from "./OwnerTime";
 
 const elements = ["h1", "h2", "h3", "h4", "h5", "h6", "p", "br", "ul", "ol", "li",
@@ -14,40 +15,18 @@ const cells: Components = {
   td: ({ children }) => <td>{children}</td>,
 };
 
-/** `[github] web_url`: owner text links only to the configured forge. */
-export const ForgeWeb = createContext<string | undefined>(undefined);
-
-function forgeRoot(web: string | undefined): URL | null {
-  if (!web) return null;
-  try {
-    const url = new URL(web);
-    if ((url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password) return url;
-  } catch { /* A malformed base allows no link. */ }
-  return null;
-}
-
-/** `value` when it is an http(s) URL under the forge's root, else no href. */
-function forgeUrl(value: string, root: URL | null): string | undefined {
-  if (!root) return undefined;
-  try {
-    const url = new URL(value);
-    if (url.protocol !== root.protocol || url.origin !== root.origin || url.username || url.password) return undefined;
-    const base = root.pathname.replace(/\/+$/, "");
-    if (base && url.pathname !== base && !url.pathname.startsWith(`${base}/`)) return undefined;
-    return url.href;
-  } catch { /* Relative and malformed destinations have no href. */ }
-  return undefined;
-}
+/** Resolved public per-repository link metadata: owner text links only under its roots. */
+export const ForgeLinksContext = createContext<ForgeLinks | undefined>(undefined);
 
 export function OwnerMarkdown({ children }: { children: string }) {
-  const root = forgeRoot(useContext(ForgeWeb));
+  const roots = forgeRoots(useContext(ForgeLinksContext));
   return (
     <Markdown
       remarkPlugins={[remarkGfm]}
       allowedElements={elements}
       components={cells}
       unwrapDisallowed
-      urlTransform={(value) => forgeUrl(value, root)}
+      urlTransform={(value) => forgeUrl(value, roots)}
     >
       {children}
     </Markdown>

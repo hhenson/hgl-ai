@@ -15,7 +15,7 @@ import {
 } from "./api";
 import { Link, navigate } from "./navigation";
 import { Stamp } from "./OwnerTime";
-import { github } from "./tables";
+import { forgeLinks } from "./forge";
 import { Badge, PageHeader, type BadgeTone } from "./ui";
 
 const PAGE = 50;
@@ -78,9 +78,8 @@ export function targetText(r: Pick<TurnRecord, "target">): string {
 
 function RepoIssue({ repo, issue, session }: { repo: string; issue: number; session?: Session }) {
   const label = `${repo}#${issue}`;
-  const known = (session?.github_repos ?? []).some((r) => r.toLowerCase() === repo.toLowerCase());
-  const href = issue ? github(session?.github_owner, session?.github_web_url).issue(repo, issue) : null;
-  if (!href || !known) return <span className="turn-issue">{label}</span>;
+  const href = issue ? forgeLinks(session?.forge_links).issue(repo, issue) : null;
+  if (!href) return <span className="turn-issue">{label}</span>;
   return (
     <a className="turn-issue" href={href}>
       {label} <span aria-hidden="true">↗</span>

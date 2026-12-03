@@ -7,7 +7,8 @@ import { useSyncExternalStore } from "react";
 import { stampMs } from "./parse";
 import { Stamp } from "./OwnerTime";
 import type { Store } from "./store";
-import { github, windowMinutes, type Severity } from "./tables";
+import { forgeLinks } from "./forge";
+import { windowMinutes, type Severity } from "./tables";
 
 const WORD = { ok: "On track", warn: "Watch", crit: "At risk", none: "No forecast", reset: "Window reset" } as const;
 const ICON = { ok: "✓", warn: "⚠", crit: "✗", none: "?", reset: "↺" } as const;
@@ -88,8 +89,7 @@ export function BacklogBars({ store }: { store: Store }) {
   useSyncExternalStore(store.onMeta, store.getMeta, store.getMeta);
   const labels = store.rows("labels");
   const open = store.openByRepo();
-  const owner = store.githubOwner();
-  const web = store.githubWebUrl();
+  const links = store.forgeLinks();
   if (!labels.length && !open.size) return <p className="meta mt-3">No backlog reading yet.</p>;
   const repos = [...new Set([...open.keys(), ...labels.map((l) => String(l.repo))])].sort();
   const max = Math.max(1, ...labels.map((l) => Number(l.open)));
@@ -99,7 +99,7 @@ export function BacklogBars({ store }: { store: Store }) {
       <div className="bars">
         {repos.map((repo) => {
           const rows = labels.filter((l) => l.repo === repo).sort((a, b) => Number(b.open) - Number(a.open));
-          const base = github(owner, web).issue(repo, "");
+          const base = forgeLinks(links).issue(repo, "");
           return (
             <section key={repo} className="bar-group" aria-label={`${repo}: open issues by label`}>
               <p className="m-0 mb-1 font-semibold">
