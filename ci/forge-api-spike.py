@@ -202,14 +202,22 @@ def probe_resolved(f):
         ("POST", f"{base}/pulls/{n}/reviews/{rid}/comments/{c['id']}/resolve", {}),
         ("PATCH", f"{base}/issues/comments/{c['id']}", {"resolved": True}),
     ]:
-        tries[f"{method} {path}"] = f.api(method, path, body)[0]
+        status, answer = f.api(method, path, body)
+        tries[f"{method} {path}"] = {"status": status, "answer": str(answer)[:100]}
     ev["api_write_attempts"] = tries
-    # The web route, signed in as a browser: the only place the forge resolves a conversation.
+    # A write counts only when an attempt succeeded (2xx) and the state is then seen to have
+    # changed. A 404 or 405 is no such path; a 422 is a path that rejected this body (the generic
+    # comment edit, which has no resolved field): neither is a resolve operation.
+    state = must(f.api("GET", f"{base}/pulls/{n}/reviews/{rid}/comments"), 200)[0]
+    ev["resolver_after_api_attempts"] = (state.get("resolver") or {}).get("login")
+    ev["api_set_shown"] = (any(200 <= t["status"] < 300 for t in tries.values())
+                           and ev["resolver_after_api_attempts"] is not None)
+    # The web route, signed in as a browser. Forgejo may carry no CSRF token in its pages (this
+    # release's login page named none); the request then relies on the Origin it is sent with.
     jar = http.cookiejar.CookieJar()
     op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
 
     def csrf(page):
-        # The token is in a hidden form field, a meta tag, a script's config, or the cookie.
         for pattern in (r'name="_csrf"[^>]*?value="([^"]+)"', r'value="([^"]+)"[^>]*?name="_csrf"',
                         r'name="_csrf"[^>]*?content="([^"]+)"', r'csrfToken["\']?\s*[:=]\s*["\']([^"\']+)'):
             m = re.search(pattern, page)
@@ -218,32 +226,40 @@ def probe_resolved(f):
         for cookie in jar:
             if cookie.name in ("_csrf", "csrf_token"):
                 return urllib.parse.unquote(cookie.value).split("&")[0]
-        near = [page[max(0, i.start() - 60): i.start() + 100].replace("\n", " ")
-                for i in re.finditer("csrf", page, re.I)][:3]
-        raise RuntimeError(f"no CSRF token found; the page mentions it as {near}")
+        return None
 
-    # What the API gives is already evidence: keep it if the browser steps below fail.
-    ev["settable_by_api"] = not all(s in (404, 405) for s in tries.values())
+    def post(url, fields, page):
+        token = csrf(page)
+        if token:
+            fields = {"_csrf": token, **fields}
+        req = urllib.request.Request(
+            url, urllib.parse.urlencode(fields).encode(), method="POST",
+            headers={"Origin": f.url, "Referer": f.url + "/", "Sec-Fetch-Site": "same-origin"})
+        try:
+            with op.open(req, timeout=30) as r:
+                return r.status, r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode("utf-8", "replace")
+
     try:
         page = op.open(f"{f.url}/user/login", timeout=30).read().decode()
-        form = urllib.parse.urlencode({"_csrf": csrf(page), "user_name": ADMIN, "password": PASSWORD})
-        op.open(f"{f.url}/user/login", form.encode(), timeout=30).read()
+        ev["login_page_has_csrf_token"] = csrf(page) is not None
+        status, _ = post(f"{f.url}/user/login", {"user_name": ADMIN, "password": PASSWORD}, page)
+        home = op.open(f"{f.url}/", timeout=30).read().decode()
+        ev["signed_in"] = "/user/logout" in home or "user/logout" in home.lower()
         pull_page = op.open(f"{f.url}/{ADMIN}/resolved/pulls/{n}/files", timeout=30).read().decode()
-        form = urllib.parse.urlencode({
-            "_csrf": csrf(pull_page), "origin": "diff", "action": "Resolve", "comment_id": c["id"]})
-        try:
-            ev["web_resolve_status"] = op.open(
-                f"{f.url}/{ADMIN}/resolved/issues/resolve_conversation", form.encode(), timeout=30).status
-        except urllib.error.HTTPError as e:
-            ev["web_resolve_status"] = e.code
+        status, answer = post(f"{f.url}/{ADMIN}/resolved/issues/resolve_conversation",
+                              {"origin": "diff", "action": "Resolve", "comment_id": c["id"]}, pull_page)
+        ev["web_resolve_status"] = status
+        ev["web_resolve_answer"] = answer[:100]
         after = must(f.api("GET", f"{base}/pulls/{n}/reviews/{rid}/comments"), 200)[0]
         ev["resolver_after_web"] = (after.get("resolver") or {}).get("login")
     except Exception as e:  # the web page is not a stable interface: say what stopped, keep the rest
         ev["web_step_error"] = f"{type(e).__name__}: {str(e)[:300]}"
-    # Two answers in the evidence: `settable_by_api` (the setting half) and, for the reading half,
-    # whether a resolution made in the browser shows in the API. Verified means the value was read
-    # back; unverified, that the field exists but no resolution could be made to read.
-    if ev.get("resolver_after_web") == ADMIN:
+    # verified: the state was changed by an operation that succeeded and the API then showed it;
+    # that is shown for the browser route when `resolver_after_web` names the user, and for the API
+    # only when `api_set_shown`. Anything less stays unverified: the field exists, nothing more.
+    if ev.get("resolver_after_web") == ADMIN or ev["api_set_shown"]:
         return "verified", ev
     return ("unverified" if ev["read"] else "failed"), ev
 

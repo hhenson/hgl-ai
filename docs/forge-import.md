@@ -51,21 +51,28 @@ issues are already in the 3953 (union by ID). The +131 reviews on #746 are insid
 1523 reviews. Orphan comment files in the dump: 0. An expected file marks the gap:
 `{"comments": 3952, "_gap": "one comment on an issue GitHub no longer has"}`.
 
-## Probes (a scratch Forgejo, loopback, SQLite WAL)
+## Probes (a scratch Forgejo 15.0.12, loopback, SQLite WAL)
 
-Run of the `forge-api-spike` step on linux192 at `772f41e9` (build `20261203-144820-fe7c89`,
-Forgejo 15.0.12). Two probes broke on defects of the script, which the next head fixes; they
-are not findings about the forge. The next run's results replace the "second run" column.
+Two runs of the `forge-api-spike` step on linux192. First: `772f41e9`, build
+`20261203-144820-fe7c89`; two probes broke on defects of the script. Second: `472cfeca`, build
+`20261203-145933-fa9269`. A step that passes only ran; read the per-probe result. Scope of every
+row: a disposable forge started by the step on loopback, its own scratch directory, no TLS, one
+host. Nothing here says anything about the fleet's own forge.
 
-| Probe | Question | Design rule | First run | Second run |
+| Probe | Question | Rule | First run | Second run (results of build `-fa9269`) |
 | --- | --- | --- | --- | --- |
-| `resolved` | can a review comment's resolved state be read, and set, by the API | FORGE-5 | `failed`: the script's CSRF parse broke before any result | pending |
-| `counter` | can the issue counter be raised by a supported means; is a number reused after a delete | FORGE-15 | `failed`: not reused after a delete (3 deleted, next was 4, shown); `restore-repo` was called in a form this release lacks, so the raise is untested | pending |
-| `openid` | does the forge take an OpenID Connect source, and start the flow | FORGE-14 | `unverified`: the forge refuses a source whose discovery URL does not answer (it fetches it when the source is added), so the probe now serves one | pending |
-| `rate` | API writes a second and errors at 1, 4, 16 writers | §12.11 | `verified`: 175, 159 and 39 writes a second, no errors, p99 19, 98 and 1343 ms (about 0.012 a second needed) | not repeated |
+| `resolved` | can a review comment's resolved state be read, and set, by the API | FORGE-5 | `failed`: the script's CSRF parse broke | **unverified.** The field `resolver` exists and was `null`. Four write attempts: 405, 405, 405 and 422 (a 405 is no such path; the 422 is the generic comment edit rejecting a body it does not know): none is a resolve operation and no state changed, so setting by the API is **not shown**. The browser step stopped before any mutation: this release's login page names no CSRF token. So the value is not yet seen read back |
+| `counter` | can the issue counter be raised by a supported means; is a number reused after a delete | FORGE-15 | `failed`: script defect (`restore-repo` form) | **verified.** After #3 was deleted the next issue was #4 (no reuse); after `restore-repo` of a dump holding #500, the next issue was #501 (raised) |
+| `openid` | does the forge take an OpenID Connect source, and start the flow | FORGE-14 | `unverified`: an unreachable discovery URL is refused when the source is added | **unverified.** Forge side shown: source added, offered on the login page, 307 to the provider's authorize URL with `client_id`, `redirect_uri`, `response_type`, `scope`, `state` (no `nonce`, no PKCE parameters). No id_token was issued, so no sign-in completed, and the console has no provider endpoint |
+| `rate` | API writes a second and errors at 1, 4, 16 writers | §12.11 | `verified`: 175, 159, 39 a second | **verified.** 113, 190, 41 writes a second, no errors, p99 126, 132, 1222 ms; about 0.012 a second is needed |
 
-Read from the schema (the API of 15.0.12), not run: a review comment has a read-only
-`resolver` and no path sets it; no endpoint raises the issue counter. Read from the console's
+Read from the schema of 15.0.12, not run: a review comment has a read-only `resolver` field and
+no path names a resolve operation; no endpoint raises the issue counter. Read from the console's
 source: it is a relying party only and has no OpenID provider endpoint, so the console side of
 FORGE-14 needs new work whatever the forge side shows. A SQLite benchmark
 (`ci/forge-sqlite-bench.py`, macOS) measured the engine alone at 208 to 224 commits a second.
+
+After the second run the `resolved` probe was changed (this head): it records each write
+attempt's answer, counts a write only when an attempt succeeded and the API then shows the
+state changed, and signs in without a token (sending the page's origin). That change has not
+run yet; until it does `resolved` stays unverified.
