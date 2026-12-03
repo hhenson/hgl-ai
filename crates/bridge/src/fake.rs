@@ -79,6 +79,9 @@ struct Inner {
     /// Stale `(record, rev)` snapshots returned by the next `inbox_release_get` calls
     /// (simulating JetStream KV direct-get lag behind the Raft leader).
     stale_release_reads: Mutex<VecDeque<(hgl_ai_bus::InboxRelease, u64)>>,
+    /// Stale `(payload, rev)` snapshots returned by the next `inbox_release_notice_get`
+    /// calls for `(seat, slot)` (simulating JetStream KV direct-get lag on a slot).
+    stale_notice_reads: Mutex<HashMap<(Seat, u64), VecDeque<NoticeSlotState>>>,
     release_lost_replies: Mutex<usize>,
     /// Pause right after `inbox_release_get` reads the revision (before lease confirmation).
     release_get_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
@@ -249,6 +252,23 @@ impl FakeBus {
         let mut q = g(&self.0.stale_release_reads);
         for _ in 0..n {
             q.push_back((rec.clone(), rev));
+        }
+    }
+    /// Return a lagged `(payload, rev)` snapshot from the next `n`
+    /// `inbox_release_notice_get` calls for `(seat, slot)`.
+    #[cfg(feature = "integration-tests")]
+    pub fn lag_notice_reads(
+        &self,
+        seat: &str,
+        slot: u64,
+        payload: Option<hgl_ai_bus::PendingNotice>,
+        rev: u64,
+        n: usize,
+    ) {
+        let mut map = g(&self.0.stale_notice_reads);
+        let q = map.entry((Seat::new(seat).unwrap(), slot)).or_default();
+        for _ in 0..n {
+            q.push_back((payload.clone(), rev));
         }
     }
     /// Every committed durable release record written for `seat`, oldest first.
@@ -968,7 +988,7 @@ impl BusApi for FakeBus {
         seat: &Seat,
         slot: u64,
         notice_id: &str,
-    ) -> Result<Option<hgl_ai_bus::PendingNotice>> {
+    ) -> Result<(Option<hgl_ai_bus::PendingNotice>, u64)> {
         {
             let mut failures = g(&self.0.release_read_failures);
             if *failures > 0 {
@@ -976,11 +996,18 @@ impl BusApi for FakeBus {
                 return Err(BusError::Nats("release notice unreadable".into()));
             }
         }
-        Ok(g(&self.0.release_notices)
-            .get(&(seat.clone(), slot))
-            .and_then(|(n, _)| n.as_ref())
-            .filter(|n| n.id == notice_id)
-            .cloned())
+        let (payload, rev) = if let Some(stale) = g(&self.0.stale_notice_reads)
+            .get_mut(&(seat.clone(), slot))
+            .and_then(VecDeque::pop_front)
+        {
+            stale
+        } else {
+            g(&self.0.release_notices)
+                .get(&(seat.clone(), slot))
+                .cloned()
+                .unwrap_or((None, 0))
+        };
+        Ok((payload.filter(|n| n.id == notice_id), rev))
     }
     async fn inbox_release_notice_purge(
         &self,

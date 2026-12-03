@@ -3421,3 +3421,342 @@ async fn stale_reservation_read_after_lost_phase3_reply_preserves_notice_payload
         stop(tx_b, j_b).await;
     }
 }
+
+/// r5 forge review 5816 (P1 · `inbox_record.rs:1639`): after restart with a valid
+/// committed payload at `slot_rev`, a lagged payload lookup returning an earlier absent
+/// revision (`rev = 0`) or an earlier mismatched body (`rev < slot_rev`) must retain the
+/// pending notice and retry without dropping or purging it, then deliver the notice once
+/// when reads catch up. A genuinely missing/purged slot at `rev >= slot_rev` still cleans
+/// up cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_notice_slot_read_after_restart_retains_notice_and_delivers_on_retry() {
+    use hgl_ai_bus::{NoticeReason, PendingNotice};
+
+    let controller = seat("claude");
+    for case in ["absent_rev_0", "stale_mismatched_body_below_slot_rev"] {
+        let mut h = harness();
+        headless_controller(&mut h);
+        h.opts.max_failures = 1;
+        h.opts.hub_retry = Duration::from_millis(50);
+        h.script("codex", "echo fail >&2; exit 9");
+
+        let (tx_a, j_a) = h.start(&["claude"]);
+        eventually("Bridge A adopted gen 1", || {
+            h.bus
+                .release_record("claude")
+                .and_then(|r| r.fence)
+                .is_some_and(|f| f.generation == 1)
+        })
+        .await;
+
+        let seq = h.bus.push(
+            "claude",
+            message(Kind::Note, "coord", &format!("[coord] Alert: {case}")),
+        );
+        h.bus.fail_term(seq, usize::MAX);
+        eventually(
+            "Bridge A persisted decision and notice payload in slot 0 before TERM",
+            || {
+                h.calls("codex").len() == 1
+                    && h.bus.release_notice_live("claude", 0)
+                    && h.bus
+                        .release_record("claude")
+                        .is_some_and(|r| r.decisions.contains_key(&seq) && r.notices.len() == 1)
+            },
+        )
+        .await;
+        let slot_rev = h
+            .bus
+            .release_record("claude")
+            .unwrap()
+            .notices
+            .values()
+            .next()
+            .unwrap()
+            .slot_rev;
+        assert!(slot_rev > 0, "{case}: slot_rev must be recorded");
+        stop(tx_a, j_a).await;
+
+        // Inject lagged slot reads below `slot_rev`, then restart with fresh in-memory
+        // state and allow TERM to succeed.
+        match case {
+            "absent_rev_0" => {
+                h.bus.lag_notice_reads("claude", 0, None, 0, 2);
+            }
+            "stale_mismatched_body_below_slot_rev" => {
+                let old_notice = PendingNotice {
+                    id: hgl_ai_proto::dead_letter_notice_id(&controller, 9999),
+                    reason: NoticeReason::DeadLetter,
+                    wait_for: [9999].into(),
+                    after_seq: 9999,
+                    from: controller.clone(),
+                    task: None,
+                    body: "[bridge] Dead letter: older slot occupant".into(),
+                    created_at: chrono::Utc::now(),
+                };
+                h.bus
+                    .lag_notice_reads("claude", 0, Some(old_notice), slot_rev - 1, 2);
+            }
+            _ => unreachable!(),
+        }
+        h.bus.fail_term(seq, 0);
+        let (tx_b, j_b) = h.start(&["claude"]);
+        h.bus.redeliver(
+            "claude",
+            seq,
+            message(Kind::Note, "coord", &format!("[coord] Alert: {case}")),
+        );
+        eventually(
+            "restarted bridge retained notice across lagged slot reads and sent it once",
+            || {
+                h.bus.events(seq) == [Ev::Term]
+                    && h.bus.sent_containing("[bridge] Dead letter:").len() == 1
+                    && h.bus.release_record("claude").is_some_and(|r| r.is_empty())
+                    && !h.bus.release_notice_live("claude", 0)
+            },
+        )
+        .await;
+        assert_eq!(
+            h.calls("codex").len(),
+            1,
+            "{case}: handled delivery never runs a second turn"
+        );
+        stop(tx_b, j_b).await;
+    }
+
+    // Sanity check: if slot 0 truly IS purged at `rev > slot_rev`, cleanup drops the
+    // unrecoverable notice instead of retrying forever.
+    let mut h = harness();
+    headless_controller(&mut h);
+    h.opts.hub_retry = Duration::from_millis(50);
+    let dead_id = hgl_ai_proto::dead_letter_notice_id(&controller, 777);
+    let dead = PendingNotice {
+        id: dead_id.clone(),
+        reason: NoticeReason::DeadLetter,
+        wait_for: Default::default(),
+        after_seq: 777,
+        from: controller.clone(),
+        task: None,
+        body: "[bridge] Dead letter: purged payload".into(),
+        created_at: chrono::Utc::now(),
+    };
+    let slot_rev = h.bus.set_release_notice("claude", 0, dead.clone());
+    let _purged_rev = h
+        .bus
+        .purge_release_notice_at("claude", 0, slot_rev)
+        .unwrap();
+    h.bus.set_release_record(
+        "claude",
+        hgl_ai_bus::InboxRelease {
+            fence: None,
+            decisions: Default::default(),
+            notices: [(dead_id, dead.meta(0, slot_rev))].into(),
+            reserved_slots: Default::default(),
+            purge_slots: Default::default(),
+        },
+    );
+    let (tx, j) = h.start(&["claude"]);
+    eventually(
+        "genuinely purged slot at rev > slot_rev drops unrecoverable notice and empties index",
+        || h.bus.release_record("claude").is_some_and(|r| r.is_empty()),
+    )
+    .await;
+    stop(tx, j).await;
+}
+
+/// r5 forge review 5816 (P2 · `inbox_record.rs:738`): after generation 2 restarts and
+/// claims the seat lease and index, a lagged read returning generation 1's older revision
+/// must be rejected BEFORE interpreting the fence mismatch across:
+/// - Part A: recovery (`reconcile_uncertain_release_write`),
+/// - Part B: index-CAS conflict (`put_release_record`),
+/// - Part C: cleanup conflict (`confirm_fence_ownership` in `flush_purge_slots`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_older_generation_read_does_not_displace_current_holder_across_recovery_cleanup_and_cas_conflict()
+ {
+    use hgl_ai_bus::{InboxRelease, NoticeReason, PendingNotice, ReleaseFence};
+
+    let controller = seat("claude");
+    let gen1_fence = ReleaseFence {
+        generation: 1,
+        lease_token: "prior-gen1-token".into(),
+    };
+
+    // Part A: recovery (`reconcile_uncertain_release_write`) sees gen 1's older revision.
+    {
+        let mut h = harness();
+        headless_controller(&mut h);
+        h.opts.max_failures = 1;
+        h.opts.hub_retry = Duration::from_millis(50);
+        h.script("codex", "echo fail >&2; exit 9");
+
+        let gen1_rec = InboxRelease {
+            fence: Some(gen1_fence.clone()),
+            ..Default::default()
+        };
+        let gen1_rev = h.bus.set_release_record("claude", gen1_rec.clone());
+
+        let (tx, j) = h.start(&["claude"]);
+        eventually("gen 2 adopted over gen 1", || {
+            h.bus
+                .release_record("claude")
+                .and_then(|r| r.fence)
+                .is_some_and(|f| f.generation == 2)
+        })
+        .await;
+
+        h.bus.hold_notice_puts();
+        let seq = h.bus.push(
+            "claude",
+            message(Kind::Note, "coord", "[coord] Alert: gen1 stale recovery"),
+        );
+        eventually("gen 2 paused before Phase 2 put", || {
+            h.calls("codex").len() == 1 && h.bus.notice_puts_held() == 1
+        })
+        .await;
+        h.bus.lose_release_write_replies(1);
+        h.bus.lag_release_reads(gen1_rec, gen1_rev, 2);
+        h.bus.unblock_notice_puts();
+
+        eventually(
+            "Part A: gen 2 ignored stale gen-1 recovery read, terminated seq, and sent notice",
+            || {
+                h.bus.events(seq) == [Ev::Term]
+                    && h.bus.sent_containing("[bridge] Dead letter:").len() == 1
+                    && h.bus.release_record("claude").is_some_and(|r| r.is_empty())
+                    && !h.bus.release_notice_live("claude", 0)
+            },
+        )
+        .await;
+        assert!(
+            !h.bus.lease_stops().contains_key(&controller),
+            "Part A: current gen-2 holder must not be falsely displaced by stale gen-1 read"
+        );
+        stop(tx, j).await;
+    }
+
+    // Part B: index-CAS conflict (`put_release_record`) sees gen 1's older revision.
+    {
+        let mut h = harness();
+        headless_controller(&mut h);
+        h.opts.max_failures = 1;
+        h.opts.hub_retry = Duration::from_millis(50);
+        h.script("codex", "echo fail >&2; exit 9");
+
+        let gen1_rec = InboxRelease {
+            fence: Some(gen1_fence.clone()),
+            ..Default::default()
+        };
+        let gen1_rev = h.bus.set_release_record("claude", gen1_rec.clone());
+
+        let (tx, j) = h.start(&["claude"]);
+        eventually("Part B: gen 2 adopted over gen 1", || {
+            h.bus
+                .release_record("claude")
+                .and_then(|r| r.fence)
+                .is_some_and(|f| f.generation == 2)
+        })
+        .await;
+
+        h.bus.hold_notice_puts();
+        let seq = h.bus.push(
+            "claude",
+            message(
+                Kind::Note,
+                "coord",
+                "[coord] Alert: gen1 stale CAS conflict",
+            ),
+        );
+        eventually(
+            "Part B: gen 2 reserved slot 0 and paused at Phase 2",
+            || {
+                h.calls("codex").len() == 1
+                    && h.bus.notice_puts_held() == 1
+                    && h.bus
+                        .release_record("claude")
+                        .is_some_and(|r| r.reserved_slots.get(&0) == Some(&0))
+            },
+        )
+        .await;
+        let (reserve_rec, reserve_rev) = h.bus.release_record_with_rev("claude").unwrap();
+        h.bus.lose_release_write_replies(1);
+        // 1st read (`reconcile_uncertain_release_write`) returns gen 2's reservation ->
+        // triggers `claim_cleanup_slots` CAS at `reserve_rev`, which conflicts against the
+        // committed Phase 3; 2nd read (inside `put_release_record` Conflict handler) returns
+        // gen 1's older revision!
+        h.bus.lag_release_reads(reserve_rec, reserve_rev, 1);
+        h.bus.lag_release_reads(gen1_rec, gen1_rev, 1);
+        h.bus.unblock_notice_puts();
+
+        eventually(
+            "Part B: gen 2 ignored stale gen-1 read on CAS conflict, adopted notice, and sent it",
+            || {
+                h.bus.events(seq) == [Ev::Term]
+                    && h.bus.sent_containing("[bridge] Dead letter:").len() == 1
+                    && h.bus.release_record("claude").is_some_and(|r| r.is_empty())
+                    && !h.bus.release_notice_live("claude", 0)
+            },
+        )
+        .await;
+        assert!(
+            !h.bus.lease_stops().contains_key(&controller),
+            "Part B: current gen-2 holder must not be falsely displaced on index-CAS conflict"
+        );
+        stop(tx, j).await;
+    }
+
+    // Part C: cleanup conflict (`confirm_fence_ownership` in `flush_purge_slots`) sees
+    // gen 1's older revision.
+    {
+        let mut h = harness();
+        headless_controller(&mut h);
+        h.opts.hub_retry = Duration::from_millis(50);
+
+        let orphan = PendingNotice {
+            id: hgl_ai_proto::dead_letter_notice_id(&controller, 888),
+            reason: NoticeReason::DeadLetter,
+            wait_for: [888].into(),
+            after_seq: 888,
+            from: controller.clone(),
+            task: None,
+            body: "[bridge] Dead letter: gen1 orphan for cleanup conflict".into(),
+            created_at: chrono::Utc::now(),
+        };
+        let _orphan_rev = h.bus.set_release_notice("claude", 0, orphan);
+        let gen1_rec = InboxRelease {
+            fence: Some(gen1_fence),
+            decisions: Default::default(),
+            notices: Default::default(),
+            reserved_slots: [(0, 0)].into(),
+            purge_slots: Default::default(),
+        };
+        let gen1_rev = h.bus.set_release_record("claude", gen1_rec.clone());
+
+        h.bus.hold_notice_states();
+        let (tx, j) = h.start(&["claude"]);
+        eventually(
+            "Part C: gen 2 adopted, claimed cleanup, hit purge Conflict, and paused in notice_state",
+            || h.bus.notice_states_held() == 1,
+        )
+        .await;
+        // Inject gen 1's older revision for `confirm_fence_ownership` right after
+        // `inbox_release_notice_state`.
+        h.bus.lag_release_reads(gen1_rec, gen1_rev, 1);
+        h.bus.unblock_notice_states();
+
+        eventually(
+            "Part C: gen 2 rejected stale gen-1 read, retried, purged orphan slot 0, and emptied index",
+            || {
+                !h.bus.release_notice_live("claude", 0)
+                    && h.bus
+                        .release_record("claude")
+                        .is_some_and(|r| r.is_empty())
+            },
+        )
+        .await;
+        assert!(
+            !h.bus.lease_stops().contains_key(&controller),
+            "Part C: current gen-2 holder must not be falsely displaced on cleanup conflict"
+        );
+        stop(tx, j).await;
+    }
+}

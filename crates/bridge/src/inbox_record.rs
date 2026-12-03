@@ -696,15 +696,22 @@ impl<B: BusApi> Bridge<B> {
     }
 
     /// Verify that our claimed fence still owns `inbox.release.<seat>` and our seat lease
-    /// is still held; stops the seat immediately if displaced.
+    /// is still held; rejects older lagged revisions before checking the fence, and stops
+    /// the seat immediately if displaced.
     async fn confirm_fence_ownership(
         &self,
         seat: &Arc<SeatRt>,
         st: &SeatState<B::Delivery>,
     ) -> hgl_ai_bus::Result<()> {
         let lock_name = seat_lock_key(seat.name());
-        let (remote, _) = self.bus.inbox_release_get(seat.name()).await?;
+        let (remote, remote_rev) = self.bus.inbox_release_get(seat.name()).await?;
         self.confirm_seat_lease(seat).await?;
+        if remote_rev < st.release.revision {
+            return Err(BusError::Nats(format!(
+                "stale release record read at rev {remote_rev} (local rev {})",
+                st.release.revision
+            )));
+        }
         if remote.fence != st.release.fence {
             self.mark_seat_displaced(
                 seat,
@@ -735,6 +742,12 @@ impl<B: BusApi> Bridge<B> {
         let lock_name = seat_lock_key(seat.name());
         let (remote, remote_rev) = self.bus.inbox_release_get(seat.name()).await?;
         self.confirm_seat_lease(seat).await?;
+        if remote_rev < st.release.revision {
+            return Err(BusError::Nats(format!(
+                "stale release record read at rev {remote_rev} (local rev {})",
+                st.release.revision
+            )));
+        }
         if remote.fence != st.release.fence {
             self.mark_seat_displaced(
                 seat,
@@ -748,12 +761,6 @@ impl<B: BusApi> Bridge<B> {
             return Err(BusError::LeaseLost { name: lock_name });
         }
         let mut newly_persisted = 0usize;
-        if remote_rev < st.release.revision {
-            return Err(BusError::Nats(format!(
-                "stale release record read at rev {remote_rev} (local rev {})",
-                st.release.revision
-            )));
-        }
         if remote_rev > st.release.revision {
             for id in remote.notices.keys() {
                 if !st.release.state.notices.contains_key(id)
@@ -1088,6 +1095,16 @@ impl<B: BusApi> Bridge<B> {
             Err(BusError::Conflict { .. }) => {
                 let (remote, remote_rev) = self.bus.inbox_release_get(seat.name()).await?;
                 self.confirm_seat_lease(seat).await?;
+                if remote_rev <= st.release.revision {
+                    // The leader just rejected our CAS at `st.release.revision`, so any
+                    // read at or below `st.release.revision` is lagged (including an older
+                    // generation's revision). Reject the stale read before interpreting
+                    // any fence mismatch and keep state uncertain for reconciliation.
+                    return Err(BusError::Conflict {
+                        key: hgl_ai_bus::inbox_release_key(seat.name()),
+                        expected: st.release.revision,
+                    });
+                }
                 if remote.fence.as_ref() != Some(&my_fence) {
                     self.mark_seat_displaced(
                         seat,
@@ -1100,7 +1117,7 @@ impl<B: BusApi> Bridge<B> {
                     .await;
                     return Err(BusError::LeaseLost { name: lock_name });
                 }
-                if remote_rev > st.release.revision && remote == rec {
+                if remote == rec {
                     st.release.revision = remote_rev;
                     st.release.written = Some(rec);
                     return Ok(());
@@ -1310,11 +1327,19 @@ impl<B: BusApi> Bridge<B> {
                                 .insert(notice.id.clone(), Arc::clone(notice));
                         }
                         Err(BusError::Conflict { .. }) => {
-                            self.confirm_fence_ownership(seat, st).await?;
-                            notice_err = Some(BusError::Conflict {
-                                key: hgl_ai_bus::inbox_release_notice_slot_key(seat.name(), slot),
-                                expected: expected_slot_rev,
-                            });
+                            match self.confirm_fence_ownership(seat, st).await {
+                                Ok(()) => {
+                                    notice_err = Some(BusError::Conflict {
+                                        key: hgl_ai_bus::inbox_release_notice_slot_key(
+                                            seat.name(),
+                                            slot,
+                                        ),
+                                        expected: expected_slot_rev,
+                                    });
+                                }
+                                Err(e @ BusError::LeaseLost { .. }) => return Err(e),
+                                Err(e) => notice_err = Some(e),
+                            }
                             break;
                         }
                         Err(e) => {
@@ -1629,19 +1654,34 @@ impl<B: BusApi> Bridge<B> {
                     .inbox_release_notice_get(seat.name(), slot, &id)
                     .await
                 {
-                    Ok(Some(loaded)) => {
+                    Ok((Some(loaded), _)) => {
                         let loaded = Arc::new(loaded);
                         st.release
                             .notice_bodies
                             .insert(id.clone(), Arc::clone(&loaded));
                         loaded
                     }
-                    Ok(None) => {
+                    Ok((None, observed_rev)) if observed_rev < slot_rev => {
                         tracing::warn!(
                             target: "hgl_ai_bridge",
                             seat = %seat.name(),
                             id = %id,
                             slot,
+                            observed_rev,
+                            slot_rev,
+                            "pending notice payload read lagged behind indexed slot_rev; retaining notice for retry"
+                        );
+                        failed_any = true;
+                        continue;
+                    }
+                    Ok((None, observed_rev)) => {
+                        tracing::warn!(
+                            target: "hgl_ai_bridge",
+                            seat = %seat.name(),
+                            id = %id,
+                            slot,
+                            observed_rev,
+                            slot_rev,
                             "dropping pending notice whose signed payload is missing or invalid"
                         );
                         st.release.state.notices.remove(&id);

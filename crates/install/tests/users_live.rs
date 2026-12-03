@@ -607,7 +607,7 @@ async fn inbox_release_writes_require_the_controller_bridge() {
                 .inbox_release_notice_get(&controller, 0, &notice_id)
                 .await
                 .unwrap(),
-            Some(notice.clone()),
+            (Some(notice.clone()), put_seq),
             "accounts {accounts}: controller-bridge reads back its signed notice"
         );
         let mut rec_live = rec.clone();
@@ -667,7 +667,7 @@ async fn inbox_release_writes_require_the_controller_bridge() {
                 .inbox_release_notice_get(&controller, 0, &notice_id)
                 .await
                 .unwrap(),
-            None,
+            (None, purge_seq),
             "accounts {accounts}: purged notice is gone"
         );
         let admin_seed = match hub.creds.get("hub-admin").unwrap() {
@@ -717,7 +717,7 @@ async fn inbox_release_writes_require_the_controller_bridge() {
                 .inbox_release_notice_get(&controller, 0, &notice2_id)
                 .await
                 .unwrap(),
-            Some(notice2.clone()),
+            (Some(notice2.clone()), reused_seq),
             "accounts {accounts}: reused slot payload stays intact after stale put and purge"
         );
 

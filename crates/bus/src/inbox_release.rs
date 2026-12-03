@@ -625,27 +625,28 @@ impl Bus {
             .await
     }
 
-    /// Read and authenticate one persisted pending notice payload from `slot`.
+    /// Read and authenticate one persisted pending notice payload from `slot`, returning
+    /// `(decoded_notice, observed_slot_revision)` (`(None, 0)` when absent, `(None, rev)`
+    /// when deleted, purged, unauthenticated, or holding another notice ID).
     pub async fn inbox_release_notice_get(
         &self,
         seat: &Seat,
         slot: u64,
         notice_id: &str,
-    ) -> Result<Option<PendingNotice>> {
+    ) -> Result<(Option<PendingNotice>, u64)> {
         let (target, signer) = self.release_channel()?;
         let key = inbox_release_notice_slot_key(seat, slot);
         check_state_key(&key)?;
-        let Some(m) = target
-            .scoped_kv(KV_STATE, &key)
-            .await?
-            .get(&key)
-            .await?
-            .filter(is_put)
-        else {
-            return Ok(None);
+        let Some(m) = target.scoped_kv(KV_STATE, &key).await?.get(&key).await? else {
+            return Ok((None, 0));
         };
-        Ok(decode_notice_envelope(
-            seat, &key, notice_id, &m.payload, signer,
+        let rev = m.sequence;
+        if !is_put(&m) {
+            return Ok((None, rev));
+        }
+        Ok((
+            decode_notice_envelope(seat, &key, notice_id, &m.payload, signer),
+            rev,
         ))
     }
 

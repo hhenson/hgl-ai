@@ -73,13 +73,14 @@ pub trait BusApi: Registry + Send + Sync + 'static {
         expected_revision: u64,
         notice: &hgl_ai_bus::PendingNotice,
     ) -> impl Future<Output = Result<u64>> + Send;
-    /// Read and authenticate one persisted pending notice payload from `slot`.
+    /// Read and authenticate one persisted pending notice payload from `slot`, together
+    /// with the observed KV slot revision (`0` when absent).
     fn inbox_release_notice_get(
         &self,
         seat: &Seat,
         slot: u64,
         notice_id: &str,
-    ) -> impl Future<Output = Result<Option<hgl_ai_bus::PendingNotice>>> + Send;
+    ) -> impl Future<Output = Result<(Option<hgl_ai_bus::PendingNotice>, u64)>> + Send;
     /// Compare-and-set subject-rollup purge of `slot` at `expected_revision`, reclaiming
     /// storage immediately while fencing against a displaced bridge.
     fn inbox_release_notice_purge(
@@ -282,7 +283,7 @@ impl BusApi for hgl_ai_bus::Bus {
         seat: &Seat,
         slot: u64,
         notice_id: &str,
-    ) -> Result<Option<hgl_ai_bus::PendingNotice>> {
+    ) -> Result<(Option<hgl_ai_bus::PendingNotice>, u64)> {
         hgl_ai_bus::Bus::inbox_release_notice_get(self, seat, slot, notice_id).await
     }
     async fn inbox_release_notice_purge(
