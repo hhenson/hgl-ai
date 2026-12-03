@@ -68,13 +68,27 @@ pub fn host_port(url: &str) -> Option<(String, u16)> {
     }
 }
 
-/// The user, host and explicit port of an SSH Git address (`ssh://` or scp-style).
-fn ssh_parts(url: &str) -> Option<(Option<&str>, String, Option<u16>)> {
-    let (authority, scp) = match url.split_once("://") {
-        Some(("ssh", rest)) => (rest.split('/').next()?, false),
+/// The user, host, explicit port and path of an SSH Git address (`ssh://` or scp-style). `None`
+/// when Git would read it differently from this: Git percent-decodes an `ssh://` URL before it
+/// splits it, so one with a `%` is not read here, and a `/~user` path is Git's to expand.
+fn ssh_parts(url: &str) -> Option<(Option<&str>, String, Option<u16>, &str)> {
+    if url.contains('%') {
+        return None;
+    }
+    let (authority, scp, path) = match url.split_once("://") {
+        Some(("ssh", rest)) => match rest.split_once('/') {
+            Some((a, p)) => (a, false, &url[url.len() - p.len() - 1..]),
+            None => (rest, false, ""),
+        },
         Some(_) => return None,
-        None => (url.split_once(':')?.0, true),
+        None => {
+            let (a, p) = url.split_once(':')?;
+            (a, true, p)
+        }
     };
+    if path.is_empty() || path.starts_with("/~") {
+        return None;
+    }
     let (user, hostport) = match authority.rsplit_once('@') {
         Some((u, h)) => (Some(u), h),
         None => (None, authority),
@@ -98,15 +112,31 @@ fn ssh_parts(url: &str) -> Option<(Option<&str>, String, Option<u16>)> {
     };
     // A host that starts with a dash would be read by ssh as an option.
     (!host.is_empty() && !host.starts_with('-') && user.is_none_or(|u| !u.starts_with('-')))
-        .then_some((user, host, port))
+        .then_some((user, host, port, path))
+}
+
+/// `s` as a shell word the way Git quotes the remote path it hands to the remote shell.
+fn sq_quote(s: &str) -> String {
+    let mut out = String::from("'");
+    for c in s.chars() {
+        match c {
+            '\'' => out.push_str("'\\''"),
+            '!' => out.push_str("'\\!'"),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
 }
 
 /// Where SSH would connect for an SSH Git address in this context: its own configuration decides
-/// the host and port (`HostName`, `Port`), read with `ssh -G`. `None` when that cannot be
-/// established: the ssh program is replaced (`GIT_SSH`, `GIT_SSH_COMMAND`, `core.sshCommand`), a
-/// jump host or proxy command stands between, or `ssh -G` does not answer.
+/// the host and port (`HostName`, `Port`), read with `ssh -G` given what Git gives ssh: the port,
+/// the target and the remote command (`git-upload-pack '<path>'`), so a `Match` on the command
+/// reads as it will in the fetch. `None` when that cannot be established: an address Git would
+/// read differently (see `ssh_parts`), the ssh program replaced (`GIT_SSH`, `GIT_SSH_COMMAND`,
+/// `core.sshCommand`), a jump host or proxy command between, or `ssh -G` not answering.
 fn ssh_destination(sys: &dyn System, url: &str) -> Option<(String, u16)> {
-    let (user, host, port) = ssh_parts(url)?;
+    let (user, host, port, path) = ssh_parts(url)?;
     if ["GIT_SSH", "GIT_SSH_COMMAND"]
         .iter()
         .any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()))
@@ -125,7 +155,8 @@ fn ssh_destination(sys: &dyn System, url: &str) -> Option<(String, u16)> {
         cmd = cmd.args(["-p".to_string(), p.to_string()]);
     }
     let target = user.map_or(host.clone(), |u| format!("{u}@{host}"));
-    let o = sys.query(&cmd.arg(target)).ok()?;
+    let remote = format!("git-upload-pack {}", sq_quote(path));
+    let o = sys.query(&cmd.arg(target).arg(remote)).ok()?;
     if !o.ok() || o.stdout_invalid {
         return None;
     }
@@ -369,7 +400,8 @@ binary = "/usr/local/bin/forgejo"
             if line.contains("ls-remote --get-url") {
                 Output::success(format!("{}\n", c.args.last().unwrap()))
             } else if line.starts_with("ssh -G") {
-                let target = c.args.last().unwrap();
+                // `ssh -G [-p port] target remote-command`
+                let target = &c.args[c.args.len() - 2];
                 let host = target.rsplit_once('@').map_or(target.as_str(), |(_, h)| h);
                 let port = c
                     .args
@@ -484,10 +516,15 @@ binary = "/usr/local/bin/forgejo"
                 Output::success(format!("{}\n", c.args.last().unwrap()))
             } else if line.starts_with("ssh -G") {
                 assert!(
-                    line.contains("-p 2222") && line.ends_with("git@alias.example"),
+                    line.contains("-p 2222 git@alias.example git-upload-pack '/fleet/one.git'"),
                     "{line}"
                 );
-                Output::success("hostname real.example\nport 2200\n")
+                // A `Match` on the command: only the fetch's own command lands on real.example.
+                if line.ends_with("git-upload-pack '/fleet/one.git'") {
+                    Output::success("hostname real.example\nport 2200\n")
+                } else {
+                    Output::success("hostname other.example\nport 22\n")
+                }
             } else {
                 Output::success("")
             }
@@ -520,6 +557,36 @@ binary = "/usr/local/bin/forgejo"
             let out = run(&sys, &f, &broken).await;
             assert!(out.contains("route UNKNOWN"), "{out}");
         }
+        // Git percent-decodes an ssh:// URL, and expands /~user paths: neither is read here.
+        for url in [
+            "ssh://git@alias%2eexample/fleet/one.git",
+            "ssh://git@alias.example/~user/one.git",
+            "ssh://git@alias.example",
+        ] {
+            f.clone_urls = [("one".to_string(), url.to_string())].into();
+            sys.on(|c| {
+                if c.line().contains("ls-remote --get-url") {
+                    Output::success(format!("{}\n", c.args.last().unwrap()))
+                } else if c.line().starts_with("ssh -G") {
+                    Output::success("hostname real.example\nport 22\n")
+                } else {
+                    Output::success("")
+                }
+            });
+            *sys.only_hosts.borrow_mut() = Some(vec!["real.example".to_string()]);
+            let out = run(&sys, &f, &broken).await;
+            assert!(out.contains("route UNKNOWN"), "{url}: {out}");
+        }
+        // scp-style: the path after the colon is the command's path; quotes in it are Git's.
+        assert_eq!(sq_quote("a'b!c"), "'a'\\''b'\\!'c'");
+        assert_eq!(
+            ssh_parts("git@h.example:fleet/one.git").map(|p| p.3),
+            Some("fleet/one.git")
+        );
+        assert_eq!(
+            ssh_parts("ssh://git@h.example:2222/fleet/one.git").map(|p| (p.2, p.3)),
+            Some((Some(2222), "/fleet/one.git"))
+        );
         // A replaced ssh program decides the destination, not ssh's configuration.
         sys.on(|c| {
             let line = c.line();
