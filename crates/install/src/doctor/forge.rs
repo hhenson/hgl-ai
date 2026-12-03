@@ -122,7 +122,9 @@ fn context_checks(sys: &dyn System, f: &ForgeInstall) -> Vec<Check> {
             if !o.fetch_ok {
                 bad.push("cannot fetch a fleet repository");
             }
-            if !o.route_ok {
+            if o.route_unknown {
+                bad.push("has a forge address of a kind that cannot be tested");
+            } else if !o.route_ok {
                 bad.push("cannot reach the forge's address");
             } else if !o.port_ok {
                 bad.push("reaches the forge but cannot read the port");
@@ -174,7 +176,11 @@ fn context_checks(sys: &dyn System, f: &ForgeInstall) -> Vec<Check> {
             "set [forge_install] seat_launcher to the command that runs a turn",
         ),
         (SeatAccess::Confined, Some(Ok(o)))
-            if o.credential_readable || o.fetch_ok || o.port_ok || o.route_ok =>
+            if o.credential_readable
+                || o.fetch_ok
+                || o.port_ok
+                || o.route_ok
+                || o.route_unknown =>
         {
             let mut has = Vec::new();
             if o.credential_readable {
@@ -188,6 +194,11 @@ fn context_checks(sys: &dyn System, f: &ForgeInstall) -> Vec<Check> {
             }
             if o.route_ok && !o.fetch_ok && !o.port_ok {
                 has.push("reach the forge's address (even if it cannot authenticate)");
+            }
+            if o.route_unknown {
+                has.push(
+                    "possibly reach the forge (an address of a kind this check cannot test)",
+                );
             }
             Check::fail(
                 "forge seat context",
@@ -1427,6 +1438,34 @@ role = "builder"
             seat.detail.contains("reach the forge's address"),
             "{seat:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn after_cutover_a_route_that_cannot_be_tested_is_not_a_route_that_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = client(dir.path(), "confined");
+        // A turn that has no credential and cannot fetch, with a forge address of a kind the
+        // probe cannot test and nothing else connecting: unknown, not "no route".
+        let sys = host(
+            dir.path(),
+            ALL_OK,
+            "credential unreadable\ntoken invalid\nfetch FAIL\nport FAIL\nroute UNKNOWN\n",
+        );
+        let c = contexts(&sys, &f).await;
+        let seat = by_name(&c, "forge seat context");
+        assert_eq!(seat.level, Level::Fail, "{seat:?}");
+        assert!(seat.detail.contains("cannot test"), "{seat:?}");
+        // The same on a bridge: its route is not shown to be missing, and it is named so.
+        let f = client(dir.path(), "interim");
+        let sys = host(
+            dir.path(),
+            "credential readable\ntoken ok\nfetch FAIL\nport FAIL\nroute UNKNOWN\n",
+            ALL_OK,
+        );
+        let c = contexts(&sys, &f).await;
+        let b = by_name(&c, "forge bridge context");
+        assert_eq!(b.level, Level::Fail, "{b:?}");
+        assert!(b.detail.contains("cannot be tested"), "{b:?}");
     }
 
     #[tokio::test]
