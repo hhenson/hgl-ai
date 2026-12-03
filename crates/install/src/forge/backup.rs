@@ -212,20 +212,57 @@ pub fn spawn_quiesce_watchdog_for(
     )))
 }
 
-fn recover_stale_quiesce_state(sys: &dyn System, quiesce_dir: &Path) {
+fn recover_stale_quiesce_state(sys: &dyn System, quiesce_dir: &Path) -> Result<()> {
+    recover_stale_quiesce_state_with(sys, quiesce_dir, Path::new("/proc"))
+}
+
+fn recover_stale_quiesce_state_with(
+    sys: &dyn System,
+    quiesce_dir: &Path,
+    proc_root: &Path,
+) -> Result<()> {
     let state_file = quiesce_dir.join("hub-quiesce.state");
     if sys.exists(&state_file) {
-        if let Ok(txt) = sys.read_to_string(&state_file)
-            && let Some(pid_tok) = txt.split_whitespace().next()
+        let txt = sys
+            .read_to_string(&state_file)
+            .map_err(io_at(&state_file))?;
+        if let Some(pid_tok) = txt.split_whitespace().next()
             && let Ok(pid) = pid_tok.parse::<u32>()
-            && proc_pid_is_nats_or_absent(Path::new("/proc"), pid)
         {
-            let _ = sys.run(&Cmd::new("kill").args(["-CONT", &pid.to_string()]));
+            let pid_str = pid.to_string();
+            let alive = sys
+                .run(&Cmd::new("kill").args(["-0", &pid_str]))
+                .map_err(|e| other(format!("checking suspended PID {pid} via kill -0: {e}")))?;
+            if alive.ok() {
+                if proc_root.exists() {
+                    let proc_pid = proc_root.join(&pid_str);
+                    match read_proc_comm_and_cmdline(&proc_pid) {
+                        Ok((comm, cmdline)) if is_nats_cmd(&comm, &cmdline) => {
+                            run_ok(sys, &Cmd::new("kill").args(["-CONT", &pid_str]))?;
+                        }
+                        Ok(_) => {
+                            // Recycled unrelated process; safe to remove stale marker.
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            // Exited cleanly between kill -0 and /proc read.
+                        }
+                        Err(e) => {
+                            return Err(other(format!(
+                                "cannot verify suspended PID {pid} from {} before cleanup: {e}",
+                                state_file.display()
+                            )));
+                        }
+                    }
+                } else {
+                    run_ok(sys, &Cmd::new("kill").args(["-CONT", &pid_str]))?;
+                }
+            }
         }
-        let _ = sys.remove_file(&state_file);
+        sys.remove_file(&state_file).map_err(io_at(&state_file))?;
     }
     let _ = sys.remove_file(&quiesce_dir.join("hub-quiesce.active"));
     let _ = sys.remove_file(&quiesce_dir.join("hub-quiesce.tripped"));
+    Ok(())
 }
 
 fn read_proc_comm_and_cmdline(proc_pid: &Path) -> std::io::Result<(String, Vec<String>)> {
@@ -248,14 +285,6 @@ fn is_nats_cmd(comm: &str, cmdline: &[String]) -> bool {
             .and_then(|a| Path::new(a).file_name())
             .and_then(|n| n.to_str())
             == Some("nats-server")
-}
-
-fn proc_pid_is_nats_or_absent(proc_root: &Path, pid: u32) -> bool {
-    let proc_pid = proc_root.join(pid.to_string());
-    if !proc_pid.exists() {
-        return false;
-    }
-    read_proc_comm_and_cmdline(&proc_pid).is_ok_and(|(comm, cmdline)| is_nats_cmd(&comm, &cmdline))
 }
 
 fn extract_nats_store_dir(cmdline: &[String]) -> Option<PathBuf> {
@@ -359,7 +388,39 @@ fn verify_pid_is_store_nats_server(proc_root: &Path, pid: u32, store: &Path) -> 
     Ok(())
 }
 
-/// Verify via `proc_root` (`/proc`) that no other process holds descriptors or could be writing to `store`.
+fn proc_exited(proc_pid: &Path) -> bool {
+    matches!(
+        std::fs::metadata(proc_pid),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+fn proc_disjoint_foreign(
+    proc_pid: &Path,
+    canon_store: &Path,
+    configured: Option<&Path>,
+    canon_configured: Option<&Path>,
+    self_uid: Option<u32>,
+) -> bool {
+    if canon_configured.is_some_and(|other_sd| other_sd != canon_store) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        !configured.is_some_and(|sd| sd.starts_with(canon_store))
+            && self_uid.is_some_and(|su| {
+                proc_owner(proc_pid)
+                    .is_some_and(|(pu, pg)| store_blocks_foreign_uid(canon_store, pu, pg, su))
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (proc_pid, configured, self_uid);
+        false
+    }
+}
+
+/// Verify via `proc_root` (`/proc`) that no other process holds descriptors or is configured to write `store`.
 fn verify_cold_store_via_proc(
     proc_root: &Path,
     store: &Path,
@@ -381,74 +442,109 @@ fn verify_cold_store_via_proc(
     let self_pid = std::process::id();
     #[cfg(unix)]
     let self_uid = proc_owner(&proc_root.join(self_pid.to_string())).map(|(u, _)| u);
+    #[cfg(not(unix))]
+    let self_uid: Option<u32> = None;
     let mut active = Vec::new();
-    for entry in entries {
-        let Ok(entry) = entry else { continue };
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            other(format!(
+                "cannot iterate {} to verify cold hub store {}: {e}",
+                proc_root.display(),
+                store.display()
+            ))
+        })?;
         let name = entry.file_name();
         let Some(s) = name.to_str() else { continue };
         let Ok(pid) = s.parse::<u32>() else { continue };
         if pid == self_pid || allowed_pid == Some(pid) {
             continue;
         }
+        let (comm, cmdline) = match read_proc_comm_and_cmdline(&entry.path()) {
+            Ok(v) => v,
+            Err(ie) if ie.kind() == std::io::ErrorKind::NotFound || proc_exited(&entry.path()) => {
+                continue;
+            }
+            Err(ie) => {
+                return Err(other(format!(
+                    "cannot inspect PID {pid} identity/descriptors for cold hub store {}: {ie}",
+                    store.display()
+                )));
+            }
+        };
+        let nats = is_nats_cmd(&comm, &cmdline);
+        let configured_sd = if nats {
+            extract_nats_store_dir(&cmdline)
+        } else {
+            None
+        };
+        let canon_configured = configured_sd
+            .as_deref()
+            .and_then(|p| std::fs::canonicalize(p).ok());
+        if canon_configured.as_ref() == Some(&canon_store) {
+            // Writer configured for this store even between descriptor opens.
+            active.push(pid);
+            continue;
+        }
+        let allow_inaccessible_fd = || {
+            !nats
+                || proc_exited(&entry.path())
+                || proc_disjoint_foreign(
+                    &entry.path(),
+                    &canon_store,
+                    configured_sd.as_deref(),
+                    canon_configured.as_deref(),
+                    self_uid,
+                )
+        };
         let fd_dir = entry.path().join("fd");
         match std::fs::read_dir(&fd_dir) {
             Ok(fds) => {
-                for fd in fds.flatten() {
-                    if let Ok(target) = std::fs::read_link(fd.path())
-                        && target.starts_with(&canon_store)
-                    {
-                        active.push(pid);
-                        break;
+                for fd_res in fds {
+                    let fd = match fd_res {
+                        Ok(f) => f,
+                        Err(fe)
+                            if fe.kind() == std::io::ErrorKind::NotFound
+                                || proc_exited(&entry.path()) =>
+                        {
+                            continue;
+                        }
+                        Err(fe) => {
+                            return Err(other(format!(
+                                "cannot read descriptor entry for PID {pid} on hub store {}: {fe}",
+                                store.display()
+                            )));
+                        }
+                    };
+                    match std::fs::read_link(fd.path()) {
+                        Ok(target) if target.starts_with(&canon_store) => {
+                            active.push(pid);
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(le) if le.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(le) if !allow_inaccessible_fd() => {
+                            return Err(other(format!(
+                                "cannot inspect descriptor link of nats-server PID {pid} ({le}) for hub store {}",
+                                store.display()
+                            )));
+                        }
+                        Err(_) => {}
                     }
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                let (comm, cmdline) = match read_proc_comm_and_cmdline(&entry.path()) {
-                    Ok(v) => v,
-                    Err(ie) if ie.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(ie) => {
-                        return Err(other(format!(
-                            "cannot inspect PID {pid} identity/descriptors for cold hub store {}: {ie}",
-                            store.display()
-                        )));
-                    }
-                };
-                if is_nats_cmd(&comm, &cmdline) {
-                    let configured = extract_nats_store_dir(&cmdline);
-                    let canon_other = configured
-                        .as_deref()
-                        .and_then(|p| std::fs::canonicalize(p).ok());
-                    if let Some(other_sd) = &canon_other {
-                        if other_sd == &canon_store {
-                            active.push(pid);
-                        }
-                        continue;
-                    }
-                    #[cfg(unix)]
-                    let disjoint_foreign = !configured
-                        .as_deref()
-                        .is_some_and(|sd| sd.starts_with(&canon_store))
-                        && self_uid.is_some_and(|su| {
-                            proc_owner(&entry.path()).is_some_and(|(pu, pg)| {
-                                store_blocks_foreign_uid(&canon_store, pu, pg, su)
-                            })
-                        });
-                    #[cfg(not(unix))]
-                    let disjoint_foreign = false;
-                    if !disjoint_foreign {
-                        return Err(other(format!(
-                            "cannot verify inaccessible descriptors of nats-server PID {pid} ({e}) for hub store {}",
-                            store.display()
-                        )));
-                    }
-                }
+            Err(e) if !allow_inaccessible_fd() => {
+                return Err(other(format!(
+                    "cannot verify inaccessible descriptors of nats-server PID {pid} ({e}) for hub store {}",
+                    store.display()
+                )));
             }
+            Err(_) => {}
         }
     }
     if !active.is_empty() {
         return Err(other(format!(
-            "refusing unquiesced tar of active hub store {} (open by pids {active:?})",
+            "refusing unquiesced tar of active hub store {} (open or configured by pids {active:?})",
             store.display(),
         )));
     }
@@ -462,7 +558,7 @@ fn snapshot_hub_store(
     archive: &Path,
     store: &Path,
 ) -> Result<()> {
-    recover_stale_quiesce_state(sys, quiesce_dir);
+    recover_stale_quiesce_state(sys, quiesce_dir)?;
     let pid_file = crate::nats::pid_path(store);
     if sys.exists(&pid_file) {
         let pid_text = sys.read_to_string(&pid_file).map_err(io_at(&pid_file))?;
@@ -649,7 +745,7 @@ pub fn backup_at(
         )));
     }
 
-    recover_stale_quiesce_state(sys, &dump_dir);
+    recover_stale_quiesce_state(sys, &dump_dir)?;
     sys.remove_dir_all(&staging).map_err(io_at(&staging))?;
     sys.mkdir(&staging).map_err(io_at(&staging))?;
     sys.chmod(&staging, 0o700).map_err(io_at(&staging))?;
@@ -1302,10 +1398,14 @@ pub fn backup_service(exe: &Path, config: &Path, f: &ForgeInstall, s: &ForgeServ
     let active_file = dump_dir.join("hub-quiesce.active");
     let recover_sh = format!(
         "f={st}; if [ -s \"$f\" ]; then read -r pid _ < \"$f\"; \
-         case \"$pid\" in ''|*[!0-9]*) ;; *) \
-         if [ ! -e \"/proc/$pid/comm\" ] || [ \"$(cat \"/proc/$pid/comm\" 2>/dev/null)\" = \"nats-server\" ]; then \
-         kill -CONT \"$pid\" 2>/dev/null || true; fi;; esac; \
-         rm -f \"$f\" {act}; fi",
+         case \"$pid\" in ''|*[!0-9]*) rm -f \"$f\" {act};; *) \
+         if ! kill -0 \"$pid\" 2>/dev/null; then rm -f \"$f\" {act}; \
+         elif [ -d /proc ] && [ ! -r \"/proc/$pid/comm\" ]; then \
+         if ! kill -0 \"$pid\" 2>/dev/null; then rm -f \"$f\" {act}; else exit 1; fi; \
+         elif [ -d /proc ] && [ \"$(cat \"/proc/$pid/comm\" 2>/dev/null)\" != \"nats-server\" ]; then \
+         rm -f \"$f\" {act}; \
+         elif kill -CONT \"$pid\" 2>/dev/null; then rm -f \"$f\" {act}; \
+         else exit 1; fi;; esac; fi",
         st = sh_quote(&state_file.display().to_string()),
         act = sh_quote(&active_file.display().to_string()),
     );
@@ -1727,6 +1827,41 @@ hub_store_dir = "{d}/hub-store"
 
         // Active open FD under another PID must fail cold verification.
         assert!(verify_cold_store_via_proc(&proc_root, &store, None).is_err());
+
+        // Configured writer for `store` BETWEEN descriptor opens (empty fd dir!) must still fail cold verification!
+        std::fs::remove_file(p_own.join("fd/3")).unwrap();
+        let between_fds_err = verify_cold_store_via_proc(&proc_root, &store, None).unwrap_err();
+        assert!(
+            between_fds_err.to_string().contains("4244"),
+            "configured writer between descriptor opens must fail cold check: {between_fds_err}"
+        );
+
+        // Stale quiesce recovery must preserve state/active markers if SIGCONT or proc verification fails.
+        let sys = Fake::new(dir.path(), crate::Os::Linux);
+        let q_dir = dir.path().join("quiesce");
+        std::fs::create_dir_all(&q_dir).unwrap();
+        sys.write(&q_dir.join("hub-quiesce.state"), b"4244\n", 0o600)
+            .unwrap();
+        sys.write(&q_dir.join("hub-quiesce.active"), b"9999\n", 0o600)
+            .unwrap();
+        sys.on(|c| {
+            if c.program == "kill" && c.args.first().map(String::as_str) == Some("-CONT") {
+                Output::failure(1, "EPERM resuming nats-server")
+            } else {
+                Output::success("")
+            }
+        });
+        assert!(recover_stale_quiesce_state_with(&sys, &q_dir, &proc_root).is_err());
+        assert!(
+            q_dir.join("hub-quiesce.state").exists() && q_dir.join("hub-quiesce.active").exists(),
+            "recovery markers must survive failed SIGCONT"
+        );
+        // Once SIGCONT succeeds, markers are cleanly retired.
+        sys.on(|_| Output::success(""));
+        recover_stale_quiesce_state_with(&sys, &q_dir, &proc_root).unwrap();
+        assert!(
+            !q_dir.join("hub-quiesce.state").exists() && !q_dir.join("hub-quiesce.active").exists()
+        );
 
         // Inaccessible fd dir on nats-server with ambiguous store_dir must fail cold verification.
         std::fs::remove_dir_all(&p_own).unwrap();

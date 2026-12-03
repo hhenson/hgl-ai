@@ -727,6 +727,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::PrimaryLost,
             release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
         },
     )
     .await
@@ -852,6 +853,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::PrimaryLost,
             release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
         },
     )
     .await
@@ -950,6 +952,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::PrimaryLost,
             release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
         },
     )
     .await
@@ -1021,6 +1024,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::PrimaryLost,
             release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
         },
     )
     .await
@@ -1091,6 +1095,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::PrimaryLost,
             release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
         },
     )
     .await
@@ -1212,6 +1217,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::PrimaryLost,
             release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
         },
     )
     .await
@@ -1253,6 +1259,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::PrimaryLost,
             release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
         },
     )
     .await
@@ -1294,6 +1301,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::PrimaryLost,
             release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
         },
     )
     .await
@@ -1771,6 +1779,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::PrimaryLost,
             release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
         },
     )
     .await
@@ -1805,6 +1814,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::PrimaryLost,
             release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
         },
     )
     .await
@@ -1931,6 +1941,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::PrimaryLost,
             release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
         },
     )
     .await
@@ -1959,6 +1970,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::PrimaryLost,
             release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
         },
     )
     .await
@@ -2006,6 +2018,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::PrimaryLost,
             release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
         },
     )
     .await
@@ -2118,6 +2131,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::PrimaryLost,
             release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
         },
     )
     .await
@@ -2177,6 +2191,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::PrimaryLost,
             release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
         },
     )
     .await
@@ -2234,6 +2249,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::PrimaryLost,
             release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
         },
     )
     .await
@@ -2280,6 +2296,87 @@ max_dump_age_secs = 7200
     assert!(
         rb_cutover["confirmed"].is_null(),
         "old trailer baseline must not set confirmed: {rb_cutover}"
+    );
+
+    // 2a) PrimaryLost cutover restart where both `public` refs already reached `b_trailer`,
+    // `release-back.one` still holds `pending(g1, b_trailer)`, and mirror still holds old `closed == g1`!
+    let mut rb_mid: serde_json::Value = serde_json::from_slice(
+        &bus.build_get("release-back.one")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+    )
+    .unwrap();
+    let rev_mid = bus
+        .build_get("release-back.one")
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    rb_mid["pending"] = serde_json::json!({ "from": g1, "to": b_trailer });
+    bus.build_update(
+        "release-back.one",
+        &serde_json::to_vec(&rb_mid).unwrap(),
+        rev_mid,
+    )
+    .await
+    .unwrap();
+    git(
+        &work,
+        None,
+        &[
+            "push",
+            "--force",
+            &mirror_url,
+            &format!("{g1}:refs/release/closed"),
+        ],
+    );
+    let rep_prim_mid = run_reconcile(
+        &sys,
+        &bus,
+        &client,
+        numbering.as_ref(),
+        &reconcile::ReconcileRepoConfig {
+            repo: "one",
+            owner: "fleet",
+            main_branch: "main",
+            forge_git_url: &forge_git_url,
+            lander_user: "lander",
+            lander_token: &lander_tok,
+            admin_token: &admin,
+            mirror_url: &mirror_url,
+            public_remote_url: Some(&github_remote.display().to_string()),
+            work_root: &work_root,
+            data_dir: Some(&data),
+            survivor: reconcile::SurvivingHost::PrimaryLost,
+            release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep_prim_mid.public_sha.as_deref(), Some(b_trailer.as_str()));
+    assert!(
+        git(
+            &work,
+            None,
+            &["ls-remote", &mirror_url, "refs/release/closed"]
+        )
+        .is_empty(),
+        "stale matching closed=g1 ref must be retired during interrupted cutover restart"
+    );
+    let rb_after_mid: serde_json::Value = serde_json::from_slice(
+        &bus.build_get("release-back.one")
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+    )
+    .unwrap();
+    assert!(
+        rb_after_mid.get("pending").is_none(),
+        "pending must clear after retiring closed=g1: {rb_after_mid}"
     );
 
     // 2) Update 11 cutover restart boundary & SecondHostLost reseeding from hub `pending` + missing mirror!
@@ -2332,6 +2429,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::SecondHostLost,
             release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
         },
     )
     .await
@@ -2381,6 +2479,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::PrimaryLost,
             release_provider: reconcile::ReleaseProvider::GitHub,
+            controller_seat: None,
         },
     )
     .await
@@ -2453,6 +2552,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::PrimaryLost,
             release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
         },
     )
     .await
@@ -2516,6 +2616,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::PrimaryLost,
             release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
         },
     )
     .await
@@ -2565,6 +2666,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::PrimaryLost,
             release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
         },
     )
     .await
@@ -2579,6 +2681,51 @@ max_dump_age_secs = 7200
         true,
         "reconcile retry must preserve operator's independent archive after pass-1 unarchive"
     );
+
+    // Seed `"attempted"` hub state while repo is archived (crash between unarchive mutation & hub delete +
+    // subsequent operator archive): reconcile MUST stop cleanly and preserve `archived == true`!
+    bus.state_put(&staging::restore_archive_key("one"), "attempted")
+        .await
+        .unwrap();
+    let ambig_stop = run_reconcile(
+        &sys,
+        &bus,
+        &client,
+        numbering.as_ref(),
+        &reconcile::ReconcileRepoConfig {
+            repo: "one",
+            owner: "fleet",
+            main_branch: "main",
+            forge_git_url: &forge_git_url,
+            lander_user: "lander",
+            lander_token: &lander_tok,
+            admin_token: &admin,
+            mirror_url: &mirror_url,
+            public_remote_url: Some(&github_remote.display().to_string()),
+            work_root: &work_root,
+            data_dir: Some(&data),
+            survivor: reconcile::SurvivingHost::PrimaryLost,
+            release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(ambig_stop, reconcile::ReconcileError::Stopped { .. }),
+        "ambiguous attempted unarchive while archived must stop cleanly: {ambig_stop:?}"
+    );
+    assert_eq!(
+        client
+            .send(Req::get("/repos/fleet/one", &admin))
+            .await
+            .unwrap()
+            .json()
+            .unwrap()["archived"],
+        true,
+        "ambiguous attempted unarchive stop must preserve archived == true"
+    );
+
     client
         .send(Req::with(
             "PATCH",
@@ -2588,6 +2735,38 @@ max_dump_age_secs = 7200
         ))
         .await
         .unwrap();
+    // Once unarchived manually, retry consumes stale `"attempted"` marker cleanly and completes!
+    run_reconcile(
+        &sys,
+        &bus,
+        &client,
+        numbering.as_ref(),
+        &reconcile::ReconcileRepoConfig {
+            repo: "one",
+            owner: "fleet",
+            main_branch: "main",
+            forge_git_url: &forge_git_url,
+            lander_user: "lander",
+            lander_token: &lander_tok,
+            admin_token: &admin,
+            mirror_url: &mirror_url,
+            public_remote_url: Some(&github_remote.display().to_string()),
+            work_root: &work_root,
+            data_dir: Some(&data),
+            survivor: reconcile::SurvivingHost::PrimaryLost,
+            release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        bus.state_get(&staging::restore_archive_key("one"))
+            .await
+            .unwrap()
+            .is_none(),
+        "successful post-unarchive pass must consume attempted state key"
+    );
     let _ = std::fs::remove_file(&marker_file);
     staging::clear_reconcile_fence(&bus, "one").await.unwrap();
 
@@ -2692,6 +2871,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::PrimaryLost,
             release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
         },
     )
     .await
@@ -2843,6 +3023,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::PrimaryLost,
             release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
         },
     )
     .await
@@ -2886,6 +3067,7 @@ max_dump_age_secs = 7200
             data_dir: Some(&data),
             survivor: reconcile::SurvivingHost::PrimaryLost,
             release_provider: reconcile::ReleaseProvider::Forge,
+            controller_seat: None,
         },
     )
     .await

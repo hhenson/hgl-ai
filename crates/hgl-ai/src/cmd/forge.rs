@@ -232,6 +232,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
             };
             let multi_repo = repos.len() > 1;
             let data_dir = std::path::PathBuf::from(&s.data_dir);
+            let controller_seat = cfg.controller()?.to_string();
             for r in repos {
                 let forge_git_url = f.clone_url(&r);
                 let mirror_url = b.mirror_url_for(f.owner(), &r);
@@ -266,6 +267,7 @@ pub async fn run(ctx: &Ctx, args: Args) -> anyhow::Result<i32> {
                             }
                         },
                         release_provider: repo_provider,
+                        controller_seat: Some(&controller_seat),
                     },
                 )
                 .await?;

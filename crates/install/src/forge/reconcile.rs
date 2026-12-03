@@ -304,6 +304,8 @@ pub struct ReconcileRepoConfig<'a> {
     pub survivor: SurvivingHost,
     /// Configured active release provider (`Forge` by default; `GitHub` after cut-over back).
     pub release_provider: ReleaseProvider,
+    /// Configured controller seat (`[github] controller`, default when `None`).
+    pub controller_seat: Option<&'a str>,
 }
 
 #[derive(Debug, Default)]
@@ -1292,9 +1294,9 @@ async fn plan_public_and_release_reconcile(
         ));
     }
     let effective_cutover = cutover.or_else(|| {
-        (cfg.survivor == SurvivingHost::SecondHostLost)
-            .then_some(pending_cutover)
-            .flatten()
+        pending_cutover.filter(|(pg, _)| {
+            cfg.survivor == SurvivingHost::SecondHostLost || closed.as_deref() == Some(pg.as_str())
+        })
     });
 
     if effective_cutover.is_some() && closing.is_some() {
@@ -1377,6 +1379,14 @@ async fn plan_public_and_release_reconcile(
                 "surviving host missing public for cutover".into(),
             ));
         }
+        // Retire any matching old `closed == G` marker BEFORE deleting `cutover/<G>` so a crash never
+        // leaves both `public == B` + `closed == G` without cutover intent on a mirror.
+        if forge_rel.closed.as_deref() == Some(g.as_str()) {
+            plan.forge_delete_release.push("closed".into());
+        }
+        if mirror_rel.closed.as_deref() == Some(g.as_str()) {
+            plan.mirror_delete_release.push("closed".into());
+        }
         let mirror_had_cutover =
             mirror_rel.cutovers.get(&g).map(String::as_str) == Some(b.as_str());
         let mirror_needs_public = mirror_public.as_deref() != Some(b.as_str());
@@ -1397,12 +1407,6 @@ async fn plan_public_and_release_reconcile(
         }
         if forge_rel.cutovers.contains_key(&g) {
             plan.forge_delete_release.push(format!("cutover/{g}"));
-        }
-        if forge_rel.closed.as_deref() == Some(g.as_str()) {
-            plan.forge_delete_release.push("closed".into());
-        }
-        if mirror_rel.closed.as_deref() == Some(g.as_str()) {
-            plan.mirror_delete_release.push("closed".into());
         }
         record.baseline = Some(b.clone());
         record.initial_public = Some(b.clone());
@@ -2528,11 +2532,17 @@ async fn ensure_landing_acked(
             )
         });
 
-    let sender_name = landing_val
-        .as_ref()
-        .and_then(|v| v.get("sender").and_then(Value::as_str))
-        .filter(|s| Seat::new(s.to_string()).is_ok())
+    let sender_name = cfg
+        .controller_seat
+        .filter(|s| Seat::new((*s).to_string()).is_ok())
         .map(str::to_string)
+        .or_else(|| {
+            landing_val
+                .as_ref()
+                .and_then(|v| v.get("sender").and_then(Value::as_str))
+                .filter(|s| Seat::new((*s).to_string()).is_ok())
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| hgl_ai_config::Github::default().controller);
     let sender = Seat::new(sender_name).map_err(|e| other(e.to_string()))?;
     let mut n = Note::new(sender, Seat::broadcast(), Kind::Landed, body);
@@ -2595,11 +2605,54 @@ async fn reconcile_with_lease(
         bus.state_put(&ra_key, "1").await?;
         clear_restore_archive_marker(sys, dir, cfg.repo)?;
     }
-    if bus.state_get(&ra_key).await?.is_some() {
-        ensure_repo_unarchived(http, cfg).await?;
-        bus.state_del(&ra_key).await?;
+    if let Some(entry) = bus.state_get(&ra_key).await? {
+        if entry.value.trim() == "attempted" {
+            if repo_is_archived(http, cfg).await? {
+                return Err(ReconcileError::Stopped {
+                    reason: format!(
+                        "prior restore-unarchive attempt on {} had an ambiguous outcome and repository is now archived",
+                        cfg.repo
+                    ),
+                    controller_lines: vec![format!(
+                        "reconcile stopped ({}): prior restore-unarchive attempt on {} needs operator confirmation while archived",
+                        cfg.repo, cfg.repo
+                    )],
+                });
+            }
+            bus.state_del(&ra_key).await?;
+        } else if !repo_is_archived(http, cfg).await? {
+            bus.state_del(&ra_key).await?;
+        } else {
+            // Persist `"attempted"` BEFORE the API mutation so any crash/retry never replays unarchive
+            // over a subsequent independent operator archive.
+            bus.state_put(&ra_key, "attempted").await?;
+            ensure_repo_unarchived(http, cfg).await?;
+            bus.state_del(&ra_key).await?;
+        }
     }
     reconcile_locked(sys, bus, http, lease, numbering, cfg).await
+}
+
+fn push_create_only_branch(
+    sys: &dyn System,
+    git_dir: &Path,
+    cfg: &ReconcileRepoConfig<'_>,
+    branch: &str,
+    sha: &str,
+) -> Result<()> {
+    let absent_lease = format!("--force-with-lease=refs/heads/{branch}:");
+    run_git(
+        sys,
+        git_dir,
+        Some((cfg.lander_user, cfg.lander_token)),
+        &[
+            "push",
+            &absent_lease,
+            cfg.forge_git_url,
+            &format!("{sha}:refs/heads/{branch}"),
+        ],
+    )?;
+    Ok(())
 }
 
 async fn reconcile_locked(
@@ -2991,15 +3044,12 @@ async fn reconcile_locked(
                         lease
                             .confirm("reconstruct missing open PR source branch")
                             .await?;
-                        run_git(
+                        push_create_only_branch(
                             sys,
                             &git_dir,
-                            Some((cfg.lander_user, cfg.lander_token)),
-                            &[
-                                "push",
-                                cfg.forge_git_url,
-                                &format!("{staged_head}:refs/heads/{}", open_pr.head_ref),
-                            ],
+                            cfg,
+                            &open_pr.head_ref,
+                            staged_head,
                         )?;
                     }
                 }
@@ -3094,18 +3144,7 @@ async fn reconcile_locked(
             None => {
                 check_operator_archive(&format!("push recovered branch {rec_branch}"))?;
                 lease.confirm("push missing recovered branch").await?;
-                let absent_lease = format!("--force-with-lease=refs/heads/{rec_branch}:");
-                run_git(
-                    sys,
-                    &git_dir,
-                    Some((cfg.lander_user, cfg.lander_token)),
-                    &[
-                        "push",
-                        &absent_lease,
-                        cfg.forge_git_url,
-                        &format!("{head_sha}:refs/heads/{rec_branch}"),
-                    ],
-                )?;
+                push_create_only_branch(sys, &git_dir, cfg, &rec_branch, &head_sha)?;
             }
         }
 
@@ -3517,5 +3556,84 @@ admin_token_file = "{d}/admin.token"
         );
         let nums: Vec<u64> = rec.hub_numbers.keys().copied().collect();
         assert_eq!(nums, vec![42040, 42041, 42043]);
+    }
+
+    #[test]
+    fn push_create_only_branch_creates_once_and_refuses_concurrent_ancestor() {
+        let td = tempfile::tempdir().unwrap();
+        let remote = td.path().join("remote.git");
+        let work = td.path().join("work");
+        let work_root = td.path().join("wr");
+        let cfg_file = td.path().join("cfg.toml");
+        std::fs::write(&cfg_file, "").unwrap();
+        let sys = crate::sys::RealSystem::new(crate::env::Env::from_process(cfg_file).unwrap());
+        let g = |dir: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@users.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        g(&remote, &["init", "--bare", "--initial-branch=main"]);
+        g(&work, &["init", "--initial-branch=main"]);
+        std::fs::write(work.join("a"), "1\n").unwrap();
+        g(&work, &["add", "a"]);
+        g(&work, &["commit", "-m", "c1"]);
+        let c1 = g(&work, &["rev-parse", "HEAD"]);
+        std::fs::write(work.join("b"), "2\n").unwrap();
+        g(&work, &["add", "b"]);
+        g(&work, &["commit", "-m", "c2"]);
+        let c2 = g(&work, &["rev-parse", "HEAD"]);
+
+        let remote_url = remote.display().to_string();
+        let rcfg = ReconcileRepoConfig {
+            repo: "one",
+            owner: "fleet",
+            main_branch: "main",
+            forge_git_url: &remote_url,
+            lander_user: "lander",
+            lander_token: "tok",
+            admin_token: "tok",
+            mirror_url: &remote_url,
+            public_remote_url: None,
+            work_root: &work_root,
+            data_dir: None,
+            survivor: SurvivingHost::PrimaryLost,
+            release_provider: ReleaseProvider::Forge,
+            controller_seat: None,
+        };
+        // Absent branch creates cleanly via `--force-with-lease=refs/heads/feat-race:`.
+        push_create_only_branch(&sys, &work, &rcfg, "feat-race", &c2).unwrap();
+        assert_eq!(g(&remote, &["rev-parse", "refs/heads/feat-race"]), c2);
+
+        // Concurrently created branch at ancestor `c1` must NOT be fast-forwarded or overwritten.
+        g(
+            &work,
+            &[
+                "push",
+                &remote_url,
+                &format!("{c1}:refs/heads/feat-concurrent"),
+            ],
+        );
+        assert!(push_create_only_branch(&sys, &work, &rcfg, "feat-concurrent", &c2).is_err());
+        assert_eq!(g(&remote, &["rev-parse", "refs/heads/feat-concurrent"]), c1);
     }
 }

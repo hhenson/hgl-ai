@@ -243,7 +243,7 @@ async fn spawn_split_route_proxy(
                 let target = parts.next().unwrap_or("");
                 let version = parts.next().unwrap_or("HTTP/1.1");
 
-                let rewritten_target = if method == "PATCH"
+                let rewritten_target = if method == "GET"
                     && target == "/custom-api/v1/repos/fleet/one"
                     && fail_first.swap(false, Ordering::SeqCst)
                 {
