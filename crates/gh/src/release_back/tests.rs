@@ -3060,6 +3060,16 @@ async fn live_release_lease_renews_past_max_age_and_fences_displaced_writer() {
             ReleaseStore::save_record(&self.inner, repo, record, expected_revision)
         }
 
+        fn save_record_fenced<'a>(
+            &'a self,
+            repo: &'a str,
+            record: &'a ReleaseBackRecord,
+            expected_revision: u64,
+            lease: &'a ReleaseLease,
+        ) -> BoxFuture<'a, Result<u64>> {
+            ReleaseStore::save_record_fenced(&self.inner, repo, record, expected_revision, lease)
+        }
+
         fn acquire_release_lease<'a>(
             &'a self,
             repo: &'a str,
@@ -3105,6 +3115,16 @@ async fn live_release_lease_renews_past_max_age_and_fences_displaced_writer() {
                 expected_revision: u64,
             ) -> BoxFuture<'a, Result<u64>> {
                 self.0.save_record(repo, record, expected_revision)
+            }
+            fn save_record_fenced<'a>(
+                &'a self,
+                repo: &'a str,
+                record: &'a ReleaseBackRecord,
+                expected_revision: u64,
+                lease: &'a ReleaseLease,
+            ) -> BoxFuture<'a, Result<u64>> {
+                self.0
+                    .save_record_fenced(repo, record, expected_revision, lease)
             }
             fn acquire_release_lease<'a>(
                 &'a self,
@@ -3215,10 +3235,9 @@ async fn live_release_lease_renews_past_max_age_and_fences_displaced_writer() {
     let pub_port = ScriptedPort::new([("live-disp", public.url())]);
 
     struct LiveDisplacingStore<'a> {
-        bus: &'a hgl_ai_bus::Bus,
         inner: BusReleaseStore<'a>,
         transferred: AtomicBool,
-        replacement: Mutex<Option<hgl_ai_bus::Lease>>,
+        replacement: Mutex<Option<ReleaseLease>>,
     }
 
     impl ReleaseStore for LiveDisplacingStore<'_> {
@@ -3230,8 +3249,8 @@ async fn live_release_lease_renews_past_max_age_and_fences_displaced_writer() {
                 let res = self.inner.load_record(repo).await?;
                 if !self.transferred.swap(true, Ordering::SeqCst) {
                     let replacement = self
-                        .bus
-                        .lock_take_over(&lease_key(repo), "replacement", "orig-live")
+                        .inner
+                        .take_over_release_lease(repo, "replacement", "orig-live")
                         .await
                         .unwrap();
                     *self.replacement.lock().unwrap() = Some(replacement);
@@ -3247,6 +3266,16 @@ async fn live_release_lease_renews_past_max_age_and_fences_displaced_writer() {
             expected_revision: u64,
         ) -> BoxFuture<'a, Result<u64>> {
             ReleaseStore::save_record(&self.inner, repo, record, expected_revision)
+        }
+
+        fn save_record_fenced<'a>(
+            &'a self,
+            repo: &'a str,
+            record: &'a ReleaseBackRecord,
+            expected_revision: u64,
+            lease: &'a ReleaseLease,
+        ) -> BoxFuture<'a, Result<u64>> {
+            ReleaseStore::save_record_fenced(&self.inner, repo, record, expected_revision, lease)
         }
 
         fn acquire_release_lease<'a>(
@@ -3267,7 +3296,6 @@ async fn live_release_lease_renews_past_max_age_and_fences_displaced_writer() {
     }
 
     let live_disp = LiveDisplacingStore {
-        bus: &bus,
         inner: BusReleaseStore::new(&bus),
         transferred: AtomicBool::new(false),
         replacement: Mutex::new(None),
@@ -3683,6 +3711,61 @@ async fn restore_rejects_invalid_release_parent_layouts_and_accepts_valid_squash
     assert!(err.contains("invalid release parent layout"), "{err}");
     assert!(store3.load_record("alpha").await.unwrap().is_none());
 
+    // 3b. Raw commit with duplicate two parents (`[m1, m1]`) -> MUST FAIL!
+    //     (`git commit-tree -p X -p X` deduplicates parents, so construct the raw commit object.)
+    let pub_dup = GitFixture::new("parent-pub-dup2");
+    pub_dup.seed_from(&fork);
+    let raw_dup_commit = format!(
+        "tree {m1_tree}\nparent {m1}\nparent {m1}\nauthor Test <test@example.invalid> 0 +0000\ncommitter Test <test@example.invalid> 0 +0000\n\n{msg}"
+    );
+    let mut hash_cmd = std::process::Command::new("git")
+        .current_dir(&pub_dup.bare)
+        .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        hash_cmd
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(raw_dup_commit.as_bytes())
+            .unwrap();
+    }
+    let hash_out = hash_cmd.wait_with_output().unwrap();
+    assert!(hash_out.status.success());
+    let dup_tip = String::from_utf8(hash_out.stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    run_git(&pub_dup.bare, &["update-ref", "refs/heads/main", &dup_tip]);
+    run_git(
+        &fork.bare,
+        &[
+            "fetch",
+            "-q",
+            &pub_dup.url(),
+            "+refs/heads/main:refs/heads/public",
+        ],
+    );
+    let store_dup = MemoryReleaseStore::new();
+    let err = ensure_baseline(
+        &fork_port,
+        &ScriptedPort::new([("alpha", pub_dup.url())]),
+        &store_dup,
+        "alpha",
+        "main",
+        None,
+        "restore-dup2",
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("invalid release parent layout"), "{err}");
+    assert!(store_dup.load_record("alpha").await.unwrap().is_none());
+
     // 4. One parent (`[c0]`) -> valid Squash restore!
     let (pub1, tip1) = run_restore_case("one", &[&c0]);
     let store1 = MemoryReleaseStore::new();
@@ -3889,4 +3972,281 @@ async fn lost_record_at_old_full_release_vs_genuine_current_epoch_release() {
     let rec_ahead = store2.load_record("alpha").await.unwrap().unwrap().0;
     assert_eq!(rec_ahead.baseline.as_deref(), Some(r1_sha.as_str()));
     assert!(rec_ahead.confirmed.is_none());
+}
+
+/// Review 5859 P1 #1 (`release_back.rs:753, :972`):
+/// Both committing operations (`HGL_BUILD` record write AND fork Git `refs/heads/public` push)
+/// MUST be bound to the lease ownership epoch so an already-dispatched write from a displaced
+/// holder cannot succeed across lease transfer — even on an empty destination.
+#[tokio::test]
+async fn fenced_inflight_record_write_and_atomic_git_push_reject_displaced_holder_on_empty_dest() {
+    use super::git::ReleaseWorkspace;
+    use super::store::{LeaseIdentity, record_key};
+    use crate::Error;
+
+    // Part A: Bare Git atomic epoch-fenced push (`refs/release/epoch` + `refs/heads/public`).
+    // Holder 1 installs gen 1 epoch E1, pauses before pushing `refs/heads/public` (absent).
+    // Holder 2 takes over and installs gen 2 epoch E2.
+    // Holder 1's already-dispatched atomic push MUST fail with `Error::LeaseLost` and leave
+    // `refs/heads/public` absent; Holder 1 cannot re-install gen 1 over gen 2; Holder 2 succeeds.
+    let fork = GitFixture::new("git-fence-fork");
+    let c0 = fork.commit_file("a.txt", "0\n", "import");
+    let fork_ep = GitEndpoint::unauthenticated(fork.url());
+
+    let ws1 = ReleaseWorkspace::new().await.unwrap();
+    ws1.fetch_branch(&fork_ep, "main", "refs/remotes/fork/main")
+        .await
+        .unwrap();
+    let ws2 = ReleaseWorkspace::new().await.unwrap();
+    ws2.fetch_branch(&fork_ep, "main", "refs/remotes/fork/main")
+        .await
+        .unwrap();
+
+    let id1 = LeaseIdentity {
+        holder: "holder-1".into(),
+        generation: 1,
+        locks: "test-locks".into(),
+    };
+    let id2 = LeaseIdentity {
+        holder: "holder-2".into(),
+        generation: 2,
+        locks: "test-locks".into(),
+    };
+
+    let e1 = ws1.install_fork_epoch(&fork_ep, &id1, &c0).await.unwrap();
+    let e2 = ws2.install_fork_epoch(&fork_ep, &id2, &c0).await.unwrap();
+    assert_ne!(e1, e2);
+
+    // Stale Holder 1's already-dispatched atomic push on an empty `refs/heads/public` MUST fail.
+    let err = ws1
+        .push_ref_fenced(&fork_ep, &c0, "refs/heads/public", "", &id1, &e1)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::LeaseLost(_)),
+        "displaced atomic push must fail with Error::LeaseLost, got {err:?}"
+    );
+    assert!(
+        fork.public_ref().is_none(),
+        "displaced atomic push must leave empty refs/heads/public untouched"
+    );
+
+    // Stale Holder 1 attempting to re-install gen 1 over gen 2 MUST also be refused.
+    let reinstall_err = ws1
+        .install_fork_epoch(&fork_ep, &id1, &c0)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(reinstall_err, Error::LeaseLost(_)),
+        "stale gen 1 install over gen 2 must fail with Error::LeaseLost, got {reinstall_err:?}"
+    );
+
+    // Active Holder 2 succeeds cleanly with E2.
+    ws2.push_ref_fenced(&fork_ep, &c0, "refs/heads/public", "", &id2, &e2)
+        .await
+        .unwrap();
+    assert_eq!(fork.public_ref().as_deref(), Some(c0.as_str()));
+
+    // Part B: Live JetStream `HGL_BUILD` fenced publish paused AFTER confirm/snapshot and
+    // RIGHT BEFORE JetStream publish while Holder 2 takes over the lease and installs gen 2.
+    let Some(hub) = crate::live_tests::hub() else {
+        return;
+    };
+    let bus = hgl_ai_bus::Bus::connect_url(hub.url_for_test(), None)
+        .await
+        .unwrap();
+    bus.provision().await.unwrap();
+    let store = BusReleaseStore::new(&bus);
+
+    let l1 = store
+        .acquire_release_lease("fenced-rec", "holder-1")
+        .await
+        .unwrap();
+    let fence1 = l1
+        .bus_fence()
+        .expect("live lease must carry installed HGL_BUILD fence")
+        .clone();
+    let rec1 = ReleaseBackRecord::from_baseline(&c0);
+    let bytes1 = serde_json::to_vec(&rec1).unwrap();
+    let rec_key = record_key("fenced-rec");
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    let bus_writer = hgl_ai_bus::Bus::connect_url(hub.url_for_test(), None)
+        .await
+        .unwrap();
+    let key_writer = rec_key.clone();
+    let mut entered_tx = Some(entered_tx);
+    let mut resume_rx = Some(resume_rx);
+    let writer_task = tokio::spawn(async move {
+        bus_writer
+            .release_build_fenced_put_with_hook(&fence1, &key_writer, &bytes1, 0, move || {
+                let tx = entered_tx.take();
+                let rx = resume_rx.take();
+                async move {
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                }
+            })
+            .await
+    });
+
+    // Wait until Holder 1 has verified its epoch + empty destination and is poised to publish.
+    entered_rx.await.unwrap();
+
+    // Holder 2 takes over the lease -> installs generation 2 epoch in `HGL_BUILD/release-back.e.fenced-rec`.
+    let l2 = store
+        .take_over_release_lease("fenced-rec", "holder-2", "holder-1")
+        .await
+        .unwrap();
+
+    // Resume Holder 1's in-flight publish -> JetStream MUST reject via `Nats-Expected-Last-Sequence`
+    // and return `BusError::LeaseLost` while leaving `HGL_BUILD/release-back.fenced-rec` EMPTY!
+    let _ = resume_tx.send(());
+    let put_res = writer_task.await.unwrap();
+    assert!(
+        matches!(put_res, Err(hgl_ai_bus::BusError::LeaseLost { .. })),
+        "in-flight fenced publish from displaced holder must fail with LeaseLost, got {put_res:?}"
+    );
+    assert!(
+        store.load_record("fenced-rec").await.unwrap().is_none(),
+        "displaced in-flight write must leave empty HGL_BUILD record absent"
+    );
+
+    // Holder 2's fenced write succeeds cleanly on the empty destination.
+    let rev = store
+        .save_record_fenced("fenced-rec", &rec1, 0, &l2)
+        .await
+        .unwrap();
+    assert!(rev > 0);
+    assert_eq!(
+        store.load_record("fenced-rec").await.unwrap().unwrap().0,
+        rec1
+    );
+
+    // Holder 1's save_record_fenced is also rejected cleanly.
+    let stale_err = store
+        .save_record_fenced("fenced-rec", &rec1, rev, &l1)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(stale_err, Error::LeaseLost(_)),
+        "stale save_record_fenced must fail with Error::LeaseLost, got {stale_err:?}"
+    );
+
+    let _ = l1.release().await;
+    let _ = l2.release().await;
+}
+
+/// Review 5859 P1 #2 (`release_back.rs:1233`):
+/// After a confirmed full release `P`, fast-forwarding fork `main` to `P` and running
+/// `prepare_release(History::Squash)` produces a valid 1-parent squash commit `R` with parent `[P]`
+/// and `Fork-Commit: P` (while `History::Full` refuses duplicate parents `[P, P]`).
+/// Losing the record after publishing `R` MUST restore `ConfirmedRelease { R, P, History::Squash }`.
+#[tokio::test]
+async fn squash_after_fast_forward_to_full_release_round_trips_through_restore() {
+    let fork = GitFixture::new("ff-squash-fork");
+    let public = GitFixture::new("ff-squash-pub");
+    let store = MemoryReleaseStore::new();
+    fork.commit_file("a.txt", "0\n", "cutover");
+    seed_cutover_baseline("alpha", &fork, &public, &store);
+
+    let (m1, _) = fork.merge_feature(
+        "f1",
+        &[("a.txt", "1\n", "feat 1")],
+        "Merge pull request #1 from f1",
+    );
+    let fork_port = ScriptedPort::new([("alpha", fork.url())]);
+    let pub_port = ScriptedPort::new([("alpha", public.url())]);
+    let id = test_identity();
+    let fleet = vec!["alpha".to_string()];
+    let repo_pins = BTreeMap::new();
+    let opts = |history| PrepareOpts {
+        repo: "alpha",
+        history,
+        identity: &id,
+        now: fixed_time(),
+        branch: "main",
+        fleet_repos: &fleet,
+        wrapper: "",
+        wrapper_pins: &[],
+        repo_pins: &repo_pins,
+        known_owners: &[],
+        legacy_archive: None,
+    };
+
+    // 1. Confirm a full release `P` for `m1`.
+    let p_prep = prepare_release(&fork_port, &pub_port, &store, &opts(History::Full))
+        .await
+        .unwrap();
+    let p_sha = p_prep.plan.release_commit.clone();
+    assert_eq!(p_prep.plan.fork_commit, m1);
+    confirm_on_public(&p_prep, &fork, &public, &store).await;
+
+    // 2. Fast-forward fork `main` to `P` (public's full release commit is a child of `m1`).
+    run_git(
+        &fork.bare,
+        &[
+            "fetch",
+            "-q",
+            &public.url(),
+            "+refs/heads/main:refs/heads/main",
+        ],
+    );
+    assert_eq!(fork.head(), p_sha);
+
+    // 3. `History::Full` refuses duplicate parents `[P, P]`.
+    let full_err = prepare_release(&fork_port, &pub_port, &store, &opts(History::Full))
+        .await
+        .err()
+        .expect("expected refusal for duplicate full parents [P, P]")
+        .to_string();
+    assert!(
+        full_err.contains("cannot build a two-parent full release"),
+        "expected refusal for duplicate full parents [P, P], got: {full_err}"
+    );
+
+    // 4. `History::Squash` emits a valid 1-parent squash commit `R` with parent `[P]` and
+    //    `Fork-Commit: P` trailer!
+    let r_prep = prepare_release(&fork_port, &pub_port, &store, &opts(History::Squash))
+        .await
+        .unwrap();
+    let r_sha = r_prep.plan.release_commit.clone();
+    assert_eq!(r_prep.plan.parents, vec![p_sha.clone()]);
+    assert_eq!(r_prep.plan.fork_commit, p_sha);
+    assert_eq!(
+        r_prep.workspace.fork_commit_trailers(&r_sha).await.unwrap(),
+        vec![p_sha.clone()]
+    );
+
+    // 5. Publish `R` to `public` `main` and `fork` `refs/heads/public`, then lose the record.
+    confirm_on_public(&r_prep, &fork, &public, &store).await;
+    store.remove_record("alpha");
+    assert!(store.load_record("alpha").await.unwrap().is_none());
+
+    // 6. `ensure_baseline` MUST succeed and restore `ConfirmedRelease { R, P, History::Squash }`!
+    let restored = ensure_baseline(
+        &fork_port,
+        &pub_port,
+        &store,
+        "alpha",
+        "main",
+        None,
+        "restore-ff-squash",
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored.base_release, r_sha);
+    assert_eq!(restored.base_fork_commit, p_sha);
+    let rec = store.load_record("alpha").await.unwrap().unwrap().0;
+    let conf = rec.confirmed.expect(
+        "restored 1-parent squash with parent == Fork-Commit must rebuild ConfirmedRelease",
+    );
+    assert_eq!(conf.release_commit, r_sha);
+    assert_eq!(conf.fork_commit, p_sha);
+    assert_eq!(conf.history, History::Squash);
 }

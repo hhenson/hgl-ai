@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hgl_ai_bus::{Bus, BusError, Lease};
+use hgl_ai_bus::{Bus, BusError, Lease, ReleaseFence};
 use hgl_ai_proto::repo_key;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
@@ -19,6 +19,15 @@ use crate::{Error, Result, invalid};
 const MIN_LEASE_REFRESH: Duration = Duration::from_millis(25);
 const MAX_LEASE_REFRESH: Duration = Duration::from_secs(60);
 
+fn map_fence_error(err: BusError) -> Error {
+    match err {
+        BusError::LeaseLost { name } => Error::LeaseLost(format!(
+            "release lease {name} is no longer ours (fenced by a newer ownership generation)"
+        )),
+        other => other.into(),
+    }
+}
+
 /// `HGL_BUILD/release-back.<repo>` (§12.6, no age limit).
 pub fn record_key(repo: &str) -> String {
     format!("release-back.{}", repo_key(repo))
@@ -26,7 +35,12 @@ pub fn record_key(repo: &str) -> String {
 
 /// `HGL_LOCKS/release-back.<repo>` per-repository release lease (§12.6, §12.8).
 pub fn lease_key(repo: &str) -> String {
-    format!("release-back.{}", repo_key(repo))
+    hgl_ai_bus::release_lease_key(repo)
+}
+
+/// `HGL_BUILD/release-back.e.<repo>` per-repository release epoch key fencing `HGL_BUILD` writes.
+pub fn epoch_key(repo: &str) -> String {
+    hgl_ai_bus::release_epoch_key(repo)
 }
 
 /// `HGL_BUILD/bump.<repo>` (FORGE-17).
@@ -112,21 +126,45 @@ fn default_true() -> bool {
     true
 }
 
+/// Stable ownership generation carried by a [`ReleaseLease`] into both `HGL_BUILD` and
+/// fork Git epoch fencing (`refs/release/epoch`). Unchanged across lease refreshes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseIdentity {
+    pub holder: String,
+    pub generation: u64,
+    pub locks: String,
+}
+
 /// Held per-repository release lease (§12.6, §12.8).
 ///
 /// Refreshed in the background while held so long Git reads cannot outlive the lock bucket's
-/// `max_age`. Callers MUST call [`ReleaseLease::confirm`] right before each write step so a
-/// displaced holder stops with [`Error::LeaseLost`] and writes nothing.
+/// `max_age`, and bound to an installed `HGL_BUILD` epoch so displaced writers are rejected
+/// atomically even across a takeover between confirmation and commit.
 pub struct ReleaseLease {
     inner: Option<Box<dyn ReleaseLeaseGuard>>,
 }
 
 trait ReleaseLeaseGuard: Send + Sync {
+    fn identity(&self) -> LeaseIdentity;
+    fn bus_fence(&self) -> Option<&ReleaseFence>;
     fn confirm<'a>(&'a self, step: &'a str) -> BoxFuture<'a, Result<()>>;
     fn release_boxed(self: Box<Self>) -> BoxFuture<'static, Result<()>>;
 }
 
 impl ReleaseLease {
+    /// Ownership identity (`holder`, `generation`, `locks`) of this lease.
+    pub fn identity(&self) -> Result<LeaseIdentity> {
+        let Some(guard) = self.inner.as_ref() else {
+            return Err(Error::LeaseLost("release lease already released".into()));
+        };
+        Ok(guard.identity())
+    }
+
+    /// Underlying `HGL_BUILD` epoch fence when backed by a live NATS JetStream bus.
+    pub fn bus_fence(&self) -> Option<&ReleaseFence> {
+        self.inner.as_ref().and_then(|g| g.bus_fence())
+    }
+
     /// Confirm, via a live compare-and-set refresh on the hub (or token check in memory),
     /// that this lease is still ours right before `step`. Fails with [`Error::LeaseLost`] if
     /// expired or transferred to another holder.
@@ -176,12 +214,13 @@ impl BusSharedLease {
 
 struct BusLeaseGuard {
     shared: Arc<BusSharedLease>,
+    fence: ReleaseFence,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
 }
 
 impl BusLeaseGuard {
-    fn new(lease: Lease, max_age: Duration) -> Self {
+    fn new(lease: Lease, max_age: Duration, fence: ReleaseFence) -> Self {
         let name = lease.name().to_string();
         let every = if max_age.is_zero() {
             MAX_LEASE_REFRESH
@@ -197,6 +236,7 @@ impl BusLeaseGuard {
         let task = tokio::spawn(keep_release_lease(Arc::clone(&shared), every, stopped));
         Self {
             shared,
+            fence,
             stop: Some(stop),
             task: Some(task),
         }
@@ -235,6 +275,18 @@ async fn keep_release_lease(
 }
 
 impl ReleaseLeaseGuard for BusLeaseGuard {
+    fn identity(&self) -> LeaseIdentity {
+        LeaseIdentity {
+            holder: self.fence.holder().to_string(),
+            generation: self.fence.generation(),
+            locks: self.fence.locks().to_string(),
+        }
+    }
+
+    fn bus_fence(&self) -> Option<&ReleaseFence> {
+        Some(&self.fence)
+    }
+
     fn confirm<'a>(&'a self, step: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             if self.shared.refresh().await? {
@@ -301,6 +353,18 @@ impl Drop for MemoryLeaseGuard {
 }
 
 impl ReleaseLeaseGuard for MemoryLeaseGuard {
+    fn identity(&self) -> LeaseIdentity {
+        LeaseIdentity {
+            holder: self.holder.clone(),
+            generation: self.token,
+            locks: "memory".to_string(),
+        }
+    }
+
+    fn bus_fence(&self) -> Option<&ReleaseFence> {
+        None
+    }
+
     fn confirm<'a>(&'a self, step: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             if self.is_ours() {
@@ -319,7 +383,7 @@ impl ReleaseLeaseGuard for MemoryLeaseGuard {
     }
 }
 
-/// Hub store abstraction for release-back reads, CAS record writes, and per-repo leases
+/// Hub store abstraction for release-back reads, fenced CAS record writes, and per-repo leases
 /// (backed by `HGL_BUILD` + `HGL_LOCKS` or deterministic in-memory test state).
 pub trait ReleaseStore: Send + Sync {
     fn load_record<'a>(
@@ -336,8 +400,21 @@ pub trait ReleaseStore: Send + Sync {
         expected_revision: u64,
     ) -> BoxFuture<'a, Result<u64>>;
 
-    /// Take the per-repository release lease (`HGL_LOCKS/release-back.<repo>`).
-    /// Returns `Error::Bus(BusError::Held { .. })` when another holder holds the lease.
+    /// Lease-fenced compare-and-set write of `HGL_BUILD/release-back.<repo>`.
+    ///
+    /// Binds the commit to `lease`'s ownership epoch (`HGL_BUILD/release-back.e.<repo>` with
+    /// `Nats-Expected-Last-Sequence` on JetStream; atomic lease+record lock in memory) so a
+    /// displaced holder's write is rejected even on an empty destination.
+    fn save_record_fenced<'a>(
+        &'a self,
+        repo: &'a str,
+        record: &'a ReleaseBackRecord,
+        expected_revision: u64,
+        lease: &'a ReleaseLease,
+    ) -> BoxFuture<'a, Result<u64>>;
+
+    /// Take the per-repository release lease (`HGL_LOCKS/release-back.<repo>`) and install its
+    /// `HGL_BUILD` ownership epoch. Returns `Error::Bus(BusError::Held { .. })` when held.
     fn acquire_release_lease<'a>(
         &'a self,
         repo: &'a str,
@@ -394,6 +471,31 @@ impl<'a> BusReleaseStore<'a> {
             .await?)
     }
 
+    /// Take over a stale release lease and immediately install the successor's `HGL_BUILD`
+    /// epoch so any in-flight record write from the displaced holder is atomically fenced.
+    pub async fn take_over_release_lease(
+        &self,
+        repo: &str,
+        holder: &str,
+        stale: &str,
+    ) -> Result<ReleaseLease> {
+        let max_age = self.bus.locks_max_age().await?;
+        let mut lease = self
+            .bus
+            .lock_take_over(&lease_key(repo), holder, stale)
+            .await?;
+        let fence = match self.bus.release_epoch_install(&mut lease, repo).await {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = lease.release().await;
+                return Err(map_fence_error(e));
+            }
+        };
+        Ok(ReleaseLease {
+            inner: Some(Box::new(BusLeaseGuard::new(lease, max_age, fence))),
+        })
+    }
+
     /// Delete `HGL_BUILD/release-back.<repo>` (used by recovery drills and tests).
     pub async fn delete_record(&self, repo: &str) -> Result<()> {
         Ok(self.bus.build_del(&record_key(repo)).await?)
@@ -438,6 +540,42 @@ impl ReleaseStore for BusReleaseStore<'_> {
         })
     }
 
+    fn save_record_fenced<'a>(
+        &'a self,
+        repo: &'a str,
+        record: &'a ReleaseBackRecord,
+        expected_revision: u64,
+        lease: &'a ReleaseLease,
+    ) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async move {
+            record.validate()?;
+            lease.confirm("writing fenced release-back record").await?;
+            let repo_k = repo_key(repo);
+            let Some(fence) = lease.bus_fence() else {
+                return Err(Error::LeaseLost(format!(
+                    "release lease for {repo_k} lacks an installed hub epoch fence"
+                )));
+            };
+            if fence.repo() != repo_k {
+                return Err(Error::LeaseLost(format!(
+                    "release lease epoch belongs to {}, not {repo_k}",
+                    fence.repo()
+                )));
+            }
+            let bytes = serde_json::to_vec(record)
+                .map_err(|_| invalid("cannot encode release-back record"))?;
+            let seq = self
+                .bus
+                .release_build_fenced_put(fence, &record_key(&repo_k), &bytes, expected_revision)
+                .await
+                .map_err(map_fence_error)?;
+            lease
+                .confirm("confirming fenced release-back record write")
+                .await?;
+            Ok(seq)
+        })
+    }
+
     fn acquire_release_lease<'a>(
         &'a self,
         repo: &'a str,
@@ -445,9 +583,16 @@ impl ReleaseStore for BusReleaseStore<'_> {
     ) -> BoxFuture<'a, Result<ReleaseLease>> {
         Box::pin(async move {
             let max_age = self.bus.locks_max_age().await?;
-            let lease = self.bus.lock_acquire(&lease_key(repo), holder).await?;
+            let mut lease = self.bus.lock_acquire(&lease_key(repo), holder).await?;
+            let fence = match self.bus.release_epoch_install(&mut lease, repo).await {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = lease.release().await;
+                    return Err(map_fence_error(e));
+                }
+            };
             Ok(ReleaseLease {
-                inner: Some(Box::new(BusLeaseGuard::new(lease, max_age))),
+                inner: Some(Box::new(BusLeaseGuard::new(lease, max_age, fence))),
             })
         })
     }
@@ -599,6 +744,50 @@ impl ReleaseStore for MemoryReleaseStore {
                 .lock()
                 .expect("lock poisoned")
                 .entry(key)
+                .or_insert(0) += 1;
+            Ok(next_rev)
+        })
+    }
+
+    fn save_record_fenced<'a>(
+        &'a self,
+        repo: &'a str,
+        record: &'a ReleaseBackRecord,
+        expected_revision: u64,
+        lease: &'a ReleaseLease,
+    ) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async move {
+            record.validate()?;
+            let id = lease.identity()?;
+            let lkey = lease_key(repo);
+            let rkey = repo_key(repo);
+            // Atomic ownership check + record CAS under a single lock order (`leases` -> `records`).
+            let leases_guard = self.leases.lock().expect("lock poisoned");
+            let owns = leases_guard
+                .get(&lkey)
+                .is_some_and(|(h, t)| h == &id.holder && *t == id.generation);
+            if !owns {
+                return Err(Error::LeaseLost(format!(
+                    "release lease {lkey} is no longer ours (expired or transferred); stopped before writing record"
+                )));
+            }
+            let mut rec_guard = self.records.lock().expect("lock poisoned");
+            let current = rec_guard.get(&rkey).map_or(0, |(_, r)| *r);
+            if current != expected_revision {
+                return Err(Error::Bus(BusError::Conflict {
+                    key: record_key(repo),
+                    expected: expected_revision,
+                }));
+            }
+            let next_rev = current + 1;
+            rec_guard.insert(rkey.clone(), (record.clone(), next_rev));
+            drop(rec_guard);
+            drop(leases_guard);
+            *self
+                .write_counts
+                .lock()
+                .expect("lock poisoned")
+                .entry(rkey)
                 .or_insert(0) += 1;
             Ok(next_rev)
         })
