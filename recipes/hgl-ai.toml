@@ -5,6 +5,18 @@ repo = "hgl-ai"
 env = { CARGO_TERM_COLOR = "never" }
 
 [[step]]
+name = "deployment-literals"
+run = """
+python3 -m unittest ci/test_deployment_literals.py &&
+python3 ci/check-deployment-literals.py
+"""
+platforms = ["linux", "macos"]
+memcap_gb = 4
+time = "10m"
+parser = "lines"
+needs = ["tool:python3", "tool:git"]
+
+[[step]]
 name = "fmt"
 run = "cargo fmt --all --check"
 platforms = ["linux", "macos"]
