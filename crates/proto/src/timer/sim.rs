@@ -2178,6 +2178,35 @@ fn an_admission_read_too_late_starts_nothing() {
     }
 }
 
+/// PC-4: a registrant's `detail` is bounded, redacted and one line before `st`.
+#[test]
+fn a_reported_detail_is_bounded_redacted_and_one_line() {
+    let mut w = fired();
+    pull_claim_read(&mut w);
+    let token = format!("ghp_{}", "x".repeat(36));
+    let detail = format!(
+        "push failed\nBearer abcdefghijklmnop {token} \x1b[31m{}",
+        "é".repeat(300)
+    );
+    w.reg_finish(0, ok());
+    let Some(Request {
+        command: Command::Done { report, .. },
+        ..
+    }) = w.intake.last_mut()
+    else {
+        panic!("done");
+    };
+    report.detail = detail;
+    w.intake_all();
+    let d = entry(&w, 1).report.unwrap().detail;
+    assert!(d.len() <= DETAIL_MAX, "{}", d.len());
+    assert!(
+        !d.contains(&token) && !d.contains("abcdefghijklmnop"),
+        "{d}"
+    );
+    assert!(!d.contains('\n') && !d.contains('\x1b'), "{d}");
+}
+
 /// An admission near the deadline permits a start only until the deadline: its
 /// `start_within` is what was left, not 30 s.
 #[test]

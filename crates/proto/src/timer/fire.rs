@@ -603,15 +603,6 @@ struct Ctx<'a> {
     out: Vec<Effect>,
 }
 
-fn bounded(s: &str) -> String {
-    let red = crate::redact::redact(s);
-    let mut end = red.len().min(DETAIL_MAX);
-    while !red.is_char_boundary(end) {
-        end -= 1;
-    }
-    red[..end].replace(['\n', '\r'], " ")
-}
-
 impl Ctx<'_> {
     fn now(&self) -> Secs {
         self.env.now
@@ -1548,7 +1539,7 @@ impl Ctx<'_> {
             return;
         };
         let report = Report {
-            detail: bounded(&report.detail),
+            detail: crate::redact::single_line(&report.detail, DETAIL_MAX),
             ..report.clone()
         };
         // A reported result already recorded: the same answer, rebuilt.
