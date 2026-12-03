@@ -187,8 +187,6 @@ async fn session_projects_mixed_resolved_profiles_without_private_settings() {
     let (pem, public) = apple_key();
     let p = Providers::start(public).await;
     let mut h = Harness::new(&p, &pem);
-    h.cfg.github.owner.clear();
-    h.cfg.github.clone_url.clear();
     h.cfg.github.web_url.clear();
     h.cfg.github.repos = vec!["alpha".into(), "beta".into()];
     let profile = |provider: hgl_ai_config::ForgeProvider,
