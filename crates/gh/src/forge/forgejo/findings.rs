@@ -38,6 +38,10 @@ pub struct FindingRecord {
     pub pending: Option<Pending>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved: Option<Resolved>,
+    /// A closure written and not yet confirmed (the head is read again after the write):
+    /// the thread reads open until it is confirmed into `resolved`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closing: Option<Resolved>,
 }
 
 /// A reply that has been claimed and whose outcome may not be known yet.
@@ -49,7 +53,16 @@ pub struct Pending {
     pub head: String,
     /// The reply's digest ([`reply_digest`]).
     pub reply: String,
+    /// When it was claimed (unix seconds, by the claimer's clock). A claim older than
+    /// [`CLAIM_TTL`] whose reply is not on the thread was abandoned before its post.
+    #[serde(default)]
+    pub at: i64,
 }
+
+/// How long a reply claim is held. The owner posts only while its claim is younger than half
+/// of it, and a post is bounded by the transport's time limit, so a claim this old has no
+/// post in flight: nobody else may take a claim over before.
+pub const CLAIM_TTL: i64 = 300;
 
 /// How a thread was resolved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +139,7 @@ impl ThreadKey {
             marker: nonce(),
             pending: None,
             resolved: None,
+            closing: None,
         }
     }
 
@@ -255,10 +269,10 @@ pub async fn read(
     if !thread.matches(&record) {
         return Err(bad("the record at this key is another thread's"));
     }
-    if let Some(r) = &record.resolved
-        && hgl_ai_proto::check_head(&r.head).is_err()
-    {
-        return Err(bad("unreadable resolution"));
+    for r in [&record.resolved, &record.closing].into_iter().flatten() {
+        if hgl_ai_proto::check_head(&r.head).is_err() {
+            return Err(bad("unreadable resolution"));
+        }
     }
     if let Some(p) = &record.pending
         && (hgl_ai_proto::check_head(&p.head).is_err()

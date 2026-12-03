@@ -430,6 +430,44 @@ struct Conversation {
 }
 
 impl Conversation {
+    /// The first comment after `covered`, and its author when every comment after `covered`
+    /// is by one identity (one login and one seat named on the first line); `None` otherwise.
+    fn opened_after(&self, covered: u64) -> (&Value, Option<String>) {
+        let later: Vec<&Value> = self
+            .comments
+            .iter()
+            .filter(|c| {
+                c.get("id")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|id| id > covered)
+            })
+            .collect();
+        let Some(first) = later.first() else {
+            return (&self.first, None);
+        };
+        let identity = |c: &Value| {
+            let login = str_at(c, "/user/login").map(|l| l.to_ascii_lowercase());
+            let seat = str_at(c, "/body").and_then(|b| {
+                let line = b.lines().next().unwrap_or_default().to_owned();
+                let open = line.find('(')?;
+                let rest = &line[open + 1..];
+                let end = rest.find([',', ')'])?;
+                Some(rest[..end].trim().to_owned())
+            });
+            (login, seat)
+        };
+        let one = identity(first);
+        let shared = one.0.is_some() && later.iter().all(|c| identity(c) == one);
+        (
+            first,
+            if shared {
+                one.0.clone().and(str_at(first, "/user/login"))
+            } else {
+                None
+            },
+        )
+    }
+
     /// The newest comment's ID.
     fn newest(&self) -> u64 {
         self.comments
@@ -448,6 +486,16 @@ pub struct ForgejoForge<'a> {
     /// FORGE-5's finding records; without them every thread reads unresolved and none
     /// can be resolved.
     findings: Option<&'a dyn findings::FindingStore>,
+    /// Unix seconds now, by this host's clock (scripted in tests): the age of a reply claim.
+    clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+}
+
+/// Unix seconds by this host's clock.
+fn system_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 impl<'a> ForgejoForge<'a> {
@@ -480,6 +528,7 @@ impl<'a> ForgejoForge<'a> {
             resolved,
             token,
             findings: None,
+            clock: Arc::new(system_now),
         })
     }
 
@@ -487,6 +536,16 @@ impl<'a> ForgejoForge<'a> {
     pub fn with_findings(mut self, store: &'a dyn findings::FindingStore) -> Self {
         self.findings = Some(store);
         self
+    }
+
+    /// Read the time from `clock` (unix seconds) instead of this host's clock.
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub(crate) fn now(&self) -> i64 {
+        (self.clock)()
     }
 
     pub fn resolved(&self) -> &ResolvedRepo {
@@ -1328,17 +1387,19 @@ impl<'a> ForgejoForge<'a> {
         }
     }
 
-    /// Whether the thread's record is closed and covers every comment the conversation
-    /// holds now: a later comment opens it again. The record is opened when the thread is
-    /// first seen. With no records kept, or none this role may open, it is not resolved.
-    async fn thread_resolved(&self, repo: &str, number: u64, c: &Conversation) -> Result<bool> {
+    /// The thread's record as seen now (opened when the thread is first seen, if this role
+    /// may write one), if any. A thread is resolved when the record covers every comment it
+    /// holds now; a later comment opens it again.
+    async fn thread_record(
+        &self,
+        repo: &str,
+        number: u64,
+        c: &Conversation,
+    ) -> Result<Option<findings::FindingRecord>> {
         let Some(store) = self.findings else {
-            return Ok(false);
+            return Ok(None);
         };
-        let key = self.thread_key(repo, number, c.id);
-        Ok(findings::seen(store, &key)
-            .await?
-            .is_some_and(|r| r.covers(c.newest())))
+        findings::seen(store, &self.thread_key(repo, number, c.id)).await
     }
 
     /// The commit `sha`, or `None` when absent; a reply naming another commit is an error.
@@ -1646,13 +1707,26 @@ impl Forge for ForgejoForge<'_> {
         );
         let mut out = Vec::with_capacity(conversations.len());
         for c in &conversations {
-            let first = &c.first;
+            // FORGE-5: the provider's record, never the forge's `resolver`.
+            let record = self.thread_record(repo, number, c).await?;
+            let resolved = record.as_ref().is_some_and(|r| r.covers(c.newest()));
+            // A thread a closure covered and a later comment opened again is opened by the
+            // comments after the closure: their author, when they share one, else nobody (so
+            // only the owner or the controller may close it).
+            let reopened = record
+                .as_ref()
+                .and_then(|r| r.resolved.as_ref())
+                .filter(|_| !resolved)
+                .map(|r| r.covered);
+            let (first, author) = match reopened {
+                None => (&c.first, str_at(&c.first, "/user/login")),
+                Some(covered) => c.opened_after(covered),
+            };
             out.push(ReviewThread {
                 id: c.id.to_string(),
-                // FORGE-5: the provider's record, never the forge's `resolver`.
-                resolved: self.thread_resolved(repo, number, c).await?,
+                resolved,
                 first_comment: Some(ReviewThreadComment {
-                    author: str_at(first, "/user/login"),
+                    author,
                     author_is_bot: false,
                     body: str_at(first, "/body").unwrap_or_default(),
                     commit: sha_at(first, "/original_commit_id")

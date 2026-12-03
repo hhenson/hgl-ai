@@ -81,6 +81,8 @@ struct State {
     pull_reads: usize,
     /// Applied when pull request #7 has been read this many times (a push between reads).
     on_pull_read: Option<(usize, StateHook)>,
+    /// Reads of the pull request fail (HTTP 500).
+    pull_fails: bool,
 }
 
 /// A stateful Forgejo for pull request #7 of `org-alpha/alpha`.
@@ -118,6 +120,7 @@ impl Fake {
                 on_reviews_read: None,
                 pull_reads: 0,
                 on_pull_read: None,
+                pull_fails: false,
             }),
         })
     }
@@ -205,6 +208,9 @@ impl Fake {
         let s = s;
         let review_comments = format!("{R}/pulls/7/reviews/");
         match path {
+            p if (p == format!("{R}/pulls/7") || p == format!("{R}/pulls/42")) && s.pull_fails => {
+                Self::json(500, json!({"message": "secret-in-body"}))
+            }
             p if p == format!("{R}/pulls/7") || p == format!("{R}/pulls/42") => Self::json(
                 200,
                 json!({"number": 7, "state": "open", "draft": false, "title": s.title,
@@ -425,6 +431,8 @@ struct Fx {
     fake: Arc<Fake>,
     _dir: tempfile::TempDir,
     tok: PathBuf,
+    /// The scripted time the provider reads (unix seconds).
+    clock: Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl Fx {
@@ -435,7 +443,22 @@ impl Fx {
             fake: Fake::new(),
             _dir: dir,
             tok,
+            clock: Arc::new(std::sync::atomic::AtomicI64::new(1_000_000)),
         }
+    }
+
+    fn now(&self) -> i64 {
+        self.clock.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn advance(&self, secs: i64) {
+        self.clock
+            .fetch_add(secs, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn scripted_clock(&self) -> Arc<dyn Fn() -> i64 + Send + Sync> {
+        let c = self.clock.clone();
+        Arc::new(move || c.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     /// A provider over the fake (a fresh process each call: nothing is kept between).
@@ -449,7 +472,8 @@ impl Fx {
                 landing_token_file: None,
             },
         )
-        .unwrap();
+        .unwrap()
+        .with_clock(self.scripted_clock());
         match store {
             Some(m) => f.with_findings(m),
             None => f,
@@ -1500,6 +1524,7 @@ async fn a_different_reply_waits_for_one_whose_outcome_is_unknown() {
         owner: "a".repeat(32),
         head: HEAD.into(),
         reply: findings::reply_digest("an earlier reply"),
+        at: fx.now(),
     });
     store
         .entries
@@ -1512,8 +1537,7 @@ async fn a_different_reply_waits_for_one_whose_outcome_is_unknown() {
         .await
         .unwrap_err();
     assert!(
-        err.to_string()
-            .contains("is pending and its outcome is not known"),
+        err.to_string().contains("outcome is not known yet"),
         "{err}"
     );
     assert!(fx.fake.writes().is_empty());
@@ -1744,6 +1768,206 @@ impl Fx {
             },
         )
         .unwrap()
+        .with_clock(self.scripted_clock())
         .with_findings(store)
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Review 5988
+// ---------------------------------------------------------------------------------------
+
+/// 5988.1: a later owner question at a resolved line is the owner's: the seat whose finding
+/// was resolved there may not close it. Comments after a closure by more than one identity
+/// name no opener, so only the owner or the controller may close them.
+#[tokio::test]
+async fn a_later_question_at_a_resolved_line_has_its_own_opener() {
+    let s = settings();
+    for mixed in [false, true] {
+        let fx = Fx::new();
+        let store = Memory::default();
+        let t = fx
+            .fake
+            .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 1);
+        let forge = fx.forge(Some(&store));
+        thread_resolve::resolve(
+            &forge,
+            &s,
+            "alpha",
+            &Asker::Seat(seat("r5")),
+            &request(t, HEAD),
+            &none(),
+        )
+        .await
+        .unwrap();
+        if mixed {
+            fx.fake
+                .thread("bridge-host", "[gpt] (r5, gpt) still fixed", "src/a.rs", 1);
+        }
+        fx.fake
+            .thread("owner-login", "Why this default?", "src/a.rs", 1);
+        let threads = forge.review_threads("alpha", 7).await.unwrap();
+        assert!(!threads[0].resolved);
+        let opener = threads[0].first_comment.as_ref().unwrap().author.clone();
+        let want = if mixed {
+            None
+        } else {
+            Some("owner-login".to_owned())
+        };
+        assert_eq!(opener, want, "mixed: {mixed}");
+        let writes = fx.fake.writes().len();
+        let err = thread_resolve::resolve(
+            &forge,
+            &s,
+            "alpha",
+            &Asker::Seat(seat("r5")),
+            &request(t, HEAD),
+            &none(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("only the thread's opener"),
+            "{err}"
+        );
+        assert_eq!(fx.fake.writes().len(), writes, "mixed: {mixed}");
+        let closer = if mixed {
+            Asker::Seat(s.controller.clone())
+        } else {
+            Asker::Owner
+        };
+        assert_eq!(
+            thread_resolve::resolve(&forge, &s, "alpha", &closer, &request(t, HEAD), &none())
+                .await
+                .unwrap(),
+            ThreadResolution::Resolved,
+            "mixed: {mixed}"
+        );
+    }
+}
+
+/// 5988.2: a live claim is never taken over, by a retry of the same reply or another; once
+/// it is older than its time to live with no reply on the thread, it was abandoned and a
+/// request at any head proceeds (5988.4).
+#[tokio::test]
+async fn a_live_claim_is_never_taken_over_and_an_abandoned_one_is_recovered() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx
+        .fake
+        .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 3);
+    let k = key(t);
+    let mut r = k.open();
+    r.pending = Some(findings::Pending {
+        owner: "a".repeat(32),
+        head: HEAD.into(),
+        reply: findings::reply_digest("fixed"),
+        at: fx.now(),
+    });
+    store
+        .entries
+        .lock()
+        .unwrap()
+        .insert(k.key(), (serde_json::to_string(&r).unwrap(), 1));
+    // The same reply, retried while the claim is live: nothing written.
+    let err = fx
+        .forge(Some(&store))
+        .reply_to_review_thread("alpha", 7, HEAD, &tid(t), "fixed", &none())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("outcome is not known yet"),
+        "{err}"
+    );
+    assert!(fx.fake.writes().is_empty());
+    // The claimer stopped before posting, and the pull request moved on.
+    fx.advance(findings::CLAIM_TTL + 1);
+    fx.fake.set(|s| s.head = OTHER_HEAD.into());
+    let got = fx
+        .forge(Some(&store))
+        .reply_to_review_thread("alpha", 7, OTHER_HEAD, &tid(t), "fixed at B", &none())
+        .await
+        .unwrap();
+    assert!(matches!(got, ThreadReply::Posted(_)), "{got:?}");
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 1);
+    let (record, _) = findings::read(&store, &k).await.unwrap().unwrap();
+    assert_eq!(record.pending, None);
+}
+
+/// 5988.2: the owner does not post with a claim that aged past half its time to live (a
+/// paused process): another attempt may soon treat it as abandoned.
+#[tokio::test]
+async fn a_claim_that_ages_before_its_post_posts_nothing() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx
+        .fake
+        .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 3);
+    // Pull reads in a reply: the head check (1), then the head after the claim (2).
+    let clock = fx.clock.clone();
+    let before = fx.fake.state.lock().unwrap().pull_reads;
+    fx.fake.set(move |s| {
+        s.on_pull_read = Some((
+            before + 2,
+            Box::new(move |_: &mut State| {
+                clock.fetch_add(
+                    findings::CLAIM_TTL / 2 + 1,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }),
+        ))
+    });
+    let err = fx
+        .forge(Some(&store))
+        .reply_to_review_thread("alpha", 7, HEAD, &tid(t), "fixed", &none())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("claim aged"), "{err}");
+    assert_eq!(fx.fake.posts_to("pulls/7/reviews"), 0);
+}
+
+/// 5988.3: a closure whose confirming head read fails stays unconfirmed: the thread reads
+/// open, and the next resolve confirms its own.
+#[tokio::test]
+async fn an_unconfirmed_closure_reads_open_and_is_made_again() {
+    let fx = Fx::new();
+    let store = Memory::default();
+    let t = fx
+        .fake
+        .thread("bridge-host", "[gpt] (r5, gpt) P1: fix", "src/a.rs", 3);
+    // Pull reads in a resolve: the head check (1), before the closure (2), after it (3).
+    let before = fx.fake.state.lock().unwrap().pull_reads;
+    fx.fake.set(move |s| {
+        s.on_pull_read = Some((before + 3, Box::new(|s: &mut State| s.pull_fails = true)))
+    });
+    let err = fx
+        .forge(Some(&store))
+        .resolve_review_thread("alpha", 7, HEAD, &tid(t), &none())
+        .await
+        .unwrap_err();
+    assert!(!err.to_string().contains("secret"), "{err}");
+    fx.fake.set(|s| s.pull_fails = false);
+    let (record, _) = findings::read(&store, &key(t)).await.unwrap().unwrap();
+    assert!(record.closing.is_some() && record.resolved.is_none());
+    assert!(
+        !fx.forge(Some(&store))
+            .review_threads("alpha", 7)
+            .await
+            .unwrap()[0]
+            .resolved
+    );
+    assert_eq!(
+        fx.forge(Some(&store))
+            .resolve_review_thread("alpha", 7, HEAD, &tid(t), &none())
+            .await
+            .unwrap(),
+        ThreadResolution::Resolved
+    );
+    assert!(
+        fx.forge(Some(&store))
+            .review_threads("alpha", 7)
+            .await
+            .unwrap()[0]
+            .resolved
+    );
 }

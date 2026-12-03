@@ -501,8 +501,8 @@ impl ForgeWrite for ForgejoForge<'_> {
         };
         let newest = c.newest();
         let key = self.thread_key(repo, number, c.id);
-        // A retry after the resolution was recorded writes nothing, whatever the head is now,
-        // unless a later comment opened the thread again.
+        // A retry after the resolution was confirmed writes nothing, whatever the head is
+        // now, unless a later comment opened the thread again.
         if let Some((record, _)) = findings::read(store, &key).await?
             && record.covers(newest)
         {
@@ -516,18 +516,19 @@ impl ForgeWrite for ForgejoForge<'_> {
         if record.covers(newest) {
             return Ok(ThreadResolution::AlreadyResolved);
         }
-        record.resolved = Some(Resolved {
+        // Two steps: a closure written as `closing` reads open, and becomes `resolved` only
+        // once the head is read again after it. A stop or a failed read in between leaves the
+        // finding open; the next resolve writes its own.
+        record.closing = Some(Resolved {
             head: expected_head.to_ascii_lowercase(),
             covered: newest,
         });
         fence.check("resolving the review thread").await?;
-        // The head right before the closure, and right after it: a closure stands only if
-        // the pull request held the head asked for on both sides of the write.
         let head = self.head_now(repo, number).await?;
         if !head.eq_ignore_ascii_case(expected_head) {
             return Ok(ThreadResolution::HeadMoved { head });
         }
-        let Some(closed) = findings::replace(store, &key, &record, revision).await? else {
+        let Some(closing) = findings::replace(store, &key, &record, revision).await? else {
             return match findings::read(store, &key).await? {
                 Some((r, _)) if r.covers(newest) => Ok(ThreadResolution::AlreadyResolved),
                 _ => Err(resp(
@@ -537,16 +538,19 @@ impl ForgeWrite for ForgejoForge<'_> {
             };
         };
         let after = self.head_now(repo, number).await?;
-        if after.eq_ignore_ascii_case(expected_head) {
-            return Ok(ThreadResolution::Resolved);
+        if !after.eq_ignore_ascii_case(expected_head) {
+            // Not confirmed: the closure is dropped (and reads open even if this fails).
+            record.closing = None;
+            findings::replace(store, &key, &record, closing).await?;
+            return Ok(ThreadResolution::HeadMoved { head: after });
         }
-        // The head moved while the record was closed: open it again and say so.
-        record.resolved = None;
-        match findings::replace(store, &key, &record, closed).await? {
-            Some(_) => Ok(ThreadResolution::HeadMoved { head: after }),
+        record.resolved = record.closing.take();
+        fence.check("confirming the thread's resolution").await?;
+        match findings::replace(store, &key, &record, closing).await? {
+            Some(_) => Ok(ThreadResolution::Resolved),
             None => Err(resp(
                 "thread resolve",
-                "the head moved while the thread was resolved and the record changed since; the finding may read resolved: check it",
+                "the record changed before the resolution was confirmed; the thread reads open",
             )),
         }
     }
@@ -606,44 +610,55 @@ impl ForgeWrite for ForgejoForge<'_> {
             }
             return Ok(posted(made));
         }
-        // Another reply in flight: settle it by its marker, or refuse while its outcome is
-        // not known. A retry of that very reply takes it over below.
-        if let Some(p) = record.pending.clone()
-            && !(p.head == expected_head && p.reply == digest)
-        {
+        // A claim already on the record, this reply's or another's: settled when its reply is
+        // on the thread; dropped when it is older than the claim's time to live (abandoned
+        // before its post, whatever head it was made at); otherwise live, and never taken
+        // over: this attempt writes nothing.
+        if let Some(p) = record.pending.clone() {
             let theirs = findings::reply_marker(&record, &p.head, &p.reply);
-            if carrying(&c, &theirs).is_none() {
+            let age = self.now().saturating_sub(p.at);
+            if carrying(&c, &theirs).is_none() && age <= findings::CLAIM_TTL {
                 return Err(resp(
                     "thread reply",
                     &format!(
-                        "another reply, at {}, is pending and its outcome is not known: retry that reply first; nothing written",
-                        crate::short(&p.head)
+                        "a reply at {} was claimed {age}s ago and its outcome is not known yet; retry after {}s; nothing written",
+                        crate::short(&p.head),
+                        findings::CLAIM_TTL
                     ),
                 ));
             }
             record.pending = None;
         }
-        // Claim the reply at the revision read: one owner, this attempt.
+        // Claim the reply at the revision read: one owner, this attempt, for its time to live.
         let owner = findings::nonce();
+        let at = self.now();
         record.pending = Some(findings::Pending {
             owner: owner.clone(),
             head: expected_head.clone(),
             reply: digest.clone(),
+            at,
         });
         revision = findings::replace(store, &key, &record, revision)
             .await?
             .ok_or_else(|| moved_away("thread reply"))?;
-        // Still the owner, at the head asked for, right before the post.
-        match findings::read(store, &key).await? {
-            Some((r, rev))
-                if rev == revision && r.pending.as_ref().is_some_and(|p| p.owner == owner) => {}
-            _ => return Err(moved_away("thread reply")),
-        }
         let head = self.head_now(repo, number).await?;
         if head != expected_head {
             record.pending = None;
             let _ = findings::replace(store, &key, &record, revision).await?;
             return Ok(ThreadReply::HeadMoved { head });
+        }
+        // Still the owner, right before the post, with the claim young enough that nobody
+        // may yet treat it as abandoned.
+        match findings::read(store, &key).await? {
+            Some((r, rev))
+                if rev == revision && r.pending.as_ref().is_some_and(|p| p.owner == owner) => {}
+            _ => return Err(moved_away("thread reply")),
+        }
+        if self.now().saturating_sub(at) > findings::CLAIM_TTL / 2 {
+            return Err(resp(
+                "thread reply",
+                "the claim aged before the post; nothing written: retry after the claim expires",
+            ));
         }
         let text = format!("{}\n\n{marker}", body.trim_end());
         let sent = self
