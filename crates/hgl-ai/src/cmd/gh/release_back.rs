@@ -190,12 +190,14 @@ pub(super) struct SupersedeArgs {
     pub(super) version: String,
 }
 
-/// The owner's GitHub client for the public side, the repository's release entry, the
-/// providers and the hub, for FORGE-17.
+/// The owner's GitHub client for the public side (the tag push alone), the fleet App's client
+/// (reads, the workflow start, verification), the repository's release entry, the providers
+/// and the hub, for FORGE-17 and FORGE-12.
 struct Owner {
     settings: Settings,
     bus: Bus,
     gh: GhCli,
+    app: GhCli,
     config: hgl_ai_gh::release::Config,
     host: String,
     providers: release_back::port::ConfiguredProviders,
@@ -235,8 +237,17 @@ impl Owner {
             &public,
         )
         .await?;
+        // FORGE-10: the fleet App's token from `[release] api_token_file`, bound to the public host.
+        let token = providers.public.fleet_app_token(repo).map_err(lift)?;
+        let host = hgl_ai_gh::exec::host_for_resolved(&public).map_err(lift)?;
+        let app = GhCli {
+            launch: GhLaunch::Release,
+            ..GhCli::default()
+        }
+        .with_host_token(host, token);
         Ok(Self {
             gh,
+            app,
             settings,
             bus,
             config,
@@ -260,6 +271,7 @@ impl Owner {
     ) -> anyhow::Result<hgl_ai_gh::bump::GhVersionPort<'a, GhCli>> {
         hgl_ai_gh::bump::GhVersionPort::new(
             &self.gh,
+            &self.app,
             &self.settings,
             release,
             guard,

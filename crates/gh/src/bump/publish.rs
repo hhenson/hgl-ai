@@ -493,6 +493,9 @@ async fn verify_tap<G: Gh>(
     let tap = tap_target.full();
     let api = tap_target.api();
     let tap_owner = tap_target.owner();
+    // FORGE-12: the release workflow opens the tap pull request with the tap App's token, so
+    // GitHub names the App's bot as its author; the branch, repository and formula bind it.
+    let tap_author = s.tap.pr_author_or(tap_owner);
     let path = format!("Formula/{formula_name}.rb");
     let matches: Vec<Value> = get(
         gh,
@@ -513,7 +516,7 @@ async fn verify_tap<G: Gh>(
     loop {
         let pr_path = format!("{api}/pulls/{number}");
         let pr: Value = get(gh, &pr_path, 1 << 20).await?;
-        check_pull(&pr, &tap, branch, &head, tap_owner)?;
+        check_pull(&pr, &tap, branch, &head, tap_author)?;
         if pr["changed_files"] != 1 {
             return Err(invalid("tap PR must change only the configured formula"));
         }
@@ -533,7 +536,7 @@ async fn verify_tap<G: Gh>(
         let found = file_contents(gh, &api, &head, &path).await?;
         tap_formula(gh, s, &api, &pr_path, &path, expected, &found, bottle).await?;
         let latest: Value = get(gh, &pr_path, 1 << 20).await?;
-        check_pull(&latest, &tap, branch, &head, tap_owner)?;
+        check_pull(&latest, &tap, branch, &head, tap_author)?;
         if latest["base"]["sha"] != base || latest["merged"] != pr["merged"] {
             return Err(invalid("tap PR changed during formula verification; retry"));
         }
@@ -560,7 +563,7 @@ async fn verify_tap<G: Gh>(
             && green(gh, &api, &head).await?
         {
             let latest: Value = get(gh, &pr_path, 1 << 20).await?;
-            check_pull(&latest, &tap, branch, &head, tap_owner)?;
+            check_pull(&latest, &tap, branch, &head, tap_author)?;
             if latest["base"]["sha"] != base || latest["mergeable_state"] != "clean" {
                 return Err(invalid("tap base or mergeability changed; rerun gh bump"));
             }
@@ -673,6 +676,77 @@ mod tests {
         forge::{ForgeProvider, ResolvedRepo},
         testutil::settings,
     };
+
+    /// F1 of review r16 (#837): the release workflow opens the tap pull request with the tap
+    /// App's token, so its author is the App's bot. It verifies when `[github.tap] pr_author`
+    /// names that login, and not otherwise; an owner-authored one is then refused.
+    #[tokio::test]
+    async fn a_tap_pull_request_opened_by_the_tap_app_verifies_as_configured() {
+        const HEAD: &str = "1111111111111111111111111111111111111111";
+        const BASE: &str = "2222222222222222222222222222222222222222";
+        const MERGE: &str = "3333333333333333333333333333333333333333";
+        let formula = "class HglAi < Formula\nend\n";
+        let gh_for = |author: &str| {
+            let s = settings();
+            let tap = format!("{}/homebrew-hgraph", s.owner);
+            let pull = json!({
+                "number": 8, "user": {"login": author}, "state": "closed", "draft": false,
+                "merged": true, "merged_at": "2026-12-04T00:00:00Z", "merge_commit_sha": MERGE,
+                "changed_files": 1,
+                "head": {"ref": "codex/hgl-ai-2026.12.1", "sha": HEAD, "repo": {"full_name": tap}},
+                "base": {"ref": "main", "sha": BASE, "repo": {"full_name": tap}}
+            });
+            let tree = json!({"truncated": false, "tree": [
+                {"path": "Formula/hgl-ai.rb", "type": "blob", "mode": "100644", "sha": HEAD}
+            ]});
+            let file = json!({
+                "type": "file", "encoding": "base64",
+                "content": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, formula)
+            });
+            crate::exec::fake::FakeGh::default()
+                .on("pulls?state=all", &json!([pull]).to_string())
+                .on(
+                    "pulls/8/files",
+                    &json!([{"filename": "Formula/hgl-ai.rb", "status": "added"}]).to_string(),
+                )
+                .on("pulls/8", &pull.to_string())
+                .on("git/trees/", &tree.to_string())
+                .on("contents/Formula/hgl-ai.rb", &file.to_string())
+        };
+        let verify = async |s: &Settings, author: &str| {
+            let gh = gh_for(author);
+            let target = BumpRepo::resolve(s, "homebrew-hgraph").unwrap();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            verify_tap(
+                &gh,
+                s,
+                Guard::new(None, None),
+                &target,
+                "codex/hgl-ai-2026.12.1",
+                "hgl-ai",
+                formula,
+                None,
+                false,
+                deadline,
+                Duration::from_millis(1),
+            )
+            .await
+        };
+        let mut s = settings();
+        s.repos.push("homebrew-hgraph".into());
+        let app = "hgl-tap[bot]";
+        let err = verify(&s, app).await.unwrap_err().to_string();
+        assert!(err.contains("PR author"), "{err}");
+        let owner = s.owner.clone();
+        assert_eq!(
+            verify(&s, &owner).await.unwrap(),
+            8,
+            "unset: the tap's owner"
+        );
+        s.tap.pr_author = Some(app.into());
+        assert_eq!(verify(&s, app).await.unwrap(), 8);
+        assert!(verify(&s, &owner).await.is_err(), "set: only the App");
+    }
 
     #[test]
     fn formula_uses_resolved_web_base_and_rejects_empty_web_base() {

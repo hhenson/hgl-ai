@@ -140,7 +140,9 @@ template from that commit. The status digest includes the commit, assets
 and tap PR. Use `--merge tap` on the initial invocation to merge that target
 after its CI passes, or `--merge-tap` when there is one tap target. The tap job mints its
 token from an App installed on the tap alone: set the repository variable `TAP_APP_ID` and
-the Actions secret `TAP_APP_PRIVATE_KEY`. `TAP_TOKEN` is not read.
+the Actions secret `TAP_APP_PRIVATE_KEY`. `TAP_TOKEN` is not read. GitHub then names the
+App's bot as the tap PR's author; set its login, for example `[github.tap] pr_author =
+"<app-slug>[bot]"`, or verification refuses the PR (unset, the tap's owner is expected).
 
 Re-run the same command after an interruption. If main advances before the
 bump lands, close the obsolete bump PR and rerun to plan from the new base.
@@ -171,6 +173,8 @@ hgl-ai gh release publish REPO [--history squash] [--once]
 It releases the version commit back, records R, stores the publication intent, pushes
 the tag at R with the owner's credential, adopts the tag's run or, with none after 10
 minutes, starts the workflow on the tag, and verifies the assets and the tap PR at R.
+Only the tag push uses the owner's credential; the reads, the workflow start and the
+verification use the fleet App's token from `[release] api_token_file`.
 Exit 3 means waiting; run it again. A version whose candidate cannot pass is superseded
 by the owner alone, and is never tagged:
 

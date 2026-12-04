@@ -10,10 +10,12 @@ use crate::release_back::port::BoxFuture;
 use crate::release_back::version::{PublicationProof, ReleaseRun, VersionPublicPort};
 use crate::{Result, Settings, exec::Gh, guard::Guard, invalid};
 
-/// [`VersionPublicPort`] over `gh` for one public repository, authenticated as the owner for
-/// the tag push.
+/// [`VersionPublicPort`] over `gh` for one public repository. The owner's client makes only
+/// the authorised step, the tag push, and names the login that authorises it; the fleet App's
+/// client reads tags and runs, starts the workflow and verifies the publication (FORGE-10).
 pub struct GhVersionPort<'a, G: Gh> {
-    gh: &'a G,
+    owner: &'a G,
+    app: &'a G,
     settings: &'a Settings,
     release: &'a Release,
     guard: Guard<'a>,
@@ -24,7 +26,8 @@ pub struct GhVersionPort<'a, G: Gh> {
 impl<'a, G: Gh> GhVersionPort<'a, G> {
     /// `public` is the public (GitHub) side of the repository, as the release back resolves it.
     pub fn new(
-        gh: &'a G,
+        owner: &'a G,
+        app: &'a G,
         settings: &'a Settings,
         release: &'a Release,
         guard: Guard<'a>,
@@ -32,7 +35,8 @@ impl<'a, G: Gh> GhVersionPort<'a, G> {
         public: crate::forge::ResolvedRepo,
     ) -> Result<Self> {
         Ok(Self {
-            gh,
+            owner,
+            app,
             settings,
             release,
             guard,
@@ -49,7 +53,7 @@ impl<'a, G: Gh> GhVersionPort<'a, G> {
     }
 
     async fn workflow_id(&self, repo: &str, workflow: &str) -> Result<u64> {
-        let ids = publish::workflow_ids(self.gh, &self.api(repo)?, self.release).await?;
+        let ids = publish::workflow_ids(self.app, &self.api(repo)?, self.release).await?;
         self.release
             .trigger
             .workflows
@@ -68,7 +72,7 @@ fn field(v: &Value, key: &str) -> String {
 impl<G: Gh> VersionPublicPort for GhVersionPort<'_, G> {
     fn login(&self) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
-            let user: Value = get(self.gh, &self.target.user_endpoint(), 16 << 10).await?;
+            let user: Value = get(self.owner, &self.target.user_endpoint(), 16 << 10).await?;
             user["login"]
                 .as_str()
                 .filter(|l| !l.is_empty())
@@ -91,7 +95,7 @@ impl<G: Gh> VersionPublicPort for GhVersionPort<'_, G> {
                 return Err(invalid("invalid release tag"));
             }
             let path = format!("{}/git/ref/tags/{tag}", self.api(repo)?);
-            let Some(found) = execute::lookup(self.gh, &path).await? else {
+            let Some(found) = execute::lookup(self.app, &path).await? else {
                 return Ok(None);
             };
             if found["object"]["type"] != "commit" {
@@ -109,11 +113,11 @@ impl<G: Gh> VersionPublicPort for GhVersionPort<'_, G> {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.api(repo)?;
-            let main = self.target.main_head(self.gh).await?;
+            let main = self.target.main_head(self.owner).await?;
             self.guard
                 .check("pushing the owner-authorised release tag")
                 .await?;
-            self.gh
+            self.owner
                 .push_release_tag(&self.target.resolved, tag, commit, &main, self.guard)
                 .await
                 .map_err(crate::redacted_gh_error(
@@ -131,11 +135,11 @@ impl<G: Gh> VersionPublicPort for GhVersionPort<'_, G> {
         Box::pin(async move {
             hgl_ai_proto::check_head(commit)?;
             let api = self.api(repo)?;
-            let ids = publish::workflow_ids(self.gh, &api, self.release).await?;
+            let ids = publish::workflow_ids(self.app, &api, self.release).await?;
             let mut out = Vec::new();
             for (name, id) in self.release.trigger.workflows.iter().zip(ids) {
                 let page: Value = get(
-                    self.gh,
+                    self.app,
                     &format!("{api}/actions/workflows/{id}/runs?head_sha={commit}&per_page=100"),
                     4 << 20,
                 )
@@ -182,7 +186,7 @@ impl<G: Gh> VersionPublicPort for GhVersionPort<'_, G> {
             self.guard
                 .check("starting the release workflow on the tag")
                 .await?;
-            let (out, _) = crate::exec::send_json(self.gh, "POST", &path, &body).await?;
+            let (out, _) = crate::exec::send_json(self.app, "POST", &path, &body).await?;
             if !out.ok {
                 return Err(invalid("GitHub refused the release workflow dispatch"));
             }
@@ -204,7 +208,7 @@ impl<G: Gh> VersionPublicPort for GhVersionPort<'_, G> {
                 .ok_or_else(|| invalid("invalid release timeout"))?;
             let deadline = tokio::time::Instant::now() + timeout;
             let (assets, taps) = publish::verify(
-                self.gh,
+                self.app,
                 self.settings,
                 self.guard,
                 self.release,
@@ -260,7 +264,9 @@ mod tests {
             {"id": 4, "workflow_id": 8, "head_branch": "2026.12.1", "head_sha": R, "event": "push", "status": "completed", "conclusion": "success"}
         ]});
         let gh = workflows(FakeGh::default()).on("workflows/7/runs?head_sha=", &runs.to_string());
+        let owner = FakeGh::default().on("user", r#"{"login":"owner-login"}"#);
         let port = GhVersionPort::new(
+            &owner,
             &gh,
             &s,
             release,
@@ -272,16 +278,23 @@ mod tests {
         let found = port.release_runs("hgl-ai", "2026.12.1", R).await.unwrap();
         let ids: Vec<(u64, &str)> = found.iter().map(|r| (r.id, r.event.as_str())).collect();
         assert_eq!(ids, [(1, "push"), (2, "workflow_dispatch")]);
+        assert!(
+            owner.calls().is_empty(),
+            "runs are read with the fleet App's token"
+        );
     }
 
-    /// The manual start goes to the tag's ref and carries the intent's id and R.
+    /// The manual start goes to the tag's ref, carries the intent's id and R, and is sent with
+    /// the fleet App's client; only the authorising login is read with the owner's.
     #[tokio::test]
     async fn dispatch_carries_the_intent_and_r_on_the_tag_ref() {
         let s = settings();
         let config = config();
         let release = sources(&config);
         let gh = workflows(FakeGh::default()).on("dispatches", "");
+        let owner = FakeGh::default().on("user", r#"{"login":"owner-login"}"#);
         let port = GhVersionPort::new(
+            &owner,
             &gh,
             &s,
             release,
@@ -293,6 +306,10 @@ mod tests {
         port.dispatch_release("hgl-ai", "Release", "2026.12.1", "intent-1", R)
             .await
             .unwrap();
+        // F2 of review r16: the workflow is started with the fleet App's token, never the owner's.
+        assert!(owner.calls().is_empty(), "{:?}", owner.calls());
+        assert_eq!(port.login().await.unwrap(), "owner-login");
+        assert!(gh.calls().iter().all(|c| !c.ends_with("user")));
         let inputs = gh.inputs.lock().unwrap().clone();
         let (args, body) = inputs.last().unwrap();
         assert!(args.contains("actions/workflows/7/dispatches"), "{args}");

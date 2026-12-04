@@ -643,6 +643,18 @@ impl Github {
         check("wrapper", &self.wrapper)?;
         check("release.repo", &self.release.repo)?;
         check("tap.repo", &self.tap.repo)?;
+        if let Some(login) = &self.tap.pr_author {
+            let name = login.strip_suffix("[bot]").unwrap_or(login);
+            if name.is_empty()
+                || name.len() > 39
+                || name.starts_with('-')
+                || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            {
+                return Err(
+                    "github.tap.pr_author: expected a GitHub login such as app-name[bot]".into(),
+                );
+            }
+        }
         check("tap.source_repo", &self.tap.source_repo)
     }
 
@@ -2058,6 +2070,17 @@ anchor = "x"
         let p = dir.path().join("config.toml");
         c.save(&p).unwrap();
         assert_eq!(Config::load(&p).unwrap(), c);
+
+        // FORGE-12 (#837): the tap App's bot login opens the release workflow's tap PR.
+        assert_eq!(c.github.tap.pr_author_or("owner"), "owner");
+        let mut app = c.clone();
+        app.github.tap.pr_author = Some("hgl-tap[bot]".into());
+        app.validate().unwrap();
+        assert_eq!(app.github.tap.pr_author_or("owner"), "hgl-tap[bot]");
+        for login in ["", "[bot]", "two words[bot]", "-x"] {
+            app.github.tap.pr_author = Some(login.into());
+            assert!(app.validate().is_err(), "{login:?}");
+        }
 
         let mut bad = c.clone();
         bad.github.pins[1].from = Some("s".into());

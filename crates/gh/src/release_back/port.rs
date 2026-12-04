@@ -1134,6 +1134,13 @@ impl ProfileRoutingPort {
     /// reads and replies, `release_back::public`). FORGE-10: the release identity's credential
     /// (`[release.credentials]`, used for Git pushes) is never used here, and there is no
     /// fallback to it: without `[release] api_token_file` the call fails closed.
+    /// The fleet App's token for `repo`'s public side (`[release] api_token_file`): reads,
+    /// a workflow start and publication checks (FORGE-10, FORGE-12; #837). Never the release
+    /// identity's or the owner's credential.
+    pub fn fleet_app_token(&self, repo: &str) -> Result<String> {
+        Ok(self.api_target(repo)?.1)
+    }
+
     pub(crate) fn api_target(&self, repo: &str) -> Result<(ResolvedRepo, String)> {
         let resolved = self.resolve_target(&repo_key(repo))?;
         let file = self
