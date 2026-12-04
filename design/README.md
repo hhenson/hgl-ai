@@ -30,7 +30,7 @@ ours: that is its answer to O7.
 | Word | Meaning |
 | --- | --- |
 | Seat | A worker: one model, given as family, model and thinking level, with a name. |
-| Role | What we want a worker to do: architect, triage, implementor, reviewer, controller. |
+| Role | What we want a worker to do: architect, triage, implementor, reviewer, debugger, controller. |
 | Capability | A role made finer: for an implementor or reviewer, the [complexity; risk] it can take. |
 | Family | The models of one vendor. A Claude model and a GPT model are of different families. |
 | Note | A short, typed message from one seat or service to another. |

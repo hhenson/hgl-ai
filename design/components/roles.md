@@ -7,7 +7,7 @@ thinking.
 
 **Leans on.** git for worktrees and branches. The forge's API. The vendors' skill files.
 
-**Ours.** The roles: architect, triage, implementor, reviewer, controller. The shared steps
+**Ours.** The roles: architect, triage, implementor, reviewer, debugger, controller. The shared steps
 they are built from. Each capability's list of seats. The one skill that teaches agents the
 `hgl-ai` command, and the controller's runbook.
 
@@ -69,7 +69,8 @@ flowchart LR
 8. **Failures carry their task.** When a seat reports a crash, a limit or a spent allowance,
    the role adds the task, the note and what was done so far, and sends it to the
    controller at once. (O2, O5)
-9. **One task and nothing else.** An implementor does what its issue lists. A defect it meets
+9. **One task and nothing else.** An implementor does what its issue lists, and never
+   builds or tests the code itself: a [builder](builder.md) does. A defect it meets
    on the way is filed, not fixed. (O1, O8)
 10. **Stop, do not guess.** A role that meets a question its issue or the specification does
    not settle, or a refusal from a tool, says Blocked and takes its next task. It never

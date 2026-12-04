@@ -85,7 +85,8 @@ work, a model writes it, a model reviews it. Everything between is a tool.
 | Operator | The owner's interactive assistant. Reads the state, deploys, runs what the owner asks, steps in where the tooling cannot. | Stands in for the normal flow. |
 | Architect | Designs with the owner. Splits an agreed design into tasks. | Approves or merges. |
 | Triage | Labels and orders issues, and sets each one's complexity and risk. Batches questions for the owner. | Writes code. |
-| Implementor | One issue at a time: code, checks, pull request. | Merges. |
+| Implementor | One issue at a time: code and pull request. Asks a builder for every build. | Merges. Builds or tests the code itself. |
+| Debugger | On request, debugs a failed build beside the builder. Reports the cause and a proposed fix. | Commits to the branch. |
 | Reviewer | Starts fresh, tries to break one commit, gives one receipt. | Reviews work its own family wrote. |
 | Controller | Decides which seats have which capability. Handles what the rules could not. Reports to the owner. | Does the routine flow. Decides for the owner. |
 
@@ -102,7 +103,7 @@ roles, each bound to a seat: a worker with the capability for it.
 | [Seats](components/seats.md) | The workers. Each is a family, a model and a thinking level, run behind one interface, with its cost, qualities, capabilities and record. | Vendors change and strong models are scarce. Limits, failures and costs must be seen the same way for all. (O1, O2, O6) | The vendors' agent CLIs, OS limits and sandboxes | Seat definitions, one adapter per vendor. |
 | [Coordinator](components/coordinator.md) | Runs the routine flow by rules, review included. | Routing by a model costs tokens and goes wrong. (O1, O2, O5) | The forge's API, the hub | The routing rules and the review rules: independence, risk tiers, which reviewer, full or delta. |
 | [Review](components/review.md) | Catches defects before `main`, at the least cost: mechanical pre-check, an optional light-model pre-check, then a model review. | AI-written code needs a check by a different model, and that check must not repeat itself. (O3, O1) | The forge's pull-request reviews | The pre-checks, what a reviewer does, the request and the receipt. |
-| [Builder](components/builder.md) | Builds and tests by tool on every platform. Reports in a few lines. | A build is mechanical. A model should neither run it nor read its log. (O1, O3) | Each repository's build tools, ssh, the forge's commit statuses | Recipes, summaries, verdicts. |
+| [Builder](components/builder.md) | Builds and tests every change, by tool, on every platform. Reports in a few lines. Debugs a failure on request. | A build is mechanical: an implementor never builds, and no model runs a build or reads its log unless asked to debug. (O1, O3) | Each repository's build tools and debuggers, ssh, the forge's commit statuses | Recipes, summaries, verdicts, the debug request and report. |
 | [Forge](components/forge.md) | Holds the record: code, issues, pull requests, reviews, merges. | The fleet's volume needs a record the owner controls. (O2, O4, O7) | Forgejo. GitHub for the public face and publishing. git | One interface to any forge. The release back to GitHub. |
 | [Landing](components/landing.md) | Merges approved changes in order, each proven on the `main` it lands on. | Changes that pass alone can still break `main` together. (O3, O2, O1) | git, the forge's branch protection and merge | The gate and the train. |
 | [Owner channel](components/owner-channel.md) | Where the owner sees the fleet and speaks to it. | The owner must decide and see without reading logs or asking an agent. (O4, O5) | Slack, passkeys, phone push and email, the forge's own pages | The console. |
