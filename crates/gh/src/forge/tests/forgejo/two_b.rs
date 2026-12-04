@@ -220,36 +220,36 @@ async fn forgejo_2b_open_pull_evidence_refuses_a_partial_list() {
     cases::open_pull_evidence_refuses_a_partial_list(&fx.f).await;
 }
 
-/// C1 in part: Forgejo reads the commit, its parents and whether its signature verified,
-/// and `None` for an absent commit; it cannot establish that the forge itself signed, so
-/// `signed_by_forge` is `None` and the shared C1 case (which requires `Some(true)`) is not
-/// run here (raised with the architect and #830).
+/// C1 (shared, unchanged) for Forgejo, and Forgejo's own signature facts: an unsigned
+/// merge (Forgejo's `not_signed_commit`, as the fleet forge reports for its merges) is
+/// known not to be forge-signed. C2, the forge-signature case, needs a forge that signs
+/// its merges and is not run for Forgejo (#830 agreement).
 #[tokio::test]
 async fn forgejo_2b_head_commit_reads_a_commit_or_none() {
-    let fx = forgejo(
-        script()
-            .ok(
-                &format!("{R}/git/commits/{C_HEAD}?stat=false&verification=true&files=false"),
-                &json!({"sha": C_HEAD, "author": {"login": "fleet"},
-                        "commit": {"message": "Train merge for #7 (own 4444)\n\nbody",
-                                   "verification": {"verified": true}},
-                        "parents": [{"sha": C_MAIN}, {"sha": C_OTHER}]})
-                .to_string(),
-            )
-            .status(
-                &format!("{R}/git/commits/{C_OTHER}?stat=false&verification=true&files=false"),
-                404,
-            ),
-    );
-    let commit = fx.f.head_commit("alpha", C_HEAD).await.unwrap().unwrap();
-    assert_eq!(commit.sha, C_HEAD);
-    assert_eq!(commit.parent_count, Some(2));
-    assert_eq!(commit.first_parent.as_deref(), Some(C_MAIN));
-    assert_eq!(commit.signature_valid, Some(true));
-    assert_eq!(commit.signed_by_forge, None);
+    let commit = |verification: Value| {
+        json!({"sha": C_HEAD, "author": {"login": "fleet"},
+               "commit": {"message": format!("Train merge for #1 (own {C_OTHER})\n\nbody"),
+                          "verification": verification},
+               "parents": [{"sha": C_MAIN}, {"sha": "4".repeat(40)}]})
+        .to_string()
+    };
+    let url = format!("{R}/git/commits/{C_HEAD}?stat=false&verification=true&files=false");
+    let none = format!("{R}/git/commits/{C_OTHER}?stat=false&verification=true&files=false");
+    let unsigned = json!({"verified": false, "reason": "gpg.error.not_signed_commit"});
+    let fx = forgejo(script().ok(&url, &commit(unsigned)).status(&none, 404));
+    cases::head_commit_reads_a_commit_or_none(&fx.f).await;
+    let read = fx.f.head_commit("alpha", C_HEAD).await.unwrap().unwrap();
     assert_eq!(
-        commit.headline.as_deref(),
-        Some("Train merge for #7 (own 4444)")
+        (read.signature_valid, read.signed_by_forge),
+        (Some(false), Some(false))
     );
-    assert_eq!(fx.f.head_commit("alpha", C_OTHER).await.unwrap(), None);
+
+    // Signed and valid, but whose key Forgejo does not say: not known to be the forge's.
+    let signed = json!({"verified": true, "reason": "", "signer": {"name": "x", "email": "x@x"}});
+    let fx = forgejo(script().ok(&url, &commit(signed)));
+    let read = fx.f.head_commit("alpha", C_HEAD).await.unwrap().unwrap();
+    assert_eq!(
+        (read.signature_valid, read.signed_by_forge),
+        (Some(true), None)
+    );
 }

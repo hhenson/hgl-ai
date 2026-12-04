@@ -17,9 +17,10 @@ use crate::{Result, invalid};
 const ITEM_MAX: usize = 1 << 20;
 
 impl ForgejoForge {
-    /// The commit `sha` with how it was made, or `None` when it does not exist. Forgejo
-    /// reports a signature's validity; whether the forge itself signed is not established
-    /// from its API, so it is `None` (a train merge is then not recognised as one).
+    /// The commit `sha` with how it was made, or `None` when it does not exist. An unsigned
+    /// commit is known not to be forge-signed (`Some(false)`); for a signed one Forgejo's
+    /// API does not say whether the instance's own key signed it, so that is `None`. Either
+    /// way the train does not take it for its own merge (fails closed; #830 agreement).
     pub(super) async fn read_head_commit(
         &self,
         repo: &str,
@@ -49,7 +50,13 @@ impl ForgejoForge {
             signature_valid: c
                 .pointer("/commit/verification/verified")
                 .and_then(Value::as_bool),
-            signed_by_forge: None,
+            signed_by_forge: match c
+                .pointer("/commit/verification/reason")
+                .and_then(Value::as_str)
+            {
+                Some("gpg.error.not_signed_commit") => Some(false),
+                _ => None,
+            },
             parent_count: Some(parents.len() as u64),
             first_parent: parents.first().cloned(),
         }))

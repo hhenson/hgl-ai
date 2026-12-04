@@ -49,15 +49,29 @@ pub(crate) mod cases {
         assert!(forge.open_pull_evidence("alpha").await.is_err());
     }
 
-    /// Scenario C1: [`HEAD`] is a train merge (two parents, forge-signed, first parent
-    /// [`MAIN`]); [`OTHER`] does not exist.
+    /// Scenario C1: [`HEAD`] is a train merge by `fleet` headed `Train merge for #1 (own
+    /// OTHER)`, with two parents, the first [`MAIN`]; [`OTHER`] does not exist. Every
+    /// provider reads this.
     pub(crate) async fn head_commit_reads_a_commit_or_none(forge: &impl Forge) {
         let commit = forge.head_commit("alpha", HEAD).await.unwrap().unwrap();
         assert_eq!(commit.sha, HEAD);
         assert_eq!(commit.parent_count, Some(2));
         assert_eq!(commit.first_parent.as_deref(), Some(MAIN));
-        assert_eq!(commit.signed_by_forge, Some(true));
+        assert_eq!(
+            commit.headline,
+            Some(format!("Train merge for #1 (own {OTHER})"))
+        );
+        assert_eq!(commit.author.as_deref(), Some("fleet"));
         assert_eq!(forge.head_commit("alpha", OTHER).await.unwrap(), None);
+    }
+
+    /// Scenario C2: the C1 merge, signed by the forge itself with a valid signature. Run only
+    /// by a provider whose forge can sign merges it makes (GitHub today); split from C1 for
+    /// #832 PR 2 by agreement with the suite owner (#830).
+    pub(crate) async fn head_commit_reports_the_forge_signature(forge: &impl Forge) {
+        let commit = forge.head_commit("alpha", HEAD).await.unwrap().unwrap();
+        assert_eq!(commit.signature_valid, Some(true));
+        assert_eq!(commit.signed_by_forge, Some(true));
     }
 
     /// Scenario I1: issue #5 is open with label `ready`; #6 is a pull request; #7 does not
@@ -343,7 +357,9 @@ async fn github_head_commit_reads_a_commit_or_none() {
             r#"{"data":{"repository":{"object":null}}}"#,
         )
         .on("TrainMergeParent", &commit.to_string());
-    cases::head_commit_reads_a_commit_or_none(&GithubForge::new(&gh, "org-alpha")).await;
+    let forge = GithubForge::new(&gh, "org-alpha");
+    cases::head_commit_reads_a_commit_or_none(&forge).await;
+    cases::head_commit_reports_the_forge_signature(&forge).await;
 }
 
 #[tokio::test]
